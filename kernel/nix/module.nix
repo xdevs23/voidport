@@ -174,7 +174,6 @@ let
         + lib.optionalString exclusiveCreate " --cfg voidport_exclusive_create"
         + lib.optionalString typedBarriers " --cfg voidport_typed_barriers"
         + lib.optionalString userspaceInitFs " --cfg voidport_userspace_init_fs";
-      KCFLAGS = lib.optionalString legacyKernel "-DVOIDPORT_LEGACY_KERNEL";
       VOIDPORT_PROTO_SRC = protoSrc;
       VOIDPORT_SESSION_SRC = sessionSrc;
       VOIDPORT_ZEROCOPY_SRC = zerocopySrc;

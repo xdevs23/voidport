@@ -100,23 +100,40 @@ voidport-bindgen-skip-c-flags := -mno-fp-ret-in-387 -mpreferred-stack-boundary=%
 	-fdiagnostics-show-context -fdiagnostics-show-context=% \
 	--param=% --param asan-% -fno-isolate-erroneous-paths-dereference \
 	-ffixed-r2 -mmultiple -mno-readonly-in-sdata
-voidport-bindgen-flags = $(filter-out $(voidport-bindgen-skip-c-flags), $(c_flags)) \
-	-fno-builtin -D__BINDGEN__
+# The macro fallback of bindgen compiles a second source with the same flags
+# and deletes it afterwards, so a dependency file written by clang would list
+# a file that no longer exists. The headers lie in the kernel tree, whose path
+# is part of the command, so a build against another kernel generates the
+# bindings again.
+voidport-bindgen-flags = $(filter-out $(voidport-bindgen-skip-c-flags) -Wp$(comma)-MMD$(comma)%, \
+	$(c_flags)) -fno-builtin -D__BINDGEN__
+# The bindgen command shared by the generated crates: `$(1)` is the header
+# under include/linux that bindgen reads, `$(2)` the options that select the
+# items, and `$(3)` the headers that the compiler includes first. The allowlist
+# is nonrecursive, so other types come from kernel::bindings. clang evaluates
+# the macros with casts or `BIT()`, which bindgen cannot evaluate alone, and
+# writes its precompiled header into the object directory.
+voidport-bindgen = $(BINDGEN) $(srctree)/include/linux/$(1) --use-core \
+	--ctypes-prefix kernel::ffi --rust-target 1.85 --formatter none \
+	--no-layout-tests --no-debug '.*' --no-recursive-allowlist \
+	--clang-macro-fallback --clang-macro-fallback-build-dir $(obj) \
+	$(2) -o $@ -- $(voidport-bindgen-flags) $(addprefix -include ,$(3))
 
 # Generated from the headers of this build, because the tree-wide bindings
 # header list lacks them.
 quiet_cmd_voidport_transport_bindgen = BINDGEN $@
-      cmd_voidport_transport_bindgen = $(BINDGEN) $< --use-core --ctypes-prefix kernel::ffi \
-	--rust-target 1.85 --formatter none --no-layout-tests --no-debug '.*' \
-	--no-recursive-allowlist --with-derive-custom-struct '.*=MaybeZeroable' \
+      cmd_voidport_transport_bindgen = $(call voidport-bindgen,virtio.h, \
+	--with-derive-custom-struct '.*=MaybeZeroable' \
 	--allowlist-type 'sockaddr_in|in_addr|sockaddr_un|virtio_driver|virtio_device_id|virtio_device|virtio_config_ops|virtio_shm_region|virtio_map|vringh_config_ops|virtio_map_ops|vduse_vq_group|irq_affinity|virtqueue|virtqueue_info|vq_callback_t|virtio_fs_config|__u8|__u32|__le32|fs_struct|net|proc_ns_operations|netns_.*|net_generic|ref_tracker_dir|uevent_sock' \
 	--opaque-type 'vringh_config_ops|virtio_map_ops|vduse_vq_group|netns_.*|net_generic|ref_tracker_dir|uevent_sock' \
-	--allowlist-function 'in4_pton|in6_pton|tcp_sock_set_nodelay|sk_net_refcnt_upgrade|get_net_ns|__register_virtio_driver|unregister_virtio_driver|virtio_reset_device|virtqueue_add_sgs|virtqueue_kick_prepare|virtqueue_notify|virtqueue_get_buf|virtqueue_disable_cb|virtqueue_enable_cb|virtqueue_detach_unused_buf|virtqueue_get_vring_size|virtio_check_driver_offered_feature|__virtio_unbreak_device' \
-	--allowlist-var 'userspace_init_fs|UNIX_PATH_MAX|VIRTIO_ID_FS|VIRTIO_DEV_ANY_ID|VIRTIO_CONFIG_S_DRIVER_OK|VIRTIO_TRANSPORT_F_START|VIRTIO_FEATURES_BITS|VIRTIO_RING_F_INDIRECT_DESC|VOIDPORT_GFP_NOIO' \
-	-o $@ -- $(voidport-bindgen-flags)
+	--allowlist-function 'in4_pton|in6_pton|tcp_sock_set_nodelay|sk_net_refcnt_upgrade|get_net_ns|__register_virtio_driver|unregister_virtio_driver|virtio_reset_device|virtqueue_add_sgs|virtqueue_kick_prepare|virtqueue_notify|virtqueue_get_buf|virtqueue_disable_cb|virtqueue_enable_cb|virtqueue_detach_unused_buf|virtqueue_get_vring_size|virtio_check_driver_offered_feature' \
+	--allowlist-var 'userspace_init_fs|UNIX_PATH_MAX|VIRTIO_ID_FS|VIRTIO_DEV_ANY_ID|VIRTIO_CONFIG_S_DRIVER_OK|VIRTIO_TRANSPORT_F_START|VIRTIO_FEATURES_BITS|VIRTIO_RING_F_INDIRECT_DESC|GFP_NOIO', \
+	linux/fs_struct.h linux/in.h linux/inet.h linux/mod_devicetable.h \
+	linux/proc_ns.h linux/tcp.h linux/un.h linux/virtio_config.h net/sock.h \
+	uapi/linux/virtio_fs.h uapi/linux/virtio_ids.h uapi/linux/virtio_ring.h)
 
-$(obj)/transport_generated.rs: $(src)/../transport/transport_bindings.h FORCE
-	$(call if_changed_dep,voidport_transport_bindgen)
+$(obj)/transport_generated.rs: FORCE
+	$(call if_changed,voidport_transport_bindgen)
 
 export VOIDPORT_TRANSPORT_BINDINGS = $(abspath $(obj)/transport_generated.rs)
 targets += transport_generated.rs

@@ -1,44 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 
-// Only what bindgen's output trips, measured against this tree's lint set:
-// its names, its missing documentation, the items this module never reads,
-// the opaque kernel records its externs name, and the bitfield and union
-// accessors it writes with bare unsafe operations, transmutes, pointer casts
-// and offsets. Hand-written code in this module stays fully linted.
-#[allow(
-    dead_code,
-    non_camel_case_types,
-    non_snake_case,
-    non_upper_case_globals,
-    missing_docs,
-    unreachable_pub,
-    unsafe_op_in_unsafe_fn,
-    improper_ctypes,
-    unnecessary_transmutes,
-    clippy::undocumented_unsafe_blocks,
-    clippy::ptr_offset_with_cast,
-    clippy::ptr_as_ptr,
-    clippy::cast_lossless,
-    clippy::useless_transmute,
-    clippy::transmute_int_to_bool
-)]
-pub(crate) mod generated {
-    use kernel::bindings::*;
-    include!(env!("VOIDPORT_VFS_BINDINGS"));
-    // The constants that compat.h evaluates for bindgen, under their names in
-    // the kernel headers.
-    pub(crate) use self::{
-        VOIDPORT_FGP_CREAT as FGP_CREAT, VOIDPORT_FGP_LOCK as FGP_LOCK,
-        VOIDPORT_FOP_DONTCACHE as FOP_DONTCACHE, VOIDPORT_IOCB_DSYNC as IOCB_DSYNC,
-        VOIDPORT_IOCB_SYNC as IOCB_SYNC, VOIDPORT_SB_SYNCHRONOUS as SB_SYNCHRONOUS,
-    };
-}
-
 use kernel::bindings;
 use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::atomic::{Atomic, Relaxed};
 use kernel::task::Task;
+pub(crate) use voidport_vfs_bindings as generated;
 
 use crate::inode::Inode;
 
@@ -55,9 +22,6 @@ pub(crate) struct RecordLock {
     /// reply, through the `lm_grant` of its lock manager.
     pub(crate) deferred_grant: bool,
 }
-
-/// `FL_SLEEP`, a `BIT` that bindgen cannot evaluate.
-const FL_SLEEP: c_uint = 1 << 7;
 
 // A kernel with Rust randomizes no structure layout, so the generated
 // `file_lock` has the layout of the kernel's.
@@ -82,7 +46,7 @@ impl RecordLock {
                 owner: (*fl).c.flc_owner,
                 pid: (*fl).c.flc_pid,
                 kind: (*fl).c.flc_type,
-                sleep: (*fl).c.flc_flags & FL_SLEEP != 0,
+                sleep: u64::from((*fl).c.flc_flags) & u64::from(generated::FL_SLEEP) != 0,
                 deferred_grant: (*fl)
                     .fl_lmops
                     .as_ref()
@@ -109,16 +73,6 @@ impl RecordLock {
         }
     }
 }
-
-// SAFETY: these generated C records contain only integers, nullable pointers
-// and nullable callbacks, all of which permit an all-zero representation.
-unsafe impl pin_init::Zeroable for generated::fs_parameter_spec {}
-// SAFETY: every operations field is a nullable function pointer.
-unsafe impl pin_init::Zeroable for generated::fs_context_operations {}
-// SAFETY: parser output is a boolean plus a union of integer representations.
-unsafe impl pin_init::Zeroable for generated::fs_parse_result {}
-// SAFETY: every field is a nullable string, an integer or a nullable callback.
-unsafe impl pin_init::Zeroable for generated::xattr_handler {}
 
 /// The extended attribute handler record, which the upstream bindings do not
 /// define.
@@ -378,6 +332,10 @@ pub(crate) unsafe fn fc_take_source(
         param.__bindgen_anon_1.string = core::ptr::null_mut();
     }
 }
+/// The level of an error in the log of a filesystem context, which
+/// `errorfc` of `linux/fs_context.h` passes to `logfc`.
+const LOG_LEVEL_ERROR: c_char = b'e';
+
 /// Logs `message` as an error of `fc`, as `errorfc` does, for the task that
 /// configures the mount to read.
 ///
@@ -391,7 +349,7 @@ pub(crate) unsafe fn fc_error(fc: *mut bindings::fs_context, message: &core::ffi
         generated::logfc(
             (*log).log,
             (*log).prefix,
-            b'e',
+            LOG_LEVEL_ERROR,
             c"%s".as_ptr().cast(),
             message.as_ptr(),
         );
@@ -410,13 +368,22 @@ pub(crate) unsafe fn fc_net(fc: *const bindings::fs_context) -> *mut bindings::n
 /// `fc` is live for this access.
 pub(crate) unsafe fn fc_readonly(fc: *const bindings::fs_context) -> bool {
     // SAFETY: the VFS owns the context throughout this access.
-    unsafe { (*fc.cast::<generated::fs_context>()).sb_flags & generated::VOIDPORT_SB_RDONLY != 0 }
+    let flags = unsafe { (*fc.cast::<generated::fs_context>()).sb_flags };
+    flags & generated::SB_RDONLY != 0
 }
 /// # Safety
 /// `sb` is live for this access.
 pub(crate) unsafe fn sb_readonly(sb: *const bindings::super_block) -> bool {
     // SAFETY: the caller keeps the superblock live.
-    unsafe { (*sb).s_flags & generated::VOIDPORT_SB_RDONLY as c_ulong != 0 }
+    let flags = unsafe { (*sb).s_flags };
+    flags & superblock_flag(generated::SB_RDONLY) != 0
+}
+
+/// The flag `flag` of a superblock in the type of `s_flags`, which has at
+/// least as many bits as the flags of the bindings.
+pub(crate) const fn superblock_flag(flag: u32) -> c_ulong {
+    const { assert!(c_ulong::BITS >= u32::BITS) };
+    flag as c_ulong
 }
 /// Marks a file as one its open created, which the VFS reads to skip the
 /// checks and the truncation that an open of an existing file has.
@@ -425,7 +392,7 @@ pub(crate) unsafe fn sb_readonly(sb: *const bindings::super_block) -> bool {
 /// `file` is the file an atomic open is opening.
 pub(crate) unsafe fn set_created(file: *mut bindings::file) {
     // SAFETY: the open owns the file until it returns.
-    unsafe { (*file).f_mode |= generated::VOIDPORT_FMODE_CREATED };
+    unsafe { (*file).f_mode |= generated::FMODE_CREATED };
 }
 /// Whether a file opened, which makes its release run once it is closed.
 ///
@@ -433,13 +400,13 @@ pub(crate) unsafe fn set_created(file: *mut bindings::file) {
 /// `file` is live for this access.
 pub(crate) unsafe fn file_opened(file: *const bindings::file) -> bool {
     // SAFETY: the caller keeps the file live.
-    unsafe { (*file).f_mode & generated::VOIDPORT_FMODE_OPENED != 0 }
+    unsafe { (*file).f_mode & generated::FMODE_OPENED != 0 }
 }
 /// # Safety
 /// `sb` is the fresh superblock its fill owns exclusively.
 pub(crate) unsafe fn sb_offer_acls(sb: *mut bindings::super_block) {
     // SAFETY: the caller owns the superblock while it is filled.
-    unsafe { (*sb).s_flags |= generated::VOIDPORT_SB_POSIXACL as c_ulong };
+    unsafe { (*sb).s_flags |= superblock_flag(generated::SB_POSIXACL) };
 }
 /// The ACL that an ACL attribute value encodes, null for an empty ACL, or an
 /// error pointer for a value that encodes none.
@@ -464,7 +431,7 @@ pub(crate) unsafe fn direct(iocb: *const bindings::kiocb) -> bool {
 /// `file` is the file being opened.
 pub(crate) unsafe fn allow_direct(file: *mut bindings::file) {
     // SAFETY: the open callback owns the mode of the file it opens.
-    unsafe { (*file).f_mode |= generated::VOIDPORT_FMODE_CAN_ODIRECT };
+    unsafe { (*file).f_mode |= generated::FMODE_CAN_ODIRECT };
 }
 /// # Safety
 /// Called from get_tree with a live context and a matching fill callback.
@@ -513,7 +480,7 @@ pub(crate) unsafe fn statfs_fill(st: *mut bindings::kstatfs, statfs: Statfs) {
 }
 
 pub(crate) fn lookup_rcu(flags: c_uint) -> bool {
-    flags & generated::VOIDPORT_LOOKUP_RCU != 0
+    u64::from(flags) & u64::from(generated::LOOKUP_RCU) != 0
 }
 
 pub(crate) fn status(result: Result) -> c_int {
@@ -621,11 +588,4 @@ pub(crate) unsafe fn write_sync(iocb: *const bindings::kiocb, count: isize) -> R
     // SAFETY: the file is open.
     to_result(unsafe { bindings::vfs_fsync_range(file, start, position - 1, data_only) })?;
     Ok(count)
-}
-
-/// The flag `flag` of a superblock in the type of `s_flags`, which has at
-/// least as many bits as the flags of the bindings.
-pub(crate) const fn superblock_flag(flag: u32) -> c_ulong {
-    const { assert!(c_ulong::BITS >= u32::BITS) };
-    flag as c_ulong
 }

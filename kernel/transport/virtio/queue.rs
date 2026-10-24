@@ -100,7 +100,7 @@ impl Queue {
         // The indirect table of the chain is allocated without starting I/O:
         // reclaim that writes a page back could wait for a chain that waits
         // for this queue.
-        let flags = generated::VOIDPORT_GFP_NOIO;
+        let flags = generated::GFP_NOIO;
         // SAFETY: the lock is held, and the queue exists until the device is
         // removed. The lists contain pages that the flight owns or has a
         // reference to until the device returns its token.
