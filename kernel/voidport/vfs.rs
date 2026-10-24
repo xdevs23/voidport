@@ -300,6 +300,25 @@ pub(crate) unsafe fn fc_take_source(
         param.__bindgen_anon_1.string = core::ptr::null_mut();
     }
 }
+/// Logs `message` as an error of `fc`, as `errorfc` does, for the task that
+/// configures the mount to read.
+///
+/// # Safety
+/// `fc` is live for this access.
+pub(crate) unsafe fn fc_error(fc: *mut bindings::fs_context, message: &core::ffi::CStr) {
+    // SAFETY: the log of a live context, and a format whose one conversion
+    // reads the NUL-terminated `message`.
+    unsafe {
+        let log = &raw const (*fc.cast::<generated::fs_context>()).log;
+        generated::logfc(
+            (*log).log,
+            (*log).prefix,
+            b'e',
+            c"%s".as_ptr().cast(),
+            message.as_ptr(),
+        );
+    }
+}
 /// The network namespace of the task that made the context, which the context
 /// has a reference to for as long as it lives.
 ///

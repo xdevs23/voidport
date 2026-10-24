@@ -16,7 +16,6 @@ use crate::vfs::RecordLock;
 // module only passes the pointers along and never reads that field.
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    pub(crate) fn voidport_fc_error(fc: *mut bindings::fs_context, message: *const c_char);
     pub(crate) fn voidport_readahead_folio(
         rac: *mut bindings::readahead_control,
     ) -> *mut bindings::folio;
@@ -62,7 +61,6 @@ unsafe extern "C" {
         size: *mut usize,
     ) -> *mut c_void;
     pub(crate) fn voidport_posix_acl_xattr_name(kind: c_int) -> *const c_char;
-    pub(crate) fn voidport_max_lfs_filesize() -> bindings::loff_t;
     pub(crate) fn voidport_dir_emit_dots(
         file: *mut bindings::file,
         ctx: *mut bindings::dir_context,
@@ -77,7 +75,6 @@ unsafe extern "C" {
     pub(crate) fn voidport_lock_read(fl: *const bindings::file_lock) -> RecordLock;
     pub(crate) fn voidport_lock_conflict(fl: *mut bindings::file_lock, conflict: RecordLock);
     pub(crate) fn voidport_lock_is_getlk(cmd: c_int) -> bool;
-    pub(crate) fn voidport_ratelimited(class: c_uint) -> bool;
 }
 
 #[derive(Clone, Copy)]
@@ -140,30 +137,13 @@ impl Drop for Locked {
     }
 }
 
-/// The classes of diagnostic line, each rate limited on its own so that one
-/// noisy class cannot silence another.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub(crate) enum DiagClass {
-    /// Connection loss, recovery and refusal.
-    Transport = 0,
-    /// A frame the protocol does not allow.
-    Protocol = 1,
-    Cleanup = 2,
-    /// Cached pages that may show bytes the file does not have.
-    Cache = 3,
-}
-
-pub(crate) fn ratelimited(class: DiagClass) -> bool {
-    // SAFETY: the forwarder touches only its own static states, which the
-    // kernel's rate limit serializes.
-    unsafe { voidport_ratelimited(class as c_uint) }
-}
-
-pub(crate) fn max_lfs_filesize() -> bindings::loff_t {
-    // SAFETY: the forwarder answers a constant.
-    unsafe { voidport_max_lfs_filesize() }
-}
+/// The size of the largest file that the page cache can address.
+#[cfg(CONFIG_64BIT)]
+pub(crate) const MAX_LFS_FILESIZE: bindings::loff_t = bindings::loff_t::MAX;
+/// The size of the largest file that the page cache can address.
+#[cfg(not(CONFIG_64BIT))]
+pub(crate) const MAX_LFS_FILESIZE: bindings::loff_t =
+    (c_ulong::MAX as bindings::loff_t) << kernel::page::PAGE_SHIFT;
 
 pub(crate) fn random_seed() -> u64 {
     // SAFETY: a call into the kernel's random source, which needs no context.

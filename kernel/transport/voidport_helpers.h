@@ -9,7 +9,6 @@
 #include "../compat.h"
 
 struct file_lock;
-struct fs_context;
 struct posix_acl;
 struct scatterlist;
 struct virtio_device;
@@ -18,7 +17,6 @@ struct virtqueue_info;
 struct vm_fault;
 struct workqueue_struct;
 
-void voidport_fc_error(struct fs_context *fc, const char *message);
 struct folio *voidport_readahead_folio(struct readahead_control *rac);
 loff_t voidport_folio_pos(const struct folio *folio);
 size_t voidport_folio_size(const struct folio *folio);
@@ -46,7 +44,6 @@ bool voidport_d_in_lookup(const struct dentry *dentry);
 void voidport_inode_uncache_acls(struct inode *inode);
 void *voidport_posix_acl_to_xattr(const struct posix_acl *acl, size_t *size);
 const char *voidport_posix_acl_xattr_name(int type);
-loff_t voidport_max_lfs_filesize(void);
 bool voidport_dir_emit_dots(struct file *file, struct dir_context *ctx);
 bool voidport_dir_emit(struct dir_context *ctx, const char *name, int len,
 		       u64 ino, unsigned int type);
@@ -54,7 +51,6 @@ struct voidport_record_lock voidport_lock_read(const struct file_lock *fl);
 bool voidport_lock_is_getlk(int cmd);
 void voidport_lock_conflict(struct file_lock *fl,
 			    struct voidport_record_lock conflict);
-bool voidport_ratelimited(unsigned int class);
 int voidport_virtio_find_vqs(struct virtio_device *vdev, unsigned int nvqs,
 			     struct virtqueue *vqs[],
 			     struct virtqueue_info info[]);

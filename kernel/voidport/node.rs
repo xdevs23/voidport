@@ -13,9 +13,8 @@ use voidport_session::metadata;
 use crate::cleanup::Cleanup;
 use crate::handle::Writers;
 use crate::helpers::{
-    max_lfs_filesize, voidport_i_size_read, voidport_i_size_write, voidport_inode_is_new,
-    voidport_inode_set_times, voidport_inode_uncache_acls, voidport_mapping_writeback,
-    voidport_new_decode_dev, Hold, Locked,
+    voidport_i_size_read, voidport_i_size_write, voidport_inode_is_new, voidport_inode_set_times,
+    voidport_inode_uncache_acls, voidport_mapping_writeback, voidport_new_decode_dev, Hold, Locked,
 };
 use crate::inode_kind::SupportedKind;
 use crate::mount::Mount;
@@ -405,7 +404,9 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
         crate::session::ExtractError::Local(error) => error,
     })?;
     let new_size = bindings::loff_t::try_from(attr.size.get()).map_err(|_| EOVERFLOW)?;
-    if new_size > max_lfs_filesize() {
+    // Every `loff_t` is within the limit of a 64-bit kernel.
+    #[cfg(not(CONFIG_64BIT))]
+    if new_size > crate::helpers::MAX_LFS_FILESIZE {
         return Err(EOVERFLOW);
     }
     // Every fallible presentation conversion happens before the attributes or

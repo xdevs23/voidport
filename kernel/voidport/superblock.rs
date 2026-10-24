@@ -5,7 +5,6 @@ use kernel::error::to_result;
 use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
 
-use crate::helpers::max_lfs_filesize;
 use crate::mount::Mount;
 use crate::node::{apply_attr, evict as evict_node, iget, mount_of, session_of, ROOT_NODE_ID};
 use crate::vfs::{lookup_rcu, qstr_bytes, statfs_fill, Statfs};
@@ -67,7 +66,7 @@ fn build(sb: *mut bindings::super_block, mount: KBox<Mount>) -> Result {
         (*sb).s_op = SUPER_OPS.get();
         (*sb).s_blocksize = PAGE_SIZE as c_ulong;
         (*sb).s_blocksize_bits = PAGE_SHIFT as u8;
-        (*sb).s_maxbytes = max_lfs_filesize();
+        (*sb).s_maxbytes = crate::helpers::MAX_LFS_FILESIZE;
         (*sb).s_time_gran = 1;
         (*sb).s_xattr = crate::xattr::HANDLERS.get().cast();
         crate::vfs::sb_offer_acls(sb);

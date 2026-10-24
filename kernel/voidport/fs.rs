@@ -8,12 +8,11 @@ use kernel::bindings;
 use kernel::prelude::*;
 
 use crate::handshake::Server;
-use crate::helpers::voidport_fc_error;
 use crate::mount::{Mount, Options};
 use crate::session::Session;
 use crate::socket::{Address, Endpoint, Network, UnixPath};
 use crate::vfs::{
-    fc_net, fc_private, fc_readonly, fc_set_private, fc_source, fs_parse, get_tree_nodev,
+    fc_error, fc_net, fc_private, fc_readonly, fc_set_private, fc_source, fs_parse, get_tree_nodev,
     sb_readonly, Parameter, Parameters,
 };
 use crate::virtio::Tag;
@@ -138,8 +137,8 @@ impl Context {
 }
 
 fn diag(fc: *mut bindings::fs_context, message: &CStr) {
-    // SAFETY: `fc` is a live context; `message` is NUL-terminated.
-    unsafe { voidport_fc_error(fc, message.as_ptr().cast()) };
+    // SAFETY: `fc` is a live context.
+    unsafe { fc_error(fc, message) };
 }
 
 /// Sets `slot` to the value of an option that may be given once. `parsed` is

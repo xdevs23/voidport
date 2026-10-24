@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 
 #include <linux/fs.h>
-#include <linux/fs_context.h>
 #include <linux/filelock.h>
 #include <linux/highmem.h>
 #include <linux/pagemap.h>
-#include <linux/ratelimit.h>
 #include <linux/scatterlist.h>
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
@@ -14,12 +12,6 @@
 #include <uapi/linux/virtio_ring.h>
 #include "../compat.h"
 #include "voidport_helpers.h"
-
-/* errorfc is a variadic diagnostic macro over the context log. */
-void voidport_fc_error(struct fs_context *fc, const char *message)
-{
-	errorfc(fc, "%s", message);
-}
 
 struct folio *voidport_readahead_folio(struct readahead_control *rac)
 {
@@ -163,12 +155,6 @@ const char *voidport_posix_acl_xattr_name(int type)
 	return posix_acl_xattr_name(type);
 }
 
-/* Page-cache addressability is a kernel macro. */
-loff_t voidport_max_lfs_filesize(void)
-{
-	return MAX_LFS_FILESIZE;
-}
-
 /* Directory emission is static inline, including the dot-entry handling. */
 bool voidport_dir_emit_dots(struct file *file, struct dir_context *ctx)
 {
@@ -211,29 +197,6 @@ void voidport_lock_conflict(struct file_lock *fl,
 	fl->fl_end = conflict.end;
 	fl->c.flc_pid = conflict.pid;
 	fl->c.flc_type = conflict.type;
-}
-
-/*
- * Kernel macros initialize the states and supply the call site's identity.
- * Each diagnostic class has its own state, so a flapping connection cannot
- * silence a cleanup accounting line. An unknown class is never silenced.
- */
-bool voidport_ratelimited(unsigned int class)
-{
-	static DEFINE_RATELIMIT_STATE(transport, DEFAULT_RATELIMIT_INTERVAL,
-				      DEFAULT_RATELIMIT_BURST);
-	static DEFINE_RATELIMIT_STATE(protocol, DEFAULT_RATELIMIT_INTERVAL,
-				      DEFAULT_RATELIMIT_BURST);
-	static DEFINE_RATELIMIT_STATE(cleanup, DEFAULT_RATELIMIT_INTERVAL,
-				      DEFAULT_RATELIMIT_BURST);
-	static DEFINE_RATELIMIT_STATE(cache, DEFAULT_RATELIMIT_INTERVAL,
-				      DEFAULT_RATELIMIT_BURST);
-	struct ratelimit_state *states[] = { &transport, &protocol, &cleanup,
-					     &cache };
-
-	if (class >= ARRAY_SIZE(states))
-		return true;
-	return __ratelimit(states[class]);
 }
 
 int voidport_virtio_find_vqs(struct virtio_device *vdev, unsigned int nvqs,
