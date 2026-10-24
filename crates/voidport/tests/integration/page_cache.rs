@@ -2,14 +2,12 @@
 
 use voidport_test_client as support;
 
-use std::fs::{self, File};
-use std::os::fd::AsFd as _;
+use std::fs::File;
 use std::os::unix::fs::FileExt as _;
 use std::time::Duration;
 
 use support::Fixture;
 use voidport::mount::MountOptions;
-use voidportd::host::lease;
 
 pub(crate) const PAGE: usize = 4096;
 
@@ -22,16 +20,10 @@ pub(crate) fn page_at_zero(file: &File) -> Vec<u8> {
 }
 
 pub(crate) fn require_leases(fixture: &Fixture) {
-    let probe = fixture.host("tree").join("lease-probe");
-    fs::write(&probe, b"probe").expect("writable");
-    let file = File::open(&probe).expect("readable");
-    let granted = lease::take(file.as_fd(), lease::Kind::Read, rustix::thread::gettid()).is_ok();
-    if granted {
-        lease::give_up(file.as_fd());
-    }
-    drop(file);
-    fs::remove_file(&probe).expect("removable");
-    assert!(granted, "the filesystem of the fixture grants a lease");
+    assert!(
+        voidport_test_support::grants_leases(&fixture.host("tree")),
+        "the filesystem of the fixture grants a lease"
+    );
 }
 
 pub(crate) fn cached_for_an_hour() -> MountOptions {

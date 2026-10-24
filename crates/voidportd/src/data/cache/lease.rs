@@ -83,6 +83,11 @@ pub enum Pages {
 }
 
 impl Lease {
+    /// In every other state, a writer may be about to change the file.
+    pub(super) fn reads_ahead(&self) -> bool {
+        matches!(self, Self::Held { .. })
+    }
+
     pub(super) fn description(&self) -> Option<&Arc<Description>> {
         match self {
             Self::Open(description) => Some(description),

@@ -12,7 +12,7 @@ use voidport_test_support::{create_directory, scratch_root};
 use voidportd::state::Environment;
 
 pub use voidport_test_support::{
-    ControlClient, RunningServer, daemon_config, descriptor_flags, open_descriptors,
+    ControlClient, RunningServer, daemon_config, descriptor_flags, grants_leases, open_descriptors,
 };
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);

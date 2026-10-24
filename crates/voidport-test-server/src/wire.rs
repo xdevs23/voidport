@@ -28,6 +28,7 @@ use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, FileLock, FlushRequest, FlushResponse, FsyncRequest,
     FsyncResponse, GetlkRequest, GetlkResponse, OpenRequest, OpenResponse, ReadRequest,
     ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest, WriteResponse,
+    read_flags,
 };
 use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
 use voidport_proto::ops::node::{
@@ -223,6 +224,13 @@ impl WireClient {
 
     pub fn unix(path: &Path) -> io::Result<Self> {
         Ok(Self::new(Transport::Unix(UnixStream::connect(path)?)))
+    }
+
+    /// Over a connection made by the caller, such as one end of a socket pair
+    /// whose other end a server in the same process uses.
+    #[must_use]
+    pub fn over(stream: UnixStream) -> Self {
+        Self::new(Transport::Unix(stream))
     }
 
     /// Dials the local cid, because the loopback transport connects to a listener on
@@ -504,15 +512,28 @@ impl WireClient {
         offset: u64,
         size: u32,
     ) -> Result<(Vec<u8>, Closing), i32> {
-        let body = ReadRequest {
-            handle: U64::new(handle),
-            offset: U64::new(offset),
-            size: U32::new(size),
-            flags: U32::ZERO,
-        };
+        let body = read_request(handle, offset, size, 0);
         let received = self.exchange(0, &body, &[])?;
         let closing = received.closing.expect("a streamed reply");
         Ok((received.pieces.concat(), closing))
+    }
+
+    /// Sends a read that asks for read-ahead and returns its request id; the
+    /// reply is read with [`Self::receive_message`].
+    pub fn read_ahead(&mut self, handle: u64, offset: u64, size: u32) -> u64 {
+        self.send(
+            0,
+            &read_request(handle, offset, size, read_flags::AHEAD),
+            &[],
+        )
+    }
+
+    /// Subscribes and takes a window, so that the server leases files to the
+    /// session.
+    pub fn lease_files(&mut self) {
+        self.subscribe().expect("the session subscribes");
+        self.share_snapshot();
+        self.renew().expect("the window renews");
     }
 
     pub fn write(&mut self, handle: u64, offset: u64, data: &[u8]) -> Result<u32, i32> {
@@ -1269,4 +1290,13 @@ pub fn open_request(flags: OFlags) -> OpenRequest {
 #[must_use]
 pub fn response_len<M: ResponseBody>() -> usize {
     FRAME_HEADER_LEN + RESPONSE_HEAD_LEN + size_of::<M>()
+}
+
+fn read_request(handle: u64, offset: u64, size: u32, flags: u32) -> ReadRequest {
+    ReadRequest {
+        handle: U64::new(handle),
+        offset: U64::new(offset),
+        size: U32::new(size),
+        flags: U32::new(flags),
+    }
 }

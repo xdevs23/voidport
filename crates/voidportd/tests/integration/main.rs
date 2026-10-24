@@ -14,6 +14,7 @@ mod keeper;
 mod leases;
 mod listeners;
 mod privileged_bits;
+mod readahead;
 mod reclaim;
 mod startup;
 mod state;

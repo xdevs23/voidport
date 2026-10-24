@@ -31,16 +31,11 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 const DATA: &[u8] = b"0123456789";
 
 fn leased_reply(directory: &Path) -> u32 {
-    let probe = directory.join("lease-probe");
-    fs::write(&probe, b"probe").expect("writable");
-    let file = File::open(&probe).expect("readable");
-    let granted = lease::take(file.as_fd(), lease::Kind::Read, rustix::thread::gettid()).is_ok();
-    if granted {
-        lease::give_up(file.as_fd());
+    if support::grants_leases(directory) {
+        KEEP_CACHE
+    } else {
+        UNCACHED
     }
-    drop(file);
-    fs::remove_file(&probe).expect("removable");
-    if granted { KEEP_CACHE } else { UNCACHED }
 }
 
 /// The reply of the open that gets the lease, given by `held`: it caches no pages
@@ -52,9 +47,7 @@ fn taken(held: u32) -> u32 {
 fn mounted(fixture: &Fixture, subscribe: bool) -> (WireClient, u64) {
     let mut guest = fixture.server.mount("plain", "/tree");
     if subscribe {
-        guest.subscribe().expect("the session subscribes");
-        guest.share_snapshot();
-        guest.renew().expect("the window renews");
+        guest.lease_files();
     }
     let file = guest.lookup(ROOT, "data.bin").expect("the file").node_id;
     (guest, file)
