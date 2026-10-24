@@ -899,11 +899,9 @@ impl Session {
             let Some(end) = connection.close() else {
                 return;
             };
-            match closed.reserve(1, GFP_KERNEL) {
-                // The room was reserved, so the push does not allocate.
-                Ok(()) => drop(closed.push_within_capacity(end)),
-                // An end that cannot be kept is cut at once.
-                Err(_) => end.abort(),
+            // An end that cannot be kept is cut at once.
+            if closed.push(end.clone(), GFP_KERNEL).is_err() {
+                end.abort();
             }
         });
         closed
