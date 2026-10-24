@@ -8,8 +8,7 @@
 //! in place. [`VoidportFs::negotiate`] runs during the FUSE_INIT exchange, before
 //! any loop exists.
 //!
-//! The kernel node id is the server node id, and the presented `st_ino` is the
-//! node id too.
+//! The kernel node id is the server node id.
 //!
 //! `access` never arrives, because the mount sets `default_permissions`, so the
 //! guest kernel checks the presented bits itself.
@@ -49,7 +48,7 @@ use crate::client::{
     AttrChange, Caller, Client, Data, EndsStreams, Interrupt, Lock, LockKind, NewFile, Origin,
     Pages, Placement, Streamed,
 };
-use crate::fuse::attr::{Privileged, entry_attr, node_attr, time_change, timespec};
+use crate::fuse::attr::{Privileged, node_attr, time_change, timespec};
 use crate::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
 use crate::fuse::inflight::Delivery;
 use crate::fuse::pages::PageCache;
@@ -131,7 +130,7 @@ impl Presentation {
         self.entry_of(
             entry.node_id,
             entry.generation,
-            entry_attr(entry, self.privileged),
+            node_attr(&entry.attr, self.privileged),
         )
     }
 
@@ -145,8 +144,8 @@ impl Presentation {
         }
     }
 
-    fn attributes(self, node_id: u64, attr: &Attr) -> Attributes {
-        node_attr(node_id, attr, self.privileged)
+    fn attributes(self, attr: &Attr) -> Attributes {
+        node_attr(attr, self.privileged)
     }
 }
 
@@ -354,7 +353,7 @@ impl VoidportFs {
                 interrupt: &interrupt,
             };
             match client.getattr(origin, getattr.node, getattr.handle).await {
-                Ok(attr) => reply.attr(&present.attributes(getattr.node, &attr), present.attr_ttl),
+                Ok(attr) => reply.attr(&present.attributes(&attr), present.attr_ttl),
                 Err(error) => reply.error(error),
             }
         });
@@ -390,7 +389,7 @@ impl VoidportFs {
                 Err(error) => return reply.error(error),
             };
             match client.setattr(origin, node, change).await {
-                Ok(attr) => reply.attr(&present.attributes(node, &attr), present.attr_ttl),
+                Ok(attr) => reply.attr(&present.attributes(&attr), present.attr_ttl),
                 Err(error) => reply.error(error),
             }
         });
@@ -1259,7 +1258,7 @@ struct PlainSink {
 impl DirectorySink for PlainSink {
     fn offer(&mut self, entry: &DirectoryEntry<'_>) -> bool {
         self.reply.add(
-            entry.node_id,
+            entry.attributes.ino,
             entry.offset,
             entry.kind,
             OsStr::from_bytes(entry.name),
