@@ -104,9 +104,11 @@ the namespace:
 
 `voidport umount DIR` unmounts either kind of mount.
 
-A file changed through one mount shows in another mount after the attribute
-timeout. `fcntl` record locks work across mounts. `flock` locks work only
-within one mount.
+A change made on the host or through another mount shows in the next
+lookup, stat and read of every mount. A mount caches the pages of a file
+only while the server has a lease on it, and the server recalls the lease
+before the change goes ahead. `fcntl` record locks work across mounts.
+`flock` locks work only within one mount.
 
 ### FUSE client
 
@@ -138,7 +140,7 @@ $ grep voidport /etc/fstab
 voidport://build-host:9000/@project/src /mnt/src voidport _netdev 0 0
 ```
 
-The generic mount options work, and the module takes `reconnect_stall`,
+The generic mount options work, and the module accepts `reconnect_stall`,
 `no_privileged_bits` and `direct_io`.
 Busybox mount does not pass the generic options, such as `ro`, to the helper.
 
@@ -163,6 +165,10 @@ by the tag, without the helper:
 ```console
 # mount -i -t voidport project /mnt/project -o tag=voidport-0
 ```
+
+The server does not recall a lease through a virtio device, so a mount by a
+tag reads every file from the server, and a shared mapping of a file fails
+with ENODEV.
 
 ## Follow a namespace
 

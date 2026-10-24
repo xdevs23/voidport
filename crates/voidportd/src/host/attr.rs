@@ -93,9 +93,9 @@ impl FileKind {
 }
 
 /// What a listing remembers about the host inode of an entry. The attributes are
-/// not part of it: they are read when the entry reply is built, because a guest
-/// caches the contents of an entry reply for the entry timeout and would serve
-/// reads of a concurrently written file by an old size.
+/// not part of it: they are read when the entry reply is built, so a guest that
+/// uses the attributes of an entry reply does not show a concurrently written
+/// file at an old size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HostIdentity {
     pub device: u64,
