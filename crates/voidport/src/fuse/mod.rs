@@ -502,6 +502,7 @@ impl VoidportFs {
                 handle,
                 offset,
                 size,
+                lock_owner: _,
             } = read;
             // Before the request goes out, so that a recall of the node can
             // hold it back.

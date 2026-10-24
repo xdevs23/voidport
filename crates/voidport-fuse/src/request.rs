@@ -133,6 +133,8 @@ pub struct Read {
     /// entry returned to continue after it.
     pub offset: u64,
     pub size: u32,
+    /// The lock holder of the reading process, where the kernel sends one.
+    pub lock_owner: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -144,6 +146,8 @@ pub struct Write<'a> {
     /// Whether the write clears setuid and setgid, which the kernel asks for
     /// when the writer may not set them.
     pub kill_suid_gid: bool,
+    /// The lock holder of the writing process, where the kernel sends one.
+    pub lock_owner: Option<u64>,
 }
 
 /// Shows the length of the data in place of the data, which may be as large
@@ -157,6 +161,7 @@ impl fmt::Debug for Write<'_> {
             .field("offset", &self.offset)
             .field("length", &self.data.len())
             .field("kill_suid_gid", &self.kill_suid_gid)
+            .field("lock_owner", &self.lock_owner)
             .finish()
     }
 }
@@ -594,6 +599,8 @@ impl Read {
             handle: read.fh.get(),
             offset: read.offset.get(),
             size: read.size.get(),
+            lock_owner: (read.read_flags.get() & abi::READ_LOCKOWNER != 0)
+                .then(|| read.lock_owner.get()),
         })
     }
 
@@ -613,6 +620,8 @@ impl<'a> Write<'a> {
             offset: file_offset(write.offset.get())?,
             data: arguments.exactly(write.size.get())?,
             kill_suid_gid: write.write_flags.get() & abi::WRITE_KILL_SUIDGID != 0,
+            lock_owner: (write.write_flags.get() & abi::WRITE_LOCKOWNER != 0)
+                .then(|| write.lock_owner.get()),
         })
     }
 }
@@ -1097,6 +1106,36 @@ pub(crate) mod tests {
             panic!("a release");
         };
         assert_eq!((unlocking.lock_owner, unlocking.flush), (Some(99), false));
+    }
+
+    #[test]
+    fn a_read_and_a_write_have_a_lock_owner_only_where_the_kernel_sends_one() {
+        for (flags, lock_owner) in [(0, None), (abi::READ_LOCKOWNER, Some(99))] {
+            let read = abi::ReadIn {
+                size: U32::new(4),
+                read_flags: U32::new(flags),
+                lock_owner: U64::new(99),
+                ..abi::ReadIn::default()
+            };
+            let bytes = request(opcode::READ, 5, 2, &[read.as_bytes()]);
+            let Ok(Operation::Read(read, _)) = decoded(&bytes) else {
+                panic!("a read");
+            };
+            assert_eq!(read.lock_owner, lock_owner);
+        }
+        for (flags, lock_owner) in [(0, None), (abi::WRITE_LOCKOWNER, Some(99))] {
+            let write = abi::WriteIn {
+                size: U32::new(4),
+                write_flags: U32::new(flags),
+                lock_owner: U64::new(99),
+                ..abi::WriteIn::default()
+            };
+            let bytes = request(opcode::WRITE, 5, 2, &[write.as_bytes(), b"data"]);
+            let Ok(Operation::Write(write, _)) = decoded(&bytes) else {
+                panic!("a write");
+            };
+            assert_eq!(write.lock_owner, lock_owner);
+        }
     }
 
     #[test]
