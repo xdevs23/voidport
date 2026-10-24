@@ -107,6 +107,8 @@ const _: fn() = || {
     impl<T: ?Sized> NotSync<()> for T {}
     impl<T: ?Sized + Sync> NotSync<u8> for T {}
     let _ = <NoFsScope as NotSync<_>>::check;
+    #[cfg(voidport_userspace_init_fs)]
+    let _ = <crate::compat::InitFsScope as NotSend<_>>::check;
 };
 
 impl NoFsScope {

@@ -109,10 +109,10 @@ quiet_cmd_voidport_transport_bindgen = BINDGEN $@
       cmd_voidport_transport_bindgen = $(BINDGEN) $< --use-core --ctypes-prefix kernel::ffi \
 	--rust-target 1.85 --formatter none --no-layout-tests --no-debug '.*' \
 	--no-recursive-allowlist --with-derive-custom-struct '.*=MaybeZeroable' \
-	--allowlist-type 'sockaddr_in|in_addr|sockaddr_un|virtio_driver|virtio_device_id|virtio_device|virtqueue|virtqueue_info|vq_callback_t|virtio_fs_config|__u8|__u32|__le32' \
-	--opaque-type 'virtio_device' \
-	--allowlist-function 'in4_pton|in6_pton|tcp_sock_set_nodelay|sk_net_refcnt_upgrade|voidport_get_net|voidport_put_net|voidport_connect_from_init_root|voidport_socket_wait_add|voidport_wait_woken_killable|__register_virtio_driver|unregister_virtio_driver|virtio_reset_device|virtqueue_add_sgs|virtqueue_kick_prepare|virtqueue_notify|virtqueue_get_buf|virtqueue_disable_cb|virtqueue_enable_cb|virtqueue_detach_unused_buf|virtqueue_get_vring_size|voidport_virtio_.*|voidport_sg_set_page|voidport_folio_page|voidport_get_page|voidport_put_page' \
-	--allowlist-var 'UNIX_PATH_MAX|VIRTIO_ID_FS|VIRTIO_DEV_ANY_ID|VOIDPORT_GFP_NOIO' \
+	--allowlist-type 'sockaddr_in|in_addr|sockaddr_un|virtio_driver|virtio_device_id|virtio_device|virtqueue|virtqueue_info|vq_callback_t|virtio_fs_config|__u8|__u32|__le32|fs_struct|net|proc_ns_operations|netns_.*|net_generic|ref_tracker_dir|uevent_sock' \
+	--opaque-type 'virtio_device|netns_.*|net_generic|ref_tracker_dir|uevent_sock' \
+	--allowlist-function 'in4_pton|in6_pton|tcp_sock_set_nodelay|sk_net_refcnt_upgrade|get_net_ns|__register_virtio_driver|unregister_virtio_driver|virtio_reset_device|virtqueue_add_sgs|virtqueue_kick_prepare|virtqueue_notify|virtqueue_get_buf|virtqueue_disable_cb|virtqueue_enable_cb|virtqueue_detach_unused_buf|virtqueue_get_vring_size|voidport_virtio_.*|voidport_sg_set_page|voidport_folio_page|voidport_get_page|voidport_put_page' \
+	--allowlist-var 'userspace_init_fs|UNIX_PATH_MAX|VIRTIO_ID_FS|VIRTIO_DEV_ANY_ID|VOIDPORT_GFP_NOIO' \
 	-o $@ -- $(voidport-bindgen-flags)
 
 $(obj)/transport_generated.rs: $(src)/../transport/transport_bindings.h FORCE

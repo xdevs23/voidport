@@ -2,9 +2,11 @@
 #ifndef VOIDPORT_TRANSPORT_BINDINGS_H
 #define VOIDPORT_TRANSPORT_BINDINGS_H
 
+#include <linux/fs_struct.h>
 #include <linux/in.h>
 #include <linux/inet.h>
 #include <linux/mod_devicetable.h>
+#include <linux/proc_ns.h>
 #include <linux/tcp.h>
 #include <linux/un.h>
 #include <linux/virtio.h>

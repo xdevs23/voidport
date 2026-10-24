@@ -19,7 +19,10 @@ use core::ptr::NonNull;
 use kernel::bindings;
 use kernel::error::{to_result, Error};
 use kernel::prelude::*;
+use kernel::task::{MAX_SCHEDULE_TIMEOUT, TASK_NORMAL};
 use voidport_bindings as generated;
+
+use crate::task::fatal_signal_pending;
 
 /// A counted reference to a network namespace, the one a mount's sockets are
 /// created in.
@@ -48,9 +51,14 @@ impl Network {
     /// `net` points to a live network namespace for the duration of the call,
     /// one the caller has a reference to.
     pub unsafe fn get(net: *mut bindings::net) -> Self {
+        // A namespace that is referenced already gets a reference from
+        // `get_net_ns` the way it gets one from `get_net`.
         // SAFETY: the namespace is live and already referenced, per the
         // caller's contract, so its count cannot drop to zero meanwhile.
-        unsafe { generated::voidport_get_net(net) };
+        #[cfg(CONFIG_NET_NS)]
+        unsafe {
+            generated::get_net_ns(&raw mut (*net.cast::<generated::net>()).ns)
+        };
         Self {
             // SAFETY: a pointer to a live namespace is not null.
             net: unsafe { NonNull::new_unchecked(net) },
@@ -60,8 +68,25 @@ impl Network {
 
 impl Drop for Network {
     fn drop(&mut self) {
-        // SAFETY: gives back the reference this value has, exactly once.
-        unsafe { generated::voidport_put_net(self.net.as_ptr()) };
+        // The `put` operation of every network namespace is `put_net`, which
+        // the operations of the namespace set in every kernel.
+        #[cfg(CONFIG_NET_NS)]
+        {
+            // SAFETY: the namespace is live while this value has a reference
+            // to it, and so is the table of its operations.
+            let (ns, put) = unsafe {
+                let ns = &raw mut (*self.net.as_ptr().cast::<generated::net>()).ns;
+                (ns, (*(*ns).ops.cast::<generated::proc_ns_operations>()).put)
+            };
+            match put {
+                // SAFETY: gives back the reference this value has, exactly once.
+                Some(put) => unsafe { put(ns) },
+                None => {
+                    // SAFETY: a warning needs no context.
+                    unsafe { bindings::WARN_ON(true) };
+                }
+            }
+        }
     }
 }
 
@@ -310,16 +335,13 @@ impl<'a> Unconnected<'a> {
         // `len` bytes are a socket address of the socket's own family inside
         // storage the kernel may write the byte after a unix path into, and
         // the kernel copies them before using them.
-        to_result(unsafe {
-            match self.endpoint {
-                Endpoint::Tcp { .. } => bindings::kernel_connect(
-                    sock,
-                    storage.cast::<crate::compat::SocketAddress>(),
-                    len,
-                    0,
-                ),
-                Endpoint::Unix(_) => generated::voidport_connect_from_init_root(sock, storage, len),
-            }
+        let connect = || unsafe {
+            bindings::kernel_connect(sock, storage.cast::<crate::compat::SocketAddress>(), len, 0)
+        };
+        to_result(match self.endpoint {
+            Endpoint::Tcp { .. } => connect(),
+            // A unix connect resolves its path against the root of the task.
+            Endpoint::Unix(_) => crate::compat::with_init_root(connect),
         })?;
         Ok(self.stream)
     }
@@ -451,10 +473,18 @@ impl Stream {
     /// and the send with `ERESTARTSYS`.
     fn send_through_signals(&self, bytes: &[u8]) -> Result {
         let mut wait = MaybeUninit::<bindings::wait_queue_entry>::uninit();
-        // SAFETY: the socket is valid, and the entry remains on this stack
-        // frame until it is removed from the queue below.
-        let queue =
-            unsafe { generated::voidport_socket_wait_add(self.sock.as_ptr(), wait.as_mut_ptr()) };
+        // The sock of a socket made by `sock_create_kern` waits on the queue
+        // of the socket, the one `sk_sleep` returns.
+        // SAFETY: the socket is valid. `init_wait` sets every field of the
+        // entry, which remains on this stack frame until it is removed from
+        // the queue below.
+        let queue = unsafe {
+            let queue = &raw mut (*self.sock.as_ptr()).wq.wait;
+            bindings::init_wait(wait.as_mut_ptr());
+            (*wait.as_mut_ptr()).func = Some(wake_sleeper);
+            bindings::add_wait_queue(queue, wait.as_mut_ptr());
+            queue
+        };
         let mut sent = 0;
         let outcome = loop {
             if sent == bytes.len() {
@@ -463,8 +493,17 @@ impl Stream {
             match self.send(&bytes[sent..], bindings::MSG_DONTWAIT) {
                 Ok(count) => sent += count,
                 Err(error) if error == EAGAIN => {
+                    // The wait ends without a time limit, so the time left
+                    // is always the whole limit.
                     // SAFETY: the entry is on the queue of the socket.
-                    if unsafe { generated::voidport_wait_woken_killable(wait.as_mut_ptr()) } {
+                    let _remaining_timeout = unsafe {
+                        bindings::wait_woken(
+                            wait.as_mut_ptr(),
+                            bindings::TASK_KILLABLE,
+                            MAX_SCHEDULE_TIMEOUT,
+                        )
+                    };
+                    if fatal_signal_pending() {
                         break Err(ERESTARTSYS);
                     }
                 }
@@ -545,6 +584,24 @@ impl Drop for Stream {
         // SAFETY: the socket is exclusively owned here, released exactly once.
         unsafe { bindings::sock_release(self.sock.as_ptr()) };
     }
+}
+
+/// A socket wakes the tasks that wait for room to send in an interruptible
+/// sleep. This wake function of a wait queue entry passes each wakeup on to a
+/// sleep that no signal ends.
+///
+/// # Safety
+///
+/// The wait queue calls it with one of its entries and the arguments of a
+/// wakeup.
+unsafe extern "C" fn wake_sleeper(
+    wait: *mut bindings::wait_queue_entry,
+    _mode: c_uint,
+    sync: c_int,
+    key: *mut c_void,
+) -> c_int {
+    // SAFETY: the arguments of the wakeup, per the caller's contract.
+    unsafe { bindings::woken_wake_function(wait, TASK_NORMAL, sync, key) }
 }
 
 /// Zero bytes on a stream means peer closure, not transfer progress.

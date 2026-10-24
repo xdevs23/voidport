@@ -2,21 +2,14 @@
 
 #include <linux/fs.h>
 #include <linux/fs_context.h>
-#include <linux/fs_struct.h>
 #include <linux/filelock.h>
 #include <linux/highmem.h>
-#include <linux/net.h>
 #include <linux/pagemap.h>
 #include <linux/ratelimit.h>
-#include <linux/sched.h>
-#include <linux/sched/signal.h>
 #include <linux/scatterlist.h>
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
-#include <linux/wait.h>
 #include <linux/workqueue.h>
-#include <net/net_namespace.h>
-#include <net/sock.h>
 #include <uapi/linux/virtio_fs.h>
 #include <uapi/linux/virtio_ring.h>
 #include "../compat.h"
@@ -205,36 +198,6 @@ struct voidport_record_lock voidport_lock_read(const struct file_lock *fl)
 	};
 }
 
-/*
- * A socket wakes the tasks that wait for room to send in an interruptible
- * sleep. This entry passes each wakeup on to a sleep that no signal ends.
- */
-static int voidport_wake_sleeper(struct wait_queue_entry *wait,
-				 unsigned int mode, int sync, void *key)
-{
-	return woken_wake_function(wait, TASK_NORMAL, sync, key);
-}
-
-/* init_wait_func and sk_sleep are a macro and a static inline. */
-struct wait_queue_head *voidport_socket_wait_add(struct socket *sock,
-						 struct wait_queue_entry *wait)
-{
-	init_wait_func(wait, voidport_wake_sleeper);
-	add_wait_queue(sk_sleep(sock->sk), wait);
-	return sk_sleep(sock->sk);
-}
-
-/*
- * TASK_KILLABLE and MAX_SCHEDULE_TIMEOUT are macros, current a macro and
- * fatal_signal_pending a static inline. Returns whether a fatal signal is
- * pending after the wait.
- */
-bool voidport_wait_woken_killable(struct wait_queue_entry *wait)
-{
-	wait_woken(wait, TASK_KILLABLE, MAX_SCHEDULE_TIMEOUT);
-	return fatal_signal_pending(current);
-}
-
 /* IS_GETLK is a macro over the 32-bit and the 64-bit test commands. */
 bool voidport_lock_is_getlk(int cmd)
 {
@@ -271,37 +234,6 @@ bool voidport_ratelimited(unsigned int class)
 	if (class >= ARRAY_SIZE(states))
 		return true;
 	return __ratelimit(states[class]);
-}
-
-/* Namespace references are counted by static-inline get_net and put_net. */
-struct net *voidport_get_net(struct net *net)
-{
-	return get_net(net);
-}
-
-void voidport_put_net(struct net *net)
-{
-	put_net(net);
-}
-
-/*
- * A unix connect resolves its path against the root of the calling task.
- * Kernels that start kernel threads in an empty root of their own provide
- * the scoped_with_init_fs macro, which lends the task the root of init for
- * the scope. On kernels without it, kernel threads share the root of init.
- */
-int voidport_connect_from_init_root(struct socket *sock,
-				    struct sockaddr_storage *address, int len)
-{
-	int ret;
-
-#ifdef scoped_with_init_fs
-	scoped_with_init_fs()
-		ret = kernel_connect(sock, (void *)address, len, 0);
-#else
-	ret = kernel_connect(sock, (void *)address, len, 0);
-#endif
-	return ret;
 }
 
 int voidport_virtio_find_vqs(struct virtio_device *vdev, unsigned int nvqs,

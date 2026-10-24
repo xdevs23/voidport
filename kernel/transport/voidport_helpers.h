@@ -4,17 +4,14 @@
 
 #include <linux/fs.h>
 #include <linux/pagemap.h>
-#include <linux/socket.h>
 #include <linux/types.h>
 #include <linux/uio.h>
 #include "../compat.h"
 
 struct file_lock;
 struct fs_context;
-struct net;
 struct posix_acl;
 struct scatterlist;
-struct socket;
 struct virtio_device;
 struct virtqueue;
 struct virtqueue_info;
@@ -58,13 +55,6 @@ bool voidport_lock_is_getlk(int cmd);
 void voidport_lock_conflict(struct file_lock *fl,
 			    struct voidport_record_lock conflict);
 bool voidport_ratelimited(unsigned int class);
-struct net *voidport_get_net(struct net *net);
-void voidport_put_net(struct net *net);
-int voidport_connect_from_init_root(struct socket *sock,
-				    struct sockaddr_storage *address, int len);
-struct wait_queue_head *voidport_socket_wait_add(struct socket *sock,
-						 struct wait_queue_entry *wait);
-bool voidport_wait_woken_killable(struct wait_queue_entry *wait);
 int voidport_virtio_find_vqs(struct virtio_device *vdev, unsigned int nvqs,
 			     struct virtqueue *vqs[],
 			     struct virtqueue_info info[]);

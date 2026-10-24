@@ -147,6 +147,57 @@ pub unsafe extern "C" fn create<C: Create>(
     unsafe { C::create(idmap, dir, dentry, mode) }
 }
 
+/// Runs `f` with the root of init, PID 1, as the root of the current task.
+/// Kernel 7.3 starts kernel threads in an empty root and lends them the root
+/// of init with its `scoped_with_init_fs` scope. On older kernels, kernel
+/// threads share the root of init.
+pub fn with_init_root<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(voidport_userspace_init_fs)]
+    let _scope = InitFsScope::enter();
+    f()
+}
+
+/// The filesystem context of init, lent to the current task until the value
+/// is dropped. It cannot be moved to another task.
+#[cfg(voidport_userspace_init_fs)]
+pub(crate) struct InitFsScope {
+    saved: *mut kernel::bindings::fs_struct,
+    _task: kernel::types::NotThreadSafe,
+}
+
+#[cfg(voidport_userspace_init_fs)]
+impl InitFsScope {
+    fn enter() -> Self {
+        let fs = filesystem_context();
+        // SAFETY: the current task is live while it runs, and only the task
+        // itself replaces its filesystem context.
+        let saved = unsafe { *fs };
+        // SAFETY: as above. The context of init lives as long as the kernel.
+        unsafe { core::ptr::write_volatile(fs, voidport_bindings::userspace_init_fs.cast()) };
+        Self {
+            saved,
+            _task: kernel::types::NotThreadSafe,
+        }
+    }
+}
+
+#[cfg(voidport_userspace_init_fs)]
+impl Drop for InitFsScope {
+    fn drop(&mut self) {
+        // SAFETY: NotThreadSafe confines the drop to the task that entered
+        // the scope, whose own context `saved` is, and only the task itself
+        // replaces its filesystem context.
+        unsafe { core::ptr::write_volatile(filesystem_context(), self.saved) };
+    }
+}
+
+/// The field of the current task that points to its filesystem context.
+#[cfg(voidport_userspace_init_fs)]
+fn filesystem_context() -> *mut *mut kernel::bindings::fs_struct {
+    // SAFETY: the current task is live while it runs.
+    unsafe { &raw mut (*kernel::task::Task::current_raw()).fs }
+}
+
 #[cfg(voidport_legacy_kernel)]
 /// Socket address argument type accepted by kernel_connect.
 pub type SocketAddress = kernel::bindings::sockaddr;
