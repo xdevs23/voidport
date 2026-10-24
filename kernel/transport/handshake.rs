@@ -350,7 +350,7 @@ impl<Kept: Send + Unpin + 'static> Attempt<Kept> {
     /// The body of the worker: publishes its task for cancellation, then
     /// runs `dial` unless the attempt was cancelled or closed first.
     fn work(&self, dial: impl FnOnce() -> Outcome<Kept>) {
-        let _scope = crate::helpers::NoFsScope::enter();
+        let _scope = crate::task::NoFsScope::enter();
         Thread::allow_cancel();
         {
             let mut progress = self.progress.lock();

@@ -7,13 +7,10 @@
 #include <linux/highmem.h>
 #include <linux/net.h>
 #include <linux/pagemap.h>
-#include <linux/pid.h>
 #include <linux/ratelimit.h>
 #include <linux/sched.h>
-#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/scatterlist.h>
-#include <linux/signal.h>
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
 #include <linux/wait.h>
@@ -29,42 +26,6 @@
 void voidport_fc_error(struct fs_context *fc, const char *message)
 {
 	errorfc(fc, "%s", message);
-}
-
-/* allow_kernel_signal is a static inline over the current task's handlers. */
-void voidport_allow_cancel(void)
-{
-	allow_kernel_signal(SIGKILL);
-}
-
-/*
- * current is a macro and is_global_init a static inline. User space cannot
- * send a kernel thread a signal, signal delivery skips a task that is already
- * exiting, and the initial task ignores SIGKILL: a killable wait of any of
- * them never ends at a fatal signal.
- */
-bool voidport_current_killable(void)
-{
-	return !(current->flags & (PF_KTHREAD | PF_EXITING)) &&
-	       !is_global_init(current);
-}
-
-/* current is a macro and fatal_signal_pending a static inline. */
-bool voidport_fatal_signal_pending(void)
-{
-	return fatal_signal_pending(current);
-}
-
-/*
- * siginitsetinv and sigmask are inline and macro. The set leaves out SIGKILL,
- * which sigprocmask never blocks either way.
- */
-void voidport_block_signals(sigset_t *saved)
-{
-	sigset_t blocked;
-
-	siginitsetinv(&blocked, sigmask(SIGKILL));
-	sigprocmask(SIG_BLOCK, &blocked, saved);
 }
 
 struct folio *voidport_readahead_folio(struct readahead_control *rac)
@@ -191,12 +152,6 @@ bool voidport_d_in_lookup(const struct dentry *dentry)
 	return d_in_lookup(dentry);
 }
 
-/* current_umask is a static inline over the task's filesystem context. */
-unsigned int voidport_current_umask(void)
-{
-	return current_umask();
-}
-
 /* ACL_DONT_CACHE is a pointer-cast macro. */
 void voidport_inode_uncache_acls(struct inode *inode)
 {
@@ -293,17 +248,6 @@ void voidport_lock_conflict(struct file_lock *fl,
 	fl->fl_end = conflict.end;
 	fl->c.flc_pid = conflict.pid;
 	fl->c.flc_type = conflict.type;
-}
-
-/* The reclaim scope uses task-local static-inline accessors. */
-unsigned int voidport_nofs_save(void)
-{
-	return memalloc_nofs_save();
-}
-
-void voidport_nofs_restore(unsigned int flags)
-{
-	memalloc_nofs_restore(flags);
 }
 
 /*

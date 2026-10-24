@@ -137,7 +137,7 @@ $(obj)/voidport_transport.o: private crate_flags = --edition=2021 \
 	--extern voidport_session=$(obj)/libvoidport_session.rlib
 transport-sources := $(addprefix $(src)/../transport/,clock.rs errno.rs \
 	handshake.rs part.rs socket.rs thread.rs virtio.rs virtio/chain.rs \
-	virtio/queue.rs wire.rs transport_helpers.rs) \
+	virtio/queue.rs wire.rs task.rs) \
 	$(src)/../compat.rs
 $(obj)/voidport_transport.o: $(src)/../transport/voidport_transport.rs $(obj)/voidport_session.o $(obj)/voidport_bindings.o $(transport-sources) FORCE
 	$(call if_changed,rustc_crate)

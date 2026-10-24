@@ -16,8 +16,8 @@ use super::{
 };
 use crate::cleanup::DecodeId;
 use crate::connection::Landing;
-use crate::helpers::current_umask;
 use crate::session::{ExtractError, Session};
+use crate::vfs::current_umask;
 use crate::wire::Caller;
 
 entry_operations!(

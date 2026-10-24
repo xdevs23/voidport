@@ -4,7 +4,6 @@
 
 #include <linux/fs.h>
 #include <linux/pagemap.h>
-#include <linux/signal.h>
 #include <linux/socket.h>
 #include <linux/types.h>
 #include <linux/uio.h>
@@ -23,10 +22,6 @@ struct vm_fault;
 struct workqueue_struct;
 
 void voidport_fc_error(struct fs_context *fc, const char *message);
-void voidport_allow_cancel(void);
-bool voidport_current_killable(void);
-bool voidport_fatal_signal_pending(void);
-void voidport_block_signals(sigset_t *saved);
 struct folio *voidport_readahead_folio(struct readahead_control *rac);
 loff_t voidport_folio_pos(const struct folio *folio);
 size_t voidport_folio_size(const struct folio *folio);
@@ -51,7 +46,6 @@ void voidport_inode_set_times(struct inode *inode, struct timespec64 atime,
 bool voidport_inode_is_new(struct inode *inode);
 dev_t voidport_new_decode_dev(u32 dev);
 bool voidport_d_in_lookup(const struct dentry *dentry);
-unsigned int voidport_current_umask(void);
 void voidport_inode_uncache_acls(struct inode *inode);
 void *voidport_posix_acl_to_xattr(const struct posix_acl *acl, size_t *size);
 const char *voidport_posix_acl_xattr_name(int type);
@@ -63,8 +57,6 @@ struct voidport_record_lock voidport_lock_read(const struct file_lock *fl);
 bool voidport_lock_is_getlk(int cmd);
 void voidport_lock_conflict(struct file_lock *fl,
 			    struct voidport_record_lock conflict);
-unsigned int voidport_nofs_save(void);
-void voidport_nofs_restore(unsigned int flags);
 bool voidport_ratelimited(unsigned int class);
 struct net *voidport_get_net(struct net *net);
 void voidport_put_net(struct net *net);

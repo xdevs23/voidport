@@ -29,6 +29,8 @@ mod generated {
 
 use kernel::bindings;
 use kernel::prelude::*;
+use kernel::sync::atomic::{Atomic, Relaxed};
+use kernel::task::Task;
 
 /// The fields of a record lock that the server sees, as the C forwarders copy
 /// them out of and into a `struct file_lock`.
@@ -441,4 +443,15 @@ pub(crate) unsafe fn qstr_bytes<'a>(name: *const bindings::qstr) -> &'a [u8] {
         let len = (*name).__bindgen_anon_1.__bindgen_anon_1.len;
         core::slice::from_raw_parts((*name).name, len as usize)
     }
+}
+
+/// The umask of the current task, which a server applies to the mode of an
+/// entry it creates.
+pub(crate) fn current_umask() -> u32 {
+    // SAFETY: the current task is live while it runs.
+    let fs = unsafe { (*Task::current_raw()).fs }.cast::<generated::fs_struct>();
+    // SAFETY: the filesystem context of the current task lives while the task
+    // runs, and the umask system call exchanges its umask atomically.
+    let umask = unsafe { Atomic::from_ptr(&raw mut (*fs).umask) }.load(Relaxed);
+    umask.cast_unsigned()
 }

@@ -4,7 +4,9 @@ use kernel::bindings;
 use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::types::NotThreadSafe;
-pub(crate) use voidport_transport::helpers::{current_killable, Killable, NoFsScope};
+pub(crate) use voidport_transport::task::{
+    current_killable, fatal_signal_pending, FatalSignalsOnly, Killable, NoFsScope,
+};
 
 use crate::vfs::RecordLock;
 
@@ -54,7 +56,6 @@ unsafe extern "C" {
     pub(crate) fn voidport_inode_is_new(inode: *mut bindings::inode) -> bool;
     pub(crate) fn voidport_new_decode_dev(dev: u32) -> bindings::dev_t;
     pub(crate) fn voidport_d_in_lookup(dentry: *const bindings::dentry) -> bool;
-    fn voidport_current_umask() -> c_uint;
     pub(crate) fn voidport_inode_uncache_acls(inode: *mut bindings::inode);
     pub(crate) fn voidport_posix_acl_to_xattr(
         acl: *const bindings::posix_acl,
@@ -76,38 +77,7 @@ unsafe extern "C" {
     pub(crate) fn voidport_lock_read(fl: *const bindings::file_lock) -> RecordLock;
     pub(crate) fn voidport_lock_conflict(fl: *mut bindings::file_lock, conflict: RecordLock);
     pub(crate) fn voidport_lock_is_getlk(cmd: c_int) -> bool;
-    pub(crate) fn voidport_fatal_signal_pending() -> bool;
     pub(crate) fn voidport_ratelimited(class: c_uint) -> bool;
-    fn voidport_block_signals(saved: *mut bindings::sigset_t);
-}
-
-/// Blocks every signal but SIGKILL for the current task until it is dropped,
-/// which restores the signal mask it found. It cannot be moved to another
-/// task.
-pub(crate) struct FatalSignalsOnly(bindings::sigset_t, NotThreadSafe);
-
-impl FatalSignalsOnly {
-    pub(crate) fn enter() -> Self {
-        let mut saved = bindings::sigset_t::default();
-        // SAFETY: changes only the signal mask of the current task, and
-        // writes the mask it replaces into `saved`.
-        unsafe { voidport_block_signals(&mut saved) };
-        Self(saved, NotThreadSafe)
-    }
-}
-
-impl Drop for FatalSignalsOnly {
-    fn drop(&mut self) {
-        // SAFETY: NotThreadSafe restricts the restore to the task that saved
-        // the mask, and `self.0` is that mask.
-        unsafe {
-            bindings::sigprocmask(
-                bindings::SIG_SETMASK as c_int,
-                &mut self.0,
-                core::ptr::null_mut(),
-            )
-        };
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -188,13 +158,6 @@ pub(crate) fn ratelimited(class: DiagClass) -> bool {
     // SAFETY: the forwarder touches only its own static states, which the
     // kernel's rate limit serializes.
     unsafe { voidport_ratelimited(class as c_uint) }
-}
-
-/// The umask of the current task, which a server applies to the mode of an
-/// entry it creates.
-pub(crate) fn current_umask() -> u32 {
-    // SAFETY: reads only the filesystem context of the current task.
-    unsafe { voidport_current_umask() }
 }
 
 pub(crate) fn max_lfs_filesize() -> bindings::loff_t {

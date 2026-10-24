@@ -13,7 +13,7 @@ use kernel::prelude::*;
 use kernel::sync::aref::ARef;
 use kernel::task::Task;
 
-use crate::helpers::Killable;
+use crate::task::Killable;
 
 /// A kernel thread whose handle holder can cancel all waits performed by its closure.
 ///
@@ -120,7 +120,7 @@ impl Thread {
     /// then publish its owned task reference under its state mutex and check
     /// the recorded cancellation request before I/O.
     pub fn allow_cancel() {
-        crate::helpers::allow_worker_cancel();
+        crate::task::allow_worker_cancel();
     }
 
     /// Signal a dedicated cancellation-enabled worker. Callers hold the state

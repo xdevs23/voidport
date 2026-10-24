@@ -4,7 +4,7 @@ quiet_cmd_voidport_bindgen = BINDGEN $@
       cmd_voidport_bindgen = $(BINDGEN) $< --use-core --ctypes-prefix kernel::ffi \
 	--rust-target 1.85 --formatter none --no-layout-tests --no-debug '.*' \
 	--no-recursive-allowlist \
-	--allowlist-type 'fs_context|fs_context_operations|fs_context_purpose|fs_context_phase|p_log|fc_log|fs_parameter|fs_parameter_spec|fs_parse_result|fs_value_type|fs_param_type|kstatfs|xattr_handler|voidport_record_lock' \
+	--allowlist-type 'fs_context|fs_context_operations|fs_context_purpose|fs_context_phase|p_log|fc_log|fs_parameter|fs_parameter_spec|fs_parse_result|fs_value_type|fs_param_type|kstatfs|xattr_handler|voidport_record_lock|fs_struct' \
 	--allowlist-function '__fs_parse|get_tree_nodev|fs_param_is_u32|fs_param_is_string|posix_acl_from_xattr' \
 	--allowlist-var 'VOIDPORT_LOOKUP_.*|VOIDPORT_SB_RDONLY|VOIDPORT_SB_POSIXACL|VOIDPORT_FMODE_.*|XATTR_CREATE|XATTR_REPLACE' \
 	-o $@ -- $(voidport-bindgen-flags)

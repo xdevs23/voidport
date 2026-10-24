@@ -13,11 +13,10 @@ pub mod errno;
 pub mod handshake;
 pub mod part;
 pub mod socket;
+pub mod task;
 pub mod thread;
 pub mod virtio;
 pub mod wire;
 
 #[path = "../compat.rs"]
 pub mod compat;
-#[path = "transport_helpers.rs"]
-pub mod helpers;

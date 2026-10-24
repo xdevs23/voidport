@@ -22,8 +22,8 @@ use crate::folio::Folio;
 use crate::grants::FillGate;
 use crate::handle::{file_handle, Handle};
 use crate::helpers::{
-    voidport_fatal_signal_pending, voidport_i_size_read, voidport_i_size_write,
-    voidport_mapping_set_error, voidport_write_sync, Hold, Locked, NoFsScope,
+    fatal_signal_pending, voidport_i_size_read, voidport_i_size_write, voidport_mapping_set_error,
+    voidport_write_sync, Hold, Locked, NoFsScope,
 };
 use crate::node::{inode_mount, record_session_write, session_and_id};
 use crate::ops::{Privileged, Through};
@@ -283,8 +283,7 @@ impl Write<'_> {
         }
         // A fatal signal ends a writeback with its folios still dirty, and
         // the write with it.
-        // SAFETY: a read of the signals of the current task.
-        if unsafe { voidport_fatal_signal_pending() } {
+        if fatal_signal_pending() {
             return Err(ERESTARTSYS);
         }
         Ok(())
