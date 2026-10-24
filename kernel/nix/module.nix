@@ -5,7 +5,6 @@
   rustc,
   cargo,
   clippy,
-  python3,
   writeText,
   kernel,
   kbuildStdenv ? stdenv,
@@ -194,9 +193,6 @@ let
       buildPhase = ''
         runHook preBuild
         make ${compilerFlags}${lib.optionalString lint "CLIPPY=1 "}${goal}
-        ${lib.optionalString (goal == "all" || goal == "c-object") ''
-          ${python3}/bin/python3 tests/helpers transport/voidport_helpers.o
-        ''}
         runHook postBuild
       '';
 
@@ -209,12 +205,6 @@ let
       # The wrapper seed flag must not depend on the output store path.
       NIX_OUTPATH_USED_AS_RANDOM_SEED = "vp-kbuild";
     });
-
-  cObject = kbuild {
-    goal = "c-object";
-    products = [ "transport/voidport_helpers.o" ];
-    suffix = "c-object";
-  };
 
   wireCrate = kbuild {
     goal = "wire-crate";
@@ -257,6 +247,6 @@ in
       install -Dm444 udev/60-voidport.rules "$out/lib/udev/rules.d/60-voidport.rules"
     '';
     passthru = (previous.passthru or { }) // {
-      inherit wireCrate sessionCrate linted crateInputs hostTests cObject;
+      inherit wireCrate sessionCrate linted crateInputs hostTests;
     };
   })

@@ -5,7 +5,7 @@ include $(src)/../options.mk
 include $(src)/../bindings.mk
 
 obj-m += voidport.o
-voidport-y := voidport_main.o ../transport/voidport_helpers.o $(voidport-crate-objs) $(options-objs)
+voidport-y := voidport_main.o $(voidport-crate-objs) $(options-objs)
 
 RUSTFLAGS_voidport_main.o += $(voidport-crate-externs) \
 	--extern voidport_kernel_options=$(obj)/libvoidport_kernel_options.rlib
