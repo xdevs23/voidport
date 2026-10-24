@@ -616,9 +616,7 @@ impl Client {
         }
         state.reason = Some(reason);
         self.announce(&mut state);
-        if lost.wants_probe() {
-            self.start_probe(&mut state);
-        }
+        self.start_probe(&mut state);
     }
 
     fn touch(&self) {
@@ -695,9 +693,8 @@ impl Client {
         self.announce(&mut state);
     }
 
-    /// A teardown holds the bar and an ended mount is past recovering, so
-    /// neither gets a task here, which stops a connection dying mid-unmount from
-    /// putting a dialler behind the teardown.
+    /// Spawns an attempt under the token that the core returns, if it returns
+    /// one.
     fn start_probe(&self, state: &mut MutexGuard<'_, State>) {
         // Taken before the core is asked for an attempt: a client that cannot
         // spawn a task must not leave the machine holding a token for one nobody

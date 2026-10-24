@@ -69,18 +69,11 @@ pub enum Lost {
     Stalling {
         deadline: Instant,
     },
-    /// The mount is failing requests at once and wants a probe: either it is
-    /// fail-fast, or its window is zero.
+    /// The mount is failing requests at once: either it is fail-fast, or its
+    /// window is zero.
     Degraded,
     /// A teardown that never comes back was already under way.
     Closed,
-}
-
-impl Lost {
-    #[must_use]
-    pub fn wants_probe(self) -> bool {
-        matches!(self, Self::Stalling { .. } | Self::Degraded)
-    }
 }
 
 #[derive(Debug)]
@@ -240,8 +233,7 @@ impl<C> Machine<C> {
     /// `Err(connection)` hands the connection back for the adapter to bury, so
     /// a mount never has two live sessions.
     pub fn install(&mut self, probe: u64, generation: u64, connection: C) -> Result<(), C> {
-        let wanted = matches!(self.state, State::Reconnecting { .. } | State::Degraded);
-        if self.recovery != Recovery::Running || !wanted || !self.owns(probe) {
+        if self.recovery != Recovery::Running || !self.waits_for_connection() || !self.owns(probe) {
             return Err(connection);
         }
         self.state = State::Connected {
@@ -258,13 +250,15 @@ impl<C> Machine<C> {
         generation
     }
 
-    /// A teardown has the bar and an ended mount is past recovering, so neither
-    /// gets a task here. `Some(token)` is the token that the adapter spawns the
-    /// attempt under.
+    /// A probe starts only while the recovery runs and the mount is reconnecting
+    /// or degraded. A probe started for a connected mount would stop at once
+    /// without releasing the probe token, so the next loss would not start a
+    /// probe. `Some(token)` is the token under which the adapter spawns the
+    /// attempt.
     pub fn start_probe(&mut self) -> Option<u64> {
         if self.recovery != Recovery::Running
             || self.probe.is_some()
-            || matches!(self.state, State::Closed)
+            || !self.waits_for_connection()
         {
             return None;
         }
@@ -318,7 +312,7 @@ impl<C> Machine<C> {
     pub fn stop_reconnecting(&mut self) -> bool {
         self.recovery = Recovery::Ended;
         self.probe = None;
-        let closed = matches!(self.state, State::Reconnecting { .. } | State::Degraded);
+        let closed = self.waits_for_connection();
         if closed {
             self.state = State::Closed;
         }
@@ -346,10 +340,11 @@ impl<C> Machine<C> {
             return None;
         }
         self.recovery = Recovery::Running;
-        if matches!(self.state, State::Reconnecting { .. } | State::Degraded) {
-            return self.start_probe();
-        }
-        None
+        self.start_probe()
+    }
+
+    fn waits_for_connection(&self) -> bool {
+        matches!(self.state, State::Reconnecting { .. } | State::Degraded)
     }
 }
 
@@ -424,10 +419,64 @@ mod tests {
         let mut machine = machine();
         let lost = machine.lost(1, START, Duration::ZERO);
         assert_eq!(lost, Lost::Degraded);
-        assert!(lost.wants_probe(), "what zero removes is the waiting");
         assert_eq!(machine.phase(), Phase::Degraded);
         assert_eq!(machine.serve(), Serve::Fail);
-        assert_eq!(machine.start_probe(), Some(1));
+        assert_eq!(
+            machine.start_probe(),
+            Some(1),
+            "what zero removes is the waiting"
+        );
+    }
+
+    #[test]
+    fn a_connected_mount_starts_no_probe_so_a_later_loss_still_gets_one() {
+        let mut machine = machine();
+        assert_eq!(
+            machine.start_probe(),
+            None,
+            "the end of a connection while the session goes on does not start a probe"
+        );
+        assert_eq!(
+            machine.lost(FIRST_GENERATION, START, STALL),
+            Lost::Stalling { deadline: at(5) }
+        );
+        let probe = machine
+            .start_probe()
+            .expect("the loss of the session starts one");
+        let next = machine.take_generation();
+        assert!(machine.install(probe, next, NEXT).is_ok());
+        assert_eq!(
+            machine.start_probe(),
+            None,
+            "nor does it in the next session"
+        );
+        assert_eq!(
+            machine.lost(next, at(1), STALL),
+            Lost::Stalling { deadline: at(6) }
+        );
+        assert!(
+            machine.start_probe().is_some(),
+            "and the loss of the next session starts one again"
+        );
+    }
+
+    #[test]
+    fn resume_recovery_of_a_connected_mount_starts_no_probe() {
+        let mut machine = machine();
+        machine.pause_recovery();
+        assert_eq!(
+            machine.resume_recovery(),
+            None,
+            "a refused unmount of a connected mount has nothing to recover"
+        );
+        assert_eq!(
+            machine.lost(FIRST_GENERATION, START, STALL),
+            Lost::Stalling { deadline: at(5) }
+        );
+        assert!(
+            machine.start_probe().is_some(),
+            "so the loss that follows starts one"
+        );
     }
 
     #[test]
