@@ -2,7 +2,7 @@ use voidport_fuse::{Attributes, FileType, Permissions, SetTime, Timestamp};
 use voidport_proto::attr::{Attr, Timespec, file_type};
 use voidport_session::metadata::PRIVILEGED;
 
-use crate::client::{Entry, TimeChange};
+use crate::client::TimeChange;
 
 /// Unlike `nosuid`, which still shows the bits, masking hides them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,16 +32,13 @@ impl Privileged {
     }
 }
 
+/// `st_ino` is the `ino` of the wire, never the node id: the server mints a new
+/// node id for an inode the kernel has forgotten and looks up again, so two
+/// names of one inode would show two numbers across such an eviction.
 #[must_use]
-pub fn entry_attr(entry: &Entry, privileged: Privileged) -> Attributes {
-    node_attr(entry.node_id, &entry.attr, privileged)
-}
-
-/// `st_ino` is the node id, not the `ino` of the wire.
-#[must_use]
-pub fn node_attr(node_id: u64, attr: &Attr, privileged: Privileged) -> Attributes {
+pub fn node_attr(attr: &Attr, privileged: Privileged) -> Attributes {
     Attributes {
-        ino: node_id,
+        ino: attr.ino.get(),
         size: attr.size.get(),
         blocks: attr.blocks.get(),
         atime: timestamp(attr.atime),
@@ -129,16 +126,16 @@ mod tests {
     #[test]
     fn a_mount_that_opts_out_shows_no_privileged_bits() {
         assert_eq!(
-            node_attr(9, &attr(0o106_755), Privileged::Present).permissions,
+            node_attr(&attr(0o106_755), Privileged::Present).permissions,
             Permissions::from_mode(0o6755)
         );
         assert_eq!(
-            node_attr(9, &attr(0o106_755), Privileged::Masked).permissions,
+            node_attr(&attr(0o106_755), Privileged::Masked).permissions,
             Permissions::from_mode(0o0755),
             "stronger than nosuid: the bits are not shown at all"
         );
         assert_eq!(
-            node_attr(9, &attr(0o101_777), Privileged::Masked).permissions,
+            node_attr(&attr(0o101_777), Privileged::Masked).permissions,
             Permissions::from_mode(0o1777)
         );
         assert!(Privileged::of(true).is_masked());
@@ -147,9 +144,9 @@ mod tests {
     }
 
     #[test]
-    fn the_presented_inode_is_the_node_id_not_the_wire_ino() {
-        let presented = node_attr(9, &attr(0o100_644), Privileged::Present);
-        assert_eq!(presented.ino, 9);
+    fn the_presented_inode_is_the_wire_ino() {
+        let presented = node_attr(&attr(0o100_644), Privileged::Present);
+        assert_eq!(presented.ino, 4242);
         assert_eq!(presented.kind, FileType::RegularFile);
         assert_eq!(presented.permissions, Permissions::from_mode(0o644));
         assert_eq!(presented.nlink, 2);

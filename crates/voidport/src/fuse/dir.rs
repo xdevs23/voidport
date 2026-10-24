@@ -16,7 +16,7 @@ use rustix::io::Errno;
 use voidport_fuse::{Attributes, FileType};
 
 use crate::client::{Caller, Client, DirEntry, EntrySink, Origin};
-use crate::fuse::attr::{Privileged, dirent_kind, entry_attr};
+use crate::fuse::attr::{Privileged, dirent_kind, node_attr};
 
 #[derive(Clone, Copy, Debug)]
 pub struct DirectoryEntry<'a> {
@@ -53,7 +53,7 @@ struct Offer<S> {
 
 impl<S: DirectorySink> EntrySink for Offer<S> {
     fn offer(&mut self, entry: &DirEntry) -> bool {
-        let attributes = entry_attr(&entry.entry, self.privileged);
+        let attributes = node_attr(&entry.entry.attr, self.privileged);
         let refused = self.sink.offer(&DirectoryEntry {
             node_id: entry.entry.node_id,
             name: &entry.name,
