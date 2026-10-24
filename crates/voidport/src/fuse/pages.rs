@@ -29,9 +29,9 @@
 //!
 //! The pages are valid only within a window the server grants the mount at
 //! every renewal ([`voidport_session::window`]), because a server that cannot
-//! reach the mount cannot recall them. A renewal replied to by another session
-//! than the last one drops the pages too, since the leases of the session that
-//! granted them are gone with it.
+//! reach the mount cannot recall them. The end of the session that granted the
+//! window drops the pages too, since the leases of that session are gone with
+//! it.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -40,15 +40,13 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
-use tokio::time::Instant;
 use voidport_fuse::{Access, Errno, FopenFlags, Notifier};
-use voidport_session::Window;
+use voidport_session::time::Instant;
+use voidport_session::window::{Granted, Validity};
 
-use crate::client::{
-    Caller, Changes, Client, EndedForChange, EndsStreams, Granted, MountState, Pages,
-};
+use crate::client::{Caller, Changes, Client, EndedForChange, EndsStreams, MountState, Pages};
 use crate::fuse::FileIo;
 use crate::guardian::{Event, Feed};
 use crate::subscribe::Recall;
@@ -79,11 +77,13 @@ pub async fn answer_recalls(
     }
 }
 
-/// A renewal is sent one period after the last one was sent. One the mount could
-/// not send is sent again once the mount changes its state, after a reconnect. A
-/// server that grants no window leases no file to the mount any more, so the
-/// pages cached under the last window are dropped and the renewals end. They
-/// also end once the client is closed, which fails every request.
+/// A renewal is sent one period after the last one was sent, or as soon as a
+/// session after the one that granted the window serves the mount. One the mount
+/// could not send is sent again once the mount changes its state, after a
+/// reconnect. A server that does not grant a window leases no file to the mount
+/// any more, so the pages cached under the last window are dropped and the
+/// renewals end. They also end once the client is closed, which fails every
+/// request, and the close starts no lapse ([`PageWindow::until_ended`]).
 pub async fn renew_window(
     pages: Arc<PageCache>,
     client: Arc<Client>,
@@ -91,45 +91,77 @@ pub async fn renew_window(
 ) {
     let mut renewed = Some(renewed);
     let mut changes = client.changes();
-    let mut validity = Validity::default();
+    let mut sessions = client.changes();
+    let mut window = PageWindow::new();
     loop {
-        let sent = Instant::now();
-        let reply = validity
-            .until_lapsed(&pages, client.renew(Caller::default()))
+        let sent = window.now();
+        let reply = window
+            .until_ended(
+                &pages,
+                &client,
+                &mut sessions,
+                client.renew(Caller::default()),
+            )
             .await;
         if let Some(renewed) = renewed.take() {
             // Nothing receives this once the start of the mount is over.
             let _start_over = renewed.send(());
         }
+        let Some(reply) = reply else {
+            return;
+        };
         match reply {
-            Ok(Granted {
-                window: Some(window),
-                generation,
-            }) => {
-                validity.granted(&pages, sent, window, generation);
-                let next = tokio::time::sleep_until(sent + window.period());
-                validity.until_lapsed(&pages, next).await;
-            }
-            Ok(Granted { window: None, .. }) => {
-                tracing::warn!(
-                    "the server grants no window, so the mount caches no page of a leased file any more"
-                );
-                validity.lapse(&pages);
-                return;
+            Ok(granted) => {
+                window.granted(&pages, granted, sent);
+                let Some(granted_window) = granted.window else {
+                    tracing::warn!(
+                        "the server grants no window, so the mount caches no page of a leased file any more"
+                    );
+                    return;
+                };
+                let next = window.sleep_until(granted_window.next_renewal(sent));
+                let moved_on = served_after(&client, granted.generation);
+                let due = async {
+                    tokio::select! {
+                        () = next => {}
+                        () = moved_on => {}
+                    }
+                };
+                if window
+                    .until_ended(&pages, &client, &mut sessions, due)
+                    .await
+                    .is_none()
+                {
+                    return;
+                }
             }
             Err(_) if client.state() == MountState::Closed => return,
             Err(errno) => {
                 tracing::warn!(%errno, "the window of the pages the mount caches was not renewed");
                 // The changes end only with the client, and so does the
                 // renewal then.
-                if validity
-                    .until_lapsed(&pages, changes.changed())
+                if window
+                    .until_ended(&pages, &client, &mut sessions, changes.changed())
                     .await
-                    .is_err()
+                    .is_none_or(|changed| changed.is_err())
                 {
                     return;
                 }
             }
+        }
+    }
+}
+
+/// Waits until a session other than the one of `generation` serves the mount, or
+/// the client ends.
+async fn served_after(client: &Client, generation: u64) {
+    let mut changes = client.changes();
+    while client
+        .connected_generation()
+        .is_none_or(|serving| serving == generation)
+    {
+        if changes.changed().await.is_err() {
+            return;
         }
     }
 }
@@ -140,8 +172,10 @@ pub async fn renew_window(
 /// go on.
 pub async fn relinquish(pages: Arc<PageCache>, client: Arc<Client>) {
     let (lapse, dropping) = pages.lapse();
-    if dropping.await.is_err() {
-        tracing::error!("the drops of the pages ended without a result");
+    match dropping.await {
+        Ok(()) => {}
+        Err(error) if error.is_cancelled() => return,
+        Err(_) => tracing::error!("the drops of the pages ended without a result"),
     }
     if let Err(errno) = client.relinquish(Caller::default()).await {
         tracing::warn!(%errno, "the server was not told that the mount caches no page, so the leases of the session remain until the window has passed");
@@ -149,14 +183,32 @@ pub async fn relinquish(pages: Arc<PageCache>, client: Arc<Client>) {
     drop(lapse);
 }
 
-#[derive(Debug, Default)]
-struct Validity {
-    ends: Option<Instant>,
-    generation: Option<u64>,
+/// Applies the [`Validity`] of the pages of the mount on the clock of the
+/// runtime, and stops every read and write while a lapse delays the fills.
+#[derive(Debug)]
+struct PageWindow {
+    validity: Validity,
     lapse: Option<Lapse>,
+    origin: tokio::time::Instant,
 }
 
-impl Validity {
+impl PageWindow {
+    fn new() -> Self {
+        Self {
+            validity: Validity::default(),
+            lapse: None,
+            origin: tokio::time::Instant::now(),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        Instant::from_duration(self.origin.elapsed())
+    }
+
+    fn sleep_until(&self, at: Instant) -> tokio::time::Sleep {
+        tokio::time::sleep_until(self.origin + at.as_duration())
+    }
+
     /// The renewal goes on during a lapse: a drop can wait for a page locked
     /// by a read that waits at the server for the renewal.
     async fn until_lapsed<T>(
@@ -166,41 +218,69 @@ impl Validity {
     ) -> T {
         tokio::pin!(future);
         loop {
-            let ends = self.ends.filter(|_| self.lapse.is_none());
+            self.settle(pages);
+            let deadline = self.validity.deadline().map(|at| self.sleep_until(at));
             tokio::select! {
                 output = &mut future => return output,
-                () = sleep_until_some(ends) => self.lapse(pages),
+                () = sleep_some(deadline) => {}
             }
         }
     }
 
-    /// The pages cached under an earlier session are dropped first, and a window
-    /// that ended before its grant arrived blocks every read and write request.
-    fn granted(&mut self, pages: &Arc<PageCache>, sent: Instant, window: Window, generation: u64) {
-        if self.generation.is_some_and(|earlier| earlier != generation) {
-            self.lapse(pages);
-        }
-        self.generation = Some(generation);
-        let ends = sent + window.length();
-        self.ends = Some(ends);
-        if Instant::now() < ends {
-            self.lapse = None;
+    /// As [`Self::until_lapsed`], and the grants of a session end once
+    /// `client` tells through `changes` that the session no longer serves the
+    /// mount. A closed client returns `None` and starts no lapse: the teardown
+    /// that closes it has shown the pages gone or leaves them to the guardian,
+    /// and then releases the runtime that the drops would run on.
+    async fn until_ended<T>(
+        &mut self,
+        pages: &Arc<PageCache>,
+        client: &Client,
+        changes: &mut watch::Receiver<u64>,
+        future: impl Future<Output = T>,
+    ) -> Option<T> {
+        tokio::pin!(future);
+        loop {
+            if client.state() == MountState::Closed {
+                return None;
+            }
+            self.serving(pages, client.connected_generation());
+            tokio::select! {
+                output = self.until_lapsed(pages, future.as_mut()) => return Some(output),
+                Ok(()) = changes.changed() => {}
+            }
         }
     }
 
-    /// The drops go on in the background, and hold each node until its pages
-    /// are gone.
-    fn lapse(&mut self, pages: &Arc<PageCache>) {
-        if self.lapse.is_none() {
+    fn granted(&mut self, pages: &Arc<PageCache>, granted: Granted, sent: Instant) {
+        self.validity.granted(granted, sent, self.now());
+        self.settle(pages);
+    }
+
+    fn serving(&mut self, pages: &Arc<PageCache>, serving: Option<u64>) {
+        self.validity.serving(serving);
+        self.settle(pages);
+    }
+
+    /// Drops every page once the validity sets them due, and lets the
+    /// reads and writes go ahead once it no longer delays them. The drops go
+    /// on in the background, and each node stays held until its pages are
+    /// gone, so the validity counts the pages as dropped once the drops start.
+    fn settle(&mut self, pages: &Arc<PageCache>) {
+        if self.validity.drop_due(self.now()) {
             let (lapse, _dropping) = pages.lapse();
             self.lapse = Some(lapse);
+            self.validity.dropped(self.now());
+        }
+        if !self.validity.delays_fills(self.now()) {
+            self.lapse = None;
         }
     }
 }
 
-async fn sleep_until_some(instant: Option<Instant>) {
-    match instant {
-        Some(instant) => tokio::time::sleep_until(instant).await,
+async fn sleep_some(sleep: Option<tokio::time::Sleep>) {
+    match sleep {
+        Some(sleep) => sleep.await,
         None => std::future::pending().await,
     }
 }
@@ -309,6 +389,27 @@ struct Lapsed {
     pages: Arc<PageCache>,
 }
 
+/// How the drops of [`PageCache::drop_every_node`] ended, the worst of them
+/// last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Drops {
+    Succeeded,
+    /// The runtime shut down before every drop ended, which happens only with
+    /// the teardown of the mount, since nothing else cancels a drop.
+    Cancelled,
+    Failed,
+}
+
+impl Drops {
+    fn of(drop: Result<Result<(), DropError>, JoinError>) -> Self {
+        match drop {
+            Ok(Ok(())) => Self::Succeeded,
+            Err(error) if error.is_cancelled() => Self::Cancelled,
+            Ok(Err(_)) | Err(_) => Self::Failed,
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Retry {
     /// Holds the node until the drop succeeded.
@@ -387,7 +488,7 @@ impl PageCache {
     /// Lets a read or a write of `len` bytes at `offset` of node `node_id` go
     /// ahead, once the guardian has the node, no recall holds the reads and
     /// writes of the node, and the window has not lapsed.
-    pub async fn fill(&self, node_id: u64, offset: u64, len: u64, access: Access) {
+    async fn fill(&self, node_id: u64, offset: u64, len: u64, access: Access) {
         let told = *self
             .shard(node_id)
             .nodes
@@ -430,6 +531,23 @@ impl PageCache {
                 }
             }
             changed.await;
+        }
+    }
+
+    /// As [`Self::fill`] for a request of `client`, which fails while it waits
+    /// once the requests of `client` fail ([`Client::fails_requests`]).
+    pub async fn fill_for(
+        &self,
+        client: &Client,
+        node_id: u64,
+        offset: u64,
+        len: u64,
+        access: Access,
+    ) -> Result<(), Errno> {
+        tokio::select! {
+            biased;
+            () = self.fill(node_id, offset, len, access) => Ok(()),
+            errno = client.fails_requests() => Err(errno),
         }
     }
 
@@ -581,7 +699,7 @@ impl PageCache {
             .collect();
         let pages = Arc::clone(self);
         let dropping = tokio::spawn(async move {
-            if !pages.drop_every_node(nodes).await {
+            if pages.drop_every_node(nodes).await == Drops::Failed {
                 tracing::error!(
                     "a drop of the pages of a file ended before it succeeded, so the guest may read pages of a lapsed window"
                 );
@@ -604,13 +722,13 @@ impl PageCache {
                         .collect(),
                 )
                 .await
+                == Drops::Succeeded
     }
 
     /// Drops the pages of every node in `nodes`, each in a task of its own,
-    /// so that one node whose drop waits for a stalled read delays no other,
-    /// and returns whether every drop succeeded. A task that ended without a
-    /// result counts as a failed drop.
-    async fn drop_every_node(self: &Arc<Self>, nodes: Vec<(u64, Retry)>) -> bool {
+    /// so that one node whose drop waits for a stalled read delays no other.
+    /// A task that panicked counts as a failed drop.
+    async fn drop_every_node(self: &Arc<Self>, nodes: Vec<(u64, Retry)>) -> Drops {
         let mut drops = JoinSet::new();
         for (node_id, retry) in nodes {
             let pages = Arc::clone(self);
@@ -625,11 +743,11 @@ impl PageCache {
                 }
             });
         }
-        let mut dropped = true;
+        let mut ended = Drops::Succeeded;
         while let Some(drop) = drops.join_next().await {
-            dropped &= matches!(drop, Ok(Ok(())));
+            ended = ended.max(Drops::of(drop));
         }
-        dropped
+        ended
     }
 
     pub fn hold(self: &Arc<Self>) -> (Lapse, Vec<u64>) {

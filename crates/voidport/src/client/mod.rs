@@ -21,8 +21,8 @@ pub use connection::{Data, EntrySink, Notice};
 pub use exchange::Interrupted;
 pub use interrupt::{Interrupt, Origin, Raise};
 pub use ops::{
-    AttrChange, Granted, Listing, Lock, LockKind, NewFile, Placement, Streamed, TimeChange,
-    XattrNames, XattrValue,
+    AttrChange, Listing, Lock, LockKind, NewFile, Placement, Streamed, TimeChange, XattrNames,
+    XattrValue,
 };
 pub(crate) use streams::{Changes, EndedForChange, EndsStreams};
 
@@ -426,6 +426,18 @@ impl Client {
                     return Err(Errno::IO);
                 }
                 Woke::Retry => {}
+            }
+        }
+    }
+
+    /// Waits until the requests of the mount fail, and returns the error they
+    /// fail with, as [`Self::connected`] decides it. Pending while a session
+    /// serves the mount.
+    pub(crate) async fn fails_requests(&self) -> Errno {
+        loop {
+            match self.connected().await {
+                Ok(pool) => self.moved_on_from(&pool).await,
+                Err(errno) => return errno,
             }
         }
     }

@@ -553,7 +553,10 @@ impl VoidportFs {
             } = read;
             // Before the request goes out, so that a recall of the node can
             // hold it back.
-            pages.fill(node, offset, u64::from(size), access).await;
+            let filled = pages.fill_for(&client, node, offset, u64::from(size), access);
+            if let Err(error) = filled.await {
+                return reply.error(error);
+            }
             let into = match access {
                 Access::PageCache => ReadInto::PageCache,
                 Access::Direct => ReadInto::Caller,
@@ -595,9 +598,10 @@ impl VoidportFs {
             // Held back like a read: the kernel stores the bytes of a write
             // in its page cache, and the writeback of a dirty page, which a
             // drop of the pages starts, arrives here.
-            pages
-                .fill(at.node_id, at.offset, data.len() as u64, access)
-                .await;
+            let filled = pages.fill_for(&client, at.node_id, at.offset, data.len() as u64, access);
+            if let Err(error) = filled.await {
+                return reply.error(error);
+            }
             let placed = serial_write(&client, origin, at, &data, strip).await;
             match placed {
                 Ok(written) => reply.written(written),
@@ -1289,7 +1293,7 @@ mod tests {
         answer
     }
 
-    async fn mounted(name: &str) -> (Arc<Client>, tokio::net::UnixStream) {
+    pub(super) async fn mounted(name: &str) -> (Arc<Client>, tokio::net::UnixStream) {
         let path = endpoint_path(name);
         let listener = tokio::net::UnixListener::bind(&path).expect("a listener");
         let serving = async {

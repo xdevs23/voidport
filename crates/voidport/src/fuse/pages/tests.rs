@@ -4,8 +4,10 @@ use std::sync::Mutex;
 use rustix::io::Errno;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use voidport_session::Window;
 
 use super::*;
+use crate::fuse::tests::mounted;
 use crate::guardian::{Unstarted, receive};
 
 #[derive(Debug)]
@@ -125,8 +127,11 @@ async fn pending(future: &mut (impl Future + Unpin)) -> bool {
     }
 }
 
-fn window() -> Window {
-    Window::new(Duration::from_secs(10), Duration::from_secs(5)).expect("a window")
+fn granted() -> Granted {
+    Granted {
+        window: Window::new(Duration::from_secs(10), Duration::from_secs(5)),
+        generation: 1,
+    }
 }
 
 async fn lapsed(pages: &Arc<PageCache>) {
@@ -223,67 +228,15 @@ fn a_drop_leaves_the_pages_of_waiting_reads_alone() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_window_that_ends_unrenewed_holds_every_read_until_a_renewal() {
-    let (dropper, mut endings) = plain(0);
-    let (pages, dropper, _guardian) = pages(dropper);
-    pages.fill(7, 0, 4096, Access::PageCache).await;
-    let mut validity = Validity::default();
-    validity.granted(&pages, Instant::now(), window(), 1);
-
-    let renewal = tokio::time::sleep(Duration::from_secs(20));
-    validity.until_lapsed(&pages, renewal).await;
-    assert_eq!(endings.recv().await, Some(7));
-    assert_eq!(
-        dropper.drops(),
-        [(7, 0, None)],
-        "the pages of every node are dropped"
-    );
-    let mut read = Box::pin(pages.fill(8, 0, 4096, Access::PageCache));
-    assert!(pending(&mut read).await, "every read waits");
-
-    validity.granted(&pages, Instant::now(), window(), 1);
-    read.await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_renewal_granted_by_another_session_drops_every_page() {
-    let (dropper, mut endings) = plain(0);
-    let (pages, dropper, _guardian) = pages(dropper);
-    pages.fill(7, 0, 4096, Access::PageCache).await;
-    let mut validity = Validity::default();
-    validity.granted(&pages, Instant::now(), window(), 1);
-    assert!(dropper.drops().is_empty());
-
-    validity.granted(&pages, Instant::now(), window(), 2);
-    assert_eq!(endings.recv().await, Some(7));
-    assert_eq!(dropper.drops(), [(7, 0, None)]);
-    pages.fill(7, 0, 4096, Access::PageCache).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_grant_whose_window_ended_before_it_arrived_keeps_every_read_held() {
-    let (pages, _, _guardian) = pages(plain(0).0);
-    let mut validity = Validity::default();
-    let sent = Instant::now();
-    validity.granted(&pages, sent, window(), 1);
-    let late = tokio::time::sleep(Duration::from_secs(20));
-    validity.until_lapsed(&pages, late).await;
-
-    validity.granted(&pages, sent, window(), 1);
-    let mut read = Box::pin(pages.fill(7, 0, 4096, Access::PageCache));
-    assert!(pending(&mut read).await, "the reads stay held");
-}
-
-#[tokio::test(start_paused = true)]
 async fn the_block_of_an_ending_mount_outlasts_a_renewal() {
     let (pages, _, _guardian) = pages(plain(0).0);
-    let mut validity = Validity::default();
-    validity.granted(&pages, Instant::now(), window(), 1);
+    let mut window = PageWindow::new();
+    window.granted(&pages, granted(), window.now());
 
     let (ended, _) = pages.hold();
     let renewal = tokio::time::sleep(Duration::from_secs(20));
-    validity.until_lapsed(&pages, renewal).await;
-    validity.granted(&pages, Instant::now(), window(), 1);
+    window.until_lapsed(&pages, renewal).await;
+    window.granted(&pages, granted(), window.now());
     let mut read = Box::pin(pages.fill(8, 0, 4096, Access::PageCache));
     assert!(
         pending(&mut read).await,
@@ -343,13 +296,13 @@ async fn a_lapse_lets_the_renewal_go_on_while_a_drop_waits_for_a_locked_page() {
     let (dropper, mut pauses, _) = pausing(7);
     let (pages, _, _guardian) = pages(dropper);
     pages.fill(7, 0, 4096, Access::PageCache).await;
-    let mut validity = Validity::default();
-    validity.granted(&pages, Instant::now(), window(), 1);
+    let mut window = PageWindow::new();
+    window.granted(&pages, granted(), window.now());
 
     // The drop of node 7 waits for a page locked by a read, and that read
     // waits at the server for the renewal.
     let renewal = pauses.started.recv();
-    validity
+    window
         .until_lapsed(&pages, renewal)
         .await
         .expect("the drop of node 7 starts");
@@ -359,9 +312,77 @@ async fn a_lapse_lets_the_renewal_go_on_while_a_drop_waits_for_a_locked_page() {
         "every read waits during the lapse"
     );
 
-    validity.granted(&pages, Instant::now(), window(), 1);
+    window.granted(&pages, granted(), window.now());
     read.await;
     pauses.go.send(()).expect("the drop of node 7 ends");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_the_granting_session_drops_the_pages_and_holds_the_reads() {
+    let (pages, dropper, _guardian) = pages(plain(0).0);
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    let mut window = PageWindow::new();
+    window.granted(&pages, granted(), window.now());
+    window.serving(&pages, Some(1));
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+
+    window.serving(&pages, None);
+    let mut read = Box::pin(pages.fill(7, 0, 4096, Access::PageCache));
+    assert!(
+        pending(&mut read).await,
+        "a read waits for a window of a later session"
+    );
+    let later = Granted {
+        generation: 2,
+        ..granted()
+    };
+    window.granted(&pages, later, window.now());
+    read.await;
+    assert!(dropper.drops().iter().any(|&(node_id, ..)| node_id == 7));
+}
+
+#[tokio::test]
+async fn a_closed_client_ends_the_window_without_a_lapse() {
+    let (pages, _, _guardian) = pages(plain(0).0);
+    let (client, _server) = mounted("closed-window").await;
+    let mut window = PageWindow::new();
+    let serving = Granted {
+        generation: client.connected_generation().expect("a session serves"),
+        ..granted()
+    };
+    window.granted(&pages, serving, window.now());
+    let mut changes = client.changes();
+
+    client.close();
+    let ended = window
+        .until_ended(&pages, &client, &mut changes, std::future::ready(()))
+        .await;
+    assert_eq!(ended, None, "the close ends the renewal without a lapse");
+}
+
+#[tokio::test]
+async fn a_held_fill_fails_once_the_requests_of_the_mount_fail() {
+    let (pages, _, _guardian) = pages(plain(0).0);
+    let (client, _server) = mounted("failing-fill").await;
+    let (lapse, _) = pages.hold();
+    let mut read = Box::pin(pages.fill_for(&client, 7, 0, 4096, Access::PageCache));
+    assert!(
+        pending(&mut read).await,
+        "a read waits while a session serves the mount"
+    );
+
+    client.close();
+    assert_eq!(read.await, Err(Errno::IO));
+    drop(lapse);
+}
+
+#[tokio::test]
+async fn a_drop_cancelled_with_the_runtime_is_no_failed_drop() {
+    let cancelled = tokio::spawn(std::future::pending::<Result<(), DropError>>());
+    cancelled.abort();
+    assert_eq!(Drops::of(cancelled.await), Drops::Cancelled);
+    assert_eq!(Drops::of(Ok(Ok(()))), Drops::Succeeded);
+    assert_eq!(Drops::of(Ok(Err(DropError::Unattached))), Drops::Failed);
 }
 
 #[tokio::test(start_paused = true)]

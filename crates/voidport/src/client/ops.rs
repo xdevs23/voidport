@@ -38,6 +38,7 @@ use voidport_session::Window;
 use voidport_session::ahead::Read;
 use voidport_session::interrupt;
 use voidport_session::replay::OpenFlags;
+use voidport_session::window::Granted;
 
 use super::connection::ahead::AheadStream;
 use super::connection::{Answer, Connection, Entries, Forget, Nothing, Overflow, Tail};
@@ -111,12 +112,6 @@ impl ReadReply {
             Self::Parked(_) => Streamed::MORE,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Granted {
-    pub window: Option<Window>,
-    pub generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
