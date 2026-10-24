@@ -12,7 +12,7 @@ use voidport_proto::frame::{FLAG_RESPONSE, FRAME_HEADER_LEN, Frame, FrameHeader,
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::Follows;
 use voidport_proto::opcode::Opcode;
-use voidport_proto::piece::{self, CLOSING_LEN, PIECE_LEN_LEN};
+use voidport_proto::piece::{self, CLOSING_LEN, Closing, PIECE_LEN_LEN};
 use zerocopy::FromBytes as _;
 
 #[derive(Clone, Debug)]
@@ -39,6 +39,54 @@ pub enum Cut {
         pieces: usize,
     },
     HoldReply(Latch),
+    /// The relay passes the reply message and this many of its pieces to the
+    /// client, and the rest once the latch is released.
+    HoldPieces {
+        after: usize,
+        latch: Latch,
+    },
+    /// The relay passes the reply message and this many of its pieces to the
+    /// client, then a closing piece without the exhausted bit, and discards the
+    /// rest of the reply.
+    ClosePieces {
+        after: usize,
+    },
+}
+
+/// How many pieces of a reply the relay reads.
+#[derive(Clone, Copy, Debug)]
+enum Pieces {
+    None,
+    UpTo(usize),
+    /// Every piece, to the closing piece.
+    All,
+}
+
+impl Pieces {
+    fn of(follows: Follows) -> Self {
+        match follows {
+            Follows::Pieces(_) => Self::All,
+            Follows::Nothing | Follows::Data(_) => Self::None,
+        }
+    }
+
+    fn up_to(self, count: usize) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::UpTo(_) | Self::All => Self::UpTo(count),
+        }
+    }
+
+    fn more(&mut self) -> bool {
+        match self {
+            Self::None | Self::UpTo(0) => false,
+            Self::UpTo(count) => {
+                *count -= 1;
+                true
+            }
+            Self::All => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -92,6 +140,8 @@ struct State {
     carried: Mutex<Vec<u16>>,
     connections: AtomicUsize,
     refused: AtomicUsize,
+    /// The data bytes of the READ replies passed to the client.
+    read_bytes: AtomicUsize,
     /// Every request passed on whole, with the number of its connection.
     /// Connections are numbered from one in the order they were accepted.
     log: Mutex<Vec<(usize, u16)>>,
@@ -110,6 +160,7 @@ impl Relay {
             carried: Mutex::new(Vec::new()),
             connections: AtomicUsize::new(0),
             refused: AtomicUsize::new(0),
+            read_bytes: AtomicUsize::new(0),
             log: Mutex::new(Vec::new()),
             ends: Mutex::new(Vec::new()),
         });
@@ -221,6 +272,13 @@ impl Relay {
         self.state.connections.load(Ordering::SeqCst)
     }
 
+    /// The data bytes of the READ replies passed to the client so far, the
+    /// piece being passed included.
+    #[must_use]
+    pub fn read_bytes(&self) -> usize {
+        self.state.read_bytes.load(Ordering::SeqCst)
+    }
+
     pub fn redirect(&self, server: &Path) {
         *self.state.server.lock().expect("unpoisoned") = server.to_path_buf();
     }
@@ -294,7 +352,11 @@ impl State {
                 && reply
                     == matches!(
                         trap.cut,
-                        Cut::DiscardReply | Cut::Reply { .. } | Cut::HoldReply(_)
+                        Cut::DiscardReply
+                            | Cut::Reply { .. }
+                            | Cut::HoldReply(_)
+                            | Cut::HoldPieces { .. }
+                            | Cut::ClosePieces { .. }
                     )
         })?;
         let trap = traps.remove(at);
@@ -361,7 +423,9 @@ impl State {
                         Cut::HoldRequest(_)
                         | Cut::DiscardReply
                         | Cut::Reply { .. }
-                        | Cut::HoldReply(_) => {
+                        | Cut::HoldReply(_)
+                        | Cut::HoldPieces { .. }
+                        | Cut::ClosePieces { .. } => {
                             unreachable!("handled above, or a reply trap")
                         }
                     }
@@ -376,37 +440,53 @@ impl State {
         }
     }
 
+    /// The pieces of a reply that no trap delays are passed on as they
+    /// arrive, so that the client reads a stream while the server sends it.
     fn replies(&self, number: usize, mut from: UnixStream, mut to: TcpStream) -> io::Result<()> {
         loop {
             let (message, follows) = read_frame(&mut from)?;
-            let pieces = match follows {
-                Follows::Pieces(_) => read_pieces(&mut from)?,
-                _ => Vec::new(),
-            };
+            let opcode = header_opcode(&message);
+            let bound = Pieces::of(follows);
             let reply = header_flags(&message) & FLAG_RESPONSE != 0;
-            let trap = reply
-                .then(|| self.take(header_opcode(&message), true))
-                .flatten();
+            let trap = reply.then(|| self.take(opcode, true)).flatten();
             match trap {
                 None => {
                     to.write_all(&message)?;
-                    for piece in &pieces {
-                        to.write_all(piece)?;
+                    self.pass(&mut from, &mut to, opcode, bound)?;
+                }
+                Some((Cut::HoldPieces { after, latch }, sprung)) => {
+                    to.write_all(&message)?;
+                    let closed = self.pass(&mut from, &mut to, opcode, bound.up_to(after))?;
+                    let _unwatched_trap = sprung.send(number);
+                    latch.wait();
+                    if !closed {
+                        self.pass(&mut from, &mut to, opcode, bound)?;
                     }
                 }
+                Some((Cut::ClosePieces { after }, sprung)) => {
+                    to.write_all(&message)?;
+                    let closed = self.pass(&mut from, &mut to, opcode, bound.up_to(after))?;
+                    if !closed {
+                        to.write_all(&Closing::done(false).encode())?;
+                        drop(read_pieces(&mut from, bound)?);
+                    }
+                    let _unwatched_trap = sprung.send(number);
+                }
                 Some((Cut::HoldReply(latch), sprung)) => {
+                    let pieces = read_pieces(&mut from, bound)?;
                     let _unwatched_trap = sprung.send(number);
                     latch.wait();
                     to.write_all(&message)?;
                     for piece in &pieces {
-                        to.write_all(piece)?;
+                        self.passed(&mut to, opcode, piece)?;
                     }
                 }
                 Some((cut, sprung)) => {
+                    let pieces = read_pieces(&mut from, bound)?;
                     if let Cut::Reply { pieces: through } = cut {
                         to.write_all(&message)?;
                         for piece in pieces.iter().take(through) {
-                            to.write_all(piece)?;
+                            self.passed(&mut to, opcode, piece)?;
                         }
                     }
                     to.flush()?;
@@ -415,6 +495,34 @@ impl State {
                 }
             }
         }
+    }
+
+    /// Passes up to `count` pieces on as they arrive, and returns whether the
+    /// closing piece was among them.
+    fn pass(
+        &self,
+        from: &mut UnixStream,
+        to: &mut TcpStream,
+        opcode: u16,
+        mut count: Pieces,
+    ) -> io::Result<bool> {
+        while count.more() {
+            let piece = read_piece(from)?;
+            self.passed(to, opcode, &piece)?;
+            if piece.closing() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Counts the piece before it is written, so that a client that received
+    /// it finds it counted.
+    fn passed(&self, to: &mut TcpStream, opcode: u16, piece: &Piece) -> io::Result<()> {
+        if opcode == Opcode::Read.as_u16() {
+            self.read_bytes.fetch_add(piece.data, Ordering::SeqCst);
+        }
+        to.write_all(&piece.bytes)
     }
 }
 
@@ -471,20 +579,44 @@ fn read_frame(from: &mut impl Read) -> io::Result<(Vec<u8>, Follows)> {
     }
 }
 
-fn read_pieces(from: &mut impl Read) -> io::Result<Vec<Vec<u8>>> {
+/// A piece with its length, and the length of its data, which is 0 for the
+/// closing piece.
+struct Piece {
+    bytes: Vec<u8>,
+    data: usize,
+}
+
+impl Piece {
+    fn closing(&self) -> bool {
+        self.data == 0
+    }
+}
+
+fn read_piece(from: &mut impl Read) -> io::Result<Piece> {
+    let mut length = [0u8; PIECE_LEN_LEN];
+    from.read_exact(&mut length)?;
+    let data = piece::read_length(&length) as usize;
+    let mut bytes = length.to_vec();
+    bytes.resize(
+        PIECE_LEN_LEN + if data == 0 { CLOSING_LEN } else { data },
+        0,
+    );
+    from.read_exact(&mut bytes[PIECE_LEN_LEN..])?;
+    Ok(Piece { bytes, data })
+}
+
+/// Up to `count` pieces, the closing piece included.
+fn read_pieces(from: &mut impl Read, mut count: Pieces) -> io::Result<Vec<Piece>> {
     let mut pieces = Vec::new();
-    loop {
-        let mut length = [0u8; PIECE_LEN_LEN];
-        from.read_exact(&mut length)?;
-        let len = piece::read_length(&length) as usize;
-        let mut bytes = length.to_vec();
-        bytes.resize(PIECE_LEN_LEN + if len == 0 { CLOSING_LEN } else { len }, 0);
-        from.read_exact(&mut bytes[PIECE_LEN_LEN..])?;
-        pieces.push(bytes);
-        if len == 0 {
-            return Ok(pieces);
+    while count.more() {
+        let piece = read_piece(from)?;
+        let closing = piece.closing();
+        pieces.push(piece);
+        if closing {
+            break;
         }
     }
+    Ok(pieces)
 }
 
 fn copy(from: &mut impl Read, to: &mut impl Write, len: usize) -> io::Result<()> {
