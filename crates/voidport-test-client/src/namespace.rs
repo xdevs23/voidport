@@ -10,14 +10,16 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
 use rustix::thread::CapabilitySet;
 use voidport_spawn::{Program, Stream};
 
+use crate::mount_table::ReachableMounts;
 use crate::{KilledOnDrop, is_in_temp_dir};
 
 const STOP_BEFORE_PROGRAM: &str = r#"kill -STOP "$$"; exec "$@""#;
 
 /// The copy has a mount of every filesystem mounted at that moment, and the
 /// kernel does not end a FUSE connection while any mount of it exists, so the
-/// mounts of other tests are detached in the copy before `program` starts.
-/// The mounts below `kept` are not detached.
+/// mounts of other tests that a path resolves to are detached in the copy
+/// before `program` starts. A hidden mount of another test stays, because no
+/// path resolves to it. The mounts below `kept` are not detached.
 pub fn spawn_in_copy(mut program: Program<'_>, kept: &[&Path]) -> KilledOnDrop {
     let copy = KilledOnDrop(
         program
@@ -52,7 +54,7 @@ pub fn spawn_in_copy(mut program: Program<'_>, kept: &[&Path]) -> KilledOnDrop {
 
 fn detach_other_tests(copy: Pid, kept: &[&Path]) {
     let table = mounts_of(copy);
-    let detached = mounts_of_other_tests(&table, kept);
+    let detached = mounts_to_detach(&table, kept);
     if detached.is_empty() {
         return;
     }
@@ -118,10 +120,13 @@ fn device(mounted: &MountInfo) -> Dev {
 /// peer of the mount containing that directory is, such as at the source of
 /// `/tmp` where `/tmp` is a bind mount with shared propagation. That mount has
 /// the device and the root of the one in the directory of the test.
-fn mounts_of_other_tests<'table>(
-    table: &'table [MountInfo],
-    kept: &[&Path],
-) -> Vec<&'table MountInfo> {
+///
+/// A hidden mount is left out. Such a mount exists when a test runs in a
+/// namespace copied from one with test mounts in `/tmp`, and then mounts a
+/// scratch filesystem on `/tmp`. The namespace of the test has the same
+/// hidden mount, so the connection of that mount remains open whether or not
+/// the copy detaches it.
+fn mounts_to_detach<'table>(table: &'table [MountInfo], kept: &[&Path]) -> Vec<&'table MountInfo> {
     let of_other_tests: HashSet<Filesystem<'_>> = table
         .iter()
         .filter(|mounted| {
@@ -132,9 +137,12 @@ fn mounts_of_other_tests<'table>(
         })
         .map(Filesystem::of)
         .collect();
+    let reachable = ReachableMounts::of(table);
     table
         .iter()
-        .filter(|mounted| of_other_tests.contains(&Filesystem::of(mounted)))
+        .filter(|mounted| {
+            of_other_tests.contains(&Filesystem::of(mounted)) && reachable.contains(mounted)
+        })
         .collect()
 }
 
@@ -192,14 +200,13 @@ mod tests {
 
     use super::*;
     use crate::TempDir;
+    use crate::mount_table::fixture::{Parent, Table, TestMount};
 
-    fn mounted(id: i32, device: &str, root: &Path, target: &Path) -> MountInfo {
-        let line = format!(
-            "{id} 1 {device} {} {} rw shared:1 - fuse.voidport voidport rw",
-            root.display(),
-            target.display()
-        );
-        MountInfo::from_line(&line).expect("a line of a mount table")
+    fn mount_points_to_detach(table: &Table, kept: &[&Path]) -> Vec<PathBuf> {
+        mounts_to_detach(table.mounts(), kept)
+            .into_iter()
+            .map(|mounted| mounted.mount_point.clone())
+            .collect()
     }
 
     #[test]
@@ -209,33 +216,123 @@ mod tests {
         let scratch = kept.parent().expect("the scratch root");
         let backing = Path::new("/srv/backing");
         let peer_of = |path: &Path| backing.join(path.strip_prefix("/").expect("an absolute path"));
-        let root = Path::new("/");
-        let table = [
-            mounted(1, "0:30", root, root),
-            mounted(2, "254:16", root, backing),
-            mounted(3, "254:16", scratch, scratch),
-            mounted(4, "0:60", root, &kept.join("mnt")),
-            mounted(5, "0:61", root, &other.join("mnt")),
-            mounted(6, "0:62", root, &other.join("mnt/tree")),
-            mounted(7, "0:61", root, &peer_of(&other.join("mnt"))),
-            mounted(8, "0:62", root, &peer_of(&other.join("mnt/tree"))),
-            mounted(9, "0:63", root, &scratch.join("unrelated/mnt")),
-            mounted(10, "0:64", root, &other),
-            mounted(11, "0:60", root, &peer_of(&kept.join("mnt"))),
-        ];
-        let detached: Vec<PathBuf> = mounts_of_other_tests(&table, &[&kept])
-            .into_iter()
-            .map(|mounted| mounted.mount_point.clone())
-            .collect();
+        let slash = Path::new("/");
+        let mut table = Table::default();
+        let root = table.mount(&TestMount {
+            parent: Parent::Unlisted,
+            device: "0:30",
+            root: slash,
+            mount_point: slash,
+        });
+        let backing_mount = table.mount(&TestMount {
+            parent: Parent::Mount(root),
+            device: "254:16",
+            root: slash,
+            mount_point: backing,
+        });
+        let scratch_mount = table.mount(&TestMount {
+            parent: Parent::Mount(root),
+            device: "254:16",
+            root: scratch,
+            mount_point: scratch,
+        });
+        let _kept_mnt = table.mount(&TestMount {
+            parent: Parent::Mount(scratch_mount),
+            device: "0:60",
+            root: slash,
+            mount_point: &kept.join("mnt"),
+        });
+        let other_mount = table.mount(&TestMount {
+            parent: Parent::Mount(scratch_mount),
+            device: "0:64",
+            root: slash,
+            mount_point: &other,
+        });
+        let other_mnt = table.mount(&TestMount {
+            parent: Parent::Mount(other_mount),
+            device: "0:61",
+            root: slash,
+            mount_point: &other.join("mnt"),
+        });
+        let _other_tree = table.mount(&TestMount {
+            parent: Parent::Mount(other_mnt),
+            device: "0:62",
+            root: slash,
+            mount_point: &other.join("mnt/tree"),
+        });
+        let peer_of_other_mnt = table.mount(&TestMount {
+            parent: Parent::Mount(backing_mount),
+            device: "0:61",
+            root: slash,
+            mount_point: &peer_of(&other.join("mnt")),
+        });
+        let _peer_of_other_tree = table.mount(&TestMount {
+            parent: Parent::Mount(peer_of_other_mnt),
+            device: "0:62",
+            root: slash,
+            mount_point: &peer_of(&other.join("mnt/tree")),
+        });
+        let _unrelated = table.mount(&TestMount {
+            parent: Parent::Mount(scratch_mount),
+            device: "0:63",
+            root: slash,
+            mount_point: &scratch.join("unrelated/mnt"),
+        });
+        let _peer_of_kept_mnt = table.mount(&TestMount {
+            parent: Parent::Mount(backing_mount),
+            device: "0:60",
+            root: slash,
+            mount_point: &peer_of(&kept.join("mnt")),
+        });
         assert_eq!(
-            detached,
+            mount_points_to_detach(&table, &[&kept]),
             [
+                other.clone(),
                 other.join("mnt"),
                 other.join("mnt/tree"),
                 peer_of(&other.join("mnt")),
                 peer_of(&other.join("mnt/tree")),
-                other,
             ]
         );
+    }
+
+    #[test]
+    fn a_mount_hidden_beneath_a_later_mount_is_not_detached() {
+        let hidden = TempDir::unique_path("hidden");
+        let other = TempDir::unique_path("other");
+        let scratch = other.parent().expect("the scratch root");
+        let slash = Path::new("/");
+        let mut table = Table::default();
+        let root = table.mount(&TestMount {
+            parent: Parent::Unlisted,
+            device: "0:30",
+            root: slash,
+            mount_point: slash,
+        });
+        let scratch_mount = table.mount(&TestMount {
+            parent: Parent::Mount(root),
+            device: "254:16",
+            root: scratch,
+            mount_point: scratch,
+        });
+        let _hidden_mnt = table.mount(&TestMount {
+            parent: Parent::Mount(scratch_mount),
+            device: "0:61",
+            root: slash,
+            mount_point: &hidden.join("mnt"),
+        });
+        let later_scratch = table.mount(&TestMount {
+            parent: Parent::Mount(scratch_mount),
+            device: "0:40",
+            root: slash,
+            mount_point: scratch,
+        });
+        let _other_mnt = table.mount(&TestMount {
+            parent: Parent::Mount(later_scratch),
+            device: "0:62",
+            root: slash,
+            mount_point: &other.join("mnt"),
+        });
+        assert_eq!(mount_points_to_detach(&table, &[]), [other.join("mnt")]);
     }
 }

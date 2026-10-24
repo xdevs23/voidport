@@ -1,5 +1,6 @@
 pub mod daemon;
 pub mod mapping;
+mod mount_table;
 pub mod namespace;
 pub mod relay;
 pub mod signal;
