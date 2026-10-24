@@ -266,7 +266,7 @@ fn a_mount_whose_guardian_is_killed_gives_its_leases_up() {
     drop(in_use);
 }
 
-fn kill_the_guardian_of(guest: &support::Guest) {
+pub(crate) fn kill_the_guardian_of(guest: &support::Guest) {
     let guardian = guest
         .guardian_id()
         .and_then(|id| i32::try_from(id).ok())

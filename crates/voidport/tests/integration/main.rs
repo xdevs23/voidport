@@ -16,6 +16,7 @@ mod page_cache;
 mod patterns;
 mod privileged_bits;
 mod quickstart;
+mod readahead;
 mod replay;
 mod resilience;
 mod shortwrite;

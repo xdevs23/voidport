@@ -1,0 +1,465 @@
+//! A file is read in parts of [`PIECES`] pieces, the unit in which the server
+//! sends the bytes of the file. The second of two sequential reads of a handle
+//! starts a stream, and a read at the position of the stream gets its bytes
+//! from there.
+
+use voidport_test_client as support;
+
+use std::fs::{self, File, OpenOptions};
+use std::future::Future;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::path::PathBuf;
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::task::Poll;
+
+use rustix::fs::OFlags;
+use support::Fixture;
+use support::relay::{Cut, Latch, Relay};
+use voidport::client::{Caller, Client, Data, Interrupt, Interrupted, Origin, Pages, Placement};
+use voidport_proto::opcode::Opcode;
+
+use crate::direct_io::direct_io;
+use crate::leases::kill_the_guardian_of;
+use crate::page_cache::{cached_for_an_hour, require_leases};
+
+const NAME: &str = "ahead.bin";
+
+const PIECES: usize = 4;
+
+struct Host {
+    path: PathBuf,
+    contents: Vec<u8>,
+    part: usize,
+}
+
+impl Host {
+    /// A piece is the block size of the host file.
+    fn write(fixture: &Fixture, parts: usize) -> Self {
+        let path = fixture.host(&format!("tree/{NAME}"));
+        fs::write(&path, b"").expect("the host file is created");
+        let piece = fs::metadata(&path).expect("the host file").blksize();
+        let part = PIECES * usize::try_from(piece).expect("a block size fits");
+        let contents: Vec<u8> = (0..=250).cycle().take(parts * part).collect();
+        fs::write(&path, &contents).expect("the host file is written");
+        Self {
+            path,
+            contents,
+            part,
+        }
+    }
+
+    fn offset(&self, index: usize) -> u64 {
+        u64::try_from(index * self.part).expect("an offset fits")
+    }
+
+    fn part(&self, index: usize) -> &[u8] {
+        &self.contents[index * self.part..][..self.part]
+    }
+
+    fn read(&self, file: &File, index: usize) -> Vec<u8> {
+        let mut part = vec![0; self.part];
+        file.read_exact_at(&mut part, self.offset(index))
+            .expect("the part reads");
+        part
+    }
+
+    fn fresh(&self) -> Vec<u8> {
+        vec![b'f'; self.part]
+    }
+}
+
+#[test]
+fn a_sequential_read_of_a_leased_file_returns_the_host_bytes_sent_once() {
+    support::preflight();
+    let fixture = Fixture::start("readahead-sequential");
+    let host = Host::write(&fixture, 64);
+    require_leases(&fixture);
+    let relay = Relay::start(fixture.server.data_unix());
+    let guest = fixture.mount_with(
+        "sequential",
+        &relay.url("plain", "/tree"),
+        &cached_for_an_hour(),
+    );
+
+    assert_eq!(fs::read(guest.path(NAME)).expect("readable"), host.contents);
+    assert!(
+        relay.read_bytes() <= host.contents.len(),
+        "the server sent {} bytes of a file of {}",
+        relay.read_bytes(),
+        host.contents.len()
+    );
+}
+
+#[test]
+fn a_read_at_the_position_of_the_stream_sends_no_request() {
+    support::preflight();
+    let fixture = Fixture::start("readahead-taken");
+    let host = Host::write(&fixture, 8);
+    require_leases(&fixture);
+    let relay = Relay::start(fixture.server.data_unix());
+    let guest = fixture.mount_with("taken", &relay.url("plain", "/tree"), &direct_io());
+    let file = File::open(guest.path(NAME)).expect("readable");
+    for index in 0..2 {
+        assert_eq!(host.read(&file, index), host.part(index));
+    }
+
+    let reads = relay.carried(Opcode::Read);
+    assert_eq!(host.read(&file, 2), host.part(2));
+    assert_eq!(
+        relay.carried(Opcode::Read),
+        reads,
+        "the part came from the stream"
+    );
+}
+
+#[test]
+fn a_file_without_a_lease_is_read_as_asked() {
+    support::preflight();
+    let fixture = Fixture::start("readahead-unleased");
+    let host = Host::write(&fixture, 8);
+    let relay = Relay::start(fixture.server.data_unix());
+    let guest = fixture.mount_with(
+        "unleased",
+        &relay.url("plain", "/tree"),
+        &cached_for_an_hour(),
+    );
+    let host_writer = OpenOptions::new()
+        .write(true)
+        .open(&host.path)
+        .expect("the host opens the file for writing");
+    let file = File::open(guest.path(NAME)).expect("readable");
+
+    for index in 0..2 {
+        assert_eq!(host.read(&file, index), host.part(index));
+    }
+    assert_eq!(
+        relay.read_bytes(),
+        2 * host.part,
+        "the server sent the bytes that were asked for"
+    );
+    drop(host_writer);
+}
+
+#[test]
+fn a_host_write_between_two_parts_of_a_sequential_read_shows_in_the_second() {
+    support::preflight();
+    let fixture = Fixture::start("readahead-recalled");
+    let host = Host::write(&fixture, 8);
+    require_leases(&fixture);
+    let guest = fixture.mount_with(
+        "recalled",
+        &fixture.unix_url("plain", "/tree"),
+        &direct_io(),
+    );
+    let file = File::open(guest.path(NAME)).expect("readable");
+    for index in 0..2 {
+        assert_eq!(host.read(&file, index), host.part(index));
+    }
+
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(&host.path)
+        .expect("the host writer goes ahead once the guest replied to the recall");
+    writer
+        .write_all_at(&host.fresh(), host.offset(2))
+        .expect("the host writes");
+    drop(writer);
+    assert_eq!(host.read(&file, 2), host.fresh());
+}
+
+/// The guardian is killed as in the tests of the leases, which gives the
+/// leases of the session up through a lapse of the pages of the mount.
+#[test]
+fn a_lapse_ends_the_stream_before_a_host_writer_goes_ahead() {
+    support::preflight();
+    let fixture = Fixture::start("readahead-lapsed");
+    let host = Host::write(&fixture, 8);
+    require_leases(&fixture);
+    let relay = Relay::start(fixture.server.data_unix());
+    let guest = fixture.mount_with("lapsed", &relay.url("plain", "/tree"), &direct_io());
+    let file = File::open(guest.path(NAME)).expect("readable");
+    for index in 0..2 {
+        assert_eq!(host.read(&file, index), host.part(index));
+    }
+
+    let relinquished = relay.arm(Opcode::Relinquish, Cut::HoldReply(Latch::released()));
+    kill_the_guardian_of(&guest);
+    relinquished
+        .recv()
+        .expect("the server has given the leases of the session up");
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&host.path)
+        .expect("no lease of the mount holds a host writer back")
+        .write_all_at(&host.fresh(), host.offset(2))
+        .expect("the host writes");
+
+    let failed = file
+        .read_exact_at(&mut vec![0; host.part], host.offset(2))
+        .expect_err("a handle that cached under the given-up lease fails");
+    assert_eq!(
+        failed.raw_os_error(),
+        Some(libc::EIO),
+        "the read went to the server, and not to the stream"
+    );
+    drop(file);
+    fixture.server.until(|| {
+        fixture
+            .sessions()
+            .iter()
+            .all(|session| session.handles == 0)
+    });
+    let mut written = host.contents.clone();
+    written[2 * host.part..][..host.part].copy_from_slice(&host.fresh());
+    assert_eq!(
+        fs::read(guest.path(NAME)).expect("readable"),
+        written,
+        "a new open"
+    );
+}
+
+/// A client of the server through the relay, subscribed and with a window, so
+/// that the server leases it the file. The runtime ends before the client, and
+/// both end before the relay and the server.
+struct Rig {
+    runtime: tokio::runtime::Runtime,
+    client: Arc<Client>,
+    node: u64,
+    host: Host,
+    relay: Relay,
+    _fixture: Fixture,
+}
+
+impl Rig {
+    fn start(label: &str) -> Self {
+        let fixture = Fixture::start(label);
+        let host = Host::write(&fixture, 8);
+        require_leases(&fixture);
+        let relay = Relay::start(fixture.server.data_unix());
+        let runtime = support::daemon::runtime();
+        let (client, node) = runtime.block_on(async {
+            let client = Client::mount(&relay.endpoint(), "plain", b"/tree")
+                .await
+                .expect("the mount is accepted");
+            client
+                .subscribe(Caller::default())
+                .await
+                .expect("the session subscribes");
+            client
+                .renew(Caller::default())
+                .await
+                .expect("the window renews");
+            let file = client
+                .lookup(Origin::default(), client.root_node_id(), NAME.as_bytes())
+                .await
+                .expect("the file is found");
+            (client, file.node_id)
+        });
+        Self {
+            runtime,
+            client,
+            node,
+            host,
+            relay,
+            _fixture: fixture,
+        }
+    }
+
+    fn open(&self, flags: OFlags) -> u64 {
+        let (handle, pages) = self
+            .runtime
+            .block_on(
+                self.client
+                    .open_file(Origin::default(), self.node, flags.bits()),
+            )
+            .expect("the file opens");
+        assert_ne!(pages, Pages::Uncached, "the server leases the file");
+        handle
+    }
+
+    fn read(&self, handle: u64, index: usize) -> Vec<u8> {
+        let size = u32::try_from(self.host.part).expect("a part fits a read");
+        let offset = self.host.offset(index);
+        self.runtime
+            .block_on(support::read(
+                &self.client,
+                Caller::default(),
+                self.node,
+                handle,
+                offset,
+                size,
+            ))
+            .expect("the part reads")
+    }
+
+    fn at(&self, handle: u64, index: usize) -> Placement {
+        Placement {
+            node_id: self.node,
+            handle,
+            offset: self.host.offset(index),
+        }
+    }
+}
+
+#[test]
+fn a_write_of_the_client_ends_the_stream_before_it_is_sent() {
+    let rig = Rig::start("readahead-written");
+    let handle = rig.open(OFlags::RDWR);
+    for index in 0..2 {
+        assert_eq!(rig.read(handle, index), rig.host.part(index));
+    }
+
+    let fresh = rig.host.fresh();
+    let written = rig
+        .runtime
+        .block_on(
+            rig.client
+                .write(Origin::default(), rig.at(handle, 2), &fresh, false),
+        )
+        .expect("the write is applied");
+    assert_eq!(usize::try_from(written), Ok(fresh.len()));
+    assert_eq!(rig.read(handle, 2), fresh);
+}
+
+/// Once the stream has started, the relay rejects new connections, so a
+/// request can go out only on a connection given back.
+#[test]
+fn a_read_elsewhere_and_a_release_give_the_connection_of_the_stream_back() {
+    let rig = Rig::start("readahead-given-back");
+    let handle = rig.open(OFlags::RDONLY);
+    assert_eq!(rig.read(handle, 0), rig.host.part(0));
+    let starting = rig
+        .relay
+        .arm(Opcode::Read, Cut::HoldRequest(Latch::released()));
+    assert_eq!(rig.read(handle, 1), rig.host.part(1));
+    let stream = starting.recv().expect("the read that starts the stream");
+    rig.relay.refuse_new(true);
+
+    let elsewhere = rig
+        .relay
+        .arm(Opcode::Read, Cut::HoldRequest(Latch::released()));
+    assert_eq!(rig.read(handle, 0), rig.host.part(0));
+    assert_eq!(
+        elsewhere.recv(),
+        Ok(stream),
+        "the read elsewhere went out on the connection of the stream"
+    );
+
+    assert_eq!(rig.read(handle, 1), rig.host.part(1));
+    let reads = rig.relay.carried(Opcode::Read);
+    assert_eq!(rig.read(handle, 2), rig.host.part(2));
+    assert_eq!(
+        rig.relay.carried(Opcode::Read),
+        reads,
+        "a stream started again"
+    );
+    let released = rig
+        .relay
+        .arm(Opcode::Release, Cut::HoldRequest(Latch::released()));
+    rig.runtime
+        .block_on(
+            rig.client
+                .release(Caller::default(), rig.node, handle, 0, None, false),
+        )
+        .expect("the handle is released");
+    assert_eq!(
+        released.recv(),
+        Ok(stream),
+        "the release went out on the connection of the stream"
+    );
+}
+
+/// The relay delays the reply of the request that starts the stream after one
+/// piece more than that request asked for, so the read after it waits for
+/// pieces when the interrupt is raised.
+#[test]
+fn a_read_interrupted_while_it_reads_from_the_stream_is_followed_by_the_right_bytes() {
+    let rig = Rig::start("readahead-interrupted");
+    let handle = rig.open(OFlags::RDONLY);
+    assert_eq!(rig.read(handle, 0), rig.host.part(0));
+    let latch = Latch::default();
+    let held = rig.relay.arm(
+        Opcode::Read,
+        Cut::HoldPieces {
+            after: PIECES + 1,
+            latch: latch.clone(),
+        },
+    );
+    assert_eq!(rig.read(handle, 1), rig.host.part(1));
+    held.recv().expect("the rest of the stream is held");
+
+    let (raise, interrupt) = Interrupt::new();
+    let interrupted = rig.runtime.block_on(async {
+        let data = Data::new(rig.client.buffer(rig.host.part).await);
+        let origin = Origin {
+            caller: Caller::default(),
+            interrupt: &interrupt,
+        };
+        let offset = rig.host.offset(2);
+        let mut reading = pin!(rig.client.read(origin, rig.node, handle, offset, data));
+        assert!(
+            pending_after_one_poll(reading.as_mut()).await,
+            "the read waits for the held pieces"
+        );
+        raise.raise();
+        reading.await
+    });
+    assert!(
+        matches!(interrupted, Err(Interrupted)),
+        "the interrupt ends the read"
+    );
+    latch.release();
+    assert_eq!(rig.read(handle, 2), rig.host.part(2));
+}
+
+/// The relay closes the reply of the request that starts the stream where the
+/// buffer of that request ends, without the exhausted bit, as a server that
+/// stops reading ahead closes it.
+#[test]
+fn a_stream_that_closes_before_any_byte_arrives_is_read_with_a_request_of_its_own() {
+    let rig = Rig::start("readahead-closed");
+    let handle = rig.open(OFlags::RDONLY);
+    assert_eq!(rig.read(handle, 0), rig.host.part(0));
+    let closed = rig
+        .relay
+        .arm(Opcode::Read, Cut::ClosePieces { after: PIECES });
+    assert_eq!(rig.read(handle, 1), rig.host.part(1));
+    closed.recv().expect("the reply of the stream is closed");
+
+    let reads = rig.relay.carried(Opcode::Read);
+    assert_eq!(rig.read(handle, 2), rig.host.part(2));
+    assert_eq!(
+        rig.relay.carried(Opcode::Read),
+        reads + 1,
+        "the part went out as a request"
+    );
+}
+
+/// The relay passes one piece more than the request that starts the stream
+/// asked for and then ends the connection, so the read after it gets that
+/// piece and then loses the connection.
+#[test]
+fn a_read_that_loses_the_stream_partway_is_sent_again_from_its_start() {
+    let rig = Rig::start("readahead-lost");
+    let handle = rig.open(OFlags::RDONLY);
+    assert_eq!(rig.read(handle, 0), rig.host.part(0));
+    let ended = rig
+        .relay
+        .arm(Opcode::Read, Cut::Reply { pieces: PIECES + 1 });
+    assert_eq!(rig.read(handle, 1), rig.host.part(1));
+    ended.recv().expect("the connection of the stream ends");
+
+    let reads = rig.relay.carried(Opcode::Read);
+    assert_eq!(rig.read(handle, 2), rig.host.part(2));
+    assert_eq!(
+        rig.relay.carried(Opcode::Read),
+        reads + 1,
+        "the part went out as a request"
+    );
+}
+
+async fn pending_after_one_poll<F: Future>(mut future: Pin<&mut F>) -> bool {
+    std::future::poll_fn(|context| Poll::Ready(future.as_mut().poll(context).is_pending())).await
+}
