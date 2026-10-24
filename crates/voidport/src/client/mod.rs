@@ -7,18 +7,14 @@
 //! until they are opened again.
 
 mod ahead;
-mod caching;
 mod connection;
-mod forgets;
-mod streams;
-
-pub use caching::Pages;
-pub(crate) use streams::{Changes, EndedForChange, EndsStreams};
 mod exchange;
+mod forgets;
 mod interrupt;
 mod ops;
 mod pool;
 mod storage;
+mod streams;
 mod transport;
 
 pub use connection::{Data, EntrySink, Notice};
@@ -28,6 +24,7 @@ pub use ops::{
     AttrChange, Granted, Listing, Lock, LockKind, NewFile, Placement, Streamed, TimeChange,
     XattrNames, XattrValue,
 };
+pub(crate) use streams::{Changes, EndedForChange, EndsStreams};
 
 use std::fmt;
 use std::io;
@@ -58,6 +55,7 @@ pub use pool::Connections;
 #[cfg(test)]
 pub(crate) use pool::tests::{endpoint_path, join_reply};
 use pool::{Counted, Pool};
+pub use voidport_session::cache::Pages;
 pub use voidport_session::handshake::ROOT_NODE_ID;
 
 pub const DEFAULT_RECONNECT_STALL: Duration = voidport_session::options::DEFAULT_RECONNECT_STALL;
