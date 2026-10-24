@@ -12,7 +12,7 @@
 
 use core::mem::offset_of;
 use core::num::NonZeroUsize;
-use core::ptr::null_mut;
+use core::ptr::{null_mut, NonNull};
 use core::sync::atomic::AtomicPtr;
 use core::sync::atomic::Ordering::{Acquire, Release};
 
@@ -27,12 +27,14 @@ use voidport_proto::chain::{ChainId, ChainKind, ChannelNumber};
 
 mod chain;
 mod queue;
+mod vdev;
 
 pub use chain::{Chain, Reply, Returned};
 pub use queue::Room;
 
 use chain::Mailbox;
 use queue::Queue;
+use vdev::{config_u32, VirtioDevice};
 
 /// What else, besides what is waited for, ends a wait on a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,19 +80,14 @@ impl Tag {
         &self.bytes[..self.len]
     }
 
-    /// The tag of `vdev`, whose configuration pads it with NULs.
-    ///
-    /// # Safety
-    ///
-    /// `vdev` is a virtio filesystem device that the bus offers this driver.
-    unsafe fn of(vdev: *mut generated::virtio_device) -> Self {
+    /// The tag of the virtio filesystem device `vdev`, whose configuration
+    /// pads it with NULs.
+    fn of(vdev: &VirtioDevice) -> Result<Self> {
         let mut bytes = [0u8; TAG_LEN];
-        // SAFETY: `vdev` is a virtio filesystem device, as the caller
-        // promises, and the buffer has room for the tag in its
-        // configuration.
-        unsafe { generated::voidport_virtio_fs_tag(vdev, bytes.as_mut_ptr()) };
+        const OFFSET: u32 = config_u32(offset_of!(generated::virtio_fs_config, tag));
+        vdev.read_config(OFFSET, &mut bytes)?;
         let len = bytes.iter().position(|&byte| byte == 0).unwrap_or(TAG_LEN);
-        Self { bytes, len }
+        Ok(Self { bytes, len })
     }
 
     /// Whether a device with this tag is one for this driver.
@@ -140,6 +137,10 @@ static RECORD: Record = Record(Opaque::new(generated::virtio_driver {
     ..pin_init::zeroed()
 }));
 
+/// The `max_active` of a workqueue that selects the default of the kernel,
+/// `WQ_DFL_ACTIVE`.
+const DEFAULT_MAX_ACTIVE: c_int = 0;
+
 /// The registration of the driver, which ends when it is dropped.
 pub struct Driver(());
 
@@ -152,8 +153,17 @@ impl Driver {
     pub unsafe fn register(owner: *mut bindings::module) -> Result<Self> {
         // SAFETY: this runs once, before the driver can probe a device.
         unsafe { DEVICES.init() };
+        // An unbound workqueue, with a rescuer thread that runs its work when
+        // memory is too short to start a new worker.
+        let tag = crate::compat::alloc_tag!(c"Driver::register");
         // SAFETY: allocates a workqueue, or returns null.
-        let workqueue = unsafe { generated::voidport_virtio_alloc_workqueue() };
+        let workqueue = crate::compat::alloc_hooks(tag, || unsafe {
+            bindings::alloc_workqueue_noprof(
+                c"voidport".as_ptr().cast(),
+                bindings::wq_flags_WQ_UNBOUND | bindings::wq_flags_WQ_MEM_RECLAIM,
+                DEFAULT_MAX_ACTIVE,
+            )
+        });
         if workqueue.is_null() {
             return Err(ENOMEM);
         }
@@ -189,11 +199,12 @@ impl Drop for Driver {
 ///
 /// `vdev` is a device of the ID table that the bus offers this driver.
 unsafe extern "C" fn validate(vdev: *mut generated::virtio_device) -> c_int {
-    // SAFETY: the bus passes a device of the ID table.
-    if unsafe { Tag::of(vdev) }.is_voidport() {
-        0
-    } else {
-        ENODEV.to_errno()
+    // SAFETY: the bus passes a device it offers this driver.
+    let tag = unsafe { VirtioDevice::new(vdev) }.and_then(Tag::of);
+    match tag {
+        Ok(tag) if tag.is_voidport() => 0,
+        Ok(_) => ENODEV.to_errno(),
+        Err(error) => error.to_errno(),
     }
 }
 
@@ -201,8 +212,12 @@ unsafe extern "C" fn validate(vdev: *mut generated::virtio_device) -> c_int {
 ///
 /// `vdev` is a device that `validate` accepted, which the bus is probing.
 unsafe extern "C" fn probe(vdev: *mut generated::virtio_device) -> c_int {
-    // SAFETY: the bus passes a device that `validate` accepted.
-    match unsafe { Device::probe(vdev) } {
+    // SAFETY: the bus passes a device that it is probing.
+    let probed = unsafe { VirtioDevice::new(vdev) }.and_then(|vdev| {
+        // SAFETY: as above.
+        unsafe { Device::probe(vdev) }
+    });
+    match probed {
         Ok(()) => 0,
         Err(error) => error.to_errno(),
     }
@@ -214,7 +229,9 @@ unsafe extern "C" fn probe(vdev: *mut generated::virtio_device) -> c_int {
 unsafe extern "C" fn remove(vdev: *mut generated::virtio_device) {
     let removed = {
         let mut devices = DEVICES.lock();
-        let index = devices.iter().position(|device| device.vdev == vdev);
+        let index = devices
+            .iter()
+            .position(|device| device.vdev.as_ptr().cast() == vdev);
         index.and_then(|index| devices.remove(index).ok())
     };
     if let Some(device) = removed {
@@ -231,8 +248,9 @@ unsafe extern "C" fn remove(vdev: *mut generated::virtio_device) {
 unsafe extern "C" fn returned(vq: *mut generated::virtqueue) {
     // SAFETY: the virtio core passes a queue of a device of this driver.
     let (vdev, index) = unsafe { ((*vq).vdev, (*vq).index) };
-    // SAFETY: as above, so `vdev` is a device of this driver.
-    let device = unsafe { generated::voidport_virtio_driver_data(vdev) }
+    // SAFETY: as above, so `vdev` is a device that `probe` accepted.
+    let device = unsafe { VirtioDevice::from_raw(vdev) }
+        .driver_data()
         .cast::<Device>()
         .cast_const();
     if device.is_null() {
@@ -253,7 +271,9 @@ unsafe extern "C" fn returned(vq: *mut generated::virtqueue) {
 
 /// A virtio filesystem device of this driver.
 pub struct Device {
-    vdev: *mut generated::virtio_device,
+    /// The device that the bus has bound to this driver, until it removes
+    /// it.
+    vdev: NonNull<VirtioDevice>,
     tag: Tag,
     /// The high-priority queue, then every request queue.
     queues: KVec<Arc<Queue>>,
@@ -279,6 +299,15 @@ unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
 
 impl Device {
+    /// # Safety
+    ///
+    /// The bus has not removed the device yet.
+    unsafe fn vdev(&self) -> &VirtioDevice {
+        // SAFETY: the device is live until the bus removes it, as the caller
+        // ensures.
+        unsafe { self.vdev.as_ref() }
+    }
+
     /// The device with `tag`, if the driver has one.
     pub fn find(tag: &Tag) -> Option<Arc<Self>> {
         DEVICES
@@ -332,10 +361,11 @@ impl Device {
     /// # Safety
     ///
     /// `vdev` is a device of this driver that the bus is probing.
-    unsafe fn probe(vdev: *mut generated::virtio_device) -> Result {
-        // SAFETY: the bus is probing `vdev`, as the caller promises.
-        let (tag, requests) =
-            unsafe { (Tag::of(vdev), generated::voidport_virtio_fs_queues(vdev)) };
+    unsafe fn probe(vdev: &VirtioDevice) -> Result {
+        let tag = Tag::of(vdev)?;
+        const REQUESTS: u32 =
+            config_u32(offset_of!(generated::virtio_fs_config, num_request_queues));
+        let requests = vdev.read_config_le32(REQUESTS)?;
         // The high-priority queue comes before the request queues.
         let count = usize::try_from(requests)
             .ok()
@@ -353,17 +383,13 @@ impl Device {
                 GFP_KERNEL,
             )?;
         }
-        let found = c_uint::try_from(count).map_err(|_| EINVAL)?;
-        // SAFETY: the bus is probing `vdev`, as the caller promises, and both
-        // arrays have an entry for every queue.
-        to_result(unsafe {
-            generated::voidport_virtio_find_vqs(vdev, found, vqs.as_mut_ptr(), info.as_mut_ptr())
-        })?;
-        // SAFETY: the queues were just found on `vdev`.
+        // SAFETY: the bus is probing the device, as the caller promises.
+        unsafe { vdev.find_vqs(&mut vqs, &mut info) }?;
+        // SAFETY: the queues were just found on the device.
         let started = unsafe { Self::start(vdev, tag, &vqs) };
         if started.is_err() {
             // SAFETY: nothing of the device has used the queues.
-            unsafe { generated::voidport_virtio_del_vqs(vdev) };
+            unsafe { vdev.del_vqs() };
         }
         started
     }
@@ -376,11 +402,7 @@ impl Device {
     /// # Safety
     ///
     /// `vqs` are the queues just found on `vdev`, which no one uses yet.
-    unsafe fn start(
-        vdev: *mut generated::virtio_device,
-        tag: Tag,
-        vqs: &[*mut generated::virtqueue],
-    ) -> Result {
+    unsafe fn start(vdev: &VirtioDevice, tag: Tag, vqs: &[*mut generated::virtqueue]) -> Result {
         let queue_count = NonZeroUsize::new(vqs.len()).ok_or(EINVAL)?;
         let mut queues = KVec::with_capacity(vqs.len(), GFP_KERNEL)?;
         let mut longest = usize::MAX;
@@ -392,14 +414,12 @@ impl Device {
         }
         let device = Arc::new(
             Device {
-                vdev,
+                vdev: NonNull::from(vdev),
                 tag,
                 queues,
                 queue_count,
                 longest,
-                // SAFETY: the bus probes the device after the driver
-                // negotiated its features.
-                indirect: unsafe { generated::voidport_virtio_indirect(vdev) },
+                indirect: vdev.has_feature::<{ generated::VIRTIO_RING_F_INDIRECT_DESC }>(),
                 channels: Atomic::new(0),
                 reset: Mailbox::new()?,
             },
@@ -415,14 +435,9 @@ impl Device {
         // on, every path stops the device before it drops `device`, and the
         // stop clears the driver data after the reset that ends the
         // callbacks.
-        unsafe {
-            generated::voidport_virtio_set_driver_data(
-                vdev,
-                core::ptr::from_ref::<Device>(&device).cast_mut().cast(),
-            )
-        };
+        unsafe { vdev.set_driver_data(core::ptr::from_ref::<Device>(&device).cast_mut().cast()) };
         // SAFETY: the queues are set up and the callbacks find them.
-        unsafe { generated::voidport_virtio_device_ready(vdev) };
+        unsafe { vdev.ready() };
         let added = device.queues[0]
             .room(
                 &device.reset,
@@ -454,8 +469,8 @@ impl Device {
         // reset ends the callbacks, so none reads the driver data after it is
         // cleared.
         unsafe {
-            generated::virtio_reset_device(self.vdev);
-            generated::voidport_virtio_set_driver_data(self.vdev, core::ptr::null_mut());
+            self.vdev().reset();
+            self.vdev().set_driver_data(core::ptr::null_mut());
         }
         for queue in &self.queues {
             queue.give_back_all();
@@ -464,9 +479,9 @@ impl Device {
 
     fn remove(&self) {
         self.stop();
-        // SAFETY: the device uses no chain any more, and no task uses a queue
-        // that is retired.
-        unsafe { generated::voidport_virtio_del_vqs(self.vdev) };
+        // SAFETY: the device is bound to this driver until it is removed. It
+        // uses no chain any more, and no task uses a queue that is retired.
+        unsafe { self.vdev().del_vqs() };
     }
 }
 

@@ -5,11 +5,6 @@
 #include <linux/highmem.h>
 #include <linux/pagemap.h>
 #include <linux/scatterlist.h>
-#include <linux/virtio.h>
-#include <linux/virtio_config.h>
-#include <linux/workqueue.h>
-#include <uapi/linux/virtio_fs.h>
-#include <uapi/linux/virtio_ring.h>
 #include "../compat.h"
 #include "voidport_helpers.h"
 
@@ -197,68 +192,6 @@ void voidport_lock_conflict(struct file_lock *fl,
 	fl->fl_end = conflict.end;
 	fl->c.flc_pid = conflict.pid;
 	fl->c.flc_type = conflict.type;
-}
-
-int voidport_virtio_find_vqs(struct virtio_device *vdev, unsigned int nvqs,
-			     struct virtqueue *vqs[],
-			     struct virtqueue_info info[])
-{
-	return virtio_find_vqs(vdev, nvqs, vqs, info, NULL);
-}
-
-void voidport_virtio_device_ready(struct virtio_device *vdev)
-{
-	virtio_device_ready(vdev);
-}
-
-/*
- * The private pointer of a device points to the record of the driver for the
- * device. The private pointer of each queue is for the transport, which stores
- * the address of the notification register of the queue there.
- */
-void voidport_virtio_set_driver_data(struct virtio_device *vdev, void *data)
-{
-	vdev->priv = data;
-}
-
-void *voidport_virtio_driver_data(struct virtio_device *vdev)
-{
-	return vdev->priv;
-}
-
-void voidport_virtio_del_vqs(struct virtio_device *vdev)
-{
-	vdev->config->del_vqs(vdev);
-}
-
-/* Whether the queues of the device take a chain as one indirect descriptor. */
-bool voidport_virtio_indirect(struct virtio_device *vdev)
-{
-	return virtio_has_feature(vdev, VIRTIO_RING_F_INDIRECT_DESC);
-}
-
-/*
- * The workqueue allocated by the virtio driver: unbound, with a rescuer thread
- * that runs its work when memory is too short to start a new worker.
- */
-struct workqueue_struct *voidport_virtio_alloc_workqueue(void)
-{
-	return alloc_workqueue("voidport", WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
-}
-
-void voidport_virtio_fs_tag(struct virtio_device *vdev, u8 *tag)
-{
-	virtio_cread_bytes(vdev, offsetof(struct virtio_fs_config, tag), tag,
-			   sizeof_field(struct virtio_fs_config, tag));
-}
-
-u32 voidport_virtio_fs_queues(struct virtio_device *vdev)
-{
-	u32 queues;
-
-	virtio_cread_le(vdev, struct virtio_fs_config, num_request_queues,
-			&queues);
-	return queues;
 }
 
 /* The pages a descriptor chain lists, and the references it has to them. */

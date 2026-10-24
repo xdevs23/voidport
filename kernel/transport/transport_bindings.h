@@ -14,6 +14,7 @@
 #include <net/sock.h>
 #include <uapi/linux/virtio_fs.h>
 #include <uapi/linux/virtio_ids.h>
+#include <uapi/linux/virtio_ring.h>
 #include "voidport_helpers.h"
 
 /* bindgen cannot evaluate the GFP_NOIO macro, so a constant gives its value. */

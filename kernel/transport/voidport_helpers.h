@@ -11,11 +11,7 @@
 struct file_lock;
 struct posix_acl;
 struct scatterlist;
-struct virtio_device;
-struct virtqueue;
-struct virtqueue_info;
 struct vm_fault;
-struct workqueue_struct;
 
 struct folio *voidport_readahead_folio(struct readahead_control *rac);
 loff_t voidport_folio_pos(const struct folio *folio);
@@ -51,17 +47,6 @@ struct voidport_record_lock voidport_lock_read(const struct file_lock *fl);
 bool voidport_lock_is_getlk(int cmd);
 void voidport_lock_conflict(struct file_lock *fl,
 			    struct voidport_record_lock conflict);
-int voidport_virtio_find_vqs(struct virtio_device *vdev, unsigned int nvqs,
-			     struct virtqueue *vqs[],
-			     struct virtqueue_info info[]);
-void voidport_virtio_device_ready(struct virtio_device *vdev);
-void voidport_virtio_set_driver_data(struct virtio_device *vdev, void *data);
-void *voidport_virtio_driver_data(struct virtio_device *vdev);
-void voidport_virtio_del_vqs(struct virtio_device *vdev);
-bool voidport_virtio_indirect(struct virtio_device *vdev);
-struct workqueue_struct *voidport_virtio_alloc_workqueue(void);
-void voidport_virtio_fs_tag(struct virtio_device *vdev, u8 *tag);
-u32 voidport_virtio_fs_queues(struct virtio_device *vdev);
 void voidport_sg_set_page(struct scatterlist *sg, struct page *page,
 			  unsigned int len, unsigned int offset);
 struct page *voidport_folio_page(struct folio *folio, unsigned long index);
