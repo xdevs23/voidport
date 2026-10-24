@@ -6,11 +6,14 @@
 //! VFS walk the path again, and descriptors open across the reconnect fail
 //! until they are opened again.
 
+mod ahead;
 mod caching;
 mod connection;
 mod forgets;
+mod streams;
 
 pub use caching::Pages;
+pub(crate) use streams::{Changes, EndedForChange, EndsStreams};
 mod exchange;
 mod interrupt;
 mod ops;
@@ -159,6 +162,7 @@ pub struct Client {
     /// task empties it.
     forgets: tokio::sync::mpsc::UnboundedSender<forgets::QueuedForget>,
     sending_forgets: tokio::task::AbortHandle,
+    streams: streams::Streams,
 }
 
 #[derive(Debug)]
@@ -265,6 +269,7 @@ impl Client {
                 notifications: Mutex::new(None),
                 forgets,
                 sending_forgets,
+                streams: streams::Streams::default(),
             }
         });
         let _fresh_lock_is_empty = client.me.set(Arc::downgrade(&client));
@@ -479,6 +484,8 @@ impl Client {
             body,
             payload,
             data: &[],
+            overflow: connection::Overflow::Fault,
+            changes: streams::Changes::Nothing,
         };
         self.call_on::<Q, R, T>(origin, &request, extract, counted)
             .await
@@ -551,6 +558,8 @@ impl Client {
             body,
             payload,
             data: &[],
+            overflow: connection::Overflow::Fault,
+            changes: streams::Changes::Nothing,
         };
         let (Nothing, answered) = self
             .exchange(
@@ -869,6 +878,8 @@ struct Outgoing<'a, Q> {
     body: &'a Q,
     payload: &'a [u8],
     data: &'a [u8],
+    overflow: connection::Overflow,
+    changes: streams::Changes,
 }
 
 /// No request whose reply is kept carries a variable part in it but a listing,

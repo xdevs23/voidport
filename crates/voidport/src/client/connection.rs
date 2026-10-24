@@ -8,7 +8,9 @@
 //! length, so a message is sized by its opcode, its status and the length
 //! fields inside its body. The pieces of a streamed reply are not part of the
 //! message. The reply to a request whose caller went away is still read to its
-//! end, so the connection stays in frame.
+//! end, so the connection stays in frame. A reply that goes on past its
+//! destination as a stream is read only as other reads read from it
+//! ([`ahead`]).
 
 use std::fmt;
 use std::io;
@@ -16,7 +18,7 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use voidport_memory::{Buffer, Memory};
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameKind, FrameWriter, Parsed};
@@ -37,6 +39,10 @@ use zerocopy::byteorder::little_endian::U64;
 use super::storage::grow_vacant;
 use super::transport::{ReadHalf, Stream as Transport, WriteHalf};
 use super::{Caller, ConnectError, Death, DirEntry, Entry, Target};
+
+pub(crate) mod ahead;
+
+use ahead::{AheadStream, Tap};
 
 /// A request whose connection was lost while its session lives on may be
 /// answered from the reply the server kept for it ([`Self::resume`]), streamed
@@ -62,6 +68,9 @@ pub(crate) trait Destination: Send {
     /// The kept reply begins with the very pieces already received, so dropping
     /// them and taking the whole kept reply is taking only what follows them.
     fn resume(&mut self);
+
+    /// How many bytes the destination takes before it is full.
+    fn room(&self) -> u32;
 
     fn owed(lent: Lent<Self>) -> Owed
     where
@@ -91,6 +100,10 @@ impl Destination for Nothing {
     fn restart(&mut self) {}
 
     fn resume(&mut self) {}
+
+    fn room(&self) -> u32 {
+        0
+    }
 
     fn owed(lent: Lent<Self>) -> Owed {
         Owed::Nothing(lent)
@@ -155,6 +168,10 @@ impl Destination for Data {
 
     fn resume(&mut self) {
         self.filled = self.start;
+    }
+
+    fn room(&self) -> u32 {
+        u32::try_from(self.remaining()).unwrap_or(u32::MAX)
     }
 
     fn owed(lent: Lent<Self>) -> Owed {
@@ -250,6 +267,10 @@ impl Destination for Entries {
         self.skip = self.listed.len();
     }
 
+    fn room(&self) -> u32 {
+        u32::try_from(self.piece.len()).unwrap_or(u32::MAX)
+    }
+
     fn owed(lent: Lent<Self>) -> Owed {
         Owed::Entries(lent)
     }
@@ -258,7 +279,36 @@ impl Destination for Entries {
 #[derive(Debug)]
 pub struct Answer {
     pub frame: Vec<u8>,
-    pub closing: Option<Closing>,
+    pub tail: Tail,
+}
+
+/// What follows the message of an answer.
+#[derive(Debug)]
+pub enum Tail {
+    Nothing,
+    Closed(Closing),
+    /// The destination is full, and the rest of the reply waits on the
+    /// connection.
+    Parked(AheadStream),
+}
+
+impl Answer {
+    #[must_use]
+    pub fn closing(&self) -> Option<Closing> {
+        match self.tail {
+            Tail::Closed(closing) => Some(closing),
+            Tail::Nothing | Tail::Parked(_) => None,
+        }
+    }
+}
+
+/// What a reply does once it has more bytes than its destination takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Overflow {
+    /// It is a protocol fault.
+    Fault,
+    /// The rest of the reply waits on the connection as a stream.
+    Park,
 }
 
 #[derive(Debug)]
@@ -274,6 +324,7 @@ enum Delivery {
 #[derive(Debug)]
 struct Waiter {
     owed: Option<Owed>,
+    overflow: Overflow,
 }
 
 #[derive(Debug)]
@@ -316,9 +367,14 @@ impl Owed {
 }
 
 impl Waiter {
-    fn new<D: Destination>(wake: oneshot::Sender<(D, Delivery)>, destination: D) -> Self {
+    fn new<D: Destination>(
+        wake: oneshot::Sender<(D, Delivery)>,
+        destination: D,
+        overflow: Overflow,
+    ) -> Self {
         Self {
             owed: Some(D::owed(Lent { wake, destination })),
+            overflow,
         }
     }
 
@@ -330,8 +386,17 @@ impl Waiter {
         self.deliver(Delivery::Buried);
     }
 
-    fn answer(mut self, frame: Vec<u8>, closing: Option<Closing>) {
-        self.deliver(Delivery::Answered(Answer { frame, closing }));
+    fn answer(mut self, frame: Vec<u8>, tail: Tail) {
+        self.deliver(Delivery::Answered(Answer { frame, tail }));
+    }
+
+    /// Answers with the stream of the rest of the reply, whose reader is the
+    /// returned tap.
+    fn park(self, frame: Vec<u8>) -> Arc<Tap> {
+        let stream = AheadStream::new();
+        let tap = stream.tap();
+        self.answer(frame, Tail::Parked(stream));
+        tap
     }
 
     fn deliver(&mut self, delivery: Delivery) {
@@ -395,6 +460,8 @@ pub struct Connection {
     /// whose fate only the server knows if the connection is lost.
     forgets: Mutex<Vec<Forgotten>>,
     carried: std::sync::atomic::AtomicBool,
+    /// Raised when the connection is discarded.
+    buried: Notify,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -568,6 +635,7 @@ impl Connection {
             notifications: Mutex::new(None),
             forgets: Mutex::new(Vec::new()),
             carried: std::sync::atomic::AtomicBool::new(false),
+            buried: Notify::new(),
         })
     }
 
@@ -674,7 +742,7 @@ impl Connection {
         data: &[u8],
         destination: D,
     ) -> (D, Result<Answer, Decision>) {
-        self.send_request(ticket, frame, data, destination)
+        self.send_request(ticket, frame, data, destination, Overflow::Fault)
             .await
             .answer()
             .await
@@ -688,9 +756,10 @@ impl Connection {
         frame: &[u8],
         data: &[u8],
         destination: D,
+        overflow: Overflow,
     ) -> Pending<D> {
         let (wake, woken) = oneshot::channel();
-        let waiter = Waiter::new(wake, destination);
+        let waiter = Waiter::new(wake, destination, overflow);
         let sent = self
             .transmit(frame, data, Some((&mut ticket, waiter)))
             .await;
@@ -794,6 +863,7 @@ impl Connection {
         }
         state.requests.bury(Waiter::bury);
         drop(state);
+        self.buried.notify_waiters();
     }
 
     /// Every check here is a framing check, and the caller does the typed one.
@@ -845,8 +915,9 @@ pub async fn read_replies<R: AsyncRead + Unpin>(
     mut reader: R,
 ) -> Death {
     let mut entry = held_entry();
+    let mut discarded = vec![0; rustix::param::page_size()];
     let death = loop {
-        match read_one(&connection, &mut reader, &mut entry).await {
+        match read_one(&connection, &mut reader, &mut entry, &mut discarded).await {
             Ok(true) => {}
             Ok(false) => break Death::Transport("the server closed the connection".to_owned()),
             Err(ReadError::Fault(fault)) => break Death::Protocol(fault.to_string()),
@@ -872,10 +943,13 @@ fn share_entry_bound() -> u32 {
         .expect("only the data stream has no piece bound")
 }
 
+/// `discarded` receives the bytes of a stream that ended before they were
+/// read.
 async fn read_one<R: AsyncRead + Unpin>(
     connection: &Connection,
     reader: &mut R,
     entry: &mut [u8],
+    discarded: &mut [u8],
 ) -> Result<bool, ReadError> {
     let Some(bytes) = read_message(reader).await? else {
         return Ok(false);
@@ -904,29 +978,37 @@ async fn read_one<R: AsyncRead + Unpin>(
         }
         FrameKind::Request => return Err(Fault::RequestFromServer.into()),
     }
+    let request_id = frame.request_id();
+    let follows = frame.follows();
     let mut waiter = connection.waiter_for(&frame)?;
     // The waiter wakes its request before the caller gives the connection back
     // for the next request and its forgets.
     connection.delivered();
-    let closing = match frame.follows() {
+    let tail = match follows {
         Follows::Pieces(stream) => {
+            let overflow = waiter.overflow;
             let streamed = match waiter.destination() {
                 Some(destination) if destination.stream() == Some(stream) => {
-                    stream_into(reader, destination).await
+                    stream_into(reader, destination, overflow).await
                 }
                 _ => Err(Fault::Unrequested.into()),
             };
             match streamed {
-                Ok(closing) => Some(closing),
+                Ok(Received::Closed(closing)) => Tail::Closed(closing),
+                Ok(Received::Parked { rest }) => {
+                    let tap = waiter.park(bytes);
+                    return ahead::serve(connection, reader, request_id, rest, &tap, discarded)
+                        .await;
+                }
                 Err(error) => {
                     waiter.bury();
                     return Err(error);
                 }
             }
         }
-        Follows::Nothing | Follows::Data(_) => None,
+        Follows::Nothing | Follows::Data(_) => Tail::Nothing,
     };
-    waiter.answer(bytes, closing);
+    waiter.answer(bytes, tail);
     Ok(true)
 }
 
@@ -956,34 +1038,58 @@ pub(crate) async fn kept_answer(
             frame.raw_opcode()
         ));
     }
-    let closing = match frame.follows() {
+    let tail = match frame.follows() {
         Follows::Pieces(stream) if destination.stream() == Some(stream) => {
             destination.resume();
-            Some(stream_into(&mut reader, destination).await.map_err(fault)?)
+            match stream_into(&mut reader, destination, Overflow::Fault)
+                .await
+                .map_err(fault)?
+            {
+                Received::Closed(closing) => Tail::Closed(closing),
+                Received::Parked { .. } => return Err(Fault::Unrequested.to_string()),
+            }
         }
         Follows::Pieces(_) => return Err(Fault::Unrequested.to_string()),
-        Follows::Nothing | Follows::Data(_) => None,
+        Follows::Nothing | Follows::Data(_) => Tail::Nothing,
     };
     if !reader.is_empty() {
         return Err("bytes follow the kept reply".to_owned());
     }
-    Ok(Answer {
-        frame: bytes,
-        closing,
-    })
+    Ok(Answer { frame: bytes, tail })
 }
 
+enum Received {
+    Closed(Closing),
+    /// The destination is full. `rest` is what is left of the piece read last.
+    Parked {
+        rest: u32,
+    },
+}
+
+/// A reply that may park stops where the room of `destination` ends, also
+/// inside a piece.
 async fn stream_into<R: AsyncRead + Unpin>(
     reader: &mut R,
     destination: &mut dyn Destination,
-) -> Result<Closing, ReadError> {
+    overflow: Overflow,
+) -> Result<Received, ReadError> {
     loop {
+        if overflow == Overflow::Park && destination.room() == 0 {
+            return Ok(Received::Parked { rest: 0 });
+        }
         match read_length(reader).await? {
-            Piece::Closing(closing) => return Ok(closing),
+            Piece::Closing(closing) => return Ok(Received::Closed(closing)),
             Piece::Of(len) => {
-                let slot = destination.slot(len).map_err(Fault::Framing)?;
+                let taken = match overflow {
+                    Overflow::Park => len.min(destination.room()),
+                    Overflow::Fault => len,
+                };
+                let slot = destination.slot(taken).map_err(Fault::Framing)?;
                 fill_whole(reader, slot).await?;
-                destination.took(len as usize).map_err(Fault::Framing)?;
+                destination.took(taken as usize).map_err(Fault::Framing)?;
+                if taken < len {
+                    return Ok(Received::Parked { rest: len - taken });
+                }
             }
         }
     }
@@ -1197,7 +1303,10 @@ pub(crate) mod tests {
         (request_id, call)
     }
 
-    fn head<R: voidport_proto::message::ResponseBody>(request_id: u64, body: &R) -> Vec<u8> {
+    pub(super) fn head<R: voidport_proto::message::ResponseBody>(
+        request_id: u64,
+        body: &R,
+    ) -> Vec<u8> {
         let mut buffer = [0u8; 64];
         FrameWriter::response(&mut buffer, &LIMITS, request_id, body)
             .and_then(FrameWriter::finish)
@@ -1205,13 +1314,13 @@ pub(crate) mod tests {
             .to_vec()
     }
 
-    fn piece(bytes: &[u8]) -> Vec<u8> {
+    pub(super) fn piece(bytes: &[u8]) -> Vec<u8> {
         let mut out = piece::length(bytes.len()).expect("a length").to_vec();
         out.extend_from_slice(bytes);
         out
     }
 
-    fn closing(status: i32, exhausted: bool) -> Vec<u8> {
+    pub(super) fn closing(status: i32, exhausted: bool) -> Vec<u8> {
         Closing { status, exhausted }.encode().to_vec()
     }
 
@@ -1226,7 +1335,7 @@ pub(crate) mod tests {
         buffer[..len].to_vec()
     }
 
-    async fn data(len: usize) -> Data {
+    pub(super) async fn data(len: usize) -> Data {
         Data::new(Memory::host().buffer(len, 1).await)
     }
 
@@ -1239,7 +1348,7 @@ pub(crate) mod tests {
         reply.extend(closing(-5, false));
         server.write_all(&reply).await.expect("sent");
         assert!(
-            read_one(&connection, &mut reader, &mut held_entry())
+            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
                 .await
                 .expect("in frame")
         );
@@ -1247,7 +1356,7 @@ pub(crate) mod tests {
         let answer = answered.expect("answered");
         assert_eq!(data.filled(), b"abc");
         assert_eq!(
-            answer.closing,
+            answer.closing(),
             Some(Closing {
                 status: -5,
                 exhausted: false
@@ -1345,12 +1454,12 @@ pub(crate) mod tests {
         server.write_all(&stream).await.expect("sent");
 
         assert!(
-            read_one(&connection, &mut reader, &mut held_entry())
+            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
                 .await
                 .expect("in frame")
         );
         assert!(
-            read_one(&connection, &mut reader, &mut held_entry())
+            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
                 .await
                 .expect("in frame")
         );
@@ -1403,14 +1512,14 @@ pub(crate) mod tests {
         stream.extend(close);
         server.write_all(&stream).await.expect("sent");
         assert!(
-            read_one(&connection, &mut reader, &mut held_entry())
+            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
                 .await
                 .expect("in frame")
         );
         let (entries, answered) = call.await.expect("joined");
         let closing = answered
             .expect("answered")
-            .closing
+            .closing()
             .expect("a closing piece");
         let streamed = Streamed {
             exhausted: closing.exhausted,
@@ -1474,12 +1583,12 @@ pub(crate) mod tests {
         stream.extend_from_slice(&refused);
         server.write_all(&stream).await.expect("sent");
         assert!(
-            read_one(&connection, &mut reader, &mut held_entry())
+            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
                 .await
                 .expect("in frame")
         );
         assert!(
-            read_one(&connection, &mut reader, &mut held_entry())
+            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
                 .await
                 .expect("in frame")
         );

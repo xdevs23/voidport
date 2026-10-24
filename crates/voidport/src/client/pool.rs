@@ -14,6 +14,7 @@ use voidport_session::pool::{
 use voidport_session::settling::AfterLoss;
 use voidport_session::table::{AllocationRefused, InvariantError};
 
+use super::connection::ahead::{Release, StreamEnd};
 use super::connection::{Connection, Established, Forgotten, Replies, read_replies};
 use super::storage::grow_vacant;
 use super::{Client, Death, Target};
@@ -85,6 +86,13 @@ impl From<Open<'_, Arc<Connection>>> for Placed {
     }
 }
 
+impl Placed {
+    /// For a holder that retains the connection past its checkout.
+    pub(crate) fn connection(&self) -> &Arc<Connection> {
+        &self.connection
+    }
+}
+
 impl Deref for Placed {
     type Target = Connection;
 
@@ -118,6 +126,16 @@ impl Checkout {
     fn into_subscribed(mut self) -> Placed {
         self.reported = true;
         self.placed.clone()
+    }
+}
+
+/// The connection of a stream goes back once the reply of the stream ended.
+impl Release for Checkout {
+    fn release(self: Box<Self>, ended: StreamEnd) {
+        if ended == StreamEnd::Lost {
+            self.lost();
+        }
+        drop(self.give_back());
     }
 }
 

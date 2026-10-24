@@ -11,7 +11,7 @@ use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, FileLock, FlushRequest, FlushResponse, FsyncRequest,
     FsyncResponse, GetlkRequest, GetlkResponse, OpenRequest, OpenResponse, ReadRequest,
     ReadResponse, ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest,
-    WriteResponse, fsync_flags, lock_type, release_flags, setlk_flags, write_flags,
+    WriteResponse, fsync_flags, lock_type, read_flags, release_flags, setlk_flags, write_flags,
 };
 use voidport_proto::ops::node::{
     GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
@@ -33,16 +33,20 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 
 use voidport_proto::message::ResponseBody;
 use voidport_proto::opcode::Opcode;
+use voidport_proto::piece::Closing;
 use voidport_session::Window;
+use voidport_session::ahead::Read;
 use voidport_session::interrupt;
 use voidport_session::replay::OpenFlags;
 
-use super::connection::{Answer, Connection, Entries, Forget, Nothing};
+use super::connection::ahead::AheadStream;
+use super::connection::{Answer, Connection, Entries, Forget, Nothing, Overflow, Tail};
 use super::exchange::Reply;
 use super::pool::Counted;
+use super::streams::Changes;
 use super::{
     Caller, Client, Data, Entry, EntrySink, Interrupted, Origin, Outgoing, Pages, errno_of,
-    interpret,
+    interpret, reply_value,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +54,62 @@ pub struct Streamed {
     pub exhausted: bool,
     /// The errno a later piece failed with. What was received before it stands.
     pub failed: Option<Errno>,
+}
+
+impl Streamed {
+    /// The buffer of the read is full, and the reply goes on.
+    pub(super) const MORE: Self = Self {
+        exhausted: false,
+        failed: None,
+    };
+
+    pub(super) fn of(closing: Closing) -> Self {
+        Self {
+            exhausted: closing.exhausted,
+            failed: (closing.status != 0).then(|| errno_of(closing.status)),
+        }
+    }
+}
+
+/// Whether a read asks the server to go on past its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadMode {
+    Plain,
+    Ahead,
+}
+
+impl ReadMode {
+    fn flags(self) -> u32 {
+        match self {
+            Self::Plain => 0,
+            Self::Ahead => read_flags::AHEAD,
+        }
+    }
+
+    /// The reply of a read that asks for read-ahead goes on past its buffer.
+    fn overflow(self) -> Overflow {
+        match self {
+            Self::Plain => Overflow::Fault,
+            Self::Ahead => Overflow::Park,
+        }
+    }
+}
+
+/// How the reply of a read ended.
+pub(super) enum ReadReply {
+    Closed(Streamed),
+    /// The buffer of the read is full, and the rest of the reply is the stream.
+    Parked(AheadStream),
+}
+
+impl ReadReply {
+    /// A stream that the caller does not keep ends.
+    fn streamed(self) -> Streamed {
+        match self {
+            Self::Closed(streamed) => streamed,
+            Self::Parked(_) => Streamed::MORE,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,11 +204,27 @@ fn streamed<R: ResponseBody>(connection: &Connection, answer: &Answer) -> Result
     interpret::<R, ()>(connection, &answer.frame, |_, _| Ok(()))?;
     // A successful reply to a streamed request is always read with its
     // closing piece.
-    let closing = answer.closing.ok_or(Errno::IO)?;
-    Ok(Streamed {
-        exhausted: closing.exhausted,
-        failed: (closing.status != 0).then(|| errno_of(closing.status)),
-    })
+    answer.closing().map(Streamed::of).ok_or(Errno::IO)
+}
+
+pub(super) fn read_outcome(answered: Result<Reply, Errno>) -> Result<ReadReply, Errno> {
+    let Reply::Answered(connection, answer) = answered? else {
+        return Err(Errno::IO);
+    };
+    interpret::<ReadResponse, ()>(&connection, &answer.frame, |_, _| Ok(()))?;
+    match answer.tail {
+        Tail::Closed(closing) => Ok(ReadReply::Closed(Streamed::of(closing))),
+        Tail::Parked(stream) => Ok(ReadReply::Parked(stream)),
+        // A successful reply to a read is always read with its closing piece.
+        Tail::Nothing => Err(Errno::IO),
+    }
+}
+
+/// The node of a file that a create opened.
+fn created_node(frame: &[u8]) -> Option<u64> {
+    reply_value::<CreateResponse, u64>(frame, |body, _| Ok(body.entry.node_id.get()))
+        .ok()?
+        .ok()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +329,10 @@ impl XattrNames {
         }
         list
     }
+}
+
+fn truncates(flags: u32) -> bool {
+    OFlags::from_bits_retain(flags).contains(OFlags::TRUNC)
 }
 
 fn open_flags(flags: u32) -> OpenFlags {
@@ -405,15 +485,25 @@ impl Client {
             mtime: instant(change.mtime),
             ctime: change.ctime.unwrap_or_else(|| Timespec::new(0, 0)),
         };
-        self.call::<_, SetattrResponse, _>(
-            origin,
+        let request = Outgoing {
             node_id,
-            &body,
-            &[],
+            open: OpenFlags::NONE,
+            body: &body,
+            payload: &[],
+            data: &[],
+            overflow: Overflow::Fault,
+            changes: change
+                .size
+                .map_or(Changes::Nothing, |_| Changes::Node(node_id)),
+        };
+        self.call_on::<_, SetattrResponse, _>(
+            origin,
+            &request,
             |body, _| Ok(body.attr),
             Counted::nothing,
         )
         .await
+        .map(|(attr, _)| attr)
     }
 
     pub async fn readlink(&self, origin: Origin<'_>, node_id: u64) -> Result<Vec<u8>, Errno> {
@@ -594,7 +684,7 @@ impl Client {
     ///
     /// As [`Self::open_file`].
     pub async fn open(&self, origin: Origin<'_>, node_id: u64, flags: u32) -> Result<u64, Errno> {
-        self.open_file(origin, node_id, flags)
+        self.open_request(origin, node_id, flags)
             .await
             .map(|(handle, _)| handle)
     }
@@ -613,6 +703,17 @@ impl Client {
         node_id: u64,
         flags: u32,
     ) -> Result<(u64, Pages), Errno> {
+        let (handle, pages) = self.open_request(origin, node_id, flags).await?;
+        self.streams.opened(node_id, handle, pages);
+        Ok((handle, pages))
+    }
+
+    async fn open_request(
+        &self,
+        origin: Origin<'_>,
+        node_id: u64,
+        flags: u32,
+    ) -> Result<(u64, Pages), Errno> {
         let body = OpenRequest {
             flags: U32::new(flags),
             reserved: U32::ZERO,
@@ -624,6 +725,12 @@ impl Client {
             body: &body,
             payload: &[],
             data: &[],
+            overflow: Overflow::Fault,
+            changes: if truncates(flags) {
+                Changes::Node(node_id)
+            } else {
+                Changes::Nothing
+            },
         };
         self.call_on::<_, OpenResponse, _>(
             origin,
@@ -655,24 +762,40 @@ impl Client {
             umask: U32::new(file.umask),
             name_len: U32::new(length(file.name)?),
         };
-        self.call::<_, CreateResponse, _>(
-            origin,
-            file.parent,
-            &body,
-            file.name,
-            |body, _| {
-                Ok((
-                    Entry::of(&body.entry),
-                    body.handle.get(),
-                    Pages::of(body.flags.get()),
-                ))
+        // A create that truncates an existing file opens a node known only
+        // from the reply, and one that failed may have truncated it before.
+        let request = Outgoing {
+            node_id: file.parent,
+            open: OpenFlags::NONE,
+            body: &body,
+            payload: file.name,
+            data: &[],
+            overflow: Overflow::Fault,
+            changes: if truncates(file.flags) {
+                Changes::NodeNamedByReply(created_node)
+            } else {
+                Changes::Nothing
             },
-            |&(entry, handle, _)| Counted {
-                lookups: vec![entry.node_id],
-                handle: Some(handle),
-            },
-        )
-        .await
+        };
+        let ((entry, handle, pages), _) = self
+            .call_on::<_, CreateResponse, _>(
+                origin,
+                &request,
+                |body, _| {
+                    Ok((
+                        Entry::of(&body.entry),
+                        body.handle.get(),
+                        Pages::of(body.flags.get()),
+                    ))
+                },
+                |&(entry, handle, _)| Counted {
+                    lookups: vec![entry.node_id],
+                    handle: Some(handle),
+                },
+            )
+            .await?;
+        self.streams.opened(entry.node_id, handle, pages);
+        Ok((entry, handle, pages))
     }
 
     /// `data` comes back with what was received whatever the outcome: with the
@@ -680,6 +803,11 @@ impl Client {
     /// included, and with a waiter dropped undelivered, as a reader dropped by a
     /// runtime shutting down drops it. A read that received pieces before an
     /// errno reports the errno in [`Streamed::failed`], and the bytes stand.
+    ///
+    /// A read of a leased handle that starts where the last read of the handle
+    /// ended asks the server to go on past it, and the reads after it at the
+    /// position of that stream get their bytes from it. A read that the stream
+    /// closes on before any byte arrives goes out as a request of its own.
     ///
     /// # Errors
     ///
@@ -694,30 +822,66 @@ impl Client {
         mut data: Data,
     ) -> Result<(Data, Result<Streamed, Errno>), Interrupted> {
         data.begin();
+        let at = Placement {
+            node_id,
+            handle,
+            offset,
+        };
+        let len = u64::try_from(data.remaining()).unwrap_or(u64::MAX);
+        match self.streams.read(at, len) {
+            Read::Plain { ended } => {
+                drop(ended);
+                self.read_plain(origin, at, data).await
+            }
+            Read::Start => {
+                self.start_stream(origin, self.streams.returning(at), data)
+                    .await
+            }
+            Read::Take(stream) => {
+                self.take(origin, self.streams.returning(at), stream, data)
+                    .await
+            }
+        }
+    }
+
+    pub(super) async fn read_plain(
+        &self,
+        origin: Origin<'_>,
+        at: Placement,
+        data: Data,
+    ) -> Result<(Data, Result<Streamed, Errno>), Interrupted> {
+        let (data, answered) = self.read_request(origin, at, ReadMode::Plain, data).await?;
+        Ok((data, read_outcome(answered).map(ReadReply::streamed)))
+    }
+
+    /// One read at `at`, of as many bytes as `data` has room for.
+    pub(super) async fn read_request(
+        &self,
+        origin: Origin<'_>,
+        at: Placement,
+        mode: ReadMode,
+        data: Data,
+    ) -> Result<(Data, Result<Reply, Errno>), Interrupted> {
         let body = ReadRequest {
-            handle: U64::new(handle),
-            offset: U64::new(offset),
+            handle: U64::new(at.handle),
+            offset: U64::new(at.offset),
             size: U32::new(u32::try_from(data.remaining()).unwrap_or(u32::MAX)),
-            flags: U32::ZERO,
+            flags: U32::new(mode.flags()),
         };
         let request = Outgoing {
-            node_id,
+            node_id: at.node_id,
             open: OpenFlags::NONE,
             body: &body,
             payload: &[],
             data: &[],
+            overflow: mode.overflow(),
+            changes: Changes::Nothing,
         };
         // A read changes nothing on the server: it is sent again, and nothing
         // of its reply is kept.
-        let (data, answered) = self
-            .exchange(origin, Opcode::Read, &request, data, 0)
+        self.exchange(origin, Opcode::Read, &request, data, 0)
             .await
-            .or_hand_over(|_, _| Ok(Counted::default()))?;
-        let outcome = answered.and_then(|answered| match answered {
-            Reply::Answered(connection, answer) => streamed::<ReadResponse>(&connection, &answer),
-            Reply::Moot => Err(Errno::IO),
-        });
-        Ok((data, outcome))
+            .or_hand_over(|_, _| Ok(Counted::default()))
     }
 
     /// The data follows the request on the socket, written under the same writer
@@ -766,6 +930,12 @@ impl Client {
             body: &body,
             payload: &[],
             data,
+            overflow: Overflow::Fault,
+            changes: Changes::Bytes {
+                node_id: at.node_id,
+                offset: at.offset,
+                len: u64::try_from(data.len()).unwrap_or(u64::MAX),
+            },
         };
         let (Nothing, answered) = self
             .exchange(
@@ -801,6 +971,7 @@ impl Client {
         lock_owner: Option<u64>,
         flush: bool,
     ) -> Result<(), Errno> {
+        self.streams.released(node_id, handle);
         let body = release_request(handle, flags, lock_owner, flush);
         self.call_moot::<_, ReleaseResponse>(caller, node_id, &body, &[])
             .await
@@ -849,6 +1020,8 @@ impl Client {
             body: &body,
             payload: &[],
             data: &[],
+            overflow: Overflow::Fault,
+            changes: Changes::Nothing,
         };
         self.call_on::<_, RenewResponse, _>(
             Origin::detached(caller),
@@ -957,6 +1130,8 @@ impl Client {
             body: &body,
             payload: &[],
             data: &[],
+            overflow: Overflow::Fault,
+            changes: Changes::Nothing,
         };
         let exchanged = self
             .exchange(

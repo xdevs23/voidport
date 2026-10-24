@@ -42,7 +42,7 @@ fn install_subscribed(pool: &Arc<Pool>, connection: &Arc<Connection>) {
     assert_eq!(pool.lock().install(placed.place), Ok(Install::Installed));
 }
 
-async fn pool_at(path: &std::path::Path, first: Established) -> Arc<Pool> {
+pub(crate) async fn pool_at(path: &std::path::Path, first: Established) -> Arc<Pool> {
     let memory = Memory::host();
     let target = Target {
         endpoint: Endpoint::Unix {
@@ -72,7 +72,9 @@ pub(crate) fn endpoint_path(name: &str) -> PathBuf {
     path
 }
 
-async fn poll_once<F: Future>(future: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+pub(crate) async fn poll_once<F: Future>(
+    future: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
     let mut future = Some(future);
     std::future::poll_fn(|cx| {
         let polled = future.take().expect("polled once").poll(cx);

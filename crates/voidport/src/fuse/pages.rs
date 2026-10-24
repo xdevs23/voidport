@@ -46,7 +46,7 @@ use tokio::time::Instant;
 use voidport_fuse::{Errno, Notifier};
 use voidport_session::Window;
 
-use crate::client::{Caller, Client, Granted};
+use crate::client::{Caller, Changes, Client, EndedForChange, EndsStreams, Granted};
 use crate::guardian::{Event, Feed};
 use crate::subscribe::Recall;
 
@@ -228,6 +228,9 @@ pub enum DropError {
 pub struct PageCache {
     dropper: OnceLock<Arc<dyn Invalidate>>,
     feed: Arc<Feed>,
+    /// The bytes read ahead are part of what a drop removes, so the streams of
+    /// a node end before its pages are dropped.
+    streams: Arc<dyn EndsStreams>,
     /// The nodes, spread over one lock per processor, so that the reads of
     /// different nodes rarely take the same lock.
     shards: Box<[Mutex<Shard>]>,
@@ -268,8 +271,16 @@ pub struct Held<'a> {
     node_id: u64,
 }
 
+/// The fields drop in order: the streams that a read started during the lapse
+/// end before the reads may cache pages again.
 #[derive(Debug)]
 pub struct Lapse {
+    _ended: EndedForChange<Arc<dyn EndsStreams>>,
+    _lapsed: Lapsed,
+}
+
+#[derive(Debug)]
+struct Lapsed {
     pages: Arc<PageCache>,
 }
 
@@ -301,11 +312,12 @@ impl Default for Fills {
 const WHOLE: Span = 0..u64::MAX;
 
 impl PageCache {
-    pub fn new(feed: Arc<Feed>) -> Self {
+    pub(crate) fn new(feed: Arc<Feed>, streams: Arc<dyn EndsStreams>) -> Self {
         let shards = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         Self {
             dropper: OnceLock::new(),
             feed,
+            streams,
             shards: (0..shards).map(|_| Mutex::default()).collect(),
             changed: Notify::new(),
             page: rustix::param::page_size() as u64,
@@ -423,6 +435,7 @@ impl PageCache {
     }
 
     async fn try_drop_pages(&self, node_id: u64) -> Result<(), DropError> {
+        self.streams.end(Changes::Node(node_id));
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -513,7 +526,10 @@ impl PageCache {
             nodes.extend(shard.nodes.keys().copied());
         }
         let lapse = Lapse {
-            pages: Arc::clone(self),
+            _ended: EndedForChange::new(Arc::clone(&self.streams), Changes::Everything),
+            _lapsed: Lapsed {
+                pages: Arc::clone(self),
+            },
         };
         (lapse, nodes)
     }
@@ -603,7 +619,7 @@ impl Drop for Held<'_> {
     }
 }
 
-impl Drop for Lapse {
+impl Drop for Lapsed {
     /// Once no other lapse blocks them, the reads and writes of every node no
     /// recall covers go ahead, and may cache any page then.
     fn drop(&mut self) {

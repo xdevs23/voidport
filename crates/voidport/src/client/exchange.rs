@@ -19,8 +19,11 @@ use voidport_session::settling::{
 use voidport_session::table::Ticket;
 use zerocopy::byteorder::little_endian::U64;
 
-use super::connection::{Answer, Connection, Data, Destination, Unsent, kept_answer};
+use super::connection::{
+    Answer, Connection, Data, Destination, Overflow, Tail, Unsent, kept_answer,
+};
 use super::pool::{Checkout, Counted, Placed, Pool};
+use super::streams::EndedForChange;
 use super::{Caller, Client, Interrupt, Origin, Outgoing, unencodable};
 
 /// The caller of a request left on an interrupt, before the answer came.
@@ -106,21 +109,21 @@ impl<D> Late<D> {
 }
 
 /// The interrupt of a request that an interrupt can cut short.
-struct Cutoff(Option<(Interrupt, Ending)>);
+pub(super) struct Cutoff(Option<(Interrupt, Ending)>);
 
 impl Cutoff {
-    fn of(interrupt: &Interrupt, opcode: Opcode, open: OpenFlags) -> Self {
+    pub(super) fn of(interrupt: &Interrupt, opcode: Opcode, open: OpenFlags) -> Self {
         match voidport_session::interrupt::of(opcode, open) {
             InterruptClass::NeverCutShort => Self(None),
             InterruptClass::CutShort(ending) => Self(Some((interrupt.clone(), ending))),
         }
     }
 
-    fn ending(&self) -> Option<Ending> {
+    pub(super) fn ending(&self) -> Option<Ending> {
         self.0.as_ref().map(|&(_, ending)| ending)
     }
 
-    fn raised(&self) -> bool {
+    pub(super) fn raised(&self) -> bool {
         self.0
             .as_ref()
             .is_some_and(|(interrupt, _)| interrupt.raised())
@@ -136,7 +139,7 @@ impl Cutoff {
     /// Polls `attempt` first, so a request is on its way, or queued for the
     /// writer of its connection, before an interrupt raised already ends the
     /// wait. `Err` returns the attempt once the interrupt came first.
-    async fn race<F: Future + Unpin>(&mut self, mut attempt: F) -> Result<F::Output, F> {
+    pub(super) async fn race<F: Future + Unpin>(&mut self, mut attempt: F) -> Result<F::Output, F> {
         tokio::select! {
             biased;
             done = &mut attempt => Ok(done),
@@ -174,6 +177,7 @@ struct Attempt {
     pool: Arc<Pool>,
     connection: Checkout,
     opcode: Opcode,
+    overflow: Overflow,
     kept: usize,
 }
 
@@ -189,17 +193,28 @@ impl Attempt {
             pool,
             connection,
             opcode,
+            overflow,
             kept,
         } = self;
         let request_id = ticket.request_id();
         let (mut destination, outcome) = connection
-            .send_request(ticket, &frame, data, destination)
+            .send_request(ticket, &frame, data, destination, overflow)
             .await
             .answer()
             .await;
         let decision = match outcome {
             Ok(answer) => {
-                let reply = Reply::Answered(connection.give_back(), answer);
+                // The connection of a stream goes back once the reply of the
+                // stream ended.
+                let connection = match &answer.tail {
+                    Tail::Parked(stream) => {
+                        let shared = Arc::clone(connection.connection());
+                        stream.release_with(Box::new(connection));
+                        shared
+                    }
+                    Tail::Nothing | Tail::Closed(_) => connection.give_back(),
+                };
+                let reply = Reply::Answered(connection, answer);
                 return (destination, AttemptOutcome::Finished(Ok(reply)));
             }
             Err(decision) => decision,
@@ -249,7 +264,28 @@ impl Client {
     /// cancel of it follows it on the connection it uses, and
     /// [`voidport_session::interrupt::of`] sets whether the caller waits for the
     /// answer.
+    ///
+    /// The streams that the request changes end before it is sent and again
+    /// once it is done ([`EndedForChange`]).
     pub(super) async fn exchange<Q: RequestBody, D: Destination + 'static>(
+        &self,
+        origin: Origin<'_>,
+        opcode: Opcode,
+        request: &Outgoing<'_, Q>,
+        destination: D,
+        kept: usize,
+    ) -> Exchanged<D> {
+        let mut ended = EndedForChange::new(&self.streams, request.changes);
+        let exchanged = self
+            .attempts(origin, opcode, request, destination, kept)
+            .await;
+        if let Exchanged::Finished(_, Ok(Reply::Answered(_, answer))) = &exchanged {
+            ended.answered(&answer.frame);
+        }
+        exchanged
+    }
+
+    async fn attempts<Q: RequestBody, D: Destination + 'static>(
         &self,
         origin: Origin<'_>,
         opcode: Opcode,
@@ -263,6 +299,8 @@ impl Client {
             body,
             payload,
             data,
+            overflow,
+            changes: _,
         } = *request;
         let mut cutoff = Cutoff::of(origin.interrupt, opcode, open);
         loop {
@@ -309,6 +347,7 @@ impl Client {
                 pool: Arc::clone(&pool),
                 connection,
                 opcode,
+                overflow,
                 kept,
             };
             let (returned, outcome) = if cutoff.ending() == Some(Ending::AnswerNow) {

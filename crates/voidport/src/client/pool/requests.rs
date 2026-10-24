@@ -46,7 +46,7 @@ impl Pool {
             Err(Uncarried::Ended) => return Fate::Ended,
             Err(Uncarried::Unsent(_)) => return Fate::Unsettled(Unsettled::Unanswerable),
         };
-        let fate = match outcome_answer(&answer.frame, answer.closing) {
+        let fate = match outcome_answer(&answer.frame, answer.closing()) {
             Ok(outcome) => read_outcome(outcome, reply),
             Err(fault) => {
                 connection.poison(fault);

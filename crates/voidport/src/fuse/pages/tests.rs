@@ -51,6 +51,14 @@ impl Dropper {
     }
 }
 
+/// The page cache of these tests runs without a client.
+#[derive(Debug)]
+struct NoStreams;
+
+impl EndsStreams for NoStreams {
+    fn end(&self, _changes: Changes) {}
+}
+
 fn unattached() -> (Arc<PageCache>, OwnedFd) {
     let Unstarted {
         feed,
@@ -58,7 +66,7 @@ fn unattached() -> (Arc<PageCache>, OwnedFd) {
         theirs,
     } = Unstarted::new().expect("a feed");
     writer.start(&Handle::current());
-    (Arc::new(PageCache::new(feed)), theirs)
+    (Arc::new(PageCache::new(feed, Arc::new(NoStreams))), theirs)
 }
 
 fn pages(dropper: Dropper) -> (Arc<PageCache>, Arc<Dropper>, OwnedFd) {
