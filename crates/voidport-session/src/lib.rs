@@ -33,6 +33,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod ahead;
 pub mod backoff;
 pub mod cache;
 pub mod cleanup;
