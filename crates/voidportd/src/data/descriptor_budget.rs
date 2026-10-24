@@ -22,6 +22,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use rustix::io::Errno;
+use tokio::sync::Notify;
 
 use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::host::open::pin_relative;
@@ -205,6 +206,7 @@ impl Drop for NodePin {
 pub struct DescriptorBudget {
     budget: usize,
     ledger: Mutex<Ledger>,
+    room: Notify,
 }
 
 #[derive(Debug, Default)]
@@ -226,6 +228,16 @@ impl Ledger {
     fn next(&mut self) -> u64 {
         self.tick += 1;
         self.tick
+    }
+
+    fn full(&self, budget: usize) -> bool {
+        self.resident + self.leased >= budget
+    }
+
+    /// Whether [`DescriptorBudget::lease_slot`] makes a slot, or finds an idle
+    /// lease to ask back for one.
+    fn has_room(&self, budget: usize) -> bool {
+        !self.full(budget) || !self.order.is_empty() || !self.idle.is_empty()
     }
 
     /// Where leases fill the budget, the last cached descriptor remains and the
@@ -272,6 +284,14 @@ pub trait LeaseHolder: Send + Sync + std::fmt::Debug {
     fn give_back(self: Arc<Self>);
 }
 
+/// Gives back the lease that a full budget asked for. The caller holds no lock
+/// of its own here, since giving a lease back locks the cache of that lease.
+pub fn give_back(asked: Option<Arc<dyn LeaseHolder>>) {
+    if let Some(holder) = asked {
+        holder.give_back();
+    }
+}
+
 #[derive(Debug)]
 pub struct LeaseSlot {
     budget: Arc<DescriptorBudget>,
@@ -289,6 +309,7 @@ impl LeaseSlot {
         let tick = ledger.next();
         ledger.idle.insert(tick, Weak::clone(&self.holder));
         *idle = Some(tick);
+        self.budget.room.notify_waiters();
     }
 
     pub fn busy(&self) {
@@ -317,6 +338,7 @@ impl Drop for LeaseSlot {
             ledger.idle.remove(&tick);
         }
         ledger.leased -= 1;
+        self.budget.room.notify_waiters();
     }
 }
 
@@ -357,6 +379,7 @@ impl DescriptorBudget {
         Arc::new(Self {
             budget,
             ledger: Mutex::new(Ledger::default()),
+            room: Notify::new(),
         })
     }
 
@@ -427,9 +450,7 @@ impl DescriptorBudget {
         // Outside the ledger lock: closing a descriptor is a host syscall, and
         // giving a lease back takes the lock of its holder.
         drop(evicted);
-        if let Some(holder) = asked {
-            holder.give_back();
-        }
+        give_back(asked);
     }
 
     /// A full budget makes room by evicting its least recently used node slot.
@@ -443,7 +464,7 @@ impl DescriptorBudget {
     ) -> Result<LeaseSlot, Option<Arc<dyn LeaseHolder>>> {
         let evicted = {
             let mut ledger = self.ledger();
-            let evicted = if ledger.resident + ledger.leased >= self.budget {
+            let evicted = if ledger.full(self.budget) {
                 ledger.evict_pin().ok_or_else(|| ledger.oldest_idle())?
             } else {
                 None
@@ -457,6 +478,19 @@ impl DescriptorBudget {
             holder,
             idle: Mutex::new(None),
         })
+    }
+
+    /// Whether [`Self::lease_slot`] makes a slot, or finds an idle lease to ask
+    /// back for one.
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        self.ledger().has_room(self.budget)
+    }
+
+    /// Signalled when a lease gives its slot back or becomes idle.
+    #[must_use]
+    pub fn room(&self) -> &Notify {
+        &self.room
     }
 
     fn touch(&self, pin: &Arc<NodePin>) {
@@ -506,6 +540,7 @@ fn backing_at(namespace: &Namespace, path: &NamespacePath) -> Option<HostBacking
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::pending;
     use crate::host::{FileKind, Grafts};
     use crate::rules::{
         HostTarget, Name, Ownership, OwnershipMode, RuleSpec, RuleTable, ServerIdentity, ShareMode,
@@ -695,6 +730,27 @@ mod tests {
 
         drop((first_slot, second_slot));
         assert!(budget.lease_slot(weak(&holder())).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_full_budget_has_room_once_a_lease_goes_idle_or_gives_its_slot_back() {
+        let budget = DescriptorBudget::new(1);
+        let leased = holder();
+        let slot = budget.lease_slot(weak(&leased)).expect("room");
+        assert!(!budget.has_room(), "the only lease is busy");
+
+        let mut room = Box::pin(budget.room().notified());
+        slot.idle();
+        room.as_mut().await;
+        assert!(budget.has_room(), "the idle lease can be asked back");
+
+        slot.busy();
+        assert!(!budget.has_room(), "the lease is busy again");
+        let mut room = Box::pin(budget.room().notified());
+        assert!(pending(&mut room).await);
+        drop(slot);
+        room.await;
+        assert!(budget.has_room(), "the slot was given back");
     }
 
     /// After eviction, a file replaced at the same path must not be served

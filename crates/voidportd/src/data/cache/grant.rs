@@ -1,10 +1,14 @@
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use tokio::sync::Notify;
 
+use super::fill::FillLease;
 use super::lease::{Lease, Pages, Then};
-use super::{FileCache, State};
-use crate::host::{Io, Transfer};
+use super::{FileCache, Locked, State};
+use crate::data::descriptor_budget::give_back;
+use crate::data::recall::Delivery;
+use crate::host::{Description, Io, Transfer};
 
 #[derive(Debug)]
 pub struct Grant {
@@ -18,15 +22,35 @@ pub struct Grant {
 pub struct Postponed {
     cache: Arc<FileCache>,
     until: Until,
-    /// Whether the request is an open that waits to read or write the file in
-    /// a way the description of the session does not.
-    widening: bool,
+    counted: Counted,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Until {
     Settled,
-    Usable { through: Pages },
+    Usable {
+        through: Pages,
+    },
+    /// No open waits to read or write the file in a way the description of
+    /// the session does not.
+    Widened,
+    /// The lease is taken, or [`Lease::Wanted`] ends otherwise.
+    Leased,
+    /// The guest renews its window, or can no longer be recalled.
+    Renewed,
+    /// The descriptor budget has room for the lease.
+    Freed,
+}
+
+/// What a waiting request counts in the state of the cache.
+#[derive(Clone, Copy, Debug)]
+enum Counted {
+    Nothing,
+    /// An open that waits to read or write the file in a way the description
+    /// of the session does not.
+    Widening,
+    /// A read that waits for [`Lease::Wanted`] to end.
+    Fill,
 }
 
 #[derive(Debug)]
@@ -63,7 +87,7 @@ impl FileCache {
         Unserved::Postponed(Postponed {
             cache: Arc::clone(self),
             until,
-            widening: false,
+            counted: Counted::Nothing,
         })
     }
 
@@ -72,7 +96,17 @@ impl FileCache {
         Unserved::Postponed(Postponed {
             cache: Arc::clone(self),
             until: Until::Settled,
-            widening: true,
+            counted: Counted::Widening,
+        })
+    }
+
+    /// [`Lease::Wanted`] ends once no read waits for it.
+    pub(super) fn waiting_for_lease(self: &Arc<Self>, state: &mut State) -> Unserved {
+        state.fills += 1;
+        Unserved::Postponed(Postponed {
+            cache: Arc::clone(self),
+            until: Until::Leased,
+            counted: Counted::Fill,
         })
     }
 }
@@ -110,21 +144,44 @@ impl Grant {
     }
 
     pub fn io(&self) -> Result<Io, Unserved> {
+        let (_, description) = self.usable()?;
+        Ok(Io::measured(description, self.transfer))
+    }
+
+    /// [`Self::io`] for a read that fills the page cache of the guest. Through
+    /// an uncached handle, the read gets the lease first.
+    pub fn filling(&self) -> Result<Io, Unserved> {
+        let (mut state, description) = self.usable()?;
+        if self.pages == Pages::Uncached {
+            match self.cache.lease_for_fill(&mut state, &description) {
+                FillLease::Go => {}
+                FillLease::Waits(postponed, asked) => {
+                    drop(state);
+                    give_back(asked);
+                    return Err(postponed);
+                }
+                FillLease::Never => return Err(Errno::IO.into()),
+            }
+        }
+        Ok(Io::measured(description, self.transfer))
+    }
+
+    /// The state, locked once the lease lets a request through this grant read
+    /// or write the file, and the description the request uses.
+    fn usable(&self) -> Result<(Locked<'_>, Arc<Description>), Unserved> {
         let reopened = self.cache.locked().reopens();
         if let Some(access) = reopened {
             self.cache.make_way(access.kind())?;
         }
         let mut state = self.cache.locked();
         state.resume()?;
-        match &state.lease {
-            Lease::Waiting { .. } => Err(self.cache.postponed(Until::Usable {
+        if let Lease::Waiting { .. } = state.lease {
+            return Err(self.cache.postponed(Until::Usable {
                 through: self.pages,
-            })),
-            lease => {
-                let description = lease.description().ok_or(Errno::BADF)?;
-                Ok(Io::measured(Arc::clone(description), self.transfer))
-            }
+            }));
         }
+        let description = Arc::clone(state.lease.description().ok_or(Errno::BADF)?);
+        Ok((state, description))
     }
 }
 
@@ -149,7 +206,7 @@ impl Drop for Grant {
                     }
                     cache.changed.notify_waiters();
                 }
-                Lease::Open(_) | Lease::Closed => {}
+                Lease::Open(_) | Lease::Wanted { .. } | Lease::Closed => {}
             }
         }
         state.close_if_unused();
@@ -167,37 +224,65 @@ impl Postponed {
     /// it.
     pub async fn ended(&self) -> Result<(), Errno> {
         loop {
-            let changed = self.cache.changed.notified();
+            let changed = self.changes().notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            {
-                let state = self.cache.locked();
-                match (self.until, &state.lease) {
-                    (Until::Settled, Lease::Recalling { .. }) => {}
-                    (Until::Usable { .. }, Lease::Waiting { .. }) if state.cached == 0 => {
-                        return Ok(());
-                    }
-                    (Until::Usable { through }, Lease::Waiting { watch: None, .. })
-                        if through != Pages::Uncached =>
-                    {
-                        return Err(Errno::IO);
-                    }
-                    (Until::Usable { .. }, Lease::Waiting { .. }) => {}
-                    _ => return Ok(()),
-                }
+            if let Some(ended) = self.ended_now() {
+                return ended;
             }
             changed.await;
         }
+    }
+
+    fn changes(&self) -> &Notify {
+        match self.until {
+            Until::Settled | Until::Usable { .. } | Until::Widened | Until::Leased => {
+                &self.cache.changed
+            }
+            Until::Renewed => self.cache.recalls.delivery_changes(),
+            Until::Freed => self.cache.leases.room(),
+        }
+    }
+
+    /// `None` while the request waits.
+    fn ended_now(&self) -> Option<Result<(), Errno>> {
+        let state = self.cache.locked();
+        let waits = match (self.until, &state.lease) {
+            (Until::Settled, lease) => matches!(lease, Lease::Recalling { .. }),
+            (Until::Usable { through }, Lease::Waiting { watch, .. }) if state.cached > 0 => {
+                if watch.is_none() && through != Pages::Uncached {
+                    return Some(Err(Errno::IO));
+                }
+                true
+            }
+            (Until::Usable { .. }, _) => false,
+            (Until::Widened, _) => state.widening > 0,
+            (Until::Leased, lease) => matches!(lease, Lease::Wanted { .. }),
+            (Until::Renewed, _) => self.cache.recalls.delivery() == Delivery::Pending,
+            (Until::Freed, _) => !self.cache.leases.has_room(),
+        };
+        (!waits).then_some(Ok(()))
     }
 }
 
 impl Drop for Postponed {
     fn drop(&mut self) {
-        if !self.widening {
-            return;
+        match self.counted {
+            Counted::Nothing => {}
+            Counted::Widening => {
+                let mut state = self.cache.locked();
+                state.widening -= 1;
+                self.cache.retake(&mut state);
+                drop(state);
+                self.cache.changed.notify_waiters();
+            }
+            Counted::Fill => {
+                let mut state = self.cache.locked();
+                state.fills -= 1;
+                if state.fills == 0 {
+                    state.lease.unwant();
+                }
+            }
         }
-        let mut state = self.cache.locked();
-        state.widening -= 1;
-        self.cache.retake(&mut state);
     }
 }

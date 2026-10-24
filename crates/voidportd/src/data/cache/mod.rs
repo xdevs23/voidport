@@ -17,13 +17,18 @@
 //!
 //! After a break, every request of the session that reads or writes the file
 //! waits in the server until the lease is gained again, those of its uncached
-//! handles included, since a private mapping of an uncached handle reads into
-//! the page cache the cached handles share (`fuse_file_mmap`), and its read
-//! cannot be told from another. An open meanwhile caches no pages, so that its
-//! handle never extends the wait: the opener the handles wait for may itself
-//! wait for a request of that handle. A file whose changes cannot be watched
-//! delays nothing: the waiting requests fail with `EIO` instead.
+//! handles included, since a mapping of an uncached handle reads into the page
+//! cache shared by the cached handles (`fuse_file_mmap`), and a guest may send
+//! those reads as any other. An open meanwhile does not cache pages, so its
+//! handle never extends the wait: the opener waited for by the handles may
+//! itself wait for a request of that handle. A file whose changes cannot be
+//! watched delays nothing: the waiting requests fail with `EIO` instead.
+//!
+//! A read that fills the page cache of the guest through an uncached handle
+//! first gets the lease ([`Grant::filling`]), so no page of the file is cached
+//! without one.
 
+mod fill;
 mod grant;
 mod lease;
 mod recall;
@@ -44,10 +49,10 @@ pub use grant::{Grant, Postponed, Unserved};
 pub use lease::Pages;
 use lease::{Kept, Lease, Then};
 
-use crate::data::descriptor_budget::LeaseHolder;
+use crate::data::descriptor_budget::{LeaseHolder, give_back};
 use crate::data::leases::{LeaseFile, Leases};
 use crate::data::locks::FileLocks;
-use crate::data::recall::Recalls;
+use crate::data::recall::{Delivery, Recalls};
 use crate::host::attr::NodeIdentity;
 use crate::host::lease::Kind;
 use crate::host::{Description, Transfer};
@@ -74,6 +79,8 @@ struct State {
     /// How many opens wait to read or write the file in a way the description of
     /// the session does not.
     widening: usize,
+    /// How many reads wait for [`Lease::Wanted`] to end.
+    fills: usize,
     pin: Option<Arc<OwnedFd>>,
 }
 
@@ -212,7 +219,7 @@ impl FileCache {
             let opened = self
                 .opened(&mut state, pinned, flags, locks, created)
                 .and_then(|()| {
-                    if self.recalls.reachable() {
+                    if self.recalls.delivery() == Delivery::Possible {
                         asked = self.lease(&mut state);
                     }
                     self.truncate(&state, flags)
@@ -222,10 +229,7 @@ impl FileCache {
             }
             opened.map(|()| self.grant(&mut state, transfer))
         };
-        // Outside the lock: giving a lease back locks its cache.
-        if let Some(holder) = asked {
-            holder.give_back();
-        }
+        give_back(asked);
         opened
     }
 
@@ -315,6 +319,18 @@ impl FileCache {
                 *kept = Kept::Open(Arc::clone(&description));
                 Ok(Some(description))
             }
+            Lease::Wanted { description, .. } => {
+                let held = Access::of(description.access());
+                if held.covers(wanted) {
+                    return Ok(Some(Arc::clone(description)));
+                }
+                // The reads that wait for the lease get it on the new
+                // description.
+                let description = open_for(pinned, held.and(wanted))?;
+                state.lease = Lease::Open(Arc::clone(&description));
+                self.changed.notify_waiters();
+                Ok(Some(description))
+            }
             // A lease is placed on a description that supports the open: the
             // caller recalled one that does not.
             lease => Ok(lease.description().cloned()),
@@ -322,34 +338,22 @@ impl FileCache {
     }
 
     /// Returns the lease that a full budget asks back for the slot. The caller
-    /// gives it back outside the lock ([`LeaseHolder::give_back`]).
+    /// gives it back outside the lock ([`give_back`]).
     fn lease(self: &Arc<Self>, state: &mut State) -> Option<Arc<dyn LeaseHolder>> {
-        if !matches!(state.lease, Lease::Open(_)) {
+        let Lease::Open(description) = &state.lease else {
             self.retake(state);
             return None;
-        }
-        let Lease::Open(description) = std::mem::take(&mut state.lease) else {
-            return None;
         };
-        match self.leases.slot(self) {
-            Ok(slot) => {
-                let file = LeaseFile::new(&self.leases, description, slot, self);
-                state.lease = if self.leases.take(file.fd(), file.kind()).is_ok() {
-                    state.epoch += 1;
-                    Lease::Held {
-                        file,
-                        covered: false,
-                    }
-                } else {
-                    Lease::Open(file.into_parts().0)
-                };
-                None
-            }
-            Err(holder) => {
-                state.lease = Lease::Open(description);
-                holder
-            }
+        let description = Arc::clone(description);
+        let slot = match self.leases.slot(self) {
+            Ok(slot) => slot,
+            Err(asked) => return asked,
+        };
+        let file = LeaseFile::new(&self.leases, description, slot, self);
+        if self.leases.take(file.fd(), file.kind()).is_ok() {
+            state.lease_taken(file);
         }
+        None
     }
 
     fn make_way(&self, kind: Kind) -> Result<(), Unserved> {
@@ -480,8 +484,21 @@ impl State {
             return;
         }
         self.pin = None;
-        if matches!(self.lease, Lease::Open(_) | Lease::Waiting { .. }) {
+        if matches!(
+            self.lease,
+            Lease::Open(_) | Lease::Waiting { .. } | Lease::Wanted { .. }
+        ) {
             self.lease = Lease::Closed;
         }
+    }
+
+    /// Before the lease, the guest dropped the pages of the file, or did not
+    /// cache any.
+    fn lease_taken(&mut self, file: LeaseFile) {
+        self.epoch += 1;
+        self.lease = Lease::Held {
+            file,
+            covered: false,
+        };
     }
 }

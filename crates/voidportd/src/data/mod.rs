@@ -26,3 +26,13 @@ pub use server::{DataPlane, Identity};
 pub use session::{Peer, Session};
 pub use sessions::Sessions;
 pub use subscribe::{NotificationQueue, Subscribers};
+
+/// Whether `future` still waits after it was polled once.
+#[cfg(test)]
+pub(crate) async fn pending(future: &mut (impl Future + Unpin)) -> bool {
+    tokio::select! {
+        biased;
+        _ = future => false,
+        () = std::future::ready(()) => true,
+    }
+}
