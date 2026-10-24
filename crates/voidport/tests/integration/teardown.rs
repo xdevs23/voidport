@@ -25,6 +25,7 @@ use voidport::guardian::Launch;
 use voidport::mount::{Mount, MountError, MountOptions};
 use voidport::url::MountUrl;
 use voidport_proto::opcode::Opcode;
+use voidport_session::Window;
 use voidport_spawn::{Program, SpawnError, Stream};
 use voidport_test_support::{ReadinessSocket, Startup, test_name, until};
 
@@ -82,6 +83,10 @@ impl Foreground {
     /// without a teardown, or is ignored where the test was started with
     /// `SIGINT` ignored.
     fn start(ground: &Ground, label: &str, extra: &[&str]) -> Option<Self> {
+        Self::start_at(ground, &ground.server.url("work", ""), label, extra)
+    }
+
+    fn start_at(ground: &Ground, url: &str, label: &str, extra: &[&str]) -> Option<Self> {
         let mountpoint = ground.directory.directory(&format!("mnt-{label}"));
         let log = ground.directory.join(&format!("mnt-{label}.log"));
         let log_file = fs::File::create(&log).expect("a writable log file");
@@ -89,7 +94,7 @@ impl Foreground {
             ReadinessSocket::bind(ground.directory.join(&format!("mnt-{label}.notify")));
         let child = fuse_client()
             .env("NOTIFY_SOCKET", readiness.path())
-            .args(["mount", &ground.server.url("work", "")])
+            .args(["mount", url])
             .arg(&mountpoint)
             .arg("--reconnect-stall")
             .arg(STALL.as_secs_f64().to_string())
@@ -287,6 +292,38 @@ fn a_signalled_mount_unmounts_itself() {
             );
         }
     }
+}
+
+#[test]
+fn a_signalled_mount_ends_a_renewal_in_flight_without_a_warning() {
+    preflight();
+    assert!(
+        voidportd::host::lease::break_time()
+            .ok()
+            .and_then(Window::of)
+            .is_some(),
+        "the server grants the mount a window that it renews"
+    );
+    let ground = Ground::start("signal-renewing");
+    let relay = Relay::start(&ground.socket());
+    let Some(mut guest) = Foreground::start_at(&ground, &relay.url("work", ""), "renewing", &[])
+    else {
+        panic!("the mount never came up");
+    };
+    // The first renewal was answered before the mount served. The next one is
+    // sent a quarter of the lease break time of the host later.
+    let renewing = relay.arm(Opcode::Renew, Cut::HoldRequest(Latch::default()));
+    renewing.recv().expect("the mount renews its window");
+    let (clean, _) = guest.signal(Signal::TERM);
+    let said = guest.said();
+    assert!(
+        clean,
+        "a signalled mount should exit cleanly, and it said:\n{said}"
+    );
+    assert!(
+        !said.contains("WARN"),
+        "the teardown reported the renewal it ended as failed:\n{said}"
+    );
 }
 
 #[test]
