@@ -1349,6 +1349,34 @@ mod tests {
         }
     }
 
+    /// After a forget, the server answers the next lookup of the same host
+    /// inode with a new node id and generation, but with the same `ino`.
+    #[test]
+    fn a_new_node_id_after_a_forget_keeps_the_presented_inode_number() {
+        let present = Presentation {
+            attr_ttl: Duration::ZERO,
+            entry_ttl: Duration::ZERO,
+            privileged: Privileged::Present,
+        };
+        let attr = voidport_proto::attr::Attr {
+            ino: zerocopy::byteorder::little_endian::U64::new(4242),
+            ..Default::default()
+        };
+        let before = present.entry(&crate::client::Entry {
+            node_id: 9,
+            generation: 1,
+            attr,
+        });
+        let after = present.entry(&crate::client::Entry {
+            node_id: 10,
+            generation: 2,
+            attr,
+        });
+        assert_ne!(before.node, after.node);
+        assert_eq!(before.attributes.ino, 4242);
+        assert_eq!(after.attributes.ino, before.attributes.ino);
+    }
+
     #[test]
     fn the_terminal_ioctls_are_told_apart_from_the_others() {
         // The rest of the terminal family gets the same error. `FICLONE` (type

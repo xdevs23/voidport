@@ -4,7 +4,7 @@ use voidport_test_client as support;
 
 use std::fs;
 use std::io::{IsTerminal as _, Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirEntryExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::time::Duration;
 
@@ -545,6 +545,52 @@ fn a_hard_link_of_a_symlink_names_the_symlink_itself() {
         rustix::io::Errno::ROFS
     );
     assert!(fs::symlink_metadata(fixture.host("tree/escaped")).is_err());
+}
+
+/// The server answers a lookup that follows a forget with a new node id, so the
+/// second name is looked up only after the kernel has given the node back.
+#[test]
+fn two_names_of_one_inode_show_one_number_across_a_forget() {
+    support::preflight();
+    let fixture = Fixture::start("link-forget");
+    let guest = fixture.mount("link-forget", "plain", "/tree");
+    fs::hard_link(guest.path("data.bin"), guest.path("data-again")).expect("linkable");
+    let first = fs::symlink_metadata(guest.path("data.bin")).expect("stat");
+    let looked_up = session_nodes(&fixture);
+
+    support::drop_dentry_cache();
+    assert!(
+        eventually(PATIENCE, || session_nodes(&fixture) < looked_up),
+        "the kernel gave back none of the {looked_up} nodes"
+    );
+    let second = fs::symlink_metadata(guest.path("data-again")).expect("stat");
+    assert_eq!(first.ino(), second.ino(), "one inode, two names");
+}
+
+#[test]
+fn a_listing_shows_the_inode_number_a_stat_shows() {
+    support::preflight();
+    let fixture = Fixture::start("link-listing");
+    let guest = fixture.mount("link-listing", "plain", "/tree");
+    fs::hard_link(guest.path("data.bin"), guest.path("data-again")).expect("linkable");
+
+    let listed: Vec<(String, u64)> = fs::read_dir(guest.root())
+        .expect("listable")
+        .map(|entry| {
+            let entry = entry.expect("a readable entry");
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.ino(),
+            )
+        })
+        .filter(|(name, _)| name == "data.bin" || name == "data-again")
+        .collect();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    for (name, ino) in &listed {
+        let stat = fs::symlink_metadata(guest.path(name)).expect("stat");
+        assert_eq!(*ino, stat.ino(), "{name}");
+    }
+    assert_eq!(listed[0].1, listed[1].1, "one inode, two names");
 }
 
 /// A host-backed mount root reports its backing filesystem. A mount whose root
