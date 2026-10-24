@@ -95,6 +95,13 @@ wire_struct! {
 
 wire_body!(response ReleaseResponse => Opcode::Release);
 
+pub mod read_flags {
+    /// The server may continue past `size` with the bytes that follow, until
+    /// the end of the file, a `Cancel` of the request, or a reason of its own
+    /// to stop. A reply longer than `size` is therefore valid.
+    pub const AHEAD: u32 = 1 << 0;
+}
+
 wire_struct! {
     pub struct ReadRequest {
         pub handle: U64,
