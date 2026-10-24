@@ -32,11 +32,11 @@ impl Privileged {
     }
 }
 
-/// `st_ino` is the `ino` of the wire, never the node id: the server mints a new
-/// node id for an inode the kernel has forgotten and looks up again, so two
-/// names of one inode would show two numbers across such an eviction.
+/// `st_ino` is the `ino` sent by the server. A node id changes when the kernel
+/// forgets an inode and looks it up again, so the names of one inode could show
+/// different numbers.
 #[must_use]
-pub fn node_attr(attr: &Attr, privileged: Privileged) -> Attributes {
+pub fn present_attributes(attr: &Attr, privileged: Privileged) -> Attributes {
     Attributes {
         ino: attr.ino.get(),
         size: attr.size.get(),
@@ -126,16 +126,16 @@ mod tests {
     #[test]
     fn a_mount_that_opts_out_shows_no_privileged_bits() {
         assert_eq!(
-            node_attr(&attr(0o106_755), Privileged::Present).permissions,
+            present_attributes(&attr(0o106_755), Privileged::Present).permissions,
             Permissions::from_mode(0o6755)
         );
         assert_eq!(
-            node_attr(&attr(0o106_755), Privileged::Masked).permissions,
+            present_attributes(&attr(0o106_755), Privileged::Masked).permissions,
             Permissions::from_mode(0o0755),
             "stronger than nosuid: the bits are not shown at all"
         );
         assert_eq!(
-            node_attr(&attr(0o101_777), Privileged::Masked).permissions,
+            present_attributes(&attr(0o101_777), Privileged::Masked).permissions,
             Permissions::from_mode(0o1777)
         );
         assert!(Privileged::of(true).is_masked());
@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn the_presented_inode_is_the_wire_ino() {
-        let presented = node_attr(&attr(0o100_644), Privileged::Present);
+        let presented = present_attributes(&attr(0o100_644), Privileged::Present);
         assert_eq!(presented.ino, 4242);
         assert_eq!(presented.kind, FileType::RegularFile);
         assert_eq!(presented.permissions, Permissions::from_mode(0o644));

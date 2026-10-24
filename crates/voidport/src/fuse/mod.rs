@@ -37,7 +37,6 @@ use voidport_fuse::{
     ReplyLock, ReplyOpen, ReplyPoll, ReplyStatfs, ReplyWrite, ReplyXattr, Request, Setattr, Setlk,
     Setxattr, Statfs, Symlink, Write, XattrFlags,
 };
-use voidport_proto::attr::Attr;
 use voidport_proto::ops::dir::rename_flags;
 use voidport_proto::ops::file::ReadInto;
 use voidport_proto::ops::xattr::setxattr_flags;
@@ -48,7 +47,7 @@ use crate::client::{
     AttrChange, Caller, Client, Data, EndsStreams, Interrupt, Lock, LockKind, NewFile, Origin,
     Pages, Placement, Streamed,
 };
-use crate::fuse::attr::{Privileged, node_attr, time_change, timespec};
+use crate::fuse::attr::{Privileged, present_attributes, time_change, timespec};
 use crate::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
 use crate::fuse::inflight::Delivery;
 use crate::fuse::pages::PageCache;
@@ -130,7 +129,7 @@ impl Presentation {
         self.entry_of(
             entry.node_id,
             entry.generation,
-            node_attr(&entry.attr, self.privileged),
+            present_attributes(&entry.attr, self.privileged),
         )
     }
 
@@ -142,10 +141,6 @@ impl Presentation {
             entry_valid: self.entry_ttl,
             attr_valid: self.attr_ttl,
         }
-    }
-
-    fn attributes(self, attr: &Attr) -> Attributes {
-        node_attr(attr, self.privileged)
     }
 }
 
@@ -344,7 +339,10 @@ impl VoidportFs {
                 interrupt: &interrupt,
             };
             match client.getattr(origin, getattr.node, getattr.handle).await {
-                Ok(attr) => reply.attr(&present.attributes(&attr), present.attr_ttl),
+                Ok(attr) => reply.attr(
+                    &present_attributes(&attr, present.privileged),
+                    present.attr_ttl,
+                ),
                 Err(error) => reply.error(error),
             }
         });
@@ -380,7 +378,10 @@ impl VoidportFs {
                 Err(error) => return reply.error(error),
             };
             match client.setattr(origin, node, change).await {
-                Ok(attr) => reply.attr(&present.attributes(&attr), present.attr_ttl),
+                Ok(attr) => reply.attr(
+                    &present_attributes(&attr, present.privileged),
+                    present.attr_ttl,
+                ),
                 Err(error) => reply.error(error),
             }
         });
