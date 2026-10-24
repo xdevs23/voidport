@@ -9,9 +9,9 @@ use voidport_proto::ops::dir::{
 };
 use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, FileLock, FlushRequest, FlushResponse, FsyncRequest,
-    FsyncResponse, GetlkRequest, GetlkResponse, OpenRequest, OpenResponse, ReadRequest,
+    FsyncResponse, GetlkRequest, GetlkResponse, OpenRequest, OpenResponse, ReadInto, ReadRequest,
     ReadResponse, ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest,
-    WriteResponse, fsync_flags, lock_type, read_flags, release_flags, setlk_flags, write_flags,
+    WriteResponse, fsync_flags, lock_type, release_flags, setlk_flags, write_flags,
 };
 use voidport_proto::ops::node::{
     GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
@@ -79,10 +79,11 @@ pub(super) enum ReadMode {
 }
 
 impl ReadMode {
-    fn flags(self) -> u32 {
+    fn request(self, at: Placement, size: u32, into: ReadInto) -> ReadRequest {
+        let request = ReadRequest::new(at.handle, at.offset, size, into);
         match self {
-            Self::Plain => 0,
-            Self::Ahead => read_flags::AHEAD,
+            Self::Plain => request,
+            Self::Ahead => request.with_read_ahead(),
         }
     }
 
@@ -820,6 +821,7 @@ impl Client {
         handle: u64,
         offset: u64,
         mut data: Data,
+        into: ReadInto,
     ) -> Result<(Data, Result<Streamed, Errno>), Interrupted> {
         data.begin();
         let at = Placement {
@@ -831,14 +833,14 @@ impl Client {
         match self.streams.read(at, len) {
             Read::Plain { ended } => {
                 drop(ended);
-                self.read_plain(origin, at, data).await
+                self.read_plain(origin, at, into, data).await
             }
             Read::Start => {
-                self.start_stream(origin, self.streams.returning(at), data)
+                self.start_stream(origin, self.streams.returning(at), into, data)
                     .await
             }
             Read::Take(stream) => {
-                self.take(origin, self.streams.returning(at), stream, data)
+                self.take(origin, self.streams.returning(at), stream, into, data)
                     .await
             }
         }
@@ -848,9 +850,12 @@ impl Client {
         &self,
         origin: Origin<'_>,
         at: Placement,
+        into: ReadInto,
         data: Data,
     ) -> Result<(Data, Result<Streamed, Errno>), Interrupted> {
-        let (data, answered) = self.read_request(origin, at, ReadMode::Plain, data).await?;
+        let (data, answered) = self
+            .read_request(origin, at, ReadMode::Plain, into, data)
+            .await?;
         Ok((data, read_outcome(answered).map(ReadReply::streamed)))
     }
 
@@ -860,14 +865,11 @@ impl Client {
         origin: Origin<'_>,
         at: Placement,
         mode: ReadMode,
+        into: ReadInto,
         data: Data,
     ) -> Result<(Data, Result<Reply, Errno>), Interrupted> {
-        let body = ReadRequest {
-            handle: U64::new(at.handle),
-            offset: U64::new(at.offset),
-            size: U32::new(u32::try_from(data.remaining()).unwrap_or(u32::MAX)),
-            flags: U32::new(mode.flags()),
-        };
+        let size = u32::try_from(data.remaining()).unwrap_or(u32::MAX);
+        let body = mode.request(at, size, into);
         let request = Outgoing {
             node_id: at.node_id,
             open: OpenFlags::NONE,

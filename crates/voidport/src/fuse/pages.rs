@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use voidport_fuse::{Access, Errno, FopenFlags, Notifier};
 use voidport_session::Window;
@@ -106,7 +106,7 @@ pub async fn renew_window(
                 window: Some(window),
                 generation,
             }) => {
-                validity.granted(&pages, sent, window, generation).await;
+                validity.granted(&pages, sent, window, generation);
                 let next = tokio::time::sleep_until(sent + window.period());
                 validity.until_lapsed(&pages, next).await;
             }
@@ -114,7 +114,7 @@ pub async fn renew_window(
                 tracing::warn!(
                     "the server grants no window, so the mount caches no page of a leased file any more"
                 );
-                validity.lapse(&pages).await;
+                validity.lapse(&pages);
                 return;
             }
             Err(_) if client.state() == MountState::Closed => return,
@@ -139,7 +139,10 @@ pub async fn renew_window(
 /// file after that, so the requests through cached handles fail, and the others
 /// go on.
 pub async fn relinquish(pages: Arc<PageCache>, client: Arc<Client>) {
-    let lapse = pages.lapse().await;
+    let (lapse, dropping) = pages.lapse();
+    if dropping.await.is_err() {
+        tracing::error!("the drops of the pages ended without a result");
+    }
     if let Err(errno) = client.relinquish(Caller::default()).await {
         tracing::warn!(%errno, "the server was not told that the mount caches no page, so the leases of the session remain until the window has passed");
     }
@@ -154,6 +157,8 @@ struct Validity {
 }
 
 impl Validity {
+    /// The renewal goes on during a lapse: a drop can wait for a page locked
+    /// by a read that waits at the server for the renewal.
     async fn until_lapsed<T>(
         &mut self,
         pages: &Arc<PageCache>,
@@ -164,22 +169,16 @@ impl Validity {
             let ends = self.ends.filter(|_| self.lapse.is_none());
             tokio::select! {
                 output = &mut future => return output,
-                () = sleep_until_some(ends) => self.lapse(pages).await,
+                () = sleep_until_some(ends) => self.lapse(pages),
             }
         }
     }
 
     /// The pages cached under an earlier session are dropped first, and a window
     /// that ended before its grant arrived blocks every read and write request.
-    async fn granted(
-        &mut self,
-        pages: &Arc<PageCache>,
-        sent: Instant,
-        window: Window,
-        generation: u64,
-    ) {
+    fn granted(&mut self, pages: &Arc<PageCache>, sent: Instant, window: Window, generation: u64) {
         if self.generation.is_some_and(|earlier| earlier != generation) {
-            self.lapse(pages).await;
+            self.lapse(pages);
         }
         self.generation = Some(generation);
         let ends = sent + window.length();
@@ -189,9 +188,12 @@ impl Validity {
         }
     }
 
-    async fn lapse(&mut self, pages: &Arc<PageCache>) {
+    /// The drops go on in the background, and hold each node until its pages
+    /// are gone.
+    fn lapse(&mut self, pages: &Arc<PageCache>) {
         if self.lapse.is_none() {
-            self.lapse = Some(pages.lapse().await);
+            let (lapse, _dropping) = pages.lapse();
+            self.lapse = Some(lapse);
         }
     }
 }
@@ -289,8 +291,8 @@ struct Fills {
 }
 
 #[derive(Debug)]
-pub struct Held<'a> {
-    pages: &'a PageCache,
+pub struct Held {
+    pages: Arc<PageCache>,
     node_id: u64,
 }
 
@@ -307,9 +309,10 @@ struct Lapsed {
     pages: Arc<PageCache>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 enum Retry {
-    UntilDropped,
+    /// Holds the node until the drop succeeded.
+    UntilDropped(Held),
     /// Counts the node as one whose pages remain.
     Once,
 }
@@ -365,6 +368,10 @@ impl PageCache {
             changed: Notify::new(),
             page: rustix::param::page_size() as u64,
         }
+    }
+
+    pub(crate) fn file_io(&self) -> FileIo {
+        self.file_io
     }
 
     pub fn attach(&self, notifier: Notifier) {
@@ -455,14 +462,18 @@ impl PageCache {
 
     /// The reads and writes are held until the server has received the reply,
     /// which is when the returned value is dropped.
-    pub async fn recall(&self, node_id: u64) -> Held<'_> {
-        let held = Held::new(
+    pub async fn recall(self: &Arc<Self>, node_id: u64) -> Held {
+        let held = self.held(node_id);
+        self.drop_pages(node_id).await;
+        held
+    }
+
+    fn held(self: &Arc<Self>, node_id: u64) -> Held {
+        Held::new(
             self,
             node_id,
             self.shard(node_id).nodes.entry(node_id).or_default(),
-        );
-        self.drop_pages(node_id).await;
-        held
+        )
     }
 
     /// Counts a handle of node `node_id` that the kernel receives in a reply,
@@ -481,7 +492,7 @@ impl PageCache {
     /// last drop. Mapping a file opens it, so the last release comes after
     /// the last unmap. A release that no open counted, which only an open
     /// path without the count leads to, is logged and treated as the last one.
-    pub async fn released(&self, node_id: u64) -> Result<(), DropError> {
+    pub async fn released(self: &Arc<Self>, node_id: u64) -> Result<(), DropError> {
         if !self.file_io.drops_pages_at_last_release() {
             return Ok(());
         }
@@ -558,15 +569,25 @@ impl PageCache {
         }
     }
 
-    /// A node first read meanwhile has no pages: its reads wait.
-    async fn lapse(self: &Arc<Self>) -> Lapse {
+    /// Holds every read and write until the returned lapse is dropped, and
+    /// drops the pages of every node in the returned task. Each node remains
+    /// held until its pages are dropped, also after the lapse. A node first
+    /// read meanwhile has no pages: its reads wait.
+    fn lapse(self: &Arc<Self>) -> (Lapse, JoinHandle<()>) {
         let (lapse, nodes) = self.hold();
-        if !self.drop_every_node(nodes, Retry::UntilDropped).await {
-            tracing::error!(
-                "a drop of the pages of a file ended before it succeeded, so the guest may read pages of a lapsed window"
-            );
-        }
-        lapse
+        let nodes = nodes
+            .into_iter()
+            .map(|node_id| (node_id, Retry::UntilDropped(self.held(node_id))))
+            .collect();
+        let pages = Arc::clone(self);
+        let dropping = tokio::spawn(async move {
+            if !pages.drop_every_node(nodes).await {
+                tracing::error!(
+                    "a drop of the pages of a file ended before it succeeded, so the guest may read pages of a lapsed window"
+                );
+            }
+        });
+        (lapse, dropping)
     }
 
     /// Whether the kernel caches no page of a mount that ended, whose
@@ -574,21 +595,30 @@ impl PageCache {
     /// connection, which removes every page with the superblock, and
     /// otherwise every node is dropped once.
     pub async fn shown_gone(self: &Arc<Self>, nodes: Vec<u64>, destroyed: bool) -> bool {
-        destroyed || self.drop_every_node(nodes, Retry::Once).await
+        destroyed
+            || self
+                .drop_every_node(
+                    nodes
+                        .into_iter()
+                        .map(|node_id| (node_id, Retry::Once))
+                        .collect(),
+                )
+                .await
     }
 
     /// Drops the pages of every node in `nodes`, each in a task of its own,
     /// so that one node whose drop waits for a stalled read delays no other,
     /// and returns whether every drop succeeded. A task that ended without a
     /// result counts as a failed drop.
-    async fn drop_every_node(self: &Arc<Self>, nodes: Vec<u64>, retry: Retry) -> bool {
+    async fn drop_every_node(self: &Arc<Self>, nodes: Vec<(u64, Retry)>) -> bool {
         let mut drops = JoinSet::new();
-        for node_id in nodes {
+        for (node_id, retry) in nodes {
             let pages = Arc::clone(self);
             drops.spawn(async move {
                 match retry {
-                    Retry::UntilDropped => {
+                    Retry::UntilDropped(held) => {
                         pages.drop_pages(node_id).await;
+                        drop(held);
                         Ok(())
                     }
                     Retry::Once => pages.try_drop_pages(node_id).await,
@@ -686,16 +716,19 @@ fn without(spans: &[Span], holes: &[Span]) -> Vec<Span> {
     merged
 }
 
-impl<'a> Held<'a> {
+impl Held {
     /// Makes the reads and writes of node `node_id` wait until the returned
     /// value is dropped. The caller has the `fills` of the node locked.
-    fn new(pages: &'a PageCache, node_id: u64, fills: &mut Fills) -> Self {
+    fn new(pages: &Arc<PageCache>, node_id: u64, fills: &mut Fills) -> Self {
         fills.holds += 1;
-        Self { pages, node_id }
+        Self {
+            pages: Arc::clone(pages),
+            node_id,
+        }
     }
 }
 
-impl Drop for Held<'_> {
+impl Drop for Held {
     /// The reads and writes go ahead once no recall holds them, and may cache any
     /// page then.
     fn drop(&mut self) {

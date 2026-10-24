@@ -3,6 +3,7 @@
 
 use rustix::io::Errno;
 use voidport_proto::opcode::Opcode;
+use voidport_proto::ops::file::ReadInto;
 use voidport_session::ahead::Positioned;
 use voidport_session::interrupt::Ending;
 use voidport_session::replay::OpenFlags;
@@ -19,11 +20,14 @@ impl Client {
         &self,
         origin: Origin<'_>,
         mut returning: StreamReturn<'_>,
+        into: ReadInto,
         data: Data,
     ) -> Result<(Data, Result<Streamed, Errno>), Interrupted> {
         let at = returning.at;
         let next = at.offset.checked_add(remaining(&data));
-        let (data, answered) = self.read_request(origin, at, ReadMode::Ahead, data).await?;
+        let (data, answered) = self
+            .read_request(origin, at, ReadMode::Ahead, into, data)
+            .await?;
         let outcome = match read_outcome(answered) {
             Ok(ReadReply::Closed(streamed)) => Ok(streamed),
             Ok(ReadReply::Parked(stream)) => {
@@ -43,6 +47,7 @@ impl Client {
         origin: Origin<'_>,
         mut returning: StreamReturn<'_>,
         stream: AheadStream,
+        into: ReadInto,
         data: Data,
     ) -> Result<(Data, Result<Streamed, Errno>), Interrupted> {
         let at = returning.at;
@@ -71,10 +76,10 @@ impl Client {
             Taken::Closed(closing) if closing.exhausted || data.filled().len() > before => {
                 Ok((data, Ok(Streamed::of(closing))))
             }
-            Taken::Closed(_) => self.read_plain(origin, at, data).await,
+            Taken::Closed(_) => self.read_plain(origin, at, into, data).await,
             Taken::Lost => {
                 data.restart();
-                self.read_plain(origin, at, data).await
+                self.read_plain(origin, at, into, data).await
             }
         }
     }

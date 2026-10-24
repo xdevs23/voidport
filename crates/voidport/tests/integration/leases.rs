@@ -5,7 +5,7 @@
 use voidport_test_client as support;
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead as _, BufReader, Write as _};
+use std::io;
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
@@ -13,33 +13,20 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 
+use rustix::io::Errno;
 use support::mapping::SharedMapping;
 use support::relay::{Cut, Latch, Relay};
 use support::signal;
 use support::{Fixture, Guest};
+use voidport::mount::{Mount, MountError};
+use voidport::url::MountUrl;
 use voidport_proto::opcode::Opcode;
 use voidport_spawn::{Program, Stream};
-use voidport_test_support::test_name;
 
-use crate::page_cache::{PAGE, cached_for_an_hour, in_use, page_at_zero, require_leases};
-
-/// Sets the modification time back, so the change shows in no attribute the
-/// guest could notice it by.
-fn rewrite_unnoticed(host: &Path, byte: u8) {
-    let modified = fs::metadata(host)
-        .and_then(|metadata| metadata.modified())
-        .expect("a modification time");
-    let writer = OpenOptions::new()
-        .write(true)
-        .open(host)
-        .expect("the host writer goes ahead");
-    writer
-        .write_all_at(&vec![byte; PAGE], 0)
-        .expect("the host file is rewritten");
-    writer
-        .set_modified(modified)
-        .expect("the modification time is set back");
-}
+use crate::page_cache::{
+    PAGE, a_mapped_page_follows_a_host_write, cached_for_an_hour, in_use, page_at_zero,
+    require_leases, rewrite_unnoticed,
+};
 
 /// Reads the file at `path` twice and asserts that the second read is served
 /// from the pages cached by the guest kernel under a lease. The returned
@@ -95,104 +82,7 @@ fn a_leased_file_is_read_from_guest_memory_until_a_host_writer_recalls_it() {
 
 #[test]
 fn a_recall_drops_the_pages_a_guest_has_mapped() {
-    support::preflight();
-    let fixture = Fixture::start("lease-mapped");
-    let host = fixture.host("tree/mapped.bin");
-    fs::write(&host, vec![b'a'; PAGE]).expect("the host file is created");
-    require_leases(&fixture);
-    let guest = fixture.mount_with(
-        "mapped",
-        &fixture.unix_url("plain", "/tree"),
-        &cached_for_an_hour(),
-    );
-    let path = guest.path("mapped.bin");
-    assert_eq!(fs::read(&path).expect("readable"), vec![b'a'; PAGE]);
-
-    let mut mapping = Mapper::start(&path);
-    assert_eq!(mapping.page(), vec![b'a'; PAGE]);
-
-    rewrite_unnoticed(&host, b'b');
-    assert_eq!(
-        mapping.page(),
-        vec![b'b'; PAGE],
-        "the mapped page was recalled with the others"
-    );
-}
-
-const MAPPED_FILE: &str = "VOIDPORT_TEST_MAPPED_FILE";
-
-/// The test harness writes the name of the test on the line before it.
-const MAPPED_PAGE: &str = "mapped page: ";
-
-/// A fault on a page of a mount that this process serves waits for a read
-/// that a thread of this process replies to, while the fault locks the
-/// memory map of this process: another thread that maps or unmaps memory
-/// meanwhile, as starting a thread does, waits behind the fault, and the
-/// threads that reply to the read wait behind that one. A mapping of such a
-/// file is therefore made by this test binary, run again as
-/// [`a_mapping_in_its_own_process`].
-struct Mapper {
-    process: std::process::Child,
-    pages: io::Lines<BufReader<std::process::ChildStdout>>,
-}
-
-impl Mapper {
-    fn start(path: &Path) -> Self {
-        let mut process = Program::new(std::env::current_exe().expect("the test binary"))
-            .args([
-                "--exact",
-                &test_name!(a_mapping_in_its_own_process),
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .env(MAPPED_FILE, path)
-            .stdin(Stream::Piped)
-            .stdout(Stream::Piped)
-            .stderr(Stream::Inherit)
-            .spawn()
-            .expect("the mapping process starts");
-        let pages = BufReader::new(process.stdout.take().expect("a piped stdout")).lines();
-        Self { process, pages }
-    }
-
-    fn page(&mut self) -> Vec<u8> {
-        let stdin = self.process.stdin.as_mut().expect("a piped stdin");
-        writeln!(stdin).expect("the mapping process is asked for the page");
-        self.pages
-            .by_ref()
-            .map(|line| line.expect("the mapping process writes"))
-            .find_map(|line| {
-                line.split_once(MAPPED_PAGE)
-                    .map(|(_, page)| Vec::from(page))
-            })
-            .expect("the mapping process writes the page")
-    }
-}
-
-impl Drop for Mapper {
-    fn drop(&mut self) {
-        drop(self.process.stdin.take());
-        let reaped = self.process.wait();
-        // A panic while the test unwinds from a failed assertion would abort
-        // the run before that assertion is reported.
-        if !thread::panicking() {
-            reaped.expect("the mapping process is reaped");
-        }
-    }
-}
-
-/// The process [`Mapper`] starts. Run any other way, it does nothing.
-#[test]
-fn a_mapping_in_its_own_process() {
-    let Some(path) = std::env::var_os(MAPPED_FILE) else {
-        return;
-    };
-    let mapping =
-        SharedMapping::open_read_only(Path::new(&path), PAGE).expect("a leased file maps");
-    for request in io::stdin().lines() {
-        request.expect("the test asks");
-        println!("{MAPPED_PAGE}{}", String::from_utf8_lossy(mapping.bytes()));
-    }
+    a_mapped_page_follows_a_host_write("lease-mapped", &cached_for_an_hour());
 }
 
 #[test]
@@ -468,4 +358,61 @@ fn a_program_held_in_a_cached_read_ends_on_sigkill() {
         Some(libc::SIGKILL),
         "the reader ends while the host writer still has the file open"
     );
+}
+
+#[test]
+fn a_mount_fails_where_the_server_fails_its_subscription_to_recalls() {
+    support::preflight();
+    let fixture = Fixture::start("lease-subscription-failed");
+    let relay = Relay::start(fixture.server.data_unix());
+    let failed = relay.arm(Opcode::Subscribe, Cut::Fail(Errno::IO));
+    let url = MountUrl::parse(&relay.url("plain", "/tree")).expect("a mount URL");
+    let mountpoint = fixture.directory.directory("mnt-subscription-failed");
+
+    let Err(error) = Mount::new(
+        &url,
+        &mountpoint,
+        &cached_for_an_hour(),
+        &support::guardian(),
+    ) else {
+        panic!("a mount that the server cannot recall goes on");
+    };
+    failed.try_recv().expect("the subscription failed");
+    assert!(
+        matches!(error, MountError::Subscribe(Errno::IO)),
+        "the mount fails with the error of its subscription, and fails with {error:?}"
+    );
+}
+
+#[test]
+fn a_mount_of_a_server_without_recalls_reads_every_page_from_the_server() {
+    support::preflight();
+    let fixture = Fixture::start("lease-without-recalls");
+    fs::write(fixture.host("tree/unleased.bin"), vec![b'a'; PAGE])
+        .expect("the host file is created");
+    require_leases(&fixture);
+    let relay = Relay::start(fixture.server.data_unix());
+    let refused = relay.arm(Opcode::Subscribe, Cut::Fail(Errno::OPNOTSUPP));
+    let guest = fixture.mount_with(
+        "without-recalls",
+        &relay.url("plain", "/tree"),
+        &cached_for_an_hour(),
+    );
+    refused
+        .try_recv()
+        .expect("the server does not send recalls");
+    let path = guest.path("unleased.bin");
+    let _in_use = in_use(&path);
+
+    for _ in 0..2 {
+        let read = relay.carried(Opcode::Read);
+        assert_eq!(fs::read(&path).expect("readable"), vec![b'a'; PAGE]);
+        assert!(
+            relay.carried(Opcode::Read) > read,
+            "the read is sent to the server"
+        );
+    }
+    let mapped = SharedMapping::open_read_only(&path, PAGE)
+        .expect_err("a shared mapping of a file read past the page cache fails");
+    assert_eq!(mapped.raw_os_error(), Some(Errno::NODEV.raw_os_error()));
 }

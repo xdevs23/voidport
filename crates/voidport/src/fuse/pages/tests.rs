@@ -129,6 +129,12 @@ fn window() -> Window {
     Window::new(Duration::from_secs(10), Duration::from_secs(5)).expect("a window")
 }
 
+async fn lapsed(pages: &Arc<PageCache>) {
+    let (lapse, dropping) = pages.lapse();
+    dropping.await.expect("the drops end");
+    drop(lapse);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_recall_holds_new_reads_until_its_reply_was_received() {
     let (pages, dropper, _guardian) = pages(plain(0).0);
@@ -218,13 +224,15 @@ fn a_drop_leaves_the_pages_of_waiting_reads_alone() {
 
 #[tokio::test(start_paused = true)]
 async fn a_window_that_ends_unrenewed_holds_every_read_until_a_renewal() {
-    let (pages, dropper, _guardian) = pages(plain(0).0);
+    let (dropper, mut endings) = plain(0);
+    let (pages, dropper, _guardian) = pages(dropper);
     pages.fill(7, 0, 4096, Access::PageCache).await;
     let mut validity = Validity::default();
-    validity.granted(&pages, Instant::now(), window(), 1).await;
+    validity.granted(&pages, Instant::now(), window(), 1);
 
     let renewal = tokio::time::sleep(Duration::from_secs(20));
     validity.until_lapsed(&pages, renewal).await;
+    assert_eq!(endings.recv().await, Some(7));
     assert_eq!(
         dropper.drops(),
         [(7, 0, None)],
@@ -233,19 +241,21 @@ async fn a_window_that_ends_unrenewed_holds_every_read_until_a_renewal() {
     let mut read = Box::pin(pages.fill(8, 0, 4096, Access::PageCache));
     assert!(pending(&mut read).await, "every read waits");
 
-    validity.granted(&pages, Instant::now(), window(), 1).await;
+    validity.granted(&pages, Instant::now(), window(), 1);
     read.await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_renewal_granted_by_another_session_drops_every_page() {
-    let (pages, dropper, _guardian) = pages(plain(0).0);
+    let (dropper, mut endings) = plain(0);
+    let (pages, dropper, _guardian) = pages(dropper);
     pages.fill(7, 0, 4096, Access::PageCache).await;
     let mut validity = Validity::default();
-    validity.granted(&pages, Instant::now(), window(), 1).await;
+    validity.granted(&pages, Instant::now(), window(), 1);
     assert!(dropper.drops().is_empty());
 
-    validity.granted(&pages, Instant::now(), window(), 2).await;
+    validity.granted(&pages, Instant::now(), window(), 2);
+    assert_eq!(endings.recv().await, Some(7));
     assert_eq!(dropper.drops(), [(7, 0, None)]);
     pages.fill(7, 0, 4096, Access::PageCache).await;
 }
@@ -255,11 +265,11 @@ async fn a_grant_whose_window_ended_before_it_arrived_keeps_every_read_held() {
     let (pages, _, _guardian) = pages(plain(0).0);
     let mut validity = Validity::default();
     let sent = Instant::now();
-    validity.granted(&pages, sent, window(), 1).await;
+    validity.granted(&pages, sent, window(), 1);
     let late = tokio::time::sleep(Duration::from_secs(20));
     validity.until_lapsed(&pages, late).await;
 
-    validity.granted(&pages, sent, window(), 1).await;
+    validity.granted(&pages, sent, window(), 1);
     let mut read = Box::pin(pages.fill(7, 0, 4096, Access::PageCache));
     assert!(pending(&mut read).await, "the reads stay held");
 }
@@ -268,12 +278,12 @@ async fn a_grant_whose_window_ended_before_it_arrived_keeps_every_read_held() {
 async fn the_block_of_an_ending_mount_outlasts_a_renewal() {
     let (pages, _, _guardian) = pages(plain(0).0);
     let mut validity = Validity::default();
-    validity.granted(&pages, Instant::now(), window(), 1).await;
+    validity.granted(&pages, Instant::now(), window(), 1);
 
     let (ended, _) = pages.hold();
     let renewal = tokio::time::sleep(Duration::from_secs(20));
     validity.until_lapsed(&pages, renewal).await;
-    validity.granted(&pages, Instant::now(), window(), 1).await;
+    validity.granted(&pages, Instant::now(), window(), 1);
     let mut read = Box::pin(pages.fill(8, 0, 4096, Access::PageCache));
     assert!(
         pending(&mut read).await,
@@ -311,10 +321,7 @@ async fn a_lapse_drops_each_node_on_its_own() {
     let (pages, _, _guardian) = pages(dropper);
     pages.fill(7, 0, 4096, Access::PageCache).await;
     pages.fill(8, 0, 4096, Access::PageCache).await;
-    let lapsing = tokio::spawn({
-        let pages = Arc::clone(&pages);
-        async move { drop(pages.lapse().await) }
-    });
+    let (lapse, dropping) = pages.lapse();
 
     pauses
         .started
@@ -327,7 +334,34 @@ async fn a_lapse_drops_each_node_on_its_own() {
         "node 8 is dropped while node 7 waits"
     );
     pauses.go.send(()).expect("the drop of node 7 ends");
-    lapsing.await.expect("the lapse ends");
+    dropping.await.expect("the drops end");
+    drop(lapse);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lapse_lets_the_renewal_go_on_while_a_drop_waits_for_a_locked_page() {
+    let (dropper, mut pauses, _) = pausing(7);
+    let (pages, _, _guardian) = pages(dropper);
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    let mut validity = Validity::default();
+    validity.granted(&pages, Instant::now(), window(), 1);
+
+    // The drop of node 7 waits for a page locked by a read, and that read
+    // waits at the server for the renewal.
+    let renewal = pauses.started.recv();
+    validity
+        .until_lapsed(&pages, renewal)
+        .await
+        .expect("the drop of node 7 starts");
+    let mut read = Box::pin(pages.fill(8, 0, 4096, Access::PageCache));
+    assert!(
+        pending(&mut read).await,
+        "every read waits during the lapse"
+    );
+
+    validity.granted(&pages, Instant::now(), window(), 1);
+    read.await;
+    pauses.go.send(()).expect("the drop of node 7 ends");
 }
 
 #[tokio::test(start_paused = true)]
@@ -339,7 +373,7 @@ async fn a_node_is_forgotten_once_the_kernel_gave_every_lookup_back() {
     // inode arrives.
     pages.looked_up(7);
     pages.forget(7, 1);
-    drop(pages.lapse().await);
+    lapsed(&pages).await;
     assert_eq!(
         dropper.drops(),
         [(7, 0, None)],
@@ -347,7 +381,7 @@ async fn a_node_is_forgotten_once_the_kernel_gave_every_lookup_back() {
     );
 
     pages.forget(7, 1);
-    drop(pages.lapse().await);
+    lapsed(&pages).await;
     assert_eq!(
         dropper.drops(),
         [(7, 0, None)],
