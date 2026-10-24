@@ -198,9 +198,7 @@ pub(crate) unsafe fn iget(
             GFP_KERNEL,
         )?),
     };
-    // Only the index follows the kernel API's width; matching uses all bits.
-    #[allow(clippy::as_underscore)]
-    let hash = (node_id ^ generation.rotate_left(32)) as _;
+    let hash = crate::compat::inode_hash(node_id ^ generation.rotate_left(32));
     // SAFETY: `sb` is a live superblock; the callbacks publish and compare the
     // complete identity, and the key outlives the call.
     let inode = unsafe {
@@ -397,12 +395,8 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
         return Err(EOVERFLOW);
     }
     // Every fallible presentation conversion happens before the attributes or
-    // the page cache change. `i_ino` follows the width of the kernel API, so
-    // the fallible form refuses a number that cannot be presented where that
-    // width is narrower than the wire's, and the lint only sees the identity
-    // case.
-    #[allow(clippy::useless_conversion)]
-    let displayed = attr.ino.get().try_into().map_err(|_| EOVERFLOW)?;
+    // the page cache change.
+    let displayed = crate::compat::inode_number(attr.ino.get()).ok_or(EOVERFLOW)?;
     // SAFETY: the caller holds a live voidport inode whose `i_private` is set.
     unsafe {
         let mapping = (*inode).i_mapping;

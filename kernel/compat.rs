@@ -29,6 +29,44 @@ pub fn decrement(counter: &kernel::sync::atomic::Atomic<u64>) {
     counter.fetch_add(u64::MAX, kernel::sync::atomic::Relaxed);
 }
 
+/// The kernel shows inode numbers and indexes the inode cache with this type.
+#[cfg(voidport_legacy_kernel)]
+pub type InodeNumber = kernel::ffi::c_ulong;
+/// The kernel shows inode numbers and indexes the inode cache with this type.
+#[cfg(not(voidport_legacy_kernel))]
+pub type InodeNumber = u64;
+
+/// The inode number `ino` as the kernel shows it, or `None` where it is wider
+/// than the kernel shows.
+pub fn inode_number(ino: u64) -> Option<InodeNumber> {
+    #[cfg(voidport_legacy_kernel)]
+    {
+        InodeNumber::try_from(ino).ok()
+    }
+    #[cfg(not(voidport_legacy_kernel))]
+    {
+        Some(ino)
+    }
+}
+
+/// The index of `identity` in the inode cache. Where the index is narrower than
+/// the identity, the bits above its width are folded into it, and the inode
+/// cache compares the whole identity.
+pub fn inode_hash(identity: u64) -> InodeNumber {
+    #[cfg(voidport_legacy_kernel)]
+    {
+        let above = identity.checked_shr(InodeNumber::BITS).unwrap_or(0);
+        let index_bits = u64::MAX >> (u64::BITS - InodeNumber::BITS);
+        // The mask leaves only the bits of the index, so the conversion never
+        // fails.
+        InodeNumber::try_from((identity ^ above) & index_bits).unwrap_or(InodeNumber::MAX)
+    }
+    #[cfg(not(voidport_legacy_kernel))]
+    {
+        identity
+    }
+}
+
 /// Remove the smallest entry using the available mutable cursor API.
 pub fn pop_first<K: Ord, V>(
     tree: &mut kernel::rbtree::RBTree<K, V>,
