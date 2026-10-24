@@ -22,6 +22,8 @@ bitflags::bitflags! {
         const MAX_PAGES = 1 << 22;
         /// The second word of flags is valid.
         const INIT_EXT = 1 << 30;
+        /// A file opened with `FOPEN_DIRECT_IO` may be mapped shared.
+        const DIRECT_IO_ALLOW_MMAP = 1 << 36;
         /// The kernel takes FUSE_NOTIFY_RESEND and marks resent requests.
         const HAS_RESEND = 1 << 39;
 

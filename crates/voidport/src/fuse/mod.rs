@@ -31,11 +31,11 @@ use rustix::io::Errno;
 use voidport_fuse::{
     Attributes, Child, Create, Entry, ErrorReply as _, FileLock, FilesystemStats, Flush,
     FopenFlags, Forget, Fsync, Getattr, Getlk, Getxattr, Init, InitFlags, Ioctl, Link, Listxattr,
-    LockType, MissingCapabilities, Mkdir, Mknod, Open, Operation, Poll, PollEvents, Read, Readlink,
-    Release, Removexattr, Rename, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
-    ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyInterrupt, ReplyIoctl, ReplyLock, ReplyOpen,
-    ReplyPoll, ReplyStatfs, ReplyWrite, ReplyXattr, Request, Setattr, Setlk, Setxattr, Statfs,
-    Symlink, Write, XattrFlags,
+    LockType, MissingCapabilities, Mkdir, Mknod, Open, Operation, Poll, PollEvents, Read, Readdir,
+    Readlink, Release, Removexattr, Rename, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyInterrupt, ReplyIoctl,
+    ReplyLock, ReplyOpen, ReplyPoll, ReplyStatfs, ReplyWrite, ReplyXattr, Request, Setattr, Setlk,
+    Setxattr, Statfs, Symlink, Write, XattrFlags,
 };
 use voidport_proto::attr::Attr;
 use voidport_proto::ops::dir::rename_flags;
@@ -49,7 +49,7 @@ use crate::client::{
 };
 use crate::fuse::attr::{Privileged, entry_attr, node_attr, time_change, timespec};
 use crate::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
-use crate::fuse::pages::{Access, PageCache};
+use crate::fuse::pages::PageCache;
 use crate::guardian::Feed;
 
 /// A leased file caches its pages across opens (`FOPEN_KEEP_CACHE`), because the
@@ -510,11 +510,10 @@ impl VoidportFs {
                 handle,
                 offset,
                 size,
-                lock_owner,
+                access,
             } = read;
             // Before the request goes out, so that a recall of the node can
             // hold it back.
-            let access = Access::of(lock_owner);
             pages.fill(node, offset, u64::from(size), access).await;
             match serial_read(&client, origin, node, handle, offset, size).await {
                 Ok(received) => reply.data(received.bytes()),
@@ -535,7 +534,7 @@ impl VoidportFs {
         // kernel cannot handle itself, because the bits are recorded on the
         // server.
         let strip = write.kill_suid_gid;
-        let access = Access::of(write.lock_owner);
+        let access = write.access;
         // The data borrows the buffer of the dispatch thread, which reads the
         // next request into it once this callback returns, so the copy lives
         // until the write is settled.
@@ -650,7 +649,7 @@ impl VoidportFs {
     /// returned is given straight back with a compensating `forget`. Once
     /// `FUSE_DO_READDIRPLUS` is negotiated the kernel does not take this path; it
     /// exists so that a kernel which does cannot leak server nodes.
-    fn readdir(&self, request: Request, read: Read, reply: ReplyDirectory) {
+    fn readdir(&self, request: Request, read: Readdir, reply: ReplyDirectory) {
         let (client, caller) = (self.client(), caller_of(request));
         let privileged = self.present.privileged;
         self.spawn(request, |interrupt| async move {
@@ -674,7 +673,7 @@ impl VoidportFs {
         });
     }
 
-    fn readdirplus(&self, request: Request, read: Read, reply: ReplyDirectoryPlus) {
+    fn readdirplus(&self, request: Request, read: Readdir, reply: ReplyDirectoryPlus) {
         let (client, caller, present) = (self.client(), caller_of(request), self.present);
         let pages = self.pages();
         self.spawn(request, |interrupt| async move {
