@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use rustix::io::Errno;
 use voidport_fuse::{
-    Attributes, Child, Create, Entry, ErrorReply as _, FileLock, FilesystemStats, Flush,
+    Access, Attributes, Child, Create, Entry, ErrorReply as _, FileLock, FilesystemStats, Flush,
     FopenFlags, Forget, Fsync, Getattr, Getlk, Getxattr, Init, InitFlags, Ioctl, Link, Listxattr,
     LockType, MissingCapabilities, Mkdir, Mknod, Open, Operation, Poll, PollEvents, Read, Readdir,
     Readlink, Release, Removexattr, Rename, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
@@ -39,6 +39,7 @@ use voidport_fuse::{
 };
 use voidport_proto::attr::Attr;
 use voidport_proto::ops::dir::rename_flags;
+use voidport_proto::ops::file::ReadInto;
 use voidport_proto::ops::xattr::setxattr_flags;
 use voidport_session::metadata::{self, MaskedChmod};
 use voidport_session::write::{self, Next};
@@ -54,8 +55,8 @@ use crate::guardian::Feed;
 
 /// A leased file caches its pages across opens (`FOPEN_KEEP_CACHE`), because the
 /// server recalls them before anybody else writes it. A file that others may
-/// write unnoticed is read past the page cache (`FOPEN_DIRECT_IO`), and since
-/// the mount does not negotiate `FUSE_DIRECT_IO_ALLOW_MMAP`, the guest kernel
+/// write unnoticed is read past the page cache (`FOPEN_DIRECT_IO`), and on a
+/// mount that does not negotiate `FUSE_DIRECT_IO_ALLOW_MMAP`, the guest kernel
 /// fails a shared mapping of it with `ENODEV`.
 #[must_use]
 fn fopen_flags(pages: Pages) -> FopenFlags {
@@ -82,8 +83,8 @@ impl FileIo {
 
     /// `Direct` adds `FOPEN_DIRECT_IO` to the flags for what the server
     /// returns. The flags of a leased file still contain `FOPEN_KEEP_CACHE`,
-    /// since without it every open drops the pages that private mappings of
-    /// the file use, such as those of a program that runs from it.
+    /// since without it every open drops the pages that mappings of the file
+    /// use, such as those of a program that runs from it.
     #[must_use]
     fn open_flags(self, pages: Pages) -> FopenFlags {
         match self {
@@ -100,6 +101,17 @@ impl FileIo {
         match self {
             Self::AsServed => false,
             Self::Direct => true,
+        }
+    }
+
+    /// `Direct` opens every file past the page cache. Without
+    /// `FUSE_DIRECT_IO_ALLOW_MMAP`, the guest kernel fails a shared mapping of
+    /// such a file. The server leases the file before a page of such a mapping
+    /// is read.
+    fn capabilities(self) -> InitFlags {
+        match self {
+            Self::AsServed => InitFlags::empty(),
+            Self::Direct => InitFlags::DIRECT_IO_ALLOW_MMAP,
         }
     }
 }
@@ -171,8 +183,10 @@ impl VoidportFs {
     /// never sees them; without `FUSE_AUTO_INVAL_DATA` a same-size overwrite from
     /// elsewhere stays invisible to a held-open descriptor indefinitely; without
     /// `FUSE_HAS_RESEND` the guardian cannot have the requests a dead client had
-    /// read sent again, so a page it cached could outlive the client. A kernel
-    /// without them fails the mount.
+    /// read sent again, so a page it cached could outlive the client; without
+    /// `FUSE_DIRECT_IO_ALLOW_MMAP` a mount that reads past the page cache fails
+    /// every shared mapping (`FileIo::capabilities`). A kernel without them
+    /// fails the mount.
     ///
     /// `FUSE_FLOCK_LOCKS` is not negotiated: a lock request arrives without the
     /// `lk_flags` of the kernel and the wire `FileLock` has no lock-namespace
@@ -183,7 +197,8 @@ impl VoidportFs {
             InitFlags::DO_READDIRPLUS
                 | InitFlags::POSIX_LOCKS
                 | InitFlags::AUTO_INVAL_DATA
-                | InitFlags::HAS_RESEND,
+                | InitFlags::HAS_RESEND
+                | self.pages.file_io().capabilities(),
         )?;
         Ok(self)
     }
@@ -515,7 +530,11 @@ impl VoidportFs {
             // Before the request goes out, so that a recall of the node can
             // hold it back.
             pages.fill(node, offset, u64::from(size), access).await;
-            match serial_read(&client, origin, node, handle, offset, size).await {
+            let into = match access {
+                Access::PageCache => ReadInto::PageCache,
+                Access::Direct => ReadInto::Caller,
+            };
+            match serial_read(&client, origin, node, handle, offset, size, into).await {
                 Ok(received) => reply.data(received.bytes()),
                 Err(error) => reply.error(error),
             }
@@ -968,6 +987,7 @@ async fn serial_read(
     handle: u64,
     offset: u64,
     size: u32,
+    into: ReadInto,
 ) -> Result<Received, rustix::io::Errno> {
     let mut data = Data::new(client.buffer(size as usize).await);
     while data.remaining() > 0 {
@@ -976,7 +996,7 @@ async fn serial_read(
         // of the requests before are copied out first.
         let copied = (before > 0).then(|| data.filled().to_vec());
         let Ok((returned, outcome)) = client
-            .read(origin, node_id, handle, offset + before as u64, data)
+            .read(origin, node_id, handle, offset + before as u64, data, into)
             .await
         else {
             return copied.map(Received::Copied).ok_or(Errno::INTR);
@@ -1257,7 +1277,7 @@ mod tests {
                     caller: Caller::default(),
                     interrupt: &interrupt,
                 };
-                serial_read(&client, origin, 2, 3, 0, 8)
+                serial_read(&client, origin, 2, 3, 0, 8, ReadInto::Caller)
                     .await
                     .map(|received| received.bytes().to_vec())
             }

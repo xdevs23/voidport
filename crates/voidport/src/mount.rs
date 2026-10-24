@@ -190,12 +190,9 @@ impl Mount {
         // The server lets a session without a subscription cache no pages, and
         // recalls them on the subscription.
         let (recalls, recalled) = tokio::sync::mpsc::unbounded_channel();
-        let shares = runtime
-            .block_on(Subscription::open_recalling(Arc::clone(&client), recalls))
-            .inspect_err(|errno| {
-                tracing::warn!(%errno, "the mount could not subscribe, so it caches no pages of the files it reads");
-            })
-            .ok();
+        let shares = recalls_offered(
+            runtime.block_on(Subscription::open_recalling(Arc::clone(&client), recalls)),
+        )?;
 
         let inflight = Arc::<InFlight>::default();
         let feed = Unstarted::new().map_err(MountError::Guardian)?;
@@ -671,6 +668,8 @@ pub enum MountError {
          kernel has pidfds (Linux 5.3 or later)"
     )]
     Guardian(#[source] GuardianError),
+    #[error("the mount could not subscribe to the recalls of the server")]
+    Subscribe(#[source] Errno),
     #[error("cannot mount on {mountpoint}")]
     Mount {
         mountpoint: String,
@@ -681,6 +680,23 @@ pub enum MountError {
     /// helper of an auto-unmount where the mount has one.
     #[error("the FUSE session could not be started")]
     Serve(#[source] SessionError),
+}
+
+/// Only a server that does not send recalls on the transport of the mount fails
+/// the subscription with `EOPNOTSUPP`. Such a server does not lease a file to
+/// the mount, so the mount does not cache a page, and a read into the page
+/// cache fails.
+fn recalls_offered<T>(subscribed: Result<T, Errno>) -> Result<Option<T>, MountError> {
+    match subscribed {
+        Ok(subscription) => Ok(Some(subscription)),
+        Err(Errno::OPNOTSUPP) => {
+            tracing::warn!(
+                "the server does not send recalls to the mount, so a mapping of a file and a program run from the mount fail"
+            );
+            Ok(None)
+        }
+        Err(errno) => Err(MountError::Subscribe(errno)),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

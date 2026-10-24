@@ -5,7 +5,9 @@ use voidport_test_client as support;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
+use std::os::unix::fs::FileExt as _;
 use std::path::Path;
+use std::thread;
 
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use rustix::io::Errno;
@@ -16,7 +18,10 @@ use support::splice;
 use voidport::mount::MountOptions;
 use voidport_proto::opcode::Opcode;
 
-use crate::page_cache::{PAGE, cached_for_an_hour, in_use, page_at_zero, require_leases};
+use crate::page_cache::{
+    Mapper, PAGE, a_mapped_page_follows_a_host_write, cached_for_an_hour, in_use, page_at_zero,
+    require_leases,
+};
 
 pub(crate) fn direct_io() -> MountOptions {
     MountOptions {
@@ -64,19 +69,61 @@ fn every_read_is_sent_to_the_server_while_the_attributes_are_cached() {
 }
 
 #[test]
-fn a_shared_mapping_fails_with_enodev() {
+fn a_shared_mapping_of_a_leased_file_shows_a_host_write_after_the_recall() {
+    a_mapped_page_follows_a_host_write("direct-io-mapped", &direct_io());
+}
+
+/// The host writer opens the file before the guest does.
+fn written_on_the_host(fixture: &Fixture, name: &str) -> File {
+    let host = fixture.host(&format!("tree/{name}"));
+    fs::write(&host, vec![b'a'; PAGE]).expect("the host file is created");
+    OpenOptions::new()
+        .write(true)
+        .open(&host)
+        .expect("the host writer opens")
+}
+
+#[test]
+fn a_mapping_beside_a_host_writer_reads_once_the_writer_has_closed_the_file() {
     support::preflight();
-    let fixture = Fixture::start("direct-io-mappings");
+    let fixture = Fixture::start("direct-io-mapped-beside");
+    require_leases(&fixture);
+    let relay = Relay::start(fixture.server.data_unix());
+    let guest = fixture.mount_with("direct-io", &relay.url("plain", "/tree"), &direct_io());
+
+    // The open does not get a lease while the host writer has the file open.
+    let writer = written_on_the_host(&fixture, "written.bin");
+    let mut mapping = Mapper::start(&guest.path("written.bin"));
+    let reaching = relay.arm(Opcode::Read, Cut::HoldRequest(Latch::released()));
+    let faulted = thread::spawn(move || mapping.page());
+    reaching
+        .recv()
+        .expect("the read of the fault is on its way to the server");
+    writer
+        .write_all_at(&[b'b'; PAGE], 0)
+        .expect("the host file is rewritten");
+    drop(writer);
+    assert_eq!(
+        faulted.join().expect("the mapping process finishes"),
+        vec![b'b'; PAGE],
+        "the read waited until the host writer closed the file"
+    );
+}
+
+#[test]
+fn a_mount_without_the_option_fails_a_shared_mapping_of_an_unleased_file_with_enodev() {
+    support::preflight();
+    let fixture = Fixture::start("cached-mapped-beside");
     require_leases(&fixture);
     let guest = fixture.mount_with(
-        "direct-io",
+        "cached",
         &fixture.unix_url("plain", "/tree"),
-        &direct_io(),
+        &cached_for_an_hour(),
     );
 
-    let mapped = guest.path("mapped.bin");
-    fs::write(&mapped, vec![b'.'; PAGE]).expect("the file is created through the mount");
-    let refused = SharedMapping::open(&mapped, PAGE).expect_err("a shared mapping fails");
+    let _writer = written_on_the_host(&fixture, "written.bin");
+    let refused = SharedMapping::open(&guest.path("written.bin"), PAGE)
+        .expect_err("a shared mapping of a file read past the page cache fails");
     assert_eq!(refused.raw_os_error(), Some(Errno::NODEV.raw_os_error()));
 }
 

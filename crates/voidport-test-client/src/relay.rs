@@ -6,9 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 
+use rustix::io::Errno;
 use voidport::client::{Client, Origin};
 use voidport::url::Endpoint;
-use voidport_proto::frame::{FLAG_RESPONSE, FRAME_HEADER_LEN, Frame, FrameHeader, Parsed};
+use voidport_proto::frame::{
+    FLAG_RESPONSE, FRAME_HEADER_LEN, Frame, FrameHeader, FrameWriter, Parsed,
+};
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::Follows;
 use voidport_proto::opcode::Opcode;
@@ -32,6 +35,9 @@ pub enum Cut {
     /// released. A test can then see the server apply a request without a reply,
     /// such as a forget, before the connection ends.
     AfterRequestUntil(Latch),
+    /// The relay replies to the request with this error and passes nothing of
+    /// the request to the server. The connection goes on.
+    Fail(Errno),
     DiscardReply,
     /// The relay passes the reply message and this many of its pieces to the
     /// client.
@@ -332,16 +338,21 @@ impl State {
             .lock()
             .expect("unpoisoned")
             .push((number, ends.clone()));
+        let from_client = client.try_clone().expect("a client handle");
+        // Both directions write to the client. A frame holds the lock from its
+        // message to its last piece, so the frames of one direction stay apart
+        // from the frames of the other.
+        let to_client = Arc::new(Mutex::new(client));
         let upstream = {
             let state = Arc::clone(&self);
             let ends = ends.clone();
-            let (from, to) = (
-                client.try_clone().expect("a client handle"),
-                server.try_clone().expect("a server handle"),
-            );
-            thread::spawn(move || ends.end_after(&state.requests(number, from, to)))
+            let to_server = server.try_clone().expect("a server handle");
+            let to_client = Arc::clone(&to_client);
+            thread::spawn(move || {
+                ends.end_after(&state.requests(number, from_client, to_server, &to_client));
+            })
         };
-        ends.end_after(&self.replies(number, server, client));
+        ends.end_after(&self.replies(number, server, &to_client));
         let _panic_was_printed = upstream.join();
     }
 
@@ -386,7 +397,13 @@ impl State {
         })
     }
 
-    fn requests(&self, number: usize, mut from: TcpStream, mut to: UnixStream) -> io::Result<()> {
+    fn requests(
+        &self,
+        number: usize,
+        mut from: TcpStream,
+        mut to: UnixStream,
+        client: &Mutex<TcpStream>,
+    ) -> io::Result<()> {
         loop {
             let (message, follows) = read_frame(&mut from)?;
             let opcode = header_opcode(&message);
@@ -407,6 +424,11 @@ impl State {
                         copy(&mut from, &mut to, data)
                     })?;
                 }
+                Some((Cut::Fail(errno), sprung)) => {
+                    copy(&mut from, &mut io::sink(), data)?;
+                    self.send(client, opcode, &failed(&message, errno), &[])?;
+                    let _unwatched_trap = sprung.send(number);
+                }
                 Some((cut, sprung)) => {
                     match &cut {
                         Cut::DropRequest => {}
@@ -421,6 +443,7 @@ impl State {
                             })?;
                         }
                         Cut::HoldRequest(_)
+                        | Cut::Fail(_)
                         | Cut::DiscardReply
                         | Cut::Reply { .. }
                         | Cut::HoldReply(_)
@@ -442,7 +465,12 @@ impl State {
 
     /// The pieces of a reply that no trap delays are passed on as they
     /// arrive, so that the client reads a stream while the server sends it.
-    fn replies(&self, number: usize, mut from: UnixStream, mut to: TcpStream) -> io::Result<()> {
+    fn replies(
+        &self,
+        number: usize,
+        mut from: UnixStream,
+        client: &Mutex<TcpStream>,
+    ) -> io::Result<()> {
         loop {
             let (message, follows) = read_frame(&mut from)?;
             let opcode = header_opcode(&message);
@@ -451,10 +479,12 @@ impl State {
             let trap = reply.then(|| self.take(opcode, true)).flatten();
             match trap {
                 None => {
+                    let mut to = client.lock().expect("unpoisoned");
                     to.write_all(&message)?;
                     self.pass(&mut from, &mut to, opcode, bound)?;
                 }
                 Some((Cut::HoldPieces { after, latch }, sprung)) => {
+                    let mut to = client.lock().expect("unpoisoned");
                     to.write_all(&message)?;
                     let closed = self.pass(&mut from, &mut to, opcode, bound.up_to(after))?;
                     let _unwatched_trap = sprung.send(number);
@@ -464,6 +494,7 @@ impl State {
                     }
                 }
                 Some((Cut::ClosePieces { after }, sprung)) => {
+                    let mut to = client.lock().expect("unpoisoned");
                     to.write_all(&message)?;
                     let closed = self.pass(&mut from, &mut to, opcode, bound.up_to(after))?;
                     if !closed {
@@ -476,20 +507,14 @@ impl State {
                     let pieces = read_pieces(&mut from, bound)?;
                     let _unwatched_trap = sprung.send(number);
                     latch.wait();
-                    to.write_all(&message)?;
-                    for piece in &pieces {
-                        self.passed(&mut to, opcode, piece)?;
-                    }
+                    self.send(client, opcode, &message, &pieces)?;
                 }
                 Some((cut, sprung)) => {
                     let pieces = read_pieces(&mut from, bound)?;
                     if let Cut::Reply { pieces: through } = cut {
-                        to.write_all(&message)?;
-                        for piece in pieces.iter().take(through) {
-                            self.passed(&mut to, opcode, piece)?;
-                        }
+                        let through = through.min(pieces.len());
+                        self.send(client, opcode, &message, &pieces[..through])?;
                     }
-                    to.flush()?;
                     let _unwatched_trap = sprung.send(number);
                     return Ok(());
                 }
@@ -514,6 +539,22 @@ impl State {
             }
         }
         Ok(false)
+    }
+
+    /// Writes a whole frame to the client.
+    fn send(
+        &self,
+        client: &Mutex<TcpStream>,
+        opcode: u16,
+        message: &[u8],
+        pieces: &[Piece],
+    ) -> io::Result<()> {
+        let mut to = client.lock().expect("unpoisoned");
+        to.write_all(message)?;
+        for piece in pieces {
+            self.passed(&mut to, opcode, piece)?;
+        }
+        to.flush()
     }
 
     /// Counts the piece before it is written, so that a client that received
@@ -629,6 +670,20 @@ fn copy(from: &mut impl Read, to: &mut impl Write, len: usize) -> io::Result<()>
         rest -= step;
     }
     Ok(())
+}
+
+fn failed(request: &[u8], errno: Errno) -> Vec<u8> {
+    let header = header(request);
+    let opcode = Opcode::try_from(header.opcode.get()).expect("a known opcode");
+    let mut buffer = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
+    FrameWriter::error_response(
+        &mut buffer,
+        header.request_id.get(),
+        opcode,
+        -errno.raw_os_error(),
+    )
+    .expect("an error reply to the request")
+    .to_vec()
 }
 
 fn header(message: &[u8]) -> &FrameHeader {

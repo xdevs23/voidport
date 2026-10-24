@@ -18,6 +18,7 @@ use support::Fixture;
 use support::relay::{Cut, Latch, Relay};
 use voidport::client::{Caller, Client, Data, Interrupt, Interrupted, Origin, Pages, Placement};
 use voidport_proto::opcode::Opcode;
+use voidport_proto::ops::file::ReadInto;
 
 use crate::direct_io::direct_io;
 use crate::leases::kill_the_guardian_of;
@@ -398,7 +399,11 @@ fn a_read_interrupted_while_it_reads_from_the_stream_is_followed_by_the_right_by
             interrupt: &interrupt,
         };
         let offset = rig.host.offset(2);
-        let mut reading = pin!(rig.client.read(origin, rig.node, handle, offset, data));
+        let mut reading =
+            pin!(
+                rig.client
+                    .read(origin, rig.node, handle, offset, data, ReadInto::Caller)
+            );
         assert!(
             pending_after_one_poll(reading.as_mut()).await,
             "the read waits for the held pieces"

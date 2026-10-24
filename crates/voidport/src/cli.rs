@@ -91,13 +91,12 @@ pub enum Command {
         /// guests that read the same host file no longer each have a copy of
         /// it. Reads and writes go to the server, which costs re-read
         /// throughput. Attributes and names are cached as without it. Only a
-        /// mapping of a file still uses the page cache. Over FUSE a splice, a
-        /// sendfile and a readahead hint use it too, and the pages of a file
-        /// are dropped once no descriptor or mapping of the file is left
-        /// open. A mount over FUSE fails a shared mapping of any file on the
-        /// mount with ENODEV, and each new mapping of a file drops the cached
-        /// pages of that file for every process. A private mapping, such as
-        /// that of a program or a library, works on both kinds of mount.
+        /// mapping of a file still uses the page cache, and it works as on a
+        /// mount without the option. Over FUSE a splice, a sendfile and a
+        /// readahead hint use the page cache too, and the pages of a file are
+        /// dropped once no descriptor or mapping of the file is left open. On
+        /// a mount over FUSE, each new mapping of a file drops the cached
+        /// pages of that file for every process.
         #[arg(long)]
         direct_io: bool,
     },

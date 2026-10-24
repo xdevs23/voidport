@@ -18,6 +18,7 @@ use voidport_control::{
     NamespaceName, Reply, Request, Response, Rule, SessionSummary, ShareMode, Timeouts,
 };
 use voidport_proto::opcode::Opcode;
+use voidport_proto::ops::file::ReadInto;
 use voidport_test_support::create_directory;
 
 const STALL: Duration = Duration::from_secs(30);
@@ -173,7 +174,14 @@ fn a_long_read_does_not_delay_a_lookup_a_small_read_or_a_write_in_parallel() {
     let buffer = rig.runtime.block_on(rig.client.buffer(64));
     let reading = rig.runtime.spawn(async move {
         let (data, outcome) = client
-            .read(Origin::default(), long.0, long.1, 0, Data::new(buffer))
+            .read(
+                Origin::default(),
+                long.0,
+                long.1,
+                0,
+                Data::new(buffer),
+                ReadInto::Caller,
+            )
             .await
             .expect("no interrupt is raised");
         outcome.map(|_| data.filled().to_vec())
@@ -197,7 +205,14 @@ fn a_long_read_does_not_delay_a_lookup_a_small_read_or_a_write_in_parallel() {
     let buffer = rig.runtime.block_on(rig.client.buffer(64));
     let small_reading = rig.runtime.spawn(async move {
         let (data, outcome) = client
-            .read(Origin::default(), small.0, small.1, 0, Data::new(buffer))
+            .read(
+                Origin::default(),
+                small.0,
+                small.1,
+                0,
+                Data::new(buffer),
+                ReadInto::Caller,
+            )
             .await
             .expect("no interrupt is raised");
         outcome.map(|_| data.filled().to_vec())
@@ -1074,7 +1089,14 @@ fn an_interrupted_read_ends_with_eintr_and_leaves_every_count() {
         interrupted_while_held(&rig, Opcode::Read, move |client, interrupt| async move {
             let data = Data::new(buffer);
             client
-                .read(raised_by(&interrupt), node, handle, 0, data)
+                .read(
+                    raised_by(&interrupt),
+                    node,
+                    handle,
+                    0,
+                    data,
+                    ReadInto::Caller,
+                )
                 .await
                 .map(|(_, outcome)| outcome)
         });

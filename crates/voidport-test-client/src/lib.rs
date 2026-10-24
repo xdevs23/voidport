@@ -673,7 +673,14 @@ pub async fn read(
     let data = voidport::client::Data::new(client.buffer(size as usize).await);
     let origin = voidport::client::Origin::detached(caller);
     let (data, outcome) = client
-        .read(origin, node_id, handle, offset, data)
+        .read(
+            origin,
+            node_id,
+            handle,
+            offset,
+            data,
+            voidport_proto::ops::file::ReadInto::Caller,
+        )
         .await
         .map_err(|voidport::client::Interrupted| rustix::io::Errno::INTR)?;
     match outcome {
