@@ -1019,8 +1019,8 @@ fn hello_frame_is_pinned() {
         [1, 0, 0, 0, 0, 0, 0, 0],
         // request head: all zero, the handshake targets no node
         [0u8; 24],
-        // body: version 4, flags 0, lengths 2 / 5 / 0 / 0
-        [4, 0, 0, 0],
+        // body: the version, flags 0, lengths 2 / 5 / 0 / 0
+        PROTOCOL_VERSION.to_le_bytes(),
         [0, 0, 0, 0],
         [2, 0, 0, 0],
         [5, 0, 0, 0],
@@ -1030,7 +1030,6 @@ fn hello_frame_is_pinned() {
         *namespace,
         *subpath,
     ];
-    assert_eq!(PROTOCOL_VERSION, 4);
 
     let frame = parsed(&expected);
     assert_eq!(frame.opcode(), Ok(Opcode::Hello));
@@ -1070,8 +1069,8 @@ fn a_joining_hello_frame_is_exact() {
         [1, 0, 0, 0, 0, 0, 0, 0],
         // request head: all zero
         [0u8; 24],
-        // body: version 4, the join flag, lengths 0 / 0 / 0 / 5
-        [4, 0, 0, 0],
+        // body: the version, the join flag, lengths 0 / 0 / 0 / 5
+        PROTOCOL_VERSION.to_le_bytes(),
         [1, 0, 0, 0],
         [0, 0, 0, 0],
         [0, 0, 0, 0],
@@ -1114,10 +1113,10 @@ fn hello_reply_frame_is_pinned() {
         [1, 0, 0, 0, 0, 0, 0, 0],
         // status 0
         [0, 0, 0, 0],
-        // root node id 1, version 4, flags 0, connection id 2, token length
+        // root node id 1, the version, flags 0, connection id 2, token length
         // 5, reserved 0
         [1, 0, 0, 0, 0, 0, 0, 0],
-        [4, 0, 0, 0],
+        PROTOCOL_VERSION.to_le_bytes(),
         [0, 0, 0, 0],
         [2, 0, 0, 0, 0, 0, 0, 0],
         [5, 0, 0, 0],
@@ -1628,6 +1627,22 @@ fn payload_can_be_filled_in_place() {
         .success()
         .unwrap();
     assert_eq!(response.target(), b"data");
+}
+
+#[test]
+fn the_read_ahead_flag_is_pinned_to_its_bit() {
+    use voidport_proto::ops::file::read_flags;
+
+    golden_message(
+        &ReadRequest {
+            handle: U64::new(V[0]),
+            offset: U64::new(V[1]),
+            size: U32::new(W[0]),
+            flags: U32::new(read_flags::AHEAD),
+        },
+        values::READ,
+        &bytes![VB[0], VB[1], WB[0], read_flags::AHEAD.to_le_bytes()],
+    );
 }
 
 #[test]

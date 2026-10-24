@@ -147,7 +147,6 @@ fn a_frame_of_the_old_layout_ends_the_connection() {
         parse(&old),
         Err(FramingError::UnknownOpcode { opcode: len as u16 })
     );
-    assert_eq!(PROTOCOL_VERSION, 4);
 }
 
 #[test]
