@@ -663,29 +663,29 @@ let
     fi
     report xattr-acl "$verdict"
 
-    mkdir /fresh
-    if ! mount -t voidport share /fresh -o ro,"$endpoint"; then
-      no negative-zero
+    mkdir /server
+    if ! mount -t voidport share /server -o ro,"$endpoint"; then
+      no host-changes
       done_now
     fi
-    old_size="$(wc -c </fresh/tree/grow.txt)"
-    old_mtime_bytes="$(cat /fresh/tree/mtime.txt)"
+    old_size="$(wc -c </server/tree/grow.txt)"
+    old_mtime_bytes="$(cat /server/tree/mtime.txt)"
     was_file=no
-    [ ! -f /fresh/tree/swap ] || was_file=yes
-    negative=ok
-    mapping-test --negative-zero || negative=FAILED
-    new_size="$(wc -c </fresh/tree/grow.txt)"
+    [ ! -f /server/tree/swap ] || was_file=yes
+    changes=ok
+    mapping-test --host-changes || changes=FAILED
+    new_size="$(wc -c </server/tree/grow.txt)"
     [ "$new_size" -gt "$old_size" ] && ok revalidate-size || no revalidate-size
     if [ "$old_mtime_bytes" = before ] &&
-       [ "$(cat /fresh/tree/mtime.txt)" = 'after!' ] &&
-       [ "$(wc -c </fresh/tree/mtime.txt)" = 6 ]; then
+       [ "$(cat /server/tree/mtime.txt)" = 'after!' ] &&
+       [ "$(wc -c </server/tree/mtime.txt)" = 6 ]; then
       ok revalidate-mtime
     else
       no revalidate-mtime
     fi
-    [ "$was_file" = yes ] && [ -d /fresh/tree/swap ] && ok revalidate-replace || no revalidate-replace
-    umount /fresh || negative=FAILED
-    report negative-fixture "$negative"
+    [ "$was_file" = yes ] && [ -d /server/tree/swap ] && ok revalidate-replace || no revalidate-replace
+    umount /server || changes=FAILED
+    report host-changes "$changes"
 
     # Only the helper can exit on a special-builtin redirection failure.
     # Its callback runs only after the descriptor has actually opened.
@@ -718,9 +718,9 @@ let
 
     verdict=ok
     if mount -t voidport share /mnt -o "$endpoint"; then
-      if mount -t voidport share /fresh -o ro,"$endpoint"; then
+      if mount -t voidport share /server -o ro,"$endpoint"; then
         mapping-test --namespace || verdict=FAILED
-        umount /fresh || verdict=FAILED
+        umount /server || verdict=FAILED
       else
         verdict=FAILED
       fi

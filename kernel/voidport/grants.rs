@@ -306,7 +306,10 @@ impl LeaseHolder for Grants {
 /// Drops the pages of the file of `recall`, and then replies to it.
 fn drop_for_recall(session: &Session, gate: &FillGate, files: &Files, recall: Recall) {
     let _scope = crate::helpers::NoFsScope::enter();
-    drop_pages(session, files, Scope::Node(recall.node_id));
+    let scope = Scope::Node(recall.node_id);
+    // SAFETY: `each` passes live inodes of the registry.
+    files.each(scope, |inode| unsafe { crate::node::doubt_size(inode) });
+    drop_pages(session, files, scope);
     if let Err(error) = session.recalled(recall) {
         warn_limited!(
             Cache,
@@ -322,6 +325,10 @@ fn drop_for_recall(session: &Session, gate: &FillGate, files: &Files, recall: Re
 fn lapse(session: &Session, gate: &FillGate, files: &Files) {
     let _scope = crate::helpers::NoFsScope::enter();
     while gate.wait_for_lapse() {
+        // SAFETY: `each` passes live inodes of the registry.
+        files.each(Scope::Every, |inode| unsafe {
+            crate::node::doubt_size(inode)
+        });
         drop_pages(session, files, Scope::Every);
         gate.lapse_dropped();
     }

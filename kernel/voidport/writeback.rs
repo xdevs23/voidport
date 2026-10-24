@@ -17,17 +17,19 @@ use crate::connection::Data;
 use crate::folio::{extent, Folio};
 use crate::handle::{file_handle, Handle};
 use crate::helpers::{
-    voidport_i_size_read, voidport_mapping_set_error, FatalSignalsOnly, Hold, Locked,
+    voidport_i_size_read, voidport_mapping_set_error, voidport_release_fault_lock,
+    FatalSignalsOnly, Hold, Locked, NoFsScope,
 };
-use crate::node::{record_session_write, session_and_id, writers};
+use crate::node::{record_session_write, refresh, session_and_id, size_doubted, writers};
 use crate::part::{Part, Step};
 use crate::vfs::status;
 use crate::vtable::Table;
+use crate::wire::Caller;
 use crate::write::send_until_written;
 
 static FILE_VM_OPS: Table<bindings::vm_operations_struct> =
     Table::new(bindings::vm_operations_struct {
-        fault: Some(bindings::filemap_fault),
+        fault: Some(fault),
         map_pages: Some(bindings::filemap_map_pages),
         page_mkwrite: Some(page_mkwrite),
         ..pin_init::zeroed()
@@ -63,6 +65,51 @@ unsafe fn prepare_mapping(desc: *mut bindings::vm_area_desc) -> Result {
     // SAFETY: as above.
     unsafe { (*desc).vm_ops = FILE_VM_OPS.get() };
     Ok(())
+}
+
+/// A fault past the end of the file fails, and a fault inside it reads the
+/// file up to its end, so a fault asks the server for the size once a recall
+/// or a lapse let the host change it. A fault that may release its lock
+/// releases it for the request, as a fault that reads from the server does.
+unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t {
+    // SAFETY: the fault code passes a live fault in a mapping of a voidport
+    // file, which the mapping has open, and holds the lock of the mapping.
+    let (file, flags) = unsafe { ((*(*vmf).__bindgen_anon_1.vma).vm_file, (*vmf).flags) };
+    // SAFETY: as above. The inode of an open file lives as long.
+    let inode = unsafe { (*file).f_inode };
+    // SAFETY: as above.
+    if !unsafe { size_doubted(inode) } {
+        // SAFETY: as above.
+        return unsafe { bindings::filemap_fault(vmf) };
+    }
+    if flags & bindings::fault_flag_FAULT_FLAG_RETRY_NOWAIT != 0 {
+        return bindings::vm_fault_reason_VM_FAULT_RETRY;
+    }
+    let _scope = NoFsScope::enter();
+    // Another signal would fail the fault.
+    let _signals = FatalSignalsOnly::enter();
+    let may_release = flags & bindings::fault_flag_FAULT_FLAG_ALLOW_RETRY != 0
+        && flags & bindings::fault_flag_FAULT_FLAG_TRIED == 0;
+    if may_release {
+        // SAFETY: as above. The reference keeps the file open once the lock,
+        // and with it the mapping, is released, and the fault returns
+        // `VM_FAULT_RETRY` once it released the lock.
+        unsafe {
+            bindings::get_file(file);
+            voidport_release_fault_lock(vmf);
+            // A failed refresh leaves the size doubted, so the retry, which
+            // keeps its lock, asks the server again and fails the fault.
+            let _refreshed = refresh(inode, Caller::of_file(file));
+            bindings::fput(file);
+        }
+        return bindings::vm_fault_reason_VM_FAULT_RETRY;
+    }
+    // SAFETY: as above.
+    match unsafe { refresh(inode, Caller::of_file(file)) } {
+        // SAFETY: as above.
+        Ok(()) => unsafe { bindings::filemap_fault(vmf) },
+        Err(_) => bindings::vm_fault_reason_VM_FAULT_SIGBUS,
+    }
 }
 
 unsafe extern "C" fn page_mkwrite(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t {

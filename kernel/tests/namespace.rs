@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 
 const CHANGED: &str = "/mnt/tree/made";
-const SERVER: &str = "/fresh/tree/made";
+const SERVER: &str = "/server/tree/made";
 
 fn both(name: &str) -> [String; 2] {
     [format!("{CHANGED}/{name}"), format!("{SERVER}/{name}")]

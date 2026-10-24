@@ -5,9 +5,12 @@ use kernel::error::to_result;
 use kernel::prelude::*;
 use voidport_session::cache::Pages;
 
-use crate::handle::{attach, detach, handle_of, shared_handle, Handle};
+use crate::handle::{attach, detach, file_handle, handle_of, shared_handle, Handle};
 use crate::helpers::{voidport_dir_emit, FatalSignalsOnly, Hold, Locked, NoFsScope};
-use crate::node::{inode_mount, placed_locks, resize, session_and_id, take_flush, write_back_all};
+use crate::node::{
+    doubt_size, inode_mount, placed_locks, refresh, resize, session_and_id, size_doubted,
+    take_flush, write_back_all,
+};
 use crate::ops::{SyncScope, Through};
 use crate::vfs::{length, status};
 use crate::vtable::Table;
@@ -25,7 +28,7 @@ pub(crate) static FILE_FILE_OPS: Table<bindings::file_operations> =
         fsync: Some(fsync),
         lock: Some(crate::lock::lock),
         mmap_prepare: Some(crate::writeback::mmap_prepare),
-        llseek: Some(bindings::generic_file_llseek),
+        llseek: Some(llseek),
         ..pin_init::zeroed()
     });
 
@@ -82,10 +85,11 @@ unsafe extern "C" fn read_iter(iocb: *mut bindings::kiocb, to: *mut bindings::io
     // SAFETY: the VFS passes a live request on a voidport file and its
     // destination.
     unsafe {
-        if crate::direct::bypasses_cache((*iocb).ki_filp, crate::vfs::direct(iocb)) {
+        let file = (*iocb).ki_filp;
+        if crate::direct::bypasses_cache(file, crate::vfs::direct(iocb)) {
             length(crate::direct::read(iocb, to))
         } else {
-            bindings::generic_file_read_iter(iocb, to)
+            length(refresh_size(file, false).map(|()| bindings::generic_file_read_iter(iocb, to)))
         }
     }
 }
@@ -106,9 +110,52 @@ unsafe extern "C" fn splice_read(
         if crate::direct::bypasses_cache(file, o_direct) {
             bindings::copy_splice_read(file, position, pipe, len, flags)
         } else {
-            bindings::filemap_splice_read(file, position, pipe, len, flags)
+            length(
+                refresh_size(file, false)
+                    .map(|()| bindings::filemap_splice_read(file, position, pipe, len, flags)),
+            )
         }
     }
+}
+
+/// A seek from the end, or to the data or a hole, uses the size of the file,
+/// which the host can change at any time while the server has no lease on it.
+unsafe extern "C" fn llseek(
+    file: *mut bindings::file,
+    offset: bindings::loff_t,
+    whence: c_int,
+) -> bindings::loff_t {
+    if whence != bindings::SEEK_SET as c_int && whence != bindings::SEEK_CUR as c_int {
+        // SAFETY: the VFS passes a live voidport file.
+        let unleased =
+            unsafe { file_handle(file) }.is_some_and(|handle| handle.pages().bypasses_page_cache());
+        // SAFETY: as above.
+        if let Err(error) = unsafe { refresh_size(file, unleased) } {
+            return error.to_errno().into();
+        }
+    }
+    // SAFETY: as above.
+    unsafe { bindings::generic_file_llseek(file, offset, whence) }
+}
+
+/// Asks the server for the attributes of the file when `always` holds, or
+/// when a recall or a lapse let the host change its size, so that a read or a
+/// seek through the page cache ends at the size the file has on the server.
+///
+/// # Safety
+///
+/// `file` is a live voidport file.
+unsafe fn refresh_size(file: *mut bindings::file, always: bool) -> Result {
+    // SAFETY: the promise of the caller holds, and the inode of a live file
+    // is live.
+    let inode = unsafe { (*file).f_inode };
+    // SAFETY: as above.
+    if !always && !unsafe { size_doubted(inode) } {
+        return Ok(());
+    }
+    let _scope = NoFsScope::enter();
+    // SAFETY: as above.
+    unsafe { refresh(inode, Caller::of_file(file)) }
 }
 
 /// The reply to the open sets how long the handle caches the pages of the
@@ -140,7 +187,8 @@ unsafe fn open_handle(inode: *mut bindings::inode, file: *mut bindings::file) ->
 
 /// The pages cached before an open whose handle caches pages only while it is
 /// open may show the file as it was before the lease taken for it by the
-/// server, so they are dropped.
+/// server, and so may the size of the inode. The pages are dropped, and the
+/// size is asked from the server before the next read.
 ///
 /// # Safety
 ///
@@ -148,7 +196,10 @@ unsafe fn open_handle(inode: *mut bindings::inode, file: *mut bindings::file) ->
 unsafe fn settle_cache(inode: *mut bindings::inode, pages: Pages) -> Result {
     if pages.drops_cached_pages_at_open() {
         // SAFETY: the promise of the caller holds.
-        unsafe { to_result(bindings::invalidate_inode_pages2((*inode).i_mapping))? };
+        unsafe {
+            doubt_size(inode);
+            to_result(bindings::invalidate_inode_pages2((*inode).i_mapping))?;
+        }
     }
     Ok(())
 }

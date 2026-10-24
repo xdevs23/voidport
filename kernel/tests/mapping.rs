@@ -101,32 +101,77 @@ fn host(operation: &str) -> io::Result<()> {
     acknowledged("/bin/guest-event", &[operation])
 }
 
-fn verdict(name: &str) -> io::Result<()> {
-    acknowledged("/bin/guest-verdict", &[name, "ok"])
+fn verdict(name: &str, outcome: &io::Result<()>) -> io::Result<()> {
+    let result = match outcome {
+        Ok(()) => "ok",
+        Err(_) => "FAILED",
+    };
+    acknowledged("/bin/guest-verdict", &[name, result])
 }
 
-/// A change on the host shows in the next lookup of the name it creates, and
-/// in the next read of a file whose pages the mount cached under a lease.
-fn negative_zero() -> io::Result<()> {
+fn check(holds: bool, expected: &str) -> io::Result<()> {
+    if holds {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("expected {expected}")))
+    }
+}
+
+/// The host changes the tree once. Each check after the change reports its
+/// own verdict, so a failed check does not hide the others.
+fn host_changes() -> io::Result<()> {
     assert_eq!(
-        std::fs::metadata("/fresh/tree/appeared")
+        std::fs::metadata("/server/tree/appeared")
             .unwrap_err()
             .raw_os_error(),
         Some(libc::ENOENT)
     );
-    let leased = File::open("/fresh/tree/leased.txt")?;
+    let leased = File::open("/server/tree/leased.txt")?;
     let map = Mapping::new(&leased, 5, libc::PROT_READ, libc::MAP_SHARED)?;
     assert_eq!(map.bytes(), b"first");
     assert!(map.first_page_cached()?, "the page read under a lease");
+    let mut grown = File::open("/server/tree/grow.txt")?;
+    assert_eq!(io::read_to_string(&mut grown)?, "small");
     host("mutate")?;
-    assert_eq!(std::fs::read("/fresh/tree/appeared")?, b"now here");
-    verdict("negative-zero")?;
-    assert!(!map.first_page_cached()?, "the page of a recalled file");
+    let outcomes = [
+        ("appeared-name", appeared_name()),
+        ("page-recall", page_recall(&leased, &map)),
+        ("read-growth", read_growth(&mut grown)),
+    ];
+    for (name, outcome) in &outcomes {
+        verdict(name, outcome)?;
+    }
+    outcomes.into_iter().map(|(_, outcome)| outcome).collect()
+}
+
+/// The next lookup of a name created on the host finds it.
+fn appeared_name() -> io::Result<()> {
+    check(
+        std::fs::read("/server/tree/appeared")? == b"now here",
+        "the bytes of the created file",
+    )
+}
+
+/// The next read of a file whose pages the mount cached under a lease shows
+/// the bytes written on the host after the recall.
+fn page_recall(leased: &File, map: &Mapping) -> io::Result<()> {
+    check(
+        !map.first_page_cached()?,
+        "the page of a recalled file dropped",
+    )?;
     let mut bytes = [0; 5];
     leased.read_exact_at(&mut bytes, 0)?;
-    assert_eq!(&bytes, b"later");
-    assert_eq!(map.bytes(), b"later");
-    verdict("page-recall")
+    check(&bytes == b"later", "the bytes written after the recall")?;
+    check(map.bytes() == b"later", "the mapping to show the new bytes")
+}
+
+/// The next read past the old end of a file that grew on the host returns the
+/// appended bytes.
+fn read_growth(grown: &mut File) -> io::Result<()> {
+    check(
+        io::read_to_string(grown)? == " and more bytes than before",
+        "the appended bytes",
+    )
 }
 
 fn child_open(path: &std::ffi::OsStr) -> ! {
@@ -215,8 +260,8 @@ fn main() -> io::Result<()> {
         );
         return Ok(());
     }
-    if first == "--negative-zero" {
-        return negative_zero();
+    if first == "--host-changes" {
+        return host_changes();
     }
     if first == "--ownership" {
         return ownership::run();

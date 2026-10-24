@@ -37,6 +37,12 @@ pub(crate) struct Node {
     /// The write count of the mount after the latest write to the file was
     /// applied. It only grows.
     written_at: Atomic<u64>,
+    /// The count of the mount at which a recall or a lapse let the host
+    /// change the size of the file. It only grows.
+    size_doubted_at: Atomic<u64>,
+    /// The highest count of the mount at which a request was sent whose
+    /// attributes were applied. It only grows.
+    size_confirmed_at: Atomic<u64>,
     /// The Flush each lock owner owes the file once it placed a record lock
     /// on it, by the wire lock owner. The close of a descriptor by that owner
     /// releases its locks with the Flush, and the cleanup worker sends the
@@ -55,6 +61,8 @@ impl Node {
             kind,
             lookup: Atomic::new(0),
             written_at: Atomic::new(0),
+            size_doubted_at: Atomic::new(0),
+            size_confirmed_at: Atomic::new(0),
             flushes <- new_mutex!(RBTree::new(), "voidport::flushes"),
             writers <- Writers::new(),
         })
@@ -452,8 +460,34 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
             timespec(attr.mtime.sec.get(), attr.mtime.nsec.get()),
             timespec(attr.ctime.sec.get(), attr.ctime.nsec.get()),
         );
+        raise(&node.size_confirmed_at, sent_at);
         Ok(())
     }
+}
+
+/// Records that the host may have changed the size of the file of `inode`
+/// since the inode applied it, so that a read through the page cache asks the
+/// server for the size until a reply sent after this call is applied.
+///
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode.
+pub(crate) unsafe fn doubt_size(inode: *mut bindings::inode) {
+    // SAFETY: the caller promises a live, initialised inode.
+    let (node, mount) = unsafe { (node_of(inode), inode_mount(inode)) };
+    raise(&node.size_doubted_at, mount.count_event());
+}
+
+/// Whether a reply applied to `inode` since [`doubt_size`] shows the size of
+/// the file.
+///
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode.
+pub(crate) unsafe fn size_doubted(inode: *mut bindings::inode) -> bool {
+    // SAFETY: the caller promises a live, initialised inode.
+    let node = unsafe { node_of(inode) };
+    node.size_confirmed_at.load(Relaxed) < node.size_doubted_at.load(Relaxed)
 }
 
 /// # Safety

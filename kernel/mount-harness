@@ -18,7 +18,7 @@ expected_tests=(
   write-through namespace-orphan setattr writable-mapping page-grants direct-io
   direct-io-mount lock-wait
   revalidate-size revalidate-mtime
-  negative-zero page-recall negative-fixture
+  appeared-name page-recall read-growth host-changes
   revalidate-replace connection-fault busy-unmount unmount namespace-operations lazy-detach
   record-locks
   node-balance module-unload signal-queued signal-partial kill-partial signal-transmitted

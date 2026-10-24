@@ -38,6 +38,7 @@ unsafe extern "C" {
     ) -> *mut bindings::folio;
     pub(crate) fn voidport_folio_put(folio: *mut bindings::folio);
     pub(crate) fn voidport_mapping_set_error(mapping: *mut bindings::address_space, error: c_int);
+    pub(crate) fn voidport_release_fault_lock(vmf: *mut bindings::vm_fault);
     pub(crate) fn voidport_mapping_dirty(mapping: *mut bindings::address_space) -> bool;
     pub(crate) fn voidport_mapping_writeback(mapping: *mut bindings::address_space) -> bool;
     pub(crate) fn voidport_iov_iter_extract_will_pin(iter: *const bindings::iov_iter) -> bool;

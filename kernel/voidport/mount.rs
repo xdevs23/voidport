@@ -75,6 +75,13 @@ impl Mount {
         self.writes.fetch_add(1, Release) + 1
     }
 
+    /// Advances the count without a write, so that a reply to a request sent
+    /// after an event of the mount can be told from a reply to one sent
+    /// before it. Returns the count of the event.
+    pub(crate) fn count_event(&self) -> u64 {
+        self.count_write()
+    }
+
     /// A hash keyed for this mount, so no kernel address is sent to the
     /// server.
     pub(crate) fn lock_owner(&self, owner: bindings::fl_owner_t) -> u64 {

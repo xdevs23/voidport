@@ -126,6 +126,17 @@ impl Files {
             .remove(&FileKey::of(node_id, inode));
     }
 
+    /// Calls `visit` on every inode of `scope`, under the lock of the
+    /// registry, which keeps each inode live for the call.
+    pub(crate) fn each(&self, scope: Scope, mut visit: impl FnMut(*mut bindings::inode)) {
+        let state = self.state.lock();
+        for (key, inode) in state.inodes.iter() {
+            if scope.contains(*key) {
+                visit(inode.0.as_ptr());
+            }
+        }
+    }
+
     /// The first inode of `scope` from `from` on that has cached pages, with
     /// a reference. An inode being evicted is skipped, since its eviction
     /// drops its pages. `None` once the mount closed.

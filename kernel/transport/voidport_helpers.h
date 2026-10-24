@@ -19,6 +19,7 @@ struct socket;
 struct virtio_device;
 struct virtqueue;
 struct virtqueue_info;
+struct vm_fault;
 struct workqueue_struct;
 
 void voidport_fc_error(struct fs_context *fc, const char *message);
@@ -38,6 +39,7 @@ void voidport_folio_mark_uptodate(struct folio *folio);
 struct folio *voidport_get_folio(struct address_space *mapping, pgoff_t index);
 void voidport_folio_put(struct folio *folio);
 void voidport_mapping_set_error(struct address_space *mapping, int error);
+void voidport_release_fault_lock(struct vm_fault *vmf);
 bool voidport_mapping_dirty(struct address_space *mapping);
 bool voidport_mapping_writeback(struct address_space *mapping);
 bool voidport_iov_iter_extract_will_pin(const struct iov_iter *iter);

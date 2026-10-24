@@ -443,3 +443,8 @@ void voidport_put_page(struct page *page)
 {
 	put_page(page);
 }
+
+void voidport_release_fault_lock(struct vm_fault *vmf)
+{
+	release_fault_lock(vmf);
+}
