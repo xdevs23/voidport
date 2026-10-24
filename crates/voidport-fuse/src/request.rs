@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt as _;
 
 use rustix::fs::{OFlags, RenameFlags, XattrFlags};
 use rustix::io::Errno;
+use rustix::process::Pid;
 use zerocopy::byteorder::native_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
@@ -29,6 +30,15 @@ pub struct Request {
     pub uid: u32,
     pub gid: u32,
     pub pid: u32,
+}
+
+impl Request {
+    /// The thread that sent the request. `None` where the kernel sent 0,
+    /// because that thread is outside the pid namespace of the connection.
+    #[must_use]
+    pub fn thread(self) -> Option<Pid> {
+        i32::try_from(self.pid).ok().and_then(Pid::from_raw)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -981,6 +991,22 @@ pub(crate) mod tests {
             },
             "a resent request still has the bit the kernel marked it with"
         );
+    }
+
+    #[test]
+    fn a_request_from_outside_the_pid_namespace_names_no_thread() {
+        let outside = Request {
+            unique: 1,
+            uid: 1000,
+            gid: 100,
+            pid: 0,
+        };
+        assert_eq!(outside.thread(), None);
+        let inside = Request {
+            pid: 4242,
+            ..outside
+        };
+        assert_eq!(inside.thread(), Pid::from_raw(4242));
     }
 
     #[test]

@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustix::io::Errno;
+use rustix::process::Pid;
 use voidport_fuse::{
     Access, Attributes, Child, Create, Entry, ErrorReply as _, FileLock, FilesystemStats, Flush,
     FopenFlags, Forget, Fsync, Getattr, Getlk, Getxattr, Init, InitFlags, Ioctl, Link, Listxattr,
@@ -50,8 +51,10 @@ use crate::client::{
 };
 use crate::fuse::attr::{Privileged, entry_attr, node_attr, time_change, timespec};
 use crate::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
+use crate::fuse::inflight::Delivery;
 use crate::fuse::pages::PageCache;
 use crate::guardian::Feed;
+use crate::signal::SignalState;
 
 /// A leased file caches its pages across opens (`FOPEN_KEEP_CACHE`), because the
 /// server recalls them before anybody else writes it. A file that others may
@@ -227,7 +230,7 @@ impl VoidportFs {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let (owed, interrupt) = self.inflight.owe(request.unique);
+        let (owed, interrupt) = self.inflight.owe(request.unique, request.thread());
         let work = work(interrupt);
         self.runtime.spawn(async move {
             work.await;
@@ -300,13 +303,37 @@ impl VoidportFs {
             .queue_forget(caller_of(request), forget.node, forget.lookups);
     }
 
+    /// The kernel interrupts a request for every signal that wakes the thread
+    /// that made the request, also for one that the thread then discards and
+    /// for one that stops the process (`request_wait_answer` in
+    /// `fs/fuse/dev.c`, Linux 6.18). A local filesystem restarts the call after
+    /// such a signal, but an `EINTR` from the server is passed to the program
+    /// as it is. So an interrupt ends the request only when a signal pending
+    /// for that thread ends the call, and every other interrupt is declined.
+    ///
+    /// The kernel sends one interrupt for a request and then waits through
+    /// later signals without telling the server. A declined interrupt is
+    /// therefore answered `EAGAIN` a short time later while the request still
+    /// waits for its answer, so the kernel sends it again and a signal that
+    /// arrived meanwhile ends the request.
+    ///
     /// An interrupt for a request whose callback is not registered yet, because
-    /// another dispatch loop is still handing it over, is answered `EAGAIN`, so
-    /// the kernel sends it again. Once the request has its reply, the kernel
-    /// stops sending interrupts for it.
+    /// another dispatch loop is still handing it over, is answered `EAGAIN` at
+    /// once. Once the request has its reply, the kernel stops sending
+    /// interrupts for it.
     fn interrupt(&self, interrupt: &voidport_fuse::Interrupt, reply: ReplyInterrupt) {
-        if !self.inflight.interrupt(interrupt.target) {
-            reply.retry();
+        let target = interrupt.target;
+        match self.inflight.interrupt(target, signal_ends_the_call) {
+            Delivery::Unregistered => reply.retry(),
+            Delivery::Raised => {}
+            Delivery::Declined => {
+                let inflight = Arc::clone(&self.inflight);
+                self.runtime.spawn(async move {
+                    inflight
+                        .ask_again_while_owed(target, || reply.retry())
+                        .await;
+                });
+            }
         }
     }
 
@@ -1106,6 +1133,25 @@ fn answer(reply: ReplyEmpty, outcome: Result<(), Errno>) {
     match outcome {
         Ok(()) => reply.ok(),
         Err(error) => reply.error(error),
+    }
+}
+
+/// A request from a thread whose signals cannot be read runs to its answer,
+/// as one from a thread outside the pid namespace of the connection does.
+fn signal_ends_the_call(caller_thread: Option<Pid>) -> bool {
+    let Some(thread) = caller_thread else {
+        return false;
+    };
+    match SignalState::of(thread) {
+        Ok(state) => state.ends_a_call(),
+        Err(error) => {
+            tracing::debug!(
+                thread = thread.as_raw_pid(),
+                %error,
+                "the signals of the thread are unreadable, so the interrupt is declined"
+            );
+            false
+        }
     }
 }
 
