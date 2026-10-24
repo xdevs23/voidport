@@ -44,8 +44,8 @@ use voidport_session::metadata::{self, MaskedChmod};
 use voidport_session::write::{self, Next};
 
 use crate::client::{
-    AttrChange, Caller, Client, Data, Interrupt, Lock, LockKind, NewFile, Origin, Pages, Placement,
-    Streamed,
+    AttrChange, Caller, Client, Data, EndsStreams, Interrupt, Lock, LockKind, NewFile, Origin,
+    Pages, Placement, Streamed,
 };
 use crate::fuse::attr::{Privileged, entry_attr, node_attr, time_change, timespec};
 use crate::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
@@ -144,13 +144,15 @@ impl VoidportFs {
         inflight: Arc<InFlight>,
         feed: Arc<Feed>,
     ) -> Self {
+        let streams: Arc<dyn EndsStreams> = Arc::<Client>::clone(&client);
+        let pages = Arc::new(PageCache::new(feed, streams));
         Self {
             client,
             runtime,
             present,
             file_io,
             inflight,
-            pages: Arc::new(PageCache::new(feed)),
+            pages,
         }
     }
 
