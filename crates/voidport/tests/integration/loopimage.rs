@@ -19,7 +19,7 @@ use sha2::{Digest as _, Sha256};
 use support::namespace::{NamespaceCopy, spawn_in_copy};
 use support::{Fixture, KilledOnDrop};
 use voidport_spawn::{Program, Stream};
-use voidport_test_support::test_name;
+use voidport_test_support::{run, test_name};
 
 const IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -41,26 +41,6 @@ fn loop_preflight() {
     {
         panic!("/dev/loop-control is unusable, so no loop device can hold the image: {error}");
     }
-}
-
-fn run(program: &str, arguments: &[&str]) -> String {
-    let output = Program::new(program)
-        .args(arguments)
-        .output()
-        .unwrap_or_else(|error| {
-            panic!(
-                "{program} could not be run ({error:?}); the development shell \
-                 (`./check`, or `nix develop`) provides the tools this test needs"
-            )
-        });
-    assert!(
-        output.status.success(),
-        "{program} {arguments:?} failed ({}):\n{}{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 struct Loopback {

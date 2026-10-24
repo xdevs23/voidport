@@ -48,6 +48,7 @@ pub fn preflight() {
     }
 }
 
+pub use voidport_test_support::cleanup_failed;
 pub use voidport_test_support::vsock::preflight as vsock_preflight;
 
 /// The kernel sends a forget for every node of a mount whose dentry it drops.
@@ -186,16 +187,6 @@ impl Drop for TempDir {
                 self.path.display()
             ));
         }
-    }
-}
-
-/// A panic in a drop that runs while the thread unwinds aborts the process,
-/// so the failure is printed then and fails the test otherwise.
-pub fn cleanup_failed(failure: impl std::fmt::Display) {
-    if std::thread::panicking() {
-        eprintln!("{failure}");
-    } else {
-        panic!("{failure}");
     }
 }
 

@@ -3038,6 +3038,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "voidport-control",
+ "voidport-spawn",
  "voidport-test-host",
  "voidport-tui",
  "voidportd",
