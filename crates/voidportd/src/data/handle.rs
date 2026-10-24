@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use rustix::fs::OFlags;
 use rustix::io::{Errno, ReadWriteFlags};
+use voidport_proto::ops::file::ReadInto;
 
 use crate::data::cache::{Grant, Unserved};
 use crate::data::ids::IdSpace;
@@ -138,9 +139,13 @@ impl FileHandle {
         }
     }
 
-    pub fn reading(&self) -> Result<Io, Unserved> {
+    pub fn reading(&self, into: ReadInto) -> Result<Io, Unserved> {
         self.permits(LockKind::Read)?;
-        self.io()
+        match (&self.backing, into) {
+            (Backing::Session(grant), ReadInto::PageCache) => grant.filling(),
+            (Backing::Session(grant), ReadInto::Caller) => grant.io(),
+            (Backing::Own(io), _) => Ok(io.clone()),
+        }
     }
 
     pub fn writing(&self) -> Result<Io, Unserved> {

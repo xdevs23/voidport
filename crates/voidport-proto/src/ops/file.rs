@@ -28,7 +28,9 @@ pub mod open_flags {
     /// exists, and it recalls the pages before one goes ahead.
     pub const KEEP_CACHE: u32 = 1 << 0;
     /// The guest must not cache the pages: nothing shows that no other writer
-    /// exists, so every read has to reach the server.
+    /// exists, so every read has to reach the server. A read into the page
+    /// cache ([`ReadInto::PageCache`](super::ReadInto::PageCache)) waits for a
+    /// lease first.
     pub const UNCACHED: u32 = 1 << 1;
 }
 
@@ -95,11 +97,17 @@ wire_struct! {
 
 wire_body!(response ReleaseResponse => Opcode::Release);
 
+/// A bit is zero on send unless its meaning applies, and a receiver ignores
+/// the bits it does not define.
 pub mod read_flags {
     /// The server may continue past `size` with the bytes that follow, until
     /// the end of the file, a `Cancel` of the request, or a reason of its own
     /// to stop. A reply longer than `size` is therefore valid.
     pub const AHEAD: u32 = 1 << 0;
+    /// The bytes go into the page cache of the guest ([`ReadInto::PageCache`]).
+    ///
+    /// [`ReadInto::PageCache`]: super::ReadInto::PageCache
+    pub const FILL: u32 = 1 << 1;
 }
 
 wire_struct! {
@@ -112,6 +120,49 @@ wire_struct! {
 }
 
 wire_body!(request ReadRequest => Opcode::Read);
+
+/// Where the guest puts the bytes of a read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadInto {
+    /// Only into the buffer of the caller.
+    Caller,
+    /// Into the page cache of the guest as well, as a fault on a mapping does.
+    /// Through a handle opened [`UNCACHED`](open_flags::UNCACHED), the server
+    /// first leases the file, so that a recall drops the page.
+    PageCache,
+}
+
+impl ReadRequest {
+    #[must_use]
+    pub fn new(handle: u64, offset: u64, size: u32, into: ReadInto) -> Self {
+        let flags = match into {
+            ReadInto::Caller => 0,
+            ReadInto::PageCache => read_flags::FILL,
+        };
+        Self {
+            handle: U64::new(handle),
+            offset: U64::new(offset),
+            size: U32::new(size),
+            flags: U32::new(flags),
+        }
+    }
+
+    /// Asks the server to go on past `size` ([`read_flags::AHEAD`]).
+    #[must_use]
+    pub fn with_read_ahead(mut self) -> Self {
+        self.flags = U32::new(self.flags.get() | read_flags::AHEAD);
+        self
+    }
+
+    #[must_use]
+    pub fn read_into(&self) -> ReadInto {
+        if self.flags.get() & read_flags::FILL == 0 {
+            ReadInto::Caller
+        } else {
+            ReadInto::PageCache
+        }
+    }
+}
 
 wire_struct! {
     /// The server reads a piece, sends it with its length in front, and
@@ -253,3 +304,22 @@ wire_struct! {
 }
 
 wire_body!(response SetlkResponse => Opcode::Setlk);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_into_the_page_cache_is_marked_and_unknown_bits_are_ignored() {
+        for into in [ReadInto::Caller, ReadInto::PageCache] {
+            let request = ReadRequest::new(3, 0, 4096, into);
+            assert_eq!(request.read_into(), into);
+            let ahead = request.with_read_ahead();
+            assert_eq!(ahead.read_into(), into, "the read-ahead bit is apart");
+            assert_ne!(ahead.flags.get() & read_flags::AHEAD, 0);
+        }
+        let mut unknown = ReadRequest::new(3, 0, 4096, ReadInto::Caller);
+        unknown.flags = U32::new(!read_flags::FILL);
+        assert_eq!(unknown.read_into(), ReadInto::Caller);
+    }
+}

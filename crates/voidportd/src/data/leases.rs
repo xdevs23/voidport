@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use rustix::io::Errno;
 use rustix::process::Pid;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::data::cache::FileCache;
@@ -21,7 +21,7 @@ use crate::data::descriptor_budget::{DescriptorBudget, LeaseHolder, LeaseSlot};
 use crate::host::Description;
 use crate::host::attr::NodeIdentity;
 use crate::host::closes::{Closed, Closes, WatchId};
-use crate::host::lease::{self as host_lease, Breaks, Kind};
+use crate::host::lease::{self as host_lease, Breaks, Kind, LeaseError};
 
 #[derive(Debug)]
 pub struct Leases {
@@ -147,11 +147,25 @@ impl Drop for LeaseThread {
 
 impl Leases {
     /// A full budget returns the lease it asks back, which the caller gives
-    /// back outside every lock of its own ([`LeaseHolder::give_back`]), or
-    /// `None` when every lease is relied on.
+    /// back outside every lock of its own
+    /// ([`give_back`](crate::data::descriptor_budget::give_back)), or `None`
+    /// when every lease is relied on.
     pub fn slot(&self, cache: &Arc<FileCache>) -> Result<LeaseSlot, Option<Arc<dyn LeaseHolder>>> {
         let holder: Weak<FileCache> = Arc::downgrade(cache);
         self.budget.lease_slot(holder)
+    }
+
+    /// Whether [`Self::slot`] makes a slot, or finds an idle lease to ask back
+    /// for one.
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        self.budget.has_room()
+    }
+
+    /// Signalled when a lease gives its slot back or becomes idle.
+    #[must_use]
+    pub fn room(&self) -> &Notify {
+        self.budget.room()
     }
 
     pub fn join(&self, identity: NodeIdentity, cache: &Arc<FileCache>) {
@@ -215,12 +229,13 @@ impl Leases {
 
     /// After the lease thread ended, no lease is granted, since none of its
     /// breaks would arrive.
-    pub fn take(&self, file: BorrowedFd<'_>, kind: Kind) -> Result<(), Errno> {
+    pub fn take(&self, file: BorrowedFd<'_>, kind: Kind) -> Result<(), LeaseError> {
         let thread = self
             .thread
             .read()
             .unwrap_or_else(|poison| poison.into_inner());
-        host_lease::take(file, kind, thread.ok_or(Errno::SRCH)?)
+        let thread = thread.ok_or(LeaseError::Unavailable(Errno::SRCH))?;
+        host_lease::take(file, kind, thread)
     }
 
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> LeaseTask {

@@ -37,6 +37,16 @@ pub(super) enum Lease {
         watch: Option<Watched>,
         retrying: Option<LeaseTask>,
     },
+    /// A read through an uncached handle that fills the page cache of the
+    /// guest waits for the lease on `description`, which another opener
+    /// blocks. `watch` reports the changes of the file, and `retrying` tries
+    /// the lease again since the last change.
+    Wanted {
+        description: Arc<Description>,
+        slot: LeaseSlot,
+        watch: Watched,
+        retrying: Option<LeaseTask>,
+    },
 }
 
 #[derive(Debug)]
@@ -90,7 +100,7 @@ impl Lease {
 
     pub(super) fn description(&self) -> Option<&Arc<Description>> {
         match self {
-            Self::Open(description) => Some(description),
+            Self::Open(description) | Self::Wanted { description, .. } => Some(description),
             Self::Held { file, .. } | Self::Recalling { file, .. } => Some(file.description()),
             Self::Waiting { .. } | Self::Closed => None,
         }
@@ -136,6 +146,16 @@ impl Lease {
             }
             _ => Pages::Uncached,
         }
+    }
+
+    /// Ends the wait for the lease, with its slot and its watch. Returns
+    /// whether a wait ended.
+    pub(super) fn unwant(&mut self) -> bool {
+        let Self::Wanted { description, .. } = self else {
+            return false;
+        };
+        *self = Self::Open(Arc::clone(description));
+        true
     }
 
     pub(super) fn after(

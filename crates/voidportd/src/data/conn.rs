@@ -35,7 +35,7 @@ use voidport_proto::message::{REQUEST_HEAD_LEN, RequestHead};
 use voidport_proto::opcode::{Opcode, values};
 use voidport_proto::ops::connection::CancelRequest;
 use voidport_proto::ops::dir::ReaddirplusRequest;
-use voidport_proto::ops::file::{ReadRequest, ReadResponse, WriteRequest, WriteResponse};
+use voidport_proto::ops::file::{ReadInto, ReadRequest, ReadResponse, WriteRequest, WriteResponse};
 use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
 use voidport_proto::ops::node::ReadlinkResponse;
 use voidport_proto::ops::share::{ShareEntryHeader, ShareSnapshotPart};
@@ -801,10 +801,20 @@ fn ahead<T>(served: Result<T, Unserved>) -> Result<Result<T, Errno>, Postponed> 
     }
 }
 
-fn reading(file: &Result<Arc<FileHandle>, Errno>) -> Result<Io, Unserved> {
-    file.as_ref()
-        .map_err(|errno| Unserved::Failed(*errno))?
-        .reading()
+/// The handle of a read, resolved at dispatch, and where the guest puts the
+/// bytes.
+struct ReadThrough {
+    file: Result<Arc<FileHandle>, Errno>,
+    into: ReadInto,
+}
+
+impl ReadThrough {
+    fn io(&self) -> Result<Io, Unserved> {
+        self.file
+            .as_ref()
+            .map_err(|errno| Unserved::Failed(*errno))?
+            .reading(self.into)
+    }
 }
 
 fn writing(file: &Result<Arc<FileHandle>, Errno>) -> Result<Io, Unserved> {
@@ -851,7 +861,7 @@ async fn go_ahead<P: Replies>(
 /// another handle is handled.
 enum Reading {
     Ahead(Result<Opened, Errno>, Counted),
-    Postponed(Result<Arc<FileHandle>, Errno>, Postponed),
+    Postponed(ReadThrough, Postponed),
 }
 
 struct Opened {
@@ -867,10 +877,10 @@ fn opened(handle: Result<Arc<FileHandle>, Errno>, io: Result<Io, Errno>) -> Resu
 }
 
 impl Reading {
-    fn of<P: Replies>(connection: &Connection<P>, file: Result<Arc<FileHandle>, Errno>) -> Self {
-        match ahead(reading(&file)) {
-            Ok(io) => Self::Ahead(opened(file, io), connection.waiting.for_thread()),
-            Err(postponed) => Self::Postponed(file, postponed),
+    fn of<P: Replies>(connection: &Connection<P>, read: ReadThrough) -> Self {
+        match ahead(read.io()) {
+            Ok(io) => Self::Ahead(opened(read.file, io), connection.waiting.for_thread()),
+            Err(postponed) => Self::Postponed(read, postponed),
         }
     }
 
@@ -882,9 +892,9 @@ impl Reading {
     ) -> Option<(Result<Opened, Errno>, Counted)> {
         match self {
             Self::Ahead(opened, waiting) => Some((opened, waiting)),
-            Self::Postponed(file, postponed) => {
-                let io = go_ahead(connection, request_id, postponed, || reading(&file)).await?;
-                Some((opened(file, io), connection.waiting.for_thread()))
+            Self::Postponed(read, postponed) => {
+                let io = go_ahead(connection, request_id, postponed, || read.io()).await?;
+                Some((opened(read.file, io), connection.waiting.for_thread()))
             }
         }
     }
@@ -972,13 +982,17 @@ where
         // directory and handle a listing gives, are resolved here, so a request
         // read after it cannot change what it works on.
         Opcode::Read => {
-            let file = frame
+            let read = frame
                 .request::<ReadRequest>()
                 .map_err(framing)
                 .map(|request| {
-                    ops::file::file_of(&connection.session, request.body().handle.get())
+                    let body = request.body();
+                    ReadThrough {
+                        file: ops::file::file_of(&connection.session, body.handle.get()),
+                        into: body.read_into(),
+                    }
                 })?;
-            let task = source.read(connection, bytes, Reading::of(connection, file));
+            let task = source.read(connection, bytes, Reading::of(connection, read));
             start::<P, S>(connection, task).await;
         }
         Opcode::Readdirplus => {

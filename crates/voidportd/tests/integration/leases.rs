@@ -21,7 +21,9 @@ use support::wire::{
 use voidport_proto::frame::FrameKind;
 use voidport_proto::message::ResponseOutcome;
 use voidport_proto::ops::file::open_flags::{KEEP_CACHE, UNCACHED};
-use voidport_proto::ops::file::{FileLock, OpenResponse, ReadRequest, ReleaseRequest, lock_type};
+use voidport_proto::ops::file::{
+    FileLock, OpenResponse, ReadInto, ReadRequest, ReleaseRequest, lock_type,
+};
 use voidport_proto::ops::recall::{RecalledRequest, RelinquishRequest, RenewRequest};
 use voidport_session::Window;
 use voidportd::host::lease;
@@ -701,14 +703,14 @@ fn events(inotify: &OwnedFd) -> Vec<inotify::ReadFlags> {
 }
 
 fn send_read(guest: &mut WireClient, handle: u64, size: u32) -> u64 {
+    guest.send(0, &ReadRequest::new(handle, 0, size, ReadInto::Caller), &[])
+}
+
+/// A read into the page cache of the guest, as a fault on a mapping sends it.
+fn send_page_cache_read(guest: &mut WireClient, handle: u64, size: u32) -> u64 {
     guest.send(
         0,
-        &ReadRequest {
-            handle: U64::new(handle),
-            offset: U64::ZERO,
-            size: U32::new(size),
-            flags: U32::ZERO,
-        },
+        &ReadRequest::new(handle, 0, size, ReadInto::PageCache),
         &[],
     )
 }
@@ -1027,4 +1029,179 @@ fn a_read_after_a_relinquish_waits_for_the_release_of_a_handle_that_cached_pages
         [0, 0],
         "the read goes on once no handle caches the pages"
     );
+}
+
+/// An open beside a host writer does not get a lease, so a read into the page
+/// cache through its handle gets the lease first.
+fn uncached_beside_a_host_writer(fixture: &Fixture) -> (WireClient, u64, u64, File) {
+    assert_eq!(leased_reply(fixture.graft_root()), KEEP_CACHE);
+    let (mut guest, file) = mounted(fixture, true);
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(fixture.tree("data.bin"))
+        .expect("the host writer opens");
+    let (uncached, flags) = guest
+        .open_replying(file, OFlags::RDONLY)
+        .expect("the file opens");
+    assert_eq!(flags, UNCACHED);
+    assert_eq!(
+        guest.read(uncached, 0, 7),
+        Ok(DATA[..7].to_vec()),
+        "a read past the page cache goes on"
+    );
+    (guest, file, uncached, writer)
+}
+
+fn written_reply(guest: &mut WireClient, read: u64) {
+    let reply = guest.receive_message().expect("the server replies");
+    assert_eq!(reply.parsed().request_id(), read);
+    assert_eq!(reply.pieces.concat(), b"written");
+}
+
+#[test]
+fn a_read_into_the_page_cache_through_an_uncached_handle_waits_for_the_host_writer() {
+    let fixture = Fixture::start("lease-filled");
+    let (mut guest, file, uncached, writer) = uncached_beside_a_host_writer(&fixture);
+
+    let read = send_page_cache_read(&mut guest, uncached, 7);
+    guest.getattr(file).expect("the server replies meanwhile");
+    writer.write_all_at(b"written", 0).expect("the host writes");
+    drop(writer);
+    written_reply(&mut guest, read);
+
+    assert!(
+        held_back(&fixture.tree("data.bin")),
+        "the page read into the page cache is leased"
+    );
+    let recall = recall_of(&mut guest, file);
+    guest.recalled(file, recall).expect("the reply is received");
+}
+
+#[test]
+fn a_renewal_is_answered_while_a_read_into_the_page_cache_waits_for_the_lease() {
+    let fixture = Fixture::start("lease-fill-renewed");
+    let (mut guest, file, uncached, writer) = uncached_beside_a_host_writer(&fixture);
+
+    let read = send_page_cache_read(&mut guest, uncached, 7);
+    guest.getattr(file).expect("the server replies meanwhile");
+    assert_ne!(
+        guest.renew(),
+        Ok((0, 0)),
+        "the window renews while the read waits"
+    );
+    writer.write_all_at(b"written", 0).expect("the host writes");
+    drop(writer);
+    written_reply(&mut guest, read);
+}
+
+#[test]
+fn a_read_into_the_page_cache_waiting_for_the_lease_ends_with_eintr_on_a_cancel() {
+    let fixture = Fixture::start("lease-fill-cancelled");
+    let (mut guest, file, uncached, writer) = uncached_beside_a_host_writer(&fixture);
+
+    let read = send_page_cache_read(&mut guest, uncached, 7);
+    guest.getattr(file).expect("the server replies meanwhile");
+    guest.cancel(read);
+    assert_eq!(
+        statuses(&mut guest, &[read]),
+        [status::INTR],
+        "the read ends while the host writer still has the file open"
+    );
+    drop(writer);
+}
+
+#[test]
+fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
+    let fixture = Fixture::start("lease-fill-unrenewed");
+    assert_eq!(leased_reply(fixture.graft_root()), KEEP_CACHE);
+    let mut guest = fixture.server.mount("plain", "/tree");
+    guest.subscribe().expect("the session subscribes");
+    guest.share_snapshot();
+    let file = guest.lookup(ROOT, "data.bin").expect("the file").node_id;
+    let (uncached, flags) = guest
+        .open_replying(file, OFlags::RDONLY)
+        .expect("the file opens");
+    assert_eq!(flags, UNCACHED, "the session has no window yet");
+
+    let read = send_page_cache_read(&mut guest, uncached, 7);
+    guest.getattr(file).expect("the server replies meanwhile");
+    let renewal = guest.send(0, &RenewRequest::default(), &[]);
+    let mut replies = [0; 2].map(|_| {
+        let reply = guest.receive_message().expect("the server replies");
+        assert_eq!(reply.parsed().status().expect("a reply"), 0);
+        reply.parsed().request_id()
+    });
+    replies.sort_unstable();
+    assert_eq!(
+        replies,
+        [read, renewal],
+        "the read goes on with the renewal"
+    );
+    assert!(
+        held_back(&fixture.tree("data.bin")),
+        "the page read into the page cache is leased"
+    );
+}
+
+#[test]
+fn a_read_into_the_page_cache_during_a_break_waits_for_the_cached_handles_and_the_writer() {
+    let fixture = Fixture::start("lease-fill-broken");
+    let path = fixture.tree("data.bin");
+    let (mut guest, file) = leased(&fixture);
+    let (cached, flags) = guest
+        .open_replying(file, OFlags::RDONLY)
+        .expect("the file opens");
+    assert_eq!(flags, KEEP_CACHE);
+    assert!(held_back(&path));
+    let recall = recall_of(&mut guest, file);
+    guest.recalled(file, recall).expect("the reply is received");
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("the host writer goes ahead");
+    let (uncached, flags) = guest
+        .open_replying(file, OFlags::RDONLY)
+        .expect("the file opens");
+    assert_eq!(flags, UNCACHED);
+
+    let read = send_page_cache_read(&mut guest, uncached, 7);
+    guest.getattr(file).expect("the server replies meanwhile");
+    guest.release(cached).expect("the handle releases");
+    guest
+        .getattr(file)
+        .expect("the read waits for the host writer now");
+    writer.write_all_at(b"written", 0).expect("the host writes");
+    drop(writer);
+    written_reply(&mut guest, read);
+}
+
+/// The session can never be recalled, so no lease can ever come.
+fn assert_page_cache_read_fails(guest: &mut WireClient, file: u64) {
+    let (uncached, flags) = guest
+        .open_replying(file, OFlags::RDONLY)
+        .expect("the file opens");
+    assert_eq!(flags, UNCACHED);
+
+    let read = send_page_cache_read(guest, uncached, 1);
+    assert_eq!(statuses(guest, &[read]), [status::IO]);
+    assert_eq!(
+        guest.read(uncached, 0, 1),
+        Ok(DATA[..1].to_vec()),
+        "a read past the page cache goes on"
+    );
+}
+
+#[test]
+fn a_read_into_the_page_cache_fails_with_eio_after_a_relinquish() {
+    let fixture = Fixture::start("lease-fill-relinquished");
+    let (mut guest, file) = leased(&fixture);
+    guest.relinquish().expect("the server gives the leases up");
+    assert_page_cache_read_fails(&mut guest, file);
+}
+
+#[test]
+fn a_read_into_the_page_cache_fails_with_eio_without_a_subscription() {
+    let fixture = Fixture::start("lease-fill-unsubscribed");
+    let (mut guest, file) = mounted(&fixture, false);
+    assert_page_cache_read_fails(&mut guest, file);
 }

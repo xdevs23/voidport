@@ -74,7 +74,10 @@ impl FileCache {
                 *then = Then::Break(None);
             }
             Lease::Waiting { watch, .. } => *watch = None,
-            _ => {}
+            Lease::Wanted { .. } => {
+                state.lease.unwant();
+            }
+            Lease::Closed | Lease::Open(_) | Lease::Recalling { .. } => {}
         }
         drop(state);
         self.changed.notify_waiters();
@@ -90,6 +93,7 @@ impl FileCache {
                 recall.close(&self.recalls);
                 given_up(file)
             }
+            Lease::Wanted { description, .. } => Lease::Open(description),
             mut lease => {
                 if let Lease::Waiting { watch, .. } = &mut lease {
                     *watch = None;
@@ -160,7 +164,8 @@ impl FileCache {
     /// waits any more, and every change starts the pauses again.
     pub(crate) fn opener_changed(self: &Arc<Self>) {
         let mut state = self.locked();
-        let Lease::Waiting { retrying, .. } = &mut state.lease else {
+        let (Lease::Waiting { retrying, .. } | Lease::Wanted { retrying, .. }) = &mut state.lease
+        else {
             return;
         };
         let cache = Arc::downgrade(self);
@@ -172,19 +177,28 @@ impl FileCache {
 
     fn try_again(self: &Arc<Self>) -> bool {
         let mut state = self.locked();
+        if let Lease::Wanted { .. } = state.lease {
+            self.retake_wanted(&mut state);
+            return matches!(state.lease, Lease::Wanted { .. });
+        }
         self.retake(&mut state);
         state.cached > 0 && matches!(state.lease, Lease::Waiting { watch: Some(_), .. })
     }
 
+    /// The reads that wait for [`Lease::Wanted`] try again, and fail unless
+    /// the file can be watched again.
     pub(crate) fn unwatched(&self) {
         let mut state = self.locked();
-        if let Lease::Waiting { watch, .. }
-        | Lease::Recalling {
-            then: Then::Break(watch),
-            ..
-        } = &mut state.lease
-        {
-            *watch = None;
+        match &mut state.lease {
+            Lease::Waiting { watch, .. }
+            | Lease::Recalling {
+                then: Then::Break(watch),
+                ..
+            } => *watch = None,
+            Lease::Wanted { .. } => {
+                state.lease.unwant();
+            }
+            Lease::Closed | Lease::Open(_) | Lease::Held { .. } | Lease::Recalling { .. } => {}
         }
         drop(state);
         self.changed.notify_waiters();

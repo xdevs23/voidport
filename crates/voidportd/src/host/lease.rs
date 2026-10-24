@@ -61,25 +61,41 @@ impl Kind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum LeaseError {
+    /// The file is open for writing, or for a write lease open anywhere else
+    /// (`EAGAIN`), so the lease may be granted once that opener closes it.
+    #[error("another opener has the file open in a way the lease excludes")]
+    Blocked,
+    /// Any other host errno, such as `EACCES` for a file of another account
+    /// without `CAP_LEASE`, `ESRCH` when the thread named for the break signal
+    /// is gone, and whatever a filesystem that has no leases returns.
+    #[error("the host does not lease the file")]
+    Unavailable(#[source] Errno),
+}
+
 /// A read lease needs a descriptor open for reading. The break signal goes to
 /// the thread `signalled`.
 ///
 /// # Errors
 ///
-/// The host errno: `EAGAIN` while the file is open for writing, or for a
-/// write lease while it is open anywhere else, `EACCES` for a file of
-/// another account without `CAP_LEASE`, `ESRCH` when `signalled` is not
-/// a thread, and whatever a filesystem that has no leases returns.
-pub fn take(file: BorrowedFd<'_>, kind: Kind, signalled: Pid) -> Result<(), Errno> {
+/// [`LeaseError::Blocked`] while another opener has the file open in a way the
+/// lease excludes, and [`LeaseError::Unavailable`] for every other errno.
+pub fn take(file: BorrowedFd<'_>, kind: Kind, signalled: Pid) -> Result<(), LeaseError> {
     let signal = linux_raw_sys::general::F_SETSIG as libc::c_int;
-    fcntl(file, signal, break_signal())?;
-    fcntl(file, libc::F_SETLEASE, kind.lock_type())?;
+    fcntl(file, signal, break_signal()).map_err(LeaseError::Unavailable)?;
+    fcntl(file, libc::F_SETLEASE, kind.lock_type()).map_err(|errno| match errno {
+        Errno::AGAIN => LeaseError::Blocked,
+        errno => LeaseError::Unavailable(errno),
+    })?;
     // Each lease added by `F_SETLEASE` sends its break signal to the calling
     // thread (`lease_setup`, `fs/locks.c`). The kernel drops that signal once
     // the thread has ended, and delays it while the thread sleeps
     // uninterruptibly, so the opener would wait out the lease break time. A
     // break before the next call goes to the calling thread, which is running.
-    signal_thread(file, signalled).inspect_err(|_| give_up(file))
+    signal_thread(file, signalled)
+        .inspect_err(|_| give_up(file))
+        .map_err(LeaseError::Unavailable)
 }
 
 fn signal_thread(file: BorrowedFd<'_>, thread: Pid) -> Result<(), Errno> {
