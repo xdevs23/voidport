@@ -14,7 +14,7 @@ use voidport_proto::opcode::Opcode;
 
 use crate::page_cache::{PAGE, cached_for_an_hour, page_at_zero, require_leases};
 
-fn direct_io() -> MountOptions {
+pub(crate) fn direct_io() -> MountOptions {
     MountOptions {
         direct_io: true,
         ..cached_for_an_hour()
