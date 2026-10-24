@@ -30,8 +30,9 @@ impl Timespec {
 
 wire_struct! {
     /// `ino` is a synthetic number keyed by `(host_dev, host_ino)`, stable
-    /// across sessions and equal for every hardlink of one host inode. It is
-    /// not the node id that identifies the file in wire operations.
+    /// across the sessions of one server, never handed out again by a later
+    /// lifetime of the server and equal for every hardlink of one host inode.
+    /// It is not the node id that identifies the file in wire operations.
     ///
     /// The `mode` bits are for presentation: a read-only graft strips write
     /// bits here, and the server enforces access.
