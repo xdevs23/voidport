@@ -41,6 +41,7 @@ impl Host for HostMemory {
 pub struct Memory {
     host: Box<dyn Host>,
     released: Notify,
+    parking: Notify,
     parked: AtomicUsize,
 }
 
@@ -59,6 +60,7 @@ impl Memory {
         Arc::new(Self {
             host,
             released: Notify::new(),
+            parking: Notify::new(),
             parked: AtomicUsize::new(0),
         })
     }
@@ -79,6 +81,7 @@ impl Memory {
             return obtained;
         }
         let _parked = Parked::new(&self.parked);
+        self.parking.notify_waiters();
         loop {
             // Registered before the retry: a wake raised between a refusal
             // and the wait below is kept by this future and ends the wait.
@@ -111,6 +114,19 @@ impl Memory {
     #[must_use]
     pub fn parked(&self) -> usize {
         self.parked.load(Ordering::SeqCst)
+    }
+
+    /// Returns once an allocation is parked.
+    pub async fn parks(&self) {
+        loop {
+            let parking = self.parking.notified();
+            tokio::pin!(parking);
+            parking.as_mut().enable();
+            if self.parked() > 0 {
+                return;
+            }
+            parking.await;
+        }
     }
 }
 
@@ -309,6 +325,16 @@ mod tests {
         memory.wake();
         assert_eq!(asked.await, 7);
         assert_eq!(memory.parked(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_wait_for_a_parked_allocation_ends_once_one_parks() {
+        let (memory, _allowing) = memory(0);
+        let mut parks = std::pin::pin!(memory.parks());
+        assert!(pending(parks.as_mut()).await, "nothing is parked");
+        let mut asked = std::pin::pin!(memory.buffer(64, 1));
+        assert!(pending(asked.as_mut()).await, "the host refuses");
+        assert!(!pending(parks.as_mut()).await, "the refused request parked");
     }
 
     #[tokio::test]

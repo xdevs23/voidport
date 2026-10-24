@@ -58,11 +58,14 @@ use crate::data::cache::{Postponed, Unserved};
 use crate::data::node::ROOT_NODE_ID;
 use crate::host::{Io, Transfer};
 
+mod ahead;
 mod chain;
 mod listing;
 mod renew;
 mod settle;
 
+use ahead::Room;
+pub use ahead::Socket;
 pub(in crate::data) use chain::Channels;
 use listing::list;
 use renew::renew;
@@ -73,7 +76,7 @@ use settle::settle;
 /// wait for a write to it.
 pub trait DataStream: Send + 'static {
     type Reader: AsyncRead + Unpin + Send + 'static;
-    type Writer: AsyncWrite + Unpin + Send + 'static;
+    type Writer: Socket;
 
     fn split(self) -> (Self::Reader, Self::Writer);
 }
@@ -166,7 +169,7 @@ async fn serve_connection<R, W>(
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin + Send + 'static,
+    W: Socket,
 {
     let reply = hello_reply(request_id, link.id(), session.token()).map_err(framing)?;
     writer.write_all(&reply).await?;
@@ -384,6 +387,9 @@ trait Replies: Send + Sync + 'static {
         Self: 'a;
 
     fn reply(&self, request_id: u64) -> impl Future<Output = Option<Self::Reply<'_>>> + Send;
+
+    /// What waits for room for the next piece of `reply`.
+    fn room(reply: &Self::Reply<'_>) -> io::Result<Room>;
 }
 
 /// The lock orders whole replies in the order the writers wait for it.
@@ -397,13 +403,17 @@ impl<W: AsyncWrite + Unpin + Send + 'static> Stream<W> {
     }
 }
 
-impl<W: AsyncWrite + Unpin + Send + 'static> Replies for Stream<W> {
+impl<W: Socket> Replies for Stream<W> {
     const NOTIFIES: bool = true;
 
     type Reply<'a> = Locked<'a, W>;
 
     async fn reply(&self, _request_id: u64) -> Option<Locked<'_, W>> {
         Some(self.lock().await)
+    }
+
+    fn room(reply: &Locked<'_, W>) -> io::Result<Room> {
+        Room::of(reply.0.socket())
     }
 }
 
@@ -663,6 +673,24 @@ impl<P: Replies> Connection<P> {
         }
     }
 
+    /// A read goes on past its size while the client has not cancelled it,
+    /// the lease of the session on the file is held, and the allocations of
+    /// the process do not wait for memory.
+    fn reads_ahead(&self, request_id: u64, file: &FileHandle) -> bool {
+        self.outstanding().get(&request_id) == Some(&false)
+            && file.reads_ahead()
+            && self.plane.memory().parked() == 0
+    }
+
+    /// Returns once [`Self::reads_ahead`] may have turned `false`.
+    async fn stops_reading_ahead(&self, request_id: u64, file: &FileHandle) {
+        tokio::select! {
+            () = self.cancelled(request_id) => {}
+            () = file.stops_reading_ahead() => {}
+            () = self.plane.memory().parks() => {}
+        }
+    }
+
     async fn cancelled(&self, request_id: u64) {
         loop {
             let named = self.cancels.notified();
@@ -822,14 +850,26 @@ async fn go_ahead<P: Replies>(
 /// meanwhile: the reader goes on, and the reply to a recall or a request of
 /// another handle is handled.
 enum Reading {
-    Ahead(Result<Io, Errno>, Counted),
+    Ahead(Result<Opened, Errno>, Counted),
     Postponed(Result<Arc<FileHandle>, Errno>, Postponed),
+}
+
+struct Opened {
+    handle: Arc<FileHandle>,
+    io: Io,
+}
+
+fn opened(handle: Result<Arc<FileHandle>, Errno>, io: Result<Io, Errno>) -> Result<Opened, Errno> {
+    Ok(Opened {
+        handle: handle?,
+        io: io?,
+    })
 }
 
 impl Reading {
     fn of<P: Replies>(connection: &Connection<P>, file: Result<Arc<FileHandle>, Errno>) -> Self {
         match ahead(reading(&file)) {
-            Ok(io) => Self::Ahead(io, connection.waiting.for_thread()),
+            Ok(io) => Self::Ahead(opened(file, io), connection.waiting.for_thread()),
             Err(postponed) => Self::Postponed(file, postponed),
         }
     }
@@ -839,12 +879,12 @@ impl Reading {
         self,
         connection: &Connection<P>,
         request_id: u64,
-    ) -> Option<(Result<Io, Errno>, Counted)> {
+    ) -> Option<(Result<Opened, Errno>, Counted)> {
         match self {
-            Self::Ahead(io, waiting) => Some((io, waiting)),
+            Self::Ahead(opened, waiting) => Some((opened, waiting)),
             Self::Postponed(file, postponed) => {
                 let io = go_ahead(connection, request_id, postponed, || reading(&file)).await?;
-                Some((io, connection.waiting.for_thread()))
+                Some((opened(file, io), connection.waiting.for_thread()))
             }
         }
     }
@@ -1264,19 +1304,20 @@ async fn read<P: Replies>(connection: Arc<Connection<P>>, bytes: Vec<u8>, readin
         Ok(request) => request,
         Err(error) => return connection.poison(&error),
     };
-    let (request_id, offset, size) = (
+    let (request_id, offset, size, flags) = (
         frame.request_id(),
         request.body().offset.get(),
-        request.body().size.get(),
+        u64::from(request.body().size.get()),
+        request.body().flags.get(),
     );
-    let Some((file, waiting)) = reading.ahead(&connection, request_id).await else {
+    let Some((opened, waiting)) = reading.ahead(&connection, request_id).await else {
         return;
     };
-    let file = match file {
-        Ok(file) => file,
+    let Opened { handle, io } = match opened {
+        Ok(opened) => opened,
         Err(errno) => return connection.refuse(request_id, Opcode::Read, errno).await,
     };
-    let transfer = file.transfer();
+    let transfer = io.transfer();
     let Ok(buffer) = connection
         .buffer(transfer.piece_len(), transfer.memory_alignment())
         .await
@@ -1286,37 +1327,40 @@ async fn read<P: Replies>(connection: Arc<Connection<P>>, bytes: Vec<u8>, readin
     let Ok(mut sink) = connection.sink(request_id).await else {
         return;
     };
+    let room = ahead::asked(flags, offset, size, transfer)
+        .then(|| P::room(&sink.reply).ok())
+        .flatten();
     let Ok(mut reply) = ReplySink::new::<ReadResponse>(&mut sink, request_id) else {
         return connection.stop();
     };
     let Ok(first) = connection.acquire(waiting).await else {
         return;
     };
-    let mut source = FileSource::new(&*connection, first, file, offset);
-    let carried = wire::carry(
-        &mut source,
-        &mut [],
-        &mut reply,
-        buffer,
-        u64::from(size),
-        |_, rest| wire::cut(transfer.piece_len(), rest, transfer.offset_alignment()),
-    )
+    let mut source = FileSource::new(&*connection, first, io, offset);
+    let carried = wire::carry(&mut source, &mut [], &mut reply, buffer, size, |_, rest| {
+        wire::cut(transfer.piece_len(), rest, transfer.offset_alignment())
+    })
     .await;
     // The piece buffer goes back to the allocator before the closing piece, and
     // so does a first thread a read of no bytes never used.
-    let wire::Carried {
-        moved,
-        ending,
-        buffer,
-    } = carried;
+    let wire::Carried { ending, buffer, .. } = carried;
     drop(buffer);
+    let ending = match (ending, room) {
+        (Ending::Delivered, Some(room)) => {
+            let ahead = ahead::ReadAhead {
+                connection: &connection,
+                request_id,
+                handle: &handle,
+                transfer,
+                room,
+            };
+            ahead.read(&mut source, &mut reply).await
+        }
+        (ending, _) => ending,
+    };
     drop(source);
     connection.retire(request_id);
-    let written = reply.finish(wire::Carried {
-        moved,
-        ending,
-        buffer: None,
-    });
+    let written = reply.finish(ending);
     if written.await.is_err() || sink.flush().await.is_err() {
         connection.stop();
     }
@@ -1665,7 +1709,7 @@ fn written_reply(request_id: u64, outcome: Result<u64, Errno>) -> Result<Vec<u8>
     }
 }
 
-impl<W: AsyncWrite + Unpin + Send + 'static> Connection<Stream<W>> {
+impl<W: Socket> Connection<Stream<W>> {
     async fn writer(&self) -> Result<Held<'_, Stream<W>>, End> {
         self.held(async { Some(self.replies.lock().await) }).await
     }
@@ -1675,7 +1719,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> Connection<Stream<W>> {
 /// and has the sink while it does; the other writers of this connection wait
 /// behind it. The notifications of the session reach the queue only while this
 /// connection has the subscription.
-async fn notify<W: AsyncWrite + Unpin + Send + 'static>(connection: Arc<Connection<Stream<W>>>) {
+async fn notify<W: Socket>(connection: Arc<Connection<Stream<W>>>) {
     let queue = Arc::clone(connection.link.queue());
     let mut stopped = connection.stopped();
     loop {
@@ -2262,6 +2306,84 @@ mod tests {
             client.stream.shutdown().await.expect("shut down");
             serving.await.expect("the connection ended");
             assert_eq!(std::fs::read(&target).expect("host bytes"), data[..block]);
+        }
+    }
+
+    mod ahead {
+        use super::harness::Plane;
+        use super::*;
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+        use std::task::Poll;
+
+        use rustix::fs::OFlags;
+        use voidport_memory::Refused;
+        use voidport_proto::ops::file::open_flags::UNCACHED;
+        use voidport_test_server::grants_leases;
+        use voidport_test_server::wire::{ROOT, WireClient};
+
+        use crate::data::Transport;
+
+        /// The unread bytes of a unix connection count against the send
+        /// buffer of the server end, so a file larger than that buffer and two
+        /// pieces cannot be read to its end while the client reads nothing.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_parked_allocation_stops_a_read_ahead_that_waits_for_the_socket() {
+            let plane = Plane::start("conn-ahead-parked");
+            let block = plane.file("block", b"");
+            assert!(
+                grants_leases(block.parent().expect("the scratch directory")),
+                "the filesystem of the scratch grants a lease"
+            );
+
+            let (near, far) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+            let buffered = rustix::net::sockopt::socket_send_buffer_size(far.as_fd())
+                .expect("the send buffer size");
+            let piece = std::fs::metadata(&block).expect("a file").blksize();
+            let piece = usize::try_from(piece).expect("a block size");
+            let contents: Vec<u8> = (0..=250u8).cycle().take(2 * (buffered + piece)).collect();
+            let _file = plane.file("data.bin", &contents);
+            far.set_nonblocking(true).expect("nonblocking");
+            let far = UnixStream::from_std(far).expect("a tokio socket");
+            let _serving = tokio::spawn(serve(
+                far,
+                Arc::clone(&plane.plane),
+                Peer::new(Transport::Unix, "harness"),
+            ));
+
+            let size = u32::try_from(piece).expect("a block size");
+            let (mut guest, read) = tokio::task::spawn_blocking(move || {
+                let mut guest = WireClient::over(near);
+                guest.hello("plain", "/tree").expect("the session opens");
+                guest.lease_files();
+                let file = guest.lookup(ROOT, "data.bin").expect("the file").node_id;
+                let (handle, flags) = guest
+                    .open_replying(file, OFlags::RDONLY)
+                    .expect("the file opens");
+                assert_eq!(flags & UNCACHED, 0, "the session leases the file");
+                let read = guest.read_ahead(handle, 0, size);
+                (guest, read)
+            })
+            .await
+            .expect("the client ran");
+
+            let memory = Arc::clone(plane.plane.memory());
+            let mut parked = std::pin::pin!(memory.obtain(|| Err::<(), _>(Refused)));
+            let waits =
+                std::future::poll_fn(|cx| Poll::Ready(parked.as_mut().poll(cx).is_pending())).await;
+            assert!(waits, "the allocation is refused and parks");
+
+            let received = tokio::task::spawn_blocking(move || {
+                guest.receive_message().expect("the server replies")
+            })
+            .await
+            .expect("the client ran");
+            assert_eq!(received.parsed().request_id(), read);
+            let closing = received.closing.expect("a closing piece");
+            let data = received.pieces.concat();
+            assert_eq!(closing, Closing::done(false));
+            assert!(data.len() < contents.len(), "the stream stopped");
+            assert_eq!(data, contents[..data.len()]);
         }
     }
 

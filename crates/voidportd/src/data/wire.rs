@@ -286,8 +286,8 @@ impl<'o, O: Out> ReplySink<'o, O> {
         }
     }
 
-    pub async fn finish(&mut self, carried: Carried) -> io::Result<()> {
-        match carried.ending {
+    pub async fn finish(&mut self, ending: Ending) -> io::Result<()> {
+        match ending {
             Ending::Failed(End::Socket(error)) => Err(error),
             Ending::Failed(End::File(errno)) => self.close(Err(errno), false).await,
             Ending::Exhausted => self.close(Ok(()), true).await,
@@ -699,7 +699,7 @@ mod tests {
         })
         .await;
         assert_eq!(carried.moved, 64);
-        reply.finish(carried).await.expect("written");
+        reply.finish(carried.ending).await.expect("written");
         let bytes = out.0;
         let Ok(Parsed::Frame(head)) = Frame::parse_prefix(&bytes, &LIMITS) else {
             panic!("a reply head");
@@ -731,7 +731,7 @@ mod tests {
             cut(64, rest, None)
         })
         .await;
-        reply.finish(carried).await.expect("written");
+        reply.finish(carried.ending).await.expect("written");
         let frame = Frame::parse(&out.0, &LIMITS).expect("one error reply and nothing after");
         assert_eq!(frame.status(), Ok(-Errno::IO.raw_os_error()));
     }

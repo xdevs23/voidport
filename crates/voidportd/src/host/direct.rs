@@ -109,6 +109,15 @@ impl Transfer {
     pub fn offset_alignment(&self) -> Option<usize> {
         self.direct.map(|direct| direct.offset)
     }
+
+    /// Whether a transfer may start at `offset`.
+    #[must_use]
+    pub fn continues_at(&self, offset: u64) -> bool {
+        self.direct.is_none_or(|direct| {
+            u64::try_from(direct.offset)
+                .is_ok_and(|alignment| offset.checked_rem(alignment) == Some(0))
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -299,6 +308,24 @@ mod tests {
     fn pinned(path: &std::path::Path) -> OwnedFd {
         rustix::fs::open(path, OFlags::PATH, rustix::fs::Mode::empty())
             .expect("the file opens by path")
+    }
+
+    #[test]
+    fn a_transfer_continues_only_at_an_offset_its_alignment_accepts() {
+        let cached = Transfer {
+            block: PAGE,
+            direct: None,
+        };
+        let direct = Transfer {
+            block: PAGE,
+            direct: Some(Direct {
+                memory: 512,
+                offset: 512,
+            }),
+        };
+        assert!(cached.continues_at(3));
+        assert!(direct.continues_at(1024));
+        assert!(!direct.continues_at(1000));
     }
 
     #[test]

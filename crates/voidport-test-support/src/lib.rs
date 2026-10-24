@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod control;
+mod leases;
 mod readiness;
 mod reported;
 mod server;
@@ -8,6 +9,7 @@ pub mod tui;
 mod wait;
 
 pub use control::ControlClient;
+pub use leases::grants_leases;
 pub use readiness::{ReadinessSocket, Startup};
 pub use reported::{bound_vsock_port, vsock_port};
 pub use server::{

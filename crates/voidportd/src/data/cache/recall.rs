@@ -45,6 +45,7 @@ impl FileCache {
             },
             then,
         };
+        self.changed.notify_waiters();
     }
 
     pub fn recalled(self: &Arc<Self>, recall: u64) {

@@ -8,7 +8,7 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, ReadBuf};
 use voidport_proto::chain::CHAIN_HEAD_LEN;
 
-use super::super::Replies;
+use super::super::{Replies, Room};
 use crate::data::virtio::guest::{Areas, Chain};
 use crate::data::wire::Out;
 
@@ -63,6 +63,10 @@ impl Replies for Chains {
     async fn reply(&self, request_id: u64) -> Option<Answer> {
         let framed = self.lock().get(&request_id).map(Arc::clone);
         framed.map(Answer::new)
+    }
+
+    fn room(_reply: &Answer) -> io::Result<Room> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 

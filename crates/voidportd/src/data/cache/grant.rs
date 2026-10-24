@@ -88,6 +88,23 @@ impl Grant {
         self.transfer
     }
 
+    #[must_use]
+    pub fn reads_ahead(&self) -> bool {
+        self.pages != Pages::Uncached && self.cache.locked().lease.reads_ahead()
+    }
+
+    pub async fn stops_reading_ahead(&self) {
+        loop {
+            let changed = self.cache.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.reads_ahead() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     pub fn used(&self) {
         self.cache.requested(self.pages == Pages::Taken, self.epoch);
     }

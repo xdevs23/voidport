@@ -125,6 +125,19 @@ impl FileHandle {
         }
     }
 
+    /// A read may go on past its size only under a lease of the session.
+    #[must_use]
+    pub fn reads_ahead(&self) -> bool {
+        self.grant().is_some_and(Grant::reads_ahead)
+    }
+
+    /// Returns once a read may no longer go on past its size.
+    pub async fn stops_reading_ahead(&self) {
+        if let Some(grant) = self.grant() {
+            grant.stops_reading_ahead().await;
+        }
+    }
+
     pub fn reading(&self) -> Result<Io, Unserved> {
         self.permits(LockKind::Read)?;
         self.io()

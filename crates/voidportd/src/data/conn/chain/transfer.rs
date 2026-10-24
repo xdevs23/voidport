@@ -45,6 +45,8 @@ impl Source<Chains> for ChainRequest {
     }
 }
 
+/// The data area of the chain has room for `size` bytes and no more, so a
+/// read that asks for read-ahead gets exactly `size`.
 async fn read_into(
     connection: Arc<Connection<Chains>>,
     framed: Arc<Framed>,
@@ -63,7 +65,7 @@ async fn read_into(
         return;
     };
     let file = match file {
-        Ok(file) => file,
+        Ok(opened) => opened.io,
         Err(errno) => {
             drop(waiting);
             return connection.refuse(request_id, Opcode::Read, errno).await;
@@ -104,7 +106,7 @@ async fn read_into(
         Err(_) => Err(io::Error::other("a read longer than the address space")),
     };
     let written = match placed {
-        Ok(()) => reply.finish(carried).await,
+        Ok(()) => reply.finish(carried.ending).await,
         Err(error) => Err(error),
     };
     drop(reply);
