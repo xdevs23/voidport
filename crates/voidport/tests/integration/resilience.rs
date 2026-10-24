@@ -799,6 +799,88 @@ fn a_mount_left_by_a_helper_that_is_killed_is_unmounted() {
         .unwrap_or_else(|error| panic!("the mount is left after {refused:?}: {error}"));
 }
 
+/// It stands in for a helper whose check misses the mount it made: it mounts
+/// through the helper named in the file `helper.real` next to it, without
+/// `auto_unmount`, waits until the socket closes, and ends with success
+/// without unmounting.
+const HELPER_THAT_LEAVES_THE_MOUNT: &str = helper_stand_in!(
+    r#"real=$(cat "$0.real")
+if [ "$unmounting" ]; then exec "$real" "$@"; fi
+kept=
+IFS=,
+for option in $options; do
+    [ "$option" = auto_unmount ] || kept=${kept:+$kept,}$option
+done
+unset IFS
+"$real" -o "$kept" -- "$mountpoint" || exit
+exec cat <&"$_FUSE_COMMFD" >/dev/null
+"#
+);
+
+/// The stand-in that leaves the mount, mounting through `real`.
+fn helper_that_leaves_the_mount(directory: &TempDir, real: &voidport_fuse::Fusermount) -> PathBuf {
+    let real = real
+        .path()
+        .to_str()
+        .expect("the path of the helper is UTF-8");
+    let _named = directory.write("helper.real", real);
+    directory.executable("helper", HELPER_THAT_LEAVES_THE_MOUNT)
+}
+
+#[test]
+fn the_drop_of_a_session_unmounts_the_mount_the_helper_left() {
+    preflight();
+    let real = voidport_fuse::fusermount().expect("the fusermount3 helper is installed");
+    let directory = TempDir::new("left-by-helper");
+    let helper = helper_that_leaves_the_mount(&directory, &real);
+    let mountpoint = directory.directory("mnt");
+    let options = helper_mount_options(voidport_fuse::Fusermount::new(&helper));
+    let session = voidport_fuse::Session::mount(&mountpoint, &options, |_| Ok(()))
+        .expect("mounts through the stand-in");
+    drop(session);
+    fs::remove_dir(&mountpoint).unwrap_or_else(|error| panic!("the mount is left: {error}"));
+}
+
+/// A clone of the connection is still read when the session is dropped, so
+/// the mount that the helper leaves is alive.
+#[test]
+fn the_drop_of_a_session_leaves_a_mount_whose_connection_is_still_open() {
+    preflight();
+    let real = voidport_fuse::fusermount().expect("the fusermount3 helper is installed");
+    let directory = TempDir::new("open-after-helper");
+    let helper = helper_that_leaves_the_mount(&directory, &real);
+    let mountpoint = directory.directory("mnt");
+    let options = helper_mount_options(voidport_fuse::Fusermount::new(&helper));
+    let session = voidport_fuse::Session::mount(&mountpoint, &options, |_| Ok(()))
+        .expect("mounts through the stand-in");
+    let clone = session
+        .clone_connection()
+        .expect("the connection is cloned");
+    drop(clone.auto_unmount);
+    let connection = voidport_fuse::Connection::new(clone.connection, session.max_write())
+        .expect("the clone reads requests");
+    let (stop, stopper) = voidport_fuse::stop().expect("a stop");
+    let removed = std::thread::scope(|scope| {
+        let refusing = scope.spawn(|| connection.refuse_requests(Errno::IO, &stop));
+        drop(session);
+        let removed = fs::remove_dir(&mountpoint);
+        drop(stopper);
+        refusing
+            .join()
+            .expect("the refusing thread returns")
+            .expect("the clone reads until the stop");
+        removed
+    });
+    drop(connection);
+    assert_eq!(
+        removed.as_ref().map_err(errno),
+        Err(Errno::BUSY.raw_os_error()),
+        "the drop unmounted the mount whose connection is open"
+    );
+    real.unmount(&mountpoint)
+        .expect("the mount is unmounted once the clone is closed");
+}
+
 /// `EBUSY` means nothing happened: the mountpoint is still there, the mount is
 /// still ours, and the recovery cancelled by the teardown is owed back.
 /// Cancelling a task is not synchronous, so the attempt aborted by the failed
