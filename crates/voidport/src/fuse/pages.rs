@@ -43,10 +43,13 @@ use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
-use voidport_fuse::{Errno, Notifier};
+use voidport_fuse::{Errno, FopenFlags, Notifier};
 use voidport_session::Window;
 
-use crate::client::{Caller, Changes, Client, EndedForChange, EndsStreams, Granted, MountState};
+use crate::client::{
+    Caller, Changes, Client, EndedForChange, EndsStreams, Granted, MountState, Pages,
+};
+use crate::fuse::FileIo;
 use crate::guardian::{Event, Feed};
 use crate::subscribe::Recall;
 
@@ -233,6 +236,7 @@ pub struct PageCache {
     /// The bytes read ahead are part of what a drop removes, so the streams of
     /// a node end before its pages are dropped.
     streams: Arc<dyn EndsStreams>,
+    file_io: FileIo,
     /// The nodes, spread over one lock per processor, so that the reads of
     /// different nodes rarely take the same lock.
     shards: Box<[Mutex<Shard>]>,
@@ -249,8 +253,22 @@ struct Shard {
     /// The lookup count the kernel has of every node it has an inode of: one
     /// for every reply that handed it the node, less what its forgets gave
     /// back.
-    lookups: HashMap<u64, u64>,
+    lookups: Counts,
+    /// The handles the kernel has open of every node, from the reply that
+    /// opened each until the release of that handle.
+    handles: Counts,
     lapses: usize,
+}
+
+/// A count for every node, removed once it is given back to zero.
+#[derive(Debug, Default)]
+struct Counts(HashMap<u64, u64>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Remaining {
+    Uncounted,
+    Left,
+    Zero,
 }
 
 #[derive(Debug)]
@@ -260,6 +278,9 @@ struct Fills {
     /// while nothing holds the reads and writes, and the spans of those that
     /// went ahead during a drop.
     cached: Vec<Span>,
+    /// Whether a read or a write from the page cache went ahead since a drop
+    /// last took `cached`.
+    filled: bool,
     dropping: Option<Vec<Span>>,
     waiting: Vec<Span>,
     /// Once the guardian was told of the node, how many messages the feed
@@ -286,6 +307,16 @@ struct Lapsed {
     pages: Arc<PageCache>,
 }
 
+/// How a read or a write reaches this client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// From the page cache of the guest, which may contain the pages
+    /// afterwards.
+    PageCache,
+    /// Past the page cache of the guest.
+    Direct,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Retry {
     UntilDropped,
@@ -304,6 +335,7 @@ impl Default for Fills {
         Self {
             holds: 0,
             cached: vec![WHOLE],
+            filled: false,
             dropping: None,
             waiting: Vec::new(),
             told: None,
@@ -313,13 +345,45 @@ impl Default for Fills {
 
 const WHOLE: Span = 0..u64::MAX;
 
+impl Access {
+    /// The kernel sends a lock owner with every read and write of
+    /// `fuse_direct_io`, and none with one from the page cache
+    /// (`fuse_send_read` and `fuse_send_write`, `fs/fuse/file.c`).
+    #[must_use]
+    pub fn of(lock_owner: Option<u64>) -> Self {
+        match lock_owner {
+            Some(_) => Self::Direct,
+            None => Self::PageCache,
+        }
+    }
+}
+
+impl Counts {
+    fn add(&mut self, node_id: u64) {
+        *self.0.entry(node_id).or_default() += 1;
+    }
+
+    fn give_back(&mut self, node_id: u64, count: u64) -> Remaining {
+        let Entry::Occupied(mut counted) = self.0.entry(node_id) else {
+            return Remaining::Uncounted;
+        };
+        *counted.get_mut() = counted.get().saturating_sub(count);
+        if *counted.get() > 0 {
+            return Remaining::Left;
+        }
+        let _zero = counted.remove();
+        Remaining::Zero
+    }
+}
+
 impl PageCache {
-    pub(crate) fn new(feed: Arc<Feed>, streams: Arc<dyn EndsStreams>) -> Self {
+    pub(crate) fn new(feed: Arc<Feed>, streams: Arc<dyn EndsStreams>, file_io: FileIo) -> Self {
         let shards = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         Self {
             dropper: OnceLock::new(),
             feed,
             streams,
+            file_io,
             shards: (0..shards).map(|_| Mutex::default()).collect(),
             changed: Notify::new(),
             page: rustix::param::page_size() as u64,
@@ -339,7 +403,7 @@ impl PageCache {
     /// Lets a read or a write of `len` bytes at `offset` of node `node_id` go
     /// ahead, once the guardian has the node, no recall holds the reads and
     /// writes of the node, and the window has not lapsed.
-    pub async fn fill(&self, node_id: u64, offset: u64, len: u64) {
+    pub async fn fill(&self, node_id: u64, offset: u64, len: u64, access: Access) {
         let told = *self
             .shard(node_id)
             .nodes
@@ -358,16 +422,18 @@ impl PageCache {
                 let mut shard = self.shard(node_id);
                 let lapsed = shard.lapses > 0;
                 let fills = shard.nodes.entry(node_id).or_default();
-                if fills.holds == 0 && !lapsed {
-                    return;
-                }
-                if fills
-                    .dropping
-                    .as_deref()
-                    .is_some_and(|dropping| overlaps(dropping, &span))
-                {
-                    // The drop may wait for a page this request locked.
-                    fills.cached.push(span);
+                let held = fills.holds > 0 || lapsed;
+                // The drop may wait for a page this request locked.
+                let during_a_drop = held
+                    && fills
+                        .dropping
+                        .as_deref()
+                        .is_some_and(|dropping| overlaps(dropping, &span));
+                if !held || during_a_drop {
+                    if during_a_drop {
+                        fills.cached.push(span);
+                    }
+                    fills.filled |= access == Access::PageCache;
                     return;
                 }
                 if waiting.is_none() {
@@ -386,7 +452,7 @@ impl PageCache {
     /// Counts a lookup of node `node_id` that the kernel takes from a reply,
     /// before the reply is sent.
     pub fn looked_up(&self, node_id: u64) {
-        *self.shard(node_id).lookups.entry(node_id).or_default() += 1;
+        self.shard(node_id).lookups.add(node_id);
     }
 
     /// The node is forgotten once no lookup is left: the kernel then has no inode
@@ -396,14 +462,9 @@ impl PageCache {
     /// guardian is told in the order of the messages of the node.
     pub fn forget(&self, node_id: u64, nlookup: u64) {
         let mut shard = self.shard(node_id);
-        let Entry::Occupied(mut lookups) = shard.lookups.entry(node_id) else {
-            return;
-        };
-        *lookups.get_mut() = lookups.get().saturating_sub(nlookup);
-        if *lookups.get() > 0 {
+        if shard.lookups.give_back(node_id, nlookup) != Remaining::Zero {
             return;
         }
-        lookups.remove();
         let Some(fills) = shard.nodes.get_mut(&node_id) else {
             return;
         };
@@ -418,13 +479,55 @@ impl PageCache {
     /// The reads and writes are held until the server has received the reply,
     /// which is when the returned value is dropped.
     pub async fn recall(&self, node_id: u64) -> Held<'_> {
-        self.shard(node_id).nodes.entry(node_id).or_default().holds += 1;
-        let held = Held {
-            pages: self,
+        let held = Held::new(
+            self,
             node_id,
-        };
+            self.shard(node_id).nodes.entry(node_id).or_default(),
+        );
         self.drop_pages(node_id).await;
         held
+    }
+
+    /// Counts a handle of node `node_id` that the kernel receives in a reply,
+    /// before the reply is sent, and returns the flags of that reply.
+    #[must_use]
+    pub fn opened(&self, node_id: u64, pages: Pages) -> FopenFlags {
+        if self.file_io.drops_pages_at_last_release() {
+            self.shard(node_id).handles.add(node_id);
+        }
+        self.file_io.open_flags(pages)
+    }
+
+    /// Releases a handle of node `node_id`. On a mount that drops the pages
+    /// at the last release, the release of the last handle drops the pages
+    /// once where a read or a write from the page cache went ahead since the
+    /// last drop. Mapping a file opens it, so the last release comes after
+    /// the last unmap. A release that no open counted, which only an open
+    /// path without the count leads to, is logged and treated as the last one.
+    pub async fn released(&self, node_id: u64) -> Result<(), DropError> {
+        if !self.file_io.drops_pages_at_last_release() {
+            return Ok(());
+        }
+        let held = {
+            let mut shard = self.shard(node_id);
+            match shard.handles.give_back(node_id, 1) {
+                Remaining::Left => return Ok(()),
+                Remaining::Uncounted => tracing::warn!(
+                    node_id,
+                    "a handle of a file was released that was never counted as open"
+                ),
+                Remaining::Zero => {}
+            }
+            let Some(fills) = shard.nodes.get_mut(&node_id).filter(|fills| fills.filled) else {
+                return Ok(());
+            };
+            // A drop takes `cached`, and only the end of a hold sets it to
+            // the whole file again, so that a later recall drops every page.
+            Held::new(self, node_id, fills)
+        };
+        let dropped = self.try_drop_pages(node_id).await;
+        drop(held);
+        dropped
     }
 
     async fn drop_pages(&self, node_id: u64) {
@@ -449,6 +552,7 @@ impl PageCache {
                     None
                 } else {
                     let spans = without(&std::mem::take(&mut fills.cached), &fills.waiting);
+                    fills.filled = false;
                     if spans.is_empty() {
                         return Ok(());
                     }
@@ -469,6 +573,7 @@ impl PageCache {
                 fills.dropping = None;
                 if dropped.is_err() {
                     fills.cached.extend(spans);
+                    fills.filled = true;
                 }
             }
             self.changed.notify_waiters();
@@ -602,6 +707,15 @@ fn without(spans: &[Span], holes: &[Span]) -> Vec<Span> {
             .collect();
     }
     merged
+}
+
+impl<'a> Held<'a> {
+    /// Makes the reads and writes of node `node_id` wait until the returned
+    /// value is dropped. The caller has the `fills` of the node locked.
+    fn new(pages: &'a PageCache, node_id: u64, fills: &mut Fills) -> Self {
+        fills.holds += 1;
+        Self { pages, node_id }
+    }
 }
 
 impl Drop for Held<'_> {

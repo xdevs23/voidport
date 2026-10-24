@@ -3,16 +3,20 @@
 
 use voidport_test_client as support;
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
+use std::path::Path;
 
+use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use rustix::io::Errno;
 use support::Fixture;
 use support::mapping::SharedMapping;
-use support::relay::Relay;
+use support::relay::{Cut, Latch, Relay};
+use support::splice;
 use voidport::mount::MountOptions;
 use voidport_proto::opcode::Opcode;
 
-use crate::page_cache::{PAGE, cached_for_an_hour, page_at_zero, require_leases};
+use crate::page_cache::{PAGE, cached_for_an_hour, in_use, page_at_zero, require_leases};
 
 pub(crate) fn direct_io() -> MountOptions {
     MountOptions {
@@ -74,4 +78,129 @@ fn a_shared_mapping_fails_with_enodev() {
     fs::write(&mapped, vec![b'.'; PAGE]).expect("the file is created through the mount");
     let refused = SharedMapping::open(&mapped, PAGE).expect_err("a shared mapping fails");
     assert_eq!(refused.raw_os_error(), Some(Errno::NODEV.raw_os_error()));
+}
+
+const SPLICED_PAGES: usize = 64;
+
+/// Splices the file at `path` through a fresh open and returns once the
+/// release of that handle reached the server. The client sends the release
+/// after it drops the pages.
+fn splice_and_release(relay: &Relay, path: &Path) {
+    let released = relay.arm(Opcode::Release, Cut::HoldRequest(Latch::released()));
+    splice::through_a_pipe(&File::open(path).expect("readable")).expect("the splice succeeds");
+    let _connection = released.recv().expect("the handle is released");
+}
+
+struct ReadsOfTwoSplices {
+    first: usize,
+    second: usize,
+}
+
+fn reads_of_two_splices(label: &str, options: &MountOptions) -> ReadsOfTwoSplices {
+    support::preflight();
+    let fixture = Fixture::start(label);
+    fs::write(
+        fixture.host("tree/spliced.bin"),
+        vec![b'a'; SPLICED_PAGES * PAGE],
+    )
+    .expect("the host file is created");
+    require_leases(&fixture);
+    let relay = Relay::start(fixture.server.data_unix());
+    let guest = fixture.mount_with(label, &relay.url("plain", "/tree"), options);
+    let path = guest.path("spliced.bin");
+    let _in_use = in_use(&path);
+
+    splice_and_release(&relay, &path);
+    let first = relay.carried(Opcode::Read);
+    splice_and_release(&relay, &path);
+    ReadsOfTwoSplices {
+        first,
+        second: relay.carried(Opcode::Read) - first,
+    }
+}
+
+#[test]
+fn the_pages_filled_by_a_splice_are_dropped_with_the_last_handle() {
+    let reads = reads_of_two_splices("direct-io-splice", &direct_io());
+    assert!(reads.first > 0, "the first splice reads from the server");
+    assert_eq!(
+        reads.second, reads.first,
+        "the second splice finds no page cached"
+    );
+}
+
+#[test]
+fn a_mount_without_the_option_keeps_spliced_pages_across_opens() {
+    let reads = reads_of_two_splices("cached-splice", &cached_for_an_hour());
+    assert!(reads.first > 0, "the first splice reads from the server");
+    assert_eq!(reads.second, 0, "the second splice reads the cached pages");
+}
+
+#[test]
+fn the_pages_filled_by_a_splice_remain_while_the_created_handle_is_open() {
+    support::preflight();
+    let fixture = Fixture::start("direct-io-held");
+    require_leases(&fixture);
+    let relay = Relay::start(fixture.server.data_unix());
+    let guest = fixture.mount_with("direct-io", &relay.url("plain", "/tree"), &direct_io());
+    let path = guest.path("held.bin");
+    let mut created = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .expect("the file is created through the mount");
+    created
+        .write_all(&vec![b'a'; SPLICED_PAGES * PAGE])
+        .expect("the file is written");
+    let _in_use = in_use(&path);
+
+    splice_and_release(&relay, &path);
+    let reads = relay.carried(Opcode::Read);
+    assert!(reads > 0, "the splice reads from the server");
+    splice::through_a_pipe(&created).expect("the splice succeeds");
+    assert_eq!(
+        relay.carried(Opcode::Read),
+        reads,
+        "the pages remain cached while the created handle is open"
+    );
+
+    let released = relay.arm(Opcode::Release, Cut::HoldRequest(Latch::released()));
+    drop(created);
+    let _connection = released.recv().expect("the created handle is released");
+    splice_and_release(&relay, &path);
+    assert!(
+        relay.carried(Opcode::Read) > reads,
+        "the release of the last handle dropped the pages"
+    );
+}
+
+#[test]
+fn a_direct_read_leaves_the_attributes_cached_after_the_last_close() {
+    support::preflight();
+    let fixture = Fixture::start("direct-io-attributes");
+    fs::write(fixture.host("tree/read.bin"), vec![b'a'; PAGE]).expect("the host file is created");
+    require_leases(&fixture);
+    let relay = Relay::start(fixture.server.data_unix());
+    let guest = fixture.mount_with("direct-io", &relay.url("plain", "/tree"), &direct_io());
+    let path = guest.path("read.bin");
+    let _in_use = in_use(&path);
+    // The kernel marks the access time stale after every direct read
+    // (`fuse_invalidate_atime`), so only a stat without it can come from the
+    // cache.
+    let size = || {
+        statx(CWD, &path, AtFlags::empty(), StatxFlags::SIZE)
+            .expect("statx")
+            .stx_size
+    };
+    let attributes = || relay.carried(Opcode::Getattr) + relay.carried(Opcode::Lookup);
+    let before = attributes();
+
+    let released = relay.arm(Opcode::Release, Cut::HoldRequest(Latch::released()));
+    let file = File::open(&path).expect("readable");
+    assert_eq!(page_at_zero(&file), vec![b'a'; PAGE]);
+    drop(file);
+    let _connection = released.recv().expect("the handle is released");
+    assert_eq!(size(), u64::try_from(PAGE).expect("a page fits a size"));
+    assert_eq!(attributes(), before, "the attributes came from the cache");
 }

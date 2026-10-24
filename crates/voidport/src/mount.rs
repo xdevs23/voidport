@@ -101,7 +101,8 @@ pub struct MountOptions {
     /// unaffected.
     pub privileged_bits: bool,
     /// When set, reads and writes through this mount go past the page cache of
-    /// the guest, which only mappings of a file use.
+    /// the guest. Mappings of a file still use it, and over FUSE so do splice,
+    /// sendfile and readahead hints until no handle of the file is left open.
     pub direct_io: bool,
 }
 

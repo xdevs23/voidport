@@ -60,18 +60,29 @@ impl EndsStreams for NoStreams {
 }
 
 fn unattached() -> (Arc<PageCache>, OwnedFd) {
+    unattached_with(FileIo::Direct)
+}
+
+fn unattached_with(file_io: FileIo) -> (Arc<PageCache>, OwnedFd) {
     let Unstarted {
         feed,
         writer,
         theirs,
     } = Unstarted::new().expect("a feed");
     writer.start(&Handle::current());
-    (Arc::new(PageCache::new(feed, Arc::new(NoStreams))), theirs)
+    (
+        Arc::new(PageCache::new(feed, Arc::new(NoStreams), file_io)),
+        theirs,
+    )
 }
 
 fn pages(dropper: Dropper) -> (Arc<PageCache>, Arc<Dropper>, OwnedFd) {
+    pages_with(FileIo::Direct, dropper)
+}
+
+fn pages_with(file_io: FileIo, dropper: Dropper) -> (Arc<PageCache>, Arc<Dropper>, OwnedFd) {
     let dropper = Arc::new(dropper);
-    let (pages, guardian) = unattached();
+    let (pages, guardian) = unattached_with(file_io);
     pages.attach_dropper(Arc::clone(&dropper) as Arc<dyn Invalidate>);
     (pages, dropper, guardian)
 }
@@ -124,12 +135,12 @@ async fn a_recall_holds_new_reads_until_its_reply_was_received() {
     let held = pages.recall(7).await;
     assert_eq!(dropper.drops(), [(7, 0, None)]);
 
-    let mut read = Box::pin(pages.fill(7, 0, 4096));
+    let mut read = Box::pin(pages.fill(7, 0, 4096, Access::PageCache));
     assert!(
         pending(&mut read).await,
         "a read waits while the recall holds"
     );
-    pages.fill(8, 0, 4096).await;
+    pages.fill(8, 0, 4096, Access::PageCache).await;
 
     drop(held);
     read.await;
@@ -148,7 +159,7 @@ async fn a_read_that_goes_ahead_during_a_drop_is_dropped_by_another() {
 
     pauses.started.recv().await.expect("the first drop starts");
     let page = pages.page;
-    pages.fill(7, page * 2 + 1, 10).await;
+    pages.fill(7, page * 2 + 1, 10, Access::PageCache).await;
     pauses.go.send(()).expect("the first drop ends");
     pauses.started.recv().await.expect("a second drop starts");
     pauses.go.send(()).expect("the second drop ends");
@@ -208,7 +219,7 @@ fn a_drop_leaves_the_pages_of_waiting_reads_alone() {
 #[tokio::test(start_paused = true)]
 async fn a_window_that_ends_unrenewed_holds_every_read_until_a_renewal() {
     let (pages, dropper, _guardian) = pages(plain(0).0);
-    pages.fill(7, 0, 4096).await;
+    pages.fill(7, 0, 4096, Access::PageCache).await;
     let mut validity = Validity::default();
     validity.granted(&pages, Instant::now(), window(), 1).await;
 
@@ -219,7 +230,7 @@ async fn a_window_that_ends_unrenewed_holds_every_read_until_a_renewal() {
         [(7, 0, None)],
         "the pages of every node are dropped"
     );
-    let mut read = Box::pin(pages.fill(8, 0, 4096));
+    let mut read = Box::pin(pages.fill(8, 0, 4096, Access::PageCache));
     assert!(pending(&mut read).await, "every read waits");
 
     validity.granted(&pages, Instant::now(), window(), 1).await;
@@ -229,14 +240,14 @@ async fn a_window_that_ends_unrenewed_holds_every_read_until_a_renewal() {
 #[tokio::test(start_paused = true)]
 async fn a_renewal_granted_by_another_session_drops_every_page() {
     let (pages, dropper, _guardian) = pages(plain(0).0);
-    pages.fill(7, 0, 4096).await;
+    pages.fill(7, 0, 4096, Access::PageCache).await;
     let mut validity = Validity::default();
     validity.granted(&pages, Instant::now(), window(), 1).await;
     assert!(dropper.drops().is_empty());
 
     validity.granted(&pages, Instant::now(), window(), 2).await;
     assert_eq!(dropper.drops(), [(7, 0, None)]);
-    pages.fill(7, 0, 4096).await;
+    pages.fill(7, 0, 4096, Access::PageCache).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -249,7 +260,7 @@ async fn a_grant_whose_window_ended_before_it_arrived_keeps_every_read_held() {
     validity.until_lapsed(&pages, late).await;
 
     validity.granted(&pages, sent, window(), 1).await;
-    let mut read = Box::pin(pages.fill(7, 0, 4096));
+    let mut read = Box::pin(pages.fill(7, 0, 4096, Access::PageCache));
     assert!(pending(&mut read).await, "the reads stay held");
 }
 
@@ -263,7 +274,7 @@ async fn the_block_of_an_ending_mount_outlasts_a_renewal() {
     let renewal = tokio::time::sleep(Duration::from_secs(20));
     validity.until_lapsed(&pages, renewal).await;
     validity.granted(&pages, Instant::now(), window(), 1).await;
-    let mut read = Box::pin(pages.fill(8, 0, 4096));
+    let mut read = Box::pin(pages.fill(8, 0, 4096, Access::PageCache));
     assert!(
         pending(&mut read).await,
         "a renewal after a lapse does not unblock the reads"
@@ -275,7 +286,7 @@ async fn the_block_of_an_ending_mount_outlasts_a_renewal() {
 #[tokio::test(start_paused = true)]
 async fn an_ending_mount_shows_its_pages_gone_once_dropped_or_destroyed() {
     let (pages, dropper, _guardian) = pages(plain(1).0);
-    pages.fill(7, 0, 4096).await;
+    pages.fill(7, 0, 4096, Access::PageCache).await;
 
     let (_held, nodes) = pages.hold();
     assert!(
@@ -298,8 +309,8 @@ async fn an_ending_mount_shows_its_pages_gone_once_dropped_or_destroyed() {
 async fn a_lapse_drops_each_node_on_its_own() {
     let (dropper, mut pauses, mut endings) = pausing(7);
     let (pages, _, _guardian) = pages(dropper);
-    pages.fill(7, 0, 4096).await;
-    pages.fill(8, 0, 4096).await;
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    pages.fill(8, 0, 4096, Access::PageCache).await;
     let lapsing = tokio::spawn({
         let pages = Arc::clone(&pages);
         async move { drop(pages.lapse().await) }
@@ -323,7 +334,7 @@ async fn a_lapse_drops_each_node_on_its_own() {
 async fn a_node_is_forgotten_once_the_kernel_gave_every_lookup_back() {
     let (pages, dropper, _guardian) = pages(plain(0).0);
     pages.looked_up(7);
-    pages.fill(7, 0, 4096).await;
+    pages.fill(7, 0, 4096, Access::PageCache).await;
     // A lookup gives the node a new inode before the forget of the old
     // inode arrives.
     pages.looked_up(7);
@@ -348,13 +359,13 @@ async fn a_node_is_forgotten_once_the_kernel_gave_every_lookup_back() {
 async fn the_guardian_is_told_of_a_node_once_and_of_its_forget_at_a_lookup_count_of_zero() {
     let (pages, _, guardian) = pages(plain(0).0);
     pages.looked_up(7);
-    pages.fill(7, 0, 4096).await;
-    pages.fill(7, 0, 4096).await;
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    pages.fill(7, 0, 4096, Access::PageCache).await;
     pages.looked_up(7);
     pages.forget(7, 1);
     pages.forget(7, 1);
     pages.looked_up(7);
-    pages.fill(7, 0, 4096).await;
+    pages.fill(7, 0, 4096, Access::PageCache).await;
 
     pages.feed.close();
     pages.feed.written(u64::MAX).await;
@@ -362,5 +373,82 @@ async fn the_guardian_is_told_of_a_node_once_and_of_its_forget_at_a_lookup_count
     assert_eq!(
         told.collect::<Vec<_>>(),
         [Event::Cached(7), Event::Forgot(7), Event::Cached(7)]
+    );
+}
+
+#[test]
+fn a_count_is_removed_at_zero_and_an_uncounted_node_is_told_apart() {
+    let mut counts = Counts::default();
+    counts.add(7);
+    counts.add(7);
+    assert_eq!(counts.give_back(7, 1), Remaining::Left);
+    assert_eq!(counts.give_back(7, 5), Remaining::Zero);
+    assert_eq!(counts.give_back(7, 1), Remaining::Uncounted);
+}
+
+/// Opens a handle of node `node_id`, of which only the count matters here.
+fn open(pages: &PageCache, node_id: u64) {
+    let _flags_of_a_reply_not_sent = pages.opened(node_id, Pages::UntilClose);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_release_of_the_last_handle_drops_the_pages_a_fill_from_the_page_cache_left() {
+    let (pages, dropper, _guardian) = pages(plain(0).0);
+    open(&pages, 7);
+    open(&pages, 7);
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    pages.released(7).await.expect("nothing is dropped");
+    assert!(dropper.drops().is_empty(), "node 7 has a handle open");
+    pages.released(7).await.expect("the pages are dropped");
+    assert_eq!(dropper.drops(), [(7, 0, None)]);
+
+    open(&pages, 8);
+    pages.fill(8, 0, 4096, Access::Direct).await;
+    pages.released(8).await.expect("nothing is dropped");
+    open(&pages, 7);
+    pages.released(7).await.expect("nothing is dropped");
+    assert_eq!(
+        dropper.drops(),
+        [(7, 0, None)],
+        "a direct read and an open without a read leave no page"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_drop_at_the_last_release_is_tried_again_at_the_next_one() {
+    let one_failing_drop = plain(1).0;
+    let (pages, dropper, _guardian) = pages(one_failing_drop);
+    open(&pages, 7);
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    assert!(pages.released(7).await.is_err());
+    assert_eq!(dropper.drops(), [(7, 0, None)], "the drop is tried once");
+
+    open(&pages, 7);
+    pages.released(7).await.expect("the pages are dropped");
+    assert_eq!(dropper.drops(), [(7, 0, None); 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recall_after_a_drop_at_the_last_release_drops_every_page() {
+    let (pages, dropper, _guardian) = pages(plain(0).0);
+    open(&pages, 7);
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    pages.released(7).await.expect("the pages are dropped");
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    drop(pages.recall(7).await);
+    assert_eq!(dropper.drops(), [(7, 0, None); 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mount_without_the_option_drops_no_page_at_a_release() {
+    let (pages, dropper, _guardian) = pages_with(FileIo::AsServed, plain(0).0);
+    open(&pages, 7);
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    pages.released(7).await.expect("nothing is dropped");
+    assert!(dropper.drops().is_empty());
+    assert_eq!(
+        pages.shard(7).handles.give_back(7, 1),
+        Remaining::Uncounted,
+        "no handle is counted"
     );
 }

@@ -3,6 +3,7 @@ pub mod mapping;
 pub mod namespace;
 pub mod relay;
 pub mod signal;
+pub mod splice;
 
 use std::fs;
 use std::io::{self, Write as _};

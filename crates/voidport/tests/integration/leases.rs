@@ -21,7 +21,7 @@ use voidport_proto::opcode::Opcode;
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::test_name;
 
-use crate::page_cache::{PAGE, cached_for_an_hour, page_at_zero, require_leases};
+use crate::page_cache::{PAGE, cached_for_an_hour, in_use, page_at_zero, require_leases};
 
 /// Sets the modification time back, so the change shows in no attribute the
 /// guest could notice it by.
@@ -42,22 +42,13 @@ fn rewrite_unnoticed(host: &Path, byte: u8) {
 }
 
 /// Reads the file at `path` twice and asserts that the second read is served
-/// from the pages cached by the guest kernel under a lease.
-///
-/// The returned descriptor is opened with `O_PATH` before the first read, so
-/// the inode is in use until the caller closes it, while the server sees no
-/// open handle. An eviction of unused inodes, such as a write of 2 to
-/// `/proc/sys/vm/drop_caches` by a test running in parallel, then cannot drop
-/// the pages between the two reads. Page reclaim and a write of 1 or 3 to
-/// `drop_caches` still can, so a failed assertion here shows a lease defect
-/// only after those two causes are excluded.
+/// from the pages cached by the guest kernel under a lease. The returned
+/// descriptor comes from [`in_use`] before the first read, so a failed
+/// assertion here shows a lease defect only once page reclaim and a write of
+/// 1 or 3 to `drop_caches` are excluded.
 #[must_use]
 fn cached_under_a_lease(relay: &Relay, path: &Path) -> File {
-    let in_use = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH)
-        .open(path)
-        .expect("the name resolves");
+    let in_use = in_use(path);
     assert_eq!(fs::read(path).expect("readable"), vec![b'a'; PAGE]);
     let read = relay.carried(Opcode::Read);
     assert_eq!(fs::read(path).expect("readable"), vec![b'a'; PAGE]);

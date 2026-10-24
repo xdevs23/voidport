@@ -49,7 +49,7 @@ use crate::client::{
 };
 use crate::fuse::attr::{Privileged, entry_attr, node_attr, time_change, timespec};
 use crate::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
-use crate::fuse::pages::PageCache;
+use crate::fuse::pages::{Access, PageCache};
 use crate::guardian::Feed;
 
 /// A leased file caches its pages across opens (`FOPEN_KEEP_CACHE`), because the
@@ -91,6 +91,17 @@ impl FileIo {
             Self::Direct => fopen_flags(pages) | FopenFlags::DIRECT_IO,
         }
     }
+
+    /// `Direct` drops the pages of a file at the release of its last handle,
+    /// because the guest kernel fills the page cache for a splice, a sendfile
+    /// or a readahead hint even on a file opened with `FOPEN_DIRECT_IO`
+    /// (`fuse_splice_read`, `fs/fuse/file.c`).
+    fn drops_pages_at_last_release(self) -> bool {
+        match self {
+            Self::AsServed => false,
+            Self::Direct => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -129,7 +140,6 @@ pub struct VoidportFs {
     client: Arc<Client>,
     runtime: tokio::runtime::Handle,
     present: Presentation,
-    file_io: FileIo,
     inflight: Arc<InFlight>,
     pages: Arc<PageCache>,
 }
@@ -145,12 +155,11 @@ impl VoidportFs {
         feed: Arc<Feed>,
     ) -> Self {
         let streams: Arc<dyn EndsStreams> = Arc::<Client>::clone(&client);
-        let pages = Arc::new(PageCache::new(feed, streams));
+        let pages = Arc::new(PageCache::new(feed, streams, file_io));
         Self {
             client,
             runtime,
             present,
-            file_io,
             inflight,
             pages,
         }
@@ -193,7 +202,6 @@ impl VoidportFs {
         EntryReply {
             pages: self.pages(),
             present: self.present,
-            file_io: self.file_io,
         }
     }
 
@@ -474,14 +482,14 @@ impl VoidportFs {
     /// nothing here filters it out. Interpreting flags on this side would put
     /// the decision in two places.
     fn open(&self, request: Request, open: Open, reply: ReplyOpen) {
-        let (client, caller, file_io) = (self.client(), caller_of(request), self.file_io);
+        let (client, caller, cache) = (self.client(), caller_of(request), self.pages());
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
                 caller,
                 interrupt: &interrupt,
             };
             match client.open_file(origin, open.node, open.flags.bits()).await {
-                Ok((handle, pages)) => reply.opened(handle, file_io.open_flags(pages)),
+                Ok((handle, pages)) => reply.opened(handle, cache.opened(open.node, pages)),
                 Err(error) => reply.error(error),
             }
         });
@@ -502,11 +510,12 @@ impl VoidportFs {
                 handle,
                 offset,
                 size,
-                lock_owner: _,
+                lock_owner,
             } = read;
             // Before the request goes out, so that a recall of the node can
             // hold it back.
-            pages.fill(node, offset, u64::from(size)).await;
+            let access = Access::of(lock_owner);
+            pages.fill(node, offset, u64::from(size), access).await;
             match serial_read(&client, origin, node, handle, offset, size).await {
                 Ok(received) => reply.data(received.bytes()),
                 Err(error) => reply.error(error),
@@ -526,6 +535,7 @@ impl VoidportFs {
         // kernel cannot handle itself, because the bits are recorded on the
         // server.
         let strip = write.kill_suid_gid;
+        let access = Access::of(write.lock_owner);
         // The data borrows the buffer of the dispatch thread, which reads the
         // next request into it once this callback returns, so the copy lives
         // until the write is settled.
@@ -543,7 +553,9 @@ impl VoidportFs {
             // Held back like a read: the kernel stores the bytes of a write
             // in its page cache, and the writeback of a dirty page, which a
             // drop of the pages starts, arrives here.
-            pages.fill(at.node_id, at.offset, data.len() as u64).await;
+            pages
+                .fill(at.node_id, at.offset, data.len() as u64, access)
+                .await;
             let placed = serial_write(&client, origin, at, &data, strip).await;
             match placed {
                 Ok(written) => reply.written(written),
@@ -565,9 +577,14 @@ impl VoidportFs {
     }
 
     /// Releases a handle. No interrupt ends it, as no interrupt ends a flush.
+    /// A drop of the pages runs before the reply, while the kernel still has
+    /// a reference to the inode for the release (`fuse_prepare_release`).
     fn release(&self, request: Request, release: Release, reply: ReplyEmpty) {
-        let (client, caller) = (self.client(), caller_of(request));
+        let (client, caller, pages) = (self.client(), caller_of(request), self.pages());
         self.spawn(request, |_| async move {
+            if let Err(error) = pages.released(release.node).await {
+                tracing::warn!(node_id = release.node, %error, "the kernel did not drop the pages of a file whose last handle was released");
+            }
             answer(
                 reply,
                 client
@@ -1034,7 +1051,6 @@ async fn serial_write(
 struct EntryReply {
     pages: Arc<PageCache>,
     present: Presentation,
-    file_io: FileIo,
 }
 
 impl EntryReply {
@@ -1052,7 +1068,7 @@ impl EntryReply {
     ) {
         match created {
             Ok((entry, handle, pages)) => {
-                let flags = self.file_io.open_flags(pages);
+                let flags = self.pages.opened(entry.node_id, pages);
                 reply.created(&self.counted(&entry), handle, flags);
             }
             Err(error) => reply.error(error),
