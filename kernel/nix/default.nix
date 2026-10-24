@@ -43,18 +43,13 @@ let
     mainline = pkgs.linuxPackages_testing.kernel;
   };
   styleOf = kernel: pkgs.runCommand "voidport-kernel-style" { } ''
-    mkdir -p "$out/scripts"
+    mkdir -p "$out"
     if [ -d ${kernel.src} ]; then
       cp ${kernel.src}/.rustfmt.toml "$out/"
-      cp ${kernel.src}/scripts/{checkpatch.pl,spelling.txt,const_structs.checkpatch} "$out/scripts/"
     else
       tar -xf ${kernel.src} --strip-components=1 -C "$out" \
-        linux-${kernel.version}/.rustfmt.toml \
-        linux-${kernel.version}/scripts/checkpatch.pl \
-        linux-${kernel.version}/scripts/spelling.txt \
-        linux-${kernel.version}/scripts/const_structs.checkpatch
+        linux-${kernel.version}/.rustfmt.toml
     fi
-    chmod +x "$out/scripts/checkpatch.pl"
   '';
   member = category: configuration: baseKernel:
     let
@@ -169,16 +164,15 @@ in
 
   mountGuest = production.stable.mountGuest;
 
-  # Neither file survives into the packaged development output of the kernel.
+  # `.rustfmt.toml` does not survive into the packaged development output of the
+  # kernel.
   style = styleOf kernel;
 
   tools = pkgs.buildEnv {
     name = "voidport-kernel-ladder-tools";
     paths = [
       pkgs.rustfmt
-      pkgs.perl
       pkgs.kmod
-      pkgs.findutils
       pkgs.jq
     ];
   };

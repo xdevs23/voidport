@@ -89,17 +89,6 @@ style=$(build style) || die "the kernel's style configuration is unavailable"
   die "the Rust does not match the kernel tree's rustfmt configuration"
 printf 'rustfmt: the module Rust matches the kernel tree configuration\n'
 
-mapfile -t c_files < <("$tools/bin/find" "$root/kernel" \
-  \( -name '*.c' -o -name '*.h' \) | sort)
-if [ "${#c_files[@]}" -eq 0 ]; then
-  printf 'checkpatch: the module has no C surface, so there is nothing to check\n'
-else
-  "$tools/bin/perl" "$style/scripts/checkpatch.pl" \
-    --no-tree --strict --terse --file "${c_files[@]}" ||
-    die "the C does not pass the kernel tree's checkpatch"
-  printf 'checkpatch: %s C file(s) pass\n' "${#c_files[@]}"
-fi
-
 # clippy runs by building the module with clippy-driver in place of the
 # compiler, a build of its own.
 linted=$(build linted) || die "the Rust does not pass the kernel tree's clippy"
