@@ -196,7 +196,7 @@ pub(crate) unsafe fn detach(inode: *mut bindings::inode, file: *mut bindings::fi
 ///
 /// `file` must be a live file opened by this filesystem.
 pub(crate) unsafe fn handle_of(file: *const bindings::file) -> Option<u64> {
-    // SAFETY: the promise of the caller holds.
+    // SAFETY: the caller upholds the contract of this function.
     unsafe { file_handle(file) }.map(Handle::id)
 }
 

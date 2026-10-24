@@ -48,7 +48,7 @@ pub(crate) unsafe extern "C" fn mmap_prepare(desc: *mut bindings::vm_area_desc) 
 ///
 /// `desc` is the live description of a new mapping of an open voidport file.
 unsafe fn prepare_mapping(desc: *mut bindings::vm_area_desc) -> Result {
-    // SAFETY: the promise of the caller holds.
+    // SAFETY: the caller upholds the contract of this function.
     let file = unsafe { (*desc).file };
     // SAFETY: as above.
     if let Some(pages) = unsafe { file_handle(file) }.map(Handle::pages) {

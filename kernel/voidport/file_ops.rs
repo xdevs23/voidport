@@ -154,8 +154,8 @@ unsafe extern "C" fn llseek(
 ///
 /// `file` is a live voidport file.
 unsafe fn refresh_size(file: *mut bindings::file, always: bool) -> Result {
-    // SAFETY: the promise of the caller holds, and the inode of a live file
-    // is live.
+    // SAFETY: the caller upholds the contract of this function, and the
+    // inode of a live file is live.
     let inode = unsafe { (*file).f_inode };
     // SAFETY: as above.
     if !always && !unsafe { size_doubted(inode) } {
@@ -203,7 +203,7 @@ unsafe fn open_handle(inode: *mut bindings::inode, file: *mut bindings::file) ->
 /// `inode` is a live, initialised inode of this filesystem.
 unsafe fn settle_cache(inode: *mut bindings::inode, pages: Pages) -> Result {
     if pages.drops_cached_pages_at_open() {
-        // SAFETY: the promise of the caller holds.
+        // SAFETY: the caller upholds the contract of this function.
         unsafe {
             doubt_size(inode);
             to_result(bindings::invalidate_inode_pages2((*inode).i_mapping))?;

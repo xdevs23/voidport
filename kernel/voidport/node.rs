@@ -86,7 +86,7 @@ pub(crate) unsafe fn mount_of(sb: *mut bindings::super_block) -> &'static Mount 
 ///
 /// `inode` must be a live inode of a live voidport superblock.
 pub(crate) unsafe fn inode_mount(inode: *mut bindings::inode) -> &'static Mount {
-    // SAFETY: the promise of the caller holds.
+    // SAFETY: the caller upholds the contract of this function.
     unsafe { mount_of((*inode).i_sb) }
 }
 
@@ -94,7 +94,7 @@ pub(crate) unsafe fn inode_mount(inode: *mut bindings::inode) -> &'static Mount 
 ///
 /// As for [`mount_of`].
 pub(crate) unsafe fn session_of(sb: *mut bindings::super_block) -> &'static Session {
-    // SAFETY: the promise of the caller holds.
+    // SAFETY: the caller upholds the contract of this function.
     unsafe { &mount_of(sb).session }
 }
 

@@ -403,8 +403,10 @@ impl Stream {
     }
 
     fn shut(&self, how: bindings::sock_shutdown_cmd) {
+        // A socket that the peer has disconnected returns ENOTCONN, and is
+        // shut as asked all the same.
         // SAFETY: shutdown is valid concurrently with transfers on this socket.
-        let _ = unsafe { bindings::kernel_sock_shutdown(self.sock.as_ptr(), how) };
+        let _disconnected = unsafe { bindings::kernel_sock_shutdown(self.sock.as_ptr(), how) };
     }
 
     /// Read and drop `len` bytes the reader will not keep. The bytes go
