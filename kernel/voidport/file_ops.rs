@@ -6,31 +6,39 @@ use kernel::prelude::*;
 use voidport_session::cache::Pages;
 
 use crate::handle::{attach, detach, file_handle, handle_of, shared_handle, Handle};
-use crate::helpers::{voidport_dir_emit, FatalSignalsOnly, Hold, Locked, NoFsScope};
+use crate::listing::Listing;
 use crate::node::{
     doubt_size, inode_mount, placed_locks, refresh, resize, session_and_id, size_doubted,
     take_flush, write_back_all,
 };
 use crate::ops::{SyncScope, Through};
+use crate::rwsem::{Hold, Locked};
+use crate::task::{FatalSignalsOnly, NoFsScope};
 use crate::vfs::{length, status};
 use crate::vtable::Table;
 use crate::wire::Caller;
 
-pub(crate) static FILE_FILE_OPS: Table<bindings::file_operations> =
-    Table::new(bindings::file_operations {
-        open: Some(open_file),
-        release: Some(release),
-        read_iter: Some(read_iter),
-        splice_read: Some(splice_read),
-        write_iter: Some(crate::write::write_iter),
-        splice_write: Some(bindings::iter_file_splice_write),
-        flush: Some(flush),
-        fsync: Some(fsync),
-        lock: Some(crate::lock::lock),
-        mmap_prepare: Some(crate::writeback::mmap_prepare),
-        llseek: Some(llseek),
-        ..pin_init::zeroed()
-    });
+/// The operations of a regular file. They leave out `FOP_DONTCACHE`, so the
+/// VFS rejects an `RWF_DONTCACHE` write, whose writeback
+/// [`crate::vfs::write_sync`] does not start.
+const FILE_OPERATIONS: bindings::file_operations = bindings::file_operations {
+    open: Some(open_file),
+    release: Some(release),
+    read_iter: Some(read_iter),
+    splice_read: Some(splice_read),
+    write_iter: Some(crate::write::write_iter),
+    splice_write: Some(bindings::iter_file_splice_write),
+    flush: Some(flush),
+    fsync: Some(fsync),
+    lock: Some(crate::lock::lock),
+    mmap_prepare: Some(crate::writeback::mmap_prepare),
+    llseek: Some(llseek),
+    ..pin_init::zeroed()
+};
+
+kernel::static_assert!(FILE_OPERATIONS.fop_flags & crate::vfs::generated::FOP_DONTCACHE == 0);
+
+pub(crate) static FILE_FILE_OPS: Table<bindings::file_operations> = Table::new(FILE_OPERATIONS);
 
 pub(crate) static DIR_FILE_OPS: Table<bindings::file_operations> =
     Table::new(bindings::file_operations {
@@ -308,9 +316,10 @@ unsafe extern "C" fn iterate(file: *mut bindings::file, ctx: *mut bindings::dir_
 ///
 /// `file` is a live directory file this filesystem opened; `ctx` is live.
 unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) -> Result {
-    // SAFETY: `file` and `ctx` are live; the dots are emitted first, which
-    // moves `ctx->pos` past them.
-    if !unsafe { crate::helpers::voidport_dir_emit_dots(file, ctx) } {
+    // SAFETY: `file` and `ctx` are live for the call.
+    let mut listing = unsafe { Listing::new(file, ctx) }?;
+    // The dots are emitted first, which moves the position past them.
+    if !listing.emit_dots()? {
         return Ok(());
     }
     // SAFETY: `file` is live; its inode belongs to a live superblock and its
@@ -320,8 +329,7 @@ unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) 
     let caller = Caller::current();
     // The dots occupy positions 0 and 1; the wire cookies are offset by two so
     // they never collide with them, and a resume reads the offset back off.
-    // SAFETY: `ctx` is live.
-    let start = unsafe { (*ctx).pos };
+    let start = listing.position();
     let mut cookie = u64::try_from(start.saturating_sub(2)).map_err(|_| EINVAL)?;
     loop {
         if kernel::current!().signal_pending() {
@@ -347,23 +355,10 @@ unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) 
             }
             let position = item.next_cookie.checked_add(2).ok_or(EOVERFLOW)?;
             let position = bindings::loff_t::try_from(position).map_err(|_| EOVERFLOW)?;
-            let len = c_int::try_from(item.name.len()).map_err(|_| EOVERFLOW)?;
-            // SAFETY: `ctx` is live; the name slice is valid for the call.
-            let emitted = unsafe {
-                voidport_dir_emit(
-                    ctx,
-                    item.name.as_ptr().cast(),
-                    len,
-                    item.ino,
-                    item.entry_type as c_uint,
-                )
-            };
-            if !emitted {
+            if !listing.emit(&item.name, item.ino, item.entry_type)? {
                 return Ok(());
             }
-            // SAFETY: `ctx` is live; advance the resume position past this
-            // entry.
-            unsafe { (*ctx).pos = position };
+            listing.set_position(position);
             cookie = item.next_cookie;
         }
         // The closing piece says the directory has nothing past this page, so

@@ -7,11 +7,9 @@ use voidport_session::owed;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::handle::handle_of;
-use crate::helpers::{
-    voidport_lock_conflict, voidport_lock_is_getlk, voidport_lock_read, NoFsScope,
-};
 use crate::node::{inode_mount, reserve_flush, session_and_id};
 use crate::ops::{LockWait, Through};
+use crate::task::NoFsScope;
 use crate::vfs::{status, RecordLock};
 use crate::wire::Caller;
 
@@ -60,7 +58,7 @@ unsafe fn record_lock(
         (
             (*file).f_inode,
             handle_of(file).ok_or(EIO)?,
-            voidport_lock_read(fl),
+            RecordLock::read(fl),
         )
     };
     // SAFETY: as above.
@@ -73,11 +71,10 @@ unsafe fn record_lock(
         node_id,
         handle,
     };
-    // SAFETY: a test of the command number.
-    if unsafe { voidport_lock_is_getlk(cmd) } {
+    if RecordLock::is_conflict_query(cmd) {
         let conflict = conflict(&asked, session.getlk(through, request)?)?;
-        // SAFETY: `fl` is the lock of the call.
-        unsafe { voidport_lock_conflict(fl, conflict) };
+        // SAFETY: `fl` is the lock of the call, which tests for a conflict.
+        unsafe { conflict.report_conflict(fl) };
         return Ok(());
     }
     // The wire has no grant that arrives after the reply, which lockd asks for.
@@ -101,7 +98,7 @@ unsafe fn record_lock(
 fn wire_lock(asked: &RecordLock, owner: u64) -> Result<FileLock> {
     let kind = TYPES
         .iter()
-        .find(|(kernel, _)| *kernel == u32::from(asked.type_))
+        .find(|(kernel, _)| *kernel == u32::from(asked.kind))
         .map(|&(_, wire)| wire)
         .ok_or(EINVAL)?;
     let end = match asked.end {
@@ -143,7 +140,7 @@ fn conflict(asked: &RecordLock, found: FileLock) -> Result<RecordLock> {
         start,
         end,
         pid: REMOTE_HOLDER,
-        type_: kind,
+        kind,
         ..*asked
     })
 }

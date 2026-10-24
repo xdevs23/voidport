@@ -23,12 +23,12 @@ use crate::connection::{
 use crate::diag::{info_limited, warn_limited};
 use crate::handle::Handle;
 use crate::handshake::{Dial, Dialed, Dialer, Server, Token};
-use crate::helpers::{FatalSignalsOnly, Killable};
 use crate::ops::{Expect, Operation, Request};
 use crate::part::fitting;
 use crate::pool::{Joiner, Member, Pool};
 use crate::socket::Network;
 use crate::stats;
+use crate::task::{FatalSignalsOnly, Killable};
 use crate::thread::Thread;
 use crate::wire::{encode, request_len, Caller, LIMITS};
 
@@ -375,7 +375,7 @@ impl Session {
         path: KVec<u8>,
         network: Network,
     ) -> core::result::Result<Arc<Self>, OpenError> {
-        let _scope = crate::helpers::NoFsScope::enter();
+        let _scope = crate::task::NoFsScope::enter();
         let dialer =
             Dialer::new(network, server, namespace, path).map_err(|_| OpenError::Allocation)?;
         let dialed = dialer.dial(None).map_err(OpenError::Dial)?;
@@ -388,7 +388,7 @@ impl Session {
                 state <- new_mutex!(State {
                     machine: Machine::connected(pool),
                     reason: None,
-                    backoff: Backoff::seeded(crate::helpers::random_seed()),
+                    backoff: Backoff::seeded(crate::random::seed()),
                     tick: 0,
                 }, "voidport::session"),
                 changes <- new_condvar!("voidport::changes"),
@@ -807,7 +807,7 @@ impl Session {
         &self,
         request: Request<'_, Q>,
     ) -> Result<(Q::Output, Arc<Connection>)> {
-        let _scope = crate::helpers::NoFsScope::enter();
+        let _scope = crate::task::NoFsScope::enter();
         let (mut owned, body) = self.exchange(&request)?.ok_or(EIO)?;
         let result = self.interpret(&owned, &body);
         let source = owned.source.clone();
@@ -910,7 +910,7 @@ impl Session {
     /// Moves the mount to closed, which fails every stalled caller, ends every
     /// connection of the installed session with `end`, and stops dialling.
     fn shut(&self, end: impl FnMut(Arc<Connection>)) {
-        let _scope = crate::helpers::NoFsScope::enter();
+        let _scope = crate::task::NoFsScope::enter();
         let mut state = self.state.lock();
         let installed = state.machine.close();
         state.bump();
@@ -933,12 +933,12 @@ impl Session {
     /// of this task. Any other task, a kernel thread among them, shuts both
     /// directions at once, since a signal cannot end its wait.
     pub(crate) fn close(&self) {
-        let _scope = crate::helpers::NoFsScope::enter();
+        let _scope = crate::task::NoFsScope::enter();
         self.lease.close();
         // Once the session has started a thread, every connection it installs
         // is read by a thread of its own.
         let threaded = !self.threads.lock().is_empty();
-        match crate::helpers::current_killable() {
+        match crate::task::current_killable() {
             Some(killable) if threaded => {
                 let closed = self.close_cleanly();
                 self.join_threads(Some((&closed, &killable)));
@@ -1011,7 +1011,7 @@ impl Session {
 /// for, settles what its loss left, drains it after a clean close, and starts
 /// the probe thread when the session ended.
 pub(crate) fn serve(session: Arc<Session>, pool: Arc<Pool>, member: Member) {
-    let _scope = crate::helpers::NoFsScope::enter();
+    let _scope = crate::task::NoFsScope::enter();
     let death = loop {
         match member.connection.receive() {
             Ok(Received::Taken) => {}

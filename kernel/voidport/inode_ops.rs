@@ -192,7 +192,7 @@ impl Link {
 
 /// Boxes `target` with a trailing NUL, as `get_link` must return.
 fn link_buffer(target: KVec<u8>) -> Result<KBox<Link>> {
-    let _scope = crate::helpers::NoFsScope::enter();
+    let _scope = crate::task::NoFsScope::enter();
     let mut target = target;
     target.push(0, GFP_KERNEL)?;
     Ok(KBox::new(Link(target), GFP_KERNEL)?)

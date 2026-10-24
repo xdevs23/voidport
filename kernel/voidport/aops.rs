@@ -11,11 +11,11 @@ use voidport_proto::piece::Closing;
 use crate::compat::flush_dcache_folio;
 use crate::connection::{ReadPages, ReadRange};
 use crate::folio::{each_page, folio_parts, ReadFolio, Readahead};
-use crate::helpers::NoFsScope;
 use crate::mount::Mount;
 use crate::node::inode_mount;
 use crate::part::Part;
 use crate::session::handed;
+use crate::task::NoFsScope;
 use crate::vtable::Table;
 use crate::wire::{Caller, Source};
 

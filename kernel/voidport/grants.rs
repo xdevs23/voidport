@@ -20,9 +20,9 @@ use voidport_session::window::{Granted, Validity};
 use crate::clock::{boottime_now, wait_until};
 use crate::diag::warn_limited;
 use crate::files::{Files, Scope};
-use crate::helpers::FatalSignalsOnly;
 use crate::session::lease::{LeaseHolder, Recall};
 use crate::session::Session;
+use crate::task::FatalSignalsOnly;
 
 struct GateState {
     validity: Validity,
@@ -305,7 +305,7 @@ impl LeaseHolder for Grants {
 
 /// Drops the pages of the file of `recall`, and then replies to it.
 fn drop_for_recall(session: &Session, gate: &FillGate, files: &Files, recall: Recall) {
-    let _scope = crate::helpers::NoFsScope::enter();
+    let _scope = crate::task::NoFsScope::enter();
     let scope = Scope::Node(recall.node_id);
     // SAFETY: `each` passes live inodes of the registry.
     files.each(scope, |inode| unsafe { crate::node::doubt_size(inode) });
@@ -323,7 +323,7 @@ fn drop_for_recall(session: &Session, gate: &FillGate, files: &Files, recall: Re
 
 /// Drops every cached page once the window lapses.
 fn lapse(session: &Session, gate: &FillGate, files: &Files) {
-    let _scope = crate::helpers::NoFsScope::enter();
+    let _scope = crate::task::NoFsScope::enter();
     while gate.wait_for_lapse() {
         // SAFETY: `each` passes live inodes of the registry.
         files.each(Scope::Every, |inode| unsafe {
@@ -338,7 +338,7 @@ fn lapse(session: &Session, gate: &FillGate, files: &Files) {
 /// tried again after a backoff, with no reference to the inode meanwhile,
 /// until it succeeds or the mount closes.
 fn drop_pages(session: &Session, files: &Files, scope: Scope) {
-    let mut backoff = Backoff::seeded(crate::helpers::random_seed());
+    let mut backoff = Backoff::seeded(crate::random::seed());
     let mut from = scope.first();
     while let Some(file) = files.grab_from(scope, from) {
         match file.drop_pages() {

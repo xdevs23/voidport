@@ -16,9 +16,11 @@ use kernel::prelude::*;
 use crate::connection::Data;
 use crate::folio::{extent, Folio};
 use crate::handle::{file_handle, Handle};
-use crate::helpers::{voidport_i_size_read, FatalSignalsOnly, Hold, Locked, NoFsScope};
+use crate::inode::Inode;
 use crate::node::{record_session_write, refresh, session_and_id, size_doubted, writers};
 use crate::part::{Part, Step};
+use crate::rwsem::{Hold, Locked};
+use crate::task::{FatalSignalsOnly, NoFsScope};
 use crate::vfs::status;
 use crate::vtable::Table;
 use crate::wire::Caller;
@@ -131,7 +133,9 @@ pub(crate) unsafe extern "C" fn writepages(
     wbc: *mut bindings::writeback_control,
 ) -> c_int {
     // SAFETY: writeback passes a live mapping of a voidport inode.
-    let size = unsafe { voidport_i_size_read((*mapping).host) } as u64;
+    let Ok(size) = u64::try_from(unsafe { Inode::from_raw((*mapping).host) }.size()) else {
+        return EIO.to_errno();
+    };
     let mut run: Option<Range<u64>> = None;
     let mut error = 0;
     let mut folio = core::ptr::null_mut();
@@ -230,7 +234,9 @@ pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_
             return 0;
         }
         let inode = (*bindings::folio_mapping(folio)).host;
-        let size = voidport_i_size_read(inode) as u64;
+        let Ok(size) = u64::try_from(Inode::from_raw(inode).size()) else {
+            return EIO.to_errno();
+        };
         let extent = extent(folio);
         if extent.start >= size {
             return 0;
@@ -255,8 +261,8 @@ pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_
 /// page cache: it is under writeback, or locked by this task.
 unsafe fn write_back(inode: *mut bindings::inode, range: Range<u64>) -> Result {
     let _signals = FatalSignalsOnly::enter();
-    // SAFETY: the promises of the caller hold.
-    let (mapping, writer) = unsafe { ((*inode).i_mapping, writers(inode).first()) };
+    // SAFETY: `inode` is live, as the caller ensures.
+    let (presented_inode, writer) = unsafe { (Inode::from_raw(inode), writers(inode).first()) };
     let sent = match writer {
         // SAFETY: as above.
         Some(writer) => unsafe { send_through(&writer, inode, range) },
@@ -265,10 +271,7 @@ unsafe fn write_back(inode: *mut bindings::inode, range: Range<u64>) -> Result {
         None => Err(EIO),
     };
     match sent {
-        Err(error) if error != ERESTARTSYS => {
-            // SAFETY: the mapping of a live inode is live.
-            unsafe { crate::mapping::Mapping::from_raw(mapping) }.set_error(error)
-        }
+        Err(error) if error != ERESTARTSYS => presented_inode.mapping().set_error(error),
         _ => {}
     }
     sent

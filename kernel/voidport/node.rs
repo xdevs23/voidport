@@ -6,19 +6,17 @@ use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::atomic::{Atomic, Relaxed};
 use kernel::sync::{new_mutex, Mutex};
-use voidport_proto::attr::Attr;
+use voidport_proto::attr::{Attr, Timespec};
 use voidport_session::cache::{self, Attributes, Contents, Presented};
 use voidport_session::metadata;
 
 use crate::cleanup::Cleanup;
 use crate::handle::Writers;
-use crate::helpers::{
-    voidport_i_size_read, voidport_i_size_write, voidport_inode_is_new, voidport_inode_set_times,
-    voidport_inode_uncache_acls, voidport_new_decode_dev, Hold, Locked,
-};
+use crate::inode::{Inode, Timestamp};
 use crate::inode_kind::SupportedKind;
-use crate::mapping::{Mapping, Tag};
+use crate::mapping::Tag;
 use crate::mount::Mount;
+use crate::rwsem::{Hold, Locked};
 use crate::session::Session;
 use crate::wire::Caller;
 use crate::{aops, file_ops, inode_ops};
@@ -197,7 +195,7 @@ pub(crate) unsafe fn iget(
 ) -> Result<*mut bindings::inode> {
     let kind = SupportedKind::of_mode(attr.mode.get())
         .ok_or(Error::from_errno(-(bindings::EOPNOTSUPP as c_int)))?;
-    let _scope = crate::helpers::NoFsScope::enter();
+    let _scope = crate::task::NoFsScope::enter();
     let mut key = Key {
         node_id,
         generation,
@@ -222,7 +220,7 @@ pub(crate) unsafe fn iget(
         return Err(ENOMEM);
     }
     // SAFETY: `iget5_locked` returned a valid, referenced inode.
-    if unsafe { voidport_inode_is_new(inode) } {
+    if unsafe { Inode::from_raw(inode) }.is_new() {
         match init_new(inode, attr, sent_at, kind) {
             Ok(()) => {
                 // SAFETY: the inode is the fresh one this call is
@@ -272,7 +270,7 @@ fn init_new(inode: *mut bindings::inode, attr: &Attr, sent_at: u64, kind: Suppor
                 .admit(node_of(inode).node_id, inode)?;
         }
         (*inode).i_flags |= bindings::S_NOATIME | bindings::S_NOCMTIME;
-        voidport_inode_uncache_acls(inode);
+        Inode::from_raw(inode).uncache_acls();
         wire_type(inode, kind);
         node_of(inode).admit();
     }
@@ -405,22 +403,17 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
         crate::session::ExtractError::Local(error) => error,
     })?;
     let new_size = bindings::loff_t::try_from(attr.size.get()).map_err(|_| EOVERFLOW)?;
-    // Every `loff_t` is within the limit of a 64-bit kernel.
-    #[cfg(not(CONFIG_64BIT))]
-    if new_size > crate::helpers::MAX_LFS_FILESIZE {
-        return Err(EOVERFLOW);
-    }
     // Every fallible presentation conversion happens before the attributes or
     // the page cache change.
     let displayed = crate::compat::inode_number(attr.ino.get()).ok_or(EOVERFLOW)?;
     // SAFETY: the caller holds a live voidport inode whose `i_private` is set.
     unsafe {
-        let mapping = (*inode).i_mapping;
+        let presented_inode = Inode::from_raw(inode);
         let _invalidate = Locked::invalidate(inode, Hold::Exclusive)?;
         let node = node_of(inode);
         let presented = Presented {
             contents: Contents {
-                size: u64::try_from(voidport_i_size_read(inode)).map_err(|_| EOVERFLOW)?,
+                size: u64::try_from(presented_inode.size()).map_err(|_| EOVERFLOW)?,
                 mtime_sec: (*inode).i_mtime_sec,
                 mtime_nsec: (*inode).i_mtime_nsec,
             },
@@ -428,7 +421,7 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
             // A write holds this lock until it has applied its reply. A
             // writeback does not, and its folios remain under writeback until
             // then.
-            writing: Mapping::from_raw(mapping).is_tagged(Tag::Writeback),
+            writing: presented_inode.mapping().is_tagged(Tag::Writeback),
         };
         let reply = Contents {
             size: attr.size.get(),
@@ -445,22 +438,23 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
                 // Invalidation unmaps cached folios before removing them.
                 // Busy pages return a local error, leaving the attributes
                 // intact.
-                kernel::error::to_result(bindings::invalidate_inode_pages2(mapping))?;
+                kernel::error::to_result(bindings::invalidate_inode_pages2(
+                    presented_inode.mapping().as_ptr(),
+                ))?;
             }
         }
         (*inode).i_ino = displayed;
         (*inode).i_mode = mode.presented(inode_mount(inode).mask_privileged());
         (*inode).i_uid = uid;
         (*inode).i_gid = gid;
-        (*inode).i_rdev = voidport_new_decode_dev(attr.rdev.get());
+        (*inode).i_rdev = crate::device_number::decode(attr.rdev.get());
         bindings::set_nlink(inode, attr.nlink.get());
         (*inode).i_blocks = attr.blocks.get();
-        voidport_i_size_write(inode, new_size);
-        voidport_inode_set_times(
-            inode,
-            timespec(attr.atime.sec.get(), attr.atime.nsec.get()),
-            timespec(attr.mtime.sec.get(), attr.mtime.nsec.get()),
-            timespec(attr.ctime.sec.get(), attr.ctime.nsec.get()),
+        presented_inode.set_size(new_size);
+        presented_inode.set_times(
+            timestamp(&attr.atime),
+            timestamp(&attr.mtime),
+            timestamp(&attr.ctime),
         );
         raise(&node.size_confirmed_at, sent_at);
         Ok(())
@@ -626,10 +620,10 @@ pub(crate) unsafe fn take_flush(
     unsafe { node_of(inode) }.flushes.lock().remove(&lock_owner)
 }
 
-fn timespec(sec: i64, nsec: u32) -> bindings::timespec64 {
-    bindings::timespec64 {
-        tv_sec: sec,
-        tv_nsec: nsec as isize,
+fn timestamp(time: &Timespec) -> Timestamp {
+    Timestamp {
+        sec: time.sec.get(),
+        nsec: time.nsec.get(),
     }
 }
 

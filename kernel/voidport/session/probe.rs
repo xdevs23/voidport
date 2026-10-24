@@ -109,7 +109,7 @@ impl Session {
 }
 
 fn probe_thread(session: Arc<Session>, probe: u64) {
-    let _scope = crate::helpers::NoFsScope::enter();
+    let _scope = crate::task::NoFsScope::enter();
     if let Some((pool, member)) = reconnect(&session, probe) {
         serve(session, pool, member);
     }

@@ -141,7 +141,7 @@ impl Session {
         if self.subscribe()? == Subscription::Refused {
             return Ok(false);
         }
-        let mut backoff = Backoff::seeded(crate::helpers::random_seed());
+        let mut backoff = Backoff::seeded(crate::random::seed());
         if let Some(renewal) = self.renew_window(&mut backoff) {
             self.spawn(
                 c"voidport-renew",
@@ -290,7 +290,7 @@ fn ended(session: &Session, connection: ConnectionIdentity) {
 }
 
 fn renew_windows(session: &Session, mut renewal: Renewal, mut backoff: Backoff) {
-    let _scope = crate::helpers::NoFsScope::enter();
+    let _scope = crate::task::NoFsScope::enter();
     while session.wait_until_due(renewal.renewed_in, renewal.next) {
         match session.renew_window(&mut backoff) {
             Some(next) => renewal = next,
@@ -303,8 +303,8 @@ fn renew_windows(session: &Session, mut renewal: Renewal, mut backoff: Backoff) 
 /// was sent on ended before the reply, and does not grant a window until the
 /// reply.
 fn subscribe_again(session: &Session) {
-    let _scope = crate::helpers::NoFsScope::enter();
-    let mut backoff = Backoff::seeded(crate::helpers::random_seed());
+    let _scope = crate::task::NoFsScope::enter();
+    let mut backoff = Backoff::seeded(crate::random::seed());
     while session.lease.wait_to_subscribe() {
         let serving = session.state.lock().machine.connected_generation();
         match session.subscribe() {

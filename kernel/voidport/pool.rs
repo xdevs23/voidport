@@ -331,7 +331,7 @@ impl Pool {
         let mut shared = self.shared.lock();
         if shared
             .core
-            .dial_failed(taking, failure, now(), crate::helpers::random_seed())
+            .dial_failed(taking, failure, now(), crate::random::seed())
             == DialFailed::SessionEnds
         {
             self.close(&mut shared, |connection| connection.bury(Death::Closed));
@@ -449,7 +449,7 @@ impl Pool {
 /// session, lends it to the request or leaves it idle, and is then the
 /// thread of that connection.
 fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
-    let _scope = crate::helpers::NoFsScope::enter();
+    let _scope = crate::task::NoFsScope::enter();
     Thread::allow_cancel();
     {
         let mut state = dialing.state.lock();

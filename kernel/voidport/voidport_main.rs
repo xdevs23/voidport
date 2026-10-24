@@ -8,10 +8,17 @@ extern crate wire_zerocopy as zerocopy;
 
 use kernel::prelude::*;
 
+// The module reads and writes the size of an inode as one atomic value,
+// which a 32-bit kernel protects with a sequence count.
+#[cfg(not(CONFIG_64BIT))]
+compile_error!("voidport supports 64-bit kernels only");
+
 mod aops;
 mod buffer;
 mod cleanup;
+mod compat;
 mod connection;
+mod device_number;
 mod diag;
 mod direct;
 mod division;
@@ -21,10 +28,11 @@ mod folio;
 mod fs;
 mod grants;
 mod handle;
-mod helpers;
+mod inode;
 mod inode_kind;
 mod inode_ops;
 mod integer;
+mod listing;
 mod lock;
 mod mapping;
 mod mount;
@@ -33,7 +41,9 @@ mod node;
 mod ops;
 mod parts;
 mod pool;
+mod random;
 mod readahead;
+mod rwsem;
 mod session;
 mod setattr;
 mod settle;
@@ -45,7 +55,7 @@ mod write;
 mod writeback;
 mod xattr;
 
-use voidport_transport::{clock, compat, errno, handshake, part, socket, thread, virtio, wire};
+use voidport_transport::{clock, errno, handshake, part, socket, task, thread, virtio, wire};
 
 module! {
     type: Voidport,

@@ -21,20 +21,15 @@ use crate::diag::warn_limited;
 use crate::folio::Folio;
 use crate::grants::FillGate;
 use crate::handle::{file_handle, Handle};
-use crate::helpers::{
-    fatal_signal_pending, voidport_i_size_read, voidport_i_size_write, Hold, Locked, NoFsScope,
-};
+use crate::inode::Inode;
 use crate::node::{inode_mount, record_session_write, session_and_id};
 use crate::ops::{Privileged, Through};
 use crate::part::{ended, Part, Step};
+use crate::rwsem::{Hold, Locked};
 use crate::session::Session;
-use crate::vfs::length;
+use crate::task::{fatal_signal_pending, NoFsScope};
+use crate::vfs::{length, write_sync};
 use crate::wire::Caller;
-
-// Flags of the kernel headers whose macros bindgen cannot evaluate.
-const IOCB_DSYNC: c_int = 0x2;
-const IOCB_SYNC: c_int = 0x4;
-const SB_SYNCHRONOUS: c_ulong = 1 << 4;
 
 pub(crate) unsafe extern "C" fn write_iter(
     iocb: *mut bindings::kiocb,
@@ -43,34 +38,9 @@ pub(crate) unsafe extern "C" fn write_iter(
     // SAFETY: the VFS passes a live request on a voidport file and its source.
     match unsafe { write(iocb, from) } {
         // SAFETY: as above.
-        Ok(written) if written > 0 => length(unsafe { sync_written(iocb, written) }),
+        Ok(written) if written > 0 => length(unsafe { write_sync(iocb, written) }),
         written => length(written),
     }
-}
-
-/// Waits until the `count` bytes that `iocb` wrote reach stable storage when
-/// the write, the file or its filesystem asks for that. A voidport file does
-/// not take `RWF_DONTCACHE`, so no write has writeback to start.
-///
-/// # Safety
-///
-/// `iocb` is a live write on a voidport file that ends at its position.
-unsafe fn sync_written(iocb: *mut bindings::kiocb, count: isize) -> Result<isize> {
-    // SAFETY: the promise of the caller holds, and the inode of an open file
-    // and its superblock are live.
-    unsafe {
-        let (file, flags, position) = ((*iocb).ki_filp, (*iocb).ki_flags, (*iocb).ki_pos);
-        let inode = (*(*file).f_mapping).host;
-        let sync = flags & IOCB_DSYNC != 0
-            || (*(*inode).i_sb).s_flags & SB_SYNCHRONOUS != 0
-            || (*inode).i_flags & bindings::S_SYNC != 0;
-        if sync {
-            let (start, end) = (position - count as bindings::loff_t, position - 1);
-            let data_only = c_int::from(flags & IOCB_SYNC == 0);
-            to_result(bindings::vfs_fsync_range(file, start, end, data_only))?;
-        }
-    }
-    Ok(count)
 }
 
 /// Sends a write of `length` bytes with `send`, which sends the bytes from
@@ -128,7 +98,7 @@ unsafe fn write(iocb: *mut bindings::kiocb, from: *mut bindings::iov_iter) -> Re
             return Ok(0);
         }
         // SAFETY: the request and the inode are live.
-        let (position, size) = unsafe { ((*iocb).ki_pos, voidport_i_size_read(inode)) };
+        let (position, size) = unsafe { ((*iocb).ki_pos, Inode::from_raw(inode).size()) };
         // The checks limit the end to the largest size of a file.
         if matches!(hold, Hold::Shared) && position + length as bindings::loff_t > size {
             hold = Hold::Exclusive;
@@ -250,7 +220,7 @@ impl Write<'_> {
     /// invalidate lock, shared only for a direct write.
     unsafe fn perform(&self, inode: *mut bindings::inode) -> Result<u64> {
         // SAFETY: the promises of the caller hold.
-        let (mapping, size) = unsafe { ((*inode).i_mapping, voidport_i_size_read(inode)) };
+        let (mapping, size) = unsafe { ((*inode).i_mapping, Inode::from_raw(inode).size()) };
         let size = u64::try_from(size).map_err(|_| EOVERFLOW)?;
         // A direct write sent the stores of its range before it acquired the
         // invalidate lock shared, under which stores go on.
@@ -394,8 +364,9 @@ impl Write<'_> {
 /// shared only for a `direct` write. The caller holds the inode lock
 /// exclusively for a write that changes the size.
 unsafe fn apply(inode: *mut bindings::inode, change: CacheChange, size: u64, direct: bool) {
-    // SAFETY: the promises of the caller hold.
-    let mapping = unsafe { (*inode).i_mapping };
+    // SAFETY: `inode` is live, as the caller ensures.
+    let presented_inode = unsafe { Inode::from_raw(inode) };
+    let mapping = presented_inode.mapping();
     if let Some((start, end)) = whole_pages(change.drop) {
         if direct {
             // A direct write holds the invalidate lock shared, so pages of
@@ -415,14 +386,13 @@ unsafe fn apply(inode: *mut bindings::inode, change: CacheChange, size: u64, dir
             // page for a range to the end of the file.
             let failed = unsafe {
                 bindings::invalidate_inode_pages2_range(
-                    mapping,
+                    mapping.as_ptr(),
                     (start >> PAGE_SHIFT) as c_ulong,
                     (end >> PAGE_SHIFT) as c_ulong,
                 )
             };
             if failed != 0 && failed != ERESTARTSYS.to_errno() {
-                // SAFETY: as above.
-                unsafe { crate::mapping::Mapping::from_raw(mapping) }.set_error(EIO);
+                mapping.set_error(EIO);
                 warn_limited!(Cache, "a direct write left cached pages it could not drop");
             }
         } else {
@@ -433,8 +403,7 @@ unsafe fn apply(inode: *mut bindings::inode, change: CacheChange, size: u64, dir
     // The checks of a write limit its end to the largest size of a file.
     if change.size != size {
         if let Ok(size) = bindings::loff_t::try_from(change.size) {
-            // SAFETY: as above.
-            unsafe { voidport_i_size_write(inode, size) };
+            presented_inode.set_size(size);
         }
     }
 }

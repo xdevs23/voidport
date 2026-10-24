@@ -46,7 +46,7 @@ impl Session {
 /// The one teardown-owned cleanup worker. A detached batch is reversed to
 /// process oldest first; arrivals cannot indefinitely postpone an older batch.
 fn cleanup(session: &Session) {
-    let _scope = crate::helpers::NoFsScope::enter();
+    let _scope = crate::task::NoFsScope::enter();
     loop {
         let mut records = session.records.lock();
         let (refused, arrived) = match records.step(now()) {

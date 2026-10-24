@@ -9,9 +9,10 @@ use voidport_session::metadata;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::handle::handle_of;
-use crate::helpers::{Hold, Locked, NoFsScope};
 use crate::mount::Mount;
 use crate::node::{apply_attr, inode_mount, resize, session_and_id, write_back_all};
+use crate::rwsem::{Hold, Locked};
+use crate::task::NoFsScope;
 use crate::vfs::status;
 use crate::wire::Caller;
 

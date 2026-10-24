@@ -55,7 +55,7 @@ pub(crate) unsafe extern "C" fn fill_super(
 }
 
 fn build(sb: *mut bindings::super_block, mount: KBox<Mount>) -> Result {
-    let _scope = crate::helpers::NoFsScope::enter();
+    let _scope = crate::task::NoFsScope::enter();
     // The superblock owns the mount; `put_super` reclaims it. Set it, and the
     // operations, before the root inode: `iget` refreshes attributes through
     // `session_of(sb)`, which reads this pointer.
@@ -66,7 +66,9 @@ fn build(sb: *mut bindings::super_block, mount: KBox<Mount>) -> Result {
         (*sb).s_op = SUPER_OPS.get();
         (*sb).s_blocksize = PAGE_SIZE as c_ulong;
         (*sb).s_blocksize_bits = PAGE_SHIFT as u8;
-        (*sb).s_maxbytes = crate::helpers::MAX_LFS_FILESIZE;
+        // `MAX_LFS_FILESIZE` of a 64-bit kernel: its page cache addresses
+        // every `loff_t`.
+        (*sb).s_maxbytes = bindings::loff_t::MAX;
         (*sb).s_time_gran = 1;
         (*sb).s_xattr = crate::xattr::HANDLERS.get().cast();
         crate::vfs::sb_offer_acls(sb);

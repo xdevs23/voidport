@@ -9,14 +9,14 @@ use voidport_session::metadata;
 
 use crate::cleanup::Closing;
 use crate::handle::{attach, detach, Handle};
-use crate::helpers::{voidport_d_in_lookup, NoFsScope};
 use crate::inode_kind::SupportedKind;
 use crate::inode_ops::{inode_of, lookup};
 use crate::node::{id_of, inode_mount, kind_of, session_and_id};
 use crate::ops::namespace::rename_flags;
 use crate::ops::Entry;
 use crate::session::Session;
-use crate::vfs::{dentry_bytes, file_opened, set_created, status};
+use crate::task::NoFsScope;
+use crate::vfs::{dentry_bytes, file_opened, in_lookup, set_created, status};
 use crate::wire::Caller;
 
 /// A directory whose entries the current task changes, under the reclaim
@@ -111,7 +111,7 @@ pub(crate) unsafe extern "C" fn atomic_open(
     // A name the walk has not resolved yet is resolved first, since only an
     // absent name is created.
     // SAFETY: the VFS passes a live dentry.
-    if unsafe { voidport_d_in_lookup(dentry) } {
+    if unsafe { in_lookup(dentry) } {
         // SAFETY: the VFS passes a live directory and a dentry in lookup.
         alias = unsafe { lookup(dir, dentry, 0) };
         if let Err(error) = from_err_ptr(alias) {

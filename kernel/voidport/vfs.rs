@@ -27,17 +27,88 @@ pub(crate) mod generated {
     include!(env!("VOIDPORT_VFS_BINDINGS"));
     // The constants that compat.h evaluates for bindgen, under their names in
     // the kernel headers.
-    pub(crate) use self::{VOIDPORT_FGP_CREAT as FGP_CREAT, VOIDPORT_FGP_LOCK as FGP_LOCK};
+    pub(crate) use self::{
+        VOIDPORT_FGP_CREAT as FGP_CREAT, VOIDPORT_FGP_LOCK as FGP_LOCK,
+        VOIDPORT_FOP_DONTCACHE as FOP_DONTCACHE, VOIDPORT_IOCB_DSYNC as IOCB_DSYNC,
+        VOIDPORT_IOCB_SYNC as IOCB_SYNC, VOIDPORT_SB_SYNCHRONOUS as SB_SYNCHRONOUS,
+    };
 }
 
 use kernel::bindings;
+use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::atomic::{Atomic, Relaxed};
 use kernel::task::Task;
 
-/// The fields of a record lock that the server sees, as the C forwarders copy
-/// them out of and into a `struct file_lock`.
-pub(crate) use generated::voidport_record_lock as RecordLock;
+use crate::inode::Inode;
+
+/// The fields of a record lock that the server sees.
+#[derive(Clone, Copy)]
+pub(crate) struct RecordLock {
+    pub(crate) start: bindings::loff_t,
+    pub(crate) end: bindings::loff_t,
+    pub(crate) owner: bindings::fl_owner_t,
+    pub(crate) pid: bindings::pid_t,
+    pub(crate) kind: u8,
+    pub(crate) sleep: bool,
+    /// Whether the caller, lockd, asks for a grant that arrives after the
+    /// reply, through the `lm_grant` of its lock manager.
+    pub(crate) deferred_grant: bool,
+}
+
+/// `FL_SLEEP`, a `BIT` that bindgen cannot evaluate.
+const FL_SLEEP: c_uint = 1 << 7;
+
+// A kernel with Rust randomizes no structure layout, so the generated
+// `file_lock` has the layout of the kernel's.
+impl RecordLock {
+    /// Whether the lock command `cmd` asks for the lock that conflicts with
+    /// the one it describes, as `IS_GETLK` tests.
+    pub(crate) fn is_conflict_query(cmd: c_int) -> bool {
+        u32::try_from(cmd) == Ok(bindings::F_GETLK)
+    }
+
+    /// # Safety
+    ///
+    /// `fl` is the live lock of a call of the lock operation.
+    pub(crate) unsafe fn read(fl: *const bindings::file_lock) -> Self {
+        let fl = fl.cast::<generated::file_lock>();
+        // SAFETY: the caller promises a live lock, and the operations of a
+        // lock manager live as long as its locks.
+        unsafe {
+            Self {
+                start: (*fl).fl_start,
+                end: (*fl).fl_end,
+                owner: (*fl).c.flc_owner,
+                pid: (*fl).c.flc_pid,
+                kind: (*fl).c.flc_type,
+                sleep: (*fl).c.flc_flags & FL_SLEEP != 0,
+                deferred_grant: (*fl)
+                    .fl_lmops
+                    .as_ref()
+                    .is_some_and(|operations| operations.lm_grant.is_some()),
+            }
+        }
+    }
+
+    /// Reports this lock as the one that conflicts with the test of `fl`.
+    ///
+    /// # Safety
+    ///
+    /// `fl` is the live lock of a call of the lock operation that tests for a
+    /// conflict.
+    pub(crate) unsafe fn report_conflict(&self, fl: *mut bindings::file_lock) {
+        let fl = fl.cast::<generated::file_lock>();
+        // SAFETY: the caller promises a live lock, which the test reports
+        // back in.
+        unsafe {
+            (*fl).fl_start = self.start;
+            (*fl).fl_end = self.end;
+            (*fl).c.flc_pid = self.pid;
+            (*fl).c.flc_type = self.kind;
+        }
+    }
+}
 
 // SAFETY: these generated C records contain only integers, nullable pointers
 // and nullable callbacks, all of which permit an all-zero representation.
@@ -53,8 +124,12 @@ unsafe impl pin_init::Zeroable for generated::xattr_handler {}
 /// define.
 pub(crate) use generated::xattr_handler;
 
-/// The setxattr flags, which the bindings of longterm kernels do not define.
-pub(crate) use generated::{XATTR_CREATE, XATTR_REPLACE};
+/// The setxattr flags and the names of the ACL attributes, which the bindings
+/// of longterm kernels do not define.
+pub(crate) use generated::{
+    ACL_TYPE_ACCESS, ACL_TYPE_DEFAULT, XATTR_CREATE, XATTR_NAME_POSIX_ACL_ACCESS,
+    XATTR_NAME_POSIX_ACL_DEFAULT, XATTR_REPLACE,
+};
 
 pub(crate) type FillSuper =
     unsafe extern "C" fn(*mut bindings::super_block, *mut bindings::fs_context) -> c_int;
@@ -450,6 +525,15 @@ pub(crate) fn status(result: Result) -> c_int {
 pub(crate) fn length(result: Result<isize>) -> isize {
     result.unwrap_or_else(|error| error.to_errno() as isize)
 }
+/// Whether `dentry` is in a lookup that runs in parallel with others of its
+/// directory, as `d_in_lookup` tests it.
+///
+/// # Safety
+/// `dentry` is live for this access.
+pub(crate) unsafe fn in_lookup(dentry: *const bindings::dentry) -> bool {
+    // SAFETY: the caller keeps the dentry live.
+    unsafe { (*dentry).d_flags & bindings::dentry_flags_DCACHE_PAR_LOOKUP != 0 }
+}
 /// # Safety
 /// The dentry is live and its name is stable for `'a`.
 pub(crate) unsafe fn dentry_bytes<'a>(dentry: *const bindings::dentry) -> &'a [u8] {
@@ -512,4 +596,36 @@ pub(crate) unsafe fn user_backed(iter: *const bindings::iov_iter) -> bool {
     // SAFETY: `iter` is live, as the caller ensures.
     let kind = u32::from(unsafe { (*iter).iter_type });
     kind == bindings::iter_type_ITER_UBUF || kind == bindings::iter_type_ITER_IOVEC
+}
+
+/// Waits until the `count` bytes that `iocb` wrote before its position are on
+/// stable storage, when the write, the file or its filesystem asks for that,
+/// as `generic_write_sync` does. The regular files of voidport leave out
+/// `FOP_DONTCACHE`, so the VFS rejects an `RWF_DONTCACHE` write, and the
+/// writeback that such a write starts is left out.
+///
+/// # Safety
+///
+/// `iocb` is a live write on an open file that ends at its position.
+pub(crate) unsafe fn write_sync(iocb: *const bindings::kiocb, count: isize) -> Result<isize> {
+    // SAFETY: `iocb` is live, as the caller ensures.
+    let (file, flags, position) = unsafe { ((*iocb).ki_filp, (*iocb).ki_flags, (*iocb).ki_pos) };
+    let flags = flags.cast_unsigned();
+    // SAFETY: the mapping of an open file is live, and so is its inode.
+    let inode = unsafe { Inode::from_raw((*(*file).f_mapping).host) };
+    if flags & generated::IOCB_DSYNC == 0 && !inode.is_sync() {
+        return Ok(count);
+    }
+    let start = position - bindings::loff_t::try_from(count).map_err(|_| EINVAL)?;
+    let data_only = c_int::from(flags & generated::IOCB_SYNC == 0);
+    // SAFETY: the file is open.
+    to_result(unsafe { bindings::vfs_fsync_range(file, start, position - 1, data_only) })?;
+    Ok(count)
+}
+
+/// The flag `flag` of a superblock in the type of `s_flags`, which has at
+/// least as many bits as the flags of the bindings.
+pub(crate) const fn superblock_flag(flag: u32) -> c_ulong {
+    const { assert!(c_ulong::BITS >= u32::BITS) };
+    flag as c_ulong
 }

@@ -8,8 +8,8 @@ use kernel::sync::Arc;
 use crate::buffer::Buffer;
 use crate::connection::{ReadPages, ReadRange};
 use crate::handle::{file_handle, handle_of};
-use crate::helpers::NoFsScope;
 use crate::node::{inode_mount, session_and_id};
+use crate::task::NoFsScope;
 use crate::wire::Caller;
 
 /// Whether a request on `file` goes past the page cache: the request asks for

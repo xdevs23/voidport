@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use core::ptr::NonNull;
-
 use kernel::bindings;
 use kernel::prelude::*;
 
-use crate::helpers::{voidport_posix_acl_to_xattr, voidport_posix_acl_xattr_name, NoFsScope};
 use crate::node::session_and_id;
 use crate::ops::xattr::Xattr;
-use crate::vfs::{length, posix_acl_from_xattr, status, xattr_handler};
+use crate::task::NoFsScope;
+use crate::vfs::{
+    length, posix_acl_from_xattr, status, xattr_handler, ACL_TYPE_ACCESS, ACL_TYPE_DEFAULT,
+    XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
+};
 use crate::vtable::Table;
 use crate::wire::{Caller, LIMITS};
 
@@ -138,9 +139,9 @@ pub(crate) unsafe extern "C" fn set_acl(
         return unsafe { change(inode, name, None, 0) };
     }
     // SAFETY: the VFS passes a live ACL.
-    match unsafe { AclValue::of(acl) } {
+    match unsafe { crate::compat::posix_acl_to_xattr(acl) } {
         // SAFETY: as above.
-        Ok(value) => unsafe { change(inode, name, Some(value.bytes()), 0) },
+        Ok(value) => unsafe { change(inode, name, Some(&value), 0) },
         Err(error) => error.to_errno(),
     }
 }
@@ -184,45 +185,22 @@ unsafe fn answer(reply: Xattr, buffer: *mut u8, size: usize) -> Result<usize> {
     Ok(len)
 }
 
+/// The name of the attribute that stores the ACL of `kind`.
 fn acl_name(kind: c_int) -> Result<&'static [u8]> {
-    // SAFETY: the kernel returns a static NUL-terminated string for every
-    // type, the empty one for a type that has no attribute.
-    let name = unsafe { core::ffi::CStr::from_ptr(voidport_posix_acl_xattr_name(kind).cast()) };
-    match name.to_bytes() {
-        [] => Err(EINVAL),
-        name => Ok(name),
+    match u32::try_from(kind) {
+        Ok(ACL_TYPE_ACCESS) => Ok(ACCESS_ACL_NAME),
+        Ok(ACL_TYPE_DEFAULT) => Ok(DEFAULT_ACL_NAME),
+        _ => Err(EINVAL),
     }
 }
 
-struct AclValue {
-    value: NonNull<u8>,
-    len: usize,
-}
+/// The names of the ACL attributes without the NUL that ends them in C.
+const ACCESS_ACL_NAME: &[u8] = without_nul(XATTR_NAME_POSIX_ACL_ACCESS);
+const DEFAULT_ACL_NAME: &[u8] = without_nul(XATTR_NAME_POSIX_ACL_DEFAULT);
 
-impl AclValue {
-    /// # Safety
-    ///
-    /// `acl` must be a live ACL.
-    unsafe fn of(acl: *const bindings::posix_acl) -> Result<Self> {
-        let mut len = 0;
-        // SAFETY: the caller promises a live ACL, and `len` is writable.
-        let value = unsafe { voidport_posix_acl_to_xattr(acl, &mut len) };
-        NonNull::new(value.cast())
-            .map(|value| Self { value, len })
-            .ok_or(ENOMEM)
-    }
-
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: the encoding allocated `len` initialised bytes, which this
-        // value owns until it is dropped.
-        unsafe { core::slice::from_raw_parts(self.value.as_ptr(), self.len) }
-    }
-}
-
-impl Drop for AclValue {
-    fn drop(&mut self) {
-        // SAFETY: the encoding allocated the value with kmalloc, and nothing
-        // else frees it.
-        unsafe { bindings::kfree(self.value.as_ptr().cast()) };
+const fn without_nul(name: &'static [u8]) -> &'static [u8] {
+    match name {
+        [name @ .., 0] => name,
+        _ => panic!("an attribute name of the kernel ends with a NUL"),
     }
 }
