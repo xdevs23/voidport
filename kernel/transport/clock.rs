@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
-//! The kernel clock as the session core sees it: one reading of the monotonic
-//! clock, and one conversion of a core duration into a kernel timeout. The
-//! core owns every comparison, so nothing here compares two instants.
+//! The kernel clocks as the session core sees them: one reading of the
+//! monotonic clock and one of the boot-time clock, one conversion of a core
+//! duration into a kernel timeout, and one wait for a deadline. The core owns
+//! every comparison, so nothing here compares two instants.
 
 use core::time::Duration;
 
-use kernel::time::{ClockSource, Jiffies, Monotonic};
+use kernel::sync::lock::{Backend, Guard};
+use kernel::sync::CondVar;
+use kernel::time::{BootTime, ClockSource, Jiffies, Monotonic};
+use voidport_session::time::{deadline_verdict, DeadlineVerdict};
 use voidport_session::Instant;
 
 /// The instant the core reasons about, read from the kernel monotonic clock.
@@ -14,6 +18,28 @@ use voidport_session::Instant;
 /// the magnitude is the reading itself.
 pub fn now() -> Instant {
     Instant::from_nanos(Monotonic::ktime_get().unsigned_abs())
+}
+
+/// The instant read from the boot-time clock, which also counts the time the
+/// system was suspended, as the clock of the host does.
+pub fn boottime_now() -> Instant {
+    Instant::from_nanos(BootTime::ktime_get().unsigned_abs())
+}
+
+/// Waits on `changed` until it is notified or `at` passes, with `guard`
+/// released meanwhile, and returns what `at` was at `now`. A caller that gets
+/// [`DeadlineVerdict::Proceed`] did not wait.
+pub fn wait_until<T: ?Sized, B: Backend>(
+    changed: &CondVar,
+    guard: &mut Guard<'_, T, B>,
+    at: Instant,
+    now: Instant,
+) -> DeadlineVerdict {
+    let verdict = deadline_verdict(at, now);
+    if let DeadlineVerdict::Wait(remaining) = verdict {
+        let _woken = changed.wait_interruptible_timeout(guard, timeout_of(remaining));
+    }
+    verdict
 }
 
 /// The kernel timeout that carries out a wait the core asked for.

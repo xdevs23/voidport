@@ -89,6 +89,7 @@ fn build(sb: *mut bindings::super_block, mount: KBox<Mount>) -> Result {
     let session = &mount.session;
     session.start_reading()?;
     session.start_cleanup()?;
+    mount.grants.start(session)?;
 
     let sent_at = mount.writes();
     let attr = session.getattr(Caller::current(), ROOT_NODE_ID, None)?;
@@ -149,6 +150,20 @@ unsafe extern "C" fn statfs(dentry: *mut bindings::dentry, buf: *mut bindings::k
 unsafe extern "C" fn evict_inode(inode: *mut bindings::inode) {
     // SAFETY: the evict path passes a live inode this filesystem owns.
     unsafe { evict_node(inode) };
+}
+
+/// A thread that drops the pages of a file has a reference to its inode, so
+/// the threads stop dropping pages before the inodes are evicted.
+pub(crate) unsafe extern "C" fn kill_sb(sb: *mut bindings::super_block) {
+    // SAFETY: the VFS passes the superblock it takes down, whose `s_fs_info`
+    // is the mount `build` stored, or null when the fill did not get that far
+    // or failed and took the mount down.
+    unsafe {
+        if !(*sb).s_fs_info.is_null() {
+            mount_of(sb).files.close();
+        }
+        bindings::kill_anon_super(sb);
+    }
 }
 
 /// Runs after every inode has been evicted.

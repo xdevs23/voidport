@@ -6,12 +6,12 @@ use voidport_proto::frame::{FrameHeader, FrameKind, FRAME_HEADER_LEN};
 use voidport_session::table::Ticket;
 
 use super::{
-    death_of, fill, Arrival, Connection, Count, Death, Ending, Fault, Forgot, Link, Outbound,
-    PageData, Received, Removed, Reply, Transmit, FORGET_LEN,
+    death_of, fill, Arrival, Connection, Count, Death, Ending, Fault, Forgot, Link, Notification,
+    Outbound, PageData, Received, Removed, Reply, Transmit, FORGET_LEN,
 };
 use crate::part::Part;
-use crate::socket::Stream;
-use crate::wire::{drain_message, read_header, Caller};
+use crate::socket::{Stream, SCRATCH_LEN};
+use crate::wire::{read_header, read_message, Caller, Message};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sending {
@@ -223,11 +223,24 @@ impl Link for StreamLink {
         match head.kind() {
             FrameKind::Response => {}
             // A notification is the reply to no request, so it wakes no
-            // waiter and retires no id. This mount subscribes to nothing, so
-            // it is read to its end and dropped, pieces included.
+            // waiter and retires no id. One that does not fit the buffer, or
+            // that the mount does not know, is read to its end and dropped,
+            // pieces included.
             FrameKind::Notification => {
-                drain_message(stream, &header).map_err(death_of)?;
-                return Ok(Received::Taken);
+                let mut scratch = [0u8; SCRATCH_LEN];
+                let Message::Whole(message) =
+                    read_message(stream, &header, &mut scratch).map_err(death_of)?
+                else {
+                    return Ok(Received::Taken);
+                };
+                let Some(notification) = Notification::of(message, connection.generation())
+                    .map_err(|fault| Death::Protocol(Fault::Framing(fault)))?
+                else {
+                    return Ok(Received::Taken);
+                };
+                let notification = KBox::new(notification, GFP_KERNEL)
+                    .map_err(|_| Death::Local("a notification did not fit in memory"))?;
+                return Ok(Received::Notification(notification));
             }
             FrameKind::Request => return Err(Death::Protocol(Fault::RequestFromServer)),
         }

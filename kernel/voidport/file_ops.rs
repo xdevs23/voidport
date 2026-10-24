@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::bindings;
+use kernel::error::to_result;
 use kernel::prelude::*;
+use voidport_session::cache::Pages;
 
 use crate::handle::{attach, detach, handle_of, shared_handle, Handle};
 use crate::helpers::{voidport_dir_emit, FatalSignalsOnly, Hold, Locked, NoFsScope};
-use crate::node::{
-    inode_mount, placed_locks, refresh, resize, session_and_id, take_flush, write_back_all,
-};
+use crate::node::{inode_mount, placed_locks, resize, session_and_id, take_flush, write_back_all};
 use crate::ops::{SyncScope, Through};
 use crate::vfs::{length, status};
 use crate::vtable::Table;
@@ -63,10 +63,7 @@ unsafe extern "C" fn open_file(inode: *mut bindings::inode, file: *mut bindings:
 /// `inode` is a live, initialised regular file inode of this filesystem, and
 /// `file` the file being opened with `O_TRUNC`.
 unsafe fn open_truncating(inode: *mut bindings::inode, file: *mut bindings::file) -> Result {
-    // SAFETY: the promises of the caller hold. The refresh acquires the
-    // invalidate lock, so it comes first.
-    unsafe { refresh(inode, Caller::current()) }?;
-    // SAFETY: as above.
+    // SAFETY: the promises of the caller hold.
     let _lock = unsafe { Locked::take(&raw mut (*inode).i_rwsem, Hold::Exclusive) }?;
     // SAFETY: as above.
     let _invalidate = unsafe { Locked::invalidate(inode, Hold::Exclusive) }?;
@@ -114,14 +111,13 @@ unsafe extern "C" fn splice_read(
     }
 }
 
-/// The attributes are refreshed first, so a file the host changed since the
-/// guest last looked drops its cached pages before the reads that follow this
-/// open are read from them.
+/// The reply to the open sets how long the handle caches the pages of the
+/// file.
 unsafe extern "C" fn open(inode: *mut bindings::inode, file: *mut bindings::file) -> c_int {
     let _scope = NoFsScope::enter();
     // SAFETY: the VFS passes a live, initialised inode of this filesystem and
     // the file being opened.
-    status(unsafe { refresh(inode, Caller::current()).and_then(|()| open_handle(inode, file)) })
+    status(unsafe { open_handle(inode, file) })
 }
 
 /// # Safety
@@ -131,15 +127,30 @@ unsafe extern "C" fn open(inode: *mut bindings::inode, file: *mut bindings::file
 unsafe fn open_handle(inode: *mut bindings::inode, file: *mut bindings::file) -> Result {
     // SAFETY: the promises of the caller hold.
     let ((session, node_id), flags) = unsafe { (session_and_id(inode), (*file).f_flags) };
-    let id = session.open_handle(Caller::current(), node_id, flags)?;
+    let opened = session.open_handle(Caller::current(), node_id, flags)?;
+    // The handle goes back when it drops, also when the open fails.
+    // SAFETY: as above.
+    let handle = unsafe { Handle::of_file(inode_mount(inode), file, flags, opened) };
     // SAFETY: as above.
     unsafe {
-        attach(
-            inode,
-            file,
-            Handle::of_file(inode_mount(inode), file, id, flags),
-        )
+        settle_cache(inode, handle.pages())?;
+        attach(inode, file, handle)
     }
+}
+
+/// The pages cached before an open whose handle caches pages only while it is
+/// open may show the file as it was before the lease taken for it by the
+/// server, so they are dropped.
+///
+/// # Safety
+///
+/// `inode` is a live, initialised inode of this filesystem.
+unsafe fn settle_cache(inode: *mut bindings::inode, pages: Pages) -> Result {
+    if pages.drops_cached_pages_at_open() {
+        // SAFETY: the promise of the caller holds.
+        unsafe { to_result(bindings::invalidate_inode_pages2((*inode).i_mapping))? };
+    }
+    Ok(())
 }
 
 /// Closing the handle is not forgetting the node: the inode has its lookup

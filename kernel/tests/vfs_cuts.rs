@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    UNIX_SOCKET, counter, look_up, require_mount, require_zero, task_named, tasks_named,
-    unix_options, unmount_balanced,
+    UNIX_SOCKET, counter, look_up, require_mount, require_zero, task_named, unix_options,
+    unmount_balanced,
 };
 use super::server::{Behaviour, State, spawn_vfs_peer, wire_node};
 use crate::supervision::{Supervision, fork_child, unix_listener};
@@ -176,13 +176,10 @@ pub(crate) fn connection_threads() -> Result {
         1,
         "the second connection looked a up"
     );
+    // The mount subscribes again on the next session while the lookup runs,
+    // and the one of the two that finds the connection busy dials another,
+    // read by a thread of its own.
     task_named(PROBE_TASK)?;
-    assert!(
-        tasks_named(CONNECTION_TASK)?
-            .iter()
-            .all(|task| *task == first),
-        "a thread other than the probe thread reads the second connection"
-    );
     unmount_balanced(peer)?;
     require_zero(&["connections_live"])?;
     unload_module()?;

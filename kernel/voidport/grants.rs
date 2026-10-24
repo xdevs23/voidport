@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: GPL-2.0
+
+//! The pages of a file are true only under a grant from the server: a lease
+//! that the server recalls before another writer goes ahead, within a window
+//! that the mount renews ([`voidport_session::window`]). A fill of a page
+//! waits from the arrival of a recall of its file until the server answered
+//! the reply, and while the pages cached before a lapse of the window are
+//! dropped. A fill checks while the folio is locked in the mapping, so a
+//! removal of pages that starts after the check waits for the fill and removes
+//! the page it filled.
+
+use kernel::prelude::*;
+use kernel::rbtree::{RBTree, RBTreeNode};
+use kernel::sync::atomic::{Acquire, Atomic, Full, Relaxed, Release};
+use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
+use voidport_session::backoff::{Backoff, Schedule};
+use voidport_session::time::{deadline_verdict, DeadlineVerdict, Instant};
+use voidport_session::window::{Granted, Validity};
+
+use crate::clock::{boottime_now, wait_until};
+use crate::diag::warn_limited;
+use crate::files::{Files, Scope};
+use crate::helpers::FatalSignalsOnly;
+use crate::session::lease::{LeaseHolder, Recall};
+use crate::session::Session;
+
+struct GateState {
+    validity: Validity,
+    /// How many recalls of each node are in progress.
+    recalling: RBTree<u64, u64>,
+    /// Set by [`FillGate::close`], which ends the thread that drops the pages
+    /// once the window lapses.
+    closed: bool,
+    /// How many sessions ended, so that a fill learns of an end that came
+    /// while it asked the session whether one serves the mount.
+    sessions_ended: u64,
+}
+
+impl GateState {
+    fn delays(&self, node_id: u64, now: Instant) -> bool {
+        self.validity.delays_fills(now) || self.recalling.get(&node_id).is_some()
+    }
+}
+
+/// Whether the fills of a file wait. A fill reads the atomics, and takes the
+/// lock only while a recall is in progress or once the window has ended.
+#[pin_data]
+pub(crate) struct FillGate {
+    /// The boot-time nanoseconds from which a fill takes the lock to find out
+    /// whether it waits, [`u64::MAX`] while fills do not wait for a window.
+    fills_until: Atomic<u64>,
+    /// How many recalls are in progress.
+    recalls: Atomic<u64>,
+    /// Raised when a recall arrives or ends, and when a lapse begins.
+    epoch: Atomic<u64>,
+    #[pin]
+    state: Mutex<GateState>,
+    #[pin]
+    changed: CondVar,
+}
+
+impl FillGate {
+    fn new() -> impl PinInit<Self> {
+        pin_init!(Self {
+            fills_until: Atomic::new(u64::MAX),
+            recalls: Atomic::new(0),
+            epoch: Atomic::new(0),
+            state <- new_mutex!(GateState {
+                validity: Validity::default(),
+                recalling: RBTree::new(),
+                closed: false,
+                sessions_ended: 0,
+            }, "voidport::fill_gate"),
+            changed <- new_condvar!("voidport::fill_gate_changed"),
+        })
+    }
+
+    /// Whether a fill of the file of `node_id` goes ahead. The caller holds
+    /// the folio of the fill locked in the mapping.
+    pub(crate) fn may_fill(&self, node_id: u64) -> bool {
+        // Orders the insertion of the folio before the reads below, as a
+        // recall and a lapse order their marks before they look for folios.
+        crate::compat::smp_full_barrier();
+        let now = boottime_now();
+        if self.recalls.load(Relaxed) == 0 && before(self.fills_until.load(Relaxed), now) {
+            return true;
+        }
+        !self.state.lock().delays(node_id, now)
+    }
+
+    /// Waits as a request of `session` waits for the server: it fails once
+    /// no session can serve the mount ([`Session::connected`]), and once the
+    /// gate closed. Only a fatal signal ends the wait, since another one would
+    /// fail the page fault that waits.
+    pub(crate) fn wait_to_fill(&self, session: &Session, node_id: u64) -> Result {
+        let _signals = FatalSignalsOnly::enter();
+        let mut state = self.state.lock();
+        let mut served_since = None;
+        loop {
+            let now = boottime_now();
+            if !state.delays(node_id, now) {
+                return Ok(());
+            }
+            if state.closed {
+                return Err(EIO);
+            }
+            let ended = state.sessions_ended;
+            if served_since != Some(ended) {
+                // The end of a session takes the lock of the gate under the
+                // lock of the session.
+                drop(state);
+                drop(session.connected()?);
+                served_since = Some(ended);
+                state = self.state.lock();
+                continue;
+            }
+            // A window that ended starts the lapse, which the thread that drops
+            // the pages starts at once, before its timer runs out.
+            if state.validity.deadline().is_some() && state.validity.delays_fills(now) {
+                self.changed.notify_all();
+            }
+            if self.changed.wait_interruptible(&mut state) {
+                return Err(ERESTARTSYS);
+            }
+        }
+    }
+
+    /// The count that [`Self::may_fill_since`] compares with, read before a
+    /// write is sent.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Acquire)
+    }
+
+    /// Whether a write sent at `epoch` caches the bytes it wrote in the file
+    /// of `node_id`: the fills of the file go ahead, and since `epoch` no
+    /// recall arrived or ended and no lapse began. The caller holds the folio
+    /// it fills locked in the mapping.
+    pub(crate) fn may_fill_since(&self, node_id: u64, epoch: u64) -> bool {
+        if !self.may_fill(node_id) {
+            return false;
+        }
+        // A recall raises the epoch before the fills of its file go on, so
+        // the epoch is read after the fills were found to go ahead.
+        crate::compat::smp_full_barrier();
+        self.epoch.load(Relaxed) == epoch
+    }
+
+    /// Stops the fills of the file of `node_id` until [`Self::recall_ended`].
+    fn recall_arrived(&self, node_id: u64) -> Result {
+        let entry = RBTreeNode::new(node_id, 1, GFP_KERNEL)?;
+        let mut state = self.state.lock();
+        match state.recalling.get_mut(&node_id) {
+            Some(count) => *count += 1,
+            None => drop(state.recalling.insert(entry)),
+        }
+        // Both are raised before the recall looks for folios.
+        self.recalls.fetch_add(1, Full);
+        self.epoch.fetch_add(1, Full);
+        Ok(())
+    }
+
+    fn recall_ended(&self, node_id: u64) {
+        // A write sent during the recall finds the epoch changed, since the
+        // server may have let the writer go ahead after it wrote the bytes.
+        self.epoch.fetch_add(1, Full);
+        let mut state = self.state.lock();
+        if let Some(count) = state.recalling.get_mut(&node_id) {
+            *count -= 1;
+            if *count == 0 {
+                state.recalling.remove(&node_id);
+            }
+        }
+        crate::compat::decrement(&self.recalls);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn granted(&self, granted: Granted, sent: Instant) {
+        let mut state = self.state.lock();
+        state.validity.granted(granted, sent, boottime_now());
+        self.publish(&state);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn session_ended(&self, generation: u64) {
+        let mut state = self.state.lock();
+        state.validity.session_ended(generation);
+        state.sessions_ended = state.sessions_ended.wrapping_add(1);
+        self.publish(&state);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// Waits until every page cached before a lapse is to be dropped. `false`
+    /// once [`Self::close`] ran.
+    fn wait_for_lapse(&self) -> bool {
+        let mut state = self.state.lock();
+        while !state.closed {
+            let now = boottime_now();
+            if state.validity.drop_due(now) {
+                self.publish(&state);
+                // Raised before the lapse looks for folios.
+                self.epoch.fetch_add(1, Full);
+                return true;
+            }
+            match state.validity.deadline() {
+                Some(ends) => {
+                    let _verdict = wait_until(&self.changed, &mut state, ends, now);
+                }
+                None => {
+                    let _signalled = self.changed.wait_interruptible(&mut state);
+                }
+            }
+        }
+        false
+    }
+
+    fn lapse_dropped(&self) {
+        let mut state = self.state.lock();
+        state.validity.dropped(boottime_now());
+        self.publish(&state);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn publish(&self, state: &GateState) {
+        let until = state
+            .validity
+            .fills_until()
+            .map_or(u64::MAX, Instant::as_nanos);
+        self.fills_until.store(until, Release);
+    }
+
+    /// Ends the waits of [`Self::wait_for_lapse`]. The teardown of the session
+    /// waits until the thread exits before it stops the thread.
+    fn close(&self) {
+        self.state.lock().closed = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Whether `now` is before `fills_until`, as [`FillGate::fills_until`] holds
+/// it.
+fn before(fills_until: u64, now: Instant) -> bool {
+    fills_until == u64::MAX
+        || deadline_verdict(Instant::from_nanos(fills_until), now) != DeadlineVerdict::Proceed
+}
+
+/// The page cache of a mount as the leases of its session cover it.
+pub(crate) struct Grants {
+    gate: Arc<FillGate>,
+    files: Arc<Files>,
+}
+
+impl Grants {
+    pub(crate) fn new(files: Arc<Files>) -> Result<Arc<Self>> {
+        let gate = Arc::pin_init(FillGate::new(), GFP_KERNEL)?;
+        Ok(Arc::new(Self { gate, files }, GFP_KERNEL)?)
+    }
+
+    pub(crate) fn gate(&self) -> &FillGate {
+        &self.gate
+    }
+
+    /// Starts the lease client of `session` for these grants, and the thread
+    /// that drops every cached page once the window lapses.
+    pub(crate) fn start(self: &Arc<Self>, session: &Session) -> Result {
+        if !session.start_lease(self.clone())? {
+            return Ok(());
+        }
+        let (gate, files) = (self.gate.clone(), self.files.clone());
+        let gate_for_cancel = self.gate.clone();
+        session.spawn(
+            c"voidport-lapse",
+            move |session| lapse(&session, &gate, &files),
+            move || gate_for_cancel.close(),
+        )
+    }
+}
+
+impl LeaseHolder for Grants {
+    fn granted(&self, granted: Granted, sent: Instant) {
+        self.gate.granted(granted, sent);
+    }
+
+    fn session_ended(&self, generation: u64) {
+        self.gate.session_ended(generation);
+    }
+
+    fn recalled(&self, session: &Session, recall: Recall) -> Result {
+        self.gate.recall_arrived(recall.node_id)?;
+        let (gate, files) = (self.gate.clone(), self.files.clone());
+        let started = session.spawn(
+            c"voidport-recall",
+            move |session| drop_for_recall(&session, &gate, &files, recall),
+            || {},
+        );
+        if started.is_err() {
+            self.gate.recall_ended(recall.node_id);
+        }
+        started
+    }
+}
+
+/// Drops the pages of the file of `recall`, and then replies to it.
+fn drop_for_recall(session: &Session, gate: &FillGate, files: &Files, recall: Recall) {
+    let _scope = crate::helpers::NoFsScope::enter();
+    drop_pages(session, files, Scope::Node(recall.node_id));
+    if let Err(error) = session.recalled(recall) {
+        warn_limited!(
+            Cache,
+            "the server did not receive the reply to a recall: {error:?}"
+        );
+    }
+    // A page filled before the reply is answered can show the file from
+    // before the writer that the reply lets go ahead.
+    gate.recall_ended(recall.node_id);
+}
+
+/// Drops every cached page once the window lapses.
+fn lapse(session: &Session, gate: &FillGate, files: &Files) {
+    let _scope = crate::helpers::NoFsScope::enter();
+    while gate.wait_for_lapse() {
+        drop_pages(session, files, Scope::Every);
+        gate.lapse_dropped();
+    }
+}
+
+/// Drops the pages of every file of `scope`. A removal of pages that fails is
+/// tried again after a backoff, with no reference to the inode meanwhile,
+/// until it succeeds or the mount closes.
+fn drop_pages(session: &Session, files: &Files, scope: Scope) {
+    let mut backoff = Backoff::seeded(crate::helpers::random_seed());
+    let mut from = scope.first();
+    while let Some(file) = files.grab_from(scope, from) {
+        match file.drop_pages() {
+            Ok(()) => {
+                backoff.restart();
+                match file.key().successor() {
+                    Some(next) => from = next,
+                    None => return,
+                }
+            }
+            Err(error) => {
+                from = file.key();
+                drop(file);
+                warn_limited!(Cache, "the pages of a file were not dropped: {error:?}");
+                if !session.pause(backoff.next(Schedule::Stalling)) {
+                    return;
+                }
+            }
+        }
+    }
+}

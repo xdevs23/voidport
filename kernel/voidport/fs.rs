@@ -416,7 +416,9 @@ pub(crate) unsafe extern "C" fn voidport_rs_get_tree(fc: *mut bindings::fs_conte
             return error.errno().to_errno();
         }
     };
-    let mount = match KBox::new(Mount::new(session.clone(), options), GFP_KERNEL) {
+    let mount = match Mount::new(session.clone(), options)
+        .and_then(|mount| KBox::new(mount, GFP_KERNEL).map_err(Error::from))
+    {
         Ok(mount) => mount,
         Err(_) => {
             session.close();
@@ -509,7 +511,7 @@ static FS_TYPE: FilesystemType =
         // No user-namespace mounting: the mount lives in the initial
         // namespace, which is where credentials are read.
         fs_flags: 0,
-        kill_sb: Some(bindings::kill_anon_super),
+        kill_sb: Some(crate::superblock::kill_sb),
         init_fs_context: Some(voidport_rs_init_fs_context),
         parameters: PARAMETERS.as_kernel_ptr(),
         ..pin_init::zeroed()

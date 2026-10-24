@@ -3,9 +3,12 @@
 use core::time::Duration;
 
 use kernel::bindings;
+use kernel::prelude::*;
 use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::Arc;
 
+use crate::files::Files;
+use crate::grants::Grants;
 use crate::handshake::Server;
 use crate::session::Session;
 
@@ -21,6 +24,9 @@ pub(crate) struct Options {
 
 pub(crate) struct Mount {
     pub(crate) session: Arc<Session>,
+    /// Every regular file inode of the mount.
+    pub(crate) files: Arc<Files>,
+    pub(crate) grants: Arc<Grants>,
     options: Options,
     /// How many writes this mount applied: the count the session core places
     /// replies with attributes by.
@@ -29,9 +35,12 @@ pub(crate) struct Mount {
 }
 
 impl Mount {
-    pub(crate) fn new(session: Arc<Session>, options: Options) -> Self {
-        Self {
+    pub(crate) fn new(session: Arc<Session>, options: Options) -> Result<Self> {
+        let files = Arc::pin_init(Files::new(), GFP_KERNEL)?;
+        Ok(Self {
             session,
+            grants: Grants::new(files.clone())?,
+            files,
             options,
             writes: Atomic::new(0),
             // SAFETY: calls into the kernel's random source, which needs no
@@ -41,7 +50,7 @@ impl Mount {
                     key: [bindings::get_random_u64(), bindings::get_random_u64()],
                 }
             },
-        }
+        })
     }
 
     pub(crate) fn options(&self) -> Options {

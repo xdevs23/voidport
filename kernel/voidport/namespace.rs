@@ -151,7 +151,7 @@ unsafe fn create_open(
         .create(dir.caller, dir.node_id, name, flags, mode.into())?;
     // The handle goes back when it drops, also when no file uses it.
     // SAFETY: the open owns the file being opened.
-    let handle = unsafe { Handle::of_file(inode_mount(dir.inode), file, created.handle, flags) };
+    let handle = unsafe { Handle::of_file(inode_mount(dir.inode), file, flags, created.opened) };
     // SAFETY: as above.
     unsafe { dir.instantiate_name(dentry, &created.entry, SupportedKind::Regular) }?;
     // SAFETY: the open owns the file until it returns, and the dentry is
@@ -197,7 +197,7 @@ impl crate::compat::Create for Create {
             .inspect(|created| {
                 dir.session.release(
                     dir.caller,
-                    created.handle,
+                    created.opened.handle,
                     Closing {
                         flags,
                         lock_owner: None,

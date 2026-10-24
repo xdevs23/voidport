@@ -10,6 +10,7 @@
 use core::ops::{ControlFlow, Range};
 
 use kernel::bindings;
+use kernel::error::to_result;
 use kernel::prelude::*;
 
 use crate::connection::Data;
@@ -33,11 +34,35 @@ static FILE_VM_OPS: Table<bindings::vm_operations_struct> =
     });
 
 /// The server stores the access time, so the mapping changes no time of the
-/// file.
+/// file. A shared mapping shows and changes the cached pages of its file, so
+/// it fails for a file the server opened without a lease. A private mapping of
+/// such a file starts from the file on the server.
 pub(crate) unsafe extern "C" fn mmap_prepare(desc: *mut bindings::vm_area_desc) -> c_int {
-    // SAFETY: the mapping code passes the live description of a new mapping.
+    // SAFETY: the mapping code passes the live description of a new mapping
+    // of an open voidport file.
+    status(unsafe { prepare_mapping(desc) })
+}
+
+/// # Safety
+///
+/// `desc` is the live description of a new mapping of an open voidport file.
+unsafe fn prepare_mapping(desc: *mut bindings::vm_area_desc) -> Result {
+    // SAFETY: the promise of the caller holds.
+    let file = unsafe { (*desc).file };
+    // SAFETY: as above.
+    if let Some(pages) = unsafe { file_handle(file) }.map(Handle::pages) {
+        // SAFETY: as above.
+        if !pages.allows_shared_mapping() && unsafe { crate::compat::maps_shared(desc) } {
+            return Err(ENODEV);
+        }
+        if pages.bypasses_page_cache() {
+            // SAFETY: the inode of an open file is live.
+            to_result(unsafe { bindings::invalidate_inode_pages2((*file).f_mapping) })?;
+        }
+    }
+    // SAFETY: as above.
     unsafe { (*desc).vm_ops = FILE_VM_OPS.get() };
-    0
+    Ok(())
 }
 
 unsafe extern "C" fn page_mkwrite(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t {
@@ -151,8 +176,8 @@ unsafe fn send_run(
 /// A folio whose send a fatal signal ended remains, dirty, and fails the
 /// invalidation.
 ///
-/// The caller of an invalidation holds the invalidate lock of the file, so no
-/// store marks another folio dirty meanwhile.
+/// An invalidation locks the folio before it unmaps it and unlocks it once it
+/// has dropped it, so no store marks it dirty again before then.
 pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_int {
     // SAFETY: the invalidation passes a locked folio of a voidport mapping.
     // The lock leaves it in the page cache while it is sent.

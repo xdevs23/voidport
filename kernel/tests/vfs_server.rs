@@ -21,13 +21,15 @@ use voidport_proto::ops::dir::{
 };
 use voidport_proto::ops::file::{
     FsyncRequest, FsyncResponse, OpenRequest, OpenResponse, ReadRequest, ReleaseRequest,
-    ReleaseResponse,
+    ReleaseResponse, open_flags,
 };
 use voidport_proto::ops::handshake::HelloRequest;
 use voidport_proto::ops::node::{
     ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
     ReadlinkResponse, StatfsRequest, StatfsResponse,
 };
+use voidport_proto::ops::recall::{RenewRequest, RenewResponse};
+use voidport_proto::ops::subscribe::{SubscribeRequest, SubscribeResponse};
 use voidport_proto::piece::Closing;
 use zerocopy::IntoBytes;
 use zerocopy::byteorder::little_endian::{U32, U64};
@@ -105,7 +107,7 @@ pub(super) fn send(stream: &mut dyn Stream, reply: &[u8]) -> Result<Flow> {
 }
 
 /// Once the peer has ended, a wait for a value that is not there fails
-/// instead of waiting for ever.
+/// instead of waiting for ever, and names the failure that ended the peer.
 pub(super) struct Rendezvous<T> {
     waited: Mutex<Waited<T>>,
     changed: Condvar,
@@ -113,16 +115,21 @@ pub(super) struct Rendezvous<T> {
 
 struct Waited<T> {
     pub(super) value: T,
-    pub(super) ended: bool,
+    pub(super) ended: Option<Ended>,
 }
+
+enum Ended {
+    Done,
+    Failed(SharedFailure),
+}
+
+/// A failure of the peer that both the case and a wait it cut short report.
+pub(super) type SharedFailure = Arc<dyn std::error::Error + Send + Sync>;
 
 impl<T> Rendezvous<T> {
     pub(super) fn new(value: T) -> Self {
         Self {
-            waited: Mutex::new(Waited {
-                value,
-                ended: false,
-            }),
+            waited: Mutex::new(Waited { value, ended: None }),
             changed: Condvar::new(),
         }
     }
@@ -140,18 +147,28 @@ impl<T> Rendezvous<T> {
         let waited = self
             .changed
             .wait_while(self.waited.lock().unwrap(), |waited| {
-                !ready(&waited.value) && !waited.ended
+                !ready(&waited.value) && waited.ended.is_none()
             })
             .unwrap();
         if ready(&waited.value) {
             Ok(())
+        } else if let Some(Ended::Failed(failure)) = &waited.ended {
+            Err(format!("the peer failed before the event: {failure}").into())
         } else {
             Err("the peer ended before the event".into())
         }
     }
 
     pub(super) fn end(&self) {
-        self.waited.lock().unwrap().ended = true;
+        self.finish(Ended::Done);
+    }
+
+    pub(super) fn fail(&self, failure: SharedFailure) {
+        self.finish(Ended::Failed(failure));
+    }
+
+    fn finish(&self, ended: Ended) {
+        self.waited.lock().unwrap().ended = Some(ended);
         self.changed.notify_all();
     }
 }
@@ -233,7 +250,7 @@ pub(super) trait Behaviour: Send + Sync {
         send(stream, &reply)
     }
 
-    fn end(&self, _state: &State, _stream: &mut dyn Stream) -> Result {
+    fn end(&self, _state: &State, _serial: u64, _stream: &mut dyn Stream) -> Result {
         Ok(())
     }
 
@@ -618,7 +635,7 @@ impl Behaviour for LateRelease {
         Ok(Flow::Next)
     }
 
-    fn end(&self, _state: &State, stream: &mut dyn Stream) -> Result {
+    fn end(&self, _state: &State, _serial: u64, stream: &mut dyn Stream) -> Result {
         if self.hold {
             self.progress.update(|progress| progress.end_seen = true);
             self.progress.wait(|progress| progress.end_released)?;
@@ -747,15 +764,38 @@ pub(super) fn attributes(index: u64, state: &State) -> Attr {
     value
 }
 
+/// A window far longer than a case, so no lapse drops the cached pages.
+pub(super) const WINDOW_NS: u64 = 3_600_000_000_000;
+
+/// The mount caches the pages of a file opened with `KEEP_CACHE` only once it
+/// subscribed to the recalls of the leases.
+pub(super) fn subscribed(id: u64, frame: &Frame<'_>) -> Result<Vec<u8>> {
+    frame.request::<SubscribeRequest>()?;
+    let subscribed = SubscribeResponse {
+        reserved: U32::ZERO,
+    };
+    response(id, &subscribed, &[])
+}
+
+/// Grants a window of `window_ns`, renewed every half of it, or no window
+/// when it is zero.
+pub(super) fn renewed(id: u64, frame: &Frame<'_>, window_ns: u64) -> Result<Vec<u8>> {
+    frame.request::<RenewRequest>()?;
+    let window = RenewResponse {
+        window_ns: U64::new(window_ns),
+        period_ns: U64::new(window_ns / 2),
+    };
+    response(id, &window, &[])
+}
+
 pub(super) fn error_reply(id: u64, opcode: Opcode, errno: i32) -> Result<Vec<u8>> {
     let mut bytes = [0; 128];
     let reply = FrameWriter::error_response(&mut bytes, id, opcode, -errno)?;
     Ok(reply.to_vec())
 }
 
-/// The next request on `stream`, or none at the end of file from the module,
-/// which arrives only between two requests. A frame that the end of file cuts
-/// short fails the session.
+/// The next request on `stream`, or none at an end of file between two
+/// requests.
 pub(super) fn next_request(stream: &mut impl Read) -> Result<Option<Vec<u8>>> {
     let mut first = [0];
     if stream.read(&mut first)? == 0 {
@@ -854,6 +894,10 @@ impl Session {
                 .unwrap(),
         );
         Ok(())
+    }
+
+    pub(super) fn serial(&self) -> u64 {
+        self.serial
     }
 
     fn leave(&self, connection: u64) -> bool {
@@ -1029,6 +1073,8 @@ impl Replying<'_> {
                 self.forget(id, frame.request()?)?;
                 return Ok(None);
             }
+            Opcode::Subscribe => subscribed(id, frame)?,
+            Opcode::Renew => renewed(id, frame, WINDOW_NS)?,
             opcode => return Err(format!("unexpected VFS opcode {opcode:?}").into()),
         }))
     }
@@ -1107,7 +1153,7 @@ impl Replying<'_> {
         assert!(self.records.handles.insert(handle, wire).is_none());
         let reply = OpenResponse {
             handle: U64::new(handle),
-            flags: U32::ZERO,
+            flags: U32::new(open_flags::KEEP_CACHE),
             reserved: U32::ZERO,
         };
         response(id, &reply, &[])
@@ -1255,8 +1301,15 @@ impl Replying<'_> {
 fn serve_link<S: Connection>(session: &Session, mut link: Link<S>, mut flow: Flow) -> Result {
     let state = &*session.state;
     while let Flow::Next = flow {
-        let Some(bytes) = next_request(&mut link)? else {
-            break;
+        let bytes = match next_request(&mut link) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            // The module can end a connection at any point: a close with a
+            // reply unread resets it, and an abrupt end cuts a request short.
+            // Bytes that the module still sends on a connection this peer
+            // shut down reset it as well.
+            Err(_) if link.ended => break,
+            Err(error) => return Err(error),
         };
         let frame = Frame::parse(&bytes, &LIMITS)?;
         flow = state.behaviour.arrived(state, session.serial, &frame)?;
@@ -1285,7 +1338,7 @@ fn serve_link<S: Connection>(session: &Session, mut link: Link<S>, mut flow: Flo
         Flow::Sever => return Ok(()),
         Flow::Next | Flow::End => {}
     }
-    state.behaviour.end(state, &mut link)?;
+    state.behaviour.end(state, session.serial(), &mut link)?;
     if !link.ended {
         return session.cut();
     }

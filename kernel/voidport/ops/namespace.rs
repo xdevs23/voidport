@@ -11,8 +11,8 @@ use voidport_proto::ops::file::{CreateRequest, CreateResponse};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::{
-    acknowledged_operations, decode_on_success, entry_operations, joined, len_of, Entry, Operation,
-    Request,
+    acknowledged_operations, decode_on_success, entry_operations, joined, len_of, Entry, Opened,
+    Operation, Request,
 };
 use crate::cleanup::DecodeId;
 use crate::connection::Landing;
@@ -36,7 +36,7 @@ acknowledged_operations!(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Created {
     pub(crate) entry: Entry,
-    pub(crate) handle: u64,
+    pub(crate) opened: Opened,
 }
 
 impl Operation for CreateRequest {
@@ -53,7 +53,7 @@ impl Operation for CreateRequest {
     ) -> core::result::Result<Created, ExtractError> {
         Ok(Created {
             entry: Entry::of(&response.entry)?,
-            handle: response.handle.get(),
+            opened: Opened::of(response.handle.get(), response.flags.get()),
         })
     }
 }
@@ -92,7 +92,14 @@ impl Session {
             umask: U32::new(current_umask()),
             name_len: U32::new(len_of(name)?),
         };
-        self.call(Request::new(caller, parent, body).payload(name))
+        let created = self.call(Request::new(caller, parent, body).payload(name))?;
+        Ok(Created {
+            opened: Opened {
+                pages: self.lease.pages(created.opened.pages),
+                ..created.opened
+            },
+            ..created
+        })
     }
 
     pub(crate) fn mkdir(

@@ -19,12 +19,13 @@ use crate::buffer::Buffer;
 use crate::connection::Data;
 use crate::diag::warn_limited;
 use crate::folio::Folio;
+use crate::grants::FillGate;
 use crate::handle::{file_handle, Handle};
 use crate::helpers::{
     voidport_fatal_signal_pending, voidport_i_size_read, voidport_i_size_write,
     voidport_mapping_set_error, voidport_write_sync, Hold, Locked, NoFsScope,
 };
-use crate::node::{record_session_write, session_and_id};
+use crate::node::{inode_mount, record_session_write, session_and_id};
 use crate::ops::{Privileged, Through};
 use crate::part::{ended, Part, Step};
 use crate::session::Session;
@@ -140,9 +141,12 @@ unsafe fn write_locked(
     };
     let direct = placement.is_direct();
     // SAFETY: `inode` is the live inode of a voidport file.
-    let (session, node_id) = unsafe { session_and_id(inode) };
+    let ((session, node_id), gate) =
+        unsafe { (session_and_id(inode), inode_mount(inode).grants.gate()) };
     let write = Write {
         session,
+        gate,
+        epoch: gate.epoch(),
         through: Through {
             caller: Caller::current(),
             node_id,
@@ -194,6 +198,10 @@ unsafe fn write_locked(
 
 struct Write<'a> {
     session: &'a Session,
+    gate: &'a FillGate,
+    /// The count of the recalls and lapses of the mount before the write was
+    /// sent.
+    epoch: u64,
     through: Through,
     /// The position of the write, which the server ignores for an append.
     offset: u64,
@@ -230,11 +238,13 @@ impl Write<'_> {
                 .write(self.through, self.offset + from, &rest, self.privileged)
         });
         let written = *outcome.as_ref().unwrap_or(&0);
+        let mut change = cache::after_write(self.placement, written, size);
         if let Placement::At { offset } = self.placement {
             // SAFETY: as above, and the invalidate lock is held exclusively.
-            unsafe { self.fill_cache(mapping, offset, written) };
+            if !unsafe { self.fill_cache(mapping, offset, written) } {
+                change.drop = offset..offset + written;
+            }
         }
-        let change = cache::after_write(self.placement, written, size);
         // SAFETY: the promises of the caller hold.
         unsafe {
             apply(inode, change, size, self.direct);
@@ -281,16 +291,26 @@ impl Write<'_> {
     }
 
     /// Copies the `written` bytes the server wrote from `offset` on into the
-    /// page cache folios of their range that are uptodate or that the bytes
+    /// page cache folios of the range that are uptodate, or that the bytes
     /// cover whole. A folio is created only for a page the bytes cover whole:
     /// a new folio of a part of a page is read whole before it shows
     /// anything.
+    ///
+    /// Returns `false` once a recall or a lapse since the write was sent, or
+    /// in progress, may have let the host change the range after the server
+    /// wrote it. The folios of the range then show bytes the server may no
+    /// longer have, and the caller drops them.
     ///
     /// # Safety
     ///
     /// `mapping` is the live mapping of the file of the write, and the caller
     /// holds its invalidate lock exclusively.
-    unsafe fn fill_cache(&self, mapping: *mut bindings::address_space, offset: u64, written: u64) {
+    unsafe fn fill_cache(
+        &self,
+        mapping: *mut bindings::address_space,
+        offset: u64,
+        written: u64,
+    ) -> bool {
         let page = PAGE_SIZE as u64;
         let mut at = 0;
         while at < written {
@@ -306,27 +326,34 @@ impl Write<'_> {
             let extent = folio.extent();
             let step = (extent.end - position).min(left);
             let whole = position == extent.start && position + step == extent.end;
-            if whole || folio.uptodate() {
-                let mut copied = at as usize;
-                let into = (position - extent.start) as usize;
-                let filled = folio.each_page(into, step as usize, |bytes, len| {
-                    // SAFETY: the folio is locked, and `each_page` maps the
-                    // part for the call.
-                    unsafe { self.source.copy(copied, bytes, len) };
-                    copied += len;
-                    Ok::<(), core::convert::Infallible>(())
-                });
-                match filled {
-                    Ok(()) => {}
-                    Err(never) => match never {},
-                }
-                folio.flush_dcache();
-                if whole {
-                    folio.mark_uptodate();
-                }
+            if !whole && !folio.uptodate() {
+                at += step;
+                continue;
+            }
+            // The folio is locked in the mapping for the checks.
+            if !self.gate.may_fill_since(self.through.node_id, self.epoch) {
+                return false;
+            }
+            let mut copied = at as usize;
+            let into = (position - extent.start) as usize;
+            let filled = folio.each_page(into, step as usize, |bytes, len| {
+                // SAFETY: the folio is locked, and `each_page` maps the
+                // part for the call.
+                unsafe { self.source.copy(copied, bytes, len) };
+                copied += len;
+                Ok::<(), core::convert::Infallible>(())
+            });
+            match filled {
+                Ok(()) => {}
+                Err(never) => match never {},
+            }
+            folio.flush_dcache();
+            if whole {
+                folio.mark_uptodate();
             }
             at += step;
         }
+        true
     }
 }
 

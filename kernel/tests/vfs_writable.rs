@@ -2,31 +2,33 @@
 
 use super::guest::{raw_mount, require_balanced};
 use super::server::{
-    Behaviour, Flow, Handle, Rendezvous, Session, State, Stream, error_reply, send, serve_sessions,
+    Behaviour, Flow, Handle, Opened, Rendezvous, Session, SharedFailure, State, Stream, WINDOW_NS,
+    error_reply, renewed, send, serve_sessions, subscribed,
 };
-use crate::{Result, attr, read_reply, response};
+use crate::{LIMITS, Result, attr, read_reply, response};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString};
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, TcpListener};
-use std::os::fd::AsRawFd;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::ops::Range;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use voidport_proto::attr::{Attr, EntryOut};
-use voidport_proto::frame::Frame;
+use voidport_proto::frame::{Frame, FrameWriter};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::dir::{MknodRequest, MknodResponse};
 use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, FileLock, FlushRequest, FlushResponse, FsyncRequest,
     FsyncResponse, GetlkRequest, GetlkResponse, OpenRequest, OpenResponse, ReadRequest,
     ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest, WriteResponse,
-    fsync_flags, lock_type, setlk_flags,
+    fsync_flags, lock_type, open_flags, setlk_flags,
 };
 use voidport_proto::ops::node::{
     ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, SetattrRequest,
     SetattrResponse, StatfsResponse, setattr_valid,
 };
+use voidport_proto::ops::recall::{Recall, RecalledRequest, RecalledResponse};
 use voidport_proto::ops::xattr::GetxattrRequest;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -55,19 +57,29 @@ pub(super) struct Mapping {
 }
 
 impl Mapping {
-    pub(super) fn new(file: &std::fs::File, len: usize) -> Result<Self> {
+    /// A mapping of the first `len` bytes of `file` with `protection` and
+    /// `flags`, as `mmap` takes them.
+    pub(super) fn new(
+        file: &std::fs::File,
+        len: usize,
+        protection: libc::c_int,
+        flags: libc::c_int,
+    ) -> std::io::Result<Self> {
+        // SAFETY: mmap receives a live descriptor and no fixed address. Its
+        // result is checked before access, and this object owns the mapping
+        // until munmap.
         let address = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
+                protection,
+                flags,
                 file.as_raw_fd(),
                 0,
             )
         };
         if address == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(std::io::Error::last_os_error());
         }
         Ok(Self {
             address: address.cast(),
@@ -75,9 +87,28 @@ impl Mapping {
         })
     }
 
+    /// A shared mapping that a case reads and writes.
+    pub(super) fn shared(file: &std::fs::File, len: usize) -> std::io::Result<Self> {
+        Self::new(
+            file,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+        )
+    }
+
+    /// The bytes of a mapping created with `PROT_READ`.
+    pub(super) fn bytes(&self) -> Vec<u8> {
+        // SAFETY: the mapping is live and `len` bytes long, and the caller
+        // created it readable.
+        unsafe { std::slice::from_raw_parts(self.address, self.len) }.to_vec()
+    }
+
     pub(super) fn store(&self, seed: u8, range: Range<u64>) {
         let bytes = pattern(seed, range.clone());
         assert!(range.end as usize <= self.len);
+        // SAFETY: the range is inside the live, writable mapping, and the
+        // source is a separate allocation.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 bytes.as_ptr(),
@@ -87,7 +118,23 @@ impl Mapping {
         };
     }
 
+    /// Whether a page of the mapped range of the file is in the page cache.
+    pub(super) fn cached(&self) -> std::io::Result<bool> {
+        // SAFETY: sysconf takes no pointer.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page = usize::try_from(page).map_err(std::io::Error::other)?;
+        let mut resident = vec![0; self.len.div_ceil(page)];
+        // SAFETY: the range is the whole live mapping, and `resident` has a
+        // byte for each of its pages.
+        let found = unsafe { libc::mincore(self.address.cast(), self.len, resident.as_mut_ptr()) };
+        if found != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(resident.iter().any(|page| page & 1 != 0))
+    }
+
     pub(super) fn sync(&self) -> std::io::Result<()> {
+        // SAFETY: the range is the whole live mapping.
         if unsafe { libc::msync(self.address.cast(), self.len, libc::MS_SYNC) } == 0 {
             Ok(())
         } else {
@@ -98,7 +145,11 @@ impl Mapping {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        unsafe { libc::munmap(self.address.cast(), self.len) };
+        // SAFETY: this object owns the live mapping.
+        let unmapped = unsafe { libc::munmap(self.address.cast(), self.len) };
+        if unmapped != 0 && !std::thread::panicking() {
+            panic!("munmap failed: {}", std::io::Error::last_os_error());
+        }
     }
 }
 
@@ -111,6 +162,9 @@ pub(super) struct Held {
     mode: u32,
     content: Vec<u8>,
     mtime: i64,
+    /// The flags of the reply to an open of the file, which set how long the
+    /// handle caches its pages.
+    open_flags: u32,
 }
 
 impl Held {
@@ -120,6 +174,23 @@ impl Held {
             mode,
             content,
             mtime: 1,
+            open_flags: open_flags::KEEP_CACHE,
+        }
+    }
+
+    /// The peer opens the file without a lease.
+    pub(super) fn uncached(self) -> Self {
+        Self {
+            open_flags: open_flags::UNCACHED,
+            ..self
+        }
+    }
+
+    /// The peer leases the file for the lifetime of each handle.
+    pub(super) fn until_close(self) -> Self {
+        Self {
+            open_flags: 0,
+            ..self
         }
     }
 
@@ -175,6 +246,10 @@ pub(super) enum Received {
         lock: FileLock,
         wait: bool,
     },
+    Recalled {
+        node: u64,
+        recall: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,6 +281,12 @@ struct Log {
     answers: VecDeque<Answer>,
     stop_at_data: bool,
     stopped: bool,
+    /// The window granted by the reply to a renewal, none when it is zero.
+    window_ns: u64,
+    /// How many renewals the peer answered without a window.
+    windowless_renewals: usize,
+    /// How many times the mount subscribed, by the session.
+    subscriptions: HashMap<u64, usize>,
 }
 
 struct Files {
@@ -213,6 +294,9 @@ struct Files {
     next_node: u64,
     handles: HashMap<u64, (u64, u32)>,
     next_handle: u64,
+    /// The bytes a writer on the host puts into a file as the peer receives
+    /// the reply to a recall, by the node and the recall.
+    writes_at_reply: HashMap<(u64, u64), Vec<u8>>,
 }
 
 impl Files {
@@ -272,6 +356,22 @@ impl Files {
             .copied()
             .ok_or_else(|| format!("unknown handle {handle}").into())
     }
+
+    /// Changes the bytes of `node` as a writer on the host does, with the
+    /// size and the modification time the mount saw before.
+    fn replace(&mut self, node: u64, content: Vec<u8>) -> Result {
+        let file = self.held_mut(node)?;
+        assert_eq!(file.content.len(), content.len());
+        file.content = content;
+        Ok(())
+    }
+}
+
+/// Connection numbers start again in each session.
+struct Subscription {
+    session: u64,
+    connection: u64,
+    handle: Box<dyn Handle>,
 }
 
 pub(super) struct Peer {
@@ -280,26 +380,128 @@ pub(super) struct Peer {
     flushes: AtomicUsize,
     withheld: Mutex<Vec<(Box<dyn Handle>, Vec<u8>)>>,
     serving: OnceLock<Weak<State>>,
+    /// The connection the mount subscribed on, until it ends.
+    subscription: Mutex<Option<Subscription>>,
+    /// Held while a reply or a recall is written, so the two never mix on a
+    /// connection.
+    sending: Mutex<()>,
+    /// How many sessions the peer serves, the last one until the unmount.
+    sessions: u64,
+    /// The session of the mount while the peer serves another one after it.
+    restartable: Mutex<Option<Opened<TcpStream>>>,
 }
 
 impl Peer {
     pub(super) fn new(files: Vec<Held>) -> Arc<Self> {
+        Self::with_window(files, WINDOW_NS)
+    }
+
+    /// A peer that grants a window of `window_ns` to each renewal.
+    pub(super) fn with_window(files: Vec<Held>, window_ns: u64) -> Arc<Self> {
+        Self::serving(files, window_ns, 1)
+    }
+
+    /// A peer that grants a window of `window_ns` to each renewal, and serves
+    /// a second session once [`Self::restart`] ended the first.
+    pub(super) fn restarting(files: Vec<Held>, window_ns: u64) -> Arc<Self> {
+        Self::serving(files, window_ns, 2)
+    }
+
+    fn serving(files: Vec<Held>, window_ns: u64, sessions: u64) -> Arc<Self> {
         let mut held = Files {
             held: HashMap::new(),
             next_node: FIRST_FILE,
             handles: HashMap::new(),
             next_handle: 1,
+            writes_at_reply: HashMap::new(),
         };
         for file in files {
             held.add(file);
         }
         Arc::new(Self {
             files: Mutex::new(held),
-            log: Rendezvous::default(),
+            log: Rendezvous::new(Log {
+                window_ns,
+                ..Log::default()
+            }),
             flushes: AtomicUsize::new(0),
             withheld: Mutex::default(),
             serving: OnceLock::new(),
+            subscription: Mutex::default(),
+            sending: Mutex::default(),
+            sessions,
+            restartable: Mutex::default(),
         })
+    }
+
+    /// Ends the session of the mount, as a server that restarts does, so the
+    /// mount goes on in the next session.
+    pub(super) fn restart(&self) -> Result {
+        let session = self.restartable.lock().unwrap().take();
+        session.ok_or("the peer serves no later session")?.cut()
+    }
+
+    /// Recalls the lease of `node` on the connection the mount subscribed on.
+    pub(super) fn recall(&self, node: u64, recall: u64) -> Result {
+        let mut bytes = [0; 64];
+        let notification = Recall {
+            node_id: U64::new(node),
+            recall: U64::new(recall),
+        };
+        let frame = FrameWriter::notification(&mut bytes, &LIMITS, &notification)?.finish()?;
+        let _sending = self.sending.lock().unwrap();
+        let mut subscription = self.subscription.lock().unwrap();
+        let subscription = subscription.as_mut().ok_or("the mount did not subscribe")?;
+        subscription.handle.write_all(frame)?;
+        Ok(())
+    }
+
+    /// Recalls the lease of `node` for a writer on the host, which replaces
+    /// the bytes of the file with `content` as the peer receives the reply.
+    pub(super) fn recall_for_writer(&self, node: u64, recall: u64, content: Vec<u8>) -> Result {
+        self.files
+            .lock()
+            .unwrap()
+            .writes_at_reply
+            .insert((node, recall), content);
+        self.recall(node, recall)
+    }
+
+    /// Ends the connection the mount subscribed on.
+    pub(super) fn end_subscription(&self) -> Result {
+        let subscription = self.subscription.lock().unwrap().take();
+        subscription
+            .ok_or("the mount did not subscribe")?
+            .handle
+            .shut()?;
+        Ok(())
+    }
+
+    /// Waits until the mount subscribed `count` times in the session
+    /// `session`.
+    pub(super) fn wait_subscribed(&self, session: u64, count: usize) -> Result {
+        self.log.wait(|log| {
+            log.subscriptions
+                .get(&session)
+                .is_some_and(|made| *made >= count)
+        })
+    }
+
+    /// Answers every later renewal without a window, and waits until the peer
+    /// answered one.
+    pub(super) fn withdraw_window(&self) -> Result {
+        let mut answered = 0;
+        self.log.update(|log| {
+            log.window_ns = 0;
+            answered = log.windowless_renewals;
+        });
+        self.log.wait(|log| log.windowless_renewals > answered)
+    }
+
+    /// Changes the bytes of `node` as a writer on the host does, with the
+    /// size and the modification time the mount saw before.
+    pub(super) fn replace_content(&self, node: u64, content: Vec<u8>) -> Result {
+        self.files.lock().unwrap().replace(node, content)
     }
 
     pub(super) fn withhold(&self, opcodes: &[Opcode]) {
@@ -427,7 +629,7 @@ impl Behaviour for Peer {
 
     fn reply(
         &self,
-        _session: &Session,
+        session: &Session,
         frame: &Frame<'_>,
         stream: &mut dyn Stream,
     ) -> Result<Option<Vec<u8>>> {
@@ -437,7 +639,7 @@ impl Behaviour for Peer {
                 log.withholding.insert(connection);
             }
         });
-        reply(self, frame, stream)
+        reply(self, session.serial(), frame, stream)
     }
 
     fn deliver(
@@ -450,6 +652,7 @@ impl Behaviour for Peer {
     ) -> Result<Flow> {
         let connection = stream.connection();
         if !self.log.read(|log| log.withholding.contains(&connection)) {
+            let _sending = self.sending.lock().unwrap();
             return send(stream, &reply);
         }
         self.withheld
@@ -462,16 +665,29 @@ impl Behaviour for Peer {
         Ok(Flow::Next)
     }
 
+    /// The mount waits until both ends of a connection are closed, so the
+    /// subscription is dropped with its connection.
+    fn end(&self, _state: &State, serial: u64, stream: &mut dyn Stream) -> Result {
+        let mut subscription = self.subscription.lock().unwrap();
+        if subscription.as_ref().is_some_and(|subscription| {
+            (subscription.session, subscription.connection) == (serial, stream.connection())
+        }) {
+            *subscription = None;
+        }
+        Ok(())
+    }
+
     fn severed(&self, error: &(dyn std::error::Error + 'static)) -> bool {
         error.is::<CutInWrite>()
     }
-
-    fn ended(&self) {
-        self.log.end();
-    }
 }
 
-fn reply(peer: &Peer, frame: &Frame<'_>, stream: &mut dyn Stream) -> Result<Option<Vec<u8>>> {
+fn reply(
+    peer: &Peer,
+    session: u64,
+    frame: &Frame<'_>,
+    stream: &mut dyn Stream,
+) -> Result<Option<Vec<u8>>> {
     let id = frame.request_id();
     let opcode = frame.opcode()?;
     let mut files = peer.files.lock().unwrap();
@@ -510,7 +726,7 @@ fn reply(peer: &Peer, frame: &Frame<'_>, stream: &mut dyn Stream) -> Result<Opti
             peer.record(Received::Open { node, flags });
             let open = OpenResponse {
                 handle: U64::new(handle),
-                flags: U32::ZERO,
+                flags: U32::new(files.held(node)?.open_flags),
                 reserved: U32::ZERO,
             };
             response(id, &open, &[])?
@@ -532,7 +748,7 @@ fn reply(peer: &Peer, frame: &Frame<'_>, stream: &mut dyn Stream) -> Result<Opti
             let created = CreateResponse {
                 entry: files.entry(node)?,
                 handle: U64::new(handle),
-                flags: U32::ZERO,
+                flags: U32::new(open_flags::KEEP_CACHE),
                 reserved: U32::ZERO,
             };
             response(id, &created, &[])?
@@ -686,6 +902,37 @@ fn reply(peer: &Peer, frame: &Frame<'_>, stream: &mut dyn Stream) -> Result<Opti
             });
             return Ok(None);
         }
+        Opcode::Subscribe => {
+            let reply = subscribed(id, frame)?;
+            *peer.subscription.lock().unwrap() = Some(Subscription {
+                session,
+                connection: stream.connection(),
+                handle: stream.handle()?,
+            });
+            peer.log
+                .update(|log| *log.subscriptions.entry(session).or_default() += 1);
+            reply
+        }
+        Opcode::Renew => {
+            let window_ns = peer.log.read(|log| log.window_ns);
+            let reply = renewed(id, frame, window_ns)?;
+            if window_ns == 0 {
+                peer.log.update(|log| log.windowless_renewals += 1);
+            }
+            reply
+        }
+        Opcode::Recalled => {
+            let request = frame.request::<RecalledRequest>()?;
+            let (node, recall) = (request.head().node_id.get(), request.body().recall.get());
+            if let Some(content) = files.writes_at_reply.remove(&(node, recall)) {
+                files.replace(node, content)?;
+            }
+            peer.record(Received::Recalled { node, recall });
+            let answered = RecalledResponse {
+                reserved: U32::ZERO,
+            };
+            response(id, &answered, &[])?
+        }
         opcode => return Err(format!("unexpected writable peer opcode {opcode:?}").into()),
     }))
 }
@@ -699,7 +946,20 @@ pub(super) fn mount(peer: &Arc<Peer>, options: &str) -> Result<std::thread::Join
         .map_err(|_| "the peer is mounted already")?;
     let serving = peer.clone();
     let session = std::thread::spawn(move || -> Result {
-        serve_sessions(&listener, 1, &state, |_| Ok(()), &|_| {})?;
+        let keep = |opened: Opened<TcpStream>| -> Result {
+            if opened.serial() < serving.sessions {
+                *serving.restartable.lock().unwrap() = Some(opened);
+            }
+            Ok(())
+        };
+        let served = serve_sessions(&listener, serving.sessions, &state, keep, &|_| {})
+            .map_err(SharedFailure::from);
+        // A wait for an event fails once no session can bring it.
+        match &served {
+            Ok(()) => serving.log.end(),
+            Err(failure) => serving.log.fail(failure.clone()),
+        }
+        served?;
         if !serving.withheld.lock().unwrap().is_empty() {
             return Err("withheld replies were never sent".into());
         }

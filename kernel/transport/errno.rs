@@ -53,3 +53,8 @@ pub fn eafnosupport() -> Error {
 pub fn einprogress() -> Error {
     of(bindings::EINPROGRESS)
 }
+
+/// The server does not support the operation on the transport of the mount.
+pub fn eopnotsupp() -> Error {
+    of(bindings::EOPNOTSUPP)
+}

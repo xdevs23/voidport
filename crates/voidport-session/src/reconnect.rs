@@ -52,6 +52,15 @@ pub enum Serve<'a, C> {
     Fail,
 }
 
+/// When a request that only a session answers goes out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Due {
+    Now,
+    At(Instant),
+    /// Once a session serves the mount, which none does.
+    OnceServed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Woke {
     /// The window of the caller closed, whatever else happened in that instant.
@@ -157,6 +166,18 @@ impl<C> Machine<C> {
                 deadline: *deadline,
             },
             State::Degraded | State::Closed => Serve::Fail,
+        }
+    }
+
+    /// When a request goes out that is due at `at` in the session of
+    /// `sent_in`, the one it last went out in. A later session never had it,
+    /// so there it is due at once.
+    #[must_use]
+    pub fn due(&self, sent_in: Option<u64>, at: Instant) -> Due {
+        match self.connected_generation() {
+            None => Due::OnceServed,
+            Some(serving) if Some(serving) != sent_in => Due::Now,
+            Some(_) => Due::At(at),
         }
     }
 
@@ -412,6 +433,26 @@ mod tests {
             Lost::Stalling { deadline: at(5) }
         );
         assert_eq!(machine.lost(1, at(1), STALL), Lost::Ignored);
+    }
+
+    #[test]
+    fn a_request_of_a_session_waits_for_a_session_to_serve_the_mount() {
+        let mut machine = machine();
+        assert_eq!(machine.due(Some(FIRST_GENERATION), at(3)), Due::At(at(3)));
+        assert_eq!(machine.due(None, at(3)), Due::Now, "it never went out");
+        assert_eq!(
+            machine.lost(FIRST_GENERATION, START, Duration::ZERO),
+            Lost::Degraded
+        );
+        assert_eq!(machine.due(Some(FIRST_GENERATION), at(3)), Due::OnceServed);
+        let probe = machine.start_probe().expect("a probe");
+        let next = machine.take_generation();
+        assert!(machine.install(probe, next, NEXT).is_ok());
+        assert_eq!(
+            machine.due(Some(FIRST_GENERATION), at(3)),
+            Due::Now,
+            "the next session never had it"
+        );
     }
 
     #[test]

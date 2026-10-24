@@ -14,7 +14,6 @@ use std::os::unix::fs::FileExt;
 struct Mapping {
     address: *mut libc::c_void,
     len: usize,
-    protection: i32,
 }
 
 impl Mapping {
@@ -34,33 +33,35 @@ impl Mapping {
         if address == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self {
-            address,
-            len,
-            protection,
-        })
+        Ok(Self { address, len })
     }
 
     fn bytes(&self) -> &[u8] {
-        // SAFETY: every mapping this test creates has PROT_READ, and the
-        // fixture is neither truncated nor modified by the host during it.
+        // SAFETY: every mapping this test creates has PROT_READ, and the host
+        // neither truncates nor changes a mapped fixture while a slice of it
+        // is in use.
         unsafe { std::slice::from_raw_parts(self.address.cast(), self.len) }
     }
 
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        assert_ne!(
-            self.protection & libc::PROT_WRITE,
-            0,
-            "a mapping without PROT_WRITE"
-        );
-        // SAFETY: the mapping is writable, as just checked, and the exclusive
-        // borrow of this object makes the slice the only access to it.
-        unsafe { std::slice::from_raw_parts_mut(self.address.cast(), self.len) }
+    /// Whether the first page of the mapping is in the page cache.
+    fn first_page_cached(&self) -> io::Result<bool> {
+        let mut pages = 0u8;
+        // SAFETY: the range is the first page of the live mapping this object
+        // owns, and `pages` has the one entry needed for one page.
+        if unsafe { libc::mincore(self.address, 1, &mut pages) } == 0 {
+            Ok(pages & 1 != 0)
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 
-    fn sync(&self) -> io::Result<()> {
-        // SAFETY: the range is the live mapping this object owns.
-        if unsafe { libc::msync(self.address, self.len, libc::MS_SYNC) } == 0 {
+    /// Copies the first byte of the mapping into a pipe. A fault the module
+    /// fails ends that copy with EFAULT, where a load would raise SIGBUS.
+    fn copy_first_byte(&self) -> io::Result<()> {
+        let (_reader, writer) = io::pipe()?;
+        // SAFETY: the byte is the first one of the live mapping this object
+        // owns, and the kernel reads it on behalf of the call.
+        if unsafe { libc::write(writer.as_raw_fd(), self.address, 1) } == 1 {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
@@ -104,6 +105,8 @@ fn verdict(name: &str) -> io::Result<()> {
     acknowledged("/bin/guest-verdict", &[name, "ok"])
 }
 
+/// A change on the host shows in the next lookup of the name it creates, and
+/// in the next read of a file whose pages the mount cached under a lease.
 fn negative_zero() -> io::Result<()> {
     assert_eq!(
         std::fs::metadata("/fresh/tree/appeared")
@@ -111,9 +114,19 @@ fn negative_zero() -> io::Result<()> {
             .raw_os_error(),
         Some(libc::ENOENT)
     );
+    let leased = File::open("/fresh/tree/leased.txt")?;
+    let map = Mapping::new(&leased, 5, libc::PROT_READ, libc::MAP_SHARED)?;
+    assert_eq!(map.bytes(), b"first");
+    assert!(map.first_page_cached()?, "the page read under a lease");
     host("mutate")?;
     assert_eq!(std::fs::read("/fresh/tree/appeared")?, b"now here");
-    verdict("negative-zero")
+    verdict("negative-zero")?;
+    assert!(!map.first_page_cached()?, "the page of a recalled file");
+    let mut bytes = [0; 5];
+    leased.read_exact_at(&mut bytes, 0)?;
+    assert_eq!(&bytes, b"later");
+    assert_eq!(map.bytes(), b"later");
+    verdict("page-recall")
 }
 
 fn child_open(path: &std::ffi::OsStr) -> ! {

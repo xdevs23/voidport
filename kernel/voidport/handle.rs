@@ -4,11 +4,12 @@ use kernel::bindings;
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::{new_spinlock, Arc, ArcBorrow, SpinLock};
+use voidport_session::cache::Pages;
 
 use crate::cleanup::Closing;
 use crate::connection::Data;
 use crate::mount::Mount;
-use crate::ops::{Privileged, Through};
+use crate::ops::{Opened, Privileged, Through};
 use crate::session::Session;
 use crate::wire::Caller;
 
@@ -17,6 +18,7 @@ pub(crate) struct Handle {
     caller: Caller,
     id: u64,
     flags: u32,
+    pages: Pages,
     /// The lock owner of the open file description, whose record locks on
     /// the file end with the release of the handle.
     lock_owner: u64,
@@ -29,15 +31,16 @@ impl Handle {
     pub(crate) unsafe fn of_file(
         mount: &'static Mount,
         file: *mut bindings::file,
-        id: u64,
         flags: u32,
+        opened: Opened,
     ) -> Self {
         Self {
             session: &mount.session,
             // SAFETY: the file being opened has its credentials.
             caller: unsafe { Caller::of_file(file) },
-            id,
+            id: opened.handle,
             flags,
+            pages: opened.pages,
             // A lock placed for an open file description has the file as its
             // owner.
             lock_owner: mount.lock_owner(file.cast()),
@@ -66,6 +69,10 @@ impl Handle {
 
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    pub(crate) fn pages(&self) -> Pages {
+        self.pages
     }
 }
 

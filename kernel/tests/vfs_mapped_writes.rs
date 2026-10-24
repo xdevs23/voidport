@@ -64,7 +64,7 @@ pub(crate) fn run() -> Result {
     // in pages that are already there, and reach the peer only as writes.
     let mut content = vec![0; usize::try_from(size)?];
     file.read_exact_at(&mut content, 0)?;
-    let mapping = Mapping::new(&file, usize::try_from(size)?)?;
+    let mapping = Mapping::shared(&file, usize::try_from(size)?)?;
     peer.take();
 
     mapping.store(1, 0..2 * page);
@@ -116,7 +116,7 @@ pub(crate) fn run() -> Result {
     assert!(peer.content(FILE) == expected, "the peer has other bytes");
 
     let file = open()?;
-    let mapping = Mapping::new(&file, usize::try_from(size)?)?;
+    let mapping = Mapping::shared(&file, usize::try_from(size)?)?;
     mapping.store(4, page..2 * page);
     peer.take();
     let truncating = OpenOptions::new()

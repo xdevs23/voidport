@@ -7,13 +7,14 @@ use kernel::sync::Arc;
 
 use crate::buffer::Buffer;
 use crate::connection::{ReadPages, ReadRange};
-use crate::handle::handle_of;
+use crate::handle::{file_handle, handle_of};
 use crate::helpers::{voidport_iov_iter_extract_will_pin, NoFsScope};
 use crate::node::{inode_mount, session_and_id};
 use crate::wire::Caller;
 
 /// Whether a request on `file` goes past the page cache: the request asks for
-/// it with `o_direct`, or the mount that contains the file has `direct_io`.
+/// it with `o_direct`, the mount that contains the file has `direct_io`, or
+/// the server opened the file without a lease.
 ///
 /// # Safety
 ///
@@ -21,7 +22,12 @@ use crate::wire::Caller;
 pub(crate) unsafe fn bypasses_cache(file: *const bindings::file, o_direct: bool) -> bool {
     // SAFETY: the inode of a live voidport file belongs to a live voidport
     // superblock.
-    o_direct || unsafe { inode_mount((*file).f_inode) }.direct_io()
+    let mount = unsafe { inode_mount((*file).f_inode) };
+    // SAFETY: the file outlives this call.
+    let handle = unsafe { file_handle(file) };
+    o_direct
+        || mount.direct_io()
+        || handle.is_some_and(|handle| handle.pages().bypasses_page_cache())
 }
 
 /// Reads into `to` from the position of `iocb`, and returns the bytes read.

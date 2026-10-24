@@ -14,7 +14,8 @@ use crate::helpers::{
     voidport_flush_dcache_folio, voidport_folio_pos, voidport_folio_size, voidport_readahead_folio,
     NoFsScope,
 };
-use crate::node::session_of;
+use crate::mount::Mount;
+use crate::node::inode_mount;
 use crate::part::Part;
 use crate::session::handed;
 use crate::vtable::Table;
@@ -35,6 +36,9 @@ enum Unfilled {
     /// The read failed; the folio is still locked and its read is the
     /// caller's to end.
     Failed(Error),
+    /// A recall or a lapse of the window delays the fills of the file of this
+    /// node, and the folio is still locked.
+    Delayed(&'static Mount, u64),
     /// The caller left while the reply was streaming into the folio; the
     /// reader ends the read.
     Handed,
@@ -52,6 +56,16 @@ unsafe extern "C" fn read_folio(file: *mut bindings::file, folio: *mut bindings:
     match unsafe { fill(file, folio) } {
         // A handed folio is ended by the reader, as an asynchronous read is.
         Ok(()) | Err(Unfilled::Handed) => 0,
+        // The caller looks the folio up again and reads it once the fill may
+        // go ahead.
+        Err(Unfilled::Delayed(mount, node_id)) => {
+            // SAFETY: `folio` is the locked folio the caller handed us.
+            unsafe { bindings::folio_unlock(folio) };
+            match mount.grants.gate().wait_to_fill(&mount.session, node_id) {
+                Ok(()) => bindings::positive_aop_returns_AOP_TRUNCATED_PAGE as c_int,
+                Err(error) => error.to_errno(),
+            }
+        }
         Err(Unfilled::Failed(error)) => {
             // SAFETY: `folio` is the locked folio the caller handed us; ending
             // its read unlocks it and reports the failure.
@@ -83,7 +97,7 @@ unsafe extern "C" fn readahead(rac: *mut bindings::readahead_control) {
                     failed = true;
                     continue;
                 }
-                Err(Unfilled::Failed(_)) => failed = true,
+                Err(Unfilled::Failed(_) | Unfilled::Delayed(..)) => failed = true,
             }
         }
         // No fill error promises that another wire attempt can succeed.
@@ -114,9 +128,13 @@ unsafe fn fill(
         (inode, handle, Caller::of_file(file))
     };
     // SAFETY: the inode belongs to a live voidport superblock.
-    let session = unsafe { session_of((*inode).i_sb) };
+    let mount = unsafe { inode_mount(inode) };
+    let session = &mount.session;
     // SAFETY: the inode is live for this call.
     let node_id = unsafe { crate::node::id_of(inode) };
+    if !mount.grants.gate().may_fill(node_id) {
+        return Err(Unfilled::Delayed(mount, node_id));
+    }
     // SAFETY: `folio` is live and locked, so its geometry is stable.
     let pos = unsafe { voidport_folio_pos(folio) };
     // SAFETY: as above.

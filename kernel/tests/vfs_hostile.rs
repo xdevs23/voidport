@@ -5,6 +5,7 @@ use super::server::{Behaviour, Flow, Listed, Listing, State, Stream, send};
 use crate::{LIMITS, Result, load_module, piece_of, response, unload_module};
 use std::ffi::CStr;
 use std::fs::{self};
+use std::io::Read;
 use std::sync::Arc;
 use voidport_proto::attr::{Attr, EntryOut};
 use voidport_proto::frame::Frame;
@@ -238,7 +239,18 @@ fn observe(fault: Fault) -> std::io::Result<Option<u8>> {
         }
         Fault::Listed(name, ..) => listed_type(name),
         Fault::Framing(_) => {
-            assert_eq!(fs::read("/vfs-options/a")?, b"old");
+            let mut file = fs::File::open("/vfs-options/a")?;
+            let mut bytes = Vec::new();
+            if let Err(error) = file.read_to_end(&mut bytes) {
+                // The session ended, so the pages wait for a window that only
+                // a later session grants, and the mount has none.
+                let again = file
+                    .read_to_end(&mut bytes)
+                    .map_err(|again| again.raw_os_error());
+                assert_eq!(again, Err(error.raw_os_error()), "{fault:?}");
+                return Err(error);
+            }
+            assert_eq!(bytes, b"old");
             Ok(None)
         }
         Fault::Statfs(_) => {

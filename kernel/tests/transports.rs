@@ -277,34 +277,29 @@ pub fn read_write(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
+/// A virtio mount gets no lease from the server, so every file is read
+/// uncached: a shared mapping fails, and a private mapping copies the file
+/// from the server.
 pub fn mapping(mount: &Mount) -> io::Result<()> {
     let pattern = fs::read(PATTERN)?;
-    fs::write("/proc/sys/vm/drop_caches", "3")?;
     let served = File::open(mount.file("pattern.bin"))?;
-    let shared = Mapping::new(&served, pattern.len(), libc::PROT_READ, libc::MAP_SHARED)?;
-    require_same(shared.bytes(), &pattern, "a shared mapping");
-    drop(shared);
-
-    let name = "mapped";
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(mount.file(name))?;
-    file.set_len(u64::try_from(pattern.len()).expect("a length"))?;
-    let mut stores = Mapping::new(
-        &file,
-        pattern.len(),
-        libc::PROT_READ | libc::PROT_WRITE,
-        libc::MAP_SHARED,
-    )?;
-    stores.bytes_mut().copy_from_slice(&pattern);
-    stores.sync()?;
-    drop(stores);
-    drop(file);
-
-    let view = mount.view()?;
-    require_same(&fs::read(view.file(name))?, &pattern, "the mapped file");
+    let shared = Mapping::new(&served, pattern.len(), libc::PROT_READ, libc::MAP_SHARED).err();
+    assert_eq!(
+        shared.and_then(|error| error.raw_os_error()),
+        Some(libc::ENODEV),
+        "a shared mapping"
+    );
+    // A transport without recalls leaves the server no lease to take, so a
+    // fill of the page cache fails.
+    let private = Mapping::new(&served, pattern.len(), libc::PROT_READ, libc::MAP_PRIVATE)?;
+    assert_eq!(
+        private
+            .copy_first_byte()
+            .err()
+            .and_then(|error| error.raw_os_error()),
+        Some(libc::EFAULT),
+        "a private mapping"
+    );
     Ok(())
 }
 

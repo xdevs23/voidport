@@ -5,6 +5,7 @@ use core::time::Duration;
 use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, ArcBorrow, CondVar, CondVarTimeoutResult, Mutex};
 use voidport_proto::message::ResponseOutcome;
+use voidport_proto::opcode::NotificationOpcode;
 use voidport_session::backoff::Backoff;
 use voidport_session::cleanup::Disposition;
 use voidport_session::reconnect::{Lost, Machine, Phase, Serve, Woke};
@@ -13,10 +14,11 @@ use voidport_session::settling::{conclude, settled, Concluded};
 use voidport_session::time::{deadline_verdict, DeadlineVerdict};
 
 use crate::cleanup::{Cleanup, EndedSession, Records, Retiring};
-use crate::clock::{now, timeout_of};
+use crate::clock::{now, timeout_of, wait_until};
 use crate::connection::{
-    reply_area, sent_of, Claim, ClosedConnection, Connection, Death, Interrupt, Landing, Outbound,
-    Owed, PageData, Pieces, ReadPages, Received, Reply, Transmit, Wait,
+    reply_area, sent_of, Claim, ClosedConnection, Connection, ConnectionIdentity, Death, Interrupt,
+    Landing, Notification, Outbound, Owed, PageData, Pieces, ReadPages, Received, Reply, Transmit,
+    Wait,
 };
 use crate::diag::{info_limited, warn_limited};
 use crate::handle::Handle;
@@ -30,6 +32,7 @@ use crate::stats;
 use crate::thread::Thread;
 use crate::wire::{encode, request_len, Caller, LIMITS};
 
+pub(crate) mod lease;
 mod probe;
 mod worker;
 
@@ -63,6 +66,20 @@ impl From<voidport_proto::error::FramingError> for ExtractError {
     fn from(error: voidport_proto::error::FramingError) -> Self {
         Self::Protocol(error)
     }
+}
+
+/// What the thread of a connection runs for a notification of the server.
+type Notified = fn(&Session, &Notification) -> Result;
+
+/// What the thread of a connection runs once the connection ended.
+type Ended = fn(&Session, ConnectionIdentity);
+
+/// What runs for the notifications of the server and the ends of the
+/// connections, by the opcode of each notification.
+#[derive(Default)]
+struct Listeners {
+    notified: KVec<(NotificationOpcode, Notified)>,
+    ended: KVec<Ended>,
 }
 
 struct State {
@@ -101,6 +118,10 @@ pub(crate) struct Session {
     records: Mutex<Records>,
     #[pin]
     cleanup_ready: CondVar,
+    #[pin]
+    listeners: Mutex<Listeners>,
+    #[pin]
+    pub(crate) lease: lease::Lease,
 }
 
 pub(crate) struct Owned {
@@ -376,6 +397,8 @@ impl Session {
                 cleanup <- new_mutex!(None, "voidport::cleanup"),
                 records <- new_mutex!(Records::default(), "voidport::records"),
                 cleanup_ready <- new_condvar!("voidport::cleanup_ready"),
+                listeners <- new_mutex!(Listeners::default(), "voidport::listeners"),
+                lease <- lease::Lease::new(),
             }),
             GFP_KERNEL,
         )
@@ -428,6 +451,41 @@ impl Session {
         // dialler before it joins, which ends every wait of the thread.
         threads.push(Thread::spawn(name, move || f(session), cancel)?, GFP_KERNEL)?;
         Ok(())
+    }
+
+    /// Runs `notified` on the thread of a connection for every notification
+    /// of `opcode`.
+    pub(crate) fn listen(&self, opcode: NotificationOpcode, notified: Notified) -> Result {
+        self.listeners
+            .lock()
+            .notified
+            .push((opcode, notified), GFP_KERNEL)?;
+        Ok(())
+    }
+
+    /// Runs `ended` on the thread of each connection once it ended.
+    pub(crate) fn on_connection_ended(&self, ended: Ended) -> Result {
+        self.listeners.lock().ended.push(ended, GFP_KERNEL)?;
+        Ok(())
+    }
+
+    /// A notification that nothing listens to is dropped.
+    fn notified(&self, notification: &Notification) -> Result {
+        let notified = self
+            .listeners
+            .lock()
+            .notified
+            .iter()
+            .find(|(opcode, _)| *opcode == notification.opcode())
+            .map(|&(_, notified)| notified);
+        notified.map_or(Ok(()), |notified| notified(self, notification))
+    }
+
+    fn connection_ended(&self, connection: ConnectionIdentity) {
+        let listeners = self.listeners.lock();
+        for ended in listeners.ended.iter() {
+            ended(self, connection);
+        }
     }
 
     /// Publish a complete ownership record, and then the record paired with
@@ -491,7 +549,7 @@ impl Session {
 
     /// The pool of the session to serve a request in, stalling while
     /// reconnecting.
-    fn connected(&self) -> Result<Arc<Pool>> {
+    pub(crate) fn connected(&self) -> Result<Arc<Pool>> {
         loop {
             let mut state = self.state.lock();
             let deadline = match state.machine.serve() {
@@ -559,9 +617,28 @@ impl Session {
     /// Sends `request` on a connection of the installed session until it is
     /// answered, or until the core ends it after the loss of its connection.
     fn exchange<Q: Operation>(&self, request: &Request<'_, Q>) -> Result<Option<(Owned, Q)>> {
+        self.exchange_in(None, request)
+    }
+
+    /// As [`Self::exchange`], in the session of `generation` when one is
+    /// given, which ends the request with `None` once that session ended.
+    fn exchange_in<Q: Operation>(
+        &self,
+        generation: Option<u64>,
+        request: &Request<'_, Q>,
+    ) -> Result<Option<(Owned, Q)>> {
         loop {
-            let pool = self.connected()?;
+            let pool = match generation {
+                None => self.connected()?,
+                Some(generation) => match self.serving(generation) {
+                    Some(pool) => pool,
+                    None => return Ok(None),
+                },
+            };
             let Some(lent) = pool.take(self)? else {
+                if generation.is_some() {
+                    return Ok(None);
+                }
                 // The session ended while this request waited for a
                 // connection: it follows the reconnect path.
                 self.replaced(&pool)?;
@@ -722,9 +799,18 @@ impl Session {
     }
 
     pub(crate) fn call<Q: Operation>(&self, request: Request<'_, Q>) -> Result<Q::Output> {
+        self.call_from(request).map(|(output, _)| output)
+    }
+
+    /// As [`Self::call`], with the connection that carried the reply.
+    pub(crate) fn call_from<Q: Operation>(
+        &self,
+        request: Request<'_, Q>,
+    ) -> Result<(Q::Output, Arc<Connection>)> {
         let _scope = crate::helpers::NoFsScope::enter();
         let (mut owned, body) = self.exchange(&request)?.ok_or(EIO)?;
         let result = self.interpret(&owned, &body);
+        let source = owned.source.clone();
         if let Some(mut cleanup) = owned.orphan.take() {
             let disposition = if result.is_ok() {
                 Disposition::Retain
@@ -734,7 +820,7 @@ impl Session {
             cleanup.carry(owned.landing);
             self.record(owned.source, cleanup, disposition);
         }
-        result
+        result.map(|output| (output, source))
     }
 
     pub(crate) fn interpret<Q: Operation>(&self, owned: &Owned, body: &Q) -> Result<Q::Output> {
@@ -776,6 +862,9 @@ impl Session {
         if lost == Lost::Ignored {
             return;
         }
+        // Under the lock, so the grants of the session end before a later
+        // session can serve the mount.
+        self.lease.session_ended(pool.generation());
         let ended = self.records.lock().session_ended(pool.generation());
         stats::record(stats::Event::ConnectionLost);
         state.reason = Some(reason);
@@ -847,6 +936,7 @@ impl Session {
     /// directions at once, since a signal cannot end its wait.
     pub(crate) fn close(&self) {
         let _scope = crate::helpers::NoFsScope::enter();
+        self.lease.close();
         // Once the session has started a thread, every connection it installs
         // is read by a thread of its own.
         let threaded = !self.threads.lock().is_empty();
@@ -905,13 +995,18 @@ impl Session {
         let deadline = now().saturating_add(duration);
         let mut state = self.state.lock();
         while !matches!(state.machine.phase(), Phase::Closed) && !Thread::should_stop() {
-            let DeadlineVerdict::Wait(remaining) = deadline_verdict(deadline, now()) else {
+            if wait_until(&self.changes, &mut state, deadline, now()) == DeadlineVerdict::Proceed {
                 break;
-            };
-            let _ = self
-                .changes
-                .wait_interruptible_timeout(&mut state, timeout_of(remaining));
+            }
         }
+    }
+
+    /// Waits for `duration` as [`Self::wait_backoff`] does, and returns
+    /// whether the thread goes on: `false` once the mount closed or the thread
+    /// is to stop.
+    pub(crate) fn pause(&self, duration: Duration) -> bool {
+        self.wait_backoff(duration);
+        !Thread::should_stop() && !matches!(self.state.lock().machine.phase(), Phase::Closed)
     }
 }
 
@@ -924,6 +1019,11 @@ pub(crate) fn serve(session: Arc<Session>, pool: Arc<Pool>, member: Member) {
     let death = loop {
         match member.connection.receive() {
             Ok(Received::Taken) => {}
+            Ok(Received::Notification(notification)) => {
+                if session.notified(&notification).is_err() {
+                    break Death::Local("a notification could not be handled");
+                }
+            }
             Ok(Received::Callerless(cleanup)) => {
                 if let Some(cleanup) = cleanup {
                     session.record(member.connection.clone(), cleanup, Disposition::GiveBack);
@@ -934,6 +1034,7 @@ pub(crate) fn serve(session: Arc<Session>, pool: Arc<Pool>, member: Member) {
         }
     };
     member.connection.bury(death);
+    session.connection_ended(member.connection.identity());
     session.settle_loss(&pool, &member, death);
     // A clean close leaves the rest of the connection it ended to this
     // thread. The teardown goes on whether the server closed or the read

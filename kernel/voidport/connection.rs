@@ -5,9 +5,9 @@ use kernel::prelude::*;
 use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::types::Opaque;
 use voidport_proto::error::FramingError;
-use voidport_proto::frame::{FrameHeader, FrameKind, FRAME_HEADER_LEN};
-use voidport_proto::message::{Follows, RequestBody};
-use voidport_proto::opcode::Opcode;
+use voidport_proto::frame::{Frame, FrameHeader, FrameKind, FRAME_HEADER_LEN};
+use voidport_proto::message::{Follows, NotificationBody, RequestBody};
+use voidport_proto::opcode::{NotificationOpcode, Opcode};
 use voidport_proto::ops::dir::{listing_reply_bound, DirEntryHeader};
 use voidport_proto::ops::file::SetlkRequest;
 use voidport_proto::ops::node::ForgetRequest;
@@ -26,6 +26,7 @@ use crate::buffer::Buffer;
 use crate::cleanup::{Callerless, Cleanup};
 use crate::handshake;
 use crate::part::{ended, for_first_bytes, Part, Step};
+use crate::socket::SCRATCH_LEN;
 use crate::stats::{self, Counted, Event, Gauge, Reference};
 use crate::wire::{
     encode, read_header, read_piece, read_rest, request_len, Caller, Kept, Piece, ReadError,
@@ -901,9 +902,64 @@ impl Reply {
 pub(crate) enum Received {
     /// It dropped a notification, or a caller receives the reply.
     Taken,
+    Notification(KBox<Notification>),
     /// It read a reply no caller waits for, with the cleanup that reply owes,
     /// and nothing more is owed on the connection.
     Callerless(Option<KBox<Cleanup>>),
+}
+
+/// A notification read whole, with the session of the connection that
+/// received it.
+pub(crate) struct Notification {
+    message: [u8; SCRATCH_LEN],
+    len: usize,
+    opcode: NotificationOpcode,
+    generation: u64,
+}
+
+impl Notification {
+    /// `None` for a message of a notification the mount does not know.
+    pub(crate) fn of(
+        message: &[u8],
+        generation: u64,
+    ) -> core::result::Result<Option<Self>, FramingError> {
+        let frame = Frame::parse(message, &LIMITS)?;
+        let Ok(opcode) = frame.notification_opcode() else {
+            return Ok(None);
+        };
+        let mut copy = [0u8; SCRATCH_LEN];
+        let len = message.len();
+        copy.get_mut(..len)
+            .ok_or(FramingError::LengthOverflow)?
+            .copy_from_slice(message);
+        Ok(Some(Self {
+            message: copy,
+            len,
+            opcode,
+            generation,
+        }))
+    }
+
+    pub(crate) fn opcode(&self) -> NotificationOpcode {
+        self.opcode
+    }
+
+    /// The generation of the session that sent the notification.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn body<M: NotificationBody + Copy>(&self) -> core::result::Result<M, FramingError> {
+        let frame = Frame::parse(&self.message[..self.len], &LIMITS)?;
+        Ok(*frame.notification::<M>()?.body())
+    }
+}
+
+/// A connection, as two records of it compare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectionIdentity {
+    generation: u64,
+    id: u64,
 }
 
 struct Removed {
@@ -1130,6 +1186,13 @@ impl Connection {
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn identity(&self) -> ConnectionIdentity {
+        ConnectionIdentity {
+            generation: self.generation,
+            id: self.id,
+        }
     }
 
     /// How many parts of page data fit in a request on this connection

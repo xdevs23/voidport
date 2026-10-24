@@ -29,6 +29,15 @@ pub fn decrement(counter: &kernel::sync::atomic::Atomic<u64>) {
     counter.fetch_add(u64::MAX, kernel::sync::atomic::Relaxed);
 }
 
+/// A full memory barrier between the processors. Kernel 7.3 takes the
+/// ordering of a barrier as an argument.
+pub fn smp_full_barrier() {
+    #[cfg(voidport_typed_barriers)]
+    kernel::sync::barrier::smp_mb(kernel::sync::barrier::Full);
+    #[cfg(not(voidport_typed_barriers))]
+    kernel::sync::barrier::smp_mb();
+}
+
 /// The kernel shows inode numbers and indexes the inode cache with this type.
 #[cfg(voidport_legacy_kernel)]
 pub type InodeNumber = kernel::ffi::c_ulong;
@@ -64,6 +73,29 @@ pub fn inode_hash(identity: u64) -> InodeNumber {
     #[cfg(not(voidport_legacy_kernel))]
     {
         identity
+    }
+}
+
+/// Whether a new mapping may share its pages with the file.
+///
+/// # Safety
+///
+/// `desc` is the live description of a new mapping.
+pub unsafe fn maps_shared(desc: *const kernel::bindings::vm_area_desc) -> bool {
+    #[cfg(voidport_legacy_kernel)]
+    {
+        // SAFETY: the promise of the caller holds.
+        let flags = unsafe { (*desc).vm_flags };
+        flags & kernel::bindings::VM_MAYSHARE as kernel::bindings::vm_flags_t != 0
+    }
+    // The binding of `VM_MAYSHARE` of these kernels has the value of
+    // `VM_MAYEXEC`. The first word of the flag bitmap has the bits of the one
+    // flag word of the older kernels.
+    #[cfg(not(voidport_legacy_kernel))]
+    {
+        // SAFETY: the promise of the caller holds.
+        let flags = unsafe { (*desc).vma_flags.__vma_flags[0] };
+        flags >> kernel::bindings::VMA_MAYSHARE_BIT & 1 != 0
     }
 }
 

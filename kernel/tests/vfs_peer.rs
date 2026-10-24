@@ -21,6 +21,8 @@ mod answered;
 mod concurrency;
 #[path = "vfs_cuts.rs"]
 mod cuts;
+#[path = "vfs_grants.rs"]
+mod grants;
 #[path = "vfs_guest.rs"]
 mod guest;
 #[path = "vfs_hostile.rs"]
@@ -64,6 +66,7 @@ pub(super) use allocation::run as allocation_faults;
 pub(super) use answered::run as signal_answered;
 pub(super) use concurrency::run as concurrency;
 pub(super) use cuts::{Cleanup, cleanup_send_failure, connection_threads, flaps, shared_node};
+pub(super) use grants::run as page_grants;
 pub(super) use joins::{Case as JoinCase, run as joins};
 pub(super) use mapped_writes::run as mapped_writes;
 pub(super) use metadata::{orphaned_create, setattr};

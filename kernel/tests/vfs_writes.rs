@@ -303,7 +303,7 @@ pub(crate) fn direct_mount() -> Result {
     }
     assert_eq!(writes(&peer.take()), [(0, page), (page_end, page)]);
 
-    let mapping = Mapping::new(&file, page_len)?;
+    let mapping = Mapping::shared(&file, page_len)?;
     mapping.store(9, 0..page_end);
     mapping.sync()?;
     assert!(

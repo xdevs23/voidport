@@ -255,8 +255,14 @@ pub(crate) unsafe fn iget(
 fn init_new(inode: *mut bindings::inode, attr: &Attr, sent_at: u64, kind: SupportedKind) -> Result {
     // SAFETY: `set` installed private state; the inode remains exclusively
     // ours until unlock. The admission transfers only after setup succeeds.
+    // The eviction of an inode that failed here forgets the file of the inode.
     unsafe {
         apply_attr(inode, attr, sent_at)?;
+        if kind == SupportedKind::Regular {
+            inode_mount(inode)
+                .files
+                .admit(node_of(inode).node_id, inode)?;
+        }
         (*inode).i_flags |= bindings::S_NOATIME | bindings::S_NOCMTIME;
         voidport_inode_uncache_acls(inode);
         wire_type(inode, kind);
@@ -514,10 +520,14 @@ pub(crate) unsafe fn write_back_all(inode: *mut bindings::inode) -> Result {
 /// `inode` must be a live, initialised voidport inode.
 unsafe fn record_write(inode: *mut bindings::inode, count: u64) {
     // SAFETY: the caller promises a live, initialised inode.
-    let node = unsafe { node_of(inode) };
-    let mut latest = node.written_at.load(Relaxed);
+    raise(unsafe { &node_of(inode).written_at }, count);
+}
+
+/// Raises `counter` to `count`, whatever order the callers raise it in.
+fn raise(counter: &Atomic<u64>, count: u64) {
+    let mut latest = counter.load(Relaxed);
     while latest < count {
-        match node.written_at.cmpxchg(latest, count, Relaxed) {
+        match counter.cmpxchg(latest, count, Relaxed) {
             Ok(_) => break,
             Err(current) => latest = current,
         }
@@ -605,6 +615,8 @@ pub(crate) unsafe fn evict(inode: *mut bindings::inode) {
             return;
         }
         let node = &*private.cast::<Node>();
+        let mount = inode_mount(inode);
+        mount.files.forget(node.node_id, inode);
         // A handle open for dirty folios goes back with the dropped folios,
         // before the server forgets the node.
         node.writers.clear();
@@ -612,8 +624,9 @@ pub(crate) unsafe fn evict(inode: *mut bindings::inode) {
         // Root's local count came from GETATTR, not a server lookup admission.
         // Final session teardown clears any remaining server node state.
         if outstanding > 0 && node.node_id != ROOT_NODE_ID {
-            let session = session_of((*inode).i_sb);
-            session.forget(Caller::current(), node.node_id, outstanding);
+            mount
+                .session
+                .forget(Caller::current(), node.node_id, outstanding);
         }
     }
 }

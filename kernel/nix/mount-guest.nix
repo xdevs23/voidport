@@ -445,6 +445,8 @@ let
 
     peer_case writable-mapping --mapped-writes
 
+    peer_case page-grants --page-grants
+
     peer_case direct-io --direct
 
     peer_case direct-io-mount --direct-mount

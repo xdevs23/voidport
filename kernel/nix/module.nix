@@ -13,6 +13,7 @@
 let
   legacyKernel = lib.versionOlder kernel.version "7.0";
   exclusiveCreate = lib.versionAtLeast kernel.version "7.3";
+  typedBarriers = lib.versionAtLeast kernel.version "7.3";
   lockFile = ../../Cargo.lock;
   protoSrc = ../../crates/voidport-proto;
   sessionSrc = ../../crates/voidport-session;
@@ -164,7 +165,8 @@ let
       KDIR = "${kernel.dev}/lib/modules/${kernel.modDirVersion}/build";
       KRUSTFLAGS = "-Dwarnings"
         + lib.optionalString legacyKernel " --cfg voidport_legacy_kernel"
-        + lib.optionalString exclusiveCreate " --cfg voidport_exclusive_create";
+        + lib.optionalString exclusiveCreate " --cfg voidport_exclusive_create"
+        + lib.optionalString typedBarriers " --cfg voidport_typed_barriers";
       KCFLAGS = lib.optionalString legacyKernel "-DVOIDPORT_LEGACY_KERNEL";
       VOIDPORT_PROTO_SRC = protoSrc;
       VOIDPORT_SESSION_SRC = sessionSrc;

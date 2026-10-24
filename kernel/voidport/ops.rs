@@ -6,24 +6,26 @@ use kernel::prelude::*;
 use voidport_proto::attr::{Attr, EntryOut};
 use voidport_proto::message::{RequestBody, ResponseBody};
 use voidport_proto::ops::dir::{DirEntryIter, EntryType, ReaddirplusRequest, ReaddirplusResponse};
-use voidport_proto::ops::file::{OpenRequest, OpenResponse, ReadRequest, ReadResponse};
+use voidport_proto::ops::file::{OpenRequest, OpenResponse, ReadInto, ReadRequest, ReadResponse};
 use voidport_proto::ops::node::{
     GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
 };
+use voidport_session::cache::Pages;
 use voidport_session::owed::{self, Lookups};
 use voidport_session::replay::OpenFlags;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::aops::Read;
 use crate::cleanup::{Cleanup, Closing, DecodeId, Retiring};
-use crate::connection::{Data, Landing, PageData, ReadRange};
+use crate::connection::{Data, Landing, PageData, ReadPages, ReadRange};
 use crate::helpers::NoFsScope;
 use crate::session::{peer_error, ExtractError, Session};
 use crate::wire::{reply_capacity, Caller, LIMITS};
 use voidport_proto::message::ResponseOutcome;
 
 pub(crate) mod file;
+pub(crate) mod lease;
 pub(crate) mod namespace;
 pub(crate) mod xattr;
 
@@ -409,9 +411,26 @@ pub(crate) fn statfs_is_consistent(stat: &StatfsResponse) -> bool {
         && stat.bavail.get() <= stat.bfree.get()
 }
 
+/// The handle that the reply to an open returns, and how long the handle
+/// caches the pages of the file.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Opened {
+    pub(crate) handle: u64,
+    pub(crate) pages: Pages,
+}
+
+impl Opened {
+    pub(crate) fn of(handle: u64, flags: u32) -> Self {
+        Self {
+            handle,
+            pages: Pages::of(flags),
+        }
+    }
+}
+
 impl Operation for OpenRequest {
     type Response = OpenResponse;
-    type Output = u64;
+    type Output = Opened;
     const HANDLE: Option<DecodeId> = decode_on_success!(OpenResponse, handle);
 
     fn open_flags(&self) -> OpenFlags {
@@ -423,8 +442,8 @@ impl Operation for OpenRequest {
         response: &OpenResponse,
         _: &[u8],
         _: &Landing,
-    ) -> core::result::Result<u64, ExtractError> {
-        Ok(response.handle.get())
+    ) -> core::result::Result<Opened, ExtractError> {
+        Ok(Opened::of(response.handle.get(), response.flags.get()))
     }
 }
 
@@ -605,12 +624,16 @@ impl Session {
         self.call(Request::new(caller, node_id, StatfsRequest {}))
     }
 
-    pub(crate) fn open_handle(&self, caller: Caller, node_id: u64, flags: u32) -> Result<u64> {
+    pub(crate) fn open_handle(&self, caller: Caller, node_id: u64, flags: u32) -> Result<Opened> {
         let body = OpenRequest {
             flags: U32::new(flags),
             reserved: U32::ZERO,
         };
-        self.call(Request::new(caller, node_id, body))
+        let opened = self.call(Request::new(caller, node_id, body))?;
+        Ok(Opened {
+            pages: self.lease.pages(opened.pages),
+            ..opened
+        })
     }
 
     /// # Errors
@@ -629,12 +652,11 @@ impl Session {
         if size == 0 {
             return Err(EIO);
         }
-        let body = ReadRequest {
-            handle: U64::new(handle),
-            offset: U64::new(offset),
-            size: U32::new(size),
-            flags: U32::ZERO,
+        let into = match range.pages() {
+            ReadPages::Folio(_) => ReadInto::PageCache,
+            ReadPages::Buffer(_) => ReadInto::Caller,
         };
+        let body = ReadRequest::new(handle, offset, size, into);
         self.call(Request::new(caller, node_id, body).reading(range))
     }
 

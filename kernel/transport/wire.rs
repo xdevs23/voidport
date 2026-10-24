@@ -284,44 +284,53 @@ pub fn drain_pieces(stream: &Stream, bound: u64) -> core::result::Result<Closing
     }
 }
 
-/// Reads and drops a whole message the reader will not keep, whose header is
-/// already read, and whatever streams after it.
+/// A message that no caller waits for, read by [`read_message`].
+pub enum Message<'a> {
+    /// The message, whose fixed and variable parts fit the buffer.
+    Whole(&'a [u8]),
+    /// The message did not fit the buffer, and is dropped.
+    Dropped,
+}
+
+/// Reads a whole message that no caller waits for, whose header is already
+/// read, into `scratch`, and drops whatever streams after it.
 ///
 /// The message is understood, not skipped by a total: its fixed part is read
-/// through a stack buffer, its variable parts are dropped by the lengths the
-/// parser asks for, and its pieces are dropped one by one. Nothing is
-/// allocated, so dropping a message cannot fail for memory.
-pub fn drain_message(
+/// into `scratch`, variable parts that do not fit are dropped by the lengths
+/// the parser asks for, and its pieces are dropped one by one. Nothing is
+/// allocated, so reading a message cannot fail for memory.
+pub fn read_message<'a>(
     stream: &Stream,
     header: &[u8; FRAME_HEADER_LEN],
-) -> core::result::Result<(), ReadError> {
-    let mut scratch = [0u8; SCRATCH_LEN];
+    scratch: &'a mut [u8; SCRATCH_LEN],
+) -> core::result::Result<Message<'a>, ReadError> {
     scratch[..FRAME_HEADER_LEN].copy_from_slice(header);
-    let follows = match read_rest(stream, &mut scratch, FRAME_HEADER_LEN)? {
-        ReadFrame::Whole(_, follows) => follows,
-        ReadFrame::HeaderClosed => Follows::Nothing,
-        // A fixed part the stack buffer cannot hold is one no notification
-        // has, and the stream cannot be read past it.
+    let (whole, follows) = match read_rest(stream, scratch, FRAME_HEADER_LEN)? {
+        ReadFrame::Whole(len, follows) => (Some(len), follows),
+        ReadFrame::HeaderClosed => (None, Follows::Nothing),
+        // A fixed part the buffer cannot hold is one no notification has,
+        // and the stream cannot be read past it.
         ReadFrame::BufferTooSmall { have, .. } if have == FRAME_HEADER_LEN => {
             return Err(ReadError::Framing(FramingError::LengthOverflow));
         }
         // The fixed part is read, so what the parser still asks for is the
-        // variable parts, which only a message that streams nothing carries.
+        // variable parts, which only a message that streams nothing has.
         ReadFrame::BufferTooSmall { declared, have } => {
             stream
                 .discard(declared - have)
                 .map_err(ReadError::Transport)?;
-            Follows::Nothing
+            (None, Follows::Nothing)
         }
     };
     match follows {
-        Follows::Nothing => Ok(()),
-        Follows::Data(len) => stream.discard(len as usize).map_err(ReadError::Transport),
+        Follows::Nothing => {}
+        Follows::Data(len) => stream.discard(len as usize).map_err(ReadError::Transport)?,
         Follows::Pieces(kind) => {
             let bound = kind.piece_bound(&LIMITS).map_or(u64::MAX, u64::from);
-            drain_pieces(stream, bound).map(|_| ())
+            drain_pieces(stream, bound)?;
         }
     }
+    Ok(whole.map_or(Message::Dropped, |len| Message::Whole(&scratch[..len])))
 }
 
 /// A bounded wait for one transfer, as a jiffies count the wait primitives

@@ -27,7 +27,7 @@ pub(super) fn task_named(prefix: &str) -> Result<libc::pid_t> {
     }
 }
 
-pub(super) fn tasks_named(prefix: &str) -> Result<Vec<libc::pid_t>> {
+fn tasks_named(prefix: &str) -> Result<Vec<libc::pid_t>> {
     let mut found = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;

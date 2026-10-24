@@ -194,7 +194,7 @@ def lay_tree(tree, note, pattern):
         "hello.sh": b"#!/bin/sh\nprintf 'hello from the mount\\n'\n",
         "secret.txt": b"restricted", "grow.txt": b"small",
         "mtime.txt": b"before", "swap": b"a file for now", "artifact.jar": b"jar",
-        "lock": b"",
+        "lock": b"", "leased.txt": b"first",
     }.items():
         (tree / name).write_bytes(data)
     (tree / "hello.sh").chmod(0o755)
@@ -223,6 +223,12 @@ def mutate(tree):
     # The fixture requires a distinct mtime even on a coarse host filesystem.
     os.utime(path, ns=(before + 2_000_000_000, before + 2_000_000_000))
     (tree / "appeared").write_bytes(b"now here")
+    # The size and the times are the same as before, so only the recall of the
+    # lease shows the change to a guest that cached the old bytes.
+    path = tree / "leased.txt"
+    before = path.stat()
+    path.write_bytes(b"later")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
     (tree / "swap").unlink()
     (tree / "swap").mkdir()
 
