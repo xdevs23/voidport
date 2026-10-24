@@ -1,36 +1,43 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use voidport_control::NamespaceName;
 
+use crate::data::ids::{Generations, IdSpace};
 use crate::host::HostIdentity;
 use crate::rules::NamespacePath;
-
-/// Allocation is monotonic in the low 63 bits, so a real entry never has
-/// the tag that marks the synthesized-directory space.
-pub const SYNTHETIC_INO_TAG: u64 = 1 << 63;
 
 /// Server-global: a table in a namespace snapshot would renumber every
 /// unchanged directory on each mutation.
 ///
-/// An ino is not stable across server restarts, and a host `(dev, ino)` reused
-/// after a deletion maps to the ino of the deleted entry.
-#[derive(Debug, Default)]
+/// Every ino is taken from one [`IdSpace`] of the generations of the server, as
+/// node ids are. A host entry and a synthesized directory therefore never share
+/// an ino, and a restarted server hands out none of the inos of the previous
+/// lifetime, so an ino that a guest cached before a restart never names a
+/// different file after it. A host `(dev, ino)` reused after a deletion maps to
+/// the ino of the deleted entry.
+#[derive(Debug)]
 pub struct InoAllocator {
     state: Mutex<State>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct State {
-    allocated: u64,
+    space: IdSpace,
     host: HashMap<(u64, u64), u64>,
     synthesized: HashMap<(NamespaceName, NamespacePath), u64>,
 }
 
 impl InoAllocator {
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(generations: &Arc<Generations>) -> Self {
+        Self {
+            state: Mutex::new(State {
+                space: generations.space(),
+                host: HashMap::new(),
+                synthesized: HashMap::new(),
+            }),
+        }
     }
 
     #[must_use]
@@ -40,7 +47,7 @@ impl InoAllocator {
         if let Some(ino) = state.host.get(&key) {
             return *ino;
         }
-        let ino = state.allocate();
+        let ino = state.space.take();
         state.host.insert(key, ino);
         ino
     }
@@ -54,14 +61,9 @@ impl InoAllocator {
         if let Some(ino) = state.synthesized.get(&key) {
             return *ino;
         }
-        let ino = state.allocate() | SYNTHETIC_INO_TAG;
+        let ino = state.space.take();
         state.synthesized.insert(key, ino);
         ino
-    }
-
-    #[must_use]
-    pub fn allocated(&self) -> u64 {
-        self.locked().allocated
     }
 
     /// Ignores poisoning: a panicking caller can only have left the counter
@@ -70,17 +72,6 @@ impl InoAllocator {
         self.state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-    }
-}
-
-impl State {
-    fn allocate(&mut self) -> u64 {
-        self.allocated += 1;
-        assert!(
-            self.allocated & SYNTHETIC_INO_TAG == 0,
-            "the ino space is exhausted"
-        );
-        self.allocated
     }
 }
 
@@ -107,21 +98,19 @@ mod tests {
 
     #[test]
     fn a_host_inode_keeps_its_number() {
-        let allocator = InoAllocator::new();
+        let allocator = InoAllocator::new(&Generations::shared());
         let first = allocator.host(entry(7, 11));
         assert_eq!(allocator.host(entry(7, 11)), first);
         assert_eq!(allocator.host(entry(7, 11)), first);
         assert_ne!(allocator.host(entry(8, 11)), first);
-        assert_eq!(allocator.allocated(), 2);
     }
 
     #[test]
-    fn synthesized_directories_live_in_a_disjoint_space() {
-        let allocator = InoAllocator::new();
+    fn host_entries_and_synthesized_directories_never_share_an_ino() {
+        let allocator = InoAllocator::new(&Generations::shared());
         let host = allocator.host(entry(7, 11));
         let synthetic = allocator.synthesized(&namespace("p"), &path("/a"));
-        assert_eq!(host & SYNTHETIC_INO_TAG, 0);
-        assert_eq!(synthetic & SYNTHETIC_INO_TAG, SYNTHETIC_INO_TAG);
+        assert_ne!(host, synthetic);
         assert_eq!(
             allocator.synthesized(&namespace("p"), &path("/a")),
             synthetic
@@ -137,14 +126,36 @@ mod tests {
     }
 
     #[test]
-    fn allocation_is_monotonic_across_both_spaces() {
-        let allocator = InoAllocator::new();
+    fn allocation_is_monotonic_across_host_entries_and_synthesized_directories() {
+        let allocator = InoAllocator::new(&Generations::shared());
         let mut seen = Vec::new();
         for index in 0..4u64 {
             seen.push(allocator.host(entry(1, index)));
             seen.push(allocator.synthesized(&namespace("p"), &path(&format!("/{index}"))));
         }
-        let low_bits: Vec<u64> = seen.iter().map(|ino| ino & !SYNTHETIC_INO_TAG).collect();
-        assert_eq!(low_bits, (1..=8).collect::<Vec<u64>>());
+        assert!(
+            seen.is_sorted_by(|earlier, later| earlier < later),
+            "{seen:?}"
+        );
+    }
+
+    /// The server numbers host inodes in the order a guest looks them up, so
+    /// two lifetimes would give one ino to two files if they took the same
+    /// numbers.
+    #[test]
+    fn a_restarted_server_hands_out_none_of_the_previous_lifetimes_inos() {
+        let number = |allocator: &InoAllocator| {
+            (0..100u64)
+                .map(|inode| allocator.host(entry(1, inode)))
+                .collect::<Vec<u64>>()
+        };
+        let before = number(&InoAllocator::new(&Generations::shared()));
+        let after = number(&InoAllocator::new(&Generations::shared()));
+        for ino in after {
+            assert!(
+                !before.contains(&ino),
+                "a restarted server handed out {ino}, which the previous lifetime had used"
+            );
+        }
     }
 }

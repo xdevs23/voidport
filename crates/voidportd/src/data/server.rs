@@ -59,13 +59,14 @@ impl DataPlane {
     /// presents it.
     pub fn new(service: Arc<Service>, signer: Signer) -> Result<Arc<Self>, PlaneError> {
         let budget = service.descriptor_budget();
+        let generations = Generations::shared();
         Ok(Arc::new(Self {
             namespaces: service.published(),
             sessions: service.sessions(),
             leases: LeaseThread::start(Arc::clone(&budget)).map_err(PlaneError::Leases)?,
             identity: Identity {
-                ino: Arc::new(InoAllocator::new()),
-                generations: Generations::shared(),
+                ino: Arc::new(InoAllocator::new(&generations)),
+                generations,
                 budget,
                 synthesized_times: SynthesizedTimes::at_startup(),
             },
