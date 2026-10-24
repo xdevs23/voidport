@@ -46,7 +46,7 @@ use tokio::time::Instant;
 use voidport_fuse::{Errno, Notifier};
 use voidport_session::Window;
 
-use crate::client::{Caller, Changes, Client, EndedForChange, EndsStreams, Granted};
+use crate::client::{Caller, Changes, Client, EndedForChange, EndsStreams, Granted, MountState};
 use crate::guardian::{Event, Feed};
 use crate::subscribe::Recall;
 
@@ -79,7 +79,8 @@ pub async fn answer_recalls(
 /// A renewal is sent one period after the last one was sent. One the mount could
 /// not send is sent again once the mount changes its state, after a reconnect. A
 /// server that grants no window leases no file to the mount any more, so the
-/// pages cached under the last window are dropped and the renewals end.
+/// pages cached under the last window are dropped and the renewals end. They
+/// also end once the client is closed, which fails every request.
 pub async fn renew_window(
     pages: Arc<PageCache>,
     client: Arc<Client>,
@@ -113,6 +114,7 @@ pub async fn renew_window(
                 validity.lapse(&pages).await;
                 return;
             }
+            Err(_) if client.state() == MountState::Closed => return,
             Err(errno) => {
                 tracing::warn!(%errno, "the window of the pages the mount caches was not renewed");
                 // The changes end only with the client, and so does the
