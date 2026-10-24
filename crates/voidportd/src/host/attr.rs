@@ -172,10 +172,6 @@ pub struct HostAttr {
 
 const WANTED: StatxFlags = StatxFlags::BASIC_STATS.union(StatxFlags::BTIME);
 
-#[allow(
-    clippy::unnecessary_cast,
-    reason = "the field widths of the statx fields differ by architecture, so the casts are only redundant on some of them"
-)]
 impl HostAttr {
     /// The empty-path form works on an `O_PATH` descriptor and never follows a
     /// symlink, so an `O_PATH` symlink reports on itself.
@@ -222,7 +218,7 @@ impl HostAttr {
     pub fn host_identity(&self) -> HostIdentity {
         HostIdentity {
             device: makedev(self.stat.stx_dev_major, self.stat.stx_dev_minor),
-            inode: self.stat.stx_ino as u64,
+            inode: self.stat.stx_ino,
             kind: self.kind(),
         }
     }
@@ -250,7 +246,7 @@ impl HostAttr {
 
     #[must_use]
     pub fn host_mode(&self) -> u32 {
-        self.stat.stx_mode as u32
+        u32::from(self.stat.stx_mode)
     }
 
     #[must_use]
@@ -260,16 +256,18 @@ impl HostAttr {
 
     #[must_use]
     pub fn owner(&self) -> HostIds {
-        HostIds::new(self.stat.stx_uid as u32, self.stat.stx_gid as u32)
+        HostIds::new(self.stat.stx_uid, self.stat.stx_gid)
     }
 
     #[must_use]
     pub fn link_count(&self) -> u32 {
-        self.stat.stx_nlink as u32
+        self.stat.stx_nlink
     }
 
     /// The attributes this entry presents to a guest, or `None` when ownership
-    /// policy hides it.
+    /// policy hides it. A special file whose device number does not fit the 32
+    /// bits of the protocol is hidden too, since a guest would see another
+    /// device.
     ///
     /// The caller allocates `ino`, because allocation is server-global state and
     /// this function is otherwise pure. `privileged` is the third transformation
@@ -286,10 +284,12 @@ impl HostAttr {
         let OwnerPresentation::Visible(guest) = ownership.forward(self.owner()) else {
             return None;
         };
+        let device = makedev(self.stat.stx_rdev_major, self.stat.stx_rdev_minor);
+        let device = u32::try_from(device).ok()?;
         Some(Attr {
             ino: U64::new(ino),
-            size: U64::new(self.stat.stx_size as u64),
-            blocks: U64::new(self.stat.stx_blocks as u64),
+            size: U64::new(self.stat.stx_size),
+            blocks: U64::new(self.stat.stx_blocks),
             atime: timespec(self.stat.stx_atime.tv_sec, self.stat.stx_atime.tv_nsec),
             mtime: timespec(self.stat.stx_mtime.tv_sec, self.stat.stx_mtime.tv_nsec),
             ctime: timespec(self.stat.stx_ctime.tv_sec, self.stat.stx_ctime.tv_nsec),
@@ -297,8 +297,8 @@ impl HostAttr {
             nlink: U32::new(self.link_count()),
             uid: U32::new(guest.uid),
             gid: U32::new(guest.gid),
-            rdev: U32::new(makedev(self.stat.stx_rdev_major, self.stat.stx_rdev_minor) as u32),
-            blksize: U32::new(self.stat.stx_blksize as u32),
+            rdev: U32::new(device),
+            blksize: U32::new(self.stat.stx_blksize),
         })
     }
 }
@@ -419,6 +419,18 @@ mod tests {
         let host = HostAttr::of(pinned.as_fd()).expect("stattable");
         assert_eq!(host.kind(), FileKind::Symlink);
         assert_eq!(host.kind().dirent_type(host.host_mode()), file_type::LNK);
+    }
+
+    #[test]
+    fn a_device_number_wider_than_the_protocol_hides_the_file() {
+        let scratch = Scratch::new("attr");
+        let pinned = pin(&scratch.file("file", b"x"));
+        let mut host = HostAttr::of(pinned.as_fd()).expect("stattable");
+        host.stat.stx_rdev_major = 1 << 12;
+        assert!(
+            host.present(1, EffectiveMode::Rw, &passthrough(), Privileged::Masked)
+                .is_none()
+        );
     }
 
     #[test]
