@@ -118,6 +118,10 @@ pub(crate) const RELEASE_FLUSH: u32 = 1 << 0;
 
 pub(crate) const RELEASE_FLOCK_UNLOCK: u32 = 1 << 1;
 
+pub(crate) const READ_LOCKOWNER: u32 = 1 << 1;
+
+pub(crate) const WRITE_LOCKOWNER: u32 = 1 << 1;
+
 pub(crate) const WRITE_KILL_SUIDGID: u32 = 1 << 2;
 
 pub(crate) const FSYNC_FDATASYNC: u32 = 1 << 0;
