@@ -743,15 +743,42 @@ fn helper_mount_options(helper: voidport_fuse::Fusermount) -> voidport_fuse::Mou
     }
 }
 
+/// A script that stands in for the fusermount3 helper. It reads the arguments
+/// passed by [`voidport_fuse::Fusermount`] into `$options` and `$mountpoint`,
+/// sets `$unmounting` for `-u`, and then runs `$body`.
+macro_rules! helper_stand_in {
+    ($body:literal) => {
+        concat!(
+            r#"#!/bin/sh
+unmounting=
+arguments() {
+    while [ $# -gt 0 ]; do
+        case $1 in
+        -u) unmounting=1 ;;
+        -o) options=$2; shift ;;
+        --) mountpoint=$2; shift ;;
+        esac
+        shift
+    done
+}
+arguments "$@"
+"#,
+            $body
+        )
+    };
+}
+
 /// It stands in for a helper that mounts and then kills itself with SIGPIPE,
-/// so the connection ends with the descriptor of `/dev/fuse` held by it.
-const HELPER_KILLED_AFTER_IT_MOUNTED: &str = r#"#!/bin/sh
-if [ "$1" = -u ]; then exec umount --lazy --no-canonicalize -- "$5"; fi
+/// so the connection ends with the descriptor of `/dev/fuse` that the helper
+/// has open.
+const HELPER_KILLED_AFTER_IT_MOUNTED: &str = helper_stand_in!(
+    r#"if [ "$unmounting" ]; then exec umount --lazy --no-canonicalize -- "$mountpoint"; fi
 exec 5<>/dev/fuse
 mount -i --no-canonicalize -t fuse \
-    -o "fd=5,rootmode=40000,user_id=$(id -u),group_id=$(id -g)" voidport-helper "$4" || exit
+    -o "fd=5,rootmode=40000,user_id=$(id -u),group_id=$(id -g)" voidport-helper "$mountpoint" || exit
 kill -s PIPE "$$"
-"#;
+"#
+);
 
 #[test]
 fn a_mount_left_by_a_helper_that_is_killed_is_unmounted() {

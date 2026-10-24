@@ -95,12 +95,12 @@ impl Fusermount {
     ) -> Result<Mounted, MountError> {
         let before = MountId::of(mountpoint);
         self.start(mountpoint, options)
-            .inspect_err(|_| self.unmount_left_behind(mountpoint, before))
+            .inspect_err(|_| self.unmount_after_failed_start(mountpoint, before))
     }
 
-    /// The helper of an auto-unmount writes to the standard error of this
-    /// process, because it lives as long as the mount and nothing would read
-    /// a pipe of it.
+    /// The fusermount3 helper that an auto-unmount starts writes to the
+    /// standard error of this process, because it lives as long as the mount
+    /// and nothing would read a pipe of it.
     fn start(&self, mountpoint: &Path, options: &MountOptions) -> Result<Mounted, MountError> {
         let (ours, theirs) = socketpair(
             AddressFamily::UNIX,
@@ -192,17 +192,33 @@ impl Fusermount {
         })
     }
 
+    /// Unmounts `mountpoint` where the connection on it has ended. A mount
+    /// whose connection is still open, such as one made by another process
+    /// meanwhile, is not unmounted. A failed unmount counts as success once
+    /// `mountpoint` shows no ended connection, since another process
+    /// unmounted it.
+    ///
+    /// # Errors
+    ///
+    /// The error of [`Fusermount::unmount`] while `mountpoint` still shows
+    /// the ended connection.
+    pub fn unmount_if_connection_ended(&self, mountpoint: &Path) -> Result<(), UnmountError> {
+        if !connection_ended(mountpoint) {
+            return Ok(());
+        }
+        match self.unmount(mountpoint) {
+            Err(error) if connection_ended(mountpoint) => Err(error),
+            Ok(()) | Err(_) => Ok(()),
+        }
+    }
+
     /// A helper that fails or is killed after it mounted leaves the mount it
-    /// made on `mountpoint`, with a connection that has ended. A mount whose
-    /// connection is served, such as one made by another process meanwhile,
-    /// is not unmounted.
-    fn unmount_left_behind(&self, mountpoint: &Path, before: Result<MountId, Errno>) {
+    /// made on `mountpoint`, with a connection that has ended.
+    fn unmount_after_failed_start(&self, mountpoint: &Path, before: Result<MountId, Errno>) {
         match (before, MountId::of(mountpoint)) {
             (Ok(before), Ok(after)) if before == after => {}
             (Ok(_), Ok(_)) => {
-                if connection_ended(mountpoint)
-                    && let Err(error) = self.unmount(mountpoint)
-                {
+                if let Err(error) = self.unmount_if_connection_ended(mountpoint) {
                     tracing::warn!(%error, "the mount left by the failed fusermount3 helper could not be unmounted");
                 }
             }
@@ -213,33 +229,42 @@ impl Fusermount {
     }
 }
 
-/// The kernel gives the id of a mount to another mount only once the first is
-/// gone, so the id read on a path changes only when another mount covers it.
+/// The mount on a path. The kernel never gives the unique id of a mount to
+/// another mount. A kernel that does not report that id (before Linux 6.8)
+/// gives the device number of the filesystem instead, which the kernel gives
+/// to another filesystem once the first is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MountId(u64);
+enum MountId {
+    Unique(u64),
+    Device { major: u32, minor: u32 },
+}
 
 impl MountId {
     /// `AT_STATX_DONT_SYNC` lets the kernel answer without a request to a FUSE
-    /// mount that no process may read. A kernel that does not report the id
-    /// gives `NOSYS`.
+    /// mount that no process may read.
     fn of(path: &Path) -> Result<Self, Errno> {
+        let unique = StatxFlags::from_bits_retain(linux_raw_sys::general::STATX_MNT_ID_UNIQUE);
         let flags = AtFlags::STATX_DONT_SYNC | AtFlags::NO_AUTOMOUNT;
-        let status = statx(CWD, path, flags, StatxFlags::MNT_ID)?;
-        if StatxFlags::from_bits_retain(status.stx_mask).contains(StatxFlags::MNT_ID) {
-            Ok(Self(status.stx_mnt_id))
-        } else {
-            Err(Errno::NOSYS)
-        }
+        let status = statx(CWD, path, flags, unique)?;
+        Ok(
+            if StatxFlags::from_bits_retain(status.stx_mask).contains(unique) {
+                Self::Unique(status.stx_mnt_id)
+            } else {
+                Self::Device {
+                    major: status.stx_dev_major,
+                    minor: status.stx_dev_minor,
+                }
+            },
+        )
     }
 }
 
 /// A `statfs` on the mount fails with `ENOTCONN` once its connection has ended
-/// (`fuse_statfs` in `fs/fuse/inode.c`). A process that served the connection
-/// and is exiting can close its descriptor of the connection after the request
-/// went out, and that request fails with `ECONNABORTED` once the connection
-/// ends, so it is sent again.
-#[must_use]
-pub fn connection_ended(mountpoint: &Path) -> bool {
+/// (`fuse_statfs` in `fs/fuse/inode.c`). A process that read requests from the
+/// connection and is exiting can close its descriptor of the connection after
+/// the request went out, and that request fails with `ECONNABORTED` once the
+/// connection ends, so it is sent again.
+fn connection_ended(mountpoint: &Path) -> bool {
     loop {
         match rustix::fs::statfs(mountpoint) {
             Err(Errno::NOTCONN) => return true,
