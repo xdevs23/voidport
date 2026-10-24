@@ -672,41 +672,65 @@ fn two_mounts_and_the_host_stay_coherent() {
 
     fs::write(writer.path("shared"), b"one").expect("writable");
     let shared = reader.path("shared");
-    assert!(
-        eventually(PATIENCE, || fs::read(&shared).ok().as_deref()
-            == Some(b"one")),
-        "the reader never saw the writer's file"
+    assert_eq!(
+        fs::read(&shared).expect("the reader finds the file of the writer"),
+        b"one"
     );
 
-    // Even through a descriptor the reader already held open, and even when the
-    // overwrite leaves the size identical, which is what `FUSE_AUTO_INVAL_DATA`
-    // is for.
+    // The overwrite leaves the size identical, so only a recall from the server
+    // changes what the open descriptor the reader holds sees as the data.
     let mut held = fs::File::open(&shared).expect("openable");
     let mut first = [0u8; 3];
     held.read_exact(&mut first).expect("readable");
     assert_eq!(&first, b"one");
     fs::write(writer.path("shared"), b"two").expect("writable");
-    assert!(
-        eventually(PATIENCE, || {
-            let mut buffer = [0u8; 3];
-            held.seek(SeekFrom::Start(0)).expect("seekable");
-            held.read_exact(&mut buffer).is_ok() && &buffer == b"two"
-        }),
-        "a held-open descriptor never revalidated its data"
-    );
+    let mut second = [0u8; 3];
+    held.seek(SeekFrom::Start(0)).expect("seekable");
+    held.read_exact(&mut second).expect("readable");
+    assert_eq!(&second, b"two", "the held descriptor reads the overwrite");
 
     fs::write(fixture.host("tree/shared"), "六").expect("writable");
-    assert!(
-        eventually(PATIENCE, || fs::read(&shared).ok().as_deref()
-            == Some("六".as_bytes())),
-        "a host-side edit never reached the guest"
-    );
+    assert_eq!(fs::read(&shared).expect("readable"), "六".as_bytes());
 }
 
-/// The guest caches what an entry reply says about a file for the entry
-/// timeout and then serves reads by that size, so an entry reply carrying
-/// attributes taken earlier makes a following read of a file that has grown
-/// since return the old length. The window is opened here deliberately:
+#[test]
+fn the_next_stat_lookup_and_read_see_a_host_change() {
+    support::preflight();
+    let fixture = Fixture::start("host-change");
+    let guest = fixture.mount("host-change", "plain", "/tree");
+    let (host, path) = (fixture.host("tree/changed"), guest.path("changed"));
+
+    let free = fs::metadata(&path).expect_err("the name is free");
+    assert_eq!(errno(&free), libc_errno::NOENT, "{free}");
+    fs::write(&host, b"one").expect("writable");
+    assert_eq!(fs::read(&path).expect("the lookup finds the file"), b"one");
+
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o640)).expect("chmod");
+    assert_eq!(fs::metadata(&path).expect("stat").mode() & 0o777, 0o640);
+
+    let mut held = fs::File::open(&path).expect("readable");
+    let mut read = Vec::new();
+    held.read_to_end(&mut read).expect("readable");
+    fs::write(&host, b"two").expect("writable");
+    read.clear();
+    held.seek(SeekFrom::Start(0)).expect("seekable");
+    held.read_to_end(&mut read).expect("readable");
+    assert_eq!(
+        read, b"two",
+        "the held descriptor reads what the host wrote"
+    );
+    fs::write(&host, b"three").expect("writable");
+    assert_eq!(fs::metadata(&path).expect("stat").len(), 5);
+    assert_eq!(fs::read(&path).expect("readable"), b"three");
+
+    fs::remove_file(&host).expect("removable");
+    let removed = fs::metadata(&path).expect_err("the lookup misses the removed name");
+    assert_eq!(errno(&removed), libc_errno::NOENT, "{removed}");
+}
+
+/// A listing that included attributes taken before the write would make a
+/// following read of the grown file return the old length. The window is
+/// opened here deliberately:
 /// `read_dir` opens the directory, the file is written, and only then is the
 /// listing walked.
 #[test]
@@ -912,8 +936,7 @@ fn a_rule_added_while_mounted_reaches_the_guest() {
         b"added"
     );
 
-    // A downgrade applies to fresh opens. An entry a guest already resolved
-    // keeps its mode until its cache entry expires.
+    // A downgrade applies to fresh opens.
     fs::write(guest.path("tree/downgrade-probe"), b"before").expect("writable");
     fixture.expect_ctl(&["rule", "remove", "plain", "/tree"]);
     fixture.expect_ctl(&[

@@ -272,23 +272,12 @@ impl Fixture {
 
     #[must_use]
     pub fn mount(&self, label: &str, namespace: &str, subpath: &str) -> Guest {
-        self.mount_with(
-            label,
-            &self.tcp_url(namespace, subpath),
-            &MountOptions::default(),
-        )
+        self.mount_url(label, &self.tcp_url(namespace, subpath))
     }
 
-    pub fn mount_fresh(&self, label: &str, namespace: &str, subpath: &str) -> Guest {
-        self.mount_with(
-            label,
-            &self.tcp_url(namespace, subpath),
-            &MountOptions {
-                attr_timeout: Duration::ZERO,
-                entry_timeout: Duration::ZERO,
-                ..MountOptions::default()
-            },
-        )
+    #[must_use]
+    pub fn mount_url(&self, label: &str, url: &str) -> Guest {
+        self.mount_with(label, url, &MountOptions::default())
     }
 
     #[must_use]

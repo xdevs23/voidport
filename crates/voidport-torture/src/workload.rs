@@ -32,10 +32,10 @@ pub const LOCK_OWNERS_PER_WORKER: u64 = 64;
 
 const LOCK_REPLY_PATIENCE: Duration = Duration::from_secs(30);
 
-/// Policy binds at the next lookup and the guest kernel holds an entry for its
-/// cache lifetime, so a hidden name keeps resolving for up to that lifetime.
-/// This is that bound with a wide margin: past it, the name did not stop
-/// resolving at all.
+/// Policy binds at the next lookup, so the first lookup after a rule change
+/// shows the rule. While another worker restarts the server, a lookup can fail
+/// with an errno that shows nothing about the rule, so the check repeats it.
+/// The bound is wide: past it, the lookup did not show the rule at all.
 const POLICY_PATIENCE: Duration = Duration::from_secs(20);
 
 const POLL: Duration = Duration::from_millis(50);

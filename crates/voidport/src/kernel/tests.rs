@@ -167,7 +167,7 @@ fn the_atime_family_combines_as_mount_does() {
 fn module_options_go_to_the_module_and_mount_options_stay_behind() {
     let read = options(&[
         "",
-        "attr_timeout=0",
+        "reconnect_stall=0",
         "no_privileged_bits",
         "sync",
         "_netdev",
@@ -181,7 +181,7 @@ fn module_options_go_to_the_module_and_mount_options_stay_behind() {
         read.given,
         [
             Given::Value {
-                name: "attr_timeout".to_owned(),
+                name: "reconnect_stall".to_owned(),
                 value: "0".to_owned(),
             },
             Given::Flag("no_privileged_bits".to_owned()),
@@ -215,11 +215,11 @@ fn a_mount_takes_its_share_from_the_url_alone() {
 
 #[test]
 fn a_value_longer_than_a_string_option_accepts_is_refused_before_the_kernel() {
-    let long = format!("attr_timeout={}", "1".repeat(STRING_MAX + 1));
+    let long = format!("reconnect_stall={}", "1".repeat(STRING_MAX + 1));
     let too_long = options(&[long.as_str()]);
     assert!(matches!(
         PendingMount::new("voidport+unix://%2Fs/@ns", Path::new("/"), &too_long),
-        Err(KernelError::TooLong { key }) if key == "attr_timeout"
+        Err(KernelError::TooLong { key }) if key == "reconnect_stall"
     ));
     let deep = format!("voidport+unix://%2Fs/@ns/{}", "p".repeat(STRING_MAX + 1));
     assert!(PendingMount::new(&deep, Path::new("/"), &options(&[])).is_ok());
@@ -293,7 +293,7 @@ fn a_logged_record_is_read_with_its_level() {
 #[test]
 fn the_client_options_are_the_modules_own() {
     let options = KernelMountOptions::for_client(&MountOptions {
-        attr_timeout: Duration::from_millis(1500),
+        reconnect_stall: Duration::from_millis(1500),
         privileged_bits: false,
         direct_io: true,
         read_only: true,
@@ -301,13 +301,7 @@ fn the_client_options_are_the_modules_own() {
     });
     assert_eq!(
         options.given.iter().map(Given::name).collect::<Vec<_>>(),
-        [
-            "attr_timeout",
-            "entry_timeout",
-            "reconnect_stall",
-            "no_privileged_bits",
-            "direct_io"
-        ]
+        ["reconnect_stall", "no_privileged_bits", "direct_io"]
     );
     assert!(
         KernelMountOptions::for_client(&MountOptions::default())
@@ -319,7 +313,7 @@ fn the_client_options_are_the_modules_own() {
     assert_eq!(
         options.given[0],
         Given::Value {
-            name: "attr_timeout".to_owned(),
+            name: "reconnect_stall".to_owned(),
             value: "1.500000000".to_owned(),
         }
     );

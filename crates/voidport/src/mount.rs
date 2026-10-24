@@ -62,8 +62,6 @@ use crate::guardian::{
 use crate::subscribe::Subscription;
 use crate::url::MountUrl;
 
-pub const DEFAULT_TIMEOUT: Duration = voidport_session::options::DEFAULT_CACHE_LIFETIME;
-
 pub const FSNAME: &str = "voidport";
 
 pub const DEFAULT_DISPATCH_THREADS: NonZeroUsize = NonZeroUsize::new(1).expect("1 is not zero");
@@ -88,8 +86,6 @@ const JOIN_PATIENCE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountOptions {
-    pub attr_timeout: Duration,
-    pub entry_timeout: Duration,
     pub allow_other: bool,
     pub read_only: bool,
     pub dispatch_threads: NonZeroUsize,
@@ -109,8 +105,6 @@ pub struct MountOptions {
 impl Default for MountOptions {
     fn default() -> Self {
         Self {
-            attr_timeout: DEFAULT_TIMEOUT,
-            entry_timeout: DEFAULT_TIMEOUT,
             allow_other: false,
             read_only: false,
             dispatch_threads: DEFAULT_DISPATCH_THREADS,
@@ -200,8 +194,6 @@ impl Mount {
             Arc::clone(&client),
             runtime.handle().clone(),
             Presentation {
-                attr_ttl: options.attr_timeout,
-                entry_ttl: options.entry_timeout,
                 privileged: Privileged::of(!options.privileged_bits),
             },
             FileIo::of(options.direct_io),

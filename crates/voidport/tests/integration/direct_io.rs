@@ -9,7 +9,6 @@ use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 use std::thread;
 
-use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use rustix::io::Errno;
 use support::Fixture;
 use support::mapping::SharedMapping;
@@ -19,19 +18,18 @@ use voidport::mount::MountOptions;
 use voidport_proto::opcode::Opcode;
 
 use crate::page_cache::{
-    Mapper, PAGE, a_mapped_page_follows_a_host_write, cached_for_an_hour, in_use, page_at_zero,
-    require_leases,
+    Mapper, PAGE, a_mapped_page_follows_a_host_write, in_use, page_at_zero, require_leases,
 };
 
 pub(crate) fn direct_io() -> MountOptions {
     MountOptions {
         direct_io: true,
-        ..cached_for_an_hour()
+        ..MountOptions::default()
     }
 }
 
 #[test]
-fn every_read_is_sent_to_the_server_while_the_attributes_are_cached() {
+fn every_read_is_sent_to_the_server() {
     support::preflight();
     let fixture = Fixture::start("direct-io-reads");
     fs::write(fixture.host("tree/read.bin"), vec![b'a'; PAGE]).expect("the host file is created");
@@ -42,15 +40,6 @@ fn every_read_is_sent_to_the_server_while_the_attributes_are_cached() {
     let path = guest.path("read.bin");
     let held = File::open(&path).expect("readable");
 
-    let attributes = || relay.carried(Opcode::Getattr) + relay.carried(Opcode::Lookup);
-    let size = u64::try_from(PAGE).expect("a page fits a size");
-    let before = attributes();
-    for _ in 0..3 {
-        assert_eq!(fs::metadata(&path).expect("stat").len(), size);
-    }
-    assert_eq!(attributes(), before, "the attributes came from the cache");
-
-    let lookups = relay.carried(Opcode::Lookup);
     for _ in 0..3 {
         for file in [&held, &File::open(&path).expect("readable")] {
             let before = relay.carried(Opcode::Read);
@@ -61,11 +50,6 @@ fn every_read_is_sent_to_the_server_while_the_attributes_are_cached() {
             );
         }
     }
-    assert_eq!(
-        relay.carried(Opcode::Lookup),
-        lookups,
-        "the opens found the name in the cache"
-    );
 }
 
 #[test]
@@ -115,11 +99,7 @@ fn a_mount_without_the_option_fails_a_shared_mapping_of_an_unleased_file_with_en
     support::preflight();
     let fixture = Fixture::start("cached-mapped-beside");
     require_leases(&fixture);
-    let guest = fixture.mount_with(
-        "cached",
-        &fixture.unix_url("plain", "/tree"),
-        &cached_for_an_hour(),
-    );
+    let guest = fixture.mount_url("cached", &fixture.unix_url("plain", "/tree"));
 
     let _writer = written_on_the_host(&fixture, "written.bin");
     let refused = SharedMapping::open(&guest.path("written.bin"), PAGE)
@@ -178,7 +158,7 @@ fn the_pages_filled_by_a_splice_are_dropped_with_the_last_handle() {
 
 #[test]
 fn a_mount_without_the_option_keeps_spliced_pages_across_opens() {
-    let reads = reads_of_two_splices("cached-splice", &cached_for_an_hour());
+    let reads = reads_of_two_splices("cached-splice", &MountOptions::default());
     assert!(reads.first > 0, "the first splice reads from the server");
     assert_eq!(reads.second, 0, "the second splice reads the cached pages");
 }
@@ -220,34 +200,4 @@ fn the_pages_filled_by_a_splice_remain_while_the_created_handle_is_open() {
         relay.carried(Opcode::Read) > reads,
         "the release of the last handle dropped the pages"
     );
-}
-
-#[test]
-fn a_direct_read_leaves_the_attributes_cached_after_the_last_close() {
-    support::preflight();
-    let fixture = Fixture::start("direct-io-attributes");
-    fs::write(fixture.host("tree/read.bin"), vec![b'a'; PAGE]).expect("the host file is created");
-    require_leases(&fixture);
-    let relay = Relay::start(fixture.server.data_unix());
-    let guest = fixture.mount_with("direct-io", &relay.url("plain", "/tree"), &direct_io());
-    let path = guest.path("read.bin");
-    let _in_use = in_use(&path);
-    // The kernel marks the access time stale after every direct read
-    // (`fuse_invalidate_atime`), so only a stat without it can come from the
-    // cache.
-    let size = || {
-        statx(CWD, &path, AtFlags::empty(), StatxFlags::SIZE)
-            .expect("statx")
-            .stx_size
-    };
-    let attributes = || relay.carried(Opcode::Getattr) + relay.carried(Opcode::Lookup);
-    let before = attributes();
-
-    let released = relay.arm(Opcode::Release, Cut::HoldRequest(Latch::released()));
-    let file = File::open(&path).expect("readable");
-    assert_eq!(page_at_zero(&file), vec![b'a'; PAGE]);
-    drop(file);
-    let _connection = released.recv().expect("the handle is released");
-    assert_eq!(size(), u64::try_from(PAGE).expect("a page fits a size"));
-    assert_eq!(attributes(), before, "the attributes came from the cache");
 }

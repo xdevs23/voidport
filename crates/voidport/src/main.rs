@@ -47,8 +47,6 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
         Command::Mount {
             url,
             mountpoint,
-            attr_timeout,
-            entry_timeout,
             allow_other,
             read_only,
             dispatch_threads,
@@ -59,8 +57,6 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
         } => {
             let parsed = MountUrl::parse(&url).with_context(|| format!("cannot mount {url}"))?;
             let options = MountOptions {
-                attr_timeout: seconds(attr_timeout)?,
-                entry_timeout: seconds(entry_timeout)?,
                 allow_other,
                 read_only,
                 dispatch_threads,
@@ -211,10 +207,6 @@ mod tests {
         // The command line is compiled into this binary and into the build
         // script that writes the manual page, so it cannot use the library for
         // these values.
-        assert_eq!(
-            cli::DEFAULT_TIMEOUT_SECONDS,
-            voidport::mount::DEFAULT_TIMEOUT.as_secs_f64()
-        );
         assert_eq!(
             cli::DEFAULT_DISPATCH_THREADS,
             voidport::mount::DEFAULT_DISPATCH_THREADS

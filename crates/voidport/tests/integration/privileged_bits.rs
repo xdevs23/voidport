@@ -11,7 +11,6 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use support::{Fixture, Guest, NOBODY_ID, errno};
 use voidport::mount::MountOptions;
@@ -80,11 +79,8 @@ fn seed(directory: &Path, name: &str, mode: u32) -> PathBuf {
     path
 }
 
-/// The zero attribute timeout is deliberate: a suite comparing semantics
-/// against a local directory must not measure the window of the attribute TTL.
 fn options() -> MountOptions {
     MountOptions {
-        attr_timeout: Duration::ZERO,
         allow_other: true,
         ..MountOptions::default()
     }

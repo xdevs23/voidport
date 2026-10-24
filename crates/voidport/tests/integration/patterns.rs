@@ -139,7 +139,7 @@ fn the_family_composition_shows_exactly_the_family_and_takes_new_members() {
 fn a_member_created_on_the_host_appears_without_any_control_plane_operation() {
     support::preflight();
     let fixture = start("pattern-live");
-    let guest = fixture.mount_fresh("family", "family", "/family");
+    let guest = fixture.mount("family", "family", "/family");
     assert!(!guest.path("project-late").exists());
 
     make(&fixture.host("family/project-late"));
@@ -233,7 +233,7 @@ fn a_match_reaches_a_dotfile_only_when_it_begins_with_a_dot() {
 fn removing_a_pattern_hides_its_family_at_the_next_lookup_and_spares_an_open_handle() {
     support::preflight();
     let fixture = start("pattern-removal");
-    let guest = fixture.mount_fresh("family", "family", "/family");
+    let guest = fixture.mount("family", "family", "/family");
 
     let held = fs::File::open(guest.path("project-b/note.txt")).expect("openable");
 

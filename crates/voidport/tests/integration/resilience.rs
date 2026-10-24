@@ -128,10 +128,8 @@ fn a_restart_inside_the_window_heals_paths_and_stales_open_descriptors() {
         stale(&refused),
         "a write through the dead session's handle should report the loss: {refused}"
     );
-    // The read is the same loss, arriving when the cache of the guest stops
-    // answering: within the attribute TTL the kernel may serve the pages it
-    // already has, and the revalidation after it asks the server about a node
-    // that is gone.
+    // The read is the same loss: the attributes revalidated before it belong
+    // to a node that is gone.
     assert!(
         eventually(PATIENCE, || {
             let mut after = Vec::new();

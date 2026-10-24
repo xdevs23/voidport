@@ -548,17 +548,7 @@ fn a_killed_client_leaves_no_page_of_a_leased_file_behind() {
     let ground = Ground::start("guardian");
     let host = ground.tree.join("cat");
     fs::copy(program("cat"), &host).expect("the program is copied into the tree");
-    let Some(mut guest) = Foreground::start(
-        &ground,
-        "guarded",
-        &[
-            "--no-auto-unmount",
-            "--attr-timeout",
-            "3600",
-            "--entry-timeout",
-            "3600",
-        ],
-    ) else {
+    let Some(mut guest) = Foreground::start(&ground, "guarded", &["--no-auto-unmount"]) else {
         panic!("the mount never came up");
     };
     let path = guest.mountpoint().join("tree/cat");

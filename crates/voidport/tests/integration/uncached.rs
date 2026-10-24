@@ -4,22 +4,12 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::Path;
-use std::time::Duration;
 
 use support::Fixture;
 use support::relay::Relay;
-use voidport::mount::MountOptions;
 use voidport_proto::opcode::Opcode;
 
 use crate::page_cache::{PAGE, page_at_zero};
-
-fn options() -> MountOptions {
-    MountOptions {
-        attr_timeout: Duration::ZERO,
-        entry_timeout: Duration::ZERO,
-        ..MountOptions::default()
-    }
-}
 
 /// Rewrites a host file in place without changing its length. The server holds
 /// a descriptor open for the guest's handle, and replacing the file would leave
@@ -46,7 +36,7 @@ fn a_file_the_server_cannot_lease_is_read_past_the_guest_page_cache() {
         .expect("the host writer opens");
 
     let relay = Relay::start(fixture.server.data_unix());
-    let guest = fixture.mount_with("unleased", &relay.url("plain", "/tree"), &options());
+    let guest = fixture.mount_url("unleased", &relay.url("plain", "/tree"));
     let file = fs::File::open(guest.path("twice.bin")).expect("readable");
     let before = relay.carried(Opcode::Read);
     assert_eq!(page_at_zero(&file), vec![b'a'; PAGE]);
@@ -92,7 +82,7 @@ fn whole_files_read_to_their_end_through_cached_and_uncached_mounts() {
     fs::write(fixture.host("tree/whole.bin"), &contents).expect("writable");
 
     for (label, namespace) in [("cached", "plain"), ("uncached", "uncached")] {
-        let guest = fixture.mount_with(label, &fixture.tcp_url(namespace, "/tree"), &options());
+        let guest = fixture.mount(label, namespace, "/tree");
         assert_eq!(
             read_to_end(&guest.path("whole.bin")),
             contents,
@@ -100,7 +90,7 @@ fn whole_files_read_to_their_end_through_cached_and_uncached_mounts() {
         );
     }
 
-    let guest = fixture.mount_with("pieces", &fixture.tcp_url("uncached", "/tree"), &options());
+    let guest = fixture.mount("pieces", "uncached", "/tree");
     let written = pattern(1024 * 1024);
     let file = fs::OpenOptions::new()
         .read(true)
@@ -147,11 +137,7 @@ fn an_uncached_append_answers_what_a_local_appender_gets() {
     buffer[skip..skip + record.len()].copy_from_slice(&record);
     let locally = local.write(&buffer[skip..skip + record.len()]);
 
-    let guest = fixture.mount_with(
-        "uncached-append",
-        &fixture.tcp_url("uncached", "/tree"),
-        &options(),
-    );
+    let guest = fixture.mount("uncached-append", "uncached", "/tree");
     let mut file = fs::OpenOptions::new()
         .append(true)
         .open(guest.path("appended.bin"))

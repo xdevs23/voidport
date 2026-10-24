@@ -6,9 +6,6 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-/// The same value as `voidport::mount::DEFAULT_TIMEOUT`.
-pub const DEFAULT_TIMEOUT_SECONDS: f64 = 1.0;
-
 /// The same value as `voidport::mount::DEFAULT_DISPATCH_THREADS`.
 pub const DEFAULT_DISPATCH_THREADS: NonZeroUsize = NonZeroUsize::new(1).expect("1 is not zero");
 
@@ -46,12 +43,6 @@ pub enum Command {
         url: String,
         /// Where to mount it.
         mountpoint: PathBuf,
-        /// How long the kernel may cache attributes, in seconds.
-        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECONDS)]
-        attr_timeout: f64,
-        /// How long the kernel may cache name resolutions, in seconds.
-        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_TIMEOUT_SECONDS)]
-        entry_timeout: f64,
         /// Let users other than the mounting one reach the mount. A mount
         /// through the kernel module is reachable by every user already.
         #[arg(long)]

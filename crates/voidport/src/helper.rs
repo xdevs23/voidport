@@ -184,14 +184,14 @@ mod tests {
             "-n",
             "-v",
             "-o",
-            "ro,nosuid,attr_timeout=0",
+            "ro,nosuid,reconnect_stall=0",
             "-N",
             "/proc/1/fd/3",
         ]);
         assert_eq!(helper.url, "voidport://build-host.example:9000/@ns/sub");
         assert_eq!(helper.mountpoint, Path::new("/mnt/project"));
         assert!(helper.fake && helper.verbose);
-        assert_eq!(helper.options, ["ro", "nosuid", "attr_timeout=0"]);
+        assert_eq!(helper.options, ["ro", "nosuid", "reconnect_stall=0"]);
         assert_eq!(helper.namespace.as_deref(), Some(Path::new("/proc/1/fd/3")));
     }
 
@@ -205,11 +205,11 @@ mod tests {
             "voidport://h:1/@ns",
             "/mnt",
             "-o",
-            "attr_timeout=0",
+            "reconnect_stall=0",
         ]);
         assert_eq!(helper.url, "voidport://h:1/@ns");
         assert_eq!(helper.mountpoint, Path::new("/mnt"));
-        assert_eq!(helper.options, ["attr_timeout=0"]);
+        assert_eq!(helper.options, ["reconnect_stall=0"]);
         assert!(
             parse(&[NAME, "voidport://h:1/@ns", "/mnt"])
                 .options

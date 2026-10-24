@@ -3,30 +3,18 @@ use voidport_test_client as support;
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
-use std::time::Duration;
 
 use support::{Fixture, preflight};
-use voidport::mount::MountOptions;
 use voidport_test_support::{ImageFilesystem, LoopMount};
 
 const WRITE_BYTES: usize = 1024 * 1024;
 
 const WRITE_BLOCK: usize = 128 * 1024;
 
-const NEVER: Duration = Duration::from_secs(3600);
-
 /// Bytes that differ by position and are never zero, so a range the server
 /// never took reads as zeros.
 fn payload(len: usize) -> Vec<u8> {
     (0..len).map(|at| ((at % 251) + 1) as u8).collect()
-}
-
-fn options() -> MountOptions {
-    MountOptions {
-        attr_timeout: NEVER,
-        entry_timeout: NEVER,
-        ..MountOptions::default()
-    }
 }
 
 /// `None` where nothing can be loop-mounted. Missing tools fail instead, so a
@@ -71,7 +59,7 @@ fn short_answers_arm(filesystem: ImageFilesystem, mib: u64) {
     println!("short-write: one {WRITE_BLOCK}-byte pwrite on {kind} wrote {probed} bytes");
 
     let fixture = Fixture::start_over(&format!("short-write-{kind}"), "", Some(image.root()));
-    let guest = fixture.mount_with(kind, &fixture.tcp_url("image", "/fs"), &options());
+    let guest = fixture.mount(kind, "image", "/fs");
 
     let expected = payload(WRITE_BYTES);
     let mut file = fs::File::create(guest.path("written.bin")).expect("the file is created");

@@ -7,7 +7,6 @@ use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
 
 use support::Fixture;
 use support::mapping::SharedMapping;
@@ -45,14 +44,6 @@ pub(crate) fn require_leases(fixture: &Fixture) {
         voidport_test_support::grants_leases(&fixture.host("tree")),
         "the filesystem of the fixture grants a lease"
     );
-}
-
-pub(crate) fn cached_for_an_hour() -> MountOptions {
-    MountOptions {
-        attr_timeout: Duration::from_secs(3600),
-        entry_timeout: Duration::from_secs(3600),
-        ..MountOptions::default()
-    }
 }
 
 /// Sets the modification time back, so the change shows in no attribute the

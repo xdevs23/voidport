@@ -114,7 +114,6 @@ within one mount.
 loaded or the process may not mount through it, and always for a vsock URL.
 It needs `/dev/fuse` and runs in the foreground until the mount ends.
 `SIGINT` and `SIGTERM` unmount. Options: `--read-only`, `--allow-other`,
-`--attr-timeout` and `--entry-timeout` (seconds, default 1),
 `--dispatch-threads`, `--reconnect-stall` (seconds, default 5),
 `--no-auto-unmount`, `--no-privileged-bits` and `--direct-io`. Started with
 `NOTIFY_SOCKET` set, it sends `READY=1` once the mount is up.

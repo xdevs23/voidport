@@ -116,7 +116,7 @@ fn two_mounts_appending_to_one_file_lose_nothing_and_tear_nothing() {
         );
     }
 
-    let reader = fixture.mount_fresh("append-reader", "plain", "/tree");
+    let reader = fixture.mount("append-reader", "plain", "/tree");
     assert_eq!(
         fs::read(reader.path("log")).expect("read through a fresh mount"),
         stored
@@ -360,9 +360,7 @@ fn an_exclusive_create_raced_from_two_mounts_has_one_winner() {
 fn a_rename_over_an_open_file_leaves_its_holder_on_the_old_inode() {
     support::preflight();
     let fixture = Fixture::start("rename-over");
-    // The holder does not cache entries or attributes, so its next lookup of
-    // the name asks the server.
-    let holder = fixture.mount_fresh("rename-a", "plain", "/tree");
+    let holder = fixture.mount("rename-a", "plain", "/tree");
     let renamer = fixture.mount("rename-b", "plain", "/tree");
 
     fs::write(fixture.host("tree/target"), b"original").expect("writable");
@@ -405,9 +403,7 @@ fn a_rename_over_an_open_file_leaves_its_holder_on_the_old_inode() {
 fn an_unlink_from_one_mount_leaves_the_other_mounts_open_handle_working() {
     support::preflight();
     let fixture = Fixture::start("unlink-open");
-    // The holder does not cache entries or attributes, so its next lookup of
-    // the name asks the server.
-    let holder = fixture.mount_fresh("unlink-a", "plain", "/tree");
+    let holder = fixture.mount("unlink-a", "plain", "/tree");
     let remover = fixture.mount("unlink-b", "plain", "/tree");
 
     fs::write(fixture.host("tree/doomed"), b"alive").expect("writable");

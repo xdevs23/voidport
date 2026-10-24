@@ -78,16 +78,10 @@ impl KernelMountOptions {
 
     /// The other fields of `options` shape only the FUSE client.
     pub fn for_client(options: &MountOptions) -> Self {
-        let mut given = [
-            (MountOption::AttrTimeout, options.attr_timeout),
-            (MountOption::EntryTimeout, options.entry_timeout),
-            (MountOption::ReconnectStall, options.reconnect_stall),
-        ]
-        .map(|(option, duration)| Given::Value {
-            name: option_name(option).into_owned(),
-            value: Seconds(duration).to_string(),
-        })
-        .to_vec();
+        let mut given = vec![Given::Value {
+            name: option_name(MountOption::ReconnectStall).into_owned(),
+            value: Seconds(options.reconnect_stall).to_string(),
+        }];
         if !options.privileged_bits {
             given.push(Given::flag(MountOption::NoPrivilegedBits));
         }

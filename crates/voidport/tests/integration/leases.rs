@@ -1,6 +1,7 @@
-//! The attributes and the entries are cached for an hour, which is longer than
-//! any test runs. The host filesystem must grant this process a lease, which is
-//! asked first on a separate file: a test of the lease fails without one.
+//! A host change leaves the size and the modification time of the file as they
+//! were, so no attribute shows the guest kernel the change. The host filesystem
+//! must grant this process a lease, which is asked first on a separate file: a
+//! test of the lease fails without one.
 
 use voidport_test_client as support;
 
@@ -18,14 +19,14 @@ use support::mapping::SharedMapping;
 use support::relay::{Cut, Latch, Relay};
 use support::signal;
 use support::{Fixture, Guest};
-use voidport::mount::{Mount, MountError};
+use voidport::mount::{Mount, MountError, MountOptions};
 use voidport::url::MountUrl;
 use voidport_proto::opcode::Opcode;
 use voidport_spawn::{Program, Stream};
 
 use crate::page_cache::{
-    PAGE, a_mapped_page_follows_a_host_write, cached_for_an_hour, in_use, page_at_zero,
-    require_leases, rewrite_unnoticed,
+    PAGE, a_mapped_page_follows_a_host_write, in_use, page_at_zero, require_leases,
+    rewrite_unnoticed,
 };
 
 /// Reads the file at `path` twice and asserts that the second read is served
@@ -56,7 +57,7 @@ fn a_leased_file_is_read_from_guest_memory_until_a_host_writer_recalls_it() {
     require_leases(&fixture);
 
     let relay = Relay::start(fixture.server.data_unix());
-    let guest = fixture.mount_with("kept", &relay.url("plain", "/tree"), &cached_for_an_hour());
+    let guest = fixture.mount_url("kept", &relay.url("plain", "/tree"));
     let path = guest.path("kept.bin");
 
     let in_use = cached_under_a_lease(&relay, &path);
@@ -82,7 +83,7 @@ fn a_leased_file_is_read_from_guest_memory_until_a_host_writer_recalls_it() {
 
 #[test]
 fn a_recall_drops_the_pages_a_guest_has_mapped() {
-    a_mapped_page_follows_a_host_write("lease-mapped", &cached_for_an_hour());
+    a_mapped_page_follows_a_host_write("lease-mapped", &MountOptions::default());
 }
 
 #[test]
@@ -93,11 +94,7 @@ fn an_unmount_gives_the_lease_of_a_cached_file_up_before_it_returns() {
     fs::write(&host, vec![b'a'; PAGE]).expect("the host file is created");
     require_leases(&fixture);
     let relay = Relay::start(fixture.server.data_unix());
-    let mut guest = fixture.mount_with(
-        "unmounted",
-        &relay.url("plain", "/tree"),
-        &cached_for_an_hour(),
-    );
+    let mut guest = fixture.mount_url("unmounted", &relay.url("plain", "/tree"));
     drop(cached_under_a_lease(&relay, &guest.path("unmounted.bin")));
 
     guest
@@ -118,11 +115,7 @@ fn a_mount_whose_guardian_is_killed_gives_its_leases_up() {
     fs::write(&host, vec![b'a'; PAGE]).expect("the host file is created");
     require_leases(&fixture);
     let relay = Relay::start(fixture.server.data_unix());
-    let guest = fixture.mount_with(
-        "guarded",
-        &relay.url("plain", "/tree"),
-        &cached_for_an_hour(),
-    );
+    let guest = fixture.mount_url("guarded", &relay.url("plain", "/tree"));
     let path = guest.path("guarded.bin");
     let in_use = cached_under_a_lease(&relay, &path);
     let read = relay.carried(Opcode::Read);
@@ -164,11 +157,7 @@ fn a_handle_beside_a_writer_reads_what_a_host_writer_wrote() {
     let host = fixture.host("tree/written.bin");
     fs::write(&host, vec![b'a'; PAGE]).expect("the host file is created");
     require_leases(&fixture);
-    let guest = fixture.mount_with(
-        "written",
-        &fixture.unix_url("plain", "/tree"),
-        &cached_for_an_hour(),
-    );
+    let guest = fixture.mount_url("written", &fixture.unix_url("plain", "/tree"));
     let path = guest.path("written.bin");
 
     let reader = File::open(&path).expect("readable");
@@ -198,7 +187,7 @@ fn a_write_waiting_for_a_host_reader_ends_with_eintr_on_a_signal_and_writes_noth
     fs::write(&host, vec![b'a'; PAGE]).expect("the host file is created");
     require_leases(&fixture);
     let relay = Relay::start(fixture.server.data_unix());
-    let guest = fixture.mount_with("held", &relay.url("plain", "/tree"), &cached_for_an_hour());
+    let guest = fixture.mount_url("held", &relay.url("plain", "/tree"));
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -234,11 +223,7 @@ fn a_write_applied_before_a_signal_reports_what_it_wrote() {
     let host = fixture.host("tree/written.bin");
     fs::write(&host, vec![b'a'; PAGE]).expect("the host file is created");
     let relay = Relay::start(fixture.server.data_unix());
-    let guest = fixture.mount_with(
-        "written",
-        &relay.url("plain", "/tree"),
-        &cached_for_an_hour(),
-    );
+    let guest = fixture.mount_url("written", &relay.url("plain", "/tree"));
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -285,7 +270,7 @@ impl ReadBehindHostWriter {
         fs::write(&host, vec![b'a'; PAGE]).expect("the host file is created");
         require_leases(&fixture);
         let relay = Relay::start(fixture.server.data_unix());
-        let guest = fixture.mount_with("held", &relay.url("plain", "/tree"), &cached_for_an_hour());
+        let guest = fixture.mount_url("held", &relay.url("plain", "/tree"));
         let held = File::open(guest.path("held.bin")).expect("readable");
         assert_eq!(page_at_zero(&held), vec![b'a'; PAGE]);
         let writer = OpenOptions::new()
@@ -372,7 +357,7 @@ fn a_mount_fails_where_the_server_fails_its_subscription_to_recalls() {
     let Err(error) = Mount::new(
         &url,
         &mountpoint,
-        &cached_for_an_hour(),
+        &MountOptions::default(),
         &support::guardian(),
     ) else {
         panic!("a mount that the server cannot recall goes on");
@@ -393,11 +378,7 @@ fn a_mount_of_a_server_without_recalls_reads_every_page_from_the_server() {
     require_leases(&fixture);
     let relay = Relay::start(fixture.server.data_unix());
     let refused = relay.arm(Opcode::Subscribe, Cut::Fail(Errno::OPNOTSUPP));
-    let guest = fixture.mount_with(
-        "without-recalls",
-        &relay.url("plain", "/tree"),
-        &cached_for_an_hour(),
-    );
+    let guest = fixture.mount_url("without-recalls", &relay.url("plain", "/tree"));
     refused
         .try_recv()
         .expect("the server does not send recalls");

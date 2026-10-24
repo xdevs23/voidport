@@ -22,7 +22,7 @@ use voidport_proto::ops::file::ReadInto;
 
 use crate::direct_io::direct_io;
 use crate::leases::kill_the_guardian_of;
-use crate::page_cache::{cached_for_an_hour, require_leases};
+use crate::page_cache::require_leases;
 
 const NAME: &str = "ahead.bin";
 
@@ -77,11 +77,7 @@ fn a_sequential_read_of_a_leased_file_returns_the_host_bytes_sent_once() {
     let host = Host::write(&fixture, 64);
     require_leases(&fixture);
     let relay = Relay::start(fixture.server.data_unix());
-    let guest = fixture.mount_with(
-        "sequential",
-        &relay.url("plain", "/tree"),
-        &cached_for_an_hour(),
-    );
+    let guest = fixture.mount_url("sequential", &relay.url("plain", "/tree"));
 
     assert_eq!(fs::read(guest.path(NAME)).expect("readable"), host.contents);
     assert!(
@@ -120,11 +116,7 @@ fn a_file_without_a_lease_is_read_as_asked() {
     let fixture = Fixture::start("readahead-unleased");
     let host = Host::write(&fixture, 8);
     let relay = Relay::start(fixture.server.data_unix());
-    let guest = fixture.mount_with(
-        "unleased",
-        &relay.url("plain", "/tree"),
-        &cached_for_an_hour(),
-    );
+    let guest = fixture.mount_url("unleased", &relay.url("plain", "/tree"));
     let host_writer = OpenOptions::new()
         .write(true)
         .open(&host.path)

@@ -117,29 +117,32 @@ impl FileIo {
     }
 }
 
+/// How long the guest kernel may use a name or attributes from a reply before
+/// it asks the server again. Nothing renews or recalls them, so a host change
+/// is seen by the next request only when the guest keeps them for no time.
+const NO_VALIDITY: Duration = Duration::ZERO;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Presentation {
-    pub(crate) attr_ttl: Duration,
-    pub(crate) entry_ttl: Duration,
     pub(crate) privileged: Privileged,
 }
 
 impl Presentation {
     fn entry(self, entry: &crate::client::Entry) -> Entry {
-        self.entry_of(
+        Self::entry_of(
             entry.node_id,
             entry.generation,
             present_attributes(&entry.attr, self.privileged),
         )
     }
 
-    fn entry_of(self, node: u64, generation: u64, attributes: Attributes) -> Entry {
+    fn entry_of(node: u64, generation: u64, attributes: Attributes) -> Entry {
         Entry {
             node,
             generation,
             attributes,
-            entry_valid: self.entry_ttl,
-            attr_valid: self.attr_ttl,
+            entry_valid: NO_VALIDITY,
+            attr_valid: NO_VALIDITY,
         }
     }
 }
@@ -339,10 +342,7 @@ impl VoidportFs {
                 interrupt: &interrupt,
             };
             match client.getattr(origin, getattr.node, getattr.handle).await {
-                Ok(attr) => reply.attr(
-                    &present_attributes(&attr, present.privileged),
-                    present.attr_ttl,
-                ),
+                Ok(attr) => reply.attr(&present_attributes(&attr, present.privileged), NO_VALIDITY),
                 Err(error) => reply.error(error),
             }
         });
@@ -378,10 +378,7 @@ impl VoidportFs {
                 Err(error) => return reply.error(error),
             };
             match client.setattr(origin, node, change).await {
-                Ok(attr) => reply.attr(
-                    &present_attributes(&attr, present.privileged),
-                    present.attr_ttl,
-                ),
+                Ok(attr) => reply.attr(&present_attributes(&attr, present.privileged), NO_VALIDITY),
                 Err(error) => reply.error(error),
             }
         });
@@ -734,7 +731,6 @@ impl VoidportFs {
             };
             let sink = PlusSink {
                 reply,
-                present,
                 taken: Vec::new(),
             };
             let (sink, outcome) =
@@ -1210,15 +1206,12 @@ fn wire_xattr_flags(flags: XattrFlags) -> u32 {
 
 struct PlusSink {
     reply: ReplyDirectoryPlus,
-    present: Presentation,
     taken: Vec<u64>,
 }
 
 impl DirectorySink for PlusSink {
     fn offer(&mut self, listed: &DirectoryEntry<'_>) -> bool {
-        let entry = self
-            .present
-            .entry_of(listed.node_id, listed.generation, *listed.attributes);
+        let entry = Presentation::entry_of(listed.node_id, listed.generation, *listed.attributes);
         let full = self
             .reply
             .add(OsStr::from_bytes(listed.name), listed.offset, &entry);
@@ -1354,8 +1347,6 @@ mod tests {
     #[test]
     fn a_new_node_id_after_a_forget_keeps_the_presented_inode_number() {
         let present = Presentation {
-            attr_ttl: Duration::ZERO,
-            entry_ttl: Duration::ZERO,
             privileged: Privileged::Present,
         };
         let attr = voidport_proto::attr::Attr {
