@@ -3,17 +3,15 @@
 use voidport_test_server as support;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rustix::fs::OFlags;
 use support::Dial as _;
-use support::TempDir;
 use support::fixture::Fixture;
 use support::wire::{ROOT, WireClient, status};
 use voidport_control::{NamespaceName, NamespaceSpec, Reply, Request, Rule, ShareMode};
 use voidport_proto::ops::dir::rename_flags::EXCHANGE as RENAME_EXCHANGE;
-use voidport_spawn::{Program, Stream};
-use voidport_test_support::create_directory;
+use voidport_test_support::{ImageFilesystem, LoopMount, create_directory};
 
 const BUDGET: usize = 32;
 
@@ -195,12 +193,20 @@ fn an_externally_recreated_entry_answers_stale_to_the_old_node_id() {
 /// impostor.
 #[test]
 fn an_ext4_recreate_never_serves_the_impostor() {
-    let Some(image) = Ext4Image::create("ext4-identity", 64) else {
-        return;
+    let image = match LoopMount::create(ImageFilesystem::Ext4, "ext4-identity", 64) {
+        Ok(image) => image,
+        Err(error) => {
+            eprintln!(
+                "skipping ext4-identity: /dev/loop-control is unusable ({error}); NOT PROVEN \
+                 by this run: identity and retire-and-remint on a filesystem that reuses \
+                 (dev, ino) immediately"
+            );
+            return;
+        }
     };
-    let fixture = Fixture::start_with_graft("ext4-identity", BUDGET_SETTING, image.mounted());
-    fs::write(image.mounted().join("victim"), b"original").expect("writable");
-    create_directory(&image.mounted().join("victim-dir"));
+    let fixture = Fixture::start_with_graft("ext4-identity", BUDGET_SETTING, image.root());
+    fs::write(image.root().join("victim"), b"original").expect("writable");
+    create_directory(&image.root().join("victim-dir"));
 
     let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
     client.hello("plain", "/tree").expect("the mount resolves");
@@ -210,12 +216,12 @@ fn an_ext4_recreate_never_serves_the_impostor() {
 
     evict_everything(&fixture, &mut client, ROOT);
 
-    let host_before = fs::metadata(image.mounted().join("victim")).expect("stattable");
-    fs::remove_file(image.mounted().join("victim")).expect("removable");
-    fs::write(image.mounted().join("victim"), b"impostor!").expect("writable");
-    fs::remove_dir(image.mounted().join("victim-dir")).expect("removable");
-    create_directory(&image.mounted().join("victim-dir"));
-    let host_after = fs::metadata(image.mounted().join("victim")).expect("stattable");
+    let host_before = fs::metadata(image.root().join("victim")).expect("stattable");
+    fs::remove_file(image.root().join("victim")).expect("removable");
+    fs::write(image.root().join("victim"), b"impostor!").expect("writable");
+    fs::remove_dir(image.root().join("victim-dir")).expect("removable");
+    create_directory(&image.root().join("victim-dir"));
+    let host_after = fs::metadata(image.root().join("victim")).expect("stattable");
 
     use std::os::unix::fs::MetadataExt as _;
     assert_eq!(
@@ -676,105 +682,4 @@ fn evict_everything(fixture: &Fixture, client: &mut WireClient, under: u64) {
     }
     let (resident, budget) = cache(fixture);
     assert!(resident <= budget, "{resident} > {budget}");
-}
-
-/// ext4 hands back the same `(dev, ino)` on the first recreate, which is what
-/// makes the birth-time half of the identity record needed.
-struct Ext4Image {
-    /// Removed after the unmount by its `Drop`, because it contains the image and
-    /// the mountpoint.
-    _directory: TempDir,
-    mountpoint: PathBuf,
-    mounted: bool,
-}
-
-impl Ext4Image {
-    /// `None` where the kernel offers no loop devices. Missing tools are not
-    /// skipped, and once the device opens every step must succeed. A skip shows
-    /// what was not proven: nothing else in this suite runs on a filesystem
-    /// that reuses inode numbers immediately.
-    fn create(label: &str, mib: u64) -> Option<Self> {
-        if let Err(error) = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/loop-control")
-        {
-            eprintln!(
-                "skipping {label}: /dev/loop-control is unusable ({error}); NOT PROVEN by this \
-                 run: identity and retire-and-remint on a filesystem that reuses (dev, ino) \
-                 immediately"
-            );
-            return None;
-        }
-        let directory = TempDir::new(label);
-        let image = directory.join("ext4.img");
-        let file = fs::File::create(&image).expect("the image is creatable");
-        file.set_len(mib * 1024 * 1024)
-            .expect("the image is sizable");
-        drop(file);
-        run("mkfs.ext4", &["-q", "-F", &image.display().to_string()]);
-
-        let mountpoint = directory.join("mnt");
-        create_directory(&mountpoint);
-        run(
-            "mount",
-            &[
-                "-o",
-                "loop",
-                &image.display().to_string(),
-                &mountpoint.display().to_string(),
-            ],
-        );
-        Some(Self {
-            _directory: directory,
-            mountpoint,
-            mounted: true,
-        })
-    }
-
-    fn mounted(&self) -> &Path {
-        &self.mountpoint
-    }
-}
-
-impl Drop for Ext4Image {
-    /// A leaked mount outlives the test process, and the loop device is still
-    /// in use.
-    fn drop(&mut self) {
-        if !self.mounted {
-            return;
-        }
-        let status = Program::new("umount")
-            .arg(&self.mountpoint)
-            .stderr(Stream::Inherit)
-            .status();
-        match status {
-            Ok(status) if status.success() => {}
-            other => eprintln!(
-                "!!! {} is still mounted: {other:?}",
-                self.mountpoint.display()
-            ),
-        }
-        // `directory` is declared first, so it is removed *after* this body has
-        // unmounted what lives inside it.
-    }
-}
-
-fn run(program: &str, arguments: &[&str]) {
-    let output = Program::new(program)
-        .args(arguments)
-        .output()
-        .unwrap_or_else(|error| {
-            panic!(
-                "{program} could not be run ({error}); the development shell \
-                 (`./check`, or `nix develop`) provides the tools this test needs"
-            )
-        });
-    assert!(
-        output.status.success(),
-        "{program} {arguments:?} failed ({}):\n{}{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
