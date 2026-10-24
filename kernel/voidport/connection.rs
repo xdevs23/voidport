@@ -1092,8 +1092,8 @@ trait Link: Send + Sync {
     /// describes.
     fn receive(&self, connection: &Connection) -> core::result::Result<Received, Death>;
 
-    /// Reads and drops what arrives after a clean close, as
-    /// [`Connection::drain`] describes.
+    /// Reads and drops what arrives after a clean close, up to the end of the
+    /// connection, a transport error or a signal.
     fn drain(&self, connection: &Connection) -> Result;
 
     /// Ends the link in the way set by `ending` and records `death` on
@@ -1121,8 +1121,8 @@ pub(crate) enum Claim {
 pub(crate) struct ClosedConnection(Arc<Connection>);
 
 impl ClosedConnection {
-    pub(crate) fn drain(&self) -> Result {
-        self.0.drain()
+    pub(crate) fn drain(&self) {
+        self.0.drain();
     }
 
     /// Shuts both directions at once, which ends the drain and cuts a request
@@ -1443,9 +1443,12 @@ impl Connection {
     }
 
     /// Reads and drops what the server sends after a clean close, up to the
-    /// end of the connection, a transport error or a signal.
-    pub(crate) fn drain(&self) -> Result {
-        self.link.drain(self)
+    /// end of the connection, and shuts both directions once a transport
+    /// error or a signal ends the read before that.
+    pub(crate) fn drain(&self) {
+        if self.link.drain(self).is_err() {
+            self.link.abort();
+        }
     }
 
     /// Records the death and fails every waiter. The request no caller waits

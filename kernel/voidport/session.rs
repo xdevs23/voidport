@@ -947,9 +947,7 @@ impl Session {
             }
             Some(_) => {
                 for closed in self.close_cleanly() {
-                    if closed.drain().is_err() {
-                        closed.abort();
-                    }
+                    closed.drain();
                 }
             }
             None => {
@@ -1040,7 +1038,7 @@ pub(crate) fn serve(session: Arc<Session>, pool: Arc<Pool>, member: Member) {
     // thread. The teardown goes on whether the server closed or the read
     // failed.
     if member.connection.death() == Some(Death::Closed) {
-        let _ = member.connection.drain();
+        member.connection.drain();
     }
     // The connection is freed before a probe thread that may have to wait
     // until it can start.
