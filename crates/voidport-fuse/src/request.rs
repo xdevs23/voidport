@@ -129,12 +129,28 @@ pub struct Open {
 pub struct Read {
     pub node: u64,
     pub handle: u64,
-    /// Where to start: a byte offset in a file, or the offset a directory
-    /// entry returned to continue after it.
     pub offset: u64,
     pub size: u32,
-    /// The lock holder of the reading process, where the kernel sends one.
-    pub lock_owner: Option<u64>,
+    pub access: Access,
+}
+
+/// Whether the kernel sends a read or a write from its page cache or past it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// From the page cache of the kernel, which may contain the pages
+    /// afterwards.
+    PageCache,
+    /// Past the page cache of the kernel.
+    Direct,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Readdir {
+    pub node: u64,
+    pub handle: u64,
+    /// The offset a directory entry returned to continue after it.
+    pub offset: u64,
+    pub size: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -146,8 +162,7 @@ pub struct Write<'a> {
     /// Whether the write clears setuid and setgid, which the kernel asks for
     /// when the writer may not set them.
     pub kill_suid_gid: bool,
-    /// The lock holder of the writing process, where the kernel sends one.
-    pub lock_owner: Option<u64>,
+    pub access: Access,
 }
 
 /// Shows the length of the data in place of the data, which may be as large
@@ -161,7 +176,7 @@ impl fmt::Debug for Write<'_> {
             .field("offset", &self.offset)
             .field("length", &self.data.len())
             .field("kill_suid_gid", &self.kill_suid_gid)
-            .field("lock_owner", &self.lock_owner)
+            .field("access", &self.access)
             .finish()
     }
 }
@@ -331,7 +346,7 @@ operations! {
     Removexattr(Removexattr<'a>, ReplyEmpty),
     Flush(Flush, ReplyEmpty),
     Opendir(Open, ReplyOpen),
-    Readdir(Read, ReplyDirectory),
+    Readdir(Readdir, ReplyDirectory),
     Releasedir(Release, ReplyEmpty),
     Fsyncdir(Fsync, ReplyEmpty),
     Getlk(Getlk, ReplyLock),
@@ -339,7 +354,7 @@ operations! {
     Create(Create<'a>, ReplyCreate),
     Ioctl(Ioctl<'a>, ReplyIoctl),
     Poll(Poll, ReplyPoll),
-    Readdirplus(Read, ReplyDirectoryPlus),
+    Readdirplus(Readdir, ReplyDirectoryPlus),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -597,17 +612,31 @@ impl Read {
         Ok(Self {
             node,
             handle: read.fh.get(),
-            offset: read.offset.get(),
+            offset: file_offset(read.offset.get())?,
             size: read.size.get(),
-            lock_owner: (read.read_flags.get() & abi::READ_LOCKOWNER != 0)
-                .then(|| read.lock_owner.get()),
+            access: Access::of_lock_owner(read.read_flags.get() & abi::READ_LOCKOWNER != 0),
         })
     }
+}
 
-    fn of_file(node: u64, arguments: &mut Arguments<'_>) -> Result<Self, Refusal> {
-        let read = Self::decode(node, arguments)?;
-        file_offset(read.offset)?;
-        Ok(read)
+impl Access {
+    /// The kernel sends a lock owner with every read and write of
+    /// `fuse_direct_io`, and sends a read or a write from the page cache
+    /// without one (`fuse_send_read` and `fuse_send_write`, `fs/fuse/file.c`).
+    fn of_lock_owner(sent: bool) -> Self {
+        if sent { Self::Direct } else { Self::PageCache }
+    }
+}
+
+impl Readdir {
+    fn decode(node: u64, arguments: &mut Arguments<'_>) -> Result<Self, Refusal> {
+        let read = arguments.fixed::<abi::ReadIn>()?;
+        Ok(Self {
+            node,
+            handle: read.fh.get(),
+            offset: read.offset.get(),
+            size: read.size.get(),
+        })
     }
 }
 
@@ -620,8 +649,7 @@ impl<'a> Write<'a> {
             offset: file_offset(write.offset.get())?,
             data: arguments.exactly(write.size.get())?,
             kill_suid_gid: write.write_flags.get() & abi::WRITE_KILL_SUIDGID != 0,
-            lock_owner: (write.write_flags.get() & abi::WRITE_LOCKOWNER != 0)
-                .then(|| write.lock_owner.get()),
+            access: Access::of_lock_owner(write.write_flags.get() & abi::WRITE_LOCKOWNER != 0),
         })
     }
 }
@@ -803,7 +831,7 @@ pub(crate) fn decode<'a>(
         opcode::LINK => Operation::Link(Link::decode(node, arguments)?, ReplyEntry(reply())),
         opcode::OPEN => Operation::Open(Open::decode(node, arguments)?, ReplyOpen(reply())),
         opcode::OPENDIR => Operation::Opendir(Open::decode(node, arguments)?, ReplyOpen(reply())),
-        opcode::READ => Operation::Read(Read::of_file(node, arguments)?, ReplyData(reply())),
+        opcode::READ => Operation::Read(Read::decode(node, arguments)?, ReplyData(reply())),
         opcode::WRITE => Operation::Write(Write::decode(node, arguments)?, ReplyWrite(reply())),
         opcode::STATFS => Operation::Statfs(Statfs { node }, ReplyStatfs(reply())),
         opcode::RELEASE => {
@@ -830,11 +858,11 @@ pub(crate) fn decode<'a>(
         }
         opcode::FLUSH => Operation::Flush(Flush::decode(node, arguments)?, ReplyEmpty(reply())),
         opcode::READDIR => {
-            let read = Read::decode(node, arguments)?;
+            let read = Readdir::decode(node, arguments)?;
             Operation::Readdir(read, ReplyDirectory::new(reply(), read.size))
         }
         opcode::READDIRPLUS => {
-            let read = Read::decode(node, arguments)?;
+            let read = Readdir::decode(node, arguments)?;
             Operation::Readdirplus(read, ReplyDirectoryPlus::new(reply(), read.size))
         }
         opcode::GETLK => Operation::Getlk(Getlk::decode(node, arguments)?, ReplyLock(reply())),
@@ -1109,8 +1137,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_read_and_a_write_have_a_lock_owner_only_where_the_kernel_sends_one() {
-        for (flags, lock_owner) in [(0, None), (abi::READ_LOCKOWNER, Some(99))] {
+    fn a_read_and_a_write_come_past_the_page_cache_only_with_a_lock_owner() {
+        for (flags, access) in [
+            (0, Access::PageCache),
+            (abi::READ_LOCKOWNER, Access::Direct),
+        ] {
             let read = abi::ReadIn {
                 size: U32::new(4),
                 read_flags: U32::new(flags),
@@ -1121,9 +1152,12 @@ pub(crate) mod tests {
             let Ok(Operation::Read(read, _)) = decoded(&bytes) else {
                 panic!("a read");
             };
-            assert_eq!(read.lock_owner, lock_owner);
+            assert_eq!(read.access, access);
         }
-        for (flags, lock_owner) in [(0, None), (abi::WRITE_LOCKOWNER, Some(99))] {
+        for (flags, access) in [
+            (0, Access::PageCache),
+            (abi::WRITE_LOCKOWNER, Access::Direct),
+        ] {
             let write = abi::WriteIn {
                 size: U32::new(4),
                 write_flags: U32::new(flags),
@@ -1134,7 +1168,7 @@ pub(crate) mod tests {
             let Ok(Operation::Write(write, _)) = decoded(&bytes) else {
                 panic!("a write");
             };
-            assert_eq!(write.lock_owner, lock_owner);
+            assert_eq!(write.access, access);
         }
     }
 

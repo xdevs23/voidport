@@ -33,9 +33,9 @@ pub use reply::{
     ReplyLock, ReplyOpen, ReplyPoll, ReplyStatfs, ReplyWrite, ReplyXattr,
 };
 pub use request::{
-    Child, Create, Flush, Forget, Fsync, Getattr, Getlk, Getxattr, Interrupt, Ioctl, Link,
-    Listxattr, Mkdir, Mknod, Open, Operation, Poll, Read, Readlink, Release, Removexattr, Rename,
-    Request, SetTime, Setattr, Setlk, Setxattr, Statfs, Symlink, Write,
+    Access, Child, Create, Flush, Forget, Fsync, Getattr, Getlk, Getxattr, Interrupt, Ioctl, Link,
+    Listxattr, Mkdir, Mknod, Open, Operation, Poll, Read, Readdir, Readlink, Release, Removexattr,
+    Rename, Request, SetTime, Setattr, Setlk, Setxattr, Statfs, Symlink, Write,
 };
 pub use rustix::fs::{FileType, OFlags, RenameFlags, XattrFlags};
 pub use rustix::io::Errno;

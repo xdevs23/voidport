@@ -43,7 +43,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
-use voidport_fuse::{Errno, FopenFlags, Notifier};
+use voidport_fuse::{Access, Errno, FopenFlags, Notifier};
 use voidport_session::Window;
 
 use crate::client::{
@@ -307,16 +307,6 @@ struct Lapsed {
     pages: Arc<PageCache>,
 }
 
-/// How a read or a write reaches this client.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Access {
-    /// From the page cache of the guest, which may contain the pages
-    /// afterwards.
-    PageCache,
-    /// Past the page cache of the guest.
-    Direct,
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Retry {
     UntilDropped,
@@ -344,19 +334,6 @@ impl Default for Fills {
 }
 
 const WHOLE: Span = 0..u64::MAX;
-
-impl Access {
-    /// The kernel sends a lock owner with every read and write of
-    /// `fuse_direct_io`, and none with one from the page cache
-    /// (`fuse_send_read` and `fuse_send_write`, `fs/fuse/file.c`).
-    #[must_use]
-    pub fn of(lock_owner: Option<u64>) -> Self {
-        match lock_owner {
-            Some(_) => Self::Direct,
-            None => Self::PageCache,
-        }
-    }
-}
 
 impl Counts {
     fn add(&mut self, node_id: u64) {
