@@ -457,12 +457,13 @@ impl State {
             .cloned()
     }
 
-    fn cut(&self) {
+    /// Cuts every session, and fails with the first cut that failed.
+    fn cut(&self) -> Result {
         let sessions = self.sessions.lock().unwrap().clone();
-        for session in sessions {
-            // The failure that ends the sessions is the one the peer reports.
-            let _ = session.cut();
-        }
+        sessions
+            .iter()
+            .map(|session| session.cut())
+            .fold(Ok(()), |first, cut| first.and(cut))
     }
 }
 
@@ -1399,8 +1400,10 @@ type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 fn fail(state: &State, error: Failure, report: Report) -> Failure {
     report(&error.to_string());
-    state.cut();
-    error
+    match state.cut() {
+        Ok(()) => error,
+        Err(cut) => format!("{error}, and the cut of the sessions failed: {cut}").into(),
+    }
 }
 
 type Report<'a> = &'a (dyn Fn(&str) + Sync);
