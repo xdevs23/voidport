@@ -68,8 +68,8 @@ impl Kind {
 ///
 /// The host errno: `EAGAIN` while the file is open for writing, or for a
 /// write lease while it is open anywhere else, `EACCES` for a file of
-/// another account without `CAP_LEASE`, `ESRCH` when `signalled` is no
-/// thread, and whatever a filesystem that has no leases returns.
+/// another account without `CAP_LEASE`, `ESRCH` when `signalled` is not
+/// a thread, and whatever a filesystem that has no leases returns.
 pub fn take(file: BorrowedFd<'_>, kind: Kind, signalled: Pid) -> Result<(), Errno> {
     let signal = linux_raw_sys::general::F_SETSIG as libc::c_int;
     fcntl(file, signal, break_signal())?;
@@ -89,7 +89,7 @@ fn signal_thread(file: BorrowedFd<'_>, thread: Pid) -> Result<(), Errno> {
     };
     let command = linux_raw_sys::general::F_SETOWN_EX as libc::c_int;
     // SAFETY: Unavoidable: rustix and libc have no `F_SETOWN_EX`. The kernel
-    // copies the `f_owner_ex` behind the pointer during the call and keeps no
+    // copies the `f_owner_ex` behind the pointer during the call and stores no
     // pointer. `signalled` lives until the call returns, and `file` is a valid
     // descriptor for the duration of the borrow.
     checked(unsafe { libc::fcntl(file.as_raw_fd(), command, &raw const signalled) })
@@ -278,7 +278,7 @@ mod tests {
                 .spawn(|| take(leased.as_fd(), Kind::Read, signalled))
                 .join()
         })
-        .expect("the thread that takes the lease ends")
+        .expect("the thread that acquires the lease ends")
         .expect("the scratch filesystem grants a lease");
 
         // The open starts the break and fails at once. The kernel sends the

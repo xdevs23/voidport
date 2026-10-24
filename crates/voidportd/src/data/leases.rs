@@ -213,7 +213,7 @@ impl Leases {
         }));
     }
 
-    /// After the lease thread ended, no lease is taken, since none of its
+    /// After the lease thread ended, no lease is granted, since none of its
     /// breaks would arrive.
     pub fn take(&self, file: BorrowedFd<'_>, kind: Kind) -> Result<(), Errno> {
         let thread = self

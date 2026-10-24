@@ -1,6 +1,6 @@
 //! The attributes and the entries are cached for an hour, which is longer than
 //! any test runs. The host filesystem must grant this process a lease, which is
-//! asked first on a file of its own: a test of the lease fails without one.
+//! asked first on a separate file: a test of the lease fails without one.
 
 use voidport_test_client as support;
 
