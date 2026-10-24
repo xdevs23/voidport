@@ -316,10 +316,8 @@ let
       mapping_case virtio-handover --handover
       mapping_case virtio-absent-tag --absent-tag
 
-      # Nothing the mount caches outlives a request, so every case sends its
-      # requests to the server, and a request that finds the server gone waits
-      # until it is back.
-      virtio="tag=$VOIDPORT_TAG,attr_timeout=0,entry_timeout=0,reconnect_stall=${forever}"
+      # A request that finds the server gone waits until it is back.
+      virtio="tag=$VOIDPORT_TAG,reconnect_stall=${forever}"
       mkdir -p /virtio
       if mount -t voidport share /virtio -o "$virtio"; then
         ok virtio-mount
@@ -368,7 +366,7 @@ let
     if [ "$VOIDPORT_BAD_CHILD_OPEN" = 1 ]; then
       open_path=/mnt/tree/missing-child-open
     fi
-    if mount -t voidport share /mnt -o ro,"$endpoint",entry_timeout=0,attr_timeout=0; then
+    if mount -t voidport share /mnt -o ro,"$endpoint"; then
       for iteration in $(seq 1 32); do
         # The wait builtin of the shell hangs with SIGCHLD blocked, so a helper
         # opens the file while a child of the helper exits.
@@ -399,7 +397,6 @@ let
     peer_case mount-diagnostics --diagnostics
     peer_case active-io-lifecycle --lifecycle
     peer_case revalidate-retry --retry
-    peer_case negative-lifetime --negative-lifetime
 
     peer_case unix-mount --unix
     peer_case unix-chroot-mount --unix-chroot
@@ -513,7 +510,7 @@ let
     changes="filesystem option changes require a new mount"
 
     verdict=ok
-    if mount.voidport "$url" /url -n -o ro,nosuid,attr_timeout=0; then
+    if mount.voidport "$url" /url -n -o ro,nosuid; then
       shows_path || verdict=FAILED
       grep -qF "$url /url voidport ro,nosuid," /proc/mounts || verdict=FAILED
       mount -i -o remount,ro,path=/tree /url || verdict=FAILED
@@ -522,7 +519,7 @@ let
         verdict=FAILED
       fi
       logged_since "$changes" "$before" || verdict=FAILED
-      mount.voidport "$url" /url -o remount,rw,nosuid,attr_timeout=0 || verdict=FAILED
+      mount.voidport "$url" /url -o remount,rw,nosuid || verdict=FAILED
       grep -qF "$url /url voidport rw,nosuid," /proc/mounts || verdict=FAILED
       if message=$(mount.voidport "$url" /url -o remount,path=/tree/sub 2>&1); then
         verdict=FAILED
@@ -555,7 +552,7 @@ let
       *"--dispatch-threads shapes only the FUSE client"*) ;;
       *) verdict=FAILED ;;
     esac
-    if voidport mount --attr-timeout 0 "$url" /url; then
+    if voidport mount "$url" /url; then
       shows_path || verdict=FAILED
       grep -qF "$url /url voidport rw," /proc/mounts || verdict=FAILED
       voidport umount /url || verdict=FAILED
@@ -564,8 +561,7 @@ let
     fi
     report url-client "$verdict"
 
-    forever=${forever}
-    if mount -t voidport share /mnt -o ro,"$endpoint",attr_timeout=$forever,entry_timeout=$forever; then
+    if mount -t voidport share /mnt -o ro,"$endpoint"; then
       ok mount
     else
       no mount
@@ -657,7 +653,7 @@ let
 
     mkdir -p /rw
     verdict=ok
-    if mount -t voidport share /rw -o "$endpoint",attr_timeout=0; then
+    if mount -t voidport share /rw -o "$endpoint"; then
       mapping-test --xattr /rw/tree/artifact.jar /rw/tree/sub || verdict=FAILED
       umount /rw || verdict=FAILED
     else
@@ -666,7 +662,7 @@ let
     report xattr-acl "$verdict"
 
     mkdir /fresh
-    if ! mount -t voidport share /fresh -o ro,"$endpoint",entry_timeout=0,attr_timeout=0; then
+    if ! mount -t voidport share /fresh -o ro,"$endpoint"; then
       no negative-zero
       done_now
     fi
@@ -719,8 +715,8 @@ let
     fi
 
     verdict=ok
-    if mount -t voidport share /mnt -o "$endpoint",entry_timeout=$forever,attr_timeout=$forever; then
-      if mount -t voidport share /fresh -o ro,"$endpoint",entry_timeout=0,attr_timeout=0; then
+    if mount -t voidport share /mnt -o "$endpoint"; then
+      if mount -t voidport share /fresh -o ro,"$endpoint"; then
         mapping-test --namespace || verdict=FAILED
         umount /fresh || verdict=FAILED
       else
@@ -775,7 +771,7 @@ let
 
     load
     verdict=ok
-    if mount -t voidport share /mnt -o ro,"$endpoint",entry_timeout=0,attr_timeout=0; then
+    if mount -t voidport share /mnt -o ro,"$endpoint"; then
       mapping-test --ownership || verdict=FAILED
       umount /mnt || verdict=FAILED
       [ "$(counter requests_in_flight)" = 0 ] && [ "$(counter replies_live)" = 0 ] &&
@@ -791,7 +787,7 @@ let
     # This is last, because it drops the server every earlier mount needed.
     load
     verdict=ok
-    if mount -t voidport share /mnt -o ro,"$endpoint",reconnect_stall=0,attr_timeout=0,entry_timeout=0; then
+    if mount -t voidport share /mnt -o ro,"$endpoint",reconnect_stall=0; then
       before_loss="$(counter connections_lost)"
       guest-event kill-server || { no host-acknowledgement; done_now; }
       cat /mnt/tree/note.txt >/dev/null 2>&1

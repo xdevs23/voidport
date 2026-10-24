@@ -17,7 +17,7 @@ expected_tests=(
   join-silent join-teardown join-refused
   write-through namespace-orphan setattr writable-mapping direct-io direct-io-mount lock-wait
   revalidate-size revalidate-mtime
-  negative-zero negative-lifetime negative-fixture
+  negative-zero negative-fixture
   revalidate-replace connection-fault busy-unmount unmount namespace-operations lazy-detach
   record-locks
   node-balance module-unload signal-queued signal-partial kill-partial signal-transmitted

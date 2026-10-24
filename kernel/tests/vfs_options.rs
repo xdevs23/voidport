@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    FOREVER, Probe, command_create, create, errno, field, fs_context, lasting, list_past_dots,
-    mount, raw_mount, require_mount, set_binary, set_flag, set_string, stat,
+    FOREVER, Probe, command_create, create, errno, field, fs_context, list_past_dots, mount,
+    raw_mount, require_mount, set_binary, set_flag, set_string, stat,
 };
 use super::server::{
     Behaviour, Flow, Listed, Listing, State, Stream, check_large, send, serve_sessions, wire_node,
@@ -151,11 +151,12 @@ fn parser_contexts() -> Result {
         "4294967.296",
         longest.as_str(),
     ] {
-        let context = fs_context();
         let text = CString::new(text)?;
-        for option in [c"attr_timeout", c"entry_timeout", c"reconnect_stall"] {
-            assert_eq!(set_string(&context, option, &text), 0);
-        }
+        assert_eq!(set_string(&fs_context(), c"reconnect_stall", &text), 0);
+    }
+    for removed in [c"attr_timeout", c"entry_timeout"] {
+        assert_eq!(set_string(&fs_context(), removed, c"0"), -1);
+        assert_eq!(errno(), libc::EINVAL);
     }
     let context = fs_context();
     assert_eq!(set_flag(&context, c"ro"), 0);
@@ -319,7 +320,7 @@ fn exercise(port: u16, state: &State, replies: &Replies) -> Result {
     for text in ["-1", "NaN", "1.2.3", "18446744073709551616"] {
         assert_eq!(
             mount(
-                &format!("addr=127.0.0.1,port={port},attr_timeout={text}"),
+                &format!("addr=127.0.0.1,port={port},reconnect_stall={text}"),
                 false
             ),
             -1
@@ -327,10 +328,7 @@ fn exercise(port: u16, state: &State, replies: &Replies) -> Result {
         assert!([libc::EINVAL, libc::EOVERFLOW].contains(&errno()));
     }
     *replies.path.lock().unwrap() = b"/vfs-options";
-    let options = format!(
-        "addr=127.0.0.1,port={port},path=/vfs-options/,{}",
-        lasting()
-    );
+    let options = format!("addr=127.0.0.1,port={port},path=/vfs-options/");
     require_mount(&options);
     assert_eq!(mount("", true), 0);
     assert_eq!(mount(&options, true), 0);
@@ -343,8 +341,6 @@ fn exercise(port: u16, state: &State, replies: &Replies) -> Result {
         "port=1",
         "path=/",
         "path=/vfs-options/sub",
-        "attr_timeout=1",
-        "entry_timeout=0",
         "reconnect_stall=0",
         "no_privileged_bits",
         "direct_io",
@@ -443,13 +439,15 @@ fn exercise(port: u16, state: &State, replies: &Replies) -> Result {
         let entry = entry?;
         assert_eq!(entry.ino(), 42);
     }
-    // The attributes are valid for the lifetime of the mount, so only the
-    // forced synchronization asks the peer for them.
     let before = state.gets.load(Ordering::SeqCst);
     stat(&a, libc::AT_STATX_FORCE_SYNC)?;
     stat(&a, 0)?;
     stat(&a, libc::AT_STATX_DONT_SYNC)?;
-    assert_eq!(state.gets.load(Ordering::SeqCst), before + 1);
+    assert_eq!(
+        state.gets.load(Ordering::SeqCst),
+        before + 2,
+        "only a stat that asks for no synchronization leaves the peer out"
+    );
     replies.oversized.store(true, Ordering::SeqCst);
     assert_eq!(
         stat(&a, libc::AT_STATX_FORCE_SYNC)
@@ -537,9 +535,7 @@ fn exercise(port: u16, state: &State, replies: &Replies) -> Result {
     assert_eq!(unsafe { libc::umount(c"/vfs-options".as_ptr()) }, 0);
     *replies.path.lock().unwrap() = b"";
     let source = CString::new(format!("voidport://[::1]:{port}/@vfs-options"))?;
-    let options = CString::new(format!(
-        "namespace=vfs-options,addr=::1,port={port},attr_timeout=0,entry_timeout={FOREVER}"
-    ))?;
+    let options = CString::new(format!("namespace=vfs-options,addr=::1,port={port}"))?;
     assert_eq!(
         raw_mount(&source, c"/vfs-options", &options, libc::MS_RDONLY),
         0,
@@ -571,7 +567,7 @@ fn exercise(port: u16, state: &State, replies: &Replies) -> Result {
     assert_eq!(state.gets.load(Ordering::SeqCst), gets + 4);
     assert_eq!(unsafe { libc::umount(c"/vfs-options".as_ptr()) }, 0);
     println!(
-        "vfs acceptance: distinct wire IDs with colliding displayed inode numbers and inode hashes, statx sync flags, attribute lifetimes, overflow, mapped coherence, indexed retirement and remounts ok"
+        "vfs acceptance: distinct wire IDs with colliding displayed inode numbers and inode hashes, statx sync flags, overflow, mapped coherence, indexed retirement and remounts ok"
     );
     Ok(())
 }

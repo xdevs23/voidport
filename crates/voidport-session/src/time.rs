@@ -64,52 +64,6 @@ pub fn deadline_verdict(deadline: Instant, now: Instant) -> DeadlineVerdict {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tick(usize);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TickSpan(usize);
-
-impl Tick {
-    #[must_use]
-    pub const fn new(reading: usize) -> Self {
-        Self(reading)
-    }
-
-    #[must_use]
-    pub const fn since(self, earlier: Self) -> TickSpan {
-        TickSpan(self.0.wrapping_sub(earlier.0))
-    }
-}
-
-impl TickSpan {
-    #[must_use]
-    pub const fn new(ticks: usize) -> Self {
-        Self(ticks)
-    }
-
-    /// Whether a span between two readings points forward in time. A span
-    /// from a later reading to an earlier one wraps to more than half of the
-    /// counter, which is negative in the signed comparison of the kernel.
-    const fn points_forward(self) -> bool {
-        self.0 <= usize::MAX / 2
-    }
-}
-
-/// The elapsed ticks are the wrapping difference from `resolved` to `now`, so
-/// a value resolved just before the counter wraps is judged the same way
-/// right after it. The lifetime ends on its last tick: a reading exactly
-/// `lifetime` ticks after `resolved` has outlived it, and a lifetime of zero
-/// has always ended. A reading taken before `resolved` has not ended the
-/// lifetime. Another processor can resolve the value between the moment the
-/// caller read the counter and the moment it read `resolved`, and the value
-/// is not stale for that.
-#[must_use]
-pub fn lifetime_ended(resolved: Tick, lifetime: TickSpan, now: Tick) -> bool {
-    let elapsed = now.since(resolved);
-    lifetime == TickSpan(0) || (elapsed.points_forward() && elapsed >= lifetime)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttemptVerdict {
     Expired,
     Closed,
@@ -226,31 +180,6 @@ mod tests {
             deadline_verdict(never, Instant::from_nanos(u64::MAX - 1)),
             DeadlineVerdict::Wait(Duration::from_nanos(1))
         );
-    }
-
-    fn ended(resolved: usize, lifetime: usize, now: usize) -> bool {
-        lifetime_ended(Tick::new(resolved), TickSpan::new(lifetime), Tick::new(now))
-    }
-
-    #[test]
-    fn a_lifetime_ends_on_its_last_tick() {
-        assert!(!ended(1_000, 5, 1_004), "one tick before the end");
-        assert!(ended(1_000, 5, 1_005), "exactly at the end");
-        assert!(ended(1_000, 0, 1_000), "a zero lifetime");
-    }
-
-    #[test]
-    fn a_lifetime_counts_across_the_wrap_of_the_counter() {
-        let resolved = usize::MAX - 2;
-        assert!(!ended(resolved, 5, usize::MAX));
-        assert!(!ended(resolved, 5, 1), "one tick before the end");
-        assert!(ended(resolved, 5, 2), "exactly at the end");
-    }
-
-    #[test]
-    fn a_reading_before_the_resolution_has_not_ended_the_lifetime() {
-        assert!(!ended(1_000, 5, 999));
-        assert!(ended(1_000, 0, 999), "a zero lifetime has always ended");
     }
 
     #[test]

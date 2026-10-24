@@ -110,7 +110,7 @@ let
   };
   # Module files whose logic reads no kernel object. Each is compiled on the
   # host into the test of the same name, which includes it by path.
-  hostTested = [ "division" "parts" "splice" ];
+  hostTested = [ "division" "parts" ];
   hostTests = stdenv.mkDerivation {
     name = "voidport-kernel-host-tests";
     src = ../options;

@@ -9,15 +9,13 @@ use kernel::sync::{new_mutex, Mutex};
 use voidport_proto::attr::Attr;
 use voidport_session::cache::{self, Attributes, Contents, Presented};
 use voidport_session::metadata;
-use voidport_session::time::{lifetime_ended, Tick, TickSpan};
 
 use crate::cleanup::Cleanup;
-use crate::compat::Flag;
 use crate::handle::Writers;
 use crate::helpers::{
     max_lfs_filesize, voidport_i_size_read, voidport_i_size_write, voidport_inode_is_new,
-    voidport_inode_set_times, voidport_inode_uncache_acls, voidport_jiffies,
-    voidport_mapping_writeback, voidport_new_decode_dev, Hold, Locked,
+    voidport_inode_set_times, voidport_inode_uncache_acls, voidport_mapping_writeback,
+    voidport_new_decode_dev, Hold, Locked,
 };
 use crate::inode_kind::SupportedKind;
 use crate::mount::Mount;
@@ -36,12 +34,6 @@ pub(crate) struct Node {
     /// Lookups admitted and not yet forgotten. Decremented in one wire
     /// `forget` at eviction.
     lookup: Atomic<u64>,
-    /// The jiffies instant of the last reply that returned the presented
-    /// attributes, which their lifetime counts from.
-    attr_resolved_at: Atomic<u64>,
-    /// Whether a reply changed the attributes on the server without carrying
-    /// them, which ends their lifetime before it runs out.
-    attr_expired: Flag,
     /// The write count of the mount after the latest write to the file was
     /// applied. It only grows.
     written_at: Atomic<u64>,
@@ -62,8 +54,6 @@ impl Node {
             generation,
             kind,
             lookup: Atomic::new(0),
-            attr_resolved_at: Atomic::new(0),
-            attr_expired: Flag::new(false),
             written_at: Atomic::new(0),
             flushes <- new_mutex!(RBTree::new(), "voidport::flushes"),
             writers <- Writers::new(),
@@ -72,25 +62,6 @@ impl Node {
 
     fn admit(&self) {
         self.lookup.fetch_add(1, Relaxed);
-    }
-
-    fn attr_stale(&self, lifetime: c_ulong) -> bool {
-        // SAFETY: a read of the kernel's tick counter.
-        let now = unsafe { voidport_jiffies() };
-        let resolved = self.attr_resolved_at.load(Relaxed) as c_ulong;
-        self.attr_expired.load()
-            || lifetime_ended(Tick::new(resolved), TickSpan::new(lifetime), Tick::new(now))
-    }
-
-    fn attr_refreshed(&self) {
-        // SAFETY: a read of the kernel's tick counter.
-        let now = unsafe { voidport_jiffies() };
-        self.attr_resolved_at.store(now as u64, Relaxed);
-        self.attr_expired.store(false);
-    }
-
-    fn expire_attr(&self) {
-        self.attr_expired.store(true);
     }
 }
 
@@ -404,9 +375,9 @@ fn validate_times_and_ids(
 
 /// Applies wire attributes from a request sent at the write count `sent_at`
 /// to an inode, as the session core's `cache::after_attributes` returns:
-/// ignored when they may show the file before a write of this mount, applied
-/// with the attribute lifetime started over, and with the cached data dropped
-/// when they show a file changed on the server.
+/// ignored when they may show the file before a write of this mount, and
+/// otherwise applied, with the cached data dropped when they show a file
+/// changed on the server.
 ///
 /// # Safety
 ///
@@ -462,8 +433,8 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
                 // shared invalidate lock while filling pages. The exclusive
                 // side waits for those fills and excludes new ones.
                 // Invalidation unmaps cached folios before removing them.
-                // Busy pages return a local error, leaving attributes and
-                // validity intact.
+                // Busy pages return a local error, leaving the attributes
+                // intact.
                 kernel::error::to_result(bindings::invalidate_inode_pages2(mapping))?;
             }
         }
@@ -481,30 +452,8 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
             timespec(attr.mtime.sec.get(), attr.mtime.nsec.get()),
             timespec(attr.ctime.sec.get(), attr.ctime.nsec.get()),
         );
-        node.attr_refreshed();
         Ok(())
     }
-}
-
-/// # Safety
-///
-/// `inode` must be a live, initialised voidport inode.
-pub(crate) unsafe fn attr_stale(inode: *mut bindings::inode) -> bool {
-    // SAFETY: the caller promises a live, initialised inode of a live
-    // voidport superblock.
-    unsafe { node_of(inode).attr_stale(inode_mount(inode).attr_timeout()) }
-}
-
-/// # Safety
-///
-/// `inode` must be a live, initialised voidport inode.
-pub(crate) unsafe fn refresh_if_stale(inode: *mut bindings::inode, caller: Caller) -> Result {
-    // SAFETY: the caller promises a live, initialised inode.
-    if !unsafe { attr_stale(inode) } {
-        return Ok(());
-    }
-    // SAFETY: the caller promises a live, initialized inode.
-    unsafe { refresh(inode, caller) }
 }
 
 /// # Safety
@@ -522,8 +471,7 @@ pub(crate) unsafe fn refresh(inode: *mut bindings::inode, caller: Caller) -> Res
 }
 
 /// Counts a write of the mount and records on `inode` that the mount applied
-/// it, which makes the presented attributes expire. Returns the count of the
-/// write.
+/// it. Returns the count of the write.
 ///
 /// # Safety
 ///
@@ -563,10 +511,9 @@ pub(crate) unsafe fn write_back_all(inode: *mut bindings::inode) -> Result {
 }
 
 /// Records that the mount applied a write to an inode at the write count
-/// `count`, which makes the presented attributes expire. A writeback applies
-/// its write beside another write to the file, and direct writes to a file
-/// apply their replies at the same time, so the recorded count is the highest
-/// one, whatever order they record in.
+/// `count`. A writeback applies its write beside another write to the file,
+/// and direct writes to a file apply their replies at the same time, so the
+/// recorded count is the highest one, whatever order they record in.
 ///
 /// # Safety
 ///
@@ -581,7 +528,6 @@ unsafe fn record_write(inode: *mut bindings::inode, count: u64) {
             Err(current) => latest = current,
         }
     }
-    node.expire_attr();
 }
 
 /// Reserves the Flush that the wire lock owner `lock_owner` of `caller` owes
@@ -638,18 +584,6 @@ pub(crate) unsafe fn take_flush(
 ) -> Option<KBox<Cleanup>> {
     // SAFETY: the caller promises a live, initialised inode.
     unsafe { node_of(inode) }.flushes.lock().remove(&lock_owner)
-}
-
-/// Ends the lifetime of the attributes an inode presents, after a reply that
-/// changed them on the server without carrying them, so the next use fetches
-/// them from the server.
-///
-/// # Safety
-///
-/// `inode` must be a live, initialised voidport inode.
-pub(crate) unsafe fn expire(inode: *mut bindings::inode) {
-    // SAFETY: the caller promises a live, initialised inode.
-    unsafe { node_of(inode).expire_attr() };
 }
 
 fn timespec(sec: i64, nsec: u32) -> bindings::timespec64 {

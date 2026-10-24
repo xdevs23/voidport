@@ -197,7 +197,7 @@ fn mount_attempts(injection: &FailNth) -> Result {
 
 fn operations(injection: &FailNth) -> Result {
     let state = Arc::new(State::default());
-    let peer = mount_peer(&state, "attr_timeout=0,entry_timeout=0")?;
+    let peer = mount_peer(&state, "")?;
     let lost = counter("connections_lost")?;
     let usable = |_| {
         assert_eq!(fs::read("/vfs-options/b")?, b"old");

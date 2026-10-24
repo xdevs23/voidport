@@ -21,8 +21,6 @@ struct virtqueue;
 struct virtqueue_info;
 struct workqueue_struct;
 
-unsigned int voidport_hz(void);
-unsigned long voidport_max_jiffy_offset(void);
 void voidport_fc_error(struct fs_context *fc, const char *message);
 void voidport_allow_cancel(void);
 bool voidport_current_killable(void);

@@ -58,17 +58,30 @@ impl<S: Connection> Handle for S {
 struct Link<S> {
     connection: u64,
     stream: S,
+    /// Whether a read or a write found the transport of the connection
+    /// ended, by an end of file, a reset or a broken pipe.
+    ended: bool,
+}
+
+impl<S> Link<S> {
+    fn note<T>(&mut self, transfer: std::io::Result<T>) -> std::io::Result<T> {
+        self.ended |= transfer.as_ref().is_err_and(transport_ended);
+        transfer
+    }
 }
 
 impl<S: Read> Read for Link<S> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.stream.read(buffer)
+        let read = self.stream.read(buffer);
+        self.ended |= !buffer.is_empty() && matches!(read, Ok(0));
+        self.note(read)
     }
 }
 
 impl<S: Write> Write for Link<S> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.stream.write(bytes)
+        let written = self.stream.write(bytes);
+        self.note(written)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -803,7 +816,11 @@ impl Session {
         self.state.events.update(|events| {
             events.connections.insert(self.serial, connection);
         });
-        Ok(Some(Link { connection, stream }))
+        Ok(Some(Link {
+            connection,
+            stream,
+            ended: false,
+        }))
     }
 
     fn accepting<S>(&self, id: u64, link: &Link<S>) -> Result<Vec<u8>> {
@@ -1237,10 +1254,8 @@ impl Replying<'_> {
 
 fn serve_link<S: Connection>(session: &Session, mut link: Link<S>, mut flow: Flow) -> Result {
     let state = &*session.state;
-    let mut module_ended = false;
     while let Flow::Next = flow {
         let Some(bytes) = next_request(&mut link)? else {
-            module_ended = true;
             break;
         };
         let frame = Frame::parse(&bytes, &LIMITS)?;
@@ -1257,19 +1272,11 @@ fn serve_link<S: Connection>(session: &Session, mut link: Link<S>, mut flow: Flo
             .deliver(state, session.serial, &frame, reply, &mut link)
         {
             Ok(flow) => flow,
-            // RELEASE is asynchronous. Both normal unmount after the last
-            // close and final release of a detached mount can close the
-            // connection before this reply. The exact handle is retired
-            // above; session teardown owns any remaining references.
-            Err(error)
-                if frame.opcode()? == Opcode::Release
-                    && error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe) =>
-            {
-                module_ended = true;
-                break;
-            }
+            // A request read before the module or this peer ended the
+            // connection finds no one to reply to: a release is asynchronous,
+            // and the unmount, a cut of the session or an outcome or retire
+            // request about the connection can end it first.
+            Err(_) if link.ended => break,
             Err(error) => return Err(error),
         };
     }
@@ -1279,7 +1286,7 @@ fn serve_link<S: Connection>(session: &Session, mut link: Link<S>, mut flow: Flo
         Flow::Next | Flow::End => {}
     }
     state.behaviour.end(state, &mut link)?;
-    if !module_ended {
+    if !link.ended {
         return session.cut();
     }
     state
@@ -1305,6 +1312,15 @@ fn serve_accepted<S: Connection>(
         }
     };
     serve_link(session, link, flow)
+}
+
+fn transport_ended(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+    )
 }
 
 /// Whether `error`, from the write of a reply to a joining hello, found the

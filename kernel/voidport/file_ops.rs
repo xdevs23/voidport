@@ -6,7 +6,7 @@ use kernel::prelude::*;
 use crate::handle::{attach, detach, handle_of, shared_handle, Handle};
 use crate::helpers::{voidport_dir_emit, FatalSignalsOnly, Hold, Locked, NoFsScope};
 use crate::node::{
-    inode_mount, placed_locks, refresh_if_stale, resize, session_and_id, take_flush, write_back_all,
+    inode_mount, placed_locks, refresh, resize, session_and_id, take_flush, write_back_all,
 };
 use crate::ops::{SyncScope, Through};
 use crate::vfs::{length, status};
@@ -65,7 +65,7 @@ unsafe extern "C" fn open_file(inode: *mut bindings::inode, file: *mut bindings:
 unsafe fn open_truncating(inode: *mut bindings::inode, file: *mut bindings::file) -> Result {
     // SAFETY: the promises of the caller hold. The refresh acquires the
     // invalidate lock, so it comes first.
-    unsafe { refresh_if_stale(inode, Caller::current()) }?;
+    unsafe { refresh(inode, Caller::current()) }?;
     // SAFETY: as above.
     let _lock = unsafe { Locked::take(&raw mut (*inode).i_rwsem, Hold::Exclusive) }?;
     // SAFETY: as above.
@@ -114,16 +114,14 @@ unsafe extern "C" fn splice_read(
     }
 }
 
-/// Attributes past their lifetime are refreshed first, so a file the host
-/// changed since the guest last looked drops its cached pages before the
-/// reads that follow this open are read from them.
+/// The attributes are refreshed first, so a file the host changed since the
+/// guest last looked drops its cached pages before the reads that follow this
+/// open are read from them.
 unsafe extern "C" fn open(inode: *mut bindings::inode, file: *mut bindings::file) -> c_int {
     let _scope = NoFsScope::enter();
     // SAFETY: the VFS passes a live, initialised inode of this filesystem and
     // the file being opened.
-    status(unsafe {
-        refresh_if_stale(inode, Caller::current()).and_then(|()| open_handle(inode, file))
-    })
+    status(unsafe { refresh(inode, Caller::current()).and_then(|()| open_handle(inode, file)) })
 }
 
 /// # Safety

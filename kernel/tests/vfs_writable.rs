@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use super::guest::{lasting, raw_mount, require_balanced};
+use super::guest::{raw_mount, require_balanced};
 use super::server::{
     Behaviour, Flow, Handle, Rendezvous, Session, State, Stream, error_reply, send, serve_sessions,
 };
@@ -706,10 +706,7 @@ pub(super) fn mount(peer: &Arc<Peer>, options: &str) -> Result<std::thread::Join
         Ok(())
     });
     std::fs::create_dir_all(MOUNT)?;
-    let options = CString::new(format!(
-        "addr=127.0.0.1,port={port},{},{options}",
-        lasting()
-    ))?;
+    let options = CString::new(format!("addr=127.0.0.1,port={port},{options}"))?;
     let target = CString::new(MOUNT)?;
     if raw_mount(NAMESPACE, &target, &options, 0) != 0 {
         return Err(std::io::Error::last_os_error().into());

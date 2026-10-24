@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
-//! The parsing of mount option seconds and their conversion to kernel ticks,
-//! through the public functions of the options crate.
+//! The parsing of mount option seconds, through the public function of the
+//! options crate.
 
 use core::time::Duration;
-use voidport_kernel_options::{seconds, ticks};
+use voidport_kernel_options::seconds;
 
 #[test]
 fn seconds_domain() {
@@ -27,20 +27,4 @@ fn seconds_domain() {
         assert!(seconds(text).is_err(), "{text}");
     }
     assert!(seconds("18446744073709551616").is_err());
-}
-
-#[test]
-fn checked_kernel_tick_limits() {
-    for hz in [100, 250, 1000] {
-        for max in [(i32::MAX as u64 >> 1) - 1, (i64::MAX as u64 >> 1) - 1] {
-            assert_eq!(ticks(Duration::ZERO, hz, max), 0);
-            assert_eq!(ticks(Duration::from_nanos(1), hz, max), 1);
-            assert_eq!(ticks(Duration::from_secs(1), hz, max), u64::from(hz));
-            assert_eq!(ticks(Duration::from_secs(u64::MAX), hz, max), max);
-        }
-    }
-    assert_eq!(
-        ticks(seconds("4294967.296").unwrap(), 1000, u64::MAX),
-        4_294_967_296
-    );
 }

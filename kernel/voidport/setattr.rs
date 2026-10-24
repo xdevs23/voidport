@@ -46,8 +46,7 @@ unsafe fn change(
     let mut given = attr.ia_valid;
     if given & bindings::ATTR_OPEN != 0 {
         // The open truncated the file on the server and cut its page cache,
-        // which ended the lifetime of its attributes: the server set the
-        // times of the file with the truncation.
+        // and the server set the times of the file with the truncation.
         given &= !(bindings::ATTR_OPEN
             | bindings::ATTR_SIZE
             | bindings::ATTR_FILE

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    SIGUSR1_HANDLED, count_sigusr1, errno, lasting, look_up, mount_peer, raw_mount,
-    unmount_balanced,
+    SIGUSR1_HANDLED, count_sigusr1, errno, look_up, mount_peer, raw_mount, unmount_balanced,
 };
 use super::server::{
     Behaviour, Flow, MADE, Settled, State, Stream, Withhold, busy, join_readers, serve_one,
@@ -231,7 +230,7 @@ fn mount_writable_peer(state: &Arc<State>) -> Result<std::thread::JoinHandle<Res
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     let peer = serve_one(listener, state);
-    let options = CString::new(format!("addr=127.0.0.1,port={port},{}", lasting()))?;
+    let options = CString::new(format!("addr=127.0.0.1,port={port}"))?;
     if raw_mount(c"vfs-options", c"/vfs-options", &options, 0) != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -245,7 +244,7 @@ pub(crate) fn run(case: Case) -> Result {
     let state = Arc::new(State::with(cutting.clone()));
     let peer = match case {
         Case::SignalledMkdir => mount_writable_peer(&state)?,
-        _ => mount_peer(&state, &lasting())?,
+        _ => mount_peer(&state, "")?,
     };
     match case {
         Case::NotStarted => not_started(&cutting, &state)?,

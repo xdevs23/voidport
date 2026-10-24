@@ -9,15 +9,14 @@ use voidport_session::metadata;
 
 use crate::cleanup::Closing;
 use crate::handle::{attach, detach, Handle};
-use crate::helpers::{voidport_d_in_lookup, voidport_jiffies, NoFsScope};
+use crate::helpers::{voidport_d_in_lookup, NoFsScope};
 use crate::inode_kind::SupportedKind;
 use crate::inode_ops::{inode_of, lookup};
-use crate::node::{expire, id_of, inode_mount, kind_of, session_and_id};
+use crate::node::{id_of, inode_mount, kind_of, session_and_id};
 use crate::ops::namespace::rename_flags;
 use crate::ops::Entry;
 use crate::session::Session;
-use crate::splice::stamp_retained;
-use crate::vfs::{dentry_bytes, dentry_set_time, file_opened, set_created, status};
+use crate::vfs::{dentry_bytes, file_opened, set_created, status};
 use crate::wire::Caller;
 
 /// A directory whose entries the current task changes, under the reclaim
@@ -65,8 +64,6 @@ impl Directory {
         entry: &Entry,
         kind: SupportedKind,
     ) -> Result<*mut bindings::dentry> {
-        // SAFETY: the directory is live.
-        unsafe { expire(self.inode) };
         if SupportedKind::of_mode(entry.attr.mode.get()) != Some(kind) {
             self.session.forget(self.caller, entry.node_id.get(), 1);
             return Err(EIO);
@@ -76,11 +73,7 @@ impl Directory {
         unsafe {
             let inode = inode_of(self.inode, entry, self.sent_at, self.caller)?;
             bindings::d_drop(dentry);
-            let spliced = from_err_ptr(bindings::d_splice_alias(inode, dentry));
-            stamp_retained(dentry, spliced, |retained| {
-                dentry_set_time(retained, voidport_jiffies())
-            });
-            spliced
+            from_err_ptr(bindings::d_splice_alias(inode, dentry))
         }
     }
 
@@ -299,10 +292,7 @@ pub(crate) unsafe extern "C" fn link(
             .link(dir.caller, dir.node_id, target, name)
             // SAFETY: as above. The reply shows the new count of names when it
             // describes the same node, and the server shows it otherwise.
-            .and_then(|entry| unsafe {
-                expire(inode);
-                dir.instantiate_name(new, &entry, kind)
-            }),
+            .and_then(|entry| unsafe { dir.instantiate_name(new, &entry, kind) }),
     )
 }
 
@@ -336,10 +326,8 @@ unsafe fn remove(
     let (dir, name) = unsafe { (Directory::new(dir), dentry_bytes(dentry)) };
     // SAFETY: as above.
     status(
-        request(dir.session, dir.caller, dir.node_id, name).map(|()| unsafe {
-            expire(dir.inode);
-            unlinked((*dentry).d_inode);
-        }),
+        request(dir.session, dir.caller, dir.node_id, name)
+            .map(|()| unsafe { unlinked((*dentry).d_inode) }),
     )
 }
 
@@ -368,23 +356,15 @@ pub(crate) unsafe extern "C" fn rename(
     // SAFETY: as above. The dentry `old` is positive, and so is `new` when it
     // has an inode, which an exchange swaps and any other rename replaces.
     status(renamed.map(|()| unsafe {
-        expire(old_dir);
-        expire(new_dir);
-        expire((*old).d_inode);
         let replaced = (*new).d_inode;
-        if replaced.is_null() {
-            return;
-        }
-        if flags & bindings::RENAME_EXCHANGE != 0 {
-            expire(replaced);
-        } else {
+        if !replaced.is_null() && flags & bindings::RENAME_EXCHANGE == 0 {
             unlinked(replaced);
         }
     }))
 }
 
-/// Counts one name fewer for an inode whose name a reply removed, and ends
-/// the lifetime of its attributes. A directory has no name left.
+/// Counts one name fewer for an inode whose name a reply removed. A directory
+/// has no name left.
 ///
 /// # Safety
 ///
@@ -398,6 +378,5 @@ unsafe fn unlinked(inode: *mut bindings::inode) {
         } else if (*inode).__bindgen_anon_1.i_nlink > 0 {
             bindings::drop_nlink(inode);
         }
-        expire(inode);
     }
 }

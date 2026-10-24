@@ -5,8 +5,6 @@ use core::ffi::CStr;
 use core::fmt;
 use core::time::Duration;
 
-pub const DEFAULT_CACHE_LIFETIME: Duration = Duration::from_secs(1);
-
 pub const DEFAULT_RECONNECT_STALL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,8 +18,6 @@ pub enum MountOption {
     Port,
     Unix,
     Path,
-    AttrTimeout,
-    EntryTimeout,
     ReconnectStall,
     /// Shows no setuid or setgid bits, and rejects a chmod that sets one.
     NoPrivilegedBits,
@@ -32,15 +28,13 @@ pub enum MountOption {
 }
 
 impl MountOption {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 10] = [
         Self::Source,
         Self::Namespace,
         Self::Addr,
         Self::Port,
         Self::Unix,
         Self::Path,
-        Self::AttrTimeout,
-        Self::EntryTimeout,
         Self::ReconnectStall,
         Self::NoPrivilegedBits,
         Self::DirectIo,
@@ -56,8 +50,6 @@ impl MountOption {
             Self::Port => c"port",
             Self::Unix => c"unix",
             Self::Path => c"path",
-            Self::AttrTimeout => c"attr_timeout",
-            Self::EntryTimeout => c"entry_timeout",
             Self::ReconnectStall => c"reconnect_stall",
             Self::NoPrivilegedBits => c"no_privileged_bits",
             Self::DirectIo => c"direct_io",
@@ -77,12 +69,7 @@ impl MountOption {
         match self {
             Self::Source | Self::Namespace | Self::Path => ValueKind::Bytes,
             Self::Port => ValueKind::U32,
-            Self::Addr
-            | Self::Unix
-            | Self::AttrTimeout
-            | Self::EntryTimeout
-            | Self::ReconnectStall
-            | Self::Tag => ValueKind::String,
+            Self::Addr | Self::Unix | Self::ReconnectStall | Self::Tag => ValueKind::String,
             Self::NoPrivilegedBits | Self::DirectIo => ValueKind::Flag,
         }
     }

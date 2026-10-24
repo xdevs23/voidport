@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    UNIX_SOCKET, counter, lasting, look_up, require_mount, require_zero, task_named, tasks_named,
+    UNIX_SOCKET, counter, look_up, require_mount, require_zero, task_named, tasks_named,
     unix_options, unmount_balanced,
 };
 use super::server::{Behaviour, State, spawn_vfs_peer, wire_node};
@@ -22,17 +22,6 @@ fn flap_node(serial: u64) -> u64 {
     100 + serial
 }
 
-/// Mount options for the unix socket, with a stall window that never ends and
-/// entries and attributes that never expire, so a request reaches the peer
-/// only when its name is new to the mount.
-fn lasting_options() -> Result<String> {
-    Ok(format!(
-        "{},{}",
-        unix_options(UNIX_SOCKET)?.to_str()?,
-        lasting()
-    ))
-}
-
 pub(crate) fn flaps() -> Result {
     fs::create_dir_all("/vfs-options")?;
     load_module()?;
@@ -41,7 +30,7 @@ pub(crate) fn flaps() -> Result {
     let supervision = Supervision::new();
     let (peer, connections) =
         spawn_vfs_peer(unix_listener(UNIX_SOCKET)?, &state, last, &supervision);
-    require_mount(&lasting_options()?);
+    require_mount(unix_options(UNIX_SOCKET)?.to_str()?);
     let mut files = Vec::new();
     for serial in 1..=last {
         let node = flap_node(serial);
@@ -53,21 +42,26 @@ pub(crate) fn flaps() -> Result {
             assert_eq!(status, 0, "the lookup of {name} failed");
             assert_eq!(state.lookups(serial, &name), 1, "{name}");
         }
+        // The open looks the name up a third time and gives that lookup back
+        // in a forget sent after the open. The cut waits for the forget, so
+        // a cut session ends the two lookups of the node and the handle.
         files.push(File::open(format!("/vfs-options/n{node}"))?);
         if serial < last {
+            state.wait_forgotten(serial, &[(node, 1)])?;
             connections.recv()?.cut()?;
         }
     }
-    assert_eq!(
-        counter("connections_live")?,
-        1,
+    // A connection that joins the last session counts on the peer before it
+    // counts in the module.
+    assert!(
+        counter("connections_live")? <= state.connections(last),
         "a connection the peer cut outlived the reconnect"
     );
     assert_eq!(counter("cleanup_teardown")?, 3 * FLAPS);
     drop(files);
     state.wait(last, |events| events.released == 1)?;
     fs::write("/proc/sys/vm/drop_caches", "3")?;
-    state.wait_forgotten(last, &[(flap_node(last), 2)])?;
+    state.wait_forgotten(last, &[(flap_node(last), 3)])?;
     assert_eq!(
         counter("cleanup_teardown")?,
         3 * FLAPS,
@@ -76,7 +70,7 @@ pub(crate) fn flaps() -> Result {
     unmount_balanced(peer)?;
     assert_eq!(state.released(), 1);
     require_zero(&["connections_live"])?;
-    assert_eq!(counter("nodes_admitted")?, 2 * last);
+    assert_eq!(counter("nodes_admitted")?, 3 * last);
     assert_eq!(counter("handles_opened")?, last);
     assert_eq!(counter("nodes_forgotten")?, counter("nodes_admitted")?);
     // Every reference of a cut session ended with that session. The handle of
@@ -110,7 +104,7 @@ pub(crate) fn shared_node() -> Result {
     let state = Arc::new(State::with(Arc::new(SharedNode)));
     let supervision = Supervision::new();
     let (peer, connections) = spawn_vfs_peer(unix_listener(UNIX_SOCKET)?, &state, 2, &supervision);
-    require_mount(&lasting_options()?);
+    require_mount(unix_options(UNIX_SOCKET)?.to_str()?);
     for (serial, names) in [(1, ["n42", "n042"]), (2, ["n0042", "n00042"])] {
         for name in names {
             let path = CString::new(format!("/vfs-options/{name}"))?;
@@ -169,7 +163,7 @@ pub(crate) fn connection_threads() -> Result {
     let state = Arc::new(State::default());
     let supervision = Supervision::new();
     let (peer, connections) = spawn_vfs_peer(unix_listener(UNIX_SOCKET)?, &state, 2, &supervision);
-    require_mount(&lasting_options()?);
+    require_mount(unix_options(UNIX_SOCKET)?.to_str()?);
     let first = task_named(CONNECTION_TASK)?;
     let first_exit = exit_of(first)?;
     connections.recv()?.cut()?;
@@ -223,7 +217,7 @@ pub(crate) fn cleanup_send_failure(cleanup: Cleanup) -> Result {
     let state = Arc::new(State::default());
     let supervision = Supervision::new();
     let (peer, connections) = spawn_vfs_peer(unix_listener(UNIX_SOCKET)?, &state, 2, &supervision);
-    require_mount(&lasting_options()?);
+    require_mount(unix_options(UNIX_SOCKET)?.to_str()?);
     let file = match cleanup {
         Cleanup::Forget => {
             fs::metadata("/vfs-options/a")?;

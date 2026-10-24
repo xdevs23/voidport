@@ -138,8 +138,8 @@ $ grep voidport /etc/fstab
 voidport://build-host:9000/@project/src /mnt/src voidport _netdev 0 0
 ```
 
-The generic mount options work, and the module takes `attr_timeout`,
-`entry_timeout`, `reconnect_stall`, `no_privileged_bits` and `direct_io`.
+The generic mount options work, and the module takes `reconnect_stall`,
+`no_privileged_bits` and `direct_io`.
 Busybox mount does not pass the generic options, such as `ro`, to the helper.
 
 A virtual machine can also connect to the server through a virtio device.

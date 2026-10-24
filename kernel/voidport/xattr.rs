@@ -6,7 +6,7 @@ use kernel::bindings;
 use kernel::prelude::*;
 
 use crate::helpers::{voidport_posix_acl_to_xattr, voidport_posix_acl_xattr_name, NoFsScope};
-use crate::node::{expire, session_and_id};
+use crate::node::session_and_id;
 use crate::ops::xattr::Xattr;
 use crate::vfs::{length, posix_acl_from_xattr, status, xattr_handler};
 use crate::vtable::Table;
@@ -145,9 +145,6 @@ pub(crate) unsafe extern "C" fn set_acl(
     }
 }
 
-/// A change makes the attributes of the inode expire, since the server changed
-/// its change time.
-///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
@@ -164,8 +161,7 @@ unsafe fn change(
         Some(value) => session.setxattr(caller, node_id, name, value, flags),
         None => session.removexattr(caller, node_id, name),
     };
-    // SAFETY: as above.
-    status(changed.map(|()| unsafe { expire(inode) }))
+    status(changed)
 }
 
 /// Copies a reply into the buffer of the caller and returns how many bytes it

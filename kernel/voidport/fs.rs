@@ -8,7 +8,7 @@ use kernel::bindings;
 use kernel::prelude::*;
 
 use crate::handshake::Server;
-use crate::helpers::{self, voidport_fc_error};
+use crate::helpers::voidport_fc_error;
 use crate::mount::{Mount, Options};
 use crate::session::Session;
 use crate::socket::{Address, Endpoint, Network, UnixPath};
@@ -17,9 +17,7 @@ use crate::vfs::{
     sb_readonly, Parameter, Parameters,
 };
 use crate::virtio::Tag;
-use voidport_session::options::{
-    MountOption, ValueKind, DEFAULT_CACHE_LIFETIME, DEFAULT_RECONNECT_STALL,
-};
+use voidport_session::options::{MountOption, ValueKind, DEFAULT_RECONNECT_STALL};
 
 /// The parser returns a negative errno in place of a number when it fails.
 fn parsed_option(parsed: c_int) -> Result<MountOption> {
@@ -48,8 +46,6 @@ static PARAMETERS: Parameters<{ MountOption::ALL.len() }> = Parameters::new([
     parameter(MountOption::Port),
     parameter(MountOption::Unix),
     parameter(MountOption::Path),
-    parameter(MountOption::AttrTimeout),
-    parameter(MountOption::EntryTimeout),
     parameter(MountOption::ReconnectStall),
     parameter(MountOption::NoPrivilegedBits),
     parameter(MountOption::DirectIo),
@@ -117,8 +113,6 @@ pub(crate) struct Context {
     server: Option<ServerOption>,
     path: Option<KVec<u8>>,
     namespace: Option<KVec<u8>>,
-    attr: Option<Duration>,
-    entry: Option<Duration>,
     stall: Option<Duration>,
     mask_privileged: bool,
     direct_io: bool,
@@ -134,8 +128,6 @@ impl Context {
             server: None,
             path: None,
             namespace: None,
-            attr: None,
-            entry: None,
             stall: None,
             mask_privileged: false,
             direct_io: false,
@@ -345,8 +337,6 @@ pub(crate) unsafe extern "C" fn voidport_rs_parse_param(
             unsafe { crate::vfs::fc_take_source(fc, param) };
             0
         }
-        MountOption::AttrTimeout => set_seconds(fc, &mut context.attr, text()),
-        MountOption::EntryTimeout => set_seconds(fc, &mut context.entry, text()),
         MountOption::ReconnectStall => set_seconds(fc, &mut context.stall, text()),
         MountOption::NoPrivilegedBits => {
             context.mask_privileged = true;
@@ -402,8 +392,6 @@ pub(crate) unsafe extern "C" fn voidport_rs_get_tree(fc: *mut bindings::fs_conte
 
     let options = Options {
         server,
-        attr_timeout: duration_to_jiffies(context.attr.unwrap_or(DEFAULT_CACHE_LIFETIME)),
-        entry_timeout: duration_to_jiffies(context.entry.unwrap_or(DEFAULT_CACHE_LIFETIME)),
         stall: context.stall.unwrap_or(DEFAULT_RECONNECT_STALL),
         mask_privileged: context.mask_privileged,
         direct_io: context.direct_io,
@@ -471,12 +459,6 @@ pub(crate) unsafe extern "C" fn voidport_rs_reconfigure(fc: *mut bindings::fs_co
             .path
             .as_deref()
             .is_some_and(|path| path != mount.session.path())
-        || context
-            .attr
-            .is_some_and(|attr| duration_to_jiffies(attr) != options.attr_timeout)
-        || context
-            .entry
-            .is_some_and(|entry| duration_to_jiffies(entry) != options.entry_timeout)
         || context.stall.is_some_and(|stall| stall != options.stall)
         || (context.mask_privileged && !options.mask_privileged)
         || (context.direct_io && !options.direct_io);
@@ -493,12 +475,6 @@ pub(crate) unsafe extern "C" fn voidport_rs_reconfigure(fc: *mut bindings::fs_co
         }
     }
     0
-}
-
-fn duration_to_jiffies(duration: Duration) -> c_ulong {
-    // SAFETY: both helpers return compile-time kernel constants.
-    let (hz, max) = unsafe { (helpers::voidport_hz(), helpers::voidport_max_jiffy_offset()) };
-    voidport_kernel_options::ticks(duration, hz, max as u64) as c_ulong
 }
 
 /// The path inside the namespace that `given` sets, as the handshake sends

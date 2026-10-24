@@ -81,19 +81,13 @@ pub(super) fn list_past_dots(directory: &str, start: libc::off_t) -> std::io::Re
 
 const STATS: &str = "/sys/kernel/debug/voidport";
 
-/// The longest lifetime, in seconds, that the mount options accept for cached
-/// entries, cached attributes and stall windows. The module saturates it at
-/// the longest span that the kernel's tick clock can compare, so nothing
-/// cached with it expires while a guest runs, and a stall window with it never
-/// ends. The guest script mounts with the same value.
+/// The longest stall window, in seconds, that the mount options accept. A stall
+/// window with it never ends while a guest runs. The guest script mounts with
+/// the same value.
 pub(super) const FOREVER: u64 = match u64::from_str_radix(env!("VOIDPORT_FOREVER"), 10) {
     Ok(forever) => forever,
     Err(_) => panic!("VOIDPORT_FOREVER is not a number"),
 };
-
-pub(super) fn lasting() -> String {
-    format!("attr_timeout={FOREVER},entry_timeout={FOREVER}")
-}
 
 pub(super) fn endless_stall() -> String {
     format!("reconnect_stall={FOREVER}")
@@ -337,7 +331,7 @@ pub(super) fn withholding_mount()
 -> Result<(Arc<Withhold>, Arc<State>, std::thread::JoinHandle<Result>)> {
     let withhold = Arc::new(Withhold::default());
     let state = Arc::new(State::with(withhold.clone()));
-    let peer = mount_peer(&state, &lasting())?;
+    let peer = mount_peer(&state, "")?;
     Ok((withhold, state, peer))
 }
 

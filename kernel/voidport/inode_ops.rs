@@ -5,12 +5,10 @@ use kernel::prelude::c_char;
 use kernel::bindings;
 use kernel::prelude::*;
 
-use crate::helpers::voidport_jiffies;
 use crate::namespace;
-use crate::node::{iget, inode_mount, refresh_if_stale, session_and_id, session_of};
+use crate::node::{iget, inode_mount, refresh, session_and_id, session_of};
 use crate::ops::Entry;
-use crate::splice::stamp_retained;
-use crate::vfs::{dentry_bytes, dentry_set_time};
+use crate::vfs::dentry_bytes;
 use crate::vtable::Table;
 use crate::wire::Caller;
 use crate::xattr;
@@ -79,19 +77,10 @@ pub(crate) unsafe extern "C" fn lookup(
     // SAFETY: the VFS passes a live directory inode and a dentry to fill.
     let result = unsafe { resolve(dir, dentry) };
     match result {
-        Ok(inode) => {
-            // SAFETY: `inode` is a referenced inode for the resolved name (or
-            // null for a negative result); `d_splice_alias` consumes the
-            // reference and attaches the dentry.
-            let spliced = unsafe { bindings::d_splice_alias(inode, dentry) };
-            let outcome = kernel::error::from_err_ptr(spliced);
-            // SAFETY: the returned value has d_splice_alias's reference and
-            // error-pointer semantics. Stamping does not consume references.
-            stamp_retained(dentry, outcome, |retained| unsafe {
-                dentry_set_time(retained, voidport_jiffies());
-            });
-            spliced
-        }
+        // SAFETY: `inode` is a referenced inode for the resolved name (or null
+        // for a negative result); `d_splice_alias` consumes the reference and
+        // attaches the dentry.
+        Ok(inode) => unsafe { bindings::d_splice_alias(inode, dentry) },
         Err(error) => Error::from_errno(error.to_errno()).to_ptr(),
     }
 }
@@ -144,26 +133,22 @@ pub(crate) unsafe fn inode_of(
     )
 }
 
-/// The lock-free walk cannot ask the server, so a stale inode there is
-/// answered `ECHILD` and the walk comes back in a context that can sleep.
+/// The lock-free walk cannot ask the server, so it fails with `ECHILD` and
+/// the walk comes back in a context that can sleep.
 unsafe extern "C" fn permission(
     idmap: *mut bindings::mnt_idmap,
     inode: *mut bindings::inode,
     mask: c_int,
 ) -> c_int {
-    let may_not_block = mask & bindings::MAY_NOT_BLOCK as c_int != 0;
-    // SAFETY: the VFS passes a live, initialised inode of this filesystem.
-    let stale = unsafe { crate::node::attr_stale(inode) };
-    if stale {
-        if may_not_block {
-            return ECHILD.to_errno();
-        }
-        // SAFETY: as above, and this context may sleep.
-        if let Err(error) = unsafe { crate::node::refresh(inode, Caller::current()) } {
-            return error.to_errno();
-        }
+    if mask & bindings::MAY_NOT_BLOCK as c_int != 0 {
+        return ECHILD.to_errno();
     }
-    // SAFETY: the kernel's own check over the fields the refresh kept current.
+    // SAFETY: the VFS passes a live, initialised inode of this filesystem, and
+    // this context may sleep.
+    if let Err(error) = unsafe { refresh(inode, Caller::current()) } {
+        return error.to_errno();
+    }
+    // SAFETY: the kernel's own check over the fields the refresh made current.
     unsafe { bindings::generic_permission(idmap, inode, mask) }
 }
 
@@ -218,8 +203,8 @@ unsafe extern "C" fn free_link(arg: *mut c_void) {
     drop(unsafe { KBox::from_raw(arg.cast::<Link>()) });
 }
 
-/// Attributes past their lifetime come from the server, where a changed size
-/// or mtime drops the cached data.
+/// The attributes come from the server, where a changed size or mtime drops
+/// the cached data.
 unsafe extern "C" fn getattr(
     idmap: *mut bindings::mnt_idmap,
     path: *const bindings::path,
@@ -229,18 +214,11 @@ unsafe extern "C" fn getattr(
 ) -> c_int {
     // SAFETY: the VFS passes a live path whose dentry names a live inode.
     let inode = unsafe { (*(*path).dentry).d_inode };
-    // SAFETY: `inode` is a live, initialised inode of this filesystem.
-    let result = unsafe {
-        if flags & bindings::AT_STATX_DONT_SYNC != 0 {
-            Ok(())
-        } else if flags & bindings::AT_STATX_FORCE_SYNC != 0 {
-            crate::node::refresh(inode, Caller::current())
-        } else {
-            refresh_if_stale(inode, Caller::current())
+    if flags & bindings::AT_STATX_DONT_SYNC == 0 {
+        // SAFETY: `inode` is a live, initialised inode of this filesystem.
+        if let Err(error) = unsafe { refresh(inode, Caller::current()) } {
+            return error.to_errno();
         }
-    };
-    if let Err(error) = result {
-        return error.to_errno();
     }
     // SAFETY: `inode` is live and its attributes are current; fill the stat.
     unsafe { bindings::generic_fillattr(idmap, request_mask, inode, stat) };

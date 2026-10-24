@@ -31,8 +31,10 @@ pub(crate) fn parallel() -> Result {
     withhold.set(&[Opcode::Read, Opcode::Lookup]);
     let lookups = start_lookups(100);
     withhold.wait(Opcode::Lookup, LOOKUPS)?;
-    let connections = LOOKUPS as u64 + 1;
-    assert_eq!(state.connections(1), connections, "the first run");
+    // The walk of each lookup asks for the attributes of the directory first,
+    // and a thread that finds every connection busy with them dials one more.
+    let connections = state.connections(1);
+    assert!(connections > LOOKUPS as u64, "the first run");
     assert_eq!(counter("connections_live")?, connections);
     withhold.flush()?;
     join_readers(readers)?;

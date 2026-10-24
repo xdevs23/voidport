@@ -15,9 +15,6 @@
 /* Bindgen cannot evaluate the typed or cast expressions in these macros. */
 #ifdef __BINDGEN__
 static const unsigned int VOIDPORT_LOOKUP_RCU = LOOKUP_RCU;
-static const unsigned int VOIDPORT_LOOKUP_EXCL = LOOKUP_EXCL;
-static const unsigned int VOIDPORT_LOOKUP_REVAL = LOOKUP_REVAL;
-static const unsigned int VOIDPORT_LOOKUP_RENAME_TARGET = LOOKUP_RENAME_TARGET;
 static const unsigned int VOIDPORT_SB_RDONLY = SB_RDONLY;
 static const unsigned int VOIDPORT_SB_POSIXACL = SB_POSIXACL;
 static const unsigned int VOIDPORT_FMODE_OPENED = FMODE_OPENED;

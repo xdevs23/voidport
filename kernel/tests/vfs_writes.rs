@@ -186,10 +186,10 @@ pub(crate) fn direct() -> Result {
     }
     assert_eq!(reads(&peer.take()), [(0, DIRECT); 2]);
 
-    // The writes ended the lifetime of the attributes of the file, and their
-    // refresh drops the cached pages, since the modification time changed. The
-    // refresh happens here, so that the read after the splice finds the pages
-    // that a splice through the page cache would leave.
+    // The writes changed the modification time, so the refresh of the
+    // attributes drops the cached pages. It happens here, so that the read
+    // after the splice finds the pages that a splice through the page cache
+    // would leave.
     file.metadata()?;
     assert!(sent(&file, size)? == expected, "the splice copied other bytes");
     peer.take();

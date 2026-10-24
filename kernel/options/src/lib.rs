@@ -39,10 +39,3 @@ pub fn seconds(text: &str) -> Result<Duration, Error> {
         .checked_add(Duration::from_nanos(nanos as u64 + u64::from(round)))
         .ok_or(Error::Overflow)
 }
-
-/// Round up to kernel ticks, saturating only at its safe jiffies-span limit.
-pub fn ticks(duration: Duration, hz: u32, max: u64) -> u64 {
-    let scaled = duration.as_nanos() * u128::from(hz);
-    let ticks = scaled.div_ceil(1_000_000_000);
-    ticks.min(u128::from(max)) as u64
-}

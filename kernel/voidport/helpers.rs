@@ -15,8 +15,6 @@ use crate::vfs::RecordLock;
 #[allow(improper_ctypes)]
 unsafe extern "C" {
     pub(crate) fn voidport_fc_error(fc: *mut bindings::fs_context, message: *const c_char);
-    pub(crate) fn voidport_hz() -> c_uint;
-    pub(crate) fn voidport_max_jiffy_offset() -> c_ulong;
     pub(crate) fn voidport_readahead_folio(
         rac: *mut bindings::readahead_control,
     ) -> *mut bindings::folio;
@@ -80,16 +78,6 @@ unsafe extern "C" {
     pub(crate) fn voidport_fatal_signal_pending() -> bool;
     pub(crate) fn voidport_ratelimited(class: c_uint) -> bool;
     fn voidport_block_signals(saved: *mut bindings::sigset_t);
-}
-
-/// Read the kernel clock with the volatile access its C declaration requires.
-///
-/// # Safety
-/// The kernel clock must be initialized, as it is for all module callbacks.
-pub(crate) unsafe fn voidport_jiffies() -> c_ulong {
-    // SAFETY: jiffies is an aligned, kernel-lifetime unsigned long. Volatile
-    // access preserves the kernel clock's observable load.
-    unsafe { core::ptr::read_volatile(&raw const bindings::jiffies) }
 }
 
 /// Blocks every signal but SIGKILL for the current task until it is dropped,

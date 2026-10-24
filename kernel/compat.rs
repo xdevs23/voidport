@@ -29,29 +29,6 @@ pub fn decrement(counter: &kernel::sync::atomic::Atomic<u64>) {
     counter.fetch_add(u64::MAX, kernel::sync::atomic::Relaxed);
 }
 
-// Longterm's atomic API has no boolean type. One and zero in an unsigned
-// integer keep the same flag on both kernel APIs.
-/// A boolean read and written atomically with relaxed ordering.
-pub struct Flag(kernel::sync::atomic::Atomic<u32>);
-
-impl Flag {
-    /// A flag set to `value`.
-    pub fn new(value: bool) -> Self {
-        Self(kernel::sync::atomic::Atomic::new(u32::from(value)))
-    }
-
-    /// Whether the flag is set.
-    pub fn load(&self) -> bool {
-        self.0.load(kernel::sync::atomic::Relaxed) != 0
-    }
-
-    /// Sets the flag to `value`.
-    pub fn store(&self, value: bool) {
-        self.0
-            .store(u32::from(value), kernel::sync::atomic::Relaxed);
-    }
-}
-
 /// Remove the smallest entry using the available mutable cursor API.
 pub fn pop_first<K: Ord, V>(
     tree: &mut kernel::rbtree::RBTree<K, V>,

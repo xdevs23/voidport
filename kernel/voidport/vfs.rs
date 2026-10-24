@@ -416,13 +416,6 @@ pub(crate) unsafe fn statfs_fill(st: *mut bindings::kstatfs, statfs: Statfs) {
 pub(crate) fn lookup_rcu(flags: c_uint) -> bool {
     flags & generated::VOIDPORT_LOOKUP_RCU != 0
 }
-pub(crate) fn lookup_distrusts_cache(flags: c_uint) -> bool {
-    flags
-        & (generated::VOIDPORT_LOOKUP_EXCL
-            | generated::VOIDPORT_LOOKUP_REVAL
-            | generated::VOIDPORT_LOOKUP_RENAME_TARGET)
-        != 0
-}
 
 pub(crate) fn status(result: Result) -> c_int {
     match result {
@@ -448,16 +441,4 @@ pub(crate) unsafe fn qstr_bytes<'a>(name: *const bindings::qstr) -> &'a [u8] {
         let len = (*name).__bindgen_anon_1.__bindgen_anon_1.len;
         core::slice::from_raw_parts((*name).name, len as usize)
     }
-}
-/// # Safety
-/// The caller holds the dentry's revalidation lifetime and serializes updates.
-pub(crate) unsafe fn dentry_set_time(dentry: *mut bindings::dentry, time: c_ulong) {
-    // SAFETY: the field is this filesystem's cached resolution epoch.
-    unsafe { (*dentry).d_time = time };
-}
-/// # Safety
-/// The dentry is live for revalidation.
-pub(crate) unsafe fn dentry_time(dentry: *const bindings::dentry) -> c_ulong {
-    // SAFETY: this filesystem stores d_time in the union member.
-    unsafe { (*dentry).d_time }
 }

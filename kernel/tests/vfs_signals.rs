@@ -151,8 +151,8 @@ pub(crate) fn run(case: Case) -> Result {
     let supervision = Supervision::new();
     match case {
         Case::Queued => {
-            // The lookup of `a` is cached, so the open is the only request.
-            fs::metadata("/vfs-options/a")?;
+            // The signal is pending when the open enters the kernel, so the
+            // first request of its walk ends before it is sent.
             let child = fork_child(|| {
                 signalled_open(Outcome::Interrupted, || {
                     trace(libc::PTRACE_TRACEME, 0, 0, 0).is_ok()

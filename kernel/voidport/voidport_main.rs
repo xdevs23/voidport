@@ -33,7 +33,6 @@ mod pool;
 mod session;
 mod setattr;
 mod settle;
-mod splice;
 mod stats;
 mod superblock;
 mod vfs;

@@ -23,8 +23,8 @@ fn getdents(file: &File, bytes: &mut [u8]) -> io::Result<usize> {
 
 pub fn run() -> io::Result<()> {
     let file = File::open("/mnt/tree/note.txt")?;
-    // Attribute replies do not need a payload allocation. With zero attribute
-    // lifetime this is an unrelated wire call, not a cached answer.
+    // Attribute replies do not need a payload allocation, and every stat
+    // sends a request.
     assert!(file.metadata()?.len() > 0);
     let directory = File::open("/mnt/tree")?;
     let mut bytes = [0u8; 64];

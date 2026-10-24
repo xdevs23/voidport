@@ -10,8 +10,8 @@
 ///
 /// The kernel does not export this compiler helper, and the decimal conversion
 /// of the fixed-point parser needs 128-bit division even when the resulting
-/// seconds and jiffies fit in 64 bits. `no_mangle` resolves the
-/// compiler-generated references inside this module.
+/// seconds fit in 64 bits. `no_mangle` resolves the compiler-generated
+/// references inside this module.
 #[no_mangle]
 pub(crate) extern "C" fn __udivti3(numerator: u128, denominator: u128) -> u128 {
     crate::division::divide(numerator, denominator)

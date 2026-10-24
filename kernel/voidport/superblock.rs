@@ -4,15 +4,11 @@ use kernel::bindings;
 use kernel::error::to_result;
 use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
-use voidport_session::time::{lifetime_ended, Tick, TickSpan};
 
-use crate::helpers::{max_lfs_filesize, voidport_jiffies};
+use crate::helpers::max_lfs_filesize;
 use crate::mount::Mount;
 use crate::node::{apply_attr, evict as evict_node, iget, mount_of, session_of, ROOT_NODE_ID};
-use crate::vfs::{
-    dentry_set_time, dentry_time, lookup_distrusts_cache, lookup_rcu, qstr_bytes, statfs_fill,
-    Statfs,
-};
+use crate::vfs::{lookup_rcu, qstr_bytes, statfs_fill, Statfs};
 use crate::vtable::Table;
 use crate::wire::Caller;
 
@@ -198,22 +194,6 @@ unsafe extern "C" fn d_revalidate(
     let (mount, parent) = unsafe { (mount_of((*dir).i_sb), crate::node::id_of(dir)) };
     let session = &mount.session;
 
-    // Positive and negative entries share the configured lifetime unless the
-    // walk explicitly distrusts the cache.
-    // SAFETY: `dentry` is live; its time is the epoch it was resolved in.
-    // The kernel's tick counter is initialized for every module callback.
-    let fresh = unsafe {
-        !lookup_distrusts_cache(flags)
-            && !lifetime_ended(
-                Tick::new(dentry_time(dentry)),
-                TickSpan::new(mount.entry_timeout()),
-                Tick::new(voidport_jiffies()),
-            )
-    };
-    if fresh {
-        return 1;
-    }
-
     // SAFETY: `name` is the live qstr the walk is resolving, stable for the
     // call.
     let bytes = unsafe { qstr_bytes(name) };
@@ -224,7 +204,7 @@ unsafe extern "C" fn d_revalidate(
             // The revalidation counted a lookup on the server, and it admits no
             // inode, so it owes a compensating forget either way.
             session.forget(caller, entry.node_id.get(), 1);
-            // SAFETY: `dentry` is live.
+            // SAFETY: `dentry` is live, and has the inode.
             unsafe {
                 if !inode.is_null()
                     && crate::node::matches_entry(inode, entry.node_id.get(), entry.generation)
@@ -232,7 +212,6 @@ unsafe extern "C" fn d_revalidate(
                     if let Err(error) = apply_attr(inode, &entry.attr, sent_at) {
                         return error.to_errno();
                     }
-                    dentry_set_time(dentry, voidport_jiffies());
                     1
                 } else {
                     // The name now names another inode, or a negative entry
@@ -244,8 +223,6 @@ unsafe extern "C" fn d_revalidate(
         Err(error) if error == ENOENT => {
             if inode.is_null() {
                 // Still absent: the negative entry is valid.
-                // SAFETY: `dentry` is live.
-                unsafe { dentry_set_time(dentry, voidport_jiffies()) };
                 1
             } else {
                 // Was positive, now gone: invalid.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use crate::{LIMITS, Result, hello_reply, load_module, read_frame, unload_module};
-use guest::{FOREVER, create, errno, fs_context, logged, mount_peer, require_zero, set_string};
+use guest::{create, errno, fs_context, logged, mount_peer, require_zero, set_string};
 use server::{Behaviour, Flow, Rendezvous, State, Stream, send};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
@@ -349,11 +349,13 @@ pub(super) fn retry() -> Result {
 }
 
 /// A name the peer changes after its first lookup: from absent to present,
-/// to another node, or to the same node in another generation. The mount
-/// caches entries for zero seconds, so the next walk asks the peer again,
-/// finds the entry stale, and looks the name up once more.
+/// to another node, or to the same node in another generation. The next walk
+/// asks the peer again, finds the entry stale, and looks the name up once
+/// more.
 fn retry_case(name: &str) -> Result {
-    let (state, peer) = mount_entry_lifetime(0)?;
+    load_module()?;
+    let state = Arc::new(State::default());
+    let peer = mount_peer(&state, "")?;
     let path = format!("/vfs-options/{name}");
     let old = if name == "retry-absent" {
         let initial = fs::metadata(&path);
@@ -361,8 +363,9 @@ fn retry_case(name: &str) -> Result {
         None
     } else {
         let old = File::open(&path)?;
-        assert!(old.metadata()?.is_file());
-        Some(old)
+        let metadata = old.metadata()?;
+        assert!(metadata.is_file());
+        Some((old, metadata.ino()))
     };
     assert_eq!(state.lookups(1, name), 1);
     state.version.store(1, Ordering::SeqCst);
@@ -375,58 +378,30 @@ fn retry_case(name: &str) -> Result {
             "retry did not resolve the replacement directory"
         );
     }
-    if name == "retry-generation" {
-        assert_eq!(resolved.ino(), old.as_ref().unwrap().metadata()?.ino());
-    }
-    if let Some(old) = old {
-        assert!(old.metadata()?.is_file(), "held inode changed identity");
+    match (name, old) {
+        ("retry-generation", Some((old, ino))) => {
+            assert_eq!(resolved.ino(), ino);
+            // The node of the held file describes the directory now, so the
+            // file referred to by the node is gone.
+            assert_eq!(
+                old.metadata().unwrap_err().raw_os_error(),
+                Some(libc::ESTALE),
+                "the held file showed the attributes of the directory"
+            );
+        }
+        (_, Some((old, _))) => {
+            assert!(old.metadata()?.is_file(), "held inode changed identity");
+        }
+        (_, None) => {}
     }
     assert_eq!(
         state.lookups(1, name),
         3,
         "the path walk must issue a distinct lookup after rejecting the stale entry"
     );
-    unmount_entry_lifetime(peer)?;
+    assert_eq!(unsafe { libc::umount(c"/vfs-options".as_ptr()) }, 0);
+    peer.join().map_err(|_| "the retry peer failed")??;
+    unload_module()?;
     println!("vfs acceptance: name={name} exact retry observed");
     Ok(())
-}
-
-pub(super) fn negative_lifetime() -> Result {
-    fs::create_dir_all("/vfs-options")?;
-    let (state, peer) = mount_entry_lifetime(FOREVER)?;
-    let name = "retry-absent";
-    let path = format!("/vfs-options/{name}");
-    let initial = fs::metadata(&path);
-    assert_eq!(initial.unwrap_err().raw_os_error(), Some(libc::ENOENT));
-    assert_eq!(state.lookups(1, name), 1);
-    state.version.store(1, Ordering::SeqCst);
-    let lookups = match fs::metadata(&path) {
-        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => 1,
-        Ok(found) if found.is_file() => 2,
-        other => return Err(format!("the cached absence resolved to {other:?}").into()),
-    };
-    assert_eq!(
-        state.lookups(1, name),
-        lookups,
-        "the walk revalidated the cached absence within its lifetime"
-    );
-    unmount_entry_lifetime(peer)?;
-    println!("vfs acceptance: lookups={lookups} absence cached for its lifetime");
-    Ok(())
-}
-
-fn mount_entry_lifetime(seconds: u64) -> Result<(Arc<State>, std::thread::JoinHandle<Result>)> {
-    load_module()?;
-    let state = Arc::new(State::default());
-    let peer = mount_peer(
-        &state,
-        &format!("entry_timeout={seconds},attr_timeout={FOREVER}"),
-    )?;
-    Ok((state, peer))
-}
-
-fn unmount_entry_lifetime(peer: std::thread::JoinHandle<Result>) -> Result {
-    assert_eq!(unsafe { libc::umount(c"/vfs-options".as_ptr()) }, 0);
-    peer.join().map_err(|_| "entry lifetime peer failed")??;
-    unload_module()
 }

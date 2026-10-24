@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    CONNECTION_TASK, UNIX_SOCKET, lasting, require_mount, task_named, unix_options,
-    unmount_balanced,
+    CONNECTION_TASK, UNIX_SOCKET, require_mount, task_named, unix_options, unmount_balanced,
 };
 use super::occupation::{Occupation, processors, run_only_on};
 use super::server::{Handle, State, Withhold, serve_one};
@@ -52,17 +51,12 @@ pub(crate) fn run() -> Result {
     let withhold = Arc::new(Withhold::default());
     let state = Arc::new(State::with(withhold.clone()));
     let peer = serve_one(unix_listener(UNIX_SOCKET)?, &state);
-    require_mount(&format!(
-        "{},{}",
-        unix_options(UNIX_SOCKET)?.to_str()?,
-        lasting()
-    ));
+    require_mount(unix_options(UNIX_SOCKET)?.to_str()?);
     run_only_on(task_named(CONNECTION_TASK)?, processors.shared).map_err(|error| {
         format!("the connection thread could not move to the shared processor: {error}")
     })?;
-    // The lookup is cached, so the open is the only request of the caller,
-    // and it goes on the one connection, which is idle.
-    fs::metadata("/vfs-options/a")?;
+    // The requests of the walk before the open run on the one connection,
+    // which is idle again when the open goes out on it.
     withhold.set(&[Opcode::Open]);
     let before = Counters::read()?;
     let supervision = Supervision::new();

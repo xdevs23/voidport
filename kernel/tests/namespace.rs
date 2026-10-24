@@ -5,11 +5,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 
-const CACHED: &str = "/mnt/tree/made";
+const CHANGED: &str = "/mnt/tree/made";
 const SERVER: &str = "/fresh/tree/made";
 
 fn both(name: &str) -> [String; 2] {
-    [format!("{CACHED}/{name}"), format!("{SERVER}/{name}")]
+    [format!("{CHANGED}/{name}"), format!("{SERVER}/{name}")]
 }
 
 fn errno<T>(result: io::Result<T>) -> Option<i32> {
@@ -52,17 +52,17 @@ pub(crate) fn run() -> io::Result<()> {
     let [hard, _] = both("hard");
     let [link, _] = both("link");
 
-    // A name looked up before it exists is cached as absent for the hour.
-    assert_eq!(errno(fs::metadata(CACHED)), Some(libc::ENOENT));
-    fs::create_dir(CACHED)?;
-    for path in [CACHED, SERVER] {
+    // The lookup before the name exists leaves an entry for an absent name.
+    assert_eq!(errno(fs::metadata(CHANGED)), Some(libc::ENOENT));
+    fs::create_dir(CHANGED)?;
+    for path in [CHANGED, SERVER] {
         assert!(fs::metadata(path)?.is_dir(), "{path}");
     }
 
     fs::write(&jar, b"old jar")?;
     let reader = File::open(&jar)?;
-    fs::write(format!("{CACHED}/jar.tmp"), b"new jar")?;
-    fs::rename(format!("{CACHED}/jar.tmp"), &jar)?;
+    fs::write(format!("{CHANGED}/jar.tmp"), b"new jar")?;
+    fs::rename(format!("{CHANGED}/jar.tmp"), &jar)?;
     for path in [&jar, &server_jar] {
         assert_eq!(fs::read(path)?, b"new jar", "{path}");
     }
@@ -137,21 +137,21 @@ pub(crate) fn run() -> io::Result<()> {
     for path in both("empty") {
         assert_eq!(errno(fs::metadata(&path)), Some(libc::ENOENT), "{path}");
     }
-    assert_eq!(errno(fs::remove_dir(CACHED)), Some(libc::ENOTEMPTY));
+    assert_eq!(errno(fs::remove_dir(CHANGED)), Some(libc::ENOTEMPTY));
 
     // The wire defines no request that creates a file without a name.
     let unnamed = OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_TMPFILE)
-        .open(CACHED);
+        .open(CHANGED);
     assert_eq!(errno(unnamed), Some(libc::EOPNOTSUPP));
 
     for name in ["jar", "link", "fifo", "socket", "plain", "a", "b"] {
-        fs::remove_file(format!("{CACHED}/{name}"))?;
+        fs::remove_file(format!("{CHANGED}/{name}"))?;
     }
-    fs::remove_dir(CACHED)?;
-    for path in [CACHED, SERVER] {
+    fs::remove_dir(CHANGED)?;
+    for path in [CHANGED, SERVER] {
         assert_eq!(errno(fs::metadata(path)), Some(libc::ENOENT), "{path}");
     }
     println!("namespace operations: every result shown at once and held by the server");

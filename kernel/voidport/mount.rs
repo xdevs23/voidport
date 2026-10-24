@@ -3,7 +3,6 @@
 use core::time::Duration;
 
 use kernel::bindings;
-use kernel::prelude::*;
 use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::Arc;
 
@@ -13,10 +12,6 @@ use crate::session::Session;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Options {
     pub(crate) server: Server,
-    /// How long attributes may be believed, as a jiffies span.
-    pub(crate) attr_timeout: c_ulong,
-    /// How long a name may resolve without another lookup, as a jiffies span.
-    pub(crate) entry_timeout: c_ulong,
     /// How long requests stall on a lost server before failing.
     pub(crate) stall: Duration,
     pub(crate) mask_privileged: bool,
@@ -51,14 +46,6 @@ impl Mount {
 
     pub(crate) fn options(&self) -> Options {
         self.options
-    }
-
-    pub(crate) fn attr_timeout(&self) -> c_ulong {
-        self.options.attr_timeout
-    }
-
-    pub(crate) fn entry_timeout(&self) -> c_ulong {
-        self.options.entry_timeout
     }
 
     pub(crate) fn mask_privileged(&self) -> bool {

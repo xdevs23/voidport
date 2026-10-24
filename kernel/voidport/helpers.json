@@ -1,6 +1,4 @@
 {
-  "voidport_hz": "HZ: configuration-dependent macro",
-  "voidport_max_jiffy_offset": "MAX_JIFFY_OFFSET: wrap-safe timeout macro",
   "voidport_fc_error": "errorfc: variadic context diagnostic macro",
   "voidport_allow_cancel": "allow_kernel_signal: static inline over the current task's signal handlers",
   "voidport_current_killable": "current, PF_KTHREAD, PF_EXITING and is_global_init: task macros and a static inline",

@@ -123,7 +123,13 @@ pub(crate) fn run() -> Result {
         .write(true)
         .truncate(true)
         .open(path("file"))?;
-    let received = peer.take();
+    // The path walk of the open looks the name up again and gives that lookup
+    // back in a forget, which the balanced unmount counts.
+    let received: Vec<_> = peer
+        .take()
+        .into_iter()
+        .filter(|request| !matches!(request, Received::Forget { .. }))
+        .collect();
     assert_eq!(received.len(), 2, "{received:?}");
     assert_eq!(received[0], write(page..2 * page));
     assert!(

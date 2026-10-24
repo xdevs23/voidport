@@ -5,7 +5,6 @@
 #include <linux/fs_struct.h>
 #include <linux/filelock.h>
 #include <linux/highmem.h>
-#include <linux/jiffies.h>
 #include <linux/net.h>
 #include <linux/pagemap.h>
 #include <linux/pid.h>
@@ -25,17 +24,6 @@
 #include <uapi/linux/virtio_ring.h>
 #include "../compat.h"
 #include "voidport_helpers.h"
-
-/* HZ and MAX_JIFFY_OFFSET are configuration-dependent macros. */
-unsigned int voidport_hz(void)
-{
-	return HZ;
-}
-
-unsigned long voidport_max_jiffy_offset(void)
-{
-	return MAX_JIFFY_OFFSET;
-}
 
 /* errorfc is a variadic diagnostic macro over the context log. */
 void voidport_fc_error(struct fs_context *fc, const char *message)
