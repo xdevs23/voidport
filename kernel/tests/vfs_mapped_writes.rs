@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use super::writable::{
-    FIRST_FILE, Held, Mapping, Peer, Received, mount, path, pattern, unmount,
-};
+use super::writable::{FIRST_FILE, Held, Mapping, Peer, Received, mount, path, pattern, unmount};
 use crate::{Result, load_module, unload_module};
 use std::fs::OpenOptions;
 use std::ops::Range;

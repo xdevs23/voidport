@@ -191,7 +191,10 @@ pub(crate) fn direct() -> Result {
     // after the splice finds the pages that a splice through the page cache
     // would leave.
     file.metadata()?;
-    assert!(sent(&file, size)? == expected, "the splice copied other bytes");
+    assert!(
+        sent(&file, size)? == expected,
+        "the splice copied other bytes"
+    );
     peer.take();
     let cached = File::open(path("file"))?;
     assert!(read_at(&cached, 0, usize::try_from(size)?)? == expected);
