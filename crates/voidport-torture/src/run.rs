@@ -359,7 +359,7 @@ pub fn run(plan: &Plan) -> anyhow::Result<Report> {
         .iter()
         .map(|class| class.workers(plan.intensity))
         .sum();
-    let baseline = plan.probe.sample(0);
+    let baseline = plan.probe.sample(0, &connections);
     let ceilings = Ceilings::for_run(&baseline, plan.seed.entries(), plan.mounts, workers);
     let bounds = Bounds {
         fds: ceilings.fds,
@@ -393,6 +393,9 @@ pub fn run(plan: &Plan) -> anyhow::Result<Report> {
         })
         .collect();
     let started = Instant::now();
+    // The sampler has a registry of its own, so ending a sample never fails an
+    // operation of a worker.
+    let sampler_connections = Arc::new(Connections::default());
 
     std::thread::scope(|scope| {
         for worker in &crew {
@@ -454,14 +457,17 @@ pub fn run(plan: &Plan) -> anyhow::Result<Report> {
                 Arc::clone(&samples),
             );
             let (probe, classes, log) = (plan.probe.clone(), plan.classes.clone(), &log);
-            let (findings, outage, verdicts) = (&findings, &outage, &verdicts);
+            let (findings, outage, verdicts, sampler_connections) =
+                (&findings, &outage, &verdicts, &sampler_connections);
             scope.spawn(move || {
                 let mut watch = Watch::new(ceilings, &classes, &metrics);
                 while !stop.load(Ordering::Relaxed) {
                     std::thread::sleep(SAMPLE_INTERVAL);
                     let elapsed = started.elapsed();
-                    let sample =
-                        probe.sample(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+                    let sample = probe.sample(
+                        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                        sampler_connections,
+                    );
                     log.write(&LogLine::Sample(sample));
                     samples
                         .lock()
@@ -494,6 +500,7 @@ pub fn run(plan: &Plan) -> anyhow::Result<Report> {
             // that request.
             connections.end_all();
         }
+        sampler_connections.end_all();
         let _ = watcher.join();
 
         let deadline = Instant::now() + JOIN_PATIENCE;
@@ -522,7 +529,7 @@ pub fn run(plan: &Plan) -> anyhow::Result<Report> {
     for (device, backing) in loop_devices_under(&plan.work_dir) {
         verdicts.report(Violation::LeakedLoopDevice { device, backing });
     }
-    let after = settled(&plan.probe, ran);
+    let after = settled(&plan.probe, ran, &connections);
     log.write(&LogLine::Sample(after));
     for violation in crate::invariant::retained(&baseline, &after) {
         verdicts.report(violation);
@@ -577,12 +584,13 @@ fn wait_for_the_operations_in_flight(crew: &[Worker], reference: &Reference) -> 
 
 /// The last sample is taken after a short settle, because the unmount of the
 /// client and the server noticing it are two events. It is a settle, not a
-/// retry.
-fn settled(probe: &Probe, ran: Duration) -> Sample {
+/// retry. After a stalled run the connections are ended, so a sample then
+/// returns at once without the control quantities.
+fn settled(probe: &Probe, ran: Duration, connections: &Arc<Connections>) -> Sample {
     let elapsed_ms = u64::try_from(ran.as_millis()).unwrap_or(u64::MAX);
     let deadline = Instant::now() + SETTLE_PATIENCE;
     loop {
-        let sample = probe.sample(elapsed_ms);
+        let sample = probe.sample(elapsed_ms, connections);
         if sample.sessions.is_none_or(|sessions| sessions == 0) || Instant::now() >= deadline {
             return sample;
         }

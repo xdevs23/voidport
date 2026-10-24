@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use voidport_control::client::{ClientError, Timeouts};
+use voidport_control::client::ClientError;
 
 use crate::client::{Backoff, Command, Session, Worker};
 use crate::event::{Effect, Event};
@@ -18,7 +18,6 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 #[derive(Clone, Debug)]
 pub struct Options {
     pub socket: PathBuf,
-    pub timeouts: Timeouts,
     pub backoff: Backoff,
     pub tick: Duration,
 }
@@ -28,7 +27,6 @@ impl Options {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
-            timeouts: Timeouts::default(),
             backoff: Backoff::default(),
             tick: TICK,
         }
@@ -86,7 +84,7 @@ pub fn run(
     ready: impl FnOnce(Stopper),
 ) -> Result<(), Error> {
     // A socket that is not there is a plain message on an ordinary terminal.
-    let session = Session::connect_with(&options.socket, options.timeouts)?;
+    let session = Session::connect(&options.socket)?;
 
     let (sender, events) = channel();
     ready(Stopper(sender.clone()));
@@ -115,7 +113,7 @@ pub fn run(
     };
 
     let mut model = Model::new(mode, options.socket.display().to_string(), notes);
-    let mut worker = Worker::spawn(session, options.timeouts, options.backoff, sender.clone());
+    let mut worker = Worker::spawn(session, options.backoff, sender.clone());
     let mut input = Input::spawn(sender.clone());
     let mut terminal = Terminal::acquire().map_err(Error::Terminal)?;
     if let Ok(size) = terminal.size() {

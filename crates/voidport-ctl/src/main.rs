@@ -38,8 +38,6 @@ fn main() -> ExitCode {
 fn run(arguments: &Cli) -> anyhow::Result<bool> {
     let request = arguments.command.to_request()?;
     let socket = socket(arguments)?;
-    // The one shared control client: the same connection, the same finite
-    // timeouts, the same parsing the operator TUI uses.
     let mut client = Client::connect(&socket)?;
     let answer = client.call(&request)?;
 

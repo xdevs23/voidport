@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 use voidport::mount::TeardownError;
 use voidport::url::{Endpoint, MountUrl};
 use voidport_control::{
-    Client, ErrorCode, Listener, NamespaceName, Reply, Request, Response, Rule, ShareMode,
-    Timeouts, XattrRule, XattrVerdict,
+    ErrorCode, Listener, NamespaceName, Reply, Request, Response, Rule, ShareMode, XattrRule,
+    XattrVerdict,
 };
 
-use crate::connections::{Connection, Connections, Registration};
+use crate::connections::Connections;
 use crate::invariant::{Findings, Outage, Violation};
 use crate::metrics::Class;
 use crate::mounts::{Fleet, TortureMount};
@@ -291,8 +291,11 @@ impl Site<'_> {
         let socket = self
             .control
             .ok_or_else(|| io::Error::other("this run has no control socket"))?;
+        // The server sends the reply to a mutation only once the mutation is on
+        // the disk, so the lock stays held until then and the restart arm never
+        // takes its picture while a mutation is still on its way to the disk.
         let _mutating = self.server.map(Supervisor::mutating);
-        let mut control = connect(socket, self.connections)?;
+        let mut control = self.connections.connect_control(socket)?;
         let answer = control.client.call(request).map_err(io::Error::other)?;
         match answer.response {
             Response::Ok { result } => Ok(Some(result)),
@@ -1255,34 +1258,6 @@ fn armed(sent: &std::sync::atomic::AtomicBool, patience: Duration) -> bool {
     true
 }
 
-/// The server replies to a mutation only after it synced the state file and its
-/// directory, and that sync has no fixed bound. A client that gave up earlier
-/// would release the quiet lock while the mutation is still on its way to the
-/// disk, and the server would persist it after the restart arm took its
-/// picture. When the server never replies, the operation is still in flight
-/// when the load ends, and the run reports it as stalled and ends the
-/// connection.
-fn connect(socket: &Path, connections: &Arc<Connections>) -> io::Result<ControlConnection> {
-    let client = Client::connect_with(
-        socket,
-        Timeouts {
-            read: None,
-            ..Timeouts::default()
-        },
-    )
-    .map_err(io::Error::other)?;
-    let listed = connections.register(Connection::Control(client.stream().try_clone()?));
-    Ok(ControlConnection {
-        client,
-        _listed: listed,
-    })
-}
-
-struct ControlConnection {
-    client: Client,
-    _listed: Registration,
-}
-
 /// The restart arm holds the quiet lock exclusively while it works, so its
 /// calls cannot go through [`Site::control_call`], which would wait for a lock
 /// the caller holds.
@@ -1299,7 +1274,7 @@ fn one_call_from(
     request: &Request,
     sent: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
-    let mut control = connect(socket, site.connections)?;
+    let mut control = site.connections.connect_control(socket)?;
     let line = serde_json::to_vec(request).map_err(io::Error::other)?;
     control.client.send_line(&line).map_err(io::Error::other)?;
     sent.store(true, std::sync::atomic::Ordering::SeqCst);

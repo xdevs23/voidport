@@ -3,11 +3,10 @@ use std::os::unix::net::UnixListener;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use voidport_control::client::Timeouts;
 use voidport_control::{Listener, OwnershipSpec, Request};
-use voidport_tui::client::{Backoff, Session};
+use voidport_tui::client::Session;
 use voidport_tui::event::Event;
-use voidport_tui::model::{Connection, Dialog, Screen, Tone};
+use voidport_tui::model::{Dialog, Screen, Tone};
 
 use voidport_test_support::tui::{Harness, PATIENCE};
 use voidport_test_support::{RunningServer, daemon_config};
@@ -402,43 +401,34 @@ fn quitting_stays_instant_while_a_reconnection_is_pending() {
 }
 
 #[test]
-fn a_wedged_server_is_detected_by_the_clients_timeouts() {
-    let directory = TempDir::new("wedged");
+fn quitting_ends_a_request_that_gets_no_response() {
+    let directory = TempDir::new("frozen");
     let socket = directory.join("control.sock");
     let listener = UnixListener::bind(&socket).expect("a bindable socket path");
-    // Accept and never answer: the wedged server the timeouts exist for.
-    let wedged = std::thread::spawn(move || {
-        let held = listener.accept().expect("a connection");
-        std::thread::sleep(Duration::from_secs(3));
-        drop(held);
+    let (arrived, request_arrived) = std::sync::mpsc::channel();
+    let frozen = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("a connection");
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("a request line");
+        arrived.send(()).expect("the test waits");
+        line.clear();
+        reader.read_line(&mut line).expect("the end of the stream")
     });
 
-    let mut harness = Harness::with(
-        &socket,
-        Timeouts {
-            read: Some(Duration::from_millis(200)),
-            ..Timeouts::default()
-        },
-        Backoff {
-            initial: Duration::from_millis(50),
-            max: Duration::from_millis(100),
-        },
-    )
-    .expect("the control socket accepts");
+    let mut harness = Harness::attach(&socket).expect("the control socket accepts");
     assert!(
-        harness.until(PATIENCE, |model| matches!(
-            model.connection,
-            Connection::Lost { .. }
-        )),
-        "a server that never answers was never detected"
+        harness.until(PATIENCE, |_| request_arrived.try_recv().is_ok()),
+        "the interface sent no request"
     );
-    assert!(
-        harness.model.status.message.contains("longer than"),
-        "the timeout is not what was reported: {:?}",
-        harness.model.status
-    );
+    press(&mut harness, KeyCode::Char('q'));
+    assert!(harness.model.finished);
     harness.stop();
-    let _ = wedged.join();
+    assert_eq!(
+        frozen.join().expect("the frozen server finishes"),
+        0,
+        "quitting closes the connection"
+    );
 }
 
 /// A reply this client cannot read is a fault of that one exchange, not of

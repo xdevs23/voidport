@@ -1,13 +1,14 @@
-//! A worker inside a request without a reply returns only once its connection
-//! ends, and the run cannot reach into the worker, so every connection a
-//! worker waits on is listed here and [`Connections::end_all`] ends them.
+//! A thread inside a request without a reply returns only once its connection
+//! ends, and the run cannot reach into the thread, so every connection the run
+//! waits on is listed here and [`Connections::end_all`] ends them.
 
 use std::collections::HashMap;
-use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use voidport::mount::AbortHandle;
+use voidport_control::{Client, Closer};
 
 #[derive(Debug)]
 pub enum Connection {
@@ -15,9 +16,7 @@ pub enum Connection {
         mountpoint: PathBuf,
         abort: AbortHandle,
     },
-    /// A connection to the control socket of the server, as a second
-    /// descriptor of the socket the worker reads.
-    Control(UnixStream),
+    Control(Closer),
 }
 
 impl Connection {
@@ -32,8 +31,8 @@ impl Connection {
                     );
                 }
             }
-            Self::Control(stream) => {
-                if let Err(error) = stream.shutdown(std::net::Shutdown::Both) {
+            Self::Control(closer) => {
+                if let Err(error) = closer.close() {
                     eprintln!(
                         "!!! voidport-torture: a control connection could not be ended, \
                          so a worker waiting on it cannot return: {error}"
@@ -74,6 +73,17 @@ impl Connections {
         }
     }
 
+    /// The connect itself waits for room in the backlog of the listener before
+    /// the connection is listed, so only the listener or a signal ends that wait.
+    pub fn connect_control(self: &Arc<Self>, socket: &Path) -> io::Result<Control> {
+        let client = Client::connect(socket).map_err(io::Error::other)?;
+        let listed = self.register(Connection::Control(client.closer()));
+        Ok(Control {
+            client,
+            _listed: listed,
+        })
+    }
+
     pub fn end_all(&self) {
         let mut listed = self.lock();
         listed.ended = true;
@@ -87,6 +97,11 @@ impl Connections {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
+}
+
+pub struct Control {
+    pub client: Client,
+    _listed: Registration,
 }
 
 #[derive(Debug)]
@@ -103,31 +118,48 @@ impl Drop for Registration {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read as _;
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::net::UnixListener;
+
+    use voidport_control::{ClientError, Request};
+    use voidport_test_support::Scratch;
 
     use super::*;
 
     #[test]
-    fn ending_the_connections_frees_a_reader_and_every_later_one() {
+    fn ending_the_connections_frees_a_call_and_every_later_one() {
+        let scratch = Scratch::new("connections");
+        let socket = scratch.join("control.sock");
+        let listener = UnixListener::bind(&socket).expect("a bindable socket path");
         let connections = Arc::new(Connections::default());
-        let (mut read, _peer) = UnixStream::pair().expect("a socket pair");
-        let listed = connections.register(Connection::Control(
-            read.try_clone().expect("a second descriptor"),
-        ));
-        let reader = std::thread::spawn(move || read.read(&mut [0u8; 1]));
+        let control = connections
+            .connect_control(&socket)
+            .expect("the socket accepts");
+        let caller = std::thread::spawn(move || {
+            // The whole value moves in, so its registration ends with the call.
+            let mut control = control;
+            control
+                .client
+                .call(&Request::ServerInfo {})
+                .map(|answer| answer.line)
+        });
+
+        let (stream, _) = listener.accept().expect("a connection");
+        let mut held = BufReader::new(stream);
+        held.read_line(&mut String::new()).expect("a request line");
         connections.end_all();
-        assert_eq!(
-            reader.join().expect("the reader returns").expect("an end"),
-            0,
-            "the read ends at the end of the stream"
-        );
-        drop(listed);
+        let ended = caller.join().expect("the call returns");
+        assert!(matches!(ended, Err(ClientError::Closed)), "{ended:?}");
         assert!(connections.lock().open.is_empty(), "a dropped one is gone");
 
-        let (mut late, _peer) = UnixStream::pair().expect("a socket pair");
-        let _listed = connections.register(Connection::Control(
-            late.try_clone().expect("a second descriptor"),
-        ));
-        assert_eq!(late.read(&mut [0u8; 1]).expect("an end"), 0);
+        let mut late = connections
+            .connect_control(&socket)
+            .expect("the socket accepts");
+        let ended = late.client.call(&Request::ServerInfo {});
+        assert!(
+            ended.as_ref().is_err_and(ClientError::is_disconnect),
+            "{ended:?}"
+        );
+        drop(held);
     }
 }

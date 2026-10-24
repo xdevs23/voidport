@@ -4,7 +4,6 @@ use std::fs;
 use std::time::Duration;
 
 use support::{Fixture, eventually};
-use voidport_control::client::Timeouts;
 use voidport_control::{NamespaceName, Request, Rule, ShareMode};
 use voidport_test_support::tui::Harness;
 use voidport_tui::client::Session;
@@ -28,8 +27,8 @@ fn a_rule_changed_through_the_interface_binds_at_the_guests_next_lookup() {
         "nothing is grafted there yet"
     );
 
-    let mut session = Session::connect_with(fixture.server.socket(), Timeouts::default())
-        .expect("the control socket accepts");
+    let mut session =
+        Session::connect(fixture.server.socket()).expect("the control socket accepts");
     session
         .call(&Request::RuleAdd {
             namespace: name("plain"),

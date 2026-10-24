@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use voidport_control::client::{ClientError, Timeouts};
+use voidport_control::client::ClientError;
 
 use voidport_tui::client::{Backoff, Command, Session, Worker};
 use voidport_tui::event::{Effect, Event};
@@ -27,13 +27,9 @@ pub struct Harness {
 
 impl Harness {
     pub fn attach(socket: &Path) -> Result<Self, ClientError> {
-        Self::with(socket, Timeouts::default(), Backoff::default())
-    }
-
-    pub fn with(socket: &Path, timeouts: Timeouts, backoff: Backoff) -> Result<Self, ClientError> {
-        let session = Session::connect_with(socket, timeouts)?;
+        let session = Session::connect(socket)?;
         let (sender, events) = channel();
-        let worker = Worker::spawn(session, timeouts, backoff, sender.clone());
+        let worker = Worker::spawn(session, Backoff::default(), sender.clone());
         Ok(Self {
             model: Model::new(
                 Mode::Attach,

@@ -3,6 +3,9 @@
 
 use std::path::PathBuf;
 
+#[cfg(feature = "client")]
+use crate::client::Client;
+
 /// Compiled into both ends: the server falls back to it when nothing names a
 /// socket, and the operator surfaces try it when `--socket` is absent.
 pub const DEFAULT_CONTROL_SOCKET: &str = "/run/voidport/control.sock";
@@ -52,15 +55,12 @@ pub fn find_control_socket() -> Result<PathBuf, NoControlSocket> {
     }
 }
 
-/// The first of `candidates` a server answers on. The connect bound is the
-/// ordinary one of the client, so a wedged socket cannot hold the search up.
+/// The first of `candidates` that a server listens on.
 #[cfg(feature = "client")]
 fn first_connectable(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates
         .iter()
-        .find(|candidate| {
-            crate::client::dial(candidate, Some(crate::client::DEFAULT_CONNECT_TIMEOUT)).is_ok()
-        })
+        .find(|candidate| Client::connect(candidate).is_ok())
         .cloned()
 }
 

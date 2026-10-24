@@ -14,9 +14,7 @@ use voidport::client::{
     MountState, Origin, Placement,
 };
 use voidport::subscribe::{ShareEvent, Subscription};
-use voidport_control::{
-    NamespaceName, Reply, Request, Response, Rule, SessionSummary, ShareMode, Timeouts,
-};
+use voidport_control::{NamespaceName, Reply, Request, Response, Rule, SessionSummary, ShareMode};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::ReadInto;
 use voidport_test_support::create_directory;
@@ -135,15 +133,9 @@ impl Rig {
     }
 }
 
-/// The control client waits for the answer with no bound, as every control
-/// request of these tests does: the result must not depend on how long the
-/// server takes to answer.
 fn sessions_of(ground: &Ground) -> Vec<SessionSummary> {
-    let mut control = voidport_control::Client::connect_with(
-        ground.server.control_socket(),
-        Timeouts::unbounded(),
-    )
-    .expect("the control socket accepts connections");
+    let mut control = voidport_control::Client::connect(ground.server.control_socket())
+        .expect("the control socket accepts connections");
     let answer = control
         .call(&Request::SessionList {})
         .expect("the server answers");
@@ -1230,14 +1222,9 @@ fn a_request_cancelled_while_its_outcome_answer_is_held_is_retired_once() {
     assert_eq!(rig.client.state(), MountState::Connected);
 }
 
-/// The server answers only after it has synced its state file to the disk, so
-/// the control client waits for the answer with no bound.
 fn add_rule(rig: &Rig, path: &str) {
-    let mut control = voidport_control::Client::connect_with(
-        rig.ground.server.control_socket(),
-        Timeouts::unbounded(),
-    )
-    .expect("the control socket accepts connections");
+    let mut control = voidport_control::Client::connect(rig.ground.server.control_socket())
+        .expect("the control socket accepts connections");
     let answer = control
         .call(&Request::RuleAdd {
             namespace: NamespaceName::new("work").expect("a valid name"),

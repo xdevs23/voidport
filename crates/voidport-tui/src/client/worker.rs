@@ -1,17 +1,14 @@
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use voidport_control::Request;
-use voidport_control::client::{ClientError, Timeouts};
+use voidport_control::client::{ClientError, Closer};
 
 use super::Session;
 use crate::event::{Correlation, Event, Failure, Fetch};
-
-pub const SLICE: Duration = Duration::from_millis(50);
 
 pub const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 
@@ -53,28 +50,22 @@ pub enum Command {
 #[derive(Debug)]
 pub struct Worker {
     commands: Option<Sender<Command>>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
     #[must_use]
-    pub fn spawn(
-        session: Session,
-        timeouts: Timeouts,
-        backoff: Backoff,
-        events: Sender<Event>,
-    ) -> Self {
+    pub fn spawn(session: Session, backoff: Backoff, events: Sender<Event>) -> Self {
         let socket = session.socket().to_path_buf();
         let (sender, commands) = channel();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Stop::new(session.closer()));
         let thread = std::thread::spawn({
             let stop = Arc::clone(&stop);
             move || {
                 run(Run {
                     session,
                     socket,
-                    timeouts,
                     backoff,
                     commands,
                     events,
@@ -96,10 +87,15 @@ impl Worker {
         }
     }
 
+    /// A thread inside a connect is left behind instead of joined, because only
+    /// the listener or a signal ends a connect, and it returns without a trace
+    /// once the connect does.
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
         self.commands = None;
-        if let Some(thread) = self.thread.take() {
+        let joinable = self.stop.trigger();
+        if let Some(thread) = self.thread.take()
+            && joinable
+        {
             let _ = thread.join();
         }
     }
@@ -111,32 +107,87 @@ impl Drop for Worker {
     }
 }
 
+/// What [`Worker::stop`] has to end.
+#[derive(Debug)]
+enum Phase {
+    Connected(Closer),
+    Connecting,
+    Waiting,
+    Stopped,
+}
+
+/// A connection made after [`Stop::trigger`] is never served.
+#[derive(Debug)]
+struct Stop {
+    phase: Mutex<Phase>,
+    stopped: Condvar,
+}
+
+impl Stop {
+    fn new(closer: Closer) -> Self {
+        Self {
+            phase: Mutex::new(Phase::Connected(closer)),
+            stopped: Condvar::new(),
+        }
+    }
+
+    /// Ends the call the worker waits on, and returns whether the worker thread
+    /// then returns by itself, which it does unless it is inside a connect.
+    fn trigger(&self) -> bool {
+        let previous = std::mem::replace(&mut *self.lock(), Phase::Stopped);
+        self.stopped.notify_all();
+        match previous {
+            Phase::Connected(closer) => {
+                // A connection the server already closed has no call to end.
+                let _ = closer.close();
+                true
+            }
+            Phase::Connecting => false,
+            Phase::Waiting | Phase::Stopped => true,
+        }
+    }
+
+    /// False once the worker is stopped, and then the phase stays stopped.
+    fn enter(&self, next: Phase) -> bool {
+        let mut phase = self.lock();
+        if matches!(*phase, Phase::Stopped) {
+            return false;
+        }
+        *phase = next;
+        true
+    }
+
+    fn is_stopped(&self) -> bool {
+        matches!(*self.lock(), Phase::Stopped)
+    }
+
+    /// False when the worker was stopped during the nap.
+    fn nap(&self, wait: Duration) -> bool {
+        let phase = self
+            .stopped
+            .wait_timeout_while(self.lock(), wait, |phase| !matches!(phase, Phase::Stopped))
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+        !matches!(*phase, Phase::Stopped)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Phase> {
+        self.phase.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 struct Run {
     session: Session,
     socket: PathBuf,
-    timeouts: Timeouts,
     backoff: Backoff,
     commands: Receiver<Command>,
     events: Sender<Event>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
 }
 
 impl Run {
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
-    }
-
     fn emit(&self, event: Event) -> bool {
         self.events.send(event).is_ok()
-    }
-
-    fn nap(&self, total: Duration) {
-        let mut slept = Duration::ZERO;
-        while slept < total && !self.stopped() {
-            let slice = SLICE.min(total - slept);
-            std::thread::sleep(slice);
-            slept += slice;
-        }
     }
 }
 
@@ -160,18 +211,12 @@ fn run(mut state: Run) {
     }
 }
 
+/// A call ended by [`Worker::stop`] is not reported, so a stopped worker emits
+/// nothing more.
 fn serve(state: &mut Run) -> bool {
-    loop {
-        if state.stopped() {
-            return false;
-        }
-        let command = match state.commands.recv_timeout(SLICE) {
-            Ok(command) => command,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return false,
-        };
+    while let Ok(command) = state.commands.recv() {
         let (event, failure) = answer(&mut state.session, command);
-        if !state.emit(event) {
+        if state.stop.is_stopped() || !state.emit(event) {
             return false;
         }
         if let Some(failure) = failure {
@@ -181,6 +226,7 @@ fn serve(state: &mut Run) -> bool {
             });
         }
     }
+    false
 }
 
 /// A reply that this client cannot read, or a request it cannot encode, is a
@@ -215,16 +261,20 @@ fn reconnect(state: &Run) -> Option<Session> {
     let mut delay = None;
     let mut attempt = 1;
     loop {
-        if state.stopped() {
-            return None;
-        }
         let wait = state.backoff.next(delay);
         delay = Some(wait);
-        state.nap(wait);
-        if state.stopped() {
+        if !state.stop.nap(wait) || !state.stop.enter(Phase::Connecting) {
             return None;
         }
-        match Session::connect_with(&state.socket, state.timeouts) {
+        let connected = Session::connect(&state.socket);
+        let next = match &connected {
+            Ok(session) => Phase::Connected(session.closer()),
+            Err(_) => Phase::Waiting,
+        };
+        if !state.stop.enter(next) {
+            return None;
+        }
+        match connected {
             Ok(session) => return Some(session),
             Err(error) => {
                 attempt += 1;

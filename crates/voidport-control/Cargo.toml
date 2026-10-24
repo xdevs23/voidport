@@ -6,10 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-client = ["dep:rustix"]
+client = []
 
 [dependencies]
-rustix = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

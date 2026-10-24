@@ -45,4 +45,4 @@ pub use response::{
 };
 
 #[cfg(feature = "client")]
-pub use client::{Answer, Client, ClientError, Timeouts};
+pub use client::{Answer, Client, ClientError, Closer};

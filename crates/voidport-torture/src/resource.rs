@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use voidport_control::{Client, Reply, Request, Response};
+use voidport_control::{Reply, Request, Response};
+
+use crate::connections::Connections;
 
 /// A run that restarts the server watches a different process after every
 /// restart, so the pid is a shared cell. Zero means there is no server right
@@ -58,16 +60,18 @@ pub struct Probe {
 }
 
 impl Probe {
+    /// The control connections are listed in `connections`, so ending them
+    /// ends a sample that waits for a response.
     #[must_use]
-    pub fn sample(&self, elapsed_ms: u64) -> Sample {
+    pub fn sample(&self, elapsed_ms: u64, connections: &Arc<Connections>) -> Sample {
         let process = self
             .pid
             .as_ref()
             .and_then(ServerPid::get)
             .map(|pid| PathBuf::from(format!("/proc/{pid}")));
-        let (sessions, nodes, handles) = self.sessions().unwrap_or((None, None, None));
+        let (sessions, nodes, handles) = self.sessions(connections).unwrap_or((None, None, None));
         let (node_descriptors, node_descriptor_budget) =
-            self.descriptor_cache().unwrap_or((None, None));
+            self.descriptor_cache(connections).unwrap_or((None, None));
         Sample {
             elapsed_ms,
             fds: process.as_deref().and_then(descriptors),
@@ -83,18 +87,15 @@ impl Probe {
 
     /// `/proc/<pid>/fd` does not show which descriptor is a node cache slot, so
     /// the counter of the server is the only view that can assert the budget.
-    fn descriptor_cache(&self) -> Option<(Option<u64>, Option<u64>)> {
-        let socket = self.control_socket.as_deref()?;
-        let mut client = Client::connect(socket).ok()?;
-        let answer = client.call(&Request::ServerInfo {}).ok()?;
-        let Response::Ok {
-            result:
-                Reply::ServerInfo {
-                    node_descriptors,
-                    node_descriptor_budget,
-                    ..
-                },
-        } = answer.response
+    fn descriptor_cache(
+        &self,
+        connections: &Arc<Connections>,
+    ) -> Option<(Option<u64>, Option<u64>)> {
+        let Reply::ServerInfo {
+            node_descriptors,
+            node_descriptor_budget,
+            ..
+        } = self.request(connections, &Request::ServerInfo {})?
         else {
             return None;
         };
@@ -104,19 +105,27 @@ impl Probe {
         ))
     }
 
-    fn sessions(&self) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
-        let socket = self.control_socket.as_deref()?;
-        let mut client = Client::connect(socket).ok()?;
-        let answer = client.call(&Request::SessionList {}).ok()?;
-        let Response::Ok {
-            result: Reply::SessionList { sessions },
-        } = answer.response
+    fn sessions(
+        &self,
+        connections: &Arc<Connections>,
+    ) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
+        let Reply::SessionList { sessions } =
+            self.request(connections, &Request::SessionList {})?
         else {
             return None;
         };
         let nodes = sessions.iter().map(|session| session.nodes as u64).sum();
         let handles = sessions.iter().map(|session| session.handles as u64).sum();
         Some((Some(sessions.len() as u64), Some(nodes), Some(handles)))
+    }
+
+    fn request(&self, connections: &Arc<Connections>, request: &Request) -> Option<Reply> {
+        let socket = self.control_socket.as_deref()?;
+        let mut control = connections.connect_control(socket).ok()?;
+        match control.client.call(request).ok()?.response {
+            Response::Ok { result } => Some(result),
+            Response::Error { .. } => None,
+        }
     }
 }
 
@@ -139,7 +148,38 @@ fn status(process: &Path, field: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::net::UnixListener;
+
+    use voidport_test_support::Scratch;
+
     use super::*;
+
+    #[test]
+    fn ending_the_connections_ends_a_sample_that_gets_no_response() {
+        let scratch = Scratch::new("frozen-sample");
+        let socket = scratch.join("control.sock");
+        let listener = UnixListener::bind(&socket).expect("a bindable socket path");
+        let connections = Arc::new(Connections::default());
+        let probe = Probe {
+            pid: None,
+            control_socket: Some(socket),
+        };
+        let sampler = std::thread::spawn({
+            let connections = Arc::clone(&connections);
+            move || probe.sample(0, &connections)
+        });
+
+        // The accepted connection stays open, so only the end can free the sample.
+        let (stream, _) = listener.accept().expect("a connection");
+        let mut held = BufReader::new(stream);
+        held.read_line(&mut String::new()).expect("a request line");
+        connections.end_all();
+        let sample = sampler.join().expect("the sample returns");
+        assert_eq!(sample.sessions, None);
+        assert_eq!(sample.node_descriptors, None);
+        drop(held);
+    }
 
     #[test]
     fn a_probe_reads_the_process_it_is_pointed_at() {
@@ -147,7 +187,7 @@ mod tests {
             pid: Some(ServerPid::new(std::process::id())),
             control_socket: None,
         };
-        let sample = probe.sample(1234);
+        let sample = probe.sample(1234, &Arc::default());
         assert_eq!(sample.elapsed_ms, 1234);
         assert!(sample.fds.is_some_and(|fds| fds > 0));
         assert!(sample.threads.is_some_and(|threads| threads > 0));
@@ -162,7 +202,7 @@ mod tests {
 
     #[test]
     fn a_probe_with_nothing_to_look_at_samples_nothing() {
-        let sample = Probe::default().sample(0);
+        let sample = Probe::default().sample(0, &Arc::default());
         assert_eq!(sample, Sample::default());
         assert_eq!(descriptors(Path::new("/proc/nonexistent-pid")), None);
         assert_eq!(status(Path::new("/proc/nonexistent-pid"), "VmRSS:"), None);
@@ -175,17 +215,17 @@ mod tests {
             pid: Some(pid.clone()),
             control_socket: None,
         };
-        assert!(probe.sample(0).fds.is_some());
+        assert!(probe.sample(0, &Arc::default()).fds.is_some());
 
         pid.clear();
         assert_eq!(pid.get(), None);
-        let during = probe.sample(1);
+        let during = probe.sample(1, &Arc::default());
         assert_eq!(
             (during.fds, during.threads, during.rss_kib),
             (None, None, None)
         );
 
         pid.set(std::process::id());
-        assert!(probe.sample(2).fds.is_some());
+        assert!(probe.sample(2, &Arc::default()).fds.is_some());
     }
 }

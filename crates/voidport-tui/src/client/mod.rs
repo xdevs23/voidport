@@ -2,7 +2,7 @@ pub mod worker;
 
 use std::path::Path;
 
-use voidport_control::client::{Client, ClientError, Timeouts};
+use voidport_control::client::{Client, ClientError, Closer};
 use voidport_control::{ControlError, Reply, Request, Response};
 
 pub use worker::{Backoff, Command, Worker};
@@ -14,11 +14,7 @@ pub struct Session {
 
 impl Session {
     pub fn connect(socket: &Path) -> Result<Self, ClientError> {
-        Self::connect_with(socket, Timeouts::default())
-    }
-
-    pub fn connect_with(socket: &Path, timeouts: Timeouts) -> Result<Self, ClientError> {
-        Client::connect_with(socket, timeouts).map(|client| Self { client })
+        Client::connect(socket).map(|client| Self { client })
     }
 
     /// The inner result is the verdict of the server, the outer one is the health
@@ -34,5 +30,10 @@ impl Session {
     #[must_use]
     pub fn socket(&self) -> &Path {
         self.client.socket()
+    }
+
+    #[must_use]
+    pub(crate) fn closer(&self) -> Closer {
+        self.client.closer()
     }
 }
