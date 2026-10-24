@@ -28,9 +28,5 @@
   "voidport_lock_read": "struct file_lock: a layout that structure randomization may reorder",
   "voidport_lock_conflict": "struct file_lock: a layout that structure randomization may reorder",
   "voidport_lock_is_getlk": "IS_GETLK: macro over the 32-bit and the 64-bit test commands",
-  "voidport_sg_set_page": "sg_set_page: static inline over the page link of a scatterlist entry",
-  "voidport_folio_page": "folio_page: macro over nth_page",
-  "voidport_get_page": "get_page: static inline over the reference count of the folio of a page",
-  "voidport_put_page": "put_page: static inline over the reference count of the folio of a page",
   "voidport_release_fault_lock": "release_fault_lock: static inline over the VMA lock or the mmap lock held by a page fault"
 }

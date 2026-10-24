@@ -2,6 +2,10 @@
 
 //! The differences between the supported kernel versions.
 
+#[cfg(not(voidport_legacy_kernel))]
+use crate::compound_head::masked_head;
+use crate::compound_head::tail_head;
+
 /// The older duration API constructs microseconds only. Round upward so the
 /// attempt never expires prematurely.
 pub fn delta_from_nanos(nanos: i64) -> kernel::time::Delta {
@@ -205,6 +209,87 @@ pub type SocketAddress = kernel::bindings::sockaddr;
 /// Socket address argument type accepted by kernel_connect.
 pub type SocketAddress = kernel::bindings::sockaddr_unsized;
 
+/// The word of a tail page that leads to its head page, which longterm names
+/// `compound_head`.
+///
+/// # Safety
+///
+/// `page` is in memory.
+unsafe fn compound_word(page: *mut kernel::bindings::page) -> usize {
+    #[cfg(voidport_legacy_kernel)]
+    // SAFETY: `page` is in memory, as the caller ensures.
+    let word = unsafe { &raw mut (*page).__bindgen_anon_1.__bindgen_anon_3.compound_head };
+    #[cfg(not(voidport_legacy_kernel))]
+    // SAFETY: `page` is in memory, as the caller ensures.
+    let word = unsafe { &raw mut (*page).__bindgen_anon_1.__bindgen_anon_3.compound_info };
+    // SAFETY: the kernel changes the word only with single stores.
+    unsafe { kernel::sync::atomic::Atomic::from_ptr(word) }.load(kernel::sync::atomic::Relaxed)
+}
+
+/// The folio that `page` belongs to, as `page_folio` finds it.
+///
+/// Where HugeTLB vmemmap optimization is built in, the tail pages of a huge
+/// page share their page structures. In longterm, a head page whose
+/// structures are shared that way is a fake head, which points to the real
+/// head in the page after it. Later kernels encode the head of such a tail
+/// page as a mask over its address.
+///
+/// # Safety
+///
+/// `page` is in memory.
+pub unsafe fn page_folio(page: *mut kernel::bindings::page) -> *mut kernel::bindings::folio {
+    // SAFETY: `page` is in memory, as the caller ensures.
+    let word = unsafe { compound_word(page) };
+    #[cfg(voidport_legacy_kernel)]
+    {
+        if let Some(head) = tail_head(word) {
+            return core::ptr::with_exposed_provenance_mut(head);
+        }
+        #[cfg(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP)]
+        // SAFETY: `page` is in memory, as the caller ensures.
+        if let Some(head) = unsafe { fake_head_folio(page) } {
+            return head;
+        }
+        page.cast()
+    }
+    #[cfg(not(voidport_legacy_kernel))]
+    {
+        let has_mask = cfg!(CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP)
+            && size_of::<kernel::bindings::page>().is_power_of_two();
+        if has_mask {
+            page.map_addr(|address| masked_head(address, word)).cast()
+        } else {
+            tail_head(word).map_or(page.cast(), core::ptr::with_exposed_provenance_mut)
+        }
+    }
+}
+
+/// The real head of `page` if it is a fake head.
+///
+/// # Safety
+///
+/// `page` is in memory.
+#[cfg(all(voidport_legacy_kernel, CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP))]
+unsafe fn fake_head_folio(
+    page: *mut kernel::bindings::page,
+) -> Option<*mut kernel::bindings::folio> {
+    use kernel::bindings;
+
+    // SAFETY: the key is a static of the kernel.
+    let optimized =
+        unsafe { static_key_enabled(&raw mut bindings::hugetlb_optimize_vmemmap_key.key) };
+    if !optimized || !page.addr().is_multiple_of(kernel::page::PAGE_SIZE) {
+        return None;
+    }
+    // SAFETY: `page` is in memory, as the caller ensures.
+    if !unsafe { crate::pages::test_flag(page, bindings::pageflags_PG_head) } {
+        return None;
+    }
+    // SAFETY: a head page is followed by the first of its tail pages.
+    let word = unsafe { compound_word(page.add(1)) };
+    tail_head(word).map(core::ptr::with_exposed_provenance_mut)
+}
+
 /// Whether `key` is enabled, as `static_key_enabled` tests it. The kernel
 /// crate tests a key with a branch patched in assembly, which an out-of-tree
 /// build lacks, and the count of the key is what `static_key_enabled` reads.
@@ -212,7 +297,10 @@ pub type SocketAddress = kernel::bindings::sockaddr_unsized;
 /// # Safety
 ///
 /// `key` is a static key of the kernel.
-#[cfg(CONFIG_MEM_ALLOC_PROFILING)]
+#[cfg(any(
+    CONFIG_MEM_ALLOC_PROFILING,
+    all(voidport_legacy_kernel, CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP)
+))]
 unsafe fn static_key_enabled(key: *mut kernel::bindings::static_key) -> bool {
     // SAFETY: the key is a static of the kernel, as the caller ensures, whose
     // count changes only atomically.

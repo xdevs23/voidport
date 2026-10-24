@@ -112,7 +112,11 @@ let
   };
   # Module files whose logic reads no kernel object. Each is compiled on the
   # host into the test of the same name, which includes it by path.
-  hostTested = [ "division" "parts" ];
+  hostTested = [
+    "voidport/division"
+    "voidport/parts"
+    "transport/compound_head"
+  ];
   hostTests = stdenv.mkDerivation {
     name = "voidport-kernel-host-tests";
     src = ../options;
@@ -127,10 +131,10 @@ let
       EOF
       CARGO_HOME=$PWD/.cargo-home CARGO_TARGET_DIR=$PWD/target \
         cargo test --locked --offline
-      mkdir -p host/tests host/voidport
-      ${lib.concatMapStrings (name: ''
+      mkdir -p host/tests host/voidport host/transport
+      ${lib.concatMapStrings (path: let name = baseNameOf path; in ''
         cp ${../tests + "/${name}.rs"} host/tests/${name}.rs
-        cp ${../voidport + "/${name}.rs"} host/voidport/${name}.rs
+        cp ${../. + "/${path}.rs"} host/${path}.rs
         rustc --edition=2021 --test host/tests/${name}.rs -o ${name}-tests
         ./${name}-tests
       '') hostTested}

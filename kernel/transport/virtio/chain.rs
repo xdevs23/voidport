@@ -8,35 +8,14 @@ use core::cell::Cell;
 use kernel::bindings;
 use kernel::page::{Page, PAGE_SIZE};
 use kernel::prelude::*;
+use kernel::static_assert;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
-use voidport_bindings as generated;
 use voidport_proto::chain::{ChainHead, ChainId, ChainKind, ChannelNumber, CHAIN_HEAD_LEN};
 
 use super::Wait;
+use crate::pages::PageRef;
 use crate::part::Part;
 use crate::wire::Source;
-
-/// A reference to a page, given back when it is dropped.
-struct Held(*mut bindings::page);
-
-impl Held {
-    /// # Safety
-    ///
-    /// `page` is in memory, and the kernel counts its references.
-    unsafe fn new(page: *mut bindings::page) -> Self {
-        // SAFETY: `page` is in memory, and the kernel counts its references,
-        // as the caller promises.
-        unsafe { generated::voidport_get_page(page) };
-        Self(page)
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        // SAFETY: this value has a reference to the page.
-        unsafe { generated::voidport_put_page(self.0) };
-    }
-}
 
 /// Which part of a chain bytes belong to.
 #[derive(Clone, Copy)]
@@ -69,7 +48,7 @@ pub(super) struct Flight {
     sent: usize,
     reply_len: usize,
     /// A reference to each page of data the chain lists.
-    held: KVec<Held>,
+    held: KVec<PageRef>,
     /// The parts the device reads: the head, the frame and the data of a
     /// write.
     readable: KVec<Named>,
@@ -165,19 +144,30 @@ unsafe fn set_up(sg: *mut bindings::scatterlist, parts: &[Named]) {
     if parts.is_empty() {
         return;
     }
-    // SAFETY: `sg` and the parts are as the caller promises. A part lies
-    // inside a page, so its length and its offset fit.
-    unsafe {
-        bindings::sg_init_table(sg, parts.len() as c_uint);
-        for (index, part) in parts.iter().enumerate() {
-            generated::voidport_sg_set_page(
-                sg.add(index),
-                part.page,
-                part.len as c_uint,
-                part.offset as c_uint,
-            );
-        }
+    // SAFETY: `sg` has room for an entry for every part, as the caller
+    // promises.
+    unsafe { bindings::sg_init_table(sg, parts.len() as c_uint) };
+    for (index, part) in parts.iter().enumerate() {
+        // SAFETY: as above, and the table no one else uses yet has the entry.
+        let entry = unsafe { &mut *sg.add(index) };
+        set_page(entry, part);
     }
+}
+
+const SG_MARKS: usize = (bindings::SG_CHAIN | bindings::SG_END) as usize;
+
+// The marks share the word with the address of a page, as `sg_assign_page`
+// requires.
+static_assert!(align_of::<bindings::page>() > SG_MARKS);
+
+/// Points `entry` at the bytes of `part`, and leaves the marks of the entry
+/// as they are. A part lies inside one page, so its length and its offset
+/// fit, and the check of `sg_set_page` that the pages are contiguous always
+/// passes.
+fn set_page(entry: &mut bindings::scatterlist, part: &Named) {
+    entry.page_link = (entry.page_link & SG_MARKS) | part.page.expose_provenance();
+    entry.offset = part.offset as c_uint;
+    entry.length = part.len as c_uint;
 }
 
 /// A descriptor chain before the device has it.
@@ -292,9 +282,8 @@ impl Chain {
         let (page, offset) = part.page_of();
         self.0.held.reserve(1, GFP_KERNEL)?;
         self.0.name(side, page, offset, part.len())?;
-        // SAFETY: the page of a counted part is not freed while the part
-        // exists, and the reference prevents freeing it afterwards.
-        let held = unsafe { Held::new(page) };
+        // SAFETY: the part is counted.
+        let held = unsafe { part.reference() };
         // The space was reserved above, so the push does not allocate.
         self.0.held.push_within_capacity(held).map_err(|_| ENOMEM)
     }

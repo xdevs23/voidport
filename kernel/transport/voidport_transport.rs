@@ -9,8 +9,10 @@
 const __LOG_PREFIX: &[u8] = b"voidport\0";
 
 pub mod clock;
+mod compound_head;
 pub mod errno;
 pub mod handshake;
+pub mod pages;
 pub mod part;
 pub mod socket;
 pub mod task;

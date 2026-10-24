@@ -10,7 +10,6 @@
 
 struct file_lock;
 struct posix_acl;
-struct scatterlist;
 struct vm_fault;
 
 struct folio *voidport_readahead_folio(struct readahead_control *rac);
@@ -47,10 +46,5 @@ struct voidport_record_lock voidport_lock_read(const struct file_lock *fl);
 bool voidport_lock_is_getlk(int cmd);
 void voidport_lock_conflict(struct file_lock *fl,
 			    struct voidport_record_lock conflict);
-void voidport_sg_set_page(struct scatterlist *sg, struct page *page,
-			  unsigned int len, unsigned int offset);
-struct page *voidport_folio_page(struct folio *folio, unsigned long index);
-void voidport_get_page(struct page *page);
-void voidport_put_page(struct page *page);
 
 #endif /* VOIDPORT_HELPERS_H */

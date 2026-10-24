@@ -111,7 +111,7 @@ quiet_cmd_voidport_transport_bindgen = BINDGEN $@
 	--no-recursive-allowlist --with-derive-custom-struct '.*=MaybeZeroable' \
 	--allowlist-type 'sockaddr_in|in_addr|sockaddr_un|virtio_driver|virtio_device_id|virtio_device|virtio_config_ops|virtio_shm_region|virtio_map|vringh_config_ops|virtio_map_ops|vduse_vq_group|irq_affinity|virtqueue|virtqueue_info|vq_callback_t|virtio_fs_config|__u8|__u32|__le32|fs_struct|net|proc_ns_operations|netns_.*|net_generic|ref_tracker_dir|uevent_sock' \
 	--opaque-type 'vringh_config_ops|virtio_map_ops|vduse_vq_group|netns_.*|net_generic|ref_tracker_dir|uevent_sock' \
-	--allowlist-function 'in4_pton|in6_pton|tcp_sock_set_nodelay|sk_net_refcnt_upgrade|get_net_ns|__register_virtio_driver|unregister_virtio_driver|virtio_reset_device|virtqueue_add_sgs|virtqueue_kick_prepare|virtqueue_notify|virtqueue_get_buf|virtqueue_disable_cb|virtqueue_enable_cb|virtqueue_detach_unused_buf|virtqueue_get_vring_size|virtio_check_driver_offered_feature|__virtio_unbreak_device|voidport_sg_set_page|voidport_folio_page|voidport_get_page|voidport_put_page' \
+	--allowlist-function 'in4_pton|in6_pton|tcp_sock_set_nodelay|sk_net_refcnt_upgrade|get_net_ns|__register_virtio_driver|unregister_virtio_driver|virtio_reset_device|virtqueue_add_sgs|virtqueue_kick_prepare|virtqueue_notify|virtqueue_get_buf|virtqueue_disable_cb|virtqueue_enable_cb|virtqueue_detach_unused_buf|virtqueue_get_vring_size|virtio_check_driver_offered_feature|__virtio_unbreak_device' \
 	--allowlist-var 'userspace_init_fs|UNIX_PATH_MAX|VIRTIO_ID_FS|VIRTIO_DEV_ANY_ID|VIRTIO_CONFIG_S_DRIVER_OK|VIRTIO_TRANSPORT_F_START|VIRTIO_FEATURES_BITS|VIRTIO_RING_F_INDIRECT_DESC|VOIDPORT_GFP_NOIO' \
 	-o $@ -- $(voidport-bindgen-flags)
 
@@ -136,8 +136,9 @@ $(obj)/voidport_transport.o: private crate_flags = --edition=2021 \
 	--extern voidport_proto=$(obj)/libvoidport_proto.rlib \
 	--extern voidport_session=$(obj)/libvoidport_session.rlib
 transport-sources := $(addprefix $(src)/../transport/,clock.rs errno.rs \
-	handshake.rs part.rs socket.rs thread.rs virtio.rs virtio/chain.rs \
-	virtio/queue.rs virtio/vdev.rs wire.rs task.rs) \
+	handshake.rs pages.rs part.rs socket.rs thread.rs virtio.rs \
+	virtio/chain.rs virtio/queue.rs virtio/vdev.rs wire.rs \
+	compound_head.rs task.rs) \
 	$(src)/../compat.rs
 $(obj)/voidport_transport.o: $(src)/../transport/voidport_transport.rs $(obj)/voidport_session.o $(obj)/voidport_bindings.o $(transport-sources) FORCE
 	$(call if_changed,rustc_crate)

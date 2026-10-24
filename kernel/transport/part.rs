@@ -11,7 +11,8 @@ use core::ops::ControlFlow;
 use kernel::bindings;
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
-use voidport_bindings::voidport_folio_page;
+
+use crate::pages::{folio_page, PageRef};
 
 /// Where the bytes of a part lie.
 #[derive(Clone, Copy)]
@@ -164,14 +165,28 @@ impl Part {
         match self.place {
             Place::Page { page, offset } | Place::Kernel { page, offset } => (page, offset),
             Place::Folio { folio, offset } => {
-                let index = (offset / PAGE_SIZE) as c_ulong;
                 // SAFETY: the folio is not freed while the part exists, and
                 // the bytes lie inside the page of the folio with this index.
                 (
-                    unsafe { voidport_folio_page(folio, index) },
+                    unsafe { folio_page(folio, offset / PAGE_SIZE) },
                     offset % PAGE_SIZE,
                 )
             }
+        }
+    }
+
+    /// A reference to the folio of the part, which prevents freeing it.
+    ///
+    /// # Safety
+    ///
+    /// The kernel counts the references to the page of the part.
+    pub(crate) unsafe fn reference(&self) -> PageRef {
+        match self.place {
+            // SAFETY: the folio is not freed while the part exists, and the
+            // kernel counts its references, as the caller ensures.
+            Place::Folio { folio, .. } => unsafe { PageRef::of_folio(folio) },
+            // SAFETY: as above, for the page.
+            Place::Page { page, .. } | Place::Kernel { page, .. } => unsafe { PageRef::new(page) },
         }
     }
 

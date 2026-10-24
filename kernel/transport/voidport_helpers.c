@@ -4,7 +4,6 @@
 #include <linux/filelock.h>
 #include <linux/highmem.h>
 #include <linux/pagemap.h>
-#include <linux/scatterlist.h>
 #include "../compat.h"
 #include "voidport_helpers.h"
 
@@ -192,28 +191,6 @@ void voidport_lock_conflict(struct file_lock *fl,
 	fl->fl_end = conflict.end;
 	fl->c.flc_pid = conflict.pid;
 	fl->c.flc_type = conflict.type;
-}
-
-/* The pages a descriptor chain lists, and the references it has to them. */
-void voidport_sg_set_page(struct scatterlist *sg, struct page *page,
-			  unsigned int len, unsigned int offset)
-{
-	sg_set_page(sg, page, len, offset);
-}
-
-struct page *voidport_folio_page(struct folio *folio, unsigned long index)
-{
-	return folio_page(folio, index);
-}
-
-void voidport_get_page(struct page *page)
-{
-	get_page(page);
-}
-
-void voidport_put_page(struct page *page)
-{
-	put_page(page);
 }
 
 void voidport_release_fault_lock(struct vm_fault *vmf)
