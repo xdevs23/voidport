@@ -1,6 +1,6 @@
 [package]
 name = "voidport-test-client"
-description = "voidport test scaffolding for the suites of the guest client: a server with its host tree, mounts of it, a server process that can be killed, a relay and a shared mapping. Unpublished, dev-only."
+description = "voidport test scaffolding for the suites of the guest client: a server with its host tree, mounts of it, a server process that can be killed, a relay, a shared mapping and a splice through a pipe. Unpublished, dev-only."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,7 +17,7 @@ voidport-test-support = { workspace = true }
 libc = { workspace = true }
 percent-encoding = { workspace = true }
 procfs = { workspace = true }
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["pipe"] }
 serde_json = { workspace = true }
 signal-hook = { workspace = true }
 tokio = { workspace = true }
