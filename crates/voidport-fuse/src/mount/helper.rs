@@ -152,12 +152,21 @@ impl Fusermount {
             }
         };
         if let Some(mountpoint) = unmounted_at {
+            let mount = match HelperMount::read(self, mountpoint) {
+                Ok(mount) => mount,
+                Err(error) => {
+                    drop(device);
+                    end(ours, helper);
+                    return Err(MountError::Mountpoint(error));
+                }
+            };
             return Ok(Mounted {
                 device: device.unmounted_by(AutoUnmount {
                     socket: ours,
-                    mountpoint,
-                    program: self.clone(),
-                    _helper: Helper(helper),
+                    helper: Helper {
+                        child: helper,
+                        mount,
+                    },
                 }),
                 unmount: Unmount::Auto,
             });
@@ -283,23 +292,22 @@ fn connection_ended(mountpoint: &Path) -> bool {
 /// ended, so this is dropped after the descriptor of the connection is
 /// closed (see [`Device`]). A check that sends a request to a connection that
 /// no process reads would wait for a reply, and a check that a process still
-/// serving the connection replies to finds the mount alive and leaves it.
+/// serving the connection replies to finds the mount alive and leaves it. A
+/// mount that the helper leaves is unmounted by the drop of [`Helper`].
 #[derive(Debug)]
 pub(crate) struct AutoUnmount {
     /// The end of the socket. It comes before the helper, so that it is
     /// closed before the drop waits for the helper.
     socket: OwnedFd,
-    mountpoint: PathBuf,
-    program: Fusermount,
-    _helper: Helper,
+    helper: Helper,
 }
 
 impl AutoUnmount {
     pub(crate) fn copy(&self) -> io::Result<AutoUnmountCopy> {
         Ok(AutoUnmountCopy {
             socket: self.socket.try_clone()?,
-            mountpoint: self.mountpoint.clone(),
-            helper: self.program.clone(),
+            mountpoint: self.helper.mount.mountpoint.clone(),
+            helper: self.helper.mount.program.clone(),
         })
     }
 }
@@ -315,15 +323,19 @@ pub struct AutoUnmountCopy {
 }
 
 /// The helper of an auto-unmount. The drop waits for the helper, which ends
-/// once it has unmounted, or found the mount gone. The helper starts its
-/// check only once every copy of the end of its socket is closed, so the drop
-/// waits for the copies in other processes as well.
+/// once it has unmounted, or found the mount gone, and then unmounts the
+/// mount where the helper left it. The helper starts its check only once
+/// every copy of the end of its socket is closed, so the drop waits for the
+/// copies in other processes as well.
 #[derive(Debug)]
-struct Helper(Child);
+struct Helper {
+    child: Child,
+    mount: HelperMount,
+}
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        match self.0.wait() {
+        match self.child.wait() {
             Ok(status) if status.success() => {}
             Ok(status) => {
                 tracing::warn!(%status, "the fusermount3 helper of the auto-unmount ended with an error");
@@ -332,6 +344,69 @@ impl Drop for Helper {
                 tracing::warn!(%error, "the fusermount3 helper of the auto-unmount could not be waited for");
             }
         }
+        self.mount.unmount_if_left();
+    }
+}
+
+/// The mount made by the helper of an auto-unmount, with the id read on
+/// `mountpoint` once the helper handed over the connection.
+///
+/// The check that the helper makes before it unmounts misses the mount where
+/// other mounts leave the copy of the mount namespace made for the check
+/// while it reads `/proc/mounts`, as they do when another process removes the
+/// directories the mounts sit on. The check counts the entries, adds entries
+/// with a bind mount, and skips as many entries as it counted before it looks
+/// for the mount, so each mount that left meanwhile shifts the match onto one
+/// of the added entries (`check_is_mount_child` in `util/fusermount.c` of
+/// libfuse 3.18). The helper then ends with success and leaves the mount.
+/// [`HelperMount::unmount_if_left`] can go once the installed libfuse checks
+/// the mount without counting the entries.
+#[derive(Debug)]
+struct HelperMount {
+    program: Fusermount,
+    mountpoint: PathBuf,
+    id: MountId,
+}
+
+impl HelperMount {
+    fn read(program: &Fusermount, mountpoint: PathBuf) -> Result<Self, Errno> {
+        Ok(Self {
+            program: program.clone(),
+            id: MountId::of(&mountpoint)?,
+            mountpoint,
+        })
+    }
+
+    fn unmount_if_left(&self) {
+        let mountpoint = self.mountpoint.display();
+        match presence(MountId::of(&self.mountpoint), self.id) {
+            Presence::Elsewhere => {}
+            Presence::Unreadable(error) => {
+                tracing::warn!(%error, %mountpoint, "whether the fusermount3 helper left the mount it made could not be read");
+            }
+            Presence::Same => {
+                tracing::warn!(%mountpoint, "the fusermount3 helper ended and left the mount it made, which is unmounted here if its connection has ended");
+                if let Err(error) = self.program.unmount_if_connection_ended(&self.mountpoint) {
+                    tracing::warn!(%error, %mountpoint, "the mount left by the fusermount3 helper could not be unmounted");
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Presence {
+    Same,
+    Elsewhere,
+    Unreadable(Errno),
+}
+
+/// A mountpoint that is gone (`ENOENT`, `ENOTDIR`) has no mount.
+fn presence(read: Result<MountId, Errno>, wanted: MountId) -> Presence {
+    match read {
+        Ok(id) if id == wanted => Presence::Same,
+        Ok(_) | Err(Errno::NOENT | Errno::NOTDIR) => Presence::Elsewhere,
+        Err(error) => Presence::Unreadable(error),
     }
 }
 
@@ -555,12 +630,15 @@ mod tests {
             let mut events = [PollFd::new(&ended, PollFlags::IN)];
             poll(&mut events, Some(&Timespec::default())).expect("polled") == 1
         };
+        let mount = HelperMount::read(&Fusermount::new("false"), PathBuf::from("/"))
+            .expect("the mount on / is read");
         let device = Arc::new(
             crate::device::tests::discarding().unmounted_by(AutoUnmount {
                 socket: ours,
-                mountpoint: PathBuf::from("/"),
-                program: Fusermount::new("cat"),
-                _helper: Helper(helper),
+                helper: Helper {
+                    child: helper,
+                    mount,
+                },
             }),
         );
         let notifier = Arc::clone(&device);
@@ -568,6 +646,22 @@ mod tests {
         assert!(!has_ended(), "a copy of the device is left");
         drop(notifier);
         assert!(has_ended());
+    }
+
+    #[test]
+    fn the_mount_read_again_is_the_same_elsewhere_or_unreadable() {
+        let wanted = MountId::Unique(7);
+        assert_eq!(presence(Ok(wanted), wanted), Presence::Same);
+        assert_eq!(
+            presence(Ok(MountId::Unique(8)), wanted),
+            Presence::Elsewhere
+        );
+        assert_eq!(presence(Err(Errno::NOENT), wanted), Presence::Elsewhere);
+        assert_eq!(presence(Err(Errno::NOTDIR), wanted), Presence::Elsewhere);
+        assert_eq!(
+            presence(Err(Errno::ACCESS), wanted),
+            Presence::Unreadable(Errno::ACCESS)
+        );
     }
 
     #[test]
