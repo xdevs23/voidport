@@ -6,8 +6,8 @@ use voidport_proto::frame::{FrameHeader, FrameKind, FRAME_HEADER_LEN};
 use voidport_session::table::Ticket;
 
 use super::{
-    death_of, fill, Arrival, Connection, Death, Ending, Fault, Link, Outbound, PageData, Received,
-    Removed, Reply, Transmit, FORGET_LEN,
+    death_of, fill, Arrival, Connection, Count, Death, Ending, Fault, Forgot, Link, Outbound,
+    PageData, Received, Removed, Reply, Transmit, FORGET_LEN,
 };
 use crate::part::Part;
 use crate::socket::Stream;
@@ -196,15 +196,16 @@ impl Link for StreamLink {
         caller: Caller,
         node_id: u64,
         nlookup: u64,
-    ) -> Result {
+        count: Count,
+    ) -> Result<Forgot> {
         let _serialized = self.sender(SendMode::Cleanup).map_err(|_| EIO)?;
         let mut frame = [0u8; FORGET_LEN];
-        let (request_id, frame) = connection.record_forget(caller, node_id, nlookup, &mut frame)?;
-        let Err(error) = self.send_cleanup_frame(frame) else {
-            return Ok(());
-        };
-        connection.bury(Death::Transport(error));
-        connection.withdraw_unsent_forget(request_id, EIO)
+        let (request_id, frame) =
+            connection.record_forget(caller, node_id, nlookup, count, &mut frame)?;
+        match self.send_cleanup_frame(frame) {
+            Ok(()) => Ok(connection.confirm_forget(request_id)),
+            Err(error) => connection.withdraw_forget_and_bury(request_id, Death::Transport(error)),
+        }
     }
 
     fn receive(&self, connection: &Connection) -> core::result::Result<Received, Death> {

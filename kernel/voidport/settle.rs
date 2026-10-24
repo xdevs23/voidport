@@ -6,16 +6,16 @@ use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::{
     OutcomeRequest, OutcomeResponse, RetireRequest, RetireResponse,
 };
-use voidport_session::cleanup::{Disposition, RETRY_DELAY};
+use voidport_session::cleanup::{Discharge, Disposition, Written, RETRY_DELAY};
 use voidport_session::pool::{Loss, Retire};
 use voidport_session::replay::Decision;
 use voidport_session::settling::{
-    attempted, forget_settled, read_outcome, settled, AfterLoss, Attempted, Fate, ForgetSettled,
-    OutcomeAnswer, Settled, Unsettled,
+    attempted, forget_settled, read_outcome, settled, AfterLoss, Attempted, Fate, OutcomeAnswer,
+    Settled, Unsettled,
 };
 use zerocopy::byteorder::little_endian::U64;
 
-use crate::cleanup::{Callerless, Connections, Written};
+use crate::cleanup::{Callerless, Connections};
 use crate::connection::{Connection, Death, Forgotten, Landing, Owed, Pending, Pieces, Reply};
 use crate::ops::{Expect, Operation, Request};
 use crate::pool::{Member, Pool};
@@ -77,6 +77,11 @@ impl Session {
         match pool.lost(lost, forgets.len()) {
             Loss::Left { .. } | Loss::SubscriptionEnded { .. } => {}
             Loss::Handled | Loss::SessionEnds => {
+                for forgotten in forgets.iter() {
+                    forgotten
+                        .count
+                        .record_owed(forgotten.nlookup, Discharge::Teardown);
+                }
                 if let Some(owed) = owed {
                     owed.end();
                 }
@@ -128,17 +133,25 @@ impl Session {
         }
     }
 
+    /// Settles `forgotten`, a forget the loss of `lost` took from its record,
+    /// and counts the lookups it owes by what became of it.
     fn settle_forget(&self, pool: &Arc<Pool>, lost: &Connection, forgotten: &Forgotten) {
         let fate = self
             .fate_after_loss(pool, lost, Opcode::Forget, forgotten.request_id, 0)
             .unwrap_or(Fate::Unsettled(Unsettled::Unanswerable));
-        if forget_settled(fate) == ForgetSettled::SendAgain {
-            // Its lookups were counted as given back when it was first
-            // written.
-            self.write_until_settled(pool, &mut |on| {
-                on.forget(forgotten.caller, forgotten.node_id, forgotten.nlookup)
-                    .map(|()| false)
-            });
+        match forget_settled(fate).discharge() {
+            Some(by) => forgotten.count.record_owed(forgotten.nlookup, by),
+            None => {
+                self.write_until_settled(&mut || {
+                    self.write_forget(
+                        pool.generation(),
+                        forgotten.caller,
+                        forgotten.node_id,
+                        forgotten.nlookup,
+                        forgotten.count,
+                    )
+                });
+            }
         }
     }
 
@@ -193,8 +206,10 @@ impl Session {
     ) {
         let notice = completion.notice();
         reply.rearm(landing, completion);
-        let written = self.write_until_settled(pool, &mut |connection| {
-            notice.send(connection, reply.clone()).map(|()| true)
+        let written = self.write_until_settled(&mut || {
+            self.write_cleanup(pool.generation(), &mut |connection| {
+                notice.send(connection, reply.clone()).map(|()| true)
+            })
         });
         if written == Written::Ended {
             if let Some(completion) = reply.withdraw_callerless() {
@@ -203,16 +218,11 @@ impl Session {
         }
     }
 
-    /// Writes one cleanup frame with `write` on a connection of `pool`, as
-    /// [`Connections::write_cleanup`] does, again after each delay while no
+    /// Writes one cleanup frame with `write`, again after each delay while no
     /// connection accepts it, until one does or the session ends.
-    fn write_until_settled(
-        &self,
-        pool: &Pool,
-        write: &mut dyn FnMut(&Arc<Connection>) -> Result<bool>,
-    ) -> Written {
+    fn write_until_settled(&self, write: &mut dyn FnMut() -> Written) -> Written {
         loop {
-            match self.write_cleanup(pool.generation(), write) {
+            match write() {
                 Written::Later => self.wait_backoff(RETRY_DELAY),
                 written => return written,
             }

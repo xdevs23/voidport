@@ -2,11 +2,11 @@
 
 use kernel::prelude::*;
 use kernel::sync::Arc;
-use voidport_session::cleanup::WorkerStep;
+use voidport_session::cleanup::{WorkerStep, Written};
 use voidport_session::time::{deadline_verdict, DeadlineVerdict};
 
 use super::Session;
-use crate::cleanup::{Connections, Written};
+use crate::cleanup::Connections;
 use crate::clock::{now, timeout_of};
 use crate::connection::{Connection, Death};
 use crate::thread::Thread;

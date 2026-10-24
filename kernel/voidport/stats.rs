@@ -4,6 +4,7 @@ use kernel::debugfs::{Dir, File};
 use kernel::fmt;
 use kernel::prelude::*;
 use kernel::sync::atomic::{Atomic, Relaxed};
+use voidport_session::cleanup::Discharge;
 
 struct Counter(Atomic<u64>);
 
@@ -152,15 +153,6 @@ impl Drop for Counted {
 pub(crate) enum Reference {
     Node,
     Handle,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Discharge {
-    /// The server was told: a FORGET was sent, or a RELEASE was answered.
-    Sent,
-    /// The connection ended first, so no message was sent. The server clears
-    /// what a connection granted when it ends.
-    Teardown,
 }
 
 pub(crate) enum Event {

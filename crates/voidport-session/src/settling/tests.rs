@@ -196,6 +196,18 @@ fn a_forget_whose_fate_remains_unknown_is_reported_with_its_reason_and_not_sent_
 }
 
 #[test]
+fn a_forget_settled_by_a_loss_is_counted_unless_it_is_sent_again() {
+    assert_eq!(ForgetSettled::Done.discharge(), Some(Discharge::Sent));
+    for unsent in [
+        ForgetSettled::Unknown(Unsettled::Unanswerable),
+        ForgetSettled::SessionEnded,
+    ] {
+        assert_eq!(unsent.discharge(), Some(Discharge::Teardown), "{unsent:?}");
+    }
+    assert_eq!(ForgetSettled::SendAgain.discharge(), None);
+}
+
+#[test]
 fn a_forget_is_done_with_once_written_and_lost_with_its_connection_otherwise() {
     assert_eq!(forget_sent(Sent::Written), ForgetSent::Written);
     assert_eq!(forget_sent(Sent::Queued), ForgetSent::Lost);

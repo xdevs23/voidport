@@ -6,9 +6,9 @@ use kernel::sync::{new_mutex, Arc, Mutex};
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::Frame;
 
-use crate::connection::{Connection, Landing, Pieces, Reply};
+use crate::connection::{Connection, Count, Landing, Pieces, Reply};
 use crate::handle::Handle;
-use crate::stats::{self, Discharge, Event, Reference};
+use crate::stats::{self, Event, Reference};
 use crate::wire::Caller;
 use voidport_proto::message::{ResponseBody, ResponseOutcome};
 use voidport_proto::ops::file::{
@@ -16,8 +16,8 @@ use voidport_proto::ops::file::{
     SetlkResponse,
 };
 use voidport_session::cleanup::{
-    AfterPass, Backlog, Charge, Disposition, List, Listing, ReferenceCount, Retirement,
-    SessionState, WorkerStep,
+    forget_discharge, AfterPass, Backlog, Charge, Discharge, Disposition, Forgot, List, Listing,
+    ReferenceCount, Retirement, SessionState, WorkerStep, Written,
 };
 use voidport_session::time::Instant;
 use zerocopy::byteorder::little_endian::{U32, U64};
@@ -895,15 +895,29 @@ pub(crate) trait Connections {
         generation: u64,
         write: &mut dyn FnMut(&Arc<Connection>) -> Result<bool>,
     ) -> Written;
-}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Written {
-    /// It was written, or left to the thread of its connection to settle.
-    Sent,
-    /// The session ended, which ended the references with it.
-    Ended,
-    Later,
+    /// Writes a forget of `nlookup` lookups of `node_id` for `caller` with
+    /// [`Connections::write_cleanup`]. Counts the lookups when `count` is
+    /// owed and the write decided how they were given back, and leaves them
+    /// to the settling of a loss that took the forget.
+    fn write_forget(
+        &self,
+        generation: u64,
+        caller: Caller,
+        node_id: u64,
+        nlookup: u64,
+        count: Count,
+    ) -> Written {
+        let mut forgot = Forgot::Settling;
+        let written = self.write_cleanup(generation, &mut |connection| {
+            forgot = connection.forget(caller, node_id, nlookup, count)?;
+            Ok(false)
+        });
+        if let Some(by) = forget_discharge(written, forgot) {
+            count.record_owed(nlookup, by);
+        }
+        written
+    }
 }
 
 /// Discharges a departed caller's cleanup: the reply the reader filled carries
@@ -948,22 +962,11 @@ fn discharge_count(
         let mut state = group.state.lock();
         (state.count.take_owed(), state.id)
     };
-    let written = connections.write_cleanup(generation, &mut |connection| {
-        connection.forget(cleanup.caller, id, count).map(|()| false)
-    });
-    let by = match written {
-        Written::Sent => Discharge::Sent,
-        Written::Ended => Discharge::Teardown,
-        Written::Later => {
-            group.state.lock().count.refused(count);
-            return cleanup;
-        }
-    };
-    stats::record(Event::Discharged {
-        reference: Reference::Node,
-        count,
-        by,
-    });
+    if connections.write_forget(generation, cleanup.caller, id, count, Count::Owed)
+        == Written::Later
+    {
+        group.state.lock().count.refused(count);
+    }
     cleanup
 }
 
@@ -1102,26 +1105,19 @@ fn discharge_nodes(
     }
     let mut ended = false;
     for &id in identities.iter() {
-        let written = if ended {
-            Written::Ended
+        if ended {
+            stats::record(Event::Discharged {
+                reference: Reference::Node,
+                count: 1,
+                by: Discharge::Teardown,
+            });
         } else {
-            connections.write_cleanup(generation, &mut |connection| {
-                connection.forget(cleanup.caller, id, 1).map(|()| false)
-            })
-        };
-        let by = match written {
-            Written::Sent => Discharge::Sent,
-            Written::Ended => {
-                ended = true;
-                Discharge::Teardown
+            match connections.write_forget(generation, cleanup.caller, id, 1, Count::Owed) {
+                Written::Sent => {}
+                Written::Ended => ended = true,
+                Written::Later => return Some(cleanup),
             }
-            Written::Later => return Some(cleanup),
-        };
-        stats::record(Event::Discharged {
-            reference: Reference::Node,
-            count: 1,
-            by,
-        });
+        }
         if let Ownership::Directory { listing, .. } = &mut cleanup.ownership {
             listing.sent_one();
         }

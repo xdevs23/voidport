@@ -5,6 +5,7 @@ use voidport_proto::message::is_error_status;
 use voidport_proto::ops::connection::outcome_state;
 use voidport_proto::piece::Closing;
 
+use crate::cleanup::Discharge;
 use crate::replay::{Decision, Sent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +238,18 @@ pub fn forget_settled<R>(fate: Fate<R>) -> ForgetSettled {
         Fate::Applied | Fate::Replied(_) => ForgetSettled::Done,
         Fate::Unsettled(unsettled) => ForgetSettled::Unknown(unsettled),
         Fate::Ended => ForgetSettled::SessionEnded,
+    }
+}
+
+impl ForgetSettled {
+    /// How the settling of a loss counts the lookups of the forget it took,
+    /// or `None` for a forget sent again, which that new write counts.
+    pub fn discharge(self) -> Option<Discharge> {
+        match self {
+            ForgetSettled::Done => Some(Discharge::Sent),
+            ForgetSettled::Unknown(_) | ForgetSettled::SessionEnded => Some(Discharge::Teardown),
+            ForgetSettled::SendAgain => None,
+        }
     }
 }
 

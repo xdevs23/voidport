@@ -14,6 +14,46 @@ use crate::time::{DeadlineVerdict, Instant, deadline_verdict};
 /// next attempt starts. It does not limit how many attempts there are.
 pub const RETRY_DELAY: Duration = Duration::from_millis(100);
 
+/// What became of the write of a cleanup frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    /// It was written, or left to the thread of its connection to settle.
+    Sent,
+    /// The session ended, which ended the references with it.
+    Ended,
+    Later,
+}
+
+/// How the server learnt that a reference was given back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Discharge {
+    /// The server was told: a FORGET was sent, or a RELEASE was answered.
+    Sent,
+    /// The connection ended first, so no message was sent. The server clears
+    /// what a connection granted when it ends.
+    Teardown,
+}
+
+/// What became of a forget that its connection accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Forgot {
+    /// Its sender confirmed the write, and counts the lookups it owes.
+    Written,
+    /// A loss of the connection took it from the record first, and the
+    /// settling of that loss counts the lookups it owes.
+    Settling,
+}
+
+/// How the sender of a forget counts the lookups it gives back. It counts
+/// none for a forget left to a later pass or to the settling of a loss.
+pub fn forget_discharge(written: Written, forgot: Forgot) -> Option<Discharge> {
+    match (written, forgot) {
+        (Written::Sent, Forgot::Written) => Some(Discharge::Sent),
+        (Written::Ended, _) => Some(Discharge::Teardown),
+        (Written::Sent, Forgot::Settling) | (Written::Later, _) => None,
+    }
+}
+
 /// The server drops every reference of a session when the session ends, so
 /// what a lasting session admitted is owed to the server, and what an ended
 /// session admitted is owed to nobody.
@@ -337,6 +377,22 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
+
+    #[test]
+    fn a_forget_is_counted_by_its_sender_only_when_its_write_decided_its_fate() {
+        assert_eq!(
+            forget_discharge(Written::Sent, Forgot::Written),
+            Some(Discharge::Sent)
+        );
+        for forgot in [Forgot::Written, Forgot::Settling] {
+            assert_eq!(
+                forget_discharge(Written::Ended, forgot),
+                Some(Discharge::Teardown)
+            );
+            assert_eq!(forget_discharge(Written::Later, forgot), None);
+        }
+        assert_eq!(forget_discharge(Written::Sent, Forgot::Settling), None);
+    }
 
     impl List for Vec<u32> {
         type Record = u32;

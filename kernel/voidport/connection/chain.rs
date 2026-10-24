@@ -8,8 +8,8 @@ use voidport_proto::opcode::Opcode;
 use voidport_session::table::Ticket;
 
 use super::{
-    death_of, fill, Arrival, Connection, Death, Ending, Fault, Landing, Link, Outbound, PageData,
-    Received, Removed, Reply, Transmit, FORGET_LEN,
+    death_of, fill, Arrival, Connection, Count, Death, Ending, Fault, Forgot, Landing, Link,
+    Outbound, PageData, Received, Removed, Reply, Transmit, FORGET_LEN,
 };
 use crate::virtio::{Chain, Channel, Reply as ChainReply, Returned, Room, Wait};
 use crate::wire::{read_header, Caller};
@@ -361,9 +361,11 @@ impl Link for ChannelLink {
         caller: Caller,
         node_id: u64,
         nlookup: u64,
-    ) -> Result {
+        count: Count,
+    ) -> Result<Forgot> {
         let mut frame = [0u8; FORGET_LEN];
-        let (request_id, frame) = connection.record_forget(caller, node_id, nlookup, &mut frame)?;
+        let (request_id, frame) =
+            connection.record_forget(caller, node_id, nlookup, count, &mut frame)?;
         // A forget has no reply.
         let chain = match self.channel.frame(frame, 0) {
             Ok(chain) => chain,
@@ -372,8 +374,7 @@ impl Link for ChannelLink {
         let room = match self.channel.room(chain.descriptors(), Wait::Always) {
             Ok(room) => room,
             Err(error) => {
-                connection.bury(Death::Transport(error));
-                return connection.withdraw_unsent_forget(request_id, EIO);
+                return connection.withdraw_forget_and_bury(request_id, Death::Transport(error));
             }
         };
         let id = chain.id();
@@ -385,15 +386,15 @@ impl Link for ChannelLink {
         }
         if let Err(error) = room.make_available(chain) {
             drop(flights);
-            connection.bury(Death::Transport(error));
-            return connection.withdraw_unsent_forget(request_id, EIO);
+            return connection.withdraw_forget_and_bury(request_id, Death::Transport(error));
         }
         flights.forget = Some(id);
         // A death leaves the forget to the settling of the loss.
         while flights.forget == Some(id) && flights.ended.is_none() {
             self.returned.wait(&mut flights);
         }
-        Ok(())
+        drop(flights);
+        Ok(connection.confirm_forget(request_id))
     }
 
     /// No signal ends the wait: until the device returned a chain, it may
