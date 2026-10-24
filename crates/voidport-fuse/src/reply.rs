@@ -361,8 +361,8 @@ impl ReplyInterrupt {
         Self { devices, unique }
     }
 
-    /// Asks the kernel to send the interrupt again: the request it names has
-    /// not been handed to the filesystem yet.
+    /// Asks the kernel to send the interrupt again, such as while the request
+    /// it names has not been handed to the filesystem yet.
     pub fn retry(self) {
         self.answer(Errno::AGAIN);
     }
