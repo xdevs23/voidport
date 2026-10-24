@@ -8,12 +8,10 @@ use kernel::prelude::*;
 
 use voidport_proto::piece::Closing;
 
+use crate::compat::flush_dcache_folio;
 use crate::connection::{ReadPages, ReadRange};
-use crate::folio::{each_page, folio_parts};
-use crate::helpers::{
-    voidport_flush_dcache_folio, voidport_folio_pos, voidport_folio_size, voidport_readahead_folio,
-    NoFsScope,
-};
+use crate::folio::{each_page, folio_parts, ReadFolio, Readahead};
+use crate::helpers::NoFsScope;
 use crate::mount::Mount;
 use crate::node::inode_mount;
 use crate::part::Part;
@@ -51,27 +49,31 @@ impl From<Error> for Unfilled {
 }
 
 unsafe extern "C" fn read_folio(file: *mut bindings::file, folio: *mut bindings::folio) -> c_int {
-    // SAFETY: the read path passes a live folio locked for us, and a file that
-    // authorizes the read.
-    match unsafe { fill(file, folio) } {
+    // SAFETY: the read path passes a live folio locked for us, whose read we
+    // end.
+    let folio = unsafe { ReadFolio::from_raw(folio) };
+    // SAFETY: the read path passes a file that authorizes the read.
+    match unsafe { fill(file, &folio) } {
+        Ok(()) => {
+            folio.end_read(true);
+            0
+        }
         // A handed folio is ended by the reader, as an asynchronous read is.
-        Ok(()) | Err(Unfilled::Handed) => 0,
+        Err(Unfilled::Handed) => {
+            folio.hand_over();
+            0
+        }
         // The caller looks the folio up again and reads it once the fill may
         // go ahead.
         Err(Unfilled::Delayed(mount, node_id)) => {
-            // SAFETY: `folio` is the locked folio the caller handed us.
-            unsafe { bindings::folio_unlock(folio) };
+            folio.unlock();
             match mount.grants.gate().wait_to_fill(&mount.session, node_id) {
                 Ok(()) => bindings::positive_aop_returns_AOP_TRUNCATED_PAGE as c_int,
                 Err(error) => error.to_errno(),
             }
         }
-        Err(Unfilled::Failed(error)) => {
-            // SAFETY: `folio` is the locked folio the caller handed us; ending
-            // its read unlocks it and reports the failure.
-            unsafe { bindings::folio_end_read(folio, false) };
-            error.to_errno()
-        }
+        // Dropping the folio ends its read as failed.
+        Err(Unfilled::Failed(error)) => error.to_errno(),
     }
 }
 
@@ -80,43 +82,37 @@ unsafe extern "C" fn readahead(rac: *mut bindings::readahead_control) {
     // authorizes the reads, and each folio it yields is locked for us.
     let file = unsafe { (*rac).file };
     let mut failed = false;
-    loop {
-        // SAFETY: `rac` is live; `readahead_folio` yields the next locked
-        // folio or null.
-        let folio = unsafe { voidport_readahead_folio(rac) };
-        if folio.is_null() {
-            break;
+    // SAFETY: as above, and only this call uses the control block.
+    for folio in unsafe { Readahead::new(rac) } {
+        if failed {
+            // No fill error promises that another wire attempt can succeed.
+            // Drain this batch without restarting the peer's stall window for
+            // each folio. A later synchronous read can retry independently.
+            // Dropping the folio ends its read as failed.
+            continue;
         }
-        if !failed {
-            // SAFETY: `folio` is the locked folio just yielded; `file` authorizes.
-            match unsafe { fill(file, folio) } {
-                Ok(()) => continue,
-                // The reader ends a handed folio; the rest of the batch is not
-                // read by a caller that has left.
-                Err(Unfilled::Handed) => {
-                    failed = true;
-                    continue;
-                }
-                Err(Unfilled::Failed(_) | Unfilled::Delayed(..)) => failed = true,
+        // SAFETY: `file` authorizes the read.
+        match unsafe { fill(file, &folio) } {
+            Ok(()) => folio.end_read(true),
+            // The reader ends a handed folio; the rest of the batch is not
+            // read by a caller that has left.
+            Err(Unfilled::Handed) => {
+                folio.hand_over();
+                failed = true;
             }
+            Err(Unfilled::Failed(_) | Unfilled::Delayed(..)) => failed = true,
         }
-        // No fill error promises that another wire attempt can succeed.
-        // Drain this batch without restarting the peer's stall window for
-        // each folio. A later synchronous read can retry independently.
-        // SAFETY: a failed fill leaves its folio locked, and remaining
-        // folios have not been filled. End each failed read exactly once.
-        unsafe { bindings::folio_end_read(folio, false) };
     }
 }
 
+/// Fills `folio`, whose read the caller ends with success once this returns
+/// `Ok`.
+///
 /// # Safety
 ///
-/// `folio` must be a locked folio of a voidport inode's mapping; `file`, if
+/// `folio` must be a folio of a voidport inode's mapping; `file`, if
 /// non-null, must be a live file open on that inode.
-unsafe fn fill(
-    file: *mut bindings::file,
-    folio: *mut bindings::folio,
-) -> core::result::Result<(), Unfilled> {
+unsafe fn fill(file: *mut bindings::file, folio: &ReadFolio) -> core::result::Result<(), Unfilled> {
     if file.is_null() {
         return Err(EIO.into());
     }
@@ -135,15 +131,11 @@ unsafe fn fill(
     if !mount.grants.gate().may_fill(node_id) {
         return Err(Unfilled::Delayed(mount, node_id));
     }
-    // SAFETY: `folio` is live and locked, so its geometry is stable.
-    let pos = unsafe { voidport_folio_pos(folio) };
-    // SAFETY: as above.
-    let size = unsafe { voidport_folio_size(folio) };
-    let pos = u64::try_from(pos).map_err(|_| EOVERFLOW)?;
+    let (pos, size) = (folio.position(), folio.length());
     let _scope = NoFsScope::enter();
     // SAFETY: the folio is locked by this caller until its read ends, and
     // `size` is its byte length.
-    let pages = ReadPages::Folio(unsafe { FolioPages::new(folio, size) });
+    let pages = ReadPages::Folio(unsafe { FolioPages::new(folio.as_ptr(), size) });
     let mut done = 0usize;
     while done < size {
         let offset = pos
@@ -161,16 +153,13 @@ unsafe fn fill(
         done += read.filled;
         if read.exhausted {
             // SAFETY: only bytes beyond the end the reply reported are zeroed.
-            unsafe { zero_folio(folio, done, size - done) };
+            unsafe { zero_folio(folio.as_ptr(), done, size - done) };
             break;
         }
     }
     // SAFETY: the folio's data pages were just written on architectures whose
     // instruction and data caches are not unified.
-    unsafe { voidport_flush_dcache_folio(folio) };
-    // SAFETY: `folio` is the locked folio; the read succeeded, so mark it
-    // uptodate and unlock it.
-    unsafe { bindings::folio_end_read(folio, true) };
+    unsafe { flush_dcache_folio(folio.as_ptr()) };
     Ok(())
 }
 
@@ -247,7 +236,7 @@ impl FolioPages {
         if whole {
             // SAFETY: the folio's pages were written on architectures whose
             // instruction and data caches are not unified.
-            unsafe { voidport_flush_dcache_folio(self.folio) };
+            unsafe { flush_dcache_folio(self.folio) };
         }
         // SAFETY: the folio is locked and this reader is the one that ends
         // its read, exactly once.
@@ -259,8 +248,8 @@ impl FolioPages {
 ///
 /// `folio` must be locked and `offset..offset + size` within its byte length.
 unsafe fn zero_folio(folio: *mut bindings::folio, offset: usize, size: usize) {
-    // SAFETY: the promises of the caller hold, and `each_page` maps each part
-    // for the call.
+    // SAFETY: the folio is locked and has the bytes, as the caller ensures,
+    // and `each_page` maps each part for the call.
     let Ok(()) = unsafe {
         each_page(folio, offset, size, |map, step| {
             core::ptr::write_bytes(map, 0, step);

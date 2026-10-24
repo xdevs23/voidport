@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use core::mem::ManuallyDrop;
 use core::ops::{ControlFlow, Range};
 
 use kernel::bindings;
 use kernel::error::from_err_ptr;
 use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
+use kernel::sync::atomic::Acquire;
+use voidport_transport::pages::{folio_page, page_flags, put_folio, test_flag, vm_bug_on};
 
-use crate::helpers::{
-    voidport_flush_dcache_folio, voidport_folio_mark_uptodate, voidport_folio_pos,
-    voidport_folio_put, voidport_folio_size, voidport_folio_test_uptodate, voidport_get_folio,
-    voidport_kmap_local_folio, voidport_write_folio,
-};
+use crate::compat;
+use crate::mapping::Mapping;
 use crate::part::Part;
 use crate::parts::within_pages;
+use crate::readahead::Cursor;
+use crate::vfs::generated::{FGP_CREAT, FGP_LOCK};
+
+/// The bits of the order in the flags of the second page of a large folio, as
+/// `folio_large_order` of `linux/mm.h` reads them.
+const FOLIO_ORDER_MASK: c_ulong = 0xff;
 
 /// A folio of a page cache, referenced until the value is dropped, and locked
 /// by this task when `locked`.
@@ -31,13 +37,13 @@ impl Folio {
         mapping: *mut bindings::address_space,
         position: u64,
     ) -> Result<Self> {
-        // SAFETY: the promises of the caller hold. The lookup only takes a
-        // reference.
-        from_err_ptr(unsafe { voidport_get_folio(mapping, index_of(position)?) }).map(|folio| {
-            Self {
-                folio,
-                locked: false,
-            }
+        let index = index_of(position)?;
+        // SAFETY: `mapping` is live, as the caller ensures. The lookup only
+        // takes a reference.
+        let folio = from_err_ptr(unsafe { compat::filemap_get_folio(mapping, index, 0, 0) })?;
+        Ok(Self {
+            folio,
+            locked: false,
         })
     }
 
@@ -51,13 +57,21 @@ impl Folio {
         position: u64,
         create: bool,
     ) -> Result<Self> {
-        // SAFETY: the promises of the caller hold.
-        from_err_ptr(unsafe { voidport_write_folio(mapping, index_of(position)?, create) }).map(
-            |folio| Self {
-                folio,
-                locked: true,
-            },
-        )
+        let index = index_of(position)?;
+        let flags = if create {
+            FGP_LOCK | FGP_CREAT
+        } else {
+            FGP_LOCK
+        };
+        // SAFETY: `mapping` is live, as the caller ensures.
+        let gfp = unsafe { Mapping::from_raw(mapping) }.gfp_mask();
+        // SAFETY: as above, and the caller holds the invalidate lock, under
+        // which a folio may be created.
+        let folio = from_err_ptr(unsafe { compat::filemap_get_folio(mapping, index, flags, gfp) })?;
+        Ok(Self {
+            folio,
+            locked: true,
+        })
     }
 
     pub(crate) fn as_ptr(&self) -> *mut bindings::folio {
@@ -72,15 +86,22 @@ impl Folio {
 
     /// Whether every byte of the folio shows the file. The folio is locked.
     pub(crate) fn uptodate(&self) -> bool {
-        // SAFETY: the folio is referenced.
-        unsafe { voidport_folio_test_uptodate(self.folio) }
+        // SAFETY: the folio is referenced, and starts with its head page.
+        let flags = unsafe { page_flags(folio_page(self.folio, 0)) };
+        // The acquire orders the reads of the bytes after the read of the
+        // flag.
+        flags.load(Acquire) & 1 << bindings::pageflags_PG_uptodate != 0
     }
 
     /// Marks every byte of the folio as showing the file, after this task
     /// wrote all of them into the locked folio.
     pub(crate) fn mark_uptodate(&self) {
+        // A task that sees the flag reads the bytes written before it.
+        compat::smp_write_barrier();
+        // SAFETY: the folio is referenced, and starts with its head page.
+        let flags = unsafe { page_flags(folio_page(self.folio, 0)) };
         // SAFETY: the folio is locked by this task, which wrote it whole.
-        unsafe { voidport_folio_mark_uptodate(self.folio) };
+        unsafe { bindings::set_bit(bindings::pageflags_PG_uptodate as usize, flags.as_ptr()) };
     }
 
     pub(crate) fn each_page<E>(
@@ -98,7 +119,7 @@ impl Folio {
     /// instruction cache, on architectures whose caches are not unified.
     pub(crate) fn flush_dcache(&self) {
         // SAFETY: the folio is referenced.
-        unsafe { voidport_flush_dcache_folio(self.folio) };
+        unsafe { compat::flush_dcache_folio(self.folio) };
     }
 
     pub(crate) fn parts<B>(
@@ -110,6 +131,76 @@ impl Folio {
         // SAFETY: the folio remains in the page cache while this value
         // exists, and a part does not outlive the visit.
         unsafe { folio_parts(self.folio, offset, len, visit) }
+    }
+}
+
+impl Drop for Folio {
+    fn drop(&mut self) {
+        if self.locked {
+            // SAFETY: this value has the lock of the folio.
+            unsafe { bindings::folio_unlock(self.folio) };
+        }
+        // SAFETY: this value has a reference to the folio, which it gives
+        // back.
+        unsafe { put_folio(self.folio) };
+    }
+}
+
+/// A locked folio whose read the holder of this value ends. A value dropped
+/// before its read ends ends the read as failed.
+pub(crate) struct ReadFolio(*mut bindings::folio);
+
+impl ReadFolio {
+    /// # Safety
+    ///
+    /// `folio` is a locked folio of a page cache whose read the caller would
+    /// end, and the value ends it in its place.
+    pub(crate) unsafe fn from_raw(folio: *mut bindings::folio) -> Self {
+        Self(folio)
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut bindings::folio {
+        self.0
+    }
+
+    /// The position of the first byte of the folio in its file.
+    pub(crate) fn position(&self) -> u64 {
+        // SAFETY: the folio is locked.
+        unsafe { file_position(self.0) }
+    }
+
+    /// The number of bytes of the folio.
+    pub(crate) fn length(&self) -> usize {
+        // SAFETY: the folio is locked.
+        unsafe { byte_length(self.0) }
+    }
+
+    /// Ends the read, which marks the folio as showing the file when
+    /// `success` is set, and unlocks it.
+    pub(crate) fn end_read(self, success: bool) {
+        let folio = ManuallyDrop::new(self);
+        // SAFETY: the folio is locked, and this value ends its read once.
+        unsafe { bindings::folio_end_read(folio.0, success) };
+    }
+
+    /// Unlocks the folio without ending its read, which a later read of the
+    /// folio ends.
+    pub(crate) fn unlock(self) {
+        let folio = ManuallyDrop::new(self);
+        // SAFETY: the folio is locked, and this value unlocks it once.
+        unsafe { bindings::folio_unlock(folio.0) };
+    }
+
+    /// Leaves the end of the read to the reader the folio was handed to.
+    pub(crate) fn hand_over(self) {
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for ReadFolio {
+    fn drop(&mut self) {
+        // SAFETY: the folio is locked, and its read ends here, once.
+        unsafe { bindings::folio_end_read(self.0, false) };
     }
 }
 
@@ -149,31 +240,20 @@ pub(crate) unsafe fn each_page<E>(
     mut visit: impl FnMut(*mut u8, usize) -> core::result::Result<(), E>,
 ) -> core::result::Result<(), E> {
     for (position, step) in within_pages(offset, len, PAGE_SIZE) {
-        // SAFETY: the promises of the caller hold, and the part stops at the
-        // mapped page boundary. A local mapping belongs to this task and
-        // remains valid while it sleeps.
-        let visited = unsafe {
-            let map = voidport_kmap_local_folio(folio, position).cast::<u8>();
-            let visited = visit(map, step);
-            bindings::kunmap_local(map.cast::<c_void>());
-            visited
-        };
+        // SAFETY: the folio remains in the page cache and has the byte at
+        // `position`, as the caller ensures.
+        let page = unsafe { folio_page(folio, position / PAGE_SIZE) };
+        // SAFETY: the page is in memory. A local mapping belongs to this task
+        // and remains valid while it sleeps.
+        let mapped = unsafe { bindings::kmap_local_page(page) }.cast::<u8>();
+        // SAFETY: the offset lies within the mapped page.
+        let map = unsafe { mapped.add(position % PAGE_SIZE) };
+        let visited = visit(map, step);
+        // SAFETY: `map` lies in the page that this task mapped last.
+        unsafe { bindings::kunmap_local(map.cast::<c_void>()) };
         visited?;
     }
     Ok(())
-}
-
-impl Drop for Folio {
-    fn drop(&mut self) {
-        // SAFETY: this value has a reference of the folio, and its lock when
-        // `locked`.
-        unsafe {
-            if self.locked {
-                bindings::folio_unlock(self.folio);
-            }
-            voidport_folio_put(self.folio);
-        }
-    }
 }
 
 /// # Safety
@@ -181,11 +261,109 @@ impl Drop for Folio {
 /// `folio` is a folio of a page cache that is locked or under writeback, so
 /// its geometry is stable.
 pub(crate) unsafe fn extent(folio: *mut bindings::folio) -> Range<u64> {
-    // SAFETY: the promises of the caller hold, and a position in the page
-    // cache is not negative.
-    unsafe {
-        let start = voidport_folio_pos(folio) as u64;
-        start..start + voidport_folio_size(folio) as u64
+    // SAFETY: the folio is locked or under writeback, as the caller ensures.
+    let (start, length) = unsafe { (file_position(folio), byte_length(folio)) };
+    start..start + length as u64
+}
+
+/// The position of the first byte of `folio` in its file.
+///
+/// # Safety
+///
+/// `folio` is a folio of a page cache that is locked or under writeback.
+unsafe fn file_position(folio: *mut bindings::folio) -> u64 {
+    // SAFETY: the folio is locked or under writeback, as the caller ensures,
+    // so its index is stable.
+    let index = unsafe {
+        (*folio)
+            .__bindgen_anon_1
+            .__bindgen_anon_1
+            .__bindgen_anon_2
+            .index
+    };
+    (index as u64) << PAGE_SHIFT
+}
+
+/// The number of bytes of `folio`.
+///
+/// # Safety
+///
+/// `folio` is a folio of a page cache that is locked or under writeback.
+unsafe fn byte_length(folio: *mut bindings::folio) -> usize {
+    // SAFETY: the folio is locked or under writeback, as the caller ensures.
+    PAGE_SIZE << unsafe { order(folio) }
+}
+
+/// The folio has 2 to the power of the order pages.
+///
+/// # Safety
+///
+/// `folio` is live.
+unsafe fn order(folio: *mut bindings::folio) -> usize {
+    // SAFETY: `folio` is live, as the caller ensures, and starts with its
+    // head page.
+    if !unsafe { test_flag(folio_page(folio, 0), bindings::pageflags_PG_head) } {
+        return 0;
+    }
+    // SAFETY: `folio` is live, and the flags of the second page of a large
+    // folio contain its order.
+    let flags = unsafe { (*folio).__bindgen_anon_2.__bindgen_anon_1._flags_1 };
+    flags & FOLIO_ORDER_MASK
+}
+
+/// The folios a readahead request asks to read, each locked for the caller.
+pub(crate) struct Readahead<'a>(&'a mut bindings::readahead_control);
+
+impl Readahead<'_> {
+    /// # Safety
+    ///
+    /// `rac` is the live request that the readahead operation is handed, and
+    /// nothing else uses it while the value exists.
+    pub(crate) unsafe fn new<'a>(rac: *mut bindings::readahead_control) -> Readahead<'a> {
+        // SAFETY: `rac` is live and used only through this value, as the
+        // caller ensures.
+        Readahead(unsafe { &mut *rac })
+    }
+}
+
+impl Iterator for Readahead<'_> {
+    type Item = ReadFolio;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let rac = &mut *self.0;
+        let mut cursor = Cursor {
+            index: rac._index,
+            remaining: rac._nr_pages,
+            batch: rac._batch_count,
+        };
+        let index = cursor.advance();
+        let folio = index.map(|index| {
+            // SAFETY: the page cache of the request has a locked folio at
+            // each index the request covers.
+            let folio = unsafe { bindings::xa_load(&raw mut (*rac.mapping).i_pages, index) }
+                .cast::<bindings::folio>();
+            // SAFETY: the lock stops the folio from leaving the page cache.
+            let head = unsafe { folio_page(folio, 0) };
+            // SAFETY: as above.
+            unsafe {
+                vm_bug_on(
+                    head,
+                    || !test_flag(head, bindings::pageflags_PG_locked),
+                    c"VM_BUG_ON_FOLIO(!folio_test_locked(folio))",
+                );
+            }
+            // SAFETY: as above.
+            cursor.set_order(unsafe { order(folio) });
+            // SAFETY: the request took a reference to the folio, which it
+            // gives back here. The lock stops the folio from being freed.
+            unsafe { put_folio(folio) };
+            // SAFETY: the folio is locked for the caller, which ends its
+            // read.
+            unsafe { ReadFolio::from_raw(folio) }
+        });
+        (rac._index, rac._nr_pages, rac._batch_count) =
+            (cursor.index, cursor.remaining, cursor.batch);
+        folio
     }
 }
 

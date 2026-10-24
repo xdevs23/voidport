@@ -8,7 +8,7 @@ use kernel::sync::Arc;
 use crate::buffer::Buffer;
 use crate::connection::{ReadPages, ReadRange};
 use crate::handle::{file_handle, handle_of};
-use crate::helpers::{voidport_iov_iter_extract_will_pin, NoFsScope};
+use crate::helpers::NoFsScope;
 use crate::node::{inode_mount, session_and_id};
 use crate::wire::Caller;
 
@@ -64,7 +64,7 @@ pub(crate) unsafe fn read(
     // SAFETY: the request is live.
     to_result(unsafe { bindings::kiocb_write_and_wait(iocb, length) })?;
     // SAFETY: the destination is live.
-    let bounced = unsafe { !voidport_iov_iter_extract_will_pin(to) };
+    let bounced = unsafe { !crate::vfs::user_backed(to) };
     let buffer = if bounced {
         Buffer::bounce(length)?
     } else {

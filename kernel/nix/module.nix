@@ -115,6 +115,7 @@ let
   hostTested = [
     "voidport/division"
     "voidport/parts"
+    "voidport/readahead"
     "transport/compound_head"
   ];
   hostTests = stdenv.mkDerivation {

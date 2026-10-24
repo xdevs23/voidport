@@ -184,9 +184,9 @@ pub(crate) unsafe fn detach(inode: *mut bindings::inode, file: *mut bindings::fi
         // SAFETY: the inode of the file being released is live and
         // initialised.
         unsafe {
-            let mapping = (*inode).i_mapping;
-            bindings::filemap_fdatawrite(mapping);
-            let dirty = crate::helpers::voidport_mapping_dirty(mapping);
+            let mapping = crate::mapping::Mapping::from_raw((*inode).i_mapping);
+            bindings::filemap_fdatawrite(mapping.as_ptr());
+            let dirty = mapping.is_tagged(crate::mapping::Tag::Dirty);
             crate::node::writers(inode).remove(handle.id, dirty);
         }
     }

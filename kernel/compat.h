@@ -7,6 +7,7 @@
 #include <linux/fs_parser.h>
 #include <linux/fs_struct.h>
 #include <linux/namei.h>
+#include <linux/pagemap.h>
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
 #include <linux/slab.h>
@@ -21,6 +22,8 @@ static const unsigned int VOIDPORT_SB_POSIXACL = SB_POSIXACL;
 static const unsigned int VOIDPORT_FMODE_OPENED = FMODE_OPENED;
 static const unsigned int VOIDPORT_FMODE_CREATED = FMODE_CREATED;
 static const fmode_t VOIDPORT_FMODE_CAN_ODIRECT = FMODE_CAN_ODIRECT;
+static const fgf_t VOIDPORT_FGP_LOCK = FGP_LOCK;
+static const fgf_t VOIDPORT_FGP_CREAT = FGP_CREAT;
 #endif
 
 /* struct file_lock may have a randomized layout, so C forwarders copy these. */

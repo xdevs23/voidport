@@ -10,25 +10,7 @@
 
 struct file_lock;
 struct posix_acl;
-struct vm_fault;
 
-struct folio *voidport_readahead_folio(struct readahead_control *rac);
-loff_t voidport_folio_pos(const struct folio *folio);
-size_t voidport_folio_size(const struct folio *folio);
-void *voidport_kmap_local_folio(struct folio *folio, size_t offset);
-void voidport_flush_dcache_folio(struct folio *folio);
-struct folio *voidport_write_folio(struct address_space *mapping,
-				   pgoff_t index, bool create);
-bool voidport_folio_test_uptodate(struct folio *folio);
-void voidport_folio_mark_uptodate(struct folio *folio);
-struct folio *voidport_get_folio(struct address_space *mapping, pgoff_t index);
-void voidport_folio_put(struct folio *folio);
-void voidport_mapping_set_error(struct address_space *mapping, int error);
-void voidport_release_fault_lock(struct vm_fault *vmf);
-bool voidport_mapping_dirty(struct address_space *mapping);
-bool voidport_mapping_writeback(struct address_space *mapping);
-bool voidport_iov_iter_extract_will_pin(const struct iov_iter *iter);
-ssize_t voidport_write_sync(struct kiocb *iocb, ssize_t count);
 loff_t voidport_i_size_read(const struct inode *inode);
 void voidport_i_size_write(struct inode *inode, loff_t size);
 void voidport_inode_set_times(struct inode *inode, struct timespec64 atime,

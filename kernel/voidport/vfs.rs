@@ -22,9 +22,12 @@
     clippy::useless_transmute,
     clippy::transmute_int_to_bool
 )]
-mod generated {
+pub(crate) mod generated {
     use kernel::bindings::*;
     include!(env!("VOIDPORT_VFS_BINDINGS"));
+    // The constants that compat.h evaluates for bindgen, under their names in
+    // the kernel headers.
+    pub(crate) use self::{VOIDPORT_FGP_CREAT as FGP_CREAT, VOIDPORT_FGP_LOCK as FGP_LOCK};
 }
 
 use kernel::bindings;
@@ -464,6 +467,29 @@ pub(crate) unsafe fn qstr_bytes<'a>(name: *const bindings::qstr) -> &'a [u8] {
     }
 }
 
+/// Releases the lock that the fault `vmf` holds, as `release_fault_lock`
+/// does.
+///
+/// # Safety
+///
+/// `vmf` is a live fault that holds the lock of its mapping, which this task
+/// gives up.
+pub(crate) unsafe fn release_fault_lock(vmf: *mut bindings::vm_fault) {
+    // SAFETY: `vmf` is live, as the caller ensures.
+    let vma = unsafe { (*vmf).__bindgen_anon_1.vma };
+    #[cfg(CONFIG_PER_VMA_LOCK)]
+    {
+        // SAFETY: as above.
+        if unsafe { (*vmf).flags } & bindings::fault_flag_FAULT_FLAG_VMA_LOCK != 0 {
+            // SAFETY: as above, and the fault holds the lock of the area.
+            unsafe { bindings::vma_end_read(vma) };
+            return;
+        }
+    }
+    // SAFETY: as above, and the fault holds the lock of the address space.
+    unsafe { bindings::mmap_read_unlock((*vma).vm_mm) };
+}
+
 /// The umask of the current task, which a server applies to the mode of an
 /// entry it creates.
 pub(crate) fn current_umask() -> u32 {
@@ -473,4 +499,17 @@ pub(crate) fn current_umask() -> u32 {
     // runs, and the umask system call exchanges its umask atomically.
     let umask = unsafe { Atomic::from_ptr(&raw mut (*fs).umask) }.load(Relaxed);
     umask.cast_unsigned()
+}
+
+/// Whether `iter` covers the memory of a program, as `user_backed_iter`
+/// tests. An extraction from such an iterator returns pages that the caller
+/// gives back with `unpin_user_page`.
+///
+/// # Safety
+///
+/// `iter` is live.
+pub(crate) unsafe fn user_backed(iter: *const bindings::iov_iter) -> bool {
+    // SAFETY: `iter` is live, as the caller ensures.
+    let kind = u32::from(unsafe { (*iter).iter_type });
+    kind == bindings::iter_type_ITER_UBUF || kind == bindings::iter_type_ITER_IOVEC
 }

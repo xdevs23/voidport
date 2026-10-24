@@ -7,94 +7,6 @@
 #include "../compat.h"
 #include "voidport_helpers.h"
 
-struct folio *voidport_readahead_folio(struct readahead_control *rac)
-{
-	return readahead_folio(rac);
-}
-
-loff_t voidport_folio_pos(const struct folio *folio)
-{
-	return folio_pos(folio);
-}
-
-size_t voidport_folio_size(const struct folio *folio)
-{
-	return folio_size(folio);
-}
-
-void *voidport_kmap_local_folio(struct folio *folio, size_t offset)
-{
-	return kmap_local_folio(folio, offset);
-}
-
-/* Macro or inline according to the architecture's cache-coherence API. */
-void voidport_flush_dcache_folio(struct folio *folio)
-{
-	flush_dcache_folio(folio);
-}
-
-/*
- * mapping_gfp_mask and the FGP flags are inline and macros. A folio that is
- * absent and not to be created, or that cannot be allocated, is an error
- * pointer.
- */
-struct folio *voidport_write_folio(struct address_space *mapping,
-				   pgoff_t index, bool create)
-{
-	return __filemap_get_folio(mapping, index,
-				   FGP_LOCK | (create ? FGP_CREAT : 0),
-				   mapping_gfp_mask(mapping));
-}
-
-bool voidport_folio_test_uptodate(struct folio *folio)
-{
-	return folio_test_uptodate(folio);
-}
-
-void voidport_folio_mark_uptodate(struct folio *folio)
-{
-	folio_mark_uptodate(folio);
-}
-
-/* A folio that is absent is an error pointer. */
-struct folio *voidport_get_folio(struct address_space *mapping, pgoff_t index)
-{
-	return filemap_get_folio(mapping, index);
-}
-
-void voidport_folio_put(struct folio *folio)
-{
-	folio_put(folio);
-}
-
-/* Writeback errors and the page cache tags are static inlines. */
-void voidport_mapping_set_error(struct address_space *mapping, int error)
-{
-	mapping_set_error(mapping, error);
-}
-
-bool voidport_mapping_dirty(struct address_space *mapping)
-{
-	return mapping_tagged(mapping, PAGECACHE_TAG_DIRTY);
-}
-
-bool voidport_mapping_writeback(struct address_space *mapping)
-{
-	return mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK);
-}
-
-/* iov_iter_extract_will_pin is a static inline over the iterator. */
-bool voidport_iov_iter_extract_will_pin(const struct iov_iter *iter)
-{
-	return iov_iter_extract_will_pin(iter);
-}
-
-/* generic_write_sync is a static inline over vfs_fsync_range. */
-ssize_t voidport_write_sync(struct kiocb *iocb, ssize_t count)
-{
-	return generic_write_sync(iocb, count);
-}
-
 loff_t voidport_i_size_read(const struct inode *inode)
 {
 	return i_size_read(inode);
@@ -193,7 +105,3 @@ void voidport_lock_conflict(struct file_lock *fl,
 	fl->c.flc_type = conflict.type;
 }
 
-void voidport_release_fault_lock(struct vm_fault *vmf)
-{
-	release_fault_lock(vmf);
-}

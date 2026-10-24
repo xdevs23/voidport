@@ -16,34 +16,6 @@ use crate::vfs::RecordLock;
 // module only passes the pointers along and never reads that field.
 #[allow(improper_ctypes)]
 unsafe extern "C" {
-    pub(crate) fn voidport_readahead_folio(
-        rac: *mut bindings::readahead_control,
-    ) -> *mut bindings::folio;
-    pub(crate) fn voidport_folio_pos(folio: *const bindings::folio) -> bindings::loff_t;
-    pub(crate) fn voidport_folio_size(folio: *const bindings::folio) -> usize;
-    pub(crate) fn voidport_kmap_local_folio(
-        folio: *mut bindings::folio,
-        offset: usize,
-    ) -> *mut c_void;
-    pub(crate) fn voidport_flush_dcache_folio(folio: *mut bindings::folio);
-    pub(crate) fn voidport_write_folio(
-        mapping: *mut bindings::address_space,
-        index: c_ulong,
-        create: bool,
-    ) -> *mut bindings::folio;
-    pub(crate) fn voidport_folio_test_uptodate(folio: *mut bindings::folio) -> bool;
-    pub(crate) fn voidport_folio_mark_uptodate(folio: *mut bindings::folio);
-    pub(crate) fn voidport_get_folio(
-        mapping: *mut bindings::address_space,
-        index: c_ulong,
-    ) -> *mut bindings::folio;
-    pub(crate) fn voidport_folio_put(folio: *mut bindings::folio);
-    pub(crate) fn voidport_mapping_set_error(mapping: *mut bindings::address_space, error: c_int);
-    pub(crate) fn voidport_release_fault_lock(vmf: *mut bindings::vm_fault);
-    pub(crate) fn voidport_mapping_dirty(mapping: *mut bindings::address_space) -> bool;
-    pub(crate) fn voidport_mapping_writeback(mapping: *mut bindings::address_space) -> bool;
-    pub(crate) fn voidport_iov_iter_extract_will_pin(iter: *const bindings::iov_iter) -> bool;
-    pub(crate) fn voidport_write_sync(iocb: *mut bindings::kiocb, count: isize) -> isize;
     pub(crate) fn voidport_i_size_read(inode: *const bindings::inode) -> bindings::loff_t;
     pub(crate) fn voidport_i_size_write(inode: *mut bindings::inode, size: bindings::loff_t);
     pub(crate) fn voidport_inode_set_times(

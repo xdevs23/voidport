@@ -22,8 +22,7 @@ use crate::folio::Folio;
 use crate::grants::FillGate;
 use crate::handle::{file_handle, Handle};
 use crate::helpers::{
-    fatal_signal_pending, voidport_i_size_read, voidport_i_size_write, voidport_mapping_set_error,
-    voidport_write_sync, Hold, Locked, NoFsScope,
+    fatal_signal_pending, voidport_i_size_read, voidport_i_size_write, Hold, Locked, NoFsScope,
 };
 use crate::node::{inode_mount, record_session_write, session_and_id};
 use crate::ops::{Privileged, Through};
@@ -32,16 +31,46 @@ use crate::session::Session;
 use crate::vfs::length;
 use crate::wire::Caller;
 
+// Flags of the kernel headers whose macros bindgen cannot evaluate.
+const IOCB_DSYNC: c_int = 0x2;
+const IOCB_SYNC: c_int = 0x4;
+const SB_SYNCHRONOUS: c_ulong = 1 << 4;
+
 pub(crate) unsafe extern "C" fn write_iter(
     iocb: *mut bindings::kiocb,
     from: *mut bindings::iov_iter,
 ) -> isize {
     // SAFETY: the VFS passes a live request on a voidport file and its source.
     match unsafe { write(iocb, from) } {
-        // SAFETY: as above. A write that asks for stable storage waits for it.
-        Ok(written) if written > 0 => unsafe { voidport_write_sync(iocb, written) },
+        // SAFETY: as above.
+        Ok(written) if written > 0 => length(unsafe { sync_written(iocb, written) }),
         written => length(written),
     }
+}
+
+/// Waits until the `count` bytes that `iocb` wrote reach stable storage when
+/// the write, the file or its filesystem asks for that. A voidport file does
+/// not take `RWF_DONTCACHE`, so no write has writeback to start.
+///
+/// # Safety
+///
+/// `iocb` is a live write on a voidport file that ends at its position.
+unsafe fn sync_written(iocb: *mut bindings::kiocb, count: isize) -> Result<isize> {
+    // SAFETY: the promise of the caller holds, and the inode of an open file
+    // and its superblock are live.
+    unsafe {
+        let (file, flags, position) = ((*iocb).ki_filp, (*iocb).ki_flags, (*iocb).ki_pos);
+        let inode = (*(*file).f_mapping).host;
+        let sync = flags & IOCB_DSYNC != 0
+            || (*(*inode).i_sb).s_flags & SB_SYNCHRONOUS != 0
+            || (*inode).i_flags & bindings::S_SYNC != 0;
+        if sync {
+            let (start, end) = (position - count as bindings::loff_t, position - 1);
+            let data_only = c_int::from(flags & IOCB_SYNC == 0);
+            to_result(bindings::vfs_fsync_range(file, start, end, data_only))?;
+        }
+    }
+    Ok(count)
 }
 
 /// Sends a write of `length` bytes with `send`, which sends the bytes from
@@ -393,7 +422,7 @@ unsafe fn apply(inode: *mut bindings::inode, change: CacheChange, size: u64, dir
             };
             if failed != 0 && failed != ERESTARTSYS.to_errno() {
                 // SAFETY: as above.
-                unsafe { voidport_mapping_set_error(mapping, EIO.to_errno()) };
+                unsafe { crate::mapping::Mapping::from_raw(mapping) }.set_error(EIO);
                 warn_limited!(Cache, "a direct write left cached pages it could not drop");
             }
         } else {

@@ -42,6 +42,63 @@ pub fn smp_full_barrier() {
     kernel::sync::barrier::smp_mb();
 }
 
+/// A write memory barrier between the processors.
+pub fn smp_write_barrier() {
+    #[cfg(voidport_typed_barriers)]
+    kernel::sync::barrier::smp_mb(kernel::sync::barrier::Write);
+    #[cfg(not(voidport_typed_barriers))]
+    kernel::sync::barrier::smp_wmb();
+}
+
+/// The folio at `index` of `mapping`, an error pointer where there is none,
+/// looked up as `flags` ask and allocated with `gfp`. Kernels after 6.18
+/// export the lookup with a memory policy, which `__filemap_get_folio` leaves
+/// empty.
+///
+/// # Safety
+///
+/// `mapping` is live.
+pub unsafe fn filemap_get_folio(
+    mapping: *mut kernel::bindings::address_space,
+    index: kernel::ffi::c_ulong,
+    flags: kernel::bindings::fgf_t,
+    gfp: kernel::bindings::gfp_t,
+) -> *mut kernel::bindings::folio {
+    #[cfg(voidport_legacy_kernel)]
+    {
+        // SAFETY: the promise of the caller holds.
+        unsafe { kernel::bindings::__filemap_get_folio(mapping, index, flags, gfp) }
+    }
+    #[cfg(not(voidport_legacy_kernel))]
+    {
+        let policy = core::ptr::null_mut();
+        // SAFETY: the promise of the caller holds.
+        unsafe { kernel::bindings::__filemap_get_folio_mpol(mapping, index, flags, gfp, policy) }
+    }
+}
+
+/// Makes the bytes this task wrote into `folio` visible to the instruction
+/// cache. The headers of x86 leave `ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE` unset,
+/// so their `flush_dcache_folio` is the empty generic one.
+///
+/// # Safety
+///
+/// `folio` is live.
+#[cfg(CONFIG_X86)]
+pub unsafe fn flush_dcache_folio(_folio: *mut kernel::bindings::folio) {}
+
+/// Makes the bytes this task wrote into `folio` visible to the instruction
+/// cache.
+///
+/// # Safety
+///
+/// `folio` is live.
+#[cfg(not(CONFIG_X86))]
+pub unsafe fn flush_dcache_folio(folio: *mut kernel::bindings::folio) {
+    // SAFETY: `folio` is live, as the caller ensures.
+    unsafe { kernel::bindings::flush_dcache_folio(folio) };
+}
+
 /// The kernel shows inode numbers and indexes the inode cache with this type.
 #[cfg(voidport_legacy_kernel)]
 pub type InodeNumber = kernel::ffi::c_ulong;

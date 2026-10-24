@@ -14,9 +14,10 @@ use crate::cleanup::Cleanup;
 use crate::handle::Writers;
 use crate::helpers::{
     voidport_i_size_read, voidport_i_size_write, voidport_inode_is_new, voidport_inode_set_times,
-    voidport_inode_uncache_acls, voidport_mapping_writeback, voidport_new_decode_dev, Hold, Locked,
+    voidport_inode_uncache_acls, voidport_new_decode_dev, Hold, Locked,
 };
 use crate::inode_kind::SupportedKind;
+use crate::mapping::{Mapping, Tag};
 use crate::mount::Mount;
 use crate::session::Session;
 use crate::wire::Caller;
@@ -427,7 +428,7 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
             // A write holds this lock until it has applied its reply. A
             // writeback does not, and its folios remain under writeback until
             // then.
-            writing: voidport_mapping_writeback(mapping),
+            writing: Mapping::from_raw(mapping).is_tagged(Tag::Writeback),
         };
         let reply = Contents {
             size: attr.size.get(),

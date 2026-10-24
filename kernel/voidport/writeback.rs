@@ -16,10 +16,7 @@ use kernel::prelude::*;
 use crate::connection::Data;
 use crate::folio::{extent, Folio};
 use crate::handle::{file_handle, Handle};
-use crate::helpers::{
-    voidport_i_size_read, voidport_mapping_set_error, voidport_release_fault_lock,
-    FatalSignalsOnly, Hold, Locked, NoFsScope,
-};
+use crate::helpers::{voidport_i_size_read, FatalSignalsOnly, Hold, Locked, NoFsScope};
 use crate::node::{record_session_write, refresh, session_and_id, size_doubted, writers};
 use crate::part::{Part, Step};
 use crate::vfs::status;
@@ -96,7 +93,7 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
         // `VM_FAULT_RETRY` once it released the lock.
         unsafe {
             bindings::get_file(file);
-            voidport_release_fault_lock(vmf);
+            crate::vfs::release_fault_lock(vmf);
             // A failed refresh leaves the size doubted, so the retry, which
             // keeps its lock, asks the server again and fails the fault.
             let _refreshed = refresh(inode, Caller::of_file(file));
@@ -268,10 +265,10 @@ unsafe fn write_back(inode: *mut bindings::inode, range: Range<u64>) -> Result {
         None => Err(EIO),
     };
     match sent {
-        // SAFETY: the mapping of a live inode is live.
-        Err(error) if error != ERESTARTSYS => unsafe {
-            voidport_mapping_set_error(mapping, error.to_errno())
-        },
+        Err(error) if error != ERESTARTSYS => {
+            // SAFETY: the mapping of a live inode is live.
+            unsafe { crate::mapping::Mapping::from_raw(mapping) }.set_error(error)
+        }
         _ => {}
     }
     sent

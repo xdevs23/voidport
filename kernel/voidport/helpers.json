@@ -1,19 +1,4 @@
 {
-  "voidport_readahead_folio": "readahead_folio: static-inline iterator",
-  "voidport_folio_pos": "folio_pos: static-inline position accessor",
-  "voidport_folio_size": "folio_size: static-inline geometry accessor",
-  "voidport_kmap_local_folio": "kmap_local_folio: static-inline local mapping",
-  "voidport_flush_dcache_folio": "flush_dcache_folio: architecture macro or inline",
-  "voidport_write_folio": "mapping_gfp_mask and FGP_LOCK, FGP_CREAT: static inline and macros for __filemap_get_folio",
-  "voidport_folio_test_uptodate": "folio_test_uptodate: static-inline flag accessor",
-  "voidport_folio_mark_uptodate": "folio_mark_uptodate: static-inline ordered flag update",
-  "voidport_get_folio": "filemap_get_folio: static-inline page cache lookup",
-  "voidport_folio_put": "folio_put: static-inline reference release",
-  "voidport_mapping_set_error": "mapping_set_error: static-inline writeback error record",
-  "voidport_mapping_dirty": "mapping_tagged and PAGECACHE_TAG_DIRTY: static-inline tag test and macro",
-  "voidport_mapping_writeback": "mapping_tagged and PAGECACHE_TAG_WRITEBACK: static-inline tag test and macro",
-  "voidport_iov_iter_extract_will_pin": "iov_iter_extract_will_pin: static-inline iterator accessor",
-  "voidport_write_sync": "generic_write_sync: static inline over vfs_fsync_range",
   "voidport_i_size_read": "i_size_read: static-inline ordered accessor",
   "voidport_i_size_write": "i_size_write: static-inline ordered update",
   "voidport_inode_set_times": "inode_set_atime_to_ts, inode_set_mtime_to_ts, inode_set_ctime_to_ts: static-inline accessors",
@@ -27,6 +12,5 @@
   "voidport_dir_emit": "dir_emit: static-inline directory emission",
   "voidport_lock_read": "struct file_lock: a layout that structure randomization may reorder",
   "voidport_lock_conflict": "struct file_lock: a layout that structure randomization may reorder",
-  "voidport_lock_is_getlk": "IS_GETLK: macro over the 32-bit and the 64-bit test commands",
-  "voidport_release_fault_lock": "release_fault_lock: static inline over the VMA lock or the mmap lock held by a page fault"
+  "voidport_lock_is_getlk": "IS_GETLK: macro over the 32-bit and the 64-bit test commands"
 }

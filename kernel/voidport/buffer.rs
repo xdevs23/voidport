@@ -8,7 +8,6 @@ use kernel::bindings;
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
 
-use crate::helpers::voidport_iov_iter_extract_will_pin;
 use crate::part::{ended, step, Part};
 use crate::parts::within_pages;
 use crate::wire::Source;
@@ -73,12 +72,7 @@ impl Buffer {
     /// no lock that a fault on its pages could need.
     pub(crate) unsafe fn take(iter: *mut bindings::iov_iter, length: usize) -> Result<Self> {
         // SAFETY: the iterator is live.
-        let (pinned, dirty) = unsafe {
-            (
-                voidport_iov_iter_extract_will_pin(iter),
-                !(*iter).data_source,
-            )
-        };
+        let (pinned, dirty) = unsafe { (crate::vfs::user_backed(iter), !(*iter).data_source) };
         let mut buffer = Self {
             runs: KVec::new(),
             len: 0,
