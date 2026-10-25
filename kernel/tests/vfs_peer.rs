@@ -43,6 +43,8 @@ mod occupation;
 mod options;
 #[path = "vfs_pool.rs"]
 mod pool;
+#[path = "vfs_readahead.rs"]
+mod readahead;
 #[path = "vfs_record_locks.rs"]
 mod record_locks;
 #[path = "vfs_server.rs"]
@@ -73,12 +75,14 @@ pub(super) use metadata::{orphaned_create, setattr};
 pub(super) use network_reference::run as netns_reference;
 pub(super) use options::run;
 pub(super) use pool::parallel as connections_parallel;
+pub(super) use readahead::run as readahead;
 pub(super) use record_locks::run as record_locks;
 pub(super) use settle::{Case as SettleCase, run as settle};
 pub(super) use signals::{Case as SignalCase, Operation as SignalOperation, run as signals};
 pub(super) use sockets::{netns, peer_failure, unix, unix_chroot, unmount_wait};
 pub(super) use stopped_peer::{Case as StoppedPeerCase, run as stopped_peer};
 pub(super) use transitions::{run as transitions, stall_expiry};
+pub(super) use writable::Transport;
 pub(super) use writes::{direct, direct_mount, run as writes};
 
 #[derive(Clone, Copy, Debug)]

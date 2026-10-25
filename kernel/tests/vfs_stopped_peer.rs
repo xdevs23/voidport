@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    CLEANUP_TASK, Probe, SIGUSR1_HANDLED, TRACING, count_sigusr1, counter, endless_stall, field,
+    CLEANUP_TASK, ProbeHits, SIGUSR1_HANDLED, count_sigusr1, counter, endless_stall,
     require_balanced, require_mount, require_zero, unmount_balanced, unmount_without_peer_end,
 };
 use super::server::{Behaviour, Flow, Rendezvous, State, Stream, send, serve_one};
@@ -9,8 +9,7 @@ use super::writable::{FIRST_FILE, Held, Peer, mount, path, pattern, unmount};
 use crate::supervision::{Supervision, fork_child};
 use crate::{Result, load_module, unload_module};
 use std::ffi::{CStr, CString};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -109,37 +108,6 @@ const SEND_WAIT: &str = "vfs_options/send_wait";
 
 const DRAIN_WAIT: &str = "vfs_options/drain_wait";
 
-struct Waits {
-    // The pipe is dropped before the probe, which cannot be removed while the
-    // pipe is open.
-    pipe: BufReader<File>,
-    _probe: Probe,
-}
-
-impl Waits {
-    fn record(name: &'static str, definition: &str) -> Result<Self> {
-        let probe = Probe::define(name, definition)?;
-        let pipe = File::open(format!("{TRACING}/trace_pipe"))?;
-        Ok(Self {
-            pipe: BufReader::new(pipe),
-            _probe: probe,
-        })
-    }
-
-    fn next(&mut self, prefix: &str) -> Result<String> {
-        loop {
-            let mut line = String::new();
-            if self.pipe.read_line(&mut line)? == 0 {
-                return Err("the trace pipe ended".into());
-            }
-            let task = field(&line, "task")?;
-            if task.starts_with(prefix) {
-                return Ok(task.to_owned());
-            }
-        }
-    }
-}
-
 fn named_write(task: &CStr, path: &CStr, data: &[u8]) -> libc::c_int {
     if unsafe { libc::prctl(libc::PR_SET_NAME, task.as_ptr()) } != 0 || !count_sigusr1() {
         return 1;
@@ -174,7 +142,7 @@ fn look_up_and_stop() -> Result {
 }
 
 fn reclaim_until_a_send_waits() -> Result {
-    let mut waits = Waits::record(SEND_WAIT, "sk_stream_wait_memory task=$comm")?;
+    let mut waits = ProbeHits::record(SEND_WAIT, "sk_stream_wait_memory task=$comm")?;
     fs::write("/proc/sys/vm/drop_caches", "3")?;
     let waiting = waits.next(CLEANUP_TASK)?;
     println!("vfs acceptance: the send of a forget by {waiting} waits for room");
@@ -190,7 +158,7 @@ fn frame_in_parts(stop: &Stop, state: &State, peer: std::thread::JoinHandle<Resu
 }
 
 fn close_frame(stop: &Stop, peer: std::thread::JoinHandle<Result>) -> Result {
-    let mut drains = Waits::record(DRAIN_WAIT, "wait_for_completion_killable task=$comm")?;
+    let mut drains = ProbeHits::record(DRAIN_WAIT, "wait_for_completion_killable task=$comm")?;
     let task = CString::new(UNMOUNT_TASK)?;
     let child = fork_child(|| named_unmount(&task));
     // The close records the end of the connection, and the unmount then waits
@@ -218,7 +186,7 @@ fn signal_partial() -> Result {
     let file = CString::new(path("file"))?;
     let data = pattern(1, 0..WRITTEN);
     peer.stop_at_data();
-    let mut waits = Waits::record(SEND_WAIT, "sk_stream_wait_memory task=$comm")?;
+    let mut waits = ProbeHits::record(SEND_WAIT, "sk_stream_wait_memory task=$comm")?;
     let writer = fork_child(|| named_write(&task, &file, &data));
     peer.wait_stopped()?;
     waits.next(WRITE_TASK)?;
@@ -246,7 +214,7 @@ fn kill_partial() -> Result {
     let file = CString::new(path("file"))?;
     let data = pattern(1, 0..WRITTEN);
     peer.stop_at_data();
-    let mut waits = Waits::record(SEND_WAIT, "sk_stream_wait_memory task=$comm")?;
+    let mut waits = ProbeHits::record(SEND_WAIT, "sk_stream_wait_memory task=$comm")?;
     let writer = fork_child(|| named_write(&task, &file, &data));
     peer.wait_stopped()?;
     waits.next(WRITE_TASK)?;

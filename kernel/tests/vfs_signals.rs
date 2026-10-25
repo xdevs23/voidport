@@ -85,7 +85,15 @@ fn trace(request: libc::c_uint, child: libc::pid_t, address: usize, data: usize)
     Ok(result)
 }
 
-fn signal_at_open_entry(child: libc::pid_t) -> Result {
+/// Stops the calling child until its parent traces it with
+/// [`signal_at_entry`].
+pub(super) fn stop_for_trace() -> bool {
+    trace(libc::PTRACE_TRACEME, 0, 0, 0).is_ok() && unsafe { libc::raise(libc::SIGSTOP) } == 0
+}
+
+/// Sends SIGUSR1 to `child`, stopped by [`stop_for_trace`], as it enters the
+/// system call `syscall`, so the signal is pending while the call runs.
+pub(super) fn signal_at_entry(child: libc::pid_t, syscall: libc::c_long) -> Result {
     let mut status = 0;
     assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
     assert!(libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGSTOP);
@@ -106,7 +114,7 @@ fn signal_at_open_entry(child: libc::pid_t) -> Result {
             (&raw mut info) as usize,
         )?;
         let entry = info.op == libc::PTRACE_SYSCALL_INFO_ENTRY;
-        if entry && unsafe { info.u.entry.nr } == libc::SYS_openat as u64 {
+        if entry && unsafe { info.u.entry.nr } == u64::try_from(syscall)? {
             break;
         }
     }
@@ -153,13 +161,8 @@ pub(crate) fn run(case: Case) -> Result {
         Case::Queued => {
             // The signal is pending when the open enters the kernel, so the
             // first request of its walk ends before it is sent.
-            let child = fork_child(|| {
-                signalled_open(Outcome::Interrupted, || {
-                    trace(libc::PTRACE_TRACEME, 0, 0, 0).is_ok()
-                        && unsafe { libc::raise(libc::SIGSTOP) } == 0
-                })
-            });
-            signal_at_open_entry(child)?;
+            let child = fork_child(|| signalled_open(Outcome::Interrupted, stop_for_trace));
+            signal_at_entry(child, libc::SYS_openat)?;
             assert_eq!(supervision.reap(child)?, 0, "the queued open");
         }
         Case::Transmitted => {

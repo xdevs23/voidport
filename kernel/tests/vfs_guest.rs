@@ -4,7 +4,7 @@ use super::server::{State, Withhold, serve_one};
 use crate::Result;
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixListener;
@@ -126,21 +126,46 @@ fn mount_tracing() -> Result {
     Ok(())
 }
 
-/// Dropping the probe disables and removes it, so a failing case does not
-/// leave it defined for the next case.
+/// Dropping the probe disables it and removes its filter, and a probe defined
+/// for it, so a failing case does not leave it for the next case.
 pub(super) struct Probe {
     pub(super) name: &'static str,
+    defined: bool,
 }
 
 impl Probe {
     pub(super) fn define(name: &'static str, definition: &str) -> Result<Self> {
+        Self::define_filtered(name, definition, "0")
+    }
+
+    /// Records the hits that pass `filter`, a filter of the trace events, and
+    /// `"0"` records every hit.
+    fn define_filtered(name: &'static str, definition: &str, filter: &str) -> Result<Self> {
         mount_tracing()?;
         define_probe(&format!("p:{name} {definition}"))?;
-        let probe = Self { name };
+        Self {
+            name,
+            defined: true,
+        }
+        .start(filter)
+    }
+
+    /// The tracepoint `name` of the kernel, such as `sched/sched_waking`.
+    fn tracepoint(name: &'static str, filter: &str) -> Result<Self> {
+        mount_tracing()?;
+        Self {
+            name,
+            defined: false,
+        }
+        .start(filter)
+    }
+
+    fn start(self, filter: &str) -> Result<Self> {
+        fs::write(format!("{TRACING}/events/{}/filter", self.name), filter)?;
         // Opening the trace for writing with truncation empties it.
         fs::write(format!("{TRACING}/trace"), "")?;
-        probe.enable("1")?;
-        Ok(probe)
+        self.enable("1")?;
+        Ok(self)
     }
 
     fn enable(&self, switch: &str) -> Result {
@@ -158,7 +183,87 @@ impl Probe {
 impl Drop for Probe {
     fn drop(&mut self) {
         let _ = self.enable("0");
-        let _ = define_probe(&format!("-:{}", self.name));
+        if self.defined {
+            let _ = define_probe(&format!("-:{}", self.name));
+        } else {
+            let _ = fs::write(format!("{TRACING}/events/{}/filter", self.name), "0");
+        }
+    }
+}
+
+/// The tasks that hit a probe, in the order they hit it.
+pub(super) struct ProbeHits {
+    // The pipe is dropped before the probe, which cannot be removed while the
+    // pipe is open.
+    pipe: BufReader<File>,
+    _probe: Probe,
+}
+
+impl ProbeHits {
+    pub(super) fn record(name: &'static str, definition: &str) -> Result<Self> {
+        Self::read(Probe::define(name, definition)?)
+    }
+
+    /// Records the hits of the task `task` alone.
+    pub(super) fn record_of(
+        name: &'static str,
+        definition: &str,
+        task: libc::pid_t,
+    ) -> Result<Self> {
+        let filter = format!("common_pid == {task}");
+        Self::read(Probe::define_filtered(name, definition, &filter)?)
+    }
+
+    /// Records each wakeup of the task `task` as a hit by the task that wakes
+    /// it.
+    pub(super) fn record_wakeups_of(task: libc::pid_t) -> Result<Self> {
+        let filter = format!("pid == {task}");
+        Self::read(Probe::tracepoint("sched/sched_waking", &filter)?)
+    }
+
+    fn read(probe: Probe) -> Result<Self> {
+        let pipe = File::open(format!("{TRACING}/trace_pipe"))?;
+        Ok(Self {
+            pipe: BufReader::new(pipe),
+            _probe: probe,
+        })
+    }
+
+    /// Waits for the next hit by a task whose name starts with `prefix`.
+    pub(super) fn next(&mut self, prefix: &str) -> Result<String> {
+        loop {
+            let line = self.next_line()?;
+            let task = field(&line, "task")?;
+            if task.starts_with(prefix) {
+                return Ok(task.to_owned());
+            }
+        }
+    }
+
+    /// Waits for the next hit by a task whose name starts with `prefix`, and
+    /// returns that task.
+    pub(super) fn next_task(&mut self, prefix: &str) -> Result<libc::pid_t> {
+        loop {
+            let line = self.next_line()?;
+            // A record starts with the name of the task that made it and the
+            // task, joined by a dash.
+            let (name, task) = line
+                .split_whitespace()
+                .next()
+                .and_then(|task| task.rsplit_once('-'))
+                .ok_or_else(|| format!("a record without its task: {line}"))?;
+            if name.starts_with(prefix) {
+                return Ok(task.parse()?);
+            }
+        }
+    }
+
+    fn next_line(&mut self) -> Result<String> {
+        let mut line = String::new();
+        if self.pipe.read_line(&mut line)? == 0 {
+            return Err("the trace pipe ended".into());
+        }
+        Ok(line)
     }
 }
 

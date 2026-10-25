@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use super::server::page;
 use super::writable::{
-    Answer, FIRST_FILE, Held, Mapping, Peer, Received, mount, path, pattern, remount, unmount,
+    Answer, FIRST_FILE, Held, Mapping, Peer, Received, mount, path, pattern, read_at, remount,
+    unmount,
 };
 use crate::{Result, load_module, unload_module};
 use std::fs::{File, OpenOptions};
@@ -33,13 +35,6 @@ fn reads(received: &[Received]) -> Vec<(u64, u32)> {
             _ => None,
         })
         .collect()
-}
-
-fn read_at(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {
-    let mut bytes = vec![0; len];
-    let read = file.read_at(&mut bytes, offset)?;
-    bytes.truncate(read);
-    Ok(bytes)
 }
 
 /// The bytes `0..size` of `file`, copied by `sendfile(2)`, which splices them.
@@ -218,7 +213,7 @@ pub(crate) fn direct() -> Result {
 /// does.
 pub(crate) fn direct_mount() -> Result {
     load_module()?;
-    let page = u32::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
+    let page = u32::try_from(page()?)?;
     let (page_end, page_len) = (u64::from(page), usize::try_from(page)?);
     let size = u64::from(DIRECT);
     let peer = Peer::new(vec![Held::new(

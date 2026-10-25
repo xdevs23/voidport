@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use super::server::page;
 use super::writable::{FIRST_FILE, Held, Mapping, Peer, Received, mount, path, pattern, unmount};
 use crate::{Result, load_module, unload_module};
 use std::fs::OpenOptions;
@@ -46,7 +47,7 @@ fn place(bytes: &mut [u8], seed: u8, range: Range<u64>) {
 
 pub(crate) fn run() -> Result {
     load_module()?;
-    let page = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
+    let page = page()?;
     let size = 4 * page - 100;
     let peer = Peer::new(vec![Held::new(
         "file",

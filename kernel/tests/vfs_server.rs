@@ -699,6 +699,11 @@ fn distinct_content(index: u64) -> Vec<u8> {
     format!("{:03}", index - DISTINCT.start).into_bytes()
 }
 
+pub(super) fn page() -> Result<u64> {
+    // SAFETY: sysconf does not read through a pointer.
+    Ok(u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?)
+}
+
 fn fixture_byte(offset: usize) -> u8 {
     (1 + (offset.wrapping_mul(73) ^ (offset >> 8) ^ (offset >> 16)) % 255) as u8
 }
@@ -708,7 +713,7 @@ pub(super) fn check_large(file: &File, state: &State) -> Result {
     let mut actual = vec![0; LARGE_LEN];
     file.read_exact_at(&mut actual, 0)?;
     assert!(actual == expected, "complete short-reply file differs");
-    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })?;
+    let page = usize::try_from(page()?)?;
     let payload = REPLY_LIMIT;
     let mut boundaries = state.read_boundaries.lock().unwrap().clone();
     assert!(
@@ -779,6 +784,10 @@ pub(super) fn attributes(index: u64, state: &State) -> Attr {
 
 /// A window far longer than a case, so no lapse drops the cached pages.
 pub(super) const WINDOW_NS: u64 = 3_600_000_000_000;
+
+/// A window short enough that a case waits for a renewal, and long enough
+/// that a renewal is answered within it.
+pub(super) const SHORT_WINDOW_NS: u64 = 4_000_000_000;
 
 /// The mount caches the pages of a file opened with `KEEP_CACHE` only once it
 /// subscribed to the recalls of the leases.

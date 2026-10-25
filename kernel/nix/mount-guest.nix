@@ -491,6 +491,9 @@ let
 
     peer_case page-grants --page-grants
 
+    peer_case readahead --readahead
+    peer_case readahead-unix --readahead-unix
+
     peer_case direct-io --direct
 
     peer_case direct-io-mount --direct-mount

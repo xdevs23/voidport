@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use super::guest::{raw_mount, require_balanced};
+use super::guest::{Endpoint, raw_mount, require_balanced};
 use super::server::{
     Behaviour, Flow, Handle, Opened, Rendezvous, Session, SharedFailure, State, Stream, WINDOW_NS,
-    error_reply, renewed, send, serve_sessions, subscribed,
+    error_reply, page, renewed, send, serve_sessions, subscribed,
 };
-use crate::{LIMITS, Result, attr, read_reply, response};
+use crate::supervision::{Listener, unix_listener};
+use crate::{LIMITS, Result, attr, piece_of, read_reply, response};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString};
+use std::fs::File;
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use voidport_proto::attr::{Attr, EntryOut};
@@ -22,8 +25,8 @@ use voidport_proto::ops::dir::{MknodRequest, MknodResponse};
 use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, FileLock, FlushRequest, FlushResponse, FsyncRequest,
     FsyncResponse, GetlkRequest, GetlkResponse, OpenRequest, OpenResponse, ReadRequest,
-    ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest, WriteResponse,
-    fsync_flags, lock_type, open_flags, read_flags, setlk_flags,
+    ReadResponse, ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest,
+    WriteResponse, fsync_flags, lock_type, open_flags, read_flags, setlk_flags,
 };
 use voidport_proto::ops::node::{
     ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, SetattrRequest,
@@ -35,13 +38,15 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 
 pub(super) const MOUNT: &str = "/vfs-writable";
 const NAMESPACE: &CStr = c"vfs-writable";
+const UNIX_SOCKET: &str = "/vfs-unix/writable.sock";
 
 const ROOT: u64 = 1;
 pub(super) const FIRST_FILE: u64 = 2;
 
 const FLUSH: &str = "flush-withheld-";
 
-const PIECE: usize = 65_536;
+/// The bytes of file data in each piece of a reply of the peer.
+pub(super) const PIECE: usize = 65_536;
 
 /// The bytes a write with `seed` puts at `range` of a file, `seed` 0 being
 /// the bytes a file of a case starts with. No page size is a multiple of the
@@ -49,6 +54,40 @@ const PIECE: usize = 65_536;
 pub(super) fn pattern(seed: u8, range: Range<u64>) -> Vec<u8> {
     range
         .map(|offset| ((offset % 251) as u8).wrapping_add(seed))
+        .collect()
+}
+
+pub(super) fn read_at(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; len];
+    let read = file.read_at(&mut bytes, offset)?;
+    bytes.truncate(read);
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Read {
+    pub(super) offset: u64,
+    pub(super) size: u32,
+    pub(super) ahead: bool,
+}
+
+/// The reads of `node` among `received`.
+pub(super) fn reads_of(node: u64, received: &[Received]) -> Vec<Read> {
+    received
+        .iter()
+        .filter_map(|request| match *request {
+            Received::Read {
+                node: target,
+                offset,
+                size,
+                ahead,
+            } if target == node => Some(Read {
+                offset,
+                size,
+                ahead,
+            }),
+            _ => None,
+        })
         .collect()
 }
 
@@ -120,16 +159,14 @@ impl Mapping {
     }
 
     /// Whether a page of the mapped range of the file is in the page cache.
-    pub(super) fn cached(&self) -> std::io::Result<bool> {
-        // SAFETY: sysconf takes no pointer.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let page = usize::try_from(page).map_err(std::io::Error::other)?;
+    pub(super) fn cached(&self) -> Result<bool> {
+        let page = usize::try_from(page()?)?;
         let mut resident = vec![0; self.len.div_ceil(page)];
         // SAFETY: the range is the whole live mapping, and `resident` has a
         // byte for each of its pages.
         let found = unsafe { libc::mincore(self.address.cast(), self.len, resident.as_mut_ptr()) };
         if found != 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(std::io::Error::last_os_error().into());
         }
         Ok(resident.iter().any(|page| page & 1 != 0))
     }
@@ -306,6 +343,16 @@ struct Log {
     windowless_renewals: usize,
     /// How many times the mount subscribed, by the session.
     subscriptions: HashMap<u64, usize>,
+    /// The bytes of file data in every reply to a read.
+    data_bytes: u64,
+    /// The node and the byte of the file before which the reply to the next
+    /// read of that node that asks for read-ahead stops.
+    stream_pause: Option<(u64, u64)>,
+    /// The request, keyed as [`Files::ahead`], whose reply stops after its
+    /// first bytes, and how many bytes those are.
+    stopped_reply: Option<((u64, u64, u64), usize)>,
+    /// Whether the reply of a stream stopped, until the case resumes it.
+    stream_paused: bool,
 }
 
 struct Files {
@@ -322,6 +369,9 @@ struct Files {
     /// session, the connection and the request, the three values a cancel
     /// needs.
     ahead: HashMap<(u64, u64, u64), u64>,
+    /// The node that a create of each name opens, which a lookup does not
+    /// find.
+    linked_at_create: HashMap<Vec<u8>, u64>,
 }
 
 impl Files {
@@ -426,8 +476,9 @@ pub(super) struct Peer {
     sending: Mutex<()>,
     /// How many sessions the peer serves, the last one until the unmount.
     sessions: u64,
-    /// The session of the mount while the peer serves another one after it.
-    restartable: Mutex<Option<Opened<TcpStream>>>,
+    /// Ends the session of the mount while the peer opens another one after
+    /// it.
+    restart: Mutex<Option<Box<dyn FnOnce() -> Result + Send>>>,
 }
 
 impl Peer {
@@ -455,6 +506,7 @@ impl Peer {
             writes_at_reply: HashMap::new(),
             asked: HashMap::new(),
             ahead: HashMap::new(),
+            linked_at_create: HashMap::new(),
         };
         for file in files {
             held.add(file);
@@ -471,15 +523,15 @@ impl Peer {
             subscription: Mutex::default(),
             sending: Mutex::default(),
             sessions,
-            restartable: Mutex::default(),
+            restart: Mutex::default(),
         })
     }
 
     /// Ends the session of the mount, as a server that restarts does, so the
     /// mount goes on in the next session.
     pub(super) fn restart(&self) -> Result {
-        let session = self.restartable.lock().unwrap().take();
-        session.ok_or("the peer serves no later session")?.cut()
+        let restart = self.restart.lock().unwrap().take();
+        restart.ok_or("the peer did not open a later session")?()
     }
 
     /// Recalls the lease of `node` on the connection the mount subscribed on.
@@ -657,6 +709,36 @@ impl Peer {
         self.files.lock().unwrap().held[&node].content.clone()
     }
 
+    pub(super) fn data_bytes(&self) -> u64 {
+        self.log.read(|log| log.data_bytes)
+    }
+
+    /// Stops the reply to the next read of `node` that asks for read-ahead
+    /// before the byte of the file at `at`, and before the length of the
+    /// piece that starts there, until [`Self::resume_stream`].
+    pub(super) fn pause_stream(&self, node: u64, at: u64) {
+        self.log.update(|log| log.stream_pause = Some((node, at)));
+    }
+
+    pub(super) fn wait_stream_paused(&self) -> Result {
+        self.log.wait(|log| log.stream_paused)
+    }
+
+    pub(super) fn resume_stream(&self) {
+        self.log.update(|log| log.stream_paused = false);
+    }
+
+    /// Links `name` to `node` as a writer on the host does between a lookup
+    /// of the mount and its create, so a lookup does not find the name, and
+    /// a create of it opens `node`.
+    pub(super) fn link_at_create(&self, name: &str, node: u64) {
+        self.files
+            .lock()
+            .unwrap()
+            .linked_at_create
+            .insert(name.as_bytes().to_vec(), node);
+    }
+
     fn record(&self, request: Received) {
         self.log.update(|log| log.received.push(request));
     }
@@ -716,11 +798,22 @@ impl Behaviour for Peer {
         &self,
         _state: &State,
         serial: u64,
-        _frame: &Frame<'_>,
+        frame: &Frame<'_>,
         reply: Vec<u8>,
         stream: &mut dyn Stream,
     ) -> Result<Flow> {
         let connection = stream.connection();
+        let request = (serial, connection, frame.request_id());
+        let mut stopped = None;
+        self.log.update(|log| {
+            stopped = log.stopped_reply.take_if(|(key, _)| *key == request);
+        });
+        if let Some((_, first)) = stopped {
+            stream.write_all(&reply[..first])?;
+            self.log.update(|log| log.stream_paused = true);
+            self.log.wait(|log| !log.stream_paused)?;
+            return send(stream, &reply[first..]);
+        }
         if !self.log.read(|log| log.withholding.contains(&connection)) {
             // Recalls go out only on the connection of the subscription, so
             // only a reply there waits for a recall to be written whole.
@@ -824,12 +917,22 @@ fn reply(
             let request = frame.request::<CreateRequest>()?;
             assert_eq!(request.head().node_id.get(), ROOT);
             let body = request.body();
-            let mode = libc::S_IFREG | (body.mode.get() & !body.umask.get() & 0o7777);
-            let node = files.add(Held::new(
-                std::str::from_utf8(request.name())?,
-                mode,
-                vec![],
-            ));
+            let node = match files.linked_at_create.remove(request.name()) {
+                Some(node) => {
+                    if body.flags.get() & libc::O_TRUNC as u32 != 0 {
+                        files.held_mut(node)?.content.clear();
+                    }
+                    node
+                }
+                None => {
+                    let mode = libc::S_IFREG | (body.mode.get() & !body.umask.get() & 0o7777);
+                    files.add(Held::new(
+                        std::str::from_utf8(request.name())?,
+                        mode,
+                        vec![],
+                    ))
+                }
+            };
             let handle = files.open(node, body.flags.get());
             peer.record(Received::Create {
                 name: request.name().to_vec(),
@@ -877,8 +980,25 @@ fn reply(
             };
             let pieces: Vec<&[u8]> = content[start..end].chunks(PIECE).collect();
             let reply = read_reply(id, &pieces, 0, end == content.len())?;
+            let request = (session, stream.connection(), id);
+            let mut stopped = None;
+            peer.log.update(|log| {
+                log.data_bytes += (end - start) as u64;
+                stopped = log
+                    .stream_pause
+                    .take_if(|(paused, _)| ahead && *paused == node);
+            });
+            if let Some((_, at)) = stopped {
+                let before = content
+                    .get(start..usize::try_from(at)?)
+                    .ok_or("a stream stops outside its reply")?;
+                let pieces: usize = before.chunks(PIECE).map(|part| piece_of(part).len()).sum();
+                let first = response(id, &ReadResponse, &[])?.len() + pieces;
+                peer.log
+                    .update(|log| log.stopped_reply = Some((request, first)));
+            }
             if ahead {
-                files.ahead.insert((session, stream.connection(), id), node);
+                files.ahead.insert(request, node);
             }
             reply
         }
@@ -1052,18 +1172,43 @@ fn reply(
     }))
 }
 
+/// How the mount connects to the peer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Transport {
+    Tcp,
+    Unix,
+}
+
 pub(super) fn mount(peer: &Arc<Peer>, options: &str) -> Result<std::thread::JoinHandle<Result>> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let port = listener.local_addr()?.port();
+    mount_over(peer, Transport::Tcp, options)
+}
+
+pub(super) fn mount_over(
+    peer: &Arc<Peer>,
+    transport: Transport,
+    options: &str,
+) -> Result<std::thread::JoinHandle<Result>> {
+    match transport {
+        Transport::Tcp => mount_on(peer, TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?, options),
+        Transport::Unix => mount_on(peer, unix_listener(UNIX_SOCKET)?, options),
+    }
+}
+
+fn mount_on<L: Listener + Endpoint>(
+    peer: &Arc<Peer>,
+    listener: L,
+    options: &str,
+) -> Result<std::thread::JoinHandle<Result>> {
+    let endpoint = listener.endpoint_options()?;
     let state = Arc::new(State::with(peer.clone()));
     peer.serving
         .set(Arc::downgrade(&state))
         .map_err(|_| "the peer is mounted already")?;
     let serving = peer.clone();
     let session = std::thread::spawn(move || -> Result {
-        let keep = |opened: Opened<TcpStream>| -> Result {
+        let keep = |opened: Opened<L::Stream>| -> Result {
             if opened.serial() < serving.sessions {
-                *serving.restartable.lock().unwrap() = Some(opened);
+                *serving.restart.lock().unwrap() = Some(Box::new(move || opened.cut()));
             }
             Ok(())
         };
@@ -1081,7 +1226,7 @@ pub(super) fn mount(peer: &Arc<Peer>, options: &str) -> Result<std::thread::Join
         Ok(())
     });
     std::fs::create_dir_all(MOUNT)?;
-    let options = CString::new(format!("addr=127.0.0.1,port={port},{options}"))?;
+    let options = CString::new(format!("{endpoint},{options}"))?;
     let target = CString::new(MOUNT)?;
     if raw_mount(NAMESPACE, &target, &options, 0) != 0 {
         return Err(std::io::Error::last_os_error().into());

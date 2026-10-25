@@ -123,7 +123,9 @@ fn attr(id: u64, size: u64) -> Attr {
 mod supervision;
 mod vfs_peer;
 
-use vfs_peer::{Cleanup, JoinCase, SettleCase, SignalCase, SignalOperation, StoppedPeerCase};
+use vfs_peer::{
+    Cleanup, JoinCase, SettleCase, SignalCase, SignalOperation, StoppedPeerCase, Transport,
+};
 
 enum Mode {
     AllocationFaults,
@@ -157,6 +159,7 @@ enum Mode {
     DirectMount,
     MappedWrites,
     PageGrants,
+    ReadAhead(Transport),
     Setattr,
     OrphanedCreate,
     RecordLocks,
@@ -214,6 +217,8 @@ impl std::str::FromStr for Mode {
             "--direct-mount" => Self::DirectMount,
             "--mapped-writes" => Self::MappedWrites,
             "--page-grants" => Self::PageGrants,
+            "--readahead" => Self::ReadAhead(Transport::Tcp),
+            "--readahead-unix" => Self::ReadAhead(Transport::Unix),
             "--setattr" => Self::Setattr,
             "--namespace" => Self::OrphanedCreate,
             "--record-locks" => Self::RecordLocks,
@@ -256,6 +261,7 @@ fn main() -> Result {
         Mode::DirectMount => vfs_peer::direct_mount(),
         Mode::MappedWrites => vfs_peer::mapped_writes(),
         Mode::PageGrants => vfs_peer::page_grants(),
+        Mode::ReadAhead(transport) => vfs_peer::readahead(transport),
         Mode::Setattr => vfs_peer::setattr(),
         Mode::OrphanedCreate => vfs_peer::orphaned_create(),
         Mode::RecordLocks => vfs_peer::record_locks(),
