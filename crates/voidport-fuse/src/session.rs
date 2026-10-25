@@ -11,7 +11,7 @@ use zerocopy::byteorder::native_endian::{I64, U64};
 
 use crate::abi::{self, NotifyCode, opcode};
 use crate::device::Device;
-use crate::init::{self, Init, InitError, LimitError, Limits, MissingCapabilities};
+use crate::init::{self, Init, InitError, LimitError, Limits, MissingCapabilities, Negotiated};
 use crate::mount::{self, AutoUnmountCopy, MountError, MountOptions, UnmountError};
 use crate::reply::{Reply, ReplyEmpty, ReplyInterrupt};
 use crate::request::{self, Message, Operation, Refusal, Request};
@@ -91,7 +91,7 @@ pub enum ServeError<E = io::Error> {
 #[derive(Debug)]
 pub struct Session<F> {
     device: Arc<Device>,
-    max_write: u32,
+    negotiated: Negotiated,
     filesystem: F,
 }
 
@@ -115,9 +115,9 @@ impl<F> Session<F> {
         let limits = Limits::of_host()?;
         let mounted = mount::mount(mountpoint, options)?;
         match init::exchange(&mounted.device, limits, negotiate) {
-            Ok((filesystem, max_write)) => Ok(Self {
+            Ok((filesystem, negotiated)) => Ok(Self {
                 device: Arc::new(mounted.device),
-                max_write,
+                negotiated,
                 filesystem,
             }),
             Err(init) => match mounted.unmount(mountpoint) {
@@ -127,17 +127,17 @@ impl<F> Session<F> {
         }
     }
 
-    /// The most bytes of data one write request contains, as negotiated.
     /// A [`Connection`] made from a clone of this session needs it.
     #[must_use]
-    pub fn max_write(&self) -> u32 {
-        self.max_write
+    pub fn negotiated(&self) -> Negotiated {
+        self.negotiated
     }
 
     #[must_use]
     pub fn notifier(&self) -> Notifier {
         Notifier {
             device: Arc::clone(&self.device),
+            expires_names: self.negotiated.expires_names,
         }
     }
 
@@ -208,7 +208,7 @@ impl<F: Filesystem> Session<F> {
                     device: Arc::clone(device),
                     devices: Arc::clone(&devices),
                     stop,
-                    read_size: init::read_size(self.max_write),
+                    read_size: init::read_size(self.negotiated.max_write),
                 };
                 let (start, prepare) = (&start, &prepare);
                 let spawned = thread::Builder::new()
@@ -390,6 +390,7 @@ fn message_in(read: Result<usize, Errno>, buffer: &[u8]) -> Result<Option<Messag
 #[derive(Clone, Debug)]
 pub struct Notifier {
     device: Arc<Device>,
+    expires_names: bool,
 }
 
 impl Notifier {
@@ -452,26 +453,46 @@ impl Notifier {
     pub fn resend(&self) -> Result<(), Errno> {
         self.device.notify(NotifyCode::Resend, &[])
     }
+
+    /// Makes every name the kernel caches of the mount stale, so that the next
+    /// walk through each looks it up again. A lookup in progress caches its
+    /// name as stale too (`fuse_lookup` and `fuse_dentry_revalidate` in
+    /// `fs/fuse/dir.c`). The notification takes no lock, so it cannot block
+    /// on a request the kernel is waiting for.
+    ///
+    /// # Errors
+    ///
+    /// The kernel returns `EINVAL` when it lacks FUSE_NOTIFY_INC_EPOCH
+    /// ([`Notifier::expires_names`]).
+    pub fn expire_names(&self) -> Result<(), Errno> {
+        self.device.notify(NotifyCode::IncEpoch, &[])
+    }
+
+    /// Whether the kernel takes [`Notifier::expire_names`].
+    #[must_use]
+    pub fn expires_names(&self) -> bool {
+        self.expires_names
+    }
 }
 
 #[derive(Debug)]
 pub struct Connection {
     device: Arc<Device>,
-    max_write: u32,
+    negotiated: Negotiated,
 }
 
 impl Connection {
-    /// Takes a descriptor attached to a connection whose writes contain at
-    /// most `max_write` bytes, as [`Session::max_write`] returns it.
+    /// Takes a descriptor attached to a connection whose FUSE_INIT exchange
+    /// settled `negotiated`, as [`Session::negotiated`] returns it.
     ///
     /// # Errors
     ///
     /// The error of moving a descriptor numbered like a standard stream to a
     /// higher number, or of making its reads return at once.
-    pub fn new(descriptor: OwnedFd, max_write: u32) -> io::Result<Self> {
+    pub fn new(descriptor: OwnedFd, negotiated: Negotiated) -> io::Result<Self> {
         Ok(Self {
             device: Arc::new(Device::new(descriptor)?),
-            max_write,
+            negotiated,
         })
     }
 
@@ -479,6 +500,7 @@ impl Connection {
     pub fn notifier(&self) -> Notifier {
         Notifier {
             device: Arc::clone(&self.device),
+            expires_names: self.negotiated.expires_names,
         }
     }
 
@@ -492,7 +514,7 @@ impl Connection {
     /// A read error other than the end of the connection, or a request
     /// whose header does not describe the bytes read.
     pub fn refuse_requests(&self, error: Errno, stop: &Stop) -> Result<(), ReadError> {
-        let mut buffer = vec![0; init::read_size(self.max_write)];
+        let mut buffer = vec![0; init::read_size(self.negotiated.max_write)];
         while let Some(message) = read_request(&self.device, &mut buffer, stop)? {
             if message.expects_reply() {
                 Reply::new(Arc::clone(&self.device), message.unique()).error(error);
@@ -549,6 +571,11 @@ mod tests {
     }
 
     const DESTROY_UNIQUE: u64 = 1000;
+
+    const NEGOTIATED: Negotiated = Negotiated {
+        max_write: 4096,
+        expires_names: true,
+    };
 
     fn dispatch(requests: &[Vec<u8>]) -> (Vec<String>, Result<(), ReadError>, UnixDatagram) {
         let mut requests = requests.to_vec();
@@ -718,7 +745,7 @@ mod tests {
         ]);
         let connection = Connection {
             device: Arc::new(device),
-            max_write: 4096,
+            negotiated: NEGOTIATED,
         };
         let (stop, _running) = crate::stop().expect("a stop");
         // The end of the input reads as a request of no bytes.
@@ -745,7 +772,7 @@ mod tests {
         )]);
         let connection = Connection {
             device: Arc::new(device),
-            max_write: 4096,
+            negotiated: NEGOTIATED,
         };
         let (stop, stopper) = crate::stop().expect("a stop");
         drop(stopper);
@@ -759,6 +786,7 @@ mod tests {
         let (device, kernel) = kernel(&[]);
         let notifier = Notifier {
             device: Arc::new(device),
+            expires_names: true,
         };
         notifier.invalidate_pages(5, 4096, None).expect("sent");
         notifier.invalidate_pages(5, 0, Some(8192)).expect("sent");
@@ -770,6 +798,7 @@ mod tests {
             "an offset past the largest file offset"
         );
         notifier.resend().expect("sent");
+        notifier.expire_names().expect("sent");
 
         for (node, offset, length) in [(5, 4096, 0), (5, 0, 8192), (5, -1, 0), (6, -1, 0)] {
             let (header, payload) = answer(&kernel);
@@ -783,12 +812,11 @@ mod tests {
                 (node, offset, length)
             );
         }
-        let (header, payload) = answer(&kernel);
-        assert_eq!(
-            (header.unique.get(), header.error.get()),
-            (0, NotifyCode::Resend.wire())
-        );
-        assert!(payload.is_empty());
+        for code in [NotifyCode::Resend, NotifyCode::IncEpoch] {
+            let (header, payload) = answer(&kernel);
+            assert_eq!((header.unique.get(), header.error.get()), (0, code.wire()));
+            assert!(payload.is_empty());
+        }
     }
 
     struct Threads(Arc<Mutex<Vec<thread::ThreadId>>>);
@@ -816,7 +844,7 @@ mod tests {
         let handled = Arc::new(Mutex::new(Vec::new()));
         let session = Session {
             device: Arc::new(device),
-            max_write: 4096,
+            negotiated: NEGOTIATED,
             filesystem: Threads(Arc::clone(&handled)),
         };
         (session, handled, kernel)
@@ -862,7 +890,7 @@ mod tests {
         let handled = Arc::new(Mutex::new(Vec::new()));
         let session = Session {
             device: Arc::new(Device::new(OwnedFd::from(ours)).expect("a device")),
-            max_write: 4096,
+            negotiated: NEGOTIATED,
             filesystem: Threads(Arc::clone(&handled)),
         };
         let (stop, stopper) = crate::stop().expect("a stop");

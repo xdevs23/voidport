@@ -21,7 +21,7 @@ mod stop;
 pub use abi::ROOT_ID;
 pub use attributes::{Attributes, Entry, Permissions, Timestamp};
 pub use flags::{FopenFlags, InitFlags, PollEvents};
-pub use init::{Init, InitError, LimitError, MissingCapabilities};
+pub use init::{Init, InitError, LimitError, MissingCapabilities, Negotiated};
 pub use lock::{FileLock, LockType};
 pub use mount::{
     AutoUnmountCopy, Fusermount, InvalidSource, MountError, MountOptions, MountSource, NotReceived,

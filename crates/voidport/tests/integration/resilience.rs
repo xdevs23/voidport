@@ -855,7 +855,7 @@ fn the_drop_of_a_session_leaves_a_mount_whose_connection_is_still_open() {
         .clone_connection()
         .expect("the connection is cloned");
     drop(clone.auto_unmount);
-    let connection = voidport_fuse::Connection::new(clone.connection, session.max_write())
+    let connection = voidport_fuse::Connection::new(clone.connection, session.negotiated())
         .expect("the clone reads requests");
     let (stop, stopper) = voidport_fuse::stop().expect("a stop");
     let removed = std::thread::scope(|scope| {

@@ -66,12 +66,12 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use voidport_fuse::{
-    AutoUnmountCopy, ClonedConnection, Connection, Filesystem, Fusermount, ServeError, Session,
-    Stopper, UnmountError,
+    AutoUnmountCopy, ClonedConnection, Connection, Filesystem, Fusermount, Negotiated, ServeError,
+    Session, Stopper, UnmountError,
 };
 use voidport_proto::limits::{LIMITS, Part};
 use voidport_spawn::{Program, SpawnError, Stream};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes};
+use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 pub use self::lifeline::LifelineError;
 use self::lifeline::{Lifeline, Waiting};
@@ -265,18 +265,20 @@ enum Start {
 
 #[derive(Debug)]
 struct HandOver {
-    max_write: u32,
+    negotiated: Negotiated,
     device: OwnedFd,
     lifeline: OwnedFd,
     auto_unmount: Option<AutoUnmountCopy>,
     threads: Vec<OwnedFd>,
 }
 
-#[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
 struct HandOverData {
     max_write: u32,
     mountpoint_length: u32,
+    expires_names: bool,
+    reserved: [u8; 3],
 }
 
 /// The most descriptors one `SCM_RIGHTS` message carries (`SCM_MAX_FD` in
@@ -325,8 +327,10 @@ impl HandOver {
         };
         path_length(helper)?;
         let data = HandOverData {
-            max_write: self.max_write,
+            max_write: self.negotiated.max_write,
             mountpoint_length: path_length(mountpoint)?,
+            expires_names: self.negotiated.expires_names,
+            reserved: [0; 3],
         };
         // The message has a header, so it is never empty, which a receive could
         // not tell from the end of the socket.
@@ -362,7 +366,7 @@ impl HandOver {
         if received.flags.contains(ReturnFlags::TRUNC) {
             return Err(GuardianError::MalformedHandOver);
         }
-        let (data, paths) = HandOverData::read_from_prefix(&payload[..received.bytes])
+        let (data, paths) = HandOverData::try_read_from_prefix(&payload[..received.bytes])
             .map_err(|_| GuardianError::MalformedHandOver)?;
         // Only the hand-over of a mount with auto-unmount has paths, and each of
         // its two paths has at least one byte.
@@ -397,7 +401,10 @@ impl HandOver {
             }),
         };
         Ok(Self {
-            max_write: data.max_write,
+            negotiated: Negotiated {
+                max_write: data.max_write,
+                expires_names: data.expires_names,
+            },
             device,
             lifeline,
             auto_unmount,
@@ -437,7 +444,7 @@ impl Guardian {
         } = session
             .clone_connection()
             .map_err(|error| Unserved::Guardian(GuardianError::Connection(error)))?;
-        let max_write = session.max_write();
+        let negotiated = session.negotiated();
         let mut held = Held::start(session, threads)?;
         let threads = std::mem::take(&mut held.threads);
         let launched = held
@@ -448,7 +455,7 @@ impl Guardian {
                 Self::launch(
                     launch,
                     &HandOver {
-                        max_write,
+                        negotiated,
                         device,
                         lifeline,
                         auto_unmount,
@@ -789,7 +796,7 @@ pub fn serve() -> Result<(), GuardianError> {
 
 fn serve_over(socket: &OwnedFd) -> Result<(), GuardianError> {
     let HandOver {
-        max_write,
+        negotiated,
         device,
         lifeline,
         auto_unmount,
@@ -797,7 +804,7 @@ fn serve_over(socket: &OwnedFd) -> Result<(), GuardianError> {
     } = HandOver::receive(socket)?;
     // The copy of the socket of the helper in `auto_unmount` is closed when this
     // returns, after the descriptor of the connection and the release.
-    let device = Connection::new(device, max_write).map_err(GuardianError::Connection)?;
+    let device = Connection::new(device, negotiated).map_err(GuardianError::Connection)?;
     let outcome = serve_connection(socket, device, lifeline, threads)?;
     if let (Outcome::ClientDied(_), Some(auto_unmount)) = (outcome, &auto_unmount) {
         release::release(auto_unmount)?;
@@ -956,10 +963,17 @@ pub(crate) fn receive(socket: &OwnedFd) -> Result<Option<Event>, GuardianError> 
 
 #[cfg(test)]
 mod tests {
+    use std::mem::offset_of;
+
     use rustix::event::{EventfdFlags, eventfd};
     use rustix::fs::fstat;
 
     use super::*;
+
+    const NEGOTIATED: Negotiated = Negotiated {
+        max_write: 1 << 20,
+        expires_names: false,
+    };
 
     fn socket_pair() -> (OwnedFd, OwnedFd) {
         socketpair(
@@ -992,7 +1006,10 @@ mod tests {
         let (first, last) = socket_pair();
         let (helper, _) = socket_pair();
         let sent = HandOver {
-            max_write: 1 << 20,
+            negotiated: Negotiated {
+                max_write: 1 << 20,
+                expires_names: true,
+            },
             device,
             lifeline: client,
             auto_unmount: Some(AutoUnmountCopy {
@@ -1005,7 +1022,7 @@ mod tests {
         sent.send(&mount).expect("handed over");
 
         let received = HandOver::receive(&guardian).expect("received");
-        assert_eq!(received.max_write, sent.max_write);
+        assert_eq!(received.negotiated, sent.negotiated);
         let inode = |descriptor: &OwnedFd| {
             let stat = fstat(descriptor).expect("a stat");
             (stat.st_dev, stat.st_ino)
@@ -1035,7 +1052,7 @@ mod tests {
         let (socket, _) = socket_pair();
         let longest = usize::try_from(longest_path()).expect("a path length fits in memory");
         let hand_over = HandOver {
-            max_write: 1 << 20,
+            negotiated: NEGOTIATED,
             device,
             lifeline,
             auto_unmount: Some(AutoUnmountCopy {
@@ -1075,6 +1092,8 @@ mod tests {
         let header = HandOverData {
             max_write: 1 << 20,
             mountpoint_length,
+            expires_names: false,
+            reserved: [0; 3],
         };
         [header.as_bytes(), paths].concat()
     }
@@ -1086,7 +1105,9 @@ mod tests {
         let all = [&device, &lifeline, &socket];
         let longest = usize::try_from(longest_path()).expect("a path length fits in memory");
         let truncated = payload(1, &vec![b'a'; 2 * longest + 1]);
-        let malformed: [(&str, &[u8]); 5] = [
+        let mut unknown_flag = payload(0, &[]);
+        unknown_flag[offset_of!(HandOverData, expires_names)] = 2;
+        let malformed: [(&str, &[u8]); 6] = [
             ("shorter than the header", &[0; 4]),
             ("an empty mountpoint", &payload(0, b"/bin/fusermount3")),
             ("an empty path of the helper", &payload(4, b"/mnt")),
@@ -1095,6 +1116,7 @@ mod tests {
                 &payload(40, b"/mnt/bin/fusermount3"),
             ),
             ("longer than the guardian reads", &truncated),
+            ("a flag that is neither true nor false", &unknown_flag),
         ];
         for (case, payload) in malformed {
             assert!(
@@ -1218,7 +1240,7 @@ mod tests {
         })
         .expect("the dispatch thread holds its futex");
         HandOver {
-            max_write: 1 << 20,
+            negotiated: NEGOTIATED,
             device,
             lifeline: lifeline.memory().expect("the memory"),
             auto_unmount: None,

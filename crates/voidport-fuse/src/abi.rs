@@ -33,6 +33,9 @@ pub(crate) const MINOR: u32 = 46;
 /// and `fuse_create_in`, and take shorter entry and attribute replies.
 pub(crate) const OLDEST_MINOR: u32 = 23;
 
+/// The minor version that added FUSE_NOTIFY_INC_EPOCH: Linux 6.16.
+pub(crate) const INC_EPOCH_MINOR: u32 = 44;
+
 /// The smallest buffer a read of the device may use, whatever was negotiated.
 pub(crate) const MIN_READ_BUFFER: usize = 8192;
 
@@ -88,6 +91,7 @@ pub(crate) mod opcode {
 pub(crate) enum NotifyCode {
     InvalInode,
     Resend,
+    IncEpoch,
 }
 
 impl NotifyCode {
@@ -95,6 +99,7 @@ impl NotifyCode {
         match self {
             Self::InvalInode => 2,
             Self::Resend => 7,
+            Self::IncEpoch => 8,
         }
     }
 }

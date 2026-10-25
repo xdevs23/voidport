@@ -103,6 +103,17 @@ impl Init {
     }
 }
 
+/// What the FUSE_INIT exchange settled that every connection of the mount
+/// needs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Negotiated {
+    /// The most bytes of data one write request contains.
+    pub max_write: u32,
+    /// Whether the kernel takes [`Notifier::expire_names`](crate::Notifier::expire_names),
+    /// which no FUSE_INIT flag signals.
+    pub expires_names: bool,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum InitError {
     #[error("the first request of the connection could not be read")]
@@ -135,7 +146,7 @@ pub(crate) fn exchange<F>(
     device: &Device,
     limits: Limits,
     negotiate: impl FnOnce(&mut Init) -> Result<F, MissingCapabilities>,
-) -> Result<(F, u32), InitError> {
+) -> Result<(F, Negotiated), InitError> {
     let mut buffer = vec![0; abi::MIN_READ_BUFFER];
     let message = loop {
         let length = device.read(&mut buffer).map_err(InitError::Read)?;
@@ -183,7 +194,11 @@ pub(crate) fn exchange<F>(
         unique,
         init_out(&kernel, flags, Some(limits)).as_bytes(),
     )?;
-    Ok((filesystem, limits.max_write))
+    let negotiated = Negotiated {
+        max_write: limits.max_write,
+        expires_names: minor >= abi::INC_EPOCH_MINOR,
+    };
+    Ok((filesystem, negotiated))
 }
 
 fn write(device: &Device, unique: u64, reply: &[u8]) -> Result<(), InitError> {
@@ -276,7 +291,7 @@ mod tests {
     #[test]
     fn the_answer_asks_for_what_the_filesystem_wants_and_announces_the_limits() {
         let (device, kernel) = kernel(&[init_request(7, 46, KERNEL_OFFERS)]);
-        let ((), max_write) = exchange(&device, LIMITS, |init| {
+        let ((), negotiated) = exchange(&device, LIMITS, |init| {
             init.require(InitFlags::POSIX_LOCKS | InitFlags::DO_READDIRPLUS)?;
             init.require(InitFlags::HAS_RESEND)
         })
@@ -297,7 +312,7 @@ mod tests {
             (reply.max_pages.get(), reply.max_write.get()),
             (256, 1 << 20)
         );
-        assert_eq!(max_write, 1 << 20);
+        assert_eq!(negotiated.max_write, 1 << 20);
         assert_eq!(reply.max_background.get(), 0, "the kernel uses its default");
     }
 
@@ -378,6 +393,16 @@ mod tests {
             init.require(InitFlags::DO_READDIRPLUS)
         })
         .expect("the exchange succeeds");
+    }
+
+    #[test]
+    fn names_expire_from_the_minor_version_that_added_the_notification_on() {
+        for (minor, expires) in [(43, false), (44, true), (46, true)] {
+            let (device, _kernel) = kernel(&[init_request(7, minor, KERNEL_OFFERS)]);
+            let ((), negotiated) =
+                exchange(&device, LIMITS, |_| Ok(())).expect("the exchange succeeds");
+            assert_eq!(negotiated.expires_names, expires, "minor version {minor}");
+        }
     }
 
     #[test]
