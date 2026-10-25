@@ -8,7 +8,7 @@
 use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::opcode::NotificationOpcode;
-use voidport_proto::ops::recall::{Recall as RecallBody, RecalledRequest, RenewRequest};
+use voidport_proto::ops::recall::{Grants, Recall as RecallBody, RecalledRequest, RenewRequest};
 use voidport_proto::ops::subscribe::SubscribeRequest;
 use voidport_session::backoff::{Backoff, Schedule};
 use voidport_session::cache::Pages;
@@ -35,7 +35,7 @@ pub(crate) trait LeaseHolder: Send + Sync {
     fn session_ended(&self, generation: u64);
 
     /// Starts the work for `recall`, which replies with [`Session::recalled`]
-    /// once the pages of the file are dropped.
+    /// once what the recall covers is dropped.
     fn recalled(&self, session: &Session, recall: Recall) -> Result;
 }
 
@@ -51,6 +51,7 @@ struct Renewal {
 #[derive(Clone, Copy)]
 pub(crate) struct Recall {
     pub(crate) node_id: u64,
+    pub(crate) covers: Grants,
     /// The id by which the reply names the recall.
     recall_id: u64,
     /// The generation of the session that sent the recall.
@@ -273,6 +274,7 @@ fn recalled(session: &Session, notification: &Notification) -> Result {
     };
     let recall = Recall {
         node_id: body.node_id.get(),
+        covers: Grants::from_wire(body.covers),
         recall_id: body.recall.get(),
         generation: notification.generation(),
     };

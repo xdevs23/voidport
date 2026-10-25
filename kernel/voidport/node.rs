@@ -11,6 +11,7 @@ use voidport_session::cache::{self, Attributes, Contents, Presented};
 use voidport_session::metadata;
 
 use crate::cleanup::Cleanup;
+use crate::grants::kept::KeptAttributes;
 use crate::handle::Writers;
 use crate::inode::{Inode, Timestamp};
 use crate::inode_kind::SupportedKind;
@@ -41,6 +42,7 @@ pub(crate) struct Node {
     /// The highest count of the mount at which a request was sent whose
     /// attributes were applied. It only grows.
     size_confirmed_at: Atomic<u64>,
+    attributes: KeptAttributes,
     /// The Flush each lock owner owes the file once it placed a record lock
     /// on it, by the wire lock owner. The close of a descriptor by that owner
     /// releases its locks with the Flush, and the cleanup worker sends the
@@ -61,6 +63,7 @@ impl Node {
             written_at: Atomic::new(0),
             size_doubted_at: Atomic::new(0),
             size_confirmed_at: Atomic::new(0),
+            attributes: KeptAttributes::new(),
             flushes <- new_mutex!(RBTree::new(), "voidport::flushes"),
             writers <- Writers::new(),
         })
@@ -140,6 +143,14 @@ pub(crate) unsafe fn writers(inode: *mut bindings::inode) -> &'static Writers {
 pub(crate) unsafe fn kind_of(inode: *mut bindings::inode) -> SupportedKind {
     // SAFETY: the caller promises initialized private state.
     unsafe { node_of(inode).kind }
+}
+
+/// # Safety
+///
+/// `inode` must be a live, initialized voidport inode.
+pub(crate) unsafe fn kept_attributes(inode: *mut bindings::inode) -> &'static KeptAttributes {
+    // SAFETY: the caller promises initialized private state.
+    unsafe { &node_of(inode).attributes }
 }
 
 /// # Safety
@@ -391,6 +402,17 @@ fn validate_times_and_ids(
 ///
 /// `inode` must be a live voidport inode whose `i_private` has been set.
 pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> Result {
+    // SAFETY: the caller upholds the contract of this function.
+    unsafe { show_attr(inode, attr, sent_at) }.map(|_shown| ())
+}
+
+/// As [`apply_attr`]. Returns whether the inode shows `attr`, which it does
+/// not where they were ignored.
+///
+/// # Safety
+///
+/// As [`apply_attr`].
+unsafe fn show_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> Result<bool> {
     // SAFETY: private state is initialized before either initial publication or
     // refresh. A live inode's operation tables cannot follow a changed kind.
     if SupportedKind::of_mode(attr.mode.get()) != Some(unsafe { node_of(inode).kind }) {
@@ -427,7 +449,7 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
             mtime_nsec: attr.mtime.nsec.get(),
         };
         match cache::after_attributes(presented, reply, sent_at) {
-            Attributes::Ignore => return Ok(()),
+            Attributes::Ignore => return Ok(false),
             Attributes::Apply => {}
             Attributes::ApplyAndDrop => {
                 // Generic reads, readahead and filemap faults hold the
@@ -455,7 +477,7 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
             timestamp(&attr.ctime),
         );
         raise(&node.size_confirmed_at, sent_at);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -487,18 +509,30 @@ pub(crate) unsafe fn size_doubted(inode: *mut bindings::inode) -> bool {
     node.size_confirmed_at.load(Relaxed) < node.size_doubted_at.load(Relaxed)
 }
 
+/// Asks the server for the attributes of `inode`, unless a grant covers them.
+///
 /// # Safety
 ///
 /// `inode` must be a live, initialized voidport inode.
 pub(crate) unsafe fn refresh(inode: *mut bindings::inode, caller: Caller) -> Result {
     // SAFETY: the caller promises initialized private state on a live inode.
-    let (session, node_id) = unsafe { session_and_id(inode) };
-    // SAFETY: as above.
-    let sent_at = unsafe { inode_mount(inode) }.writes();
-    let attr = session.getattr(caller, node_id, None)?;
+    let (node, mount) = unsafe { (node_of(inode), inode_mount(inode)) };
+    let kept = mount.grants.kept();
+    let sent_at = mount.writes();
+    if kept.keeps_attributes(&node.attributes) {
+        // The grant covers the size too. A drop of the pages after `sent_at`
+        // was read doubts the size at a later count, which stays doubted.
+        raise(&node.size_confirmed_at, sent_at);
+        return Ok(());
+    }
+    let epoch = kept.attributes_epoch();
+    let granted = mount.session.getattr(caller, node.node_id, None)?;
     // SAFETY: as above. Local representation and invalidation errors do not
     // affect the healthy connection that supplied these attributes.
-    unsafe { apply_attr(inode, &attr, sent_at) }
+    if unsafe { show_attr(inode, &granted.value, sent_at) }? {
+        kept.keep_attributes(&node.attributes, granted.grants, epoch);
+    }
+    Ok(())
 }
 
 /// Counts a write of the mount and records on `inode` that the mount applied

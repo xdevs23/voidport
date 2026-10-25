@@ -150,7 +150,8 @@ fn chmod_mode(mount: &Mount, caller: Caller, node_id: u64, requested: u32) -> Re
         return Ok(requested);
     }
     let chmod = metadata::chmod_mode(requested).ok_or(EPERM)?;
-    Ok(chmod.mode(mount.session.getattr(caller, node_id, None)?.mode.get()))
+    let attr = mount.session.getattr(caller, node_id, None)?.value;
+    Ok(chmod.mode(attr.mode.get()))
 }
 
 fn timespec(time: bindings::timespec64) -> Result<Timespec> {

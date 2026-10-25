@@ -3,8 +3,11 @@
 use kernel::prelude::c_char;
 
 use kernel::bindings;
+use kernel::error::from_err_ptr;
 use kernel::prelude::*;
+use voidport_proto::ops::recall::Grants;
 
+use crate::grants::kept::stamp_name;
 use crate::namespace;
 use crate::node::{iget, inode_mount, refresh, session_and_id, session_of};
 use crate::ops::Entry;
@@ -77,34 +80,60 @@ pub(crate) unsafe extern "C" fn lookup(
     // SAFETY: the VFS passes a live directory inode and a dentry to fill.
     let result = unsafe { resolve(dir, dentry) };
     match result {
-        // SAFETY: `inode` is a referenced inode for the resolved name (or null
-        // for a negative result); `d_splice_alias` consumes the reference and
-        // attaches the dentry.
-        Ok(inode) => unsafe { bindings::d_splice_alias(inode, dentry) },
+        Ok(Resolved {
+            inode,
+            grants,
+            epoch,
+        }) => {
+            // SAFETY: `inode` is a referenced inode for the resolved name (or
+            // null for a negative result); `d_splice_alias` consumes the
+            // reference and attaches the dentry.
+            let alias = unsafe { bindings::d_splice_alias(inode, dentry) };
+            // The name is granted to the dentry that the splice attached.
+            let named = if alias.is_null() { dentry } else { alias };
+            if from_err_ptr(named).is_ok() {
+                // SAFETY: the attached dentry is live.
+                unsafe { stamp_name(named, grants, epoch) };
+            }
+            alias
+        }
         Err(error) => Error::from_errno(error.to_errno()).to_ptr(),
     }
 }
 
-/// The inode a name resolves to, or null for a name that does not exist.
-///
+/// A resolved name: its inode, null for a name that does not exist, what the
+/// reply granted of it, and the epoch of the names read before the lookup.
+struct Resolved {
+    inode: *mut bindings::inode,
+    grants: Grants,
+    epoch: c_ulong,
+}
+
 /// # Safety
 ///
 /// `dir` is a live directory inode; `dentry` is the dentry being resolved.
-unsafe fn resolve(
-    dir: *mut bindings::inode,
-    dentry: *mut bindings::dentry,
-) -> Result<*mut bindings::inode> {
+unsafe fn resolve(dir: *mut bindings::inode, dentry: *mut bindings::dentry) -> Result<Resolved> {
     // SAFETY: `dir` is a live inode of a live voidport superblock.
     let (session, parent) = unsafe { session_and_id(dir) };
     let caller = Caller::current();
     // SAFETY: as above.
-    let sent_at = unsafe { inode_mount(dir) }.writes();
+    let mount = unsafe { inode_mount(dir) };
+    let epoch = mount.grants.kept().names_epoch();
+    let sent_at = mount.writes();
     // SAFETY: `dentry` is live, and its name is stable while it is resolved.
     match session.lookup(caller, parent, unsafe { dentry_bytes(dentry) }) {
-        // SAFETY: `dir` is a live inode of a live voidport superblock.
-        Ok(entry) => unsafe { inode_of(dir, &entry, sent_at, caller) },
+        Ok(entry) => Ok(Resolved {
+            // SAFETY: `dir` is a live inode of a live voidport superblock.
+            inode: unsafe { inode_of(dir, &entry.value, sent_at, caller) }?,
+            grants: entry.grants,
+            epoch,
+        }),
         // A name that does not exist is a negative dentry, not an error.
-        Err(error) if error == ENOENT => Ok(core::ptr::null_mut()),
+        Err(error) if error == ENOENT => Ok(Resolved {
+            inode: core::ptr::null_mut(),
+            grants: Grants::NONE,
+            epoch,
+        }),
         Err(error) => Err(error),
     }
 }
@@ -203,8 +232,8 @@ unsafe extern "C" fn free_link(arg: *mut c_void) {
     drop(unsafe { KBox::from_raw(arg.cast::<Link>()) });
 }
 
-/// The attributes come from the server, where a changed size or mtime drops
-/// the cached data.
+/// The attributes come from the server, unless a grant covers them, and a
+/// changed size or mtime drops the cached data.
 unsafe extern "C" fn getattr(
     idmap: *mut bindings::mnt_idmap,
     path: *const bindings::path,

@@ -7,7 +7,7 @@ use kernel::prelude::*;
 use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::Arc;
 
-use crate::grants::Grants;
+use crate::grants::MountCache;
 use crate::handshake::Server;
 use crate::inodes::Inodes;
 use crate::session::Session;
@@ -26,7 +26,7 @@ pub(crate) struct Mount {
     pub(crate) session: Arc<Session>,
     /// Every inode of the mount.
     pub(crate) inodes: Arc<Inodes>,
-    pub(crate) grants: Arc<Grants>,
+    pub(crate) grants: Arc<MountCache>,
     options: Options,
     /// How many writes this mount applied: the count the session core places
     /// replies with attributes by.
@@ -39,7 +39,7 @@ impl Mount {
         let inodes = Arc::pin_init(Inodes::new(), GFP_KERNEL)?;
         Ok(Self {
             session,
-            grants: Grants::new(inodes.clone())?,
+            grants: MountCache::new(inodes.clone())?,
             inodes,
             options,
             writes: Atomic::new(0),

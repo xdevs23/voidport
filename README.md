@@ -106,12 +106,12 @@ the namespace:
 
 A change made on the host or through another mount shows in the next
 lookup, stat and read of every mount. A mount caches the pages of a file
-only while the server has a lease on it. A FUSE mount caches the
-attributes of a file or a directory, and the names in a directory, only
-while the server has a delegation of it, which a host kernel grants from
-Linux 6.19 on. The server grants attributes only on a host mount with
-`noatime`. The server recalls the lease or the delegation before the
-change goes ahead. `fcntl` record locks work across mounts. `flock` locks
+only while the server has a lease on it. It caches the attributes of a
+file or a directory, and the names in a directory, only while the server
+has a delegation of it, which a host kernel grants from Linux 6.19 on.
+The server grants attributes only on a host mount with `noatime`. The
+server recalls the lease or the delegation before the change goes ahead.
+`fcntl` record locks work across mounts. `flock` locks
 work only within one mount.
 
 ### FUSE client

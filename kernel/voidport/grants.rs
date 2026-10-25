@@ -9,10 +9,13 @@
 //! removal of pages that starts after the check waits for the fill and removes
 //! the page it filled.
 
+pub(crate) mod kept;
+
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::atomic::{Acquire, Atomic, Full, Relaxed, Release};
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
+use voidport_proto::ops::recall::Grants;
 use voidport_session::backoff::{Backoff, Schedule};
 use voidport_session::time::{deadline_verdict, DeadlineVerdict, Instant};
 use voidport_session::window::{Granted, Validity};
@@ -23,6 +26,7 @@ use crate::inodes::{Inodes, Scope};
 use crate::session::lease::{LeaseHolder, Recall};
 use crate::session::Session;
 use crate::task::FatalSignalsOnly;
+use kept::Kept;
 
 struct GateState {
     validity: Validity,
@@ -73,6 +77,10 @@ impl FillGate {
             }, "voidport::fill_gate"),
             changed <- new_condvar!("voidport::fill_gate_changed"),
         })
+    }
+
+    fn window_holds(&self) -> bool {
+        before(self.fills_until.load(Acquire), boottime_now())
     }
 
     /// Whether a fill of the file of `node_id` goes ahead. The caller holds
@@ -247,20 +255,28 @@ fn before(fills_until: u64, now: Instant) -> bool {
         || deadline_verdict(Instant::from_nanos(fills_until), now) != DeadlineVerdict::Proceed
 }
 
-/// The page cache of a mount as the leases of its session cover it.
-pub(crate) struct Grants {
+/// What the mount caches under the grants of its session: the page cache as
+/// the leases cover it, and the attributes and names as the delegations of
+/// the server cover them.
+pub(crate) struct MountCache {
     gate: Arc<FillGate>,
     inodes: Arc<Inodes>,
+    kept: Arc<Kept>,
 }
 
-impl Grants {
+impl MountCache {
     pub(crate) fn new(inodes: Arc<Inodes>) -> Result<Arc<Self>> {
         let gate = Arc::pin_init(FillGate::new(), GFP_KERNEL)?;
-        Ok(Arc::new(Self { gate, inodes }, GFP_KERNEL)?)
+        let kept = Arc::new(Kept::new(gate.clone()), GFP_KERNEL)?;
+        Ok(Arc::new(Self { gate, inodes, kept }, GFP_KERNEL)?)
     }
 
     pub(crate) fn gate(&self) -> &FillGate {
         &self.gate
+    }
+
+    pub(crate) fn kept(&self) -> &Kept {
+        &self.kept
     }
 
     /// Starts the lease client of `session` for these grants, and the thread
@@ -269,17 +285,17 @@ impl Grants {
         if !session.start_lease(self.clone())? {
             return Ok(());
         }
-        let (gate, inodes) = (self.gate.clone(), self.inodes.clone());
+        let (gate, inodes, kept) = (self.gate.clone(), self.inodes.clone(), self.kept.clone());
         let gate_for_cancel = self.gate.clone();
         session.spawn(
             c"voidport-lapse",
-            move |session| lapse(&session, &gate, &inodes),
+            move |session| lapse(&session, &gate, &inodes, &kept),
             move || gate_for_cancel.close(),
         )
     }
 }
 
-impl LeaseHolder for Grants {
+impl LeaseHolder for MountCache {
     fn granted(&self, granted: Granted, sent: Instant) {
         self.gate.granted(granted, sent);
     }
@@ -289,42 +305,66 @@ impl LeaseHolder for Grants {
     }
 
     fn recalled(&self, session: &Session, recall: Recall) -> Result {
-        self.gate.recall_arrived(recall.node_id)?;
-        let (gate, inodes) = (self.gate.clone(), self.inodes.clone());
+        let pages = recall.covers.contains(Grants::PAGES);
+        if pages {
+            self.gate.recall_arrived(recall.node_id)?;
+        }
+        let (gate, inodes, kept) = (self.gate.clone(), self.inodes.clone(), self.kept.clone());
         let started = session.spawn(
             c"voidport-recall",
-            move |session| drop_for_recall(&session, &gate, &inodes, recall),
+            move |session| drop_for_recall(&session, &gate, &inodes, &kept, recall, pages),
             || {},
         );
-        if started.is_err() {
+        if started.is_err() && pages {
             self.gate.recall_ended(recall.node_id);
         }
         started
     }
 }
 
-/// Drops the pages of the file of `recall`, and then replies to it.
-fn drop_for_recall(session: &Session, gate: &FillGate, inodes: &Inodes, recall: Recall) {
+/// Drops what `recall` covers of its node, and then replies to it. `pages`
+/// is whether it covers the pages, whose fills wait until the reply.
+fn drop_for_recall(
+    session: &Session,
+    gate: &FillGate,
+    inodes: &Inodes,
+    kept: &Kept,
+    recall: Recall,
+    pages: bool,
+) {
     let _scope = crate::task::NoFsScope::enter();
     let scope = Scope::Node(recall.node_id);
-    // SAFETY: `each` passes live inodes of the registry.
-    inodes.each(scope, |inode| unsafe { crate::node::doubt_size(inode) });
-    drop_pages(session, inodes, scope);
+    if recall.covers.contains(Grants::ATTRIBUTES) {
+        kept.drop_attributes(inodes, scope);
+    }
+    if recall.covers.contains(Grants::NAMES) {
+        kept.expire_names();
+    }
+    if pages {
+        // SAFETY: `each` passes live inodes of the registry.
+        inodes.each(scope, |inode| unsafe { crate::node::doubt_size(inode) });
+        drop_pages(session, inodes, scope);
+    }
     if let Err(error) = session.recalled(recall) {
         warn_limited!(
             Cache,
             "the server did not receive the reply to a recall: {error:?}"
         );
     }
-    // A page filled before the reply is answered can show the file from
-    // before the writer that the reply lets go ahead.
-    gate.recall_ended(recall.node_id);
+    if pages {
+        // A page filled before the reply is answered can show the file from
+        // before the writer that the reply releases.
+        gate.recall_ended(recall.node_id);
+    }
 }
 
-/// Drops every cached page once the window lapses.
-fn lapse(session: &Session, gate: &FillGate, inodes: &Inodes) {
+/// Drops every cached page, and the attributes and names kept, once the
+/// window lapses.
+fn lapse(session: &Session, gate: &FillGate, inodes: &Inodes, kept: &Kept) {
     let _scope = crate::task::NoFsScope::enter();
     while gate.wait_for_lapse() {
+        kept.drop_attributes(inodes, Scope::Every);
+        kept.expire_names();
         // SAFETY: `each` passes live inodes of the registry.
         inodes.each(Scope::Every, |inode| unsafe {
             crate::node::doubt_size(inode)

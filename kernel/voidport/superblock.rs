@@ -4,7 +4,9 @@ use kernel::bindings;
 use kernel::error::to_result;
 use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
+use voidport_proto::ops::recall::Granted;
 
+use crate::grants::kept::{keep_no_name, stamp_name};
 use crate::mount::Mount;
 use crate::node::{apply_attr, evict as evict_node, iget, mount_of, session_of, ROOT_NODE_ID};
 use crate::vfs::{lookup_rcu, qstr_bytes, statfs_fill, Statfs};
@@ -24,6 +26,7 @@ static SUPER_OPS: Table<bindings::super_operations> = Table::new(bindings::super
 
 static DENTRY_OPS: Table<bindings::dentry_operations> = Table::new(bindings::dentry_operations {
     d_revalidate: Some(d_revalidate),
+    d_init: Some(d_init),
     ..pin_init::zeroed()
 });
 
@@ -93,7 +96,9 @@ fn build(sb: *mut bindings::super_block, mount: KBox<Mount>) -> Result {
     mount.grants.start(session)?;
 
     let sent_at = mount.writes();
-    let attr = session.getattr(Caller::current(), ROOT_NODE_ID, None)?;
+    let attr = session
+        .getattr(Caller::current(), ROOT_NODE_ID, None)?
+        .value;
     // SAFETY: `sb` is live with its `s_fs_info` set, so `iget` can refresh.
     let root = unsafe { iget(sb, ROOT_NODE_ID, 0, &attr, sent_at)? };
     // SAFETY: `root` is the referenced root inode; `d_make_root` consumes the
@@ -193,12 +198,27 @@ unsafe fn teardown(sb: *mut bindings::super_block) {
     }
 }
 
+/// A new dentry caches no name until a lookup reply grants one.
+unsafe extern "C" fn d_init(dentry: *mut bindings::dentry) -> c_int {
+    // SAFETY: the VFS passes the dentry it allocates.
+    unsafe { keep_no_name(dentry) };
+    0
+}
+
 unsafe extern "C" fn d_revalidate(
     dir: *mut bindings::inode,
     name: *const bindings::qstr,
     dentry: *mut bindings::dentry,
     flags: c_uint,
 ) -> c_int {
+    // SAFETY: `dir` is the live parent inode of a live voidport superblock.
+    let mount = unsafe { mount_of((*dir).i_sb) };
+    let kept = mount.grants.kept();
+    // SAFETY: `dentry` is live. The check does not sleep, so the lock-free
+    // walk phase takes a kept name too.
+    if unsafe { kept.keeps_name(dentry) } {
+        return 1;
+    }
     // The lock-free walk phase cannot sleep to ask the server.
     if lookup_rcu(flags) {
         return ECHILD.to_errno();
@@ -207,16 +227,20 @@ unsafe extern "C" fn d_revalidate(
     // has none.
     let inode = unsafe { (*dentry).d_inode };
     // SAFETY: `dir` is the live parent inode of a live voidport superblock.
-    let (mount, parent) = unsafe { (mount_of((*dir).i_sb), crate::node::id_of(dir)) };
+    let parent = unsafe { crate::node::id_of(dir) };
     let session = &mount.session;
 
     // SAFETY: `name` is the live qstr the walk is resolving, stable for the
     // call.
     let bytes = unsafe { qstr_bytes(name) };
     let caller = Caller::current();
+    let epoch = kept.names_epoch();
     let sent_at = mount.writes();
     match session.lookup(caller, parent, bytes) {
-        Ok(entry) => {
+        Ok(Granted {
+            value: entry,
+            grants,
+        }) => {
             // The revalidation counted a lookup on the server, and it admits no
             // inode, so it owes a compensating forget either way.
             session.forget(caller, entry.node_id.get(), 1);
@@ -228,6 +252,7 @@ unsafe extern "C" fn d_revalidate(
                     if let Err(error) = apply_attr(inode, &entry.attr, sent_at) {
                         return error.to_errno();
                     }
+                    stamp_name(dentry, grants, epoch);
                     1
                 } else {
                     // The name now names another inode, or a negative entry

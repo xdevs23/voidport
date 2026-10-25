@@ -165,6 +165,9 @@ pub(super) struct Held {
     /// The flags of the reply to an open of the file, which set how long the
     /// handle caches its pages.
     open_flags: u32,
+    /// Whether a getattr reply grants the attributes of the file, and a lookup
+    /// reply its name, until the peer recalls them.
+    granted: bool,
 }
 
 impl Held {
@@ -175,6 +178,15 @@ impl Held {
             content,
             mtime: 1,
             open_flags: open_flags::KEEP_CACHE,
+            granted: false,
+        }
+    }
+
+    /// The peer grants the attributes and the name of the file.
+    pub(super) fn granted(self) -> Self {
+        Self {
+            granted: true,
+            ..self
         }
     }
 
@@ -297,6 +309,8 @@ struct Files {
     /// The bytes a writer on the host puts into a file as the peer receives
     /// the reply to a recall, by the node and the recall.
     writes_at_reply: HashMap<(u64, u64), Vec<u8>>,
+    /// How many getattrs and lookups the peer received about each node.
+    asked: HashMap<u64, usize>,
 }
 
 impl Files {
@@ -314,6 +328,14 @@ impl Files {
             return Ok(root);
         }
         Ok(self.held(node)?.attributes(node))
+    }
+
+    /// Records a getattr or a lookup about `node`, and returns what its reply
+    /// grants: `grant` where the file is granted, and nothing otherwise.
+    fn ask(&mut self, node: u64, grant: Grants) -> U32 {
+        *self.asked.entry(node).or_default() += 1;
+        let granted = self.held.get(&node).is_some_and(|file| file.granted);
+        if granted { grant } else { Grants::NONE }.to_wire()
     }
 
     fn held(&self, node: u64) -> Result<&Held> {
@@ -414,6 +436,7 @@ impl Peer {
             handles: HashMap::new(),
             next_handle: 1,
             writes_at_reply: HashMap::new(),
+            asked: HashMap::new(),
         };
         for file in files {
             held.add(file);
@@ -443,11 +466,17 @@ impl Peer {
 
     /// Recalls the lease of `node` on the connection the mount subscribed on.
     pub(super) fn recall(&self, node: u64, recall: u64) -> Result {
+        self.recall_covering(node, recall, Grants::PAGES)
+    }
+
+    /// Recalls what `covers` lists of `node` on the connection the mount
+    /// subscribed on.
+    pub(super) fn recall_covering(&self, node: u64, recall: u64, covers: Grants) -> Result {
         let mut bytes = [0; 64];
         let notification = Recall {
             node_id: U64::new(node),
             recall: U64::new(recall),
-            covers: Grants::PAGES.to_wire(),
+            covers: covers.to_wire(),
             reserved: U32::ZERO,
         };
         let frame = FrameWriter::notification(&mut bytes, &LIMITS, &notification)?.finish()?;
@@ -506,8 +535,29 @@ impl Peer {
         self.files.lock().unwrap().replace(node, content)
     }
 
+    pub(super) fn set_permissions(&self, node: u64, permissions: u32) -> Result {
+        let mut files = self.files.lock().unwrap();
+        let file = files.held_mut(node)?;
+        file.mode = (file.mode & libc::S_IFMT) | permissions;
+        Ok(())
+    }
+
+    pub(super) fn asked_about(&self, node: u64) -> usize {
+        self.files
+            .lock()
+            .unwrap()
+            .asked
+            .get(&node)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub(super) fn withhold(&self, opcodes: &[Opcode]) {
         self.log.update(|log| log.withheld = opcodes.to_vec());
+    }
+
+    pub(super) fn withholds_a_reply(&self) -> bool {
+        !self.withheld.lock().unwrap().is_empty()
     }
 
     pub(super) fn answer_writes(&self, answers: &[Answer]) {
@@ -699,7 +749,7 @@ fn reply(
             let attr = files.attributes(node)?;
             let reply = GetattrResponse {
                 attr,
-                grants: Grants::NONE.to_wire(),
+                grants: files.ask(node, Grants::ATTRIBUTES),
                 reserved: U32::ZERO,
             };
             response(id, &reply, &[])?
@@ -720,7 +770,7 @@ fn reply(
                     let entry = files.entry(node)?;
                     let reply = LookupResponse {
                         entry,
-                        grants: Grants::NONE.to_wire(),
+                        grants: files.ask(node, Grants::NAMES),
                         reserved: U32::ZERO,
                     };
                     response(id, &reply, &[])?

@@ -501,6 +501,15 @@ pub(crate) unsafe fn in_lookup(dentry: *const bindings::dentry) -> bool {
     // SAFETY: the caller keeps the dentry live.
     unsafe { (*dentry).d_flags & bindings::dentry_flags_DCACHE_PAR_LOOKUP != 0 }
 }
+/// The `d_time` of `dentry`, which belongs to the filesystem, and which every
+/// access of the mount reads and writes atomically.
+///
+/// # Safety
+/// `dentry` is live, and so is the returned reference only while it is.
+pub(crate) unsafe fn dentry_time<'a>(dentry: *mut bindings::dentry) -> &'a Atomic<c_ulong> {
+    // SAFETY: the caller promises a live dentry, whose field is aligned.
+    unsafe { Atomic::from_ptr(&raw mut (*dentry).d_time) }
+}
 /// # Safety
 /// The dentry is live and its name is stable for `'a`.
 pub(crate) unsafe fn dentry_bytes<'a>(dentry: *const bindings::dentry) -> &'a [u8] {

@@ -11,6 +11,7 @@ use voidport_proto::ops::node::{
     GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
 };
+use voidport_proto::ops::recall::{Granted, Grants};
 use voidport_session::cache::Pages;
 use voidport_session::owed::{self, Lookups};
 use voidport_session::replay::OpenFlags;
@@ -278,7 +279,23 @@ macro_rules! entry_operations {
 
 pub(crate) use entry_operations;
 
-entry_operations!(LookupRequest => LookupResponse);
+impl Operation for LookupRequest {
+    type Response = LookupResponse;
+    type Output = Granted<Entry>;
+    const NODE: Option<DecodeId> = decode_on_success!(LookupResponse, entry.node_id);
+
+    fn extract(
+        &self,
+        response: &LookupResponse,
+        _: &[u8],
+        _: &Landing,
+    ) -> core::result::Result<Granted<Entry>, ExtractError> {
+        Ok(Granted {
+            value: Entry::of(&response.entry)?,
+            grants: Grants::from_wire(response.grants),
+        })
+    }
+}
 
 macro_rules! acknowledged_operations {
     ($($request:ty => $response:ty),+ $(,)?) => {$(
@@ -302,15 +319,18 @@ pub(crate) use acknowledged_operations;
 
 impl Operation for GetattrRequest {
     type Response = GetattrResponse;
-    type Output = Attr;
+    type Output = Granted<Attr>;
 
     fn extract(
         &self,
         response: &GetattrResponse,
         _: &[u8],
         _: &Landing,
-    ) -> core::result::Result<Attr, ExtractError> {
-        live_attr(&response.attr)
+    ) -> core::result::Result<Granted<Attr>, ExtractError> {
+        Ok(Granted {
+            value: live_attr(&response.attr)?,
+            grants: Grants::from_wire(response.grants),
+        })
     }
 }
 
@@ -581,7 +601,12 @@ impl Operation for ReaddirplusRequest {
 
 impl Session {
     /// A successful lookup transfers one admission to the caller.
-    pub(crate) fn lookup(&self, caller: Caller, parent: u64, name: &[u8]) -> Result<Entry> {
+    pub(crate) fn lookup(
+        &self,
+        caller: Caller,
+        parent: u64,
+        name: &[u8],
+    ) -> Result<Granted<Entry>> {
         let body = LookupRequest {
             name_len: U32::new(len_of(name)?),
         };
@@ -593,7 +618,7 @@ impl Session {
         caller: Caller,
         node_id: u64,
         handle: Option<u64>,
-    ) -> Result<Attr> {
+    ) -> Result<Granted<Attr>> {
         use voidport_proto::ops::node::getattr_flags;
         let body = GetattrRequest {
             handle: U64::new(handle.unwrap_or_default()),
