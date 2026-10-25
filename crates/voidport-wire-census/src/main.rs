@@ -36,7 +36,9 @@ fn run(arguments: &Cli) -> Result<(), CensusError> {
         host: bound.ip(),
         port: bound.port(),
     })?;
-    let totals = census::count(&listener, arguments.server, io::stdin())?;
+    let totals = census::count(&listener, arguments.server, io::stdin(), |totals| {
+        print(&totals)
+    })?;
     print(&totals)
 }
 

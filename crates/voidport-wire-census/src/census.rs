@@ -4,6 +4,7 @@ use std::num::TryFromIntError;
 use std::ops::Add;
 use std::os::fd::AsFd;
 use std::panic;
+use std::sync::{Mutex, PoisonError};
 use std::thread::{self, ScopedJoinHandle};
 
 use rustix::event::{PollFd, PollFlags, poll};
@@ -58,24 +59,44 @@ impl Add for Totals {
     }
 }
 
+#[derive(Debug, Default)]
+struct Running(Mutex<Totals>);
+
+impl Running {
+    fn add(&self, more: Totals) {
+        let mut totals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *totals = *totals + more;
+    }
+
+    fn totals(&self) -> Totals {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Once the mount is gone and `stop` ends, the connections accepted so far,
 /// including every connection waiting in the queue of the listener, are all
 /// the connections there are.
+///
+/// Each line of `stop` is answered with the totals so far through `report`. A
+/// request is counted before it passes to the server, so the totals after its
+/// reply arrived contain it.
 pub fn count(
     listener: &TcpListener,
     server: SocketAddr,
     stop: impl Read + AsFd,
+    mut report: impl FnMut(Totals) -> Result<(), CensusError>,
 ) -> Result<Totals, CensusError> {
+    let running = &Running::default();
     thread::scope(|scope| {
         let mut forwards = Vec::new();
-        let accepted = accept_until(listener, stop, |client| {
-            forwards.push(scope.spawn(move || forward(&client, server)));
-        });
-        let totals = forwards
-            .into_iter()
-            .map(joined)
-            .try_fold(Totals::default(), |sum, totals| Ok(sum + totals?));
-        accepted.and(totals)
+        let accepted = accept_until(
+            listener,
+            stop,
+            |client| forwards.push(scope.spawn(move || forward(&client, server, running))),
+            || report(running.totals()),
+        );
+        let forwarded = forwards.into_iter().try_for_each(joined);
+        accepted.and(forwarded).map(|()| running.totals())
     })
 }
 
@@ -85,11 +106,12 @@ fn accept_until(
     listener: &TcpListener,
     mut stop: impl Read + AsFd,
     mut accepted: impl FnMut(TcpStream),
+    mut asked: impl FnMut() -> Result<(), CensusError>,
 ) -> Result<(), CensusError> {
     listener
         .set_nonblocking(true)
         .map_err(CensusError::Listen)?;
-    let mut discarded = [0; 512];
+    let mut lines = [0; 512];
     loop {
         let mut waiting = [
             PollFd::new(listener, PollFlags::IN),
@@ -109,9 +131,13 @@ fn accept_until(
                 Err(error) => return Err(CensusError::Accept(error)),
             }
         } else if end {
-            match stop.read(&mut discarded) {
+            match stop.read(&mut lines) {
                 Ok(0) => return Ok(()),
-                Ok(_) => {}
+                Ok(read) => {
+                    for _line in lines[..read].iter().filter(|&&byte| byte == b'\n') {
+                        asked()?;
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(CensusError::Wait(error)),
             }
@@ -125,7 +151,7 @@ fn joined<T>(handle: ScopedJoinHandle<'_, T>) -> T {
         .unwrap_or_else(|payload| panic::resume_unwind(payload))
 }
 
-fn forward(client: &TcpStream, server: SocketAddr) -> Result<Totals, CensusError> {
+fn forward(client: &TcpStream, server: SocketAddr, running: &Running) -> Result<(), CensusError> {
     let server = TcpStream::connect(server).map_err(CensusError::Connect)?;
     // Frames are sent at once, so small writes must not wait. The accepted
     // connection does not inherit the non-blocking mode of the listener on
@@ -138,20 +164,37 @@ fn forward(client: &TcpStream, server: SocketAddr) -> Result<Totals, CensusError
     thread::scope(|scope| {
         let toward_server = scope.spawn(|| {
             let mut frames = Frames::default();
-            let mut requests = 0;
-            let bytes = relay(client, &server, |bytes| {
-                requests += frames.count(bytes)?;
-                Ok(())
-            })?;
-            Ok::<_, CensusError>((requests, bytes))
+            relay(
+                client,
+                &server,
+                |bytes| {
+                    let requests = frames.count(bytes)?;
+                    running.add(Totals {
+                        requests,
+                        ..Totals::default()
+                    });
+                    Ok(())
+                },
+                |bytes_received| {
+                    running.add(Totals {
+                        bytes_received,
+                        ..Totals::default()
+                    });
+                },
+            )
         });
-        let bytes_sent = relay(&server, client, |_| Ok(()));
-        let (requests, bytes_received) = joined(toward_server)?;
-        Ok(Totals {
-            requests,
-            bytes_received,
-            bytes_sent: bytes_sent?,
-        })
+        let sent = relay(
+            &server,
+            client,
+            |_| Ok(()),
+            |bytes_sent| {
+                running.add(Totals {
+                    bytes_sent,
+                    ..Totals::default()
+                });
+            },
+        );
+        joined(toward_server).and(sent)
     })
 }
 
@@ -164,8 +207,8 @@ fn relay(
     source: &TcpStream,
     destination: &TcpStream,
     mut observe: impl FnMut(&[u8]) -> Result<(), CensusError>,
-) -> Result<u64, CensusError> {
-    let mut passed = 0;
+    mut passed: impl FnMut(u64),
+) -> Result<(), CensusError> {
     let ended = copy(source, destination, &mut observe, &mut passed);
     let closed = match ended {
         Ok(End::Finished) => shut(destination, Shutdown::Write),
@@ -174,15 +217,14 @@ fn relay(
         }
     };
     ended?;
-    closed?;
-    Ok(passed)
+    closed
 }
 
 fn copy(
     mut source: &TcpStream,
     mut destination: &TcpStream,
     observe: &mut impl FnMut(&[u8]) -> Result<(), CensusError>,
-    passed: &mut u64,
+    passed: &mut impl FnMut(u64),
 ) -> Result<End, CensusError> {
     let mut buffer = vec![0; CHUNK_BYTES];
     loop {
@@ -196,7 +238,7 @@ fn copy(
         let chunk = &buffer[..read];
         observe(chunk)?;
         match destination.write_all(chunk) {
-            Ok(()) => *passed += u64::try_from(read).map_err(CensusError::Count)?,
+            Ok(()) => passed(u64::try_from(read).map_err(CensusError::Count)?),
             Err(error) if broken(&error) => return Ok(End::Broken),
             Err(error) => return Err(CensusError::Forward(error)),
         }
@@ -271,6 +313,7 @@ impl Frames {
 #[cfg(test)]
 mod tests {
     use std::io::{PipeReader, pipe};
+    use std::sync::mpsc;
 
     use voidport_proto::frame::FrameWriter;
     use voidport_proto::message::RequestHead;
@@ -338,7 +381,7 @@ mod tests {
         let server_address = server.local_addr().expect("the server address");
         let census_address = census.local_addr().expect("the census address");
         thread::scope(|scope| {
-            let counted = scope.spawn(|| count(&census, server_address, stop));
+            let counted = scope.spawn(|| count(&census, server_address, stop, |_| Ok(())));
             let answering = scope.spawn(|| {
                 let (mut connection, _) = server.accept().expect("the forwarded connection");
                 let mut received = Vec::new();
@@ -371,6 +414,38 @@ mod tests {
                 bytes_sent: length(reply),
             }
         );
+    }
+
+    #[test]
+    fn each_line_of_the_stop_reports_the_requests_that_passed_so_far() {
+        let server = loopback();
+        let census = loopback();
+        let (stop, mut asking): (PipeReader, _) = pipe().expect("a pipe");
+        let server_address = server.local_addr().expect("the server address");
+        let census_address = census.local_addr().expect("the census address");
+        let (reported, reports) = mpsc::channel();
+        let request = three_requests();
+        thread::scope(|scope| {
+            let counted = scope.spawn(|| {
+                count(&census, server_address, stop, |totals| {
+                    reported.send(totals).expect("the test receives the report");
+                    Ok(())
+                })
+            });
+            let mut client = TcpStream::connect(census_address).expect("a connection");
+            client.write_all(&request).expect("the requests are sent");
+            let (mut connection, _) = server.accept().expect("the forwarded connection");
+            connection
+                .read_exact(&mut vec![0; request.len()])
+                .expect("the requests passed");
+            asking.write_all(b"\n\n").expect("two lines are asked");
+            for _line in 0..2 {
+                let totals = reports.recv().expect("a report for each line");
+                assert_eq!(totals.requests, 3);
+            }
+            drop((client, connection, asking));
+            joined(counted).expect("the census counts");
+        });
     }
 
     #[test]
