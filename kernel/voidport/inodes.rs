@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
-//! The regular file inodes of a mount by node, so that the pages of a file,
-//! or of every file, can be dropped outside a call of the VFS on the file.
+//! The inodes of a mount by node, so that what the mount caches of a node, or
+//! of every node, can be dropped outside a call of the VFS on the inode.
 
 use core::ptr::NonNull;
 
@@ -11,10 +11,10 @@ use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::{new_condvar, new_mutex, CondVar, Mutex};
 
-/// A file is keyed by its node and the address of its inode, since a node can
+/// An inode is keyed by its node and the address of its inode, since a node can
 /// have a second inode while the first one is evicted.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct FileKey {
+pub(crate) struct InodeKey {
     node_id: u64,
     inode: InodeAddress,
 }
@@ -22,7 +22,7 @@ pub(crate) struct FileKey {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct InodeAddress(usize);
 
-impl FileKey {
+impl InodeKey {
     fn of(node_id: u64, inode: *mut bindings::inode) -> Self {
         Self {
             node_id,
@@ -45,7 +45,7 @@ impl FileKey {
     }
 }
 
-/// Which files a walk of the registry visits.
+/// Which inodes a walk of the registry visits.
 #[derive(Clone, Copy)]
 pub(crate) enum Scope {
     Every,
@@ -53,19 +53,19 @@ pub(crate) enum Scope {
 }
 
 impl Scope {
-    /// Where a walk of the files of the scope starts.
-    pub(crate) fn first(self) -> FileKey {
+    /// Where a walk of the inodes of the scope starts.
+    pub(crate) fn first(self) -> InodeKey {
         let node_id = match self {
             Self::Every => 0,
             Self::Node(node_id) => node_id,
         };
-        FileKey {
+        InodeKey {
             node_id,
             inode: InodeAddress(0),
         }
     }
 
-    fn contains(self, key: FileKey) -> bool {
+    fn contains(self, key: InodeKey) -> bool {
         match self {
             Self::Every => true,
             Self::Node(node_id) => key.node_id == node_id,
@@ -74,46 +74,46 @@ impl Scope {
 }
 
 /// An inode of the registry.
-struct RegularInode(NonNull<bindings::inode>);
+struct RegisteredInode(NonNull<bindings::inode>);
 
 // SAFETY: the inode is used only under the lock of the registry, while its
 // entry shows it live: the eviction of the inode removes the entry before the
 // inode is freed.
-unsafe impl Send for RegularInode {}
+unsafe impl Send for RegisteredInode {}
 
 struct State {
-    inodes: RBTree<FileKey, RegularInode>,
+    inodes: RBTree<InodeKey, RegisteredInode>,
     /// How many inodes a [`Grabbed`] references.
     grabbed: usize,
     closed: bool,
 }
 
 #[pin_data]
-pub(crate) struct Files {
+pub(crate) struct Inodes {
     #[pin]
     state: Mutex<State>,
     #[pin]
     released: CondVar,
 }
 
-impl Files {
+impl Inodes {
     pub(crate) fn new() -> impl PinInit<Self> {
         pin_init!(Self {
             state <- new_mutex!(State {
                 inodes: RBTree::new(),
                 grabbed: 0,
                 closed: false,
-            }, "voidport::files"),
-            released <- new_condvar!("voidport::files_released"),
+            }, "voidport::inodes"),
+            released <- new_condvar!("voidport::inodes_released"),
         })
     }
 
-    /// Records `inode`, the regular file inode of `node_id`, which its
-    /// eviction forgets with [`Self::forget`].
+    /// Records `inode`, the inode of `node_id`, which its eviction forgets
+    /// with [`Self::forget`].
     pub(crate) fn admit(&self, node_id: u64, inode: *mut bindings::inode) -> Result {
         let inode = NonNull::new(inode).ok_or(EINVAL)?;
-        let key = FileKey::of(node_id, inode.as_ptr());
-        let entry = RBTreeNode::new(key, RegularInode(inode), GFP_KERNEL)?;
+        let key = InodeKey::of(node_id, inode.as_ptr());
+        let entry = RBTreeNode::new(key, RegisteredInode(inode), GFP_KERNEL)?;
         let replaced = self.state.lock().inodes.insert(entry);
         drop(replaced);
         Ok(())
@@ -123,24 +123,31 @@ impl Files {
         self.state
             .lock()
             .inodes
-            .remove(&FileKey::of(node_id, inode));
+            .remove(&InodeKey::of(node_id, inode));
     }
 
     /// Calls `visit` on every inode of `scope`, under the lock of the
     /// registry, which keeps each inode live for the call.
     pub(crate) fn each(&self, scope: Scope, mut visit: impl FnMut(*mut bindings::inode)) {
-        let state = self.state.lock();
-        for (key, inode) in state.inodes.iter() {
-            if scope.contains(*key) {
-                visit(inode.0.as_ptr());
+        let state = &mut *self.state.lock();
+        let mut from = scope.first();
+        while let Some(cursor) = state.inodes.cursor_lower_bound(&from) {
+            let (&key, inode) = cursor.current();
+            if !scope.contains(key) {
+                break;
             }
+            visit(inode.0.as_ptr());
+            let Some(next) = key.successor() else {
+                break;
+            };
+            from = next;
         }
     }
 
     /// The first inode of `scope` from `from` on that has cached pages, with
     /// a reference. An inode being evicted is skipped, since its eviction
     /// drops its pages. `None` once the mount closed.
-    pub(crate) fn grab_from(&self, scope: Scope, mut from: FileKey) -> Option<Grabbed<'_>> {
+    pub(crate) fn grab_from(&self, scope: Scope, mut from: InodeKey) -> Option<Grabbed<'_>> {
         let mut state = self.state.lock();
         if state.closed {
             return None;
@@ -164,7 +171,7 @@ impl Files {
                 if let Some(grabbed) = NonNull::new(unsafe { bindings::igrab(inode) }) {
                     state.grabbed += 1;
                     return Some(Grabbed {
-                        files: self,
+                        inodes: self,
                         key,
                         inode: grabbed,
                     });
@@ -185,15 +192,15 @@ impl Files {
     }
 }
 
-/// An inode of [`Files`] with a reference, which is given back on drop.
+/// An inode of [`Inodes`] with a reference, which is given back on drop.
 pub(crate) struct Grabbed<'a> {
-    files: &'a Files,
-    key: FileKey,
+    inodes: &'a Inodes,
+    key: InodeKey,
     inode: NonNull<bindings::inode>,
 }
 
 impl Grabbed<'_> {
-    pub(crate) fn key(&self) -> FileKey {
+    pub(crate) fn key(&self) -> InodeKey {
         self.key
     }
 
@@ -207,9 +214,9 @@ impl Drop for Grabbed<'_> {
     fn drop(&mut self) {
         // SAFETY: gives back the reference `grab_from` took.
         unsafe { bindings::iput(self.inode.as_ptr()) };
-        let mut state = self.files.state.lock();
+        let mut state = self.inodes.state.lock();
         state.grabbed -= 1;
         drop(state);
-        self.files.released.notify_all();
+        self.inodes.released.notify_all();
     }
 }

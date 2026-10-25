@@ -261,14 +261,12 @@ pub(crate) unsafe fn iget(
 fn init_new(inode: *mut bindings::inode, attr: &Attr, sent_at: u64, kind: SupportedKind) -> Result {
     // SAFETY: `set` installed private state; the inode remains exclusively
     // ours until unlock. The admission transfers only after setup succeeds.
-    // The eviction of an inode that failed here forgets the file of the inode.
+    // The eviction of an inode that failed here forgets it in the registry.
     unsafe {
         apply_attr(inode, attr, sent_at)?;
-        if kind == SupportedKind::Regular {
-            inode_mount(inode)
-                .files
-                .admit(node_of(inode).node_id, inode)?;
-        }
+        inode_mount(inode)
+            .inodes
+            .admit(node_of(inode).node_id, inode)?;
         (*inode).i_flags |= bindings::S_NOATIME | bindings::S_NOCMTIME;
         Inode::from_raw(inode).uncache_acls();
         wire_type(inode, kind);
@@ -471,7 +469,10 @@ pub(crate) unsafe fn apply_attr(inode: *mut bindings::inode, attr: &Attr, sent_a
 pub(crate) unsafe fn doubt_size(inode: *mut bindings::inode) {
     // SAFETY: the caller promises a live, initialised inode.
     let (node, mount) = unsafe { (node_of(inode), inode_mount(inode)) };
-    raise(&node.size_doubted_at, mount.count_event());
+    // Only the reads of a regular file depend on the size of the inode.
+    if node.kind == SupportedKind::Regular {
+        raise(&node.size_doubted_at, mount.count_event());
+    }
 }
 
 /// Whether a reply applied to `inode` since [`doubt_size`] shows the size of
@@ -646,7 +647,7 @@ pub(crate) unsafe fn evict(inode: *mut bindings::inode) {
         }
         let node = &*private.cast::<Node>();
         let mount = inode_mount(inode);
-        mount.files.forget(node.node_id, inode);
+        mount.inodes.forget(node.node_id, inode);
         // A handle open for dirty folios goes back with the dropped folios,
         // before the server forgets the node.
         node.writers.clear();

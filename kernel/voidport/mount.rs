@@ -7,9 +7,9 @@ use kernel::prelude::*;
 use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::Arc;
 
-use crate::files::Files;
 use crate::grants::Grants;
 use crate::handshake::Server;
+use crate::inodes::Inodes;
 use crate::session::Session;
 
 #[derive(Clone, Copy, Debug)]
@@ -24,8 +24,8 @@ pub(crate) struct Options {
 
 pub(crate) struct Mount {
     pub(crate) session: Arc<Session>,
-    /// Every regular file inode of the mount.
-    pub(crate) files: Arc<Files>,
+    /// Every inode of the mount.
+    pub(crate) inodes: Arc<Inodes>,
     pub(crate) grants: Arc<Grants>,
     options: Options,
     /// How many writes this mount applied: the count the session core places
@@ -36,11 +36,11 @@ pub(crate) struct Mount {
 
 impl Mount {
     pub(crate) fn new(session: Arc<Session>, options: Options) -> Result<Self> {
-        let files = Arc::pin_init(Files::new(), GFP_KERNEL)?;
+        let inodes = Arc::pin_init(Inodes::new(), GFP_KERNEL)?;
         Ok(Self {
             session,
-            grants: Grants::new(files.clone())?,
-            files,
+            grants: Grants::new(inodes.clone())?,
+            inodes,
             options,
             writes: Atomic::new(0),
             // SAFETY: calls into the kernel's random source, which needs no

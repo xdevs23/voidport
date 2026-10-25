@@ -19,7 +19,7 @@ use voidport_session::window::{Granted, Validity};
 
 use crate::clock::{boottime_now, wait_until};
 use crate::diag::warn_limited;
-use crate::files::{Files, Scope};
+use crate::inodes::{Inodes, Scope};
 use crate::session::lease::{LeaseHolder, Recall};
 use crate::session::Session;
 use crate::task::FatalSignalsOnly;
@@ -250,13 +250,13 @@ fn before(fills_until: u64, now: Instant) -> bool {
 /// The page cache of a mount as the leases of its session cover it.
 pub(crate) struct Grants {
     gate: Arc<FillGate>,
-    files: Arc<Files>,
+    inodes: Arc<Inodes>,
 }
 
 impl Grants {
-    pub(crate) fn new(files: Arc<Files>) -> Result<Arc<Self>> {
+    pub(crate) fn new(inodes: Arc<Inodes>) -> Result<Arc<Self>> {
         let gate = Arc::pin_init(FillGate::new(), GFP_KERNEL)?;
-        Ok(Arc::new(Self { gate, files }, GFP_KERNEL)?)
+        Ok(Arc::new(Self { gate, inodes }, GFP_KERNEL)?)
     }
 
     pub(crate) fn gate(&self) -> &FillGate {
@@ -269,11 +269,11 @@ impl Grants {
         if !session.start_lease(self.clone())? {
             return Ok(());
         }
-        let (gate, files) = (self.gate.clone(), self.files.clone());
+        let (gate, inodes) = (self.gate.clone(), self.inodes.clone());
         let gate_for_cancel = self.gate.clone();
         session.spawn(
             c"voidport-lapse",
-            move |session| lapse(&session, &gate, &files),
+            move |session| lapse(&session, &gate, &inodes),
             move || gate_for_cancel.close(),
         )
     }
@@ -290,10 +290,10 @@ impl LeaseHolder for Grants {
 
     fn recalled(&self, session: &Session, recall: Recall) -> Result {
         self.gate.recall_arrived(recall.node_id)?;
-        let (gate, files) = (self.gate.clone(), self.files.clone());
+        let (gate, inodes) = (self.gate.clone(), self.inodes.clone());
         let started = session.spawn(
             c"voidport-recall",
-            move |session| drop_for_recall(&session, &gate, &files, recall),
+            move |session| drop_for_recall(&session, &gate, &inodes, recall),
             || {},
         );
         if started.is_err() {
@@ -304,12 +304,12 @@ impl LeaseHolder for Grants {
 }
 
 /// Drops the pages of the file of `recall`, and then replies to it.
-fn drop_for_recall(session: &Session, gate: &FillGate, files: &Files, recall: Recall) {
+fn drop_for_recall(session: &Session, gate: &FillGate, inodes: &Inodes, recall: Recall) {
     let _scope = crate::task::NoFsScope::enter();
     let scope = Scope::Node(recall.node_id);
     // SAFETY: `each` passes live inodes of the registry.
-    files.each(scope, |inode| unsafe { crate::node::doubt_size(inode) });
-    drop_pages(session, files, scope);
+    inodes.each(scope, |inode| unsafe { crate::node::doubt_size(inode) });
+    drop_pages(session, inodes, scope);
     if let Err(error) = session.recalled(recall) {
         warn_limited!(
             Cache,
@@ -322,25 +322,25 @@ fn drop_for_recall(session: &Session, gate: &FillGate, files: &Files, recall: Re
 }
 
 /// Drops every cached page once the window lapses.
-fn lapse(session: &Session, gate: &FillGate, files: &Files) {
+fn lapse(session: &Session, gate: &FillGate, inodes: &Inodes) {
     let _scope = crate::task::NoFsScope::enter();
     while gate.wait_for_lapse() {
         // SAFETY: `each` passes live inodes of the registry.
-        files.each(Scope::Every, |inode| unsafe {
+        inodes.each(Scope::Every, |inode| unsafe {
             crate::node::doubt_size(inode)
         });
-        drop_pages(session, files, Scope::Every);
+        drop_pages(session, inodes, Scope::Every);
         gate.lapse_dropped();
     }
 }
 
-/// Drops the pages of every file of `scope`. A removal of pages that fails is
+/// Drops the pages of every inode of `scope`. A removal of pages that fails is
 /// tried again after a backoff, with no reference to the inode meanwhile,
 /// until it succeeds or the mount closes.
-fn drop_pages(session: &Session, files: &Files, scope: Scope) {
+fn drop_pages(session: &Session, inodes: &Inodes, scope: Scope) {
     let mut backoff = Backoff::seeded(crate::random::seed());
     let mut from = scope.first();
-    while let Some(file) = files.grab_from(scope, from) {
+    while let Some(file) = inodes.grab_from(scope, from) {
         match file.drop_pages() {
             Ok(()) => {
                 backoff.restart();

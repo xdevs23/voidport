@@ -161,7 +161,7 @@ pub(crate) unsafe extern "C" fn kill_sb(sb: *mut bindings::super_block) {
     // or failed and took the mount down.
     unsafe {
         if !(*sb).s_fs_info.is_null() {
-            mount_of(sb).files.close();
+            mount_of(sb).inodes.close();
         }
         bindings::kill_anon_super(sb);
     }
