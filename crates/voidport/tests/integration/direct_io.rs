@@ -10,12 +10,15 @@ use std::path::Path;
 use std::thread;
 
 use rustix::io::Errno;
+use rustix::process::Signal;
 use support::Fixture;
 use support::mapping::SharedMapping;
 use support::relay::{Cut, Latch, Relay};
-use support::splice;
+use support::{signal, splice};
 use voidport::mount::MountOptions;
 use voidport_proto::opcode::Opcode;
+use voidport_spawn::{Program, Stream};
+use voidport_test_support::test_name;
 
 use crate::page_cache::{
     Mapper, PAGE, a_mapped_page_follows_a_host_write, in_use, page_at_zero, require_leases,
@@ -50,6 +53,61 @@ fn every_read_is_sent_to_the_server() {
             );
         }
     }
+}
+
+const CAUGHT_SIGCHLD_READER: &str = "VOIDPORT_TEST_CAUGHT_SIGCHLD_READER";
+
+/// A handler for `SIGCHLD` in this process would interrupt the threads of the
+/// other tests whenever a child ends, so the reads run in this test binary,
+/// run again as [`reads_beside_a_caught_sigchld_in_their_own_process`].
+#[test]
+fn every_read_of_a_thread_that_catches_sigchld_returns_the_file() {
+    support::preflight();
+    let fixture = Fixture::start("direct-io-caught-sigchld");
+    fs::write(fixture.host("tree/read.bin"), vec![b'a'; PAGE]).expect("the host file is created");
+    let guest = fixture.mount_with(
+        "direct-io",
+        &fixture.unix_url("plain", "/tree"),
+        &direct_io(),
+    );
+
+    let status = Program::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            &test_name!(reads_beside_a_caught_sigchld_in_their_own_process),
+            "--test-threads=1",
+        ])
+        .env(CAUGHT_SIGCHLD_READER, guest.path("read.bin"))
+        .stderr(Stream::Inherit)
+        .status()
+        .expect("the reader runs");
+    assert!(
+        status.success(),
+        "every read returns the file, got {status}"
+    );
+}
+
+/// A single `pread` each, since `read_exact_at` repeats a read that fails with
+/// `EINTR`. Run any other way, it does nothing.
+#[test]
+fn reads_beside_a_caught_sigchld_in_their_own_process() {
+    let Some(path) = std::env::var_os(CAUGHT_SIGCHLD_READER) else {
+        return;
+    };
+    signal::catch(Signal::CHILD);
+    let file = File::open(path).expect("readable");
+    let reader = thread::spawn(move || {
+        let mut page = vec![0; PAGE];
+        for _ in 0..1000 {
+            page.fill(0);
+            assert_eq!(file.read_at(&mut page, 0).expect("the page reads"), PAGE);
+            assert_eq!(page, vec![b'a'; PAGE]);
+        }
+    });
+    while !reader.is_finished() {
+        signal::send(&reader, Signal::CHILD);
+    }
+    reader.join().expect("every read returns the file");
 }
 
 #[test]

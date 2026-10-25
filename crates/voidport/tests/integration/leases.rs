@@ -6,7 +6,6 @@
 use voidport_test_client as support;
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
@@ -180,7 +179,7 @@ fn a_handle_beside_a_writer_reads_what_a_host_writer_wrote() {
 }
 
 #[test]
-fn a_write_waiting_for_a_host_reader_ends_with_eintr_on_a_signal_and_writes_nothing() {
+fn a_program_held_in_a_write_waiting_for_a_host_reader_ends_on_sigkill_and_writes_nothing() {
     support::preflight();
     let fixture = Fixture::start("lease-cancelled-write");
     let host = fixture.host("tree/held.bin");
@@ -198,57 +197,27 @@ fn a_write_waiting_for_a_host_reader_ends_with_eintr_on_a_signal_and_writes_noth
     // closed.
     let reader = File::open(&host).expect("the host reader goes ahead");
     let reaching = relay.arm(Opcode::Write, Cut::HoldRequest(Latch::released()));
-    let writer = thread::spawn(move || file.write_at(&[b'b'; PAGE], 0));
+    let mut writer = Program::new("head")
+        .args(["-c", &PAGE.to_string(), "/dev/zero"])
+        .stdout(Stream::Descriptor(file.as_fd()))
+        .stderr(Stream::Inherit)
+        .spawn()
+        .expect("the writer starts");
     reaching
         .recv()
         .expect("the write is on its way to the server");
-    signal::interrupt(&writer);
-    let written = writer.join().expect("the writer finishes");
+    writer.kill().expect("SIGKILL is sent");
+    let status = writer.wait().expect("the writer's exit is readable");
     assert_eq!(
-        written.map_err(|error| error.kind()),
-        Err(io::ErrorKind::Interrupted),
-        "the write ends while the host reader still has the file open"
+        status.signal(),
+        Some(libc::SIGKILL),
+        "the writer ends while the host reader still has the file open"
     );
     assert_eq!(
         page_at_zero(&reader),
         vec![b'a'; PAGE],
         "the cancelled write wrote nothing"
     );
-}
-
-#[test]
-fn a_write_applied_before_a_signal_reports_what_it_wrote() {
-    support::preflight();
-    let fixture = Fixture::start("lease-interrupted-write");
-    let host = fixture.host("tree/written.bin");
-    fs::write(&host, vec![b'a'; PAGE]).expect("the host file is created");
-    let relay = Relay::start(fixture.server.data_unix());
-    let guest = fixture.mount_url("written", &relay.url("plain", "/tree"));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(guest.path("written.bin"))
-        .expect("writable");
-
-    // The server applies the write, and its reply waits in the relay until
-    // the cancel caused by the signal has followed it.
-    let latch = Latch::default();
-    let answered = relay.arm(Opcode::Write, Cut::HoldReply(latch.clone()));
-    let cancelled = relay.arm(Opcode::Cancel, Cut::HoldRequest(Latch::released()));
-    let writer = thread::spawn(move || file.write_at(&[b'b'; PAGE], 0));
-    answered.recv().expect("the server replied to the write");
-    signal::interrupt(&writer);
-    cancelled
-        .recv()
-        .expect("the cancel of the write is on its way to the server");
-    latch.release();
-    let written = writer.join().expect("the writer finishes");
-    assert_eq!(
-        written.map_err(|error| error.kind()),
-        Ok(PAGE),
-        "the write reports what it wrote"
-    );
-    assert_eq!(fs::read(&host).expect("readable"), vec![b'b'; PAGE]);
 }
 
 /// The fields drop in the order of their declaration: the host writer and the
@@ -290,25 +259,19 @@ impl ReadBehindHostWriter {
 }
 
 #[test]
-fn a_cached_read_waiting_for_a_host_writer_ends_with_eintr_on_a_signal() {
+fn a_cached_read_waiting_for_a_host_writer_goes_on_through_a_caught_signal() {
     support::preflight();
     let behind = ReadBehindHostWriter::start("lease-interrupted-read");
     let held = behind.held;
     let reader = thread::spawn(move || {
-        let read = held.read_at(&mut [0; PAGE], 0);
-        (held, read)
+        let mut page = vec![0; PAGE];
+        held.read_at(&mut page, 0).map(|read| page[..read].to_vec())
     });
     behind
         .reaching
         .recv()
         .expect("the read is on its way to the server");
     signal::interrupt(&reader);
-    let (held, read) = reader.join().expect("the reader finishes");
-    assert_eq!(
-        read.map_err(|error| error.kind()),
-        Err(io::ErrorKind::Interrupted),
-        "the read ends while the host writer still has the file open"
-    );
 
     behind
         .writer
@@ -316,9 +279,12 @@ fn a_cached_read_waiting_for_a_host_writer_ends_with_eintr_on_a_signal() {
         .expect("the host file is rewritten");
     drop(behind.writer);
     assert_eq!(
-        page_at_zero(&held),
-        vec![b'b'; PAGE],
-        "the read after the cancelled ones returns what the host wrote"
+        reader
+            .join()
+            .expect("the reader finishes")
+            .map_err(|error| error.kind()),
+        Ok(vec![b'b'; PAGE]),
+        "the read waits through the signal and returns what the host wrote"
     );
 }
 
