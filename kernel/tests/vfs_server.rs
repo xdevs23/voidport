@@ -1361,32 +1361,22 @@ fn serve_accepted<S: Connection>(
         state.behaviour.hello(state, serial, reply, &mut link)?
     } else {
         match state.behaviour.join(state, serial, id, reply, &mut link) {
-            Err(error) if dial_cancelled(&*error) => return Ok(()),
+            // A teardown of the mount cancels the dial of a join that has
+            // sent its hello and closes its connection.
+            Err(_) if link.ended => return Ok(()),
             joined => joined?,
         }
     };
     serve_link(session, link, flow)
 }
 
-fn transport_ended(error: &std::io::Error) -> bool {
+pub(super) fn transport_ended(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::UnexpectedEof
             | std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::BrokenPipe
     )
-}
-
-/// Whether `error`, from the write of a reply to a joining hello, found the
-/// connection closed by the module. A teardown of the mount cancels the dial
-/// of a join that has sent its hello and closes its connection.
-fn dial_cancelled(error: &(dyn std::error::Error + 'static)) -> bool {
-    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-        matches!(
-            error.kind(),
-            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-        )
-    })
 }
 
 fn unless_severed(state: &State, outcome: Result) -> Result {
@@ -1496,7 +1486,7 @@ fn serve_connection<S: Connection>(
             Some(token) => match state.named(&token) {
                 Some(session) => (session, false),
                 None => match stream.write_all(&refused_join(id)?) {
-                    Err(error) if !dial_cancelled(&error) => return Err(error.into()),
+                    Err(error) if !transport_ended(&error) => return Err(error.into()),
                     _ => return Ok(None),
                 },
             },

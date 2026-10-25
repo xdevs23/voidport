@@ -6,6 +6,7 @@ use super::guest::{
 };
 use super::server::{
     Behaviour, DISTINCT, Readers, State, flush_readers, serve_sessions, spawn_readers,
+    transport_ended,
 };
 use crate::{Result, load_module, unload_module};
 use std::ffi::CString;
@@ -162,10 +163,9 @@ struct Severable;
 
 impl Behaviour for Severable {
     fn severed(&self, error: &(dyn std::error::Error + 'static)) -> bool {
-        use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
-        error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-            matches!(error.kind(), UnexpectedEof | ConnectionReset | BrokenPipe)
-        })
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(transport_ended)
     }
 }
 
