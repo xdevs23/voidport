@@ -626,8 +626,21 @@ impl Service {
         }
     }
 
+    /// The grants made under a namespace the snapshot replaced are recalled
+    /// once it is published, so that a grant made meanwhile is recalled too.
     fn publish(&self, document: StateDocument, registry: Registry) {
+        let before = self.published.snapshot();
         self.published.publish(Snapshot { document, registry });
+        for session in self.sessions.live() {
+            let name = session.namespace_name();
+            let replaced = match (before.registry.get(name), self.published.namespace(name)) {
+                (Some(before), Some(now)) => !Arc::ptr_eq(&before, &now),
+                (before, now) => before.is_some() != now.is_some(),
+            };
+            if replaced {
+                session.recall_grants();
+            }
+        }
     }
 
     /// Takes the mutation lock, ignoring poisoning: a panicking mutation

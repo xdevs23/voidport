@@ -158,10 +158,15 @@ impl RecordStore {
     /// has passed the permission and setgid-clearing logic of the guest kernel,
     /// so its privileged bits are the new value of the record, and a plain chmod
     /// clears as local semantics demand. A store that would not change writes
-    /// nothing.
-    pub fn assign(&self, identity: NodeIdentity, locator: HostLocator, bits: PrivilegedBits) {
+    /// nothing. Returns whether the bits of the entry changed.
+    pub fn assign(
+        &self,
+        identity: NodeIdentity,
+        locator: HostLocator,
+        bits: PrivilegedBits,
+    ) -> bool {
         if self.is_retired() {
-            return;
+            return false;
         }
         let mut published = self
             .published
@@ -170,8 +175,9 @@ impl RecordStore {
         let held = published.get(&identity);
         let wanted = (!bits.is_empty()).then_some(Record { bits, locator });
         if held == wanted.as_ref() {
-            return;
+            return false;
         }
+        let changed = held.map(|record| record.bits) != wanted.as_ref().map(|record| record.bits);
         let mut table = published.0.clone();
         match wanted {
             Some(record) => table.insert(identity, record),
@@ -181,6 +187,7 @@ impl RecordStore {
         *published = Arc::clone(&fresh);
         drop(published);
         self.sidecar.owe(fresh);
+        changed
     }
 
     /// The record of the entry follows it by identity, through every name of a
@@ -539,6 +546,27 @@ mod tests {
             PrivilegedBits::NONE,
         );
         assert!(Arc::ptr_eq(&published, &store.records()));
+    }
+
+    #[test]
+    fn an_assignment_reports_whether_the_bits_changed() {
+        let scratch = Scratch::new("records-changed");
+        let file = scratch.file("tool", b"x");
+        let home = RecordHome::for_state_file(&scratch.join("state.toml"));
+        let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
+        let held = identity(&file);
+
+        assert!(store.assign(held, locator(&file), PrivilegedBits::of(0o4755)));
+        assert!(!store.assign(held, locator(&file), PrivilegedBits::of(0o4755)));
+        assert!(
+            !store.assign(
+                held,
+                locator(&scratch.file("moved", b"x")),
+                PrivilegedBits::of(0o4755)
+            ),
+            "a new locator alone changes no bits"
+        );
+        assert!(store.assign(held, locator(&file), PrivilegedBits::NONE));
     }
 
     #[test]

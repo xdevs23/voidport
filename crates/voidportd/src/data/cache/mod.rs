@@ -398,7 +398,7 @@ impl FileCache {
         self.retake(&mut state);
     }
 
-    fn holds(&self) -> Option<Kind> {
+    pub(crate) fn holds(&self) -> Option<Kind> {
         match self.presence.load(Ordering::SeqCst) & (HOLDS_READ | HOLDS_WRITE) {
             HOLDS_READ => Some(Kind::Read),
             HOLDS_WRITE => Some(Kind::Write),
@@ -438,13 +438,6 @@ impl LeaseHolder for FileCache {
 
 impl Drop for FileCache {
     fn drop(&mut self) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if let Lease::Recalling { recall, .. } = std::mem::take(&mut state.lease) {
-            recall.close(&self.recalls);
-        }
         self.leases.leave(self.identity);
     }
 }

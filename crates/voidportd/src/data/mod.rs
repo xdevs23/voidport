@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod conn;
+pub mod delegation;
 pub mod descriptor_budget;
 pub mod handle;
 pub mod ids;
@@ -11,6 +12,8 @@ pub mod node;
 pub mod ops;
 pub mod pool;
 pub mod recall;
+#[cfg(test)]
+pub(crate) mod rig;
 pub mod server;
 pub mod session;
 pub mod sessions;

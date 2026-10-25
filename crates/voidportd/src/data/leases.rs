@@ -1,10 +1,13 @@
 //! A lease is placed on the one description a session reads and writes the
 //! file through ([`LeaseFile`]): a read lease on one opened for reading only,
-//! and a write lease on one opened for writing. Every lease is one slot of the
+//! and a write lease on one opened for writing. A delegation is placed on a
+//! description of its own. Every lease and every delegation is one slot of the
 //! descriptor budget, so a guest that reads many files cannot make the server
 //! open more descriptors than the budget allows.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
@@ -12,25 +15,52 @@ use std::thread::JoinHandle;
 
 use rustix::io::Errno;
 use rustix::process::Pid;
+use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::data::cache::FileCache;
-use crate::data::descriptor_budget::{DescriptorBudget, LeaseHolder, LeaseSlot};
+use crate::data::delegation::Delegation;
+use crate::data::descriptor_budget::{DescriptorBudget, IdleLease, LeaseHolder, LeaseSlot};
 use crate::host::Description;
 use crate::host::attr::NodeIdentity;
 use crate::host::closes::{Closed, Closes, WatchId};
 use crate::host::lease::{self as host_lease, Breaks, Kind, LeaseError};
 
+/// What holds a lease or a delegation, to which the lease thread passes the
+/// breaks.
+pub trait Breakable: Send + Sync + fmt::Debug {
+    /// The kernel may be breaking the lease or the delegation. The holder
+    /// checks with the kernel: the signal of a descriptor closed meanwhile
+    /// reads as nothing, or as one that is not breaking.
+    fn broken(self: Arc<Self>);
+
+    fn held(&self) -> bool;
+}
+
+type Watchers = Vec<Arc<dyn Watcher>>;
+
+/// What waits for the openers of a file to change it or to close it.
+pub trait Watcher: Send + Sync + fmt::Debug {
+    fn opener_changed(self: Arc<Self>);
+
+    /// The file can no longer be watched.
+    fn unwatched(&self);
+}
+
 #[derive(Debug)]
 pub struct Leases {
-    files: Mutex<HashMap<RawFd, Weak<FileCache>>>,
+    files: Mutex<HashMap<RawFd, Weak<dyn Breakable>>>,
     budget: Arc<DescriptorBudget>,
     runtime: tokio::runtime::Handle,
     closes: Closes,
     watches: Mutex<Watches>,
-    caches: Mutex<HashMap<NodeIdentity, Vec<Weak<FileCache>>>>,
+    caches: ByIdentity<FileCache>,
+    delegations: ByIdentity<Delegation>,
+    /// Whether the host kernel delegates at all, asked once at start.
+    delegates: bool,
+    mounts: Mutex<Mounts>,
     /// The lease thread while it runs. Every break signal goes to it, since it
     /// sleeps only interruptibly.
     thread: RwLock<Option<Pid>>,
@@ -38,7 +68,7 @@ pub struct Leases {
 
 #[derive(Debug)]
 struct Watches {
-    caches: HashMap<WatchId, Vec<Weak<FileCache>>>,
+    watchers: HashMap<WatchId, Vec<Weak<dyn Watcher>>>,
     reading: bool,
 }
 
@@ -46,7 +76,30 @@ struct Watches {
 pub struct Watched {
     leases: Arc<Leases>,
     id: WatchId,
-    cache: Weak<FileCache>,
+    watcher: Weak<dyn Watcher>,
+}
+
+/// The holders of each host file: one per session that looked the file up,
+/// and more where grafts show it under several names.
+#[derive(Debug)]
+struct ByIdentity<T>(Mutex<HashMap<NodeIdentity, Vec<Weak<T>>>>);
+
+/// A change of the mount table of the server can change what a granted name
+/// shows without breaking a delegation, so every grant is recalled, and none
+/// is made until the guests replied.
+#[derive(Debug, Default)]
+struct Mounts {
+    changes: u64,
+    /// Whether the changes are watched, without which nothing is granted.
+    watched: bool,
+    /// The changes whose recalls have not all ended.
+    recalling: usize,
+}
+
+/// Held by every recall sent for one change of the mount table.
+#[derive(Debug)]
+pub struct MountChange {
+    leases: Arc<Leases>,
 }
 
 #[derive(Debug)]
@@ -91,16 +144,23 @@ impl LeaseThread {
         let thread = std::thread::Builder::new()
             .name("voidportd-leases".into())
             .spawn(move || {
+                let mounts = mount_table(&runtime);
                 let leases = Arc::new(Leases {
                     files: Mutex::default(),
                     budget,
                     runtime: runtime.handle().clone(),
                     closes,
                     watches: Mutex::new(Watches {
-                        caches: HashMap::new(),
+                        watchers: HashMap::new(),
                         reading: true,
                     }),
-                    caches: Mutex::default(),
+                    caches: ByIdentity::default(),
+                    delegations: ByIdentity::default(),
+                    delegates: host_lease::delegates(breaks.unknown()),
+                    mounts: Mutex::new(Mounts {
+                        watched: mounts.is_some(),
+                        ..Mounts::default()
+                    }),
                     thread: RwLock::new(Some(rustix::thread::gettid())),
                 });
                 if started.send(Arc::clone(&leases)).is_ok() {
@@ -108,7 +168,11 @@ impl LeaseThread {
                         tokio::select! {
                             _ = stopped => {}
                             _ = async {
-                                tokio::join!(leases.dispatch(&breaks), leases.changes())
+                                tokio::join!(
+                                    leases.dispatch(&breaks),
+                                    leases.changes(),
+                                    leases.watch_mounts(mounts),
+                                )
                             } => {}
                         }
                     });
@@ -152,7 +216,16 @@ impl Leases {
     /// when every lease is relied on.
     pub fn slot(&self, cache: &Arc<FileCache>) -> Result<LeaseSlot, Option<Arc<dyn LeaseHolder>>> {
         let holder: Weak<FileCache> = Arc::downgrade(cache);
-        self.budget.lease_slot(holder)
+        self.budget.lease_slot(holder, IdleLease::Pages)
+    }
+
+    /// As [`Self::slot`], asking back only delegations.
+    pub fn delegation_slot(
+        &self,
+        delegation: &Arc<Delegation>,
+    ) -> Result<LeaseSlot, Option<Arc<dyn LeaseHolder>>> {
+        let holder: Weak<Delegation> = Arc::downgrade(delegation);
+        self.budget.lease_slot(holder, IdleLease::Granted)
     }
 
     /// Whether [`Self::slot`] makes a slot, or finds an idle lease to ask back
@@ -169,20 +242,19 @@ impl Leases {
     }
 
     pub fn join(&self, identity: NodeIdentity, cache: &Arc<FileCache>) {
-        self.registry()
-            .entry(identity)
-            .or_default()
-            .push(Arc::downgrade(cache));
+        self.caches.join(identity, cache);
     }
 
     pub fn leave(&self, identity: NodeIdentity) {
-        let mut registry = self.registry();
-        if let Some(caches) = registry.get_mut(&identity) {
-            caches.retain(|cache| cache.strong_count() > 0);
-            if caches.is_empty() {
-                registry.remove(&identity);
-            }
-        }
+        self.caches.leave(identity);
+    }
+
+    pub fn join_delegations(&self, identity: NodeIdentity, delegation: &Arc<Delegation>) {
+        self.delegations.join(identity, delegation);
+    }
+
+    pub fn leave_delegations(&self, identity: NodeIdentity) {
+        self.delegations.leave(identity);
     }
 
     #[must_use]
@@ -198,44 +270,81 @@ impl Leases {
         cache: &FileCache,
         decide: impl FnOnce(&[Arc<FileCache>]) -> R,
     ) -> R {
-        let registry = self.registry();
-        let others: Vec<Arc<FileCache>> = registry
-            .get(&identity)
-            .into_iter()
-            .flatten()
-            .filter(|other| !std::ptr::eq(other.as_ptr(), cache))
-            .filter_map(Weak::upgrade)
-            .collect();
-        let decided = decide(&others);
-        // A cache whose last reference goes with `others` leaves the
-        // registry, which needs the registry lock.
-        drop(registry);
-        decided
+        self.caches.deciding(identity, Some(cache), decide)
     }
 
-    /// Nothing can recall the pages that guest may still cache, so the next
-    /// writer is delayed until `passed`, and a lease broken meanwhile is given
-    /// up at that instant too.
-    pub fn linger(&self, mut caches: Vec<Arc<FileCache>>, passed: std::time::Instant) {
-        caches.retain(|cache| cache.leased());
-        if caches.is_empty() {
+    /// Whether a cache of the file has a description that an open for reading
+    /// would break the lease of.
+    #[must_use]
+    pub fn written(&self, identity: NodeIdentity) -> bool {
+        self.caches.deciding(identity, None, |caches| {
+            caches
+                .iter()
+                .any(|cache| cache.holds().is_some_and(|held| held.excludes(Kind::Read)))
+        })
+    }
+
+    /// Recalls the grants of every session under the delegations of the file.
+    pub fn recall_delegations(&self, identity: NodeIdentity) {
+        let delegations = self
+            .delegations
+            .deciding(identity, None, <[Arc<Delegation>]>::to_vec);
+        for delegation in delegations {
+            delegation.recall();
+        }
+    }
+
+    #[must_use]
+    pub fn delegates(&self) -> bool {
+        self.delegates
+    }
+
+    /// The changes of the mount table so far, for [`Self::mounts_settled`].
+    #[must_use]
+    pub fn mount_changes(&self) -> u64 {
+        self.mounted().changes
+    }
+
+    /// Whether the mount table is watched and has not changed since
+    /// [`Self::mount_changes`] returned `seen`, and no recall of a change is
+    /// open.
+    #[must_use]
+    pub fn mounts_settled(&self, seen: u64) -> bool {
+        let mounts = self.mounted();
+        mounts.watched && mounts.recalling == 0 && mounts.changes == seen
+    }
+
+    /// Nothing can recall what that guest may still cache, so the next writer
+    /// is delayed until `passed`, and a lease or a delegation broken meanwhile
+    /// is given up at that instant too.
+    pub fn linger(&self, mut holders: Vec<Arc<dyn Breakable>>, passed: std::time::Instant) {
+        holders.retain(|holder| holder.held());
+        if holders.is_empty() {
             return;
         }
         drop(self.runtime.spawn(async move {
             tokio::time::sleep_until(tokio::time::Instant::from_std(passed)).await;
-            drop(caches);
+            drop(holders);
         }));
     }
 
     /// After the lease thread ended, no lease is granted, since none of its
     /// breaks would arrive.
     pub fn take(&self, file: BorrowedFd<'_>, kind: Kind) -> Result<(), LeaseError> {
+        host_lease::take(file, kind, self.signalled()?)
+    }
+
+    /// As [`Self::take`], for a read delegation.
+    pub fn delegate(&self, file: BorrowedFd<'_>) -> Result<(), LeaseError> {
+        host_lease::delegate(file, self.signalled()?)
+    }
+
+    fn signalled(&self) -> Result<Pid, LeaseError> {
         let thread = self
             .thread
             .read()
             .unwrap_or_else(|poison| poison.into_inner());
-        let thread = thread.ok_or(LeaseError::Unavailable(Errno::SRCH))?;
-        host_lease::take(file, kind, thread)
+        thread.ok_or(LeaseError::Unavailable(Errno::SRCH))
     }
 
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> LeaseTask {
@@ -286,27 +395,24 @@ impl Leases {
         }
     }
 
-    pub fn watch(
+    pub fn watch<W: Watcher + 'static>(
         self: &Arc<Self>,
         file: BorrowedFd<'_>,
-        cache: &Arc<FileCache>,
+        watcher: &Arc<W>,
         kind: Kind,
     ) -> Option<Watched> {
         let mut watches = self.watched();
         if !watches.reading {
             return None;
         }
+        let weak: Weak<W> = Arc::downgrade(watcher);
         match self.closes.watch(file, kind) {
             Ok(id) => {
-                watches
-                    .caches
-                    .entry(id)
-                    .or_default()
-                    .push(Arc::downgrade(cache));
+                watches.watchers.entry(id).or_default().push(weak.clone());
                 Some(Watched {
                     leases: Arc::clone(self),
                     id,
-                    cache: Arc::downgrade(cache),
+                    watcher: weak,
                 })
             }
             Err(error) => {
@@ -319,46 +425,79 @@ impl Leases {
     async fn changes(&self) {
         let read = self.closes.read(|closed| {
             let (changed, lost) = self.waiting(&closed);
-            for cache in changed {
-                cache.opener_changed();
+            for watcher in changed {
+                watcher.opener_changed();
             }
-            for cache in lost {
-                cache.unwatched();
+            for watcher in lost {
+                watcher.unwatched();
             }
         });
         if let Err(error) = read.await {
             tracing::error!(%error, "the changes of files cannot be read, so the reads that wait for a writer fail");
         }
-        let caches: Vec<Weak<FileCache>> = {
+        let watchers: Vec<Weak<dyn Watcher>> = {
             let mut watches = self.watched();
             watches.reading = false;
-            watches.caches.values().flatten().cloned().collect()
+            watches.watchers.values().flatten().cloned().collect()
         };
-        for cache in caches.iter().filter_map(Weak::upgrade) {
-            cache.unwatched();
+        for watcher in watchers.iter().filter_map(Weak::upgrade) {
+            watcher.unwatched();
         }
     }
 
-    fn waiting(&self, closed: &Closed) -> (Vec<Arc<FileCache>>, Vec<Arc<FileCache>>) {
+    /// The watchers of the files that `closed` reports changed, and of those
+    /// it reports lost.
+    fn waiting(&self, closed: &Closed) -> (Watchers, Watchers) {
         let watches = self.watched();
-        let caches = |ids: &[WatchId]| -> Vec<Arc<FileCache>> {
+        let watchers = |ids: &[WatchId]| -> Watchers {
             ids.iter()
-                .filter_map(|id| watches.caches.get(id))
+                .filter_map(|id| watches.watchers.get(id))
                 .flatten()
                 .filter_map(Weak::upgrade)
                 .collect()
         };
         let changed = if closed.overflowed {
             watches
-                .caches
+                .watchers
                 .values()
                 .flatten()
                 .filter_map(Weak::upgrade)
                 .collect()
         } else {
-            caches(&closed.changed)
+            watchers(&closed.changed)
         };
-        (changed, caches(&closed.lost))
+        (changed, watchers(&closed.lost))
+    }
+
+    async fn watch_mounts(self: &Arc<Self>, table: Option<AsyncFd<File>>) {
+        let Some(table) = table else {
+            return;
+        };
+        loop {
+            if let Err(error) = table.ready(Interest::PRIORITY).await.map(|mut changed| {
+                changed.clear_ready();
+            }) {
+                tracing::error!(%error, "{UNWATCHED_MOUNTS}");
+                self.mounted().watched = false;
+                self.mounts_changed();
+                return;
+            }
+            self.mounts_changed();
+        }
+    }
+
+    pub(crate) fn mounts_changed(self: &Arc<Self>) {
+        let change = MountChange::new(self);
+        let delegations = self.delegations.all();
+        for delegation in delegations {
+            delegation.mounts_changed(&change);
+        }
+    }
+
+    fn mounted(&self) -> MutexGuard<'_, Mounts> {
+        self.mounts
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn watched(&self) -> MutexGuard<'_, Watches> {
@@ -367,12 +506,10 @@ impl Leases {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// The cache asks the lease itself: the signal of a descriptor closed
-    /// meanwhile reports nothing, or a lease that is not breaking.
     fn broken(&self, file: RawFd) {
-        let cache = self.locked().get(&file).and_then(Weak::upgrade);
-        if let Some(cache) = cache {
-            cache.broken();
+        let holder = self.locked().get(&file).and_then(Weak::upgrade);
+        if let Some(holder) = holder {
+            holder.broken();
         }
     }
 
@@ -380,29 +517,118 @@ impl Leases {
         self.locked().keys().copied().collect()
     }
 
-    fn locked(&self) -> MutexGuard<'_, HashMap<RawFd, Weak<FileCache>>> {
+    fn locked(&self) -> MutexGuard<'_, HashMap<RawFd, Weak<dyn Breakable>>> {
         self.files
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    fn registry(&self) -> MutexGuard<'_, HashMap<NodeIdentity, Vec<Weak<FileCache>>>> {
-        self.caches
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
 }
 
+const UNWATCHED_MOUNTS: &str =
+    "the mount table cannot be watched, so the guests are granted no attributes and no names";
+
+/// The kernel reports a change of the mount table as `POLLPRI` on `mountinfo`
+/// (`mounts_poll`, `fs/proc_namespace.c`). Registered before the lease thread
+/// starts, so that nothing is granted before a change can be seen.
+fn mount_table(runtime: &tokio::runtime::Runtime) -> Option<AsyncFd<File>> {
+    let _entered = runtime.enter();
+    File::open("/proc/self/mountinfo")
+        .and_then(|table| AsyncFd::with_interest(table, Interest::PRIORITY))
+        .inspect_err(|error| tracing::error!(%error, "{UNWATCHED_MOUNTS}"))
+        .ok()
+}
+
+impl<T> Default for ByIdentity<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<T> ByIdentity<T> {
+    fn join(&self, identity: NodeIdentity, holder: &Arc<T>) {
+        self.locked()
+            .entry(identity)
+            .or_default()
+            .push(Arc::downgrade(holder));
+    }
+
+    fn leave(&self, identity: NodeIdentity) {
+        let mut registry = self.locked();
+        if let Some(holders) = registry.get_mut(&identity) {
+            holders.retain(|holder| holder.strong_count() > 0);
+            if holders.is_empty() {
+                registry.remove(&identity);
+            }
+        }
+    }
+
+    /// `decide` runs on the holders of `identity` but `except`, while no
+    /// other decision on them runs.
+    fn deciding<R>(
+        &self,
+        identity: NodeIdentity,
+        except: Option<&T>,
+        decide: impl FnOnce(&[Arc<T>]) -> R,
+    ) -> R {
+        let registry = self.locked();
+        let holders: Vec<Arc<T>> = registry
+            .get(&identity)
+            .into_iter()
+            .flatten()
+            .filter(|holder| except.is_none_or(|except| !std::ptr::eq(holder.as_ptr(), except)))
+            .filter_map(Weak::upgrade)
+            .collect();
+        let decided = decide(&holders);
+        // A holder whose last reference goes with `holders` leaves the
+        // registry, which needs the registry lock.
+        drop(registry);
+        decided
+    }
+
+    /// The caller drops the holders outside the registry lock, as in
+    /// [`Self::deciding`].
+    fn all(&self) -> Vec<Arc<T>> {
+        self.locked()
+            .values()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
+    fn locked(&self) -> MutexGuard<'_, HashMap<NodeIdentity, Vec<Weak<T>>>> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
+impl MountChange {
+    fn new(leases: &Arc<Leases>) -> Arc<Self> {
+        let mut mounts = leases.mounted();
+        mounts.changes += 1;
+        mounts.recalling += 1;
+        drop(mounts);
+        Arc::new(Self {
+            leases: Arc::clone(leases),
+        })
+    }
+}
+
+impl Drop for MountChange {
+    fn drop(&mut self) {
+        self.leases.mounted().recalling -= 1;
+    }
+}
+
 impl LeaseFile {
     #[must_use]
-    pub fn new(
+    pub fn new<H: Breakable + 'static>(
         leases: &Arc<Leases>,
         description: Arc<Description>,
         slot: LeaseSlot,
-        cache: &Arc<FileCache>,
+        holder: &Arc<H>,
     ) -> Self {
         let fd = description.fd().as_raw_fd();
-        leases.locked().insert(fd, Arc::downgrade(cache));
+        let holder: Weak<H> = Arc::downgrade(holder);
+        leases.locked().insert(fd, holder);
         Self {
             _registered: Registered {
                 leases: Arc::clone(leases),
@@ -442,16 +668,19 @@ impl LeaseFile {
 impl Drop for Watched {
     fn drop(&mut self) {
         let mut watches = self.leases.watched();
-        let Some(caches) = watches.caches.get_mut(&self.id) else {
+        let Some(watchers) = watches.watchers.get_mut(&self.id) else {
             return;
         };
-        // One cache can have two watches of one file for a moment: the one
+        // One watcher can have two watches of one file for a moment: the one
         // that replaces this, made before it goes.
-        if let Some(at) = caches.iter().position(|cache| cache.ptr_eq(&self.cache)) {
-            caches.swap_remove(at);
+        if let Some(at) = watchers
+            .iter()
+            .position(|watcher| watcher.ptr_eq(&self.watcher))
+        {
+            watchers.swap_remove(at);
         }
-        if caches.is_empty() {
-            watches.caches.remove(&self.id);
+        if watchers.is_empty() {
+            watches.watchers.remove(&self.id);
             self.leases.closes.unwatch(self.id);
         }
     }
@@ -459,7 +688,8 @@ impl Drop for Watched {
 
 impl Drop for Registered {
     /// Unregisters the descriptor before it can close, so that no break of a
-    /// later descriptor with the same number is used for the cache of this file.
+    /// later descriptor with the same number is handed to the holder of this
+    /// file.
     fn drop(&mut self) {
         self.leases.locked().remove(&self.fd);
     }

@@ -2,46 +2,17 @@ use super::*;
 use std::time::Duration;
 
 use rustix::fs::Mode;
-use voidport_proto::frame::Frame;
-use voidport_proto::limits::LIMITS;
-use voidport_proto::ops::recall::Recall;
-use voidport_session::Window;
 use voidport_test_host::Scratch;
 
 use crate::data::descriptor_budget::DescriptorBudget;
 use crate::data::leases::LeaseThread;
 use crate::data::pending;
-use crate::data::subscribe::{Notice, NotificationQueue, Wake};
+use crate::data::rig::{pinned_file, renew_window, sent_recall};
+use crate::data::subscribe::NotificationQueue;
 use crate::host::Io;
-use crate::host::attr::HostAttr;
-
-fn pinned(scratch: &Scratch, name: &str) -> (Arc<OwnedFd>, NodeIdentity) {
-    let pinned = Arc::new(
-        rustix::fs::open(scratch.file(name, b"data"), OFlags::PATH, Mode::empty())
-            .expect("the file opens by path"),
-    );
-    let identity = HostAttr::of(pinned.as_fd())
-        .expect("stattable")
-        .node_identity();
-    (pinned, identity)
-}
-
-async fn renew(recalls: &Recalls, length: Duration) {
-    let window = Window::new(length, Duration::from_millis(100));
-    recalls.renew(window.expect("a window")).await;
-}
 
 async fn recall_sent(queue: &NotificationQueue) -> u64 {
-    let Wake::Notice(Notice::Frame(bytes)) = queue.next().await else {
-        panic!("a recall is sent");
-    };
-    let frame = Frame::parse(&bytes, &LIMITS).expect("a frame");
-    frame
-        .notification::<Recall>()
-        .expect("a recall")
-        .body()
-        .recall
-        .get()
+    sent_recall(queue).await.recall.get()
 }
 
 fn uncached(grant: Result<Grant, Unserved>) -> Grant {
@@ -63,12 +34,12 @@ fn postponed(served: Result<Io, Unserved>) -> Postponed {
 async fn a_recall_without_a_reply_closes_once_the_window_has_surely_passed() {
     let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
     let scratch = Scratch::new("recall-deadline");
-    let (pinned, identity) = pinned(&scratch, "file");
+    let (pinned, identity) = pinned_file(&scratch, "file");
     let recalls = Recalls::new();
     recalls.route(Some(&NotificationQueue::new()));
     let cache = FileCache::new(1, identity, &recalls, thread.leases());
     let locks = FileLocks::default();
-    renew(&recalls, Duration::from_millis(500)).await;
+    renew_window(&recalls, Duration::from_millis(500)).await;
     drop(cache.open(&pinned, OFlags::RDONLY, &locks, None));
     assert!(cache.leased(), "the file is leased");
 
@@ -87,14 +58,14 @@ async fn a_read_into_the_page_cache_waits_until_a_lease_gives_its_slot_back() {
     let queue = NotificationQueue::new();
     let recalls = Recalls::new();
     recalls.route(Some(&queue));
-    renew(&recalls, Duration::from_secs(60)).await;
+    renew_window(&recalls, Duration::from_secs(60)).await;
     let locks = FileLocks::default();
-    let (first, identity) = pinned(&scratch, "first");
+    let (first, identity) = pinned_file(&scratch, "first");
     let idle = FileCache::new(1, identity, &recalls, thread.leases());
     drop(idle.open(&first, OFlags::RDONLY, &locks, None));
     assert!(idle.leased(), "the only slot of the budget is idle");
 
-    let (second, identity) = pinned(&scratch, "second");
+    let (second, identity) = pinned_file(&scratch, "second");
     let cache = FileCache::new(2, identity, &recalls, thread.leases());
     let grant = uncached(cache.open(&second, OFlags::RDONLY, &locks, None));
     let recall = recall_sent(&queue).await;
@@ -105,7 +76,7 @@ async fn a_read_into_the_page_cache_waits_until_a_lease_gives_its_slot_back() {
         "the idle lease has its slot until the guest replies to its recall"
     );
 
-    idle.recalled(recall);
+    recalls.replied(recall);
     ended.await.expect("the slot is given back");
     grant.filling().expect("the read goes on");
     assert!(cache.leased());
@@ -115,7 +86,7 @@ async fn a_read_into_the_page_cache_waits_until_a_lease_gives_its_slot_back() {
 async fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
     let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
     let scratch = Scratch::new("fill-renewal");
-    let (pinned, identity) = pinned(&scratch, "file");
+    let (pinned, identity) = pinned_file(&scratch, "file");
     let recalls = Recalls::new();
     recalls.route(Some(&NotificationQueue::new()));
     let cache = FileCache::new(1, identity, &recalls, thread.leases());
@@ -124,7 +95,7 @@ async fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
     let waiting = postponed(grant.filling());
     let mut ended = Box::pin(waiting.ended());
     assert!(pending(&mut ended).await, "the guest has no window yet");
-    renew(&recalls, Duration::from_secs(60)).await;
+    renew_window(&recalls, Duration::from_secs(60)).await;
     ended.await.expect("the window is renewed");
     grant.filling().expect("the read goes on");
     assert!(cache.leased());
@@ -134,10 +105,10 @@ async fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
 async fn a_read_into_the_page_cache_fails_with_eio_once_the_lease_thread_has_ended() {
     let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
     let scratch = Scratch::new("fill-unleased");
-    let (pinned, identity) = pinned(&scratch, "file");
+    let (pinned, identity) = pinned_file(&scratch, "file");
     let recalls = Recalls::new();
     recalls.route(Some(&NotificationQueue::new()));
-    renew(&recalls, Duration::from_secs(60)).await;
+    renew_window(&recalls, Duration::from_secs(60)).await;
     let cache = FileCache::new(1, identity, &recalls, thread.leases());
     drop(thread);
     let grant = uncached(cache.open(&pinned, OFlags::RDONLY, &FileLocks::default(), None));
@@ -152,11 +123,11 @@ async fn a_read_into_the_page_cache_fails_with_eio_once_the_lease_thread_has_end
 async fn a_read_into_the_page_cache_waits_for_an_open_that_widens_the_description() {
     let thread = LeaseThread::start(DescriptorBudget::new(2)).expect("the lease thread starts");
     let scratch = Scratch::new("fill-widening");
-    let (pinned, identity) = pinned(&scratch, "file");
+    let (pinned, identity) = pinned_file(&scratch, "file");
     let queue = NotificationQueue::new();
     let recalls = Recalls::new();
     recalls.route(Some(&queue));
-    renew(&recalls, Duration::from_secs(60)).await;
+    renew_window(&recalls, Duration::from_secs(60)).await;
     let cache = FileCache::new(1, identity, &recalls, thread.leases());
     let locks = FileLocks::default();
     let writer = rustix::fs::open(scratch.join("file"), OFlags::WRONLY, Mode::empty())
@@ -173,7 +144,7 @@ async fn a_read_into_the_page_cache_waits_for_an_open_that_widens_the_descriptio
     };
     let recall = recall_sent(&queue).await;
     drop(cached);
-    cache.recalled(recall);
+    recalls.replied(recall);
     assert!(!cache.leased(), "the read lease is given up");
     let waiting = postponed(grant.filling());
     let mut ended = Box::pin(waiting.ended());

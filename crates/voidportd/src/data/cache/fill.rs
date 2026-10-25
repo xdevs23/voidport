@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::grant::{Unserved, Until};
 use super::lease::Lease;
 use super::{FileCache, State};
-use crate::data::descriptor_budget::LeaseHolder;
+use crate::data::descriptor_budget::{IdleLease, LeaseHolder};
 use crate::data::leases::LeaseFile;
 use crate::data::recall::Delivery;
 use crate::host::Description;
@@ -60,7 +60,7 @@ impl FileCache {
         let file = LeaseFile::new(&self.leases, Arc::clone(description), slot, self);
         match self.leases.take(file.fd(), kind) {
             Ok(()) => {
-                file.slot().idle();
+                file.slot().idle(IdleLease::Pages);
                 state.lease_taken(file);
                 FillLease::Go
             }
@@ -99,7 +99,7 @@ impl FileCache {
         let file = LeaseFile::new(&self.leases, description, slot, self);
         match self.leases.take(file.fd(), file.kind()) {
             Ok(()) => {
-                file.slot().idle();
+                file.slot().idle(IdleLease::Pages);
                 state.lease_taken(file);
             }
             Err(LeaseError::Blocked) => {

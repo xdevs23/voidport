@@ -5,7 +5,7 @@ use rustix::fs::OFlags;
 
 use crate::data::descriptor_budget::LeaseSlot;
 use crate::data::leases::{LeaseFile, LeaseTask, Watched};
-use crate::data::recall::Recalls;
+use crate::data::recall::OpenRecall;
 use crate::host::Description;
 use crate::host::lease::{self, Kind};
 
@@ -61,12 +61,6 @@ pub(super) enum Then {
     /// meanwhile.
     Release,
     Settle,
-}
-
-#[derive(Debug)]
-pub(super) struct OpenRecall {
-    pub(super) id: u64,
-    pub(super) _deadline: LeaseTask,
 }
 
 #[derive(Debug)]
@@ -211,11 +205,5 @@ impl Kept {
         if let Self::Open(description) = self {
             *self = Self::Closed(Arc::downgrade(description));
         }
-    }
-}
-
-impl OpenRecall {
-    pub(super) fn close(self, recalls: &Recalls) {
-        recalls.close(self.id);
     }
 }

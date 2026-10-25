@@ -4,7 +4,6 @@ use std::sync::Arc;
 use rustix::io::Errno;
 
 use super::{PrivilegedView, Resolved, Session};
-use crate::data::cache::FileCache;
 use crate::data::descriptor_budget::{NodePin, Pinned};
 use crate::data::handle::ListingEntry;
 use crate::data::node::{Interned, Node, NodeBacking, NodeKey};
@@ -24,12 +23,16 @@ struct PinnedEntry {
 }
 
 impl Session {
-    pub fn lookup(&self, parent: &Node, name: &Name) -> Result<Resolved, Errno> {
-        let namespace = self.namespace();
-        let privileged = self.privileged(&namespace);
-        let parent = self.parent_dir(&namespace, parent)?;
+    pub(super) fn lookup(
+        &self,
+        namespace: &Namespace,
+        privileged: &PrivilegedView,
+        parent: &Node,
+        name: &Name,
+    ) -> Result<Resolved, Errno> {
+        let parent = self.parent_dir(namespace, parent)?;
         let resolution = namespace.rules().resolve(&parent.context, name);
-        self.admit(&namespace, &privileged, &parent, name, &resolution)
+        self.admit(namespace, privileged, &parent, name, &resolution)
     }
 
     /// The context is derived from the snapshot the operation is served against,
@@ -231,13 +234,7 @@ impl Session {
             id,
             ino,
             path,
-            backing: NodeBacking::Host {
-                pin: Arc::clone(&pin),
-                mode,
-                kind,
-                cache: (kind == FileKind::Regular)
-                    .then(|| FileCache::new(id, found, self.recalls(), &self.leases)),
-            },
+            backing: NodeBacking::host(id, Arc::clone(&pin), mode, self.recalls(), &self.leases),
         });
         // An existing node is one the table has just proved names this very
         // entry: a key whose node named something else was retired, and this

@@ -95,7 +95,7 @@ impl Session {
         if privileged.is_masked() {
             return;
         }
-        self.records.assign(
+        self.assign_record(
             identity,
             HostLocator::of(recipe),
             PrivilegedBits::of(delivered),
@@ -129,8 +129,7 @@ impl Session {
         // mode has it exactly.
         let fd = node.descriptor(namespace)?.ok_or(Errno::STALE)?;
         let mode = HostAttr::of(fd.as_fd())?.host_mode();
-        self.records
-            .assign(identity, HostLocator::of(&recipe), bits.stripped(mode));
+        self.assign_record(identity, HostLocator::of(&recipe), bits.stripped(mode));
         Ok(())
     }
 

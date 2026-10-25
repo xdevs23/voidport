@@ -6,7 +6,7 @@ use tokio::sync::Notify;
 use super::fill::FillLease;
 use super::lease::{Lease, Pages, Then};
 use super::{FileCache, Locked, State};
-use crate::data::descriptor_budget::give_back;
+use crate::data::descriptor_budget::{IdleLease, give_back};
 use crate::data::recall::Delivery;
 use crate::host::{Description, Io, Transfer};
 
@@ -199,7 +199,9 @@ impl Drop for Grant {
         }
         if state.cached == 0 {
             match &state.lease {
-                Lease::Held { file, .. } | Lease::Recalling { file, .. } => file.slot().idle(),
+                Lease::Held { file, .. } | Lease::Recalling { file, .. } => {
+                    file.slot().idle(IdleLease::Pages)
+                }
                 Lease::Waiting { kept, .. } => {
                     if let Some(description) = kept.description() {
                         state.lease = Lease::Open(description);

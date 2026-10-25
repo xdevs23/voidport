@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Instant;
 
 use tokio::sync::Notify;
 use voidport_proto::ops::recall::Grants;
 use voidport_session::Window;
 
+use crate::data::leases::{LeaseTask, Leases};
 use crate::data::subscribe::NotificationQueue;
 
 #[derive(Debug, Default)]
@@ -19,8 +21,14 @@ pub struct Recalls {
 struct State {
     last: u64,
     route: Option<Arc<NotificationQueue>>,
-    open: BTreeMap<u64, RecallNotice>,
+    open: BTreeMap<u64, Open>,
     grant: Grant,
+}
+
+#[derive(Debug)]
+struct Open {
+    notice: RecallNotice,
+    holder: Weak<dyn RecallHolder>,
 }
 
 /// A recall as the guest gets it, again after a later subscription.
@@ -50,6 +58,58 @@ enum Grant {
     Relinquished,
 }
 
+/// What a recall was sent for, which ends it once the guest replied or the
+/// window granted to the guest has surely passed.
+pub trait RecallHolder: Send + Sync + fmt::Debug {
+    /// Returns whether `recall` was the open recall of the holder.
+    fn settle(self: Arc<Self>, recall: u64, replied: bool) -> bool;
+}
+
+/// A recall the guest has not replied to. It closes, and its deadline ends,
+/// when it is dropped.
+#[derive(Debug)]
+pub struct OpenRecall {
+    recalls: Arc<Recalls>,
+    id: u64,
+    _deadline: LeaseTask,
+}
+
+impl OpenRecall {
+    /// Sends a recall of the kinds that `covers` lists for node `node_id`.
+    pub fn send<H: RecallHolder + 'static>(
+        recalls: &Arc<Recalls>,
+        leases: &Leases,
+        holder: &Arc<H>,
+        node_id: u64,
+        covers: Grants,
+    ) -> Self {
+        let passed = tokio::time::Instant::from_std(recalls.window_passed());
+        let holder: Weak<H> = Arc::downgrade(holder);
+        let id = recalls.send(node_id, covers, holder);
+        let expiring = Arc::clone(recalls);
+        let deadline = leases.spawn(async move {
+            tokio::time::sleep_until(passed).await;
+            expiring.expired(id);
+        });
+        Self {
+            recalls: Arc::clone(recalls),
+            id,
+            _deadline: deadline,
+        }
+    }
+
+    #[must_use]
+    pub fn is(&self, recall: u64) -> bool {
+        self.id == recall
+    }
+}
+
+impl Drop for OpenRecall {
+    fn drop(&mut self) {
+        self.recalls.close(self.id);
+    }
+}
+
 /// Whether a recall can be delivered to the guest within a window, which a
 /// lease needs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,7 +126,7 @@ impl Recalls {
         Arc::default()
     }
 
-    pub fn send(&self, node_id: u64, covers: Grants) -> u64 {
+    fn send(&self, node_id: u64, covers: Grants, holder: Weak<dyn RecallHolder>) -> u64 {
         let mut state = self.locked();
         state.last += 1;
         let notice = RecallNotice {
@@ -74,14 +134,39 @@ impl Recalls {
             recall: state.last,
             covers,
         };
-        state.open.insert(notice.recall, notice);
+        state.open.insert(notice.recall, Open { notice, holder });
         if let Some(queue) = &state.route {
             queue.recall(&notice);
         }
         notice.recall
     }
 
-    pub fn close(&self, recall: u64) {
+    /// A reply to a recall that is closed already is no error: a guest replies
+    /// again to a recall sent again after a resubscription.
+    pub fn replied(&self, recall: u64) {
+        if let Some((_, holder)) = self.holder(recall) {
+            holder.settle(recall, true);
+        }
+    }
+
+    fn expired(&self, recall: u64) {
+        if let Some((node_id, holder)) = self.holder(recall)
+            && holder.settle(recall, false)
+        {
+            tracing::warn!(
+                node_id,
+                "the guest did not reply to a recall within the window granted to it, so the change on the host went on without it"
+            );
+        }
+    }
+
+    fn holder(&self, recall: u64) -> Option<(u64, Arc<dyn RecallHolder>)> {
+        let state = self.locked();
+        let open = state.open.get(&recall)?;
+        Some((open.notice.node_id, open.holder.upgrade()?))
+    }
+
+    fn close(&self, recall: u64) {
         let mut state = self.locked();
         state.open.remove(&recall);
         if state.open.is_empty() {
@@ -93,8 +178,8 @@ impl Recalls {
         let mut state = self.locked();
         state.route = queue.cloned();
         if let Some(queue) = queue {
-            for recall in state.open.values() {
-                queue.recall(recall);
+            for open in state.open.values() {
+                queue.recall(&open.notice);
             }
         }
         self.delivery.notify_waiters();

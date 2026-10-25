@@ -9,7 +9,15 @@
 //! signal the kernel cannot queue arrives as a plain `SIGIO` that reports no
 //! descriptor, so every lease then has to be asked whether it is breaking.
 //!
-//! Only the account that owns a file, or a holder of `CAP_LEASE`, may lease it.
+//! A read delegation ([`delegate`]) covers more than a read lease: the kernel
+//! also breaks it before the attributes of the file change, before the file is
+//! linked, unlinked or renamed, and for a directory before an entry in it is
+//! created, removed or renamed (`__break_lease` and its callers in
+//! `fs/locks.c`, `fs/attr.c` and `fs/namei.c`). Its break is signalled as that
+//! of a lease.
+//!
+//! Only the account that owns a file, or a holder of `CAP_LEASE`, may lease or
+//! delegate it.
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -61,15 +69,39 @@ impl Kind {
     }
 }
 
+/// `F_GETDELEG` and `F_SETDELEG` of Linux 6.19, which neither libc nor rustix
+/// has:
+/// <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/linux/fcntl.h?h=v6.19>
+/// (checked 2026-10-25).
+const F_GETDELEG: libc::c_int = linux_raw_sys::general::F_LINUX_SPECIFIC_BASE as libc::c_int + 15;
+const F_SETDELEG: libc::c_int = linux_raw_sys::general::F_LINUX_SPECIFIC_BASE as libc::c_int + 16;
+
+/// `struct delegation`, whose flags and padding must be zero.
+#[repr(C)]
+struct DelegationArg {
+    flags: u32,
+    kind: u16,
+    padding: u16,
+}
+
+/// The type of a delegation in [`DelegationArg`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u16)]
+enum Delegated {
+    Read = linux_raw_sys::general::F_RDLCK as u16,
+    None = linux_raw_sys::general::F_UNLCK as u16,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum LeaseError {
-    /// The file is open for writing, or for a write lease open anywhere else
-    /// (`EAGAIN`), so the lease may be granted once that opener closes it.
+    /// The file is open for writing, or for a write lease open anywhere else,
+    /// or a change of it is running (`EAGAIN`), so the lease may be granted
+    /// once that opener closes it or the change is done.
     #[error("another opener has the file open in a way the lease excludes")]
     Blocked,
     /// Any other host errno, such as `EACCES` for a file of another account
     /// without `CAP_LEASE`, `ESRCH` when the thread named for the break signal
-    /// is gone, and whatever a filesystem that has no leases returns.
+    /// is gone, and `EINVAL` from a filesystem that has no leases.
     #[error("the host does not lease the file")]
     Unavailable(#[source] Errno),
 }
@@ -82,19 +114,52 @@ pub enum LeaseError {
 /// [`LeaseError::Blocked`] while another opener has the file open in a way the
 /// lease excludes, and [`LeaseError::Unavailable`] for every other errno.
 pub fn take(file: BorrowedFd<'_>, kind: Kind, signalled: Pid) -> Result<(), LeaseError> {
+    placed(
+        file,
+        signalled,
+        || fcntl(file, libc::F_SETLEASE, kind.lock_type()),
+        give_up,
+    )
+}
+
+/// A read delegation needs a descriptor open for reading, and the kernel grants
+/// none while the file is open for writing. The break signal goes to the
+/// thread `signalled`.
+///
+/// # Errors
+///
+/// As [`take`].
+pub fn delegate(file: BorrowedFd<'_>, signalled: Pid) -> Result<(), LeaseError> {
+    placed(
+        file,
+        signalled,
+        || delegation(file, F_SETDELEG, Delegated::Read).map(drop),
+        undelegate,
+    )
+}
+
+/// `place` adds the lease or the delegation, and `remove` takes it away again
+/// when its break signal cannot be sent to `signalled`.
+fn placed(
+    file: BorrowedFd<'_>,
+    signalled: Pid,
+    place: impl FnOnce() -> Result<(), Errno>,
+    remove: fn(BorrowedFd<'_>),
+) -> Result<(), LeaseError> {
     let signal = linux_raw_sys::general::F_SETSIG as libc::c_int;
     fcntl(file, signal, break_signal()).map_err(LeaseError::Unavailable)?;
-    fcntl(file, libc::F_SETLEASE, kind.lock_type()).map_err(|errno| match errno {
+    place().map_err(|errno| match errno {
         Errno::AGAIN => LeaseError::Blocked,
         errno => LeaseError::Unavailable(errno),
     })?;
-    // Each lease added by `F_SETLEASE` sends its break signal to the calling
-    // thread (`lease_setup`, `fs/locks.c`). The kernel drops that signal once
-    // the thread has ended, and delays it while the thread sleeps
-    // uninterruptibly, so the opener would wait out the lease break time. A
-    // break before the next call goes to the calling thread, which is running.
+    // Each lease added by `F_SETLEASE` or `F_SETDELEG` sends its break signal
+    // to the calling thread (`lease_setup`, `fs/locks.c`). The kernel drops
+    // that signal once the thread has ended, and delays it while the thread
+    // sleeps uninterruptibly, so the opener would wait out the lease break
+    // time. A break before the next call goes to the calling thread, which is
+    // running.
     signal_thread(file, signalled)
-        .inspect_err(|_| give_up(file))
+        .inspect_err(|_| remove(file))
         .map_err(LeaseError::Unavailable)
 }
 
@@ -129,6 +194,52 @@ pub fn give_up(file: BorrowedFd<'_>) {
     if let Err(errno) = fcntl(file, libc::F_SETLEASE, libc::F_UNLCK) {
         tracing::debug!(%errno, "a lease was already gone when it was given up");
     }
+}
+
+/// Whether the kernel delegates at all: one before Linux 6.19 fails
+/// `F_GETDELEG` with `EINVAL`. `any` is a descriptor that is not `O_PATH`.
+#[must_use]
+pub fn delegates(any: BorrowedFd<'_>) -> bool {
+    delegation(any, F_GETDELEG, Delegated::None).is_ok()
+}
+
+/// While a break runs, the kernel shows the delegation as `F_UNLCK`
+/// (`target_leasetype`, `fs/locks.c`), as it does once the delegation is gone.
+#[must_use]
+pub fn is_undelegated(file: BorrowedFd<'_>) -> bool {
+    delegation(file, F_GETDELEG, Delegated::None) != Ok(Delegated::Read)
+}
+
+/// A delegation that the kernel already removed is no error.
+pub fn undelegate(file: BorrowedFd<'_>) {
+    if let Err(errno) = delegation(file, F_SETDELEG, Delegated::None) {
+        tracing::debug!(%errno, "a delegation was already gone when it was given up");
+    }
+}
+
+/// Sends `command` with a delegation of type `kind`, and returns the type the
+/// kernel wrote back.
+fn delegation(
+    file: BorrowedFd<'_>,
+    command: libc::c_int,
+    kind: Delegated,
+) -> Result<Delegated, Errno> {
+    let mut argument = DelegationArg {
+        flags: 0,
+        kind: kind as u16,
+        padding: 0,
+    };
+    // SAFETY: Unavoidable: rustix and libc have no delegation command. The
+    // kernel copies the `delegation` behind the pointer in during the call,
+    // and back out for `F_GETDELEG`, and stores no pointer. `argument` lives
+    // until the call returns, and `file` is a valid descriptor for the
+    // duration of the borrow.
+    checked(unsafe { libc::fcntl(file.as_raw_fd(), command, &raw mut argument) })?;
+    Ok(if argument.kind == Delegated::Read as u16 {
+        Delegated::Read
+    } else {
+        Delegated::None
+    })
 }
 
 /// # Errors

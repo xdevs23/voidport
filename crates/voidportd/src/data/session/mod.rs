@@ -8,6 +8,7 @@ mod attr;
 mod bookkeeping;
 mod connections;
 mod dir;
+mod grants;
 mod resolve;
 mod tables;
 
@@ -136,6 +137,7 @@ impl Session {
             synthesized_times,
         } = identity;
         let context = namespace.rules().walk(&subpath).ok_or(Errno::NOENT)?;
+        let recalls = Recalls::new();
         let mut nodes = NodeTable::new(generations.space());
         match context.state() {
             crate::rules::DirState::Synthesized => {
@@ -179,12 +181,7 @@ impl Session {
                     NodeKey::Directory(context.path().clone()),
                     root_ino,
                     context.path().clone(),
-                    NodeBacking::Host {
-                        pin,
-                        mode: *mode,
-                        kind: host.kind(),
-                        cache: None,
-                    },
+                    NodeBacking::host(ROOT_NODE_ID, pin, *mode, &recalls, &leases),
                 );
             }
         }
@@ -206,7 +203,7 @@ impl Session {
             connections: Mutex::default(),
             locks: Arc::new(LockSets::default()),
             leases,
-            recalls: Recalls::new(),
+            recalls,
         })
     }
 }

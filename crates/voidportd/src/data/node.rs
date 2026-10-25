@@ -24,8 +24,11 @@ use std::sync::Arc;
 use rustix::io::Errno;
 
 use crate::data::cache::FileCache;
+use crate::data::delegation::Delegation;
 use crate::data::descriptor_budget::NodePin;
 use crate::data::ids::IdSpace;
+use crate::data::leases::{Breakable, Leases};
+use crate::data::recall::Recalls;
 use crate::host::attr::NodeIdentity;
 use crate::host::{FileKind, HostIdentity};
 use crate::namespace::Namespace;
@@ -49,7 +52,36 @@ pub enum NodeBacking {
         kind: FileKind,
         /// The guest caches the pages of a file for as long as it has the node.
         cache: Option<Arc<FileCache>>,
+        /// Of a file or a directory, under which the guest caches its
+        /// attributes and the names in it.
+        delegation: Option<Arc<Delegation>>,
     },
+}
+
+impl NodeBacking {
+    /// The guest caches the pages of a file, and the attributes of a file or
+    /// a directory where the host delegates.
+    #[must_use]
+    pub fn host(
+        id: u64,
+        pin: Arc<NodePin>,
+        mode: EffectiveMode,
+        recalls: &Arc<Recalls>,
+        leases: &Arc<Leases>,
+    ) -> Self {
+        let identity = pin.identity();
+        let kind = identity.kind;
+        Self::Host {
+            cache: (kind == FileKind::Regular)
+                .then(|| FileCache::new(id, identity, recalls, leases)),
+            delegation: (matches!(kind, FileKind::Regular | FileKind::Directory)
+                && leases.delegates())
+            .then(|| Delegation::new(id, identity, recalls, leases)),
+            pin,
+            mode,
+            kind,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +116,14 @@ impl Node {
         match &self.backing {
             NodeBacking::Synthesized => None,
             NodeBacking::Host { cache, .. } => cache.as_ref(),
+        }
+    }
+
+    #[must_use]
+    pub fn delegation(&self) -> Option<&Arc<Delegation>> {
+        match &self.backing {
+            NodeBacking::Synthesized => None,
+            NodeBacking::Host { delegation, .. } => delegation.as_ref(),
         }
     }
 
@@ -399,6 +439,28 @@ impl NodeTable {
     }
 
     #[must_use]
+    pub fn delegations(&self) -> Vec<Arc<Delegation>> {
+        self.nodes
+            .values()
+            .filter_map(|entry| entry.node.delegation().cloned())
+            .collect()
+    }
+
+    /// Every lease and every delegation of the nodes.
+    #[must_use]
+    pub fn lease_holders(&self) -> Vec<Arc<dyn Breakable>> {
+        let caches = self
+            .caches()
+            .into_iter()
+            .map(|cache| cache as Arc<dyn Breakable>);
+        let delegations = self
+            .delegations()
+            .into_iter()
+            .map(|delegation| delegation as Arc<dyn Breakable>);
+        caches.chain(delegations).collect()
+    }
+
+    #[must_use]
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -541,6 +603,7 @@ mod tests {
                 mode,
                 kind: FileKind::Regular,
                 cache: None,
+                delegation: None,
             },
         }
     }
@@ -570,6 +633,7 @@ mod tests {
                 mode,
                 kind: identity.kind,
                 cache: None,
+                delegation: None,
             },
         }
     }

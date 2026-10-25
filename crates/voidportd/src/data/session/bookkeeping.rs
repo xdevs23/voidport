@@ -51,13 +51,13 @@ impl Session {
     /// A request already on the blocking pool cannot be cancelled and has its
     /// reference for an unbounded time, so the tables are torn down here, when
     /// the last connection ends, and not whenever the last request unblocks.
-    /// The leases remain until the window granted to the guest has surely
-    /// passed.
+    /// The leases and the delegations remain until the window granted to the
+    /// guest has surely passed.
     pub fn teardown(&self) {
-        let caches = self.nodes().caches();
+        let holders = self.nodes().lease_holders();
         self.handles().clear();
         self.nodes().clear();
-        self.leases.linger(caches, self.recalls().window_passed());
+        self.leases.linger(holders, self.recalls().window_passed());
     }
 
     pub fn release_leases(&self) {
@@ -66,12 +66,17 @@ impl Session {
         for cache in caches {
             cache.release();
         }
+        self.recall_grants();
     }
 
     pub fn relinquish(&self) {
         self.recalls().relinquish();
         for cache in self.nodes().caches() {
             cache.relinquish();
+        }
+        let delegations = self.nodes().delegations();
+        for delegation in delegations {
+            delegation.relinquish();
         }
     }
 

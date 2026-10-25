@@ -218,16 +218,11 @@ pub fn clear_privileged(
     session.strip_written(&namespace, &privileged, &node)
 }
 
-/// A reply to a recall that is closed already, or of a node the guest has
-/// forgotten, is handled the same way: the cache of the node is what closes its
-/// recalls.
 pub fn recalled(context: &Context<'_>, request: Request<'_, RecalledRequest>) -> OpResult {
-    let recall = request.body().recall.get();
-    if let Ok(node) = context.session.node(request.head().node_id.get())
-        && let Some(cache) = node.cache()
-    {
-        cache.recalled(recall);
-    }
+    context
+        .session
+        .recalls()
+        .replied(request.body().recall.get());
     context.reply(&RecalledResponse {
         reserved: U32::ZERO,
     })

@@ -13,7 +13,6 @@ use voidport_proto::ops::node::{
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
     getattr_flags, setattr_valid,
 };
-use voidport_proto::ops::recall::Grants;
 use zerocopy::FromZeros as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -39,10 +38,10 @@ pub fn entry_of(resolved: &Resolved) -> EntryOut {
 pub fn lookup(context: &Context<'_>, request: Request<'_, LookupRequest>) -> OpResult {
     let parent = context.session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
-    let resolved = context.session.lookup(&parent, &name)?;
+    let granted = context.session.granted_lookup(&parent, &name)?;
     context.reply(&LookupResponse {
-        entry: entry_of(&resolved),
-        grants: Grants::NONE.to_wire(),
+        entry: entry_of(&granted.value),
+        grants: granted.grants.to_wire(),
         reserved: U32::ZERO,
     })
 }
@@ -66,10 +65,10 @@ pub fn getattr(context: &Context<'_>, request: Request<'_, GetattrRequest>) -> O
             .handles()
             .owned_by(request.body().handle.get(), node.id)?;
     }
-    let attr = session.attr(&node)?;
+    let granted = session.granted_attr(&node)?;
     context.reply(&GetattrResponse {
-        attr,
-        grants: Grants::NONE.to_wire(),
+        attr: granted.value,
+        grants: granted.grants.to_wire(),
         reserved: U32::ZERO,
     })
 }
