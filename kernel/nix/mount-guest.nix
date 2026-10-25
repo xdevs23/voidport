@@ -9,7 +9,9 @@
   cargo,
   closureInfo,
   callPackage,
+  python3Minimal,
   systemdMinimal,
+  util-linuxMinimal,
   cpio,
   kmod,
   xz,
@@ -115,18 +117,40 @@ let
   };
   guestEvents = callPackage ./guest-events.nix { };
   # Built here because kernel/nix builds on its own with nix-build, without
-  # the flake package.
-  client = callPackage ../../nix/workspace-programs.nix { } {
+  # the flake package. The server runs in the guest for the grant cases.
+  programs = callPackage ../../nix/workspace-programs.nix { } {
     pname = "voidport";
     version = "0";
     src = lib.fileset.toSource {
       root = ../..;
       fileset = lib.fileset.unions [ ../../Cargo.toml ../../Cargo.lock ../../crates ];
     };
-    packages = [ "voidport" ];
+    packages = [
+      "voidport"
+      "voidportd"
+      "voidport-wire-census"
+    ];
+  };
+  grantScripts = lib.fileset.toSource {
+    root = ../tests;
+    fileset = lib.fileset.unions [
+      ../tests/grants-guest.py
+      ../tests/speed-guest.py
+      ../tests/speed-records.py
+      ../tests/guest-events.py
+    ];
   };
   testClosure = closureInfo {
-    rootPaths = [ mappingTest transportTest guestEvents client systemdMinimal ];
+    rootPaths = [
+      mappingTest
+      transportTest
+      guestEvents
+      programs
+      grantScripts
+      python3Minimal
+      systemdMinimal
+      util-linuxMinimal
+    ];
   };
 
   applets = [
@@ -174,6 +198,8 @@ let
     "virtio_net"
   ];
   outputChain = [ "virtio_console" ];
+  # The FUSE client of the grant cases mounts through `/dev/fuse`.
+  fuseChain = [ "fuse" ];
   copyModules = import ./guest-modules.nix { inherit lib kernel; };
   output = import ./guest-output.nix;
   packImage = import ./guest-image.nix {
@@ -356,6 +382,19 @@ let
         done_now
       fi
     fi
+
+    # The FUSE client against a server in this guest, whose host kernel is the
+    # guest kernel, before the module would take the mount. The server grants
+    # under delegations, which Linux 6.19 added.
+    ${lib.optionalString (lib.versionAtLeast kernel.version "6.19") ''
+      if [ "$VOIDPORT_FOCUS" = full ]; then
+        ${python3Minimal}/bin/python3 ${grantScripts}/grants-guest.py \
+          --server ${programs}/bin/voidportd --client ${programs}/bin/voidport \
+          --census ${programs}/bin/voidport-wire-census \
+          --lslocks ${util-linuxMinimal}/bin/lslocks \
+          --findmnt ${util-linuxMinimal}/bin/findmnt || done_now
+      fi
+    ''}
 
     load
     mkdir -p /mnt
@@ -811,7 +850,7 @@ runCommand "voidport-mount-guest-${kernel.modDirVersion}"
       kmod
       xz
     ];
-    passthru = { inherit kernel module mappingTest transportTest init guestEvents client; };
+    passthru = { inherit kernel module mappingTest transportTest init guestEvents programs; };
   }
   ''
     mkdir -p root/bin root/proc root/sys root/dev root/run root/modules root/sys/kernel/debug "$out"
@@ -827,8 +866,8 @@ runCommand "voidport-mount-guest-${kernel.modDirVersion}"
     ln -s ${guestEvents}/bin/guest-verdict root/bin/guest-verdict
     ln -s ${mappingTest}/bin/mapping-test root/bin/mapping-test
     ln -s ${transportTest}/bin/transport-test root/bin/transport-test
-    ln -s ${client}/bin/voidport root/bin/voidport
-    ln -s ${client}/bin/voidport root/bin/mount.voidport
+    ln -s ${programs}/bin/voidport root/bin/voidport
+    ln -s ${programs}/bin/voidport root/bin/mount.voidport
     install -m 555 ${init} root/mount-init
     install -m 555 ${writeText "voidport-guest-init-launcher" ''
       #!/bin/sh
@@ -836,7 +875,7 @@ runCommand "voidport-mount-guest-${kernel.modDirVersion}"
     ''} root/init
 
     ${copyModules {
-      load = transportChain ++ outputChain;
+      load = transportChain ++ outputChain ++ fuseChain;
       installed = transportChain ++ deviceChain;
     }}
 

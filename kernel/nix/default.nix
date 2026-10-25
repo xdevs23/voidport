@@ -148,7 +148,7 @@ in
     source = Path('${../tests}')
     for name in ('closure-guest.py', 'closure-bootstrap.py', 'closure-firewall.py',
                  'closure-manifest.py', 'closure-host.py', 'guest-events.py', 'mount-verdicts.py',
-                 'run-guest.py', 'speed-guest.py', 'speed-records.py'):
+                 'run-guest.py', 'speed-guest.py', 'speed-records.py', 'grants-guest.py'):
         compile((source / name).read_bytes(), name, 'exec')
     PY
     mkdir -p "$out"

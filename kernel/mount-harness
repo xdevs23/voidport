@@ -47,6 +47,16 @@ case "${VOIDPORT_FOCUS:-full}" in
   *) printf 'unknown focused suite\n' >&2; exit 1 ;;
 esac
 case "${VOIDPORT_KERNEL_MEMBER:-stable}" in
+  # The guest server grants under delegations, which Linux 6.19 added.
+  longterm | debug.longterm) ;;
+  *)
+    if [ "${VOIDPORT_FOCUS:-full}" = full ]; then
+      expected_tests+=(grant-delegated grant-attributes grant-append grant-utime grant-link
+        grant-rename grant-unlink grant-create)
+    fi
+    ;;
+esac
+case "${VOIDPORT_KERNEL_MEMBER:-stable}" in
   debug.*)
     expected_tests+=(debug-configuration debug-lifetime)
     # Only the debug kernels have fault injection.

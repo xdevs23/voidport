@@ -135,6 +135,14 @@ class Census:
         self.process = process
         self.endpoint = endpoint
 
+    def running(self):
+        """The totals so far, while the connections go on."""
+        self.process.stdin.write(b"\n")
+        self.process.stdin.flush()
+        if not (counted := self.process.stdout.readline()):
+            raise RuntimeError(f"voidport-wire-census exited with {self.process.wait()}")
+        return records.Totals(**json.loads(counted))
+
     def totals(self):
         self.process.stdin.close()
         counted = self.process.stdout.readline()
