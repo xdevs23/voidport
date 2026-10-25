@@ -132,7 +132,8 @@ fn repeated_lookups_and_forgets_leave_nothing_behind() {
             let entry = client
                 .lookup(origin, client.root_node_id(), b"data.bin")
                 .await
-                .unwrap_or_else(|error| panic!("lookup {round} failed: {error:?}"));
+                .unwrap_or_else(|error| panic!("lookup {round} failed: {error:?}"))
+                .value;
             client.forget(caller, entry.node_id, 1).await;
         }
     });

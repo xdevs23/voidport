@@ -1,21 +1,25 @@
 use std::os::fd::OwnedFd;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use rustix::io::Errno;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
-use voidport_session::Window;
 
 use super::*;
+use crate::fuse::invalidate::Invalidate;
 use crate::fuse::tests::mounted;
 use crate::guardian::{Unstarted, receive};
 
 #[derive(Debug)]
-struct Dropper {
+pub(crate) struct Dropper {
     drops: Mutex<Vec<(u64, u64, Option<u64>)>>,
+    grants: Mutex<Vec<Grant>>,
+    /// How many of the next drops fail, of pages and of grants alike.
     failing: Mutex<usize>,
     pausing: Option<Pausing>,
     ended: mpsc::UnboundedSender<u64>,
+    pub(crate) expires_names: bool,
 }
 
 #[derive(Debug)]
@@ -25,57 +29,105 @@ struct Pausing {
     go: Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
-struct Pauses {
-    go: std::sync::mpsc::Sender<()>,
-    started: mpsc::UnboundedReceiver<()>,
+pub(crate) struct Pauses {
+    pub(crate) go: std::sync::mpsc::Sender<()>,
+    pub(crate) started: mpsc::UnboundedReceiver<()>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Grant {
+    Attributes(u64),
+    Names,
 }
 
 impl Invalidate for Dropper {
     fn invalidate(&self, node_id: u64, offset: u64, len: Option<u64>) -> Result<(), Errno> {
+        self.pause(node_id);
+        self.drops.lock().unwrap().push((node_id, offset, len));
+        self.fail()?;
+        let _test_may_have_stopped_watching = self.ended.send(node_id);
+        Ok(())
+    }
+
+    fn invalidate_attributes(&self, node_id: u64) -> Result<(), Errno> {
+        self.pause(node_id);
+        self.grants.lock().unwrap().push(Grant::Attributes(node_id));
+        self.fail()
+    }
+
+    fn expire_names(&self) -> Result<(), Errno> {
+        self.grants.lock().unwrap().push(Grant::Names);
+        self.fail()
+    }
+
+    fn expires_names(&self) -> bool {
+        self.expires_names
+    }
+}
+
+impl Dropper {
+    pub(crate) fn drops(&self) -> Vec<(u64, u64, Option<u64>)> {
+        self.drops.lock().unwrap().clone()
+    }
+
+    pub(crate) fn grants(&self) -> Vec<Grant> {
+        self.grants.lock().unwrap().clone()
+    }
+
+    pub(crate) fn without_name_expiry(self) -> Self {
+        Self {
+            expires_names: false,
+            ..self
+        }
+    }
+
+    pub(crate) fn attached(self) -> (Arc<Notifications>, Arc<Self>) {
+        let dropper = Arc::new(self);
+        let notifications = Arc::<Notifications>::default();
+        notifications.attach(Arc::clone(&dropper) as Arc<dyn Invalidate>);
+        (notifications, dropper)
+    }
+
+    fn pause(&self, node_id: u64) {
         if let Some(pausing) = self.pausing.as_ref().filter(|p| p.node_id == node_id) {
             let _test_may_have_stopped_watching = pausing.started.send(());
             let _released_or_the_test_ended = pausing.go.lock().unwrap().recv();
         }
-        self.drops.lock().unwrap().push((node_id, offset, len));
+    }
+
+    fn fail(&self) -> Result<(), Errno> {
         let mut failing = self.failing.lock().unwrap();
         if *failing > 0 {
             *failing -= 1;
             return Err(Errno::BUSY);
         }
-        let _test_may_have_stopped_watching = self.ended.send(node_id);
         Ok(())
-    }
-}
-
-impl Dropper {
-    fn drops(&self) -> Vec<(u64, u64, Option<u64>)> {
-        self.drops.lock().unwrap().clone()
     }
 }
 
 /// The page cache of these tests runs without a client.
 #[derive(Debug)]
-struct NoStreams;
+pub(crate) struct NoStreams;
 
 impl EndsStreams for NoStreams {
     fn end(&self, _changes: Changes) {}
 }
 
-fn unattached() -> (Arc<PageCache>, OwnedFd) {
-    unattached_with(FileIo::Direct)
-}
-
-fn unattached_with(file_io: FileIo) -> (Arc<PageCache>, OwnedFd) {
+/// The feed of a guardian, and the socket the guardian reads it from.
+pub(crate) fn feed() -> (Arc<Feed>, OwnedFd) {
     let Unstarted {
         feed,
         writer,
         theirs,
     } = Unstarted::new().expect("a feed");
     writer.start(&Handle::current());
-    (
-        Arc::new(PageCache::new(feed, Arc::new(NoStreams), file_io)),
-        theirs,
-    )
+    (feed, theirs)
+}
+
+fn page_cache(notifications: Arc<Notifications>, file_io: FileIo) -> (Arc<PageCache>, OwnedFd) {
+    let (feed, guardian) = feed();
+    let pages = PageCache::new(notifications, feed, Arc::new(NoStreams), file_io);
+    (Arc::new(pages), guardian)
 }
 
 fn pages(dropper: Dropper) -> (Arc<PageCache>, Arc<Dropper>, OwnedFd) {
@@ -83,24 +135,25 @@ fn pages(dropper: Dropper) -> (Arc<PageCache>, Arc<Dropper>, OwnedFd) {
 }
 
 fn pages_with(file_io: FileIo, dropper: Dropper) -> (Arc<PageCache>, Arc<Dropper>, OwnedFd) {
-    let dropper = Arc::new(dropper);
-    let (pages, guardian) = unattached_with(file_io);
-    pages.attach_dropper(Arc::clone(&dropper) as Arc<dyn Invalidate>);
+    let (notifications, dropper) = dropper.attached();
+    let (pages, guardian) = page_cache(notifications, file_io);
     (pages, dropper, guardian)
 }
 
-fn plain(failing: usize) -> (Dropper, mpsc::UnboundedReceiver<u64>) {
+pub(crate) fn plain(failing: usize) -> (Dropper, mpsc::UnboundedReceiver<u64>) {
     let (ended, endings) = mpsc::unbounded_channel();
     let dropper = Dropper {
         drops: Mutex::default(),
+        grants: Mutex::default(),
         failing: Mutex::new(failing),
         pausing: None,
         ended,
+        expires_names: true,
     };
     (dropper, endings)
 }
 
-fn pausing(node_id: u64) -> (Dropper, Pauses, mpsc::UnboundedReceiver<u64>) {
+pub(crate) fn pausing(node_id: u64) -> (Dropper, Pauses, mpsc::UnboundedReceiver<u64>) {
     let (started, starts) = mpsc::unbounded_channel();
     let (go, gone) = std::sync::mpsc::channel();
     let (dropper, endings) = plain(0);
@@ -119,7 +172,7 @@ fn pausing(node_id: u64) -> (Dropper, Pauses, mpsc::UnboundedReceiver<u64>) {
     (dropper, pauses, endings)
 }
 
-async fn pending(future: &mut (impl Future + Unpin)) -> bool {
+pub(crate) async fn pending(future: &mut (impl Future + Unpin)) -> bool {
     tokio::select! {
         biased;
         _ = future => false,
@@ -127,16 +180,9 @@ async fn pending(future: &mut (impl Future + Unpin)) -> bool {
     }
 }
 
-fn granted() -> Granted {
-    Granted {
-        window: Window::new(Duration::from_secs(10), Duration::from_secs(5)),
-        generation: 1,
-    }
-}
-
 async fn lapsed(pages: &Arc<PageCache>) {
     let (lapse, dropping) = pages.lapse();
-    dropping.await.expect("the drops end");
+    dropping.await;
     drop(lapse);
 }
 
@@ -192,7 +238,8 @@ async fn a_failed_drop_is_tried_again_before_the_recall_ends() {
 
 #[tokio::test(start_paused = true)]
 async fn a_recall_before_the_notifier_is_attached_waits_for_it() {
-    let (pages, _guardian) = unattached();
+    let notifications = Arc::<Notifications>::default();
+    let (pages, _guardian) = page_cache(Arc::clone(&notifications), FileIo::Direct);
     let recalling = tokio::spawn({
         let pages = Arc::clone(&pages);
         async move {
@@ -205,9 +252,8 @@ async fn a_recall_before_the_notifier_is_attached_waits_for_it() {
         "nothing has dropped the pages yet"
     );
 
-    let (dropper, _) = plain(0);
-    let dropper = Arc::new(dropper);
-    pages.attach_dropper(Arc::clone(&dropper) as Arc<dyn Invalidate>);
+    let dropper = Arc::new(plain(0).0);
+    notifications.attach(Arc::clone(&dropper) as Arc<dyn Invalidate>);
     recalling.await.expect("the recall ends");
     assert_eq!(dropper.drops(), [(7, 0, None)]);
 }
@@ -225,25 +271,6 @@ fn a_drop_leaves_the_pages_of_waiting_reads_alone() {
         from_ref(&(10..u64::MAX))
     );
     assert!(without(from_ref(&(10..20)), from_ref(&(0..30))).is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_block_of_an_ending_mount_outlasts_a_renewal() {
-    let (pages, _, _guardian) = pages(plain(0).0);
-    let mut window = PageWindow::new();
-    window.granted(&pages, granted(), window.now());
-
-    let (ended, _) = pages.hold();
-    let renewal = tokio::time::sleep(Duration::from_secs(20));
-    window.until_lapsed(&pages, renewal).await;
-    window.granted(&pages, granted(), window.now());
-    let mut read = Box::pin(pages.fill(8, 0, 4096, Access::PageCache));
-    assert!(
-        pending(&mut read).await,
-        "a renewal after a lapse does not unblock the reads"
-    );
-    drop(ended);
-    read.await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -275,6 +302,7 @@ async fn a_lapse_drops_each_node_on_its_own() {
     pages.fill(7, 0, 4096, Access::PageCache).await;
     pages.fill(8, 0, 4096, Access::PageCache).await;
     let (lapse, dropping) = pages.lapse();
+    let dropping = tokio::spawn(dropping);
 
     pauses
         .started
@@ -289,75 +317,6 @@ async fn a_lapse_drops_each_node_on_its_own() {
     pauses.go.send(()).expect("the drop of node 7 ends");
     dropping.await.expect("the drops end");
     drop(lapse);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_lapse_lets_the_renewal_go_on_while_a_drop_waits_for_a_locked_page() {
-    let (dropper, mut pauses, _) = pausing(7);
-    let (pages, _, _guardian) = pages(dropper);
-    pages.fill(7, 0, 4096, Access::PageCache).await;
-    let mut window = PageWindow::new();
-    window.granted(&pages, granted(), window.now());
-
-    // The drop of node 7 waits for a page locked by a read, and that read
-    // waits at the server for the renewal.
-    let renewal = pauses.started.recv();
-    window
-        .until_lapsed(&pages, renewal)
-        .await
-        .expect("the drop of node 7 starts");
-    let mut read = Box::pin(pages.fill(8, 0, 4096, Access::PageCache));
-    assert!(
-        pending(&mut read).await,
-        "every read waits during the lapse"
-    );
-
-    window.granted(&pages, granted(), window.now());
-    read.await;
-    pauses.go.send(()).expect("the drop of node 7 ends");
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_end_of_the_granting_session_drops_the_pages_and_holds_the_reads() {
-    let (pages, dropper, _guardian) = pages(plain(0).0);
-    pages.fill(7, 0, 4096, Access::PageCache).await;
-    let mut window = PageWindow::new();
-    window.granted(&pages, granted(), window.now());
-    window.serving(&pages, Some(1));
-    pages.fill(7, 0, 4096, Access::PageCache).await;
-
-    window.serving(&pages, None);
-    let mut read = Box::pin(pages.fill(7, 0, 4096, Access::PageCache));
-    assert!(
-        pending(&mut read).await,
-        "a read waits for a window of a later session"
-    );
-    let later = Granted {
-        generation: 2,
-        ..granted()
-    };
-    window.granted(&pages, later, window.now());
-    read.await;
-    assert!(dropper.drops().iter().any(|&(node_id, ..)| node_id == 7));
-}
-
-#[tokio::test]
-async fn a_closed_client_ends_the_window_without_a_lapse() {
-    let (pages, _, _guardian) = pages(plain(0).0);
-    let (client, _server) = mounted("closed-window").await;
-    let mut window = PageWindow::new();
-    let serving = Granted {
-        generation: client.connected_generation().expect("a session serves"),
-        ..granted()
-    };
-    window.granted(&pages, serving, window.now());
-    let mut changes = client.changes();
-
-    client.close();
-    let ended = window
-        .until_ended(&pages, &client, &mut changes, std::future::ready(()))
-        .await;
-    assert_eq!(ended, None, "the close ends the renewal without a lapse");
 }
 
 #[tokio::test]
@@ -382,7 +341,10 @@ async fn a_drop_cancelled_with_the_runtime_is_no_failed_drop() {
     cancelled.abort();
     assert_eq!(Drops::of(cancelled.await), Drops::Cancelled);
     assert_eq!(Drops::of(Ok(Ok(()))), Drops::Succeeded);
-    assert_eq!(Drops::of(Ok(Err(DropError::Unattached))), Drops::Failed);
+    assert_eq!(
+        Drops::of(Ok(Err(DropError::Kernel(Errno::IO)))),
+        Drops::Failed
+    );
 }
 
 #[tokio::test(start_paused = true)]

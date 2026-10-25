@@ -14,8 +14,11 @@
 //! guest kernel checks the presented bits itself.
 
 pub mod attr;
+pub mod cache;
 pub mod dir;
 mod inflight;
+mod invalidate;
+mod kept;
 pub mod pages;
 
 pub use inflight::InFlight;
@@ -39,6 +42,7 @@ use voidport_fuse::{
 };
 use voidport_proto::ops::dir::rename_flags;
 use voidport_proto::ops::file::ReadInto;
+use voidport_proto::ops::recall::Granted;
 use voidport_proto::ops::xattr::setxattr_flags;
 use voidport_session::metadata::{self, MaskedChmod};
 use voidport_session::write::{self, Next};
@@ -48,8 +52,10 @@ use crate::client::{
     Pages, Placement, Streamed,
 };
 use crate::fuse::attr::{Privileged, present_attributes, time_change, timespec};
+use crate::fuse::cache::MountCache;
 use crate::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
 use crate::fuse::inflight::Delivery;
+use crate::fuse::kept::{Epoch, Kept};
 use crate::fuse::pages::PageCache;
 use crate::guardian::Feed;
 use crate::signal::{SignalState, Wait};
@@ -118,9 +124,21 @@ impl FileIo {
 }
 
 /// How long the guest kernel may use a name or attributes from a reply before
-/// it asks the server again. Nothing renews or recalls them, so a host change
-/// is seen by the next request only when the guest keeps them for no time.
+/// it asks the server again. Nothing recalls what the server did not grant, so
+/// a host change is seen by the next request only when the guest caches them
+/// for zero time.
 const NO_VALIDITY: Duration = Duration::ZERO;
+
+/// The kernel cuts this to its longest timeout (`fuse_time_to_jiffies`,
+/// `fs/fuse/dir.c`).
+const UNTIL_RECALLED: Duration = Duration::MAX;
+
+fn validity(kept: Kept) -> Duration {
+    match kept {
+        Kept::UntilRecalled => UNTIL_RECALLED,
+        Kept::Asked => NO_VALIDITY,
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Presentation {
@@ -153,7 +171,7 @@ pub struct VoidportFs {
     runtime: tokio::runtime::Handle,
     present: Presentation,
     inflight: Arc<InFlight>,
-    pages: Arc<PageCache>,
+    cache: Arc<MountCache>,
 }
 
 impl VoidportFs {
@@ -167,13 +185,12 @@ impl VoidportFs {
         feed: Arc<Feed>,
     ) -> Self {
         let streams: Arc<dyn EndsStreams> = Arc::<Client>::clone(&client);
-        let pages = Arc::new(PageCache::new(feed, streams, file_io));
         Self {
             client,
             runtime,
             present,
             inflight,
-            pages,
+            cache: Arc::new(MountCache::new(feed, streams, file_io)),
         }
     }
 
@@ -198,14 +215,18 @@ impl VoidportFs {
                 | InitFlags::POSIX_LOCKS
                 | InitFlags::AUTO_INVAL_DATA
                 | InitFlags::HAS_RESEND
-                | self.pages.file_io().capabilities(),
+                | self.cache.pages().file_io().capabilities(),
         )?;
         Ok(self)
     }
 
     #[must_use]
-    pub fn pages(&self) -> Arc<PageCache> {
-        Arc::clone(&self.pages)
+    pub fn cache(&self) -> Arc<MountCache> {
+        Arc::clone(&self.cache)
+    }
+
+    fn pages(&self) -> Arc<PageCache> {
+        Arc::clone(self.cache.pages())
     }
 
     #[must_use]
@@ -215,7 +236,7 @@ impl VoidportFs {
 
     fn entry(&self) -> EntryReply {
         EntryReply {
-            pages: self.pages(),
+            cache: self.cache(),
             present: self.present,
         }
     }
@@ -295,14 +316,16 @@ impl VoidportFs {
                 caller,
                 interrupt: &interrupt,
             };
-            entry.reply(reply, client.lookup(origin, lookup.parent, &name).await);
+            let epoch = entry.cache.kept().epoch();
+            let looked_up = client.lookup(origin, lookup.parent, &name).await;
+            entry.looked_up(reply, epoch, looked_up);
         });
     }
 
     /// The wire has only a single-node form, so a batch becomes one FORGET
     /// per node.
     fn forget(&self, request: Request, forget: Forget) {
-        self.pages.forget(forget.node, forget.lookups);
+        self.cache.forget(forget.node, forget.lookups);
         self.client
             .queue_forget(caller_of(request), forget.node, forget.lookups);
     }
@@ -345,13 +368,23 @@ impl VoidportFs {
 
     fn getattr(&self, request: Request, getattr: Getattr, reply: ReplyAttr) {
         let (client, caller, present) = (self.client(), caller_of(request), self.present);
+        let cache = self.cache();
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
                 caller,
                 interrupt: &interrupt,
             };
+            let epoch = cache.kept().epoch();
             match client.getattr(origin, getattr.node, getattr.handle).await {
-                Ok(attr) => reply.attr(&present_attributes(&attr, present.privileged), NO_VALIDITY),
+                Ok(granted) => {
+                    let kept = cache
+                        .keep_attributes(getattr.node, epoch, granted.grants)
+                        .await;
+                    reply.attr(
+                        &present_attributes(&granted.value, present.privileged),
+                        validity(kept),
+                    );
+                }
                 Err(error) => reply.error(error),
             }
         });
@@ -1114,7 +1147,7 @@ async fn serial_write(
 }
 
 struct EntryReply {
-    pages: Arc<PageCache>,
+    cache: Arc<MountCache>,
     present: Presentation,
 }
 
@@ -1126,6 +1159,24 @@ impl EntryReply {
         }
     }
 
+    fn looked_up(
+        self,
+        reply: ReplyEntry,
+        epoch: Epoch,
+        looked_up: Result<Granted<crate::client::Entry>, Errno>,
+    ) {
+        match looked_up {
+            Ok(granted) => {
+                let kept = self.cache.kept().keep_name(epoch, granted.grants);
+                reply.entry(&Entry {
+                    entry_valid: validity(kept),
+                    ..self.counted(&granted.value)
+                });
+            }
+            Err(error) => reply.error(error),
+        }
+    }
+
     fn created(
         self,
         reply: ReplyCreate,
@@ -1133,7 +1184,7 @@ impl EntryReply {
     ) {
         match created {
             Ok((entry, handle, pages)) => {
-                let flags = self.pages.opened(entry.node_id, pages);
+                let flags = self.cache.pages().opened(entry.node_id, pages);
                 reply.created(&self.counted(&entry), handle, flags);
             }
             Err(error) => reply.error(error),
@@ -1143,7 +1194,7 @@ impl EntryReply {
     /// The lookup is counted before the reply is sent, so that the forget that
     /// gives it back finds it counted.
     fn counted(&self, entry: &crate::client::Entry) -> Entry {
-        self.pages.looked_up(entry.node_id);
+        self.cache.pages().looked_up(entry.node_id);
         self.present.entry(entry)
     }
 }
@@ -1195,7 +1246,7 @@ async fn preserve_privileged(
     let Some(chmod) = chmod else {
         return Ok(change);
     };
-    let held = client.getattr(origin, node_id, None).await?;
+    let held = client.getattr(origin, node_id, None).await?.value;
     Ok(AttrChange {
         mode: Some(chmod.mode(held.mode.get())),
         ..change

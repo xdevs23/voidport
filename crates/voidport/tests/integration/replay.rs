@@ -206,7 +206,8 @@ fn a_written_mutation_that_lost_its_answer_fails_and_is_not_applied_twice() {
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft resolves");
+        .expect("the graft resolves")
+        .value;
 
     reconnected_after(&client, || {
         let sprung = relay.discard_next_reply(Opcode::Mkdir);
@@ -264,7 +265,8 @@ fn a_written_idempotent_request_that_lost_its_answer_is_resent_and_completes() {
     let attr = runtime
         .block_on(asking)
         .expect("the task finished")
-        .expect("an idempotent request survives the gap");
+        .expect("an idempotent request survives the gap")
+        .value;
     assert!(attr.ino.get() != 0, "and it really was answered");
     // At least twice: once for the discarded answer, and once more over a
     // replacement connection. Not exactly twice: a replacement connection that
@@ -295,10 +297,12 @@ fn a_written_flush_that_lost_its_answer_fails_and_is_not_resent() {
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft resolves");
+        .expect("the graft resolves")
+        .value;
     let alpha = runtime
         .block_on(client.lookup(origin, tree.node_id, b"alpha"))
-        .expect("the file resolves");
+        .expect("the file resolves")
+        .value;
     let handle = runtime
         .block_on(client.open(origin, alpha.node_id, 0))
         .expect("the file opens");
@@ -340,10 +344,12 @@ fn a_release_with_no_connection_is_moot_at_once() {
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft resolves");
+        .expect("the graft resolves")
+        .value;
     let alpha = runtime
         .block_on(client.lookup(origin, tree.node_id, b"alpha"))
-        .expect("the file resolves");
+        .expect("the file resolves")
+        .value;
     let handle = runtime
         .block_on(client.open(origin, alpha.node_id, 0))
         .expect("the file opens");
@@ -454,10 +460,12 @@ fn a_listing_that_fails_after_a_reconnect_forgets_nothing_of_the_ended_connectio
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft resolves");
+        .expect("the graft resolves")
+        .value;
     let directory = runtime
         .block_on(client.lookup(origin, tree.node_id, b"wide"))
-        .expect("the directory resolves");
+        .expect("the directory resolves")
+        .value;
     let handle = runtime
         .block_on(client.open(origin, directory.node_id, 0))
         .expect("the directory opens");
@@ -514,7 +522,8 @@ fn a_forget_of_an_ended_generation_never_reaches_the_newer_connection() {
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft resolves");
+        .expect("the graft resolves")
+        .value;
     runtime.block_on(client.forget_on(caller, FIRST_GENERATION, tree.node_id, 1));
     // A reply comes after every frame sent before its request, a `forget`
     // included.

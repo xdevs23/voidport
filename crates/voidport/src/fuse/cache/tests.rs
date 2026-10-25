@@ -1,0 +1,230 @@
+use std::os::fd::OwnedFd;
+use std::time::Duration;
+
+use voidport_fuse::Access;
+use voidport_session::Window;
+
+use super::*;
+use crate::fuse::invalidate::Invalidate;
+use crate::fuse::pages::tests::{Dropper, Grant, NoStreams, feed, pausing, pending, plain};
+use crate::fuse::tests::mounted;
+use crate::guardian::{Event, receive};
+
+fn cache(dropper: Dropper) -> (Arc<MountCache>, Arc<Dropper>, OwnedFd) {
+    let (feed, guardian) = feed();
+    let (cache, dropper) = cache_with(feed, dropper);
+    (cache, dropper, guardian)
+}
+
+fn cache_with(feed: Arc<Feed>, dropper: Dropper) -> (Arc<MountCache>, Arc<Dropper>) {
+    let cache = Arc::new(MountCache::new(feed, Arc::new(NoStreams), FileIo::Direct));
+    let dropper = Arc::new(dropper);
+    cache
+        .notifications
+        .attach(Arc::clone(&dropper) as Arc<dyn Invalidate>);
+    (cache, dropper)
+}
+
+fn granted() -> Granted {
+    Granted {
+        window: Window::new(Duration::from_secs(10), Duration::from_secs(5)),
+        generation: 1,
+    }
+}
+
+async fn lapsed(cache: &Arc<MountCache>) {
+    let (lapse, dropping) = cache.lapse();
+    dropping.await.expect("the drops end");
+    drop(lapse);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recall_drops_only_what_it_covers_and_holds_reads_only_for_pages() {
+    let (cache, dropper, _guardian) = cache(plain(0).0);
+    let held = cache.recall(7, Grants::ATTRIBUTES | Grants::NAMES).await;
+    assert!(held.is_none(), "nothing holds the reads");
+    assert_eq!(dropper.grants(), [Grant::Attributes(7), Grant::Names]);
+    assert!(dropper.drops().is_empty(), "no page is dropped");
+
+    let held = cache.recall(7, Grants::PAGES).await;
+    assert!(held.is_some(), "the reads wait for the reply");
+    assert_eq!(dropper.drops(), [(7, 0, None)]);
+    assert_eq!(
+        dropper.grants(),
+        [Grant::Attributes(7), Grant::Names],
+        "a recall of pages drops no grant"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_kernel_that_cannot_expire_names_caches_none_and_is_sent_no_expiry() {
+    let (cache, dropper, _guardian) = cache(plain(0).0.without_name_expiry());
+    let epoch = cache.kept().epoch();
+    assert_eq!(cache.kept().keep_name(epoch, Grants::NAMES), Kept::Asked);
+    drop(cache.recall(7, Grants::NAMES).await);
+    lapsed(&cache).await;
+    assert!(dropper.grants().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn grants_are_kept_only_outside_a_lapse_which_drops_them() {
+    let (feed, guardian) = feed();
+    let (cache, dropper) = cache_with(Arc::clone(&feed), plain(0).0);
+    let epoch = cache.kept().epoch();
+    assert_eq!(
+        cache.kept().keep_name(epoch, Grants::NAMES),
+        Kept::UntilRecalled
+    );
+    assert_eq!(
+        cache.kept().keep_name(epoch, Grants::ATTRIBUTES),
+        Kept::Asked
+    );
+    assert_eq!(
+        cache.keep_attributes(7, epoch, Grants::ATTRIBUTES).await,
+        Kept::UntilRecalled
+    );
+    assert_eq!(
+        cache.keep_attributes(8, epoch, Grants::NAMES).await,
+        Kept::Asked
+    );
+
+    let (lapse, dropping) = cache.lapse();
+    let during = cache.kept().epoch();
+    assert_eq!(
+        cache.keep_attributes(9, during, Grants::ATTRIBUTES).await,
+        Kept::Asked
+    );
+    assert_eq!(cache.kept().keep_name(during, Grants::NAMES), Kept::Asked);
+    dropping.await.expect("the drops end");
+    drop(lapse);
+    assert_eq!(dropper.grants(), [Grant::Attributes(7), Grant::Names]);
+    lapsed(&cache).await;
+    assert_eq!(
+        dropper.grants(),
+        [Grant::Attributes(7), Grant::Names, Grant::Names],
+        "the attributes are dropped once"
+    );
+
+    feed.close();
+    feed.written(u64::MAX).await;
+    let told = std::iter::from_fn(|| receive(&guardian).expect("a message"));
+    assert!(
+        told.collect::<Vec<_>>().contains(&Event::Cached(7)),
+        "the guardian has the node whose attributes are cached"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forgotten_node_has_no_attributes_to_drop() {
+    let (cache, dropper, _guardian) = cache(plain(0).0);
+    cache.pages.looked_up(7);
+    let epoch = cache.kept().epoch();
+    assert_eq!(
+        cache.keep_attributes(7, epoch, Grants::ATTRIBUTES).await,
+        Kept::UntilRecalled
+    );
+    cache.forget(7, 1);
+    lapsed(&cache).await;
+    assert_eq!(dropper.grants(), [Grant::Names]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ending_mount_drops_what_it_cached_under_grants() {
+    let (cache, dropper, _guardian) = cache(plain(0).0);
+    let epoch = cache.kept().epoch();
+    assert_eq!(
+        cache.keep_attributes(7, epoch, Grants::ATTRIBUTES).await,
+        Kept::UntilRecalled
+    );
+    let (_held, nodes) = cache.hold();
+    assert!(cache.shown_gone(nodes, false).await);
+    assert_eq!(dropper.grants(), [Grant::Attributes(7), Grant::Names]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_block_of_an_ending_mount_outlasts_a_renewal() {
+    let (cache, _, _guardian) = cache(plain(0).0);
+    let mut window = PageWindow::new();
+    window.granted(&cache, granted(), window.now());
+
+    let (ended, _) = cache.hold();
+    let renewal = tokio::time::sleep(Duration::from_secs(20));
+    window.until_lapsed(&cache, renewal).await;
+    window.granted(&cache, granted(), window.now());
+    let mut read = Box::pin(cache.pages.fill(8, 0, 4096, Access::PageCache));
+    assert!(
+        pending(&mut read).await,
+        "a renewal after a lapse does not unblock the reads"
+    );
+    drop(ended);
+    read.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lapse_lets_the_renewal_go_on_while_a_drop_waits_for_a_locked_page() {
+    let (dropper, mut pauses, _) = pausing(7);
+    let (cache, _, _guardian) = cache(dropper);
+    cache.pages.fill(7, 0, 4096, Access::PageCache).await;
+    let mut window = PageWindow::new();
+    window.granted(&cache, granted(), window.now());
+
+    // The drop of node 7 waits for a page locked by a read, and that read
+    // waits at the server for the renewal.
+    let renewal = pauses.started.recv();
+    window
+        .until_lapsed(&cache, renewal)
+        .await
+        .expect("the drop of node 7 starts");
+    let mut read = Box::pin(cache.pages.fill(8, 0, 4096, Access::PageCache));
+    assert!(
+        pending(&mut read).await,
+        "every read waits during the lapse"
+    );
+
+    window.granted(&cache, granted(), window.now());
+    read.await;
+    pauses.go.send(()).expect("the drop of node 7 ends");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_the_granting_session_drops_the_pages_and_holds_the_reads() {
+    let (cache, dropper, _guardian) = cache(plain(0).0);
+    cache.pages.fill(7, 0, 4096, Access::PageCache).await;
+    let mut window = PageWindow::new();
+    window.granted(&cache, granted(), window.now());
+    window.serving(&cache, Some(1));
+    cache.pages.fill(7, 0, 4096, Access::PageCache).await;
+
+    window.serving(&cache, None);
+    let mut read = Box::pin(cache.pages.fill(7, 0, 4096, Access::PageCache));
+    assert!(
+        pending(&mut read).await,
+        "a read waits for a window of a later session"
+    );
+    let later = Granted {
+        generation: 2,
+        ..granted()
+    };
+    window.granted(&cache, later, window.now());
+    read.await;
+    assert!(dropper.drops().iter().any(|&(node_id, ..)| node_id == 7));
+}
+
+#[tokio::test]
+async fn a_closed_client_ends_the_window_without_a_lapse() {
+    let (cache, _, _guardian) = cache(plain(0).0);
+    let (client, _server) = mounted("closed-window").await;
+    let mut window = PageWindow::new();
+    let serving = Granted {
+        generation: client.connected_generation().expect("a session serves"),
+        ..granted()
+    };
+    window.granted(&cache, serving, window.now());
+    let mut changes = client.changes();
+
+    client.close();
+    let ended = window
+        .until_ended(&cache, &client, &mut changes, std::future::ready(()))
+        .await;
+    assert_eq!(ended, None, "the close ends the renewal without a lapse");
+}

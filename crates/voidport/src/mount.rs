@@ -54,7 +54,7 @@ pub use self::connection::{AbortError, AbortHandle};
 use self::connection::{KernelConnection, report_unended};
 use crate::client::{Caller, Client, ConnectError, DEFAULT_RECONNECT_STALL, Resilience};
 use crate::fuse::attr::Privileged;
-use crate::fuse::pages::{Lapse, PageCache, answer_recalls, relinquish, renew_window};
+use crate::fuse::cache::{Lapse, MountCache, answer_recalls, relinquish, renew_window};
 use crate::fuse::{FileIo, InFlight, Presentation, VoidportFs};
 use crate::guardian::{
     Guardian, GuardianError, Launch, Serving, SessionError, Unserved, Unstarted,
@@ -151,7 +151,7 @@ impl MountOptions {
 pub struct Mount {
     mountpoint: PathBuf,
     client: Arc<Client>,
-    pages: Arc<PageCache>,
+    cache: Arc<MountCache>,
     /// Released when the mount is dropped, after the client is closed.
     held: Option<Lapse>,
     inflight: Arc<InFlight>,
@@ -200,13 +200,13 @@ impl Mount {
             Arc::clone(&inflight),
             Arc::clone(&feed.feed),
         );
-        let pages = filesystem.pages();
+        let cache = filesystem.cache();
         if shares.is_some() {
             // The server leases a file only within the window the mount renews,
             // so the first renewal is answered before the mount serves.
             let (renewed, first) = tokio::sync::oneshot::channel();
             runtime.spawn(renew_window(
-                Arc::clone(&pages),
+                Arc::clone(&cache),
                 Arc::clone(&client),
                 renewed,
             ));
@@ -225,9 +225,9 @@ impl Mount {
             mountpoint: mountpoint.display().to_string(),
             source,
         })?;
-        pages.attach(session.notifier());
+        cache.attach(session.notifier());
         let connection = KernelConnection::of(mountpoint);
-        let lost = relinquish(Arc::clone(&pages), Arc::clone(&client));
+        let lost = relinquish(Arc::clone(&cache), Arc::clone(&client));
         let started = Guardian::start(
             guardian,
             session,
@@ -257,7 +257,7 @@ impl Mount {
         if let Some(mut shares) = shares {
             runtime.spawn(async move { while shares.next().await.is_some() {} });
             runtime.spawn(answer_recalls(
-                Arc::clone(&pages),
+                Arc::clone(&cache),
                 Arc::clone(&client),
                 recalled,
             ));
@@ -282,7 +282,7 @@ impl Mount {
         Ok(Self {
             mountpoint: mountpoint.to_path_buf(),
             client,
-            pages,
+            cache,
             held: None,
             inflight,
             connection,
@@ -492,16 +492,16 @@ impl Mount {
     /// then remain until the window has passed. Without the runtime this returns
     /// `false`.
     fn give_up_leases(&mut self) -> bool {
-        let (held, nodes) = self.pages.hold();
+        let (held, nodes) = self.cache.hold();
         self.held = Some(held);
         self.inflight.interrupt_all();
         let destroyed = self.connection.destroyed();
-        let (pages, client) = (&self.pages, &self.client);
+        let (cache, client) = (&self.cache, &self.client);
         let Some(runtime) = &self.runtime else {
             return false;
         };
         runtime.block_on(async {
-            let gone = pages.shown_gone(nodes, destroyed).await;
+            let gone = cache.shown_gone(nodes, destroyed).await;
             if gone && let Err(errno) = client.relinquish(Caller::default()).await {
                 tracing::warn!(%errno, "the server was not told that the mount caches no page, so the leases of the session remain until the window has passed");
             }

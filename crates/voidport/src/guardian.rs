@@ -1,14 +1,16 @@
 //! The guardian of a mount: the process that drops the pages the guest kernel
-//! caches of the files of the mount once the client has died.
+//! caches of the files of the mount once the client has died, with the
+//! attributes and the names it caches under the grants of the server.
 //!
 //! * The mount starts the guardian by running the program given in a
 //!   [`Launch`], so that no process with threads forks, and through
 //!   [`voidport_spawn`], so that the guardian has no copy of a file of the
 //!   process while its `execve` runs.
-//! * A read or write of a node goes ahead only once the [`Event::Cached`]
-//!   message of the node is in the socket. One writer sends the messages in
-//!   the order the page cache queued them, and no runtime worker or dispatch
-//!   thread waits for the socket.
+//! * A read or write of a node goes ahead, and a reply lets the kernel cache
+//!   its attributes, only once the [`Event::Cached`] message of the node is in
+//!   the socket. One writer sends the messages in the order the page cache
+//!   queued them, and no runtime worker or dispatch thread waits for the
+//!   socket.
 //! * The descriptor of the session is close-on-exec, so the guardian has none
 //!   of the descriptors of the client. A request the client had read and not
 //!   replied to remains with the descriptor that read it, which closes only
@@ -863,6 +865,11 @@ fn serve_connection(
                 .try_for_each(|&node_id| notifier.invalidate_pages(node_id, 0, None))
             {
                 tracing::warn!(%error, "the kernel connection ended before the guardian dropped every page");
+            }
+            if notifier.expires_names()
+                && let Err(error) = notifier.expire_names()
+            {
+                tracing::warn!(%error, "the kernel connection ended before the guardian expired the names");
             }
         }
         drop(stopper);

@@ -247,7 +247,8 @@ impl Rig {
             let file = client
                 .lookup(Origin::default(), client.root_node_id(), NAME.as_bytes())
                 .await
-                .expect("the file is found");
+                .expect("the file is found")
+                .value;
             (client, file.node_id)
         });
         Self {

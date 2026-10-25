@@ -423,10 +423,12 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
     });
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft is back");
+        .expect("the graft is back")
+        .value;
     let file = runtime
         .block_on(client.lookup(origin, tree.node_id, b"data.bin"))
-        .expect("resolves");
+        .expect("resolves")
+        .value;
     assert_eq!(
         runtime
             .block_on(client.open(origin, file.node_id, rustix::fs::OFlags::WRONLY.bits()))
@@ -447,10 +449,12 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
     });
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft still resolves");
+        .expect("the graft still resolves")
+        .value;
     let moved = runtime
         .block_on(client.lookup(origin, tree.node_id, b"moved"))
-        .expect("the new target's contents are what the graft shows now");
+        .expect("the new target's contents are what the graft shows now")
+        .value;
     let handle = runtime
         .block_on(client.open(origin, moved.node_id, 0))
         .expect("opens through the re-targeted graft");
@@ -478,7 +482,8 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
     });
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft is still there");
+        .expect("the graft is still there")
+        .value;
     assert_eq!(
         runtime
             .block_on(client.mkdir(origin, tree.node_id, b"made", 0o755, 0))

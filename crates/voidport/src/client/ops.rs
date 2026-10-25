@@ -19,8 +19,8 @@ use voidport_proto::ops::node::{
     getattr_flags, setattr_valid,
 };
 use voidport_proto::ops::recall::{
-    RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse, RenewRequest,
-    RenewResponse,
+    self, Grants, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
+    RenewRequest, RenewResponse,
 };
 use voidport_proto::ops::subscribe::{
     SubscribeRequest, SubscribeResponse, UnsubscribeRequest, UnsubscribeResponse,
@@ -352,7 +352,7 @@ impl Client {
         origin: Origin<'_>,
         parent: u64,
         name: &[u8],
-    ) -> Result<Entry, Errno> {
+    ) -> Result<recall::Granted<Entry>, Errno> {
         let body = LookupRequest {
             name_len: U32::new(length(name)?),
         };
@@ -361,8 +361,13 @@ impl Client {
             parent,
             &body,
             name,
-            |body, _| Ok(Entry::of(&body.entry)),
-            Counted::lookup,
+            |body, _| {
+                Ok(recall::Granted {
+                    value: Entry::of(&body.entry),
+                    grants: Grants::from_wire(body.grants),
+                })
+            },
+            |granted| Counted::lookup(&granted.value),
         )
         .await
     }
@@ -404,7 +409,7 @@ impl Client {
         origin: Origin<'_>,
         node_id: u64,
         handle: Option<u64>,
-    ) -> Result<Attr, Errno> {
+    ) -> Result<recall::Granted<Attr>, Errno> {
         let body = GetattrRequest {
             handle: U64::new(handle.unwrap_or_default()),
             flags: U32::new(if handle.is_some() {
@@ -419,7 +424,12 @@ impl Client {
             node_id,
             &body,
             &[],
-            |body, _| Ok(body.attr),
+            |body, _| {
+                Ok(recall::Granted {
+                    value: body.attr,
+                    grants: Grants::from_wire(body.grants),
+                })
+            },
             Counted::nothing,
         )
         .await

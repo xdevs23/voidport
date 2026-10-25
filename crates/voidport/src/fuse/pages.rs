@@ -37,283 +37,20 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::sync::{Notify, mpsc, oneshot, watch};
-use tokio::task::{JoinError, JoinHandle, JoinSet};
-use voidport_fuse::{Access, Errno, FopenFlags, Notifier};
-use voidport_session::time::Instant;
-use voidport_session::window::{Granted, Validity};
+use tokio::sync::Notify;
+use tokio::task::{JoinError, JoinSet};
+use voidport_fuse::{Access, Errno, FopenFlags};
 
-use crate::client::{Caller, Changes, Client, EndedForChange, EndsStreams, MountState, Pages};
+use crate::client::{Changes, Client, EndedForChange, EndsStreams, Pages};
 use crate::fuse::FileIo;
+use crate::fuse::invalidate::{DropError, Notifications, until_dropped};
 use crate::guardian::{Event, Feed};
-use crate::subscribe::Recall;
 
-pub async fn answer_recalls(
-    pages: Arc<PageCache>,
-    client: Arc<Client>,
-    mut recalls: mpsc::UnboundedReceiver<Recall>,
-) {
-    let mut answering = JoinSet::new();
-    loop {
-        tokio::select! {
-            recall = recalls.recv() => {
-                let Some(Recall { node_id, recall, .. }) = recall else {
-                    return;
-                };
-                let (pages, client) = (Arc::clone(&pages), Arc::clone(&client));
-                answering.spawn(async move {
-                    let held = pages.recall(node_id).await;
-                    if let Err(errno) = client.recalled(Caller::default(), node_id, recall).await {
-                        tracing::warn!(node_id, %errno, "the server did not receive the reply to a recall");
-                    }
-                    drop(held);
-                });
-            }
-            Some(_) = answering.join_next(), if !answering.is_empty() => {}
-        }
-    }
-}
-
-/// A renewal is sent one period after the last one was sent, or as soon as a
-/// session after the one that granted the window serves the mount. One the mount
-/// could not send is sent again once the mount changes its state, after a
-/// reconnect. A server that does not grant a window leases no file to the mount
-/// any more, so the pages cached under the last window are dropped and the
-/// renewals end. They also end once the client is closed, which fails every
-/// request, and the close starts no lapse ([`PageWindow::until_ended`]).
-pub async fn renew_window(
-    pages: Arc<PageCache>,
-    client: Arc<Client>,
-    renewed: oneshot::Sender<()>,
-) {
-    let mut renewed = Some(renewed);
-    let mut changes = client.changes();
-    let mut sessions = client.changes();
-    let mut window = PageWindow::new();
-    loop {
-        let sent = window.now();
-        let reply = window
-            .until_ended(
-                &pages,
-                &client,
-                &mut sessions,
-                client.renew(Caller::default()),
-            )
-            .await;
-        if let Some(renewed) = renewed.take() {
-            // Nothing receives this once the start of the mount is over.
-            let _start_over = renewed.send(());
-        }
-        let Some(reply) = reply else {
-            return;
-        };
-        match reply {
-            Ok(granted) => {
-                window.granted(&pages, granted, sent);
-                let Some(granted_window) = granted.window else {
-                    tracing::warn!(
-                        "the server grants no window, so the mount caches no page of a leased file any more"
-                    );
-                    return;
-                };
-                let next = window.sleep_until(granted_window.next_renewal(sent));
-                let moved_on = served_after(&client, granted.generation);
-                let due = async {
-                    tokio::select! {
-                        () = next => {}
-                        () = moved_on => {}
-                    }
-                };
-                if window
-                    .until_ended(&pages, &client, &mut sessions, due)
-                    .await
-                    .is_none()
-                {
-                    return;
-                }
-            }
-            Err(_) if client.state() == MountState::Closed => return,
-            Err(errno) => {
-                tracing::warn!(%errno, "the window of the pages the mount caches was not renewed");
-                // The changes end only with the client, and so does the
-                // renewal then.
-                if window
-                    .until_ended(&pages, &client, &mut sessions, changes.changed())
-                    .await
-                    .is_none_or(|changed| changed.is_err())
-                {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// Waits until a session other than the one of `generation` serves the mount, or
-/// the client ends.
-async fn served_after(client: &Client, generation: u64) {
-    let mut changes = client.changes();
-    while client
-        .connected_generation()
-        .is_none_or(|serving| serving == generation)
-    {
-        if changes.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
-/// Gives the leases of the session up for a mount whose guardian is lost, the
-/// way a renewal that grants no window does. The server leases the session no
-/// file after that, so the requests through cached handles fail, and the others
-/// go on.
-pub async fn relinquish(pages: Arc<PageCache>, client: Arc<Client>) {
-    let (lapse, dropping) = pages.lapse();
-    match dropping.await {
-        Ok(()) => {}
-        Err(error) if error.is_cancelled() => return,
-        Err(_) => tracing::error!("the drops of the pages ended without a result"),
-    }
-    if let Err(errno) = client.relinquish(Caller::default()).await {
-        tracing::warn!(%errno, "the server was not told that the mount caches no page, so the leases of the session remain until the window has passed");
-    }
-    drop(lapse);
-}
-
-/// Applies the [`Validity`] of the pages of the mount on the clock of the
-/// runtime, and stops every read and write while a lapse delays the fills.
-#[derive(Debug)]
-struct PageWindow {
-    validity: Validity,
-    lapse: Option<Lapse>,
-    origin: tokio::time::Instant,
-}
-
-impl PageWindow {
-    fn new() -> Self {
-        Self {
-            validity: Validity::default(),
-            lapse: None,
-            origin: tokio::time::Instant::now(),
-        }
-    }
-
-    fn now(&self) -> Instant {
-        Instant::from_duration(self.origin.elapsed())
-    }
-
-    fn sleep_until(&self, at: Instant) -> tokio::time::Sleep {
-        tokio::time::sleep_until(self.origin + at.as_duration())
-    }
-
-    /// The renewal goes on during a lapse: a drop can wait for a page locked
-    /// by a read that waits at the server for the renewal.
-    async fn until_lapsed<T>(
-        &mut self,
-        pages: &Arc<PageCache>,
-        future: impl Future<Output = T>,
-    ) -> T {
-        tokio::pin!(future);
-        loop {
-            self.settle(pages);
-            let deadline = self.validity.deadline().map(|at| self.sleep_until(at));
-            tokio::select! {
-                output = &mut future => return output,
-                () = sleep_some(deadline) => {}
-            }
-        }
-    }
-
-    /// As [`Self::until_lapsed`], and the grants of a session end once
-    /// `client` tells through `changes` that the session no longer serves the
-    /// mount. A closed client returns `None` and starts no lapse: the teardown
-    /// that closes it has shown the pages gone or leaves them to the guardian,
-    /// and then releases the runtime that the drops would run on.
-    async fn until_ended<T>(
-        &mut self,
-        pages: &Arc<PageCache>,
-        client: &Client,
-        changes: &mut watch::Receiver<u64>,
-        future: impl Future<Output = T>,
-    ) -> Option<T> {
-        tokio::pin!(future);
-        loop {
-            if client.state() == MountState::Closed {
-                return None;
-            }
-            self.serving(pages, client.connected_generation());
-            tokio::select! {
-                output = self.until_lapsed(pages, future.as_mut()) => return Some(output),
-                Ok(()) = changes.changed() => {}
-            }
-        }
-    }
-
-    fn granted(&mut self, pages: &Arc<PageCache>, granted: Granted, sent: Instant) {
-        self.validity.granted(granted, sent, self.now());
-        self.settle(pages);
-    }
-
-    fn serving(&mut self, pages: &Arc<PageCache>, serving: Option<u64>) {
-        self.validity.serving(serving);
-        self.settle(pages);
-    }
-
-    /// Drops every page once the validity sets them due, and lets the
-    /// reads and writes go ahead once it no longer delays them. The drops go
-    /// on in the background, and each node stays held until its pages are
-    /// gone, so the validity counts the pages as dropped once the drops start.
-    fn settle(&mut self, pages: &Arc<PageCache>) {
-        if self.validity.drop_due(self.now()) {
-            let (lapse, _dropping) = pages.lapse();
-            self.lapse = Some(lapse);
-            self.validity.dropped(self.now());
-        }
-        if !self.validity.delays_fills(self.now()) {
-            self.lapse = None;
-        }
-    }
-}
-
-async fn sleep_some(sleep: Option<tokio::time::Sleep>) {
-    match sleep {
-        Some(sleep) => sleep.await,
-        None => std::future::pending().await,
-    }
-}
-
-pub trait Invalidate: Send + Sync + std::fmt::Debug + 'static {
-    /// Drops the pages of node `node_id` in the byte range `offset` to
-    /// `offset + len`, or to the end of the file for no `len`, and returns once
-    /// the kernel has done so.
-    fn invalidate(&self, node_id: u64, offset: u64, len: Option<u64>) -> Result<(), Errno>;
-}
-
-impl Invalidate for Notifier {
-    fn invalidate(&self, node_id: u64, offset: u64, len: Option<u64>) -> Result<(), Errno> {
-        self.invalidate_pages(node_id, offset, len)
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum DropError {
-    #[error("no notifier of the session is attached")]
-    Unattached,
-    #[error("the kernel rejected the drop")]
-    Kernel(#[source] Errno),
-    #[error("the thread that sent the drop ended without a result")]
-    Thread(#[source] JoinError),
-}
-
-/// The notifier belongs to the session, and the session does not exist until the
-/// filesystem is handed to it. The adapter therefore stores this, and the mount
-/// attaches the notifier before the first dispatch loop starts.
 #[derive(Debug)]
 pub struct PageCache {
-    dropper: OnceLock<Arc<dyn Invalidate>>,
+    notifications: Arc<Notifications>,
     feed: Arc<Feed>,
     /// The bytes read ahead are part of what a drop removes, so the streams of
     /// a node end before its pages are dropped.
@@ -458,10 +195,15 @@ impl Counts {
 }
 
 impl PageCache {
-    pub(crate) fn new(feed: Arc<Feed>, streams: Arc<dyn EndsStreams>, file_io: FileIo) -> Self {
+    pub(crate) fn new(
+        notifications: Arc<Notifications>,
+        feed: Arc<Feed>,
+        streams: Arc<dyn EndsStreams>,
+        file_io: FileIo,
+    ) -> Self {
         let shards = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         Self {
-            dropper: OnceLock::new(),
+            notifications,
             feed,
             streams,
             file_io,
@@ -475,28 +217,11 @@ impl PageCache {
         self.file_io
     }
 
-    pub fn attach(&self, notifier: Notifier) {
-        self.attach_dropper(Arc::new(notifier));
-    }
-
-    fn attach_dropper(&self, dropper: Arc<dyn Invalidate>) {
-        if self.dropper.set(dropper).is_err() {
-            tracing::error!("a second session notifier was attached and is ignored");
-        }
-    }
-
     /// Lets a read or a write of `len` bytes at `offset` of node `node_id` go
     /// ahead, once the guardian has the node, no recall holds the reads and
     /// writes of the node, and the window has not lapsed.
-    async fn fill(&self, node_id: u64, offset: u64, len: u64, access: Access) {
-        let told = *self
-            .shard(node_id)
-            .nodes
-            .entry(node_id)
-            .or_default()
-            .told
-            .get_or_insert_with(|| self.feed.tell(Event::Cached(node_id)));
-        self.feed.written(told).await;
+    pub(super) async fn fill(&self, node_id: u64, offset: u64, len: u64, access: Access) {
+        self.tell_guardian(node_id).await;
         let span = self.span(offset, len);
         let mut waiting = None;
         loop {
@@ -534,6 +259,20 @@ impl PageCache {
         }
     }
 
+    /// Notifies the guardian of node `node_id` once, and returns once the
+    /// guardian has it: the guardian drops what the kernel caches of the node
+    /// if this client dies.
+    pub(crate) async fn tell_guardian(&self, node_id: u64) {
+        let told = *self
+            .shard(node_id)
+            .nodes
+            .entry(node_id)
+            .or_default()
+            .told
+            .get_or_insert_with(|| self.feed.tell(Event::Cached(node_id)));
+        self.feed.written(told).await;
+    }
+
     /// As [`Self::fill`] for a request of `client`, which fails while it waits
     /// once the requests of `client` fail ([`Client::fails_requests`]).
     pub async fn fill_for(
@@ -561,14 +300,15 @@ impl PageCache {
     /// of it, and no page. The count decides, and not the forget alone, because
     /// the kernel can give the node a new inode, through a lookup the client
     /// replies to, before the client receives the forget of the old inode. The
-    /// guardian is told in the order of the messages of the node.
-    pub fn forget(&self, node_id: u64, nlookup: u64) {
+    /// guardian is told in the order of the messages of the node. Returns
+    /// whether the node is forgotten.
+    pub fn forget(&self, node_id: u64, nlookup: u64) -> bool {
         let mut shard = self.shard(node_id);
         if shard.lookups.give_back(node_id, nlookup) != Remaining::Zero {
-            return;
+            return false;
         }
         let Some(fills) = shard.nodes.get_mut(&node_id) else {
-            return;
+            return true;
         };
         if fills.told.take().is_some() {
             self.feed.tell(Event::Forgot(node_id));
@@ -576,6 +316,7 @@ impl PageCache {
         if fills.holds == 0 && fills.dropping.is_none() && fills.waiting.is_empty() {
             shard.nodes.remove(&node_id);
         }
+        true
     }
 
     /// The reads and writes are held until the server has received the reply,
@@ -637,12 +378,7 @@ impl PageCache {
     }
 
     async fn drop_pages(&self, node_id: u64) {
-        let mut failures = 0;
-        while let Err(error) = self.try_drop_pages(node_id).await {
-            failures += 1;
-            tracing::warn!(node_id, %error, "the kernel did not drop the pages of a file, so the drop is tried again");
-            tokio::time::sleep(pause(failures)).await;
-        }
+        until_dropped(Some(node_id), || self.try_drop_pages(node_id)).await;
     }
 
     async fn try_drop_pages(&self, node_id: u64) -> Result<(), DropError> {
@@ -688,23 +424,23 @@ impl PageCache {
     }
 
     /// Holds every read and write until the returned lapse is dropped, and
-    /// drops the pages of every node in the returned task. Each node remains
+    /// drops the pages of every node in the returned future. Each node remains
     /// held until its pages are dropped, also after the lapse. A node first
     /// read meanwhile has no pages: its reads wait.
-    fn lapse(self: &Arc<Self>) -> (Lapse, JoinHandle<()>) {
+    pub(crate) fn lapse(self: &Arc<Self>) -> (Lapse, impl Future<Output = ()> + Send + 'static) {
         let (lapse, nodes) = self.hold();
         let nodes = nodes
             .into_iter()
             .map(|node_id| (node_id, Retry::UntilDropped(self.held(node_id))))
             .collect();
         let pages = Arc::clone(self);
-        let dropping = tokio::spawn(async move {
+        let dropping = async move {
             if pages.drop_every_node(nodes).await == Drops::Failed {
                 tracing::error!(
                     "a drop of the pages of a file ended before it succeeded, so the guest may read pages of a lapsed window"
                 );
             }
-        });
+        };
         (lapse, dropping)
     }
 
@@ -766,21 +502,15 @@ impl PageCache {
         (lapse, nodes)
     }
 
-    /// The notification goes out from a blocking thread. The kernel waits for
-    /// the lock of every page it drops, and a locked page can be waiting for a
-    /// read reply that a task of this runtime has to send, so a runtime worker
-    /// that waited here could be the one that never sends it.
     async fn invalidate(&self, node_id: u64, spans: Vec<Span>) -> Result<(), DropError> {
-        let dropper = self.dropper.get().cloned().ok_or(DropError::Unattached)?;
-        tokio::task::spawn_blocking(move || {
-            spans.into_iter().try_for_each(|span| {
-                let len = (span.end != u64::MAX).then(|| span.end - span.start);
-                dropper.invalidate(node_id, span.start, len)
+        self.notifications
+            .notify(move |kernel| {
+                spans.into_iter().try_for_each(|span| {
+                    let len = (span.end != u64::MAX).then(|| span.end - span.start);
+                    kernel.invalidate(node_id, span.start, len)
+                })
             })
-        })
-        .await
-        .map_err(DropError::Thread)?
-        .map_err(DropError::Kernel)
+            .await
     }
 
     fn span(&self, offset: u64, len: u64) -> Span {
@@ -797,10 +527,6 @@ impl PageCache {
 
 fn locked(shard: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
     shard.lock().unwrap_or_else(|poison| poison.into_inner())
-}
-
-fn pause(failures: u32) -> Duration {
-    Duration::from_millis(10u64 << failures.min(7)).min(Duration::from_secs(1))
 }
 
 fn overlaps(spans: &[Span], span: &Span) -> bool {
@@ -894,4 +620,4 @@ impl Drop for Waiting<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

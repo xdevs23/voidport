@@ -29,19 +29,23 @@ fn a_stale_node_id_never_aliases_another_file() {
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft resolves");
+        .expect("the graft resolves")
+        .value;
     let alpha = runtime
         .block_on(client.lookup(origin, tree.node_id, b"alpha"))
-        .expect("alpha resolves");
+        .expect("alpha resolves")
+        .value;
 
     reconnected_after(&client, || ground.server.restart());
 
     let fresh_tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft resolves again");
+        .expect("the graft resolves again")
+        .value;
     let beta = runtime
         .block_on(client.lookup(origin, fresh_tree.node_id, b"beta"))
-        .expect("beta resolves");
+        .expect("beta resolves")
+        .value;
     // Distinguished by contents, not by inos: inos are not stable across server
     // restarts, so the first file each lifetime resolves gets the same number.
     assert_ne!(
@@ -79,13 +83,15 @@ fn no_id_from_the_old_session_is_accepted_by_the_new_one() {
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft resolves");
+        .expect("the graft resolves")
+        .value;
     let mut old_nodes = HashSet::new();
     let mut old_handles = HashSet::new();
     for name in [&b"alpha"[..], b"beta"] {
         let entry = runtime
             .block_on(client.lookup(origin, tree.node_id, name))
-            .expect("resolves");
+            .expect("resolves")
+            .value;
         old_nodes.insert(entry.node_id);
         old_handles.insert(
             runtime
@@ -99,12 +105,14 @@ fn no_id_from_the_old_session_is_accepted_by_the_new_one() {
 
     let fresh_tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft resolves again");
+        .expect("the graft resolves again")
+        .value;
     let mut fresh_handles = Vec::new();
     for name in [&b"alpha"[..], b"beta"] {
         let entry = runtime
             .block_on(client.lookup(origin, fresh_tree.node_id, name))
-            .expect("resolves");
+            .expect("resolves")
+            .value;
         assert!(
             !old_nodes.contains(&entry.node_id),
             "node id {} was handed out by both sessions",
@@ -161,10 +169,12 @@ fn a_lock_lost_with_its_server_surfaces_as_ebadf_and_is_reacquirable() {
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft resolves");
+        .expect("the graft resolves")
+        .value;
     let alpha = runtime
         .block_on(client.lookup(origin, tree.node_id, b"alpha"))
-        .expect("alpha resolves");
+        .expect("alpha resolves")
+        .value;
     let handle = runtime
         .block_on(client.open(origin, alpha.node_id, OFlags::RDWR.bits()))
         .expect("opens");
@@ -208,10 +218,12 @@ fn a_lock_lost_with_its_server_surfaces_as_ebadf_and_is_reacquirable() {
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft resolves again");
+        .expect("the graft resolves again")
+        .value;
     let alpha = runtime
         .block_on(client.lookup(origin, tree.node_id, b"alpha"))
-        .expect("alpha resolves again");
+        .expect("alpha resolves again")
+        .value;
     let reopened = runtime
         .block_on(client.open(origin, alpha.node_id, OFlags::RDWR.bits()))
         .expect("reopens");

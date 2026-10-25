@@ -44,6 +44,7 @@ fn rig_with(label: &str, prepare: impl FnOnce(&std::path::Path)) -> Rig {
     let tree = runtime
         .block_on(client.lookup(Origin::default(), client.root_node_id(), b"tree"))
         .expect("the graft resolves")
+        .value
         .node_id;
     Rig {
         ground,
@@ -88,6 +89,7 @@ impl Rig {
         self.runtime
             .block_on(self.client.lookup(Origin::default(), self.tree, name))
             .expect("the name resolves")
+            .value
             .node_id
     }
 
@@ -191,7 +193,7 @@ fn a_long_read_does_not_delay_a_lookup_a_small_read_or_a_write_in_parallel() {
         client
             .lookup(Origin::default(), tree, b"alpha")
             .await
-            .map(|entry| entry.node_id)
+            .map(|granted| granted.value.node_id)
     });
     let client = Arc::clone(&rig.client);
     let buffer = rig.runtime.block_on(rig.client.buffer(64));
@@ -669,6 +671,7 @@ fn a_queued_forget_of_an_ended_session_never_reaches_the_newer_one() {
         .runtime
         .block_on(rig.client.lookup(Origin::default(), root, b"tree"))
         .expect("the graft resolves in the new session")
+        .value
         .node_id;
     let looked_up = sessions_of(&other)[0].nodes;
     rig.client.queue_forget(caller, tree, 1);
