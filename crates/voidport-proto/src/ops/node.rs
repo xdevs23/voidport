@@ -23,6 +23,10 @@ impl<'a> Request<'a, LookupRequest> {
 wire_struct! {
     pub struct LookupResponse {
         pub entry: EntryOut,
+        /// [`Grants::NAMES`](crate::ops::recall::Grants::NAMES) lets the guest
+        /// cache the name until the server recalls it.
+        pub grants: U32,
+        pub reserved: U32,
     }
 }
 
@@ -54,6 +58,10 @@ wire_body!(request GetattrRequest => Opcode::Getattr);
 wire_struct! {
     pub struct GetattrResponse {
         pub attr: Attr,
+        /// [`Grants::ATTRIBUTES`](crate::ops::recall::Grants::ATTRIBUTES) lets
+        /// the guest cache the attributes until the server recalls them.
+        pub grants: U32,
+        pub reserved: U32,
     }
 }
 

@@ -22,6 +22,7 @@ use voidport_proto::ops::share::{
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 
+use crate::data::recall::RecallNotice;
 use crate::registry::Registry;
 use crate::rules::{EffectiveMode, NamespacePath};
 use crate::share::{ShareEntry, ShareKind, ShareSet, share_set};
@@ -82,14 +83,14 @@ impl NotificationQueue {
         self.push_notice(Notice::Frame(frame));
     }
 
-    pub fn recall(&self, node_id: u64, recall: u64) {
-        let frame = encode(
-            &Recall {
-                node_id: U64::new(node_id),
-                recall: U64::new(recall),
-            },
-            &[],
-        );
+    pub fn recall(&self, notice: &RecallNotice) {
+        let recall = Recall {
+            node_id: U64::new(notice.node_id),
+            recall: U64::new(notice.recall),
+            covers: notice.covers.to_wire(),
+            reserved: U32::ZERO,
+        };
+        let frame = encode(&recall, &[]);
         self.locked().recalls.push_back(frame);
         self.ready.notify_one();
     }

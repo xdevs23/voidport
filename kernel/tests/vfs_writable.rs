@@ -28,7 +28,7 @@ use voidport_proto::ops::node::{
     ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, SetattrRequest,
     SetattrResponse, StatfsResponse, setattr_valid,
 };
-use voidport_proto::ops::recall::{Recall, RecalledRequest, RecalledResponse};
+use voidport_proto::ops::recall::{Grants, Recall, RecalledRequest, RecalledResponse};
 use voidport_proto::ops::xattr::GetxattrRequest;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -447,6 +447,8 @@ impl Peer {
         let notification = Recall {
             node_id: U64::new(node),
             recall: U64::new(recall),
+            covers: Grants::PAGES.to_wire(),
+            reserved: U32::ZERO,
         };
         let frame = FrameWriter::notification(&mut bytes, &LIMITS, &notification)?.finish()?;
         let _sending = self.sending.lock().unwrap();
@@ -695,7 +697,12 @@ fn reply(
         Opcode::Getattr => {
             let node = frame.request::<GetattrRequest>()?.head().node_id.get();
             let attr = files.attributes(node)?;
-            response(id, &GetattrResponse { attr }, &[])?
+            let reply = GetattrResponse {
+                attr,
+                grants: Grants::NONE.to_wire(),
+                reserved: U32::ZERO,
+            };
+            response(id, &reply, &[])?
         }
         Opcode::Statfs => response(id, &StatfsResponse::default(), &[])?,
         // The kernel asks for the capabilities of a file before a change that
@@ -711,7 +718,12 @@ fn reply(
             match files.node_named(request.name()) {
                 Some(node) => {
                     let entry = files.entry(node)?;
-                    response(id, &LookupResponse { entry }, &[])?
+                    let reply = LookupResponse {
+                        entry,
+                        grants: Grants::NONE.to_wire(),
+                        reserved: U32::ZERO,
+                    };
+                    response(id, &reply, &[])?
                 }
                 None => error_reply(id, opcode, libc::ENOENT)?,
             }

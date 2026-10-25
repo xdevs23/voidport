@@ -60,7 +60,7 @@ pub async fn answer_recalls(
     loop {
         tokio::select! {
             recall = recalls.recv() => {
-                let Some(Recall { node_id, recall }) = recall else {
+                let Some(Recall { node_id, recall, .. }) = recall else {
                     return;
                 };
                 let (pages, client) = (Arc::clone(&pages), Arc::clone(&client));

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use rustix::fs::OFlags;
 use tokio::time::Instant;
+use voidport_proto::ops::recall::Grants;
 
 use super::lease::{Kept, Lease, OpenRecall, Then};
 use super::{FileCache, HOLDS_READ, HOLDS_WRITE, State, WAITS};
@@ -29,7 +30,7 @@ impl FileCache {
 
     fn recall_on(self: &Arc<Self>, state: &mut State, file: LeaseFile, then: Then) {
         let passed = Instant::from_std(self.recalls.window_passed());
-        let id = self.recalls.send(self.node_id);
+        let id = self.recalls.send(self.node_id, Grants::PAGES);
         let cache = Arc::downgrade(self);
         let deadline = self.leases.spawn(async move {
             tokio::time::sleep_until(passed).await;

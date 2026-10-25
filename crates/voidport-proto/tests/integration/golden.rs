@@ -380,9 +380,11 @@ fn node_messages() {
     golden_message(
         &LookupResponse {
             entry: golden_entry(),
+            grants: U32::new(W[0]),
+            reserved: U32::ZERO,
         },
         values::LOOKUP,
-        &golden_entry_bytes(),
+        &bytes![golden_entry_bytes(), WB[0], [0, 0, 0, 0]],
     );
     golden_message(
         &ForgetRequest {
@@ -403,9 +405,11 @@ fn node_messages() {
     golden_message(
         &GetattrResponse {
             attr: golden_attr(),
+            grants: U32::new(W[0]),
+            reserved: U32::ZERO,
         },
         values::GETATTR,
-        &golden_attr_bytes(),
+        &bytes![golden_attr_bytes(), WB[0], [0, 0, 0, 0]],
     );
     golden_message(
         &SetattrRequest {
@@ -865,9 +869,11 @@ fn share_notification_messages() {
         &Recall {
             node_id: U64::new(V[0]),
             recall: U64::new(V[1]),
+            covers: U32::new(W[0]),
+            reserved: U32::ZERO,
         },
         notifications::RECALL,
-        &bytes![VB[0], VB[1]],
+        &bytes![VB[0], VB[1], WB[0], [0, 0, 0, 0]],
     );
 }
 
@@ -1689,6 +1695,39 @@ fn the_write_privileged_strip_flag_is_pinned_to_its_bit() {
             [0, 0, 0, 0]
         ],
     );
+}
+
+#[test]
+fn the_grants_are_pinned_to_their_bits() {
+    use voidport_proto::ops::recall::Grants;
+
+    for (grant, byte) in [
+        (Grants::PAGES, 1),
+        (Grants::ATTRIBUTES, 2),
+        (Grants::NAMES, 4),
+    ] {
+        golden_notification(
+            &Recall {
+                node_id: U64::new(V[0]),
+                recall: U64::new(V[1]),
+                covers: grant.to_wire(),
+                reserved: U32::ZERO,
+            },
+            notifications::RECALL,
+            &bytes![VB[0], VB[1], [byte, 0, 0, 0], [0, 0, 0, 0]],
+        );
+    }
+}
+
+#[test]
+fn a_bit_without_a_grant_grants_nothing() {
+    use voidport_proto::ops::recall::Grants;
+
+    let read = Grants::from_wire(U32::new(0xffff_fffa));
+    assert_eq!(read, Grants::ATTRIBUTES);
+    assert!(read.contains(Grants::ATTRIBUTES));
+    assert!(!read.contains(Grants::ATTRIBUTES | Grants::NAMES));
+    assert!(Grants::from_wire(U32::new(1 << 3)).is_empty());
 }
 
 #[test]

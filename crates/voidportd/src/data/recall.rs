@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use tokio::sync::Notify;
+use voidport_proto::ops::recall::Grants;
 use voidport_session::Window;
 
 use crate::data::subscribe::NotificationQueue;
@@ -18,8 +19,16 @@ pub struct Recalls {
 struct State {
     last: u64,
     route: Option<Arc<NotificationQueue>>,
-    open: BTreeMap<u64, u64>,
+    open: BTreeMap<u64, RecallNotice>,
     grant: Grant,
+}
+
+/// A recall as the guest gets it, again after a later subscription.
+#[derive(Clone, Copy, Debug)]
+pub struct RecallNotice {
+    pub node_id: u64,
+    pub recall: u64,
+    pub covers: Grants,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -57,15 +66,19 @@ impl Recalls {
         Arc::default()
     }
 
-    pub fn send(&self, node_id: u64) -> u64 {
+    pub fn send(&self, node_id: u64, covers: Grants) -> u64 {
         let mut state = self.locked();
         state.last += 1;
-        let recall = state.last;
-        state.open.insert(recall, node_id);
+        let notice = RecallNotice {
+            node_id,
+            recall: state.last,
+            covers,
+        };
+        state.open.insert(notice.recall, notice);
         if let Some(queue) = &state.route {
-            queue.recall(node_id, recall);
+            queue.recall(&notice);
         }
-        recall
+        notice.recall
     }
 
     pub fn close(&self, recall: u64) {
@@ -80,8 +93,8 @@ impl Recalls {
         let mut state = self.locked();
         state.route = queue.cloned();
         if let Some(queue) = queue {
-            for (&recall, &node_id) in &state.open {
-                queue.recall(node_id, recall);
+            for recall in state.open.values() {
+                queue.recall(recall);
             }
         }
         self.delivery.notify_waiters();

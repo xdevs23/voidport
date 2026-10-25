@@ -217,7 +217,10 @@ fn a_host_writer_stops_a_read_ahead_and_waits_for_the_reply_to_the_recall() {
         opened.send(()).expect("the test waits for the open");
         host.write_all_at(fresh, 0).expect("the host writes");
     });
-    let ShareNotification::Recall { node_id, recall } = guest.share_event() else {
+    let ShareNotification::Recall {
+        node_id, recall, ..
+    } = guest.share_event()
+    else {
         panic!("the host writer breaks the lease, which recalls the pages");
     };
     assert_eq!(node_id, file.node);

@@ -594,7 +594,7 @@ fn frames_of_the_wrong_class_or_opcode_are_rejected() {
         values::LOOKUP,
         FLAG_RESPONSE,
         1,
-        &response_body(0, EntryOut::default().as_bytes(), &[]),
+        &response_body(0, LookupResponse::default().as_bytes(), &[]),
     );
     let parsed = Frame::parse(&response, &LIMITS).unwrap();
     assert_eq!(

@@ -68,7 +68,10 @@ fn leased(fixture: &Fixture) -> (WireClient, u64) {
 }
 
 fn recall_of(guest: &mut WireClient, file: u64) -> u64 {
-    let ShareNotification::Recall { node_id, recall } = guest.share_event() else {
+    let ShareNotification::Recall {
+        node_id, recall, ..
+    } = guest.share_event()
+    else {
         panic!("a lease break recalls the pages");
     };
     assert_eq!(node_id, file);
@@ -210,7 +213,9 @@ fn a_recall_without_a_reply_is_sent_again_on_the_next_subscription() {
     let (mut again, mut snapshot) = (None, false);
     while again.is_none() || !snapshot {
         match guest.share_event() {
-            ShareNotification::Recall { node_id, recall } => again = Some((node_id, recall)),
+            ShareNotification::Recall {
+                node_id, recall, ..
+            } => again = Some((node_id, recall)),
             ShareNotification::SnapshotEnd => snapshot = true,
             _ => {}
         }
@@ -752,6 +757,7 @@ fn replied_and_settled(guest: &mut WireClient, requests: &[u64], file: u64) -> V
             let ShareNotification::Recall {
                 node_id,
                 recall: id,
+                ..
             } = decode_notification(&received)
             else {
                 panic!("the lease gained again recalls the pages");

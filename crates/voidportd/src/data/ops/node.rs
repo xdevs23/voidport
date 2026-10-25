@@ -13,6 +13,7 @@ use voidport_proto::ops::node::{
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
     getattr_flags, setattr_valid,
 };
+use voidport_proto::ops::recall::Grants;
 use zerocopy::FromZeros as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -41,6 +42,8 @@ pub fn lookup(context: &Context<'_>, request: Request<'_, LookupRequest>) -> OpR
     let resolved = context.session.lookup(&parent, &name)?;
     context.reply(&LookupResponse {
         entry: entry_of(&resolved),
+        grants: Grants::NONE.to_wire(),
+        reserved: U32::ZERO,
     })
 }
 
@@ -64,7 +67,11 @@ pub fn getattr(context: &Context<'_>, request: Request<'_, GetattrRequest>) -> O
             .owned_by(request.body().handle.get(), node.id)?;
     }
     let attr = session.attr(&node)?;
-    context.reply(&GetattrResponse { attr })
+    context.reply(&GetattrResponse {
+        attr,
+        grants: Grants::NONE.to_wire(),
+        reserved: U32::ZERO,
+    })
 }
 
 /// Every field is applied through the cached descriptor of the node, so a change

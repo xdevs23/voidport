@@ -28,7 +28,7 @@ use voidport_proto::ops::node::{
     ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
     ReadlinkResponse, StatfsRequest, StatfsResponse,
 };
-use voidport_proto::ops::recall::{RenewRequest, RenewResponse};
+use voidport_proto::ops::recall::{Grants, RenewRequest, RenewResponse};
 use voidport_proto::ops::subscribe::{SubscribeRequest, SubscribeResponse};
 use voidport_proto::piece::Closing;
 use zerocopy::IntoBytes;
@@ -1106,8 +1106,12 @@ impl Replying<'_> {
     fn getattr(&mut self, id: u64, request: Request<'_, GetattrRequest>) -> Result<Vec<u8>> {
         let index = self.index(request.head().node_id.get())?;
         self.state.gets.fetch_add(1, Ordering::SeqCst);
-        let attr = attributes(index, self.state);
-        response(id, &GetattrResponse { attr }, &[])
+        let reply = GetattrResponse {
+            attr: attributes(index, self.state),
+            grants: Grants::NONE.to_wire(),
+            reserved: U32::ZERO,
+        };
+        response(id, &reply, &[])
     }
 
     fn named(&self, name: &str) -> Option<u64> {
@@ -1142,8 +1146,12 @@ impl Replying<'_> {
         let Some(index) = self.named(name) else {
             return error_reply(id, Opcode::Lookup, libc::ENOENT);
         };
-        let entry = self.admit(Opcode::Lookup, index);
-        response(id, &LookupResponse { entry }, &[])
+        let reply = LookupResponse {
+            entry: self.admit(Opcode::Lookup, index),
+            grants: Grants::NONE.to_wire(),
+            reserved: U32::ZERO,
+        };
+        response(id, &reply, &[])
     }
 
     pub(super) fn open(&mut self, id: u64, request: Request<'_, OpenRequest>) -> Result<Vec<u8>> {

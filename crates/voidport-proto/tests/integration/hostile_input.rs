@@ -36,8 +36,8 @@ use voidport_proto::ops::node::{
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
 };
 use voidport_proto::ops::recall::{
-    Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse, RenewRequest,
-    RenewResponse,
+    Grants, Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
+    RenewRequest, RenewResponse,
 };
 use voidport_proto::ops::share::{
     SHARE_END_NAMESPACE_REMOVED, SHARE_KIND_DIRECTORY, SHARE_KIND_FILE, SHARE_MODE_RO,
@@ -1062,6 +1062,8 @@ fn response_samples() -> Vec<Sample> {
             "lookup response",
             &LookupResponse {
                 entry: sample_entry(),
+                grants: Grants::NAMES.to_wire(),
+                reserved: U32::ZERO,
             },
             &[],
         ),
@@ -1069,6 +1071,8 @@ fn response_samples() -> Vec<Sample> {
             "getattr response",
             &GetattrResponse {
                 attr: sample_attr(),
+                grants: Grants::ATTRIBUTES.to_wire(),
+                reserved: U32::ZERO,
             },
             &[],
         ),
@@ -1263,6 +1267,8 @@ fn notification_samples() -> Vec<Sample> {
             &Recall {
                 node_id: U64::new(7),
                 recall: U64::new(3),
+                covers: (Grants::PAGES | Grants::ATTRIBUTES).to_wire(),
+                reserved: U32::ZERO,
             },
             &[],
         ),

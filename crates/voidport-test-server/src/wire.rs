@@ -36,8 +36,8 @@ use voidport_proto::ops::node::{
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
 };
 use voidport_proto::ops::recall::{
-    Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse, RenewRequest,
-    RenewResponse,
+    Grants, Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
+    RenewRequest, RenewResponse,
 };
 use voidport_proto::ops::share::{
     SHARE_KIND_DIRECTORY, SHARE_KIND_FILE, SHARE_KIND_UNKNOWN, SHARE_MODE_RO, SHARE_MODE_RW,
@@ -1160,14 +1160,20 @@ impl ShareLine {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShareNotification {
-    SnapshotBegin { entries: u32 },
+    SnapshotBegin {
+        entries: u32,
+    },
     SnapshotPart(Vec<ShareLine>),
     SnapshotEnd,
     Added(ShareLine),
     Changed(ShareLine),
     Removed(String),
     Ended(u32),
-    Recall { node_id: u64, recall: u64 },
+    Recall {
+        node_id: u64,
+        recall: u64,
+        covers: Grants,
+    },
 }
 
 pub fn decode_notification(received: &Received) -> ShareNotification {
@@ -1263,6 +1269,7 @@ pub fn decode_notification(received: &Received) -> ShareNotification {
             ShareNotification::Recall {
                 node_id: recall.body().node_id.get(),
                 recall: recall.body().recall.get(),
+                covers: Grants::from_wire(recall.body().covers),
             }
         }
     }
