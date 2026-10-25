@@ -1310,7 +1310,10 @@ fn serve_link<S: Connection>(session: &Session, mut link: Link<S>, mut flow: Flo
             // Bytes that the module still sends on a connection this peer
             // shut down reset it as well.
             Err(_) if link.ended => break,
-            Err(error) => return Err(error),
+            Err(source) => {
+                let connection = link.connection;
+                return Err(LinkFailure::Read { connection, source }.into());
+            }
         };
         let frame = Frame::parse(&bytes, &LIMITS)?;
         flow = state.behaviour.arrived(state, session.serial, &frame)?;
@@ -1331,7 +1334,14 @@ fn serve_link<S: Connection>(session: &Session, mut link: Link<S>, mut flow: Flo
             // and the unmount, a cut of the session or an outcome or retire
             // request about the connection can end it first.
             Err(_) if link.ended => break,
-            Err(error) => return Err(error),
+            Err(source) => {
+                return Err(LinkFailure::Write {
+                    connection: link.connection,
+                    request: frame.request_id(),
+                    source,
+                }
+                .into());
+            }
         };
     }
     match flow {
@@ -1347,6 +1357,49 @@ fn serve_link<S: Connection>(session: &Session, mut link: Link<S>, mut flow: Flo
         .events
         .update(|events| *events.closed.entry(session.serial).or_default() += 1);
     Ok(())
+}
+
+/// A failure on a connection whose transport has not ended.
+#[derive(Debug)]
+enum LinkFailure {
+    Read {
+        connection: u64,
+        source: Failure,
+    },
+    Write {
+        connection: u64,
+        request: u64,
+        source: Failure,
+    },
+}
+
+impl std::fmt::Display for LinkFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read { connection, source } => {
+                write!(
+                    formatter,
+                    "reading a request on connection {connection}: {source}"
+                )
+            }
+            Self::Write {
+                connection,
+                request,
+                source,
+            } => write!(
+                formatter,
+                "writing the reply to request {request} on connection {connection}: {source}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LinkFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { source, .. } | Self::Write { source, .. } => Some(&**source),
+        }
+    }
 }
 
 fn serve_accepted<S: Connection>(
