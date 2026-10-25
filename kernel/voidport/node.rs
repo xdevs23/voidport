@@ -10,11 +10,13 @@ use voidport_proto::attr::{Attr, Timespec};
 use voidport_session::cache::{self, Attributes, Contents, Presented};
 use voidport_session::metadata;
 
+use crate::ahead::{Change, Streams};
 use crate::cleanup::Cleanup;
 use crate::grants::kept::KeptAttributes;
 use crate::handle::Writers;
 use crate::inode::{Inode, Timestamp};
 use crate::inode_kind::SupportedKind;
+use crate::inodes::{Inodes, Scope};
 use crate::mapping::Tag;
 use crate::mount::Mount;
 use crate::rwsem::{Hold, Locked};
@@ -51,6 +53,8 @@ pub(crate) struct Node {
     flushes: Mutex<RBTree<u64, KBox<Cleanup>>>,
     #[pin]
     writers: Writers,
+    #[pin]
+    streams: Streams,
 }
 
 impl Node {
@@ -66,6 +70,7 @@ impl Node {
             attributes: KeptAttributes::new(),
             flushes <- new_mutex!(RBTree::new(), "voidport::flushes"),
             writers <- Writers::new(),
+            streams <- Streams::new(),
         })
     }
 
@@ -135,6 +140,21 @@ pub(crate) unsafe fn session_and_id(inode: *mut bindings::inode) -> (&'static Se
 pub(crate) unsafe fn writers(inode: *mut bindings::inode) -> &'static Writers {
     // SAFETY: the caller promises initialized private state.
     unsafe { &node_of(inode).writers }
+}
+
+/// # Safety
+///
+/// `inode` must be a live, initialized voidport inode.
+pub(crate) unsafe fn streams(inode: *mut bindings::inode) -> &'static Streams {
+    // SAFETY: the caller promises initialized private state.
+    unsafe { &node_of(inode).streams }
+}
+
+pub(crate) fn end_streams(inodes: &Inodes, scope: Scope) {
+    inodes.each(scope, |inode| {
+        // SAFETY: `each` passes live inodes of the registry.
+        unsafe { streams(inode) }.end(Change::WholeNode)
+    });
 }
 
 /// # Safety
@@ -452,6 +472,9 @@ unsafe fn show_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> R
             Attributes::Ignore => return Ok(false),
             Attributes::Apply => {}
             Attributes::ApplyAndDrop => {
+                // The streams of the file read ahead bytes from before the
+                // change on the server.
+                node.streams.end(Change::WholeNode);
                 // Generic reads, readahead and filemap faults hold the
                 // shared invalidate lock while filling pages. The exclusive
                 // side waits for those fills and excludes new ones.
@@ -535,33 +558,59 @@ pub(crate) unsafe fn refresh(inode: *mut bindings::inode, caller: Caller) -> Res
     Ok(())
 }
 
-/// Counts a write of the mount and records on `inode` that the mount applied
-/// it. Returns the count of the write.
-///
-/// # Safety
-///
-/// `inode` must be a live, initialised voidport inode.
-pub(crate) unsafe fn record_session_write(inode: *mut bindings::inode) -> u64 {
-    // SAFETY: the caller promises a live, initialised inode.
-    let count = unsafe { inode_mount(inode) }.count_write();
-    // SAFETY: as above.
-    unsafe { record_write(inode, count) };
-    count
+/// A write of the mount to an inode. The streams of the inode that the write
+/// affects end when it starts and again when it is dropped, since a read that
+/// started a stream meanwhile may have read the bytes from before the write.
+#[must_use]
+pub(crate) struct SessionWrite {
+    inode: *mut bindings::inode,
+    change: Change,
 }
 
-/// Shows `inode` at `size`, the size the server gave the file, with the page
-/// cache cut there, and records the change as a write of the mount. Returns
-/// the count of that write.
-///
-/// # Safety
-///
-/// `inode` is a live voidport inode, and the caller holds its inode lock and
-/// its invalidate lock exclusively.
-pub(crate) unsafe fn resize(inode: *mut bindings::inode, size: bindings::loff_t) -> u64 {
-    // SAFETY: the promises of the caller hold.
-    unsafe {
-        bindings::truncate_setsize(inode, size);
-        record_session_write(inode)
+impl SessionWrite {
+    /// # Safety
+    ///
+    /// `inode` is a live, initialised voidport inode for as long as the
+    /// value lives.
+    pub(crate) unsafe fn start(inode: *mut bindings::inode, change: Change) -> Self {
+        let write = Self { inode, change };
+        write.end_streams();
+        write
+    }
+
+    fn end_streams(&self) {
+        // SAFETY: `start` requires a live, initialised inode.
+        unsafe { streams(self.inode) }.end(self.change);
+    }
+
+    /// Counts the write and records on the inode that the mount applied it.
+    /// Returns the count of the write.
+    pub(crate) fn applied(self) -> u64 {
+        // SAFETY: `start` requires a live, initialised inode.
+        let count = unsafe { inode_mount(self.inode) }.count_write();
+        // SAFETY: as above.
+        unsafe { record_write(self.inode, count) };
+        count
+    }
+
+    /// Shows the inode at `size`, the size the server gave the file, with the
+    /// page cache cut there, and records the change as [`Self::applied`]
+    /// does.
+    ///
+    /// # Safety
+    ///
+    /// The caller holds the inode lock and the invalidate lock of the inode
+    /// exclusively.
+    pub(crate) unsafe fn resized(self, size: bindings::loff_t) -> u64 {
+        // SAFETY: the promises of the caller and of `start` hold.
+        unsafe { bindings::truncate_setsize(self.inode, size) };
+        self.applied()
+    }
+}
+
+impl Drop for SessionWrite {
+    fn drop(&mut self) {
+        self.end_streams();
     }
 }
 

@@ -14,7 +14,7 @@ use voidport_proto::frame::{Frame, FrameWriter};
 use voidport_proto::message::Request;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::{
-    OutcomeRequest, OutcomeResponse, RetireRequest, RetireResponse, outcome_state,
+    CancelRequest, OutcomeRequest, OutcomeResponse, RetireRequest, RetireResponse, outcome_state,
 };
 use voidport_proto::ops::dir::{
     DirEntryHeader, EntryType, MkdirRequest, MkdirResponse, ReaddirplusRequest, ReaddirplusResponse,
@@ -290,6 +290,7 @@ impl Listed {
 
 pub(super) struct State {
     behaviour: Arc<dyn Behaviour>,
+    subscribes: bool,
     pub(super) gets: AtomicUsize,
     pub(super) version: AtomicUsize,
     read_boundaries: Mutex<Vec<usize>>,
@@ -335,11 +336,22 @@ impl State {
     pub(super) fn with(behaviour: Arc<dyn Behaviour>) -> Self {
         Self {
             behaviour,
+            subscribes: true,
             gets: AtomicUsize::new(0),
             version: AtomicUsize::new(0),
             read_boundaries: Mutex::default(),
             events: Rendezvous::default(),
             sessions: Mutex::default(),
+        }
+    }
+
+    /// The peer refuses the subscription to the recalls, as a server that
+    /// cannot send them does, so the mount sends requests on every connection
+    /// it dials, the first one included.
+    pub(super) fn refusing_subscription(self) -> Self {
+        Self {
+            subscribes: false,
+            ..self
         }
     }
 
@@ -1074,8 +1086,14 @@ impl Replying<'_> {
                 self.forget(id, frame.request()?)?;
                 return Ok(None);
             }
-            Opcode::Subscribe => subscribed(id, frame)?,
+            Opcode::Subscribe if self.state.subscribes => subscribed(id, frame)?,
+            Opcode::Subscribe => error_reply(id, Opcode::Subscribe, libc::EOPNOTSUPP)?,
             Opcode::Renew => renewed(id, frame, WINDOW_NS)?,
+            // This peer writes every reply whole, so a cancel ends nothing.
+            Opcode::Cancel => {
+                frame.request::<CancelRequest>()?;
+                return Ok(None);
+            }
             opcode => return Err(format!("unexpected VFS opcode {opcode:?}").into()),
         }))
     }

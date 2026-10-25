@@ -11,10 +11,11 @@ use crate::cleanup::Closing;
 use crate::handle::{attach, detach, Handle};
 use crate::inode_kind::SupportedKind;
 use crate::inode_ops::{inode_of, lookup};
-use crate::node::{id_of, inode_mount, kind_of, session_and_id};
+use crate::inodes::Scope;
+use crate::node::{end_streams, id_of, inode_mount, kind_of, session_and_id};
 use crate::ops::namespace::rename_flags;
 use crate::ops::Entry;
-use crate::session::Session;
+use crate::session::{CallError, Session};
 use crate::task::NoFsScope;
 use crate::vfs::{dentry_bytes, file_opened, in_lookup, set_created, status};
 use crate::wire::Caller;
@@ -148,7 +149,21 @@ unsafe fn create_open(
     let name = unsafe { dentry_bytes(dentry) };
     let created = dir
         .session
-        .create(dir.caller, dir.node_id, name, flags, mode.into())?;
+        .create(dir.caller, dir.node_id, name, flags, mode.into());
+    if flags & bindings::O_TRUNC != 0 {
+        // A create cuts the file it opens when the file exists, and one whose
+        // outcome is unknown may have cut a file that no reply refers to.
+        let scope = match &created {
+            Ok(created) => Some(Scope::Node(created.entry.node_id.get())),
+            Err(CallError::Unchanged(_)) => None,
+            Err(CallError::Unknown(_)) => Some(Scope::Every),
+        };
+        if let Some(scope) = scope {
+            // SAFETY: the directory is a live inode of this filesystem.
+            end_streams(&unsafe { inode_mount(dir.inode) }.inodes, scope);
+        }
+    }
+    let created = created?;
     // The handle goes back when it drops, also when no file uses it.
     // SAFETY: the open owns the file being opened.
     let handle = unsafe { Handle::of_file(inode_mount(dir.inode), file, flags, created.opened) };
@@ -194,6 +209,7 @@ impl crate::compat::Create for Create {
         let created = dir
             .session
             .create(dir.caller, dir.node_id, name, flags, mode.into())
+            .map_err(Error::from)
             .inspect(|created| {
                 dir.session.release(
                     dir.caller,

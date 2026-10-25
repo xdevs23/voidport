@@ -6,10 +6,9 @@ use core::ops::ControlFlow;
 use kernel::bindings;
 use kernel::prelude::*;
 
-use voidport_proto::piece::Closing;
-
+use crate::ahead::Reader;
 use crate::compat::flush_dcache_folio;
-use crate::connection::{ReadPages, ReadRange};
+use crate::connection::{ReadEnd, ReadPages, ReadRange};
 use crate::folio::{each_page, folio_parts, ReadFolio, Readahead};
 use crate::mount::Mount;
 use crate::node::inode_mount;
@@ -125,12 +124,13 @@ unsafe fn fill(file: *mut bindings::file, folio: &ReadFolio) -> core::result::Re
     };
     // SAFETY: the inode belongs to a live voidport superblock.
     let mount = unsafe { inode_mount(inode) };
-    let session = &mount.session;
     // SAFETY: the inode is live for this call.
     let node_id = unsafe { crate::node::id_of(inode) };
     if !mount.grants.gate().may_fill(node_id) {
         return Err(Unfilled::Delayed(mount, node_id));
     }
+    // SAFETY: as above.
+    let reader = unsafe { Reader::new(inode, caller, handle) };
     let (pos, size) = (folio.position(), folio.length());
     let _scope = NoFsScope::enter();
     // SAFETY: the folio is locked by this caller until its read ends, and
@@ -142,7 +142,7 @@ unsafe fn fill(file: *mut bindings::file, folio: &ReadFolio) -> core::result::Re
             .checked_add(u64::try_from(done).map_err(|_| EOVERFLOW)?)
             .ok_or(EOVERFLOW)?;
         let range = ReadRange::new(pages.clone(), done);
-        let read = match session.read_into(caller, node_id, handle, offset, range) {
+        let read = match reader.read(offset, range) {
             Ok(read) => read,
             Err(error) if error == handed() => return Err(Unfilled::Handed),
             Err(error) => return Err(error.into()),
@@ -219,19 +219,18 @@ impl FolioPages {
         unsafe { folio_parts(self.folio, at, len, visit) }
     }
 
-    /// `closing` is `None` when the connection ended the read. The folio is
-    /// uptodate when every byte of it arrived, or when the file ended inside it
-    /// and the rest is zero-filled.
-    pub(crate) fn complete(self, at: usize, closing: Option<Closing>) {
-        let whole = match closing {
-            Some(closing) if closing.status == 0 && closing.exhausted => {
+    /// The folio is uptodate when every byte of it arrived, or when the file
+    /// ended inside it and the rest is zero-filled.
+    pub(crate) fn complete(self, at: usize, end: ReadEnd) {
+        let whole = match end {
+            ReadEnd::EndOfFile => {
                 // SAFETY: the folio is locked, handed to this reader, and the
                 // range past the end of the file lies within it.
                 unsafe { zero_folio(self.folio, at, self.size - at) };
                 true
             }
-            Some(closing) => closing.status == 0 && at == self.size,
-            None => false,
+            ReadEnd::Full | ReadEnd::Stopped => at == self.size,
+            ReadEnd::Refused(_) | ReadEnd::Lost => false,
         };
         if whole {
             // SAFETY: the folio's pages were written on architectures whose

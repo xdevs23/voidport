@@ -6,6 +6,7 @@ use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, ArcBorrow, CondVar, CondVarTimeoutResult, Mutex};
 use voidport_proto::message::ResponseOutcome;
 use voidport_proto::opcode::NotificationOpcode;
+use voidport_proto::ops::file::ReadRequest;
 use voidport_session::backoff::Backoff;
 use voidport_session::cleanup::Disposition;
 use voidport_session::reconnect::{Lost, Machine, Phase, Serve, Woke};
@@ -13,12 +14,13 @@ use voidport_session::replay::{self, Decision};
 use voidport_session::settling::{conclude, settled, Concluded};
 use voidport_session::time::{deadline_verdict, DeadlineVerdict};
 
+use crate::aops::Read;
 use crate::cleanup::{Cleanup, EndedSession, Records, Retiring};
 use crate::clock::{now, timeout_of, wait_until};
+use crate::connection::ahead::AheadStream;
 use crate::connection::{
     reply_area, sent_of, Claim, ClosedConnection, Connection, ConnectionIdentity, Death, Interrupt,
-    Landing, Notification, Outbound, Owed, PageData, Pieces, ReadPages, Received, Reply, Transmit,
-    Wait,
+    Landing, Notification, Outbound, Owed, PageData, Pieces, Received, Reply, Transmit, Wait,
 };
 use crate::diag::{info_limited, warn_limited};
 use crate::handle::Handle;
@@ -310,17 +312,31 @@ fn cut<Q>(
 
 /// Which signals end the wait for the reply to a request sent whole. A
 /// request that must not be sent twice waits through every signal but a fatal
-/// one, since its caller could not tell whether it took effect. So does a
-/// request whose reply streams into the buffer of a direct read: the reader
-/// writes that buffer until the reply ends, and a program must not see it
-/// change after the read returned.
+/// one, since its caller could not tell whether it took effect. A read waits
+/// as [`crate::connection::ReadPages::interrupt`] sets.
 fn interrupt_of(replay: replay::Replay, pieces: &Pieces) -> Interrupt {
-    if matches!(pieces, Pieces::Read(range) if matches!(range.pages(), ReadPages::Buffer(_))) {
-        return Interrupt::Fatal;
+    match (replay, pieces) {
+        (replay::Replay::Once, _) => Interrupt::Fatal,
+        (_, Pieces::Read(range)) => range.pages().interrupt(),
+        (replay::Replay::Idempotent | replay::Replay::Moot, _) => Interrupt::Any,
     }
-    match replay {
-        replay::Replay::Once => Interrupt::Fatal,
-        replay::Replay::Idempotent | replay::Replay::Moot => Interrupt::Any,
+}
+
+/// Why a call failed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CallError {
+    /// The request changed nothing: the server refused it, or it was not
+    /// sent.
+    Unchanged(Error),
+    /// The server may have carried the request out.
+    Unknown(Error),
+}
+
+impl From<CallError> for Error {
+    fn from(error: CallError) -> Self {
+        match error {
+            CallError::Unchanged(error) | CallError::Unknown(error) => error,
+        }
     }
 }
 
@@ -645,7 +661,15 @@ impl Session {
                 continue;
             };
             let lost = match self.attempt(lent.connection(), request) {
-                Attempt::Answered(owned, body) => return Ok(Some((owned, body))),
+                Attempt::Answered(owned, body) => {
+                    // The thread of the connection reads the rest of a reply
+                    // that went on past its read, and gives the connection
+                    // back once the reply ended.
+                    if owned.landing.has_stream() {
+                        lent.leave_to_thread();
+                    }
+                    return Ok(Some((owned, body)));
+                }
                 Attempt::Dead => continue,
                 Attempt::Failed(error) => return Err(error),
                 Attempt::Left(error) => {
@@ -779,13 +803,9 @@ impl Session {
                 };
                 Attempt::Answered(owned, attempt.body)
             }
-            Wait::Interrupted => {
+            Wait::Interrupted(error) => {
                 stats::record(stats::Event::Interrupted);
-                Attempt::Left(ERESTARTSYS)
-            }
-            Wait::Handed => {
-                stats::record(stats::Event::Interrupted);
-                Attempt::Left(handed())
+                Attempt::Left(error)
             }
             Wait::Lost { landing, orphan } => Attempt::Lost(Unanswered {
                 decision: attempt.claim.ticket.decide(sent_of(transmit)),
@@ -807,9 +827,21 @@ impl Session {
         &self,
         request: Request<'_, Q>,
     ) -> Result<(Q::Output, Arc<Connection>)> {
+        self.call_telling(request).map_err(Error::from)
+    }
+
+    /// As [`Self::call_from`], telling a request that changed nothing apart
+    /// from one whose outcome is unknown.
+    pub(crate) fn call_telling<Q: Operation>(
+        &self,
+        request: Request<'_, Q>,
+    ) -> core::result::Result<(Q::Output, Arc<Connection>), CallError> {
         let _scope = crate::task::NoFsScope::enter();
-        let (mut owned, body) = self.exchange(&request)?.ok_or(EIO)?;
-        let result = self.interpret(&owned, &body);
+        let (mut owned, body) = self
+            .exchange(&request)
+            .map_err(CallError::Unknown)?
+            .ok_or(CallError::Unknown(EIO))?;
+        let result = self.outcome(&owned, &body);
         let source = owned.source.clone();
         if let Some(mut cleanup) = owned.orphan.take() {
             let disposition = if result.is_ok() {
@@ -823,23 +855,44 @@ impl Session {
         result.map(|output| (output, source))
     }
 
+    /// As [`Self::call`], for a read that asks for read-ahead: with the stream
+    /// of the rest of the reply, when the reply went on past the read. A read
+    /// does not need a reference, so its reply has nothing to clean up.
+    pub(crate) fn call_ahead(
+        &self,
+        request: Request<'_, ReadRequest>,
+    ) -> Result<(Read, Option<AheadStream>)> {
+        let _scope = crate::task::NoFsScope::enter();
+        let (mut owned, body) = self.exchange(&request)?.ok_or(EIO)?;
+        let read = self.interpret(&owned, &body)?;
+        Ok((read, owned.landing.take_stream()))
+    }
+
     pub(crate) fn interpret<Q: Operation>(&self, owned: &Owned, body: &Q) -> Result<Q::Output> {
-        let frame = match voidport_proto::frame::Frame::parse(owned.bytes(), &LIMITS) {
-            Ok(frame) => frame,
-            Err(_) => return Err(self.poison_source(owned)),
-        };
-        let read = match frame.response::<Q::Response>() {
-            Ok(ResponseOutcome::Success(response)) => {
-                body.extract(response.body(), response.payload(), &owned.landing)
-            }
-            Ok(ResponseOutcome::Error(status)) => body.refused(status),
-            Err(_) => return Err(self.poison_source(owned)),
+        self.outcome(owned, body).map_err(Error::from)
+    }
+
+    /// Only the server's refusal of the request is [`CallError::Unchanged`].
+    fn outcome<Q: Operation>(
+        &self,
+        owned: &Owned,
+        body: &Q,
+    ) -> core::result::Result<Q::Output, CallError> {
+        let frame = voidport_proto::frame::Frame::parse(owned.bytes(), &LIMITS)
+            .map_err(|_| CallError::Unknown(self.poison_source(owned)))?;
+        let (read, failed): (_, fn(Error) -> CallError) = match frame.response::<Q::Response>() {
+            Ok(ResponseOutcome::Success(response)) => (
+                body.extract(response.body(), response.payload(), &owned.landing),
+                CallError::Unknown,
+            ),
+            Ok(ResponseOutcome::Error(status)) => (body.refused(status), CallError::Unchanged),
+            Err(_) => return Err(CallError::Unknown(self.poison_source(owned))),
         };
         read.map_err(|error| match error {
-            ExtractError::Local(error) => error,
+            ExtractError::Local(error) => failed(error),
             ExtractError::Protocol(error) => {
                 owned.source.poison(error);
-                EIO
+                CallError::Unknown(EIO)
             }
         })
     }
@@ -1060,5 +1113,9 @@ impl Joiner for Session {
 
     fn serve(this: Arc<Self>, pool: Arc<Pool>, member: Member) {
         serve(this, pool, member);
+    }
+
+    fn end_streams(&self) {
+        self.lease.end_streams();
     }
 }

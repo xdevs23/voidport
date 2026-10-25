@@ -67,9 +67,11 @@ pub(crate) enum Fault {
     Link(&'static str),
 }
 
+pub(crate) mod ahead;
 mod chain;
 mod stream;
 
+use ahead::{AheadStream, StreamHandoff};
 use chain::ChannelLink;
 use stream::StreamLink;
 
@@ -149,6 +151,9 @@ struct State {
     /// The request whose caller left while it settled the loss of the
     /// connection. The caller gives the connection back, unlike for `owed`.
     left: Option<Owed>,
+    /// The stream that the thread of the connection feeds, which hands the
+    /// connection back once the reply of the stream ended.
+    stream: Option<Arc<StreamHandoff>>,
 }
 
 impl State {
@@ -176,6 +181,9 @@ pub(crate) struct ReadRange {
     pages: ReadPages,
     start: usize,
     at: usize,
+    /// Where the rest of the reply to a read that asks for read-ahead waits
+    /// once the range is full.
+    handoff: Option<Arc<StreamHandoff>>,
 }
 
 #[derive(Clone)]
@@ -190,7 +198,19 @@ impl ReadRange {
             pages,
             start,
             at: start,
+            handoff: None,
         }
+    }
+
+    pub(crate) fn reading_ahead(self, handoff: Arc<StreamHandoff>) -> Self {
+        Self {
+            handoff: Some(handoff),
+            ..self
+        }
+    }
+
+    pub(crate) fn reads_ahead(&self) -> bool {
+        self.handoff.is_some()
     }
 
     pub(crate) fn pages(&self) -> &ReadPages {
@@ -241,9 +261,76 @@ impl ReadRange {
 
     /// Ends the read of a folio that the caller of the read handed over,
     /// when the range is in one, as [`FolioPages::complete`] describes.
-    fn end_folio_read(self, closing: Option<Closing>) {
+    fn end_folio_read(self, filled: Filled) {
         if let ReadPages::Folio(folio) = self.pages {
-            folio.complete(self.at, closing);
+            folio.complete(self.at, filled.of_read(self.filled()));
+        }
+    }
+}
+
+impl ReadPages {
+    /// Which signals end a wait for the bytes of the read. The reply to a
+    /// direct read is written into its buffer until it ends, and a program
+    /// must not see the buffer change after the read returned.
+    pub(crate) fn interrupt(&self) -> Interrupt {
+        match self {
+            Self::Folio(_) => Interrupt::Any,
+            Self::Buffer(_) => Interrupt::Fatal,
+        }
+    }
+
+    /// The error of a read that a signal ended while its bytes arrived: the
+    /// reader ends the read of a folio.
+    pub(crate) fn left(&self) -> Error {
+        match self {
+            Self::Folio(_) => crate::session::handed(),
+            Self::Buffer(_) => ERESTARTSYS,
+        }
+    }
+}
+
+/// How the reply to a read ended.
+#[derive(Clone, Copy)]
+pub(crate) enum End {
+    Closed(Closing),
+    /// The reply ended without its closing piece.
+    Lost,
+}
+
+/// How far the reply to a read filled its range.
+#[derive(Clone, Copy)]
+pub(crate) enum Filled {
+    /// The range is full, and the reply goes on past it.
+    Full,
+    Ended(End),
+}
+
+/// What the bytes that arrived for a read are.
+#[derive(Clone, Copy)]
+pub(crate) enum ReadEnd {
+    /// They fill the range, and the reply goes on past it.
+    Full,
+    /// The file ends after them.
+    EndOfFile,
+    /// The file may go on after them: the reply stopped at the end of the
+    /// range, short of it, or with an errno after some bytes.
+    Stopped,
+    /// The server refused the read with the errno before any byte.
+    Refused(i32),
+    Lost,
+}
+
+impl Filled {
+    /// What the `filled` bytes that arrived for a read are.
+    pub(crate) fn of_read(self, filled: usize) -> ReadEnd {
+        match self {
+            Self::Full => ReadEnd::Full,
+            Self::Ended(End::Lost) => ReadEnd::Lost,
+            Self::Ended(End::Closed(closing)) => match closing.status {
+                0 if closing.exhausted => ReadEnd::EndOfFile,
+                status if status != 0 && filled == 0 => ReadEnd::Refused(status),
+                _ => ReadEnd::Stopped,
+            },
         }
     }
 }
@@ -252,14 +339,24 @@ impl ReadRange {
 /// buffer of the size the request asked for. `Drained` drops the pieces of a
 /// read whose caller left before its reply arrived, as they are read, and
 /// `room` is what remains of the request, which every piece is still checked
-/// against. `Bytes` receives the reply the server stored for a request that an
-/// outcome request asks about.
+/// against; the reply to a read that asked for read-ahead waits at `handoff`
+/// instead, for the stream to end it. `Bytes` is the reply that the server
+/// stored for a request an outcome request asks about.
 pub(crate) enum Pieces {
     None,
     Read(ReadRange),
-    Entries { buffer: KVVec<u8>, len: usize },
-    Drained { room: u64 },
-    Bytes { buffer: KVVec<u8>, len: usize },
+    Entries {
+        buffer: KVVec<u8>,
+        len: usize,
+    },
+    Drained {
+        room: u64,
+        handoff: Option<Arc<StreamHandoff>>,
+    },
+    Bytes {
+        buffer: KVVec<u8>,
+        len: usize,
+    },
 }
 
 /// How many bytes a link sets aside for the reply to a request whose reply
@@ -279,12 +376,26 @@ pub(crate) fn reply_area(capacity: usize, pieces: &Pieces) -> usize {
 }
 
 impl Pieces {
-    /// What remains of a read's request, for pieces a departed caller's
-    /// reply drops instead of keeping; `None` for any other destination.
-    fn read_room(&self) -> Option<u64> {
+    /// The pieces that drop what remains of a read's request, for a
+    /// departed caller's reply; `None` for any other destination.
+    fn drained(&self) -> Option<Self> {
         match self {
-            Self::Read(range) => Some(range.remaining()),
-            Self::Bytes { buffer, len } => Some((buffer.len() - *len) as u64),
+            Self::Read(range) => Some(Self::Drained {
+                room: range.remaining(),
+                handoff: range.handoff.clone(),
+            }),
+            Self::Bytes { buffer, len } => Some(Self::Drained {
+                room: (buffer.len() - *len) as u64,
+                handoff: None,
+            }),
+            _ => None,
+        }
+    }
+
+    fn handoff(&self) -> Option<&Arc<StreamHandoff>> {
+        match self {
+            Self::Read(range) => range.handoff.as_ref(),
+            Self::Drained { handoff, .. } => handoff.as_ref(),
             _ => None,
         }
     }
@@ -301,8 +412,21 @@ pub(crate) struct Landing {
     pub(crate) frame: KVVec<u8>,
     pub(crate) len: usize,
     pub(crate) pieces: Pieces,
-    /// The closing piece, for a reply pieces followed.
-    pub(crate) closing: Option<Closing>,
+    tail: Tail,
+}
+
+/// What followed the pieces of a reply.
+enum Tail {
+    /// The closing piece has not arrived, or the reply does not have pieces.
+    Unclosed,
+    Closed(Closing),
+    /// The range of a read that asked for read-ahead filled before the
+    /// closing piece, and the rest of the reply is `stream`. `rest` is what
+    /// is left of the piece read last.
+    Streaming {
+        stream: AheadStream,
+        rest: u32,
+    },
 }
 
 impl Landing {
@@ -311,8 +435,46 @@ impl Landing {
             frame: KVVec::from_elem(0u8, capacity, GFP_KERNEL)?,
             len: 0,
             pieces,
-            closing: None,
+            tail: Tail::Unclosed,
         })
+    }
+
+    pub(crate) fn closing(&self) -> Option<Closing> {
+        match self.tail {
+            Tail::Closed(closing) => Some(closing),
+            Tail::Unclosed | Tail::Streaming { .. } => None,
+        }
+    }
+
+    pub(crate) fn filled(&self) -> Filled {
+        match self.tail {
+            Tail::Unclosed => Filled::Ended(End::Lost),
+            Tail::Closed(closing) => Filled::Ended(End::Closed(closing)),
+            Tail::Streaming { .. } => Filled::Full,
+        }
+    }
+
+    pub(crate) fn has_stream(&self) -> bool {
+        matches!(self.tail, Tail::Streaming { .. })
+    }
+
+    /// Where the stream of the rest of the reply is fed, and what is left of
+    /// the piece read last.
+    fn stream_rest(&self) -> Option<(Arc<StreamHandoff>, u32)> {
+        match &self.tail {
+            Tail::Streaming { stream, rest } => Some((stream.handoff().clone(), *rest)),
+            Tail::Unclosed | Tail::Closed(_) => None,
+        }
+    }
+
+    pub(crate) fn take_stream(&mut self) -> Option<AheadStream> {
+        match core::mem::replace(&mut self.tail, Tail::Unclosed) {
+            Tail::Streaming { stream, .. } => Some(stream),
+            tail => {
+                self.tail = tail;
+                None
+            }
+        }
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -339,9 +501,12 @@ impl Landing {
     /// into this landing, over whatever an attempt cut short left in it.
     pub(crate) fn read_kept(&mut self, kept: &[u8], request_id: u64) -> Result {
         self.len = 0;
-        self.closing = None;
-        if let Pieces::Entries { len, .. } | Pieces::Bytes { len, .. } = &mut self.pieces {
-            *len = 0;
+        self.tail = Tail::Unclosed;
+        match &mut self.pieces {
+            Pieces::Entries { len, .. } | Pieces::Bytes { len, .. } => *len = 0,
+            // The stored reply is the read alone.
+            Pieces::Read(range) => range.handoff = None,
+            Pieces::None | Pieces::Drained { .. } => {}
         }
         let source = Kept::new(kept);
         let mut header = [0u8; FRAME_HEADER_LEN];
@@ -360,8 +525,9 @@ impl Landing {
     }
 
     fn complete_folio(self) {
+        let filled = self.filled();
         if let Pieces::Read(range) = self.pieces {
-            range.end_folio_read(self.closing);
+            range.end_folio_read(filled);
         }
     }
 }
@@ -484,9 +650,9 @@ enum ReplyState {
     },
     Filling {
         abandoned: bool,
-        /// Whether the landing carries the caller's folio, which a caller
-        /// that leaves now hands to the reader.
-        folio: bool,
+        /// The error of a caller that leaves now: [`ReadPages::left`] for a
+        /// read.
+        left: Error,
         orphan: Option<KBox<Cleanup>>,
     },
     /// The reply arrived; the caller has not taken it yet.
@@ -594,12 +760,12 @@ pub(crate) enum Wait {
         landing: Landing,
         orphan: Option<KBox<Cleanup>>,
     },
-    /// A signal ended the wait; the reply, if it comes, is the reader's to
-    /// consume and the cleanup worker's to clean up after.
-    Interrupted,
-    /// A signal ended the wait while the reply was streaming into the
-    /// caller's folio: the reader ends the folio's read when the reply closes.
-    Handed,
+    /// A signal ended the wait, and the caller returns the error. The reply,
+    /// if it comes, is the reader's to consume and the cleanup worker's to
+    /// clean up after. Once the reply streams into the folio of the caller,
+    /// the error is [`crate::session::handed`]: the reader ends the read of
+    /// the folio when the reply closes.
+    Interrupted(Error),
 }
 
 impl Reply {
@@ -655,7 +821,7 @@ impl Reply {
                 }
                 ReplyState::Waiting { .. } | ReplyState::Filling { .. } => {}
                 ReplyState::Abandoned { .. } | ReplyState::Unsettled { .. } | ReplyState::Done => {
-                    return Wait::Interrupted
+                    return Wait::Interrupted(ERESTARTSYS)
                 }
             }
             drop(state);
@@ -672,23 +838,19 @@ impl Reply {
                     } => {
                         // A folio the reader never touched stays the caller's
                         // to end; the pieces that come for it are dropped.
-                        if let Some(room) = landing.pieces.read_room() {
-                            landing.pieces = Pieces::Drained { room };
+                        if let Some(drained) = landing.pieces.drained() {
+                            landing.pieces = drained;
                         }
                         *state = ReplyState::Abandoned { landing, orphan };
-                        return Wait::Interrupted;
+                        return Wait::Interrupted(ERESTARTSYS);
                     }
-                    ReplyState::Filling { folio, orphan, .. } => {
+                    ReplyState::Filling { left, orphan, .. } => {
                         *state = ReplyState::Filling {
                             abandoned: true,
-                            folio,
+                            left,
                             orphan,
                         };
-                        return if folio {
-                            Wait::Handed
-                        } else {
-                            Wait::Interrupted
-                        };
+                        return Wait::Interrupted(left);
                     }
                     arrived => *state = arrived,
                 }
@@ -779,10 +941,10 @@ impl Reply {
             ReplyState::Waiting { landing, orphan } => {
                 *state = ReplyState::Filling {
                     abandoned: false,
-                    folio: matches!(
-                        &landing.pieces,
-                        Pieces::Read(range) if matches!(range.pages(), ReadPages::Folio(_))
-                    ),
+                    left: match &landing.pieces {
+                        Pieces::Read(range) => range.pages().left(),
+                        _ => ERESTARTSYS,
+                    },
                     orphan,
                 };
                 Some(landing)
@@ -790,7 +952,7 @@ impl Reply {
             ReplyState::Abandoned { landing, orphan } => {
                 *state = ReplyState::Filling {
                     abandoned: true,
-                    folio: false,
+                    left: ERESTARTSYS,
                     orphan,
                 };
                 Some(landing)
@@ -882,7 +1044,7 @@ impl Reply {
                 },
             ) => {
                 if let Pieces::Read(range) = core::mem::replace(&mut landing.pieces, Pieces::None) {
-                    range.end_folio_read(None);
+                    range.end_folio_read(Filled::Ended(End::Lost));
                 }
                 ReplyState::Abandoned { landing, orphan }
             }
@@ -1172,6 +1334,7 @@ impl Connection {
                     forgets: KVVec::new(),
                     owed: None,
                     left: None,
+                    stream: None,
                 }, "voidport::connection"),
                 live: Counted::new(Gauge::Connections),
             }),
@@ -1233,6 +1396,22 @@ impl Connection {
     /// connection.
     pub(crate) fn take_left(&self) -> Option<Owed> {
         self.state.lock().left.take()
+    }
+
+    /// A request id for a request that does not get a reply and does not use
+    /// a slot.
+    fn take_request_id(&self) -> core::result::Result<u64, Death> {
+        let mut state = self.state.lock();
+        if let Some(death) = state.death {
+            return Err(death);
+        }
+        let Ok(request_id) = state.requests.take_request_id() else {
+            drop(state);
+            let death = Death::Local("inconsistent request table");
+            self.bury(death);
+            return Err(death);
+        };
+        Ok(request_id)
     }
 
     /// Claims storage without waiting for another request to finish.
@@ -1453,11 +1632,15 @@ impl Connection {
 
     /// Records the death and fails every waiter. The request no caller waits
     /// for is left to the thread of the connection to settle. Only the
-    /// [`Link::end`] of the link calls it, once.
-    fn record(&self, death: Death) {
+    /// [`Link::end`] of the link calls it, once. Returns whether the thread
+    /// of the connection feeds a stream.
+    fn record(&self, death: Death) -> bool {
         let mut state = self.state.lock();
         debug_assert!(state.death.is_none());
         state.death = Some(death);
+        if let Some(handoff) = &state.stream {
+            handoff.bury(death);
+        }
         let mut owed = None;
         state.requests.bury_with(|request_id, opcode, armed| {
             let Some(armed) = armed else {
@@ -1475,6 +1658,7 @@ impl Connection {
             }
         });
         state.owed = owed;
+        state.stream.is_some()
     }
 
     /// Every `Err` ends the connection: the reader buries it with the death
@@ -1601,9 +1785,68 @@ fn fill(
         }
     };
     if let Follows::Pieces(kind) = follows {
-        landing.closing = Some(stream_pieces(source, kind, &mut landing.pieces, arrival)?);
+        let handoff = landing.pieces.handoff().cloned();
+        landing.tail = match (&mut landing.pieces, kind, arrival, handoff) {
+            (pieces, PieceKind::Data, Arrival::Inline, Some(handoff)) => {
+                ahead::read_up_to_stream(source, pieces, handoff)?
+            }
+            (Pieces::Read(range), PieceKind::Data, Arrival::Inline, None) => {
+                match fill_range(source, range, &mut 0, PastRange::Refused)? {
+                    Some(closing) => Tail::Closed(closing),
+                    None => return Err(Death::Local("a read stopped short of its reply")),
+                }
+            }
+            (pieces, kind, arrival, _) => {
+                Tail::Closed(stream_pieces(source, kind, pieces, arrival)?)
+            }
+        };
     }
     Ok(())
+}
+
+/// Whether a piece of a read reply may go on past the range of the read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PastRange {
+    Refused,
+    /// The rest of the reply waits on the connection once the range is full.
+    Waits,
+}
+
+/// Reads the pieces of the reply to a read into `range` until the closing
+/// piece, which it returns, or with [`PastRange::Waits`] until the range is
+/// full. `rest` is what is left of the piece read last, which is read first.
+fn fill_range(
+    source: &impl Source,
+    range: &mut ReadRange,
+    rest: &mut u32,
+    past: PastRange,
+) -> core::result::Result<Option<Closing>, Death> {
+    loop {
+        if *rest == 0 {
+            if past == PastRange::Waits && range.remaining() == 0 {
+                return Ok(None);
+            }
+            match read_piece(source).map_err(death_of)? {
+                Piece::Closing(closing) => return Ok(Some(closing)),
+                Piece::Of(len) if past == PastRange::Refused => {
+                    piece::check(len, range.remaining())
+                        .map_err(|fault| Death::Protocol(Fault::Framing(fault)))?;
+                    *rest = len;
+                }
+                Piece::Of(len) => *rest = len,
+            }
+            continue;
+        }
+        if range.remaining() == 0 {
+            // Only a piece that may go on past the range is longer than it.
+            return Ok(None);
+        }
+        let step = u32::try_from(range.remaining()).map_or(*rest, |left| left.min(*rest));
+        range
+            .receive(source, step as usize)
+            .map_err(Death::Transport)?;
+        *rest -= step;
+    }
 }
 
 /// Reads the pieces of a streamed reply from `source` into `pieces`, up to and
@@ -1623,22 +1866,15 @@ fn stream_pieces(
             Piece::Of(len) => len,
         };
         let framing = |fault| Death::Protocol(Fault::Framing(fault));
-        match (&mut *pieces, kind) {
-            (Pieces::Read(range), PieceKind::Data) => match arrival {
-                Arrival::Inline => {
-                    piece::check(len, range.remaining()).map_err(framing)?;
-                    range
-                        .receive(source, len as usize)
-                        .map_err(Death::Transport)?;
-                }
-                Arrival::InPlace { room, placed } => {
-                    let left = range.remaining().min((*room - *placed) as u64);
-                    piece::check(len, left).map_err(framing)?;
-                    range.advance(len as usize);
-                    *placed += len as usize;
-                }
-            },
-            (Pieces::Entries { buffer, len: have }, PieceKind::DirEntries) => {
+        match (&mut *pieces, kind, &mut *arrival) {
+            // The pieces of a read that arrive inline are read by `fill_range`.
+            (Pieces::Read(range), PieceKind::Data, Arrival::InPlace { room, placed }) => {
+                let left = range.remaining().min((*room - *placed) as u64);
+                piece::check(len, left).map_err(framing)?;
+                range.advance(len as usize);
+                *placed += len as usize;
+            }
+            (Pieces::Entries { buffer, len: have }, PieceKind::DirEntries, _) => {
                 let room = (buffer.len() - *have) as u64;
                 piece::check(len, room.min(bound)).map_err(framing)?;
                 let end = *have + len as usize;
@@ -1650,7 +1886,7 @@ fn stream_pieces(
                     .map_err(framing)?;
                 *have = end;
             }
-            (Pieces::Bytes { buffer, len: have }, PieceKind::Data) => {
+            (Pieces::Bytes { buffer, len: have }, PieceKind::Data, _) => {
                 piece::check(len, (buffer.len() - *have) as u64).map_err(framing)?;
                 let end = *have + len as usize;
                 source
@@ -1658,7 +1894,7 @@ fn stream_pieces(
                     .map_err(Death::Transport)?;
                 *have = end;
             }
-            (Pieces::Drained { room }, PieceKind::Data) => {
+            (Pieces::Drained { room, .. }, PieceKind::Data, arrival) => {
                 match arrival {
                     Arrival::Inline => {
                         piece::check(len, *room).map_err(framing)?;

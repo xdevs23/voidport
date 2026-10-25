@@ -34,7 +34,7 @@ impl Operation for OutcomeRequest {
     ) -> core::result::Result<OutcomeAnswer, ExtractError> {
         Ok(OutcomeAnswer::of_state(
             response.state.get(),
-            landing.closing,
+            landing.closing(),
             stale(),
         )?)
     }
@@ -65,15 +65,16 @@ impl Operation for RetireRequest {
 
 impl Session {
     /// Reports the loss of `lost`, the connection of the calling thread, and
-    /// finishes what the loss left while the session lives: the forgets
-    /// written on the connection since the last reply on it, the request on
-    /// it that no caller waits for, a request whose caller left while the
-    /// caller settled the loss, and then the retire request of the
-    /// connection. A loss that ends the session is reported to the mount with
-    /// `death`.
+    /// finishes what the loss left while the session lives. First come the
+    /// forgets written on the connection since the last reply on it. Then
+    /// come the request on it that no caller waits for or the stream on it,
+    /// and a request whose caller left while the caller settled the loss.
+    /// The retire request of the connection comes last. A loss that ends the
+    /// session is reported to the mount with `death`.
     pub(crate) fn settle_loss(&self, pool: &Arc<Pool>, lost: &Member, death: Death) {
         let forgets = lost.connection.take_forgets();
         let owed = lost.connection.take_owed();
+        let streamed = lost.connection.take_stream();
         match pool.lost(lost, forgets.len()) {
             Loss::Left { .. } | Loss::SubscriptionEnded { .. } => {}
             Loss::Handled | Loss::SessionEnds => {
@@ -100,6 +101,11 @@ impl Session {
         // The request that no caller waits for is this thread's to give back.
         if let Some(owed) = owed {
             self.settle_owed(pool, &lost.connection, owed);
+            pool.give_back(lost);
+        }
+        // So is the connection of a stream, whose reads go out again as
+        // requests of their own.
+        if streamed {
             pool.give_back(lost);
         }
         let retire = pool.retire_of(lost);

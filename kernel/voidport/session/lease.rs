@@ -17,7 +17,7 @@ use voidport_session::time::{DeadlineVerdict, Instant};
 use voidport_session::window::Granted;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
-use super::Session;
+use super::{Attempt, Session};
 use crate::clock::{boottime_now, wait_until};
 use crate::connection::{ConnectionIdentity, Notification};
 use crate::diag::warn_limited;
@@ -37,6 +37,8 @@ pub(crate) trait LeaseHolder: Send + Sync {
     /// Starts the work for `recall`, which replies with [`Session::recalled`]
     /// once what the recall covers is dropped.
     fn recalled(&self, session: &Session, recall: Recall) -> Result;
+
+    fn end_streams(&self);
 }
 
 /// The next renewal of the window.
@@ -120,6 +122,12 @@ impl Lease {
         }
     }
 
+    pub(super) fn end_streams(&self) {
+        if let Some(holder) = self.holder() {
+            holder.end_streams();
+        }
+    }
+
     /// Ends the leases, so that the holder drops with the mount.
     pub(super) fn close(&self) {
         let holder = self.state.lock().holder.take();
@@ -167,22 +175,46 @@ impl Session {
         }
     }
 
+    /// Subscribes on a connection that the pool does not lend to requests, so
+    /// that a reply to a request never waits in front of a recall.
     fn subscribe(&self) -> Result<Subscription> {
         let body = SubscribeRequest {
             reserved: U32::ZERO,
         };
-        let (subscription, connection) =
-            self.call_from(Request::new(Caller::default(), 0, body))?;
-        if subscription == Subscription::Made {
-            // The thread of a connection records the death of the connection
-            // before it runs the ends of the connection, so a subscription
-            // made on a connection that ended is not recorded.
-            let mut state = self.lease.state.lock();
-            if connection.death().is_none() {
-                state.subscription = Some(connection.identity());
+        let request = Request::new(Caller::default(), 0, body);
+        loop {
+            let pool = self.connected()?;
+            let Some(member) = pool.subscription(self)? else {
+                self.replaced(&pool)?;
+                continue;
+            };
+            let (owned, body) = match self.attempt(&member.connection, &request) {
+                Attempt::Answered(owned, body) => (owned, body),
+                // The loss of the connection ends its subscription.
+                Attempt::Dead | Attempt::Lost(_) => continue,
+                Attempt::Failed(error) => {
+                    pool.unsubscribed(&member);
+                    return Err(error);
+                }
+                // The reply arrives on the connection, which stays the one of
+                // the subscription.
+                Attempt::Left(error) => return Err(error),
+            };
+            let subscription = self.interpret(&owned, &body);
+            if let Ok(Subscription::Made) = subscription {
+                // The thread of a connection records the death of the
+                // connection before it runs the ends of the connection, so a
+                // subscription made on a connection that ended is not
+                // recorded.
+                let mut state = self.lease.state.lock();
+                if member.connection.death().is_none() {
+                    state.subscription = Some(member.connection.identity());
+                }
+            } else {
+                pool.unsubscribed(&member);
             }
+            return subscription;
         }
-        Ok(subscription)
     }
 
     fn renew(&self) -> Result<Granted> {

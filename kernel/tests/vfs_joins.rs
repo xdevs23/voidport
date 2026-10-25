@@ -142,7 +142,7 @@ pub(crate) fn run(case: Case) -> Result {
         refuses: matches!(case, Case::Refused),
         ..Joining::default()
     });
-    let state = Arc::new(State::with(joining.clone()));
+    let state = Arc::new(State::with(joining.clone()).refusing_subscription());
     let peer = match case {
         Case::Silent | Case::Teardown => mount_peer(&state, "")?,
         Case::Refused => {

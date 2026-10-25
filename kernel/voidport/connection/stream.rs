@@ -3,15 +3,20 @@
 use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::frame::{FrameHeader, FrameKind, FRAME_HEADER_LEN};
+use voidport_proto::ops::connection::CancelRequest;
 use voidport_session::table::Ticket;
+use zerocopy::byteorder::little_endian::U64;
 
+use super::ahead::{self, StreamHandoff};
 use super::{
     death_of, fill, Arrival, Connection, Count, Death, Ending, Fault, Forgot, Link, Notification,
     Outbound, PageData, Received, Removed, Reply, Transmit, FORGET_LEN,
 };
 use crate::part::Part;
 use crate::socket::{Stream, SCRATCH_LEN};
-use crate::wire::{read_header, read_message, Caller, Message};
+use crate::wire::{encode, read_header, read_message, request_len, Caller, Message};
+
+const CANCEL_LEN: usize = request_len::<CancelRequest>(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sending {
@@ -91,6 +96,52 @@ impl StreamLink {
 
     fn send_cleanup_frame(&self, frame: &[u8]) -> Result {
         self.stream.send_interruptibly(frame).map(|_| ())
+    }
+
+    /// Sends a Cancel of the request `request_id`, whose reply then closes. A
+    /// Cancel whose write fails is not sent again: the failed write ends the
+    /// connection, and the end of a connection ends its requests in the
+    /// server.
+    fn cancel(&self, connection: &Connection, request_id: u64) -> core::result::Result<(), Death> {
+        // Sending ends only once the death of the connection is recorded.
+        let _serialized = self.sender(SendMode::Cleanup).map_err(|_| {
+            connection
+                .death()
+                .unwrap_or(Death::Local("sending ended on a live connection"))
+        })?;
+        let id = connection.take_request_id()?;
+        let body = CancelRequest {
+            request_id: U64::new(request_id),
+        };
+        let mut buffer = [0u8; CANCEL_LEN];
+        let frame = encode(&mut buffer, id, Caller::default(), 0, &body, &[])
+            .map_err(|_| Death::Local("a cancel did not fit its frame"))?;
+        self.send_cleanup_frame(frame).map_err(|error| {
+            let death = Death::Transport(error);
+            connection.bury(death);
+            death
+        })
+    }
+
+    /// Feeds the stream of the rest of the reply to the read `request_id`
+    /// through `handoff` until the stream ends, and returns what the reply
+    /// still owes. `rest` is what is left of the piece read last. The
+    /// connection goes back once the stream ended.
+    fn feed_stream(
+        &self,
+        connection: &Connection,
+        request_id: u64,
+        (handoff, rest): (Arc<StreamHandoff>, u32),
+        received: Received,
+    ) -> core::result::Result<Received, Death> {
+        let cleanup = match received {
+            Received::Callerless(cleanup) => cleanup,
+            Received::Taken | Received::Notification(_) => None,
+        };
+        let cancel = || self.cancel(connection, request_id);
+        ahead::feed(&self.stream, cancel, rest, &handoff)?;
+        connection.unpark();
+        Ok(Received::Callerless(cleanup))
     }
 }
 
@@ -281,7 +332,14 @@ impl Link for StreamLink {
             let death = Death::Protocol(Fault::Framing(error));
             return Err(connection.lose(death, removed(landing)));
         }
-        Ok(reply.end_fill(landing))
+        let Some(streaming) = landing.stream_rest() else {
+            return Ok(reply.end_fill(landing));
+        };
+        // The rest of the reply is the stream of the read, which this thread
+        // feeds before it reads anything else on the connection.
+        connection.park(&streaming.0);
+        let received = reply.end_fill(landing);
+        self.feed_stream(connection, request_id, streaming, received)
     }
 
     fn drain(&self, _connection: &Connection) -> Result {
@@ -305,14 +363,21 @@ impl Link for StreamLink {
                 connection.record(death);
                 Sending::Ended
             }
-            (Sending::Frame, Ending::Clean) => {
-                connection.record(death);
-                Sending::EndsAfterFrame
-            }
-            (Sending::Idle, Ending::Clean) => {
-                connection.record(death);
-                self.stream.shutdown_send();
-                Sending::Ended
+            (sending, Ending::Clean) => {
+                let streaming = connection.record(death);
+                match sending {
+                    // The server streams to the end of the file until its
+                    // connection ends, and a drain would read all of it.
+                    _ if streaming => {
+                        self.stream.shutdown();
+                        Sending::Ended
+                    }
+                    Sending::Frame => Sending::EndsAfterFrame,
+                    _ => {
+                        self.stream.shutdown_send();
+                        Sending::Ended
+                    }
+                }
             }
         };
         drop(send);

@@ -17,12 +17,13 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use voidport_proto::attr::{Attr, EntryOut};
 use voidport_proto::frame::{Frame, FrameWriter};
 use voidport_proto::opcode::Opcode;
+use voidport_proto::ops::connection::CancelRequest;
 use voidport_proto::ops::dir::{MknodRequest, MknodResponse};
 use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, FileLock, FlushRequest, FlushResponse, FsyncRequest,
     FsyncResponse, GetlkRequest, GetlkResponse, OpenRequest, OpenResponse, ReadRequest,
     ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest, WriteResponse,
-    fsync_flags, lock_type, open_flags, setlk_flags,
+    fsync_flags, lock_type, open_flags, read_flags, setlk_flags,
 };
 use voidport_proto::ops::node::{
     ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, SetattrRequest,
@@ -224,6 +225,12 @@ pub(super) enum Received {
         node: u64,
         offset: u64,
         size: u32,
+        ahead: bool,
+    },
+    /// The mount ended the stream of a read of `node` that asked for
+    /// read-ahead.
+    Cancel {
+        node: u64,
     },
     Write {
         node: u64,
@@ -311,6 +318,10 @@ struct Files {
     writes_at_reply: HashMap<(u64, u64), Vec<u8>>,
     /// How many getattrs and lookups the peer received about each node.
     asked: HashMap<u64, usize>,
+    /// The node of each read that asked for read-ahead, keyed by the
+    /// session, the connection and the request, the three values a cancel
+    /// needs.
+    ahead: HashMap<(u64, u64, u64), u64>,
 }
 
 impl Files {
@@ -396,6 +407,12 @@ struct Subscription {
     handle: Box<dyn Handle>,
 }
 
+impl Subscription {
+    fn is_on(&self, session: u64, connection: u64) -> bool {
+        (self.session, self.connection) == (session, connection)
+    }
+}
+
 pub(super) struct Peer {
     files: Mutex<Files>,
     log: Rendezvous<Log>,
@@ -404,8 +421,8 @@ pub(super) struct Peer {
     serving: OnceLock<Weak<State>>,
     /// The connection the mount subscribed on, until it ends.
     subscription: Mutex<Option<Subscription>>,
-    /// Held while a reply or a recall is written, so the two never mix on a
-    /// connection.
+    /// Held while a reply on the connection of the subscription or a recall
+    /// is written, so the two never mix there.
     sending: Mutex<()>,
     /// How many sessions the peer serves, the last one until the unmount.
     sessions: u64,
@@ -437,6 +454,7 @@ impl Peer {
             next_handle: 1,
             writes_at_reply: HashMap::new(),
             asked: HashMap::new(),
+            ahead: HashMap::new(),
         };
         for file in files {
             held.add(file);
@@ -697,14 +715,22 @@ impl Behaviour for Peer {
     fn deliver(
         &self,
         _state: &State,
-        _serial: u64,
+        serial: u64,
         _frame: &Frame<'_>,
         reply: Vec<u8>,
         stream: &mut dyn Stream,
     ) -> Result<Flow> {
         let connection = stream.connection();
         if !self.log.read(|log| log.withholding.contains(&connection)) {
-            let _sending = self.sending.lock().unwrap();
+            // Recalls go out only on the connection of the subscription, so
+            // only a reply there waits for a recall to be written whole.
+            let subscribed = self
+                .subscription
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|subscription| subscription.is_on(serial, connection));
+            let _sending = subscribed.then(|| self.sending.lock().unwrap());
             return send(stream, &reply);
         }
         self.withheld
@@ -721,9 +747,10 @@ impl Behaviour for Peer {
     /// subscription is dropped with its connection.
     fn end(&self, _state: &State, serial: u64, stream: &mut dyn Stream) -> Result {
         let mut subscription = self.subscription.lock().unwrap();
-        if subscription.as_ref().is_some_and(|subscription| {
-            (subscription.session, subscription.connection) == (serial, stream.connection())
-        }) {
+        if subscription
+            .as_ref()
+            .is_some_and(|subscription| subscription.is_on(serial, stream.connection()))
+        {
             *subscription = None;
         }
         Ok(())
@@ -831,12 +858,38 @@ fn reply(
             let body = *frame.request::<ReadRequest>()?.body();
             let (node, _) = files.handle(body.handle.get())?;
             let (offset, size) = (body.offset.get(), body.size.get());
-            peer.record(Received::Read { node, offset, size });
-            let content = &files.held(node)?.content;
+            let ahead = body.flags.get() & read_flags::AHEAD != 0;
+            peer.record(Received::Read {
+                node,
+                offset,
+                size,
+                ahead,
+            });
+            let file = files.held(node)?;
+            let content = &file.content;
             let start = usize::try_from(offset)?.min(content.len());
-            let end = (start + size as usize).min(content.len());
+            // As the server does, a read of a leased file that asks for
+            // read-ahead goes on to the end of the file.
+            let end = if ahead && file.open_flags & open_flags::UNCACHED == 0 {
+                content.len()
+            } else {
+                (start + size as usize).min(content.len())
+            };
             let pieces: Vec<&[u8]> = content[start..end].chunks(PIECE).collect();
-            read_reply(id, &pieces, 0, end == content.len())?
+            let reply = read_reply(id, &pieces, 0, end == content.len())?;
+            if ahead {
+                files.ahead.insert((session, stream.connection(), id), node);
+            }
+            reply
+        }
+        Opcode::Cancel => {
+            let request = frame.request::<CancelRequest>()?.body().request_id.get();
+            let node = files
+                .ahead
+                .remove(&(session, stream.connection(), request))
+                .ok_or("a cancel of a read that did not ask for read-ahead")?;
+            peer.record(Received::Cancel { node });
+            return Ok(None);
         }
         Opcode::Write => {
             let body = *frame.request::<WriteRequest>()?.body();

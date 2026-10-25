@@ -69,7 +69,7 @@ fn unix_full_path() -> Result {
     );
     let listener = full_unix_listener(&path)?;
     let late = Arc::new(LateRelease::default());
-    let state = Arc::new(State::with(late.clone()));
+    let state = Arc::new(State::with(late.clone()).refusing_subscription());
     let serving = state.clone();
     let (freed, socket_freed) = std::sync::mpsc::channel();
     let peer = std::thread::spawn(move || -> Result {

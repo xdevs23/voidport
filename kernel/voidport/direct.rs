@@ -5,10 +5,11 @@ use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::sync::Arc;
 
+use crate::ahead::Reader;
 use crate::buffer::Buffer;
 use crate::connection::{ReadPages, ReadRange};
 use crate::handle::{file_handle, handle_of};
-use crate::node::{inode_mount, session_and_id};
+use crate::node::inode_mount;
 use crate::task::NoFsScope;
 use crate::wire::Caller;
 
@@ -25,9 +26,7 @@ pub(crate) unsafe fn bypasses_cache(file: *const bindings::file, o_direct: bool)
     let mount = unsafe { inode_mount((*file).f_inode) };
     // SAFETY: the file outlives this call.
     let handle = unsafe { file_handle(file) };
-    o_direct
-        || mount.direct_io()
-        || handle.is_some_and(|handle| handle.pages().bypasses_page_cache())
+    o_direct || mount.direct_io() || handle.is_some_and(|handle| !handle.leased())
 }
 
 /// Reads into `to` from the position of `iocb`, and returns the bytes read.
@@ -53,12 +52,14 @@ pub(crate) unsafe fn read(
     }
     // SAFETY: the request is on a live voidport file, whose inode belongs to a
     // live voidport superblock.
-    let (file, (session, node_id)) = unsafe {
+    let reader = unsafe {
         let file = (*iocb).ki_filp;
-        (file, session_and_id((*file).f_inode))
+        Reader::new(
+            (*file).f_inode,
+            Caller::of_file(file),
+            handle_of(file).ok_or(EIO)?,
+        )
     };
-    // SAFETY: as above.
-    let (handle, caller) = unsafe { (handle_of(file).ok_or(EIO)?, Caller::of_file(file)) };
     // SAFETY: as above.
     let offset = u64::try_from(unsafe { (*iocb).ki_pos }).map_err(|_| EINVAL)?;
     // SAFETY: the request is live.
@@ -78,7 +79,7 @@ pub(crate) unsafe fn read(
             break None;
         }
         let range = ReadRange::new(ReadPages::Buffer(buffer.clone()), done);
-        let read = match session.read_into(caller, node_id, handle, offset + done as u64, range) {
+        let read = match reader.read(offset + done as u64, range) {
             Ok(read) => read,
             Err(error) => break Some(error),
         };

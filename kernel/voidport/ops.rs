@@ -3,6 +3,7 @@
 use kernel::bindings;
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
+use kernel::sync::Arc;
 use voidport_proto::attr::{Attr, EntryOut};
 use voidport_proto::message::{RequestBody, ResponseBody};
 use voidport_proto::ops::dir::{DirEntryIter, EntryType, ReaddirplusRequest, ReaddirplusResponse};
@@ -19,7 +20,8 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::aops::Read;
 use crate::cleanup::{Cleanup, Closing, DecodeId, Retiring};
-use crate::connection::{Data, Landing, PageData, ReadPages, ReadRange};
+use crate::connection::ahead::{AheadStream, StreamHandoff};
+use crate::connection::{Data, Landing, PageData, ReadEnd, ReadPages, ReadRange};
 use crate::session::{peer_error, ExtractError, Session};
 use crate::task::NoFsScope;
 use crate::wire::{reply_capacity, Caller, LIMITS};
@@ -493,24 +495,15 @@ impl Operation for ReadRequest {
             crate::connection::Pieces::Read(range) => range.filled(),
             _ => return Err(voidport_proto::error::FramingError::LengthOverflow.into()),
         };
-        let closing = landing
-            .closing
-            .ok_or(voidport_proto::error::FramingError::LengthOverflow)?;
-        if closing.status != 0 {
-            if filled == 0 {
-                return Err(ExtractError::Local(crate::session::peer_error(
-                    closing.status,
-                )));
+        let exhausted = match landing.filled().of_read(filled) {
+            ReadEnd::EndOfFile => true,
+            ReadEnd::Full | ReadEnd::Stopped => false,
+            ReadEnd::Refused(status) => {
+                return Err(ExtractError::Local(crate::session::peer_error(status)))
             }
-            return Ok(Read {
-                filled,
-                exhausted: false,
-            });
-        }
-        Ok(Read {
-            filled,
-            exhausted: closing.exhausted,
-        })
+            ReadEnd::Lost => return Err(voidport_proto::error::FramingError::LengthOverflow.into()),
+        };
+        Ok(Read { filled, exhausted })
     }
 }
 
@@ -547,7 +540,7 @@ impl Operation for ReaddirplusRequest {
         landing: &Landing,
     ) -> core::result::Result<Self::Output, ExtractError> {
         let closing = landing
-            .closing
+            .closing()
             .ok_or(voidport_proto::error::FramingError::LengthOverflow)?;
         if closing.status != 0 {
             return Err(ExtractError::Local(crate::session::peer_error(
@@ -667,22 +660,27 @@ impl Session {
     /// while the reply was streaming into a folio, or a transport error.
     pub(crate) fn read_into(
         &self,
-        caller: Caller,
-        node_id: u64,
-        handle: u64,
+        through: Through,
         offset: u64,
         range: ReadRange,
     ) -> Result<Read> {
-        let size = u32::try_from(range.remaining()).unwrap_or(u32::MAX);
-        if size == 0 {
-            return Err(EIO);
-        }
-        let into = match range.pages() {
-            ReadPages::Folio(_) => ReadInto::PageCache,
-            ReadPages::Buffer(_) => ReadInto::Caller,
-        };
-        let body = ReadRequest::new(handle, offset, size, into);
-        self.call(Request::new(caller, node_id, body).reading(range))
+        let body = read_request(through.handle, offset, &range)?;
+        self.call(Request::new(through.caller, through.node_id, body).reading(range))
+    }
+
+    /// As [`Self::read_into`], with the server asked to go on past `range`
+    /// with the bytes that follow: the stream of the rest of the reply comes
+    /// with the read when the range filled before the reply closed.
+    pub(crate) fn read_ahead(
+        &self,
+        through: Through,
+        offset: u64,
+        range: ReadRange,
+        handoff: Arc<StreamHandoff>,
+    ) -> Result<(Read, Option<AheadStream>)> {
+        let range = range.reading_ahead(handoff);
+        let body = read_request(through.handle, offset, &range)?;
+        self.call_ahead(Request::new(through.caller, through.node_id, body).reading(range))
     }
 
     /// Lists a directory from `cookie`: the entries of one page, and whether
@@ -722,6 +720,26 @@ impl Session {
             caller,
         );
     }
+}
+
+/// A read through `handle` from `offset` of as many bytes as `range` has room
+/// for, into the pages the range is in, and past them when the range reads
+/// ahead.
+fn read_request(handle: u64, offset: u64, range: &ReadRange) -> Result<ReadRequest> {
+    let size = u32::try_from(range.remaining()).unwrap_or(u32::MAX);
+    if size == 0 {
+        return Err(EIO);
+    }
+    let into = match range.pages() {
+        ReadPages::Folio(_) => ReadInto::PageCache,
+        ReadPages::Buffer(_) => ReadInto::Caller,
+    };
+    let request = ReadRequest::new(handle, offset, size, into);
+    Ok(if range.reads_ahead() {
+        request.with_read_ahead()
+    } else {
+        request
+    })
 }
 
 fn copy<A: kernel::alloc::Allocator>(

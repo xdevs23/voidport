@@ -391,9 +391,7 @@ pub(super) fn run() -> Result {
         assert_eq!(observed, expected.observed(), "{fault:?}");
         // The connection of a rejected reply ends before the unmount, which
         // ends every other one: the module ends it, or the peer did when it
-        // cut the reply. The session can outlive that connection, since one
-        // that joined it meanwhile, such as one the cleanup worker dials to
-        // give back the nodes of the rejected reply, lasts until the unmount.
+        // cut the reply.
         if let Ended(_) = expected {
             hostile.wait_closed(1)?;
         }

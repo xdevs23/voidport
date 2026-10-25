@@ -23,6 +23,7 @@ use voidport_session::window::{Granted, Validity};
 use crate::clock::{boottime_now, wait_until};
 use crate::diag::warn_limited;
 use crate::inodes::{Inodes, Scope};
+use crate::node::end_streams;
 use crate::session::lease::{LeaseHolder, Recall};
 use crate::session::Session;
 use crate::task::FatalSignalsOnly;
@@ -320,6 +321,10 @@ impl LeaseHolder for MountCache {
         }
         started
     }
+
+    fn end_streams(&self) {
+        end_streams(&self.inodes, Scope::Every);
+    }
 }
 
 /// Drops what `recall` covers of its node, and then replies to it. `pages`
@@ -374,10 +379,13 @@ fn lapse(session: &Session, gate: &FillGate, inodes: &Inodes, kept: &Kept) {
     }
 }
 
-/// Drops the pages of every inode of `scope`. A removal of pages that fails is
-/// tried again after a backoff, with no reference to the inode meanwhile,
+/// Drops the pages of every inode of `scope`, and the bytes its streams read
+/// ahead, before and again after, since a read that started a stream
+/// meanwhile may have read bytes from before. A removal of pages that fails
+/// is tried again after a backoff, with no reference to the inode meanwhile,
 /// until it succeeds or the mount closes.
 fn drop_pages(session: &Session, inodes: &Inodes, scope: Scope) {
+    end_streams(inodes, scope);
     let mut backoff = Backoff::seeded(crate::random::seed());
     let mut from = scope.first();
     while let Some(file) = inodes.grab_from(scope, from) {
@@ -386,7 +394,7 @@ fn drop_pages(session: &Session, inodes: &Inodes, scope: Scope) {
                 backoff.restart();
                 match file.key().successor() {
                     Some(next) => from = next,
-                    None => return,
+                    None => break,
                 }
             }
             Err(error) => {
@@ -394,9 +402,10 @@ fn drop_pages(session: &Session, inodes: &Inodes, scope: Scope) {
                 drop(file);
                 warn_limited!(Cache, "the pages of a file were not dropped: {error:?}");
                 if !session.pause(backoff.next(Schedule::Stalling)) {
-                    return;
+                    break;
                 }
             }
         }
     }
+    end_streams(inodes, scope);
 }

@@ -160,7 +160,7 @@ fn await_exit(exit: &OwnedFd) -> Result {
 pub(crate) fn connection_threads() -> Result {
     fs::create_dir_all("/vfs-options")?;
     load_module()?;
-    let state = Arc::new(State::default());
+    let state = Arc::new(State::default().refusing_subscription());
     let supervision = Supervision::new();
     let (peer, connections) = spawn_vfs_peer(unix_listener(UNIX_SOCKET)?, &state, 2, &supervision);
     require_mount(unix_options(UNIX_SOCKET)?.to_str()?);
@@ -176,9 +176,6 @@ pub(crate) fn connection_threads() -> Result {
         1,
         "the second connection looked a up"
     );
-    // The mount subscribes again on the next session while the lookup runs,
-    // and the one of the two that finds the connection busy dials another,
-    // read by a thread of its own.
     task_named(PROBE_TASK)?;
     unmount_balanced(peer)?;
     require_zero(&["connections_live"])?;
@@ -211,7 +208,7 @@ fn await_hang_up(connection: &UnixStream) -> Result {
 pub(crate) fn cleanup_send_failure(cleanup: Cleanup) -> Result {
     fs::create_dir_all("/vfs-options")?;
     load_module()?;
-    let state = Arc::new(State::default());
+    let state = Arc::new(State::default().refusing_subscription());
     let supervision = Supervision::new();
     let (peer, connections) = spawn_vfs_peer(unix_listener(UNIX_SOCKET)?, &state, 2, &supervision);
     require_mount(unix_options(UNIX_SOCKET)?.to_str()?);

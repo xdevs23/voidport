@@ -74,6 +74,11 @@ impl Handle {
     pub(crate) fn pages(&self) -> Pages {
         self.pages
     }
+
+    /// Whether the server leases the file, so the mount caches its pages.
+    pub(crate) fn leased(&self) -> bool {
+        !self.pages.bypasses_page_cache()
+    }
 }
 
 impl Drop for Handle {
@@ -157,6 +162,10 @@ pub(crate) unsafe fn attach(
         // SAFETY: the caller promises a live, initialised inode.
         unsafe { crate::node::writers(inode) }.add(&handle)?;
     }
+    if handle.leased() {
+        // SAFETY: as above.
+        unsafe { crate::node::streams(inode) }.add_handle(handle.id());
+    }
     // SAFETY: `file` is the open file; its private data contains the reference
     // to the handle until release removes it.
     unsafe { (*file).private_data = Arc::into_raw(handle).cast_mut().cast::<c_void>() };
@@ -178,6 +187,8 @@ pub(crate) unsafe fn detach(inode: *mut bindings::inode, file: *mut bindings::fi
         (*file).private_data = core::ptr::null_mut();
         Arc::from_raw(private.cast::<Handle>())
     };
+    // SAFETY: the inode of the file being released is live and initialised.
+    unsafe { crate::node::streams(inode) }.remove_handle(handle.id);
     if handle.writes_in_place() {
         // A failed writeback leaves its error on the mapping, for the next
         // fsync of the file.

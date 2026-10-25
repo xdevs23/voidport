@@ -7,7 +7,8 @@ use kernel::task::Task;
 use voidport_proto::opcode::Opcode;
 use voidport_session::handshake::Failure;
 use voidport_session::pool::{
-    self, Cell, DialFailed, Joined, Loss, Next, Place, Pooled, Remaining, Retire, Take, Taking,
+    self, Cell, DialFailed, Install, Joined, Loss, Next, Place, Pooled, Remaining, Retire,
+    Subscription, Take, Taking, Unsubscribed,
 };
 use voidport_session::settling::AfterLoss;
 use voidport_session::table::{AllocationRefused, InvariantError};
@@ -98,6 +99,10 @@ pub(crate) trait Joiner: Send + Sync + Sized + 'static {
     fn dial_joining(&self, token: &Token) -> core::result::Result<Dialed<()>, Dial>;
 
     fn serve(this: Arc<Self>, pool: Arc<Pool>, member: Member);
+
+    /// Ends every stream of the session, whose connections come back once
+    /// their streams ended.
+    fn end_streams(&self);
 }
 
 #[derive(Clone)]
@@ -121,6 +126,11 @@ impl Lent<'_> {
     /// reply still owed on it.
     pub(crate) fn leave_to_thread(mut self) {
         self.left = true;
+    }
+
+    fn into_member(mut self) -> Member {
+        self.left = true;
+        self.member.clone()
     }
 }
 
@@ -218,6 +228,7 @@ impl Pool {
     /// the session ended.
     pub(crate) fn take<J: Joiner>(self: &Arc<Self>, joiner: &J) -> Result<Option<Lent<'_>>> {
         let mut taking = Taking::default();
+        let mut streams_ended = false;
         loop {
             let mut shared = self.shared.lock();
             let taken = shared.core.take(&taking, now()).map(|take| match take {
@@ -240,6 +251,11 @@ impl Pool {
                         Outcome::Again(taking) => taking,
                         Outcome::NoRoom => return Err(ENOMEM),
                     };
+                }
+                Next::Wait if !streams_ended => {
+                    drop(shared);
+                    joiner.end_streams();
+                    streams_ended = true;
                 }
                 Next::Wait => {
                     if self.changed.wait_interruptible(&mut shared) {
@@ -338,6 +354,59 @@ impl Pool {
         }
     }
 
+    /// The connection of the subscription, which the pool does not lend to a
+    /// request: the one installed, or one that the pool lends for it and
+    /// installs. A connection whose subscription died is waited on until its
+    /// thread reports the loss, which ends the subscription. `None` once the
+    /// session ended.
+    pub(crate) fn subscription<J: Joiner>(self: &Arc<Self>, joiner: &J) -> Result<Option<Member>> {
+        loop {
+            let mut shared = self.shared.lock();
+            loop {
+                match shared.core.subscription() {
+                    Subscription::Held(open) => {
+                        return Ok(Some(Member {
+                            connection: open.connection.clone(),
+                            place: open.place,
+                        }))
+                    }
+                    Subscription::Dead(_) => {
+                        if self.changed.wait_interruptible(&mut shared) {
+                            return Err(ERESTARTSYS);
+                        }
+                    }
+                    Subscription::Vacant => break,
+                }
+            }
+            drop(shared);
+            let Some(lent) = self.take(joiner)? else {
+                return Ok(None);
+            };
+            let mut shared = self.shared.lock();
+            let installed = shared.core.install(lent.member.place);
+            let installed = self.sound(&mut shared, installed);
+            drop(shared);
+            match installed {
+                Some(Install::Installed) => return Ok(Some(lent.into_member())),
+                Some(Install::Again) => {}
+                Some(Install::Ended) | None => return Ok(None),
+            }
+        }
+    }
+
+    /// The subscription was not made on `member`, which goes back to the
+    /// pool.
+    pub(crate) fn unsubscribed(&self, member: &Member) {
+        let mut shared = self.shared.lock();
+        let unsubscribed = shared.core.unsubscribed(member.place);
+        if let Some(Unsubscribed::Returned | Unsubscribed::Leaving) =
+            self.sound(&mut shared, unsubscribed)
+        {
+            drop(shared);
+            self.changed.notify_all();
+        }
+    }
+
     pub(crate) fn give_back(&self, member: &Member) {
         let mut shared = self.shared.lock();
         let retire = shared.core.give_back(member.place);
@@ -351,11 +420,18 @@ impl Pool {
 
     /// Reports the loss of `member`, with `forgets` forgets written on it
     /// left for its thread to settle. A loss that ends the session closes every
-    /// connection left.
+    /// connection left. A protocol fault of the server ends the session, since
+    /// a request sent again on another connection would meet the same fault,
+    /// and the connection of the subscription would keep the session alive.
     pub(crate) fn lost(&self, member: &Member, forgets: usize) -> Loss {
+        let faulted = matches!(member.connection.death(), Some(Death::Protocol(_)));
         let mut shared = self.shared.lock();
-        let loss = shared.core.lost(member.place, forgets);
-        let loss = self.sound(&mut shared, loss).unwrap_or(Loss::Handled);
+        let loss = if faulted {
+            Loss::SessionEnds
+        } else {
+            let loss = shared.core.lost(member.place, forgets);
+            self.sound(&mut shared, loss).unwrap_or(Loss::Handled)
+        };
         match loss {
             Loss::SessionEnds => {
                 self.close(&mut shared, |connection| connection.bury(Death::Closed))

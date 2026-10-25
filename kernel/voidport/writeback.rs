@@ -13,11 +13,12 @@ use kernel::bindings;
 use kernel::error::to_result;
 use kernel::prelude::*;
 
+use crate::ahead::Change;
 use crate::connection::Data;
 use crate::folio::{extent, Folio};
 use crate::handle::{file_handle, Handle};
 use crate::inode::Inode;
-use crate::node::{record_session_write, refresh, session_and_id, size_doubted, writers};
+use crate::node::{refresh, session_and_id, size_doubted, writers, SessionWrite};
 use crate::part::{Part, Step};
 use crate::rwsem::{Hold, Locked};
 use crate::task::{FatalSignalsOnly, NoFsScope};
@@ -284,6 +285,16 @@ unsafe fn send_through(writer: &Handle, inode: *mut bindings::inode, range: Rang
     // SAFETY: the promises of the caller hold.
     let (mapping, (_, node_id)) = unsafe { ((*inode).i_mapping, session_and_id(inode)) };
     let length = range.end - range.start;
+    // SAFETY: as above.
+    let session_write = unsafe {
+        SessionWrite::start(
+            inode,
+            Change::Bytes {
+                offset: range.start,
+                len: length,
+            },
+        )
+    };
     // The errno of the last reply that failed, for a write that stops short.
     let mut failure = EIO;
     let sent = send_until_written(length, |from| {
@@ -295,8 +306,7 @@ unsafe fn send_through(writer: &Handle, inode: *mut bindings::inode, range: Rang
             .write(node_id, rest.range.start, &rest)
             .inspect_err(|&error| failure = error)
     });
-    // SAFETY: as above.
-    unsafe { record_session_write(inode) };
+    session_write.applied();
     match sent {
         Ok(written) if written == length => Ok(()),
         Ok(_) => Err(failure),

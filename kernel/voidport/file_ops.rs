@@ -5,11 +5,12 @@ use kernel::error::to_result;
 use kernel::prelude::*;
 use voidport_session::cache::Pages;
 
+use crate::ahead::Change;
 use crate::handle::{attach, detach, file_handle, handle_of, shared_handle, Handle};
 use crate::listing::Listing;
 use crate::node::{
-    doubt_size, inode_mount, placed_locks, refresh, resize, session_and_id, size_doubted,
-    take_flush, write_back_all,
+    doubt_size, inode_mount, placed_locks, refresh, session_and_id, size_doubted, take_flush,
+    write_back_all, SessionWrite,
 };
 use crate::ops::{SyncScope, Through};
 use crate::rwsem::{Hold, Locked};
@@ -82,10 +83,12 @@ unsafe fn open_truncating(inode: *mut bindings::inode, file: *mut bindings::file
     // held.
     unsafe { write_back_all(inode) }?;
     // SAFETY: as above.
+    let session_write = unsafe { SessionWrite::start(inode, Change::WholeNode) };
+    // SAFETY: as above.
     unsafe { open_handle(inode, file) }?;
     // SAFETY: as above, with both locks held exclusively. The truncation is
     // a write of the mount: the server set the modification time with it.
-    unsafe { resize(inode, 0) };
+    unsafe { session_write.resized(0) };
     Ok(())
 }
 
@@ -135,8 +138,7 @@ unsafe extern "C" fn llseek(
 ) -> bindings::loff_t {
     if whence != bindings::SEEK_SET as c_int && whence != bindings::SEEK_CUR as c_int {
         // SAFETY: the VFS passes a live voidport file.
-        let unleased =
-            unsafe { file_handle(file) }.is_some_and(|handle| handle.pages().bypasses_page_cache());
+        let unleased = unsafe { file_handle(file) }.is_some_and(|handle| !handle.leased());
         // SAFETY: as above.
         if let Err(error) = unsafe { refresh_size(file, unleased) } {
             return error.to_errno().into();

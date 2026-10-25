@@ -8,9 +8,10 @@ use voidport_proto::ops::node::{setattr_valid, SetattrRequest};
 use voidport_session::metadata;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
+use crate::ahead::Change;
 use crate::handle::handle_of;
 use crate::mount::Mount;
-use crate::node::{apply_attr, inode_mount, resize, session_and_id, write_back_all};
+use crate::node::{apply_attr, inode_mount, session_and_id, write_back_all, SessionWrite};
 use crate::rwsem::{Hold, Locked};
 use crate::task::NoFsScope;
 use crate::vfs::status;
@@ -100,11 +101,13 @@ unsafe fn change(
         // file, and no store dirties another one until the cache is cut too.
         // SAFETY: as above.
         unsafe { write_back_all(inode) }?;
+        // SAFETY: as above.
+        let session_write = unsafe { SessionWrite::start(inode, Change::WholeNode) };
         let reply = session.setattr(caller, node_id, request)?;
         // The reply shows the file after the size change, so it is placed at
         // the count of that change.
         // SAFETY: as above, with the invalidate lock held exclusively.
-        (reply, unsafe { resize(inode, attr.ia_size) })
+        (reply, unsafe { session_write.resized(attr.ia_size) })
     } else {
         // SAFETY: the inode is live and initialised.
         let sent_at = unsafe { inode_mount(inode) }.writes();

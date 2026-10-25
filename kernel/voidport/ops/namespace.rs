@@ -16,7 +16,7 @@ use super::{
 };
 use crate::cleanup::DecodeId;
 use crate::connection::Landing;
-use crate::session::{ExtractError, Session};
+use crate::session::{CallError, ExtractError, Session};
 use crate::vfs::current_umask;
 use crate::wire::Caller;
 
@@ -85,14 +85,14 @@ impl Session {
         name: &[u8],
         flags: u32,
         mode: u32,
-    ) -> Result<Created> {
+    ) -> core::result::Result<Created, CallError> {
         let body = CreateRequest {
             flags: U32::new(flags),
             mode: U32::new(mode),
             umask: U32::new(current_umask()),
-            name_len: U32::new(len_of(name)?),
+            name_len: U32::new(len_of(name).map_err(CallError::Unchanged)?),
         };
-        let created = self.call(Request::new(caller, parent, body).payload(name))?;
+        let (created, _) = self.call_telling(Request::new(caller, parent, body).payload(name))?;
         Ok(Created {
             opened: Opened {
                 pages: self.lease.pages(created.opened.pages),

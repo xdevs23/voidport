@@ -49,7 +49,7 @@ pub(crate) fn run() -> Result {
     run_only_on(0, processors.shared)
         .map_err(|error| format!("the case could not move to the shared processor: {error}"))?;
     let withhold = Arc::new(Withhold::default());
-    let state = Arc::new(State::with(withhold.clone()));
+    let state = Arc::new(State::with(withhold.clone()).refusing_subscription());
     let peer = serve_one(unix_listener(UNIX_SOCKET)?, &state);
     require_mount(unix_options(UNIX_SOCKET)?.to_str()?);
     run_only_on(task_named(CONNECTION_TASK)?, processors.shared).map_err(|error| {

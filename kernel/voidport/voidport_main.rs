@@ -13,6 +13,7 @@ use kernel::prelude::*;
 #[cfg(not(CONFIG_64BIT))]
 compile_error!("voidport supports 64-bit kernels only");
 
+mod ahead;
 mod aops;
 mod buffer;
 mod cleanup;

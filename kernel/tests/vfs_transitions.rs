@@ -210,7 +210,7 @@ impl<L: Listener + Endpoint> Reconnecting<L> {
         mount: impl FnOnce(&str) -> Result,
     ) -> Result<Self> {
         let options = format!("{},reconnect_stall={WINDOW}", listener.endpoint_options()?);
-        let state = Arc::new(State::default());
+        let state = Arc::new(State::default().refusing_subscription());
         let attempts = Arc::new(Attempts::default());
         let (first, accepted) = std::sync::mpsc::channel();
         let peer = {

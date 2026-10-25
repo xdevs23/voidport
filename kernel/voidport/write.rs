@@ -15,6 +15,7 @@ use kernel::prelude::*;
 use voidport_session::cache::{self, CacheChange, Placement};
 use voidport_session::write::{self, Next};
 
+use crate::ahead::Change;
 use crate::buffer::Buffer;
 use crate::connection::Data;
 use crate::diag::warn_limited;
@@ -22,7 +23,7 @@ use crate::folio::Folio;
 use crate::grants::FillGate;
 use crate::handle::{file_handle, Handle};
 use crate::inode::Inode;
-use crate::node::{inode_mount, record_session_write, session_and_id};
+use crate::node::{inode_mount, session_and_id, SessionWrite};
 use crate::ops::{Privileged, Through};
 use crate::part::{ended, Part, Step};
 use crate::rwsem::{Hold, Locked};
@@ -228,6 +229,15 @@ impl Write<'_> {
             // SAFETY: as above, and the invalidate lock is held exclusively.
             unsafe { self.write_back_stores(mapping, size) }?;
         }
+        let affected = match self.placement {
+            Placement::At { offset } | Placement::Direct { offset } => Change::Bytes {
+                offset,
+                len: self.source.len() as u64,
+            },
+            Placement::End => Change::WholeNode,
+        };
+        // SAFETY: the promises of the caller hold.
+        let session_write = unsafe { SessionWrite::start(inode, affected) };
         let outcome = send_until_written(self.source.len() as u64, |from| {
             let rest = Rest {
                 source: &self.source,
@@ -245,10 +255,8 @@ impl Write<'_> {
             }
         }
         // SAFETY: the promises of the caller hold.
-        unsafe {
-            apply(inode, change, size, self.direct);
-            record_session_write(inode);
-        }
+        unsafe { apply(inode, change, size, self.direct) };
+        session_write.applied();
         outcome
     }
 

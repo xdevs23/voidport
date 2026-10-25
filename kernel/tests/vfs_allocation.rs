@@ -246,7 +246,8 @@ impl BusySession {
         let readers = spawn_readers(DISTINCT.start..DISTINCT.start + 1);
         withhold.wait(Opcode::Read, 1)?;
         assert_eq!(counter("requests_in_flight")?, 1);
-        assert_eq!(counter("connections_live")?, 1);
+        // The connection of the subscription, and the one of the read.
+        assert_eq!(counter("connections_live")?, 2);
         Ok(Self {
             state,
             peer,
