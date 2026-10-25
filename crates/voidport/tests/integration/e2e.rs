@@ -548,20 +548,24 @@ fn a_hard_link_of_a_symlink_names_the_symlink_itself() {
 }
 
 /// The server answers a lookup that follows a forget with a new node id, so the
-/// second name is looked up only after the kernel has given the node back.
+/// second name is looked up only after the kernel has given the node back. The
+/// wait is for the count before the lookups: the drop of a parallel test can
+/// give the nodes back before this test counts them, and the count then never
+/// falls below that.
 #[test]
 fn two_names_of_one_inode_show_one_number_across_a_forget() {
     support::preflight();
     let fixture = Fixture::start("link-forget");
     let guest = fixture.mount("link-forget", "plain", "/tree");
+    let baseline = session_nodes(&fixture);
     fs::hard_link(guest.path("data.bin"), guest.path("data-again")).expect("linkable");
     let first = fs::symlink_metadata(guest.path("data.bin")).expect("stat");
-    let looked_up = session_nodes(&fixture);
 
     support::drop_dentry_cache();
     assert!(
-        eventually(PATIENCE, || session_nodes(&fixture) < looked_up),
-        "the kernel gave back none of the {looked_up} nodes"
+        eventually(PATIENCE, || session_nodes(&fixture) <= baseline),
+        "the kernel left the session holding {} nodes against a baseline of {baseline}",
+        session_nodes(&fixture)
     );
     let second = fs::symlink_metadata(guest.path("data-again")).expect("stat");
     assert_eq!(first.ino(), second.ino(), "one inode, two names");
