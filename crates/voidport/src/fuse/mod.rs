@@ -54,7 +54,7 @@ use crate::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_direct
 use crate::fuse::inflight::Delivery;
 use crate::fuse::pages::PageCache;
 use crate::guardian::Feed;
-use crate::signal::SignalState;
+use crate::signal::{SignalState, Wait};
 
 /// A leased file caches its pages across opens (`FOPEN_KEEP_CACHE`), because the
 /// server recalls them before anybody else writes it. A file that others may
@@ -223,14 +223,21 @@ impl VoidportFs {
         }
     }
 
-    /// The callback is counted as owed from here, before the dispatch loop is
-    /// let go, so there is no instant where the kernel has handed over a request
-    /// that nothing accounts for, until the work is finished or dropped.
     fn spawn<F>(&self, request: Request, work: impl FnOnce(Interrupt) -> F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let (owed, interrupt) = self.inflight.owe(request.unique, request.thread());
+        self.spawn_waiting(request, Wait::Killable, work);
+    }
+
+    /// The callback is counted as owed from here, before the dispatch loop is
+    /// let go, so there is no instant where the kernel has handed over a request
+    /// that nothing accounts for, until the work is finished or dropped.
+    fn spawn_waiting<F>(&self, request: Request, wait: Wait, work: impl FnOnce(Interrupt) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (owed, interrupt) = self.inflight.owe(request.unique, request.thread(), wait);
         let work = work(interrupt);
         self.runtime.spawn(async move {
             work.await;
@@ -304,12 +311,14 @@ impl VoidportFs {
     }
 
     /// The kernel interrupts a request for every signal that wakes the thread
-    /// that made the request, also for one that the thread then discards and
-    /// for one that stops the process (`request_wait_answer` in
-    /// `fs/fuse/dev.c`, Linux 6.18). A local filesystem restarts the call after
-    /// such a signal, but an `EINTR` from the server is passed to the program
-    /// as it is. So an interrupt ends the request only when a signal pending
-    /// for that thread ends the call, and every other interrupt is declined.
+    /// that made the request, also for one that the thread then discards,
+    /// catches or stops on (`request_wait_answer` in `fs/fuse/dev.c`, Linux
+    /// 6.18). A local filesystem ends a read or a lookup only for a signal that
+    /// ends the process and finishes it after any other, but an `EINTR` from
+    /// the server is passed to the program as it is, and programs such as
+    /// Node.js do not repeat such a read. So an interrupt ends the request only
+    /// when a signal pending for that thread ends a call that waits as the
+    /// request does, and every other interrupt is declined.
     ///
     /// The kernel sends one interrupt for a request and then waits through
     /// later signals without telling the server. A declined interrupt is
@@ -907,10 +916,20 @@ impl VoidportFs {
     /// A waiting lock parks on the server until the range frees. This callback
     /// returns immediately and waits on the runtime, so the mount keeps serving
     /// everything else meanwhile.
+    ///
+    /// A caught signal ends a waiting lock as it ends `F_SETLKW` on a local
+    /// filesystem: the kernel turns its `EINTR` into `ERESTARTSYS`
+    /// (`fuse_setlk` in `fs/fuse/file.c`), and the call starts again after a
+    /// handler installed with `SA_RESTART`.
     fn setlk(&self, request: Request, setlk: Setlk, reply: ReplyEmpty) {
         let (client, caller) = (self.client(), caller_of(request));
         let lock = wire_lock(setlk.owner, &setlk.lock);
-        self.spawn(request, |interrupt| async move {
+        let wait = if setlk.wait {
+            Wait::Interruptible
+        } else {
+            Wait::Killable
+        };
+        self.spawn_waiting(request, wait, |interrupt| async move {
             let origin = Origin {
                 caller,
                 interrupt: &interrupt,
@@ -1138,12 +1157,12 @@ fn answer(reply: ReplyEmpty, outcome: Result<(), Errno>) {
 
 /// A request from a thread whose signals cannot be read runs to its answer,
 /// as one from a thread outside the pid namespace of the connection does.
-fn signal_ends_the_call(caller_thread: Option<Pid>) -> bool {
+fn signal_ends_the_call(caller_thread: Option<Pid>, wait: Wait) -> bool {
     let Some(thread) = caller_thread else {
         return false;
     };
     match SignalState::of(thread) {
-        Ok(state) => state.ends_a_call(),
+        Ok(state) => state.ends_a_call(wait),
         Err(error) => {
             tracing::debug!(
                 thread = thread.as_raw_pid(),

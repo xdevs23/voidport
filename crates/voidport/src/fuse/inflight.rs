@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use rustix::process::Pid;
 
 use crate::client::{Interrupt, Raise};
+use crate::signal::Wait;
 
 /// A teardown during the window between a callback and its reply fails the
 /// unmount, because the waiting caller is a reference the kernel counts against
@@ -22,6 +23,7 @@ struct OwedCallback {
     /// The thread that sent the request, `None` for one outside the pid
     /// namespace of the connection.
     caller_thread: Option<Pid>,
+    wait: Wait,
 }
 
 /// What an interrupt did to the request it names.
@@ -57,6 +59,7 @@ impl InFlight {
         self: &Arc<Self>,
         unique: u64,
         caller_thread: Option<Pid>,
+        wait: Wait,
     ) -> (Ticket, Interrupt) {
         let (raise, interrupt) = Interrupt::new();
         self.lock().insert(
@@ -64,6 +67,7 @@ impl InFlight {
             OwedCallback {
                 raise,
                 caller_thread,
+                wait,
             },
         );
         let ticket = Ticket {
@@ -73,16 +77,17 @@ impl InFlight {
         (ticket, interrupt)
     }
 
-    /// `ends_the_call` decides from the caller thread whether the interrupt
-    /// ends the request. It runs under the same lookup that raises it.
+    /// `ends_the_call` decides from the caller thread and the wait of the
+    /// request whether the interrupt ends the request. It runs under the same
+    /// lookup that raises it.
     pub(super) fn interrupt(
         &self,
         unique: u64,
-        ends_the_call: impl FnOnce(Option<Pid>) -> bool,
+        ends_the_call: impl FnOnce(Option<Pid>, Wait) -> bool,
     ) -> Delivery {
         match self.lock().get(&unique) {
             None => Delivery::Unregistered,
-            Some(owed) if ends_the_call(owed.caller_thread) => {
+            Some(owed) if ends_the_call(owed.caller_thread, owed.wait) => {
                 owed.raise.raise();
                 Delivery::Raised
             }
@@ -176,7 +181,7 @@ mod tests {
     #[test]
     fn an_outstanding_callback_is_waited_out() {
         let inflight = Arc::<InFlight>::default();
-        let (owed, _) = inflight.owe(1, None);
+        let (owed, _) = inflight.owe(1, None, Wait::Killable);
         assert!(!inflight.is_settled());
         let answering = std::thread::spawn(move || drop(owed));
         inflight.settle(Instant::now() + Duration::from_secs(30));
@@ -187,7 +192,7 @@ mod tests {
     #[test]
     fn a_callback_that_never_answers_is_waited_out_only_to_the_deadline() {
         let inflight = Arc::<InFlight>::default();
-        let _owed = inflight.owe(1, None);
+        let _owed = inflight.owe(1, None, Wait::Killable);
         inflight.settle(Instant::now());
         assert!(
             !inflight.is_settled(),
@@ -198,8 +203,8 @@ mod tests {
     #[test]
     fn a_dropped_callback_stops_being_owed() {
         let inflight = Arc::<InFlight>::default();
-        let (first, _) = inflight.owe(1, None);
-        let (second, _) = inflight.owe(2, None);
+        let (first, _) = inflight.owe(1, None, Wait::Killable);
+        let (second, _) = inflight.owe(2, None, Wait::Killable);
         assert!(!inflight.is_settled());
         drop(first);
         assert!(!inflight.is_settled());
@@ -210,11 +215,11 @@ mod tests {
     #[test]
     fn an_interrupt_arrives_at_the_callback_of_its_request() {
         let inflight = Arc::<InFlight>::default();
-        let (_first, first) = inflight.owe(1, None);
-        let (_second, second) = inflight.owe(2, None);
-        assert_eq!(inflight.interrupt(2, |_| true), Delivery::Raised);
+        let (_first, first) = inflight.owe(1, None, Wait::Killable);
+        let (_second, second) = inflight.owe(2, None, Wait::Killable);
+        assert_eq!(inflight.interrupt(2, |_, _| true), Delivery::Raised);
         assert_eq!(
-            inflight.interrupt(3, |_| true),
+            inflight.interrupt(3, |_, _| true),
             Delivery::Unregistered,
             "the callback of request 3 is not registered"
         );
@@ -226,11 +231,13 @@ mod tests {
     fn an_interrupt_ends_a_request_once_the_caller_thread_has_a_signal_that_ends_it() {
         let inflight = Arc::<InFlight>::default();
         let thread = Pid::from_raw(8);
-        let (_owed, interrupt) = inflight.owe(1, thread);
-        assert_eq!(inflight.interrupt(1, |_| false), Delivery::Declined);
+        let (_owed, interrupt) = inflight.owe(1, thread, Wait::Interruptible);
+        assert_eq!(inflight.interrupt(1, |_, _| false), Delivery::Declined);
         assert!(!interrupt.raised());
         assert_eq!(
-            inflight.interrupt(1, |caller_thread| caller_thread == thread),
+            inflight.interrupt(1, |caller_thread, wait| {
+                caller_thread == thread && wait == Wait::Interruptible
+            }),
             Delivery::Raised
         );
         assert!(interrupt.raised());
@@ -239,7 +246,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_declined_interrupt_is_asked_for_again_only_while_its_request_is_owed() {
         let inflight = Arc::<InFlight>::default();
-        let (owed, _) = inflight.owe(1, None);
+        let (owed, _) = inflight.owe(1, None, Wait::Killable);
         let mut asked = false;
         inflight.ask_again_while_owed(1, || asked = true).await;
         assert!(asked);
