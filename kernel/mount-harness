@@ -51,8 +51,10 @@ case "${VOIDPORT_KERNEL_MEMBER:-stable}" in
   longterm | debug.longterm) ;;
   *)
     if [ "${VOIDPORT_FOCUS:-full}" = full ]; then
-      expected_tests+=(grant-delegated grant-attributes grant-append grant-utime grant-link
+      # The FUSE client, and the module with a prefix.
+      grant_cases=(grant-delegated grant-attributes grant-append grant-utime grant-link
         grant-rename grant-unlink grant-create)
+      expected_tests+=("${grant_cases[@]}" "${grant_cases[@]/#/module-}")
     fi
     ;;
 esac

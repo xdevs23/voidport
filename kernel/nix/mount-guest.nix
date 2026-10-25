@@ -383,16 +383,21 @@ let
       fi
     fi
 
-    # The FUSE client against a server in this guest, whose host kernel is the
-    # guest kernel, before the module would take the mount. The server grants
-    # under delegations, which Linux 6.19 added.
+    # The FUSE client and the module against a server in this guest, whose
+    # host kernel is the guest kernel. The server grants under delegations,
+    # which Linux 6.19 added. The run of the module unloads it again before
+    # the cases below load it.
     ${lib.optionalString (lib.versionAtLeast kernel.version "6.19") ''
-      if [ "$VOIDPORT_FOCUS" = full ]; then
+      grant_cases() {
         ${python3Minimal}/bin/python3 ${grantScripts}/grants-guest.py \
-          --server ${programs}/bin/voidportd --client ${programs}/bin/voidport \
+          --server ${programs}/bin/voidportd \
           --census ${programs}/bin/voidport-wire-census \
           --lslocks ${util-linuxMinimal}/bin/lslocks \
-          --findmnt ${util-linuxMinimal}/bin/findmnt || done_now
+          --findmnt ${util-linuxMinimal}/bin/findmnt "$@"
+      }
+      if [ "$VOIDPORT_FOCUS" = full ]; then
+        grant_cases --client ${programs}/bin/voidport || done_now
+        grant_cases --module /voidport.ko || done_now
       fi
     ''}
 
