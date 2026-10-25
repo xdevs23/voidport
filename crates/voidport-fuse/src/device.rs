@@ -3,7 +3,7 @@ mod attach;
 use std::io::{self, IoSlice};
 use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
 
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use zerocopy::IntoBytes as _;
@@ -108,6 +108,16 @@ impl Device {
             }
         }
         Ok(None)
+    }
+
+    /// Whether the kernel has ended the connection, after which no reply
+    /// reaches a request. The kernel reports it as an error condition of every
+    /// descriptor of the connection (`fuse_dev_poll` in `fs/fuse/dev.c`,
+    /// Linux 7.3).
+    pub(crate) fn connection_ended(&self) -> bool {
+        let mut reported = [PollFd::new(&self.descriptor, PollFlags::empty())];
+        poll(&mut reported, Some(&Timespec::default()))
+            .is_ok_and(|_| reported[0].revents().contains(PollFlags::ERR))
     }
 
     pub(crate) fn reply_ok(&self, unique: u64, payload: [&[u8]; 2]) -> Result<(), Errno> {

@@ -46,6 +46,12 @@ impl Reply {
         self.sent(sent);
     }
 
+    /// A request of a connection that ended is ended with it, so dropping its
+    /// reply, as a runtime does that cancels the task holding it, loses nothing.
+    fn owed(&self) -> bool {
+        !self.answered && !self.device.connection_ended()
+    }
+
     fn sent(&mut self, sent: Result<(), Errno>) {
         self.answered = true;
         match sent {
@@ -66,7 +72,7 @@ impl Reply {
 
 impl Drop for Reply {
     fn drop(&mut self) {
-        if !self.answered {
+        if self.owed() {
             tracing::warn!(
                 unique = self.unique,
                 "a request was left without a reply; answering EIO"
@@ -382,7 +388,8 @@ impl ReplyInterrupt {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net::UnixDatagram;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::{UnixDatagram, UnixStream};
 
     use zerocopy::FromBytes as _;
 
@@ -411,6 +418,19 @@ mod tests {
         drop(ReplyData(reply));
         let (header, _) = answer(&kernel);
         assert_eq!(header.error.get(), -Errno::IO.raw_os_error());
+    }
+
+    /// A stream socket whose peer closed with data unread reports an error
+    /// condition, as `/dev/fuse` does for a connection that ended.
+    #[test]
+    fn a_reply_is_not_owed_once_the_connection_has_ended() {
+        let (ours, theirs) = UnixStream::pair().expect("a socket pair");
+        let device = Arc::new(Device::new(OwnedFd::from(ours)).expect("a device"));
+        let reply = Reply::new(Arc::clone(&device), 77);
+        device.reply_error(1, Errno::IO).expect("written");
+        assert!(reply.owed());
+        drop(theirs);
+        assert!(!reply.owed());
     }
 
     #[test]
