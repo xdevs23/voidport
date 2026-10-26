@@ -55,13 +55,13 @@ extern "C" fn enter_own_namespace() {
 
 fn move_into_own_namespace() -> io::Result<PathBuf> {
     let started_in = File::open("/proc/self/ns/mnt")
-        .map_err(|error| failed("open the mount namespace it started in", error))?;
+        .map_err(|error| failed("open the mount namespace it started in", &error))?;
     // SAFETY: Unavoidable: no safe form of `unshare(2)` exists. The contract
     // concerns `UnshareFlags::FILES`, which is not passed. `NEWNS` also
     // unshares the root and working directory of the calling thread, and the
     // process has no other thread yet that could share them.
     unsafe { unshare_unsafe(UnshareFlags::NEWNS) }
-        .map_err(|errno| failed("move into a mount namespace of its own", errno.into()))?;
+        .map_err(|errno| failed("move into a mount namespace of its own", &errno.into()))?;
     mount_change(
         "/",
         MountPropagationFlags::REC | MountPropagationFlags::DOWNSTREAM,
@@ -69,7 +69,7 @@ fn move_into_own_namespace() -> io::Result<PathBuf> {
     .map_err(|errno| {
         failed(
             "make its mounts downstream of the namespace it started in",
-            errno.into(),
+            &errno.into(),
         )
     })?;
     // The descriptor stays open until the process ends, so that the path
@@ -90,15 +90,15 @@ fn check_started_by_test_binary(started_in: PathBuf) -> io::Result<PathBuf> {
                 "open {}, the namespace in {STARTED_IN_VARIABLE}",
                 started_in.display()
             ),
-            error,
+            &error,
         )
     })?;
     let own_identity = namespace_identity(Path::new("/proc/self/ns/mnt"))
-        .map_err(|error| failed("open its mount namespace", error))?;
+        .map_err(|error| failed("open its mount namespace", &error))?;
     if started_in_identity == own_identity {
         return Err(failed(
             "move out of the namespace it started in",
-            io::Error::other(format!(
+            &io::Error::other(format!(
                 "{STARTED_IN_VARIABLE} leads to the namespace it runs in"
             )),
         ));
@@ -110,7 +110,7 @@ fn namespace_identity(path: &Path) -> io::Result<(u64, u64)> {
     fs::metadata(path).map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
-fn failed(step: &str, error: io::Error) -> io::Error {
+fn failed(step: &str, error: &io::Error) -> io::Error {
     io::Error::new(
         error.kind(),
         format!("the test binary did not {step}: {error}"),
@@ -139,6 +139,11 @@ fn started_in() -> &'static io::Result<PathBuf> {
 
 /// This test binary, to be run again by a test. It runs in the namespace it
 /// is started in, so it has the mounts of the test.
+///
+/// # Panics
+///
+/// Panics where the path of the test binary cannot be read, or where the test
+/// binary did not move into a mount namespace of its own.
 #[must_use]
 pub fn this_test_binary() -> Program<'static> {
     Program::new(env::current_exe().expect("the test binary has a path"))

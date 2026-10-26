@@ -694,6 +694,11 @@ pub fn presented_mode(path: &Path) -> String {
 /// The probe leaves nothing behind. For a file it opens the file for writing.
 /// For a directory it creates a fresh name in the directory and removes it
 /// again.
+///
+/// # Panics
+///
+/// Panics where the path does not exist, or where the probe fails with an
+/// error other than `EROFS`.
 #[must_use]
 pub fn refuses_writes(path: &Path) -> bool {
     let metadata = fs::metadata(path)
@@ -714,6 +719,10 @@ pub fn refuses_writes(path: &Path) -> bool {
 /// Per-thread credentials: only this thread drops privilege. Dropping the
 /// effective uid also empties the effective capability set, and `CAP_FSETID` is
 /// what the strip predicate of the kernel asks about.
+///
+/// # Panics
+///
+/// Panics where the thread cannot drop privilege or `work` panics.
 pub fn as_unprivileged<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::spawn(move || {
         rustix::thread::set_thread_res_uid(
