@@ -153,10 +153,25 @@ mod tests {
         NamespaceName::new(raw).expect("valid namespace name")
     }
 
+    #[track_caller]
+    fn assert_tagged_by_operation<const N: usize>(cases: [(Request, &str); N]) {
+        for (request, encoded) in cases {
+            assert_eq!(
+                serde_json::to_string(&request).expect("serializable"),
+                encoded
+            );
+            assert_eq!(
+                parse_request(encoded.as_bytes()).expect("parses"),
+                request,
+                "round trip of {encoded}"
+            );
+            assert!(OPERATIONS.contains(&request.operation()));
+        }
+    }
+
     #[test]
-    fn requests_are_tagged_by_operation() {
-        let cases = [
-            (Request::ServerInfo {}, r#"{"op":"server-info"}"#),
+    fn namespace_and_rule_requests_are_tagged_by_operation() {
+        assert_tagged_by_operation([
             (Request::NamespaceList {}, r#"{"op":"namespace-list"}"#),
             (
                 Request::NamespaceShow { name: name("p") },
@@ -196,6 +211,12 @@ mod tests {
                 },
                 r#"{"op":"rule-remove","namespace":"p","path":"/a","match":"x-*"}"#,
             ),
+        ]);
+    }
+
+    #[test]
+    fn policy_requests_are_tagged_by_operation() {
+        assert_tagged_by_operation([
             (
                 Request::XattrAdd {
                     namespace: name("p"),
@@ -238,6 +259,13 @@ mod tests {
                 },
                 r#"{"op":"auth-set","namespace":"p","mode":"none"}"#,
             ),
+        ]);
+    }
+
+    #[test]
+    fn server_requests_are_tagged_by_operation() {
+        assert_tagged_by_operation([
+            (Request::ServerInfo {}, r#"{"op":"server-info"}"#),
             (Request::SessionList {}, r#"{"op":"session-list"}"#),
             (
                 Request::ListenerAdd {
@@ -260,19 +288,7 @@ mod tests {
                 },
                 r#"{"op":"resolve","namespace":"p","path":"/a/b"}"#,
             ),
-        ];
-        for (request, encoded) in cases {
-            assert_eq!(
-                serde_json::to_string(&request).expect("serializable"),
-                encoded
-            );
-            assert_eq!(
-                parse_request(encoded.as_bytes()).expect("parses"),
-                request,
-                "round trip of {encoded}"
-            );
-            assert!(OPERATIONS.contains(&request.operation()));
-        }
+        ]);
     }
 
     #[test]
