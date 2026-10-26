@@ -176,8 +176,8 @@ impl RecordStore {
         });
         let fresh = Arc::new(Records(table));
         *published = Arc::clone(&fresh);
-        drop(published);
         self.sidecar.owe(fresh);
+        drop(published);
         changed
     }
 
@@ -211,8 +211,8 @@ impl RecordStore {
         };
         let fresh = Arc::new(Records(table));
         *published = Arc::clone(&fresh);
-        drop(published);
         self.sidecar.owe(fresh);
+        drop(published);
     }
 
     /// The daemon calls this for every store after both planes stop and before
@@ -393,6 +393,9 @@ impl Sidecar {
 
     /// The window is not extended by later marks, so it bounds how long recorded
     /// truth can be newer than the file.
+    ///
+    /// Called under the write lock of the published table, so the owed table is
+    /// never older than the published one.
     fn owe(&self, table: Arc<Records>) {
         let mut owed = self.lock();
         if owed.stopped {
