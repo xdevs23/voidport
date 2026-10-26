@@ -124,9 +124,13 @@ zerocopy = { version = "0.8", features = ["derive"] }
 # code are the ones without that line. No module allows unsafe code by itself.
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+unused_results = "warn"
 
 [workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
 undocumented_unsafe_blocks = "deny"
+let_underscore_must_use = "warn"
 
 # Line tables give a failing test file and line numbers in its backtrace.
 # Full debug information is most of every test binary.
