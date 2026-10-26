@@ -21,9 +21,10 @@
 
       noStdTarget = "x86_64-unknown-none";
 
-      # A sysroot with `core` and `compiler_builtins` built for the target
-      # without a standard library, from the library source of the compiler of
-      # the shell, and with the sysroot crates of the host linked in beside them.
+      # A sysroot with `core`, `compiler_builtins` and `alloc` built for the
+      # target without a standard library, from the library source of the
+      # compiler of the shell, and with the sysroot crates of the host linked in
+      # beside them.
       noStdSysroot =
         pkgs:
         pkgs.runCommand "rust-std-${noStdTarget}"
@@ -70,6 +71,8 @@
                 --target-dir "$TMPDIR/target"
             )
             cp "$TMPDIR/target/${noStdTarget}/release/libcompiler_builtins.rlib" "$libdir"
+            rustc --edition 2024 -O --crate-type rlib --crate-name alloc --sysroot "$out" \
+              --target ${noStdTarget} --out-dir "$libdir" "$libSrc/alloc/src/lib.rs"
 
             host="$(rustc --print sysroot)/lib/rustlib"
             ln -s "$host/${pkgs.stdenv.hostPlatform.rust.rustcTargetSpec}" "$out/lib/rustlib/"
