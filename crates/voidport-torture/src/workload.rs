@@ -669,7 +669,7 @@ fn open_close(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     write_if_absent(&path, b"o")?;
     let mut file = File::open(&path)?;
     let mut byte = [0u8; 1];
-    let _ = file.read(&mut byte)?;
+    let _read = file.read(&mut byte)?;
     Ok(())
 }
 
@@ -759,7 +759,7 @@ fn rules(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     // A cycle whose server died halfway left rules behind that would stop the
     // next cycle, so a cycle starts by removing its own.
     for path in [&hidden_path, &directory] {
-        let _ = site.control_call(
+        drop(site.control_call(
             Class::Rules,
             &Request::RuleRemove {
                 namespace: namespace.clone(),
@@ -767,7 +767,7 @@ fn rules(site: &Site<'_>, state: &mut State) -> io::Result<()> {
                 r#match: None,
             },
             &[ErrorCode::NotFound],
-        )?;
+        )?);
     }
 
     let scratch = site.scratch(Class::Rules)?;
@@ -784,7 +784,7 @@ fn rules(site: &Site<'_>, state: &mut State) -> io::Result<()> {
         r#match: None,
     };
 
-    let _ = site.control_call(Class::Rules, &hide, &[ErrorCode::AlreadyExists])?;
+    drop(site.control_call(Class::Rules, &hide, &[ErrorCode::AlreadyExists])?);
     // `ENOENT` and nothing else: a lookup that fails `EIO` because the transport
     // broke does not show anything about the rule. Any other errno makes the
     // wait continue.
@@ -803,7 +803,7 @@ fn rules(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     }
     // The removal runs whatever the assertion found, because a rule left behind
     // would hide the name from every later cycle.
-    let _ = site.control_call(Class::Rules, &reveal, &[ErrorCode::NotFound])?;
+    drop(site.control_call(Class::Rules, &reveal, &[ErrorCode::NotFound])?);
     if site.same_server(generation)
         && !eventually(POLICY_PATIENCE, || fs::symlink_metadata(&file).is_ok())
     {
@@ -831,15 +831,15 @@ fn rules(site: &Site<'_>, state: &mut State) -> io::Result<()> {
 /// it while it is read-only.
 fn re_mode(site: &Site<'_>, namespace: &NamespaceName, path: &str) -> io::Result<()> {
     for mode in [ShareMode::Ro, ShareMode::Rw] {
-        let _ = site.control_call(
+        drop(site.control_call(
             Class::Rules,
             &Request::RuleAdd {
                 namespace: namespace.clone(),
                 rule: Rule::new(path, mode),
             },
             &[ErrorCode::AlreadyExists],
-        )?;
-        let _ = site.control_call(
+        )?);
+        drop(site.control_call(
             Class::Rules,
             &Request::RuleRemove {
                 namespace: namespace.clone(),
@@ -847,7 +847,7 @@ fn re_mode(site: &Site<'_>, namespace: &NamespaceName, path: &str) -> io::Result
                 r#match: None,
             },
             &[ErrorCode::NotFound],
-        )?;
+        )?);
     }
     Ok(())
 }
@@ -866,14 +866,14 @@ fn attribute_rule(
     let target = target.to_string_lossy().into_owned();
     let attribute = format!("user.torture-rules-{}", site.index);
 
-    let _ = site.control_call(
+    drop(site.control_call(
         Class::Rules,
         &Request::XattrRemove {
             namespace: namespace.clone(),
             r#match: attribute.clone(),
         },
         &[ErrorCode::NotFound],
-    )?;
+    )?);
 
     rustix::fs::setxattr(
         target.as_str(),
@@ -901,9 +901,9 @@ fn attribute_rule(
         r#match: attribute.clone(),
     };
 
-    let _ = site.control_call(Class::Rules, &deny, &[ErrorCode::AlreadyExists])?;
+    drop(site.control_call(Class::Rules, &deny, &[ErrorCode::AlreadyExists])?);
     let denied = eventually(POLICY_PATIENCE, denied_read);
-    let _ = site.control_call(Class::Rules, &allow, &[ErrorCode::NotFound])?;
+    drop(site.control_call(Class::Rules, &allow, &[ErrorCode::NotFound])?);
     if !denied && site.same_server(generation) {
         site.prove_wrong(
             Class::Rules,

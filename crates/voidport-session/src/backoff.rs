@@ -136,7 +136,7 @@ mod tests {
         }
 
         let mut backoff = Backoff::seeded(3);
-        let _ = backoff.next(Schedule::Stalling);
+        let _delay = backoff.next(Schedule::Stalling);
         assert!(backoff.next(Schedule::Degraded) * 2 >= DEGRADED_INITIAL);
     }
 
@@ -144,7 +144,7 @@ mod tests {
     fn a_restarted_schedule_starts_at_its_initial_delay() {
         let mut backoff = Backoff::seeded(4);
         for _ in 0..6 {
-            let _ = backoff.next(Schedule::Stalling);
+            let _delay = backoff.next(Schedule::Stalling);
         }
         backoff.restart();
         let first = backoff.next(Schedule::Stalling);

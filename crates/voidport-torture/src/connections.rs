@@ -66,7 +66,8 @@ impl Connections {
         }
         let id = listed.next;
         listed.next += 1;
-        let _ = listed.open.insert(id, connection);
+        let replaced = listed.open.insert(id, connection);
+        debug_assert!(replaced.is_none(), "a connection id is handed out once");
         Registration {
             connections: Arc::clone(self),
             id,
@@ -113,7 +114,11 @@ pub struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let _ = self.connections.lock().open.remove(&self.id);
+        let removed = self.connections.lock().open.remove(&self.id);
+        debug_assert!(
+            removed.is_some(),
+            "only its registration removes a connection"
+        );
     }
 }
 

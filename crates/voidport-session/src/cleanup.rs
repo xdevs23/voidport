@@ -426,7 +426,7 @@ mod tests {
                 session: SessionState::Lasting,
             }
         );
-        let _ = Retirement::new(254).charge(&mut count);
+        let _retired = Retirement::new(254).charge(&mut count);
         assert_eq!(count.take_owed(), 256, "both, in one FORGET");
         assert_eq!(count.after_pass(), AfterPass::Settled);
         assert!(Retirement::new(1).charge(&mut count).emptied);
@@ -436,7 +436,7 @@ mod tests {
     #[test]
     fn lookups_retired_during_a_pass_go_out_on_the_next_one() {
         let mut count = node(3);
-        let _ = Retirement::new(1).charge(&mut count);
+        let _retired = Retirement::new(1).charge(&mut count);
         assert_eq!(count.take_owed(), 1, "the first pass");
         assert_eq!(
             Retirement::new(2).charge(&mut count).session,
@@ -451,9 +451,9 @@ mod tests {
     #[test]
     fn a_refused_count_waits_for_the_retry_pass_and_goes_out_with_later_ones() {
         let mut count = node(3);
-        let _ = Retirement::new(1).charge(&mut count);
+        let _retired = Retirement::new(1).charge(&mut count);
         let taken = count.take_owed();
-        let _ = Retirement::new(1).charge(&mut count);
+        let _retired = Retirement::new(1).charge(&mut count);
         count.refused(taken);
         assert_eq!(count.after_pass(), AfterPass::Refused);
         assert_eq!(count.take_owed(), 2, "the retry pass");
@@ -507,7 +507,7 @@ mod tests {
     #[test]
     fn what_was_owed_before_the_end_still_runs_a_pass() {
         let mut count = node(1);
-        let _ = Retirement::new(1).charge(&mut count);
+        let _retired = Retirement::new(1).charge(&mut count);
         assert_eq!(count.end(), Some(0));
         assert_eq!(count.after_pass(), AfterPass::Again);
         assert_eq!(count.take_owed(), 1);
@@ -518,7 +518,7 @@ mod tests {
     #[test]
     fn a_closing_mount_owes_every_live_reference_of_a_lasting_session() {
         let mut count = node(3);
-        let _ = Retirement::new(1).charge(&mut count);
+        let _retired = Retirement::new(1).charge(&mut count);
         assert_eq!(count.mount_closed(), SessionState::Lasting);
         assert_eq!(count.take_owed(), 3);
         assert!(Retirement::new(1).charge(&mut count).emptied);

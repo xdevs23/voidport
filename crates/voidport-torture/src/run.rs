@@ -70,7 +70,7 @@ struct Operation<'a>(&'a Worker);
 
 impl Drop for Operation<'_> {
     fn drop(&mut self) {
-        let _ = self.0.finished.fetch_add(1, Ordering::SeqCst);
+        let _previous = self.0.finished.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -85,7 +85,7 @@ impl Worker {
     }
 
     fn operation(&self) -> Operation<'_> {
-        let _ = self.begun.fetch_add(1, Ordering::SeqCst);
+        let _previous = self.begun.fetch_add(1, Ordering::SeqCst);
         Operation(self)
     }
 

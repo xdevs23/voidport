@@ -307,7 +307,7 @@ fn checked_request<'a, M: RequestBody>(
 }
 
 fn check_request<M: RequestBody>(buf: &[u8], frame: &Frame<'_>, case: Case) {
-    let _ = checked_request::<M>(buf, frame, case);
+    let _parsed = checked_request::<M>(buf, frame, case);
 }
 
 fn checked_response<'a, M: ResponseBody>(
@@ -343,7 +343,7 @@ fn checked_response<'a, M: ResponseBody>(
 }
 
 fn check_response<M: ResponseBody>(buf: &[u8], frame: &Frame<'_>, case: Case) {
-    let _ = checked_response::<M>(buf, frame, case);
+    let _parsed = checked_response::<M>(buf, frame, case);
 }
 
 fn checked_notification<'a, M: NotificationBody>(
@@ -364,7 +364,7 @@ fn checked_notification<'a, M: NotificationBody>(
 }
 
 fn check_notification<M: NotificationBody>(buf: &[u8], frame: &Frame<'_>, case: Case) {
-    let _ = checked_notification::<M>(buf, frame, case);
+    let _parsed = checked_notification::<M>(buf, frame, case);
 }
 
 fn check_regions(buf: &[u8], payload: &[u8], regions: &[&[u8]], case: Case) {

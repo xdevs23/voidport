@@ -469,7 +469,7 @@ fn deleting_the_namespace_ends_the_stream_and_the_session_serves_on() {
     let fixture = Fixture::start("subscribe-lifecycle");
     let mut client = fixture.server.mount("plain", "");
     client.subscribe().expect("subscribed");
-    let _ = client.share_snapshot();
+    drop(client.share_snapshot());
     let tree = client
         .lookup(support::wire::ROOT, "tree")
         .expect("the graft resolves");
@@ -512,7 +512,7 @@ fn a_subscribe_whose_confirm_has_arrived_is_already_in_the_session_list() {
     for _ in 0..8 {
         client.subscribe().expect("the confirm arrives first");
         assert_eq!(subscribed_flags(&fixture), vec![true]);
-        let _ = client.share_snapshot();
+        drop(client.share_snapshot());
         client.unsubscribe().expect("unsubscribed");
         assert_eq!(subscribed_flags(&fixture), vec![false]);
     }
@@ -525,7 +525,7 @@ fn the_session_list_reports_the_subscription_and_unsubscribe_is_idempotent() {
     assert_eq!(subscribed_flags(&fixture), vec![false]);
 
     client.subscribe().expect("subscribed");
-    let _ = client.share_snapshot();
+    drop(client.share_snapshot());
     assert_eq!(subscribed_flags(&fixture), vec![true]);
 
     client.unsubscribe().expect("unsubscribed");
