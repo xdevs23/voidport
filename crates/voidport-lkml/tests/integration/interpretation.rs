@@ -213,8 +213,10 @@ fn variants_later_parents_and_cycles_have_finite_exact_links() {
     let parent = parse(
         "From: other@example.invalid\r\nMessage-ID: <parent@example.invalid>\r\nIn-Reply-To: <child@example.invalid>",
     );
-    messages.insert("parent-a".into(), parent.clone());
-    messages.insert("parent-b".into(), parent);
+    messages.extend([
+        ("parent-a".into(), parent.clone()),
+        ("parent-b".into(), parent),
+    ]);
     let resolved = mail::links(&messages);
     assert_eq!(
         resolved.message_ids["parent@example.invalid"],

@@ -74,11 +74,19 @@ fn path_of(node: &File) -> String {
 fn reopen(node: &File, options: &OpenOptions) -> io::Result<File> {
     options.open(path_of(node))
 }
-fn timestamp(seconds: i64, nanoseconds: i64) -> Timestamp {
-    Timestamp {
+/// Converts `value` to the width `T` that the filesystem interface has, or
+/// fails with the error of the conversion.
+fn fit<T: TryFrom<U>, U>(value: U) -> io::Result<T>
+where
+    T::Error: std::error::Error + Send + Sync + 'static,
+{
+    T::try_from(value).map_err(io::Error::other)
+}
+fn timestamp(seconds: i64, nanoseconds: i64) -> io::Result<Timestamp> {
+    Ok(Timestamp {
         seconds,
-        nanoseconds: nanoseconds as u32,
-    }
+        nanoseconds: fit(nanoseconds)?,
+    })
 }
 fn attribute(node: &File, ino: u64) -> io::Result<Attributes> {
     let metadata = node.metadata()?;
@@ -86,16 +94,16 @@ fn attribute(node: &File, ino: u64) -> io::Result<Attributes> {
         ino,
         size: metadata.size(),
         blocks: metadata.blocks(),
-        atime: timestamp(metadata.atime(), metadata.atime_nsec()),
-        mtime: timestamp(metadata.mtime(), metadata.mtime_nsec()),
-        ctime: timestamp(metadata.ctime(), metadata.ctime_nsec()),
+        atime: timestamp(metadata.atime(), metadata.atime_nsec())?,
+        mtime: timestamp(metadata.mtime(), metadata.mtime_nsec())?,
+        ctime: timestamp(metadata.ctime(), metadata.ctime_nsec())?,
         kind: FileType::from_raw_mode(metadata.mode()),
         permissions: Permissions::from_mode(metadata.mode()),
-        nlink: metadata.nlink() as u32,
+        nlink: fit(metadata.nlink())?,
         uid: metadata.uid(),
         gid: metadata.gid(),
-        rdev: metadata.rdev() as u32,
-        blksize: metadata.blksize() as u32,
+        rdev: fit(metadata.rdev())?,
+        blksize: fit(metadata.blksize())?,
     })
 }
 fn entry(node: u64, attributes: Attributes) -> Entry {
@@ -137,25 +145,26 @@ impl Passthrough {
             Mode::empty(),
         )?);
         let ino = child.metadata()?.ino();
-        let attributes = attribute(&child, ino)?;
-        self.nodes
-            .lock()
-            .unwrap()
-            .entry(ino)
-            .or_insert_with(|| Arc::new(child));
-        Ok(attributes)
+        let node = Arc::clone(
+            self.nodes
+                .lock()
+                .unwrap()
+                .entry(ino)
+                .or_insert_with(|| Arc::new(child)),
+        );
+        attribute(&node, ino)
     }
     fn sync(&self, ino: u64) -> io::Result<()> {
         reopen(&*self.node(ino)?, OpenOptions::new().read(true))?.sync_all()
     }
     fn create(&self, create: &Create<'_>, reply: ReplyCreate) {
         let created = self.node(create.parent).and_then(|directory| {
-            openat(
+            drop(openat(
                 &*directory,
                 create.name,
                 create.flags | OFlags::CREATE,
                 Mode::from_bits_truncate(create.mode & !create.umask),
-            )?;
+            )?);
             self.lookup_child(create.parent, create.name)
         });
         let send = |reply: ReplyCreate, attributes: Attributes| {
@@ -181,25 +190,25 @@ impl Passthrough {
             .pending
             .entry(write.node)
             .or_default() += 1;
-        Ok(write.data.len() as u32)
+        fit(write.data.len())
     }
     fn list(&self, ino: u64) -> io::Result<Vec<DirEntry>> {
         let node = self.node(ino)?;
         let mut entries = read_dir(path_of(&node))?.collect::<io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|entry| entry.file_name());
+        entries.sort_by_key(DirEntry::file_name);
         Ok(entries)
     }
     fn rename(&self, rename: &Rename<'_>) -> io::Result<()> {
-        let into = self.node(rename.new_parent)?;
+        let target = self.node(rename.new_parent)?;
         renameat_with(
             &*self.node(rename.parent)?,
             rename.name,
-            &*into,
+            &*target,
             rename.new_name,
             rename.flags,
         )?;
         if rename.flags.contains(RenameFlags::NOREPLACE) || rename.new_name == MANIFEST {
-            let ino = statat(&*into, rename.new_name, AtFlags::SYMLINK_NOFOLLOW)?.st_ino;
+            let ino = statat(&*target, rename.new_name, AtFlags::SYMLINK_NOFOLLOW)?.st_ino;
             let mut writes = self.writes.lock().unwrap();
             let requests = writes.pending.remove(&ino).unwrap_or(0);
             writes
@@ -222,7 +231,8 @@ impl Passthrough {
             SyncOutcome::Fail => reply.error(Errno::IO),
             SyncOutcome::Hold(arrived) => {
                 plan.held = Some(reply);
-                rustix::io::write(&arrived, &1u64.to_ne_bytes()).unwrap();
+                let written = rustix::io::write(&arrived, &1u64.to_ne_bytes()).unwrap();
+                assert_eq!(written, size_of::<u64>(), "the arrival is one counter step");
             }
         }
     }
@@ -262,8 +272,13 @@ impl Filesystem for Passthrough {
                 reply_with(reply, self.write(&write), send);
             }
             Operation::Readdir(read, reply) => {
-                let send = |mut reply: ReplyDirectory, entries: Vec<DirEntry>| {
-                    for (index, entry) in entries.iter().enumerate().skip(read.offset as usize) {
+                let listing = fit(read.offset).and_then(|offset: usize| {
+                    let entries = self.list(read.node)?;
+                    Ok((offset, entries))
+                });
+                let send = |mut reply: ReplyDirectory,
+                            (offset, entries): (usize, Vec<DirEntry>)| {
+                    for (index, entry) in entries.iter().enumerate().skip(offset) {
                         let kind = entry.metadata().map_or(FileType::Unknown, |metadata| {
                             FileType::from_raw_mode(metadata.mode())
                         });
@@ -273,7 +288,7 @@ impl Filesystem for Passthrough {
                     }
                     reply.ok();
                 };
-                reply_with(reply, self.list(read.node), send);
+                reply_with(reply, listing, send);
             }
             Operation::Rename(rename, reply) => replied(self.rename(&rename), reply),
             Operation::Fsync(fsync, reply) => replied(self.sync(fsync.node), reply),
@@ -381,7 +396,7 @@ pub fn wait_for_held_sync(arrived: &OwnedFd, process: &mut Child) {
         PollFd::new(arrived, PollFlags::IN),
         PollFd::new(&ended, PollFlags::IN),
     ];
-    poll(&mut events, None).unwrap();
+    poll(&mut events, None).map(drop).unwrap();
     assert!(
         events[0].revents().contains(PollFlags::IN),
         "the process ended before the sync arrived: {:?}",

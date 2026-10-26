@@ -9,7 +9,12 @@ mod status;
 use crate::collector::*;
 use crate::corpus::*;
 use serde::Serialize;
-use std::{collections::BTreeMap, fs, os::fd::AsFd as _, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::fd::AsFd as _,
+    path::Path,
+};
 use voidport_lkml::{
     mail::{Basis, Class, Mailbox, Relationship, Thread},
     model::{
@@ -20,6 +25,43 @@ use voidport_lkml::{
 };
 use voidport_spawn::{Program, Stream};
 use voidport_test_host::test_name;
+
+fn assert_attempts_left_their_receipts(fixture: &Fixture, state: &CorpusState) {
+    for attempt in &state.records.attempts {
+        assert_eq!(attempt.state, AttemptState::Complete);
+        assert_eq!(attempt.tool.version, "fixture-1");
+        assert_eq!(attempt.tool.version_provenance, "supplied_package_metadata");
+        assert_eq!(attempt.cleanup, "terminated");
+        assert!(!std::path::Path::new(&attempt.runtime).exists());
+        let directory = fixture.attempt(attempt.id);
+        let receipt = json(&directory.join("query.json"));
+        assert_eq!(
+            receipt["arguments"],
+            serde_json::to_value(&attempt.arguments).unwrap()
+        );
+        let env = receipt["environment"].as_object().unwrap();
+        assert!(!env.contains_key("UNRELATED_SECRET"));
+        for name in [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+            "TMPDIR",
+        ] {
+            assert!(env[name].as_str().unwrap().contains("/fd/"));
+        }
+        assert_eq!(env["XDG_RUNTIME_DIR"], attempt.runtime);
+        for descriptor in receipt["descriptors"].as_object().unwrap().values() {
+            assert!(!descriptor.as_str().unwrap().ends_with("/.lock"));
+        }
+        assert_eq!(
+            fs::read(directory.join("query.stderr")).unwrap(),
+            b"ordinary progress\n"
+        );
+        assert!(directory.join("maildir/tmp/partial").exists());
+    }
+}
 
 #[test]
 fn query_receipts_exact_bytes_counts_and_offline_readers() {
@@ -68,40 +110,7 @@ fn query_receipts_exact_bytes_counts_and_offline_readers() {
     let relation = &state.records.links.relationships[&digest(&raw(false))];
     assert_eq!(relation.candidate.basis, Basis::Direct);
     assert_eq!(relation.targets, [digest(&raw(true))]);
-    for attempt in &state.records.attempts {
-        assert_eq!(attempt.state, AttemptState::Complete);
-        assert_eq!(attempt.tool.version, "fixture-1");
-        assert_eq!(attempt.tool.version_provenance, "supplied_package_metadata");
-        assert_eq!(attempt.cleanup, "terminated");
-        assert!(!std::path::Path::new(&attempt.runtime).exists());
-        let directory = fixture.attempt(attempt.id);
-        let receipt = json(&directory.join("query.json"));
-        assert_eq!(
-            receipt["arguments"],
-            serde_json::to_value(&attempt.arguments).unwrap()
-        );
-        let env = receipt["environment"].as_object().unwrap();
-        assert!(!env.contains_key("UNRELATED_SECRET"));
-        for name in [
-            "HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "XDG_CACHE_HOME",
-            "XDG_STATE_HOME",
-            "TMPDIR",
-        ] {
-            assert!(env[name].as_str().unwrap().contains("/fd/"));
-        }
-        assert_eq!(env["XDG_RUNTIME_DIR"], attempt.runtime);
-        for descriptor in receipt["descriptors"].as_object().unwrap().values() {
-            assert!(!descriptor.as_str().unwrap().ends_with("/.lock"));
-        }
-        assert_eq!(
-            fs::read(directory.join("query.stderr")).unwrap(),
-            b"ordinary progress\n"
-        );
-        assert!(directory.join("maildir/tmp/partial").exists());
-    }
+    assert_attempts_left_their_receipts(&fixture, &state);
     let status = fixture.status();
     assert_eq!(
         status["status_version"],
@@ -196,7 +205,7 @@ fn every_query_runs_against_every_source_and_links_to_it() {
         .configuration
         .sources
         .push(repeated.configuration.sources[0].clone());
-    rewrite(&fixture.output, &repeated);
+    drop(rewrite(&fixture.output, &repeated));
     assert!(Corpus::open(&fixture.output).is_err());
 
     let lkml = voidport_lkml::model::DEFAULT_SOURCE;
@@ -532,9 +541,53 @@ fn fatal_store_failure_preserves_ordered_diagnostics_and_stops_ingestion() {
     assert_eq!(fixture.status()["counts"]["partial_files"], 1);
 }
 
+/// Returns a pipe whose buffer is full and the number of bytes that filled it.
+fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter, usize) {
+    use std::io::Write;
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    rustix::fs::fcntl_setfl(&writer, rustix::fs::OFlags::NONBLOCK).unwrap();
+    let mut filled = 0;
+    loop {
+        match writer.write(&[0; 4096]) {
+            Ok(written) => filled += written,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    rustix::fs::fcntl_setfl(&writer, rustix::fs::OFlags::empty()).unwrap();
+    (reader, writer, filled)
+}
+
+fn assert_failed_attempt_retained(fixture: &Fixture, state: &CorpusState, durable: &[&str]) {
+    assert_eq!(state.records.attempts.len(), 1);
+    let attempt = &state.records.attempts[0];
+    assert_eq!(attempt.state, AttemptState::Failed);
+    assert_eq!(attempt.errors, durable);
+    assert_eq!(attempt.exit_code, Some(24));
+    assert_eq!(attempt.cleanup, "terminated");
+    assert_eq!(attempt.deliveries.len(), 2);
+    assert_eq!(state.records.artifacts.len(), 2);
+    assert!(!fixture.attempt(2).exists());
+    assert!(!std::path::Path::new(&attempt.runtime).exists());
+    assert_eq!(
+        fs::read(fixture.attempt(1).join("query.stderr")).unwrap(),
+        b"synthetic failure after delivery\n"
+    );
+    assert_eq!(
+        fs::read(fixture.attempt(1).join("setup.stderr")).unwrap(),
+        fs::read(fixture.attempt(1).join("log-alias")).unwrap()
+    );
+    for (name, parent) in [("new/anything", true), ("cur/unusual-name", false)] {
+        assert_eq!(
+            fs::read(fixture.attempt(1).join("maildir").join(name)).unwrap(),
+            raw(parent)
+        );
+    }
+}
+
 #[test]
 fn signals_after_failed_publication_preserve_primary_and_replay_errors() {
-    use std::io::{Read, Write};
+    use std::io::Read;
     const PRIMARY: &str = "lei query failed: exit status: 24";
     const UNCONFIRMED: &str = "cancellation publication not confirmed: expected an unlinked-from-other-paths regular file";
     // The fake lei gives setup.stderr a second link, which the replay rejects.
@@ -551,17 +604,7 @@ fn signals_after_failed_publication_preserve_primary_and_replay_errors() {
         // The collector writes to its standard error only when it replays the
         // logs of a failed attempt, after it published the attempt. A full pipe
         // blocks the collector in that replay until the test reads.
-        let (mut reader, mut writer) = std::io::pipe().unwrap();
-        rustix::fs::fcntl_setfl(&writer, rustix::fs::OFlags::NONBLOCK).unwrap();
-        let mut filled = 0;
-        loop {
-            match writer.write(&[0; 4096]) {
-                Ok(written) => filled += written,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(error) => panic!("{error}"),
-            }
-        }
-        rustix::fs::fcntl_setfl(&writer, rustix::fs::OFlags::empty()).unwrap();
+        let (mut reader, writer, filled) = full_pipe();
         let mut child = fixture
             .command("collect")
             .args(["--query", "aliased-setup-log", "--query", "pair"])
@@ -587,7 +630,7 @@ fn signals_after_failed_publication_preserve_primary_and_replay_errors() {
                 .unwrap();
         }
         let mut stderr = Vec::new();
-        reader.read_to_end(&mut stderr).unwrap();
+        reader.read_to_end(&mut stderr).map(drop).unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(1));
         assert!(stderr[..filled].iter().all(|byte| *byte == 0));
         let stderr = String::from_utf8(stderr.split_off(filled)).unwrap();
@@ -619,30 +662,7 @@ fn signals_after_failed_publication_preserve_primary_and_replay_errors() {
             state.generation,
             3 + u64::from(signal.is_some() && !reject_publication)
         );
-        assert_eq!(state.records.attempts.len(), 1);
-        let attempt = &state.records.attempts[0];
-        assert_eq!(attempt.state, AttemptState::Failed);
-        assert_eq!(attempt.errors, durable);
-        assert_eq!(attempt.exit_code, Some(24));
-        assert_eq!(attempt.cleanup, "terminated");
-        assert_eq!(attempt.deliveries.len(), 2);
-        assert_eq!(state.records.artifacts.len(), 2);
-        assert!(!fixture.attempt(2).exists());
-        assert!(!std::path::Path::new(&attempt.runtime).exists());
-        assert_eq!(
-            fs::read(fixture.attempt(1).join("query.stderr")).unwrap(),
-            b"synthetic failure after delivery\n"
-        );
-        assert_eq!(
-            fs::read(fixture.attempt(1).join("setup.stderr")).unwrap(),
-            fs::read(fixture.attempt(1).join("log-alias")).unwrap()
-        );
-        for (name, parent) in [("new/anything", true), ("cur/unusual-name", false)] {
-            assert_eq!(
-                fs::read(fixture.attempt(1).join("maildir").join(name)).unwrap(),
-                raw(parent)
-            );
-        }
+        assert_failed_attempt_retained(&fixture, &state, &durable);
         if reject_publication {
             assert!(fixture.output.join(".manifest.tmp").is_dir());
             fs::remove_dir(fixture.output.join(".manifest.tmp")).unwrap();
@@ -745,7 +765,9 @@ fn retries_refresh_history_configuration_and_persisted_defaults() {
         voidport_lkml::model::timestamp(&refreshed.records.attempts[1].started).unwrap();
     assert!(
         next_start - previous_finish
-            >= time::Duration::seconds(refreshed.records.attempts[1].delay_seconds as i64)
+            >= time::Duration::seconds(
+                i64::try_from(refreshed.records.attempts[1].delay_seconds).unwrap()
+            )
     );
     assert_eq!(fixture.state().records.observations.len(), 4);
     assert_eq!(fixture.state().records.artifacts.len(), 2);
@@ -879,8 +901,8 @@ fn collect_converts_a_corpus_of_version_3_and_readers_leave_it() {
 #[test]
 fn a_refused_collect_leaves_a_corpus_of_version_3_unchanged() {
     let without_members = Thread {
-        roots: Default::default(),
-        members: Default::default(),
+        roots: BTreeSet::new(),
+        members: BTreeSet::new(),
     };
     for refusal in [
         "query configuration differs",
@@ -1013,7 +1035,7 @@ fn historical_arguments_are_preserved_and_structural_corruption_is_rejected() {
     let mut wrong_query = arguments.clone();
     *wrong_query.last_mut().unwrap() = "other".into();
     let mut no_separator = arguments.clone();
-    no_separator.remove(no_separator.len() - 2);
+    drop(no_separator.remove(no_separator.len() - 2));
     let mut wrong_source = arguments.clone();
     let only = wrong_source
         .iter()
@@ -1288,7 +1310,7 @@ fn hard_kill_recovery_uses_fresh_state_without_inherited_lock() {
         .map(|record| pidfd_of_record(&fixture.attempt(1).join(record)));
     let before = fixture.state();
     child.kill().unwrap();
-    child.wait().unwrap();
+    child.wait().map(drop).unwrap();
     let reader = Corpus::open(&fixture.output).unwrap();
     assert_eq!(reader.state().generation, before.generation);
     assert_eq!(
@@ -1311,7 +1333,7 @@ fn hard_kill_recovery_uses_fresh_state_without_inherited_lock() {
         after.records.attempts[0].runtime,
         after.records.attempts[1].runtime
     );
-    assert!(after.records.attempts[1].state == AttemptState::Complete);
+    assert_eq!(after.records.attempts[1].state, AttemptState::Complete);
     assert!(fixture.attempt(1).join("maildir/new/anything").exists());
     // These handles were opened while the fixture processes were observed
     // alive. Neither the killed collector nor the recovery stopped them.

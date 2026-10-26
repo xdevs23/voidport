@@ -1,6 +1,6 @@
 use crate::{collector::*, corpus::*};
 use serde::Deserialize;
-use std::fs;
+use std::{fmt::Write as _, fs};
 use voidport_lkml::{model, storage::Writer};
 
 #[test]
@@ -55,7 +55,7 @@ fn attempt_states_have_exact_stable_human_and_json_spellings() {
         "corpus generation {generation}\nsource: {source}\nunit: {source} offline: unfinished\n"
     );
     for (name, count) in value["counts"].as_object().unwrap() {
-        expected.push_str(&format!("{name}: {count}\n"));
+        writeln!(expected, "{name}: {count}").unwrap();
     }
     for (index, spelling) in ["complete", "failed", "interrupted", "running"]
         .into_iter()
@@ -68,9 +68,11 @@ fn attempt_states_have_exact_stable_human_and_json_spellings() {
         } else {
             "terminated"
         };
-        expected.push_str(&format!(
-            "attempt {id}: {spelling}; attempts/{id:020}; {cleanup}\n"
-        ));
+        writeln!(
+            expected,
+            "attempt {id}: {spelling}; attempts/{id:020}; {cleanup}"
+        )
+        .unwrap();
     }
     for limitation in model::LIMITATIONS {
         expected.push_str(limitation);
@@ -151,10 +153,10 @@ fn unresolved_identities_are_ordered_and_offline_in_both_presentations() {
         state.generation
     );
     for (name, count) in value["counts"].as_object().unwrap() {
-        human.push_str(&format!("{name}: {count}\n"));
+        writeln!(human, "{name}: {count}").unwrap();
     }
     for (source, target) in &pairs {
-        human.push_str(&format!("missing context: {source} -> {target}\n"));
+        writeln!(human, "missing context: {source} -> {target}").unwrap();
     }
     human.push_str("attempt 1: complete; attempts/00000000000000000001; terminated\n");
     for limitation in model::LIMITATIONS {

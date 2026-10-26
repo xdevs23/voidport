@@ -10,8 +10,7 @@ use std::{
         process::ExitStatusExt,
     },
     path::{Path, PathBuf},
-    process::Output,
-    sync::Barrier,
+    sync::{Arc, Barrier},
 };
 use voidport_lkml::{
     error::error_text,
@@ -25,18 +24,20 @@ use voidport_test_host::test_name;
 
 fn rerun(test: &str) -> Program<'static> {
     let mut program = Program::new(std::env::current_exe().unwrap());
-    program
+    let _configured = program
         .args(["--exact", test, "--nocapture", "--include-ignored"])
         .stdout(Stream::Inherit)
         .stderr(Stream::Inherit);
     program
 }
-fn run_with_write_limit(test: &str, corpus: &Path, terminate: bool) -> Output {
+fn run_with_write_limit(test: &str, corpus: &Path, terminate: bool) {
     let mut command = rerun(test);
-    command.env("LKML_LIMITED_CORPUS", corpus);
-    if terminate {
-        command.env("LKML_LIMIT_TERMINATES", "1");
-    }
+    let command = command.env("LKML_LIMITED_CORPUS", corpus);
+    let command = if terminate {
+        command.env("LKML_LIMIT_TERMINATES", "1")
+    } else {
+        command
+    };
     // Pipes are not files, so the limit leaves the output of the copy alone.
     let output = command.output().unwrap();
     let ended = if terminate {
@@ -45,7 +46,6 @@ fn run_with_write_limit(test: &str, corpus: &Path, terminate: bool) -> Output {
         output.status.success()
     };
     assert!(ended, "{test}: {output:?}");
-    output
 }
 fn limited_corpus() -> Option<PathBuf> {
     std::env::var_os("LKML_LIMITED_CORPUS").map(PathBuf::from)
@@ -54,7 +54,9 @@ fn limit_writes() {
     // A write past the limit raises SIGXFSZ, which ends the process. When the
     // signal is handled, the write fails with EFBIG instead.
     if std::env::var_os("LKML_LIMIT_TERMINATES").is_none() {
-        signal_hook::flag::register(signal_hook::consts::SIGXFSZ, Default::default()).unwrap();
+        signal_hook::flag::register(signal_hook::consts::SIGXFSZ, Arc::default())
+            .map(drop)
+            .unwrap();
     }
     // SIGXFSZ dumps core, and the kernel starts the helper of a
     // `core_pattern` pipe whatever the core-dump limit is, but not for a
@@ -261,7 +263,7 @@ fn failed_raw_store_is_uncommitted_and_retryable() {
     if let Some(path) = limited_corpus() {
         let corpus = Writer::open(&path, configuration(&["q"])).unwrap();
         limit_writes();
-        corpus.store(&raw(false)).unwrap_err();
+        assert!(corpus.store(&raw(false)).is_err());
         return;
     }
     let bytes = raw(false);
@@ -321,6 +323,7 @@ fn failed_raw_store_is_uncommitted_and_retryable() {
 
 #[test]
 fn concurrent_initializers_and_shared_readers_keep_one_lock_inode() {
+    const CONTENDERS: usize = 4;
     let temp = temporary();
     let path = temp.path().join("corpus");
     for round in 0..16 {
@@ -329,7 +332,6 @@ fn concurrent_initializers_and_shared_readers_keep_one_lock_inode() {
         } else {
             temp.path().join(format!("race-{round}"))
         };
-        const CONTENDERS: usize = 4;
         let start = Barrier::new(CONTENDERS);
         // Each contender retains the file it opened until all have returned, so a
         // second exclusive opener would have to succeed while the first still has
@@ -339,9 +341,9 @@ fn concurrent_initializers_and_shared_readers_keep_one_lock_inode() {
             let contenders: Vec<_> = (0..CONTENDERS)
                 .map(|_| {
                     scope.spawn(|| {
-                        start.wait();
+                        let _is_leader = start.wait().is_leader();
                         let result = Writer::open(&racing_path, configuration(&["q"]));
-                        returned.wait();
+                        let _is_leader = returned.wait().is_leader();
                         result.map(|_| ()).map_err(|error| error_text(&error))
                     })
                 })
@@ -569,7 +571,7 @@ fn verify_recomputes_every_derivative_and_never_repairs() {
             6 => records.attempts[0].deliveries[0].filename_hex = hex::encode("../escape"),
             7 => {
                 records.observations[0].archive_link =
-                    Some("https://lore.kernel.org/lkml//parent@example.invalid/".into())
+                    Some("https://lore.kernel.org/lkml//parent@example.invalid/".into());
             }
             8 => {
                 let thread = records.links.threads.values_mut().next().unwrap();
@@ -582,7 +584,7 @@ fn verify_recomputes_every_derivative_and_never_repairs() {
         assert!(verified.is_err(), "mutation {mutation}");
         assert_eq!(fs::read(path.join("manifest.json")).unwrap(), bytes);
     }
-    rewrite(&path, &original);
+    drop(rewrite(&path, &original));
     for replacement in [Some(b"modified".as_slice()), None] {
         let blob = path.join("raw").join(&parent);
         if let Some(bytes) = replacement {
@@ -613,9 +615,9 @@ fn chain(path: &Path) -> Vec<Segment> {
         serde_json::from_slice(&fs::read(path.join("manifest.json")).unwrap()).unwrap();
     let mut segments = Vec::new();
     let mut next = Some(root.head);
-    while let Some(name) = next {
+    while let Some(name) = next.take() {
         let segment = segment(path, &name);
-        next = segment.previous.clone();
+        next.clone_from(&segment.previous);
         segments.push(segment);
     }
     segments.reverse();

@@ -48,11 +48,12 @@ fn attempt_inventory_reports_only_canonical_directories_without_mutation() {
         let identity = fs::symlink_metadata(&path).unwrap();
         fs::remove_file(&fixture.client).unwrap();
         for operation in ["status", "verify"] {
-            let mut command = fixture.command(operation);
-            if operation == "status" {
-                command.arg("--json");
-            }
-            let output = command.output().unwrap();
+            let arguments: &[&str] = if operation == "status" {
+                &["--json"]
+            } else {
+                &[]
+            };
+            let output = fixture.command(operation).args(arguments).output().unwrap();
             assert_eq!(
                 output.status.success(),
                 valid,

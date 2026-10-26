@@ -76,7 +76,7 @@ impl Fixture {
     }
     pub fn command(&self, operation: &str) -> Program<'static> {
         let mut command = Program::new(env!("CARGO_BIN_EXE_voidport-lkml"));
-        command
+        let _configured = command
             .arg(operation)
             .arg("--output")
             .arg(&self.output)
@@ -87,11 +87,13 @@ impl Fixture {
     }
     pub fn collect(&self, queries: &[&str], extra: &[&str]) -> Output {
         let mut command = self.command("collect");
-        command.args(["--delay-seconds", "1"]);
-        for query in queries {
-            command.args(["--query", query]);
-        }
-        command.args(extra).output().unwrap()
+        let command = command.args(["--delay-seconds", "1"]);
+        queries
+            .iter()
+            .fold(command, |command, query| command.args(["--query", query]))
+            .args(extra)
+            .output()
+            .unwrap()
     }
     pub fn state(&self) -> CorpusState {
         self.published().unwrap()

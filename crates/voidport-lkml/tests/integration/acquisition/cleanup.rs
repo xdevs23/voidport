@@ -60,7 +60,7 @@ fn cleanup_confirms_a_daemon_that_exited_before_it() {
     wait_exit(&daemon);
     kill_process(Pid::from_child(&child), Signal::INT).unwrap();
     assert_eq!(child.wait().unwrap().code(), Some(1));
-    interrupted_attempt(&fixture, INTERRUPTION);
+    drop(interrupted_attempt(&fixture, INTERRUPTION));
 }
 
 struct SetupEnd {
