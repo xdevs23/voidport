@@ -35,28 +35,28 @@ impl KernelMountOptions {
             match (name, value) {
                 ("", None) => {}
                 (REMOUNT, None) => remount = true,
-                (READ_ONLY, None) => flags.read_only = true,
-                (READ_WRITE, None) => flags.read_only = false,
-                ("nosuid", None) => flags.nosuid = true,
-                ("suid", None) => flags.nosuid = false,
-                ("nodev", None) => flags.nodev = true,
-                ("dev", None) => flags.nodev = false,
-                ("noexec", None) => flags.noexec = true,
-                ("exec", None) => flags.noexec = false,
-                ("nosymfollow", None) => flags.nosymfollow = true,
-                ("symfollow", None) => flags.nosymfollow = false,
-                ("noatime", None) => flags.noatime = true,
-                ("atime", None) => flags.noatime = false,
-                ("strictatime", None) => flags.strictatime = true,
-                ("nostrictatime", None) => flags.strictatime = false,
-                // Relative atime is what a mount has unless noatime or
-                // strictatime is given, so neither spelling changes it.
-                ("relatime" | "norelatime", None) => {}
-                ("nodiratime", None) => flags.nodiratime = true,
-                ("diratime", None) => flags.nodiratime = false,
-                // What mount(8) and fstab act on, before a helper runs.
+                (READ_ONLY, None) => flags.set(MountAttrFlags::MOUNT_ATTR_RDONLY, true),
+                (READ_WRITE, None) => flags.set(MountAttrFlags::MOUNT_ATTR_RDONLY, false),
+                ("nosuid", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NOSUID, true),
+                ("suid", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NOSUID, false),
+                ("nodev", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NODEV, true),
+                ("dev", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NODEV, false),
+                ("noexec", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NOEXEC, true),
+                ("exec", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NOEXEC, false),
+                ("nosymfollow", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NOSYMFOLLOW, true),
+                ("symfollow", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NOSYMFOLLOW, false),
+                ("noatime", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NOATIME, true),
+                ("atime", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NOATIME, false),
+                ("strictatime", None) => flags.set(MountAttrFlags::MOUNT_ATTR_STRICTATIME, true),
+                ("nostrictatime", None) => flags.set(MountAttrFlags::MOUNT_ATTR_STRICTATIME, false),
+                ("nodiratime", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NODIRATIME, true),
+                ("diratime", None) => flags.set(MountAttrFlags::MOUNT_ATTR_NODIRATIME, false),
                 (
-                    "defaults" | "auto" | "noauto" | "nofail" | "_netdev" | "user" | "nouser"
+                    // Relative atime is what a mount has unless noatime or
+                    // strictatime is given, so neither spelling changes it.
+                    "relatime" | "norelatime"
+                    // What mount(8) and fstab act on, before a helper runs.
+                    | "defaults" | "auto" | "noauto" | "nofail" | "_netdev" | "user" | "nouser"
                     | "users" | "nousers" | "owner" | "noowner" | "group" | "nogroup",
                     None,
                 )
@@ -89,17 +89,16 @@ impl KernelMountOptions {
         if options.direct_io {
             given.push(Given::flag(MountOption::DirectIo));
         }
+        let mut flags = GenericFlags::default();
+        flags.set(MountAttrFlags::MOUNT_ATTR_RDONLY, options.read_only);
         Self {
-            flags: GenericFlags {
-                read_only: options.read_only,
-                ..GenericFlags::default()
-            },
+            flags,
             given,
             remount: false,
         }
     }
-    #[must_use]
 
+    #[must_use]
     pub fn remounts(&self) -> bool {
         self.remount
     }
@@ -115,7 +114,7 @@ impl KernelMountOptions {
         }
         fsconfig_set_flag(
             context,
-            if self.flags.read_only {
+            if self.flags.read_only() {
                 READ_ONLY
             } else {
                 READ_WRITE
@@ -151,31 +150,33 @@ impl Given {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct GenericFlags {
-    read_only: bool,
-    nosuid: bool,
-    nodev: bool,
-    noexec: bool,
-    nosymfollow: bool,
-    noatime: bool,
-    strictatime: bool,
-    nodiratime: bool,
+/// The attributes the generic mount options give. `noatime` and
+/// `strictatime` are kept apart, so [`Self::attributes`] lets `strictatime`
+/// win whatever their order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct GenericFlags(MountAttrFlags);
+
+impl Default for GenericFlags {
+    fn default() -> Self {
+        Self(MountAttrFlags::empty())
+    }
 }
 
 impl GenericFlags {
+    fn set(&mut self, attribute: MountAttrFlags, given: bool) {
+        self.0.set(attribute, given);
+    }
+
+    fn read_only(self) -> bool {
+        self.0.contains(MountAttrFlags::MOUNT_ATTR_RDONLY)
+    }
+
     pub(super) fn attributes(self) -> MountAttrFlags {
-        let mut attributes = MountAttrFlags::empty();
-        attributes.set(MountAttrFlags::MOUNT_ATTR_RDONLY, self.read_only);
-        attributes.set(MountAttrFlags::MOUNT_ATTR_NOSUID, self.nosuid);
-        attributes.set(MountAttrFlags::MOUNT_ATTR_NODEV, self.nodev);
-        attributes.set(MountAttrFlags::MOUNT_ATTR_NOEXEC, self.noexec);
-        attributes.set(MountAttrFlags::MOUNT_ATTR_NOSYMFOLLOW, self.nosymfollow);
-        attributes.set(MountAttrFlags::MOUNT_ATTR_NODIRATIME, self.nodiratime);
-        attributes
-            | if self.strictatime {
+        let atime = MountAttrFlags::MOUNT_ATTR_NOATIME | MountAttrFlags::MOUNT_ATTR_STRICTATIME;
+        self.0.difference(atime)
+            | if self.0.contains(MountAttrFlags::MOUNT_ATTR_STRICTATIME) {
                 MountAttrFlags::MOUNT_ATTR_STRICTATIME
-            } else if self.noatime {
+            } else if self.0.contains(MountAttrFlags::MOUNT_ATTR_NOATIME) {
                 MountAttrFlags::MOUNT_ATTR_NOATIME
             } else {
                 MountAttrFlags::MOUNT_ATTR_RELATIME
