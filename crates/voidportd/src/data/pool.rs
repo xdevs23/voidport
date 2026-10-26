@@ -10,6 +10,7 @@ use std::fmt;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 
 use tokio::sync::oneshot;
 
@@ -101,7 +102,7 @@ impl Shared {
             };
             // A refused send drops the grant, whose drop gives the thread back
             // to the next asker.
-            drop(asker.grant.send(thread));
+            let _asker_gone = asker.grant.send(thread);
             return;
         }
         state.idle.push(worker);
@@ -166,7 +167,7 @@ impl Thread {
         {
             let mut slot = worker.lock();
             slot.job = Some(Box::new(move || {
-                drop(answer.send(call()));
+                let _asker_gone = answer.send(call());
             }));
         }
         worker.changed.notify_all();
@@ -191,6 +192,9 @@ impl Drop for Thread {
 
 pub struct Pool {
     shared: Arc<Shared>,
+    /// A thread leaves once the pool is closed and its call in flight has
+    /// returned, and [`Self::close`] joins it.
+    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl fmt::Debug for Pool {
@@ -210,6 +214,7 @@ impl Pool {
     pub fn new() -> io::Result<Self> {
         let pool = Self {
             shared: Arc::new(Shared::default()),
+            threads: Mutex::default(),
         };
         let worker = pool.ask_for_a_thread()?;
         pool.shared.lock().idle.push(worker);
@@ -267,6 +272,24 @@ impl Pool {
         granted.await.map_err(|_| Closed)
     }
 
+    /// Waits for the host calls in flight, so it belongs where the server
+    /// stops, after every request ended.
+    pub async fn close(&self) {
+        Self::closing(&mut self.shared.lock());
+        let threads =
+            std::mem::take(&mut *self.threads.lock().unwrap_or_else(PoisonError::into_inner));
+        let joined = tokio::task::spawn_blocking(move || {
+            for thread in threads {
+                if thread.join().is_err() {
+                    tracing::error!("a thread of the request pool panicked");
+                }
+            }
+        });
+        if let Err(error) = joined.await {
+            tracing::error!(%error, "the threads of the request pool were not joined");
+        }
+    }
+
     fn closing(state: &mut State) {
         if state.closed {
             return;
@@ -290,10 +313,13 @@ impl Pool {
         let worker = Arc::new(Worker::default());
         let shared = Arc::clone(&self.shared);
         let serving = Arc::clone(&worker);
-        let detached = std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("voidport-request".to_owned())
             .spawn(move || shared.serve(&serving))?;
-        drop(detached);
+        self.threads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(thread);
         Ok(worker)
     }
 }
@@ -301,7 +327,7 @@ impl Pool {
 impl Drop for Pool {
     /// Closes the pool without waiting: the last holder of the pool may be a
     /// task on a runtime worker, which must not block on a host call in
-    /// flight.
+    /// flight. [`Self::close`] is the place that waits.
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         Self::closing(&mut state);
@@ -323,7 +349,7 @@ impl Drop for Waiting {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
-    use std::thread::{JoinHandle, ThreadId};
+    use std::thread::ThreadId;
 
     use super::*;
 
@@ -335,7 +361,11 @@ mod tests {
             std::thread::spawn(move || shared.serve(&worker))
         };
         shared.lock().idle.push(worker);
-        (Pool { shared }, thread)
+        let pool = Pool {
+            shared,
+            threads: Mutex::default(),
+        };
+        (pool, thread)
     }
 
     async fn pending<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> bool {
@@ -483,5 +513,26 @@ mod tests {
         release.send(()).expect("the call is still running");
         call.await.expect("joined").expect("answered");
         first.join().expect("the thread left after its call");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_waits_for_the_call_in_flight() {
+        let pool = Pool::new().expect("a first thread");
+        let mut held = pool.acquire().await.expect("open");
+        let (release, released) = mpsc::channel::<()>();
+        let (entered, inside) = mpsc::channel();
+        let call = tokio::spawn(async move {
+            held.run(move || {
+                entered.send(()).expect("reported");
+                released.recv().expect("released");
+            })
+            .await
+        });
+        inside.recv().expect("inside the call");
+        let mut closing = std::pin::pin!(pool.close());
+        assert!(pending(closing.as_mut()).await, "the call is still running");
+        release.send(()).expect("the call is still running");
+        closing.await;
+        call.await.expect("joined").expect("answered");
     }
 }

@@ -5,11 +5,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::watch;
-use tokio::task::JoinSet;
 use voidport_control::{ControlError, ErrorCode, Response};
 
 use super::service::Service;
 use super::socket::ControlSocket;
+use crate::tasks::Tasks;
 
 pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
 
@@ -25,7 +25,7 @@ pub async fn serve(
         .take()
         .ok_or_else(|| io::Error::other("the control socket was already served"))?;
     let listener = tokio::net::UnixListener::from_std(listener)?;
-    let mut connections = JoinSet::new();
+    let connections = Tasks::new("the control listener");
     let mut shutdown = std::pin::pin!(shutdown);
     let (stop, stop_signal) = watch::channel(false);
 
@@ -34,22 +34,21 @@ pub async fn serve(
             () = &mut shutdown => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    drop(connections.spawn(serve_connection(
+                    connections.spawn(serve_connection(
                         stream,
                         Arc::clone(&service),
                         stop_signal.clone(),
-                    )));
+                    ));
                 }
                 Err(error) => {
                     tracing::warn!(%error, "control connection could not be accepted");
                 }
             },
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
     }
 
     stop.send_modify(|stopped| *stopped = true);
-    while connections.join_next().await.is_some() {}
+    connections.join().await;
     drop(socket);
     Ok(())
 }

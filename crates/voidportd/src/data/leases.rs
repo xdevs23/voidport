@@ -28,6 +28,7 @@ use crate::host::Description;
 use crate::host::attr::NodeIdentity;
 use crate::host::closes::{Closed, Closes, WatchId};
 use crate::host::lease::{self as host_lease, Breaks, Kind, LeaseError};
+use crate::tasks::Tasks;
 
 /// What holds a lease or a delegation, to which the lease thread passes the
 /// breaks.
@@ -65,6 +66,9 @@ pub struct Leases {
     /// The lease thread while it runs. Every break signal goes to it, since it
     /// sleeps only interruptibly.
     thread: RwLock<Option<Pid>>,
+    /// The holders kept by [`Self::linger`], given up when the lease thread
+    /// ends at the latest.
+    lingering: Tasks,
 }
 
 #[derive(Debug)]
@@ -163,6 +167,7 @@ impl LeaseThread {
                         ..Mounts::default()
                     }),
                     thread: RwLock::new(Some(rustix::thread::gettid())),
+                    lingering: Tasks::new("the lease thread"),
                 });
                 if started.send(Arc::clone(&leases)).is_ok() {
                     runtime.block_on(async {
@@ -176,6 +181,7 @@ impl LeaseThread {
                                 )
                             } => {}
                         }
+                        leases.lingering.abort_and_join().await;
                     });
                 }
                 // The kernel can give the number of an ended thread to another
@@ -323,10 +329,13 @@ impl Leases {
         if holders.is_empty() {
             return;
         }
-        drop(self.runtime.spawn(async move {
-            tokio::time::sleep_until(tokio::time::Instant::from_std(passed)).await;
-            drop(holders);
-        }));
+        self.lingering.spawn_on(
+            async move {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(passed)).await;
+                drop(holders);
+            },
+            &self.runtime,
+        );
     }
 
     /// After the lease thread ended, no lease is granted, since none of its
@@ -379,7 +388,10 @@ impl Leases {
                 ready = unknown.readable() => ready.map(|mut ready| {
                     // Reading the eventfd resets it; it may be empty already
                     // when a second wakeup raced the first.
-                    let _reset = rustix::io::read(ready.get_inner(), &mut [0u8; 8]);
+                    match rustix::io::read(ready.get_inner(), &mut [0u8; 8]) {
+                        Ok(_) | Err(Errno::AGAIN) => {}
+                        Err(error) => tracing::error!(%error, "the eventfd of unknown lease breaks cannot be reset"),
+                    }
                     ready.clear_ready();
                     for file in self.all() {
                         self.broken(file);

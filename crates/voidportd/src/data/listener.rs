@@ -1,12 +1,10 @@
 //! Startup is all-or-nothing: every listener is bound before any of them is
 //! served, so a server that comes up is reachable on every configured endpoint.
 
-use std::convert::Infallible;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::mpsc::RecvError;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tokio::runtime::Handle;
@@ -17,8 +15,10 @@ use voidport_control::{ANY_CID, Listener, ListenerInfo, VsockPort};
 use super::conn;
 use super::server::DataPlane;
 use super::session::Peer;
-use super::{virtio, vsock};
+use super::virtio::{self, Conversation};
+use super::vsock;
 use crate::socket::{BindError, UnixSocket};
+use crate::tasks::Tasks;
 
 /// The same set [`Listener`] tags itself with, so a session, a bound endpoint
 /// and a configured listener cannot name a transport that does not exist.
@@ -206,9 +206,14 @@ impl BoundListener {
         }
     }
 
-    /// A connection is spawned and forgotten: the session ends when the
-    /// connection task ends.
-    async fn accept(self, plane: Arc<DataPlane>, mut stopped: watch::Receiver<bool>) {
+    /// A connection belongs to `connections`, not to this listener, since it
+    /// goes on serving after the listener is closed.
+    async fn accept(
+        self,
+        plane: Arc<DataPlane>,
+        connections: Arc<Connections>,
+        mut stopped: watch::Receiver<bool>,
+    ) {
         match self {
             Self::Tcp { listener, .. } => {
                 let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
@@ -229,7 +234,7 @@ impl BoundListener {
                                     tracing::warn!(%error, "a data connection could not disable Nagle");
                                 }
                                 let peer = Peer::new(Transport::Tcp, address.to_string());
-                                drop(tokio::spawn(conn::serve(stream, Arc::clone(&plane), peer)));
+                                connections.tasks.spawn(conn::serve(stream, Arc::clone(&plane), peer));
                             }
                             Err(error) => tracing::warn!(%error, "a data connection was not accepted"),
                         },
@@ -238,13 +243,17 @@ impl BoundListener {
             }
             Self::Unix { socket } => {
                 accept_unix(socket, Transport::Unix, stopped, |stream, peer| {
-                    drop(tokio::spawn(conn::serve(stream, Arc::clone(&plane), peer)));
+                    connections
+                        .tasks
+                        .spawn(conn::serve(stream, Arc::clone(&plane), peer));
                 })
                 .await;
             }
             Self::VhostUser { socket } => {
                 accept_unix(socket, Transport::VhostUser, stopped, |stream, peer| {
-                    virtio::serve(stream, Arc::clone(&plane), peer);
+                    if let Some(conversation) = virtio::serve(stream, Arc::clone(&plane), peer) {
+                        connections.converse(conversation);
+                    }
                 })
                 .await;
             }
@@ -270,7 +279,7 @@ impl BoundListener {
                                     Transport::Vsock,
                                     format!("{}:{}", address.cid(), address.port()),
                                 );
-                                drop(tokio::spawn(conn::serve(connection, Arc::clone(&plane), peer)));
+                                connections.tasks.spawn(conn::serve(connection, Arc::clone(&plane), peer));
                             }
                             Err(error) => tracing::warn!(
                                 %error,
@@ -316,11 +325,49 @@ async fn accept_unix(
     drop(socket);
 }
 
+/// The connections accepted by every listener, which end with the server.
+#[derive(Debug)]
+struct Connections {
+    tasks: Tasks,
+    conversations: Mutex<Vec<Conversation>>,
+}
+
+impl Connections {
+    fn converse(&self, conversation: Conversation) {
+        let mut conversations = self.conversations();
+        for ended in conversations.extract_if(.., |conversation| conversation.is_finished()) {
+            ended.end();
+        }
+        conversations.push(conversation);
+    }
+
+    async fn end(&self) {
+        let conversations = std::mem::take(&mut *self.conversations());
+        let ending = tokio::task::spawn_blocking(move || {
+            for conversation in conversations {
+                conversation.end();
+            }
+        });
+        if let Err(error) = ending.await {
+            tracing::error!(%error, "the vhost-user connections did not end");
+        }
+        self.tasks.abort_and_join().await;
+    }
+
+    /// Ignores poisoning: a panicking holder leaves the list well-formed.
+    fn conversations(&self) -> MutexGuard<'_, Vec<Conversation>> {
+        self.conversations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Behind a lock held only for list manipulation, never across an accept and
 /// never across an await.
 #[derive(Debug)]
 pub struct DataListeners {
     plane: Arc<DataPlane>,
+    connections: Arc<Connections>,
     /// A listener added at runtime joins the runtime of the server, not
     /// whichever runtime the control-plane handler is reachable from.
     runtime: OnceLock<Handle>,
@@ -343,11 +390,10 @@ enum State {
 #[derive(Debug)]
 struct Serving {
     stop: watch::Sender<bool>,
-    /// Disconnected once the accept task has dropped its socket, so
-    /// `listener-remove` means closed by the time it returns. Nothing can be
-    /// sent on it.
-    closed: std::sync::mpsc::Receiver<Infallible>,
+    /// Ends after `accept` has returned and with it dropped the socket, so
+    /// `listener-remove` means closed by the time it returns.
     task: JoinHandle<()>,
+    runtime: Handle,
 }
 
 impl Serving {
@@ -356,13 +402,19 @@ impl Serving {
     /// pool ([`crate::control::listener`]).
     fn close_blocking(self) {
         self.stop.send_modify(|stopped| *stopped = true);
-        let Err(RecvError) = self.closed.recv();
-        drop(self.task);
+        if let Err(error) = self.runtime.block_on(self.task) {
+            tracing::error!(%error, "the accept loop of a data listener failed");
+        }
     }
 }
 
 impl Live {
-    fn serve(self, plane: &Arc<DataPlane>, runtime: &Handle) -> Self {
+    fn serve(
+        self,
+        plane: &Arc<DataPlane>,
+        connections: &Arc<Connections>,
+        runtime: &Handle,
+    ) -> Self {
         let Self {
             config,
             endpoint,
@@ -384,18 +436,15 @@ impl Live {
             "serving a data listener"
         );
         let (stop, stopped) = watch::channel(false);
-        let (open, closed) = std::sync::mpsc::channel();
-        let plane = Arc::clone(plane);
-        let task = runtime.spawn(async move {
-            bound.accept(plane, stopped).await;
-            // Dropped only after `accept` has returned and with it dropped the
-            // socket: a thread waiting on `closed` waits for exactly that.
-            drop(open);
-        });
+        let task = runtime.spawn(bound.accept(Arc::clone(plane), Arc::clone(connections), stopped));
         Self {
             config,
             endpoint,
-            state: State::Serving(Serving { stop, closed, task }),
+            state: State::Serving(Serving {
+                stop,
+                task,
+                runtime: runtime.clone(),
+            }),
         }
     }
 }
@@ -415,6 +464,10 @@ impl DataListeners {
             .collect();
         Ok(Arc::new(Self {
             plane,
+            connections: Arc::new(Connections {
+                tasks: Tasks::new("the data listeners"),
+                conversations: Mutex::default(),
+            }),
             runtime: OnceLock::new(),
             live: Mutex::new(live),
         }))
@@ -486,7 +539,7 @@ impl DataListeners {
             config,
             state: State::Bound(bound),
         }
-        .serve(&self.plane, runtime);
+        .serve(&self.plane, &self.connections, runtime);
         let info = listener.endpoint.info();
         self.lock().push(listener);
         info
@@ -521,8 +574,8 @@ impl DataListeners {
     }
 
     /// Joining instead of detaching makes clean shutdown structural: when this
-    /// returns, every socket the server bound is closed and every unix path it
-    /// created is unlinked.
+    /// returns, every connection it accepted has ended, every socket the server
+    /// bound is closed and every unix path it created is unlinked.
     pub async fn serve(self: Arc<Self>, shutdown: impl Future<Output = ()> + Send) {
         let runtime = Handle::current();
         // Ignored if serving somehow started twice: the first runtime wins.
@@ -532,7 +585,7 @@ impl DataListeners {
             let listeners = std::mem::take(&mut *live);
             *live = listeners
                 .into_iter()
-                .map(|listener| listener.serve(&self.plane, &runtime))
+                .map(|listener| listener.serve(&self.plane, &self.connections, &runtime))
                 .collect();
         }
         shutdown.await;
@@ -547,9 +600,9 @@ impl DataListeners {
                 State::Bound(bound) => drop(bound),
                 State::Serving(serving) => {
                     serving.stop.send_modify(|stopped| *stopped = true);
-                    // The task is awaited instead of the closed channel: this
-                    // path runs on the runtime, where blocking would stop the
-                    // very loops it waits for.
+                    // The task is awaited, not blocked on: this path runs on
+                    // the runtime, where blocking would stop the very loops it
+                    // waits for.
                     accepting.push(serving.task);
                 }
             }
@@ -559,6 +612,8 @@ impl DataListeners {
                 tracing::error!(%error, "the accept loop of a data listener failed");
             }
         }
+        self.connections.end().await;
+        self.plane.pool().close().await;
     }
 
     /// Ignores poisoning: a panicking holder leaves the list well-formed.

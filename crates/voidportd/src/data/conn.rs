@@ -57,6 +57,7 @@ use super::wire::{self, End, Ending, FileSink, FileSource, Out, ReplySink, Socke
 use crate::data::cache::{Postponed, Unserved};
 use crate::data::node::ROOT_NODE_ID;
 use crate::host::{Io, Transfer};
+use crate::tasks::Tasks;
 
 mod ahead;
 mod chain;
@@ -183,6 +184,7 @@ where
             writer: tokio::sync::Mutex::new(writer),
         },
     );
+    let _aborted_with_the_serving = connection.tasks.aborted_on_drop();
     connection.spawn(notify(Arc::clone(&connection)));
     let result = read_requests(&connection, reader).await;
 
@@ -451,38 +453,11 @@ struct Connection<P> {
     replies: P,
     outstanding: Mutex<HashMap<u64, bool>>,
     cancels: Notify,
-    tasks: Arc<Tasks>,
+    tasks: Tasks,
     waiting: Arc<Waiting>,
     /// Every host call enters it, so that a task spawned from inside one reaches
     /// it.
     runtime: Handle,
-}
-
-#[derive(Default)]
-struct Tasks {
-    running: AtomicUsize,
-    done: Notify,
-}
-
-impl Tasks {
-    async fn finished(&self) {
-        loop {
-            let done = self.done.notified();
-            if self.running.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            done.await;
-        }
-    }
-}
-
-struct Running(Arc<Tasks>);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _before = self.0.running.fetch_sub(1, Ordering::SeqCst);
-        self.0.done.notify_waiters();
-    }
 }
 
 #[derive(Default)]
@@ -563,7 +538,7 @@ impl<P: Replies> Connection<P> {
             replies,
             outstanding: Mutex::default(),
             cancels: Notify::new(),
-            tasks: Arc::default(),
+            tasks: Tasks::new("a data connection"),
             waiting: Arc::default(),
             runtime: Handle::current(),
         })
@@ -574,7 +549,7 @@ impl<P: Replies> Connection<P> {
     /// stops waiting.
     async fn close(&self) {
         self.stop();
-        self.tasks.finished().await;
+        self.tasks.join().await;
     }
 
     fn stop(&self) {
@@ -617,12 +592,7 @@ impl<P: Replies> Connection<P> {
     }
 
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        let _before = self.tasks.running.fetch_add(1, Ordering::SeqCst);
-        let running = Running(Arc::clone(&self.tasks));
-        drop(tokio::spawn(async move {
-            task.await;
-            drop(running);
-        }));
+        self.tasks.spawn(task);
     }
 
     async fn sink(&self, request_id: u64) -> Result<Held<'_, P>, End> {

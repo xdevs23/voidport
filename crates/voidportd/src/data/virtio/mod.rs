@@ -6,7 +6,10 @@ mod device;
 pub(in crate::data) mod guest;
 mod ring;
 
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 
 use tokio::runtime::Handle;
 use vhost::vhost_user::BackendReqHandler;
@@ -17,28 +20,74 @@ use super::conn::Channels;
 use super::server::DataPlane;
 use super::session::Peer;
 
-pub(super) fn serve(stream: tokio::net::UnixStream, plane: Arc<DataPlane>, peer: Peer) {
-    let stream = match stream.into_std().and_then(|stream| {
-        stream.set_nonblocking(false)?;
-        Ok(stream)
-    }) {
-        Ok(stream) => stream,
-        Err(error) => {
-            tracing::warn!(%error, "a vhost-user connection could not be handled");
-            return;
+/// A vhost-user connection and the thread that reads its messages.
+#[derive(Debug)]
+pub(super) struct Conversation {
+    /// A second handle on the socket, which the thread lets go of as it ends.
+    /// Shutting it down ends the read the thread blocks in.
+    socket: Arc<Mutex<Option<UnixStream>>>,
+    thread: JoinHandle<()>,
+}
+
+impl Conversation {
+    pub(super) fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    /// Blocks until the thread has closed the connection, so it belongs off
+    /// the threads of the runtime.
+    pub(super) fn end(self) {
+        if let Some(socket) = taken(&self.socket)
+            && let Err(error) = socket.shutdown(Shutdown::Both)
+        {
+            tracing::warn!(%error, "a vhost-user connection could not be shut down");
         }
-    };
-    let runtime = Handle::current();
-    let channels = Arc::new(Channels::new(plane, peer));
-    let spawned = std::thread::Builder::new()
-        .name("voidport-vhost-user".to_owned())
-        .spawn(move || converse(stream, &channels, &runtime));
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "a vhost-user connection could not be handled");
+        if self.thread.join().is_err() {
+            tracing::error!("the thread of a vhost-user connection panicked");
+        }
     }
 }
 
-fn converse(stream: std::os::unix::net::UnixStream, channels: &Arc<Channels>, runtime: &Handle) {
+pub(super) fn serve(
+    stream: tokio::net::UnixStream,
+    plane: Arc<DataPlane>,
+    peer: Peer,
+) -> Option<Conversation> {
+    match start(stream, plane, peer) {
+        Ok(conversation) => Some(conversation),
+        Err(error) => {
+            tracing::warn!(%error, "a vhost-user connection could not be handled");
+            None
+        }
+    }
+}
+
+fn start(
+    stream: tokio::net::UnixStream,
+    plane: Arc<DataPlane>,
+    peer: Peer,
+) -> std::io::Result<Conversation> {
+    let stream = stream.into_std()?;
+    stream.set_nonblocking(false)?;
+    let socket = Arc::new(Mutex::new(Some(stream.try_clone()?)));
+    let runtime = Handle::current();
+    let channels = Arc::new(Channels::new(plane, peer));
+    let let_go = Arc::clone(&socket);
+    let thread = std::thread::Builder::new()
+        .name("voidport-vhost-user".to_owned())
+        .spawn(move || {
+            converse(stream, &channels, &runtime);
+            drop(taken(&let_go));
+            runtime.block_on(channels.close());
+        })?;
+    Ok(Conversation { socket, thread })
+}
+
+fn taken(socket: &Mutex<Option<UnixStream>>) -> Option<UnixStream> {
+    socket.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+fn converse(stream: UnixStream, channels: &Arc<Channels>, runtime: &Handle) {
     let device = Arc::new(Mutex::new(Handler::new(Device::new(
         Arc::clone(channels),
         runtime.clone(),
@@ -55,6 +104,4 @@ fn converse(stream: std::os::unix::net::UnixStream, channels: &Arc<Channels>, ru
         .unwrap_or_else(PoisonError::into_inner)
         .backend()
         .stop();
-    let channels = Arc::clone(channels);
-    drop(runtime.spawn(async move { channels.reset().await }));
 }

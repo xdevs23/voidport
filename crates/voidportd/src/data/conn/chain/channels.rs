@@ -20,6 +20,7 @@ use crate::data::ops;
 use crate::data::server::DataPlane;
 use crate::data::session::Peer;
 use crate::data::virtio::guest::{Areas, Chain};
+use crate::tasks::Tasks;
 
 pub(in crate::data) struct Channels {
     plane: Arc<DataPlane>,
@@ -28,6 +29,7 @@ pub(in crate::data) struct Channels {
     /// Counts the `Hello` requests being replied to, so one whose channel was
     /// ended meanwhile opens nothing.
     hellos: AtomicU64,
+    tasks: Tasks,
 }
 
 enum Slot {
@@ -54,11 +56,19 @@ impl Channels {
             peer,
             slots: Mutex::default(),
             hellos: AtomicU64::new(0),
+            tasks: Tasks::new("a vhost-user connection"),
         }
     }
 
     pub(in crate::data) fn serve(self: &Arc<Self>, chain: Chain) {
-        drop(tokio::spawn(Arc::clone(self).serve_one(chain)));
+        self.tasks.spawn(Arc::clone(self).serve_one(chain));
+    }
+
+    /// For the end of the device: no chain arrives any more, so every task
+    /// ends once the channels are reset.
+    pub(in crate::data) async fn close(&self) {
+        self.reset().await;
+        self.tasks.join().await;
     }
 
     pub(in crate::data) async fn reset(&self) {
@@ -161,11 +171,8 @@ impl Channels {
         if !opened {
             return leave(&self.plane, &session, &link);
         }
-        drop(tokio::spawn(Arc::clone(self).watch(
-            channel,
-            Arc::clone(&connection),
-            gone_sender,
-        )));
+        self.tasks
+            .spawn(Arc::clone(self).watch(channel, Arc::clone(&connection), gone_sender));
         if answer(&framed, &reply).await.is_err() {
             connection.stop();
         }
