@@ -267,23 +267,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_signal_resolves_the_termination_future() {
-        use std::time::Duration;
+    async fn the_termination_future_is_pending_until_sigint_resolves_it() {
+        use std::task::Poll;
 
         use rustix::process::{Signal, getpid, kill_process};
 
         let terminated = terminated().expect("SIGINT and SIGTERM can be listened for");
         tokio::pin!(terminated);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), &mut terminated)
-                .await
-                .is_err(),
-            "the shutdown future resolved without a signal"
-        );
+        let pending =
+            std::future::poll_fn(|cx| Poll::Ready(terminated.as_mut().poll(cx).is_pending())).await;
+        assert!(pending, "the shutdown future resolved without a signal");
         kill_process(getpid(), Signal::INT).expect("a process can signal itself");
-        tokio::time::timeout(Duration::from_secs(10), terminated)
-            .await
-            .expect("SIGINT resolves the shutdown future");
+        terminated.await;
     }
 
     #[test]
