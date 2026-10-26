@@ -89,19 +89,20 @@ struct Filler {
 
 impl Filler {
     fn start(kept: &Path, device: &str, mountpoint: &Path) -> Self {
-        let mut filler = support::this_test_binary();
-        filler
-            .args([
-                "--exact",
-                &test_name!(a_btrfs_image_on_the_mount_formats_mounts_and_checks_clean),
-                "--nocapture",
-            ])
-            .env(IMAGE_DEVICE, device)
-            .env(IMAGE_MOUNTPOINT, mountpoint)
-            .stdin(Stream::Piped)
-            .stdout(Stream::Piped)
-            .stderr(Stream::Inherit);
-        let mut process = spawn_in_copy(filler, &[kept]);
+        let mut process = spawn_in_copy(
+            support::this_test_binary()
+                .args([
+                    "--exact",
+                    &test_name!(a_btrfs_image_on_the_mount_formats_mounts_and_checks_clean),
+                    "--nocapture",
+                ])
+                .env(IMAGE_DEVICE, device)
+                .env(IMAGE_MOUNTPOINT, mountpoint)
+                .stdin(Stream::Piped)
+                .stdout(Stream::Piped)
+                .stderr(Stream::Inherit),
+            &[kept],
+        );
         let output = BufReader::new(process.0.stdout.take().expect("a piped stdout")).lines();
         let mut filler = Self { process, output };
         assert!(

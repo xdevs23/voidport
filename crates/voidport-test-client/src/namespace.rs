@@ -38,14 +38,14 @@ const COPY_STOPPED: [&str; 7] = [
 /// Panics where `unshare` does not run, does not stop before the program or
 /// does not copy the mount namespace, or where the copy cannot be continued.
 #[must_use]
-pub fn spawn_in_copy(program: Program<'_>, kept: &[&Path]) -> KilledOnDrop {
+pub fn spawn_in_copy(program: &mut Program<'_>, kept: &[&Path]) -> KilledOnDrop {
     spawn_in_copy_of(program, None, |copy| detach_other_tests(copy, kept))
 }
 
 /// Starts `program` in a copy of the namespace at `namespace`, or of the
 /// namespace of the test, and runs `while_stopped` in between.
 fn spawn_in_copy_of(
-    mut program: Program<'_>,
+    program: &mut Program<'_>,
     namespace: Option<&Path>,
     while_stopped: impl FnOnce(Pid),
 ) -> KilledOnDrop {
@@ -167,19 +167,21 @@ impl NamespaceCopy {
         Self::start_with(|cat| spawn_in_copy_of(cat, Some(started_in_namespace()), |_| {}))
     }
 
-    fn start_with(spawn: impl FnOnce(Program<'_>) -> KilledOnDrop) -> Self {
+    fn start_with(spawn: impl FnOnce(&mut Program<'_>) -> KilledOnDrop) -> Self {
         let capabilities =
             rustix::thread::capabilities(None).expect("the capabilities of the test are readable");
         assert!(
             capabilities.effective.contains(CapabilitySet::SYS_ADMIN),
             "copying the mount namespace with `unshare --mount` needs CAP_SYS_ADMIN"
         );
-        let mut cat = Program::new("cat");
-        let _builder = cat
-            .stdin(Stream::Piped)
-            .stdout(Stream::Null)
-            .stderr(Stream::Inherit);
-        Self { child: spawn(cat) }
+        Self {
+            child: spawn(
+                Program::new("cat")
+                    .stdin(Stream::Piped)
+                    .stdout(Stream::Null)
+                    .stderr(Stream::Inherit),
+            ),
+        }
     }
 
     /// # Panics

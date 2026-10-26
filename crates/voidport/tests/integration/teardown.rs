@@ -762,7 +762,7 @@ fn run_client_of_its_own_mount(
     namespace: ClientNamespace<'_>,
 ) -> KilledOnDrop {
     let mut client = support::this_test_binary();
-    client
+    let client = client
         .args(["--exact", test, "--nocapture"])
         .env(CLIENT_URL, url)
         .env(CLIENT_MOUNTPOINT, mountpoint)
