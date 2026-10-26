@@ -204,15 +204,16 @@ impl RuleTable {
     /// absent from that listing, so re-targeted grafts agree between lookup and
     /// readdir.
     ///
-    /// Nothing sorts: host entries keep the order of `host_names`, followed by the
-    /// children that exist only because a rule names them, in key order of the
-    /// table.
+    /// The result is unsorted: host entries come in the order of `host_names`,
+    /// followed by the children that exist only through a rule, in key order of
+    /// the table.
     ///
-    /// `keep` is the filter of the caller, asked about every entry the rules admit,
-    /// because the engine performs no I/O. `None` drops the entry like a hidden
-    /// one, and what it returns rides along on the entry.
+    /// `keep` is the filter of the caller and is called for every entry the rules
+    /// admit, because the engine performs no I/O. `None` drops the entry like a
+    /// hidden one. The value in `Some` goes into the `kept` field of the entry.
     ///
-    /// `host_names` is consumed lazily, and only kept entries are held.
+    /// `host_names` is consumed lazily, and only the entries that pass `keep` are
+    /// stored.
     pub fn enumerate<V>(
         &self,
         directory: &DirContext,

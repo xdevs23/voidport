@@ -154,8 +154,8 @@ impl XattrRules {
                 matches: spec.matches.clone(),
                 source,
             })?;
-            // A rule stating neither axis decides nothing, and would squat a glob that no
-            // second rule could then claim.
+            // A rule stating neither axis decides nothing, and would make a later rule with
+            // the same glob a duplicate.
             if spec.read.is_none() && spec.write.is_none() {
                 return Err(XattrRulesError::NoVerdict {
                     matches: spec.matches,
@@ -255,8 +255,8 @@ pub enum XattrRulesError {
     DuplicateMatch { matches: String },
     #[error(
         "attribute rule {matches:?} states no verdict: give it a read verdict, a \
-         write verdict, or both — a rule that states neither decides nothing and \
-         holds the match against any rule that would"
+         write verdict, or both. A rule with neither verdict decides nothing and \
+         makes a later rule with the same match a duplicate"
     )]
     NoVerdict { matches: String },
 }
