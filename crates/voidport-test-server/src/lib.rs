@@ -87,6 +87,9 @@ pub fn permission_bits(mode: u32) -> u32 {
     mode & 0o7777
 }
 
+/// # Panics
+///
+/// Panics where the path does not exist.
 #[must_use]
 pub fn host_permissions(path: &Path) -> u32 {
     permission_bits(fs::metadata(path).expect("the host entry exists").mode())
