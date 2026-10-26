@@ -57,9 +57,8 @@ pub use self::connection::{AbortError, AbortHandle};
 use self::connection::{KernelConnection, report_unended};
 use crate::client::{Caller, Client, ConnectError, Resilience};
 use crate::defaults;
-use crate::fuse::attr::Privileged;
 use crate::fuse::cache::{Lapse, MountCache, answer_recalls, relinquish, renew_window};
-use crate::fuse::{FileIo, InFlight, Presentation, VoidportFs};
+use crate::fuse::{InFlight, Presentation, VoidportFs};
 use crate::guardian::{
     Guardian, GuardianError, Launch, Serving, SessionError, Unserved, Unstarted,
 };
@@ -140,6 +139,23 @@ pub enum Access {
 pub enum AutoUnmount {
     IfPossible,
     Never,
+}
+
+/// Unlike `nosuid`, which still shows the bits, masking hides them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Privileged {
+    #[default]
+    Present,
+    Masked,
+}
+
+/// How the guest kernel reads and writes the data of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileIo {
+    /// Through the page cache whenever the server allows it for the open.
+    AsServed,
+    /// Past the page cache for every open.
+    Direct,
 }
 
 impl MountOptions {

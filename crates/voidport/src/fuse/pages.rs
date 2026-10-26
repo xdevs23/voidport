@@ -44,9 +44,9 @@ use tokio::task::{JoinError, JoinSet};
 use voidport_fuse::{Access, Errno, FopenFlags};
 
 use crate::client::{Changes, Client, EndedForChange, EndsStreams, Pages};
-use crate::fuse::FileIo;
 use crate::fuse::invalidate::{DropError, Notifications, until_dropped};
 use crate::guardian::{Event, Feed};
+use crate::mount::FileIo;
 
 #[derive(Debug)]
 pub struct PageCache {

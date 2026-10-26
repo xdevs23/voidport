@@ -6,9 +6,7 @@ use rustix::mount::{MountAttrFlags, MountFlags};
 use super::log::Logged;
 use super::options::Given;
 use super::*;
-use crate::fuse::FileIo;
-use crate::fuse::attr::Privileged;
-use crate::mount::{Access, MountOptions};
+use crate::mount::{Access, FileIo, MountOptions, Privileged};
 
 fn url(raw: &str) -> MountUrl {
     MountUrl::parse(raw).unwrap_or_else(|error| panic!("{raw} should parse: {error}"))

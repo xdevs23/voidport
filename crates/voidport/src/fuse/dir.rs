@@ -16,7 +16,8 @@ use rustix::io::Errno;
 use voidport_fuse::{Attributes, FileType};
 
 use crate::client::{Caller, Client, DirEntry, EntrySink, Origin};
-use crate::fuse::attr::{Privileged, dirent_kind, present_attributes};
+use crate::fuse::attr::{dirent_kind, present_attributes};
+use crate::mount::Privileged;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DirectoryEntry<'a> {

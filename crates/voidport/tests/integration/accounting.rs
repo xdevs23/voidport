@@ -10,8 +10,8 @@ use std::sync::Arc;
 use support::Fixture;
 use support::relay::{Cut, Latch, Relay};
 use voidport::client::{Caller, Client, Origin};
-use voidport::fuse::attr::Privileged;
 use voidport::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
+use voidport::mount::Privileged;
 use voidport::url::MountUrl;
 use voidport_proto::opcode::Opcode;
 

@@ -17,8 +17,7 @@ use support::{
     Fixture, KilledOnDrop, MAPPED_GUEST_ID, MAPPED_HOST_ID, NOBODY_ID, allow_other_options,
     as_unprivileged, errno, eventually, presented_mode, refuses_writes,
 };
-use voidport::fuse::FileIo;
-use voidport::mount::{Access, MountOptions, TeardownError};
+use voidport::mount::{Access, FileIo, MountOptions, TeardownError};
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::test_name;
 

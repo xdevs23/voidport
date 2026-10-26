@@ -14,11 +14,11 @@ use voidport_session::window::{Granted, Validity};
 use voidport_tasks::Tasks;
 
 use crate::client::{Caller, Client, EndsStreams, MountState};
-use crate::fuse::FileIo;
 use crate::fuse::invalidate::{Notifications, until_dropped};
 use crate::fuse::kept::{Epoch, Kept, KeptGrants, KeptLapse};
 use crate::fuse::pages::{self, Held, PageCache};
 use crate::guardian::Feed;
+use crate::mount::FileIo;
 use crate::subscribe::Recall;
 
 /// What the guest kernel caches of the mount under the server: the pages of

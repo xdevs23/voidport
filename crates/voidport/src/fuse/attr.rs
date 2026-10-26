@@ -3,14 +3,7 @@ use voidport_proto::attr::{Attr, Timespec, file_type};
 use voidport_session::metadata::PRIVILEGED;
 
 use crate::client::TimeChange;
-
-/// Unlike `nosuid`, which still shows the bits, masking hides them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Privileged {
-    #[default]
-    Present,
-    Masked,
-}
+use crate::mount::Privileged;
 
 impl Privileged {
     #[must_use]

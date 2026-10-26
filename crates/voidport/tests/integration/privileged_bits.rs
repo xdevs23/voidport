@@ -12,8 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use support::{Fixture, Guest, NOBODY_ID, allow_other_options, as_unprivileged, errno};
-use voidport::fuse::attr::Privileged;
-use voidport::mount::MountOptions;
+use voidport::mount::{MountOptions, Privileged};
 use voidport_proto::frame::{Frame, FrameKind, Parsed};
 use voidport_proto::ops::file::{WriteRequest, write_flags};
 use voidport_proto::ops::node::{SetattrRequest, setattr_valid};

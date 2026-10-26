@@ -4,9 +4,7 @@ use std::os::fd::OwnedFd;
 use rustix::mount::{MountAttrFlags, MountFlags, fsconfig_set_flag, fsconfig_set_string};
 use voidport_session::options::{MountOption, Seconds};
 
-use crate::fuse::FileIo;
-use crate::fuse::attr::Privileged;
-use crate::mount::{Access, MountOptions};
+use crate::mount::{Access, FileIo, MountOptions, Privileged};
 
 const READ_ONLY: &str = "ro";
 

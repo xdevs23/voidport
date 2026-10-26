@@ -16,11 +16,9 @@ use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _};
 use voidport::client::{Client, Resilience};
 use voidport::defaults;
-use voidport::fuse::FileIo;
-use voidport::fuse::attr::Privileged;
 use voidport::guardian::Launch;
 use voidport::kernel::{self, Availability, KernelError, KernelMountOptions, PendingMount};
-use voidport::mount::{Access, AutoUnmount, Mount, MountOptions, Reach};
+use voidport::mount::{Access, AutoUnmount, FileIo, Mount, MountOptions, Privileged, Reach};
 use voidport::subscribe::Subscription;
 use voidport::url::MountUrl;
 

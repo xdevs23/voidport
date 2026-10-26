@@ -52,13 +52,14 @@ use crate::client::{
     AttrChange, Caller, Client, Data, EndsStreams, Interrupt, Lock, LockKind, NewFile, Origin,
     Pages, Placement, Streamed,
 };
-use crate::fuse::attr::{Privileged, present_attributes, time_change, timespec};
+use crate::fuse::attr::{present_attributes, time_change, timespec};
 use crate::fuse::cache::MountCache;
 use crate::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
 use crate::fuse::inflight::Delivery;
 use crate::fuse::kept::{Epoch, Kept};
 use crate::fuse::pages::PageCache;
 use crate::guardian::Feed;
+use crate::mount::{FileIo, Privileged};
 use crate::signal::{SignalState, Wait};
 
 /// A leased file caches its pages across opens (`FOPEN_KEEP_CACHE`), because the
@@ -73,15 +74,6 @@ fn fopen_flags(pages: Pages) -> FopenFlags {
         Pages::UntilClose => FopenFlags::empty(),
         Pages::Uncached => FopenFlags::DIRECT_IO,
     }
-}
-
-/// How the guest kernel reads and writes the data of a file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileIo {
-    /// Through the page cache whenever the server allows it for the open.
-    AsServed,
-    /// Past the page cache for every open.
-    Direct,
 }
 
 impl FileIo {
