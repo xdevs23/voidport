@@ -9,16 +9,15 @@ use serde_json::json;
 use crate::cli::Common;
 use crate::fsutil;
 use crate::report::{self, Rep, Run};
-
-const MIB: u64 = 1024 * 1024;
+use crate::size;
 
 /// The fsync is inside the window on purpose: without it the measurement
 /// covers the page cache of the guest on every backend that has one.
 pub fn seq_write(common: &Common, size_mib: u64, chunk_kib: usize) -> Result<Run> {
-    let directory = fsutil::work_directory(&common.dir, "seq-write")?;
-    let size = size_mib * MIB;
-    let chunk = chunk_kib * 1024;
+    let size = size::mib(size_mib)?;
+    let chunk = size::kib(chunk_kib)?;
     anyhow::ensure!(size > 0 && chunk > 0, "the file and the chunk need a size");
+    let directory = fsutil::work_directory(&common.dir, "seq-write")?;
     let buffer = fsutil::filler(chunk);
     let path = directory.join("stream.bin");
     let params = json!({ "size_mib": size_mib, "chunk_kib": chunk_kib, "fsync": true });
@@ -46,10 +45,10 @@ pub fn seq_write(common: &Common, size_mib: u64, chunk_kib: usize) -> Result<Run
 }
 
 pub fn seq_read(common: &Common, size_mib: u64, chunk_kib: usize) -> Result<Run> {
-    let directory = fsutil::work_directory(&common.dir, "seq-read")?;
-    let size = size_mib * MIB;
-    let chunk = chunk_kib * 1024;
+    let size = size::mib(size_mib)?;
+    let chunk = size::kib(chunk_kib)?;
     anyhow::ensure!(size > 0 && chunk > 0, "the file and the chunk need a size");
+    let directory = fsutil::work_directory(&common.dir, "seq-read")?;
     let path = directory.join("stream.bin");
     fsutil::write_file(&path, size, chunk)?;
     let params = json!({ "size_mib": size_mib, "chunk_kib": chunk_kib });
@@ -75,11 +74,12 @@ pub fn seq_read(common: &Common, size_mib: u64, chunk_kib: usize) -> Result<Run>
 }
 
 pub fn rand_read(common: &Common, size_mib: u64, block_kib: usize, ops: usize) -> Result<Run> {
-    let directory = fsutil::work_directory(&common.dir, "rand-read-4k")?;
-    let size = size_mib * MIB;
-    let block = block_kib * 1024;
+    let size = size::mib(size_mib)?;
+    let block = size::kib(block_kib)?;
     anyhow::ensure!(block > 0 && size >= block as u64, "the block must fit");
     anyhow::ensure!(ops > 0, "the scenario needs operations to perform");
+    let bytes = size::product(ops as u64, block as u64)?;
+    let directory = fsutil::work_directory(&common.dir, "rand-read-4k")?;
     let path = directory.join("stream.bin");
     fsutil::write_file(&path, size, 1024 * 1024)?;
     let blocks = size / block as u64;
@@ -99,6 +99,6 @@ pub fn rand_read(common: &Common, size_mib: u64, block_kib: usize, ops: usize) -
             latencies.push(at.elapsed());
         }
         let elapsed = started.elapsed();
-        Ok(Rep::new(elapsed, ops as u64, ops as u64 * block as u64).with_latencies(latencies))
+        Ok(Rep::new(elapsed, ops as u64, bytes).with_latencies(latencies))
     })
 }

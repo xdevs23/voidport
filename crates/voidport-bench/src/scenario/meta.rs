@@ -9,9 +9,11 @@ use serde_json::json;
 use crate::cli::Common;
 use crate::fsutil;
 use crate::report::{self, Rep, Run};
+use crate::size;
 
 pub fn small_files(common: &Common, count: usize, size_bytes: usize) -> Result<Run> {
     anyhow::ensure!(count > 0, "the scenario needs files to create");
+    let bytes = size::product(count as u64, size_bytes as u64)?;
     let directory = fsutil::work_directory(&common.dir, "small-files")?;
     let buffer = fsutil::filler(size_bytes);
     let params = json!({ "count": count, "size_bytes": size_bytes, "fsync": true });
@@ -35,10 +37,7 @@ pub fn small_files(common: &Common, count: usize, size_bytes: usize) -> Result<R
             latencies.push(at.elapsed());
         }
         let elapsed = started.elapsed();
-        Ok(
-            Rep::new(elapsed, count as u64, count as u64 * size_bytes as u64)
-                .with_latencies(latencies),
-        )
+        Ok(Rep::new(elapsed, count as u64, bytes).with_latencies(latencies))
     })
 }
 
@@ -52,13 +51,8 @@ pub fn build_tree(
         dirs > 0 && files_per_dir > 0,
         "the scenario needs files to create"
     );
-    let files = (dirs as u64)
-        .checked_mul(files_per_dir as u64)
-        .context("the number of files in the tree does not fit in 64 bits")?;
-    let bytes = files
-        .checked_mul(size_bytes as u64)
-        .and_then(|written| written.checked_mul(2))
-        .context("the bytes written and read back do not fit in 64 bits")?;
+    let files = size::product(dirs as u64, files_per_dir as u64)?;
+    let bytes = size::product(size::product(files, size_bytes as u64)?, 2)?;
     let content = fsutil::filler(size_bytes);
     let directory = fsutil::work_directory(&common.dir, "build-tree")?;
     let root = directory.join("tree");
@@ -142,6 +136,7 @@ pub fn stat_loop(common: &Common, files: usize, ops: usize) -> Result<Run> {
 
 pub fn readdir_loop(common: &Common, entries: usize, listings: usize) -> Result<Run> {
     anyhow::ensure!(entries > 0 && listings > 0, "the scenario needs both");
+    let listed = size::product(entries as u64, listings as u64)?;
     let directory = fsutil::work_directory(&common.dir, "readdir-loop")?;
     let listing = directory.join("entries");
     fs::create_dir(&listing).context("cannot create the listing directory")?;
@@ -162,7 +157,6 @@ pub fn readdir_loop(common: &Common, entries: usize, listings: usize) -> Result<
             anyhow::ensure!(seen == entries, "listing returned {seen} of {entries}");
         }
         let elapsed = started.elapsed();
-        let listed = entries as u64 * listings as u64;
         Ok(Rep::new(elapsed, listings as u64, 0)
             .with_latencies(latencies)
             .with_extra(json!({
@@ -262,17 +256,7 @@ mod tests {
     use voidport_test_host::Scratch;
 
     use super::*;
-
-    fn common(scratch: &Scratch) -> Common {
-        Common {
-            dir: scratch.path().to_path_buf(),
-            label: "test".to_owned(),
-            warmup: 1,
-            reps: 2,
-            drop_caches: false,
-            json: None,
-        }
-    }
+    use crate::scenario::tests::common;
 
     #[test]
     fn a_build_tree_counts_every_file_and_leaves_nothing_behind() {
@@ -288,15 +272,5 @@ mod tests {
             .expect("the work directory of the scenario")
             .count();
         assert_eq!(left, 0, "{} is not empty", work.display());
-    }
-
-    #[test]
-    fn a_build_tree_too_large_to_count_fails_before_it_creates_anything() {
-        let scratch = Scratch::new("bench-build-tree-overflow");
-        drop(
-            build_tree(&common(&scratch), usize::MAX, 2, 1)
-                .expect_err("the number of files overflows"),
-        );
-        assert!(!fsutil::work_path(scratch.path(), "build-tree").exists());
     }
 }

@@ -4,6 +4,7 @@ mod cli;
 mod fsutil;
 mod report;
 mod scenario;
+mod size;
 
 use std::process::ExitCode;
 

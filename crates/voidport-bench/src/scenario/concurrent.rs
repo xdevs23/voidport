@@ -13,6 +13,7 @@ use serde_json::json;
 use crate::cli::Common;
 use crate::fsutil;
 use crate::report::{self, Rep, Run};
+use crate::size;
 
 const MIB: f64 = 1024.0 * 1024.0;
 
@@ -30,6 +31,11 @@ pub fn one_writer_many_readers(
 ) -> Result<Run> {
     anyhow::ensure!(readers > 0 && records > 0, "the scenario needs both");
     anyhow::ensure!(record_bytes >= 8, "a record carries its sequence number");
+    let stream_bytes = size::product(records as u64, record_bytes as u64)?;
+    anyhow::ensure!(
+        stream_bytes.checked_mul(readers as u64).is_some(),
+        "{readers} readers of {stream_bytes} bytes each read more than 64 bits"
+    );
     let directory = fsutil::work_directory(&common.dir, "one-writer-many-readers")?;
     let path = directory.join("stream.bin");
     let params = json!({
@@ -82,13 +88,12 @@ pub fn one_writer_many_readers(
         })?;
 
         let elapsed = stream.base.elapsed();
-        let bytes = records as u64 * record_bytes as u64;
         let active_rate = if active > Duration::ZERO {
-            report::to_float(bytes)? / MIB / active.as_secs_f64()
+            report::to_float(stream_bytes)? / MIB / active.as_secs_f64()
         } else {
             0.0
         };
-        Ok(Rep::new(elapsed, records as u64, bytes)
+        Ok(Rep::new(elapsed, records as u64, stream_bytes)
             .with_latencies(visibility)
             .with_extra(json!({
                 "readers": readers,
@@ -203,10 +208,12 @@ pub fn parallel_rw(
     file_mib: u64,
 ) -> Result<Run> {
     anyhow::ensure!(threads > 0 && ops_per_thread > 0, "the scenario needs both");
-    let directory = fsutil::work_directory(&common.dir, "parallel-rw")?;
-    let block = block_kib * 1024;
-    let size = file_mib * 1024 * 1024;
+    let block = size::kib(block_kib)?;
+    let size = size::mib(file_mib)?;
     anyhow::ensure!(block > 0 && size >= block as u64, "the block must fit");
+    let ops = size::product(threads as u64, ops_per_thread as u64)?;
+    let bytes = size::product(size::product(ops, 2)?, block as u64)?;
+    let directory = fsutil::work_directory(&common.dir, "parallel-rw")?;
     let paths = fsutil::populate(&directory, threads, size)?;
     let blocks = size / block as u64;
     let params = json!({
@@ -261,9 +268,7 @@ pub fn parallel_rw(
         })?;
 
         let (samples, elapsed) = latencies;
-        let ops = threads * ops_per_thread;
-        let bytes = ops as u64 * 2 * block as u64;
-        Ok(Rep::new(elapsed, ops as u64, bytes)
+        Ok(Rep::new(elapsed, ops, bytes)
             .with_latencies(samples)
             .with_extra(json!({ "threads": threads })))
     })
