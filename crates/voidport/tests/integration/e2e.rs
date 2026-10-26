@@ -118,7 +118,7 @@ fn file_io_round_trips_through_the_mount() {
     existing.read_to_end(&mut tail).expect("readable");
     assert_eq!(tail, b"456789");
 
-    let big: Vec<u8> = (0..3_000_000u32).map(|index| index as u8).collect();
+    let big: Vec<u8> = (0..=u8::MAX).cycle().take(3_000_000).collect();
     let big_path = guest.path("big.bin");
     fs::write(&big_path, &big).expect("writable");
     assert_eq!(fs::read(&big_path).expect("readable"), big);
@@ -824,9 +824,9 @@ fn a_listing_describes_its_entries_as_of_the_reply() {
 /// asked for explicitly.
 #[test]
 fn a_listing_larger_than_the_kernel_buffer_resumes_and_leaves_nothing_behind() {
-    support::preflight();
     const ENTRIES: usize = 2400;
 
+    support::preflight();
     let fixture = Fixture::start("wide-listing");
     let wide = fixture.host("tree/wide");
     // Through the mode-restating helper, not a bare create_dir: another
@@ -1113,11 +1113,11 @@ fn parallel_operations_complete_through_one_mount() {
     let fixture = Fixture::start("parallel");
     let guest = fixture.mount("parallel", "plain", "/tree");
 
-    let workers: Vec<_> = (0..8u32)
+    let workers: Vec<_> = (0..8u8)
         .map(|worker| {
             let path = guest.path(&format!("worker-{worker}"));
             std::thread::spawn(move || {
-                let payload = vec![worker as u8; 64 * 1024];
+                let payload = vec![worker; 64 * 1024];
                 for _ in 0..4 {
                     fs::write(&path, &payload).expect("writable");
                     assert_eq!(fs::read(&path).expect("readable"), payload);

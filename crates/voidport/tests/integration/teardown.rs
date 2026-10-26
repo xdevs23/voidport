@@ -616,10 +616,9 @@ fn wait_for_input(program: &Child) {
                 argument_registers: [0, ..],
                 ..
             }) => true,
-            Ok(_) => false,
             // `procfs` fails on the short line that `/proc/<pid>/syscall`
             // shows for a program asleep outside of a system call.
-            Err(ProcError::InternalError(_)) => false,
+            Ok(_) | Err(ProcError::InternalError(_)) => false,
             Err(error) => panic!("the system call of the program cannot be listed: {error}"),
         },
     );

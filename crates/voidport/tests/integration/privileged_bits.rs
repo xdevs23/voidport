@@ -271,7 +271,7 @@ impl WireCensus {
             while let Ok((client, _)) = listener.accept() {
                 let sent = Arc::clone(&recording);
                 let server = server.clone();
-                thread::spawn(move || serve(client, &server, &sent));
+                thread::spawn(move || serve(&client, &server, &sent));
             }
         });
         Self { address, sent }
@@ -314,7 +314,7 @@ impl WireCensus {
 
 /// Whichever direction ends first ends the other, so neither pump is left
 /// parked on a peer that has gone away.
-fn serve(client: TcpStream, server: &Path, sent: &Arc<Mutex<Vec<Sent>>>) {
+fn serve(client: &TcpStream, server: &Path, sent: &Arc<Mutex<Vec<Sent>>>) {
     let Ok(upstream) = UnixStream::connect(server) else {
         let _peer_may_be_gone = client.shutdown(Shutdown::Both);
         return;

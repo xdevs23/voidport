@@ -22,7 +22,7 @@ use voidport_test_support::{run, test_name};
 
 const IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
-const FILES: usize = 48;
+const FILES: u8 = 48;
 
 const FILE_BYTES: usize = 64 * 1024;
 
@@ -161,10 +161,12 @@ fn fill(device: &str, mountpoint: &Path) {
     run("umount", &[&mountpoint.display().to_string()]);
 }
 
-fn payload(index: usize) -> Vec<u8> {
-    let seed = (index as u8).wrapping_mul(31).wrapping_add(7);
-    (0..FILE_BYTES)
-        .map(|offset| seed.wrapping_add((offset % 251) as u8))
+fn payload(index: u8) -> Vec<u8> {
+    let seed = index.wrapping_mul(31).wrapping_add(7);
+    (0..251u8)
+        .cycle()
+        .take(FILE_BYTES)
+        .map(|step| seed.wrapping_add(step))
         .collect()
 }
 

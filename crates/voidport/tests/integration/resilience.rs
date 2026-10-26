@@ -16,13 +16,13 @@ use std::time::{Duration, Instant};
 use rustix::io::Errno;
 use rustix::process::Signal;
 use support::daemon::{
-    CONTENTS, Ground, PATIENCE, accepts, eventually, reconnected_after, runtime, state_file,
-    state_file_hiding_children, state_file_read_only, state_file_retargeted,
+    CONTENTS, Ground, PATIENCE, Restartable, accepts, eventually, reconnected_after, runtime,
+    state_file, state_file_hiding_children, state_file_read_only, state_file_retargeted,
     state_file_without_the_namespace, state_file_without_the_tree, state_is,
 };
 use support::relay::{Cut, Latch, Relay};
 use support::{TempDir, errno, preflight};
-use voidport::client::{Caller, MountState, Origin};
+use voidport::client::{Caller, Client, MountState, Origin};
 use voidport::mount::{MountOptions, TeardownError};
 use voidport_proto::opcode::Opcode;
 use voidport_spawn::{Program, Stream};
@@ -190,8 +190,8 @@ fn walk(root: &Path, index: usize, stop: &AtomicBool, failures: &Mutex<Vec<Strin
         if let Err(error) = fs::read(root.join("tree/data.bin")) {
             bound_to_a_handle("read by path", &error);
         }
-        let listed = fs::read_dir(root.join("tree"))
-            .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>());
+        let listed =
+            fs::read_dir(root.join("tree")).and_then(Iterator::collect::<std::io::Result<Vec<_>>>);
         if let Err(error) = listed {
             bound_to_a_handle("readdir", &error);
         }
@@ -387,13 +387,61 @@ fn a_server_returning_after_degradation_resumes_without_a_remount() {
     );
 }
 
+fn restart_with_state(server: &mut Restartable, state: &str) {
+    server.kill();
+    server.rewrite_state(state);
+    server.start_again();
+}
+
+fn assert_a_retargeted_graft_shows_its_new_target(
+    ground: &mut Ground,
+    runtime: &tokio::runtime::Runtime,
+    client: &Client,
+    socket: &Path,
+) {
+    // Re-targeted: the mount path is unchanged and what stands behind it is
+    // not. A name that only existed in the old target is gone.
+    let (caller, origin) = (Caller::default(), Origin::default());
+    let root = client.root_node_id();
+    let elsewhere = ground.directory.directory("elsewhere");
+    fs::write(elsewhere.join("moved"), b"moved").expect("a writable tree");
+    reconnected_after(client, || {
+        restart_with_state(
+            &mut ground.server,
+            &state_file_retargeted(&elsewhere, socket),
+        );
+    });
+    let tree = runtime
+        .block_on(client.lookup(origin, root, b"tree"))
+        .expect("the graft still resolves")
+        .value;
+    let moved = runtime
+        .block_on(client.lookup(origin, tree.node_id, b"moved"))
+        .expect("the new target's contents are what the graft shows now")
+        .value;
+    let handle = runtime
+        .block_on(client.open(origin, moved.node_id, 0))
+        .expect("opens through the re-targeted graft");
+    assert_eq!(
+        runtime
+            .block_on(support::read(client, caller, moved.node_id, handle, 0, 16))
+            .expect("reads through the re-targeted graft"),
+        b"moved"
+    );
+    assert_eq!(
+        runtime
+            .block_on(client.lookup(origin, tree.node_id, b"data.bin"))
+            .expect_err("the old target is not behind this graft any more"),
+        Errno::NOENT
+    );
+}
+
 #[test]
 fn configuration_changed_across_the_gap_surfaces_per_request() {
     let mut ground = Ground::start("config");
     let socket = ground.socket();
     let runtime = runtime();
     let client = ground.connect(&runtime, STALL);
-    let caller = Caller::default();
     let origin = Origin::default();
     let root = client.root_node_id();
     runtime
@@ -401,11 +449,7 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
         .expect("the mount serves");
 
     reconnected_after(&client, || {
-        ground.server.kill();
-        ground
-            .server
-            .rewrite_state(&state_file_without_the_tree(&socket));
-        ground.server.start_again();
+        restart_with_state(&mut ground.server, &state_file_without_the_tree(&socket));
     });
     assert_eq!(
         runtime
@@ -415,11 +459,10 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
     );
 
     reconnected_after(&client, || {
-        ground.server.kill();
-        ground
-            .server
-            .rewrite_state(&state_file_read_only(&ground.tree, &socket));
-        ground.server.start_again();
+        restart_with_state(
+            &mut ground.server,
+            &state_file_read_only(&ground.tree, &socket),
+        );
     });
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
@@ -436,49 +479,15 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
         Errno::ROFS
     );
 
-    // Re-targeted: the mount path is unchanged and what stands behind it is
-    // not. A name that only existed in the old target is gone.
-    let elsewhere = ground.directory.directory("elsewhere");
-    fs::write(elsewhere.join("moved"), b"moved").expect("a writable tree");
-    reconnected_after(&client, || {
-        ground.server.kill();
-        ground
-            .server
-            .rewrite_state(&state_file_retargeted(&elsewhere, &socket));
-        ground.server.start_again();
-    });
-    let tree = runtime
-        .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the graft still resolves")
-        .value;
-    let moved = runtime
-        .block_on(client.lookup(origin, tree.node_id, b"moved"))
-        .expect("the new target's contents are what the graft shows now")
-        .value;
-    let handle = runtime
-        .block_on(client.open(origin, moved.node_id, 0))
-        .expect("opens through the re-targeted graft");
-    assert_eq!(
-        runtime
-            .block_on(support::read(&client, caller, moved.node_id, handle, 0, 16))
-            .expect("reads through the re-targeted graft"),
-        b"moved"
-    );
-    assert_eq!(
-        runtime
-            .block_on(client.lookup(origin, tree.node_id, b"data.bin"))
-            .expect_err("the old target is not behind this graft any more"),
-        Errno::NOENT
-    );
+    assert_a_retargeted_graft_shows_its_new_target(&mut ground, &runtime, &client, &socket);
 
     // A name the namespace hides cannot be created, because the guest would not
     // see what it made.
     reconnected_after(&client, || {
-        ground.server.kill();
-        ground
-            .server
-            .rewrite_state(&state_file_hiding_children(&ground.tree, &socket));
-        ground.server.start_again();
+        restart_with_state(
+            &mut ground.server,
+            &state_file_hiding_children(&ground.tree, &socket),
+        );
     });
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
@@ -494,11 +503,10 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
     // The handshake is refused for configuration reasons, so the mount stays
     // degraded with the probe running instead of stalling for ever or giving
     // up.
-    ground.server.kill();
-    ground
-        .server
-        .rewrite_state(&state_file_without_the_namespace(&socket));
-    ground.server.start_again();
+    restart_with_state(
+        &mut ground.server,
+        &state_file_without_the_namespace(&socket),
+    );
     assert!(
         eventually(PATIENCE, || client.state() == MountState::Degraded),
         "a refused handshake should degrade the mount, not hold it"
@@ -510,11 +518,7 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
         Errno::IO
     );
 
-    ground.server.kill();
-    ground
-        .server
-        .rewrite_state(&state_file(&ground.tree, &socket));
-    ground.server.start_again();
+    restart_with_state(&mut ground.server, &state_file(&ground.tree, &socket));
     state_is(&client, |state| state == MountState::Connected);
     runtime
         .block_on(client.lookup(origin, root, b"tree"))

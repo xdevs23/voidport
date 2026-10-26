@@ -104,11 +104,11 @@ fn a_fifo_carries_data_between_two_processes_of_one_guest() {
         .stderr(Stream::Inherit)
         .spawn()
         .expect("a second process starts");
-    let received = receiver
+    let contents = receiver
         .recv_timeout(PATIENCE)
         .expect("the rendezvous completes")
         .expect("the read succeeds");
-    assert_eq!(received, "through the pipe");
+    assert_eq!(contents, "through the pipe");
     assert!(writer.wait().expect("the writer exits").success());
 
     assert_eq!(

@@ -90,6 +90,45 @@ fn help_check_targets_the_obsolete_glob_restriction() {
     ));
 }
 
+fn assert_the_help_states_the_acl_rules(fixture: &Fixture) {
+    let help = fixture.expect_ctl(&["xattr", "add", "--help"]);
+    let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        !has_obsolete_glob_limit(&normalized),
+        "help states a glob length limit: {help}"
+    );
+    for expected in [
+        "Setting `system.posix_acl_*` always answers EPERM",
+        "system.posix_acl_access",
+        "system.posix_acl_default",
+        "ENODATA when absent or hidden",
+        "EPERM when present and readable",
+    ] {
+        assert!(normalized.contains(expected), "{help}");
+    }
+}
+
+fn assert_the_rules_persist(fixture: &Fixture, long: &str) {
+    let document = fs::read_to_string(fixture.host("state.toml")).expect("the state file is there");
+    assert!(document.contains("[[namespaces.xattr]]"), "{document}");
+    assert!(document.contains("match = \"user.build.id\""), "{document}");
+    assert!(document.contains(long), "the full glob persists");
+    let loaded = voidportd::state::load(
+        &fixture.host("state.toml"),
+        &voidport_test_support::invoking_environment(fixture.directory.path()),
+    )
+    .expect("the persisted rules load");
+    let name = NamespaceName::new("attrs").expect("valid namespace");
+    assert!(
+        loaded
+            .registry
+            .get(&name)
+            .expect("loaded namespace")
+            .xattr()
+            .writable(b"user.long.id")
+    );
+}
+
 #[test]
 fn xattr_rules_round_trip_through_the_operator_cli() {
     support::preflight();
@@ -140,21 +179,7 @@ fn xattr_rules_round_trip_through_the_operator_cli() {
     .to_string();
     assert!(diagnostic.contains(&expected), "{diagnostic}");
 
-    let help = fixture.expect_ctl(&["xattr", "add", "--help"]);
-    let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        !has_obsolete_glob_limit(&normalized),
-        "help states a glob length limit: {help}"
-    );
-    for expected in [
-        "Setting `system.posix_acl_*` always answers EPERM",
-        "system.posix_acl_access",
-        "system.posix_acl_default",
-        "ENODATA when absent or hidden",
-        "EPERM when present and readable",
-    ] {
-        assert!(normalized.contains(expected), "{help}");
-    }
+    assert_the_help_states_the_acl_rules(&fixture);
 
     let long = format!("user.long.{}id", "*".repeat(256));
     fixture.expect_ctl(&["xattr", "add", "attrs", &long, "--write", "allow"]);
@@ -184,24 +209,7 @@ fn xattr_rules_round_trip_through_the_operator_cli() {
     let after = fixture.expect_ctl(&["xattr", "list", "attrs"]);
     assert!(!after.contains("system.*"), "{after}");
 
-    let document = fs::read_to_string(fixture.host("state.toml")).expect("the state file is there");
-    assert!(document.contains("[[namespaces.xattr]]"), "{document}");
-    assert!(document.contains("match = \"user.build.id\""), "{document}");
-    assert!(document.contains(&long), "the full glob persists");
-    let loaded = voidportd::state::load(
-        &fixture.host("state.toml"),
-        &voidport_test_support::invoking_environment(fixture.directory.path()),
-    )
-    .expect("the persisted rules load");
-    let name = NamespaceName::new("attrs").expect("valid namespace");
-    assert!(
-        loaded
-            .registry
-            .get(&name)
-            .expect("loaded namespace")
-            .xattr()
-            .writable(b"user.long.id")
-    );
+    assert_the_rules_persist(&fixture, &long);
     fixture.expect_ctl(&["xattr", "remove", "attrs", &long]);
     assert!(
         !fixture

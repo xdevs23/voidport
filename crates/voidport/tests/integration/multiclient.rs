@@ -253,9 +253,9 @@ fn a_positional_write_on_an_appending_handle_appends_as_it_does_locally() {
 
 #[test]
 fn two_mounts_writing_disjoint_regions_both_land() {
-    support::preflight();
     const REGION: usize = 128 * 1024;
 
+    support::preflight();
     let fixture = Fixture::start("disjoint");
     let first = fixture.mount("disjoint-a", "plain", "/tree");
     let second = fixture.mount("disjoint-b", "plain", "/tree");
@@ -300,9 +300,9 @@ fn two_mounts_writing_disjoint_regions_both_land() {
 
 #[test]
 fn an_exclusive_create_raced_from_two_mounts_has_one_winner() {
-    support::preflight();
     const ROUNDS: usize = 40;
 
+    support::preflight();
     let fixture = Fixture::start("exclusive-create");
     let first = fixture.mount("excl-a", "plain", "/tree");
     let second = fixture.mount("excl-b", "plain", "/tree");

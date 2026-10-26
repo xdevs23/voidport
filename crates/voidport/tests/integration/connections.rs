@@ -9,6 +9,7 @@ use std::time::Duration;
 use rustix::io::Errno;
 use support::daemon::{Ground, reconnected_after, runtime};
 use support::relay::{Cut, Latch, Relay};
+use tokio::task::JoinHandle;
 use voidport::client::{
     Caller, Client, Connections, Data, DirEntry, EntrySink, Interrupt, Interrupted, Lock, LockKind,
     MountState, Origin, Placement,
@@ -115,6 +116,25 @@ impl Rig {
         ))
     }
 
+    fn spawn_read(&self, (node, handle): (u64, u64)) -> JoinHandle<Result<Vec<u8>, Errno>> {
+        let client = Arc::clone(&self.client);
+        let buffer = self.runtime.block_on(self.client.buffer(64));
+        self.runtime.spawn(async move {
+            let (data, outcome) = client
+                .read(
+                    Origin::default(),
+                    node,
+                    handle,
+                    0,
+                    Data::new(buffer),
+                    ReadInto::Caller,
+                )
+                .await
+                .expect("no interrupt is raised");
+            outcome.map(|_| data.filled().to_vec())
+        })
+    }
+
     /// A forget applied later than this call is still applied, and one never
     /// applied ends the test only when the server ends.
     fn nodes_become(&self, nodes: usize) {
@@ -150,7 +170,8 @@ fn sessions_of(ground: &Ground) -> Vec<SessionSummary> {
 }
 
 fn block(rig: &Rig) -> usize {
-    fs::metadata(&rig.ground.tree).expect("stat").blksize() as usize
+    usize::try_from(fs::metadata(&rig.ground.tree).expect("stat").blksize())
+        .expect("a block size that fits in memory")
 }
 
 #[test]
@@ -164,22 +185,7 @@ fn a_long_read_does_not_delay_a_lookup_a_small_read_or_a_write_in_parallel() {
     let hold = |opcode| rig.relay.arm(opcode, Cut::HoldReply(latch.clone()));
 
     let long_held = hold(Opcode::Read);
-    let client = Arc::clone(&rig.client);
-    let buffer = rig.runtime.block_on(rig.client.buffer(64));
-    let reading = rig.runtime.spawn(async move {
-        let (data, outcome) = client
-            .read(
-                Origin::default(),
-                long.0,
-                long.1,
-                0,
-                Data::new(buffer),
-                ReadInto::Caller,
-            )
-            .await
-            .expect("no interrupt is raised");
-        outcome.map(|_| data.filled().to_vec())
-    });
+    let reading = rig.spawn_read(long);
     let mut carriers = vec![long_held.recv().expect("the long read's reply is held")];
 
     let others = [
@@ -195,22 +201,7 @@ fn a_long_read_does_not_delay_a_lookup_a_small_read_or_a_write_in_parallel() {
             .await
             .map(|granted| granted.value.node_id)
     });
-    let client = Arc::clone(&rig.client);
-    let buffer = rig.runtime.block_on(rig.client.buffer(64));
-    let small_reading = rig.runtime.spawn(async move {
-        let (data, outcome) = client
-            .read(
-                Origin::default(),
-                small.0,
-                small.1,
-                0,
-                Data::new(buffer),
-                ReadInto::Caller,
-            )
-            .await
-            .expect("no interrupt is raised");
-        outcome.map(|_| data.filled().to_vec())
-    });
+    let small_reading = rig.spawn_read(small);
     let client = Arc::clone(&rig.client);
     let writing = rig.runtime.spawn(async move {
         client
@@ -336,7 +327,7 @@ fn a_write_cut_off_mid_data_is_a_short_write_and_the_rest_is_sent_again() {
     // As after any short write: the rest, from where it stopped.
     assert_eq!(
         rig.write(file, written as u64, &data[written..]),
-        Ok((data.len() - written) as u32)
+        Ok(u32::try_from(data.len() - written).expect("a count the write reports"))
     );
     assert_eq!(fs::read(rig.ground.tree.join("beta")).expect("host"), data);
 }
@@ -935,10 +926,10 @@ where
     let latch = Latch::default();
     let held = rig.relay.arm(opcode, Cut::HoldReply(latch.clone()));
     let (raise, interrupt) = Interrupt::new();
-    let sent = rig.runtime.spawn(send(Arc::clone(&rig.client), interrupt));
+    let sending = rig.runtime.spawn(send(Arc::clone(&rig.client), interrupt));
     held.recv().expect("the reply is held");
     raise.raise();
-    (rig.runtime.block_on(sent).expect("joined"), latch)
+    (rig.runtime.block_on(sending).expect("joined"), latch)
 }
 
 #[test]

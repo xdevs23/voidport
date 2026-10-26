@@ -52,9 +52,9 @@ impl Ground {
             state_file(&tree, listener)
         });
         Some(Self {
+            server,
             directory,
             tree,
-            server,
         })
     }
 

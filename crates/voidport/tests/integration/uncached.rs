@@ -71,7 +71,7 @@ fn read_to_end(path: &Path) -> Vec<u8> {
 }
 
 fn pattern(len: usize) -> Vec<u8> {
-    (0..len).map(|at| (at % 251) as u8).collect()
+    (0..251u8).cycle().take(len).collect()
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn an_uncached_append_answers_what_a_local_appender_gets() {
     fs::write(&probe, b"").expect("writable");
     let mut local = fs::OpenOptions::new()
         .append(true)
-        .custom_flags(rustix::fs::OFlags::DIRECT.bits() as i32)
+        .custom_flags(libc::O_DIRECT)
         .open(&probe)
         .expect("the scratch filesystem serves direct I/O");
     let mut buffer = vec![0u8; record.len() + 8192];

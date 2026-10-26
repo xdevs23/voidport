@@ -84,7 +84,7 @@ fn fault_server(fault: Fault) -> (SocketAddr, JoinHandle<usize>) {
             &LIMITS,
             request_id,
             &HelloReply {
-                token_len: U32::new(token.len() as u32),
+                token_len: U32::new(u32::try_from(token.len()).expect("a token the frame carries")),
                 ..reply
             },
         )

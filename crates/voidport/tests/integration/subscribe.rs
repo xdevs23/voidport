@@ -1,6 +1,7 @@
 use voidport_test_client as support;
 
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Child;
 use std::sync::mpsc;
@@ -10,7 +11,16 @@ use serde_json::Value;
 use support::TempDir;
 use support::daemon::Restartable;
 use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
+use voidport_proto::PROTOCOL_VERSION;
+use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, FrameWriter, Parsed};
+use voidport_proto::limits::LIMITS;
+use voidport_proto::opcode::Opcode;
+use voidport_proto::ops::handshake::HelloReply;
+use voidport_proto::ops::share::{ShareSnapshotBegin, ShareSnapshotEnd};
+use voidport_proto::ops::subscribe::SubscribeResponse;
 use voidport_spawn::Program;
+use zerocopy::FromBytes as _;
+use zerocopy::byteorder::little_endian::{U32, U64};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -468,73 +478,60 @@ fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
     );
 }
 
-fn replaying_server() -> (std::net::SocketAddr, mpsc::Receiver<usize>) {
-    use std::io::{Read as _, Write as _};
-    use std::net::{TcpListener, TcpStream};
+const QUIET: Duration = Duration::from_secs(2);
 
-    use voidport_proto::PROTOCOL_VERSION;
-    use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, FrameWriter, Parsed};
-    use voidport_proto::limits::LIMITS;
-    use voidport_proto::opcode::Opcode;
-    use voidport_proto::ops::handshake::HelloReply;
-    use voidport_proto::ops::share::{ShareSnapshotBegin, ShareSnapshotEnd};
-    use voidport_proto::ops::subscribe::SubscribeResponse;
-    use zerocopy::FromBytes as _;
-    use zerocopy::byteorder::little_endian::{U32, U64};
-
-    const QUIET: Duration = Duration::from_secs(2);
-
-    fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
-        let mut bytes = vec![0u8; FRAME_HEADER_LEN];
-        stream.read_exact(&mut bytes).ok()?;
-        loop {
-            match Frame::parse_prefix(&bytes, &LIMITS).expect("a well-framed message") {
-                Parsed::Frame(_) => return Some(bytes),
-                Parsed::Need(needed) => {
-                    let have = bytes.len();
-                    bytes.resize(needed, 0);
-                    stream.read_exact(&mut bytes[have..]).ok()?;
-                }
+fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut bytes = vec![0u8; FRAME_HEADER_LEN];
+    stream.read_exact(&mut bytes).ok()?;
+    loop {
+        match Frame::parse_prefix(&bytes, &LIMITS).expect("a well-framed message") {
+            Parsed::Frame(_) => return Some(bytes),
+            Parsed::Need(needed) => {
+                let have = bytes.len();
+                bytes.resize(needed, 0);
+                stream.read_exact(&mut bytes[have..]).ok()?;
             }
         }
     }
+}
 
-    fn handshake(stream: &mut TcpStream) {
-        let hello = read_frame(stream).expect("a hello");
-        let request_id = Frame::parse(&hello, &LIMITS)
-            .expect("a well-framed hello")
-            .request_id();
-        // A session token, so the client can hold the session; this peer
-        // serves one connection and never checks a join.
-        let token = b"token";
-        let mut buffer = [0u8; 64];
-        let mut writer = FrameWriter::response(
-            &mut buffer,
-            &LIMITS,
-            request_id,
-            &HelloReply {
-                root_node_id: U64::new(1),
-                protocol_version: U32::new(PROTOCOL_VERSION),
-                flags: U32::ZERO,
-                connection_id: U64::new(1),
-                token_len: U32::new(token.len() as u32),
-                reserved: U32::ZERO,
-            },
-        )
-        .expect("encodable");
-        writer.payload(token).expect("fits");
-        let reply = writer.finish().expect("whole").to_vec();
-        stream.write_all(&reply).expect("the client is listening");
-    }
+fn handshake(stream: &mut TcpStream) {
+    let hello = read_frame(stream).expect("a hello");
+    let request_id = Frame::parse(&hello, &LIMITS)
+        .expect("a well-framed hello")
+        .request_id();
+    // A session token, so the client can hold the session; this peer
+    // serves one connection and never checks a join.
+    let token = b"token";
+    let mut buffer = [0u8; 64];
+    let mut writer = FrameWriter::response(
+        &mut buffer,
+        &LIMITS,
+        request_id,
+        &HelloReply {
+            root_node_id: U64::new(1),
+            protocol_version: U32::new(PROTOCOL_VERSION),
+            flags: U32::ZERO,
+            connection_id: U64::new(1),
+            token_len: U32::new(u32::try_from(token.len()).expect("a token the frame carries")),
+            reserved: U32::ZERO,
+        },
+    )
+    .expect("encodable");
+    writer.payload(token).expect("fits");
+    let reply = writer.finish().expect("whole").to_vec();
+    stream.write_all(&reply).expect("the client is listening");
+}
 
-    fn notification<M: voidport_proto::message::NotificationBody>(body: &M) -> Vec<u8> {
-        let mut buffer = vec![0u8; FRAME_HEADER_LEN + size_of::<M>()];
-        FrameWriter::notification(&mut buffer, &LIMITS, body)
-            .and_then(FrameWriter::finish)
-            .expect("encodable")
-            .to_vec()
-    }
+fn notification<M: voidport_proto::message::NotificationBody>(body: &M) -> Vec<u8> {
+    let mut buffer = vec![0u8; FRAME_HEADER_LEN + size_of::<M>()];
+    FrameWriter::notification(&mut buffer, &LIMITS, body)
+        .and_then(FrameWriter::finish)
+        .expect("encodable")
+        .to_vec()
+}
 
+fn replaying_server() -> (SocketAddr, mpsc::Receiver<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
     let address = listener.local_addr().expect("a bound address");
     let (report, observed) = mpsc::channel();
