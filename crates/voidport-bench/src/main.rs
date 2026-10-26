@@ -5,6 +5,7 @@ mod fsutil;
 mod report;
 mod scenario;
 mod size;
+mod threads;
 
 use std::process::ExitCode;
 
