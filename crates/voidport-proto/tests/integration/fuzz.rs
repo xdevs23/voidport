@@ -63,219 +63,135 @@ impl Rng {
     }
 
     fn next_u8(&mut self) -> u8 {
-        self.next_u64() as u8
+        self.next_u64().to_le_bytes()[0]
+    }
+
+    fn next_u16(&mut self) -> u16 {
+        let [low, high, ..] = self.next_u64().to_le_bytes();
+        u16::from_le_bytes([low, high])
     }
 
     fn below(&mut self, bound: usize) -> usize {
-        (self.next_u64() % bound as u64) as usize
+        let bound = u64::try_from(bound).expect("a bound fits 64 bits");
+        usize::try_from(self.next_u64() % bound).expect("a number below a usize bound")
     }
 }
 
+/// Each parse runs for its panics alone, so what it returns is not checked.
+fn ignore<T>(_outcome: T) {}
+
+/// Parses the request and the response of one opcode, and reads the named
+/// regions of a request that parses.
+macro_rules! exercise_bodies {
+    ($frame:expr, $request:ty { $($region:ident),+ }, $response:ty) => {{
+        ignore($frame.request::<$request>().map(|request| ($(request.$region(),)+)));
+        ignore($frame.response::<$response>());
+    }};
+    ($frame:expr, $request:ty, $response:ty) => {{
+        ignore($frame.request::<$request>());
+        ignore($frame.response::<$response>());
+    }};
+}
+
 fn exercise(buf: &[u8]) {
-    let _ = FrameHeader::parse(buf);
-    let _ = Frame::parse(buf, &LIMITS);
+    ignore(FrameHeader::parse(buf));
+    ignore(Frame::parse(buf, &LIMITS));
     let Ok(Parsed::Frame(frame)) = Frame::parse_prefix(buf, &LIMITS) else {
         return;
     };
-    let _ = frame.kind();
-    let _ = frame.request_id();
-    let _ = frame.body();
-    let _ = frame.status();
+    ignore((frame.request_id(), frame.body(), frame.status()));
     if let Follows::Pieces(stream) = frame.follows() {
         exercise_pieces(&buf[frame.len()..], stream);
     }
     if frame.kind() == FrameKind::Notification {
         exercise_notification(&frame);
-        return;
+    } else if let Ok(opcode) = frame.opcode() {
+        exercise_operation(&frame, opcode);
     }
-    let Ok(opcode) = frame.opcode() else {
-        return;
-    };
+}
+
+fn exercise_operation(frame: &Frame<'_>, opcode: Opcode) {
     match opcode {
-        Opcode::Hello => {
-            if let Ok(request) = frame.request::<HelloRequest>() {
-                let _ = (
-                    request.namespace(),
-                    request.subpath(),
-                    request.auth(),
-                    request.token(),
-                );
-            }
-            if let Ok(ResponseOutcome::Success(reply)) = frame.response::<HelloReply>() {
-                let _ = reply.token();
-            }
-        }
-        Opcode::Lookup => {
-            if let Ok(request) = frame.request::<LookupRequest>() {
-                let _ = request.name();
-            }
-            let _ = frame.response::<LookupResponse>();
-        }
-        Opcode::Forget => {
-            let _ = frame.request::<ForgetRequest>();
-        }
-        Opcode::Getattr => {
-            let _ = frame.request::<GetattrRequest>();
-            let _ = frame.response::<GetattrResponse>();
-        }
-        Opcode::Setattr => {
-            let _ = frame.request::<SetattrRequest>();
-            let _ = frame.response::<SetattrResponse>();
-        }
+        Opcode::Hello => exercise_hello(frame),
+        Opcode::Lookup => exercise_bodies!(frame, LookupRequest { name }, LookupResponse),
+        Opcode::Forget => ignore(frame.request::<ForgetRequest>()),
+        Opcode::Getattr => exercise_bodies!(frame, GetattrRequest, GetattrResponse),
+        Opcode::Setattr => exercise_bodies!(frame, SetattrRequest, SetattrResponse),
         Opcode::Readlink => {
-            let _ = frame.request::<ReadlinkRequest>();
-            if let Ok(Some(response)) = frame.response::<ReadlinkResponse>().map(|r| r.success()) {
-                let _ = response.target();
+            ignore(frame.request::<ReadlinkRequest>());
+            if let Ok(ResponseOutcome::Success(response)) = frame.response::<ReadlinkResponse>() {
+                ignore(response.target());
             }
         }
         Opcode::Symlink => {
-            if let Ok(request) = frame.request::<SymlinkRequest>() {
-                let _ = (request.name(), request.target());
-            }
-            let _ = frame.response::<SymlinkResponse>();
+            exercise_bodies!(frame, SymlinkRequest { name, target }, SymlinkResponse);
         }
-        Opcode::Mkdir => {
-            if let Ok(request) = frame.request::<MkdirRequest>() {
-                let _ = request.name();
-            }
-            let _ = frame.response::<MkdirResponse>();
-        }
-        Opcode::Mknod => {
-            if let Ok(request) = frame.request::<MknodRequest>() {
-                let _ = request.name();
-            }
-            let _ = frame.response::<MknodResponse>();
-        }
-        Opcode::Unlink => {
-            if let Ok(request) = frame.request::<UnlinkRequest>() {
-                let _ = request.name();
-            }
-            let _ = frame.response::<UnlinkResponse>();
-        }
-        Opcode::Rmdir => {
-            if let Ok(request) = frame.request::<RmdirRequest>() {
-                let _ = request.name();
-            }
-            let _ = frame.response::<RmdirResponse>();
-        }
+        Opcode::Mkdir => exercise_bodies!(frame, MkdirRequest { name }, MkdirResponse),
+        Opcode::Mknod => exercise_bodies!(frame, MknodRequest { name }, MknodResponse),
+        Opcode::Unlink => exercise_bodies!(frame, UnlinkRequest { name }, UnlinkResponse),
+        Opcode::Rmdir => exercise_bodies!(frame, RmdirRequest { name }, RmdirResponse),
         Opcode::Rename => {
-            if let Ok(request) = frame.request::<RenameRequest>() {
-                let _ = (request.old_name(), request.new_name());
-            }
-            let _ = frame.response::<RenameResponse>();
+            exercise_bodies!(frame, RenameRequest { old_name, new_name }, RenameResponse);
         }
-        Opcode::Link => {
-            if let Ok(request) = frame.request::<LinkRequest>() {
-                let _ = request.name();
-            }
-            let _ = frame.response::<LinkResponse>();
-        }
-        Opcode::Open => {
-            let _ = frame.request::<OpenRequest>();
-            let _ = frame.response::<OpenResponse>();
-        }
-        Opcode::Read => {
-            let _ = frame.request::<ReadRequest>();
-            let _ = frame.response::<ReadResponse>();
-        }
-        Opcode::Write => {
-            let _ = frame.request::<WriteRequest>();
-            let _ = frame.response::<WriteResponse>();
-        }
-        Opcode::Statfs => {
-            let _ = frame.request::<StatfsRequest>();
-            let _ = frame.response::<StatfsResponse>();
-        }
-        Opcode::Release => {
-            let _ = frame.request::<ReleaseRequest>();
-            let _ = frame.response::<ReleaseResponse>();
-        }
-        Opcode::Fsync => {
-            let _ = frame.request::<FsyncRequest>();
-            let _ = frame.response::<FsyncResponse>();
-        }
+        Opcode::Link => exercise_bodies!(frame, LinkRequest { name }, LinkResponse),
+        Opcode::Open => exercise_bodies!(frame, OpenRequest, OpenResponse),
+        Opcode::Read => exercise_bodies!(frame, ReadRequest, ReadResponse),
+        Opcode::Write => exercise_bodies!(frame, WriteRequest, WriteResponse),
+        Opcode::Statfs => exercise_bodies!(frame, StatfsRequest, StatfsResponse),
+        Opcode::Release => exercise_bodies!(frame, ReleaseRequest, ReleaseResponse),
+        Opcode::Fsync => exercise_bodies!(frame, FsyncRequest, FsyncResponse),
         Opcode::Setxattr => {
-            if let Ok(request) = frame.request::<SetxattrRequest>() {
-                let _ = (request.name(), request.value());
-            }
-            let _ = frame.response::<SetxattrResponse>();
+            exercise_bodies!(frame, SetxattrRequest { name, value }, SetxattrResponse);
         }
         Opcode::Getxattr => {
-            if let Ok(request) = frame.request::<GetxattrRequest>() {
-                let _ = request.name();
-            }
-            if let Ok(Some(response)) = frame.response::<GetxattrResponse>().map(|r| r.success()) {
-                let _ = response.value();
-            }
-        }
-        Opcode::Listxattr => {
-            let _ = frame.request::<ListxattrRequest>();
-            if let Ok(Some(response)) = frame.response::<ListxattrResponse>().map(|r| r.success()) {
-                for name in response.names() {
-                    let _ = name;
-                }
-                let _ = guest_list_size(response.names());
+            ignore(
+                frame
+                    .request::<GetxattrRequest>()
+                    .map(|request| request.name()),
+            );
+            if let Ok(ResponseOutcome::Success(response)) = frame.response::<GetxattrResponse>() {
+                ignore(response.value());
             }
         }
+        Opcode::Listxattr => exercise_listxattr(frame),
         Opcode::Removexattr => {
-            if let Ok(request) = frame.request::<RemovexattrRequest>() {
-                let _ = request.name();
-            }
-            let _ = frame.response::<RemovexattrResponse>();
+            exercise_bodies!(frame, RemovexattrRequest { name }, RemovexattrResponse);
         }
-        Opcode::Flush => {
-            let _ = frame.request::<FlushRequest>();
-            let _ = frame.response::<FlushResponse>();
-        }
-        Opcode::Readdirplus => {
-            let _ = frame.request::<ReaddirplusRequest>();
-            let _ = frame.response::<ReaddirplusResponse>();
-        }
-        Opcode::Create => {
-            if let Ok(request) = frame.request::<CreateRequest>() {
-                let _ = request.name();
-            }
-            let _ = frame.response::<CreateResponse>();
-        }
-        Opcode::Getlk => {
-            let _ = frame.request::<GetlkRequest>();
-            let _ = frame.response::<GetlkResponse>();
-        }
-        Opcode::Setlk => {
-            let _ = frame.request::<SetlkRequest>();
-            let _ = frame.response::<SetlkResponse>();
-        }
-        Opcode::Subscribe => {
-            let _ = frame.request::<SubscribeRequest>();
-            let _ = frame.response::<SubscribeResponse>();
-        }
-        Opcode::Unsubscribe => {
-            let _ = frame.request::<UnsubscribeRequest>();
-            let _ = frame.response::<UnsubscribeResponse>();
-        }
-        Opcode::Outcome => {
-            let _ = frame.request::<OutcomeRequest>();
-            let _ = frame.response::<OutcomeResponse>();
-        }
-        Opcode::Retire => {
-            let _ = frame.request::<RetireRequest>();
-            let _ = frame.response::<RetireResponse>();
-        }
-        Opcode::Recalled => {
-            let _ = frame.request::<RecalledRequest>();
-            let _ = frame.response::<RecalledResponse>();
-        }
-        Opcode::Renew => {
-            let _ = frame.request::<RenewRequest>();
-            let _ = frame.response::<RenewResponse>();
-        }
-        Opcode::Cancel => {
-            let _ = frame.request::<CancelRequest>();
-        }
-        Opcode::Relinquish => {
-            let _ = frame.request::<RelinquishRequest>();
-            let _ = frame.response::<RelinquishResponse>();
-        }
+        Opcode::Flush => exercise_bodies!(frame, FlushRequest, FlushResponse),
+        Opcode::Readdirplus => exercise_bodies!(frame, ReaddirplusRequest, ReaddirplusResponse),
+        Opcode::Create => exercise_bodies!(frame, CreateRequest { name }, CreateResponse),
+        Opcode::Getlk => exercise_bodies!(frame, GetlkRequest, GetlkResponse),
+        Opcode::Setlk => exercise_bodies!(frame, SetlkRequest, SetlkResponse),
+        Opcode::Subscribe => exercise_bodies!(frame, SubscribeRequest, SubscribeResponse),
+        Opcode::Unsubscribe => exercise_bodies!(frame, UnsubscribeRequest, UnsubscribeResponse),
+        Opcode::Outcome => exercise_bodies!(frame, OutcomeRequest, OutcomeResponse),
+        Opcode::Retire => exercise_bodies!(frame, RetireRequest, RetireResponse),
+        Opcode::Recalled => exercise_bodies!(frame, RecalledRequest, RecalledResponse),
+        Opcode::Renew => exercise_bodies!(frame, RenewRequest, RenewResponse),
+        Opcode::Cancel => ignore(frame.request::<CancelRequest>()),
+        Opcode::Relinquish => exercise_bodies!(frame, RelinquishRequest, RelinquishResponse),
+    }
+}
+
+fn exercise_hello(frame: &Frame<'_>) {
+    ignore(frame.request::<HelloRequest>().map(|request| {
+        (
+            request.namespace(),
+            request.subpath(),
+            request.auth(),
+            request.token(),
+        )
+    }));
+    if let Ok(ResponseOutcome::Success(reply)) = frame.response::<HelloReply>() {
+        ignore(reply.token());
+    }
+}
+
+fn exercise_listxattr(frame: &Frame<'_>) {
+    ignore(frame.request::<ListxattrRequest>());
+    if let Ok(ResponseOutcome::Success(response)) = frame.response::<ListxattrResponse>() {
+        response.names().for_each(ignore);
+        ignore(guest_list_size(response.names()));
     }
 }
 
@@ -285,7 +201,7 @@ fn exercise_pieces(mut rest: &[u8], stream: Stream) {
         let len = piece::read_length(length);
         if len == 0 {
             if let Some((closing, _)) = tail.split_first_chunk::<8>() {
-                let _ = ClosingBody::parse(closing);
+                ignore(ClosingBody::parse(closing));
             }
             return;
         }
@@ -297,11 +213,9 @@ fn exercise_pieces(mut rest: &[u8], stream: Stream) {
         };
         match stream {
             Stream::Data => {}
-            Stream::DirEntries => {
-                let _ = piece::entry::<DirEntryHeader>(bytes, LIMITS.name_max);
-            }
+            Stream::DirEntries => ignore(piece::entry::<DirEntryHeader>(bytes, LIMITS.name_max)),
             Stream::ShareEntries => {
-                let _ = piece::entry::<ShareEntryHeader>(bytes, LIMITS.path_max - 1);
+                ignore(piece::entry::<ShareEntryHeader>(bytes, LIMITS.path_max - 1));
             }
         }
         rest = &tail[len as usize..];
@@ -314,35 +228,29 @@ fn exercise_notification(frame: &Frame<'_>) {
     };
     match opcode {
         NotificationOpcode::ShareSnapshotBegin => {
-            let _ = frame.notification::<ShareSnapshotBegin>();
+            ignore(frame.notification::<ShareSnapshotBegin>());
         }
-        NotificationOpcode::ShareSnapshotPart => {
-            let _ = frame.notification::<ShareSnapshotPart>();
-        }
-        NotificationOpcode::ShareSnapshotEnd => {
-            let _ = frame.notification::<ShareSnapshotEnd>();
-        }
+        NotificationOpcode::ShareSnapshotPart => ignore(frame.notification::<ShareSnapshotPart>()),
+        NotificationOpcode::ShareSnapshotEnd => ignore(frame.notification::<ShareSnapshotEnd>()),
         NotificationOpcode::ShareAdded => {
-            if let Ok(event) = frame.notification::<ShareAdded>() {
-                let _ = event.path();
-            }
+            ignore(frame.notification::<ShareAdded>().map(|event| event.path()));
         }
         NotificationOpcode::ShareRemoved => {
-            if let Ok(event) = frame.notification::<ShareRemoved>() {
-                let _ = event.path();
-            }
+            ignore(
+                frame
+                    .notification::<ShareRemoved>()
+                    .map(|event| event.path()),
+            );
         }
         NotificationOpcode::ShareChanged => {
-            if let Ok(event) = frame.notification::<ShareChanged>() {
-                let _ = event.path();
-            }
+            ignore(
+                frame
+                    .notification::<ShareChanged>()
+                    .map(|event| event.path()),
+            );
         }
-        NotificationOpcode::ShareEnded => {
-            let _ = frame.notification::<ShareEnded>();
-        }
-        NotificationOpcode::Recall => {
-            let _ = frame.notification::<Recall>();
-        }
+        NotificationOpcode::ShareEnded => ignore(frame.notification::<ShareEnded>()),
+        NotificationOpcode::Recall => ignore(frame.notification::<Recall>()),
     }
 }
 
@@ -362,12 +270,12 @@ fn plausible_headers_never_panic() {
     for _ in 0..20_000 {
         let body_len = rng.below(256);
         let opcode = match rng.below(4) {
-            0 => (rng.below(32)) as u16,
-            1 => 0x8000 + rng.below(12) as u16,
-            2 => 0x8000 | (rng.next_u64() as u16 & 0x7FFF),
-            _ => rng.next_u64() as u16,
+            0 => u16::try_from(rng.below(32)).unwrap(),
+            1 => 0x8000 + u16::try_from(rng.below(12)).unwrap(),
+            2 => 0x8000 | (rng.next_u16() & 0x7FFF),
+            _ => rng.next_u16(),
         };
-        let flags = (rng.next_u64() as u16) & 0b11;
+        let flags = rng.next_u16() & 0b11;
         let request_id = if rng.below(4) == 0 { 0 } else { rng.next_u64() };
 
         let mut buf = FrameHeader::new(opcode, flags, request_id)
@@ -382,7 +290,7 @@ fn plausible_headers_never_panic() {
 fn mutations_and_truncations_of_valid_frames_never_panic() {
     let name = b"a-name";
     let body = LookupRequest {
-        name_len: U32::new(name.len() as u32),
+        name_len: U32::new(u32::try_from(name.len()).unwrap()),
     };
     let mut scratch = [0u8; 128];
     let mut writer = FrameWriter::request(

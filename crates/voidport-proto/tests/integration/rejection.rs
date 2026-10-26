@@ -51,7 +51,7 @@ fn response_body(status: i32, message: &[u8], payload: &[u8]) -> Vec<u8> {
 
 fn lookup_frame(name: &[u8]) -> Vec<u8> {
     let message = LookupRequest {
-        name_len: U32::new(name.len() as u32),
+        name_len: U32::new(u32::try_from(name.len()).unwrap()),
     };
     frame(
         values::LOOKUP,
@@ -125,14 +125,14 @@ fn a_frame_of_the_old_layout_ends_the_connection() {
     let body = HelloRequest {
         protocol_version: U32::new(1),
         flags: U32::ZERO,
-        namespace_len: U32::new(namespace.len() as u32),
+        namespace_len: U32::new(u32::try_from(namespace.len()).unwrap()),
         subpath_len: U32::ZERO,
         auth_len: U32::ZERO,
         token_len: U32::ZERO,
     };
     let mut old = Vec::new();
     let len = 16 + 24 + size_of::<HelloRequest>() + namespace.len();
-    old.extend_from_slice(&(len as u32).to_le_bytes());
+    old.extend_from_slice(&u32::try_from(len).unwrap().to_le_bytes());
     old.extend_from_slice(&values::HELLO.to_le_bytes());
     old.extend_from_slice(&0u16.to_le_bytes());
     old.extend_from_slice(&1u64.to_le_bytes());
@@ -145,7 +145,9 @@ fn a_frame_of_the_old_layout_ends_the_connection() {
     );
     assert_eq!(
         parse(&old),
-        Err(FramingError::UnknownOpcode { opcode: len as u16 })
+        Err(FramingError::UnknownOpcode {
+            opcode: u16::try_from(len).unwrap()
+        })
     );
 }
 
@@ -278,7 +280,11 @@ fn every_part_one_byte_over_its_bound_is_a_framing_error() {
             "{part:?}"
         );
     }
+}
 
+#[test]
+fn a_name_at_its_bound_is_awaited_and_one_over_is_not_encoded() {
+    let head = RequestHead::new(1, 0, 0, 0);
     let at = LookupRequest {
         name_len: U32::new(LIMITS.name_max),
     };
@@ -293,9 +299,12 @@ fn every_part_one_byte_over_its_bound_is_a_framing_error() {
         Ok(Parsed::Need(bytes.len() + LIMITS.name_max as usize))
     );
 
+    let over = LookupRequest {
+        name_len: U32::new(LIMITS.name_max + 1),
+    };
     let mut buf = [0u8; 64];
     assert!(matches!(
-        FrameWriter::request(&mut buf, &LIMITS, 1, &head, &name),
+        FrameWriter::request(&mut buf, &LIMITS, 1, &head, &over),
         Err(FramingError::RegionTooLong {
             part: Part::Name,
             ..

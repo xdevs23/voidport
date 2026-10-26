@@ -99,11 +99,12 @@ impl Rng {
     }
 
     fn next_u8(&mut self) -> u8 {
-        self.next_u64() as u8
+        self.next_u64().to_le_bytes()[0]
     }
 
     fn below(&mut self, bound: usize) -> usize {
-        (self.next_u64() % bound as u64) as usize
+        let bound = u64::try_from(bound).expect("a bound fits 64 bits");
+        usize::try_from(self.next_u64() % bound).expect("a number below a usize bound")
     }
 
     fn bytes(&mut self, len: usize) -> Vec<u8> {
@@ -412,7 +413,16 @@ fn check_stream<H: StreamEntry>(payload: &[u8], entries: StreamIter<'_, H>, case
 
 fn check_every_body(buf: &[u8], frame: &Frame<'_>, case: Case) {
     check_follows(frame, case);
+    check_connection_bodies(buf, frame, case);
+    check_node_bodies(buf, frame, case);
+    check_directory_bodies(buf, frame, case);
+    check_file_bodies(buf, frame, case);
+    check_xattr_bodies(buf, frame, case);
+    check_subscription_bodies(buf, frame, case);
+    check_notification_bodies(buf, frame, case);
+}
 
+fn check_connection_bodies(buf: &[u8], frame: &Frame<'_>, case: Case) {
     if let Some(request) = checked_request::<HelloRequest>(buf, frame, case) {
         check_regions(
             buf,
@@ -438,7 +448,9 @@ fn check_every_body(buf: &[u8], frame: &Frame<'_>, case: Case) {
     check_request::<CancelRequest>(buf, frame, case);
     check_request::<RelinquishRequest>(buf, frame, case);
     check_response::<RelinquishResponse>(buf, frame, case);
+}
 
+fn check_node_bodies(buf: &[u8], frame: &Frame<'_>, case: Case) {
     if let Some(request) = checked_request::<LookupRequest>(buf, frame, case) {
         check_regions(buf, request.payload(), &[request.name()], case);
     }
@@ -454,7 +466,9 @@ fn check_every_body(buf: &[u8], frame: &Frame<'_>, case: Case) {
     }
     check_request::<StatfsRequest>(buf, frame, case);
     check_response::<StatfsResponse>(buf, frame, case);
+}
 
+fn check_directory_bodies(buf: &[u8], frame: &Frame<'_>, case: Case) {
     if let Some(request) = checked_request::<SymlinkRequest>(buf, frame, case) {
         check_regions(
             buf,
@@ -495,7 +509,9 @@ fn check_every_body(buf: &[u8], frame: &Frame<'_>, case: Case) {
     check_response::<LinkResponse>(buf, frame, case);
     check_request::<ReaddirplusRequest>(buf, frame, case);
     check_response::<ReaddirplusResponse>(buf, frame, case);
+}
 
+fn check_file_bodies(buf: &[u8], frame: &Frame<'_>, case: Case) {
     check_request::<OpenRequest>(buf, frame, case);
     check_response::<OpenResponse>(buf, frame, case);
     if let Some(request) = checked_request::<CreateRequest>(buf, frame, case) {
@@ -521,7 +537,9 @@ fn check_every_body(buf: &[u8], frame: &Frame<'_>, case: Case) {
     check_response::<GetlkResponse>(buf, frame, case);
     check_request::<SetlkRequest>(buf, frame, case);
     check_response::<SetlkResponse>(buf, frame, case);
+}
 
+fn check_xattr_bodies(buf: &[u8], frame: &Frame<'_>, case: Case) {
     if let Some(request) = checked_request::<SetxattrRequest>(buf, frame, case) {
         check_regions(
             buf,
@@ -540,18 +558,26 @@ fn check_every_body(buf: &[u8], frame: &Frame<'_>, case: Case) {
     check_request::<ListxattrRequest>(buf, frame, case);
     if let Some(response) = checked_response::<ListxattrResponse>(buf, frame, case) {
         check_stream(response.payload(), response.names(), case);
-        let _ = guest_list_size(response.names());
+        assert_eq!(
+            guest_list_size(response.names()).is_ok(),
+            response.names().all(|name| name.is_ok()),
+            "{case}: the guest list size disagrees with the walk of the names"
+        );
     }
     if let Some(request) = checked_request::<RemovexattrRequest>(buf, frame, case) {
         check_regions(buf, request.payload(), &[request.name()], case);
     }
     check_response::<RemovexattrResponse>(buf, frame, case);
+}
 
+fn check_subscription_bodies(buf: &[u8], frame: &Frame<'_>, case: Case) {
     check_request::<SubscribeRequest>(buf, frame, case);
     check_response::<SubscribeResponse>(buf, frame, case);
     check_request::<UnsubscribeRequest>(buf, frame, case);
     check_response::<UnsubscribeResponse>(buf, frame, case);
+}
 
+fn check_notification_bodies(buf: &[u8], frame: &Frame<'_>, case: Case) {
     check_notification::<ShareSnapshotBegin>(buf, frame, case);
     check_notification::<ShareSnapshotPart>(buf, frame, case);
     check_notification::<ShareSnapshotEnd>(buf, frame, case);
@@ -691,7 +717,7 @@ fn sample_lock() -> FileLock {
     }
 }
 
-fn request_samples() -> Vec<Sample> {
+fn connection_request_samples() -> Vec<Sample> {
     vec![
         request_sample(
             "hello request",
@@ -749,6 +775,11 @@ fn request_samples() -> Vec<Sample> {
             },
             &[],
         ),
+    ]
+}
+
+fn node_request_samples() -> Vec<Sample> {
+    vec![
         request_sample(
             "lookup request",
             &LookupRequest {
@@ -789,6 +820,11 @@ fn request_samples() -> Vec<Sample> {
             &[],
         ),
         request_sample("readlink request", &ReadlinkRequest, &[]),
+    ]
+}
+
+fn directory_request_samples() -> Vec<Sample> {
+    vec![
         request_sample(
             "symlink request",
             &SymlinkRequest {
@@ -851,6 +887,11 @@ fn request_samples() -> Vec<Sample> {
             },
             b"hard",
         ),
+    ]
+}
+
+fn file_request_samples() -> Vec<Sample> {
+    vec![
         request_sample(
             "open request",
             &OpenRequest {
@@ -901,6 +942,11 @@ fn request_samples() -> Vec<Sample> {
             },
             &[],
         ),
+    ]
+}
+
+fn xattr_request_samples() -> Vec<Sample> {
+    vec![
         request_sample(
             "setxattr request",
             &SetxattrRequest {
@@ -934,6 +980,11 @@ fn request_samples() -> Vec<Sample> {
             },
             b"user.foo",
         ),
+    ]
+}
+
+fn handle_and_subscription_request_samples() -> Vec<Sample> {
+    vec![
         request_sample(
             "flush request",
             &FlushRequest {
@@ -997,17 +1048,7 @@ fn request_samples() -> Vec<Sample> {
     ]
 }
 
-fn response_samples() -> Vec<Sample> {
-    let mut name_buf = [0u8; 64];
-    let mut names = XattrNameWriter::new(&mut name_buf);
-    names
-        .push(&XattrNameHeader::new(8), b"user.foo")
-        .expect("the name buffer holds one name");
-    names
-        .push(&XattrNameHeader::new(10), b"user.other")
-        .expect("the name buffer holds two names");
-    let names = names.finish().to_vec();
-
+fn connection_response_samples() -> Vec<Sample> {
     vec![
         response_sample(
             "hello reply",
@@ -1058,6 +1099,11 @@ fn response_samples() -> Vec<Sample> {
             },
             &[],
         ),
+    ]
+}
+
+fn node_and_directory_response_samples() -> Vec<Sample> {
+    vec![
         response_sample(
             "lookup response",
             &LookupResponse {
@@ -1121,6 +1167,11 @@ fn response_samples() -> Vec<Sample> {
             },
             &[],
         ),
+    ]
+}
+
+fn file_response_samples() -> Vec<Sample> {
+    vec![
         response_sample(
             "open response",
             &OpenResponse {
@@ -1155,6 +1206,21 @@ fn response_samples() -> Vec<Sample> {
         ),
         response_sample("release response", &ReleaseResponse, &[]),
         response_sample("fsync response", &FsyncResponse, &[]),
+    ]
+}
+
+fn xattr_response_samples() -> Vec<Sample> {
+    let mut name_buf = [0u8; 64];
+    let mut names = XattrNameWriter::new(&mut name_buf);
+    names
+        .push(&XattrNameHeader::new(8), b"user.foo")
+        .expect("the name buffer holds one name");
+    names
+        .push(&XattrNameHeader::new(10), b"user.other")
+        .expect("the name buffer holds two names");
+    let names = names.finish().to_vec();
+
+    vec![
         response_sample("setxattr response", &SetxattrResponse, &[]),
         response_sample(
             "getxattr response",
@@ -1168,11 +1234,16 @@ fn response_samples() -> Vec<Sample> {
             "listxattr response",
             &ListxattrResponse {
                 size: U32::new(20),
-                list_len: U32::new(names.len() as u32),
+                list_len: U32::new(u32::try_from(names.len()).unwrap()),
             },
             &names,
         ),
         response_sample("removexattr response", &RemovexattrResponse, &[]),
+    ]
+}
+
+fn handle_and_subscription_response_samples() -> Vec<Sample> {
+    vec![
         response_sample("flush response", &FlushResponse, &[]),
         response_sample("readdirplus response", &ReaddirplusResponse, &[]),
         response_sample(
@@ -1207,6 +1278,11 @@ fn response_samples() -> Vec<Sample> {
             },
             &[],
         ),
+    ]
+}
+
+fn error_response_samples() -> Vec<Sample> {
+    vec![
         error_sample("lookup error response", Opcode::Lookup, -2),
         error_sample("read error response", Opcode::Read, -5),
     ]
@@ -1276,10 +1352,24 @@ fn notification_samples() -> Vec<Sample> {
 }
 
 fn valid_frames() -> Vec<Sample> {
-    let mut samples = request_samples();
-    samples.extend(response_samples());
-    samples.extend(notification_samples());
-    samples
+    [
+        connection_request_samples(),
+        node_request_samples(),
+        directory_request_samples(),
+        file_request_samples(),
+        xattr_request_samples(),
+        handle_and_subscription_request_samples(),
+        connection_response_samples(),
+        node_and_directory_response_samples(),
+        file_response_samples(),
+        xattr_response_samples(),
+        handle_and_subscription_response_samples(),
+        error_response_samples(),
+        notification_samples(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 #[test]

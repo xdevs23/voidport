@@ -98,6 +98,8 @@ const W: [u32; 10] = [
     0x9493_9291,
 ];
 
+const H: [u16; 2] = [0x0201, 0x1211];
+
 const WB: [[u8; 4]; 10] = [
     [0x01, 0x02, 0x03, 0x04],
     [0x11, 0x12, 0x13, 0x14],
@@ -169,7 +171,7 @@ fn golden_notification<T: NotificationBody + Debug + PartialEq>(
 
 fn golden_timespec(sec: usize, nsec: usize) -> Timespec {
     Timespec {
-        sec: I64::new(V[sec] as i64),
+        sec: I64::new(i64::try_from(V[sec]).unwrap()),
         nsec: U32::new(W[nsec]),
     }
 }
@@ -411,6 +413,10 @@ fn node_messages() {
         values::GETATTR,
         &bytes![golden_attr_bytes(), WB[0], [0, 0, 0, 0]],
     );
+}
+
+#[test]
+fn setattr_messages() {
     golden_message(
         &SetattrRequest {
             valid: U32::new(W[0]),
@@ -450,6 +456,10 @@ fn node_messages() {
         values::SETATTR,
         &golden_attr_bytes(),
     );
+}
+
+#[test]
+fn readlink_and_statfs_messages() {
     golden_message(&ReadlinkRequest, values::READLINK, &[]);
     golden_message(
         &ReadlinkResponse {
@@ -487,7 +497,7 @@ fn node_messages() {
 }
 
 #[test]
-fn directory_messages() {
+fn directory_creation_messages() {
     golden_message(
         &MkdirRequest {
             mode: U32::new(W[0]),
@@ -522,6 +532,10 @@ fn directory_messages() {
         values::MKNOD,
         &golden_entry_bytes(),
     );
+}
+
+#[test]
+fn directory_removal_messages() {
     golden_message(
         &UnlinkRequest {
             name_len: U32::new(W[0]),
@@ -550,6 +564,10 @@ fn directory_messages() {
         &bytes![VB[0], WB[0], WB[1], WB[2], [0, 0, 0, 0]],
     );
     golden_message(&RenameResponse, values::RENAME, &[]);
+}
+
+#[test]
+fn link_and_listing_messages() {
     golden_message(
         &LinkRequest {
             target_node_id: U64::new(V[0]),
@@ -595,7 +613,7 @@ fn directory_messages() {
 }
 
 #[test]
-fn file_messages() {
+fn file_open_messages() {
     golden_message(
         &OpenRequest {
             flags: U32::new(W[0]),
@@ -633,6 +651,10 @@ fn file_messages() {
         values::CREATE,
         &bytes![golden_entry_bytes(), VB[0], WB[0], [0, 0, 0, 0]],
     );
+}
+
+#[test]
+fn file_io_messages() {
     golden_message(
         &ReleaseRequest {
             handle: U64::new(V[0]),
@@ -693,7 +715,10 @@ fn file_messages() {
         &bytes![VB[0], WB[0], [0, 0, 0, 0]],
     );
     golden_message(&FsyncResponse, values::FSYNC, &[]);
+}
 
+#[test]
+fn lock_messages() {
     let lock = FileLock {
         start: U64::new(V[0]),
         end: U64::new(V[1]),
@@ -814,7 +839,7 @@ fn subscription_messages() {
 #[test]
 fn share_notification_messages() {
     golden(
-        &ShareEntryHeader::new(W[0] as u16, W[1] as u16, W[2]),
+        &ShareEntryHeader::new(H[0], H[1], W[2]),
         &bytes![[0x01, 0x02], [0x11, 0x12], WB[2]],
     );
     golden_notification(
@@ -835,8 +860,8 @@ fn share_notification_messages() {
     );
     golden_notification(
         &ShareAdded {
-            mode: U16::new(W[0] as u16),
-            kind: U16::new(W[1] as u16),
+            mode: U16::new(H[0]),
+            kind: U16::new(H[1]),
             path_len: U32::new(W[2]),
         },
         notifications::SHARE_ADDED,
@@ -844,8 +869,8 @@ fn share_notification_messages() {
     );
     golden_notification(
         &ShareChanged {
-            mode: U16::new(W[0] as u16),
-            kind: U16::new(W[1] as u16),
+            mode: U16::new(H[0]),
+            kind: U16::new(H[1]),
             path_len: U32::new(W[2]),
         },
         notifications::SHARE_CHANGED,
@@ -949,9 +974,10 @@ fn share_snapshot_part_is_pinned() {
         frame.follows(),
         voidport_proto::message::Follows::Pieces(Stream::ShareEntries)
     );
-    frame
-        .notification::<ShareSnapshotPart>()
-        .expect("a snapshot part");
+    assert!(
+        frame.notification::<ShareSnapshotPart>().is_ok(),
+        "a snapshot part"
+    );
     let (entries, closing) = pieces(&expected[frame.len()..], Stream::ShareEntries);
     assert_eq!(closing, Closing::done(false));
     let decoded: Vec<(u16, u16, Vec<u8>)> = entries
@@ -982,7 +1008,7 @@ fn share_snapshot_part_is_pinned() {
     let reencoded: Vec<Vec<u8>> = decoded
         .iter()
         .map(|(mode, kind, path)| {
-            let mut entry = ShareEntryHeader::new(*mode, *kind, path.len() as u32)
+            let mut entry = ShareEntryHeader::new(*mode, *kind, u32::try_from(path.len()).unwrap())
                 .as_bytes()
                 .to_vec();
             entry.extend_from_slice(path);
@@ -999,7 +1025,7 @@ fn share_delta_frames_round_trip() {
     let body = ShareAdded {
         mode: U16::new(SHARE_MODE_RO),
         kind: U16::new(SHARE_KIND_DIRECTORY),
-        path_len: U32::new(path.len() as u32),
+        path_len: U32::new(u32::try_from(path.len()).unwrap()),
     };
     let mut buffer = [0u8; 64];
     let mut writer = FrameWriter::notification(&mut buffer, &LIMITS, &body).expect("encodable");
@@ -1153,7 +1179,7 @@ fn a_joined_hello_reply_names_its_own_connection() {
         protocol_version: U32::new(PROTOCOL_VERSION),
         flags: U32::ZERO,
         connection_id: U64::new(7),
-        token_len: U32::new(token.len() as u32),
+        token_len: U32::new(u32::try_from(token.len()).unwrap()),
         reserved: U32::ZERO,
     };
     let mut buf = [0u8; 64];
@@ -1457,7 +1483,7 @@ fn readdirplus_reply_streams_one_entry_per_piece() {
         let mut stream = DirEntryWriter::new(&mut stream_buf);
         stream
             .push(
-                &DirEntryHeader::new(entry, *cookie, *kind, name.len() as u32),
+                &DirEntryHeader::new(entry, *cookie, *kind, u32::try_from(name.len()).unwrap()),
                 name,
             )
             .unwrap();
@@ -1537,7 +1563,7 @@ fn listxattr_frame_round_trips() {
 
     let body = ListxattrResponse {
         size: U32::new(size),
-        list_len: U32::new(list.len() as u32),
+        list_len: U32::new(u32::try_from(list.len()).unwrap()),
     };
     let mut buf = [0u8; 256];
     let mut writer = FrameWriter::response(&mut buf, &LIMITS, 3, &body).unwrap();
@@ -1567,8 +1593,8 @@ fn multi_region_payloads_round_trip() {
     let body = RenameRequest {
         new_parent_node_id: U64::new(9),
         flags: U32::ZERO,
-        old_name_len: U32::new(old_name.len() as u32),
-        new_name_len: U32::new(new_name.len() as u32),
+        old_name_len: U32::new(u32::try_from(old_name.len()).unwrap()),
+        new_name_len: U32::new(u32::try_from(new_name.len()).unwrap()),
         reserved: U32::ZERO,
     };
     let mut buf = [0u8; 128];
@@ -1586,7 +1612,7 @@ fn multi_region_payloads_round_trip() {
     let target = b"../elsewhere";
     let body = SymlinkRequest {
         name_len: U32::new(4),
-        target_len: U32::new(target.len() as u32),
+        target_len: U32::new(u32::try_from(target.len()).unwrap()),
     };
     let mut writer =
         FrameWriter::request(&mut buf, &LIMITS, 5, &RequestHead::new(2, 0, 0, 0), &body).unwrap();
@@ -1602,7 +1628,7 @@ fn multi_region_payloads_round_trip() {
     let body = SetxattrRequest {
         flags: U32::ZERO,
         name_len: U32::new(8),
-        value_len: U32::new(value.len() as u32),
+        value_len: U32::new(u32::try_from(value.len()).unwrap()),
         reserved: U32::ZERO,
     };
     let mut writer =
