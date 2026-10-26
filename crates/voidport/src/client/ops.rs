@@ -320,7 +320,7 @@ pub struct XattrNames {
 impl XattrNames {
     #[must_use]
     pub fn to_kernel_list(&self) -> Vec<u8> {
-        let mut list = Vec::with_capacity(self.size as usize);
+        let mut list = Vec::with_capacity(self.names.iter().map(|name| name.len() + 1).sum());
         for name in &self.names {
             list.extend_from_slice(name);
             list.push(0);
