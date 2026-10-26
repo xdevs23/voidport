@@ -576,7 +576,14 @@ impl<P: Replies> Connection<P> {
     async fn keep_reply(&self, request_id: u64, reply: &[u8]) {
         let mut kept = self.plane.memory().buffer(reply.len(), 1).await;
         kept.copy_from_slice(reply);
-        self.link.keep(request_id, Kept::Replied(Arc::new(kept)));
+        self.keep_built(request_id, kept);
+    }
+
+    fn keep_built(&self, request_id: u64, reply: Buffer) -> Arc<Buffer> {
+        let reply = Arc::new(reply);
+        self.link
+            .keep(request_id, Kept::Replied(Arc::clone(&reply)));
+        reply
     }
 
     /// A client asking about the request would otherwise be told it never
@@ -1907,9 +1914,12 @@ mod tests {
         assert_eq!(parse_subpath(b"/a/..").expect_err("escape"), Errno::INVAL);
     }
 
-    mod harness {
+    pub(super) mod harness {
         use super::super::*;
+        use std::os::fd::BorrowedFd;
         use std::path::PathBuf;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
 
         use voidport_proto::message::{Follows, ResponseBody};
         use voidport_proto::ops::file::{OpenRequest, OpenResponse};
@@ -1975,6 +1985,23 @@ mod tests {
                 (client, serving)
             }
 
+            /// Serves a connection whose successful writes to the socket are
+            /// counted, and returns the client end of it with the count.
+            pub fn serve_counted(&self) -> (std::os::unix::net::UnixStream, Arc<AtomicUsize>) {
+                let (near, far) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+                far.set_nonblocking(true).expect("nonblocking");
+                let writes = Arc::new(AtomicUsize::new(0));
+                drop(tokio::spawn(serve(
+                    CountedStream {
+                        stream: UnixStream::from_std(far).expect("a tokio socket"),
+                        writes: Arc::clone(&writes),
+                    },
+                    Arc::clone(&self.plane),
+                    Peer::new(Transport::Unix, "harness"),
+                )));
+                (near, writes)
+            }
+
             pub async fn connect(&self) -> (Client, tokio::task::JoinHandle<()>) {
                 let (client, server) = UnixStream::pair().expect("a socket pair");
                 let serving = tokio::spawn(serve(
@@ -1988,6 +2015,87 @@ mod tests {
                     token: Vec::new(),
                 };
                 (client, serving)
+            }
+        }
+
+        struct CountedStream {
+            stream: UnixStream,
+            writes: Arc<AtomicUsize>,
+        }
+
+        impl DataStream for CountedStream {
+            type Reader = unix::OwnedReadHalf;
+            type Writer = CountingWriter;
+
+            fn split(self) -> (Self::Reader, Self::Writer) {
+                let (reader, writer) = self.stream.into_split();
+                (
+                    reader,
+                    CountingWriter {
+                        writer,
+                        writes: self.writes,
+                    },
+                )
+            }
+        }
+
+        struct CountingWriter {
+            writer: unix::OwnedWriteHalf,
+            writes: Arc<AtomicUsize>,
+        }
+
+        impl CountingWriter {
+            /// A write is counted before it is made, so a peer that has read
+            /// the bytes of the write also sees the write counted.
+            fn count<T>(
+                &mut self,
+                write: impl FnOnce(Pin<&mut unix::OwnedWriteHalf>) -> Poll<io::Result<T>>,
+            ) -> Poll<io::Result<T>> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                let written = write(Pin::new(&mut self.writer));
+                if !matches!(written, Poll::Ready(Ok(_))) {
+                    self.writes.fetch_sub(1, Ordering::SeqCst);
+                }
+                written
+            }
+        }
+
+        impl AsyncWrite for CountingWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.count(|writer| writer.poll_write(cx, bytes))
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                parts: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.count(|writer| writer.poll_write_vectored(cx, parts))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                self.writer.is_write_vectored()
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.writer).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.writer).poll_shutdown(cx)
+            }
+        }
+
+        impl Socket for CountingWriter {
+            fn socket(&self) -> BorrowedFd<'_> {
+                self.writer.socket()
             }
         }
 

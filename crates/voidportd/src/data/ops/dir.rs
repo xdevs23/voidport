@@ -7,7 +7,8 @@ use voidport_proto::message::Request;
 use voidport_proto::ops::dir::{
     DirEntryHeader, DirEntryWriter, LinkRequest, LinkResponse, MkdirRequest, MkdirResponse,
     MknodRequest, MknodResponse, ReaddirplusRequest, RenameRequest, RenameResponse, RmdirRequest,
-    RmdirResponse, SymlinkRequest, SymlinkResponse, UnlinkRequest, UnlinkResponse, rename_flags,
+    RmdirResponse, SymlinkRequest, SymlinkResponse, UnlinkRequest, UnlinkResponse,
+    listing_reply_bound_for, rename_flags,
 };
 
 use super::node::entry_of;
@@ -307,6 +308,15 @@ impl Listing {
     #[must_use]
     pub fn remaining(&self) -> usize {
         self.listing.from_cookie(self.cookie).len()
+    }
+
+    #[must_use]
+    pub fn reply_bound(&self, size: u32) -> usize {
+        let entries = self.listing.from_cookie(self.cookie);
+        listing_reply_bound_for(
+            entries.iter().map(|entry| entry.name.as_bytes().len()),
+            size,
+        )
     }
 
     /// Each entry is an entry reply like any other: it counts a lookup, and the

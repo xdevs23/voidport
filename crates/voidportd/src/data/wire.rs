@@ -20,11 +20,12 @@ use std::io::{self, IoSlice};
 use rustix::io::{Errno, ReadWriteFlags};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use voidport_memory::Buffer;
+use voidport_proto::error::FramingError;
 use voidport_proto::frame::FrameWriter;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::ResponseBody;
 use voidport_proto::opcode::Opcode;
-use voidport_proto::piece::{self, Closing};
+use voidport_proto::piece::{self, Closing, PIECE_LEN_LEN};
 
 use super::pool::Thread;
 use crate::host::Io;
@@ -208,6 +209,49 @@ impl<W: AsyncWrite + Unpin + Send> Out for Plain<W> {
     }
 }
 
+/// How a reply of pieces ended, as its closing piece shows the client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ended {
+    Exhausted,
+    Cut,
+    Failed(Errno),
+}
+
+impl Ended {
+    fn closing(self) -> Closing {
+        match self {
+            Self::Exhausted => Closing::done(true),
+            Self::Cut => Closing::done(false),
+            Self::Failed(errno) => Closing {
+                status: -errno.raw_os_error(),
+                exhausted: false,
+            },
+        }
+    }
+}
+
+/// Returns the length of the head.
+fn write_head<M: ResponseBody + Default>(
+    into: &mut [u8],
+    request_id: u64,
+) -> Result<usize, FramingError> {
+    Ok(
+        FrameWriter::response(into, &LIMITS, request_id, &M::default())?
+            .finish()?
+            .len(),
+    )
+}
+
+/// A reply that fails before its first piece is the error reply alone.
+fn write_refusal(
+    into: &mut [u8],
+    request_id: u64,
+    opcode: Opcode,
+    errno: Errno,
+) -> Result<&[u8], FramingError> {
+    FrameWriter::error_response(into, request_id, opcode, -errno.raw_os_error())
+}
+
 #[derive(Debug)]
 pub struct ReplySink<'o, O> {
     out: &'o mut O,
@@ -221,11 +265,9 @@ impl<'o, O: Out> ReplySink<'o, O> {
     pub fn new<M: ResponseBody + Default>(
         out: &'o mut O,
         request_id: u64,
-    ) -> Result<Self, voidport_proto::error::FramingError> {
+    ) -> Result<Self, FramingError> {
         let mut head = vec![0u8; FrameWriter::response_len::<M>(0)];
-        let len = FrameWriter::response(&mut head, &LIMITS, request_id, &M::default())?
-            .finish()?
-            .len();
+        let len = write_head::<M>(&mut head, request_id)?;
         head.truncate(len);
         Ok(Self {
             out,
@@ -260,28 +302,19 @@ impl<'o, O: Out> ReplySink<'o, O> {
         self.out.put(&length).await
     }
 
-    pub async fn close(&mut self, status: Result<(), Errno>, exhausted: bool) -> io::Result<()> {
-        match status {
-            Err(errno) if !self.started => {
+    pub async fn close(&mut self, ended: Ended) -> io::Result<()> {
+        match ended {
+            Ended::Failed(errno) if !self.started => {
                 let mut bytes = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
-                let reply = FrameWriter::error_response(
-                    &mut bytes,
-                    self.request_id,
-                    self.opcode,
-                    -errno.raw_os_error(),
-                )
-                .map_err(|error| io::Error::other(error.to_string()))?;
+                let reply = write_refusal(&mut bytes, self.request_id, self.opcode, errno)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
                 self.out.put(reply).await?;
                 self.started = true;
                 Ok(())
             }
-            status => {
+            ended => {
                 self.start().await?;
-                let closing = Closing {
-                    status: status.err().map_or(0, |errno| -errno.raw_os_error()),
-                    exhausted,
-                };
-                self.out.put(&closing.encode()).await
+                self.out.put(&ended.closing().encode()).await
             }
         }
     }
@@ -289,10 +322,124 @@ impl<'o, O: Out> ReplySink<'o, O> {
     pub async fn finish(&mut self, ending: Ending) -> io::Result<()> {
         match ending {
             Ending::Failed(End::Socket(error)) => Err(error),
-            Ending::Failed(End::File(errno)) => self.close(Err(errno), false).await,
-            Ending::Exhausted => self.close(Ok(()), true).await,
-            Ending::Delivered | Ending::Stopped | Ending::Short => self.close(Ok(()), false).await,
+            Ending::Failed(End::File(errno)) => self.close(Ended::Failed(errno)).await,
+            Ending::Exhausted => self.close(Ended::Exhausted).await,
+            Ending::Delivered | Ending::Stopped | Ending::Short => self.close(Ended::Cut).await,
         }
+    }
+}
+
+/// The reply has no room for what is put into it, or one of its parts cannot
+/// be encoded.
+#[derive(Debug, thiserror::Error)]
+pub enum Unbuilt {
+    #[error("the head of the reply cannot be written")]
+    Head(#[source] FramingError),
+    #[error("the length word of a piece cannot be written")]
+    Length(#[source] FramingError),
+    #[error("the error reply cannot be written")]
+    Refusal(#[source] FramingError),
+    #[error("the reply needs {needed} bytes and its buffer has {found}")]
+    NoRoom { needed: usize, found: usize },
+}
+
+/// A reply of pieces built whole in one buffer, each piece encoded in place
+/// behind its length word.
+#[derive(Debug)]
+pub struct ReplyBuffer {
+    buffer: Buffer,
+    len: usize,
+    head: usize,
+    request_id: u64,
+    opcode: Opcode,
+}
+
+impl ReplyBuffer {
+    pub fn start<M: ResponseBody + Default>(
+        mut buffer: Buffer,
+        request_id: u64,
+    ) -> Result<Self, Unbuilt> {
+        let head = write_head::<M>(&mut buffer, request_id).map_err(Unbuilt::Head)?;
+        Ok(Self {
+            buffer,
+            len: head,
+            head,
+            request_id,
+            opcode: M::OPCODE,
+        })
+    }
+
+    #[must_use]
+    pub fn has_pieces(&self) -> bool {
+        self.len > self.head
+    }
+
+    pub fn next_piece(&mut self) -> Result<NextPiece<'_>, Unbuilt> {
+        let start = self.len + PIECE_LEN_LEN;
+        if start > self.buffer.len() {
+            return Err(Unbuilt::NoRoom {
+                needed: start,
+                found: self.buffer.len(),
+            });
+        }
+        Ok(NextPiece { reply: self, start })
+    }
+
+    pub fn close(self, ended: Ended) -> Result<Buffer, Unbuilt> {
+        let has_pieces = self.has_pieces();
+        let Self {
+            mut buffer,
+            len,
+            request_id,
+            opcode,
+            ..
+        } = self;
+        let len = match ended {
+            Ended::Failed(errno) if !has_pieces => {
+                write_refusal(&mut buffer, request_id, opcode, errno)
+                    .map_err(Unbuilt::Refusal)?
+                    .len()
+            }
+            ended => {
+                let closing = ended.closing().encode();
+                let end = len + closing.len();
+                let found = buffer.len();
+                buffer
+                    .get_mut(len..end)
+                    .ok_or(Unbuilt::NoRoom { needed: end, found })?
+                    .copy_from_slice(&closing);
+                end
+            }
+        };
+        buffer.truncate(len);
+        Ok(buffer)
+    }
+}
+
+/// The piece is part of the reply only once it is committed.
+#[derive(Debug)]
+pub struct NextPiece<'r> {
+    reply: &'r mut ReplyBuffer,
+    start: usize,
+}
+
+impl NextPiece<'_> {
+    pub fn room(&mut self) -> &mut [u8] {
+        &mut self.reply.buffer[self.start..]
+    }
+
+    pub fn commit(self, len: usize) -> Result<(), Unbuilt> {
+        let end = self.start + len;
+        if end > self.reply.buffer.len() {
+            return Err(Unbuilt::NoRoom {
+                needed: end,
+                found: self.reply.buffer.len(),
+            });
+        }
+        let length = piece::length(len).map_err(Unbuilt::Length)?;
+        self.reply.buffer[self.reply.len..self.start].copy_from_slice(&length);
+        self.reply.len = end;
+        Ok(())
     }
 }
 

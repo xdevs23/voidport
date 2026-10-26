@@ -242,6 +242,26 @@ pub const fn listing_reply_bound(size: u32) -> usize {
         + crate::piece::stream_len(size / core::mem::size_of::<DirEntryHeader>(), size)
 }
 
+/// The longest reply to a request for `size` bytes that entries with names of
+/// `name_lens` bytes, in listing order, can make. Once the entries passed are
+/// longer than `size`, `size` alone bounds the reply: an entry gone by the
+/// time the reply is built leaves room for one after it.
+#[must_use]
+pub fn listing_reply_bound_for(name_lens: impl IntoIterator<Item = usize>, size: u32) -> usize {
+    let size = size as usize;
+    let header = core::mem::size_of::<DirEntryHeader>();
+    let (pieces, bytes) = name_lens
+        .into_iter()
+        .try_fold((0, 0), |(pieces, bytes), name_len| {
+            (bytes <= size).then_some((pieces + 1, bytes + header + name_len))
+        })
+        .map_or((size / header, size), |(pieces, bytes)| {
+            (pieces.min(size / header), bytes.min(size))
+        });
+    crate::frame::FrameWriter::response_len::<ReaddirplusResponse>(0)
+        + crate::piece::stream_len(pieces, bytes)
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u32)]
 pub enum EntryType {
@@ -344,6 +364,32 @@ mod tests {
             }
         }
         assert!(EntryType::try_from(u32::MAX).is_err());
+    }
+
+    #[test]
+    fn a_listing_reply_is_bounded_by_its_entries_and_by_the_size_asked_for() {
+        let header = core::mem::size_of::<DirEntryHeader>();
+        let head = crate::frame::FrameWriter::response_len::<ReaddirplusResponse>(0);
+        let size = 4 * header as u32;
+        assert_eq!(
+            listing_reply_bound_for([], size),
+            head + crate::piece::stream_len(0, 0)
+        );
+        assert_eq!(
+            listing_reply_bound_for([3, 5], size),
+            head + crate::piece::stream_len(2, 2 * header + 8),
+            "the entries are shorter than the size"
+        );
+        assert_eq!(
+            listing_reply_bound_for([1, 1, 1, header], size),
+            head + crate::piece::stream_len(4, size as usize),
+            "the last entry passes the size"
+        );
+        assert_eq!(
+            listing_reply_bound_for(core::iter::repeat_n(header, 9), size),
+            listing_reply_bound(size),
+            "entries past the size"
+        );
     }
 
     #[test]
