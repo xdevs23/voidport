@@ -376,12 +376,9 @@ fn walk(site: &Site<'_>, state: &mut State) -> io::Result<()> {
 }
 
 fn list(site: &Site<'_>) -> io::Result<()> {
-    let mut entries = 0;
     for entry in fs::read_dir(site.mount().join(names::CROWDED))? {
         drop(entry?);
-        entries += 1;
     }
-    debug_assert!(entries >= 0);
     Ok(())
 }
 
@@ -684,7 +681,11 @@ fn remount(site: &Site<'_>) -> io::Result<()> {
         TeardownError::Unmount(kernel) => kernel,
         ended => io::Error::other(ended),
     })?;
-    debug_assert!(listed > 0 || read.is_err());
+    if listed == 0 && read.is_ok() {
+        return Err(io::Error::other(
+            "the remounted root listed nothing but its lock file read",
+        ));
+    }
     Ok(())
 }
 
