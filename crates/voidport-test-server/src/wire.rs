@@ -397,8 +397,12 @@ impl WireClient {
             .expect("the send buffer size of the socket")
     }
 
+    /// # Panics
+    ///
+    /// Panics where the socket cannot shut its write side down.
     pub fn shutdown_write(&self) {
-        let _shutdown = rustix::net::shutdown(self.stream.as_fd(), rustix::net::Shutdown::Write);
+        rustix::net::shutdown(self.stream.as_fd(), rustix::net::Shutdown::Write)
+            .expect("the write side of the connection shuts down");
     }
 
     /// Closes the connection and waits until `server` has dropped its session from
