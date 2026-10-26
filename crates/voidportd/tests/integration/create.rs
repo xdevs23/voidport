@@ -30,9 +30,8 @@ fn swap_once_created(created: &Path, other: &Path, done: &AtomicBool) {
     loop {
         let finished = done.load(Ordering::Acquire);
         match renameat_with(CWD, created, CWD, other, RenameFlags::EXCHANGE) {
-            Ok(()) => return,
             Err(Errno::NOENT) if !finished => {}
-            Err(Errno::NOENT) => return,
+            Ok(()) | Err(Errno::NOENT) => return,
             Err(error) => panic!("the exchange failed: {error}"),
         }
     }
@@ -108,15 +107,15 @@ fn assert_nothing_applied_to_an_entry_swapped_in(
 
     for round in 0..32 {
         let name = format!("made-{round}");
-        let made = fixture.tree(&name);
+        let created = fixture.tree(&name);
         let other = fixture.tree(&format!("other-{round}"));
         make_other(&other);
         std::os::unix::fs::lchown(&other, Some(OTHER), Some(OTHER)).expect("root may chown");
         let given = fs::symlink_metadata(&other).expect("the other entry exists");
 
-        while_swapped(&made, &other, || make(&mut client, &name)).expect("the make succeeds");
+        while_swapped(&created, &other, || make(&mut client, &name)).expect("the make succeeds");
 
-        let swapped_in = fs::symlink_metadata(&made).expect("an entry is at the name");
+        let swapped_in = fs::symlink_metadata(&created).expect("an entry is at the name");
         assert_eq!(
             (
                 swapped_in.ino(),

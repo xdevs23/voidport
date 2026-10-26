@@ -3,6 +3,7 @@
 use voidport_test_server as support;
 
 use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use rustix::fs::OFlags;
@@ -223,7 +224,6 @@ fn an_ext4_recreate_never_serves_the_impostor() {
     create_directory(&image.root().join("victim-dir"));
     let host_after = fs::metadata(image.root().join("victim")).expect("stattable");
 
-    use std::os::unix::fs::MetadataExt as _;
     assert_eq!(
         (host_before.dev(), host_before.ino()),
         (host_after.dev(), host_after.ino()),

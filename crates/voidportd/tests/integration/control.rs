@@ -47,11 +47,9 @@ fn name(raw: &str) -> NamespaceName {
 /// stops reading blocks the server mid-write.
 fn state_with_many_rules(count: usize) -> String {
     let mut state = String::from(STATE);
-    for index in 0..count {
-        state.push_str(&format!(
-            "\n[[namespaces.rules]]\npath = \"/project/file-{index:05}\"\nmode = \"ro\"\n"
-        ));
-    }
+    state.extend((0..count).map(|index| {
+        format!("\n[[namespaces.rules]]\npath = \"/project/file-{index:05}\"\nmode = \"ro\"\n")
+    }));
     state
 }
 

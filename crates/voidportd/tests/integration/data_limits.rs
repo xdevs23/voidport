@@ -3,6 +3,7 @@
 use voidport_test_server as support;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use rustix::fs::OFlags;
@@ -60,7 +61,6 @@ fn tcp_and_unix_serve_sessions() {
         .expect("the mount resolves");
     assert!(over_unix.lookup(ROOT, "data.bin").is_ok());
 
-    use std::os::unix::fs::PermissionsExt;
     let path = fixture.server.data_unix().to_path_buf();
     let mode = fs::metadata(&path).expect("stattable").permissions().mode();
     assert_eq!(mode & 0o777, 0o600);

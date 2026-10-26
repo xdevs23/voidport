@@ -559,8 +559,9 @@ fn an_unsubscribed_session_receives_nothing_extra() {
 
 #[test]
 fn registration_linearizes_against_publication() {
-    let fixture = Fixture::start("subscribe-linearization");
     const ROUNDS: usize = 24;
+
+    let fixture = Fixture::start("subscribe-linearization");
 
     for round in 0..ROUNDS {
         let path = format!("/tree/churn{round}");

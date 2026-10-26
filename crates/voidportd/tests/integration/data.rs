@@ -188,7 +188,7 @@ fn a_synthesized_directory_carries_the_server_start_time() {
 
 /// The refusal arrives although the declared bytes never do, which shows each
 /// check runs on the declared length, before the part is read.
-fn refused_hello(namespace_len: u32, subpath_len: u32, auth_len: u32) -> Option<i32> {
+fn refused_hello(namespace_len: u32, subpath_len: u32, auth_len: u32) -> i32 {
     let fixture = Fixture::start("hello-checks");
     let mut client = fixture.server.dial();
     let body = voidport_proto::ops::handshake::HelloRequest {
@@ -217,25 +217,25 @@ fn refused_hello(namespace_len: u32, subpath_len: u32, auth_len: u32) -> Option<
         client.receive().is_none(),
         "a refused handshake ends the connection"
     );
-    Some(status)
+    status
 }
 
 #[test]
 fn a_subpath_above_the_path_bound_is_refused_before_it_is_read() {
     assert_eq!(
         refused_hello(5, LIMITS.path_max, 0),
-        Some(-(rustix::io::Errno::NAMETOOLONG.raw_os_error()))
+        -(rustix::io::Errno::NAMETOOLONG.raw_os_error())
     );
 }
 
 #[test]
 fn a_namespace_longer_than_any_registered_is_refused_before_it_is_read() {
-    assert_eq!(refused_hello(1 << 20, 0, 0), Some(status::NOENT));
+    assert_eq!(refused_hello(1 << 20, 0, 0), status::NOENT);
 }
 
 #[test]
 fn an_authentication_blob_is_refused_before_it_is_read() {
-    assert_eq!(refused_hello(5, 0, 1 << 20), Some(status::INVAL));
+    assert_eq!(refused_hello(5, 0, 1 << 20), status::INVAL);
 }
 
 #[test]
@@ -1491,6 +1491,62 @@ fn user_xattrs_round_trip_and_the_default_write_denials_hold() {
     );
 }
 
+fn assert_acl_write_is_refused(
+    client: &mut support::wire::WireClient,
+    file: support::wire::Entry,
+    host: &std::path::Path,
+) {
+    let before = fs::metadata(host).expect("stat").mode();
+    assert_eq!(
+        client
+            .setxattr(
+                file.node_id,
+                "system.posix_acl_access",
+                // A valid minimal ACL granting the owner rwx rewrites the mode
+                // when it is set.
+                &acl_blob(),
+            )
+            .expect_err("the guard is unconditional"),
+        status::PERM
+    );
+    assert_eq!(
+        fs::metadata(host).expect("stat").mode(),
+        before,
+        "a refused ACL write may not change the permission bits"
+    );
+}
+
+/// The `security.*` allow lets the attempt reach the host, so the result comes
+/// from the host. The server runs in this process, so the same call made
+/// directly has identical credentials.
+fn assert_allowed_write_carries_the_host_answer(
+    client: &mut support::wire::WireClient,
+    file: support::wire::Entry,
+    host: &std::path::Path,
+) {
+    let directly = rustix::fs::setxattr(
+        host,
+        "security.voidport",
+        b"label",
+        rustix::fs::XattrFlags::empty(),
+    );
+    if directly.is_ok() {
+        rustix::fs::removexattr(host, "security.voidport").expect("removable");
+    }
+    let through = client.setxattr(file.node_id, "security.voidport", b"label");
+    assert_eq!(
+        through.err(),
+        directly.err().map(|errno| -errno.raw_os_error()),
+        "an allowed write carries the host's own answer, whatever this posture is"
+    );
+    if through.is_ok() {
+        let (_, value) = client
+            .getxattr(file.node_id, "security.voidport", 64)
+            .expect("and it reads back");
+        assert_eq!(value, b"label");
+    }
+}
+
 #[test]
 fn xattr_rules_govern_reads_and_writes_by_specificity() {
     let fixture = Fixture::start("xattr-rules");
@@ -1569,49 +1625,8 @@ fn xattr_rules_govern_reads_and_writes_by_specificity() {
         );
     }
 
-    let before = fs::metadata(&host).expect("stat").mode();
-    assert_eq!(
-        client
-            .setxattr(
-                file.node_id,
-                "system.posix_acl_access",
-                // A valid minimal ACL granting the owner rwx rewrites the mode
-                // when it is set.
-                &acl_blob(),
-            )
-            .expect_err("the guard is unconditional"),
-        status::PERM
-    );
-    assert_eq!(
-        fs::metadata(&host).expect("stat").mode(),
-        before,
-        "a refused ACL write may not change the permission bits"
-    );
-
-    // The `security.*` allow lets the attempt reach the host, so the result
-    // comes from the host. The server runs in this process, so the same call
-    // made directly has identical credentials.
-    let directly = rustix::fs::setxattr(
-        &host,
-        "security.voidport",
-        b"label",
-        rustix::fs::XattrFlags::empty(),
-    );
-    if directly.is_ok() {
-        rustix::fs::removexattr(&host, "security.voidport").expect("removable");
-    }
-    let through = client.setxattr(file.node_id, "security.voidport", b"label");
-    assert_eq!(
-        through.err(),
-        directly.err().map(|errno| -errno.raw_os_error()),
-        "an allowed write carries the host's own answer, whatever this posture is"
-    );
-    if through.is_ok() {
-        let (_, value) = client
-            .getxattr(file.node_id, "security.voidport", 64)
-            .expect("and it reads back");
-        assert_eq!(value, b"label");
-    }
+    assert_acl_write_is_refused(&mut client, file, &host);
+    assert_allowed_write_carries_the_host_answer(&mut client, file, &host);
 
     let mut readonly = fixture.server.mount("attrs", "/readonly");
     let same = readonly.lookup(ROOT, "data.bin").expect("resolves");

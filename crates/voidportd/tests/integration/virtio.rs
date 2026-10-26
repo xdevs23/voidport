@@ -25,7 +25,7 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 
 struct Server {
     directory: TempDir,
-    server: RunningServer,
+    running: RunningServer,
     socket: PathBuf,
 }
 
@@ -35,10 +35,10 @@ impl Server {
         let tree = directory.directory("tree");
         let socket = directory.join("vhost-user.sock");
         let state = directory.write("state.toml", &state_with_vhost_user(&socket, &tree));
-        let server = RunningServer::start(&daemon_config(&state)).expect("the server starts");
+        let running = RunningServer::start(&daemon_config(&state)).expect("the server starts");
         Self {
             directory,
-            server,
+            running,
             socket,
         }
     }
@@ -55,7 +55,7 @@ impl Server {
     }
 
     fn sessions(&self) -> Vec<SessionSummary> {
-        self.server.service().sessions().list()
+        self.running.service().sessions().list()
     }
 
     fn host_file(&self, name: &str) -> PathBuf {
@@ -65,7 +65,7 @@ impl Server {
 
 impl Wait for Server {
     fn until(&self, condition: &mut dyn FnMut() -> bool) {
-        self.server.until(condition);
+        self.running.until(condition);
     }
 }
 
@@ -110,7 +110,9 @@ fn session_moves_file_data_in_guest_memory(label: &str, features: u64) {
     let sessions = server.sessions();
     assert_eq!(sessions.len(), 1, "{sessions:?}");
     assert_eq!(sessions[0].transport, "vhost-user");
-    server.server.until(|| device.queues[0].call.read().is_ok());
+    server
+        .running
+        .until(|| device.queues[0].call.read().is_ok());
 
     let read = ReadRequest {
         handle: U64::new(handle),
@@ -197,7 +199,7 @@ fn a_chain_that_does_not_belong_to_an_open_session_gets_nothing_written() {
     trailing.push(0);
     let reply = device.exchange(&server, 0, 1, &trailing, &[], &[REPLY_LEN]);
     assert!(reply.is_empty(), "a frame with a byte after it");
-    server.server.until(|| server.sessions().is_empty());
+    server.running.until(|| server.sessions().is_empty());
 }
 
 #[test]
@@ -241,7 +243,7 @@ fn a_frontend_that_goes_away_ends_the_sessions_of_its_device() {
     assert_eq!(server.sessions().len(), 1);
 
     device.disconnect();
-    server.server.until(|| server.sessions().is_empty());
+    server.running.until(|| server.sessions().is_empty());
 }
 
 #[test]
@@ -278,7 +280,7 @@ fn the_device_signals_the_driver_at_the_position_it_asked_for() {
     let sent = device.send_frame(0, 3, &hello(3), &[], &[REPLY_LEN]);
     assert_eq!(device.finished(&server, 0).0, sent.head);
     let call = &device.queues[0].call;
-    server.server.until(|| {
+    server.running.until(|| {
         call.read()
             .map(|signals| assert_eq!(signals, 1, "only the third chain signals"))
             .is_ok()

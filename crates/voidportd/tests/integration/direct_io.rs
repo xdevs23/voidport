@@ -9,6 +9,7 @@
 
 use voidport_test_server as support;
 
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::Path;
@@ -45,7 +46,8 @@ addr = "127.0.0.1:0"
         for file in ["data.bin", "other.bin"] {
             fs::write(graft.join(file), CONTENTS).expect("writable");
         }
-        state.push_str(&format!(
+        write!(
+            state,
             r#"
 [[namespaces]]
 name = "{namespace}"
@@ -57,7 +59,8 @@ mode = "rw"
 target = "{graft}"
 "#,
             graft = graft.display()
-        ));
+        )
+        .expect("a string takes text");
     }
     let state_file = directory.write("state.toml", &state);
     let config = daemon_config(&state_file);
@@ -341,22 +344,22 @@ fn an_unaligned_request_answers_what_the_backing_filesystem_answers_locally() {
     match locally {
         Err(refused) => {
             eprintln!("the backing filesystem refuses the misaligned offset");
-            let locally = refused.raw_os_error().expect("an errno");
+            let errno = refused.raw_os_error().expect("an errno");
             assert_eq!(
                 guest
                     .read(handle, 1, BLOCK as u32)
                     .expect_err("the same unaligned request"),
-                -locally
+                -errno
             );
         }
-        Ok(served) => {
+        Ok(bytes_read) => {
             eprintln!("the backing filesystem repairs the misaligned offset");
             assert_eq!(
                 guest
                     .read(handle, 1, BLOCK as u32)
                     .expect("the same request served")
                     .as_slice(),
-                &window[..served]
+                &window[..bytes_read]
             );
         }
     }
