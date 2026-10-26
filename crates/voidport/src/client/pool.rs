@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::ops::Deref;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -416,7 +416,7 @@ impl Pool {
     /// The subscribed connection is closed too, which ends the session on the
     /// server as well.
     fn end(&self, reason: Death) {
-        self.close(reason.clone());
+        self.close(&reason);
         if let Some(client) = self.client.upgrade() {
             client.session_lost(self.generation, reason);
         }
@@ -440,7 +440,7 @@ impl Pool {
     /// of the core let go, without reporting anything to the mount. A late
     /// answer has nothing to give back to a session that ended, so the tasks
     /// receiving them are aborted.
-    pub(crate) fn close(&self, death: Death) {
+    pub(crate) fn close(&self, death: &Death) {
         self.unattended().abort_all();
         self.lock().end();
         self.changed.notify_waiters();
@@ -527,13 +527,11 @@ impl Pool {
     fn unattended(&self) -> MutexGuard<'_, JoinSet<()>> {
         self.unattended
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn lock(&self) -> MutexGuard<'_, Core> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

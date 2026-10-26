@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use voidport_session::ahead::{Positioned, Read, Reads};
 
@@ -168,7 +168,7 @@ impl EndsStreams for Client {
 }
 
 fn locked<T>(shard: &Mutex<T>) -> MutexGuard<'_, T> {
-    shard.lock().unwrap_or_else(|poison| poison.into_inner())
+    shard.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Ends the streams that a change reaches when it is made, and again once it

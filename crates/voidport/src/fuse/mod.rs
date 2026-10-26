@@ -302,7 +302,7 @@ impl voidport_fuse::Filesystem for VoidportFs {
             Operation::Setlk(setlk, reply) => self.setlk(request, setlk, reply),
             Operation::Poll(poll, reply) => poll_ready(&poll, reply),
             Operation::Ioctl(ioctl, reply) => refuse_ioctl(&ioctl, reply),
-            Operation::Interrupt(interrupt, reply) => self.interrupt(&interrupt, reply),
+            Operation::Interrupt(interrupt, reply) => self.interrupt(interrupt, reply),
         }
     }
 }
@@ -350,7 +350,7 @@ impl VoidportFs {
     /// another dispatch loop is still handing it over, is answered `EAGAIN` at
     /// once. Once the request has its reply, the kernel stops sending
     /// interrupts for it.
-    fn interrupt(&self, interrupt: &voidport_fuse::Interrupt, reply: ReplyInterrupt) {
+    fn interrupt(&self, interrupt: voidport_fuse::Interrupt, reply: ReplyInterrupt) {
         let target = interrupt.target;
         match self.inflight.interrupt(target, signal_ends_the_call) {
             Delivery::Unregistered => reply.retry(),

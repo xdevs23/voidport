@@ -1492,14 +1492,11 @@ impl Client {
             .compose(Opcode::Unsubscribe, OpenFlags::NONE, caller, 0, &body, &[])
             .map_err(|_| Errno::IO)?;
         let (Nothing, outcome) = connection.call(ticket, &frame, &[], Nothing).await;
-        let answered = match outcome {
-            Ok(answer) => {
-                interpret::<UnsubscribeResponse, ()>(&connection, &answer.frame, |_, _| Ok(()))
-            }
-            Err(_) => {
-                pool.lost(&connection);
-                Ok(())
-            }
+        let answered = if let Ok(answer) = outcome {
+            interpret::<UnsubscribeResponse, ()>(&connection, &answer.frame, |_, _| Ok(()))
+        } else {
+            pool.lost(&connection);
+            Ok(())
         };
         pool.unsubscribed(&connection);
         answered

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustix::process::Pid;
@@ -45,7 +45,7 @@ impl InFlight {
             owed = self
                 .settled
                 .wait_timeout(owed, remaining)
-                .unwrap_or_else(|poison| poison.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
     }
@@ -116,9 +116,7 @@ impl InFlight {
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<u64, OwedCallback>> {
-        self.owed
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.owed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

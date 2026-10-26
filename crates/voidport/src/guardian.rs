@@ -52,7 +52,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, retry_on_intr};
@@ -735,9 +735,7 @@ impl Feed {
     }
 
     fn queue(&self) -> MutexGuard<'_, Option<Queue>> {
-        self.queue
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -793,13 +791,13 @@ impl Writer {
 /// dropped the pages, and then closes the last descriptor of the connection,
 /// which ends the connection and leaves the mountpoint a dead endpoint. The
 /// guardian of a mount with auto-unmount then unmounts the mountpoint through
+/// the `fusermount3` helper that mounted, and its exit closes the copy of the
+/// socket of the helper.
 ///
 /// # Errors
 ///
 /// A [`GuardianError`] for a hand-over that cannot be read, a connection or
 /// lifeline that fails, or a mountpoint that cannot be released.
-/// the `fusermount3` helper that mounted, and its exit closes the copy of the
-/// socket of the helper.
 pub fn serve() -> Result<(), GuardianError> {
     let socket = io::stdin()
         .as_fd()
@@ -819,8 +817,9 @@ fn serve_over(socket: &OwnedFd) -> Result<(), GuardianError> {
     // The copy of the socket of the helper in `auto_unmount` is closed when this
     // returns, after the descriptor of the connection and the release.
     let device = Connection::new(device, negotiated).map_err(GuardianError::Connection)?;
-    let outcome = serve_connection(socket, device, lifeline, threads)?;
-    if let (Outcome::ClientDied(_), Some(auto_unmount)) = (outcome, &auto_unmount) {
+    let outcome = serve_connection(socket, &device, lifeline, threads);
+    drop(device);
+    if let (Outcome::ClientDied(_), Some(auto_unmount)) = (outcome?, &auto_unmount) {
         release::release(auto_unmount)?;
     }
     Ok(())
@@ -828,7 +827,7 @@ fn serve_over(socket: &OwnedFd) -> Result<(), GuardianError> {
 
 fn serve_connection(
     socket: &OwnedFd,
-    device: Connection,
+    device: &Connection,
     lifeline: OwnedFd,
     threads: Vec<OwnedFd>,
 ) -> Result<Outcome, GuardianError> {
@@ -852,7 +851,7 @@ fn serve_connection(
             // The unmount of a mount that ends cleanly ends the connection before
             // its dispatch threads end, and the kernel ended every request of the
             // connection then, so nothing is left to answer.
-            if ended(&device)? {
+            if ended(device)? {
                 return Ok(());
             }
             // The requests the client had read and not answered come again, to

@@ -6,11 +6,11 @@
 //! reply, so a drop of its attributes before that finds no inode.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use voidport_proto::ops::recall::Grants;
 
-use crate::fuse::invalidate::{DropError, Notifications, until_dropped};
+use crate::fuse::invalidate::{DropError, Invalidate, Notifications, until_dropped};
 
 /// Whether the kernel caches what a reply shows until the server recalls it,
 /// or asks the server again at its next use.
@@ -138,15 +138,11 @@ impl KeptGrants {
         if !self.notifications.expires_names() {
             return Ok(());
         }
-        self.notifications
-            .notify(|kernel| kernel.expire_names())
-            .await
+        self.notifications.notify(Invalidate::expire_names).await
     }
 
     fn locked(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

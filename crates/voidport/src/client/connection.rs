@@ -15,7 +15,7 @@
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::os::fd::OwnedFd;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Notify, oneshot};
@@ -509,7 +509,7 @@ pub struct Established {
     pub reader: Replies,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Unsent {
     Claim(ClaimError),
     Encode(FramingError),
@@ -647,17 +647,12 @@ impl Connection {
     pub fn wrote_forget(&self, forgotten: Forgotten) {
         self.forgets
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .push(forgotten);
     }
 
     pub fn take_forgets(&self) -> Vec<Forgotten> {
-        std::mem::take(
-            &mut *self
-                .forgets
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()),
-        )
+        std::mem::take(&mut *self.forgets.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The server read every forget written before the request of this reply,
@@ -665,15 +660,12 @@ impl Connection {
     fn delivered(&self) {
         self.forgets
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clear();
     }
 
     pub(crate) fn withdraw_forget(&self, request_id: u64) -> bool {
-        let mut forgets = self
-            .forgets
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut forgets = self.forgets.lock().unwrap_or_else(PoisonError::into_inner);
         let before = forgets.len();
         forgets.retain(|forgotten| forgotten.request_id != request_id);
         forgets.len() != before
@@ -893,21 +885,19 @@ impl Connection {
         *self
             .notifications
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(sink);
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
     }
 
     fn notification_sink(&self) -> Option<tokio::sync::mpsc::UnboundedSender<Notice>> {
         self.notifications
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .filter(|sink| !sink.is_closed())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

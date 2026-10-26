@@ -6,7 +6,7 @@
 //! piece that goes on past a buffer goes on into the next one.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{Notify, oneshot};
 use voidport_proto::piece::Closing;
@@ -125,9 +125,7 @@ impl Taken {
 
 impl Tap {
     fn lock(&self) -> MutexGuard<'_, TapState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn ending(&self) -> bool {

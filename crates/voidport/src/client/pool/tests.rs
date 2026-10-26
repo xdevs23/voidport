@@ -534,7 +534,7 @@ async fn a_request_that_finds_its_session_ended_waits_for_the_mount() {
     let (client, _accepted) = tokio::join!(Client::mount(&endpoint, "", b""), serving);
     let client = client.expect("the mount");
 
-    client.current().expect("the session").close(Death::Closed);
+    client.current().expect("the session").close(&Death::Closed);
     let mut request = std::pin::pin!(client.statfs(Origin::default(), ROOT_NODE_ID));
     assert!(
         poll_once(request.as_mut()).await.is_pending(),

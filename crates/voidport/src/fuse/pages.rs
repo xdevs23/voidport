@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
 use tokio::task::{JoinError, JoinSet};
@@ -522,7 +522,7 @@ impl PageCache {
 }
 
 fn locked(shard: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
-    shard.lock().unwrap_or_else(|poison| poison.into_inner())
+    shard.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn overlaps(spans: &[Span], span: &Span) -> bool {

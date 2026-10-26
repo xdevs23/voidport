@@ -28,7 +28,7 @@ pub(crate) use streams::{Changes, EndedForChange, EndsStreams};
 
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use rustix::io::Errno;
@@ -360,7 +360,7 @@ impl Client {
         // The forgets still queued name nodes of the session that ends here.
         self.sending_forgets.abort();
         if let Some(pool) = installed {
-            pool.close(Death::Closed);
+            pool.close(&Death::Closed);
         }
         self.announce(&mut state);
     }
@@ -698,7 +698,7 @@ impl Client {
         );
         let mut state = self.lock();
         if let Err(refused) = state.machine.install(probe, generation, pool) {
-            refused.close(Death::Closed);
+            refused.close(&Death::Closed);
             return;
         }
         // Read once the mount holds the session, the only session a report of
@@ -767,7 +767,7 @@ impl Client {
             let mut routed = self
                 .notifications
                 .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
             if routed.as_ref().is_some_and(|held| !held.is_closed()) {
                 return false;
             }
@@ -782,7 +782,7 @@ impl Client {
     fn notification_route(&self) -> Option<tokio::sync::mpsc::UnboundedSender<Notice>> {
         self.notifications
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
             .filter(|sink| !sink.is_closed())
     }
@@ -794,13 +794,11 @@ impl Client {
         *self
             .notifications
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = None;
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
