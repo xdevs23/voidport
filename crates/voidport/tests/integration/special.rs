@@ -89,13 +89,13 @@ fn a_fifo_carries_data_between_two_processes_of_one_guest() {
     // sees nothing.
     let (sender, receiver) = mpsc::channel();
     let reading = fifo.clone();
-    thread::spawn(move || {
+    drop(thread::spawn(move || {
         let outcome = fs::File::open(&reading).and_then(|mut file| {
             let mut text = String::new();
             file.read_to_string(&mut text).map(|_| text)
         });
         sender.send(outcome).expect("the test waits for the reader");
-    });
+    }));
 
     let mut writer = Program::new("sh")
         .arg("-c")
@@ -135,12 +135,14 @@ fn two_mounts_of_one_host_fifo_are_two_independent_pipes() {
     )
     .expect("a read end opens");
 
-    rustix::fs::open(
-        first.path("shared"),
-        OFlags::WRONLY | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .expect("a writer on the same mount finds the reader");
+    drop(
+        rustix::fs::open(
+            first.path("shared"),
+            OFlags::WRONLY | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .expect("a writer on the same mount finds the reader"),
+    );
 
     // `ENXIO`: there is no reader on this mount's pipe.
     assert_eq!(

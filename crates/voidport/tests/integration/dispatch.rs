@@ -13,6 +13,8 @@ use support::relay::{Cut, Latch, Relay};
 use voidport::mount::MountOptions;
 use voidport_proto::opcode::Opcode;
 
+use crate::expect;
+
 /// Every connection that a request can use has a read whose reply the relay
 /// withholds, and the relay closes every new connection, so the forget of a
 /// pruned node waits for a connection until the reads are answered. The pool
@@ -55,7 +57,7 @@ fn a_forget_that_waits_for_a_connection_leaves_the_mount_reading_requests() {
                 fs::File::open(guest.path(&format!("tree/{name}"))).expect("the held file opens");
             let held = relay.arm(Opcode::Read, Cut::HoldReply(latch.clone()));
             let reading = thread::spawn(move || file.read_to_end(&mut Vec::new()));
-            held.recv().expect("the reply of the read is withheld");
+            expect::ok(held.recv(), "the reply of the read is withheld");
             reading
         })
         .collect();
@@ -79,10 +81,10 @@ fn a_forget_that_waits_for_a_connection_leaves_the_mount_reading_requests() {
     relay.refuse_new(false);
     latch.release();
     for reading in reads {
-        reading
-            .join()
-            .expect("the reading thread ends")
-            .expect("the held read is answered");
+        expect::ok(
+            reading.join().expect("the reading thread ends"),
+            "the held read is answered",
+        );
     }
     ground
         .server

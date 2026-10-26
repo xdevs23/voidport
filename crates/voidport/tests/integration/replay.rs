@@ -26,6 +26,8 @@ use voidport_proto::opcode::Opcode;
 use voidport_session::reconnect::FIRST_GENERATION;
 use zerocopy::FromBytes as _;
 
+use crate::expect;
+
 /// Never closes: the subject is which requests are re-sent, not when a mount
 /// gives up.
 const STALL: Duration = Duration::MAX;
@@ -60,13 +62,15 @@ impl Relay {
             connections: AtomicUsize::new(0),
         });
         let accepting = Arc::clone(&state);
-        thread::spawn(move || {
+        drop(thread::spawn(move || {
+            let mut accepted = 0;
             while let Ok((client, _)) = listener.accept() {
-                accepting.connections.fetch_add(1, Ordering::Relaxed);
+                accepted += 1;
+                accepting.connections.store(accepted, Ordering::Relaxed);
                 let state = Arc::clone(&accepting);
-                thread::spawn(move || state.serve(client));
+                drop(thread::spawn(move || state.serve(client)));
             }
-        });
+        }));
         Self { address, state }
     }
 
@@ -233,9 +237,10 @@ fn a_written_mutation_that_lost_its_answer_fails_and_is_not_applied_twice() {
         1,
         "the mount re-sent a mutation whose answer it never saw"
     );
-    runtime
-        .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the mount serves after the refusal");
+    expect::ok(
+        runtime.block_on(client.lookup(origin, root, b"tree")),
+        "the mount serves after the refusal",
+    );
 }
 
 #[test]
@@ -246,9 +251,10 @@ fn a_written_idempotent_request_that_lost_its_answer_is_resent_and_completes() {
     let client = ground.connect_to(&runtime, &relay.endpoint(), STALL);
     let origin = Origin::default();
     let root = client.root_node_id();
-    runtime
-        .block_on(client.getattr(origin, root, None))
-        .expect("the mount serves");
+    expect::ok(
+        runtime.block_on(client.getattr(origin, root, None)),
+        "the mount serves",
+    );
     let before = relay.forwarded(Opcode::Getattr);
 
     let sprung = relay.discard_next_reply(Opcode::Getattr);
@@ -379,9 +385,10 @@ fn a_queued_request_is_sent_after_the_re_handshake() {
     let client = ground.connect_to(&runtime, &endpoint, STALL);
     let origin = Origin::default();
     let root = client.root_node_id();
-    runtime
-        .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the mount serves");
+    expect::ok(
+        runtime.block_on(client.lookup(origin, root, b"tree")),
+        "the mount serves",
+    );
 
     ground.server.kill();
     state_is(&client, |state| state != MountState::Connected);
@@ -405,7 +412,10 @@ fn a_queued_request_is_sent_after_the_re_handshake() {
         let (lookup, mutation) = tokio::join!(lookup, mutation);
         (lookup, mutation.err())
     });
-    lookup.expect("a queued request is sent as it is once the handshake is back");
+    expect::ok(
+        lookup,
+        "a queued request is sent as it is once the handshake is back",
+    );
     // A queued mutation is sent too, since it never reached a server. This one
     // is refused on its merits (the namespace root is synthesized), which is an
     // answer from the server and not the gap.
@@ -500,9 +510,10 @@ fn a_listing_that_fails_after_a_reconnect_forgets_nothing_of_the_ended_connectio
 
     // A reply on the replacement connection comes after every frame sent on
     // it before its request, a `forget` included.
-    runtime
-        .block_on(client.getattr(origin, root, None))
-        .expect("the mount serves");
+    expect::ok(
+        runtime.block_on(client.getattr(origin, root, None)),
+        "the mount serves",
+    );
     assert_eq!(
         relay.forwarded(Opcode::Forget),
         0,
@@ -527,9 +538,10 @@ fn a_forget_of_an_ended_generation_never_reaches_the_newer_connection() {
     runtime.block_on(client.forget_on(caller, FIRST_GENERATION, tree.node_id, 1));
     // A reply comes after every frame sent before its request, a `forget`
     // included.
-    runtime
-        .block_on(client.getattr(origin, root, None))
-        .expect("the mount serves");
+    expect::ok(
+        runtime.block_on(client.getattr(origin, root, None)),
+        "the mount serves",
+    );
     assert_eq!(
         relay.forwarded(Opcode::Forget),
         1,
@@ -543,9 +555,10 @@ fn a_forget_of_an_ended_generation_never_reaches_the_newer_connection() {
     assert!(relay.connections() >= 2, "a newer connection is installed");
 
     runtime.block_on(client.forget_on(caller, FIRST_GENERATION, tree.node_id, 1));
-    runtime
-        .block_on(client.getattr(origin, root, None))
-        .expect("the mount serves on the newer connection");
+    expect::ok(
+        runtime.block_on(client.getattr(origin, root, None)),
+        "the mount serves on the newer connection",
+    );
     assert_eq!(
         relay.forwarded(Opcode::Forget),
         1,

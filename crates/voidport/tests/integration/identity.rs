@@ -13,6 +13,8 @@ use rustix::io::Errno;
 use support::daemon::{Ground, reconnected_after, runtime};
 use voidport::client::{Caller, Lock, LockKind, MountState, Origin};
 
+use crate::expect;
+
 const STALL: Duration = Duration::from_secs(30);
 
 /// Session one resolves `alpha` first, session two (after a real restart)
@@ -67,9 +69,10 @@ fn a_stale_node_id_never_aliases_another_file() {
     );
 
     assert_eq!(client.state(), MountState::Connected);
-    runtime
-        .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the session survives an answer about a stale id");
+    expect::ok(
+        runtime.block_on(client.lookup(origin, root, b"tree")),
+        "the session survives an answer about a stale id",
+    );
 }
 
 #[test]
@@ -92,14 +95,19 @@ fn no_id_from_the_old_session_is_accepted_by_the_new_one() {
             .block_on(client.lookup(origin, tree.node_id, name))
             .expect("resolves")
             .value;
-        old_nodes.insert(entry.node_id);
-        old_handles.insert(
-            runtime
-                .block_on(client.open(origin, entry.node_id, OFlags::RDONLY.bits()))
-                .expect("opens"),
+        assert!(
+            old_nodes.insert(entry.node_id),
+            "a node id is handed out once"
         );
+        let handle = runtime
+            .block_on(client.open(origin, entry.node_id, OFlags::RDONLY.bits()))
+            .expect("opens");
+        assert!(old_handles.insert(handle), "a handle is handed out once");
     }
-    old_nodes.insert(tree.node_id);
+    assert!(
+        old_nodes.insert(tree.node_id),
+        "a node id is handed out once"
+    );
 
     reconnected_after(&client, || ground.server.restart());
 
@@ -151,9 +159,10 @@ fn no_id_from_the_old_session_is_accepted_by_the_new_one() {
     }
     assert_eq!(client.state(), MountState::Connected);
 
-    runtime
-        .block_on(client.getattr(origin, root, None))
-        .expect("the mount root is the one id every session shares");
+    expect::ok(
+        runtime.block_on(client.getattr(origin, root, None)),
+        "the mount root is the one id every session shares",
+    );
 }
 
 /// The handle died with its session, so the server answers `EBADF`.

@@ -20,6 +20,8 @@ use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::ReadInto;
 use voidport_test_support::create_directory;
 
+use crate::expect;
+
 const STALL: Duration = Duration::from_secs(30);
 
 const O_RDWR: u32 = 2;
@@ -73,15 +75,17 @@ impl Rig {
         let first = self
             .runtime
             .spawn(async move { client.getattr(Origin::default(), root, None).await });
-        held.recv().expect("the first reply is held");
-        self.runtime
-            .block_on(self.client.getattr(Origin::default(), root, None))
-            .expect("the second request takes a connection of its own");
+        expect::ok(held.recv(), "the first reply is held");
+        expect::ok(
+            self.runtime
+                .block_on(self.client.getattr(Origin::default(), root, None)),
+            "the second request takes a connection of its own",
+        );
         latch.release();
-        self.runtime
-            .block_on(first)
-            .expect("joined")
-            .expect("the held request is answered");
+        expect::ok(
+            self.runtime.block_on(first).expect("joined"),
+            "the held request is answered",
+        );
         let pool = self.client.connections().expect("a session").pooled;
         assert!(pool >= 2, "the pool holds {pool} connections");
     }
@@ -262,7 +266,7 @@ fn a_write_the_server_finished_is_answered_from_the_kept_reply() {
     let file = rig.open(b"beta", O_RDWR);
     let lost = rig.relay.arm(Opcode::Write, Cut::DiscardReply);
     assert_eq!(rig.write(file, 0, b"ONCE"), Ok(4));
-    lost.recv().expect("the reply was lost");
+    expect::ok(lost.recv(), "the reply was lost");
     assert_eq!(
         rig.relay.carried(Opcode::Write),
         1,
@@ -283,12 +287,12 @@ fn a_write_cut_off_mid_data_is_a_short_write_and_the_rest_is_sent_again() {
     let piece = block(&rig);
     let file = rig.open(b"beta", O_RDWR);
     let data = vec![b'c'; 4 * piece];
-    rig.relay.arm(
+    drop(rig.relay.arm(
         Opcode::Write,
         Cut::Request {
             data: piece + piece / 2,
         },
-    );
+    ));
     // The outcome request closes the lost connection on the server, and one
     // that arrived before the first piece reached the file would find the
     // write never started. It is held until the piece is there.
@@ -312,7 +316,7 @@ fn a_write_cut_off_mid_data_is_a_short_write_and_the_rest_is_sent_again() {
             )
             .await
     });
-    asked.recv().expect("the outcome request is held");
+    expect::ok(asked.recv(), "the outcome request is held");
     let host = rig.ground.tree.join("beta");
     rig.ground
         .server
@@ -337,10 +341,10 @@ fn a_write_cut_off_before_any_byte_or_never_read_is_sent_again_once() {
     let rig = rig("connections-write-again");
     rig.widen();
     let file = rig.open(b"beta", O_RDWR);
-    rig.relay.arm(Opcode::Write, Cut::Request { data: 0 });
+    drop(rig.relay.arm(Opcode::Write, Cut::Request { data: 0 }));
     assert_eq!(rig.write(file, 0, b"ABCD"), Ok(4));
     rig.widen();
-    rig.relay.arm(Opcode::Write, Cut::DropRequest);
+    drop(rig.relay.arm(Opcode::Write, Cut::DropRequest));
     assert_eq!(rig.write(file, 4, b"EFGH"), Ok(4));
     assert_eq!(
         rig.relay.carried(Opcode::Write),
@@ -369,14 +373,14 @@ fn a_write_lost_where_the_server_read_nothing_is_sent_again_once() {
     let first = rig
         .runtime
         .spawn(async move { client.getattr(Origin::default(), root, None).await });
-    held.recv().expect("the first reply is held");
-    rig.relay.arm(Opcode::Write, Cut::DropRequest);
+    expect::ok(held.recv(), "the first reply is held");
+    drop(rig.relay.arm(Opcode::Write, Cut::DropRequest));
     assert_eq!(rig.write(file, 0, b"ONCE"), Ok(4));
     latch.release();
-    rig.runtime
-        .block_on(first)
-        .expect("joined")
-        .expect("the held request is answered");
+    expect::ok(
+        rig.runtime.block_on(first).expect("joined"),
+        "the held request is answered",
+    );
     assert_eq!(rig.relay.carried(Opcode::Outcome), 1, "asked once");
     assert_eq!(rig.relay.carried(Opcode::Write), 1, "carried whole once");
     assert_eq!(
@@ -411,8 +415,8 @@ fn interleaved_writes_of_different_bytes_each_land_once() {
             )
             .await
     });
-    lost.recv().expect("the first write's reply was lost");
-    asked.recv().expect("its outcome is held");
+    expect::ok(lost.recv(), "the first write's reply was lost");
+    expect::ok(asked.recv(), "its outcome is held");
     assert_eq!(
         rig.write(file, 0, b"bbbb"),
         Ok(4),
@@ -437,13 +441,13 @@ fn appends_lost_at_every_point_end_in_the_file_once() {
 
     // Each loss takes a connection of the pool; the pool is widened before
     // each, so none of them is the session's last.
-    rig.relay.arm(Opcode::Write, Cut::DiscardReply);
+    drop(rig.relay.arm(Opcode::Write, Cut::DiscardReply));
     assert_eq!(rig.write(file, 0, b"one;"), Ok(4));
     rig.widen();
-    rig.relay.arm(Opcode::Write, Cut::Request { data: 2 });
+    drop(rig.relay.arm(Opcode::Write, Cut::Request { data: 2 }));
     assert_eq!(rig.write(file, 0, b"two;"), Ok(4));
     rig.widen();
-    rig.relay.arm(Opcode::Write, Cut::DropRequest);
+    drop(rig.relay.arm(Opcode::Write, Cut::DropRequest));
     assert_eq!(rig.write(file, 0, b"three;"), Ok(6));
     assert_eq!(
         fs::read(rig.ground.tree.join("beta")).expect("host"),
@@ -463,7 +467,7 @@ fn losing_the_last_connection_during_a_write_takes_the_reconnect_path() {
         })
     );
     reconnected_after(&rig.client, || {
-        rig.relay.arm(Opcode::Write, Cut::DiscardReply);
+        drop(rig.relay.arm(Opcode::Write, Cut::DiscardReply));
         assert_eq!(rig.write(file, 0, b"LAST"), Err(Errno::IO));
     });
     assert_eq!(rig.relay.carried(Opcode::Outcome), 0, "nothing was asked");
@@ -479,7 +483,7 @@ fn a_lost_lookup_and_open_leave_the_counts_as_the_client_knows_them() {
     rig.widen();
     let before = rig.session();
 
-    rig.relay.arm(Opcode::Lookup, Cut::DiscardReply);
+    drop(rig.relay.arm(Opcode::Lookup, Cut::DiscardReply));
     let node = rig.lookup(b"alpha");
     assert_eq!(
         rig.relay.carried(Opcode::Lookup),
@@ -489,7 +493,7 @@ fn a_lost_lookup_and_open_leave_the_counts_as_the_client_knows_them() {
     assert_eq!(rig.session().nodes, before.nodes + 1);
 
     rig.widen();
-    rig.relay.arm(Opcode::Open, Cut::DiscardReply);
+    drop(rig.relay.arm(Opcode::Open, Cut::DiscardReply));
     let handle = rig
         .runtime
         .block_on(rig.client.open(Origin::default(), node, O_RDWR))
@@ -517,7 +521,7 @@ fn a_lost_release_is_settled_and_not_moot() {
     let before = rig.session();
     let (node, handle) = rig.open(b"alpha", O_RDWR);
     assert_eq!(rig.session().handles, before.handles + 1);
-    rig.relay.arm(Opcode::Release, Cut::DiscardReply);
+    drop(rig.relay.arm(Opcode::Release, Cut::DiscardReply));
     rig.runtime
         .block_on(
             rig.client
@@ -548,9 +552,10 @@ fn a_forget_lost_with_its_connection_is_applied_once() {
             .block_on(rig.client.forget(Caller::default(), node, 1));
     };
     let recovered = |retired: &std::sync::mpsc::Receiver<usize>, node| {
-        retired
-            .recv()
-            .expect("the server answered the retire of the lost connection");
+        expect::ok(
+            retired.recv(),
+            "the server answered the retire of the lost connection",
+        );
         rig.fence();
         assert_eq!(rig.session().nodes, base + 1, "not applied twice");
         forget(node);
@@ -566,7 +571,7 @@ fn a_forget_lost_with_its_connection_is_applied_once() {
         .relay
         .arm(Opcode::Forget, Cut::AfterRequestUntil(latch.clone()));
     forget(node);
-    read.recv().expect("the forget reached the server");
+    expect::ok(read.recv(), "the forget reached the server");
     let retired = rig
         .relay
         .arm(Opcode::Retire, Cut::HoldReply(Latch::released()));
@@ -585,9 +590,11 @@ fn a_forget_lost_with_its_connection_is_applied_once() {
     let answered = rig
         .relay
         .arm(Opcode::Getattr, Cut::HoldReply(Latch::released()));
-    rig.runtime
-        .block_on(rig.client.getattr(Origin::default(), rig.tree, None))
-        .expect("answered");
+    expect::ok(
+        rig.runtime
+            .block_on(rig.client.getattr(Origin::default(), rig.tree, None)),
+        "answered",
+    );
     assert_eq!(
         answered.recv().expect("the reply went through"),
         carrier,
@@ -597,9 +604,11 @@ fn a_forget_lost_with_its_connection_is_applied_once() {
         .relay
         .arm(Opcode::Retire, Cut::HoldReply(Latch::released()));
     let cut = rig.relay.arm(Opcode::Getattr, Cut::AfterRequest);
-    rig.runtime
-        .block_on(rig.client.getattr(Origin::default(), rig.tree, None))
-        .expect("sent again on another connection");
+    expect::ok(
+        rig.runtime
+            .block_on(rig.client.getattr(Origin::default(), rig.tree, None)),
+        "sent again on another connection",
+    );
     assert_eq!(
         cut.recv().expect("the connection was lost"),
         carrier,
@@ -615,9 +624,10 @@ fn a_forget_lost_with_its_connection_is_applied_once() {
         .arm(Opcode::Retire, Cut::HoldReply(Latch::released()));
     let dropped = rig.relay.arm(Opcode::Forget, Cut::DropRequest);
     forget(node);
-    dropped
-        .recv()
-        .expect("the relay dropped the forget before the server read it");
+    expect::ok(
+        dropped.recv(),
+        "the relay dropped the forget before the server read it",
+    );
     recovered(&retired, node);
 }
 
@@ -640,7 +650,7 @@ fn a_queued_forget_of_an_ended_session_never_reaches_the_newer_one() {
     let first = rig
         .runtime
         .spawn(async move { client.getattr(Origin::default(), root, None).await });
-    held.recv().expect("the reply is withheld");
+    expect::ok(held.recv(), "the reply is withheld");
 
     rig.relay.refuse_new(true);
     let refused = rig.relay.refused();
@@ -653,10 +663,10 @@ fn a_queued_forget_of_an_ended_session_never_reaches_the_newer_one() {
         rig.relay.end_carriers(Opcode::Getattr);
     });
     latch.release();
-    rig.runtime
-        .block_on(first)
-        .expect("joined")
-        .expect("sent again in the new session");
+    expect::ok(
+        rig.runtime.block_on(first).expect("joined"),
+        "sent again in the new session",
+    );
 
     let tree = rig
         .runtime
@@ -703,7 +713,7 @@ fn a_listing_cut_off_part_way_is_answered_whole_from_the_kept_reply() {
         rustix::fs::OFlags::DIRECTORY.bits() | rustix::fs::OFlags::RDONLY.bits(),
     );
     let base = rig.session().nodes;
-    rig.relay.arm(Opcode::Readdirplus, Cut::Reply { pieces: 5 });
+    drop(rig.relay.arm(Opcode::Readdirplus, Cut::Reply { pieces: 5 }));
     let names = Arc::new(Mutex::new(Vec::new()));
     let listing = rig.runtime.block_on(rig.client.readdirplus(
         Origin::default(),
@@ -754,7 +764,7 @@ fn a_listing_cut_off_with_its_session_is_answered_by_the_next_session() {
         }),
         "the listing takes the last connection of the session"
     );
-    rig.relay.arm(Opcode::Readdirplus, Cut::Reply { pieces: 5 });
+    drop(rig.relay.arm(Opcode::Readdirplus, Cut::Reply { pieces: 5 }));
     let names = Arc::new(Mutex::new(Vec::new()));
     let listing = rig.runtime.block_on(rig.client.readdirplus(
         Origin::default(),
@@ -811,8 +821,7 @@ fn a_waiting_lock_whose_connection_closes_is_sent_again() {
             )
             .await
     });
-    cut.recv()
-        .expect("the waiting request's connection was lost");
+    expect::ok(cut.recv(), "the waiting request's connection was lost");
     // Sent again once never started: the first holder's, the lost one, and the
     // one sent again.
     rig.ground
@@ -867,9 +876,10 @@ fn an_interrupted_lock_wait_ends_with_eintr_and_takes_nothing() {
             .setlk(raised_by(&interrupt), node, handle, lock, true)
             .await
     });
-    reaching
-        .recv()
-        .expect("the waiting request is on its way to the server");
+    expect::ok(
+        reaching.recv(),
+        "the waiting request is on its way to the server",
+    );
     raise.raise();
     assert_eq!(
         rig.runtime.block_on(waiting).expect("joined"),
@@ -927,7 +937,7 @@ where
     let held = rig.relay.arm(opcode, Cut::HoldReply(latch.clone()));
     let (raise, interrupt) = Interrupt::new();
     let sending = rig.runtime.spawn(send(Arc::clone(&rig.client), interrupt));
-    held.recv().expect("the reply is held");
+    expect::ok(held.recv(), "the reply is held");
     raise.raise();
     (rig.runtime.block_on(sending).expect("joined"), latch)
 }
@@ -969,18 +979,14 @@ fn an_interrupted_lookup_whose_reply_is_lost_is_forgotten_after_its_outcome() {
     let looking = rig
         .runtime
         .spawn(async move { client.lookup(raised_by(&interrupt), tree, b"alpha").await });
-    reaching
-        .recv()
-        .expect("the lookup is held before the server");
+    expect::ok(reaching.recv(), "the lookup is held before the server");
     raise.raise();
     assert_eq!(
         rig.runtime.block_on(looking).expect("joined"),
         Err(Errno::INTR)
     );
     latch.release();
-    discarded
-        .recv()
-        .expect("the reply of the server is discarded");
+    expect::ok(discarded.recv(), "the reply of the server is discarded");
     rig.nodes_become(before.nodes);
 }
 
@@ -1051,7 +1057,7 @@ fn an_interrupted_mkdir_waits_for_its_answer() {
             .mkdir(raised_by(&interrupt), tree, b"made", 0o755, 0)
             .await
     });
-    held.recv().expect("the reply is held");
+    expect::ok(held.recv(), "the reply is held");
     raise.raise();
     rig.ground
         .server
@@ -1091,16 +1097,18 @@ fn an_interrupted_read_ends_with_eintr_and_leaves_every_count() {
     rig.fence();
     let after = rig.session();
     assert_eq!((after.nodes, after.handles), (before.nodes, before.handles));
-    rig.runtime
-        .block_on(support::read(
-            &rig.client,
-            Caller::default(),
-            node,
-            handle,
-            0,
-            64,
-        ))
-        .expect("the handle reads after the interrupted read");
+    drop(
+        rig.runtime
+            .block_on(support::read(
+                &rig.client,
+                Caller::default(),
+                node,
+                handle,
+                0,
+                64,
+            ))
+            .expect("the handle reads after the interrupted read"),
+    );
 }
 
 #[test]
@@ -1127,9 +1135,11 @@ fn a_request_cancelled_before_its_connection_is_lost_is_retired_once() {
     let other = rig
         .relay
         .arm(Opcode::Getattr, Cut::HoldReply(Latch::released()));
-    rig.runtime
-        .block_on(rig.client.getattr(Origin::default(), root, None))
-        .expect("answered");
+    expect::ok(
+        rig.runtime
+            .block_on(rig.client.getattr(Origin::default(), root, None)),
+        "answered",
+    );
     assert_ne!(
         other.recv().expect("the reply went through"),
         carrier,
@@ -1188,7 +1198,7 @@ fn a_request_cancelled_while_its_outcome_answer_is_held_is_retired_once() {
             )
             .await
     });
-    lost.recv().expect("the write's reply was lost");
+    expect::ok(lost.recv(), "the write's reply was lost");
     let question = asked.recv().expect("the answer about the write is held");
     writing.abort();
     assert!(
@@ -1252,10 +1262,12 @@ fn a_subscription_owns_its_connection() {
 
     // A pool connection lost: the request is sent again, and the stream goes
     // on without a break.
-    rig.relay.arm(Opcode::Getattr, Cut::DiscardReply);
-    rig.runtime
-        .block_on(rig.client.getattr(Origin::default(), rig.tree, None))
-        .expect("sent again");
+    drop(rig.relay.arm(Opcode::Getattr, Cut::DiscardReply));
+    expect::ok(
+        rig.runtime
+            .block_on(rig.client.getattr(Origin::default(), rig.tree, None)),
+        "sent again",
+    );
     add_rule(&rig, "/tree/docs");
     assert!(
         matches!(next(&rig, &mut subscription), ShareEvent::Added(_)),
@@ -1305,7 +1317,7 @@ fn losing_the_last_pool_connection_while_dials_fail_keeps_the_session() {
     assert_eq!(before.connections, 2);
 
     rig.relay.refuse_new(true);
-    rig.relay.arm(Opcode::Getattr, Cut::DiscardReply);
+    drop(rig.relay.arm(Opcode::Getattr, Cut::DiscardReply));
     let refused = rig.relay.refused();
     let client = Arc::clone(&rig.client);
     let tree = rig.tree;
@@ -1327,10 +1339,10 @@ fn losing_the_last_pool_connection_while_dials_fail_keeps_the_session() {
     assert!(!pending.is_finished(), "the request waits for a connection");
 
     rig.relay.refuse_new(false);
-    rig.runtime
-        .block_on(pending)
-        .expect("joined")
-        .expect("the request runs on the connection that joined");
+    expect::ok(
+        rig.runtime.block_on(pending).expect("joined"),
+        "the request runs on the connection that joined",
+    );
     assert_eq!(rig.session().id, before.id, "in the same session");
     assert_eq!(
         rig.write(file, 0, b"kept"),
@@ -1366,15 +1378,17 @@ fn a_refused_join_ends_the_session_and_the_mount_reconnects() {
         let first = rig
             .runtime
             .spawn(async move { client.getattr(Origin::default(), root, None).await });
-        held.recv().expect("the first reply is held");
-        rig.runtime
-            .block_on(rig.client.getattr(Origin::default(), root, None))
-            .expect("served in the new session");
+        expect::ok(held.recv(), "the first reply is held");
+        expect::ok(
+            rig.runtime
+                .block_on(rig.client.getattr(Origin::default(), root, None)),
+            "served in the new session",
+        );
         latch.release();
-        rig.runtime
-            .block_on(first)
-            .expect("joined")
-            .expect("sent again in the new session");
+        expect::ok(
+            rig.runtime.block_on(first).expect("joined"),
+            "sent again in the new session",
+        );
     });
     assert!(
         rig.relay.carried(Opcode::Hello) >= hellos + 2,
@@ -1383,7 +1397,9 @@ fn a_refused_join_ends_the_session_and_the_mount_reconnects() {
     rig.ground
         .server
         .until(|| sessions_of(&rig.ground).is_empty());
-    rig.runtime
-        .block_on(rig.client.lookup(Origin::default(), root, b"tree"))
-        .expect("the new session serves");
+    expect::ok(
+        rig.runtime
+            .block_on(rig.client.lookup(Origin::default(), root, b"tree")),
+        "the new session serves",
+    );
 }

@@ -21,6 +21,7 @@ use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::ReadInto;
 
 use crate::direct_io::direct_io;
+use crate::expect;
 use crate::leases::kill_the_guardian_of;
 use crate::page_cache::require_leases;
 
@@ -178,9 +179,10 @@ fn a_lapse_ends_the_stream_before_a_host_writer_goes_ahead() {
 
     let relinquished = relay.arm(Opcode::Relinquish, Cut::HoldReply(Latch::released()));
     kill_the_guardian_of(&guest);
-    relinquished
-        .recv()
-        .expect("the server has given the leases of the session up");
+    expect::ok(
+        relinquished.recv(),
+        "the server has given the leases of the session up",
+    );
     OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -240,10 +242,7 @@ impl Rig {
                 .subscribe(Caller::default())
                 .await
                 .expect("the session subscribes");
-            client
-                .renew(Caller::default())
-                .await
-                .expect("the window renews");
+            expect::ok(client.renew(Caller::default()).await, "the window renews");
             let file = client
                 .lookup(Origin::default(), client.root_node_id(), NAME.as_bytes())
                 .await
@@ -382,7 +381,7 @@ fn a_read_interrupted_while_it_reads_from_the_stream_is_followed_by_the_right_by
         },
     );
     assert_eq!(rig.read(handle, 1), rig.host.part(1));
-    held.recv().expect("the rest of the stream is held");
+    expect::ok(held.recv(), "the rest of the stream is held");
 
     let (raise, interrupt) = Interrupt::new();
     let interrupted = rig.runtime.block_on(async {
@@ -424,7 +423,7 @@ fn a_stream_that_closes_before_any_byte_arrives_is_read_with_a_request_of_its_ow
         .relay
         .arm(Opcode::Read, Cut::ClosePieces { after: PIECES });
     assert_eq!(rig.read(handle, 1), rig.host.part(1));
-    closed.recv().expect("the reply of the stream is closed");
+    expect::ok(closed.recv(), "the reply of the stream is closed");
 
     let reads = rig.relay.carried(Opcode::Read);
     assert_eq!(rig.read(handle, 2), rig.host.part(2));
@@ -447,7 +446,7 @@ fn a_read_that_loses_the_stream_partway_is_sent_again_from_its_start() {
         .relay
         .arm(Opcode::Read, Cut::Reply { pieces: PIECES + 1 });
     assert_eq!(rig.read(handle, 1), rig.host.part(1));
-    ended.recv().expect("the connection of the stream ends");
+    expect::ok(ended.recv(), "the connection of the stream ends");
 
     let reads = rig.relay.carried(Opcode::Read);
     assert_eq!(rig.read(handle, 2), rig.host.part(2));

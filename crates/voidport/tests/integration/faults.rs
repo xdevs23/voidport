@@ -105,11 +105,9 @@ fn fault_server(fault: Fault) -> (SocketAddr, JoinHandle<usize>) {
 
         // EOF fences the complete send stream. Silence for any duration
         // cannot establish that the connection has stopped transmitting.
-        let mut after = Vec::new();
         stream
-            .read_to_end(&mut after)
-            .expect("the poisoned connection closes");
-        after.len()
+            .read_to_end(&mut Vec::new())
+            .expect("the poisoned connection closes")
     });
 
     (address, peer)
@@ -238,11 +236,10 @@ fn announcing_server(reply: HelloReply, answered_id: Option<u64>) -> (SocketAddr
         .to_vec();
         stream.write_all(&bytes).expect("the hello reply is sent");
         // Keep the peer alive until the client closes after its own refusal.
-        let mut after = Vec::new();
-        stream
-            .read_to_end(&mut after)
+        let after = stream
+            .read_to_end(&mut Vec::new())
             .expect("the refused connection closes");
-        assert!(after.is_empty(), "a refused mount sends no operations");
+        assert_eq!(after, 0, "a refused mount sends no operations");
     });
     (address, peer)
 }

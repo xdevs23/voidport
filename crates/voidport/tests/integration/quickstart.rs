@@ -49,13 +49,13 @@ impl Shared {
         // test by timing out, not by blocking it forever.
         let stdout = child.stdout.take().expect("stdout is piped");
         let (lines, printed) = mpsc::channel();
-        std::thread::spawn(move || {
+        drop(std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if lines.send(line).is_err() {
                     return;
                 }
             }
-        });
+        }));
 
         let mut mounts = Vec::new();
         let deadline = Instant::now() + PATIENCE;

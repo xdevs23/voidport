@@ -29,6 +29,8 @@ use voidport_session::Window;
 use voidport_spawn::{Program, SpawnError, Stream};
 use voidport_test_support::{ReadinessSocket, Startup, test_name, until};
 
+use crate::expect;
+
 const STALL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,8 +210,10 @@ fn children_of(client: &Child) -> Vec<OwnedFd> {
 }
 
 fn wait_for_exit(pidfd: &OwnedFd) {
-    retry_on_intr(|| poll(&mut [PollFd::new(pidfd, PollFlags::IN)], None))
-        .expect("the process can be waited for");
+    expect::ok(
+        retry_on_intr(|| poll(&mut [PollFd::new(pidfd, PollFlags::IN)], None)),
+        "the process can be waited for",
+    );
 }
 
 fn exits(pidfd: &OwnedFd, patience: Duration) -> bool {
@@ -313,7 +317,7 @@ fn a_signalled_mount_ends_a_renewal_in_flight_without_a_warning() {
     // The first renewal was answered before the mount served. The next one is
     // sent a quarter of the lease break time of the host later.
     let renewing = relay.arm(Opcode::Renew, Cut::HoldRequest(Latch::default()));
-    renewing.recv().expect("the mount renews its window");
+    expect::ok(renewing.recv(), "the mount renews its window");
     let (clean, _) = guest.signal(Signal::TERM);
     let said = guest.said();
     assert!(
@@ -418,9 +422,10 @@ fn a_death_after_the_teardown_began_opens_no_window_behind_it() {
     let client = ground.connect(&runtime, STALL);
     let origin = Origin::default();
     let root = client.root_node_id();
-    runtime
-        .block_on(client.lookup(origin, root, b"tree"))
-        .expect("the mount serves");
+    expect::ok(
+        runtime.block_on(client.lookup(origin, root, b"tree")),
+        "the mount serves",
+    );
 
     client.stop_reconnecting();
     assert_eq!(
@@ -547,7 +552,10 @@ fn a_killed_client_leaves_no_page_of_a_leased_file_behind() {
     preflight();
     let ground = Ground::start("guardian");
     let host = ground.tree.join("cat");
-    fs::copy(program("cat"), &host).expect("the program is copied into the tree");
+    expect::ok(
+        fs::copy(program("cat"), &host),
+        "the program is copied into the tree",
+    );
     let Some(mut guest) = Foreground::start(&ground, "guarded", &["--no-auto-unmount"]) else {
         panic!("the mount never came up");
     };
@@ -574,7 +582,7 @@ fn a_killed_client_leaves_no_page_of_a_leased_file_behind() {
     let mut output = BufReader::new(running.0.stdout.take().expect("a piped stdout"));
     let mut echoed = String::new();
     writeln!(input, "mapped").expect("the program reads");
-    output.read_line(&mut echoed).expect("the program writes");
+    expect::ok(output.read_line(&mut echoed), "the program writes");
     assert_eq!(echoed, "mapped\n", "the program runs, its pages mapped");
     wait_for_input(&running.0);
 
@@ -638,7 +646,8 @@ fn the_wait_for_input_ends_once_a_program_waits_for_its_input() {
     let mut output = BufReader::new(cat.0.stdout.take().expect("a piped stdout"));
     let mut echoed = String::new();
     writeln!(input, "line").expect("cat reads");
-    output.read_line(&mut echoed).expect("cat writes");
+    expect::ok(output.read_line(&mut echoed), "cat writes");
+    assert_eq!(echoed, "line\n", "cat writes the line back");
     wait_for_input(&cat.0);
 }
 
@@ -718,9 +727,10 @@ fn a_mount_dropped_while_a_thread_waits_on_it_lets_the_thread_return() {
     let mountpoint = ground.directory.directory("mnt-dropped-waiting");
     let mount = mount_in_this_process(&relay.url("work", ""), &mountpoint, 1);
     drop_a_mount_a_thread_waits_on(mount, &mountpoint, || {
-        truncating
-            .recv()
-            .expect("the mount read the truncate and sent it to the server");
+        expect::ok(
+            truncating.recv(),
+            "the mount read the truncate and sent it to the server",
+        );
     });
 
     voidport::mount::unmount(&mountpoint)
@@ -835,9 +845,10 @@ fn hold_a_file_of_its_own_mount(url: &str, mountpoint: &Path) {
     let mut read = [0; 5];
     held.read_exact_at(&mut read, 0).expect("the file reads");
     println!("{HOLDING}");
-    std::io::stdin()
-        .read_line(&mut String::new())
-        .expect("the standard input reads");
+    expect::ok(
+        std::io::stdin().read_line(&mut String::new()),
+        "the standard input reads",
+    );
 }
 
 /// The request is the truncate of an open, which a relay delays on its way to
@@ -861,9 +872,10 @@ fn a_killed_client_waiting_for_a_request_it_read_exits_and_leaves_no_page_behind
         &mountpoint,
         ClientNamespace::OfTheTest,
     );
-    truncating
-        .recv()
-        .expect("the client read the truncate and sent it to the server");
+    expect::ok(
+        truncating.recv(),
+        "the client read the truncate and sent it to the server",
+    );
     kill_and_see_no_page_behind(client, &mountpoint);
 }
 
@@ -889,9 +901,10 @@ fn a_mount_dropped_without_fusectl_while_a_thread_waits_on_it_ends_and_its_proce
         unmount_fusectl();
         let mount = mount_in_this_process(&url, &mountpoint, 2);
         drop_a_mount_a_thread_waits_on(mount, &mountpoint, || {
-            std::io::stdin()
-                .read_line(&mut String::new())
-                .expect("the standard input reads");
+            expect::ok(
+                std::io::stdin().read_line(&mut String::new()),
+                "the standard input reads",
+            );
         });
         return;
     }
@@ -908,9 +921,10 @@ fn a_mount_dropped_without_fusectl_while_a_thread_waits_on_it_ends_and_its_proce
         &mountpoint,
         ClientNamespace::Copy(ground.directory.path()),
     );
-    truncating
-        .recv()
-        .expect("the client read the truncate and sent it to the server");
+    expect::ok(
+        truncating.recv(),
+        "the client read the truncate and sent it to the server",
+    );
 
     drop(client.0.stdin.take());
     let status = client.0.wait().expect("the client exits");
@@ -949,8 +963,10 @@ fn drop_a_mount_a_thread_waits_on(mount: Mount, mountpoint: &Path, truncate_wait
         opened.is_err(),
         "the request of the thread fails once the mount has ended"
     );
-    retry_on_intr(|| poll(&mut [PollFd::new(&guardian, PollFlags::IN)], None))
-        .expect("the guardian exits");
+    expect::ok(
+        retry_on_intr(|| poll(&mut [PollFd::new(&guardian, PollFlags::IN)], None)),
+        "the guardian exits",
+    );
     let error = fs::metadata(mountpoint.join("tree/absent"))
         .expect_err("a request to a mount that ended fails");
     assert_eq!(
@@ -1003,10 +1019,12 @@ fn a_killed_test_process_leaves_no_server_and_no_mount_behind() {
     let mountpoint = PathBuf::from(reported("mountpoint "));
 
     test.0.kill().expect("the test process is killed");
-    test.0.wait().expect("the test process exits");
+    expect::ok(test.0.wait(), "the test process exits");
     for exited in [server, detacher] {
-        retry_on_intr(|| poll(&mut [PollFd::new(&exited, PollFlags::IN)], None))
-            .expect("the process exits");
+        expect::ok(
+            retry_on_intr(|| poll(&mut [PollFd::new(&exited, PollFlags::IN)], None)),
+            "the process exits",
+        );
     }
     assert_eq!(probe(&mountpoint), Mountpoint::Unmounted);
     let directory = mountpoint
@@ -1023,9 +1041,10 @@ fn start_a_server_and_a_mount() {
     println!("server {}", server.as_raw_nonzero());
     println!("detacher {}", detacher.as_raw_nonzero());
     println!("mountpoint {}", guest.root().display());
-    std::io::stdin()
-        .read_line(&mut String::new())
-        .expect("the standard input reads");
+    expect::ok(
+        std::io::stdin().read_line(&mut String::new()),
+        "the standard input reads",
+    );
 }
 
 #[test]

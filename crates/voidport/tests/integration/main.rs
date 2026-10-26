@@ -6,6 +6,7 @@ mod connections;
 mod direct_io;
 mod dispatch;
 mod e2e;
+mod expect;
 mod faults;
 mod identity;
 mod leases;

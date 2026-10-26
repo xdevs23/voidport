@@ -20,6 +20,7 @@ use voidport_proto::opcode::Opcode;
 use voidport_spawn::Stream;
 use voidport_test_support::test_name;
 
+use crate::expect;
 use crate::page_cache::{
     Mapper, PAGE, a_mapped_page_follows_a_host_write, in_use, page_at_zero, require_leases,
 };
@@ -138,9 +139,10 @@ fn a_mapping_beside_a_host_writer_reads_once_the_writer_has_closed_the_file() {
     let mut mapping = Mapper::start(&guest.path("written.bin"));
     let reaching = relay.arm(Opcode::Read, Cut::HoldRequest(Latch::released()));
     let faulted = thread::spawn(move || mapping.page());
-    reaching
-        .recv()
-        .expect("the read of the fault is on its way to the server");
+    expect::ok(
+        reaching.recv(),
+        "the read of the fault is on its way to the server",
+    );
     writer
         .write_all_at(&[b'b'; PAGE], 0)
         .expect("the host file is rewritten");

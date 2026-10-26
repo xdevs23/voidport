@@ -5,7 +5,7 @@ use voidport_test_client as support;
 use std::fs;
 use std::io::Write as _;
 use std::os::fd::AsFd;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::Path;
 use std::sync::Barrier;
 use support::{Fixture, errno};
@@ -73,8 +73,8 @@ fn two_mounts_appending_to_one_file_lose_nothing_and_tear_nothing() {
 
     let start = Barrier::new(2);
     std::thread::scope(|scope| {
-        scope.spawn(|| append_records(&first.path("log"), b'a', &start, false));
-        scope.spawn(|| append_records(&second.path("log"), b'b', &start, false));
+        drop(scope.spawn(|| append_records(&first.path("log"), b'a', &start, false)));
+        drop(scope.spawn(|| append_records(&second.path("log"), b'b', &start, false)));
     });
 
     let stored = fs::read(&host).expect("the host has the file");
@@ -134,8 +134,8 @@ fn an_appending_create_appends_at_the_host_too() {
 
     let start = Barrier::new(2);
     std::thread::scope(|scope| {
-        scope.spawn(|| append_records(&first.path("created"), b'a', &start, true));
-        scope.spawn(|| append_records(&second.path("created"), b'b', &start, true));
+        drop(scope.spawn(|| append_records(&first.path("created"), b'a', &start, true)));
+        drop(scope.spawn(|| append_records(&second.path("created"), b'b', &start, true)));
     });
 
     let stored = fs::read(fixture.host("tree/created")).expect("the host has it");
@@ -184,8 +184,8 @@ fn one_mount_appends_end_to_end_through_one_handle_and_through_two() {
     fs::write(&shared, b"").expect("writable");
     let start = Barrier::new(2);
     std::thread::scope(|scope| {
-        scope.spawn(|| append_records(&shared, b'a', &start, false));
-        scope.spawn(|| append_records(&shared, b'b', &start, false));
+        drop(scope.spawn(|| append_records(&shared, b'a', &start, false)));
+        drop(scope.spawn(|| append_records(&shared, b'b', &start, false)));
     });
     let stored = fs::read(fixture.host("tree/single-two")).expect("the host has it");
     assert_eq!(stored.len(), 2 * RECORDS * RECORD);
@@ -210,9 +210,9 @@ fn a_plain_handle_writes_exactly_where_it_is_directed() {
         .open(&path)
         .expect("writable");
 
-    rustix::io::pwrite(file.as_fd(), b"AB", 2).expect("writable at an offset");
-    rustix::io::pwrite(file.as_fd(), b"Z", 15).expect("writable past the end");
-    rustix::io::pwrite(file.as_fd(), b"*", 0).expect("writable at the front");
+    file.write_all_at(b"AB", 2).expect("writable at an offset");
+    file.write_all_at(b"Z", 15).expect("writable past the end");
+    file.write_all_at(b"*", 0).expect("writable at the front");
     drop(file);
 
     let stored = fs::read(fixture.host("tree/directed")).expect("the host has it");
@@ -235,7 +235,7 @@ fn a_positional_write_on_an_appending_handle_appends_as_it_does_locally() {
             .append(true)
             .open(path)
             .expect("appendable");
-        rustix::io::pwrite(file.as_fd(), b"XY", 0).expect("writable");
+        file.write_all_at(b"XY", 0).expect("writable");
         drop(file);
         fs::read(path).expect("readable")
     };
@@ -282,8 +282,8 @@ fn two_mounts_writing_disjoint_regions_both_land() {
 
     let start = Barrier::new(2);
     std::thread::scope(|scope| {
-        scope.spawn(|| write_region(&first.path("regions"), 0, b'a', &start));
-        scope.spawn(|| write_region(&second.path("regions"), REGION as u64, b'b', &start));
+        drop(scope.spawn(|| write_region(&first.path("regions"), 0, b'a', &start)));
+        drop(scope.spawn(|| write_region(&second.path("regions"), REGION as u64, b'b', &start)));
     });
 
     let stored = fs::read(&host).expect("the host has it");

@@ -267,13 +267,13 @@ impl WireCensus {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let recording = Arc::clone(&sent);
         let server = server.to_path_buf();
-        thread::spawn(move || {
+        drop(thread::spawn(move || {
             while let Ok((client, _)) = listener.accept() {
                 let sent = Arc::clone(&recording);
                 let server = server.clone();
-                thread::spawn(move || serve(&client, &server, &sent));
+                drop(thread::spawn(move || serve(&client, &server, &sent)));
             }
-        });
+        }));
         Self { address, sent }
     }
 

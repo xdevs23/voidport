@@ -141,7 +141,8 @@ impl Drop for Mapper {
         // A panic while the test unwinds from a failed assertion would abort
         // the run before that assertion is reported.
         if !thread::panicking() {
-            reaped.expect("the mapping process is reaped");
+            let status = reaped.expect("the mapping process is reaped");
+            assert!(status.success(), "the mapping process failed ({status})");
         }
     }
 }
@@ -154,7 +155,7 @@ fn a_mapping_in_its_own_process() {
     };
     let mapping = SharedMapping::open_read_only(Path::new(&path), PAGE).expect("the file maps");
     for request in io::stdin().lines() {
-        request.expect("the test asks");
+        drop(request.expect("the test asks"));
         println!("{MAPPED_PAGE}{}", String::from_utf8_lossy(mapping.bytes()));
     }
 }

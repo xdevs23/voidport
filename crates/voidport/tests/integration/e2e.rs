@@ -21,6 +21,7 @@ use voidport::mount::{MountOptions, TeardownError};
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::test_name;
 
+use crate::expect;
 use crate::page_cache::PAGE;
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -113,9 +114,9 @@ fn file_io_round_trips_through_the_mount() {
     assert_eq!(fs::metadata(&path).expect("stat").len(), 0);
 
     let mut existing = fs::File::open(guest.path("data.bin")).expect("readable");
-    existing.seek(SeekFrom::Start(4)).expect("seekable");
+    expect::ok(existing.seek(SeekFrom::Start(4)), "seekable");
     let mut tail = Vec::new();
-    existing.read_to_end(&mut tail).expect("readable");
+    expect::ok(existing.read_to_end(&mut tail), "readable");
     assert_eq!(tail, b"456789");
 
     let big: Vec<u8> = (0..=u8::MAX).cycle().take(3_000_000).collect();
@@ -141,7 +142,10 @@ fn an_executable_maps_and_runs_from_the_mount() {
     ] {
         let guest = fixture.mount_with(label, &fixture.tcp_url("plain", "/tree"), &options);
         let target = guest.path("voidport-ctl");
-        fs::copy(support::ctl_binary(), &target).expect("the binary copies through the mount");
+        expect::ok(
+            fs::copy(support::ctl_binary(), &target),
+            "the binary copies through the mount",
+        );
         fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("executable");
 
         let output = Program::new(&target)
@@ -478,11 +482,11 @@ fn posix_continuity_survives_the_proxy() {
         .open(&path)
         .expect("openable");
     fs::rename(&path, guest.path("renamed-target")).expect("renamable");
-    open.seek(SeekFrom::End(0)).expect("seekable");
+    expect::ok(open.seek(SeekFrom::End(0)), "seekable");
     open.write_all(b"-after").expect("still writable");
-    open.seek(SeekFrom::Start(0)).expect("seekable");
+    expect::ok(open.seek(SeekFrom::Start(0)), "seekable");
     let mut contents = String::new();
-    open.read_to_string(&mut contents).expect("still readable");
+    expect::ok(open.read_to_string(&mut contents), "still readable");
     assert_eq!(contents, "before-after");
     drop(open);
     assert_eq!(
@@ -495,7 +499,7 @@ fn posix_continuity_survives_the_proxy() {
     let mut open = fs::File::open(&doomed).expect("openable");
     fs::remove_file(&doomed).expect("removable");
     let mut contents = String::new();
-    open.read_to_string(&mut contents).expect("still readable");
+    expect::ok(open.read_to_string(&mut contents), "still readable");
     assert_eq!(contents, "alive");
     assert!(fs::metadata(&doomed).is_err(), "the name is gone");
 
@@ -745,7 +749,7 @@ fn two_mounts_and_the_host_stay_coherent() {
     assert_eq!(&first, b"one");
     fs::write(writer.path("shared"), b"two").expect("writable");
     let mut second = [0u8; 3];
-    held.seek(SeekFrom::Start(0)).expect("seekable");
+    expect::ok(held.seek(SeekFrom::Start(0)), "seekable");
     held.read_exact(&mut second).expect("readable");
     assert_eq!(&second, b"two", "the held descriptor reads the overwrite");
 
@@ -770,11 +774,11 @@ fn the_next_stat_lookup_and_read_see_a_host_change() {
 
     let mut held = fs::File::open(&path).expect("readable");
     let mut read = Vec::new();
-    held.read_to_end(&mut read).expect("readable");
+    expect::ok(held.read_to_end(&mut read), "readable");
     fs::write(&host, b"two").expect("writable");
     read.clear();
-    held.seek(SeekFrom::Start(0)).expect("seekable");
-    held.read_to_end(&mut read).expect("readable");
+    expect::ok(held.seek(SeekFrom::Start(0)), "seekable");
+    expect::ok(held.read_to_end(&mut read), "readable");
     assert_eq!(
         read, b"two",
         "the held descriptor reads what the host wrote"
@@ -983,9 +987,9 @@ fn a_rule_added_while_mounted_reaches_the_guest() {
         "nothing is grafted there yet"
     );
 
-    fixture.expect_ctl(&[
+    drop(fixture.expect_ctl(&[
         "rule", "add", "plain", "/added", "--mode", "rw", "--target", "added",
-    ]);
+    ]));
 
     assert!(
         eventually(PATIENCE, || fs::metadata(guest.path("added")).is_ok()),
@@ -998,10 +1002,10 @@ fn a_rule_added_while_mounted_reaches_the_guest() {
 
     // A downgrade applies to fresh opens.
     fs::write(guest.path("tree/downgrade-probe"), b"before").expect("writable");
-    fixture.expect_ctl(&["rule", "remove", "plain", "/tree"]);
-    fixture.expect_ctl(&[
+    drop(fixture.expect_ctl(&["rule", "remove", "plain", "/tree"]));
+    drop(fixture.expect_ctl(&[
         "rule", "add", "plain", "/tree", "--mode", "ro", "--target", "tree",
-    ]);
+    ]));
 
     let probe = guest.path("tree/downgrade-probe");
     assert!(

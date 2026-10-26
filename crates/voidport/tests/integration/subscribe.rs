@@ -22,6 +22,8 @@ use voidport_spawn::Program;
 use zerocopy::FromBytes as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
+use crate::expect;
+
 const PATIENCE: Duration = Duration::from_secs(30);
 
 fn state_file(tree: &Path, socket: &Path) -> String {
@@ -63,14 +65,14 @@ impl Stream {
             .expect("the voidport binary runs");
         let stdout = child.stdout.take().expect("stdout is piped");
         let (sender, lines) = mpsc::channel();
-        std::thread::spawn(move || {
+        drop(std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { return };
                 if sender.send(line).is_err() {
                     return;
                 }
             }
-        });
+        }));
         Self { child, lines }
     }
 
@@ -133,6 +135,10 @@ fn control(server: &Restartable, request: &Request) -> Reply {
     }
 }
 
+fn apply_change(server: &Restartable, request: &Request) {
+    assert_eq!(control(server, request), Reply::Done {});
+}
+
 fn namespace(name: &str) -> NamespaceName {
     NamespaceName::new(name).expect("a valid namespace name")
 }
@@ -159,7 +165,7 @@ fn the_command_emits_the_documented_json_lines() {
         "an entry carries exactly path, mode and kind"
     );
 
-    control(
+    apply_change(
         &server,
         &Request::RuleAdd {
             namespace: namespace("work"),
@@ -172,7 +178,7 @@ fn the_command_emits_the_documented_json_lines() {
     assert_eq!(added["mode"], "ro");
     assert_eq!(added["kind"], "unknown");
 
-    control(
+    apply_change(
         &server,
         &Request::RuleRemove {
             namespace: namespace("work"),
@@ -189,7 +195,7 @@ fn the_command_emits_the_documented_json_lines() {
         "removed carries v, event and path"
     );
 
-    control(
+    apply_change(
         &server,
         &Request::NamespaceDelete {
             name: namespace("work"),
@@ -274,7 +280,7 @@ target = "{other}"
 
     // A further edit reaches the stream as an ordinary delta, which proves the
     // resubscription was re-established and not merely reported.
-    control(
+    apply_change(
         &server,
         &Request::RuleAdd {
             namespace: namespace("work"),
@@ -400,7 +406,7 @@ fn one_subscription_per_mount_and_the_second_is_refused() {
         "a second subscription on one mount is refused, not silently served"
     );
 
-    control(
+    apply_change(
         &server,
         &Request::RuleAdd {
             namespace: namespace("work"),
@@ -536,7 +542,7 @@ fn replaying_server() -> (SocketAddr, mpsc::Receiver<usize>) {
     let address = listener.local_addr().expect("a bound address");
     let (report, observed) = mpsc::channel();
 
-    std::thread::spawn(move || {
+    drop(std::thread::spawn(move || {
         // The first connection takes the `Subscribe` and dies holding it: the
         // written-but-unanswered state.
         let (mut first, _) = listener.accept().expect("the client connects");
@@ -596,7 +602,7 @@ fn replaying_server() -> (SocketAddr, mpsc::Receiver<usize>) {
         report
             .send(subscribes)
             .expect("the test waits for the report");
-    });
+    }));
 
     (address, observed)
 }
@@ -662,7 +668,7 @@ fn the_example_mount_manager_drives_real_mounts() {
         panic!("the snapshot's share was never mounted");
     }
 
-    control(
+    apply_change(
         &server,
         &Request::RuleAdd {
             namespace: namespace("work"),
@@ -673,7 +679,7 @@ fn the_example_mount_manager_drives_real_mounts() {
 
     // The control plane has no modify operation, so a re-mode is a remove
     // followed by an add, and the manager unmounts and remounts accordingly.
-    control(
+    apply_change(
         &server,
         &Request::RuleRemove {
             namespace: namespace("work"),
@@ -682,7 +688,7 @@ fn the_example_mount_manager_drives_real_mounts() {
         },
     );
     let unmounted = support::eventually(PATIENCE, || !root.join("docs").join("note.txt").exists());
-    control(
+    apply_change(
         &server,
         &Request::RuleAdd {
             namespace: namespace("work"),
@@ -694,7 +700,7 @@ fn the_example_mount_manager_drives_real_mounts() {
         note.exists() && std::fs::write(&note, b"nope").is_err()
     });
 
-    control(
+    apply_change(
         &server,
         &Request::NamespaceDelete {
             name: namespace("work"),
@@ -704,7 +710,7 @@ fn the_example_mount_manager_drives_real_mounts() {
     let torn_down = support::eventually(PATIENCE, || !mounted("tree"));
 
     manager.kill().expect("the mount manager is killed");
-    manager.wait().expect("the killed mount manager exits");
+    expect::ok(manager.wait(), "the killed mount manager exits");
     cleanup(&root);
 
     assert!(appeared, "a share that appeared was never mounted");

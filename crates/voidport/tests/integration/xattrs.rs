@@ -53,7 +53,7 @@ fn start(label: &str) -> (Fixture, String) {
         vec!["xattr", "add", "attrs", "user.*public*", "--read", "allow"],
         vec!["xattr", "add", "attrs", "system.*", "--write", "allow"],
     ] {
-        fixture.expect_ctl(&arguments);
+        drop(fixture.expect_ctl(&arguments));
     }
 
     let listed = fixture.expect_ctl(&["xattr", "list", "attrs"]);
@@ -182,7 +182,7 @@ fn xattr_rules_round_trip_through_the_operator_cli() {
     assert_the_help_states_the_acl_rules(&fixture);
 
     let long = format!("user.long.{}id", "*".repeat(256));
-    fixture.expect_ctl(&["xattr", "add", "attrs", &long, "--write", "allow"]);
+    drop(fixture.expect_ctl(&["xattr", "add", "attrs", &long, "--write", "allow"]));
     let with_long = fixture.expect_ctl(&["xattr", "list", "attrs"]);
     assert!(with_long.contains(&long), "{with_long}");
     let host = fixture.host("attrs/file.bin");
@@ -203,14 +203,14 @@ fn xattr_rules_round_trip_through_the_operator_cli() {
     assert_eq!(&value[..length], b"long glob");
     eprintln!("mounted long-glob matching: host probe and allowed write passed");
 
-    fixture.expect_ctl(&["xattr", "remove", "attrs", "system.*"]);
+    drop(fixture.expect_ctl(&["xattr", "remove", "attrs", "system.*"]));
     let gone = fixture.ctl(&["xattr", "remove", "attrs", "system.*"]);
     assert!(!gone.status.success(), "it is already gone");
     let after = fixture.expect_ctl(&["xattr", "list", "attrs"]);
     assert!(!after.contains("system.*"), "{after}");
 
     assert_the_rules_persist(&fixture, &long);
-    fixture.expect_ctl(&["xattr", "remove", "attrs", &long]);
+    drop(fixture.expect_ctl(&["xattr", "remove", "attrs", &long]));
     assert!(
         !fixture
             .expect_ctl(&["xattr", "list", "attrs"])
@@ -357,14 +357,14 @@ fn acl_removal_distinguishes_absent_present_and_hidden_attributes(entry: &str, n
     assert_eq!(&value[..read], acl);
     assert_eq!(fs::metadata(&host).expect("host metadata").mode(), before);
 
-    fixture.expect_ctl(&[
+    drop(fixture.expect_ctl(&[
         "xattr",
         "add",
         "attrs",
         "system.posix_acl_*",
         "--read",
         "deny",
-    ]);
+    ]));
     assert_eq!(
         rustix::fs::removexattr(guest.path(entry), name),
         Err(Errno::NODATA)

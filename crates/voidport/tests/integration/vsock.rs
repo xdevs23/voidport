@@ -26,6 +26,8 @@ use voidport::url::{Endpoint, MountUrl};
 use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
 use voidport_spawn::{Program, Stream};
 
+use crate::expect;
+
 const STALL: Duration = Duration::from_secs(5);
 
 const CONTENTS: &[u8] = b"0123456789";
@@ -193,7 +195,7 @@ fn a_vsock_mount_heals_paths_and_stales_descriptors_across_a_restart() {
         .open(guest.path("tree/data.bin"))
         .expect("opens before the restart");
     let mut before = Vec::new();
-    held.read_to_end(&mut before).expect("reads before");
+    expect::ok(held.read_to_end(&mut before), "reads before");
     assert_eq!(before, CONTENTS);
 
     ground.server.kill();
@@ -248,7 +250,7 @@ fn a_subscription_streams_a_delta_and_ends_cleanly_over_vsock() {
     assert_eq!(snapshot["v"], 1);
     assert_eq!(snapshot["entries"][0]["path"], "/tree");
 
-    control(
+    apply_change(
         &server,
         &Request::RuleAdd {
             namespace: namespace("work"),
@@ -259,7 +261,7 @@ fn a_subscription_streams_a_delta_and_ends_cleanly_over_vsock() {
     assert_eq!(added["path"], "/tree/docs");
     assert_eq!(added["mode"], "ro");
 
-    control(
+    apply_change(
         &server,
         &Request::NamespaceDelete {
             name: namespace("work"),
@@ -292,6 +294,10 @@ fn control(server: &Restartable, request: &Request) -> Reply {
     }
 }
 
+fn apply_change(server: &Restartable, request: &Request) {
+    assert_eq!(control(server, request), Reply::Done {});
+}
+
 /// The lines are pumped off the pipe by a thread of its own, so a test waiting
 /// for an event that never comes fails instead of hanging.
 struct Subscription {
@@ -308,14 +314,14 @@ impl Subscription {
             .expect("the voidport binary runs");
         let stdout = child.stdout.take().expect("stdout is piped");
         let (sender, lines) = mpsc::channel();
-        std::thread::spawn(move || {
+        drop(std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { return };
                 if sender.send(line).is_err() {
                     return;
                 }
             }
-        });
+        }));
         Self { child, lines }
     }
 

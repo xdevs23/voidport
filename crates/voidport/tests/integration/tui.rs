@@ -4,7 +4,7 @@ use std::fs;
 use std::time::Duration;
 
 use support::{Fixture, eventually};
-use voidport_control::{NamespaceName, Request, Rule, ShareMode};
+use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
 use voidport_test_support::tui::Harness;
 use voidport_tui::client::Session;
 use voidport_tui::event::Event;
@@ -29,13 +29,14 @@ fn a_rule_changed_through_the_interface_binds_at_the_guests_next_lookup() {
 
     let mut session =
         Session::connect(fixture.server.socket()).expect("the control socket accepts");
-    session
+    let added = session
         .call(&Request::RuleAdd {
             namespace: name("plain"),
             rule: Rule::new("/added", ShareMode::Rw).with_target("added"),
         })
         .expect("the server answers")
         .expect("the server accepts the rule");
+    assert_eq!(added, Reply::Done {});
 
     assert!(
         eventually(PATIENCE, || fs::metadata(guest.path("added")).is_ok()),
@@ -46,7 +47,7 @@ fn a_rule_changed_through_the_interface_binds_at_the_guests_next_lookup() {
         b"added"
     );
 
-    session
+    let removed = session
         .call(&Request::RuleRemove {
             namespace: name("plain"),
             path: "/added".to_owned(),
@@ -54,6 +55,7 @@ fn a_rule_changed_through_the_interface_binds_at_the_guests_next_lookup() {
         })
         .expect("the server answers")
         .expect("the server accepts the removal");
+    assert_eq!(removed, Reply::Done {});
     assert!(
         eventually(PATIENCE, || fs::metadata(guest.path("added")).is_err()),
         "the removed rule stayed visible to the guest"

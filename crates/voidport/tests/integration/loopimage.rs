@@ -20,6 +20,8 @@ use support::{Fixture, KilledOnDrop};
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::{run, test_name};
 
+use crate::expect;
+
 const IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
 const FILES: u8 = 48;
@@ -136,10 +138,10 @@ fn image_to_fill() -> Option<(String, PathBuf)> {
 }
 
 fn fill(device: &str, mountpoint: &Path) {
-    run(
+    drop(run(
         "mount",
         &["-t", "btrfs", device, &mountpoint.display().to_string()],
-    );
+    ));
     let path = |name: &str| mountpoint.join(name);
     fs::create_dir(path("nested")).expect("the image is writable");
     for index in 0..FILES {
@@ -155,10 +157,11 @@ fn fill(device: &str, mountpoint: &Path) {
         );
     }
     println!("{FILLED}");
-    std::io::stdin()
-        .read_to_end(&mut Vec::new())
-        .expect("the test tells the filler to unmount");
-    run("umount", &[&mountpoint.display().to_string()]);
+    expect::ok(
+        std::io::stdin().read_to_end(&mut Vec::new()),
+        "the test tells the filler to unmount",
+    );
+    drop(run("umount", &[&mountpoint.display().to_string()]));
 }
 
 fn payload(index: u8) -> Vec<u8> {
@@ -199,10 +202,10 @@ fn a_btrfs_image_on_the_mount_formats_mounts_and_checks_clean() {
     // `--nodiscard`: a discard on the loop device becomes a hole punch on the
     // backing file, which voidport does not implement, and an image that is
     // never discarded is exactly as valid.
-    run(
+    drop(run(
         "mkfs.btrfs",
         &["-f", "--nodiscard", "-L", "voidport", loopback.device()],
-    );
+    ));
 
     let inside = support::TempDir::new("image-mnt");
     let filler = Filler::start(fixture.directory.path(), loopback.device(), inside.path());

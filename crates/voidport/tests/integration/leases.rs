@@ -23,6 +23,7 @@ use voidport::url::MountUrl;
 use voidport_proto::opcode::Opcode;
 use voidport_spawn::{Program, Stream};
 
+use crate::expect;
 use crate::page_cache::{
     PAGE, a_mapped_page_follows_a_host_write, in_use, page_at_zero, require_leases,
     rewrite_unnoticed,
@@ -99,11 +100,13 @@ fn an_unmount_gives_the_lease_of_a_cached_file_up_before_it_returns() {
     guest
         .unmount_patiently()
         .expect("a quiet mountpoint unmounts");
-    OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&host)
-        .expect("no lease of the ended mount holds a host writer back");
+    drop(
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&host)
+            .expect("no lease of the ended mount holds a host writer back"),
+    );
 }
 
 #[test]
@@ -121,9 +124,10 @@ fn a_mount_whose_guardian_is_killed_gives_its_leases_up() {
 
     let relinquished = relay.arm(Opcode::Relinquish, Cut::HoldReply(Latch::released()));
     kill_the_guardian_of(&guest);
-    relinquished
-        .recv()
-        .expect("the server has given the leases of the session up");
+    expect::ok(
+        relinquished.recv(),
+        "the server has given the leases of the session up",
+    );
     drop(
         OpenOptions::new()
             .write(true)
@@ -203,9 +207,7 @@ fn a_program_held_in_a_write_waiting_for_a_host_reader_ends_on_sigkill_and_write
         .stderr(Stream::Inherit)
         .spawn()
         .expect("the writer starts");
-    reaching
-        .recv()
-        .expect("the write is on its way to the server");
+    expect::ok(reaching.recv(), "the write is on its way to the server");
     writer.kill().expect("SIGKILL is sent");
     let status = writer.wait().expect("the writer's exit is readable");
     assert_eq!(
@@ -267,10 +269,10 @@ fn a_cached_read_waiting_for_a_host_writer_goes_on_through_a_caught_signal() {
         let mut page = vec![0; PAGE];
         held.read_at(&mut page, 0).map(|read| page[..read].to_vec())
     });
-    behind
-        .reaching
-        .recv()
-        .expect("the read is on its way to the server");
+    expect::ok(
+        behind.reaching.recv(),
+        "the read is on its way to the server",
+    );
     signal::interrupt(&reader);
 
     behind
@@ -298,10 +300,10 @@ fn a_program_held_in_a_cached_read_ends_on_sigkill() {
         .spawn()
         .expect("the reader starts");
     drop(behind.held);
-    behind
-        .reaching
-        .recv()
-        .expect("the read is on its way to the server");
+    expect::ok(
+        behind.reaching.recv(),
+        "the read is on its way to the server",
+    );
     reader.kill().expect("SIGKILL is sent");
     let status = reader.wait().expect("the reader's exit is readable");
     assert_eq!(
@@ -328,7 +330,7 @@ fn a_mount_fails_where_the_server_fails_its_subscription_to_recalls() {
     ) else {
         panic!("a mount that the server cannot recall goes on");
     };
-    failed.try_recv().expect("the subscription failed");
+    expect::ok(failed.try_recv(), "the subscription failed");
     assert!(
         matches!(error, MountError::Subscribe(Errno::IO)),
         "the mount fails with the error of its subscription, and fails with {error:?}"
@@ -345,9 +347,7 @@ fn a_mount_of_a_server_without_recalls_reads_every_page_from_the_server() {
     let relay = Relay::start(fixture.server.data_unix());
     let refused = relay.arm(Opcode::Subscribe, Cut::Fail(Errno::OPNOTSUPP));
     let guest = fixture.mount_url("without-recalls", &relay.url("plain", "/tree"));
-    refused
-        .try_recv()
-        .expect("the server does not send recalls");
+    expect::ok(refused.try_recv(), "the server does not send recalls");
     let path = guest.path("unleased.bin");
     let _in_use = in_use(&path);
 
