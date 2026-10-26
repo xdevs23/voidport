@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use voidport_test_support::{create_directory, scratch_root};
+use voidport_test_support::{create_directory, remove_directory, scratch_root};
 use voidportd::state::Environment;
 
 pub use voidport_test_support::{
@@ -48,12 +48,17 @@ impl TempDir {
         self.path.join(name)
     }
 
+    #[must_use]
     pub fn directory(&self, name: &str) -> PathBuf {
         let path = self.join(name);
         create_directory(&path);
         path
     }
 
+    /// # Panics
+    ///
+    /// Panics where a directory cannot be created or the file cannot be written.
+    #[must_use]
     pub fn write(&self, name: &str, contents: &str) -> PathBuf {
         let path = self.join(name);
         if let Some(parent) = path.parent() {
@@ -66,7 +71,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        remove_directory(&self.path);
     }
 }
 
@@ -102,9 +107,9 @@ impl Dial for RunningServer {
     /// handshake themselves.
     fn mount(&self, namespace: &str, subpath: &str) -> wire::WireClient {
         let mut client = self.dial();
-        client
-            .hello(namespace, subpath)
-            .unwrap_or_else(|status| panic!("mounting {namespace}{subpath} failed: {status}"));
+        if let Err(status) = client.hello(namespace, subpath) {
+            panic!("mounting {namespace}{subpath} failed: {status}");
+        }
         client
     }
 }

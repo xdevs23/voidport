@@ -71,6 +71,11 @@ impl Fixture {
     /// The server writes the notifications of a connection in the order it
     /// published them, so what a client receives before the added rule is
     /// everything the earlier changes sent it.
+    ///
+    /// # Panics
+    ///
+    /// Panics where the namespace name is invalid, the server does not send the
+    /// events of the added rule or the removal of the rule does not follow it.
     pub fn share_events_before(
         &self,
         namespace: &str,
@@ -80,10 +85,10 @@ impl Fixture {
         let namespace = NamespaceName::new(namespace).expect("a valid namespace name");
         let marker = format!("{parent}/{SHARE_EVENT_MARKER}");
         let mut control = self.server.connect();
-        control.expect_ok(&Request::RuleAdd {
+        drop(control.expect_ok(&Request::RuleAdd {
             namespace: namespace.clone(),
             rule: Rule::new(marker.clone(), ShareMode::Ro),
-        });
+        }));
         let events = clients
             .iter_mut()
             .map(|client| {
@@ -100,11 +105,11 @@ impl Fixture {
                 }
             })
             .collect();
-        control.expect_ok(&Request::RuleRemove {
+        drop(control.expect_ok(&Request::RuleRemove {
             namespace,
             path: marker,
             r#match: None,
-        });
+        }));
         for client in clients {
             let removed = client.share_event();
             assert!(
@@ -267,6 +272,6 @@ pub fn supports_user_xattrs(path: &Path) -> bool {
     }
     let supported =
         rustix::fs::setxattr(&probe, "user.probe", b"1", rustix::fs::XattrFlags::empty()).is_ok();
-    let _ = fs::remove_file(&probe);
+    drop(fs::remove_file(&probe));
     supported
 }
