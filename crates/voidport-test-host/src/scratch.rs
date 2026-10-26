@@ -4,6 +4,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::cleanup_failed;
+
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const SCRATCH_MODE: u32 = 0o755;
@@ -42,13 +44,21 @@ pub fn create_directory(path: &Path) {
     }
 }
 
-/// Prints what stops the removal of a directory tree, unless the tree is already
-/// gone. It runs in drops, where a panic during unwinding aborts the process.
+/// Removes a directory tree, and hands what stops the removal to
+/// [`cleanup_failed`], unless the tree is already gone.
+///
+/// # Panics
+///
+/// Panics where the tree cannot be removed, unless the thread is already
+/// panicking.
 pub fn remove_directory(path: &Path) {
     if let Err(error) = fs::remove_dir_all(path)
         && error.kind() != io::ErrorKind::NotFound
     {
-        eprintln!("{} could not be removed: {error}", path.display());
+        cleanup_failed(format_args!(
+            "{} could not be removed: {error}",
+            path.display()
+        ));
     }
 }
 

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use voidport_test_support::{
-    DaemonConfig, RunningServer, create_directory, daemon_config, scratch_root,
+    DaemonConfig, RunningServer, create_directory, daemon_config, remove_directory, scratch_root,
 };
 
 /// The path of the unix listener is filled in per fixture, because two
@@ -71,12 +71,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.path) {
-            eprintln!(
-                "the temporary directory {} is not removed: {error}",
-                self.path.display()
-            );
-        }
+        remove_directory(&self.path);
     }
 }
 

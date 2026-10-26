@@ -26,7 +26,8 @@ use voidport::url::MountUrl;
 use voidport_control::{Reply, Request, Response, SessionSummary};
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::{
-    RunningServer, create_directory, daemon_config, open_descriptors, scratch_root,
+    RunningServer, create_directory, daemon_config, open_descriptors, remove_directory,
+    scratch_root,
 };
 
 /// Translates to guest uid 1000, so the forward direction of the map is visible
@@ -210,12 +211,7 @@ fn is_in_temp_dir(path: &Path) -> bool {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.path) {
-            cleanup_failed(format_args!(
-                "the temporary directory {} is not removed: {error}",
-                self.path.display()
-            ));
-        }
+        remove_directory(&self.path);
     }
 }
 
