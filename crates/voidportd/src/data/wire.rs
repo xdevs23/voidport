@@ -29,7 +29,7 @@ use voidport_proto::opcode::Opcode;
 use voidport_proto::piece::{self, Closing, PIECE_LEN_LEN};
 
 use super::pool::Thread;
-use crate::host::Io;
+use crate::host::{FileOffset, Io};
 
 #[derive(Debug)]
 pub enum End {
@@ -486,29 +486,29 @@ pub struct FileSource<'t, T> {
     threads: &'t T,
     first: Option<Thread>,
     file: Io,
-    offset: u64,
+    offset: Result<FileOffset, Errno>,
 }
 
 impl<'t, T: Threads> FileSource<'t, T> {
     #[must_use]
-    pub fn new(threads: &'t T, first: Thread, file: Io, offset: u64) -> Self {
+    pub fn new(threads: &'t T, first: Thread, file: Io, offset: FileOffset) -> Self {
         Self {
             threads,
             first: Some(first),
             file,
-            offset,
+            offset: Ok(offset),
         }
     }
 }
 
 impl<T: Threads> Source for FileSource<'_, T> {
     async fn read(&mut self, buffer: Buffer, len: usize) -> Result<Filled, End> {
+        let offset = self.offset.map_err(End::File)?;
         let mut thread = match self.first.take() {
             Some(first) => first,
             None => self.threads.thread().await?,
         };
         let file = self.file.clone();
-        let offset = self.offset;
         let (buffer, read) = thread
             .run(move || {
                 let mut buffer = buffer;
@@ -521,12 +521,12 @@ impl<T: Threads> Source for FileSource<'_, T> {
             .map_err(|_| End::File(Errno::IO))?;
         drop(thread);
         let (len, then) = read.map_err(End::File)?;
-        self.offset += len as u64;
+        self.offset = offset.advanced(len);
         Ok(Filled { buffer, len, then })
     }
 }
 
-pub fn after_read(file: &Io, offset: u64, len: usize, read: usize) -> Result<Then, Errno> {
+pub fn after_read(file: &Io, offset: FileOffset, len: usize, read: usize) -> Result<Then, Errno> {
     if read == 0 {
         return Ok(Then::Exhausted);
     }
@@ -534,10 +534,10 @@ pub fn after_read(file: &Io, offset: u64, len: usize, read: usize) -> Result<The
         return Ok(Then::More);
     }
     let size = u64::try_from(rustix::fs::fstat(file.fd())?.st_size).map_err(|_| Errno::IO)?;
-    Ok(if offset + read as u64 >= size {
-        Then::Exhausted
-    } else {
+    Ok(if offset.advanced(read).is_ok_and(|end| end.get() < size) {
         Then::Stop
+    } else {
+        Then::Exhausted
     })
 }
 
@@ -551,26 +551,26 @@ pub struct FileSink<'t, T> {
     threads: &'t T,
     file: Io,
     flags: ReadWriteFlags,
-    offset: u64,
+    offset: Result<FileOffset, Errno>,
 }
 
 impl<'t, T: Threads> FileSink<'t, T> {
     #[must_use]
-    pub fn new(threads: &'t T, file: Io, flags: ReadWriteFlags, offset: u64) -> Self {
+    pub fn new(threads: &'t T, file: Io, flags: ReadWriteFlags, offset: FileOffset) -> Self {
         Self {
             threads,
             file,
             flags,
-            offset,
+            offset: Ok(offset),
         }
     }
 }
 
 impl<T: Threads> Sink for FileSink<'_, T> {
     async fn write(&mut self, buffer: Buffer, len: usize) -> Result<Taken, End> {
+        let offset = self.offset.map_err(End::File)?;
         let mut thread = self.threads.thread().await?;
-        let file = self.file.clone();
-        let (offset, flags) = (self.offset, self.flags);
+        let (file, flags) = (self.file.clone(), self.flags);
         let (buffer, written) = thread
             .run(move || {
                 let written = write_piece(&file, &buffer[..len], offset, flags);
@@ -580,7 +580,7 @@ impl<T: Threads> Sink for FileSink<'_, T> {
             .map_err(|_| End::File(Errno::IO))?;
         drop(thread);
         let written = written.map_err(End::File)?;
-        self.offset += written as u64;
+        self.offset = offset.advanced(written);
         Ok(Taken {
             buffer,
             len: written,
@@ -591,7 +591,7 @@ impl<T: Threads> Sink for FileSink<'_, T> {
 fn write_piece(
     file: &Io,
     piece: &[u8],
-    offset: u64,
+    offset: FileOffset,
     flags: ReadWriteFlags,
 ) -> Result<usize, Errno> {
     write_at(
@@ -610,15 +610,19 @@ fn write_piece(
 /// on a cached handle; an `uncached` handle makes no continuation. Each call
 /// either makes progress or ends the write, and a call that writes nothing ends
 /// it with the count so far. An error after progress returns that progress.
-pub fn write_at<E>(
+pub fn write_at<E: From<Errno>>(
     uncached: bool,
     len: usize,
-    offset: u64,
-    mut call: impl FnMut(usize, u64) -> Result<(usize, usize), E>,
+    offset: FileOffset,
+    mut call: impl FnMut(usize, FileOffset) -> Result<(usize, usize), E>,
 ) -> Result<usize, E> {
     let mut written = 0usize;
     while written < len {
-        match call(written, offset + written as u64) {
+        match offset
+            .advanced(written)
+            .map_err(E::from)
+            .and_then(|at| call(written, at))
+        {
             Ok((0, _)) => break,
             Ok((count, offered)) => {
                 written += count;
@@ -639,7 +643,7 @@ pub fn write_at<E>(
 pub fn write_collected(
     file: &Io,
     pieces: &[Buffer],
-    offset: u64,
+    offset: FileOffset,
     flags: ReadWriteFlags,
 ) -> Result<usize, Errno> {
     if flags.contains(ReadWriteFlags::APPEND) {
@@ -648,7 +652,10 @@ pub fn write_collected(
     }
     let mut written = 0usize;
     for piece in pieces {
-        match write_piece(file, piece, offset + written as u64, flags) {
+        match offset
+            .advanced(written)
+            .and_then(|at| write_piece(file, piece, at, flags))
+        {
             Ok(count) => {
                 written += count;
                 if count < piece.len() {
@@ -974,24 +981,34 @@ mod tests {
         assert_eq!(written_or_errno(&carried), Ok(64));
     }
 
+    fn at(offset: u64) -> FileOffset {
+        FileOffset::try_from(offset).expect("a file offset")
+    }
+
     #[test]
     fn a_write_goes_on_after_a_short_call_only_on_a_cached_handle() {
-        let short = |done: usize, at: u64| -> Result<(usize, usize), Errno> {
+        let short = |done: usize, at: FileOffset| -> Result<(usize, usize), Errno> {
             assert_eq!(
-                at,
+                at.get(),
                 100 + done as u64,
                 "a call starts where the last stopped"
             );
             Ok(((10 - done).min(4), 10 - done))
         };
-        assert_eq!(write_at(false, 10, 100, short), Ok(10));
-        assert_eq!(write_at(true, 10, 100, short), Ok(4));
+        assert_eq!(write_at(false, 10, at(100), short), Ok(10));
+        assert_eq!(write_at(true, 10, at(100), short), Ok(4));
         assert_eq!(
-            write_at(false, 10, 0, |_, _| Ok::<_, Errno>((0, 10))),
+            write_at(false, 10, at(0), |_, _| Ok::<_, Errno>((0, 10))),
             Ok(0)
         );
+        let last = libc::off_t::MAX.unsigned_abs();
+        assert_eq!(
+            write_at(false, 10, at(last - 3), |_, _| Ok::<_, Errno>((4, 10))),
+            Ok(4),
+            "no call starts past the last file offset"
+        );
         let mut calls = 0;
-        let failing = |_: usize, _: u64| {
+        let failing = |_: usize, _: FileOffset| {
             calls += 1;
             if calls == 1 {
                 Ok((4, 4))
@@ -999,9 +1016,11 @@ mod tests {
                 Err(Errno::NOSPC)
             }
         };
-        assert_eq!(write_at(true, 10, 0, failing), Ok(4));
+        assert_eq!(write_at(true, 10, at(0), failing), Ok(4));
         assert_eq!(
-            write_at(false, 10, 0, |_, _| Err::<(usize, usize), _>(Errno::NOSPC)),
+            write_at(false, 10, at(0), |_, _| Err::<(usize, usize), _>(
+                Errno::NOSPC
+            )),
             Err(Errno::NOSPC)
         );
     }

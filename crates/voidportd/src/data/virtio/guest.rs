@@ -20,6 +20,7 @@ use vm_memory::{
 };
 
 use super::ring::Started;
+use crate::host::FileOffset;
 use crate::host::constant::usize_of;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +101,12 @@ pub(crate) enum Unreached {
 pub(crate) enum Failed {
     Host(Errno),
     Guest(Unreached),
+}
+
+impl From<Errno> for Failed {
+    fn from(errno: Errno) -> Self {
+        Self::Host(errno)
+    }
 }
 
 struct Vector<G> {
@@ -255,7 +262,7 @@ impl Chain {
     pub(crate) fn read_file(
         &self,
         fd: BorrowedFd<'_>,
-        offset: u64,
+        offset: FileOffset,
         areas: &Areas,
     ) -> Result<(usize, usize), Failed> {
         let _open = self
@@ -272,7 +279,6 @@ impl Chain {
                 (pointer, iovec)
             })
             .map_err(Failed::Guest)?;
-        let offset = libc::off_t::try_from(offset).map_err(|_| Failed::Host(Errno::INVAL))?;
         // SAFETY: the call is unavoidable, since no safe binding reads into
         // memory another party shares; the safe alternatives are listed in the
         // module documentation. `fd` is an open descriptor for the length of
@@ -289,7 +295,7 @@ impl Chain {
                 fd.as_raw_fd(),
                 vector.iovecs.as_ptr(),
                 vector.count(),
-                offset,
+                offset.as_off_t(),
             )
         };
         let asked = vector.len();
@@ -304,7 +310,7 @@ impl Chain {
     pub(crate) fn write_file(
         &self,
         fd: BorrowedFd<'_>,
-        offset: u64,
+        offset: FileOffset,
         areas: &Areas,
         flags: ReadWriteFlags,
     ) -> Result<(usize, usize), Failed> {
@@ -322,7 +328,6 @@ impl Chain {
                 (pointer, iovec)
             })
             .map_err(Failed::Guest)?;
-        let offset = libc::off_t::try_from(offset).map_err(|_| Failed::Host(Errno::INVAL))?;
         let flags = libc::c_int::try_from(flags.bits()).map_err(|_| Failed::Host(Errno::INVAL))?;
         // SAFETY: the call is unavoidable, since no safe binding writes from
         // memory another party shares; the safe alternatives are listed in the
@@ -341,7 +346,7 @@ impl Chain {
                 fd.as_raw_fd(),
                 vector.iovecs.as_ptr(),
                 vector.count(),
-                offset,
+                offset.as_off_t(),
                 flags,
             )
         };

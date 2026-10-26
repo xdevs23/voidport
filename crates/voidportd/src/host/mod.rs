@@ -21,6 +21,6 @@ pub mod xattr;
 pub use attr::{
     FileKind, HostAttr, HostIdentity, NodeIdentity, SynthesizedTimes, synthesized_attr,
 };
-pub use direct::{Description, Io, Transfer};
+pub use direct::{Description, FileOffset, Io, Transfer};
 pub use grafts::{GraftError, Grafts};
 pub use open::{CONTAINMENT, dup, pin_child, pin_relative, reopen};

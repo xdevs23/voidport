@@ -15,7 +15,7 @@ use crate::data::ops;
 use crate::data::session::Kept;
 use crate::data::virtio::guest::{Areas, Chain, Failed, Unreached};
 use crate::data::wire::{self, Carried, End, Ending, Out as _, ReplySink, Then, Threads as _};
-use crate::host::Io;
+use crate::host::{FileOffset, Io};
 
 pub(super) struct ChainRequest {
     pub(super) framed: Arc<Framed>,
@@ -64,8 +64,8 @@ async fn read_into(
     let Some((file, waiting)) = reading.ahead(&connection, request_id).await else {
         return;
     };
-    let file = match file {
-        Ok(opened) => opened.io,
+    let (file, offset) = match file {
+        Ok(opened) => (opened.io, opened.offset),
         Err(errno) => {
             drop(waiting);
             return connection.refuse(request_id, Opcode::Read, errno).await;
@@ -75,7 +75,7 @@ async fn read_into(
         return;
     };
     let reading = Arc::clone(&framed);
-    let (offset, size) = (body.offset.get(), body.size.get() as usize);
+    let size = body.size.get() as usize;
     let read = thread
         .run(move || {
             let data = reading.data.slice(0, size);
@@ -115,7 +115,12 @@ async fn read_into(
     }
 }
 
-fn read_file(chain: &Chain, file: &Io, offset: u64, data: &Areas) -> Result<Carried, Unreached> {
+fn read_file(
+    chain: &Chain,
+    file: &Io,
+    offset: FileOffset,
+    data: &Areas,
+) -> Result<Carried, Unreached> {
     let transfer = file.transfer();
     let want = data.len();
     let mut moved = 0usize;
@@ -125,7 +130,10 @@ fn read_file(chain: &Chain, file: &Io, offset: u64, data: &Areas) -> Result<Carr
         }
         let rest = want - moved;
         let piece = wire::cut(rest, rest as u64, transfer.offset_alignment());
-        let at = offset + moved as u64;
+        let at = match offset.advanced(moved) {
+            Ok(at) => at,
+            Err(errno) => break Ending::Failed(End::File(errno)),
+        };
         let area = data.slice(moved, piece);
         match file
             .call(|fd| Ok(chain.read_file(fd, at, &area)))
@@ -172,6 +180,10 @@ async fn write(
         Ok(parsed) => parsed,
         Err(error) => return connection.poison(&error),
     };
+    let offset = match FileOffset::try_from(body.offset.get()) {
+        Ok(offset) => offset,
+        Err(errno) => return answer_write(connection, request_id, Err(errno), None).await,
+    };
     let file = ops::file::file_of(&connection.session, body.handle.get());
     let io = ahead(writing(&file));
     match refusal(connection, &body, node_id, &io).await {
@@ -215,7 +227,7 @@ async fn write(
         return;
     };
     let chain = Arc::clone(framed);
-    let (offset, flags) = (body.offset.get(), file.write_flags());
+    let flags = file.write_flags();
     let written = thread
         .run(move || write_file(&chain.chain, &io, flags, offset, &data))
         .await;
@@ -233,7 +245,7 @@ fn write_file(
     chain: &Chain,
     file: &Io,
     flags: ReadWriteFlags,
-    offset: u64,
+    offset: FileOffset,
     data: &Areas,
 ) -> Result<Result<u64, Errno>, Unreached> {
     let call = |at, area: &Areas| {
@@ -252,12 +264,14 @@ fn write_file(
     while moved < data.len() {
         let rest = data.len() - moved;
         let piece = wire::cut(rest, rest as u64, transfer.offset_alignment());
-        let written = wire::write_at(
-            transfer.is_direct(),
-            piece,
-            offset + moved as u64,
-            |done, at| call(at, &data.slice(moved + done, piece - done)),
-        );
+        let written = offset
+            .advanced(moved)
+            .map_err(Failed::Host)
+            .and_then(|start| {
+                wire::write_at(transfer.is_direct(), piece, start, |done, at| {
+                    call(at, &data.slice(moved + done, piece - done))
+                })
+            });
         match written {
             Ok(written) => {
                 moved += written;

@@ -4,9 +4,9 @@
 //! backing read and write use it without a copy.
 //!
 //! The request is not repaired. The offset and the length of the guest are
-//! handed to the kernel as they arrived, and a request that the backing
-//! filesystem calls misaligned is refused by that filesystem with the errno a
-//! local program would get. The wire cuts its pieces at multiples of the offset
+//! handed to the kernel as they arrived, once the offset is a [`FileOffset`],
+//! and a request that the backing filesystem calls misaligned is refused by
+//! that filesystem with the errno a local program would get. The wire cuts its pieces at multiples of the offset
 //! alignment, so an aligned request is aligned piece by piece.
 //!
 //! Every handle makes one `statx` when it is opened, which records the preferred
@@ -204,6 +204,47 @@ fn direct_flag(direct: bool) -> OFlags {
     }
 }
 
+/// A file offset or size that fits in `off_t`. `pwritev2` reads `u64::MAX` as
+/// the current position of the description, and a larger value is negative
+/// once the kernel reads it as `off_t`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileOffset(libc::off_t);
+
+impl TryFrom<u64> for FileOffset {
+    type Error = Errno;
+
+    /// `EINVAL` past `off_t::MAX`, as a local `pwrite` returns for a negative
+    /// offset.
+    fn try_from(value: u64) -> Result<Self, Errno> {
+        libc::off_t::try_from(value)
+            .map(Self)
+            .map_err(|_| Errno::INVAL)
+    }
+}
+
+impl FileOffset {
+    #[must_use]
+    pub fn get(self) -> u64 {
+        self.0.unsigned_abs()
+    }
+
+    #[must_use]
+    pub fn as_off_t(self) -> libc::off_t {
+        self.0
+    }
+
+    /// # Errors
+    ///
+    /// `EINVAL` when the sum passes `off_t::MAX`.
+    pub fn advanced(self, by: usize) -> Result<Self, Errno> {
+        libc::off_t::try_from(by)
+            .ok()
+            .and_then(|by| self.0.checked_add(by))
+            .map(Self)
+            .ok_or(Errno::INVAL)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Io {
     description: Arc<Description>,
@@ -259,8 +300,8 @@ impl Io {
     /// Returns the host errno, `EINVAL` included: that is what a backing
     /// filesystem returns for a request whose offset or length it calls
     /// misaligned, and it reaches the guest unchanged.
-    pub fn read(&self, into: &mut [u8], offset: u64) -> Result<usize, Errno> {
-        self.call(|fd| rustix::io::pread(fd, into, offset))
+    pub fn read(&self, into: &mut [u8], offset: FileOffset) -> Result<usize, Errno> {
+        self.call(|fd| rustix::io::pread(fd, into, offset.get()))
     }
 
     /// # Errors
@@ -269,10 +310,10 @@ impl Io {
     pub fn write(
         &self,
         from: &[IoSlice<'_>],
-        offset: u64,
+        offset: FileOffset,
         flags: ReadWriteFlags,
     ) -> Result<usize, Errno> {
-        self.call(|fd| rustix::io::pwritev2(fd, from, offset, flags))
+        self.call(|fd| rustix::io::pwritev2(fd, from, offset.get(), flags))
     }
 
     /// The call of a transfer that [`Self::read`] and [`Self::write`] do not make,
@@ -299,9 +340,24 @@ mod tests {
 
     const PAGE: usize = 4096;
 
+    fn at(offset: u64) -> FileOffset {
+        FileOffset::try_from(offset).expect("a file offset")
+    }
+
     fn pinned(path: &std::path::Path) -> OwnedFd {
         rustix::fs::open(path, OFlags::PATH, rustix::fs::Mode::empty())
             .expect("the file opens by path")
+    }
+
+    #[test]
+    fn a_file_offset_ends_at_off_t_max() {
+        let last = libc::off_t::MAX.unsigned_abs();
+        assert_eq!(at(last).get(), last);
+        assert_eq!(FileOffset::try_from(last + 1), Err(Errno::INVAL));
+        assert_eq!(FileOffset::try_from(u64::MAX), Err(Errno::INVAL));
+        assert_eq!(at(last - 4).advanced(4), Ok(at(last)));
+        assert_eq!(at(last - 4).advanced(5), Err(Errno::INVAL));
+        assert_eq!(at(0).advanced(usize::MAX), Err(Errno::INVAL));
     }
 
     #[test]
@@ -338,12 +394,12 @@ mod tests {
         assert_eq!(transfer.offset_alignment(), None);
 
         assert_eq!(
-            io.write(&[IoSlice::new(b"AB")], 4, ReadWriteFlags::empty())
+            io.write(&[IoSlice::new(b"AB")], at(4), ReadWriteFlags::empty())
                 .expect("writable"),
             2
         );
         let mut read = [0u8; 3];
-        assert_eq!(io.read(&mut read, 3).expect("readable"), 3);
+        assert_eq!(io.read(&mut read, at(3)).expect("readable"), 3);
         assert_eq!(&read, b"3AB");
     }
 
@@ -371,17 +427,17 @@ mod tests {
             *byte = value;
         }
         assert_eq!(
-            io.write(&[IoSlice::new(&written)], 0, ReadWriteFlags::empty())
+            io.write(&[IoSlice::new(&written)], at(0), ReadWriteFlags::empty())
                 .expect("aligned"),
             PAGE
         );
         let mut read = memory.buffer(PAGE, transfer.memory_alignment()).await;
-        assert_eq!(io.read(&mut read, 0).expect("aligned"), PAGE);
+        assert_eq!(io.read(&mut read, at(0)).expect("aligned"), PAGE);
         assert_eq!(&read[..], &written[..], "the aligned buffer round-tripped");
 
         let mut unaligned = vec![0u8; PAGE + 1];
         if rustix::io::pread(io.fd(), &mut unaligned[1..], 0).is_err() {
-            assert!(io.read(&mut read, 1).is_err());
+            assert!(io.read(&mut read, at(1)).is_err());
         }
     }
 
@@ -406,7 +462,7 @@ mod tests {
         page.fill(b'D');
         assert_eq!(
             direct
-                .write(&[IoSlice::new(&page)], 0, ReadWriteFlags::empty())
+                .write(&[IoSlice::new(&page)], at(0), ReadWriteFlags::empty())
                 .expect("aligned"),
             PAGE
         );
@@ -414,14 +470,19 @@ mod tests {
             buffered
                 .write(
                     &[IoSlice::new(b"bb")],
-                    PAGE as u64 + 1,
+                    at(PAGE as u64 + 1),
                     ReadWriteFlags::empty()
                 )
                 .expect("a buffered transfer accepts any offset"),
             2
         );
         let mut read = [0u8; 4];
-        assert_eq!(buffered.read(&mut read, PAGE as u64 - 1).expect("reads"), 4);
+        assert_eq!(
+            buffered
+                .read(&mut read, at(PAGE as u64 - 1))
+                .expect("reads"),
+            4
+        );
         assert_eq!(&read, b"D\0bb");
         assert!(
             !rustix::fs::fcntl_getfl(buffered.fd())

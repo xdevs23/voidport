@@ -1135,6 +1135,24 @@ fn a_read_into_the_page_cache_waiting_for_the_lease_ends_with_eintr_on_a_cancel(
 }
 
 #[test]
+fn a_read_into_the_page_cache_past_the_last_file_offset_takes_no_lease() {
+    let fixture = Fixture::start("lease-fill-offset");
+    let (mut guest, _file, uncached, writer) = uncached_beside_a_host_writer(&fixture);
+
+    let read = guest.send(
+        0,
+        &ReadRequest::new(uncached, u64::MAX, 7, ReadInto::PageCache),
+        &[],
+    );
+    drop(writer);
+    assert_eq!(statuses(&mut guest, &[read]), [status::INVAL]);
+    assert!(
+        !held_back(&fixture.tree("data.bin")),
+        "no lease was taken for the refused read"
+    );
+}
+
+#[test]
 fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
     let fixture = Fixture::start("lease-fill-unrenewed");
     assert_eq!(leased_reply(fixture.graft_root()), KEEP_CACHE);

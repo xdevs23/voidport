@@ -21,9 +21,9 @@ use crate::data::cache::Unserved;
 use crate::data::handle::FileHandle;
 use crate::data::node::{GENERATION, Node};
 use crate::data::session::{Resolved, Session};
-use crate::host::Io;
 use crate::host::lock::LockKind;
 use crate::host::open::proc_path;
+use crate::host::{FileOffset, Io};
 use crate::records::PrivilegedBits;
 
 /// The generation is 0 by contract: node ids are never reused within a session.
@@ -86,6 +86,9 @@ pub fn setattr(
     node.require_writable()?;
     let body = request.body();
     let valid = body.valid.get();
+    let size = (valid & setattr_valid::SIZE != 0)
+        .then(|| FileOffset::try_from(body.size.get()))
+        .transpose()?;
     // One namespace snapshot for the whole operation, so the reopen that may
     // produce this descriptor and the ownership algebra below cannot come
     // from two different published states.
@@ -94,11 +97,12 @@ pub fn setattr(
     let path = proc_path(fd.as_fd());
     // A truncate obtains the description it writes through before anything
     // else changes, because it may wait and serve the request again.
-    let truncating = if valid & setattr_valid::SIZE != 0 {
-        let handle = (valid & setattr_valid::HANDLE != 0).then(|| body.handle.get());
-        Some(truncation(session, &node, &fd, handle)?)
-    } else {
-        None
+    let truncating = match size {
+        Some(size) => {
+            let handle = (valid & setattr_valid::HANDLE != 0).then(|| body.handle.get());
+            Some((size, truncation(session, &node, &fd, handle)?))
+        }
+        None => None,
     };
 
     if valid & setattr_valid::MODE != 0 {
@@ -162,8 +166,8 @@ pub fn setattr(
         };
         rustix::fs::utimensat(CWD, path.as_str(), &times, AtFlags::empty())?;
     }
-    if let Some((io, _handle)) = &truncating {
-        rustix::fs::ftruncate(io.fd(), body.size.get())?;
+    if let Some((size, (io, _handle))) = &truncating {
+        rustix::fs::ftruncate(io.fd(), size.get())?;
     }
 
     let attr = session.attr(&node)?;

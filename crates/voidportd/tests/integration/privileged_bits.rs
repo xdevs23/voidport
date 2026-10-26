@@ -663,3 +663,38 @@ fn a_marked_write_through_a_read_only_handle_is_refused_and_clears_nothing() {
         "and the file took no byte"
     );
 }
+
+#[test]
+fn a_marked_write_past_the_last_file_offset_is_refused_and_clears_nothing() {
+    let fixture = Fixture::start("privbits-offset-write");
+    let mut client = fixture.server.mount("plain", "/tree");
+    let entry = client.lookup(ROOT, "data.bin").expect("resolves");
+    client
+        .setattr(entry.node_id, chmod(0o4755))
+        .map(drop)
+        .expect("the chmod records setuid");
+
+    let handle = client
+        .open(entry.node_id, OFlags::RDWR)
+        .expect("the file opens");
+    assert_eq!(
+        client.write_marked(
+            entry.node_id,
+            handle,
+            u64::MAX,
+            b"x",
+            write_flags::PRIVILEGED_STRIP
+        ),
+        Err(status::INVAL)
+    );
+    assert_eq!(
+        presented(&mut client, "data.bin"),
+        0o4755,
+        "the refused write left the recorded setuid bit as it was"
+    );
+    assert_eq!(
+        fs::read(fixture.tree("data.bin")).expect("readable"),
+        b"0123456789",
+        "and no byte was written to the file"
+    );
+}

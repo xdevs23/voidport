@@ -327,6 +327,49 @@ fn data_round_trips_through_a_read_write_graft() {
 }
 
 #[test]
+fn an_offset_past_the_last_file_offset_is_refused_and_leaves_the_file_alone() {
+    let fixture = Fixture::start("offset-range");
+    let mut client = fixture.server.mount("plain", "/tree");
+    let file = client.lookup(ROOT, "data.bin").expect("resolves");
+    let handle = client.open(file.node_id, OFlags::RDWR).expect("opens");
+    let appending = client
+        .open(file.node_id, OFlags::RDWR | OFlags::APPEND)
+        .expect("opens");
+    let before = fs::metadata(fixture.tree("data.bin")).expect("the host file");
+
+    for offset in [i64::MAX.cast_unsigned() + 1, u64::MAX] {
+        assert_eq!(client.write(handle, offset, b"XY"), Err(status::INVAL));
+        assert_eq!(client.write(appending, offset, b"XY"), Err(status::INVAL));
+        assert_eq!(client.read(handle, offset, 4), Err(status::INVAL));
+        assert_eq!(client.read(handle, offset, 0), Err(status::INVAL));
+        let mut request = setattr(setattr_valid::SIZE | setattr_valid::MODE | setattr_valid::MTIME);
+        request.size = U64::new(offset);
+        request.mode = U32::new(0o600);
+        request.mtime = voidport_proto::attr::Timespec::new(7, 0);
+        assert_eq!(
+            client.setattr(file.node_id, request).map(|_| ()),
+            Err(status::INVAL)
+        );
+    }
+    let last = i64::MAX.cast_unsigned();
+    assert_eq!(
+        client.write(handle, last, b""),
+        Ok(0),
+        "the last file offset is not refused"
+    );
+    assert_eq!(client.read(handle, last, 0), Ok(Vec::new()));
+    client.release(appending).expect("releases");
+    client.release(handle).expect("releases");
+    let after = fs::metadata(fixture.tree("data.bin")).expect("the host file");
+    assert_eq!(
+        fs::read(fixture.tree("data.bin")).expect("readable"),
+        b"0123456789"
+    );
+    assert_eq!(after.mode(), before.mode(), "the setattr changed no mode");
+    assert_eq!(after.mtime(), before.mtime(), "the setattr changed no time");
+}
+
+#[test]
 fn every_write_class_operation_through_a_read_only_node_is_refused() {
     let fixture = Fixture::start("read-only");
     let mut client = fixture.server.mount("plain", "/readonly");

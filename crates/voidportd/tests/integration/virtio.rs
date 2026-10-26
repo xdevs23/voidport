@@ -10,7 +10,7 @@ use crate::frontend::{
     Device, EVENT_INDEX, FEATURES, INDIRECT, QUEUE_SIZE, REPLY_LEN, Wait, body, frame, frame_chain,
     guest_memory, hello, lock, open, state_with_vhost_user,
 };
-use support::wire::ROOT;
+use support::wire::{ROOT, status};
 use support::{RunningServer, TempDir, daemon_config};
 use vm_memory::GuestMemoryMmap;
 use voidport_control::SessionSummary;
@@ -18,8 +18,12 @@ use voidport_proto::chain::{ChainHead, ChainKind, ChannelNumber};
 use voidport_proto::frame::{Frame, Parsed};
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
-use voidport_proto::ops::file::{ReadRequest, SetlkResponse, WriteRequest, WriteResponse};
-use voidport_proto::ops::node::GetattrRequest;
+use voidport_proto::ops::file::{
+    ReadRequest, SetlkResponse, WriteRequest, WriteResponse, write_flags,
+};
+use voidport_proto::ops::node::{
+    GetattrRequest, GetattrResponse, SetattrRequest, SetattrResponse, setattr_valid,
+};
 use voidport_proto::piece::{self, ClosingBody};
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
@@ -88,6 +92,13 @@ impl Device<'_> {
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..251).cycle().take(len).map(|at| at ^ seed).collect()
+}
+
+fn status_of(reply: &[u8]) -> i32 {
+    let Ok(Parsed::Frame(head)) = Frame::parse_prefix(reply, &LIMITS) else {
+        panic!("a reply head");
+    };
+    head.status().expect("a response")
 }
 
 #[test]
@@ -344,5 +355,96 @@ fn a_stopped_queue_puts_back_the_chains_in_flight() {
     assert_eq!(
         Frame::parse(&reply, &LIMITS).expect("a reply").status(),
         Ok(0)
+    );
+}
+
+#[test]
+fn a_channel_refuses_an_offset_past_the_last_file_offset_and_clears_nothing() {
+    let server = Server::start("virtio-offset-range");
+    let path = server.host_file("data.bin");
+    fs::write(&path, b"0123456789").expect("a host file");
+    let (memory, file) = guest_memory();
+    let mut device = server.device(&memory, &file, 1, FEATURES);
+    let (handle, node) = open(&mut device, &server, 1, "data.bin");
+    let chmod = SetattrRequest {
+        valid: U32::new(setattr_valid::MODE),
+        reserved: U32::ZERO,
+        handle: U64::ZERO,
+        size: U64::ZERO,
+        mode: U32::new(0o4755),
+        uid: U32::ZERO,
+        gid: U32::ZERO,
+        reserved2: U32::ZERO,
+        atime: voidport_proto::attr::Timespec::new(0, 0),
+        mtime: voidport_proto::attr::Timespec::new(0, 0),
+        ctime: voidport_proto::attr::Timespec::new(0, 0),
+    };
+    let reply = device.exchange(
+        &server,
+        0,
+        1,
+        &frame(5, node, &chmod, &[]),
+        &[],
+        &[REPLY_LEN],
+    );
+    let _changed: SetattrResponse = body(&reply);
+
+    for (request_id, size) in [(6, 4), (7, 0)] {
+        let read = ReadRequest {
+            handle: U64::new(handle),
+            offset: U64::new(u64::MAX),
+            size: U32::new(size),
+            flags: U32::ZERO,
+        };
+        let reply = device.exchange(
+            &server,
+            0,
+            1,
+            &frame(request_id, node, &read, &[]),
+            &[],
+            &[REPLY_LEN, 4096],
+        );
+        assert_eq!(status_of(&reply), status::INVAL, "a read of {size} bytes");
+    }
+    let write = WriteRequest {
+        handle: U64::new(handle),
+        offset: U64::new(u64::MAX),
+        data_len: U32::new(1),
+        flags: U32::ZERO,
+        write_flags: U32::new(write_flags::PRIVILEGED_STRIP),
+        reserved: U32::ZERO,
+    };
+    let reply = device.exchange(
+        &server,
+        0,
+        1,
+        &frame(8, node, &write, b"x"),
+        &[],
+        &[REPLY_LEN],
+    );
+    assert_eq!(status_of(&reply), status::INVAL);
+
+    let getattr = GetattrRequest {
+        handle: U64::ZERO,
+        flags: U32::ZERO,
+        reserved: U32::ZERO,
+    };
+    let reply = device.exchange(
+        &server,
+        0,
+        1,
+        &frame(9, node, &getattr, &[]),
+        &[],
+        &[REPLY_LEN],
+    );
+    assert_eq!(
+        body::<GetattrResponse>(&reply).attr.mode.get() & 0o7777,
+        0o4755,
+        "the refused write left the recorded setuid bit as it was"
+    );
+    assert_eq!(
+        fs::read(&path).expect("the host file"),
+        b"0123456789",
+        "and no byte was written to the file"
     );
 }

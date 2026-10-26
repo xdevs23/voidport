@@ -59,7 +59,7 @@ use super::token::Refused;
 use super::wire::{self, End, Ending, FileSink, FileSource, Out, ReplySink, SocketSource, Threads};
 use crate::data::cache::{Postponed, Unserved};
 use crate::data::node::ROOT_NODE_ID;
-use crate::host::{Io, Transfer};
+use crate::host::{FileOffset, Io, Transfer};
 
 mod ahead;
 mod chain;
@@ -770,11 +770,12 @@ fn ahead<T>(served: Result<T, Unserved>) -> Result<Result<T, Errno>, Postponed> 
     }
 }
 
-/// The handle of a read, resolved at dispatch, and where the guest puts the
-/// bytes.
+/// The handle of a read, resolved at dispatch, its offset, and where the guest
+/// puts the bytes.
 struct ReadThrough {
     file: Result<Arc<FileHandle>, Errno>,
     into: ReadInto,
+    offset: FileOffset,
 }
 
 impl ReadThrough {
@@ -836,19 +837,21 @@ enum Reading {
 struct Opened {
     handle: Arc<FileHandle>,
     io: Io,
+    offset: FileOffset,
 }
 
-fn opened(handle: Result<Arc<FileHandle>, Errno>, io: Result<Io, Errno>) -> Result<Opened, Errno> {
+fn opened(read: ReadThrough, io: Result<Io, Errno>) -> Result<Opened, Errno> {
     Ok(Opened {
-        handle: handle?,
+        handle: read.file?,
         io: io?,
+        offset: read.offset,
     })
 }
 
 impl Reading {
     fn of<P: Replies>(connection: &Connection<P>, read: ReadThrough) -> Self {
         match ahead(read.io()) {
-            Ok(io) => Self::Ahead(opened(read.file, io), connection.waiting.for_thread()),
+            Ok(io) => Self::Ahead(opened(read, io), connection.waiting.for_thread()),
             Err(postponed) => Self::Postponed(read, postponed),
         }
     }
@@ -863,7 +866,7 @@ impl Reading {
             Self::Ahead(opened, waiting) => Some((opened, waiting)),
             Self::Postponed(read, postponed) => {
                 let io = go_ahead(connection, request_id, postponed, || read.io()).await?;
-                Some((opened(read.file, io), connection.waiting.for_thread()))
+                Some((opened(read, io), connection.waiting.for_thread()))
             }
         }
     }
@@ -956,13 +959,19 @@ where
                 .map_err(framing)
                 .map(|request| {
                     let body = request.body();
-                    ReadThrough {
+                    FileOffset::try_from(body.offset.get()).map(|offset| ReadThrough {
                         file: ops::file::file_of(&connection.session, body.handle.get()),
                         into: body.read_into(),
-                    }
+                        offset,
+                    })
                 })?;
-            let task = source.read(connection, bytes, Reading::of(connection, read));
-            start::<P, S>(connection, task).await;
+            match read {
+                Ok(read) => {
+                    let task = source.read(connection, bytes, Reading::of(connection, read));
+                    start::<P, S>(connection, task).await;
+                }
+                Err(errno) => connection.refuse(request_id, opcode, errno).await,
+            }
         }
         Opcode::Readdirplus => {
             let named = frame
@@ -1287,16 +1296,15 @@ async fn read<P: Replies>(connection: Arc<Connection<P>>, bytes: Vec<u8>, readin
         Ok(request) => request,
         Err(error) => return connection.poison(&error),
     };
-    let (request_id, offset, size, flags) = (
+    let (request_id, size, flags) = (
         frame.request_id(),
-        request.body().offset.get(),
         u64::from(request.body().size.get()),
         request.body().flags.get(),
     );
     let Some((opened, waiting)) = reading.ahead(&connection, request_id).await else {
         return;
     };
-    let Opened { handle, io } = match opened {
+    let Opened { handle, io, offset } = match opened {
         Ok(opened) => opened,
         Err(errno) => return connection.refuse(request_id, Opcode::Read, errno).await,
     };
@@ -1310,7 +1318,7 @@ async fn read<P: Replies>(connection: Arc<Connection<P>>, bytes: Vec<u8>, readin
     let Ok(mut sink) = connection.sink(request_id).await else {
         return;
     };
-    let room = ahead::asked(flags, offset, size, transfer)
+    let room = ahead::asked(flags, offset.get(), size, transfer)
         .then(|| P::room(&sink.reply).ok())
         .flatten();
     let Ok(mut reply) = ReplySink::new::<ReadResponse>(&mut sink, request_id) else {
@@ -1377,31 +1385,29 @@ where
     let (request_id, node_id) = (frame.request_id(), request.head().node_id.get());
     let data_len = body.data_len.get();
 
-    // The handle and the refusal of a clearing of privileged bits are decided
-    // before the data is read.
+    // The offset, the handle and the refusal of a clearing of privileged bits
+    // are decided before the data is read.
+    let offset = match FileOffset::try_from(body.offset.get()) {
+        Ok(offset) => offset,
+        Err(errno) => {
+            return refuse_write(connection, reader, request_id, data_len, None, errno).await;
+        }
+    };
     let file = ops::file::file_of(&connection.session, body.handle.get());
     let io = ahead(writing(&file));
     let Ok(refused) = refusal(connection, &body, node_id, &io).await else {
         return Ok(false);
     };
     if let Some(errno) = refused {
-        let drain = match &io {
-            Ok(Ok(io)) => (io.transfer().piece_len(), io.transfer().memory_alignment()),
-            _ => (rustix::param::page_size(), 1),
+        let transfer = match &io {
+            Ok(Ok(io)) => Some(io.transfer()),
+            _ => None,
         };
-        let Ok(buffer) = connection.buffer(drain.0, drain.1).await else {
-            return Ok(false);
-        };
-        if !drain_data(connection, reader, buffer, u64::from(data_len)).await? {
-            return Ok(false);
-        }
-        spawn_answer(connection, request_id, Err(errno), None);
-        return Ok(true);
+        return refuse_write(connection, reader, request_id, data_len, transfer, errno).await;
     }
     let Ok(file) = file else {
         return Ok(false);
     };
-    let offset = body.offset.get();
     let io = match io {
         Ok(Ok(io)) if !file.appends() => io,
         Ok(Ok(io)) => {
@@ -1446,14 +1452,47 @@ where
         }
     };
 
-    write_streamed(connection, reader, request_id, &body, &file, io).await
+    write_streamed(
+        connection,
+        reader,
+        request_id,
+        (offset, data_len),
+        &file,
+        io,
+    )
+    .await
+}
+
+async fn refuse_write<R, P>(
+    connection: &Arc<Connection<P>>,
+    reader: &mut R,
+    request_id: u64,
+    data_len: u32,
+    transfer: Option<Transfer>,
+    errno: Errno,
+) -> io::Result<bool>
+where
+    R: AsyncRead + Unpin + Send,
+    P: Replies,
+{
+    let (piece, alignment) = transfer.map_or((rustix::param::page_size(), 1), |transfer| {
+        (transfer.piece_len(), transfer.memory_alignment())
+    });
+    let Ok(buffer) = connection.buffer(piece, alignment).await else {
+        return Ok(false);
+    };
+    if !drain_data(connection, reader, buffer, u64::from(data_len)).await? {
+        return Ok(false);
+    }
+    spawn_answer(connection, request_id, Err(errno), None);
+    Ok(true)
 }
 
 async fn write_streamed<R, P>(
     connection: &Arc<Connection<P>>,
     reader: &mut R,
     request_id: u64,
-    body: &WriteRequest,
+    (offset, data_len): (FileOffset, u32),
     file: &FileHandle,
     io: Io,
 ) -> io::Result<bool>
@@ -1461,7 +1500,6 @@ where
     R: AsyncRead + Unpin + Send,
     P: Replies,
 {
-    let (offset, data_len) = (body.offset.get(), body.data_len.get());
     let transfer = io.transfer();
     let Ok(buffer) = connection
         .buffer(transfer.piece_len(), transfer.memory_alignment())
@@ -1537,10 +1575,10 @@ where
     Ok(true)
 }
 
-/// The errno of `io` when it has none, and the errno of the host when the write
-/// asks to clear the privileged bits of the file and the host does not allow
-/// that. Fails when the connection stops while waiting for the thread of that
-/// clearing.
+/// The errno of `io` when it has none, and the errno the host returns when the
+/// write asks to clear the privileged bits of the file and the host does not
+/// allow that. Fails when the connection stops while waiting for the thread
+/// that clears them.
 async fn refusal<P: Replies>(
     connection: &Connection<P>,
     body: &WriteRequest,
@@ -1608,7 +1646,7 @@ async fn write_postponed<P: Replies>(
     request_id: u64,
     file: Arc<FileHandle>,
     postponed: Postponed,
-    (data, offset): (Vec<Buffer>, u64),
+    (data, offset): (Vec<Buffer>, FileOffset),
 ) {
     let Some(io) = go_ahead(&connection, request_id, postponed, || file.writing()).await else {
         return connection.link.keep(request_id, Kept::NotStarted);
