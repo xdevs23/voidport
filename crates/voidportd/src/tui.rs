@@ -162,17 +162,17 @@ pub async fn serve_and_present(
     // The daemon runs on the runtime, the interface on a blocking thread.
     let (shutdown, shutdown_signal) = tokio::sync::oneshot::channel::<()>();
     let (report, stopped) = channel();
-    drop(tokio::spawn(async move {
+    let serving = tokio::spawn(async move {
         let result = daemon
             .serve(async {
                 drop(shutdown_signal.await);
             })
             .await;
         drop(report.send(result.map_err(|error| error.to_string())));
-    }));
+    });
 
     let options = Options::new(socket);
-    present(
+    let presented = present(
         options,
         Presentation::Serving(Serving {
             notes: launch,
@@ -183,7 +183,11 @@ pub async fn serve_and_present(
         }),
         terminated,
     )
-    .await
+    .await;
+    // The interface has seen the daemon stop or stopped waiting for it, and
+    // the result of the daemon went to the interface.
+    serving.abort();
+    presented
 }
 
 /// In raw mode Ctrl-C is a key, not a signal, so a SIGTERM or a SIGINT from
@@ -193,15 +197,22 @@ async fn present(
     presentation: Presentation,
     terminated: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), voidport_tui::Error> {
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
+    let (ready, stopper) = tokio::sync::oneshot::channel::<voidport_tui::Stopper>();
+    let forwarding = tokio::spawn(async move {
+        if let Ok(stopper) = stopper.await {
+            terminated.await;
+            stopper.stop();
+        }
+    });
+    let presented = tokio::task::spawn_blocking(move || {
         voidport_tui::run(&options, presentation, move |stopper| {
-            drop(handle.spawn(async move {
-                terminated.await;
-                stopper.stop();
-            }));
+            ready
+                .send(stopper)
+                .expect("the forwarding task waits until the interface returns");
         })
     })
     .await
-    .expect("the interface thread does not panic unobserved")
+    .expect("the interface thread does not panic unobserved");
+    forwarding.abort();
+    presented
 }
