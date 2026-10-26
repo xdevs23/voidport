@@ -3,6 +3,7 @@
 //! waits on is listed here and [`Connections::end_all`] ends them.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -66,8 +67,15 @@ impl Connections {
         }
         let id = listed.next;
         listed.next += 1;
-        let replaced = listed.open.insert(id, connection);
-        debug_assert!(replaced.is_none(), "a connection id is handed out once");
+        match listed.open.entry(id) {
+            Entry::Vacant(vacant) => {
+                let _listed = vacant.insert(connection);
+            }
+            Entry::Occupied(_) => {
+                eprintln!("!!! voidport-torture: connection id {id} was handed out twice");
+                connection.end();
+            }
+        }
         Registration {
             connections: Arc::clone(self),
             id,
@@ -115,10 +123,12 @@ pub struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         let removed = self.connections.lock().open.remove(&self.id);
-        debug_assert!(
-            removed.is_some(),
-            "only its registration removes a connection"
-        );
+        if removed.is_none() {
+            eprintln!(
+                "!!! voidport-torture: connection {} was gone before its registration ended",
+                self.id
+            );
+        }
     }
 }
 

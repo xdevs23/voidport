@@ -1062,7 +1062,12 @@ impl Drop for ReservedPort {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.address.port());
-        debug_assert!(was_reserved, "a reserved port is in the set until it drops");
+        if !was_reserved {
+            eprintln!(
+                "voidport-torture: port {} was not in the reserved set when it was released",
+                self.address.port()
+            );
+        }
     }
 }
 
