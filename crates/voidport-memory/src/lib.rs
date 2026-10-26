@@ -93,6 +93,10 @@ impl Memory {
         }
     }
 
+    /// # Errors
+    ///
+    /// [`Refused`] when the host refuses the memory, or `len` and the room
+    /// for the alignment pass the address space.
     pub fn make(self: &Arc<Self>, len: usize, alignment: usize) -> Result<Buffer, Refused> {
         let alignment = alignment.max(1);
         let slack = alignment - 1;
@@ -121,11 +125,13 @@ impl Memory {
         loop {
             let parking = self.parking.notified();
             tokio::pin!(parking);
-            parking.as_mut().enable();
+            let notified = parking.as_mut().enable();
             if self.parked() > 0 {
                 return;
             }
-            parking.await;
+            if !notified {
+                parking.await;
+            }
         }
     }
 }
@@ -134,14 +140,14 @@ struct Parked<'a>(&'a AtomicUsize);
 
 impl<'a> Parked<'a> {
     fn new(parked: &'a AtomicUsize) -> Self {
-        parked.fetch_add(1, Ordering::SeqCst);
+        let _earlier = parked.fetch_add(1, Ordering::SeqCst);
         Self(parked)
     }
 }
 
 impl Drop for Parked<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        let _earlier = self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -311,7 +317,7 @@ mod tests {
         let giving = AtomicBool::new(false);
         let tries = AtomicUsize::new(0);
         let mut asked = std::pin::pin!(memory.obtain(|| {
-            tries.fetch_add(1, Ordering::SeqCst);
+            let _earlier = tries.fetch_add(1, Ordering::SeqCst);
             if giving.load(Ordering::SeqCst) {
                 Ok(7)
             } else {
