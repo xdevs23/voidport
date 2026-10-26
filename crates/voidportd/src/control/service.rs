@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use voidport_control::{
     AdmittedMode, ControlError, ErrorCode, Listener, ListenerInfo, NamespaceName, NamespaceSpec,
@@ -47,12 +47,7 @@ impl Published {
     /// persist of a mutation.
     #[must_use]
     pub fn snapshot(&self) -> Arc<Snapshot> {
-        Arc::clone(
-            &self
-                .snapshot
-                .read()
-                .unwrap_or_else(|poison| poison.into_inner()),
-        )
+        Arc::clone(&self.snapshot.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// `None` means the namespace was deleted, which sends a session back to its
@@ -64,10 +59,7 @@ impl Published {
 
     #[must_use]
     pub fn longest_name(&self) -> usize {
-        let published = self
-            .snapshot
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let published = self.snapshot.read().unwrap_or_else(PoisonError::into_inner);
         published
             .registry
             .iter()
@@ -101,7 +93,7 @@ impl Published {
         let published = self
             .snapshot
             .write()
-            .unwrap_or_else(|poison| poison.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         self.subscribers
             .register(session, name, subpath, queue, &published.registry);
     }
@@ -116,7 +108,7 @@ impl Published {
         let published = self
             .snapshot
             .write()
-            .unwrap_or_else(|poison| poison.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         self.subscribers.refresh(session, &published.registry);
     }
 
@@ -132,7 +124,7 @@ impl Published {
         let mut published = self
             .snapshot
             .write()
-            .unwrap_or_else(|poison| poison.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         *published = Arc::new(snapshot);
         self.subscribers.republish(&published.registry);
     }
@@ -648,7 +640,7 @@ impl Service {
     fn mutation_lock(&self) -> MutexGuard<'_, ()> {
         self.mutations
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 

@@ -142,13 +142,13 @@ async fn respond(
     line.push(b'\n');
     let mut rest = line.as_slice();
     while !rest.is_empty() {
-        let step = tokio::select! {
+        let progress = tokio::select! {
             // The write is polled first, so a pending answer goes out.
             biased;
             wrote = writer.write(rest) => Step::Wrote(wrote?),
             _ = stop.wait_for(|stop| *stop) => Step::Stopped,
         };
-        match step {
+        match progress {
             Step::Wrote(0) => return Err(io::ErrorKind::WriteZero.into()),
             Step::Wrote(wrote) => rest = &rest[wrote..],
             Step::Stopped => return write_without_waiting(writer, rest),

@@ -186,6 +186,7 @@ impl PersistError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     fn failure() -> io::Error {
         io::Error::from(io::ErrorKind::PermissionDenied)
@@ -222,7 +223,11 @@ mod tests {
     fn a_temporary_name_is_hidden_and_beside_the_state_file() {
         let name = temporary_name(Path::new("/srv/state.toml"));
         assert!(name.starts_with(".state.toml."), "{name}");
-        assert!(name.ends_with(".tmp"), "{name}");
+        assert_eq!(
+            Path::new(&name).extension(),
+            Some(OsStr::new("tmp")),
+            "{name}"
+        );
         assert_ne!(name, temporary_name(Path::new("/srv/state.toml")));
     }
 

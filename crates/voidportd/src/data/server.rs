@@ -57,7 +57,7 @@ pub struct DataPlane {
 impl DataPlane {
     /// The start time of the server is taken here: every synthesized directory
     /// presents it.
-    pub fn new(service: Arc<Service>, signer: Signer) -> Result<Arc<Self>, PlaneError> {
+    pub fn new(service: &Service, signer: Signer) -> Result<Arc<Self>, PlaneError> {
         let budget = service.descriptor_budget();
         let generations = Generations::shared();
         Ok(Arc::new(Self {

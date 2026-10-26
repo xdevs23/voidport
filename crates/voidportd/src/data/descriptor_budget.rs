@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd as _, OwnedFd};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rustix::io::Errno;
 use tokio::sync::Notify;
@@ -119,10 +119,7 @@ impl NodePin {
     fn repin(self: &Arc<Self>, namespace: &Namespace) -> Result<Arc<OwnedFd>, Errno> {
         // The thread that takes this lock reopens. Every other thread waits and
         // then finds the slot filled by the check below.
-        let _flight = self
-            .repin
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let _flight = self.repin.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(fd) = self.resident() {
             self.budget.touch(self);
             return Ok(fd);
@@ -141,25 +138,17 @@ impl NodePin {
     /// a match rebinds the recipe there.
     fn pin_again(&self, namespace: &Namespace) -> Result<OwnedFd, Errno> {
         let recipe = self.recipe();
-        match self.walk_to(&recipe, namespace) {
+        match walk_to(&recipe, namespace) {
             Ok(fd) => self.verified(fd),
             Err(Errno::NOENT) => {
                 let backing = backing_at(namespace, &self.path).ok_or(Errno::STALE)?;
-                let fd = self.walk_to(&backing, namespace).map_err(gone_is_stale)?;
+                let fd = walk_to(&backing, namespace).map_err(gone_is_stale)?;
                 let fd = self.verified(fd)?;
                 *self.recorded() = backing;
                 Ok(fd)
             }
             Err(error) => Err(gone_is_stale(error)),
         }
-    }
-
-    /// The graft descriptor comes from the currently published namespace
-    /// snapshot, so a rule removed at the control plane leaves nothing to
-    /// descend from and the node fails with `ESTALE` on its next use.
-    fn walk_to(&self, backing: &HostBacking, namespace: &Namespace) -> Result<OwnedFd, Errno> {
-        let graft = namespace.grafts().graft_of(backing).ok_or(Errno::STALE)?;
-        pin_relative(graft, backing.relative())
     }
 
     /// Applies to every way back, so an old node id never serves another file.
@@ -174,15 +163,11 @@ impl NodePin {
     /// Ignores poisoning: a panicking holder can leave a descriptor filed, which
     /// the ledger closes on its next eviction.
     fn state(&self) -> MutexGuard<'_, Slot> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn recorded(&self) -> MutexGuard<'_, HostBacking> {
-        self.recipe
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.recipe.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -224,6 +209,9 @@ struct Ledger {
     leased: usize,
 }
 
+/// No descriptor of a node is resident in the ledger.
+struct NothingResident;
+
 impl Ledger {
     fn next(&mut self) -> u64 {
         self.tick += 1;
@@ -254,19 +242,19 @@ impl Ledger {
                 return (evicted, Some(holder));
             }
             match self.evict_pin() {
-                Some(fd) => evicted.extend(fd),
-                None => break,
+                Ok(fd) => evicted.extend(fd),
+                Err(NothingResident) => break,
             }
         }
         (evicted, None)
     }
 
-    /// The inner `None` is a slot dropped already, whose descriptor went with its
+    /// `Ok(None)` is a slot dropped already, whose descriptor went with its
     /// node.
-    fn evict_pin(&mut self) -> Option<Option<Arc<OwnedFd>>> {
-        let (_, slot) = self.order.pop_first()?;
+    fn evict_pin(&mut self) -> Result<Option<Arc<OwnedFd>>, NothingResident> {
+        let (_, slot) = self.order.pop_first().ok_or(NothingResident)?;
         self.resident -= 1;
-        Some(slot.upgrade().and_then(|pin| pin.state().fd.take()))
+        Ok(slot.upgrade().and_then(|pin| pin.state().fd.take()))
     }
 
     /// It returns to the order once it is idle again.
@@ -330,9 +318,7 @@ impl LeaseSlot {
     }
 
     fn filed(&self) -> MutexGuard<'_, Option<(IdleLease, u64)>> {
-        self.idle
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -478,7 +464,7 @@ impl DescriptorBudget {
             let evicted = if ledger.full(self.budget) {
                 ledger
                     .evict_pin()
-                    .ok_or_else(|| ledger.oldest_idle(up_to))?
+                    .map_err(|NothingResident| ledger.oldest_idle(up_to))?
             } else {
                 None
             };
@@ -529,9 +515,7 @@ impl DescriptorBudget {
     /// Ignores poisoning: the worst a panicking holder leaves is a slot to
     /// reclaim.
     fn ledger(&self) -> MutexGuard<'_, Ledger> {
-        self.ledger
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.ledger.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -542,6 +526,14 @@ fn gone_is_stale(error: Errno) -> Errno {
         Errno::NOENT | Errno::XDEV | Errno::LOOP => Errno::STALE,
         other => other,
     }
+}
+
+/// The graft descriptor comes from the currently published namespace
+/// snapshot, so a rule removed at the control plane leaves nothing to
+/// descend from and the node fails with `ESTALE` on its next use.
+fn walk_to(backing: &HostBacking, namespace: &Namespace) -> Result<OwnedFd, Errno> {
+    let graft = namespace.grafts().graft_of(backing).ok_or(Errno::STALE)?;
+    pin_relative(graft, backing.relative())
 }
 
 /// The namespace root is synthesized, so it never has a host entry to look up

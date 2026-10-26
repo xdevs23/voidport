@@ -64,10 +64,9 @@ impl Generations {
     }
 
     #[must_use]
-    pub fn space(self: &Arc<Self>) -> IdSpace {
+    pub fn space(&self) -> IdSpace {
         IdSpace {
-            generations: Arc::clone(self),
-            generation: self.take(),
+            generation: Self::take(),
             counter: 0,
         }
     }
@@ -76,7 +75,7 @@ impl Generations {
     /// `(0 << COUNTER_BITS) | 1`, which is
     /// [`ROOT_NODE_ID`](crate::data::node::ROOT_NODE_ID), and a node table that
     /// took it would overwrite its own session root.
-    fn take(&self) -> u64 {
+    fn take() -> u64 {
         loop {
             if let Some(generation) = generation_of(GENERATIONS.fetch_add(1, Ordering::Relaxed)) {
                 return generation;
@@ -88,7 +87,6 @@ impl Generations {
 /// Not `Clone`: two clones would hand out the same numbers.
 #[derive(Debug)]
 pub struct IdSpace {
-    generations: Arc<Generations>,
     generation: u64,
     counter: u64,
 }
@@ -97,7 +95,7 @@ impl IdSpace {
     pub fn take(&mut self) -> u64 {
         if self.counter >= COUNTER_MASK {
             // Exhaustion takes another generation instead of reusing a number.
-            self.generation = self.generations.take();
+            self.generation = Generations::take();
             self.counter = 0;
         }
         self.counter += 1;

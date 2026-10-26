@@ -119,7 +119,7 @@ impl Daemon {
             config.log_file.clone(),
         ));
         log_descriptor_budget(&service.descriptor_budget(), soft);
-        let plane = DataPlane::new(Arc::clone(&service), signer)?;
+        let plane = DataPlane::new(&service, signer)?;
         let data = DataListeners::bind(plane, &listeners)?;
         // The registry, not a snapshot: `server info` reports runtime additions
         // and resolved ephemeral ports.

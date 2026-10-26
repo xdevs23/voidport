@@ -723,8 +723,8 @@ mod tests {
         fails_at: Option<usize>,
     }
 
-    impl Source for Recording {
-        async fn read(&mut self, mut buffer: Buffer, len: usize) -> Result<Filled, End> {
+    impl Recording {
+        fn fill(&mut self, mut buffer: Buffer, len: usize) -> Result<Filled, End> {
             let mut reads = self.reads.lock().expect("reads");
             if self.fails_at == Some(reads.len()) {
                 return Err(End::File(Errno::IO));
@@ -738,6 +738,16 @@ mod tests {
                 len,
                 then: Then::More,
             })
+        }
+    }
+
+    impl Source for Recording {
+        fn read(
+            &mut self,
+            buffer: Buffer,
+            len: usize,
+        ) -> impl Future<Output = Result<Filled, End>> {
+            std::future::ready(self.fill(buffer, len))
         }
     }
 
@@ -915,12 +925,17 @@ mod tests {
     async fn a_file_that_fails_on_the_second_piece_answers_the_first_pieces_count() {
         struct Failing(usize);
         impl Sink for Failing {
-            async fn write(&mut self, buffer: Buffer, len: usize) -> Result<Taken, End> {
+            fn write(
+                &mut self,
+                buffer: Buffer,
+                len: usize,
+            ) -> impl Future<Output = Result<Taken, End>> {
                 self.0 += 1;
-                if self.0 == 2 {
-                    return Err(End::File(Errno::NOSPC));
-                }
-                Ok(Taken { buffer, len })
+                std::future::ready(if self.0 == 2 {
+                    Err(End::File(Errno::NOSPC))
+                } else {
+                    Ok(Taken { buffer, len })
+                })
             }
         }
         let (mut source, _reads) = recording(200, None);

@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io::{self, IoSlice};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::io::Errno;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -31,7 +31,7 @@ use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, FrameKind, FrameWriter, Parsed};
 use voidport_proto::limits::LIMITS;
-use voidport_proto::message::{REQUEST_HEAD_LEN, RequestHead};
+use voidport_proto::message::{REQUEST_HEAD_LEN, Request, RequestHead};
 use voidport_proto::opcode::{Opcode, values};
 use voidport_proto::ops::connection::CancelRequest;
 use voidport_proto::ops::dir::ReaddirplusRequest;
@@ -276,24 +276,39 @@ async fn handshake<R: AsyncRead + Unpin>(
         return Ok(Hello::Closed);
     };
 
-    if joins {
-        let session = match plane.signer().verify(request.token()) {
-            Err(refused) => return refuse(refused.errno()),
-            Ok(id) => match plane.sessions().get(id) {
-                Some(session) => session,
-                None => return refuse(Errno::NOENT),
-            },
-        };
-        return Ok(match session.attach(plane.memory()).await {
-            Ok(link) => Hello::Accepted {
-                request_id,
-                session,
-                link,
-            },
-            Err(errno) => Hello::Refused { request_id, errno },
-        });
-    }
+    Ok(if joins {
+        join_session(plane, request_id, request.token()).await
+    } else {
+        mount_namespace(plane, peer, request_id, &request).await
+    })
+}
 
+async fn join_session(plane: &DataPlane, request_id: u64, token: &[u8]) -> Hello {
+    let refuse = |errno| Hello::Refused { request_id, errno };
+    let session = match plane.signer().verify(token) {
+        Err(refused) => return refuse(refused.errno()),
+        Ok(id) => match plane.sessions().get(id) {
+            Some(session) => session,
+            None => return refuse(Errno::NOENT),
+        },
+    };
+    match session.attach(plane.memory()).await {
+        Ok(link) => Hello::Accepted {
+            request_id,
+            session,
+            link,
+        },
+        Err(errno) => refuse(errno),
+    }
+}
+
+async fn mount_namespace(
+    plane: &DataPlane,
+    peer: &Peer,
+    request_id: u64,
+    request: &Request<'_, HelloRequest>,
+) -> Hello {
+    let refuse = |errno| Hello::Refused { request_id, errno };
     let Some(name) = std::str::from_utf8(request.namespace())
         .ok()
         .and_then(|name| voidport_control::NamespaceName::new(name).ok())
@@ -339,11 +354,11 @@ async fn handshake<R: AsyncRead + Unpin>(
     // Registered before the reply is written, so a client that has its reply
     // finds the session in the registry.
     session.hold(plane.sessions().register(Arc::clone(&session)));
-    Ok(Hello::Accepted {
+    Hello::Accepted {
         request_id,
         session,
         link,
-    })
+    }
 }
 
 fn hello_reply(request_id: u64, connection_id: u64, token: &str) -> Result<Vec<u8>, FramingError> {
@@ -713,7 +728,7 @@ impl<P: Replies> Connection<P> {
     fn outstanding(&self) -> MutexGuard<'_, HashMap<u64, bool>> {
         self.outstanding
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A client may reuse an id only once it has the whole reply, so an id
@@ -1484,6 +1499,22 @@ where
         }
     };
 
+    write_streamed(connection, reader, request_id, &body, &file, io).await
+}
+
+async fn write_streamed<R, P>(
+    connection: &Arc<Connection<P>>,
+    reader: &mut R,
+    request_id: u64,
+    body: &WriteRequest,
+    file: &FileHandle,
+    io: Io,
+) -> io::Result<bool>
+where
+    R: AsyncRead + Unpin + Send,
+    P: Replies,
+{
+    let (offset, data_len) = (body.offset.get(), body.data_len.get());
     let transfer = io.transfer();
     let Ok(buffer) = connection
         .buffer(transfer.piece_len(), transfer.memory_alignment())
@@ -1959,7 +1990,7 @@ mod tests {
                     None,
                 ));
                 let signer = crate::data::token::Signer::generated().expect("a signing key");
-                let plane = DataPlane::new(service, signer).expect("the pool starts");
+                let plane = DataPlane::new(&service, signer).expect("the pool starts");
                 Self { scratch, plane }
             }
 
@@ -1968,7 +1999,7 @@ mod tests {
             }
 
             pub async fn mount(&self) -> (Client, tokio::task::JoinHandle<()>) {
-                let (mut client, serving) = self.connect().await;
+                let (mut client, serving) = self.connect();
                 let namespace = b"plain";
                 let body = HelloRequest::new(namespace.len() as u32, 0);
                 let reply = client.call_raw(0, &body, namespace).await;
@@ -2039,7 +2070,7 @@ mod tests {
                 )));
             }
 
-            pub async fn connect(&self) -> (Client, tokio::task::JoinHandle<()>) {
+            pub fn connect(&self) -> (Client, tokio::task::JoinHandle<()>) {
                 let (client, server) = UnixStream::pair().expect("a socket pair");
                 let serving = tokio::spawn(serve(
                     server,
@@ -2371,7 +2402,7 @@ mod tests {
             let (first, first_serving) = plane.mount().await;
             let token = first.token.clone();
             let join = HelloRequest::join(token.len() as u32);
-            let (mut joined, joined_serving) = plane.connect().await;
+            let (mut joined, joined_serving) = plane.connect();
             let reply = joined.call_raw(0, &join, &token).await;
             assert_eq!(hello_status(&reply), 0, "joined");
             let session = plane.plane.sessions().live().remove(0);
@@ -2382,7 +2413,7 @@ mod tests {
             joined_serving.await.expect("the joined connection ended");
             assert!(plane.plane.sessions().is_empty(), "the session is gone");
             assert_eq!(session.link(1).err(), Some(Errno::NOENT));
-            let (mut late, _late_serving) = plane.connect().await;
+            let (mut late, _late_serving) = plane.connect();
             let reply = late.call_raw(0, &join, &token).await;
             assert_eq!(hello_status(&reply), -Errno::NOENT.raw_os_error());
             drop((first, joined));

@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use std::thread::JoinHandle;
 
 use rustix::io::Errno;
@@ -182,7 +182,7 @@ impl LeaseThread {
                 *leases
                     .thread
                     .write()
-                    .unwrap_or_else(|poison| poison.into_inner()) = None;
+                    .unwrap_or_else(PoisonError::into_inner) = None;
             })?;
         let leases = running.recv().map_err(io::Error::other)?;
         Ok(Self {
@@ -340,10 +340,7 @@ impl Leases {
     }
 
     fn signalled(&self) -> Result<Pid, LeaseError> {
-        let thread = self
-            .thread
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let thread = self.thread.read().unwrap_or_else(PoisonError::into_inner);
         thread.ok_or(LeaseError::Unavailable(Errno::SRCH))
     }
 
@@ -401,14 +398,14 @@ impl Leases {
         watcher: &Arc<W>,
         kind: Kind,
     ) -> Option<Watched> {
-        let mut watches = self.watched();
-        if !watches.reading {
+        let mut table = self.watched();
+        if !table.reading {
             return None;
         }
         let weak: Weak<W> = Arc::downgrade(watcher);
         match self.closes.watch(file, kind) {
             Ok(id) => {
-                watches.watchers.entry(id).or_default().push(weak.clone());
+                table.watchers.entry(id).or_default().push(weak.clone());
                 Some(Watched {
                     leases: Arc::clone(self),
                     id,
@@ -449,7 +446,7 @@ impl Leases {
     /// it reports lost.
     fn waiting(&self, closed: &Closed) -> (Watchers, Watchers) {
         let watches = self.watched();
-        let watchers = |ids: &[WatchId]| -> Watchers {
+        let live_watchers = |ids: &[WatchId]| -> Watchers {
             ids.iter()
                 .filter_map(|id| watches.watchers.get(id))
                 .flatten()
@@ -464,9 +461,9 @@ impl Leases {
                 .filter_map(Weak::upgrade)
                 .collect()
         } else {
-            watchers(&closed.changed)
+            live_watchers(&closed.changed)
         };
-        (changed, watchers(&closed.lost))
+        (changed, live_watchers(&closed.lost))
     }
 
     async fn watch_mounts(self: &Arc<Self>, table: Option<AsyncFd<File>>) {
@@ -495,15 +492,11 @@ impl Leases {
     }
 
     fn mounted(&self) -> MutexGuard<'_, Mounts> {
-        self.mounts
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.mounts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn watched(&self) -> MutexGuard<'_, Watches> {
-        self.watches
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.watches.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn broken(&self, file: RawFd) {
@@ -518,9 +511,7 @@ impl Leases {
     }
 
     fn locked(&self) -> MutexGuard<'_, HashMap<RawFd, Weak<dyn Breakable>>> {
-        self.files
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -596,7 +587,7 @@ impl<T> ByIdentity<T> {
     }
 
     fn locked(&self) -> MutexGuard<'_, HashMap<NodeIdentity, Vec<Weak<T>>>> {
-        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -668,18 +659,18 @@ impl LeaseFile {
 impl Drop for Watched {
     fn drop(&mut self) {
         let mut watches = self.leases.watched();
-        let Some(watchers) = watches.watchers.get_mut(&self.id) else {
+        let Some(file_watchers) = watches.watchers.get_mut(&self.id) else {
             return;
         };
         // One watcher can have two watches of one file for a moment: the one
         // that replaces this, made before it goes.
-        if let Some(at) = watchers
+        if let Some(at) = file_watchers
             .iter()
             .position(|watcher| watcher.ptr_eq(&self.watcher))
         {
-            watchers.swap_remove(at);
+            file_watchers.swap_remove(at);
         }
-        if watchers.is_empty() {
+        if file_watchers.is_empty() {
             watches.watchers.remove(&self.id);
             self.leases.closes.unwatch(self.id);
         }

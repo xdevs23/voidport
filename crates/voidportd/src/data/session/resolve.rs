@@ -67,7 +67,7 @@ impl Session {
         let path = parent.context.path().child(name);
         match resolution {
             Resolution::Nonexistent => Err(Errno::NOENT),
-            Resolution::SynthesizedDir => self.admit_synthesized(namespace, path),
+            Resolution::SynthesizedDir => Ok(self.admit_synthesized(namespace, path)),
             Resolution::HostBacked { backing, mode } => {
                 let (fd, recipe) = self.pin(namespace, parent, name, backing)?;
                 let entry = PinnedEntry {
@@ -107,7 +107,7 @@ impl Session {
             return match entry.resolution {
                 Resolution::SynthesizedDir => {
                     let path = parent.context.path().child(&entry.name);
-                    self.admit_synthesized(namespace, path)
+                    Ok(self.admit_synthesized(namespace, path))
                 }
                 _ => Err(Errno::NOENT),
             };
@@ -148,11 +148,7 @@ impl Session {
         self.admit_pinned_in(namespace, privileged, pinned)
     }
 
-    fn admit_synthesized(
-        &self,
-        namespace: &Namespace,
-        path: NamespacePath,
-    ) -> Result<Resolved, Errno> {
+    fn admit_synthesized(&self, namespace: &Namespace, path: NamespacePath) -> Resolved {
         let ino = self.ino.synthesized(&self.name, &path);
         let (node, _) = self
             .nodes()
@@ -162,11 +158,11 @@ impl Session {
                 path,
                 backing: NodeBacking::Synthesized,
             });
-        Ok(Resolved {
+        Resolved {
             attr: synthesized_attr(node.ino, namespace.ownership(), self.synthesized_times),
             node,
             kind: FileKind::Directory,
-        })
+        }
     }
 
     /// The recipe comes from the site, so the node reopens by the name this
@@ -321,27 +317,6 @@ impl Session {
         })
     }
 
-    /// A host child of the directory named by the guest, or an entry put in
-    /// another graft by a re-targeted literal rule. The two need different
-    /// containment: one component off the parent descriptor, or a contained walk
-    /// from the graft descriptor. Deciding it in one place stops the operations
-    /// from drifting apart.
-    pub(super) fn entry_site<'a>(
-        &self,
-        namespace: &'a Namespace,
-        parent: &ParentDir,
-        name: &Name,
-        backing: &'a HostBacking,
-    ) -> Result<EntrySite<'a>, Errno> {
-        match parent.child_site(name, backing, namespace)? {
-            Some((directory, fd)) => Ok(EntrySite::Child { directory, fd }),
-            None => Ok(EntrySite::Grafted {
-                graft: namespace.grafts().graft_of(backing).ok_or(Errno::NOENT)?,
-                relative: backing.relative(),
-            }),
-        }
-    }
-
     /// A child of a host-backed directory is opened from the parent descriptor
     /// and records the recorded path of the parent plus the component. That
     /// path, not the one in the namespace, is right after a rename through the
@@ -357,7 +332,7 @@ impl Session {
         name: &Name,
         backing: &HostBacking,
     ) -> Result<(OwnedFd, HostBacking), Errno> {
-        match self.entry_site(namespace, parent, name, backing)? {
+        match parent.entry_site(namespace, name, backing)? {
             EntrySite::Child { directory, fd } => Ok((
                 pin_child(fd.as_fd(), name)?,
                 child_recipe(&directory, backing, name),
@@ -447,6 +422,26 @@ impl ParentDir {
         }
         let fd = pin.descriptor(namespace)?;
         Ok(Some((pin.recipe(), fd)))
+    }
+
+    /// A host child of the directory named by the guest, or an entry put in
+    /// another graft by a re-targeted literal rule. The two need different
+    /// containment: one component off the parent descriptor, or a contained walk
+    /// from the graft descriptor. Deciding it in one place stops the operations
+    /// from drifting apart.
+    pub(super) fn entry_site<'a>(
+        &self,
+        namespace: &'a Namespace,
+        name: &Name,
+        backing: &'a HostBacking,
+    ) -> Result<EntrySite<'a>, Errno> {
+        match self.child_site(name, backing, namespace)? {
+            Some((directory, fd)) => Ok(EntrySite::Child { directory, fd }),
+            None => Ok(EntrySite::Grafted {
+                graft: namespace.grafts().graft_of(backing).ok_or(Errno::NOENT)?,
+                relative: backing.relative(),
+            }),
+        }
     }
 
     fn child_site(

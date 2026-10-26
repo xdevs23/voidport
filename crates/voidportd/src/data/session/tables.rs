@@ -1,4 +1,4 @@
-use std::sync::{Arc, MutexGuard};
+use std::sync::{Arc, MutexGuard, PoisonError};
 
 use rustix::io::Errno;
 
@@ -10,15 +10,11 @@ use crate::data::recall::Recalls;
 
 impl Session {
     pub fn nodes(&self) -> MutexGuard<'_, NodeTable> {
-        self.nodes
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.nodes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn handles(&self) -> MutexGuard<'_, HandleTable> {
-        self.handles
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.handles.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn recalls(&self) -> &Arc<Recalls> {

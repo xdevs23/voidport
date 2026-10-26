@@ -16,7 +16,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{fs, os::unix::fs::PermissionsExt};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, StatxFlags};
@@ -223,7 +223,7 @@ fn set_socket_permissions(path: &Path) -> Result<(), BindError> {
 /// Takes the umask window lock, continuing after a panicking caller restored
 /// the mask during unwinding.
 fn umask_lock() -> MutexGuard<'static, ()> {
-    UMASK.lock().unwrap_or_else(|poison| poison.into_inner())
+    UMASK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -560,9 +560,7 @@ impl DataListeners {
 
     /// Ignores poisoning: a panicking holder leaves the list well-formed.
     fn lock(&self) -> MutexGuard<'_, Vec<Live>> {
-        self.live
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

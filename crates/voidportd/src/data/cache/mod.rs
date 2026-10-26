@@ -38,7 +38,7 @@ mod tests;
 use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
@@ -419,10 +419,7 @@ impl FileCache {
     fn locked(&self) -> Locked<'_> {
         Locked {
             cache: self,
-            state: self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()),
+            state: self.state.lock().unwrap_or_else(PoisonError::into_inner),
         }
     }
 }
@@ -461,12 +458,11 @@ impl State {
         if self.cached > 0 {
             return Ok(());
         }
-        let description = match kept.description() {
-            Some(description) => description,
-            None => {
-                let pin = self.pin.as_ref().ok_or(Errno::BADF)?;
-                Description::open(pin.as_fd(), *access)?
-            }
+        let description = if let Some(description) = kept.description() {
+            description
+        } else {
+            let pin = self.pin.as_ref().ok_or(Errno::BADF)?;
+            Description::open(pin.as_fd(), *access)?
         };
         self.lease = Lease::Open(description);
         Ok(())

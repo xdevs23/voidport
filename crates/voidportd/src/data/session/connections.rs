@@ -3,7 +3,7 @@
 //! it from an id never given out.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::io::Errno;
 use tokio::sync::watch;
@@ -86,9 +86,7 @@ impl Link {
     }
 
     fn ordered(&self) -> MutexGuard<'_, ()> {
-        self.closing
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.closing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[must_use]
@@ -139,9 +137,7 @@ impl Link {
     }
 
     fn locked(&self) -> MutexGuard<'_, Record> {
-        self.record
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.record.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -288,7 +284,7 @@ impl Session {
     pub(super) fn connections(&self) -> MutexGuard<'_, Connections> {
         self.connections
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 

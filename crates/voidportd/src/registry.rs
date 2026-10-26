@@ -117,6 +117,7 @@ pub fn summarize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::NamespacePath;
     use crate::state::{Environment, build_namespace};
     use voidport_control::{NamespaceSpec, OwnershipSpec, Rule, ShareMode};
     use voidport_test_host::Scratch;
@@ -195,7 +196,9 @@ mod tests {
             &registry.records(&name("project")).expect("a store")
         ));
         assert_eq!(
-            held.rules().structural_children(&Default::default()).len(),
+            held.rules()
+                .structural_children(&NamespacePath::default())
+                .len(),
             1
         );
         assert_eq!(
@@ -203,7 +206,7 @@ mod tests {
                 .get(&name("project"))
                 .expect("present")
                 .rules()
-                .structural_children(&Default::default())
+                .structural_children(&NamespacePath::default())
                 .len(),
             0
         );

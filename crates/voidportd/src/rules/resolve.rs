@@ -487,7 +487,7 @@ mod tests {
             resolve(&table, "/deep/inside", "graft"),
             "Rw graft=\"/srv/graft\" relative=\"\""
         );
-        assert!(!dir(&table, "/deep").backing().is_some());
+        assert!(dir(&table, "/deep").backing().is_none());
         assert_eq!(dir(&table, "/deep").mode(), None);
     }
 
@@ -593,7 +593,6 @@ mod tests {
         assert_eq!(root.path(), &NamespacePath::root());
         assert_eq!(root.state(), &DirState::Synthesized);
         assert_eq!(root.backing(), None);
-        assert!(!root.backing().is_some());
     }
 
     #[test]

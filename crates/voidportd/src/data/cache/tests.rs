@@ -154,7 +154,7 @@ async fn a_read_into_the_page_cache_waits_for_an_open_that_widens_the_descriptio
     );
 
     widening.ended().await.expect("the recall closed");
-    let Ok(writing) = cache.open(&pinned, OFlags::RDWR, &locks, None) else {
+    let Ok(read_write) = cache.open(&pinned, OFlags::RDWR, &locks, None) else {
         panic!("the open for writing goes on");
     };
     drop(widening);
@@ -164,5 +164,5 @@ async fn a_read_into_the_page_cache_waits_for_an_open_that_widens_the_descriptio
     let io = grant.filling().expect("the read goes on");
     assert!(cache.leased());
     assert!(io.description().access().contains(OFlags::RDWR));
-    drop(writing);
+    drop(read_write);
 }

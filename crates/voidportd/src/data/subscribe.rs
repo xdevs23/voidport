@@ -6,7 +6,7 @@
 //! snapshot, so every delta a subscriber receives comes after its snapshot.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
 use voidport_control::NamespaceName;
@@ -171,9 +171,7 @@ impl NotificationQueue {
     }
 
     fn locked(&self) -> MutexGuard<'_, QueueState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -303,9 +301,7 @@ impl Subscribers {
     }
 
     fn locked(&self) -> MutexGuard<'_, BTreeMap<u64, Subscriber>> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

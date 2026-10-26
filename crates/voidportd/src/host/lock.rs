@@ -134,7 +134,7 @@ pub struct Conflict {
 /// malformed range.
 pub fn set(fd: BorrowedFd<'_>, kind: LockKind, range: LockRange) -> Result<(), Errno> {
     let mut lock = flock(kind, range)?;
-    fcntl(fd, libc::F_OFD_SETLK, &mut lock).map(|_| ())
+    fcntl(fd, libc::F_OFD_SETLK, &mut lock)
 }
 
 /// POSIX allows `EAGAIN` or `EACCES` for a refused non-blocking lock, and Linux

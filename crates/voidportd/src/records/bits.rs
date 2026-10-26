@@ -74,7 +74,7 @@ pub fn host_mode(delivered: u32) -> u32 {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Privileged {
-    /// The switch is on: the recorded bits are ORed into the presented mode. A
+    /// The switch is on: the presented mode carries the recorded bits as well. A
     /// host file carrying bits presents them as they are.
     Recorded(PrivilegedBits),
     #[default]

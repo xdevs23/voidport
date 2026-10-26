@@ -211,6 +211,7 @@ impl SidecarDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
     use voidport_test_host::Scratch;
 
     fn name(raw: &str) -> NamespaceName {
@@ -237,7 +238,11 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert!(temporary.starts_with(".state.toml."), "{temporary}");
-        assert!(temporary.ends_with(".tmp"), "{temporary}");
+        assert_eq!(
+            Path::new(&temporary).extension(),
+            Some(OsStr::new("tmp")),
+            "{temporary}"
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -145,7 +145,7 @@ impl RecordStore {
             &self
                 .published
                 .read()
-                .unwrap_or_else(|poison| poison.into_inner()),
+                .unwrap_or_else(PoisonError::into_inner),
         )
     }
 
@@ -171,7 +171,7 @@ impl RecordStore {
         let mut published = self
             .published
             .write()
-            .unwrap_or_else(|poison| poison.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         let held = published.get(&identity);
         let wanted = (!bits.is_empty()).then_some(Record { bits, locator });
         if held == wanted.as_ref() {
@@ -201,7 +201,7 @@ impl RecordStore {
         let mut published = self
             .published
             .write()
-            .unwrap_or_else(|poison| poison.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         let mut table: Option<BTreeMap<NodeIdentity, Record>> = None;
         for (identity, record) in published.iter() {
             let Some(locator) = relocated(moves, identity, &record.locator) else {
@@ -266,9 +266,7 @@ impl RecordStore {
     }
 
     fn flusher(&self) -> MutexGuard<'_, Option<JoinHandle<()>>> {
-        self.flusher
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.flusher.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -363,10 +361,7 @@ impl Sidecar {
                 return;
             }
             let Some(table) = owed.table.clone() else {
-                owed = self
-                    .wake
-                    .wait(owed)
-                    .unwrap_or_else(|poison| poison.into_inner());
+                owed = self.wake.wait(owed).unwrap_or_else(PoisonError::into_inner);
                 continue;
             };
             let due = owed.due.unwrap_or_else(Instant::now);
@@ -375,7 +370,7 @@ impl Sidecar {
                 owed = self
                     .wake
                     .wait_timeout(owed, due - now)
-                    .unwrap_or_else(|poison| poison.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .0;
                 continue;
             }
@@ -456,9 +451,7 @@ impl Sidecar {
     }
 
     fn lock(&self) -> MutexGuard<'_, Owed> {
-        self.owed
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.owed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

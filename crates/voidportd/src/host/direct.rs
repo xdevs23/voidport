@@ -22,7 +22,7 @@
 
 use std::io::IoSlice;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use rustix::fs::{AtFlags, OFlags, Statx, StatxFlags, statx};
 use rustix::io::{Errno, ReadWriteFlags};
@@ -178,18 +178,12 @@ impl Description {
         transfer: impl FnOnce(BorrowedFd<'_>) -> Result<R, Errno>,
     ) -> Result<R, Errno> {
         {
-            let current = self
-                .direct
-                .read()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let current = self.direct.read().unwrap_or_else(PoisonError::into_inner);
             if *current == direct {
                 return transfer(self.fd());
             }
         }
-        let mut current = self
-            .direct
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut current = self.direct.write().unwrap_or_else(PoisonError::into_inner);
         if *current != direct {
             let flags = rustix::fs::fcntl_getfl(&self.fd)?;
             rustix::fs::fcntl_setfl(

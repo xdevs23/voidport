@@ -109,8 +109,8 @@ fn the_worked_example_resolves_whole_paths_as_a_lookup_would() {
 #[test]
 fn mounting_the_example_subpath_walks_synthesized_directories() {
     let table = worked_example();
-    assert!(!dir(&table, "/path").backing().is_some());
-    assert!(!dir(&table, "/path/to").backing().is_some());
+    assert!(dir(&table, "/path").backing().is_none());
+    assert!(dir(&table, "/path/to").backing().is_none());
     assert_eq!(
         dir(&table, "/path/to/project").mode(),
         Some(EffectiveMode::Rw)

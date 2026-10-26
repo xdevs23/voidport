@@ -197,10 +197,11 @@ fn allowed(longest: usize) -> Result<usize, KeyError> {
 mod tests {
     use super::*;
 
+    use ed25519_dalek::pkcs8::EncodePublicKey as _;
+    use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
     use voidport_test_host::Scratch;
 
     fn pem(key: &SigningKey) -> String {
-        use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
         key.to_pkcs8_pem(LineEnding::LF)
             .expect("an encodable key")
             .to_string()
@@ -333,8 +334,6 @@ mod tests {
         assert!(error.to_string().contains("garbage.pem"), "{error}");
 
         let key = SigningKey::from_bytes(&random::<32>().expect("random bytes"));
-        use ed25519_dalek::pkcs8::EncodePublicKey as _;
-        use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
         let public = key
             .verifying_key()
             .to_public_key_pem(LineEnding::LF)

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use tokio::sync::Notify;
@@ -236,11 +236,10 @@ impl Recalls {
             (_, Grant::Relinquished | Grant::Withheld(_)) | (false, Grant::Never) => {
                 Delivery::Impossible
             }
-            (true, Grant::Never) => Delivery::Pending,
             (true, Grant::Window(renewed)) if renewed.at.elapsed() < renewed.window.length() => {
                 Delivery::Possible
             }
-            (_, Grant::Window(_)) => Delivery::Pending,
+            (true, Grant::Never) | (_, Grant::Window(_)) => Delivery::Pending,
         }
     }
 
@@ -261,9 +260,7 @@ impl Recalls {
     }
 
     fn locked(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

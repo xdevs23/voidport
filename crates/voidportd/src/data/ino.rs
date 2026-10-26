@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use voidport_control::NamespaceName;
 
@@ -69,9 +69,7 @@ impl InoAllocator {
     /// Ignores poisoning: a panicking caller can only have left the counter
     /// unincremented.
     fn locked(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

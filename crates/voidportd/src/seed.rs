@@ -125,23 +125,20 @@ impl Seed {
                 changed = true;
             }
         }
-        match document.namespace_mut(&self.namespace) {
-            Some(existing) => {
-                // A pattern rule on the seeded directory coexists with this rule, so
-                // ask by path and no match.
-                if !existing
-                    .rules
-                    .iter()
-                    .any(|rule| rule.keyed_by(self.rule_path(), None))
-                {
-                    existing.rules.push(self.rule());
-                    changed = true;
-                }
-            }
-            None => {
-                document.namespaces.push(seeded);
+        if let Some(existing) = document.namespace_mut(&self.namespace) {
+            // A pattern rule on the seeded directory coexists with this rule, so
+            // ask by path and no match.
+            if !existing
+                .rules
+                .iter()
+                .any(|rule| rule.keyed_by(self.rule_path(), None))
+            {
+                existing.rules.push(self.rule());
                 changed = true;
             }
+        } else {
+            document.namespaces.push(seeded);
+            changed = true;
         }
         Ok(changed)
     }

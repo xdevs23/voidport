@@ -60,9 +60,9 @@ impl Replies for Chains {
 
     type Reply<'a> = Answer;
 
-    async fn reply(&self, request_id: u64) -> Option<Answer> {
+    fn reply(&self, request_id: u64) -> impl Future<Output = Option<Answer>> {
         let framed = self.lock().get(&request_id).map(Arc::clone);
-        framed.map(Answer::new)
+        std::future::ready(framed.map(Answer::new))
     }
 
     fn room(_reply: &Answer) -> io::Result<Room> {
@@ -90,11 +90,9 @@ impl Answer {
     fn new(framed: Arc<Framed>) -> Self {
         Self { framed, at: 0 }
     }
-}
 
-impl Out for Answer {
-    async fn put_vectored(&mut self, parts: &mut [IoSlice<'_>]) -> io::Result<()> {
-        for part in parts.iter() {
+    fn copy_in(&mut self, parts: &[IoSlice<'_>]) -> io::Result<()> {
+        for part in parts {
             self.framed
                 .chain
                 .copy_in(&self.framed.reply.starting_at(self.at), part)
@@ -103,10 +101,16 @@ impl Out for Answer {
         }
         Ok(())
     }
+}
 
-    async fn flush(&mut self) -> io::Result<()> {
+impl Out for Answer {
+    fn put_vectored(&mut self, parts: &mut [IoSlice<'_>]) -> impl Future<Output = io::Result<()>> {
+        std::future::ready(self.copy_in(parts))
+    }
+
+    fn flush(&mut self) -> impl Future<Output = io::Result<()>> {
         self.framed.chain.keep();
-        Ok(())
+        std::future::ready(Ok(()))
     }
 }
 

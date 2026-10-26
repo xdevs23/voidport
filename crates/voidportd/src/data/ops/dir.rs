@@ -38,7 +38,7 @@ pub fn mkdir(context: &Context<'_>, request: Request<'_, MkdirRequest>) -> OpRes
         &site,
         &parent,
         &name,
-        Adoption {
+        &Adoption {
             made: MadeEntry::Directory,
             caller: caller(&request),
             mode: Some(mode),
@@ -77,7 +77,7 @@ pub fn mknod(context: &Context<'_>, request: Request<'_, MknodRequest>) -> OpRes
         &site,
         &parent,
         &name,
-        Adoption {
+        &Adoption {
             made: kind,
             caller: caller(&request),
             mode: Some(mode),
@@ -155,7 +155,7 @@ pub fn rename(context: &Context<'_>, request: Request<'_, RenameRequest>) -> OpR
     // table pass applies at most one of them to any node: rewriting the two
     // subtrees in turn would carry the first straight back over with the
     // second.
-    let moves: Vec<Move> = moved
+    let renames: Vec<Move> = moved
         .map(|moved| Move::renamed(moved, source.recipe.clone(), target.recipe.clone()))
         .into_iter()
         .chain(
@@ -163,8 +163,8 @@ pub fn rename(context: &Context<'_>, request: Request<'_, RenameRequest>) -> OpR
                 .map(|moved| Move::renamed(moved, target.recipe.clone(), source.recipe.clone())),
         )
         .collect();
-    if !moves.is_empty() {
-        session.rebind(&moves);
+    if !renames.is_empty() {
+        session.rebind(&renames);
     }
     context.reply(&RenameResponse {})
 }
@@ -239,7 +239,7 @@ pub fn symlink(context: &Context<'_>, request: Request<'_, SymlinkRequest>) -> O
         &site,
         &parent,
         &name,
-        Adoption {
+        &Adoption {
             made: MadeEntry::Symlink(request.target()),
             caller: caller(&request),
             mode: None,
@@ -256,7 +256,7 @@ pub fn symlink(context: &Context<'_>, request: Request<'_, SymlinkRequest>) -> O
 /// privileged bits of an entry cost a map lookup.
 #[derive(Debug)]
 pub struct Listing {
-    listing: Arc<DirListing>,
+    entries: Arc<DirListing>,
     namespace: Arc<Namespace>,
     privileged: PrivilegedView,
     parent: ParentDir,
@@ -296,7 +296,7 @@ pub fn listing(
     let privileged = session.privileged(&namespace);
     let parent = session.parent_dir(&namespace, &node)?;
     Ok(Listing {
-        listing,
+        entries: listing,
         namespace,
         privileged,
         parent,
@@ -307,12 +307,12 @@ pub fn listing(
 impl Listing {
     #[must_use]
     pub fn remaining(&self) -> usize {
-        self.listing.from_cookie(self.cookie).len()
+        self.entries.from_cookie(self.cookie).len()
     }
 
     #[must_use]
     pub fn reply_bound(&self, size: u32) -> usize {
-        let entries = self.listing.from_cookie(self.cookie);
+        let entries = self.entries.from_cookie(self.cookie);
         listing_reply_bound_for(
             entries.iter().map(|entry| entry.name.as_bytes().len()),
             size,
@@ -334,7 +334,7 @@ impl Listing {
         piece: &mut [u8],
         room: usize,
     ) -> Result<Admit, Errno> {
-        let Some(entry) = self.listing.from_cookie(self.cookie).get(index) else {
+        let Some(entry) = self.entries.from_cookie(self.cookie).get(index) else {
             return Ok(Admit::Gone);
         };
         let name = entry.name.as_bytes();
@@ -388,7 +388,7 @@ fn adopt(
     site: &Site,
     parent: &crate::data::node::Node,
     name: &crate::rules::Name,
-    adoption: Adoption<'_>,
+    adoption: &Adoption<'_>,
 ) -> Result<Resolved, Errno> {
     let fd = pin_child(site.directory.as_fd(), &site.name)?;
     // Everything an operation does to the new entry is done to this descriptor.

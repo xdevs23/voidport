@@ -35,11 +35,11 @@ impl Acceptor {
             let mut ready = self.inner.readable().await?;
             match ready.try_io(|listener| listener.get_ref().accept()) {
                 Ok(Ok((socket, address))) => return Ok((Connection::new(&socket)?, address)),
-                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
                 Ok(Err(error)) => return Err(error),
                 // The readiness was stale: `try_io` has cleared it, so the next
                 // wait is a real one, not a spin.
-                Err(_would_block) => continue,
+                Err(_would_block) => {}
             }
         }
     }

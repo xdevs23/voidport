@@ -386,9 +386,9 @@ mod tests {
         let directory = pin(scratch.path());
         let mode = Mode::from_bits_truncate(0o600);
 
-        let made = create_or_pin(directory.as_fd(), &name("new"), mode, IfExists::Refuse)
+        let fresh = create_or_pin(directory.as_fd(), &name("new"), mode, IfExists::Refuse)
             .expect("a free name is created");
-        assert!(made.created.is_some());
+        assert!(fresh.created.is_some());
 
         scratch.file("old", b"old");
         let found = create_or_pin(directory.as_fd(), &name("old"), mode, IfExists::Open)

@@ -13,7 +13,7 @@
 //! which closes it.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
@@ -272,9 +272,7 @@ impl FileLocks {
     /// Ignores poisoning: a panicking caller leaves behind at worst a lock that
     /// outlasts its need.
     fn state(&self) -> MutexGuard<'_, SetState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn release_all(&self) {
@@ -481,9 +479,7 @@ impl LockSets {
     }
 
     fn files(&self) -> MutexGuard<'_, HashMap<NodeIdentity, Joined>> {
-        self.files
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.files.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

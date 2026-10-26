@@ -221,11 +221,10 @@ impl Ownership {
                 OwnerPresentation::Visible(GuestIds::new(*uid, *gid))
             }
             OwnershipMode::Map { uid, gid, unmapped } => {
-                let mapped_uid =
-                    forward_component(uid.forward(host.uid), host.uid, self.squash.uid, *unmapped);
-                let mapped_gid =
-                    forward_component(gid.forward(host.gid), host.gid, self.squash.gid, *unmapped);
-                match (mapped_uid, mapped_gid) {
+                match (
+                    forward_component(uid.forward(host.uid), host.uid, self.squash.uid, *unmapped),
+                    forward_component(gid.forward(host.gid), host.gid, self.squash.gid, *unmapped),
+                ) {
                     (Some(uid), Some(gid)) => OwnerPresentation::Visible(GuestIds::new(uid, gid)),
                     _ => OwnerPresentation::Hidden,
                 }

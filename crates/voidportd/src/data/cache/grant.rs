@@ -200,7 +200,7 @@ impl Drop for Grant {
         if state.cached == 0 {
             match &state.lease {
                 Lease::Held { file, .. } | Lease::Recalling { file, .. } => {
-                    file.slot().idle(IdleLease::Pages)
+                    file.slot().idle(IdleLease::Pages);
                 }
                 Lease::Waiting { kept, .. } => {
                     if let Some(description) = kept.description() {

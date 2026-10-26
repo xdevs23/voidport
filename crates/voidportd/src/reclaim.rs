@@ -11,7 +11,7 @@
 //! steer a heuristic, and a lock on the lookup path would cost the hot path.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, Once};
+use std::sync::{Condvar, Mutex, Once, PoisonError};
 use std::time::Duration;
 
 /// Two, not one: one arena serializes every allocation in the process.
@@ -98,10 +98,7 @@ const fn trim_due(live: usize, peak: usize) -> bool {
 }
 
 fn ring() {
-    let mut due = LEDGER
-        .due
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut due = LEDGER.due.lock().unwrap_or_else(PoisonError::into_inner);
     *due = true;
     LEDGER.wake.notify_one();
 }
@@ -117,25 +114,19 @@ fn reclaim_cycle(ledger: &Ledger, mut wait: impl FnMut(Duration), mut trim: impl
     // Clear the flag after the first wait so releases during that wait are
     // included in this trim. Releases after it go to the next cycle.
     wait(SETTLE);
-    *ledger
-        .due
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+    *ledger.due.lock().unwrap_or_else(PoisonError::into_inner) = false;
     trim();
     wait(AFTERGLOW);
     trim();
 }
 
 fn wait_for_the_doorbell() {
-    let mut due = LEDGER
-        .due
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut due = LEDGER.due.lock().unwrap_or_else(PoisonError::into_inner);
     while !*due {
         due = LEDGER
             .wake
             .wait(due)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
     }
 }
 

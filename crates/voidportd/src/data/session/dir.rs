@@ -14,6 +14,12 @@ use crate::host::open::{pin_relative, reopen};
 use crate::namespace::Namespace;
 use crate::rules::{HostBacking, Name, Resolution};
 
+/// A synthesized directory has no ids to judge.
+enum Kept {
+    Synthesized,
+    Host(HostIdentity),
+}
+
 impl Session {
     /// A host-backed directory lists the union of its host children and its
     /// literal-rule children, so a re-targeted graft appears in `ls` as well as
@@ -35,18 +41,15 @@ impl Session {
                 .rules()
                 .enumerate(&parent.context, std::iter::empty(), keep),
             Some(backing) => {
-                let fd = match parent.pinned_at(backing, &namespace)? {
-                    Some((_, fd)) => {
-                        pinned = fd;
-                        pinned.as_fd()
-                    }
+                let fd = if let Some((_, fd)) = parent.pinned_at(backing, &namespace)? {
+                    pinned = fd;
+                    pinned.as_fd()
+                } else {
                     // The cached descriptor of the node no longer names this
                     // directory: the graft was re-pointed.
-                    None => {
-                        let graft = namespace.grafts().graft_of(backing).ok_or(Errno::NOENT)?;
-                        repinned = pin_relative(graft, backing.relative())?;
-                        repinned.as_fd()
-                    }
+                    let graft = namespace.grafts().graft_of(backing).ok_or(Errno::NOENT)?;
+                    repinned = pin_relative(graft, backing.relative())?;
+                    repinned.as_fd()
                 };
                 namespace
                     .rules()
@@ -63,7 +66,10 @@ impl Session {
             .map(|entry| ListingEntry {
                 name: entry.name,
                 resolution: entry.resolution,
-                identity: entry.kept,
+                identity: match entry.kept {
+                    Kept::Synthesized => None,
+                    Kept::Host(identity) => Some(identity),
+                },
             })
             .collect();
         Ok(DirListing::new(entries))
@@ -74,19 +80,17 @@ impl Session {
     /// a listing that names entries a lookup cannot find is worse than a
     /// listing that is one entry short.
     ///
-    /// `Some(None)` keeps a synthesized directory, which has no ids to judge.
-    /// `Some(Some(identity))` keeps a host entry together with the identity
-    /// reported by the stat that judged it, which names its node when the entry
-    /// is emitted.
+    /// A kept host entry carries the identity reported by the stat that judged
+    /// it, which names its node when the entry is emitted.
     fn listed(
         &self,
         namespace: &Namespace,
         parent: &ParentDir,
         name: &Name,
         resolution: &Resolution,
-    ) -> Option<Option<HostIdentity>> {
+    ) -> Option<Kept> {
         let Resolution::HostBacked { backing, .. } = resolution else {
-            return Some(None);
+            return Some(Kept::Synthesized);
         };
         let host = self.stat_entry(namespace, parent, name, backing).ok()?;
         // The visibility question only: privileged bits are a presentation merge
@@ -96,7 +100,7 @@ impl Session {
             namespace.ownership(),
             crate::records::Privileged::Recorded(crate::records::PrivilegedBits::NONE),
         )?;
-        Some(Some(host.host_identity()))
+        Some(Kept::Host(host.host_identity()))
     }
 
     /// A child of a host-backed directory is stat'd by name against the cached
@@ -113,7 +117,7 @@ impl Session {
         name: &Name,
         backing: &HostBacking,
     ) -> Result<HostAttr, Errno> {
-        match self.entry_site(namespace, parent, name, backing)? {
+        match parent.entry_site(namespace, name, backing)? {
             EntrySite::Child { fd, .. } => HostAttr::of_child(fd.as_fd(), name),
             EntrySite::Grafted { graft, relative } => {
                 HostAttr::of(pin_relative(graft, relative)?.as_fd())
