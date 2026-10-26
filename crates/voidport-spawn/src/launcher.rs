@@ -73,6 +73,8 @@ impl Launcher {
     fn start() -> Result<Self, SpawnError> {
         let (requests, received) = sync_channel(0);
         let (report, reported) = sync_channel(1);
+        // The thread serves the process until it ends. A panic of it drops
+        // `received`, so every later spawn fails with `LauncherGone`.
         let _thread = std::thread::Builder::new()
             .name("voidport-launcher".to_owned())
             .spawn(move || match empty_table() {
