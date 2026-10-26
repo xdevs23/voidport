@@ -19,7 +19,10 @@ pub fn read_without_blocking(eventfd: impl AsFd) -> io::Result<()> {
 ///
 /// The errno of the host when the write fails.
 pub fn signal(eventfd: impl AsFd) -> io::Result<()> {
-    rustix::io::write(eventfd, &1u64.to_ne_bytes())?;
+    let signal = 1u64.to_ne_bytes();
+    if rustix::io::write(eventfd, &signal)? != signal.len() {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
     Ok(())
 }
 
@@ -29,7 +32,9 @@ pub fn signal(eventfd: impl AsFd) -> io::Result<()> {
 /// eventfd reads without blocking.
 pub fn read(eventfd: impl AsFd) -> io::Result<u64> {
     let mut count = [0u8; 8];
-    rustix::io::read(eventfd, &mut count)?;
+    if rustix::io::read(eventfd, &mut count)? != count.len() {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(u64::from_ne_bytes(count))
 }
 
