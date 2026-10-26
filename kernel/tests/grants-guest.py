@@ -176,13 +176,21 @@ def lay_tree(tree):
 
 
 @contextlib.contextmanager
-def served(program, run):
+def served(*, program, unshare, run):
     """Shares the tree of `run` once the server reports its listener. The log
     of the server goes on to the console, so the server never waits for a full
-    pipe."""
+    pipe.
+
+    The server runs in a mount namespace of its own, as a server beside a
+    guest does. In the namespace of the client, the mount of the client would
+    change the mount table watched by the server. The server then recalls
+    every grant and gives up the delegations while the cases stat through the
+    mount. `unshare` runs the server in its own process, so the pid of the
+    process started here is the pid of the server."""
     run.state.mkdir(parents=True)
     server = subprocess.Popen(
-        [program, "--state", str(run.state / "state.toml"),
+        [unshare, "--mount", "--propagation", "private",
+         program, "--state", str(run.state / "state.toml"),
          "--control-socket", str(run.state / "control.sock"),
          "share", str(run.tree), "--addr", f"{run.server.host}:{run.server.port}"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -311,6 +319,7 @@ def main():
     clients.add_argument("--module", help="the kernel module, which the run loads and unloads")
     parser.add_argument("--census", required=True, help="voidport-wire-census")
     parser.add_argument("--lslocks", required=True)
+    parser.add_argument("--unshare", required=True)
     parser.add_argument("--findmnt", required=True)
     args = parser.parse_args()
     run = module_run(args.module) if args.module else fuse_run(args.client)
@@ -321,7 +330,7 @@ def main():
         client.prepare()
         with contextlib.ExitStack() as running:
             running.callback(run.teardown)
-            server = running.enter_context(served(args.server, run))
+            server = running.enter_context(served(program=args.server, unshare=args.unshare, run=run))
             census = running.enter_context(speed.census(args.census, run.server))
             running.enter_context(client.mounted(census.endpoint))
             expected = run.labels.filesystem
