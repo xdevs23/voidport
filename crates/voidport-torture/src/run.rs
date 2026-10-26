@@ -1,7 +1,9 @@
+use std::fmt;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::ScopedJoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -142,25 +144,24 @@ impl Report {
     pub fn passed(&self) -> bool {
         self.violations.is_empty()
     }
+}
 
-    #[must_use]
-    pub fn render(&self) -> String {
-        use std::fmt::Write as _;
-        let mut out = String::new();
-        let _ = writeln!(
+impl fmt::Display for Report {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
             out,
             "voidport-torture: {} s, intensity {}, {} mounts",
             self.duration_ms / 1000,
             self.intensity,
             self.mounts
-        );
-        let _ = writeln!(
+        )?;
+        writeln!(
             out,
             "{:<12} {:>10} {:>10} {:>10} {:>8} {:>8} {:>8} {:>9}",
             "class", "ops", "ops/s", "failed", "p50 ms", "p90 ms", "p99 ms", "max ms"
-        );
+        )?;
         for class in &self.classes {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "{:<12} {:>10} {:>10} {:>10} {:>8} {:>8} {:>8} {:>9}",
                 class.class.name(),
@@ -171,17 +172,17 @@ impl Report {
                 class.p90_ms,
                 class.p99_ms,
                 class.max_ms
-            );
+            )?;
             for (errno, meaning, count) in &class.errnos {
-                let _ = writeln!(out, "{:<12}   {count} x errno {errno} ({meaning})", "");
+                writeln!(out, "{:<12}   {count} x errno {errno} ({meaning})", "")?;
             }
         }
-        let _ = writeln!(
+        writeln!(
             out,
             "restarts: {} graceful, {} hard, {} of the hard ones inside a control mutation",
             self.restarts.graceful, self.restarts.hard, self.restarts.inside_mutation
-        );
-        let _ = writeln!(
+        )?;
+        writeln!(
             out,
             "bounds: fds<={} node_fds<={} nodes<={} handles<={} rss<={} KiB",
             self.bounds.fds,
@@ -189,7 +190,7 @@ impl Report {
             self.bounds.nodes,
             self.bounds.handles,
             self.bounds.rss_kib
-        );
+        )?;
         for quantity in [
             "fds",
             "node_descriptors",
@@ -213,21 +214,21 @@ impl Report {
             if let (Some(first), Some(last), Some(peak)) =
                 (series.first(), series.last(), series.iter().max())
             {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "{quantity:>8}: first {first}, peak {peak}, last {last}"
-                );
+                )?;
             }
         }
         if self.violations.is_empty() {
-            let _ = writeln!(out, "no invariant violations");
+            writeln!(out, "no invariant violations")?;
         } else {
-            let _ = writeln!(out, "{} INVARIANT VIOLATIONS:", self.violations.len());
+            writeln!(out, "{} INVARIANT VIOLATIONS:", self.violations.len())?;
             for violation in &self.violations {
-                let _ = writeln!(out, "  !!! {violation}");
+                writeln!(out, "  !!! {violation}")?;
             }
         }
-        out
+        Ok(())
     }
 }
 
@@ -278,9 +279,9 @@ impl Log {
             return;
         };
         encoded.push(b'\n');
-        let mut file = file.lock().unwrap_or_else(|poison| poison.into_inner());
-        let _ = file.write_all(&encoded);
-        let _ = file.flush();
+        let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(file.write_all(&encoded));
+        drop(file.flush());
     }
 }
 
@@ -306,20 +307,35 @@ impl<'a> Verdicts<'a> {
         self.log.write(&LogLine::Violation(violation.clone()));
         self.found
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .push(violation);
     }
 
     fn into_found(self) -> Vec<Violation> {
         self.found
             .into_inner()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// Returns only the failures that make a run impossible. Everything that
 /// happens during the run is a violation in the report, not an error.
+///
+/// # Errors
+///
+/// Returns why the plan cannot run: it asks for no worker, no mount or no
+/// class, asks for a class without the server or the control socket the class
+/// needs, or its work directory, log, reference file or mounts cannot be made.
 pub fn run(plan: &Plan) -> anyhow::Result<Report> {
+    check(plan)?;
+    std::fs::create_dir_all(&plan.work_dir)?;
+    let log = Log::open(plan.log.as_ref())?;
+    let running = Running::prepare(plan, &log)?;
+    running.load();
+    Ok(running.conclude())
+}
+
+fn check(plan: &Plan) -> anyhow::Result<()> {
     anyhow::ensure!(plan.intensity > 0, "intensity must be at least one worker");
     anyhow::ensure!(plan.mounts > 0, "a run needs at least one mount");
     anyhow::ensure!(!plan.classes.is_empty(), "a run needs at least one class");
@@ -337,228 +353,270 @@ pub fn run(plan: &Plan) -> anyhow::Result<Report> {
          restart class kills it inside a mutation of its own; \
          give the plan its control socket"
     );
+    Ok(())
+}
 
-    std::fs::create_dir_all(&plan.work_dir)?;
-    let log = Log::open(plan.log.as_ref())?;
-    let reference = Reference::prepare(&plan.work_dir)?;
-    let connections = Arc::new(Connections::default());
-    let fleet = Fleet::new(
-        &plan.urls,
-        &plan.work_dir,
-        plan.guardian.clone(),
-        Arc::clone(&connections),
-    )?;
+/// What the threads of a run share. The threads of the load borrow it for the
+/// length of a scope.
+struct Running<'a> {
+    plan: &'a Plan,
+    log: &'a Log,
+    reference: Reference,
+    connections: Arc<Connections>,
+    /// The sampler has a registry of its own, so ending a sample never fails an
+    /// operation of a worker.
+    sampler_connections: Arc<Connections>,
+    fleet: Fleet,
+    mounts: Vec<TortureMount>,
+    crew: Vec<Worker>,
+    baseline: Sample,
+    ceilings: Ceilings,
+    bounds: Bounds,
+    restart_interval: Duration,
+    metrics: Metrics,
+    stop: AtomicBool,
+    finished: AtomicUsize,
+    samples: Mutex<Vec<Sample>>,
+    findings: Findings,
+    outage: Outage,
+    verdicts: Verdicts<'a>,
+    started: Instant,
+}
 
-    let mounts: Vec<TortureMount> = (0..plan.mounts)
-        .map(|index| fleet.mount(&format!("base-{index}"), fleet.url(index)))
-        .collect::<anyhow::Result<_>>()?;
-    plan.seed.build(mounts[0].root())?;
+impl<'a> Running<'a> {
+    fn prepare(plan: &'a Plan, log: &'a Log) -> anyhow::Result<Self> {
+        let reference = Reference::prepare(&plan.work_dir)?;
+        let connections = Arc::new(Connections::default());
+        let fleet = Fleet::new(
+            &plan.urls,
+            &plan.work_dir,
+            plan.guardian.clone(),
+            Arc::clone(&connections),
+        )?;
 
-    let workers: u64 = plan
-        .classes
-        .iter()
-        .map(|class| class.workers(plan.intensity))
-        .sum();
-    let baseline = plan.probe.sample(0, &connections);
-    let ceilings = Ceilings::for_run(&baseline, plan.seed.entries(), plan.mounts, workers);
-    let bounds = Bounds {
-        fds: ceilings.fds,
-        node_descriptors: ceilings.node_descriptors,
-        nodes: ceilings.nodes,
-        handles: ceilings.handles,
-        rss_kib: ceilings.rss_kib,
-    };
-    log.write(&LogLine::Plan {
-        urls: &plan.urls,
-        duration_ms: u64::try_from(plan.duration.as_millis()).unwrap_or(u64::MAX),
-        intensity: plan.intensity,
-        mounts: plan.mounts,
-        classes: plan.classes.iter().map(|class| class.name()).collect(),
-        bounds,
-    });
+        let mounts: Vec<TortureMount> = (0..plan.mounts)
+            .map(|index| fleet.mount(&format!("base-{index}"), fleet.url(index)))
+            .collect::<anyhow::Result<_>>()?;
+        plan.seed.build(mounts[0].root())?;
 
-    let metrics = Arc::new(Metrics::default());
-    let stop = Arc::new(AtomicBool::new(false));
-    let finished = Arc::new(AtomicUsize::new(0));
-    let verdicts = Verdicts::new(&log);
-    let samples: Arc<Mutex<Vec<Sample>>> = Arc::new(Mutex::new(Vec::new()));
-    let findings = Findings::default();
-    let outage = Outage::default();
-    let restart_interval = restart_interval(plan.intensity, plan.duration);
-    let crew: Vec<Worker> = plan
-        .classes
-        .iter()
-        .flat_map(|class| {
-            (0..class.workers(plan.intensity)).map(|index| Worker::new(*class, index))
-        })
-        .collect();
-    let started = Instant::now();
-    // The sampler has a registry of its own, so ending a sample never fails an
-    // operation of a worker.
-    let sampler_connections = Arc::new(Connections::default());
-
-    std::thread::scope(|scope| {
-        for worker in &crew {
-            let (metrics, stop, finished) = (
-                Arc::clone(&metrics),
-                Arc::clone(&stop),
-                Arc::clone(&finished),
-            );
-            let (mounts, fleet, seed) = (&mounts, &fleet, plan.seed);
-            let (server, control) = (plan.server.as_deref(), plan.probe.control_socket.as_deref());
-            let (findings, connections, outage) = (&findings, &connections, &outage);
-            scope.spawn(move || {
-                let site = Site {
-                    mounts,
-                    fleet,
-                    index: worker.index,
-                    seed,
-                    server,
-                    control,
-                    findings,
-                    connections,
-                    outage,
-                    started,
-                    restart_interval,
-                };
-                let mut state = State::for_class(worker.class);
-                while !stop.load(Ordering::Relaxed) {
-                    let outcome = {
-                        let _operation = worker.operation();
-                        let operation = Instant::now();
-                        let outcome = workload::step(worker.class, &site, &mut state);
-                        let errno = outcome
-                            .as_ref()
-                            .err()
-                            .map(|error| error.raw_os_error().unwrap_or(0));
-                        metrics.class(worker.class).record(
-                            operation.elapsed(),
-                            errno,
-                            started.elapsed(),
-                        );
-                        outcome
-                    };
-                    if outcome.is_err() {
-                        std::thread::sleep(FAILURE_PAUSE);
-                    }
-                }
-                finished.fetch_add(1, Ordering::Relaxed);
-            });
-        }
-        {
-            let (reference, stop) = (&reference, Arc::clone(&stop));
-            scope.spawn(move || reference.work_until(&stop));
-        }
-
-        let watcher = {
-            let (metrics, stop, samples) = (
-                Arc::clone(&metrics),
-                Arc::clone(&stop),
-                Arc::clone(&samples),
-            );
-            let (probe, classes, log) = (plan.probe.clone(), plan.classes.clone(), &log);
-            let (findings, outage, verdicts, sampler_connections) =
-                (&findings, &outage, &verdicts, &sampler_connections);
-            scope.spawn(move || {
-                let mut watch = Watch::new(ceilings, &classes, &metrics);
-                while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(SAMPLE_INTERVAL);
-                    let elapsed = started.elapsed();
-                    let sample = probe.sample(
-                        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                        sampler_connections,
-                    );
-                    log.write(&LogLine::Sample(sample));
-                    samples
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .push(sample);
-                    // Loud and on stderr at once: a run of hours must report a defect when it
-                    // happens.
-                    for violation in watch.observe(elapsed, &metrics, &sample, outage) {
-                        verdicts.report(violation);
-                    }
-                    for violation in findings.drain() {
-                        verdicts.keep(violation);
-                    }
-                }
+        let crew: Vec<Worker> = plan
+            .classes
+            .iter()
+            .flat_map(|class| {
+                (0..class.workers(plan.intensity)).map(|index| Worker::new(*class, index))
             })
+            .collect();
+        let baseline = plan.probe.sample(0, &connections);
+        let ceilings = Ceilings::for_run(
+            &baseline,
+            plan.seed.entries(),
+            plan.mounts,
+            u64::try_from(crew.len())?,
+        );
+        let bounds = Bounds {
+            fds: ceilings.fds,
+            node_descriptors: ceilings.node_descriptors,
+            nodes: ceilings.nodes,
+            handles: ceilings.handles,
+            rss_kib: ceilings.rss_kib,
         };
+        log.write(&LogLine::Plan {
+            urls: &plan.urls,
+            duration_ms: u64::try_from(plan.duration.as_millis()).unwrap_or(u64::MAX),
+            intensity: plan.intensity,
+            mounts: plan.mounts,
+            classes: plan.classes.iter().map(|class| class.name()).collect(),
+            bounds,
+        });
 
-        std::thread::sleep(plan.duration);
-        let stalled = wait_for_the_operations_in_flight(&crew, &reference);
-        stop.store(true, Ordering::Relaxed);
+        Ok(Self {
+            plan,
+            log,
+            reference,
+            connections,
+            sampler_connections: Arc::new(Connections::default()),
+            fleet,
+            mounts,
+            crew,
+            baseline,
+            ceilings,
+            bounds,
+            restart_interval: restart_interval(plan.intensity, plan.duration),
+            metrics: Metrics::default(),
+            stop: AtomicBool::new(false),
+            finished: AtomicUsize::new(0),
+            samples: Mutex::new(Vec::new()),
+            findings: Findings::default(),
+            outage: Outage::default(),
+            verdicts: Verdicts::new(log),
+            started: Instant::now(),
+        })
+    }
+
+    /// Keeps the load on for the planned duration, and returns once every
+    /// thread of it has ended.
+    fn load(&self) {
+        std::thread::scope(|scope| {
+            for worker in &self.crew {
+                drop(scope.spawn(move || self.work(worker)));
+            }
+            drop(scope.spawn(|| self.reference.work_until(&self.stop)));
+            let watcher = scope.spawn(|| self.watch());
+
+            std::thread::sleep(self.plan.duration);
+            self.end_load(watcher);
+        });
+    }
+
+    fn work(&self, worker: &Worker) {
+        let site = Site {
+            mounts: &self.mounts,
+            fleet: &self.fleet,
+            index: worker.index,
+            seed: self.plan.seed,
+            server: self.plan.server.as_deref(),
+            control: self.plan.probe.control_socket.as_deref(),
+            findings: &self.findings,
+            connections: &self.connections,
+            outage: &self.outage,
+            started: self.started,
+            restart_interval: self.restart_interval,
+        };
+        let mut state = State::for_class(worker.class);
+        while !self.stop.load(Ordering::Relaxed) {
+            let outcome = {
+                let _operation = worker.operation();
+                let operation = Instant::now();
+                let outcome = workload::step(worker.class, &site, &mut state);
+                let errno = outcome
+                    .as_ref()
+                    .err()
+                    .map(|error| error.raw_os_error().unwrap_or(0));
+                self.metrics.class(worker.class).record(
+                    operation.elapsed(),
+                    errno,
+                    self.started.elapsed(),
+                );
+                outcome
+            };
+            if outcome.is_err() {
+                std::thread::sleep(FAILURE_PAUSE);
+            }
+        }
+        let _previous = self.finished.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn watch(&self) {
+        let mut watch = Watch::new(self.ceilings, &self.plan.classes, &self.metrics);
+        while !self.stop.load(Ordering::Relaxed) {
+            std::thread::sleep(SAMPLE_INTERVAL);
+            let elapsed = self.started.elapsed();
+            let sample = self.plan.probe.sample(
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                &self.sampler_connections,
+            );
+            self.log.write(&LogLine::Sample(sample));
+            self.samples
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(sample);
+            // Loud and on stderr at once: a run of hours must report a defect when it
+            // happens.
+            for violation in watch.observe(elapsed, &self.metrics, &sample, &self.outage) {
+                self.verdicts.report(violation);
+            }
+            for violation in self.findings.drain() {
+                self.verdicts.keep(violation);
+            }
+        }
+    }
+
+    fn end_load(&self, watcher: ScopedJoinHandle<'_, ()>) {
+        let stalled = wait_for_the_operations_in_flight(&self.crew, &self.reference);
+        self.stop.store(true, Ordering::Relaxed);
         for class in &stalled {
-            verdicts.report(Violation::Stalled {
+            self.verdicts.report(Violation::Stalled {
                 class: *class,
-                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                elapsed_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
             });
         }
         if !stalled.is_empty() {
             // A stalled worker is inside a request without a reply and the scope cannot
             // end before it returns, so ending every kernel and control connection fails
             // that request.
-            connections.end_all();
+            self.connections.end_all();
         }
-        sampler_connections.end_all();
-        let _ = watcher.join();
+        self.sampler_connections.end_all();
+        let _panic_was_printed = watcher.join();
 
         let deadline = Instant::now() + JOIN_PATIENCE;
-        while finished.load(Ordering::Relaxed) < workers as usize && Instant::now() < deadline {
+        while self.finished.load(Ordering::Relaxed) < self.crew.len() && Instant::now() < deadline {
             std::thread::sleep(LOOK_AGAIN);
         }
-        let unfinished = workers as usize - finished.load(Ordering::Relaxed).min(workers as usize);
+        let unfinished = self
+            .crew
+            .len()
+            .saturating_sub(self.finished.load(Ordering::Relaxed));
         if unfinished > 0 {
-            verdicts.report(Violation::UnfinishedWorkers { count: unfinished });
+            self.verdicts
+                .report(Violation::UnfinishedWorkers { count: unfinished });
             eprintln!(
                 "    (the teardown now waits for them; a worker stuck in a filesystem call \
                  cannot be taken back)"
             );
         }
-    });
-
-    let ran = started.elapsed();
-    reference.remove();
-    drop(mounts);
-    for violation in findings.drain() {
-        verdicts.keep(violation);
-    }
-    for path in mounted_under(&plan.work_dir) {
-        verdicts.report(Violation::LeakedMount { path });
-    }
-    for (device, backing) in loop_devices_under(&plan.work_dir) {
-        verdicts.report(Violation::LeakedLoopDevice { device, backing });
-    }
-    let after = settled(&plan.probe, ran, &connections);
-    log.write(&LogLine::Sample(after));
-    for violation in crate::invariant::retained(&baseline, &after) {
-        verdicts.report(violation);
     }
 
-    let restarts = plan
-        .server
-        .as_ref()
-        .map(|server| server.restarts())
-        .unwrap_or_default();
-    let report = Report {
-        duration_ms: u64::try_from(ran.as_millis()).unwrap_or(u64::MAX),
-        intensity: plan.intensity,
-        mounts: plan.mounts,
-        classes: plan
-            .classes
-            .iter()
-            .map(|class| class_report(*class, class.workers(plan.intensity), &metrics))
-            .collect(),
-        samples: samples
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .clone(),
-        violations: verdicts.into_found(),
-        bounds,
-        restarts,
-    };
-    log.write(&LogLine::Report(&report));
-    Ok(report)
+    fn conclude(mut self) -> Report {
+        let ran = self.started.elapsed();
+        self.reference.remove();
+        drop(std::mem::take(&mut self.mounts));
+        for violation in self.findings.drain() {
+            self.verdicts.keep(violation);
+        }
+        for path in mounted_under(&self.plan.work_dir) {
+            self.verdicts.report(Violation::LeakedMount { path });
+        }
+        for (device, backing) in loop_devices_under(&self.plan.work_dir) {
+            self.verdicts
+                .report(Violation::LeakedLoopDevice { device, backing });
+        }
+        let after = settled(&self.plan.probe, ran, &self.connections);
+        self.log.write(&LogLine::Sample(after));
+        for violation in crate::invariant::retained(&self.baseline, &after) {
+            self.verdicts.report(violation);
+        }
+
+        let restarts = self
+            .plan
+            .server
+            .as_ref()
+            .map(|server| server.restarts())
+            .unwrap_or_default();
+        let report = Report {
+            duration_ms: u64::try_from(ran.as_millis()).unwrap_or(u64::MAX),
+            intensity: self.plan.intensity,
+            mounts: self.plan.mounts,
+            classes: self
+                .plan
+                .classes
+                .iter()
+                .map(|class| {
+                    class_report(*class, class.workers(self.plan.intensity), &self.metrics)
+                })
+                .collect(),
+            samples: self
+                .samples
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            violations: self.verdicts.into_found(),
+            bounds: self.bounds,
+            restarts,
+        };
+        self.log.write(&LogLine::Report(&report));
+        report
+    }
 }
 
 fn wait_for_the_operations_in_flight(crew: &[Worker], reference: &Reference) -> Vec<Class> {

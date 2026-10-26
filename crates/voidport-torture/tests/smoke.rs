@@ -167,7 +167,7 @@ fn every_class_runs_briefly_with_the_invariants_on() {
     };
 
     let report = voidport_torture::run(&plan).expect("the harness runs");
-    eprint!("{}", report.render());
+    eprint!("{report}");
 
     assert!(
         report.passed(),

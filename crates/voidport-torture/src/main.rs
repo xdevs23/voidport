@@ -86,7 +86,7 @@ fn torture(arguments: &cli::Run) -> anyhow::Result<bool> {
         },
     };
     let report = voidport_torture::run(&plan)?;
-    eprint!("{}", report.render());
+    eprint!("{report}");
     if arguments.json {
         println!("{}", serde_json::to_string(&report)?);
     }
