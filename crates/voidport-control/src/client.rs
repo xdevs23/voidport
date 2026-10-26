@@ -155,7 +155,7 @@ impl Closer {
 /// bytes without one are an answer the server abandoned during shutdown.
 fn read_line<R: io::BufRead>(reader: &mut R) -> io::Result<Option<String>> {
     let mut line = Vec::new();
-    reader.read_until(b'\n', &mut line)?;
+    let _read = reader.read_until(b'\n', &mut line)?;
     if line.last() != Some(&b'\n') {
         return Ok(None);
     }
@@ -218,47 +218,42 @@ mod tests {
     use super::*;
     use std::io::BufRead as _;
     use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use voidport_test_host::Scratch;
 
-    /// The path is under `/tmp` because a unix socket path must fit `sun_path`
-    /// and `$TMPDIR` is not bounded. Its drop removes the socket after a
+    /// The socket lives in a scratch directory, which removes it after a
     /// failing assertion unwinds past the cleanup of a case.
     #[derive(Debug)]
-    struct Socket {
-        path: PathBuf,
-    }
+    struct Socket(Scratch);
 
     impl Socket {
         fn new(label: &str) -> Self {
-            static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-            Self {
-                path: PathBuf::from(format!(
-                    "/tmp/voidport-client-{label}-{}-{}.sock",
-                    std::process::id(),
-                    SEQUENCE.fetch_add(1, Ordering::Relaxed)
-                )),
-            }
+            Self(Scratch::new(label))
         }
 
-        fn path(&self) -> &Path {
-            &self.path
+        fn path(&self) -> PathBuf {
+            self.0.join("control.sock")
         }
 
         fn listen(&self) -> UnixListener {
-            UnixListener::bind(&self.path).expect("a bindable socket path")
+            UnixListener::bind(self.path()).expect("a bindable socket path")
         }
     }
 
-    impl Drop for Socket {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.path);
-        }
+    /// The request line of the one call a fake server answers, without its
+    /// newline.
+    fn read_request(stream: &UnixStream) -> String {
+        let mut request = String::new();
+        let read = BufReader::new(stream)
+            .read_line(&mut request)
+            .expect("a request line");
+        assert_ne!(read, 0, "the client sends a request");
+        request.trim_end().to_owned()
     }
 
     #[test]
     fn a_missing_socket_is_a_connect_failure() {
         let socket = Socket::new("missing");
-        let error = Client::connect(socket.path()).expect_err("nothing listens");
+        let error = Client::connect(&socket.path()).expect_err("nothing listens");
         assert!(matches!(error, ClientError::Connect { .. }), "{error}");
         assert!(error.is_disconnect());
     }
@@ -269,11 +264,7 @@ mod tests {
         let listener = socket.listen();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("a connection");
-            let mut request = String::new();
-            BufReader::new(stream.try_clone().expect("clone"))
-                .read_line(&mut request)
-                .expect("a request line");
-            assert_eq!(request.trim_end(), r#"{"op":"namespace-list"}"#);
+            assert_eq!(read_request(&stream), r#"{"op":"namespace-list"}"#);
             stream
                 .write_all(
                     b"{\"status\":\"ok\",\"result\":{\"reply\":\"namespace-list\",\"namespaces\":[]}}\n",
@@ -281,7 +272,7 @@ mod tests {
                 .expect("an answer");
         });
 
-        let mut client = Client::connect(socket.path()).expect("the socket accepts");
+        let mut client = Client::connect(&socket.path()).expect("the socket accepts");
         let answer = client
             .call(&Request::NamespaceList {})
             .expect("an answered request");
@@ -328,13 +319,14 @@ mod tests {
             let (stream, _) = listener.accept().expect("a connection");
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
-            reader.read_line(&mut line).expect("a request line");
+            let read = reader.read_line(&mut line).expect("a request line");
+            assert_ne!(read, 0, "the client sends a request");
             arrived.send(()).expect("the test waits");
             line.clear();
             reader.read_line(&mut line).expect("the end of the stream")
         });
 
-        let mut client = Client::connect(socket.path()).expect("the socket accepts");
+        let mut client = Client::connect(&socket.path()).expect("the socket accepts");
         let closer = client.closer();
         let caller = std::thread::spawn(move || client.call(&Request::ServerInfo {}));
         request_arrived.recv().expect("the request arrives");
@@ -358,14 +350,11 @@ mod tests {
         let listener = socket.listen();
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("a connection");
-            let mut request = String::new();
-            BufReader::new(stream.try_clone().expect("clone"))
-                .read_line(&mut request)
-                .expect("a request line");
+            assert_eq!(read_request(&stream), r#"{"op":"server-info"}"#);
             drop(stream);
         });
 
-        let mut client = Client::connect(socket.path()).expect("the socket accepts");
+        let mut client = Client::connect(&socket.path()).expect("the socket accepts");
         let error = client
             .call(&Request::ServerInfo {})
             .expect_err("the server hangs up");
@@ -379,14 +368,11 @@ mod tests {
         let listener = socket.listen();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("a connection");
-            let mut request = String::new();
-            BufReader::new(stream.try_clone().expect("clone"))
-                .read_line(&mut request)
-                .expect("a request line");
+            assert_eq!(read_request(&stream), r#"{"op":"server-info"}"#);
             stream.write_all(b"not an envelope\n").expect("an answer");
         });
 
-        let mut client = Client::connect(socket.path()).expect("the socket accepts");
+        let mut client = Client::connect(&socket.path()).expect("the socket accepts");
         let error = client
             .call(&Request::ServerInfo {})
             .expect_err("the answer is not an envelope");
