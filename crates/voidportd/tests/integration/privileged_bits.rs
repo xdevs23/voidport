@@ -463,7 +463,7 @@ fn a_rename_through_the_server_carries_the_records_across_a_restart() {
     assert_eq!(
         presented(&mut client, "right.bin"),
         0o4700,
-        "the exchanged inode presents its own record at the name it took"
+        "the exchanged inode presents its own record at its new name"
     );
     assert_eq!(presented(&mut client, "left.bin"), 0o2710);
     drop(directory);
@@ -554,7 +554,7 @@ fn deleting_a_namespace_deletes_its_records() {
     assert_eq!(
         host_mode(&fixture, "data.bin"),
         0o0755,
-        "the host took the chmod, masked as always"
+        "the host applied the chmod, masked as always"
     );
     assert_eq!(
         presented(&mut client, "data.bin"),
@@ -613,7 +613,7 @@ fn a_marked_write_whose_clear_cannot_be_carried_out_writes_nothing() {
     assert_eq!(
         client.read(handle, 0, 64).expect("the handle still reads"),
         b"0123456789",
-        "the file the handle holds took no byte"
+        "no byte was written to the file of the handle"
     );
     assert_eq!(
         fs::read(fixture.tree("data.bin")).expect("readable"),
@@ -660,7 +660,7 @@ fn a_marked_write_through_a_read_only_handle_is_refused_and_clears_nothing() {
     assert_eq!(
         fs::read(fixture.tree("data.bin")).expect("readable"),
         b"0123456789",
-        "and the file took no byte"
+        "and no byte was written to the file"
     );
 }
 
