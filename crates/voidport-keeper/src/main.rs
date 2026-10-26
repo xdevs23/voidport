@@ -79,9 +79,11 @@ impl Drop for Socket {
 /// process use the socket. The keeper has no other thread yet, so no other
 /// thread sees the changed umask of the process.
 fn bind_private(path: &Path) -> io::Result<UnixListener> {
-    let previous = rustix::process::umask(Mode::from_bits_truncate(0o177));
+    let private = Mode::from_bits_truncate(0o177);
+    let previous = rustix::process::umask(private);
     let bound = UnixListener::bind(path);
-    rustix::process::umask(previous);
+    let replaced = rustix::process::umask(previous);
+    debug_assert_eq!(replaced, private, "another thread changed the umask");
     bound
 }
 

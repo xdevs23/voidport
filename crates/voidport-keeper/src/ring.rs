@@ -321,7 +321,7 @@ mod tests {
             let descriptor = Descriptor::new(
                 0x2000 + 0x100 * u64::from(head),
                 0x100,
-                VRING_DESC_F_WRITE as u16,
+                u16::try_from(VRING_DESC_F_WRITE).unwrap(),
                 0,
             );
             queue
