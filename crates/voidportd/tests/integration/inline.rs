@@ -4,6 +4,7 @@ use voidport_test_server as support;
 
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 
 use rustix::fs::OFlags;
 use support::Dial as _;
@@ -18,9 +19,16 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 const APPENDING: OFlags = OFlags::RDWR.union(OFlags::APPEND);
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
-    (0..len)
-        .map(|at| seed.wrapping_add((at % 251) as u8))
+    (0..251)
+        .cycle()
+        .take(len)
+        .map(|at| seed.wrapping_add(at))
         .collect()
+}
+
+fn block_size(path: &Path) -> usize {
+    usize::try_from(fs::metadata(path).expect("stat").blksize())
+        .expect("the block size fits memory")
 }
 
 fn getattr() -> GetattrRequest {
@@ -36,7 +44,7 @@ fn a_write_waiting_for_its_data_does_not_stop_another_connection() {
     let fixture = Fixture::start("inline-held-write");
     let path = fixture.tree("held.bin");
     fs::write(&path, b"").expect("writable");
-    let block = fs::metadata(&path).expect("stat").blksize() as usize;
+    let block = block_size(&path);
     let data = pattern(3 * block + 17, 3);
 
     let mut writer = fixture.server.mount("plain", "/tree");
@@ -55,7 +63,10 @@ fn a_write_waiting_for_its_data_does_not_stop_another_connection() {
     writer.send_bytes(&bytes[frame..]);
     let (answered, written) = writer.receive_written();
     assert_eq!(answered, id);
-    assert_eq!(written, Ok(data.len() as u32));
+    assert_eq!(
+        written,
+        Ok(u32::try_from(data.len()).expect("the data fits the field"))
+    );
     assert_eq!(fs::read(&path).expect("host bytes"), data);
 }
 
@@ -96,7 +107,7 @@ fn a_client_that_stops_reading_costs_no_other_connection() {
         let body = ReadRequest {
             handle: U64::new(handle),
             offset: U64::new((index * SIZE) as u64),
-            size: U32::new(SIZE as u32),
+            size: U32::new(u32::try_from(SIZE).expect("the size fits the field")),
             flags: U32::ZERO,
         };
         let (id, bytes) = stalled.encoded(file.node_id, &body, &[]);
@@ -154,12 +165,13 @@ fn appends_from_two_connections_stay_whole() {
             (client, handle)
         })
         .collect();
+    let record_len = u32::try_from(RECORD).expect("the record fits the field");
     std::thread::scope(|scope| {
         for ((client, handle), record) in clients.iter_mut().zip(&records) {
             scope.spawn(move || {
                 assert_eq!(
                     client.write(*handle, 0, record),
-                    Ok(RECORD as u32),
+                    Ok(record_len),
                     "an append is written whole"
                 );
             });
@@ -181,7 +193,7 @@ fn a_write_cut_off_mid_data_leaves_the_pieces_that_arrived() {
     let fixture = Fixture::start("inline-cut-write");
     let path = fixture.tree("cut.bin");
     fs::write(&path, b"").expect("writable");
-    let block = fs::metadata(&path).expect("stat").blksize() as usize;
+    let block = block_size(&path);
     let data = pattern(3 * block, 5);
 
     let mut client = fixture.server.mount("plain", "/tree");

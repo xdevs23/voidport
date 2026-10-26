@@ -94,7 +94,7 @@ fn read_reply(guest: &mut WireClient, file: u64) -> u32 {
 fn host_writer(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .write(true)
-        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
         .open(path)
 }
 
@@ -106,7 +106,7 @@ fn reader_held_back(path: &Path) -> bool {
     refused(
         OpenOptions::new()
             .read(true)
-            .custom_flags(OFlags::NONBLOCK.bits() as i32)
+            .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
             .open(path),
     )
 }

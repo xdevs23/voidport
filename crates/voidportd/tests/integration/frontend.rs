@@ -91,6 +91,10 @@ pub fn guest_memory() -> (GuestMemoryMmap, File) {
     (memory, file)
 }
 
+fn descriptor_flag(flag: u32) -> u16 {
+    u16::try_from(flag).expect("a descriptor flag fits the field")
+}
+
 /// Where the position at which the driver wants to be signalled lies in the
 /// available ring of `ring`: after the flags, the index and the entries.
 fn used_event_address(ring: &MockSplitQueue<'_, GuestMemoryMmap>) -> GuestAddress {
@@ -250,7 +254,7 @@ impl<'m> Device<'m> {
             let next = if at + 1 == parts.len() {
                 0
             } else {
-                VRING_DESC_F_NEXT as u16
+                descriptor_flag(VRING_DESC_F_NEXT)
             };
             let descriptor = Descriptor::new(
                 start.0,
@@ -282,7 +286,7 @@ impl<'m> Device<'m> {
             let next = if at + 1 == parts.len() {
                 0
             } else {
-                VRING_DESC_F_NEXT as u16
+                descriptor_flag(VRING_DESC_F_NEXT)
             };
             let descriptor = Descriptor::new(
                 start.0,
@@ -303,7 +307,7 @@ impl<'m> Device<'m> {
         let descriptor = Descriptor::new(
             table.0,
             u32::try_from(table_len).expect("a short table"),
-            VRING_DESC_F_INDIRECT as u16,
+            descriptor_flag(VRING_DESC_F_INDIRECT),
             0,
         );
         queue
@@ -341,11 +345,13 @@ impl<'m> Device<'m> {
                 len,
             })
             .collect();
-        parts.extend(
-            writable
-                .iter()
-                .map(|stretch| (stretch.start, stretch.len, VRING_DESC_F_WRITE as u16)),
-        );
+        parts.extend(writable.iter().map(|stretch| {
+            (
+                stretch.start,
+                stretch.len,
+                descriptor_flag(VRING_DESC_F_WRITE),
+            )
+        }));
         (parts, writable)
     }
 

@@ -11,6 +11,7 @@ use voidport_test_server as support;
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io;
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
@@ -20,7 +21,8 @@ use support::{Dial as _, RunningServer, TempDir, daemon_config, descriptor_flags
 use voidport_control::{HostDirectIo, NamespaceName, Reply, Request};
 use voidportd::state::load_document;
 
-const BLOCK: usize = 512;
+const BLOCK_LEN: u32 = 512;
+const BLOCK: usize = BLOCK_LEN as usize;
 
 const CONTENTS: [u8; 4096] = [b'v'; 4096];
 
@@ -104,14 +106,17 @@ fn aligned(buffer: &mut [u8]) -> &mut [u8] {
     &mut buffer[offset..offset + BLOCK]
 }
 
+fn open_uncached(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::DIRECT.bits().cast_signed())
+        .open(path)
+}
+
 /// Probed the way the server would open it, and read through, because a
 /// filesystem may accept the flag and refuse the transfer.
 fn serves_uncached_io(path: &Path) -> bool {
-    let Ok(file) = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlags::DIRECT.bits() as i32)
-        .open(path)
-    else {
+    let Ok(file) = open_uncached(path) else {
         return false;
     };
     let mut buffer = vec![0u8; BLOCK * 2];
@@ -119,7 +124,11 @@ fn serves_uncached_io(path: &Path) -> bool {
 }
 
 fn payload(marker: u8) -> Vec<u8> {
-    (0..BLOCK).map(|index| index as u8 ^ marker).collect()
+    (0..=u8::MAX)
+        .cycle()
+        .take(BLOCK)
+        .map(|byte| byte ^ marker)
+        .collect()
 }
 
 #[test]
@@ -291,13 +300,13 @@ fn passthrough_round_trips_real_data_through_an_uncached_descriptor() {
     assert!(is_uncached(only_backing(&path)));
 
     let written = payload(0x5A);
-    for offset in [0u64, BLOCK as u64 * 3] {
+    for offset in [0u64, u64::from(BLOCK_LEN) * 3] {
         assert_eq!(
             guest.write(handle, offset, &written).expect("aligned"),
-            BLOCK as u32
+            BLOCK_LEN
         );
         assert_eq!(
-            guest.read(handle, offset, BLOCK as u32).expect("aligned"),
+            guest.read(handle, offset, BLOCK_LEN).expect("aligned"),
             written,
             "an aligned read at {offset} did not return what was written"
         );
@@ -324,11 +333,7 @@ fn an_unaligned_request_answers_what_the_backing_filesystem_answers_locally() {
     // Refusal is the policy of one filesystem: ext4 returns `EINVAL`, btrfs
     // serves the request from its buffered fallback, so the guest gets that
     // same result whichever it is.
-    let local = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlags::DIRECT.bits() as i32)
-        .open(&path)
-        .expect("the host file opens uncached");
+    let local = open_uncached(&path).expect("the host file opens uncached");
     let mut buffer = vec![0u8; BLOCK * 2];
     let window = aligned(&mut buffer);
     let locally = local.read_at(window, 1);
@@ -347,7 +352,7 @@ fn an_unaligned_request_answers_what_the_backing_filesystem_answers_locally() {
             let errno = refused.raw_os_error().expect("an errno");
             assert_eq!(
                 guest
-                    .read(handle, 1, BLOCK as u32)
+                    .read(handle, 1, BLOCK_LEN)
                     .expect_err("the same unaligned request"),
                 -errno
             );
@@ -356,7 +361,7 @@ fn an_unaligned_request_answers_what_the_backing_filesystem_answers_locally() {
             eprintln!("the backing filesystem repairs the misaligned offset");
             assert_eq!(
                 guest
-                    .read(handle, 1, BLOCK as u32)
+                    .read(handle, 1, BLOCK_LEN)
                     .expect("the same request served")
                     .as_slice(),
                 &window[..bytes_read]
@@ -430,12 +435,9 @@ fn under_always_aligned_requests_serve_through_an_aligned_buffer() {
     let written = payload(0xA5);
     assert_eq!(
         guest.write(handle, 0, &written).expect("aligned"),
-        BLOCK as u32
+        BLOCK_LEN
     );
-    assert_eq!(
-        guest.read(handle, 0, BLOCK as u32).expect("aligned"),
-        written
-    );
+    assert_eq!(guest.read(handle, 0, BLOCK_LEN).expect("aligned"), written);
     guest.release(handle).expect("the handle releases");
 
     let (_, created) = guest
@@ -443,12 +445,9 @@ fn under_always_aligned_requests_serve_through_an_aligned_buffer() {
         .expect("the file is created");
     assert_eq!(
         guest.write(created, 0, &written).expect("aligned"),
-        BLOCK as u32
+        BLOCK_LEN
     );
-    assert_eq!(
-        guest.read(created, 0, BLOCK as u32).expect("aligned"),
-        written
-    );
+    assert_eq!(guest.read(created, 0, BLOCK_LEN).expect("aligned"), written);
     guest.release(created).expect("the handle releases");
     assert_eq!(
         fs::read(graft.join("fresh.bin")).expect("readable"),
@@ -498,11 +497,7 @@ fn a_misaligned_length_serves_its_aligned_pieces() {
         .and_then(|file| file.set_len((aligned_len + alignment) as u64))
         .expect("the host file takes its length");
 
-    let local = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlags::DIRECT.bits() as i32)
-        .open(&path)
-        .expect("the host file opens uncached");
+    let local = open_uncached(&path).expect("the host file opens uncached");
     let mut buffer = vec![0u8; len + 2 * alignment];
     let start = buffer.as_ptr() as usize;
     let skip = start.next_multiple_of(alignment) - start;
@@ -519,10 +514,14 @@ fn a_misaligned_length_serves_its_aligned_pieces() {
     let handle = guest
         .open(file.node_id, OFlags::RDWR)
         .expect("the file opens");
-    let data: Vec<u8> = (0..len).map(|index| (index % 251) as u8).collect();
+    let data: Vec<u8> = (0..251).cycle().take(len).collect();
     let written = guest.write(handle, 0, &data).expect("the aligned pieces");
     let (read, closing) = guest
-        .read_closing(handle, 0, len as u32)
+        .read_closing(
+            handle,
+            0,
+            u32::try_from(len).expect("the length fits the request"),
+        )
         .expect("the aligned pieces");
     if refuses {
         assert_eq!(

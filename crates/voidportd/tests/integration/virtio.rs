@@ -86,7 +86,7 @@ impl Device<'_> {
 }
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
-    (0..len).map(|at| (at % 251) as u8 ^ seed).collect()
+    (0..251).cycle().take(len).map(|at| at ^ seed).collect()
 }
 
 #[test]

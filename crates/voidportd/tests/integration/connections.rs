@@ -428,7 +428,8 @@ fn joins_dropped_before_a_request_leave_nothing_held() {
     // end of the stream closes it; the reply is never read.
     let mut unread = fixture.server.dial();
     let token = first.token().to_vec();
-    let (_, hello) = unread.encoded(0, &HelloRequest::join(token.len() as u32), &token);
+    let token_len = u32::try_from(token.len()).expect("the token length fits the field");
+    let (_, hello) = unread.encoded(0, &HelloRequest::join(token_len), &token);
     unread.send_bytes(&hello);
     unread.shutdown_write();
     fixture.server.until(|| unread.unread() > 0);
@@ -503,7 +504,8 @@ fn a_forget_read_before_the_connection_closed_is_applied() {
 fn a_write_cut_off_answers_a_short_count_or_never_started() {
     let fixture = Fixture::start("outcome-write");
     let host = fixture.tree("data.bin");
-    let piece = fs::metadata(&host).expect("stat").blksize() as usize;
+    let piece = usize::try_from(fs::metadata(&host).expect("stat").blksize())
+        .expect("the block size fits memory");
     let data = vec![b'w'; 3 * piece];
 
     let cut = |through: usize, flags: OFlags| {

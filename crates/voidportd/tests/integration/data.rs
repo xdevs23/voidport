@@ -1118,7 +1118,7 @@ fn overlapping_requests_complete_out_of_order() {
 /// replied to.
 #[test]
 fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
-    const REQUESTS: u64 = 700;
+    const REQUESTS: usize = 700;
 
     let fixture = Fixture::start("lock-storm");
     let mut holder = fixture.server.mount("plain", "/tree");
@@ -1147,8 +1147,8 @@ fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
     let witness_handle = witness
         .open(witnessed.node_id, OFlags::RDWR)
         .expect("opens");
-    let mut fleet = Vec::with_capacity(REQUESTS as usize);
-    let mut handles = Vec::with_capacity(REQUESTS as usize);
+    let mut fleet = Vec::with_capacity(REQUESTS);
+    let mut handles = Vec::with_capacity(REQUESTS);
     for _ in 0..REQUESTS {
         let mut storm = fixture.server.mount("plain", "/tree");
         let file = storm.lookup(ROOT, "data.bin").expect("resolves");
@@ -1327,7 +1327,9 @@ fn a_framing_error_closes_the_connection() {
         &voidport_proto::ops::handshake::HelloRequest {
             protocol_version: U32::new(PROTOCOL_VERSION),
             flags: U32::ZERO,
-            namespace_len: U32::new(namespace.len() as u32),
+            namespace_len: U32::new(
+                u32::try_from(namespace.len()).expect("the namespace length fits the field"),
+            ),
             subpath_len: U32::ZERO,
             auth_len: U32::ZERO,
             token_len: U32::ZERO,
@@ -1473,10 +1475,7 @@ fn user_xattrs_round_trip_and_the_default_write_denials_hold() {
     names.sort();
     assert_eq!(names, ["user.first", "user.second"]);
     // The guest size counts a NUL per name, not the headers of this wire.
-    assert_eq!(
-        guest_size,
-        "user.first".len() as u32 + 1 + "user.second".len() as u32 + 1
-    );
+    assert_eq!(guest_size, name_list_size(&names));
     let (probed, names) = client.listxattr(file.node_id, 0).expect("probes");
     assert_eq!((probed, names.len()), (guest_size, 0));
 
@@ -1489,6 +1488,15 @@ fn user_xattrs_round_trip_and_the_default_write_denials_hold() {
             .expect_err("gone"),
         status::NODATA
     );
+}
+
+/// The size of a list of attribute names as the guest counts it: a NUL after
+/// each name.
+fn name_list_size(names: &[String]) -> u32 {
+    names
+        .iter()
+        .map(|name| u32::try_from(name.len()).expect("a short name") + 1)
+        .sum()
 }
 
 fn assert_acl_write_is_refused(
@@ -1607,8 +1615,7 @@ fn xattr_rules_govern_reads_and_writes_by_specificity() {
         "a denied read must not be advertised: {names:?}"
     );
     assert!(names.contains(&"user.build.id".to_owned()), "{names:?}");
-    let expected: u32 = names.iter().map(|name| name.len() as u32 + 1).sum();
-    assert_eq!(guest_size, expected);
+    assert_eq!(guest_size, name_list_size(&names));
 
     for (name, hidden) in [
         ("user.secret-public", true),
@@ -1747,7 +1754,11 @@ fn two_wire_owners_on_one_handle_conflict_and_unlock_independently() {
         .expect("testable");
     assert_eq!(conflict.lock_type.get(), lock_type::WRITE);
     assert_eq!((conflict.start.get(), conflict.end.get()), (0, 3));
-    assert_eq!(conflict.pid.get() as i32, -1, "an OFD lock has no pid");
+    assert_eq!(
+        conflict.pid.get().cast_signed(),
+        -1,
+        "an OFD lock has no pid"
+    );
 
     client
         .setlk(handle, lock(2, lock_type::WRITE, 4, 6), false)
@@ -1928,7 +1939,7 @@ fn a_lock_query_costs_no_host_descriptor() {
         .getlk(handle, lock(2, lock_type::WRITE, 0, 3))
         .expect("testable");
     assert_eq!(conflict.lock_type.get(), lock_type::WRITE);
-    assert_eq!(conflict.pid.get() as i32, -1);
+    assert_eq!(conflict.pid.get().cast_signed(), -1);
     assert_eq!(
         open_descriptors(&path),
         baseline,
