@@ -131,9 +131,15 @@ impl Held {
 /// the set: a copy elsewhere, such as in a child process between its fork and
 /// its exec, preserves the locks until that copy closes.
 fn unlock_all(description: &Description) {
-    // An unlock cannot conflict; should it fail, closing the description still
-    // releases the locks with its last reference.
-    let _ = set(description.fd(), LockKind::Unlock, LockRange::whole_file());
+    unlock_on_host(description, LockRange::whole_file());
+}
+
+/// An unlock cannot conflict. Should it fail, closing the description still
+/// releases the locks with its last reference.
+fn unlock_on_host(description: &Description, range: LockRange) {
+    if let Err(errno) = set(description.fd(), LockKind::Unlock, range) {
+        tracing::warn!(%errno, "a lock range could not be released on the host");
+    }
 }
 
 #[derive(Debug, Default)]
@@ -369,7 +375,7 @@ impl SetState {
                 }
                 let piece = LockRange::new(span.start.max(range.start), span.end.min(range.end));
                 for free in uncovered(piece, &others) {
-                    let _ = set(description.fd(), LockKind::Unlock, free.from_held());
+                    unlock_on_host(description, free.from_held());
                 }
             }
         }
@@ -380,7 +386,7 @@ impl SetState {
 
     fn forget_if_idle(&mut self, holder: u64) {
         if self.holders.get(&holder).is_some_and(Holder::idle) {
-            self.holders.remove(&holder);
+            drop(self.holders.remove(&holder));
         }
         if self.holders.is_empty()
             && let Some(description) = self.description.take()

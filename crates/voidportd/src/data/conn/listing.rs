@@ -201,12 +201,12 @@ mod tests {
         let plane = Plane::start("conn-listing-writes");
         let names: Vec<String> = (0..32).map(|at| format!("file-{at:02}")).collect();
         for name in &names {
-            plane.file(name, b"");
+            drop(plane.file(name, b""));
         }
         for transport in socket_transports() {
             let (mut guest, writes) = plane.serve_counted(transport);
             let (listed, exhausted, written) = tokio::task::spawn_blocking(move || {
-                guest.hello("plain", "/tree").expect("the session opens");
+                let _hello = guest.hello("plain", "/tree").expect("the session opens");
                 let handle = guest
                     .open(ROOT, OFlags::RDONLY)
                     .expect("the directory opens");

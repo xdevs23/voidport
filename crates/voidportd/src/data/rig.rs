@@ -27,7 +27,7 @@ pub fn pinned_file(scratch: &Scratch, name: &str) -> (Arc<OwnedFd>, NodeIdentity
 
 pub async fn renew_window(recalls: &Recalls, length: Duration) {
     let window = Window::new(length, Duration::from_millis(100));
-    recalls.renew(window.expect("a window")).await;
+    let _window = recalls.renew(window.expect("a window")).await;
 }
 
 pub async fn sent_recall(queue: &NotificationQueue) -> Recall {

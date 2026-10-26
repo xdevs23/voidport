@@ -480,7 +480,7 @@ struct Running(Arc<Tasks>);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.0.running.fetch_sub(1, Ordering::SeqCst);
+        let _before = self.0.running.fetch_sub(1, Ordering::SeqCst);
         self.0.done.notify_waiters();
     }
 }
@@ -513,7 +513,7 @@ struct Counted {
 
 impl Counted {
     fn new(waiting: &Arc<Waiting>, count: fn(&Waiting) -> &AtomicUsize) -> Self {
-        count(waiting).fetch_add(1, Ordering::SeqCst);
+        let _before = count(waiting).fetch_add(1, Ordering::SeqCst);
         Self {
             waiting: Arc::clone(waiting),
             count,
@@ -523,7 +523,7 @@ impl Counted {
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        (self.count)(&self.waiting).fetch_sub(1, Ordering::SeqCst);
+        let _before = (self.count)(&self.waiting).fetch_sub(1, Ordering::SeqCst);
         self.waiting.changed.notify_waiters();
     }
 }
@@ -591,7 +591,7 @@ impl<P: Replies> Connection<P> {
     async fn keep_reply(&self, request_id: u64, reply: &[u8]) {
         let mut kept = self.plane.memory().buffer(reply.len(), 1).await;
         kept.copy_from_slice(reply);
-        self.keep_built(request_id, kept);
+        drop(self.keep_built(request_id, kept));
     }
 
     fn keep_built(&self, request_id: u64, reply: Buffer) -> Arc<Buffer> {
@@ -617,12 +617,12 @@ impl<P: Replies> Connection<P> {
     }
 
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        self.tasks.running.fetch_add(1, Ordering::SeqCst);
+        let _before = self.tasks.running.fetch_add(1, Ordering::SeqCst);
         let running = Running(Arc::clone(&self.tasks));
-        tokio::spawn(async move {
+        drop(tokio::spawn(async move {
             task.await;
             drop(running);
-        });
+        }));
     }
 
     async fn sink(&self, request_id: u64) -> Result<Held<'_, P>, End> {
@@ -681,7 +681,7 @@ impl<P: Replies> Connection<P> {
         }
         match self.outstanding().entry(request_id) {
             Entry::Vacant(entry) => {
-                entry.insert(false);
+                let _tracked = entry.insert(false);
                 Ok(())
             }
             Entry::Occupied(_) => Err(FramingError::DuplicateRequestId { request_id }),
@@ -717,7 +717,7 @@ impl<P: Replies> Connection<P> {
         loop {
             let named = self.cancels.notified();
             tokio::pin!(named);
-            named.as_mut().enable();
+            let _notified = named.as_mut().enable();
             if self.outstanding().get(&request_id) == Some(&true) {
                 return;
             }
@@ -738,7 +738,7 @@ impl<P: Replies> Connection<P> {
     /// saw the reuse before this retirement would end an innocent connection
     /// over a duplicate id. A write that then fails ends the connection.
     fn retire(&self, request_id: u64) {
-        self.outstanding().remove(&request_id);
+        let _retired = self.outstanding().remove(&request_id);
     }
 
     async fn answer(&self, request_id: u64, reply: &[u8]) {
@@ -1139,7 +1139,7 @@ async fn read_request<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option
             Parsed::Need(needed) => {
                 let have = bytes.len();
                 bytes.resize(needed, 0);
-                reader.read_exact(&mut bytes[have..]).await?;
+                let _read = reader.read_exact(&mut bytes[have..]).await?;
             }
         }
     }
@@ -1645,7 +1645,7 @@ where
         tokio::select! {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => return Ok(None),
-            read = reader.read_exact(&mut buffer) => { read?; }
+            read = reader.read_exact(&mut buffer) => { let _read = read?; }
         }
         rest -= buffer.len();
         pieces.push(buffer);
@@ -1710,7 +1710,7 @@ where
         tokio::select! {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => return Ok(false),
-            read = reader.read_exact(&mut buffer[..step]) => { read?; }
+            read = reader.read_exact(&mut buffer[..step]) => { let _read = read?; }
         }
         len -= step as u64;
     }
@@ -2126,10 +2126,10 @@ mod tests {
                 &mut self,
                 write: impl FnOnce(Pin<&mut W>) -> Poll<io::Result<T>>,
             ) -> Poll<io::Result<T>> {
-                self.writes.fetch_add(1, Ordering::SeqCst);
+                let _before = self.writes.fetch_add(1, Ordering::SeqCst);
                 let written = write(Pin::new(&mut self.writer));
                 if !matches!(written, Poll::Ready(Ok(_))) {
-                    self.writes.fetch_sub(1, Ordering::SeqCst);
+                    let _before = self.writes.fetch_sub(1, Ordering::SeqCst);
                 }
                 written
             }
@@ -2219,7 +2219,7 @@ mod tests {
 
             pub async fn reply(&mut self) -> Reply {
                 let mut bytes = vec![0u8; FRAME_HEADER_LEN];
-                self.stream.read_exact(&mut bytes).await.expect("a reply");
+                let _read = self.stream.read_exact(&mut bytes).await.expect("a reply");
                 let follows = loop {
                     let needed = match Frame::parse_prefix(&bytes, &LIMITS).expect("framed") {
                         Parsed::Frame(frame) => break frame.follows(),
@@ -2227,7 +2227,8 @@ mod tests {
                     };
                     let have = bytes.len();
                     bytes.resize(needed, 0);
-                    self.stream
+                    let _read = self
+                        .stream
                         .read_exact(&mut bytes[have..])
                         .await
                         .expect("a reply");
@@ -2237,17 +2238,18 @@ mod tests {
                 if let Follows::Pieces(_) = follows {
                     loop {
                         let mut len = [0u8; 4];
-                        self.stream.read_exact(&mut len).await.expect("a piece");
+                        let _read = self.stream.read_exact(&mut len).await.expect("a piece");
                         let len = piece::read_length(&len) as usize;
                         if len == 0 {
                             let mut body = [0u8; 8];
-                            self.stream.read_exact(&mut body).await.expect("closing");
+                            let _read = self.stream.read_exact(&mut body).await.expect("closing");
                             closing = Some(ClosingBody::parse(&body).expect("valid"));
                             break;
                         }
                         let start = pieces.len();
                         pieces.resize(start + len, 0);
-                        self.stream
+                        let _read = self
+                            .stream
                             .read_exact(&mut pieces[start..])
                             .await
                             .expect("a piece");
@@ -2368,12 +2370,12 @@ mod tests {
             let block = usize::try_from(std::fs::metadata(&file).expect("a file").blksize())
                 .expect("a block size");
             let contents: Vec<u8> = (0..=250u8).cycle().take(4 * block).collect();
-            plane.file("data.bin", &contents);
+            drop(plane.file("data.bin", &contents));
             let size = contents.len();
             for transport in super::harness::socket_transports() {
                 let (mut guest, writes) = plane.serve_counted(transport);
                 let (received, written) = tokio::task::spawn_blocking(move || {
-                    guest.hello("plain", "/tree").expect("the session opens");
+                    let _hello = guest.hello("plain", "/tree").expect("the session opens");
                     let file = guest.lookup(ROOT, "data.bin").expect("the file").node_id;
                     let handle = guest.open(file, OFlags::RDONLY).expect("the file opens");
                     let before = writes.load(Ordering::SeqCst);
@@ -2458,22 +2460,22 @@ mod tests {
                 std::thread::scope(|scope| {
                     for link in [&one, &two] {
                         let (start, session) = (&start, &session);
-                        scope.spawn(move || {
-                            start.wait();
-                            session.subscribe(link);
-                        });
+                        drop(scope.spawn(move || {
+                            let _leader = start.wait();
+                            let _subscribed = session.subscribe(link);
+                        }));
                     }
-                    scope.spawn(|| {
-                        start.wait();
+                    drop(scope.spawn(|| {
+                        let _leader = start.wait();
                         closed.stop();
-                        session.detach(closed);
+                        drop(session.detach(closed));
                         closed.end();
-                    });
+                    }));
                 });
 
                 let subscribed = session.summary().subscribed;
-                drain(closed.queue()).await;
-                drain(open.queue()).await;
+                let _drained = drain(closed.queue()).await;
+                let _drained = drain(open.queue()).await;
                 session.refresh_subscription();
                 assert_eq!(
                     drain(closed.queue()).await,
@@ -2489,7 +2491,7 @@ mod tests {
                 // The first connection the mount opened is not closed, so only
                 // the recorded subscriber ends the subscription here.
                 open.stop();
-                session.detach(open);
+                drop(session.detach(open));
                 open.end();
                 assert!(
                     !session.summary().subscribed,
@@ -2511,7 +2513,7 @@ mod tests {
             assert!(!session.subscribe(&closed), "closed before the step");
             assert!(!session.summary().subscribed);
             assert_eq!(drain(closed.queue()).await, 0, "no snapshot was queued");
-            session.detach(&closed);
+            drop(session.detach(&closed));
             closed.end();
         }
 
@@ -2519,7 +2521,7 @@ mod tests {
         async fn a_connection_ending_mid_reply_abandons_it() {
             let plane = Plane::start("conn-stop-reply");
             let large = vec![b'l'; 8 * 1024 * 1024];
-            plane.file("large.bin", &large);
+            drop(plane.file("large.bin", &large));
             let (mut client, serving) = plane.mount().await;
             let (node, handle) = client.open("large.bin", O_RDWR).await;
             let (_, bytes) = client.request(node, &read(handle, large.len()), &[]);
@@ -2594,7 +2596,7 @@ mod tests {
             let size = u32::try_from(piece).expect("a block size");
             let (mut guest, read) = tokio::task::spawn_blocking(move || {
                 let mut guest = WireClient::from(near);
-                guest.hello("plain", "/tree").expect("the session opens");
+                let _hello = guest.hello("plain", "/tree").expect("the session opens");
                 guest.lease_files();
                 let file = guest.lookup(ROOT, "data.bin").expect("the file").node_id;
                 let (handle, flags) = guest

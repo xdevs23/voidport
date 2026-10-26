@@ -322,7 +322,7 @@ impl NodeTable {
         ino: u64,
         path: NamespacePath,
         backing: NodeBacking,
-    ) -> u64 {
+    ) {
         assert!(self.nodes.is_empty(), "a session has exactly one root");
         let id = ROOT_NODE_ID;
         self.insert(
@@ -335,7 +335,6 @@ impl NodeTable {
                 backing,
             },
         );
-        id
     }
 
     /// `build` is only called when the entry is new, so a repeated lookup costs
@@ -387,7 +386,8 @@ impl NodeTable {
     /// name another file.
     fn retire(&mut self, id: u64) {
         if let Some(entry) = self.nodes.remove(&id) {
-            self.index.remove(&entry.key);
+            let indexed = self.index.remove(&entry.key);
+            debug_assert_eq!(indexed, Some(id), "the index names the node it keys");
             reclaim::released(1);
             self.shrink_if_drained();
         }
@@ -405,7 +405,8 @@ impl NodeTable {
         entry.lookups = entry.lookups.saturating_sub(count);
         if entry.lookups == 0 {
             let entry = self.nodes.remove(&id).expect("just looked it up");
-            self.index.remove(&entry.key);
+            let indexed = self.index.remove(&entry.key);
+            debug_assert_eq!(indexed, Some(id), "the index names the node it keys");
             reclaim::released(1);
             self.shrink_if_drained();
         }
@@ -523,14 +524,18 @@ impl NodeTable {
     }
 
     fn insert(&mut self, id: u64, key: NodeKey, node: Node) {
-        self.index.insert(key.clone(), id);
-        self.nodes.insert(
+        let indexed = self.index.insert(key.clone(), id);
+        let replaced = self.nodes.insert(
             id,
             Entry {
                 node,
                 key,
                 lookups: 1,
             },
+        );
+        debug_assert!(
+            indexed.is_none() && replaced.is_none(),
+            "a key and an id name one node"
         );
         reclaim::admitted(1);
     }

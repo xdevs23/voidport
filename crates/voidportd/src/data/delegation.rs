@@ -451,7 +451,7 @@ mod tests {
         rig.held(&rig.delegation);
         assert!(rig.delegation.record_grant(Grants::ATTRIBUTES, || true));
         rig.delegation.recall();
-        rig.recall_sent().await;
+        let _recall = rig.recall_sent().await;
         rig.delegation.relinquish();
         assert!(!rig.delegation.held());
         let mut renewal = Box::pin(renew_window(&rig.recalls, Duration::from_secs(60)));

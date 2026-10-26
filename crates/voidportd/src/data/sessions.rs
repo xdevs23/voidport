@@ -34,7 +34,8 @@ impl Sessions {
     #[must_use]
     pub fn register(self: &Arc<Self>, session: Arc<Session>) -> Registered {
         let id = session.id();
-        self.locked().live.insert(id, session);
+        let replaced = self.locked().live.insert(id, session);
+        debug_assert!(replaced.is_none(), "a session id is registered once");
         Registered {
             sessions: Arc::clone(self),
             id,

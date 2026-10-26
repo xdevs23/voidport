@@ -191,7 +191,7 @@ fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
     let mut permuted = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let mut rest = items.to_vec();
-        rest.remove(index);
+        drop(rest.remove(index));
         for mut tail in permutations(&rest) {
             tail.insert(0, item.clone());
             permuted.push(tail);

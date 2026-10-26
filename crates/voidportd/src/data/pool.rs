@@ -101,7 +101,7 @@ impl Shared {
             };
             // A refused send drops the grant, whose drop gives the thread back
             // to the next asker.
-            let _ = asker.grant.send(thread);
+            drop(asker.grant.send(thread));
             return;
         }
         state.idle.push(worker);
@@ -166,7 +166,7 @@ impl Thread {
         {
             let mut slot = worker.lock();
             slot.job = Some(Box::new(move || {
-                let _ = answer.send(call());
+                drop(answer.send(call()));
             }));
         }
         worker.changed.notify_all();
@@ -290,9 +290,10 @@ impl Pool {
         let worker = Arc::new(Worker::default());
         let shared = Arc::clone(&self.shared);
         let serving = Arc::clone(&worker);
-        std::thread::Builder::new()
+        let detached = std::thread::Builder::new()
             .name("voidport-request".to_owned())
             .spawn(move || shared.serve(&serving))?;
+        drop(detached);
         Ok(worker)
     }
 }
@@ -395,7 +396,7 @@ mod tests {
         assert!(pending(late.as_mut()).await, "the later asker still waits");
         let early = early.await.expect("the earlier asker is served");
         drop(early);
-        late.await.expect("then the later one");
+        drop(late.await.expect("then the later one"));
     }
 
     #[tokio::test]
@@ -408,7 +409,7 @@ mod tests {
             drop(held);
         }
         let mut again = pool.acquire().await.expect("the thread came back");
-        ran_on(&mut again).await;
+        let _thread = ran_on(&mut again).await;
     }
 
     #[tokio::test]

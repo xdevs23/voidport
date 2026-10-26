@@ -185,7 +185,7 @@ impl Service {
 
     /// A second call is ignored: a server has one data plane.
     pub fn attach_listeners(&self, listeners: Arc<DataListeners>) {
-        let _ = self.listeners.set(listeners);
+        drop(self.listeners.set(listeners));
     }
 
     #[must_use]
@@ -378,7 +378,7 @@ impl Service {
             else {
                 return Err(not_found(name));
             };
-            document.namespaces.remove(index);
+            drop(document.namespaces.remove(index));
             Ok(Change::Remove(name.clone()))
         })
     }
@@ -413,7 +413,7 @@ impl Service {
                     format!("namespace {:?} has no rule at {rule}", spec.name.as_str()),
                 ));
             };
-            spec.rules.remove(index);
+            drop(spec.rules.remove(index));
             Ok(())
         })
     }
@@ -438,7 +438,7 @@ impl Service {
                     ),
                 ));
             };
-            spec.xattr.remove(index);
+            drop(spec.xattr.remove(index));
             Ok(())
         })
     }
@@ -509,11 +509,13 @@ impl Service {
                 "a bound listener has no entry in the state document",
             ));
         };
-        document.server.listeners.remove(index);
+        drop(document.server.listeners.remove(index));
 
         let result = persist(&document, &self.state_file);
         self.commit(document, current.registry.clone(), result)?;
-        live.close_blocking(endpoint);
+        if !live.close_blocking(endpoint) {
+            tracing::warn!(endpoint, "the removed data listener was no longer live");
+        }
         Ok(Reply::Done {})
     }
 
@@ -568,7 +570,7 @@ impl Service {
                 })?;
                 // A name already in the registry reuses the store its sessions
                 // write to. Only a namespace-create opens one.
-                registry
+                let replaced = registry
                     .insert(namespace, &self.records)
                     .map_err(|source| {
                         ControlError::new(
@@ -576,6 +578,7 @@ impl Service {
                             format!("namespace {:?}: {}", name.as_str(), render(&source)),
                         )
                     })?;
+                drop(replaced);
             }
             Change::Remove(name) => {
                 retiring = registry.remove(name).and_then(|removed| removed.records);

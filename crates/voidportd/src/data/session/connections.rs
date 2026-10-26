@@ -72,7 +72,7 @@ impl Link {
 
     pub fn stop(&self) {
         let _ordered = self.ordered();
-        self.stop.send_replace(true);
+        self.stop.send_modify(|stopped| *stopped = true);
     }
 
     /// The close and the grant are ordered: a close recorded before the grant
@@ -95,12 +95,12 @@ impl Link {
     }
 
     pub fn end(&self) {
-        self.ended.send_replace(true);
+        self.ended.send_modify(|ended| *ended = true);
     }
 
     pub async fn ended(&self) {
         let mut ended = self.ended.subscribe();
-        let _ = ended.wait_for(|ended| *ended).await;
+        drop(ended.wait_for(|ended| *ended).await);
     }
 
     fn read_any(&self) -> bool {
@@ -169,7 +169,8 @@ impl Connections {
         // queue cannot be made fallibly.
         let link = Arc::new(Link::new(id));
         self.last_id = id;
-        self.links.insert(id, Arc::clone(&link));
+        let replaced = self.links.insert(id, Arc::clone(&link));
+        debug_assert!(replaced.is_none(), "a link id is handed out once");
         self.open += 1;
         Ok(Ok(link))
     }
@@ -212,7 +213,7 @@ impl Session {
         let mut connections = self.connections();
         connections.open = connections.open.saturating_sub(1);
         if !link.read_any() {
-            connections.links.remove(&id);
+            drop(connections.links.remove(&id));
         }
         if connections.subscriber == Some(id) || connections.open == 0 {
             connections.subscriber = None;
@@ -273,7 +274,7 @@ impl Session {
     }
 
     pub fn retire(&self, link: &Link) {
-        self.connections().links.remove(&link.id);
+        drop(self.connections().links.remove(&link.id));
     }
 
     #[must_use]

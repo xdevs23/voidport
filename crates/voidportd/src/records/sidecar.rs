@@ -202,7 +202,7 @@ impl SidecarDocument {
             if bits.is_empty() {
                 continue;
             }
-            table.insert(identity, Record { bits, locator });
+            drop(table.insert(identity, Record { bits, locator }));
         }
         Records::of(table)
     }

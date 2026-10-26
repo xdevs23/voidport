@@ -43,27 +43,22 @@ impl InoAllocator {
     #[must_use]
     pub fn host(&self, entry: HostIdentity) -> u64 {
         let key = (entry.device, entry.inode);
-        let mut state = self.locked();
-        if let Some(ino) = state.host.get(&key) {
-            return *ino;
-        }
-        let ino = state.space.take();
-        state.host.insert(key, ino);
-        ino
+        let mut guard = self.locked();
+        let state = &mut *guard;
+        *state.host.entry(key).or_insert_with(|| state.space.take())
     }
 
     /// Keyed by namespace and path: one host directory grafted at two
     /// namespace paths is two directories with different children.
     #[must_use]
     pub fn synthesized(&self, namespace: &NamespaceName, path: &NamespacePath) -> u64 {
-        let mut state = self.locked();
+        let mut guard = self.locked();
+        let state = &mut *guard;
         let key = (namespace.clone(), path.clone());
-        if let Some(ino) = state.synthesized.get(&key) {
-            return *ino;
-        }
-        let ino = state.space.take();
-        state.synthesized.insert(key, ino);
-        ino
+        *state
+            .synthesized
+            .entry(key)
+            .or_insert_with(|| state.space.take())
     }
 
     /// Ignores poisoning: a panicking caller can only have left the counter

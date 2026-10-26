@@ -57,7 +57,7 @@ impl Channels {
     }
 
     pub(in crate::data) fn serve(self: &Arc<Self>, chain: Chain) {
-        tokio::spawn(Arc::clone(self).serve_one(chain));
+        drop(tokio::spawn(Arc::clone(self).serve_one(chain)));
     }
 
     pub(in crate::data) async fn reset(&self) {
@@ -112,7 +112,7 @@ impl Channels {
             if slots.contains_key(&channel) {
                 return;
             }
-            slots.insert(channel, Slot::Opening(hello));
+            drop(slots.insert(channel, Slot::Opening(hello)));
         }
         let mut reader = Reader::new(&framed.chain);
         let judged = handshake(&mut reader, &self.plane, &self.peer).await;
@@ -159,7 +159,11 @@ impl Channels {
         if !opened {
             return leave(&self.plane, &session, &link);
         }
-        tokio::spawn(Arc::clone(self).watch(channel, Arc::clone(&connection), gone_sender));
+        drop(tokio::spawn(Arc::clone(self).watch(
+            channel,
+            Arc::clone(&connection),
+            gone_sender,
+        )));
         if answer(&framed, &reply).await.is_err() {
             connection.stop();
         }
@@ -168,7 +172,7 @@ impl Channels {
     fn abandon(&self, channel: ChannelNumber, hello: u64) {
         let mut slots = self.slots();
         if matches!(slots.get(&channel), Some(Slot::Opening(replying)) if *replying == hello) {
-            slots.remove(&channel);
+            drop(slots.remove(&channel));
         }
     }
 
@@ -227,7 +231,7 @@ impl Channels {
             let mut slots = self.slots();
             if matches!(slots.get(&channel), Some(Slot::Open { connection: open, .. }) if Arc::ptr_eq(open, &connection))
             {
-                slots.remove(&channel);
+                drop(slots.remove(&channel));
             }
         }
         connection.close().await;

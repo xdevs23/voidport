@@ -97,7 +97,11 @@ impl UnixSocket {
 
 impl Drop for UnixSocket {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if let Err(error) = fs::remove_file(&self.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(%error, path = %self.path.display(), "a socket path could not be unlinked");
+        }
     }
 }
 
@@ -159,7 +163,7 @@ fn bind_owner_only(path: &Path) -> Result<UnixListener, BindError> {
     let _umask = umask_lock();
     let previous = rustix::process::umask(Mode::from_bits_truncate(BIND_UMASK));
     let bound = UnixListener::bind(path);
-    rustix::process::umask(previous);
+    let _bind_umask = rustix::process::umask(previous);
     bound.map_err(|source| BindError::Io {
         path: path.to_path_buf(),
         source,

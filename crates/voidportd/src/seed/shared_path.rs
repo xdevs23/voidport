@@ -112,8 +112,8 @@ mod tests {
 
     fn working_directory() -> (Scratch, PathBuf) {
         let scratch = Scratch::new("shared-path");
-        scratch.directory("work/real/sub");
-        scratch.file("work/file", b"x");
+        drop(scratch.directory("work/real/sub"));
+        drop(scratch.file("work/file", b"x"));
         symlink("real", scratch.join("work/link")).expect("writable");
         symlink("nowhere", scratch.join("work/dangling")).expect("writable");
         symlink("file", scratch.join("work/to-file")).expect("writable");

@@ -221,13 +221,13 @@ impl Subscribers {
         registry: &Registry,
     ) {
         let Some(namespace) = registry.get(name) else {
-            self.locked().remove(&id);
+            drop(self.locked().remove(&id));
             queue.finish(ended_frame(SHARE_END_NAMESPACE_REMOVED));
             return;
         };
         let entries = share_set(&namespace, subpath);
         queue.resume(snapshot_frames(&entries));
-        self.locked().insert(
+        drop(self.locked().insert(
             id,
             Subscriber {
                 name: name.clone(),
@@ -235,13 +235,13 @@ impl Subscribers {
                 queue: Arc::clone(queue),
                 entries,
             },
-        );
+        ));
     }
 
     /// A session that has none is untouched, which makes `Unsubscribe` a plain
     /// success.
     pub fn unregister(&self, id: u64) {
-        self.locked().remove(&id);
+        drop(self.locked().remove(&id));
     }
 
     #[must_use]
@@ -261,7 +261,7 @@ impl Subscribers {
             subscriber
                 .queue
                 .finish(ended_frame(SHARE_END_NAMESPACE_REMOVED));
-            subscribers.remove(&id);
+            drop(subscribers.remove(&id));
             return;
         };
         let entries = share_set(&namespace, &subscriber.subpath);
@@ -296,7 +296,7 @@ impl Subscribers {
             subscriber.entries = entries;
         }
         for id in ended {
-            subscribers.remove(&id);
+            drop(subscribers.remove(&id));
         }
     }
 

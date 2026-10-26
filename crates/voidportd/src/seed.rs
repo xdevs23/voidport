@@ -425,7 +425,7 @@ mod tests {
         let mut document = StateDocument::default();
         document.server.listeners.push(tcp("0.0.0.0:1"));
         document.namespaces.push(NamespaceSpec::new(name("other")));
-        seed().apply(&mut document, None).expect("seeds");
+        let _changed = seed().apply(&mut document, None).expect("seeds");
 
         assert_eq!(
             document.server.listeners,
@@ -483,7 +483,7 @@ mod tests {
     #[test]
     fn a_rule_of_the_same_path_with_different_content_refuses_the_launch() {
         let mut document = StateDocument::default();
-        seed().apply(&mut document, None).expect("seeds");
+        let _changed = seed().apply(&mut document, None).expect("seeds");
 
         let colliding = Seed::new(
             "/srv/project",

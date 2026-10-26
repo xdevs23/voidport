@@ -32,16 +32,7 @@ pub fn persist(document: &StateDocument, path: &Path) -> Result<(), PersistError
     let mode = existing_mode(path)?;
     let temporary = directory.join(temporary_name(path));
 
-    match write_and_rename(&temporary, path, &directory, text.as_bytes(), mode) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            // Past the commit point the temporary is the state file now.
-            if matches!(error, PersistError::NotCommitted { .. }) {
-                let _ = fs::remove_file(&temporary);
-            }
-            Err(error)
-        }
-    }
+    write_and_rename(&temporary, path, &directory, text.as_bytes(), mode)
 }
 
 /// A file that exists but cannot be read or parsed is left alone, so a typo'd
@@ -68,7 +59,8 @@ pub fn create_if_missing(path: &Path) -> Result<bool, PersistError> {
     }
 }
 
-/// The caller removes the temporary file on failure. The record sidecars are
+/// The temporary file is removed on a failure before the commit point. Past
+/// it, the temporary is the file at `path` already. The record sidecars are
 /// written with the same sequence, so the directory flush exists once.
 ///
 /// # Errors
@@ -76,6 +68,27 @@ pub fn create_if_missing(path: &Path) -> Result<bool, PersistError> {
 /// Returns a [`PersistError`] naming the step that failed and which side of the
 /// commit point it was on.
 pub(crate) fn write_and_rename(
+    temporary: &Path,
+    path: &Path,
+    directory: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), PersistError> {
+    let written = write_then_rename(temporary, path, directory, bytes, mode);
+    if matches!(written, Err(PersistError::NotCommitted { .. }))
+        && let Err(error) = fs::remove_file(temporary)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            %error,
+            temporary = %temporary.display(),
+            "the temporary file of a failed write could not be removed"
+        );
+    }
+    written
+}
+
+fn write_then_rename(
     temporary: &Path,
     path: &Path,
     directory: &Path,

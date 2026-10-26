@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn a_child_pins_and_a_missing_one_does_not() {
         let scratch = scratch();
-        scratch.file("file", b"contents");
+        drop(scratch.file("file", b"contents"));
         let graft = pin(scratch.path());
 
         let pinned = pin_child(graft.as_fd(), &name("file")).expect("the child pins");
@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn the_handshake_walk_refuses_symlink_components() {
         let scratch = scratch();
-        scratch.file("real/file", b"x");
+        drop(scratch.file("real/file", b"x"));
         symlink("real", scratch.join("link")).expect("writable");
         let graft = pin(scratch.path());
 
@@ -390,7 +390,7 @@ mod tests {
             .expect("a free name is created");
         assert!(fresh.created.is_some());
 
-        scratch.file("old", b"old");
+        drop(scratch.file("old", b"old"));
         let found = create_or_pin(directory.as_fd(), &name("old"), mode, IfExists::Open)
             .expect("an existing file is opened");
         assert!(found.created.is_none());

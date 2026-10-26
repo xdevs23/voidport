@@ -40,7 +40,7 @@ impl Chains {
         match self.lock().entry(request_id) {
             Entry::Occupied(_) => return None,
             Entry::Vacant(vacant) => {
-                vacant.insert(Arc::clone(framed));
+                let _registered = vacant.insert(Arc::clone(framed));
             }
         }
         Some(Registered {

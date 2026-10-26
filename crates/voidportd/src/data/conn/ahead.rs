@@ -61,7 +61,7 @@ impl Room {
         loop {
             let mut ready = self.0.writable().await?;
             let mut socket = [PollFd::new(self.0.get_ref(), PollFlags::OUT)];
-            rustix::event::poll(&mut socket, Some(&now))?;
+            let _ready = rustix::event::poll(&mut socket, Some(&now))?;
             if socket[0].revents().contains(PollFlags::OUT) {
                 return Ok(());
             }

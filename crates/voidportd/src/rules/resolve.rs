@@ -284,7 +284,7 @@ impl<V, K: FnMut(&Name, &Resolution) -> Option<V>> Listing<V, K> {
         let Some(kept) = (self.keep)(&name, &resolution) else {
             return;
         };
-        self.kept.insert(name.clone());
+        let _new = self.kept.insert(name.clone());
         self.entries.push(DirEntry {
             name,
             resolution,

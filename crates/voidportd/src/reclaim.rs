@@ -52,7 +52,7 @@ impl Ledger {
 
     fn admitted(&self, count: usize) {
         let live = self.live.fetch_add(count, Ordering::Relaxed) + count;
-        self.peak.fetch_max(live, Ordering::Relaxed);
+        let _before = self.peak.fetch_max(live, Ordering::Relaxed);
     }
 
     /// Saturating, so an undercount that reached zero cannot become an
@@ -202,7 +202,7 @@ mod tests {
     fn a_second_thread_makes_the_arena_bound_too_late() {
         let (release, released) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|scope| {
-            scope.spawn(move || released.recv());
+            drop(scope.spawn(move || released.recv()));
             assert!(threads_started().expect("/proc/self/task can be listed"));
             release.send(()).expect("the second thread waits");
         });
@@ -270,7 +270,7 @@ mod tests {
     fn releasing_more_than_was_admitted_saturates_at_empty() {
         let ledger = Ledger::new();
         ledger.admitted(4);
-        ledger.released(usize::MAX);
+        let _released = ledger.released(usize::MAX);
         assert_eq!(ledger.live.load(Ordering::Relaxed), 0);
     }
 }

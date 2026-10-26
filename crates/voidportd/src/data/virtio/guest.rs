@@ -200,7 +200,7 @@ impl Chain {
         self.each_stretch(areas, bytes.len(), |area, range| {
             let len = range.len();
             self.memory.write_slice(&bytes[range], area.start)?;
-            self.written.fetch_add(len, Ordering::AcqRel);
+            let _before = self.written.fetch_add(len, Ordering::AcqRel);
             Ok(())
         })
     }
@@ -294,7 +294,7 @@ impl Chain {
         let asked = vector.len();
         drop(vector);
         let read = usize::try_from(read).map_err(|_| Failed::Host(last_errno()))?;
-        self.written.fetch_add(read, Ordering::AcqRel);
+        let _before = self.written.fetch_add(read, Ordering::AcqRel);
         Ok((read, asked))
     }
 

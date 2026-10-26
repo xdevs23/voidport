@@ -319,7 +319,7 @@ impl Breaks {
             })
         };
         let plain = plain.inspect_err(|_| {
-            signal_hook_registry::unregister(broken);
+            let _registered = signal_hook_registry::unregister(broken);
         })?;
         Ok(Self {
             descriptors,
@@ -346,7 +346,7 @@ impl Breaks {
 impl Drop for Breaks {
     fn drop(&mut self) {
         for action in self.actions {
-            signal_hook_registry::unregister(action);
+            let _registered = signal_hook_registry::unregister(action);
         }
     }
 }
@@ -354,7 +354,7 @@ impl Drop for Breaks {
 /// A raw `write(2)` sets no errno and locks nothing, and a counter that is full
 /// already counts.
 fn count(unknown: &OwnedFd) {
-    let _ = rustix::io::write(unknown, &1u64.to_ne_bytes());
+    let _counted = rustix::io::write(unknown, &1u64.to_ne_bytes());
 }
 
 /// The descriptor reported by a lease break signal: `si_fd` of a
@@ -458,9 +458,9 @@ mod tests {
         // The action runs on whichever thread the kernel picks, and the
         // eventfd is readable once it has run.
         let mut unknown = [PollFd::new(&breaks.unknown, PollFlags::IN)];
-        rustix::event::poll(&mut unknown, None).expect("the eventfd is polled");
+        let _ready = rustix::event::poll(&mut unknown, None).expect("the eventfd is polled");
         let mut counted = [0u8; 8];
-        rustix::io::read(breaks.unknown(), &mut counted).expect("the count reads");
+        let _read = rustix::io::read(breaks.unknown(), &mut counted).expect("the count reads");
         assert_ne!(u64::from_ne_bytes(counted), 0, "the break is counted");
     }
 }

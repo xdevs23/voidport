@@ -179,10 +179,10 @@ impl RecordStore {
         }
         let changed = held.map(|record| record.bits) != wanted.as_ref().map(|record| record.bits);
         let mut table = published.0.clone();
-        match wanted {
+        drop(match wanted {
             Some(record) => table.insert(identity, record),
             None => table.remove(&identity),
-        };
+        });
         let fresh = Arc::new(Records(table));
         *published = Arc::clone(&fresh);
         drop(published);
@@ -207,13 +207,13 @@ impl RecordStore {
             let Some(locator) = relocated(moves, identity, &record.locator) else {
                 continue;
             };
-            table.get_or_insert_with(|| published.0.clone()).insert(
+            drop(table.get_or_insert_with(|| published.0.clone()).insert(
                 *identity,
                 Record {
                     bits: record.bits,
                     locator,
                 },
-            );
+            ));
         }
         let Some(table) = table else {
             return;
@@ -260,8 +260,10 @@ impl RecordStore {
 
     fn stop(&self) {
         self.sidecar.stop();
-        if let Some(flusher) = self.flusher().take() {
-            let _ = flusher.join();
+        if let Some(flusher) = self.flusher().take()
+            && flusher.join().is_err()
+        {
+            tracing::error!("the record flusher panicked, so the last records may not be written");
         }
     }
 
@@ -437,17 +439,13 @@ impl Sidecar {
         let text = toml::to_string(&document).map_err(RecordError::Serialize)?;
         let directory = crate::state::containing_directory(&self.path);
         let temporary = self.temporaries.next();
-        let result = write_and_rename(
+        Ok(write_and_rename(
             &temporary,
             &self.path,
             directory,
             text.as_bytes(),
             STATE_FILE_MODE,
-        );
-        if matches!(result, Err(PersistError::NotCommitted { .. })) {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        Ok(result?)
+        )?)
     }
 
     fn lock(&self) -> MutexGuard<'_, Owed> {
@@ -512,11 +510,11 @@ mod tests {
         let held = identity(&file);
 
         assert_eq!(store.bits(&held), PrivilegedBits::NONE);
-        store.assign(held, locator(&file), PrivilegedBits::of(0o6755));
+        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o6755));
         assert_eq!(store.bits(&held), PrivilegedBits::of(0o6000));
-        store.assign(held, locator(&file), PrivilegedBits::of(0o2755));
+        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o2755));
         assert_eq!(store.bits(&held), PrivilegedBits::new(false, true));
-        store.assign(held, locator(&file), PrivilegedBits::of(0o0644));
+        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o0644));
         assert_eq!(store.bits(&held), PrivilegedBits::NONE);
         assert!(store.records().is_empty());
     }
@@ -529,11 +527,11 @@ mod tests {
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let held = identity(&file);
 
-        store.assign(held, locator(&file), PrivilegedBits::of(0o4755));
+        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o4755));
         let published = store.records();
-        store.assign(held, locator(&file), PrivilegedBits::of(0o4755));
+        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o4755));
         assert!(Arc::ptr_eq(&published, &store.records()));
-        store.assign(
+        let _changed = store.assign(
             identity(&scratch.file("other", b"y")),
             locator(&file),
             PrivilegedBits::NONE,
@@ -570,7 +568,7 @@ mod tests {
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let sidecar = store.sidecar().to_path_buf();
 
-        store.assign(identity(&file), locator(&file), PrivilegedBits::of(0o4755));
+        let _changed = store.assign(identity(&file), locator(&file), PrivilegedBits::of(0o4755));
         assert!(
             !sidecar.exists(),
             "the write is owed, not taken: {}",
@@ -601,7 +599,7 @@ mod tests {
         let held = identity(&file);
         {
             let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
-            store.assign(held, locator(&file), PrivilegedBits::of(0o6755));
+            let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o6755));
             store.flush().expect("the sidecar writes");
         }
         let reopened = RecordStore::open(&name("project"), &home).expect("the sidecar loads");
@@ -618,14 +616,14 @@ mod tests {
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let held = identity(&file);
-        store.assign(held, locator(&file), PrivilegedBits::of(0o4755));
+        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o4755));
         store.flush().expect("the sidecar writes");
         assert!(store.sidecar().exists());
 
         store.retire();
         assert!(store.is_retired());
         assert!(!store.sidecar().exists(), "removal deletes the sidecar");
-        store.assign(held, locator(&file), PrivilegedBits::of(0o6755));
+        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o6755));
         assert_eq!(
             store.bits(&held),
             PrivilegedBits::of(0o4000),
@@ -660,7 +658,7 @@ mod tests {
         let old = graft
             .child(&Name::new("tree").expect("valid"))
             .child(&Name::new("tool").expect("valid"));
-        store.assign(held, HostLocator::of(&old), PrivilegedBits::of(0o4755));
+        let _changed = store.assign(held, HostLocator::of(&old), PrivilegedBits::of(0o4755));
 
         let renamed = graft.child(&Name::new("renamed").expect("valid"));
         store.relocate(&[Move::renamed(
@@ -673,7 +671,7 @@ mod tests {
             HostLocator::of(&renamed)
         );
 
-        store.assign(held, HostLocator::of(&old), PrivilegedBits::of(0o4755));
+        let _changed = store.assign(held, HostLocator::of(&old), PrivilegedBits::of(0o4755));
         let moved = graft.child(&Name::new("moved").expect("valid"));
         store.relocate(&[Move::renamed(
             identity(&directory).host_identity(),

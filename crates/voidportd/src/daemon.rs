@@ -172,7 +172,7 @@ impl Daemon {
 
         let signal = async move {
             shutdown.await;
-            let _ = stop.send(true);
+            stop.send_modify(|stopped| *stopped = true);
         };
         let records = Arc::clone(&service);
         let control = crate::control::serve(socket, service, stopped(control_stop));
@@ -371,7 +371,7 @@ pub enum StartupError {
 }
 
 async fn stopped(mut stop: watch::Receiver<bool>) {
-    let _ = stop.wait_for(|stopped| *stopped).await;
+    drop(stop.wait_for(|stopped| *stopped).await);
 }
 
 #[cfg(test)]
@@ -443,7 +443,7 @@ mod tests {
         assert!(after.current >= before.current, "{after:?} {before:?}");
         assert_eq!(after.current.unwrap_or(u64::MAX), reached);
 
-        raise_descriptor_limit();
+        let _reached = raise_descriptor_limit();
         let raised = getrlimit(Resource::Nofile);
         assert!(raised.current >= before.current, "{raised:?} {before:?}");
         if let (Some(now), Some(maximum)) = (raised.current, os_maximum()) {

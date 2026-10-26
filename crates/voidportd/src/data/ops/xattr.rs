@@ -193,7 +193,7 @@ fn require_removable(
         )
     {
         require_readable(rules, name)?;
-        read()?;
+        let _size = read()?;
     }
     verdict
 }

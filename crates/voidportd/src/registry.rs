@@ -33,8 +33,10 @@ impl Registry {
     ) -> Result<Option<Arc<Namespace>>, RecordError> {
         let name = namespace.name().clone();
         if !self.records.contains_key(&name) {
-            self.records
-                .insert(name.clone(), RecordStore::open(&name, home)?);
+            drop(
+                self.records
+                    .insert(name.clone(), RecordStore::open(&name, home)?),
+            );
         }
         Ok(self.namespaces.insert(name, Arc::new(namespace)))
     }
@@ -174,7 +176,7 @@ mod tests {
         let mut registry = Registry::new();
         let scratch = Scratch::new("registry");
         let home = home(&scratch);
-        registry
+        let replaced = registry
             .insert(
                 namespace(
                     "project",
@@ -183,6 +185,7 @@ mod tests {
                 &home,
             )
             .expect("a fresh store");
+        assert!(replaced.is_none(), "the name is new");
         let held = registry.get(&name("project")).expect("present");
         let store = registry.records(&name("project")).expect("a store");
 
@@ -217,9 +220,10 @@ mod tests {
         let scratch = Scratch::new("registry-delete");
         let home = home(&scratch);
         let mut registry = Registry::new();
-        registry
+        let replaced = registry
             .insert(namespace("project", Vec::new()), &home)
             .expect("a fresh store");
+        assert!(replaced.is_none(), "the name is new");
         let held = registry.get(&name("project")).expect("present");
         let removed = registry.remove(&name("project")).expect("removed");
         assert_eq!(removed.namespace, held);

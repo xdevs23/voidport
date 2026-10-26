@@ -142,14 +142,11 @@ impl Lease {
         }
     }
 
-    /// Ends the wait for the lease, with its slot and its watch. Returns
-    /// whether a wait ended.
-    pub(super) fn unwant(&mut self) -> bool {
-        let Self::Wanted { description, .. } = self else {
-            return false;
-        };
-        *self = Self::Open(Arc::clone(description));
-        true
+    /// Ends the wait for the lease, with its slot and its watch.
+    pub(super) fn unwant(&mut self) {
+        if let Self::Wanted { description, .. } = self {
+            *self = Self::Open(Arc::clone(description));
+        }
     }
 
     pub(super) fn after(

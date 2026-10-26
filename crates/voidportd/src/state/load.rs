@@ -70,12 +70,13 @@ pub fn validate(
                 namespace: spec.name.clone(),
                 source,
             })?;
-        registry
+        let replaced = registry
             .insert(namespace, home)
             .map_err(|source| LoadError::Records {
                 namespace: spec.name.clone(),
                 source,
             })?;
+        debug_assert!(replaced.is_none(), "the names were checked for duplicates");
     }
     Ok(registry)
 }
@@ -139,7 +140,7 @@ mod tests {
     #[test]
     fn a_valid_document_builds_every_namespace() {
         let scratch = Scratch::new("load");
-        scratch.directory("project");
+        drop(scratch.directory("project"));
         let document = document(
             r#"
             [[namespaces]]

@@ -34,11 +34,11 @@ pub async fn serve(
             () = &mut shutdown => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    connections.spawn(serve_connection(
+                    drop(connections.spawn(serve_connection(
                         stream,
                         Arc::clone(&service),
                         stop_signal.clone(),
-                    ));
+                    )));
                 }
                 Err(error) => {
                     tracing::warn!(%error, "control connection could not be accepted");
@@ -48,7 +48,7 @@ pub async fn serve(
         }
     }
 
-    let _ = stop.send(true);
+    stop.send_modify(|stopped| *stopped = true);
     while connections.join_next().await.is_some() {}
     drop(socket);
     Ok(())
@@ -89,7 +89,7 @@ async fn converse(
                 ErrorCode::RequestTooLarge,
                 format!("a request line must be at most {MAX_REQUEST_LINE} bytes"),
             );
-            respond(&mut writer, &Response::error(error), &mut stop).await?;
+            let _delivery = respond(&mut writer, &Response::error(error), &mut stop).await?;
             return Ok(());
         }
 
@@ -221,7 +221,7 @@ mod tests {
         );
         drop(writer);
         let mut received = Vec::new();
-        BufReader::new(client)
+        let _read = BufReader::new(client)
             .read_to_end(&mut received)
             .await
             .expect("readable");
@@ -244,7 +244,7 @@ mod tests {
         );
         drop(writer);
         let mut received = Vec::new();
-        BufReader::new(client)
+        let _read = BufReader::new(client)
             .read_to_end(&mut received)
             .await
             .expect("readable");

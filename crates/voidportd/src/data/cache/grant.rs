@@ -131,7 +131,7 @@ impl Grant {
         loop {
             let changed = self.cache.changed.notified();
             tokio::pin!(changed);
-            changed.as_mut().enable();
+            let _notified = changed.as_mut().enable();
             if !self.reads_ahead() {
                 return;
             }
@@ -228,7 +228,7 @@ impl Postponed {
         loop {
             let changed = self.changes().notified();
             tokio::pin!(changed);
-            changed.as_mut().enable();
+            let _notified = changed.as_mut().enable();
             if let Some(ended) = self.ended_now() {
                 return ended;
             }

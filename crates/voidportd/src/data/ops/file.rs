@@ -246,7 +246,7 @@ pub fn release(context: &Context<'_>, request: Request<'_, ReleaseRequest>) -> O
     {
         file.locks().release_holder(body.lock_owner.get());
     }
-    context.session.handles().remove(handle);
+    let _known = context.session.handles().remove(handle);
     context.reply(&ReleaseResponse {})
 }
 

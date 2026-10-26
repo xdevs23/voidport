@@ -44,7 +44,7 @@ impl Grafts {
                     }
                 })?;
             let kind = HostAttr::of(fd.as_fd()).ok().map(|attr| attr.kind());
-            pinned.insert(target.clone(), PinnedGraft { fd, kind });
+            drop(pinned.insert(target.clone(), PinnedGraft { fd, kind }));
         }
         Ok(Self { pinned })
     }

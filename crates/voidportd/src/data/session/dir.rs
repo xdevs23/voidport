@@ -99,8 +99,8 @@ impl Session {
             0,
             namespace.ownership(),
             crate::records::Privileged::Recorded(crate::records::PrivilegedBits::NONE),
-        )?;
-        Some(Kept::Host(host.host_identity()))
+        )
+        .map(|_| Kept::Host(host.host_identity()))
     }
 
     /// A child of a host-backed directory is stat'd by name against the cached

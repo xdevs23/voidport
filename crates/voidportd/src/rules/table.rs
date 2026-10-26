@@ -444,7 +444,7 @@ impl RuleTable {
                     }
                 })?),
             };
-            literals.insert(path, LiteralRule { mode, backing });
+            drop(literals.insert(path, LiteralRule { mode, backing }));
         }
         Ok(literals)
     }
@@ -472,16 +472,18 @@ impl RuleTable {
                 path.prefix(path.depth() - 1),
                 path.components()[path.depth() - 1].clone(),
             );
-            literal_children
-                .entry(directory)
-                .or_default()
-                .insert(name, path.clone());
+            drop(
+                literal_children
+                    .entry(directory)
+                    .or_default()
+                    .insert(name, path.clone()),
+            );
             if !rule.mode.admits() {
                 // Nothing is reachable beneath a hidden rule.
                 continue;
             }
             for depth in 0..path.depth() - 1 {
-                intermediate_children
+                let _new = intermediate_children
                     .entry(path.prefix(depth))
                     .or_default()
                     .insert(path.components()[depth].clone());
@@ -778,20 +780,24 @@ mod tests {
         // Includes the pair that is disjoint only because a leading `*` never covers a
         // dotfile.
         for (left, right) in [("a*b", "b*a"), ("proj-*", "project-*"), ("*x", ".x*")] {
-            RuleTable::build([
-                RuleSpec::new("/a", ShareMode::Rw).with_target("/srv/a"),
-                RuleSpec::new("/a", ShareMode::Rw).with_match(left),
-                RuleSpec::new("/a", ShareMode::Ro).with_match(right),
-            ])
-            .unwrap_or_else(|error| panic!("{left} and {right} are disjoint: {error}"));
+            drop(
+                RuleTable::build([
+                    RuleSpec::new("/a", ShareMode::Rw).with_target("/srv/a"),
+                    RuleSpec::new("/a", ShareMode::Rw).with_match(left),
+                    RuleSpec::new("/a", ShareMode::Ro).with_match(right),
+                ])
+                .unwrap_or_else(|error| panic!("{left} and {right} are disjoint: {error}")),
+            );
         }
 
-        RuleTable::build([
-            RuleSpec::new("/a", ShareMode::Rw).with_target("/srv/a"),
-            RuleSpec::new("/a", ShareMode::Rw).with_match("ab*"),
-            RuleSpec::new("/a/sub", ShareMode::Ro).with_match("*ba"),
-        ])
-        .expect("one match per level, and these are two levels");
+        drop(
+            RuleTable::build([
+                RuleSpec::new("/a", ShareMode::Rw).with_target("/srv/a"),
+                RuleSpec::new("/a", ShareMode::Rw).with_match("ab*"),
+                RuleSpec::new("/a/sub", ShareMode::Ro).with_match("*ba"),
+            ])
+            .expect("one match per level, and these are two levels"),
+        );
     }
 
     #[test]

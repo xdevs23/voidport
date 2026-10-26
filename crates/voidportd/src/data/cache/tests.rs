@@ -78,7 +78,7 @@ async fn a_read_into_the_page_cache_waits_until_a_lease_gives_its_slot_back() {
 
     recalls.replied(recall);
     ended.await.expect("the slot is given back");
-    grant.filling().expect("the read goes on");
+    drop(grant.filling().expect("the read goes on"));
     assert!(cache.leased());
 }
 
@@ -97,7 +97,7 @@ async fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
     assert!(pending(&mut ended).await, "the guest has no window yet");
     renew_window(&recalls, Duration::from_secs(60)).await;
     ended.await.expect("the window is renewed");
-    grant.filling().expect("the read goes on");
+    drop(grant.filling().expect("the read goes on"));
     assert!(cache.leased());
 }
 

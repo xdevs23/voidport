@@ -54,7 +54,7 @@ impl Generations {
     #[must_use]
     pub fn new() -> Self {
         let seeded = seed();
-        GENERATIONS.fetch_max(seeded, Ordering::Relaxed);
+        let _before = GENERATIONS.fetch_max(seeded, Ordering::Relaxed);
         Self { seeded }
     }
 

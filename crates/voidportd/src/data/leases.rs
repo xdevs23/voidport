@@ -378,7 +378,7 @@ impl Leases {
                 ready = unknown.readable() => ready.map(|mut ready| {
                     // Reading the eventfd resets it; it may be empty already
                     // when a second wakeup raced the first.
-                    let _ = rustix::io::read(ready.get_inner(), &mut [0u8; 8]);
+                    let _reset = rustix::io::read(ready.get_inner(), &mut [0u8; 8]);
                     ready.clear_ready();
                     for file in self.all() {
                         self.broken(file);
@@ -548,7 +548,7 @@ impl<T> ByIdentity<T> {
         if let Some(holders) = registry.get_mut(&identity) {
             holders.retain(|holder| holder.strong_count() > 0);
             if holders.is_empty() {
-                registry.remove(&identity);
+                drop(registry.remove(&identity));
             }
         }
     }
@@ -619,7 +619,11 @@ impl LeaseFile {
     ) -> Self {
         let fd = description.fd().as_raw_fd();
         let holder: Weak<H> = Arc::downgrade(holder);
-        leases.locked().insert(fd, holder);
+        let replaced = leases.locked().insert(fd, holder);
+        debug_assert!(
+            replaced.is_none(),
+            "an open descriptor number is registered once"
+        );
         Self {
             _registered: Registered {
                 leases: Arc::clone(leases),
@@ -668,10 +672,10 @@ impl Drop for Watched {
             .iter()
             .position(|watcher| watcher.ptr_eq(&self.watcher))
         {
-            file_watchers.swap_remove(at);
+            drop(file_watchers.swap_remove(at));
         }
         if file_watchers.is_empty() {
-            watches.watchers.remove(&self.id);
+            drop(watches.watchers.remove(&self.id));
             self.leases.closes.unwatch(self.id);
         }
     }
@@ -682,6 +686,6 @@ impl Drop for Registered {
     /// later descriptor with the same number is handed to the holder of this
     /// file.
     fn drop(&mut self) {
-        self.leases.locked().remove(&self.fd);
+        drop(self.leases.locked().remove(&self.fd));
     }
 }

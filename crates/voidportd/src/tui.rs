@@ -162,14 +162,14 @@ pub async fn serve_and_present(
     // The daemon runs on the runtime, the interface on a blocking thread.
     let (shutdown, shutdown_signal) = tokio::sync::oneshot::channel::<()>();
     let (report, stopped) = channel();
-    tokio::spawn(async move {
+    drop(tokio::spawn(async move {
         let result = daemon
             .serve(async {
-                let _ = shutdown_signal.await;
+                drop(shutdown_signal.await);
             })
             .await;
-        let _ = report.send(result.map_err(|error| error.to_string()));
-    });
+        drop(report.send(result.map_err(|error| error.to_string())));
+    }));
 
     let options = Options::new(socket);
     present(
@@ -177,7 +177,7 @@ pub async fn serve_and_present(
         Presentation::Serving(Serving {
             notes: launch,
             shutdown: Box::new(move || {
-                let _ = shutdown.send(());
+                let _delivered = shutdown.send(());
             }),
             stopped,
         }),
@@ -196,10 +196,10 @@ async fn present(
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         voidport_tui::run(&options, presentation, move |stopper| {
-            handle.spawn(async move {
+            drop(handle.spawn(async move {
                 terminated.await;
                 stopper.stop();
-            });
+            }));
         })
     })
     .await

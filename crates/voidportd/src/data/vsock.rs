@@ -195,12 +195,12 @@ mod tests {
         let (mut reader, mut writer) = connection.split();
         client.write_all(b"ping").await.expect("the client writes");
         let mut received = [0u8; 4];
-        reader.read_exact(&mut received).await.expect("it arrives");
+        let _read = reader.read_exact(&mut received).await.expect("it arrives");
         assert_eq!(&received, b"ping");
 
         writer.write_all(b"pong").await.expect("the server writes");
         let mut answered = [0u8; 4];
-        client.read_exact(&mut answered).await.expect("it arrives");
+        let _read = client.read_exact(&mut answered).await.expect("it arrives");
         assert_eq!(&answered, b"pong");
     }
 }

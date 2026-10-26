@@ -134,7 +134,8 @@ impl Recalls {
             recall: state.last,
             covers,
         };
-        state.open.insert(notice.recall, Open { notice, holder });
+        let replaced = state.open.insert(notice.recall, Open { notice, holder });
+        debug_assert!(replaced.is_none(), "a recall id is sent once");
         if let Some(queue) = &state.route {
             queue.recall(&notice);
         }
@@ -145,7 +146,7 @@ impl Recalls {
     /// again to a recall sent again after a resubscription.
     pub fn replied(&self, recall: u64) {
         if let Some((_, holder)) = self.holder(recall) {
-            holder.settle(recall, true);
+            let _was_open = holder.settle(recall, true);
         }
     }
 
@@ -168,7 +169,7 @@ impl Recalls {
 
     fn close(&self, recall: u64) {
         let mut state = self.locked();
-        state.open.remove(&recall);
+        drop(state.open.remove(&recall));
         if state.open.is_empty() {
             self.idle.notify_waiters();
         }
@@ -189,7 +190,7 @@ impl Recalls {
         loop {
             let idle = self.idle.notified();
             tokio::pin!(idle);
-            idle.as_mut().enable();
+            let _notified = idle.as_mut().enable();
             {
                 let mut state = self.locked();
                 if matches!(state.grant, Grant::Relinquished) {
@@ -285,7 +286,7 @@ mod tests {
             "before the first renewal"
         );
         let window = Window::new(Duration::from_secs(60), Duration::from_secs(1));
-        recalls.renew(window.expect("a window")).await;
+        let _window = recalls.renew(window.expect("a window")).await;
         assert_eq!(recalls.delivery(), Delivery::Possible);
         recalls.route(None);
         assert_eq!(

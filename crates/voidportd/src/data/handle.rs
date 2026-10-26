@@ -213,7 +213,8 @@ impl HandleTable {
     /// host limits how many the process may have.
     pub fn insert(&mut self, node_id: u64, handle: Handle) -> u64 {
         let id = self.ids.take();
-        self.handles.insert(id, Entry { node_id, handle });
+        let replaced = self.handles.insert(id, Entry { node_id, handle });
+        debug_assert!(replaced.is_none(), "a handle id is handed out once");
         id
     }
 
@@ -421,7 +422,7 @@ mod tests {
 
         assert!(table.remove(file));
         assert!(!table.remove(file));
-        table.insert(3, Handle::File(Arc::new(handle(&scratch))));
+        let _id = table.insert(3, Handle::File(Arc::new(handle(&scratch))));
 
         table.clear();
         assert!(table.is_empty());

@@ -227,7 +227,7 @@ impl BoundListener {
                                     tracing::warn!(%error, "a data connection could not disable Nagle");
                                 }
                                 let peer = Peer::new(Transport::Tcp, address.to_string());
-                                tokio::spawn(conn::serve(stream, Arc::clone(&plane), peer));
+                                drop(tokio::spawn(conn::serve(stream, Arc::clone(&plane), peer)));
                             }
                             Err(error) => tracing::warn!(%error, "a data connection was not accepted"),
                         },
@@ -236,7 +236,7 @@ impl BoundListener {
             }
             Self::Unix { socket } => {
                 accept_unix(socket, Transport::Unix, stopped, |stream, peer| {
-                    tokio::spawn(conn::serve(stream, Arc::clone(&plane), peer));
+                    drop(tokio::spawn(conn::serve(stream, Arc::clone(&plane), peer)));
                 })
                 .await;
             }
@@ -268,7 +268,7 @@ impl BoundListener {
                                     Transport::Vsock,
                                     format!("{}:{}", address.cid(), address.port()),
                                 );
-                                tokio::spawn(conn::serve(connection, Arc::clone(&plane), peer));
+                                drop(tokio::spawn(conn::serve(connection, Arc::clone(&plane), peer)));
                             }
                             Err(error) => tracing::warn!(
                                 %error,
@@ -352,10 +352,10 @@ impl Serving {
     /// threads of the runtime: the control-plane handlers run on the blocking
     /// pool ([`crate::control::listener`]).
     fn close_blocking(self) {
-        let _ = self.stop.send(true);
+        self.stop.send_modify(|stopped| *stopped = true);
         // `Err` is the expected outcome: nothing is ever sent, and the channel
         // disconnects when the accept task drops its end.
-        let _ = self.closed.recv();
+        let _disconnected = self.closed.recv();
         drop(self.task);
     }
 }
@@ -525,7 +525,7 @@ impl DataListeners {
     pub async fn serve(self: Arc<Self>, shutdown: impl Future<Output = ()> + Send) {
         let runtime = Handle::current();
         // Ignored if serving somehow started twice: the first runtime wins.
-        let _ = self.runtime.set(runtime.clone());
+        drop(self.runtime.set(runtime.clone()));
         {
             let mut live = self.lock();
             let listeners = std::mem::take(&mut *live);
@@ -545,7 +545,7 @@ impl DataListeners {
             match listener.state {
                 State::Bound(bound) => drop(bound),
                 State::Serving(serving) => {
-                    let _ = serving.stop.send(true);
+                    serving.stop.send_modify(|stopped| *stopped = true);
                     // The task is awaited instead of the closed channel: this
                     // path runs on the runtime, where blocking would stop the
                     // very loops it waits for.
@@ -554,7 +554,9 @@ impl DataListeners {
             }
         }
         for task in accepting {
-            let _ = task.await;
+            if let Err(error) = task.await {
+                tracing::error!(%error, "the accept loop of a data listener failed");
+            }
         }
     }
 

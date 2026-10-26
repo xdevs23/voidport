@@ -105,7 +105,7 @@ fn serve_request(
         // Handled before dispatch because the confirm and the registration are
         // ordered against each other, and only the connection layer can order
         // them: it has the sink the confirm goes through.
-        frame.request::<SubscribeRequest>()?;
+        let _validated = frame.request::<SubscribeRequest>()?;
         let outcome = if session.is_tombstoned() {
             // The namespace is gone and a tombstone can never change again, so
             // a stream over it could only say nothing.
@@ -121,7 +121,7 @@ fn serve_request(
         // Unsubscribing enqueues nothing, so it is done where it is decided. A
         // session that is not subscribed gets plain success, which makes the
         // operation idempotent, replay included.
-        frame.request::<UnsubscribeRequest>()?;
+        let _validated = frame.request::<UnsubscribeRequest>()?;
         session.unsubscribe();
         let outcome = context.reply(&UnsubscribeResponse {
             reserved: U32::ZERO,
@@ -258,7 +258,8 @@ impl Context<'_> {
             let mut encode = || -> Result<usize, FramingError> {
                 let mut writer =
                     FrameWriter::response(&mut buffer, &LIMITS, self.request_id, body)?;
-                writer.payload_buf(payload_len)?;
+                // The payload is in the buffer already: the writer only moves past it.
+                let _filled = writer.payload_buf(payload_len)?;
                 Ok(writer.finish()?.len())
             };
             encode().map_err(|error| {

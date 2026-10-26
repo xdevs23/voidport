@@ -302,10 +302,10 @@ impl LeaseSlot {
         let mut ledger = self.budget.ledger();
         let mut idle = self.filed();
         if let Some(filed) = idle.take() {
-            ledger.idle.remove(&filed);
+            drop(ledger.idle.remove(&filed));
         }
         let filed = (covers, ledger.next());
-        ledger.idle.insert(filed, Weak::clone(&self.holder));
+        drop(ledger.idle.insert(filed, Weak::clone(&self.holder)));
         *idle = Some(filed);
         self.budget.room.notify_waiters();
     }
@@ -313,7 +313,7 @@ impl LeaseSlot {
     pub fn busy(&self) {
         let mut ledger = self.budget.ledger();
         if let Some(filed) = self.filed().take() {
-            ledger.idle.remove(&filed);
+            drop(ledger.idle.remove(&filed));
         }
     }
 
@@ -331,7 +331,7 @@ impl Drop for LeaseSlot {
             .take();
         let mut ledger = self.budget.ledger();
         if let Some(filed) = idle {
-            ledger.idle.remove(&filed);
+            drop(ledger.idle.remove(&filed));
         }
         ledger.leased -= 1;
         self.budget.room.notify_waiters();
@@ -439,7 +439,7 @@ impl DescriptorBudget {
                 let mut slot = pin.state();
                 slot.tick = tick;
             }
-            ledger.order.insert(tick, Arc::downgrade(pin));
+            drop(ledger.order.insert(tick, Arc::downgrade(pin)));
             ledger.resident += 1;
             ledger.trim(self.budget)
         };
@@ -502,7 +502,7 @@ impl DescriptorBudget {
             return;
         }
         slot.tick = ledger.next();
-        ledger.order.insert(slot.tick, Arc::downgrade(pin));
+        drop(ledger.order.insert(slot.tick, Arc::downgrade(pin)));
     }
 
     fn retire(&self, tick: u64) {
@@ -617,7 +617,7 @@ mod tests {
         let mut pins = Vec::new();
         for index in 0..3 {
             let name = format!("file-{index}");
-            scratch.file(&name, b"x");
+            drop(scratch.file(&name, b"x"));
             pins.push(budget.pin(entry(&scratch, &name)));
         }
         assert_eq!(budget.resident(), 2);
@@ -625,7 +625,7 @@ mod tests {
         assert!(pins[1].resident().is_some());
         assert!(pins[2].resident().is_some());
 
-        pins.pop();
+        drop(pins.pop());
         assert_eq!(budget.resident(), 1);
         pins.clear();
         assert_eq!(budget.resident(), 0);
@@ -641,7 +641,7 @@ mod tests {
         let pins: Vec<Arc<NodePin>> = names
             .iter()
             .map(|name| {
-                scratch.file(name, b"x");
+                drop(scratch.file(name, b"x"));
                 budget.pin(entry(&scratch, name))
             })
             .collect();
@@ -659,7 +659,8 @@ mod tests {
 
     impl LeaseHolder for Holder {
         fn give_back(self: Arc<Self>) {
-            self.asked
+            let _before = self
+                .asked
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -686,7 +687,7 @@ mod tests {
         let pins: Vec<Arc<NodePin>> = ["a", "b"]
             .iter()
             .map(|name| {
-                scratch.file(name, b"x");
+                drop(scratch.file(name, b"x"));
                 budget.pin(entry(&scratch, name))
             })
             .collect();
@@ -699,7 +700,7 @@ mod tests {
         assert!(pins[0].resident().is_none());
 
         drop(slot);
-        scratch.file("c", b"x");
+        drop(scratch.file("c", b"x"));
         let _third = budget.pin(entry(&scratch, "c"));
         assert_eq!(budget.resident(), 2, "the lease gave its slot back");
         assert!(pins[1].resident().is_some());
@@ -731,7 +732,7 @@ mod tests {
         assert_eq!((first.asked(), second.asked()), (0, 1));
 
         let scratch = Scratch::new("pin-lease-full");
-        scratch.file("a", b"x");
+        drop(scratch.file("a", b"x"));
         let pin = budget.pin(entry(&scratch, "a"));
         assert_eq!(first.asked(), 1);
         assert!(
@@ -815,7 +816,7 @@ mod tests {
         let pin = budget.pin(entry(&scratch, "victim"));
         assert!(pin.descriptor(&namespace).is_ok());
 
-        scratch.file("other", b"x");
+        drop(scratch.file("other", b"x"));
         let _filler = budget.pin(entry(&scratch, "other"));
         assert!(pin.resident().is_none());
         std::fs::remove_file(&path).expect("removable");
@@ -846,7 +847,7 @@ mod tests {
         pinned.recipe = backing(scratch.path(), "copy");
         let pin = budget.pin(pinned);
 
-        scratch.file("filler", b"x");
+        drop(scratch.file("filler", b"x"));
         let filler = budget.pin(entry(&scratch, "filler"));
         assert!(pin.resident().is_none());
         std::fs::remove_file(scratch.join("copy")).expect("removable");

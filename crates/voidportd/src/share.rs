@@ -63,7 +63,7 @@ pub fn share_set(namespace: &Namespace, subpath: &NamespacePath) -> ShareSet {
             // excludes.
             continue;
         }
-        entries.insert(
+        let _replaced = entries.insert(
             relative(path, subpath.depth()),
             ShareEntry {
                 mode,
@@ -73,7 +73,7 @@ pub fn share_set(namespace: &Namespace, subpath: &NamespacePath) -> ShareSet {
     }
 
     if let Some(entry) = root_entry(namespace, subpath) {
-        entries.insert("/".to_owned(), entry);
+        let _replaced = entries.insert("/".to_owned(), entry);
     }
     entries
 }
@@ -154,7 +154,7 @@ mod tests {
     fn literal_rules_are_entries_and_wildcards_and_hidden_are_not() {
         let scratch = Scratch::new("share-set");
         let root = scratch.directory("tree");
-        let _ = scratch.directory("tree/docs");
+        drop(scratch.directory("tree/docs"));
         let file = scratch.file("tree/read.txt", b"x").display().to_string();
         let namespace = namespace(vec![
             RuleSpec::new("/project", ShareMode::Rw).with_target(root.as_str()),
@@ -190,8 +190,8 @@ mod tests {
     fn a_session_inside_a_share_sees_the_innermost_enclosing_rule_as_the_root() {
         let scratch = Scratch::new("share-scope");
         let root = scratch.directory("tree");
-        let _ = scratch.directory("tree/inner");
-        let _ = scratch.directory("tree/inner/deep");
+        drop(scratch.directory("tree/inner"));
+        drop(scratch.directory("tree/inner/deep"));
         let namespace = namespace(vec![
             RuleSpec::new("/project", ShareMode::Rw).with_target(root.as_str()),
             RuleSpec::new("/project/inner", ShareMode::Ro),
@@ -217,8 +217,8 @@ mod tests {
     fn a_wildcard_over_the_mount_roots_component_decides_the_root_entry() {
         let scratch = Scratch::new("share-wildcard-root");
         let root = scratch.directory("tree");
-        let _ = scratch.directory("tree/sub");
-        let _ = scratch.directory("tree/sub/deeper");
+        drop(scratch.directory("tree/sub"));
+        drop(scratch.directory("tree/sub/deeper"));
         let namespace = namespace(vec![
             RuleSpec::new("/tree", ShareMode::Rw).with_target(root.as_str()),
             // No literal rule names `/tree/sub`, yet the data plane resolves it
@@ -244,7 +244,7 @@ mod tests {
     fn a_hidden_mount_root_has_no_root_entry() {
         let scratch = Scratch::new("share-hidden-root");
         let root = scratch.directory("tree");
-        let _ = scratch.directory("tree/sub");
+        drop(scratch.directory("tree/sub"));
         let namespace = namespace(vec![
             RuleSpec::new("/tree", ShareMode::Rw).with_target(root.as_str()),
             RuleSpec::new("/tree/sub", ShareMode::Hidden),
