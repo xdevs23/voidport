@@ -46,6 +46,10 @@ class Uncached(Exception):
     """The mount asked the server again for what a grant covers."""
 
 
+class Undelegated(Exception):
+    """The server has no delegation of a name the mount looked up."""
+
+
 @dataclasses.dataclass(frozen=True)
 class Labels:
     """The labels of the runs of a kind of client: the prefix of their
@@ -105,18 +109,21 @@ class Lock:
         return cls(document["type"], document["maj:min"], document["inode"])
 
     def covers(self, path):
-        status = os.stat(path)
-        return (self.device, self.inode) == (
-            f"{os.major(status.st_dev)}:{os.minor(status.st_dev)}", status.st_ino)
+        return (self.device, self.inode) == identity(path)
 
 
-def delegations(lslocks, pid):
+def identity(path):
+    """The device and inode of `path`, in the form `lslocks` shows them."""
+    status = os.stat(path)
+    return f"{os.major(status.st_dev)}:{os.minor(status.st_dev)}", status.st_ino
+
+
+def locks(lslocks, pid):
     listed = subprocess.run(
         [lslocks, "--json", "--output", "TYPE,MAJ:MIN,INODE", "--pid", str(pid)],
         check=True, stdout=subprocess.PIPE, text=True).stdout
     # lslocks prints nothing for a process without locks.
-    locks = json.loads(listed)["locks"] if listed else []
-    return [lock for lock in map(Lock.read, locks) if lock.type == "DELEG"]
+    return [Lock.read(lock) for lock in json.loads(listed)["locks"]] if listed else []
 
 
 def filesystem(findmnt, mountpoint):
@@ -233,9 +240,14 @@ def delegated(mount):
     server with a delegation of each."""
     mount.stat("names/renamed")
     mount.stat("file")
-    held = delegations(mount.lslocks, mount.server.pid)
-    return all(any(delegation.covers(mount.host / name) for delegation in held)
-               for name in ("file", "names"))
+    listed = locks(mount.lslocks, mount.server.pid)
+    missing = [name for name in ("file", "names")
+               if not any(lock.type == "DELEG" and lock.covers(mount.host / name)
+                          for lock in listed)]
+    if missing:
+        names = ", ".join(f"{name} {identity(mount.host / name)}" for name in missing)
+        raise Undelegated(f"{names} not covered by a delegation; locks of the server: {listed}")
+    return True
 
 
 def attributes_changed(mount):
@@ -306,7 +318,7 @@ CASES = {
 def outcome(case, check):
     try:
         return check()
-    except (OSError, Uncached) as error:
+    except (OSError, Uncached, Undelegated) as error:
         print(f"voidport grants: {case}: {error}", flush=True)
         return False
 
