@@ -97,21 +97,12 @@ impl RecordStore {
     /// [`RecordError::Parse`] if it is not a record document, which the server
     /// cannot serve.
     pub fn open(name: &NamespaceName, home: &RecordHome) -> Result<Arc<Self>, RecordError> {
-        let path = home.sidecar(name);
-        let records = load(&path)?;
+        let sidecar = Sidecar::new(name, home);
+        let records = load(&sidecar.path)?;
         let store = Arc::new(Self {
             name: name.clone(),
             published: RwLock::new(Arc::new(records)),
-            sidecar: Arc::new(Sidecar {
-                path,
-                temporaries: Temporaries {
-                    home: home.clone(),
-                    name: name.clone(),
-                    sequence: AtomicU64::new(0),
-                },
-                owed: Mutex::new(Owed::default()),
-                wake: Condvar::new(),
-            }),
+            sidecar: Arc::new(sidecar),
             flusher: Mutex::new(None),
             retired: AtomicBool::new(false),
         });
@@ -330,6 +321,10 @@ struct Sidecar {
     temporaries: Temporaries,
     owed: Mutex<Owed>,
     wake: Condvar,
+    /// Locked before `owed`, from taking the owed table until its rename, so
+    /// tables are renamed into place in the order they were taken and a flush
+    /// waits for a write already in flight.
+    writing: Mutex<()>,
 }
 
 #[derive(Debug, Default)]
@@ -354,6 +349,20 @@ impl Temporaries {
 }
 
 impl Sidecar {
+    fn new(name: &NamespaceName, home: &RecordHome) -> Self {
+        Self {
+            path: home.sidecar(name),
+            temporaries: Temporaries {
+                home: home.clone(),
+                name: name.clone(),
+                sequence: AtomicU64::new(0),
+            },
+            owed: Mutex::new(Owed::default()),
+            wake: Condvar::new(),
+            writing: Mutex::new(()),
+        }
+    }
+
     /// Sleeps until a pending write is due, writes it, and repeats until the
     /// store stops.
     fn serve(&self) {
@@ -362,10 +371,10 @@ impl Sidecar {
             if owed.stopped {
                 return;
             }
-            let Some(table) = owed.table.clone() else {
+            if owed.table.is_none() {
                 owed = self.wake.wait(owed).unwrap_or_else(PoisonError::into_inner);
                 continue;
-            };
+            }
             let due = owed.due.unwrap_or_else(Instant::now);
             let now = Instant::now();
             if now < due {
@@ -376,10 +385,8 @@ impl Sidecar {
                     .0;
                 continue;
             }
-            owed.table = None;
-            owed.due = None;
             drop(owed);
-            self.persist(&table);
+            self.persist();
             owed = self.lock();
         }
     }
@@ -400,6 +407,7 @@ impl Sidecar {
     }
 
     fn flush(&self) -> Result<(), RecordError> {
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let table = {
             let mut owed = self.lock();
             owed.due = None;
@@ -424,8 +432,8 @@ impl Sidecar {
         self.wake.notify_all();
     }
 
-    fn persist(&self, table: &Records) {
-        if let Err(source) = self.write(table) {
+    fn persist(&self) {
+        if let Err(source) = self.flush() {
             tracing::warn!(
                 sidecar = %self.path.display(),
                 %source,
@@ -499,6 +507,16 @@ mod tests {
 
     fn records_birth(path: &Path) -> bool {
         identity(path).birth.is_some()
+    }
+
+    fn one_record(file: &Path, mode: u32) -> Arc<Records> {
+        Arc::new(Records::of(BTreeMap::from([(
+            identity(file),
+            Record {
+                bits: PrivilegedBits::of(mode),
+                locator: locator(file),
+            },
+        )])))
     }
 
     #[test]
@@ -607,6 +625,80 @@ mod tests {
 
         let other = RecordStore::open(&name("other"), &home).expect("a fresh store");
         assert!(other.records().is_empty());
+    }
+
+    #[test]
+    fn a_flush_behind_a_write_in_flight_ends_with_the_later_table() {
+        let scratch = Scratch::new("records-order");
+        let file = scratch.file("tool", b"x");
+        let home = RecordHome::for_state_file(&scratch.join("state.toml"));
+        let sidecar = Sidecar::new(&name("project"), &home);
+
+        sidecar.owe(one_record(&file, 0o4755));
+        let writing = sidecar.writing.lock().expect("not poisoned");
+        let earlier = sidecar.lock().table.take().expect("a table is owed");
+        sidecar.owe(one_record(&file, 0o2755));
+        std::thread::scope(|scope| {
+            let flush = scope.spawn(|| sidecar.flush());
+            sidecar.write(&earlier).expect("the sidecar writes");
+            drop(writing);
+            flush
+                .join()
+                .expect("the flush does not panic")
+                .expect("the sidecar writes");
+        });
+
+        let text = std::fs::read_to_string(&sidecar.path).expect("readable");
+        assert!(!text.contains("setuid = true"), "{text}");
+        assert!(text.contains("setgid = true"), "{text}");
+    }
+
+    #[test]
+    fn a_flush_with_nothing_owed_returns_after_the_write_in_flight() {
+        let scratch = Scratch::new("records-settle");
+        let file = scratch.file("tool", b"x");
+        let home = RecordHome::for_state_file(&scratch.join("state.toml"));
+        let sidecar = Sidecar::new(&name("project"), &home);
+
+        sidecar.owe(one_record(&file, 0o4755));
+        let writing = sidecar.writing.lock().expect("not poisoned");
+        let in_flight = sidecar.lock().table.take().expect("a table is owed");
+        std::thread::scope(|scope| {
+            let flush = scope.spawn(|| {
+                sidecar.flush().expect("the sidecar writes");
+                std::fs::read_to_string(&sidecar.path).expect("readable")
+            });
+            sidecar.write(&in_flight).expect("the sidecar writes");
+            drop(writing);
+            let text = flush.join().expect("the flush does not panic");
+            assert!(text.contains("setuid = true"), "{text}");
+        });
+    }
+
+    #[test]
+    fn the_flusher_writes_a_due_table_and_ends_once_stopped() {
+        let scratch = Scratch::new("records-flusher");
+        let file = scratch.file("tool", b"x");
+        let home = RecordHome::for_state_file(&scratch.join("state.toml"));
+        let sidecar = Sidecar::new(&name("project"), &home);
+
+        sidecar.owe(one_record(&file, 0o4755));
+        sidecar.lock().due = Some(Instant::now());
+        std::thread::scope(|scope| {
+            let flusher = scope.spawn(|| sidecar.serve());
+            while sidecar.lock().table.is_some() {
+                assert!(
+                    !flusher.is_finished(),
+                    "the flusher ended with a table owed"
+                );
+                std::thread::yield_now();
+            }
+            drop(sidecar.writing.lock().expect("not poisoned"));
+            let text = std::fs::read_to_string(&sidecar.path).expect("readable");
+            assert!(text.contains("setuid = true"), "{text}");
+            sidecar.stop();
+            flusher.join().expect("the flusher does not panic");
+        });
     }
 
     #[test]
