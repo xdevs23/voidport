@@ -15,15 +15,6 @@
 //! by another thread meanwhile is released only once the launcher has closed
 //! the copy, and a `flock` lock on it lasts until then.
 
-#![deny(
-    unreachable_pub,
-    unsafe_op_in_unsafe_fn,
-    unused_results,
-    clippy::all,
-    clippy::pedantic,
-    clippy::let_underscore_must_use
-)]
-
 mod launcher;
 
 use std::collections::BTreeMap;

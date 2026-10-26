@@ -28,10 +28,6 @@ pub struct Namespace {
 
 impl Namespace {
     #[must_use]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "a namespace is the whole of one entry of the state document, frozen; grouping its parts into a struct would only move the same list one layer out"
-    )]
     pub fn new(
         name: NamespaceName,
         modes: PolicyModes,
