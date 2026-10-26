@@ -103,7 +103,7 @@ fn assert_nothing_applied_to_an_entry_swapped_in(
     );
     let fixture = Fixture::start(fixture);
     let mut client = fixture.server.mount("plain", "/tree");
-    let client = client.as_user(CALLER, CALLER);
+    client.as_user(CALLER, CALLER);
 
     for round in 0..32 {
         let name = format!("made-{round}");
@@ -113,7 +113,7 @@ fn assert_nothing_applied_to_an_entry_swapped_in(
         std::os::unix::fs::lchown(&other, Some(OTHER), Some(OTHER)).expect("root may chown");
         let given = fs::symlink_metadata(&other).expect("the other entry exists");
 
-        while_swapped(&created, &other, || make(client, &name))
+        while_swapped(&created, &other, || make(&mut client, &name))
             .map(drop)
             .expect("the make succeeds");
 

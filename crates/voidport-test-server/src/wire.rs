@@ -441,10 +441,9 @@ impl WireClient {
             .expect("the server replies meanwhile");
     }
 
-    pub fn as_user(&mut self, uid: u32, gid: u32) -> &mut Self {
+    pub fn as_user(&mut self, uid: u32, gid: u32) {
         self.uid = uid;
         self.gid = gid;
-        self
     }
 
     /// # Errors

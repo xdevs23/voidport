@@ -455,7 +455,7 @@ fn a_read_only_node_cannot_be_given_a_writable_name_by_a_hard_link() {
 fn a_create_lands_with_reverse_mapped_ownership_and_presents_forward() {
     let fixture = Fixture::start("ownership");
     let mut client = fixture.server.mount("project", "/project");
-    let client = client.as_user(0, 0);
+    client.as_user(0, 0);
 
     let (entry, handle) = client
         .create(ROOT, "new", OFlags::RDWR, 0o600)
@@ -492,8 +492,8 @@ fn every_created_kind_carries_the_ownership_contract_into_the_host() {
     let privileged = rustix::process::getuid().is_root();
 
     let mut plain = fixture.server.mount("plain", "/tree");
-    let plain = plain.as_user(4242, 4242);
-    for (kind, name, entry) in made_by(plain, ROOT, "plain") {
+    plain.as_user(4242, 4242);
+    for (kind, name, entry) in made_by(&mut plain, ROOT, "plain") {
         let host = fs::symlink_metadata(fixture.tree(&name)).expect("the host entry exists");
         let expected = if privileged { (4242, 4242) } else { server };
         assert_eq!(
@@ -509,9 +509,9 @@ fn every_created_kind_carries_the_ownership_contract_into_the_host() {
     }
 
     let mut project = fixture.server.mount("project", "/project");
-    let project = project.as_user(4242, 4242);
+    project.as_user(4242, 4242);
     let foo = project.lookup(ROOT, "foo").expect("resolves");
-    for (kind, name, entry) in made_by(project, foo.node_id, "mapped") {
+    for (kind, name, entry) in made_by(&mut project, foo.node_id, "mapped") {
         let host = fs::symlink_metadata(fixture.join(&format!("project/foo/{name}")))
             .expect("the host entry exists");
         assert_eq!(
@@ -557,7 +557,7 @@ fn a_created_symlink_carries_the_ownership_contract_too() {
 
     let fixture = Fixture::start("symlink-ownership");
     let mut client = fixture.server.mount("plain", "/tree");
-    let client = client.as_user(GUEST.0, GUEST.1);
+    client.as_user(GUEST.0, GUEST.1);
 
     let link = client
         .symlink(ROOT, "link", "data.bin")
