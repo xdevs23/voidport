@@ -16,7 +16,7 @@ use crate::model::logs::RING;
 /// A server that logs faster than this per tick is read at this rate and
 /// catches up over the following ticks, because the ring evicts the surplus
 /// anyway.
-pub const CHUNK: u64 = 64 * 1024;
+pub const CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LogRead {
@@ -103,7 +103,7 @@ const HEAD: usize = 64;
 impl Following {
     fn open(path: &Path, metadata: &Metadata) -> std::io::Result<Self> {
         let file = File::open(path)?;
-        let offset = metadata.len().saturating_sub(CHUNK);
+        let offset = metadata.len().saturating_sub(CHUNK as u64);
         let head = head(&file)?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -130,7 +130,7 @@ impl Following {
     }
 
     fn read(&mut self) -> std::io::Result<Vec<String>> {
-        let mut buffer = vec![0_u8; usize::try_from(CHUNK).unwrap_or(usize::MAX)];
+        let mut buffer = vec![0_u8; CHUNK];
         let taken = self.file.read_at(&mut buffer, self.offset)?;
         self.offset += taken as u64;
         self.partial.extend_from_slice(&buffer[..taken]);
@@ -267,10 +267,7 @@ mod tests {
         let mut tail = Tail::new();
         let read = tail.read(&path);
         let bytes: usize = read.lines.iter().map(|line| line.len() + 1).sum();
-        assert!(
-            u64::try_from(bytes).expect("small") <= CHUNK,
-            "the whole file was loaded: {bytes} bytes"
-        );
+        assert!(bytes <= CHUNK, "the whole file was loaded: {bytes} bytes");
         assert_eq!(
             read.lines.last().map(String::as_str),
             Some("the newest line")
