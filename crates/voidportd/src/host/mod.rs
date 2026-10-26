@@ -10,7 +10,7 @@
 
 pub mod attr;
 pub mod closes;
-mod constant;
+pub(crate) mod constant;
 pub mod direct;
 pub mod grafts;
 pub mod lease;

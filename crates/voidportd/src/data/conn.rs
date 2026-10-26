@@ -1701,7 +1701,9 @@ fn written_reply(request_id: u64, outcome: Result<u64, Errno>) -> Result<Vec<u8>
             request_id,
             Opcode::Write,
             Ok(WriteResponse {
-                written: U32::new(u32::try_from(written).unwrap_or(u32::MAX)),
+                written: U32::new(
+                    u32::try_from(written).map_err(|_| FramingError::LengthOverflow)?,
+                ),
             }),
         ),
         Err(errno) => ops::error_reply(request_id, Opcode::Write, errno),

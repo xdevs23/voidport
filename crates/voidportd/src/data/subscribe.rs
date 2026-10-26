@@ -91,7 +91,7 @@ impl NotificationQueue {
             covers: notice.covers.to_wire(),
             reserved: U32::ZERO,
         };
-        let frame = encode(&recall, &[]);
+        let frame = encode(Ok(recall), &[]);
         self.locked().recalls.push_back(frame);
         self.ready.notify_one();
     }
@@ -383,69 +383,70 @@ fn wire_kind(kind: ShareKind) -> u16 {
 
 fn begin_frame(entries: usize) -> Vec<u8> {
     encode(
-        &ShareSnapshotBegin {
-            entries: U32::new(u32::try_from(entries).unwrap_or(u32::MAX)),
+        wire_len(entries).map(|entries| ShareSnapshotBegin {
+            entries,
             reserved: U32::ZERO,
-        },
+        }),
         &[],
     )
 }
 
 fn end_frame() -> Vec<u8> {
     encode(
-        &ShareSnapshotEnd {
+        Ok(ShareSnapshotEnd {
             reserved: U32::ZERO,
-        },
+        }),
         &[],
     )
 }
 
 fn added_frame(path: &str, entry: ShareEntry) -> Vec<u8> {
     encode(
-        &ShareAdded {
+        wire_len(path.len()).map(|path_len| ShareAdded {
             mode: U16::new(wire_mode(entry.mode)),
             kind: U16::new(wire_kind(entry.kind)),
-            path_len: U32::new(u32::try_from(path.len()).unwrap_or(u32::MAX)),
-        },
+            path_len,
+        }),
         path.as_bytes(),
     )
 }
 
 fn changed_frame(path: &str, entry: ShareEntry) -> Vec<u8> {
     encode(
-        &ShareChanged {
+        wire_len(path.len()).map(|path_len| ShareChanged {
             mode: U16::new(wire_mode(entry.mode)),
             kind: U16::new(wire_kind(entry.kind)),
-            path_len: U32::new(u32::try_from(path.len()).unwrap_or(u32::MAX)),
-        },
+            path_len,
+        }),
         path.as_bytes(),
     )
 }
 
 fn removed_frame(path: &str) -> Vec<u8> {
     encode(
-        &ShareRemoved {
-            path_len: U32::new(u32::try_from(path.len()).unwrap_or(u32::MAX)),
-        },
+        wire_len(path.len()).map(|path_len| ShareRemoved { path_len }),
         path.as_bytes(),
     )
 }
 
 fn ended_frame(reason: u32) -> Vec<u8> {
     encode(
-        &ShareEnded {
+        Ok(ShareEnded {
             reason: U32::new(reason),
-        },
+        }),
         &[],
     )
 }
 
 /// An entry that cannot be encoded is dropped with a log, not allowed to poison
 /// a connection: a subscriber must never cost its session the mount.
-fn encode<M: voidport_proto::message::NotificationBody>(body: &M, payload: &[u8]) -> Vec<u8> {
+fn encode<M: voidport_proto::message::NotificationBody>(
+    body: Result<M, FramingError>,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut buffer = vec![0u8; FrameWriter::notification_len::<M>(payload.len())];
-    let mut build = || -> Result<Vec<u8>, FramingError> {
-        let mut writer = FrameWriter::notification(&mut buffer, &LIMITS, body)?;
+    let build = || -> Result<Vec<u8>, FramingError> {
+        let mut writer = FrameWriter::notification(&mut buffer, &LIMITS, &body?)?;
         writer.payload(payload)?;
         Ok(writer.finish()?.to_vec())
     };

@@ -20,6 +20,7 @@ use vm_memory::{
 };
 
 use super::ring::Started;
+use crate::host::constant::usize_of;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Area {
@@ -183,7 +184,7 @@ impl Chain {
             .iter()
             .map(|area| self.memory.get_slices(area.start, area.len).count())
             .sum();
-        slices <= vector_max()
+        slices <= VECTOR_MAX
     }
 
     pub(crate) fn keep(&self) {
@@ -238,7 +239,7 @@ impl Chain {
         };
         for area in &areas.0 {
             for slice in self.memory.get_slices(area.start, area.len) {
-                if vector.iovecs.len() == vector_max() {
+                if vector.iovecs.len() == VECTOR_MAX {
                     return Ok(vector);
                 }
                 let (pointer, iovec) = map(&slice.map_err(|_| Unreached::Outside)?);
@@ -354,7 +355,14 @@ impl Chain {
 impl Drop for Chain {
     fn drop(&mut self) {
         let written = if self.kept.load(Ordering::Acquire) {
-            u32::try_from(self.written.load(Ordering::Acquire)).unwrap_or(u32::MAX)
+            let written = self.written.load(Ordering::Acquire);
+            u32::try_from(written).unwrap_or_else(|_| {
+                tracing::error!(
+                    written,
+                    "a chain reports more bytes than its used length carries"
+                );
+                u32::MAX
+            })
         } else {
             0
         };
@@ -370,9 +378,7 @@ fn last_errno() -> Errno {
     )
 }
 
-fn vector_max() -> usize {
-    usize::try_from(libc::UIO_MAXIOV).unwrap_or(usize::MAX)
-}
+const VECTOR_MAX: usize = usize_of(libc::UIO_MAXIOV);
 
 #[cfg(test)]
 mod tests {

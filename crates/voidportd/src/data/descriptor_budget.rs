@@ -353,11 +353,11 @@ impl Drop for LeaseSlot {
 pub const DESCRIPTOR_RESERVE: u64 = 1024;
 
 /// A machine with a small descriptor limit still gets a usable cache.
-const DERIVED_FLOOR: u64 = 4096;
+const DERIVED_FLOOR: usize = 4096;
 
 /// The startup raise can reach `fs.nr_open`, and half of that would be
 /// unswappable slab.
-const DERIVED_CEILING: u64 = 262_144;
+const DERIVED_CEILING: usize = 262_144;
 
 /// A value, not a `getrlimit` call: startup raises the limit towards the OS
 /// maximum and reports what it reached, and the derived budget is a fraction of
@@ -394,10 +394,12 @@ impl DescriptorBudget {
         if let Some(budget) = configured {
             return Self::new(budget);
         }
-        let derived = (limit.soft() / 2)
-            .saturating_sub(DESCRIPTOR_RESERVE)
-            .clamp(DERIVED_FLOOR, DERIVED_CEILING);
-        Self::new(usize::try_from(derived).unwrap_or(usize::MAX))
+        let half = (limit.soft() / 2).saturating_sub(DESCRIPTOR_RESERVE);
+        // A number past the range of a usize is past the ceiling as well.
+        let derived = usize::try_from(half).map_or(DERIVED_CEILING, |half| {
+            half.clamp(DERIVED_FLOOR, DERIVED_CEILING)
+        });
+        Self::new(derived)
     }
 
     #[must_use]
@@ -897,8 +899,12 @@ mod tests {
         };
         assert_eq!(budget(Some(200), 1_048_576), 200, "taken as written");
         assert_eq!(budget(None, 65_536), 65_536 / 2 - DESCRIPTOR_RESERVE);
-        assert_eq!(budget(None, 1024), DERIVED_FLOOR, "the floor");
-        assert_eq!(budget(None, u64::MAX), DERIVED_CEILING, "the ceiling");
+        assert_eq!(budget(None, 1024), DERIVED_FLOOR as u64, "the floor");
+        assert_eq!(
+            budget(None, u64::MAX),
+            DERIVED_CEILING as u64,
+            "the ceiling"
+        );
     }
 
     /// A filesystem that records no birth time falls back to the triple.

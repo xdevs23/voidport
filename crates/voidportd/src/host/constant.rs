@@ -17,6 +17,11 @@ pub(crate) const fn c_short_of(raw: libc::c_int) -> libc::c_short {
     narrow
 }
 
+pub(crate) const fn usize_of(raw: libc::c_int) -> usize {
+    assert!(raw >= 0, "the constant is not negative");
+    raw.cast_unsigned() as usize
+}
+
 pub(crate) const fn u16_of(raw: u32) -> u16 {
     let bytes = raw.to_le_bytes();
     let narrow = u16::from_le_bytes([bytes[0], bytes[1]]);
@@ -37,6 +42,13 @@ mod tests {
             libc::c_short::MAX
         );
         assert_eq!(u16_of(u32::from(u16::MAX)), u16::MAX);
+        assert_eq!(usize_of(libc::c_int::MAX), 0x7fff_ffff);
+    }
+
+    #[test]
+    #[should_panic(expected = "the constant is not negative")]
+    fn a_negative_constant_is_refused_as_a_size() {
+        let _narrowed = usize_of(-1);
     }
 
     #[test]
