@@ -229,6 +229,8 @@ pub enum GuardianError {
     CachedTwice(u64),
     #[error("the mount told its guardian to forget node {0}, which it had not told of")]
     ForgotUntold(u64),
+    #[error("the mount sent {sent} of the {total} bytes of what it hands its guardian")]
+    ShortHandOver { sent: usize, total: usize },
     #[error("the standard input of the guardian could not be taken")]
     Stdin(#[source] io::Error),
     #[error("the watch of the dispatch threads panicked")]
@@ -323,7 +325,7 @@ impl HandOver {
             vec![MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(descriptors.len()))];
         let mut control = SendAncillaryBuffer::new(&mut space);
         let fits = control.push(SendAncillaryMessage::ScmRights(&descriptors));
-        debug_assert!(fits, "the space has room for every descriptor");
+        assert!(fits, "the space has room for every descriptor");
         let (mountpoint, helper) = match &self.auto_unmount {
             Some(auto_unmount) => (
                 auto_unmount.mountpoint.as_os_str().as_bytes(),
@@ -340,18 +342,18 @@ impl HandOver {
         };
         // The message has a header, so it is never empty, which a receive could
         // not tell from the end of the socket. A SEQPACKET socket sends it whole
-        // or not at all.
-        let _whole = sendmsg(
-            socket,
-            &[
-                IoSlice::new(data.as_bytes()),
-                IoSlice::new(mountpoint),
-                IoSlice::new(helper),
-            ],
-            &mut control,
-            SendFlags::NOSIGNAL,
-        )
-        .map_err(GuardianError::Socket)?;
+        // or not at all, so a short count is an error.
+        let parts = [
+            IoSlice::new(data.as_bytes()),
+            IoSlice::new(mountpoint),
+            IoSlice::new(helper),
+        ];
+        let sent = sendmsg(socket, &parts, &mut control, SendFlags::NOSIGNAL)
+            .map_err(GuardianError::Socket)?;
+        let total = parts.iter().map(|part| part.len()).sum();
+        if sent != total {
+            return Err(GuardianError::ShortHandOver { sent, total });
+        }
         Ok(())
     }
 
@@ -775,8 +777,16 @@ impl Writer {
                     .map_err(io::Error::from)
                 });
                 match sent {
-                    // A SEQPACKET socket sends a message whole or not at all.
-                    Ok(Ok(_)) => break,
+                    Ok(Ok(sent)) if sent == wire.as_bytes().len() => break,
+                    Ok(Ok(sent)) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            format!(
+                                "{sent} of the {} bytes of a message were sent",
+                                wire.as_bytes().len()
+                            ),
+                        ));
+                    }
                     Ok(Err(error)) => return Err(error),
                     Err(_would_block) => {}
                 }
