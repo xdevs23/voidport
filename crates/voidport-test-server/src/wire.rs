@@ -425,7 +425,20 @@ impl WireClient {
     /// before it reads the next request, so any reply to the getattr sent after it
     /// shows that the forget was applied, an error reply included.
     pub fn fence(&mut self) {
-        let _reply = self.getattr(ROOT);
+        let _any_reply_fences = self.getattr(ROOT);
+    }
+
+    /// For a test that shows the connection is served while earlier requests
+    /// of it wait.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless the server answers a getattr of `node` with its
+    /// attributes.
+    pub fn assert_getattr_answered(&mut self, node: u64) {
+        self.getattr(node)
+            .map(drop)
+            .expect("the server replies meanwhile");
     }
 
     pub fn as_user(&mut self, uid: u32, gid: u32) -> &mut Self {
