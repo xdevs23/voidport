@@ -23,7 +23,8 @@ use crate::state::PersistError;
 use crate::state::persist::{STATE_FILE_MODE, write_and_rename};
 
 /// A crash loses at most this much recorded truth, and a burst of chmods or the
-/// repeated strip marks of a chunked write coalesce into one rename-over.
+/// repeated strip marks of a chunked write coalesce into one rename-over. A
+/// table whose write failed is written by the next mark or the final flush.
 pub const SIDECAR_CADENCE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -220,7 +221,7 @@ impl RecordStore {
     /// # Errors
     ///
     /// Returns why the sidecar could not be written; the store still serves its
-    /// records either way.
+    /// records either way, and the next mark or flush writes the table again.
     pub fn flush(&self) -> Result<(), RecordError> {
         self.sidecar.flush()
     }
@@ -321,17 +322,64 @@ struct Sidecar {
     temporaries: Temporaries,
     owed: Mutex<Owed>,
     wake: Condvar,
-    /// Locked before `owed`, from taking the owed table until its rename, so
-    /// tables are renamed into place in the order they were taken and a flush
-    /// waits for a write already in flight.
+    /// Locked before `owed`, from beginning to write the owed table until its
+    /// rename, so tables are renamed into place in the order they were begun
+    /// and a flush waits for a write already in flight.
     writing: Mutex<()>,
 }
 
 #[derive(Debug, Default)]
 struct Owed {
-    table: Option<Arc<Records>>,
-    due: Option<Instant>,
+    pending: Pending,
     stopped: bool,
+}
+
+#[derive(Debug, Default)]
+enum Pending {
+    #[default]
+    Nothing,
+    /// The flusher writes the table once `at` passes.
+    Due { table: Arc<Records>, at: Instant },
+    /// A flush is writing the table, or its write failed. The next mark or
+    /// flush writes it.
+    Unscheduled(Arc<Records>),
+}
+
+impl Owed {
+    /// The window is not extended by later marks, so it bounds how long
+    /// recorded truth can be newer than the file while writes succeed.
+    fn owe(&mut self, table: Arc<Records>) {
+        let at = match self.pending {
+            Pending::Due { at, .. } => at,
+            Pending::Nothing | Pending::Unscheduled(_) => Instant::now() + SIDECAR_CADENCE,
+        };
+        self.pending = Pending::Due { table, at };
+    }
+
+    fn due(&self) -> Option<Instant> {
+        match self.pending {
+            Pending::Due { at, .. } => Some(at),
+            Pending::Nothing | Pending::Unscheduled(_) => None,
+        }
+    }
+
+    fn begin_write(&mut self) -> Option<Arc<Records>> {
+        let table = match &self.pending {
+            Pending::Nothing => return None,
+            Pending::Due { table, .. } | Pending::Unscheduled(table) => Arc::clone(table),
+        };
+        self.pending = Pending::Unscheduled(Arc::clone(&table));
+        Some(table)
+    }
+
+    /// A table owed or discarded while it was written is left as it is.
+    fn written(&mut self, table: &Arc<Records>) {
+        if let Pending::Unscheduled(owed) = &self.pending
+            && Arc::ptr_eq(owed, table)
+        {
+            self.pending = Pending::Nothing;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -364,18 +412,18 @@ impl Sidecar {
     }
 
     /// Sleeps until a pending write is due, writes it, and repeats until the
-    /// store stops.
+    /// store stops. A table whose write failed has no due time, so the flusher
+    /// waits for the next mark instead of retrying the write at once.
     fn serve(&self) {
         let mut owed = self.lock();
         loop {
             if owed.stopped {
                 return;
             }
-            if owed.table.is_none() {
+            let Some(due) = owed.due() else {
                 owed = self.wake.wait(owed).unwrap_or_else(PoisonError::into_inner);
                 continue;
-            }
-            let due = owed.due.unwrap_or_else(Instant::now);
+            };
             let now = Instant::now();
             if now < due {
                 owed = self
@@ -391,9 +439,6 @@ impl Sidecar {
         }
     }
 
-    /// The window is not extended by later marks, so it bounds how long recorded
-    /// truth can be newer than the file.
-    ///
     /// Called under the write lock of the published table, so the owed table is
     /// never older than the published one.
     fn owe(&self, table: Arc<Records>) {
@@ -401,31 +446,23 @@ impl Sidecar {
         if owed.stopped {
             return;
         }
-        if owed.table.is_none() {
-            owed.due = Some(Instant::now() + SIDECAR_CADENCE);
-        }
-        owed.table = Some(table);
+        owed.owe(table);
         drop(owed);
         self.wake.notify_all();
     }
 
     fn flush(&self) -> Result<(), RecordError> {
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
-        let table = {
-            let mut owed = self.lock();
-            owed.due = None;
-            owed.table.take()
+        let Some(table) = self.lock().begin_write() else {
+            return Ok(());
         };
-        match table {
-            Some(table) => self.write(&table),
-            None => Ok(()),
-        }
+        self.write(&table)?;
+        self.lock().written(&table);
+        Ok(())
     }
 
     fn discard(&self) {
-        let mut owed = self.lock();
-        owed.table = None;
-        owed.due = None;
+        self.lock().pending = Pending::Nothing;
     }
 
     fn stop(&self) {
@@ -520,6 +557,27 @@ mod tests {
                 locator: locator(file),
             },
         )])))
+    }
+
+    fn owe_now(sidecar: &Sidecar, table: Arc<Records>) {
+        sidecar.lock().pending = Pending::Due {
+            table,
+            at: Instant::now(),
+        };
+        sidecar.wake.notify_all();
+    }
+
+    /// Stops the flusher also when an assertion fails, so the scope can end.
+    struct Stopping<'sidecar>(&'sidecar Sidecar);
+
+    impl Drop for Stopping<'_> {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+
+    fn attempts(sidecar: &Sidecar) -> u64 {
+        sidecar.temporaries.sequence.load(Ordering::Relaxed)
     }
 
     #[test]
@@ -639,11 +697,12 @@ mod tests {
 
         sidecar.owe(one_record(&file, 0o4755));
         let writing = sidecar.writing.lock().expect("not poisoned");
-        let earlier = sidecar.lock().table.take().expect("a table is owed");
+        let earlier = sidecar.lock().begin_write().expect("a table is owed");
         sidecar.owe(one_record(&file, 0o2755));
         std::thread::scope(|scope| {
             let flush = scope.spawn(|| sidecar.flush());
             sidecar.write(&earlier).expect("the sidecar writes");
+            sidecar.lock().written(&earlier);
             drop(writing);
             flush
                 .join()
@@ -665,17 +724,88 @@ mod tests {
 
         sidecar.owe(one_record(&file, 0o4755));
         let writing = sidecar.writing.lock().expect("not poisoned");
-        let in_flight = sidecar.lock().table.take().expect("a table is owed");
+        let in_flight = sidecar.lock().begin_write().expect("a table is owed");
         std::thread::scope(|scope| {
             let flush = scope.spawn(|| {
                 sidecar.flush().expect("the sidecar writes");
                 std::fs::read_to_string(&sidecar.path).expect("readable")
             });
             sidecar.write(&in_flight).expect("the sidecar writes");
+            sidecar.lock().written(&in_flight);
             drop(writing);
             let text = flush.join().expect("the flush does not panic");
             assert!(text.contains("setuid = true"), "{text}");
         });
+    }
+
+    #[test]
+    fn a_table_that_could_not_be_written_is_written_by_the_next_flush() {
+        let scratch = TempDir::new("records-unwritten");
+        let file = scratch.write("tool", b"x");
+        let directory = scratch.join("state");
+        let home = RecordHome::for_state_file(&directory.join("state.toml"));
+        let sidecar = Sidecar::new(&name("project"), &home);
+
+        sidecar.owe(one_record(&file, 0o4755));
+        drop(
+            sidecar
+                .flush()
+                .expect_err("the directory for the sidecar does not exist"),
+        );
+        std::fs::create_dir(&directory).expect("a creatable directory");
+        sidecar.flush().expect("the sidecar writes");
+
+        let text = std::fs::read_to_string(&sidecar.path).expect("readable");
+        assert!(text.contains("setuid = true"), "{text}");
+    }
+
+    #[test]
+    fn a_mark_after_a_failed_write_opens_a_window_for_the_newer_table() {
+        let scratch = TempDir::new("records-remark");
+        let file = scratch.write("tool", b"x");
+        let directory = scratch.join("state");
+        let home = RecordHome::for_state_file(&directory.join("state.toml"));
+        let sidecar = Sidecar::new(&name("project"), &home);
+
+        sidecar.owe(one_record(&file, 0o4755));
+        drop(
+            sidecar
+                .flush()
+                .expect_err("the directory for the sidecar does not exist"),
+        );
+        assert_eq!(sidecar.lock().due(), None, "a failed write opens no window");
+        sidecar.owe(one_record(&file, 0o2755));
+        assert!(sidecar.lock().due().is_some(), "the mark opens a window");
+        std::fs::create_dir(&directory).expect("a creatable directory");
+        sidecar.flush().expect("the sidecar writes");
+
+        let text = std::fs::read_to_string(&sidecar.path).expect("readable");
+        assert!(!text.contains("setuid = true"), "{text}");
+        assert!(text.contains("setgid = true"), "{text}");
+    }
+
+    #[test]
+    fn a_table_discarded_while_its_write_fails_is_not_written_afterwards() {
+        let scratch = TempDir::new("records-discard");
+        let file = scratch.write("tool", b"x");
+        let directory = scratch.join("state");
+        let home = RecordHome::for_state_file(&directory.join("state.toml"));
+        let sidecar = Sidecar::new(&name("project"), &home);
+
+        sidecar.owe(one_record(&file, 0o4755));
+        let writing = sidecar.writing.lock().expect("not poisoned");
+        let in_flight = sidecar.lock().begin_write().expect("a table is owed");
+        sidecar.discard();
+        drop(
+            sidecar
+                .write(&in_flight)
+                .expect_err("the directory for the sidecar does not exist"),
+        );
+        drop(writing);
+        std::fs::create_dir(&directory).expect("a creatable directory");
+        sidecar.flush().expect("nothing is owed");
+
+        assert!(!sidecar.path.exists(), "{}", sidecar.path.display());
     }
 
     #[test]
@@ -685,21 +815,54 @@ mod tests {
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         let sidecar = Sidecar::new(&name("project"), &home);
 
-        sidecar.owe(one_record(&file, 0o4755));
-        sidecar.lock().due = Some(Instant::now());
+        owe_now(&sidecar, one_record(&file, 0o4755));
         std::thread::scope(|scope| {
             let flusher = scope.spawn(|| sidecar.serve());
-            while sidecar.lock().table.is_some() {
-                assert!(
-                    !flusher.is_finished(),
-                    "the flusher ended with a table owed"
-                );
+            let stopping = Stopping(&sidecar);
+            while sidecar.lock().due().is_some() {
+                assert!(!flusher.is_finished(), "the flusher ended with a table due");
                 std::thread::yield_now();
             }
             drop(sidecar.writing.lock().expect("not poisoned"));
             let text = std::fs::read_to_string(&sidecar.path).expect("readable");
             assert!(text.contains("setuid = true"), "{text}");
-            sidecar.stop();
+            drop(stopping);
+            flusher.join().expect("the flusher does not panic");
+        });
+    }
+
+    #[test]
+    fn the_flusher_retries_a_failed_write_only_after_the_next_mark() {
+        let scratch = TempDir::new("records-flusher-retry");
+        let file = scratch.write("tool", b"x");
+        let directory = scratch.join("state");
+        let home = RecordHome::for_state_file(&directory.join("state.toml"));
+        let sidecar = Sidecar::new(&name("project"), &home);
+
+        owe_now(&sidecar, one_record(&file, 0o4755));
+        std::thread::scope(|scope| {
+            let flusher = scope.spawn(|| sidecar.serve());
+            let stopping = Stopping(&sidecar);
+            while attempts(&sidecar) == 0 {
+                std::thread::yield_now();
+            }
+            drop(sidecar.writing.lock().expect("not poisoned"));
+            assert_eq!(
+                attempts(&sidecar),
+                1,
+                "the failed write is not retried at once"
+            );
+            std::fs::create_dir(&directory).expect("a creatable directory");
+            owe_now(&sidecar, one_record(&file, 0o2755));
+            while !sidecar.path.exists() {
+                assert!(!flusher.is_finished(), "the flusher ended with a table due");
+                std::thread::yield_now();
+            }
+            drop(sidecar.writing.lock().expect("not poisoned"));
+            let text = std::fs::read_to_string(&sidecar.path).expect("readable");
+            assert!(text.contains("setgid = true"), "{text}");
+            assert_eq!(attempts(&sidecar), 2, "the mark writes the table once");
+            drop(stopping);
             flusher.join().expect("the flusher does not panic");
         });
     }
