@@ -294,7 +294,7 @@ pub fn listing(
     let listing = session.handles().listing(handle)?;
     let namespace = session.namespace();
     let privileged = session.privileged(&namespace);
-    let parent = session.parent_dir(&namespace, &node)?;
+    let parent = ParentDir::of(&namespace, &node)?;
     Ok(Listing {
         entries: listing,
         namespace,
@@ -307,12 +307,12 @@ pub fn listing(
 impl Listing {
     #[must_use]
     pub fn remaining(&self) -> usize {
-        self.entries.from_cookie(self.cookie).len()
+        self.entries.starting_at(self.cookie).len()
     }
 
     #[must_use]
     pub fn reply_bound(&self, size: u32) -> usize {
-        let entries = self.entries.from_cookie(self.cookie);
+        let entries = self.entries.starting_at(self.cookie);
         listing_reply_bound_for(
             entries.iter().map(|entry| entry.name.as_bytes().len()),
             size,
@@ -334,7 +334,7 @@ impl Listing {
         piece: &mut [u8],
         room: usize,
     ) -> Result<Admit, Errno> {
-        let Some(entry) = self.entries.from_cookie(self.cookie).get(index) else {
+        let Some(entry) = self.entries.starting_at(self.cookie).get(index) else {
             return Ok(Admit::Gone);
         };
         let name = entry.name.as_bytes();

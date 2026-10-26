@@ -211,5 +211,3 @@ impl Session {
         })
     }
 }
-
-pub const ROOT: u64 = ROOT_NODE_ID;

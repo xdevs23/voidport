@@ -1,36 +1,30 @@
-pub mod cache;
-pub mod conn;
-pub mod delegation;
+pub(crate) mod cache;
+pub(crate) mod conn;
+pub(crate) mod delegation;
 pub mod descriptor_budget;
-pub mod handle;
-pub mod ids;
-pub mod ino;
-pub mod leases;
-pub mod listener;
-pub mod locks;
-pub mod node;
-pub mod ops;
-pub mod pool;
-pub mod recall;
+pub(crate) mod handle;
+pub(crate) mod ids;
+pub(crate) mod ino;
+pub(crate) mod leases;
+pub(crate) mod listener;
+pub(crate) mod locks;
+pub(crate) mod node;
+pub(crate) mod ops;
+pub(crate) mod pool;
+pub(crate) mod recall;
 #[cfg(test)]
 pub(crate) mod rig;
-pub mod server;
-pub mod session;
-pub mod sessions;
+pub(crate) mod server;
+pub(crate) mod session;
+pub(crate) mod sessions;
 pub mod subscribe;
-pub mod token;
+pub(crate) mod token;
 mod virtio;
-pub mod vsock;
-pub mod wire;
+pub(crate) mod vsock;
+pub(crate) mod wire;
 
-pub use descriptor_budget::{DescriptorBudget, NodePin};
-pub use listener::{
-    BoundListener, DataListeners, Endpoint, ListenerError, SocketTransport, Transport,
-};
-pub use server::{DataPlane, Identity};
-pub use session::{Peer, Session};
-pub use sessions::Sessions;
-pub use subscribe::{NotificationQueue, Subscribers};
+pub(crate) use descriptor_budget::DescriptorBudget;
+pub use listener::{Endpoint, SocketTransport, Transport};
 
 /// Whether `future` still waits after it was polled once.
 #[cfg(test)]

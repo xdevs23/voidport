@@ -218,19 +218,6 @@ pub async fn write_all_vectored<W: AsyncWrite + Unpin + Send>(
     Ok(())
 }
 
-#[derive(Debug)]
-pub struct Plain<W>(pub W);
-
-impl<W: AsyncWrite + Unpin + Send> Out for Plain<W> {
-    async fn put_vectored(&mut self, parts: &mut [IoSlice<'_>]) -> io::Result<()> {
-        write_all_vectored(&mut self.0, parts).await
-    }
-
-    async fn flush(&mut self) -> io::Result<()> {
-        self.0.flush().await
-    }
-}
-
 /// How a reply of pieces ended, as its closing piece shows the client.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ended {
@@ -302,11 +289,6 @@ impl<'o, O: Out> ReplySink<'o, O> {
             request_id,
             opcode: M::OPCODE,
         })
-    }
-
-    #[must_use]
-    pub fn started(&self) -> bool {
-        self.started
     }
 
     pub async fn start(&mut self) -> io::Result<()> {
@@ -715,6 +697,18 @@ mod tests {
     use voidport_proto::frame::{Frame, Parsed};
     use voidport_proto::ops::file::ReadResponse;
     use voidport_proto::piece::ClosingBody;
+
+    struct Plain<W>(W);
+
+    impl<W: AsyncWrite + Unpin + Send> Out for Plain<W> {
+        async fn put_vectored(&mut self, parts: &mut [IoSlice<'_>]) -> io::Result<()> {
+            write_all_vectored(&mut self.0, parts).await
+        }
+
+        async fn flush(&mut self) -> io::Result<()> {
+            self.0.flush().await
+        }
+    }
 
     struct Recording {
         data: Vec<u8>,

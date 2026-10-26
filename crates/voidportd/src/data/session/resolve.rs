@@ -30,28 +30,9 @@ impl Session {
         parent: &Node,
         name: &Name,
     ) -> Result<Resolved, Errno> {
-        let parent = self.parent_dir(namespace, parent)?;
+        let parent = ParentDir::of(namespace, parent)?;
         let resolution = namespace.rules().resolve(&parent.context, name);
         self.admit(namespace, privileged, &parent, name, &resolution)
-    }
-
-    /// The context is derived from the snapshot the operation is served against,
-    /// so a policy change on a directory (a graft downgraded to read-only,
-    /// removed or re-pointed) affects a mounted guest at the next child lookup.
-    /// The node does not change its id, its ino or its share mode. Only the
-    /// policy its children are resolved under is live.
-    pub fn parent_dir(&self, namespace: &Namespace, node: &Node) -> Result<ParentDir, Errno> {
-        if !node.is_directory() {
-            return Err(Errno::NOTDIR);
-        }
-        let context = namespace.rules().walk(&node.path).ok_or(Errno::NOENT)?;
-        // The slot is taken, not the descriptor: a re-target makes the cached
-        // descriptor irrelevant, and reopening a directory only to discard it
-        // would turn a re-pointed graft into a spurious `ESTALE`.
-        Ok(ParentDir {
-            context,
-            pinned: node.pin().map(Arc::clone),
-        })
     }
 
     /// The caller passes the snapshot, so one operation cannot resolve a rule
@@ -69,7 +50,7 @@ impl Session {
             Resolution::Nonexistent => Err(Errno::NOENT),
             Resolution::SynthesizedDir => Ok(self.admit_synthesized(namespace, path)),
             Resolution::HostBacked { backing, mode } => {
-                let (fd, recipe) = self.pin(namespace, parent, name, backing)?;
+                let (fd, recipe) = parent.pin_entry(namespace, name, backing)?;
                 let entry = PinnedEntry {
                     path,
                     fd,
@@ -137,7 +118,7 @@ impl Session {
                 attr,
             });
         }
-        let (fd, recipe) = self.pin(namespace, parent, &entry.name, backing)?;
+        let (fd, recipe) = parent.pin_entry(namespace, &entry.name, backing)?;
         let pinned = PinnedEntry {
             path: parent.context.path().child(&entry.name),
             fd,
@@ -284,7 +265,7 @@ impl Session {
     pub fn site(&self, parent: &Node, name: &Name) -> Result<Site, Errno> {
         let namespace = self.namespace();
         parent.require_writable()?;
-        let parent = self.parent_dir(&namespace, parent)?;
+        let parent = ParentDir::of(&namespace, parent)?;
         let resolution = namespace.rules().resolve(&parent.context, name);
         let Resolution::HostBacked { backing, mode } = resolution else {
             return Err(Errno::ACCESS);
@@ -315,32 +296,6 @@ impl Session {
             backing,
             mode,
         })
-    }
-
-    /// A child of a host-backed directory is opened from the parent descriptor
-    /// and records the recorded path of the parent plus the component. That
-    /// path, not the one in the namespace, is right after a rename through the
-    /// mount: the namespace still describes the entry where the guest first
-    /// found it, and the record of the parent has followed the move.
-    ///
-    /// A child admitted through a re-targeted literal rule belongs to another
-    /// graft, so it is opened, and reopened, from the descriptor of that graft.
-    fn pin(
-        &self,
-        namespace: &Namespace,
-        parent: &ParentDir,
-        name: &Name,
-        backing: &HostBacking,
-    ) -> Result<(OwnedFd, HostBacking), Errno> {
-        match parent.entry_site(namespace, name, backing)? {
-            EntrySite::Child { directory, fd } => Ok((
-                pin_child(fd.as_fd(), name)?,
-                child_recipe(&directory, backing, name),
-            )),
-            EntrySite::Grafted { graft, relative } => {
-                Ok((pin_relative(graft, relative)?, backing.clone()))
-            }
-        }
     }
 }
 
@@ -391,7 +346,7 @@ fn child_recipe(directory: &HostBacking, backing: &HostBacking, name: &Name) -> 
 
 type PinnedDir = (HostBacking, Arc<OwnedFd>);
 
-/// The context is derived again per operation by [`Session::parent_dir`]. The
+/// The context is derived again per operation by [`Self::of`]. The
 /// slot belongs to the node and records the host location it was opened at. A
 /// re-pointed graft makes them disagree, so every use of the slot goes through
 /// [`Self::pinned_at`], which hands the descriptor out only while it still names
@@ -404,6 +359,50 @@ pub struct ParentDir {
 }
 
 impl ParentDir {
+    /// The context is derived from the snapshot the operation is served against,
+    /// so a policy change on a directory (a graft downgraded to read-only,
+    /// removed or re-pointed) affects a mounted guest at the next child lookup.
+    /// The node does not change its id, its ino or its share mode. Only the
+    /// policy its children are resolved under is live.
+    pub fn of(namespace: &Namespace, node: &Node) -> Result<Self, Errno> {
+        if !node.is_directory() {
+            return Err(Errno::NOTDIR);
+        }
+        let context = namespace.rules().walk(&node.path).ok_or(Errno::NOENT)?;
+        // The slot is taken, not the descriptor: a re-target makes the cached
+        // descriptor irrelevant, and reopening a directory only to discard it
+        // would turn a re-pointed graft into a spurious `ESTALE`.
+        Ok(Self {
+            context,
+            pinned: node.pin().map(Arc::clone),
+        })
+    }
+
+    /// A child of a host-backed directory is opened from the parent descriptor
+    /// and records the recorded path of the parent plus the component. That
+    /// path, not the one in the namespace, is right after a rename through the
+    /// mount: the namespace still describes the entry where the guest first
+    /// found it, and the record of the parent has followed the move.
+    ///
+    /// A child admitted through a re-targeted literal rule belongs to another
+    /// graft, so it is opened, and reopened, from the descriptor of that graft.
+    fn pin_entry(
+        &self,
+        namespace: &Namespace,
+        name: &Name,
+        backing: &HostBacking,
+    ) -> Result<(OwnedFd, HostBacking), Errno> {
+        match self.entry_site(namespace, name, backing)? {
+            EntrySite::Child { directory, fd } => Ok((
+                pin_child(fd.as_fd(), name)?,
+                child_recipe(&directory, backing, name),
+            )),
+            EntrySite::Grafted { graft, relative } => {
+                Ok((pin_relative(graft, relative)?, backing.clone()))
+            }
+        }
+    }
+
     /// The comparison is the whole staleness check: the slot records an inode
     /// the session opened, `backing` is where the namespace puts this directory
     /// now, and a re-target makes them different directories. It runs before

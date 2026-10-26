@@ -49,7 +49,7 @@ impl DirListing {
     /// Cookie 0 is the start of the listing, and entry `i` hands out cookie
     /// `i + 1`.
     #[must_use]
-    pub fn from_cookie(&self, cookie: u64) -> &[ListingEntry] {
+    pub fn starting_at(&self, cookie: u64) -> &[ListingEntry] {
         let start = usize::try_from(cookie).unwrap_or(usize::MAX);
         self.entries.get(start..).unwrap_or_default()
     }
@@ -328,11 +328,11 @@ mod tests {
         let listing = DirListing::new(entries);
         assert_eq!(listing.len(), 3);
         assert!(!listing.is_empty());
-        assert_eq!(listing.from_cookie(0).len(), 3);
-        assert_eq!(listing.from_cookie(2).len(), 1);
-        assert_eq!(listing.from_cookie(3).len(), 0);
-        assert_eq!(listing.from_cookie(u64::MAX).len(), 0);
-        assert_eq!(listing.from_cookie(1)[0].name, name("b"));
+        assert_eq!(listing.starting_at(0).len(), 3);
+        assert_eq!(listing.starting_at(2).len(), 1);
+        assert_eq!(listing.starting_at(3).len(), 0);
+        assert_eq!(listing.starting_at(u64::MAX).len(), 0);
+        assert_eq!(listing.starting_at(1)[0].name, name("b"));
     }
 
     #[test]

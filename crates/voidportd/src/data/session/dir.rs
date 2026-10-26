@@ -15,7 +15,7 @@ use crate::namespace::Namespace;
 use crate::rules::{HostBacking, Name, Resolution};
 
 /// A synthesized directory has no ids to judge.
-enum Kept {
+enum Listed {
     Synthesized,
     Host(HostIdentity),
 }
@@ -28,10 +28,9 @@ impl Session {
     /// listing, not of the host directory.
     pub fn materialize(&self, node: &Node) -> Result<DirListing, Errno> {
         let namespace = self.namespace();
-        let parent = self.parent_dir(&namespace, node)?;
-        let keep = |name: &Name, resolution: &Resolution| {
-            self.listed(&namespace, &parent, name, resolution)
-        };
+        let parent = ParentDir::of(&namespace, node)?;
+        let keep =
+            |name: &Name, resolution: &Resolution| parent.listed(&namespace, name, resolution);
 
         let failure = Cell::new(None);
         let pinned;
@@ -67,62 +66,12 @@ impl Session {
                 name: entry.name,
                 resolution: entry.resolution,
                 identity: match entry.kept {
-                    Kept::Synthesized => None,
-                    Kept::Host(identity) => Some(identity),
+                    Listed::Synthesized => None,
+                    Listed::Host(identity) => Some(identity),
                 },
             })
             .collect();
         Ok(DirListing::new(entries))
-    }
-
-    /// `unmapped: hide` is decided per file, so it needs the host uid and gid. An
-    /// entry that has vanished since the directory was read is dropped, because
-    /// a listing that names entries a lookup cannot find is worse than a
-    /// listing that is one entry short.
-    ///
-    /// A kept host entry carries the identity reported by the stat that judged
-    /// it, which names its node when the entry is emitted.
-    fn listed(
-        &self,
-        namespace: &Namespace,
-        parent: &ParentDir,
-        name: &Name,
-        resolution: &Resolution,
-    ) -> Option<Kept> {
-        let Resolution::HostBacked { backing, .. } = resolution else {
-            return Some(Kept::Synthesized);
-        };
-        let host = self.stat_entry(namespace, parent, name, backing).ok()?;
-        // The visibility question only: privileged bits are a presentation merge
-        // and can hide nothing, so this asks with the neutral value.
-        host.present(
-            0,
-            namespace.ownership(),
-            crate::records::Privileged::Recorded(crate::records::PrivilegedBits::NONE),
-        )
-        .map(|_| Kept::Host(host.host_identity()))
-    }
-
-    /// A child of a host-backed directory is stat'd by name against the cached
-    /// descriptor of the parent: one component, `AT_SYMLINK_NOFOLLOW`. That
-    /// saves the descriptor a visibility decision would open only to close.
-    ///
-    /// A child admitted through a re-targeted literal rule belongs to another
-    /// graft on the host, so it is stat'd by a contained walk from the
-    /// descriptor of that graft.
-    fn stat_entry(
-        &self,
-        namespace: &Namespace,
-        parent: &ParentDir,
-        name: &Name,
-        backing: &HostBacking,
-    ) -> Result<HostAttr, Errno> {
-        match parent.entry_site(namespace, name, backing)? {
-            EntrySite::Child { fd, .. } => HostAttr::of_child(fd.as_fd(), name),
-            EntrySite::Grafted { graft, relative } => {
-                HostAttr::of(pin_relative(graft, relative)?.as_fd())
-            }
-        }
     }
 
     /// A rename or a link through the mount moves a file the server may still
@@ -184,4 +133,54 @@ fn host_names(
             }
         }
     }))
+}
+
+impl ParentDir {
+    /// `unmapped: hide` is decided per file, so it needs the host uid and gid. An
+    /// entry that has vanished since the directory was read is dropped, because
+    /// a listing that names entries a lookup cannot find is worse than a
+    /// listing that is one entry short.
+    ///
+    /// A kept host entry carries the identity reported by the stat that judged
+    /// it, which names its node when the entry is emitted.
+    fn listed(
+        &self,
+        namespace: &Namespace,
+        name: &Name,
+        resolution: &Resolution,
+    ) -> Option<Listed> {
+        let Resolution::HostBacked { backing, .. } = resolution else {
+            return Some(Listed::Synthesized);
+        };
+        let host = self.stat_entry(namespace, name, backing).ok()?;
+        // The visibility question only: privileged bits are a presentation merge
+        // and can hide nothing, so this asks with the neutral value.
+        host.present(
+            0,
+            namespace.ownership(),
+            crate::records::Privileged::Recorded(crate::records::PrivilegedBits::NONE),
+        )
+        .map(|_| Listed::Host(host.host_identity()))
+    }
+
+    /// A child of a host-backed directory is stat'd by name against the cached
+    /// descriptor of the parent: one component, `AT_SYMLINK_NOFOLLOW`. That
+    /// saves the descriptor a visibility decision would open only to close.
+    ///
+    /// A child admitted through a re-targeted literal rule belongs to another
+    /// graft on the host, so it is stat'd by a contained walk from the
+    /// descriptor of that graft.
+    fn stat_entry(
+        &self,
+        namespace: &Namespace,
+        name: &Name,
+        backing: &HostBacking,
+    ) -> Result<HostAttr, Errno> {
+        match self.entry_site(namespace, name, backing)? {
+            EntrySite::Child { fd, .. } => HostAttr::of_child(fd.as_fd(), name),
+            EntrySite::Grafted { graft, relative } => {
+                HostAttr::of(pin_relative(graft, relative)?.as_fd())
+            }
+        }
+    }
 }

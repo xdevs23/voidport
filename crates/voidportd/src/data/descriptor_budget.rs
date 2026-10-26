@@ -454,7 +454,7 @@ impl DescriptorBudget {
     /// first idle lease up to `up_to`, least recently used first, which the
     /// caller asks back ([`LeaseHolder::give_back`]) outside every lock of its
     /// own, or `None` when every such lease is relied on.
-    pub fn lease_slot(
+    pub(crate) fn lease_slot(
         self: &Arc<Self>,
         holder: Weak<dyn LeaseHolder>,
         up_to: IdleLease,

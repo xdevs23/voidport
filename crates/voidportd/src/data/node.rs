@@ -11,7 +11,7 @@
 //!
 //! A node has the mode it was admitted under for its whole life. The policy of
 //! its directory is derived again per operation
-//! ([`Session::parent_dir`](crate::data::session::Session::parent_dir)).
+//! ([`ParentDir::of`](crate::data::session::ParentDir::of)).
 //!
 //! Every entry reply increments a lookup count, FORGET decrements it, and the
 //! node is dropped at zero.
