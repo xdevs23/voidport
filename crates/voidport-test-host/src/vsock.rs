@@ -1,6 +1,5 @@
-use std::io::{Read as _, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::Path;
-use std::{io, thread};
 
 /// A machine where this path exists reports vsock support.
 pub const LOOPBACK_MODULE: &str = "/sys/module/vsock_loopback";
@@ -11,24 +10,13 @@ pub fn claims_support() -> bool {
 }
 
 pub fn probe() -> io::Result<()> {
-    // The kernel picks the port as part of the bind, so no other process can take it first.
-    let listener =
-        vsock::VsockListener::bind_with_cid_port(vsock::VMADDR_CID_ANY, libc::VMADDR_PORT_ANY)?;
-    let port = listener.local_addr()?.port();
-    let echoing = thread::spawn(move || -> io::Result<()> {
-        let (mut accepted, _) = listener.accept()?;
-        let mut received = [0u8; 4];
-        accepted.read_exact(&mut received)?;
-        accepted.write_all(&received)
-    });
-
-    let mut client = vsock::VsockStream::connect_with_cid_port(vsock::VMADDR_CID_LOCAL, port)?;
-    client.write_all(b"ping")?;
+    let (mut dialed, mut accepted) = loopback_pair()?;
+    dialed.write_all(b"ping")?;
+    let mut received = [0u8; 4];
+    accepted.read_exact(&mut received)?;
+    accepted.write_all(&received)?;
     let mut echoed = [0u8; 4];
-    client.read_exact(&mut echoed)?;
-    echoing
-        .join()
-        .map_err(|_| io::Error::other("the echo thread panicked"))??;
+    dialed.read_exact(&mut echoed)?;
     if echoed == *b"ping" {
         Ok(())
     } else {
@@ -36,6 +24,19 @@ pub fn probe() -> io::Result<()> {
             "the loopback echoed {echoed:?}, not the bytes sent"
         )))
     }
+}
+
+/// Returns the dialed end and the accepted end.
+pub fn loopback_pair() -> io::Result<(vsock::VsockStream, vsock::VsockStream)> {
+    // The kernel picks the port as part of the bind, so no other process can take it first.
+    let listener =
+        vsock::VsockListener::bind_with_cid_port(vsock::VMADDR_CID_ANY, libc::VMADDR_PORT_ANY)?;
+    let port = listener.local_addr()?.port();
+    // The kernel completes the connection into the backlog of the listener, so
+    // the dial returns before the accept.
+    let dialed = vsock::VsockStream::connect_with_cid_port(vsock::VMADDR_CID_LOCAL, port)?;
+    let (accepted, _) = listener.accept()?;
+    Ok((dialed, accepted))
 }
 
 /// On a machine that reports vsock support, a failing probe panics. `false` is

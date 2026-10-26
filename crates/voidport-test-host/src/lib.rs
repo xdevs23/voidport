@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod scratch;
+pub mod tcp;
 mod test_name;
 pub mod vsock;
 
