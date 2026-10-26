@@ -20,8 +20,6 @@ use support::{Fixture, KilledOnDrop};
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::{run, test_name};
 
-use crate::expect;
-
 const IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
 const FILES: u8 = 48;
@@ -158,10 +156,10 @@ fn fill(device: &str, mountpoint: &Path) {
         );
     }
     println!("{FILLED}");
-    expect::ok(
-        std::io::stdin().read_to_end(&mut Vec::new()),
-        "the test tells the filler to unmount",
-    );
+    std::io::stdin()
+        .read_to_end(&mut Vec::new())
+        .map(drop)
+        .expect("the test tells the filler to unmount");
     drop(run("umount", &[&mountpoint.display().to_string()]));
 }
 

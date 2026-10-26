@@ -36,7 +36,7 @@ fn append_records(path: &Path, client: u8, start: &Barrier, create: bool) {
         .expect("appendable");
     // Both clients hold their handle before either writes, so the whole run is
     // contended.
-    start.wait();
+    let _leader = start.wait();
     for index in 0..RECORDS {
         file.write_all(&record(client, index)).expect("writable");
     }
@@ -269,7 +269,7 @@ fn two_mounts_writing_disjoint_regions_both_land() {
             .open(path)
             .expect("writable");
         let block = vec![fill; 4096];
-        start.wait();
+        let _leader = start.wait();
         for step in (0..REGION).step_by(block.len()) {
             let at = offset + step as u64;
             let mut written = 0;
@@ -311,7 +311,7 @@ fn an_exclusive_create_raced_from_two_mounts_has_one_winner() {
         let name = format!("exclusive-{round}");
         let start = Barrier::new(2);
         let attempt = |path: std::path::PathBuf, mark: &[u8]| {
-            start.wait();
+            let _leader = start.wait();
             match fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)

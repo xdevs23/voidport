@@ -27,8 +27,6 @@ use voidport::mount::{MountOptions, Reach, TeardownError};
 use voidport_proto::opcode::Opcode;
 use voidport_spawn::{Program, Stream};
 
-use crate::expect;
-
 /// Shorter than the shipped default so a test that deliberately waits it out
 /// takes two seconds.
 const STALL: Duration = Duration::from_secs(2);
@@ -62,7 +60,9 @@ fn a_restart_inside_the_window_heals_paths_and_stales_open_descriptors() {
         .open(guest.path("tree/data.bin"))
         .expect("opens before the restart");
     let mut before = Vec::new();
-    expect::ok(held.read_to_end(&mut before), "reads before");
+    held.read_to_end(&mut before)
+        .map(drop)
+        .expect("reads before");
     assert_eq!(before, CONTENTS);
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -211,10 +211,10 @@ fn a_server_absent_past_the_window_fails_at_its_edge_and_then_immediately() {
     let client = ground.connect(&runtime, STALL);
     let origin = Origin::default();
     let root = client.root_node_id();
-    expect::ok(
-        runtime.block_on(client.lookup(origin, root, b"tree")),
-        "the mount serves",
-    );
+    runtime
+        .block_on(client.lookup(origin, root, b"tree"))
+        .map(drop)
+        .expect("the mount serves");
 
     let killed = Instant::now();
     ground.server.kill();
@@ -268,10 +268,10 @@ fn a_handshake_completing_past_the_deadline_does_not_serve_the_window_it_missed(
     let client = ground.connect_to(&runtime, &relay.endpoint(), STALL);
     let origin = Origin::default();
     let root = client.root_node_id();
-    expect::ok(
-        runtime.block_on(client.lookup(origin, root, b"tree")),
-        "the mount serves",
-    );
+    runtime
+        .block_on(client.lookup(origin, root, b"tree"))
+        .map(drop)
+        .expect("the mount serves");
     assert_eq!(
         client.connections().expect("a session").pooled,
         1,
@@ -283,7 +283,7 @@ fn a_handshake_completing_past_the_deadline_does_not_serve_the_window_it_missed(
     reconnected_after(&client, || {
         let lost = Instant::now();
         relay.end_carriers(Opcode::Hello);
-        expect::ok(held.recv(), "the reconnect sends a hello");
+        held.recv().map(drop).expect("the reconnect sends a hello");
         let stalled = runtime
             .block_on(client.getattr(origin, root, None))
             .expect_err("the window closed before the held hello went through");
@@ -295,10 +295,10 @@ fn a_handshake_completing_past_the_deadline_does_not_serve_the_window_it_missed(
         );
         latch.release();
     });
-    expect::ok(
-        runtime.block_on(client.lookup(origin, root, b"tree")),
-        "the mount serves again",
-    );
+    runtime
+        .block_on(client.lookup(origin, root, b"tree"))
+        .map(drop)
+        .expect("the mount serves again");
 }
 
 /// Without a bound over the whole attempt (dial, hello write, hello read), a
@@ -310,10 +310,10 @@ fn a_wedged_peer_does_not_hold_the_mount_past_the_deadline() {
     let client = ground.connect(&runtime, STALL);
     let origin = Origin::default();
     let root = client.root_node_id();
-    expect::ok(
-        runtime.block_on(client.lookup(origin, root, b"tree")),
-        "the mount serves",
-    );
+    runtime
+        .block_on(client.lookup(origin, root, b"tree"))
+        .map(drop)
+        .expect("the mount serves");
 
     let killed = Instant::now();
     ground.server.kill();
@@ -384,7 +384,7 @@ fn a_server_returning_after_degradation_resumes_without_a_remount() {
     );
     let mut fresh = fs::File::open(guest.path("tree/alpha")).expect("a new open works");
     let mut contents = Vec::new();
-    expect::ok(fresh.read_to_end(&mut contents), "reads");
+    fresh.read_to_end(&mut contents).map(drop).expect("reads");
     assert_eq!(contents, b"alpha");
     fs::write(guest.path("tree/after"), b"after").expect("writes again");
     assert_eq!(
@@ -450,10 +450,10 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
     let client = ground.connect(&runtime, STALL);
     let origin = Origin::default();
     let root = client.root_node_id();
-    expect::ok(
-        runtime.block_on(client.lookup(origin, root, b"tree")),
-        "the mount serves",
-    );
+    runtime
+        .block_on(client.lookup(origin, root, b"tree"))
+        .map(drop)
+        .expect("the mount serves");
 
     reconnected_after(&client, || {
         restart_with_state(&mut ground.server, &state_file_without_the_tree(&socket));
@@ -527,10 +527,10 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
 
     restart_with_state(&mut ground.server, &state_file(&ground.tree, &socket));
     state_is(&client, |state| state == MountState::Connected);
-    expect::ok(
-        runtime.block_on(client.lookup(origin, root, b"tree")),
-        "the namespace is served again",
-    );
+    runtime
+        .block_on(client.lookup(origin, root, b"tree"))
+        .map(drop)
+        .expect("the namespace is served again");
 }
 
 #[test]
@@ -540,10 +540,10 @@ fn a_zero_window_fails_outstanding_and_subsequent_operations_immediately() {
     let client = ground.connect(&runtime, Duration::ZERO);
     let origin = Origin::default();
     let root = client.root_node_id();
-    expect::ok(
-        runtime.block_on(client.lookup(origin, root, b"tree")),
-        "the mount serves",
-    );
+    runtime
+        .block_on(client.lookup(origin, root, b"tree"))
+        .map(drop)
+        .expect("the mount serves");
 
     ground.server.kill();
     let started = Instant::now();

@@ -26,8 +26,6 @@ use voidport::url::{Endpoint, MountUrl};
 use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
 use voidport_spawn::{Program, Stream};
 
-use crate::expect;
-
 const STALL: Duration = Duration::from_secs(5);
 
 const CONTENTS: &[u8] = b"0123456789";
@@ -195,7 +193,9 @@ fn a_vsock_mount_heals_paths_and_stales_descriptors_across_a_restart() {
         .open(guest.path("tree/data.bin"))
         .expect("opens before the restart");
     let mut before = Vec::new();
-    expect::ok(held.read_to_end(&mut before), "reads before");
+    held.read_to_end(&mut before)
+        .map(drop)
+        .expect("reads before");
     assert_eq!(before, CONTENTS);
 
     ground.server.kill();

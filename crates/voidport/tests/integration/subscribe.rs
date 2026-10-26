@@ -22,8 +22,6 @@ use voidport_spawn::Program;
 use zerocopy::FromBytes as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
-use crate::expect;
-
 const PATIENCE: Duration = Duration::from_secs(30);
 
 fn state_file(tree: &Path, socket: &Path) -> String {
@@ -710,7 +708,10 @@ fn the_example_mount_manager_drives_real_mounts() {
     let torn_down = support::eventually(PATIENCE, || !mounted("tree"));
 
     manager.kill().expect("the mount manager is killed");
-    expect::ok(manager.wait(), "the killed mount manager exits");
+    manager
+        .wait()
+        .map(drop)
+        .expect("the killed mount manager exits");
     cleanup(&root);
 
     assert!(appeared, "a share that appeared was never mounted");

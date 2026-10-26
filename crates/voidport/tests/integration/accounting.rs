@@ -15,8 +15,6 @@ use voidport::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_dir
 use voidport::url::MountUrl;
 use voidport_proto::opcode::Opcode;
 
-use crate::expect;
-
 struct Collector {
     names: Vec<Vec<u8>>,
     /// The cookie of each entry accepted, in order.
@@ -106,10 +104,10 @@ fn nodes(fixture: &Fixture, runtime: &tokio::runtime::Runtime, client: &Client) 
     // connection, so this reply means every forget written before it was
     // applied, when the pool has no other connection.
     assert_eq!(client.connections().expect("a session").pooled, 1);
-    expect::ok(
-        runtime.block_on(client.getattr(Origin::default(), client.root_node_id(), None)),
-        "the stream fence replies",
-    );
+    runtime
+        .block_on(client.getattr(Origin::default(), client.root_node_id(), None))
+        .map(drop)
+        .expect("the stream fence replies");
     let sessions = fixture.sessions();
     assert_eq!(sessions.len(), 1, "{sessions:?}");
     sessions[0].nodes
@@ -245,7 +243,9 @@ fn two_reads_of_one_handle_at_once_leave_nothing_behind() {
     std::thread::scope(|scope| {
         let (server, relay) = (&fixture.server, &relay);
         let release = scope.spawn(move || {
-            expect::ok(held.recv(), "the reply to the first read is held");
+            held.recv()
+                .map(drop)
+                .expect("the reply to the first read is held");
             server.until(|| relay.carried(Opcode::Readdirplus) >= 2);
             latch.release();
         });

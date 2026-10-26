@@ -13,8 +13,6 @@ use rustix::io::Errno;
 use support::daemon::{Ground, reconnected_after, runtime};
 use voidport::client::{Caller, Lock, LockKind, MountState, Origin};
 
-use crate::expect;
-
 const STALL: Duration = Duration::from_secs(30);
 
 /// Session one resolves `alpha` first, session two (after a real restart)
@@ -69,10 +67,10 @@ fn a_stale_node_id_never_aliases_another_file() {
     );
 
     assert_eq!(client.state(), MountState::Connected);
-    expect::ok(
-        runtime.block_on(client.lookup(origin, root, b"tree")),
-        "the session survives an answer about a stale id",
-    );
+    runtime
+        .block_on(client.lookup(origin, root, b"tree"))
+        .map(drop)
+        .expect("the session survives an answer about a stale id");
 }
 
 #[test]
@@ -159,10 +157,10 @@ fn no_id_from_the_old_session_is_accepted_by_the_new_one() {
     }
     assert_eq!(client.state(), MountState::Connected);
 
-    expect::ok(
-        runtime.block_on(client.getattr(origin, root, None)),
-        "the mount root is the one id every session shares",
-    );
+    runtime
+        .block_on(client.getattr(origin, root, None))
+        .map(drop)
+        .expect("the mount root is the one id every session shares");
 }
 
 /// The handle died with its session, so the server answers `EBADF`.
