@@ -13,6 +13,7 @@ voidport-memory = { workspace = true }
 voidport-proto = { workspace = true, features = ["userspace"] }
 voidport-session = { workspace = true }
 voidport-spawn = { workspace = true }
+voidport-tasks = { workspace = true }
 voidport-vsock = { workspace = true }
 
 anyhow = { workspace = true }

@@ -1,4 +1,3 @@
-use std::os::fd::OwnedFd;
 use std::time::Duration;
 
 use voidport_fuse::Access;
@@ -6,11 +5,13 @@ use voidport_session::Window;
 
 use super::*;
 use crate::fuse::invalidate::Invalidate;
-use crate::fuse::pages::tests::{Dropper, Grant, NoStreams, feed, pausing, pending, plain};
+use crate::fuse::pages::tests::{
+    Dropper, Grant, GuardianEnd, NoStreams, feed, pausing, pending, plain,
+};
 use crate::fuse::tests::mounted;
 use crate::guardian::{Event, receive};
 
-fn cache(dropper: Dropper) -> (Arc<MountCache>, Arc<Dropper>, OwnedFd) {
+fn cache(dropper: Dropper) -> (Arc<MountCache>, Arc<Dropper>, GuardianEnd) {
     let (feed, guardian) = feed();
     let (cache, dropper) = cache_with(feed, dropper);
     (cache, dropper, guardian)

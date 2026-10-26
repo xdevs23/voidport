@@ -74,6 +74,7 @@ use voidport_fuse::{
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::{LIMITS, Part};
 use voidport_spawn::{Program, SpawnError, Stream};
+use voidport_tasks::Tasks;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 pub use self::lifeline::LifelineError;
@@ -427,7 +428,8 @@ impl Guardian {
     /// The dispatch threads hold the lifeline of the mount first, then the
     /// guardian starts with a descriptor of the connection and the lifeline, and
     /// the dispatch threads read only once it reports that it follows them. From
-    /// then on the writer of the feed runs on `runtime`, and so does a task that
+    /// then on the writer of the feed runs on `runtime` as one of `tasks`, and a
+    /// task that
     /// runs `lost` when the guardian exits without [`Event::End`] or a message
     /// cannot be sent to it. The guardian runs in a process group of its own, so
     /// that a signal sent to the process group of the client, such as a Ctrl-C in
@@ -444,6 +446,7 @@ impl Guardian {
         threads: NonZeroUsize,
         unstarted: Unstarted,
         runtime: &Handle,
+        tasks: &Tasks,
         lost: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(Self, Serving), Unserved> {
         // Every descriptor of the session is close-on-exec, so the guardian has
@@ -473,6 +476,7 @@ impl Guardian {
                     },
                     unstarted,
                     runtime,
+                    tasks,
                     lost,
                 )
             });
@@ -490,6 +494,7 @@ impl Guardian {
         hand_over: &HandOver,
         unstarted: Unstarted,
         runtime: &Handle,
+        tasks: &Tasks,
         lost: impl Future<Output = ()> + Send + 'static,
     ) -> Result<Self, GuardianError> {
         let Unstarted {
@@ -524,7 +529,7 @@ impl Guardian {
             }
         };
         let stopped = writer.stopped();
-        writer.start(runtime);
+        writer.start(tasks, runtime);
         let watch = runtime.spawn(async move {
             tokio::select! {
                 _ = exited.readable() => {}
@@ -748,12 +753,15 @@ impl Writer {
         async move { while written.changed().await.is_ok() {} }
     }
 
-    pub(crate) fn start(self, runtime: &Handle) {
-        drop(runtime.spawn(async move {
-            if let Err(error) = self.write().await {
-                tracing::error!(%error, "a message could not be sent to the guardian of the mount");
-            }
-        }));
+    pub(crate) fn start(self, tasks: &Tasks, runtime: &Handle) {
+        tasks.spawn_on(
+            async move {
+                if let Err(error) = self.write().await {
+                    tracing::error!(%error, "a message could not be sent to the guardian of the mount");
+                }
+            },
+            runtime,
+        );
     }
 
     async fn write(self) -> io::Result<()> {
@@ -1317,10 +1325,12 @@ mod tests {
         } = Unstarted::new().expect("a feed");
         let stopped = writer.stopped();
         drop(theirs);
-        writer.start(&Handle::current());
+        let writing = Tasks::new("the test");
+        writer.start(&writing, &Handle::current());
 
         let sent = feed.tell(Event::Cached(1));
         stopped.await;
         feed.written(sent).await;
+        writing.join().await;
     }
 }

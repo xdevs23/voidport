@@ -46,6 +46,7 @@ use voidport_proto::ops::recall::Granted;
 use voidport_proto::ops::xattr::setxattr_flags;
 use voidport_session::metadata::{self, MaskedChmod};
 use voidport_session::write::{self, Next};
+use voidport_tasks::Tasks;
 
 use crate::client::{
     AttrChange, Caller, Client, Data, EndsStreams, Interrupt, Lock, LockKind, NewFile, Origin,
@@ -165,6 +166,8 @@ impl Presentation {
 pub struct VoidportFs {
     client: Arc<Client>,
     runtime: tokio::runtime::Handle,
+    /// The tasks of the requests, which belong to the mount.
+    tasks: Arc<Tasks>,
     present: Presentation,
     inflight: Arc<InFlight>,
     cache: Arc<MountCache>,
@@ -175,6 +178,7 @@ impl VoidportFs {
     pub(crate) fn new(
         client: Arc<Client>,
         runtime: tokio::runtime::Handle,
+        tasks: Arc<Tasks>,
         present: Presentation,
         file_io: FileIo,
         inflight: Arc<InFlight>,
@@ -184,6 +188,7 @@ impl VoidportFs {
         Self {
             client,
             runtime,
+            tasks,
             present,
             inflight,
             cache: Arc::new(MountCache::new(feed, streams, file_io)),
@@ -253,10 +258,13 @@ impl VoidportFs {
     {
         let (owed, interrupt) = self.inflight.owe(request.unique, request.thread(), wait);
         let work = work(interrupt);
-        drop(self.runtime.spawn(async move {
-            work.await;
-            drop(owed);
-        }));
+        self.tasks.spawn_on(
+            async move {
+                work.await;
+                drop(owed);
+            },
+            &self.runtime,
+        );
     }
 }
 
@@ -353,11 +361,14 @@ impl VoidportFs {
             Delivery::Raised => {}
             Delivery::Declined => {
                 let inflight = Arc::clone(&self.inflight);
-                drop(self.runtime.spawn(async move {
-                    inflight
-                        .ask_again_while_owed(target, || reply.retry())
-                        .await;
-                }));
+                self.tasks.spawn_on(
+                    async move {
+                        inflight
+                            .ask_again_while_owed(target, || reply.retry())
+                            .await;
+                    },
+                    &self.runtime,
+                );
             }
         }
     }

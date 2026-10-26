@@ -2832,6 +2832,7 @@ dependencies = [
  "voidport-proto",
  "voidport-session",
  "voidport-spawn",
+ "voidport-tasks",
  "voidport-test-client",
  "voidport-test-host",
  "voidport-test-support",

@@ -6,11 +6,12 @@ use std::future::Future;
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinHandle;
 use voidport_fuse::Notifier;
 use voidport_proto::ops::recall::Grants;
 use voidport_session::time::Instant;
 use voidport_session::window::{Granted, Validity};
+use voidport_tasks::Tasks;
 
 use crate::client::{Caller, Client, EndsStreams, MountState};
 use crate::fuse::FileIo;
@@ -142,29 +143,28 @@ impl MountCache {
     }
 }
 
+/// A recall is answered in a task of `answering`, the tasks of the mount, so
+/// that one whose pages wait for a stalled read delays no other.
 pub async fn answer_recalls(
     cache: Arc<MountCache>,
     client: Arc<Client>,
     mut recalls: mpsc::UnboundedReceiver<Recall>,
+    answering: Arc<Tasks>,
 ) {
-    let mut answering = JoinSet::new();
-    loop {
-        tokio::select! {
-            recall = recalls.recv() => {
-                let Some(Recall { node_id, recall, covers }) = recall else {
-                    return;
-                };
-                let (cache, client) = (Arc::clone(&cache), Arc::clone(&client));
-                drop(answering.spawn(async move {
-                    let held = cache.recall(node_id, covers).await;
-                    if let Err(errno) = client.recalled(Caller::default(), node_id, recall).await {
-                        tracing::warn!(node_id, %errno, "the server did not receive the reply to a recall");
-                    }
-                    drop(held);
-                }));
+    while let Some(Recall {
+        node_id,
+        recall,
+        covers,
+    }) = recalls.recv().await
+    {
+        let (cache, client) = (Arc::clone(&cache), Arc::clone(&client));
+        answering.spawn(async move {
+            let held = cache.recall(node_id, covers).await;
+            if let Err(errno) = client.recalled(Caller::default(), node_id, recall).await {
+                tracing::warn!(node_id, %errno, "the server did not receive the reply to a recall");
             }
-            Some(_) = answering.join_next(), if !answering.is_empty() => {}
-        }
+            drop(held);
+        });
     }
 }
 

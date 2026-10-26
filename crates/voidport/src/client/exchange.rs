@@ -59,7 +59,7 @@ impl<D: Send + 'static> Exchanged<D> {
             Self::Finished(destination, outcome) => Ok((destination, outcome)),
             Self::Interrupted(late) => {
                 let pool = Arc::clone(&late.pool);
-                pool.finish_after_caller(late.finish(counted));
+                pool.spawn(late.finish(counted));
                 Err(Interrupted)
             }
         }

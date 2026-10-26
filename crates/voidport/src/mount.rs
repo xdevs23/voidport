@@ -48,7 +48,10 @@ use std::time::{Duration, Instant};
 
 use rustix::io::Errno;
 use rustix::mount::UnmountFlags;
+use tokio::runtime::Handle;
+use tokio::sync::mpsc::UnboundedReceiver;
 use voidport_fuse::{Fusermount, Session, StartError};
+use voidport_tasks::Tasks;
 
 pub use self::connection::{AbortError, AbortHandle};
 use self::connection::{KernelConnection, report_unended};
@@ -59,7 +62,7 @@ use crate::fuse::{FileIo, InFlight, Presentation, VoidportFs};
 use crate::guardian::{
     Guardian, GuardianError, Launch, Serving, SessionError, Unserved, Unstarted,
 };
-use crate::subscribe::Subscription;
+use crate::subscribe::{Recall, Subscription};
 use crate::url::MountUrl;
 
 pub const FSNAME: &str = "voidport";
@@ -183,6 +186,8 @@ pub struct Mount {
     unmounts_itself: bool,
     guardian: Option<Guardian>,
     session: Option<Serving>,
+    /// Aborted and joined on the runtime before the runtime goes.
+    tasks: Arc<Tasks>,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -217,10 +222,12 @@ impl Mount {
         )?;
 
         let inflight = Arc::<InFlight>::default();
+        let tasks = Arc::new(Tasks::new("a mount"));
         let feed = Unstarted::new().map_err(MountError::Guardian)?;
         let filesystem = VoidportFs::new(
             Arc::clone(&client),
             runtime.handle().clone(),
+            Arc::clone(&tasks),
             Presentation {
                 privileged: options.privileged_bits,
             },
@@ -230,7 +237,7 @@ impl Mount {
         );
         let cache = filesystem.cache();
         if shares.is_some() {
-            start_renewing(&runtime, &cache, &client);
+            start_renewing(&runtime, &tasks, &cache, &client);
         }
         let auto_unmount = options.auto_unmount_helper();
         let unmounts_itself = auto_unmount.is_some();
@@ -250,6 +257,7 @@ impl Mount {
             options.dispatch_threads,
             feed,
             runtime.handle(),
+            &tasks,
             lost,
         );
         let (guardian, session) = match started {
@@ -270,13 +278,8 @@ impl Mount {
             }
         };
 
-        if let Some(mut shares) = shares {
-            drop(runtime.spawn(async move { while shares.next().await.is_some() {} }));
-            drop(runtime.spawn(answer_recalls(
-                Arc::clone(&cache),
-                Arc::clone(&client),
-                recalled,
-            )));
+        if let Some(shares) = shares {
+            serve_subscription(runtime.handle(), &tasks, shares, recalled, &cache, &client);
         }
 
         if options.auto_unmount == AutoUnmount::IfPossible {
@@ -297,6 +300,7 @@ impl Mount {
             unmounts_itself,
             guardian: Some(guardian),
             session: Some(session),
+            tasks,
             runtime: Some(runtime),
         })
     }
@@ -342,15 +346,18 @@ impl Mount {
         // The handlers live on the runtime of the mount, the only reactor this
         // process has. The teardown they trigger runs on the thread that calls
         // `serve_until_signalled`.
-        drop(runtime.spawn(async move {
-            let signal = tokio::select! {
-                _ = cancelled => return,
-                _ = interrupt.recv() => "SIGINT",
-                _ = terminate.recv() => "SIGTERM",
-            };
-            // Nothing receives this once the mount has ended.
-            let _mount_ended = raised.send(Ending::Signal(signal));
-        }));
+        self.tasks.spawn_on(
+            async move {
+                let signal = tokio::select! {
+                    _ = cancelled => return,
+                    _ = interrupt.recv() => "SIGINT",
+                    _ = terminate.recv() => "SIGTERM",
+                };
+                // Nothing receives this once the mount has ended.
+                let _mount_ended = raised.send(Ending::Signal(signal));
+            },
+            runtime.handle(),
+        );
         Ok(Signals {
             ended,
             endings,
@@ -413,7 +420,7 @@ impl Mount {
                 }
                 drop(self.guardian.take());
                 self.client.close();
-                drop(self.runtime.take());
+                self.end_runtime();
                 served.map_err(TeardownError::Session)
             }
             Ending::Signal(signal) => {
@@ -455,8 +462,16 @@ impl Mount {
             }
             Ok(Ending::Signal(_)) | Err(_) => Ok(()),
         };
-        drop(self.runtime.take());
+        self.end_runtime();
         joined
+    }
+
+    /// A task of the mount that panicked is reported here, before the runtime
+    /// it ran on goes.
+    fn end_runtime(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.block_on(self.tasks.abort_and_join());
+        }
     }
 
     /// Both halves of what the kernel is owed are waited for: the callbacks
@@ -538,7 +553,7 @@ impl Mount {
         // the kernel, so the runtime that the replying tasks run on is released
         // last.
         let ended = self.end_session(session);
-        drop(self.runtime.take());
+        self.end_runtime();
         ended.map_err(TeardownError::Session)
     }
 
@@ -585,15 +600,42 @@ impl Mount {
     }
 }
 
+/// The shares are read to their end, which keeps the subscription open, and
+/// each recall sent on it is answered.
+fn serve_subscription(
+    runtime: &Handle,
+    tasks: &Arc<Tasks>,
+    mut shares: Subscription,
+    recalled: UnboundedReceiver<Recall>,
+    cache: &Arc<MountCache>,
+    client: &Arc<Client>,
+) {
+    tasks.spawn_on(
+        async move { while shares.next().await.is_some() {} },
+        runtime,
+    );
+    let answering = answer_recalls(
+        Arc::clone(cache),
+        Arc::clone(client),
+        recalled,
+        Arc::clone(tasks),
+    );
+    tasks.spawn_on(answering, runtime);
+}
+
 /// The server leases a file only within the window the mount renews, so the
 /// first renewal is answered before the mount serves.
 fn start_renewing(
     runtime: &tokio::runtime::Runtime,
+    tasks: &Tasks,
     cache: &Arc<MountCache>,
     client: &Arc<Client>,
 ) {
     let (renewed, first) = tokio::sync::oneshot::channel();
-    drop(runtime.spawn(renew_window(Arc::clone(cache), Arc::clone(client), renewed)));
+    tasks.spawn_on(
+        renew_window(Arc::clone(cache), Arc::clone(client), renewed),
+        runtime.handle(),
+    );
     if runtime.block_on(first).is_err() {
         tracing::warn!(
             "the first renewal of the window ended without an answer, so the mount serves before the server leased it a window"

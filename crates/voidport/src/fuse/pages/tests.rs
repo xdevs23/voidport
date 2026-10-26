@@ -1,3 +1,4 @@
+use std::ops::Deref;
 use std::os::fd::OwnedFd;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -5,6 +6,7 @@ use std::time::Duration;
 use rustix::io::Errno;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use voidport_tasks::Tasks;
 
 use super::*;
 use crate::fuse::invalidate::Invalidate;
@@ -113,28 +115,50 @@ impl EndsStreams for NoStreams {
     fn end(&self, _changes: Changes) {}
 }
 
-/// The feed of a guardian, and the socket the guardian reads it from.
-pub(crate) fn feed() -> (Arc<Feed>, OwnedFd) {
+/// The socket a test reads the feed of a guardian from, and the writer of
+/// the feed, which ends with it.
+pub(crate) struct GuardianEnd {
+    socket: OwnedFd,
+    _writing: Tasks,
+}
+
+impl Deref for GuardianEnd {
+    type Target = OwnedFd;
+
+    fn deref(&self) -> &OwnedFd {
+        &self.socket
+    }
+}
+
+/// The feed of a guardian, and the end the guardian reads it from.
+pub(crate) fn feed() -> (Arc<Feed>, GuardianEnd) {
     let Unstarted {
         feed,
         writer,
         theirs,
     } = Unstarted::new().expect("a feed");
-    writer.start(&Handle::current());
-    (feed, theirs)
+    let writing = Tasks::new("a test");
+    writer.start(&writing, &Handle::current());
+    (
+        feed,
+        GuardianEnd {
+            socket: theirs,
+            _writing: writing,
+        },
+    )
 }
 
-fn page_cache(notifications: Arc<Notifications>, file_io: FileIo) -> (Arc<PageCache>, OwnedFd) {
+fn page_cache(notifications: Arc<Notifications>, file_io: FileIo) -> (Arc<PageCache>, GuardianEnd) {
     let (feed, guardian) = feed();
     let pages = PageCache::new(notifications, feed, Arc::new(NoStreams), file_io);
     (Arc::new(pages), guardian)
 }
 
-fn pages(dropper: Dropper) -> (Arc<PageCache>, Arc<Dropper>, OwnedFd) {
+fn pages(dropper: Dropper) -> (Arc<PageCache>, Arc<Dropper>, GuardianEnd) {
     pages_with(FileIo::Direct, dropper)
 }
 
-fn pages_with(file_io: FileIo, dropper: Dropper) -> (Arc<PageCache>, Arc<Dropper>, OwnedFd) {
+fn pages_with(file_io: FileIo, dropper: Dropper) -> (Arc<PageCache>, Arc<Dropper>, GuardianEnd) {
     let (notifications, dropper) = dropper.attached();
     let (pages, guardian) = page_cache(notifications, file_io);
     (pages, dropper, guardian)

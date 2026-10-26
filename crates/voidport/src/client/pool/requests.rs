@@ -131,8 +131,7 @@ impl Pool {
     }
 
     pub(super) fn spawn_retire(self: &Arc<Self>, retire: Retire) {
-        let pool = Arc::clone(self);
-        drop(self.runtime.spawn(pool.retire(retire)));
+        self.spawn(Arc::clone(self).retire(retire));
     }
 
     /// `destination` is always [`Destination::restartable`], and is made ready
