@@ -290,7 +290,9 @@ impl Drop for Mapping {
         // mapping was made by `new` with this length, and no reference into it
         // outlives `self`.
         let unmapped = unsafe { munmap(self.start, self.futexes * size_of::<AtomicU32>()) };
-        debug_assert!(unmapped.is_ok(), "a mapping that was made unmaps");
+        if let Err(error) = unmapped {
+            tracing::error!(%error, "the lifeline mapping did not unmap");
+        }
     }
 }
 

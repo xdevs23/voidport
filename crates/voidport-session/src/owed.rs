@@ -26,6 +26,12 @@ impl Owed {
         forget: Lookups::One,
         release: false,
     };
+
+    /// `==` for a constant, where `PartialEq` cannot be called.
+    #[must_use]
+    pub const fn same(self, other: Self) -> bool {
+        self.forget as u8 == other.forget as u8 && self.release == other.release
+    }
 }
 
 pub const fn of(opcode: Opcode) -> Owed {

@@ -8,6 +8,7 @@
 
 mod ahead;
 mod connection;
+mod counts;
 mod exchange;
 mod forgets;
 mod interrupt;
@@ -50,6 +51,7 @@ mod clock;
 
 use crate::url::Endpoint;
 use connection::{Connection, Forget, Nothing};
+use counts::Counts;
 use exchange::Reply;
 pub use pool::Connections;
 #[cfg(test)]
@@ -480,19 +482,19 @@ impl Client {
     /// whose non-idempotent request was lost in flight, the errno the kernel
     /// returns for a name or a value longer than the kernel interface accepts,
     /// and `EINTR` for a request ended by the interrupt.
-    async fn call<Q, R, T>(
+    async fn call<Q, R, T, C>(
         &self,
         origin: Origin<'_>,
         node_id: u64,
         body: &Q,
         payload: &[u8],
         extract: fn(&R, &[u8]) -> Result<T, FramingError>,
-        counted: fn(&T) -> Counted,
     ) -> Result<T, Errno>
     where
         Q: RequestBody,
         R: ResponseBody + 'static,
         T: 'static,
+        C: Counts<T>,
     {
         let request = Outgoing {
             node_id,
@@ -503,7 +505,7 @@ impl Client {
             overflow: connection::Overflow::Fault,
             changes: streams::Changes::Nothing,
         };
-        self.call_on::<Q, R, T>(origin, &request, extract, counted)
+        self.call_on::<Q, R, T, C>(origin, &request, extract)
             .await
             .map(|(value, _)| value)
     }
@@ -513,26 +515,32 @@ impl Client {
     /// generation of the mount read around the call cannot say which, so the
     /// answering connection is the source.
     ///
-    /// `counted` names what a value counts on the server, which is given back
-    /// for a reply that comes after its caller left.
-    async fn call_on<Q, R, T>(
+    /// `C` names what a value counts on the server, which is given back for a
+    /// reply that comes after its caller left.
+    async fn call_on<Q, R, T, C>(
         &self,
         origin: Origin<'_>,
         request: &Outgoing<'_, Q>,
         extract: fn(&R, &[u8]) -> Result<T, FramingError>,
-        counted: fn(&T) -> Counted,
     ) -> Result<(T, u64), Errno>
     where
         Q: RequestBody,
         R: ResponseBody + 'static,
         T: 'static,
+        C: Counts<T>,
     {
+        const {
+            assert!(
+                C::OWED.same(owed::of(R::OPCODE)),
+                "the reply counts what the session core does not owe for its opcode"
+            );
+        };
         let (Nothing, answered) = self
             .exchange(origin, R::OPCODE, request, Nothing, kept_bound::<R>())
             .await
             .or_hand_over(move |Nothing, answer| {
                 let value = reply_value::<R, T>(&answer.frame, extract)?;
-                Ok(value.map(|value| counted(&value)).unwrap_or_default())
+                Ok(value.map(|value| C::counted(&value)).unwrap_or_default())
             })
             .map_err(|Interrupted| Errno::INTR)?;
         // Only a moot operation answers without a reply, and those take
@@ -542,11 +550,6 @@ impl Client {
             return Err(Errno::IO);
         };
         let value = interpret::<R, T>(&connection, &answer.frame, extract)?;
-        debug_assert!(
-            counted(&value).fits(owed::of(R::OPCODE)),
-            "{} counts what the session core does not owe for it",
-            R::OPCODE
-        );
         Ok((value, connection.generation()))
     }
 

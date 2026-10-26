@@ -9,7 +9,6 @@ use voidport_proto::ops::connection::{OutcomeRequest, OutcomeResponse, RetireReq
 use voidport_proto::ops::file::ReleaseResponse;
 use voidport_proto::ops::node::ForgetRequest;
 use voidport_proto::piece::Closing;
-use voidport_session::owed::{Lookups, Owed};
 use voidport_session::pool::Retire;
 use voidport_session::replay::OpenFlags;
 use voidport_session::settling::{
@@ -23,7 +22,7 @@ use crate::client::connection::{
     Answer, Data, Destination, Forget, Forgotten, Nothing, Unsent, encode,
 };
 use crate::client::ops::release_request;
-use crate::client::{Caller, Entry, reply_value};
+use crate::client::{Caller, reply_value};
 
 /// A forget has no reply.
 const NO_REPLY: usize = 0;
@@ -234,29 +233,6 @@ async fn write_forgets<'f>(connection: &Checkout, forgets: &'f [Forget]) -> &'f 
 pub(crate) struct Counted {
     pub(crate) lookups: Vec<u64>,
     pub(crate) handle: Option<u64>,
-}
-
-impl Counted {
-    pub(crate) fn nothing<T>(_: &T) -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn lookup(entry: &Entry) -> Self {
-        Self {
-            lookups: vec![entry.node_id],
-            handle: None,
-        }
-    }
-
-    /// Whether these are the references that `owed` names for the opcode.
-    pub(crate) fn fits(&self, owed: Owed) -> bool {
-        let lookups = match owed.forget {
-            Lookups::None => self.lookups.is_empty(),
-            Lookups::One => self.lookups.len() == 1,
-            Lookups::EveryEntry => true,
-        };
-        lookups && self.handle.is_some() == owed.release
-    }
 }
 
 fn outcome_answer(frame: &[u8], closing: Option<Closing>) -> Result<OutcomeAnswer, FramingError> {
