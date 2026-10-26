@@ -206,19 +206,7 @@ impl Mount {
         );
         let cache = filesystem.cache();
         if shares.is_some() {
-            // The server leases a file only within the window the mount renews,
-            // so the first renewal is answered before the mount serves.
-            let (renewed, first) = tokio::sync::oneshot::channel();
-            drop(runtime.spawn(renew_window(
-                Arc::clone(&cache),
-                Arc::clone(&client),
-                renewed,
-            )));
-            if runtime.block_on(first).is_err() {
-                tracing::warn!(
-                    "the first renewal of the window ended without an answer, so the mount serves before the server leased it a window"
-                );
-            }
+            start_renewing(&runtime, &cache, &client);
         }
         let auto_unmount = options.auto_unmount_helper();
         let unmounts_itself = auto_unmount.is_some();
@@ -268,15 +256,7 @@ impl Mount {
         }
 
         if options.auto_unmount {
-            if unmounts_itself {
-                tracing::info!("the mount will be released by the kernel if this client dies");
-            } else {
-                tracing::info!(
-                    "auto-unmount is unavailable here (it needs the fusermount helper and \
-                     --allow-other); a killed client leaves a dead mountpoint that \
-                     `voidport umount` recovers"
-                );
-            }
+            report_auto_unmount(unmounts_itself);
         }
         tracing::info!(
             mountpoint = %mountpoint.display(),
@@ -493,11 +473,6 @@ impl Mount {
     /// rejects for another reason, such as on a connection another process
     /// aborted, does not show that, and neither does a kernel without `fusectl`,
     /// where a destroyed connection cannot be told from a live one. The leases
-    /// # Errors
-    ///
-    /// [`TeardownError::Unmount`] for a mountpoint the kernel does not
-    /// unmount, which leaves the mount serving, and
-    /// [`TeardownError::Session`] for a session that ended with an error.
     /// then remain until the window has passed. Without the runtime this returns
     /// `false`.
     fn give_up_leases(&mut self) -> bool {
@@ -518,6 +493,11 @@ impl Mount {
         })
     }
 
+    /// # Errors
+    ///
+    /// [`TeardownError::Unmount`] for a mountpoint the kernel does not
+    /// unmount, which leaves the mount serving, and
+    /// [`TeardownError::Session`] for a session that ended with an error.
     pub fn unmount(&mut self) -> Result<(), TeardownError> {
         let Some(session) = self.session.take() else {
             return Ok(());
@@ -578,6 +558,34 @@ impl Mount {
             guardian.end();
         }
         aborted
+    }
+}
+
+/// The server leases a file only within the window the mount renews, so the
+/// first renewal is answered before the mount serves.
+fn start_renewing(
+    runtime: &tokio::runtime::Runtime,
+    cache: &Arc<MountCache>,
+    client: &Arc<Client>,
+) {
+    let (renewed, first) = tokio::sync::oneshot::channel();
+    drop(runtime.spawn(renew_window(Arc::clone(cache), Arc::clone(client), renewed)));
+    if runtime.block_on(first).is_err() {
+        tracing::warn!(
+            "the first renewal of the window ended without an answer, so the mount serves before the server leased it a window"
+        );
+    }
+}
+
+fn report_auto_unmount(unmounts_itself: bool) {
+    if unmounts_itself {
+        tracing::info!("the mount will be released by the kernel if this client dies");
+    } else {
+        tracing::info!(
+            "auto-unmount is unavailable here (it needs the fusermount helper and \
+             --allow-other); a killed client leaves a dead mountpoint that \
+             `voidport umount` recovers"
+        );
     }
 }
 
@@ -652,6 +660,10 @@ impl Drop for Mount {
 
 /// A busy mountpoint surfaces the `EBUSY` of the kernel instead of being
 /// detached behind the back of the guest.
+///
+/// # Errors
+///
+/// The error of the kernel, such as `EBUSY` for a busy mountpoint.
 pub fn unmount(mountpoint: &Path) -> io::Result<()> {
     rustix::mount::unmount(mountpoint, UnmountFlags::empty()).map_err(io::Error::from)
 }
@@ -660,10 +672,6 @@ pub fn unmount(mountpoint: &Path) -> io::Result<()> {
 #[non_exhaustive]
 pub enum MountError {
     #[error("the client runtime could not be started")]
-///
-/// # Errors
-///
-/// The error of the kernel, such as `EBUSY` for a busy mountpoint.
     Runtime(#[source] io::Error),
     #[error(transparent)]
     Connect(#[from] ConnectError),

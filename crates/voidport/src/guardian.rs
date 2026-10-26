@@ -593,7 +593,7 @@ impl Held {
             Arc::new(Lifeline::new(threads).map_err(|error| Unserved::Guardian(error.into()))?);
         let reads = Arc::new(Once::new());
         let (started, starts) = std::sync::mpsc::channel();
-        let hold = {
+        let hold_until_reads = {
             let (lifeline, reads, started) =
                 (Arc::clone(&lifeline), Arc::clone(&reads), started.clone());
             move |index| {
@@ -611,7 +611,7 @@ impl Held {
         let thread = std::thread::Builder::new()
             .name("voidport-fuse".to_owned())
             .spawn(move || {
-                let served = session.serve(threads, &stop, hold);
+                let served = session.serve(threads, &stop, hold_until_reads);
                 // Once the start is over, nothing receives this, and the join of
                 // the session tells its end.
                 let _start_over = started.send(Start::Ended);

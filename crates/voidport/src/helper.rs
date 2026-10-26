@@ -33,16 +33,14 @@ pub struct Helper {
     url: String,
     /// Where to mount it.
     mountpoint: PathBuf,
-    /// Accepted for mount(8). An option the module does not define fails the
-    /// mount all the same.
-    #[arg(short = 's')]
-    _sloppy_has_no_effect: bool,
+    /// Accepted for mount(8) and without effect: `-s` because an option the
+    /// module does not define fails the mount all the same, and `-n` because
+    /// the helper writes no mtab.
+    #[arg(short = 's', visible_short_alias = 'n', action = clap::ArgAction::Count)]
+    _without_effect: u8,
     /// Do everything but the mount itself.
     #[arg(short = 'f')]
     fake: bool,
-    /// Accepted for mount(8). The helper writes no mtab.
-    #[arg(short = 'n')]
-    _mtab_is_never_written: bool,
     /// Report the mount once it is made.
     #[arg(short = 'v')]
     verbose: bool,
