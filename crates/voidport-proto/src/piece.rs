@@ -72,6 +72,10 @@ impl Closing {
 }
 
 impl ClosingBody {
+    /// # Errors
+    ///
+    /// When the status is neither 0 nor an error status, or a reserved flag is
+    /// set.
     pub fn closing(&self) -> Result<Closing, FramingError> {
         let status = self.status.get();
         if status != 0 && !is_error_status(status) {
@@ -87,6 +91,9 @@ impl ClosingBody {
         })
     }
 
+    /// # Errors
+    ///
+    /// The errors of [`ClosingBody::closing`].
     pub fn parse(bytes: &[u8; CLOSING_LEN]) -> Result<Closing, FramingError> {
         let body = ClosingBody::read_from_bytes(bytes).map_err(|_| FramingError::BodyTooShort {
             needed: CLOSING_LEN,
@@ -96,6 +103,9 @@ impl ClosingBody {
     }
 }
 
+/// # Errors
+///
+/// [`FramingError::LengthOverflow`] when `len` passes `u32`.
 pub fn length(len: usize) -> Result<[u8; PIECE_LEN_LEN], FramingError> {
     let len = u32::try_from(len).map_err(|_| FramingError::LengthOverflow)?;
     Ok(len.to_le_bytes())
@@ -131,12 +141,20 @@ impl Stream {
                 limits.path_max.saturating_sub(1),
             ),
         };
-        Some((header as u32).saturating_add(tail))
+        Some(
+            u32::try_from(header)
+                .unwrap_or(u32::MAX)
+                .saturating_add(tail),
+        )
     }
 }
 
 /// `remaining` is what is left of the request for a data piece, and the room
 /// that the receiver has for one entry for an entry piece.
+///
+/// # Errors
+///
+/// [`FramingError::PieceTooLong`] when `declared` passes `remaining`.
 pub fn check(declared: u32, remaining: u64) -> Result<(), FramingError> {
     if u64::from(declared) > remaining {
         return Err(FramingError::PieceTooLong {
@@ -147,6 +165,10 @@ pub fn check(declared: u32, remaining: u64) -> Result<(), FramingError> {
     Ok(())
 }
 
+/// # Errors
+///
+/// When `piece` is shorter than a header, or the tail that the header
+/// declares passes `tail_bound` or differs from the rest of `piece`.
 pub fn entry<H: StreamEntry + WireStruct>(
     piece: &[u8],
     tail_bound: u32,

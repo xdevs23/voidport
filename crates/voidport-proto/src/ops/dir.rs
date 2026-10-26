@@ -278,6 +278,7 @@ pub enum EntryType {
 
 impl EntryType {
     /// The same mapping as `IFTODT` of the C library.
+    #[must_use]
     pub fn of_mode(mode: u32) -> Option<Self> {
         match mode & 0o170_000 {
             0o010_000 => Some(Self::Fifo),
@@ -323,6 +324,10 @@ wire_struct! {
 }
 
 impl DirEntryHeader {
+    /// # Errors
+    ///
+    /// [`FramingError::InvalidEntryType`](crate::error::FramingError::InvalidEntryType)
+    /// when the stored number names no type.
     pub fn entry_type(&self) -> Result<EntryType, crate::error::FramingError> {
         EntryType::try_from(self.entry_type.get())
     }
@@ -370,7 +375,7 @@ mod tests {
     fn a_listing_reply_is_bounded_by_its_entries_and_by_the_size_asked_for() {
         let header = core::mem::size_of::<DirEntryHeader>();
         let head = crate::frame::FrameWriter::response_len::<ReaddirplusResponse>(0);
-        let size = 4 * header as u32;
+        let size = 4 * u32::try_from(header).unwrap();
         assert_eq!(
             listing_reply_bound_for([], size),
             head + crate::piece::stream_len(0, 0)

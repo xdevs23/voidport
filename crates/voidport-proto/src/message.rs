@@ -77,6 +77,10 @@ impl ResponseHead {
 }
 
 pub trait WireValidate {
+    /// # Errors
+    ///
+    /// When a reserved field is not zero or a field holds a value the wire does
+    /// not allow.
     fn validate(&self) -> Result<(), FramingError> {
         Ok(())
     }
@@ -90,6 +94,10 @@ pub enum Follows {
 }
 
 pub trait WirePayload: WireStruct + WireValidate {
+    /// # Errors
+    ///
+    /// The errors of [`WireValidate::validate`] and of the checks that only a
+    /// sender makes.
     fn validate_encode(&self) -> Result<(), FramingError> {
         self.validate()
     }
@@ -98,6 +106,9 @@ pub trait WirePayload: WireStruct + WireValidate {
         Regions::NONE
     }
 
+    /// # Errors
+    ///
+    /// [`FramingError::LengthOverflow`] when the regions add up past `u32`.
     fn payload_len(&self) -> Result<u32, FramingError> {
         self.regions().total()
     }

@@ -160,6 +160,11 @@ pub type XattrNameWriter<'a> = StreamWriter<'a, XattrNameHeader>;
 /// buffer is smaller than it. The payload length does not work for this: a
 /// guest buffer exactly large enough for the rebuilt list is smaller than the
 /// wire stream, and comparing against the wire length would reject it.
+///
+/// # Errors
+///
+/// The error of the first entry that is not valid, and
+/// [`FramingError::LengthOverflow`] when the size passes `u32`.
 pub fn guest_list_size(names: XattrNameIter<'_>) -> Result<u32, FramingError> {
     let mut total: u32 = 0;
     for item in names {

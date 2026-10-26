@@ -46,15 +46,16 @@ impl Limits {
             Part::Path => Some(self.path_max.saturating_sub(1)),
             Part::XattrName => Some(self.xattr_name_max),
             Part::XattrValue => Some(self.xattr_size_max),
-            Part::XattrList => Some(
-                self.xattr_list_max
-                    .saturating_mul(size_of::<XattrNameHeader>() as u32),
-            ),
+            Part::XattrList => {
+                Some(self.xattr_list_max.saturating_mul(
+                    u32::try_from(size_of::<XattrNameHeader>()).unwrap_or(u32::MAX),
+                ))
+            }
             Part::Handshake => None,
         }
     }
 
-    pub fn check(&self, part: Part, declared: u32) -> Result<(), FramingError> {
+    pub(crate) fn check(&self, part: Part, declared: u32) -> Result<(), FramingError> {
         match self.bound(part) {
             Some(bound) if declared > bound => Err(FramingError::RegionTooLong {
                 part,
@@ -81,7 +82,7 @@ impl Regions {
     };
 
     #[must_use]
-    pub fn new(parts: &[(u32, Part)]) -> Self {
+    pub(crate) fn new(parts: &[(u32, Part)]) -> Self {
         let mut regions = Self::NONE;
         for (slot, part) in regions.parts.iter_mut().zip(parts) {
             *slot = *part;
@@ -96,7 +97,7 @@ impl Regions {
         &self.parts[..self.count]
     }
 
-    pub fn total(&self) -> Result<u32, FramingError> {
+    pub(crate) fn total(&self) -> Result<u32, FramingError> {
         let mut total: u32 = 0;
         for (len, _) in self.parts() {
             total = total
@@ -106,7 +107,7 @@ impl Regions {
         Ok(total)
     }
 
-    pub fn check(&self, limits: &Limits) -> Result<u32, FramingError> {
+    pub(crate) fn check(&self, limits: &Limits) -> Result<u32, FramingError> {
         for (len, part) in self.parts() {
             limits.check(*part, *len)?;
         }
@@ -130,7 +131,7 @@ mod tests {
 
     #[test]
     fn every_part_is_held_to_its_own_bound() {
-        let header = size_of::<XattrNameHeader>() as u32;
+        let header = u32::try_from(size_of::<XattrNameHeader>()).unwrap();
         for (part, bound) in [
             (Part::Name, uapi::NAME_MAX),
             (Part::Path, uapi::PATH_MAX - 1),

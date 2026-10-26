@@ -11,6 +11,10 @@ wire_struct! {
 }
 
 impl Timespec {
+    /// # Errors
+    ///
+    /// [`FramingError::InvalidNanoseconds`](crate::error::FramingError::InvalidNanoseconds)
+    /// when `nsec` is a whole second or more.
     pub fn validate(&self) -> Result<(), crate::error::FramingError> {
         let nsec = self.nsec.get();
         if nsec >= 1_000_000_000 {

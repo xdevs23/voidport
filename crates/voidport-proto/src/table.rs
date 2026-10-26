@@ -73,7 +73,7 @@ impl Layout {
         }
     }
 
-    pub fn declared(&self, fixed: &[u8], limits: &Limits) -> Result<Declared, FramingError> {
+    pub(crate) fn declared(&self, fixed: &[u8], limits: &Limits) -> Result<Declared, FramingError> {
         (self.declare)(fixed, limits)
     }
 }

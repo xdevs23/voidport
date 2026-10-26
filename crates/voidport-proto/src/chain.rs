@@ -91,6 +91,9 @@ impl ChainHead {
         bytes
     }
 
+    /// # Errors
+    ///
+    /// When the kind is unknown, or a reset names a channel.
     pub fn kind(&self) -> Result<ChainKind, FramingError> {
         let kind = match self.kind.get() {
             chain_kinds::FRAME => ChainKind::Frame,

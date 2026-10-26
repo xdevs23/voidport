@@ -39,6 +39,10 @@ impl FrameHeader {
         }
     }
 
+    /// # Errors
+    ///
+    /// [`FramingError::Incomplete`] when `buf` is shorter than a header, and
+    /// the errors of [`FrameHeader::validate`].
     pub fn parse(buf: &[u8]) -> Result<&Self, FramingError> {
         let (header, _) = Self::ref_from_prefix(buf).map_err(|_| FramingError::Incomplete {
             needed: FRAME_HEADER_LEN,
@@ -58,14 +62,24 @@ impl FrameHeader {
         }
     }
 
+    /// # Errors
+    ///
+    /// [`UnknownOpcode`] when the opcode names no request.
     pub fn opcode(&self) -> Result<Opcode, UnknownOpcode> {
         Opcode::try_from(self.opcode.get())
     }
 
+    /// # Errors
+    ///
+    /// [`UnknownOpcode`] when the opcode names no notification.
     pub fn notification_opcode(&self) -> Result<NotificationOpcode, UnknownOpcode> {
         NotificationOpcode::try_from(self.opcode.get())
     }
 
+    /// # Errors
+    ///
+    /// When a reserved flag is set, the opcode is zero, a notification carries
+    /// the response flag or a request id, or another frame carries request id 0.
     pub fn validate(&self) -> Result<(), FramingError> {
         let flags = self.flags.get();
         if flags & FLAGS_RESERVED_MASK != 0 {
@@ -125,6 +139,12 @@ pub struct Frame<'a> {
 impl<'a> Frame<'a> {
     /// Every declared length is checked against `limits` before the parser asks
     /// for the bytes of that part.
+    ///
+    /// # Errors
+    ///
+    /// When the header is invalid, the opcode is unknown or has no body of the
+    /// kind of the frame, a response status is not an error status, the body
+    /// is invalid or a declared length passes `limits`.
     pub fn parse_prefix(buf: &'a [u8], limits: &Limits) -> Result<Parsed<'a>, FramingError> {
         let Ok((header, rest)) = FrameHeader::ref_from_prefix(buf) else {
             return Ok(Parsed::Need(FRAME_HEADER_LEN));
@@ -191,6 +211,11 @@ impl<'a> Frame<'a> {
         }))
     }
 
+    /// # Errors
+    ///
+    /// The errors of [`Frame::parse_prefix`], [`FramingError::Incomplete`] when
+    /// `buf` ends before the frame and [`FramingError::TrailingBytes`] when it
+    /// goes on past it.
     pub fn parse(buf: &'a [u8], limits: &Limits) -> Result<Self, FramingError> {
         match Self::parse_prefix(buf, limits)? {
             Parsed::Need(needed) => Err(FramingError::Incomplete { needed }),
@@ -244,14 +269,23 @@ impl<'a> Frame<'a> {
         self.header.request_id.get()
     }
 
+    /// # Errors
+    ///
+    /// [`UnknownOpcode`] when the opcode names no request.
     pub fn opcode(&self) -> Result<Opcode, UnknownOpcode> {
         self.header.opcode()
     }
 
+    /// # Errors
+    ///
+    /// [`UnknownOpcode`] when the opcode names no notification.
     pub fn notification_opcode(&self) -> Result<NotificationOpcode, UnknownOpcode> {
         self.header.notification_opcode()
     }
 
+    /// # Errors
+    ///
+    /// When the frame is not a response.
     pub fn status(&self) -> Result<i32, FramingError> {
         self.expect_kind(FrameKind::Response)?;
         let (head, _) =
@@ -262,6 +296,10 @@ impl<'a> Frame<'a> {
         Ok(head.status.get())
     }
 
+    /// # Errors
+    ///
+    /// When the frame is not a notification of `M`, or its body does not hold
+    /// an `M` and the payload that `M` declares.
     pub fn notification<M: NotificationBody>(&self) -> Result<Notification<'a, M>, FramingError> {
         self.expect_kind(FrameKind::Notification)?;
         self.expect_raw_opcode(M::OPCODE.as_u16())?;
@@ -269,6 +307,10 @@ impl<'a> Frame<'a> {
         Ok(Notification::new(body, payload))
     }
 
+    /// # Errors
+    ///
+    /// When the frame is not a request of `M`, or its body does not hold a
+    /// valid request head, an `M` and the payload that `M` declares.
     pub fn request<M: RequestBody>(&self) -> Result<Request<'a, M>, FramingError> {
         self.expect_kind(FrameKind::Request)?;
         self.expect_raw_opcode(M::OPCODE.as_u16())?;
@@ -282,6 +324,11 @@ impl<'a> Frame<'a> {
         Ok(Request::new(head, body, payload))
     }
 
+    /// # Errors
+    ///
+    /// When the frame is not a response of `M`, its status is not an error
+    /// status, an error status is followed by a body, or a success does not hold
+    /// an `M` and the payload that `M` declares.
     pub fn response<M: ResponseBody>(&self) -> Result<ResponseOutcome<'a, M>, FramingError> {
         self.expect_kind(FrameKind::Response)?;
         self.expect_raw_opcode(M::OPCODE.as_u16())?;
@@ -370,6 +417,10 @@ impl<'a> FrameWriter<'a> {
 
     pub const ERROR_RESPONSE_LEN: usize = FRAME_HEADER_LEN + RESPONSE_HEAD_LEN;
 
+    /// # Errors
+    ///
+    /// When `request_id` is 0, `head` or `body` is invalid, a region of `body`
+    /// passes `limits`, or `buf` cannot hold the frame.
     pub fn request<M: RequestBody>(
         buf: &'a mut [u8],
         limits: &Limits,
@@ -390,6 +441,10 @@ impl<'a> FrameWriter<'a> {
         Ok(writer)
     }
 
+    /// # Errors
+    ///
+    /// When `request_id` is 0, `body` is invalid, a region of `body` passes
+    /// `limits`, or `buf` cannot hold the frame.
     pub fn response<M: ResponseBody>(
         buf: &'a mut [u8],
         limits: &Limits,
@@ -415,6 +470,10 @@ impl<'a> FrameWriter<'a> {
         Ok(writer)
     }
 
+    /// # Errors
+    ///
+    /// When `body` is invalid, a region of it passes `limits`, or `buf` cannot
+    /// hold the frame.
     pub fn notification<M: NotificationBody>(
         buf: &'a mut [u8],
         limits: &Limits,
@@ -428,6 +487,10 @@ impl<'a> FrameWriter<'a> {
         Ok(writer)
     }
 
+    /// # Errors
+    ///
+    /// When `opcode` has no response, `status` is not an error status,
+    /// `request_id` is 0 or `buf` cannot hold the frame.
     pub fn error_response(
         buf: &'a mut [u8],
         request_id: u64,
@@ -452,6 +515,9 @@ impl<'a> FrameWriter<'a> {
         writer.finish()
     }
 
+    /// # Errors
+    ///
+    /// The errors of [`FrameWriter::payload_buf`] for the length of `bytes`.
     pub fn payload(&mut self, bytes: &[u8]) -> Result<(), FramingError> {
         let slot = self.payload_buf(bytes.len())?;
         slot.copy_from_slice(bytes);
@@ -459,6 +525,10 @@ impl<'a> FrameWriter<'a> {
     }
 
     /// Reserves `len` payload bytes for direct filling.
+    ///
+    /// # Errors
+    ///
+    /// When `len` passes the payload still owed or the room left in the buffer.
     pub fn payload_buf(&mut self, len: usize) -> Result<&mut [u8], FramingError> {
         let wanted = u32::try_from(len).map_err(|_| FramingError::LengthOverflow)?;
         if wanted > self.payload_owed {
@@ -481,6 +551,10 @@ impl<'a> FrameWriter<'a> {
         Ok(slot)
     }
 
+    /// # Errors
+    ///
+    /// [`FramingError::IncompletePayload`] when part of the payload that the
+    /// body declared is not written.
     pub fn finish(self) -> Result<&'a [u8], FramingError> {
         if self.payload_owed != 0 {
             return Err(FramingError::IncompletePayload {

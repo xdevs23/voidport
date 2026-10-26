@@ -91,6 +91,12 @@ impl<'a, H: StreamEntry + 'a> StreamWriter<'a, H> {
 
     /// When the entry does not fit, the caller stops enumerating and resumes
     /// from the cookie of the entry in the next request.
+    ///
+    /// # Errors
+    ///
+    /// [`FramingError::TailLengthMismatch`] when `tail` differs from the
+    /// length that `header` declares, and [`FramingError::BufferTooSmall`]
+    /// when the entry does not fit.
     pub fn push(&mut self, header: &H, tail: &[u8]) -> Result<(), FramingError> {
         if header.tail_len() as usize != tail.len() {
             return Err(FramingError::TailLengthMismatch {
