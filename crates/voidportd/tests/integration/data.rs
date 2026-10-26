@@ -5,7 +5,6 @@ use voidport_test_server as support;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 
-use crate::expect_done::ExpectDone as _;
 use rustix::fs::OFlags;
 use support::fixture::{Fixture, supports_user_xattrs};
 use support::wire::{ROOT, status};
@@ -448,7 +447,8 @@ fn a_read_only_node_cannot_be_given_a_writable_name_by_a_hard_link() {
         .expect("resolves");
     client
         .link(writable.node_id, admitted.node_id, "allowed")
-        .expect_done("a read-write node links");
+        .map(drop)
+        .expect("a read-write node links");
     assert!(fixture.tree("allowed").exists());
 }
 
@@ -564,10 +564,14 @@ fn a_created_symlink_carries_the_ownership_contract_too() {
         .symlink(ROOT, "link", "data.bin")
         .expect("a guest may create a symlink");
     assert!(link.is_symlink());
-    client.mkdir(ROOT, "dir", 0o755).expect_done("creatable");
+    client
+        .mkdir(ROOT, "dir", 0o755)
+        .map(drop)
+        .expect("creatable");
     client
         .mknod(ROOT, "pipe", 0o010_644)
-        .expect_done("creatable");
+        .map(drop)
+        .expect("creatable");
 
     let owner = |name: &str| {
         let metadata = fs::symlink_metadata(fixture.tree(name)).expect("the host entry exists");
@@ -785,7 +789,8 @@ fn a_symlink_node_gains_a_second_name_by_a_hard_link() {
     symlink("/nowhere/at/all", fixture.tree("dangling")).expect("writable");
     client
         .symlink(ROOT, "escape", outside_path)
-        .expect_done("a guest may create a symlink");
+        .map(drop)
+        .expect("a guest may create a symlink");
 
     for (name, target) in [("dangling", "/nowhere/at/all"), ("escape", outside_path)] {
         let original = client.lookup(ROOT, name).expect("resolves");
@@ -990,7 +995,7 @@ fn a_disconnect_releases_the_session_behind_a_blocking_lock_request() {
     // The reference of the session on this unrelated node is what its teardown has
     // to release.
     let sub = fixture.tree("sub");
-    client.lookup(ROOT, "sub").expect_done("resolves");
+    client.lookup(ROOT, "sub").map(drop).expect("resolves");
     assert!(open_descriptors(&sub) > 0, "the session pinned it");
 
     let file = client.lookup(ROOT, "data.bin").expect("resolves");
@@ -1150,7 +1155,10 @@ fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
 
     // The bystander works before the storm, so the storm is measured and not a
     // first-time resolution.
-    bystander.lookup(ROOT, "data.bin").expect_done("resolves");
+    bystander
+        .lookup(ROOT, "data.bin")
+        .map(drop)
+        .expect("resolves");
     let retained = open_descriptors(&path);
 
     let witnessed = witness.lookup(ROOT, "data.bin").expect("resolves");
@@ -1198,7 +1206,8 @@ fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
 
     bystander
         .lookup(ROOT, "sub")
-        .expect_done("the server still serves");
+        .map(drop)
+        .expect("the server still serves");
 
     holder
         .setlk(held_handle, lock(1, lock_type::UNLOCK, 100, 200), false)

@@ -6,7 +6,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 
-use crate::expect_done::ExpectDone as _;
 use rustix::fs::OFlags;
 use support::fixture::Fixture;
 use support::wire::{ROOT, WireClient, status, whole_file_lock};
@@ -53,13 +52,15 @@ fn tcp_and_unix_serve_sessions() {
     let mut over_tcp = WireClient::tcp(fixture.server.data_tcp()).expect("tcp accepts");
     over_tcp
         .hello("plain", "/tree")
-        .expect_done("the mount resolves");
+        .map(drop)
+        .expect("the mount resolves");
     assert!(over_tcp.lookup(ROOT, "data.bin").is_ok());
 
     let mut over_unix = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
     over_unix
         .hello("plain", "/tree")
-        .expect_done("the mount resolves");
+        .map(drop)
+        .expect("the mount resolves");
     assert!(over_unix.lookup(ROOT, "data.bin").is_ok());
 
     let path = fixture.server.data_unix().to_path_buf();
@@ -399,7 +400,7 @@ fn the_control_plane_lists_live_sessions_with_their_counts() {
     assert_eq!(session.handles, 1);
 
     let mut other = fixture.server.mount("plain", "/tree");
-    other.lookup(ROOT, "sub").expect_done("resolves");
+    other.lookup(ROOT, "sub").map(drop).expect("resolves");
     let listed = sessions(&mut control);
     assert_eq!(listed.len(), 2);
     assert_ne!(listed[0].id, listed[1].id);
@@ -529,7 +530,8 @@ fn a_directory_graft_downgraded_to_read_only_binds_at_the_next_child_operation()
     assert!(tree.is_directory());
     client
         .mkdir(tree.node_id, "before", 0o755)
-        .expect_done("rw");
+        .map(drop)
+        .expect("rw");
 
     drop(control.expect_ok(&Request::RuleRemove {
         namespace: plain.clone(),
@@ -674,7 +676,8 @@ fn re_targeting_a_directory_graft_reaches_a_mounted_session_at_its_next_child_lo
 
     client
         .create(tree.node_id, "fresh", OFlags::RDWR, 0o644)
-        .expect_done("creates");
+        .map(drop)
+        .expect("creates");
     assert!(elsewhere.join("fresh").exists());
     assert!(!fixture.tree("fresh").exists());
 }

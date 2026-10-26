@@ -6,7 +6,6 @@ use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
-use crate::expect_done::ExpectDone as _;
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey as _;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
@@ -45,7 +44,8 @@ fn join(fixture: &Fixture, first: &WireClient) -> WireClient {
     let mut joined = fixture.server.dial();
     joined
         .join(first.token())
-        .expect_done("the join was refused");
+        .map(drop)
+        .expect("the join was refused");
     joined
 }
 
@@ -241,14 +241,17 @@ fn a_join_to_a_server_with_no_session_is_judged_by_its_token() {
 fn the_session_ends_with_its_last_connection_and_not_before() {
     let fixture = Fixture::start("session-last");
     let mut first = fixture.server.mount("plain", "/tree");
-    first.lookup(ROOT, "data.bin").expect_done("a file");
+    first.lookup(ROOT, "data.bin").map(drop).expect("a file");
     let mut second = join(&fixture, &first);
     let nodes = session(&fixture).nodes;
     drop(first);
     // A request answered after the other connection left is answered in the same
     // session.
     fixture.server.until(|| session(&fixture).connections == 1);
-    second.getattr(ROOT).expect_done("the session serves on");
+    second
+        .getattr(ROOT)
+        .map(drop)
+        .expect("the session serves on");
     assert_eq!(session(&fixture).nodes, nodes, "nothing was torn down");
     second.disconnect(&fixture.server);
     assert!(
@@ -387,7 +390,7 @@ fn an_outcome_closes_the_connection_it_names_and_answers_the_kept_reply() {
 fn retiring_a_connection_closes_it_and_drops_its_records() {
     let fixture = Fixture::start("retire");
     let mut first = fixture.server.mount("plain", "/tree");
-    first.lookup(ROOT, "data.bin").expect_done("a file");
+    first.lookup(ROOT, "data.bin").map(drop).expect("a file");
     let mut second = join(&fixture, &first);
     second.retire(first.connection_id()).expect("retired");
     assert!(
@@ -1020,7 +1023,7 @@ fn a_kept_reply_goes_when_the_next_request_arrives() {
     let (lookup, bytes) = first.encoded(ROOT, &lookup_request(), b"data.bin");
     first.send_bytes(&bytes);
     drop(first.receive().expect("answered"));
-    first.getattr(ROOT).expect_done("the next request");
+    first.getattr(ROOT).map(drop).expect("the next request");
     let mut asking = join(&fixture, &first);
     assert_eq!(
         asking.outcome(first.connection_id(), lookup),

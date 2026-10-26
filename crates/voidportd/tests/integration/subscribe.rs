@@ -2,7 +2,6 @@
 
 use voidport_test_server as support;
 
-use crate::expect_done::ExpectDone as _;
 use support::Dial;
 use support::fixture::Fixture;
 use support::wire::{ShareLine, ShareNotification, WireClient, status};
@@ -625,7 +624,7 @@ fn registration_linearizes_against_publication() {
 fn a_consumer_that_lets_its_queue_fill_lapses_and_costs_nobody_else() {
     let fixture = Fixture::start("subscribe-lapse");
     let mut laggard = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
-    laggard.hello("plain", "").expect_done("mounted");
+    laggard.hello("plain", "").map(drop).expect("mounted");
     laggard.subscribe().expect("subscribed");
     let opening = laggard.share_snapshot();
     assert_eq!(opening.len(), 2, "the fixture's two grafts");

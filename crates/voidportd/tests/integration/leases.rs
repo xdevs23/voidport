@@ -10,7 +10,6 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
-use crate::expect_done::ExpectDone as _;
 use rustix::fs::{OFlags, inotify};
 use rustix::io::Errno;
 use support::Dial as _;
@@ -315,7 +314,8 @@ fn a_second_open_for_writing_waits_for_the_recall_of_the_first() {
     let second = guest.send(file, &writing, &[]);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
 
     let replying = guest.send(
         file,
@@ -336,7 +336,8 @@ fn a_second_open_for_writing_waits_for_the_recall_of_the_first() {
     assert_eq!(replied, [first, second, replying]);
     guest
         .renew()
-        .expect_done("no recall is left open, so the window renews");
+        .map(drop)
+        .expect("no recall is left open, so the window renews");
 }
 
 #[test]
@@ -439,7 +440,8 @@ fn the_handles_of_a_writing_guest_wait_until_a_host_reader_closes_the_file() {
     let read = send_read(&mut guest, written, 5);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
 
     drop(reader);
     let replies = replied_and_settled(&mut guest, &[write, read], file);
@@ -510,7 +512,8 @@ fn another_session_opening_the_file_recalls_the_writing_session_first() {
     let read = send_read(&mut guest, written, 5);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
     let released = send_release(&mut other, handle);
     drop(replied_and_settled(&mut other, &[released], other_file));
     let replies = replied_and_settled(&mut guest, &[read], file);
@@ -547,7 +550,8 @@ fn a_handle_opened_while_the_cached_handles_wait_goes_on_once_they_are_released(
     guest.send_bytes(&bytes);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
 
     let released = send_release(&mut guest, cached);
     assert_eq!(statuses(&mut guest, &[write, released]), [0, 0]);
@@ -612,7 +616,8 @@ fn two_sessions_that_read_the_file_hand_it_over_to_the_one_that_writes() {
     let read = send_read(&mut second, reading, 5);
     second
         .getattr(second_file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
     first.release(written).expect("the handle releases");
     let released = send_release(&mut first, cached);
     drop(replied_and_settled(&mut first, &[released], file));
@@ -696,7 +701,8 @@ fn a_lease_tried_again_while_a_host_reader_stays_opens_and_closes_nothing() {
         &path,
         inotify::WatchFlags::OPEN | inotify::WatchFlags::CLOSE_WRITE,
     )
-    .expect_done("the file is watched");
+    .map(drop)
+    .expect("the file is watched");
 
     // A second host reader opens and closes the file, and a read of the
     // session waits: both try the lease again, which the first reader has
@@ -705,7 +711,8 @@ fn a_lease_tried_again_while_a_host_reader_stays_opens_and_closes_nothing() {
     let read = send_read(&mut guest, written, 5);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
 
     drop(reader);
     let replies = replied_and_settled(&mut guest, &[read], file);
@@ -849,7 +856,8 @@ fn a_cached_handle_reads_once_the_host_writer_has_closed_the_file() {
     let joining = send_read(&mut guest, joined, 7);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
 
     drop(writer);
     let replies = replied_and_settled(&mut guest, &[read, beside, joining], file);
@@ -931,7 +939,8 @@ fn a_renewal_waits_until_the_open_recalls_are_replied_to() {
     let renewal = guest.send(0, &RenewRequest::default(), &[]);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
 
     let reply = guest.send(
         file,
@@ -1027,7 +1036,8 @@ fn a_relinquish_fails_the_requests_that_wait_for_a_host_writer() {
     let read = send_read(&mut guest, cached, 1);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
     let relinquishing = guest.send(0, &RelinquishRequest::default(), &[]);
     assert_eq!(
         statuses(&mut guest, &[read, relinquishing]),
@@ -1065,7 +1075,8 @@ fn a_read_after_a_relinquish_waits_for_the_release_of_a_handle_that_cached_pages
     let read = send_read(&mut guest, uncached, 1);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
     let released = send_release(&mut guest, cached);
     assert_eq!(
         statuses(&mut guest, &[read, released]),
@@ -1109,7 +1120,8 @@ fn a_read_into_the_page_cache_through_an_uncached_handle_waits_for_the_host_writ
     let read = send_page_cache_read(&mut guest, uncached, 7);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
     writer.write_all_at(b"written", 0).expect("the host writes");
     drop(writer);
     written_reply(&mut guest, read);
@@ -1130,7 +1142,8 @@ fn a_renewal_is_answered_while_a_read_into_the_page_cache_waits_for_the_lease() 
     let read = send_page_cache_read(&mut guest, uncached, 7);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
     assert_ne!(
         guest.renew(),
         Ok((0, 0)),
@@ -1149,7 +1162,8 @@ fn a_read_into_the_page_cache_waiting_for_the_lease_ends_with_eintr_on_a_cancel(
     let read = send_page_cache_read(&mut guest, uncached, 7);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
     guest.cancel(read);
     assert_eq!(
         statuses(&mut guest, &[read]),
@@ -1175,7 +1189,8 @@ fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
     let read = send_page_cache_read(&mut guest, uncached, 7);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
     let renewal = guest.send(0, &RenewRequest::default(), &[]);
     let mut replies = [0; 2].map(|_| {
         let reply = guest.receive_message().expect("the server replies");
@@ -1218,11 +1233,13 @@ fn a_read_into_the_page_cache_during_a_break_waits_for_the_cached_handles_and_th
     let read = send_page_cache_read(&mut guest, uncached, 7);
     guest
         .getattr(file)
-        .expect_done("the server replies meanwhile");
+        .map(drop)
+        .expect("the server replies meanwhile");
     guest.release(cached).expect("the handle releases");
     guest
         .getattr(file)
-        .expect_done("the read waits for the host writer now");
+        .map(drop)
+        .expect("the read waits for the host writer now");
     writer.write_all_at(b"written", 0).expect("the host writes");
     drop(writer);
     written_reply(&mut guest, read);

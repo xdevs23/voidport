@@ -8,7 +8,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use crate::expect_done::ExpectDone as _;
 use rustix::fs::{CWD, FileType, Mode, OFlags, RenameFlags, mknodat, renameat_with};
 use rustix::io::Errno;
 use support::Dial as _;
@@ -114,7 +113,9 @@ fn assert_nothing_applied_to_an_entry_swapped_in(
         std::os::unix::fs::lchown(&other, Some(OTHER), Some(OTHER)).expect("root may chown");
         let given = fs::symlink_metadata(&other).expect("the other entry exists");
 
-        while_swapped(&created, &other, || make(client, &name)).expect_done("the make succeeds");
+        while_swapped(&created, &other, || make(client, &name))
+            .map(drop)
+            .expect("the make succeeds");
 
         let swapped_in = fs::symlink_metadata(&created).expect("an entry is at the name");
         assert_eq!(

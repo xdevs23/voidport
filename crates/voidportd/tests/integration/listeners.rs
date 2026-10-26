@@ -4,7 +4,6 @@ use voidport_test_server as support;
 
 use std::path::{Path, PathBuf};
 
-use crate::expect_done::ExpectDone as _;
 use support::wire::{ROOT, WireClient};
 use support::{ControlClient, RunningServer, TempDir};
 use voidport_control::{ErrorCode, Listener, ListenerInfo, Reply, Request};
@@ -108,10 +107,12 @@ fn added(client: &mut ControlClient, listener: Listener) -> ListenerInfo {
 fn mounts(mut client: WireClient) {
     client
         .hello("plain", "/tree")
-        .expect_done("the mount resolves");
+        .map(drop)
+        .expect("the mount resolves");
     client
         .lookup(ROOT, "data.bin")
-        .expect_done("the graft is reachable through the new listener");
+        .map(drop)
+        .expect("the graft is reachable through the new listener");
 }
 
 #[test]
@@ -231,7 +232,8 @@ fn removing_a_listener_stops_new_connections_and_leaves_its_sessions_serving() {
     let mut mounted = WireClient::unix(&path).expect("the listener accepts");
     mounted
         .hello("plain", "/tree")
-        .expect_done("the mount resolves");
+        .map(drop)
+        .expect("the mount resolves");
 
     drop(client.expect_ok(&Request::ListenerRemove {
         endpoint: endpoint.clone(),
@@ -245,7 +247,8 @@ fn removing_a_listener_stops_new_connections_and_leaves_its_sessions_serving() {
 
     mounted
         .lookup(ROOT, "data.bin")
-        .expect_done("an already-accepted session is untouched by removal");
+        .map(drop)
+        .expect("an already-accepted session is untouched by removal");
     let Reply::SessionList { sessions } = client.expect_ok(&Request::SessionList {}) else {
         panic!("session-list answers sessions");
     };
@@ -281,7 +284,8 @@ fn a_removed_tcp_listener_stops_accepting_and_gives_its_source_form_back() {
     let mut mounted = WireClient::tcp(address).expect("the listener accepts");
     mounted
         .hello("plain", "/tree")
-        .expect_done("the mount resolves");
+        .map(drop)
+        .expect("the mount resolves");
 
     drop(client.expect_ok(&Request::ListenerRemove {
         endpoint: endpoint.clone(),
@@ -293,7 +297,8 @@ fn a_removed_tcp_listener_stops_accepting_and_gives_its_source_form_back() {
     );
     mounted
         .lookup(ROOT, "data.bin")
-        .expect_done("an already-accepted session is untouched by removal");
+        .map(drop)
+        .expect("an already-accepted session is untouched by removal");
 
     let again = add(&mut client, tcp_listener());
     mounts(WireClient::tcp(again.parse().expect("a bound address")).expect("the new one accepts"));

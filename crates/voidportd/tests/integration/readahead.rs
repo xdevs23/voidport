@@ -17,7 +17,6 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::sync::mpsc;
 
-use crate::expect_done::ExpectDone as _;
 use rustix::fs::{OFlags, inotify};
 use support::fixture::Fixture;
 use support::grants_leases;
@@ -48,7 +47,8 @@ fn mounted(fixture: &Fixture) -> WireClient {
         WireClient::unix(fixture.server.data_unix()).expect("the unix listener accepts");
     guest
         .hello("plain", "/tree")
-        .expect_done("the session opens");
+        .map(drop)
+        .expect("the session opens");
     guest.lease_files();
     guest
 }
@@ -166,7 +166,8 @@ fn a_cancel_closes_a_read_ahead_and_the_connection_goes_on() {
     let handle = leased_handle(&fixture, &mut guest, file.node);
     let watch = inotify::init(inotify::CreateFlags::CLOEXEC).expect("an inotify instance");
     inotify::add_watch(&watch, fixture.graft_root(), inotify::WatchFlags::CREATE)
-        .expect_done("the tree is watched");
+        .map(drop)
+        .expect("the tree is watched");
 
     let read = guest.read_ahead(handle, 0, file.piece);
     guest.cancel(read);
@@ -206,7 +207,8 @@ fn a_host_writer_stops_a_read_ahead_and_waits_for_the_reply_to_the_recall() {
         WireClient::unix(fixture.server.data_unix()).expect("the unix listener accepts");
     reader
         .join(guest.token())
-        .expect_done("the connection joins");
+        .map(drop)
+        .expect("the connection joins");
     let file = written(&fixture, &mut guest);
     let handle = leased_handle(&fixture, &mut reader, file.node);
     let read = reader.read_ahead(handle, 0, file.piece);
