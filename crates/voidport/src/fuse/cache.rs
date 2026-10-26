@@ -119,7 +119,7 @@ impl MountCache {
 
     /// Holds every read and write, and caches nothing, until the returned lapse
     /// is dropped, and returns every node.
-    pub fn hold(&self) -> (Lapse, Vec<u64>) {
+    pub(crate) fn hold(&self) -> (Lapse, Vec<u64>) {
         let kept = self.kept.lapse();
         let (pages, nodes) = self.pages.hold();
         (

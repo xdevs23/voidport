@@ -563,14 +563,14 @@ impl Drop for Guardian {
 }
 
 impl Serving {
-    pub fn join(self) -> Result<(), SessionError> {
+    pub(crate) fn join(self) -> Result<(), SessionError> {
         let Self { thread, stopper } = self;
         let ended = join_session(thread);
         drop(stopper);
         ended
     }
 
-    pub fn stop(self) -> Result<(), SessionError> {
+    pub(crate) fn stop(self) -> Result<(), SessionError> {
         let Self { thread, stopper } = self;
         drop(stopper);
         join_session(thread)
@@ -681,7 +681,7 @@ fn ready(
 }
 
 impl Unstarted {
-    pub fn new() -> Result<Self, GuardianError> {
+    pub(crate) fn new() -> Result<Self, GuardianError> {
         let (socket, theirs) = socketpair(
             AddressFamily::UNIX,
             SocketType::SEQPACKET,
@@ -793,6 +793,11 @@ impl Writer {
 /// dropped the pages, and then closes the last descriptor of the connection,
 /// which ends the connection and leaves the mountpoint a dead endpoint. The
 /// guardian of a mount with auto-unmount then unmounts the mountpoint through
+///
+/// # Errors
+///
+/// A [`GuardianError`] for a hand-over that cannot be read, a connection or
+/// lifeline that fails, or a mountpoint that cannot be released.
 /// the `fusermount3` helper that mounted, and its exit closes the copy of the
 /// socket of the helper.
 pub fn serve() -> Result<(), GuardianError> {

@@ -207,6 +207,9 @@ impl fmt::Display for Death {
 }
 
 impl Client {
+    /// # Errors
+    ///
+    /// As [`Self::mount_with`].
     pub async fn mount(
         endpoint: &Endpoint,
         namespace: &str,
@@ -217,6 +220,11 @@ impl Client {
 
     /// The first handshake is not resilient: a mount that cannot be established
     /// is a mount error, not a mount that silently starts out degraded.
+    ///
+    /// # Errors
+    ///
+    /// A [`ConnectError`] for a server that cannot be reached, refuses the
+    /// mount, or answers the handshake wrongly.
     pub async fn mount_with(
         endpoint: &Endpoint,
         namespace: &str,

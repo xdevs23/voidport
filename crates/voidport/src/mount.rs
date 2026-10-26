@@ -163,6 +163,10 @@ pub struct Mount {
 }
 
 impl Mount {
+    /// # Errors
+    ///
+    /// A [`MountError`] for a runtime, client, subscription, mount, session
+    /// or guardian that cannot be started.
     pub fn new(
         url: &MountUrl,
         mountpoint: &Path,
@@ -489,6 +493,11 @@ impl Mount {
     /// rejects for another reason, such as on a connection another process
     /// aborted, does not show that, and neither does a kernel without `fusectl`,
     /// where a destroyed connection cannot be told from a live one. The leases
+    /// # Errors
+    ///
+    /// [`TeardownError::Unmount`] for a mountpoint the kernel does not
+    /// unmount, which leaves the mount serving, and
+    /// [`TeardownError::Session`] for a session that ended with an error.
     /// then remain until the window has passed. Without the runtime this returns
     /// `false`.
     fn give_up_leases(&mut self) -> bool {
@@ -651,6 +660,10 @@ pub fn unmount(mountpoint: &Path) -> io::Result<()> {
 #[non_exhaustive]
 pub enum MountError {
     #[error("the client runtime could not be started")]
+///
+/// # Errors
+///
+/// The error of the kernel, such as `EBUSY` for a busy mountpoint.
     Runtime(#[source] io::Error),
     #[error(transparent)]
     Connect(#[from] ConnectError),

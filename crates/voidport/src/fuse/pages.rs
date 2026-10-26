@@ -273,7 +273,7 @@ impl PageCache {
 
     /// As [`Self::fill`] for a request of `client`, which fails while it waits
     /// once the requests of `client` fail ([`Client::fails_requests`]).
-    pub async fn fill_for(
+    pub(crate) async fn fill_for(
         &self,
         client: &Client,
         node_id: u64,
@@ -349,7 +349,7 @@ impl PageCache {
     /// last drop. Mapping a file opens it, so the last release comes after
     /// the last unmap. A release that no open counted, which only an open
     /// path without the count leads to, is logged and treated as the last one.
-    pub async fn released(self: &Arc<Self>, node_id: u64) -> Result<(), DropError> {
+    pub(crate) async fn released(self: &Arc<Self>, node_id: u64) -> Result<(), DropError> {
         if !self.file_io.drops_pages_at_last_release() {
             return Ok(());
         }

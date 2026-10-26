@@ -5,8 +5,8 @@
 //! hands the work to the async runtime of the mount, and replies from there. A
 //! forget is queued with the client, which sends it from a task. The loops call
 //! into one shared adapter, so the adapter has no state that a callback mutates
-//! in place. [`VoidportFs::negotiate`] runs during the FUSE_INIT exchange, before
-//! any loop exists.
+//! in place. `VoidportFs::negotiate` runs during the `FUSE_INIT` exchange,
+//! before any loop exists.
 //!
 //! The kernel node id is the server node id.
 //!
@@ -209,7 +209,7 @@ impl VoidportFs {
     /// `lk_flags` of the kernel and the wire `FileLock` has no lock-namespace
     /// field, so routing `flock(2)` to the server would conflate it with record
     /// locks. `flock` is guest-local per mount.
-    pub fn negotiate(self, init: &mut Init) -> Result<Self, MissingCapabilities> {
+    pub(crate) fn negotiate(self, init: &mut Init) -> Result<Self, MissingCapabilities> {
         init.require(
             InitFlags::DO_READDIRPLUS
                 | InitFlags::POSIX_LOCKS

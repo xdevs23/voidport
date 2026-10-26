@@ -105,6 +105,9 @@ pub struct MountUrl {
 }
 
 impl MountUrl {
+    /// # Errors
+    ///
+    /// A [`UrlError`] that names what of `raw` is not a mount URL.
     pub fn parse(raw: &str) -> Result<Self, UrlError> {
         let url = Url::parse(raw).map_err(|error| UrlError::Syntax {
             reason: error.to_string(),

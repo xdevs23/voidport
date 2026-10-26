@@ -347,6 +347,11 @@ fn open_flags(flags: u32) -> OpenFlags {
 impl Client {
     /// The interrupt of `origin` ends a lookup at once, and the lookup that a
     /// later reply counts is forgotten.
+    ///
+    /// # Errors
+    ///
+    /// The errno the server answered with, and `EINTR` for a lookup ended by
+    /// the interrupt.
     pub async fn lookup(
         &self,
         origin: Origin<'_>,
@@ -404,6 +409,10 @@ impl Client {
         }
     }
 
+    /// # Errors
+    ///
+    /// The errno the server answered with, and `EINTR` for a getattr ended by
+    /// the interrupt.
     pub async fn getattr(
         &self,
         origin: Origin<'_>,
@@ -512,7 +521,11 @@ impl Client {
         .map(|(attr, _)| attr)
     }
 
-    pub async fn readlink(&self, origin: Origin<'_>, node_id: u64) -> Result<Vec<u8>, Errno> {
+    pub(crate) async fn readlink(
+        &self,
+        origin: Origin<'_>,
+        node_id: u64,
+    ) -> Result<Vec<u8>, Errno> {
         self.call::<_, ReadlinkResponse, _>(
             origin,
             node_id,
@@ -524,7 +537,7 @@ impl Client {
         .await
     }
 
-    pub async fn symlink(
+    pub(crate) async fn symlink(
         &self,
         origin: Origin<'_>,
         parent: u64,
@@ -548,6 +561,10 @@ impl Client {
         .await
     }
 
+    /// # Errors
+    ///
+    /// The errno the server answered with, and `EINTR` for a mkdir ended by
+    /// the interrupt.
     pub async fn mkdir(
         &self,
         origin: Origin<'_>,
@@ -575,7 +592,7 @@ impl Client {
 
     /// The kind is in the file-type bits of `mode`. The server creates a FIFO
     /// and a socket file and returns `EPERM` for anything else.
-    pub async fn mknod(
+    pub(crate) async fn mknod(
         &self,
         origin: Origin<'_>,
         parent: u64,
@@ -601,7 +618,12 @@ impl Client {
         .await
     }
 
-    pub async fn unlink(&self, origin: Origin<'_>, parent: u64, name: &[u8]) -> Result<(), Errno> {
+    pub(crate) async fn unlink(
+        &self,
+        origin: Origin<'_>,
+        parent: u64,
+        name: &[u8],
+    ) -> Result<(), Errno> {
         let body = UnlinkRequest {
             name_len: U32::new(length(name)?),
         };
@@ -616,7 +638,12 @@ impl Client {
         .await
     }
 
-    pub async fn rmdir(&self, origin: Origin<'_>, parent: u64, name: &[u8]) -> Result<(), Errno> {
+    pub(crate) async fn rmdir(
+        &self,
+        origin: Origin<'_>,
+        parent: u64,
+        name: &[u8],
+    ) -> Result<(), Errno> {
         let body = RmdirRequest {
             name_len: U32::new(length(name)?),
         };
@@ -631,7 +658,7 @@ impl Client {
         .await
     }
 
-    pub async fn rename(
+    pub(crate) async fn rename(
         &self,
         origin: Origin<'_>,
         parent: u64,
@@ -660,7 +687,7 @@ impl Client {
         .await
     }
 
-    pub async fn link(
+    pub(crate) async fn link(
         &self,
         origin: Origin<'_>,
         target: u64,
@@ -1011,6 +1038,10 @@ impl Client {
     }
 
     /// The window counts from the moment this was called.
+    ///
+    /// # Errors
+    ///
+    /// The errno the server answered with.
     pub async fn renew(&self, caller: Caller) -> Result<Granted, Errno> {
         let body = RenewRequest {
             reserved: U32::ZERO,
@@ -1099,6 +1130,10 @@ impl Client {
         .await
     }
 
+    /// # Errors
+    ///
+    /// The errno the server answered with, and `EINTR` for a statfs ended by
+    /// the interrupt.
     pub async fn statfs(&self, origin: Origin<'_>, node_id: u64) -> Result<StatfsResponse, Errno> {
         self.call::<_, StatfsResponse, _>(
             origin,
@@ -1201,7 +1236,7 @@ impl Client {
         }
     }
 
-    pub async fn getxattr(
+    pub(crate) async fn getxattr(
         &self,
         origin: Origin<'_>,
         node_id: u64,
@@ -1228,7 +1263,7 @@ impl Client {
         .await
     }
 
-    pub async fn setxattr(
+    pub(crate) async fn setxattr(
         &self,
         origin: Origin<'_>,
         node_id: u64,
@@ -1290,7 +1325,7 @@ impl Client {
         .await
     }
 
-    pub async fn removexattr(
+    pub(crate) async fn removexattr(
         &self,
         origin: Origin<'_>,
         node_id: u64,

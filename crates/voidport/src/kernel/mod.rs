@@ -47,6 +47,10 @@ pub enum Availability {
     NotPermitted,
 }
 
+/// # Errors
+///
+/// [`KernelError::Context`] for a filesystem context that fails to open for
+/// another reason than a missing module or a missing permission.
 pub fn availability() -> Result<Availability, KernelError> {
     match open_context() {
         Ok(_) => Ok(Availability::Usable),
@@ -56,6 +60,7 @@ pub fn availability() -> Result<Availability, KernelError> {
     }
 }
 
+#[must_use]
 pub fn can_dial(endpoint: &Endpoint) -> bool {
     Route::of(endpoint).is_ok()
 }
@@ -243,6 +248,11 @@ pub struct PendingMount<'a> {
 }
 
 impl<'a> PendingMount<'a> {
+    /// # Errors
+    ///
+    /// A URL that does not parse or that the module cannot dial, an option
+    /// that selects the share, a target that cannot be opened, a host that
+    /// does not resolve, or a value longer than a kernel mount option takes.
     pub fn new(
         written: &'a str,
         target: &Path,
@@ -285,6 +295,10 @@ impl<'a> PendingMount<'a> {
         })
     }
 
+    /// # Errors
+    ///
+    /// The failure of the first server, or of the last one when every server
+    /// refused the mount.
     pub fn make(self) -> Result<(), KernelError> {
         first_mounted(&self.servers, |server| {
             mount_share(
@@ -339,6 +353,11 @@ fn mount_share(
 
 /// The options of the module and read-only go through a reconfiguration of its
 /// filesystem, and then the attributes of the mount itself.
+///
+/// # Errors
+///
+/// A target that cannot be picked or remounted, or options the filesystem
+/// does not take.
 pub fn remount(target: &Path, options: &KernelMountOptions) -> Result<(), KernelError> {
     let at_target = |source: Errno| KernelError::Target {
         target: target.to_owned(),

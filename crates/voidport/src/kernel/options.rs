@@ -77,6 +77,7 @@ impl KernelMountOptions {
     }
 
     /// The other fields of `options` shape only the FUSE client.
+    #[must_use]
     pub fn for_client(options: &MountOptions) -> Self {
         let mut given = vec![Given::Value {
             name: option_name(MountOption::ReconnectStall).into_owned(),
@@ -97,6 +98,7 @@ impl KernelMountOptions {
             remount: false,
         }
     }
+    #[must_use]
 
     pub fn remounts(&self) -> bool {
         self.remount

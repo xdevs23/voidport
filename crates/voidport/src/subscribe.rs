@@ -186,7 +186,7 @@ impl Subscription {
         Self::open_with(client, None).await
     }
 
-    pub async fn open_recalling(
+    pub(crate) async fn open_recalling(
         client: Arc<Client>,
         recalls: mpsc::UnboundedSender<Recall>,
     ) -> Result<Self, Errno> {
@@ -261,6 +261,10 @@ impl Subscription {
     }
 
     /// A mount that is already gone is not an error to stop listening to.
+    ///
+    /// # Errors
+    ///
+    /// The errno the server answered the unsubscribe with.
     pub async fn close(&mut self) -> Result<(), Errno> {
         self.finished = true;
         self.subscribed = None;

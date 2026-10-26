@@ -42,6 +42,11 @@ pub struct AbortHandle {
 
 impl AbortHandle {
     /// A connection that the kernel already destroyed ignores the write.
+    ///
+    /// # Errors
+    ///
+    /// [`AbortError::Unavailable`] for a connection whose abort file could not
+    /// be opened, and [`AbortError::Write`] for a write to it that fails.
     pub fn abort(&self) -> Result<(), AbortError> {
         let file = self.file.as_deref().ok_or(AbortError::Unavailable)?;
         (&*file).write_all(b"1").map_err(AbortError::Write)
