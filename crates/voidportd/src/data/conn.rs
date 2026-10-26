@@ -53,6 +53,7 @@ use super::pool::Thread;
 use super::server::DataPlane;
 use super::session::{Kept, Left, Link, MountTarget, Peer, Session};
 use super::subscribe::{Notice, Wake, encode_entry};
+use super::token::Refused;
 use super::wire::{self, End, Ending, FileSink, FileSource, Out, ReplySink, SocketSource, Threads};
 use crate::data::cache::{Postponed, Unserved};
 use crate::data::node::ROOT_NODE_ID;
@@ -236,33 +237,8 @@ async fn handshake<R: AsyncRead + Unpin>(
     let Ok(body) = HelloRequest::read_from_bytes(rest) else {
         return Ok(Hello::Closed);
     };
-    let refuse = |errno| Ok(Hello::Refused { request_id, errno });
-
-    if body.protocol_version.get() != PROTOCOL_VERSION {
-        return refuse(Errno::PROTO);
-    }
-    let joins = body.joins();
-    if joins {
-        if body.namespace_len.get() != 0 || body.subpath_len.get() != 0 {
-            return refuse(Errno::INVAL);
-        }
-        if body.token_len.get() as usize > plane.signer().longest() {
-            return refuse(Errno::NOENT);
-        }
-    } else {
-        if body.token_len.get() != 0 {
-            return refuse(Errno::INVAL);
-        }
-        if body.subpath_len.get() > LIMITS.path_max.saturating_sub(1) {
-            return refuse(Errno::NAMETOOLONG);
-        }
-        if body.namespace_len.get() as usize > plane.longest_namespace() {
-            return refuse(Errno::NOENT);
-        }
-    }
-    // This version supports only `auth.mode: none`, which sends an empty blob.
-    if body.auth_len.get() != 0 {
-        return refuse(Errno::INVAL);
+    if let Err(errno) = check_hello(&body, plane) {
+        return Ok(Hello::Refused { request_id, errno });
     }
     let regions = body.namespace_len.get() as usize
         + body.subpath_len.get() as usize
@@ -278,63 +254,77 @@ async fn handshake<R: AsyncRead + Unpin>(
         return Ok(Hello::Closed);
     };
 
-    Ok(if joins {
-        join_session(plane, request_id, request.token()).await
+    let joined = if body.joins() {
+        join_session(plane, request.token()).await
     } else {
-        mount_namespace(plane, peer, request_id, &request).await
-    })
-}
-
-async fn join_session(plane: &DataPlane, request_id: u64, token: &[u8]) -> Hello {
-    let refuse = |errno| Hello::Refused { request_id, errno };
-    let session = match plane.signer().verify(token) {
-        Err(refused) => return refuse(refused.errno()),
-        Ok(id) => match plane.sessions().get(id) {
-            Some(session) => session,
-            None => return refuse(Errno::NOENT),
-        },
+        mount_namespace(plane, peer, &request).await
     };
-    match session.attach(plane.memory()).await {
-        Ok(link) => Hello::Accepted {
+    Ok(match joined {
+        Ok((session, link)) => Hello::Accepted {
             request_id,
             session,
             link,
         },
-        Err(errno) => refuse(errno),
+        Err(errno) => Hello::Refused { request_id, errno },
+    })
+}
+
+/// Checks the fixed part of a `Hello`, before the regions it announces are
+/// read.
+fn check_hello(body: &HelloRequest, plane: &DataPlane) -> Result<(), Errno> {
+    if body.protocol_version.get() != PROTOCOL_VERSION {
+        return Err(Errno::PROTO);
     }
+    if body.joins() {
+        if body.namespace_len.get() != 0 || body.subpath_len.get() != 0 {
+            return Err(Errno::INVAL);
+        }
+        if body.token_len.get() as usize > plane.signer().longest() {
+            return Err(Errno::NOENT);
+        }
+    } else {
+        if body.token_len.get() != 0 {
+            return Err(Errno::INVAL);
+        }
+        if body.subpath_len.get() > LIMITS.path_max.saturating_sub(1) {
+            return Err(Errno::NAMETOOLONG);
+        }
+        if body.namespace_len.get() as usize > plane.longest_namespace() {
+            return Err(Errno::NOENT);
+        }
+    }
+    // This version supports only `auth.mode: none`, which sends an empty blob.
+    if body.auth_len.get() != 0 {
+        return Err(Errno::INVAL);
+    }
+    Ok(())
+}
+
+async fn join_session(plane: &DataPlane, token: &[u8]) -> Result<(Arc<Session>, Arc<Link>), Errno> {
+    let id = plane.signer().verify(token).map_err(Refused::errno)?;
+    let session = plane.sessions().get(id).ok_or(Errno::NOENT)?;
+    let link = session.attach(plane.memory()).await?;
+    Ok((session, link))
 }
 
 async fn mount_namespace(
     plane: &DataPlane,
     peer: &Peer,
-    request_id: u64,
     request: &Request<'_, HelloRequest>,
-) -> Hello {
-    let refuse = |errno| Hello::Refused { request_id, errno };
-    let Some(name) = std::str::from_utf8(request.namespace())
+) -> Result<(Arc<Session>, Arc<Link>), Errno> {
+    let name = std::str::from_utf8(request.namespace())
         .ok()
         .and_then(|name| voidport_control::NamespaceName::new(name).ok())
-    else {
-        return refuse(Errno::INVAL);
-    };
+        .ok_or(Errno::INVAL)?;
     // One snapshot read for both: a namespace deleted between two reads would
     // hand a session a store the registry no longer names.
     let Some((namespace, Some(records))) = plane.mount_of(&name) else {
-        return refuse(Errno::NOENT);
+        return Err(Errno::NOENT);
     };
-    let subpath = match parse_subpath(request.subpath()) {
-        Ok(subpath) => subpath,
-        Err(errno) => return refuse(errno),
-    };
-    let id = match plane.sessions().next_id() {
-        Ok(id) => id,
-        Err(errno) => return refuse(errno),
-    };
-    let token = match plane.signer().mint(id) {
-        Ok(token) => token,
-        Err(errno) => return refuse(errno),
-    };
-    let session = match Session::mount(
+    let subpath = parse_subpath(request.subpath())?;
+    let id = plane.sessions().next_id()?;
+    let token = plane.signer().mint(id)?;
+    let session = Arc::new(Session::mount(
         id,
         token,
         peer.clone(),
@@ -345,22 +335,12 @@ async fn mount_namespace(
             subpath,
         },
         plane.identity(),
-    ) {
-        Ok(session) => Arc::new(session),
-        Err(errno) => return refuse(errno),
-    };
-    let link = match session.attach(plane.memory()).await {
-        Ok(link) => link,
-        Err(errno) => return refuse(errno),
-    };
+    )?);
+    let link = session.attach(plane.memory()).await?;
     // Registered before the reply is written, so a client that has its reply
     // finds the session in the registry.
     session.hold(plane.sessions().register(Arc::clone(&session)));
-    Hello::Accepted {
-        request_id,
-        session,
-        link,
-    }
+    Ok((session, link))
 }
 
 fn hello_reply(request_id: u64, connection_id: u64, token: &str) -> Result<Vec<u8>, FramingError> {
