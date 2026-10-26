@@ -13,6 +13,7 @@ use zerocopy::byteorder::little_endian::{I32, U32};
 use zerocopy::{FromBytes as _, IntoBytes as _};
 
 use crate::error::FramingError;
+use crate::length::wire_size_of;
 use crate::limits::Limits;
 use crate::macros::wire_struct;
 use crate::message::{WireStruct, is_error_status};
@@ -135,17 +136,13 @@ impl Stream {
     pub fn piece_bound(self, limits: &Limits) -> Option<u32> {
         let (header, tail) = match self {
             Self::Data => return None,
-            Self::DirEntries => (size_of::<DirEntryHeader>(), limits.name_max),
+            Self::DirEntries => (wire_size_of::<DirEntryHeader>(), limits.name_max),
             Self::ShareEntries => (
-                size_of::<ShareEntryHeader>(),
+                wire_size_of::<ShareEntryHeader>(),
                 limits.path_max.saturating_sub(1),
             ),
         };
-        Some(
-            u32::try_from(header)
-                .unwrap_or(u32::MAX)
-                .saturating_add(tail),
-        )
+        Some(header.saturating_add(tail))
     }
 }
 

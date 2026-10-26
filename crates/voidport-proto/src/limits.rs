@@ -1,6 +1,5 @@
-use core::mem::size_of;
-
 use crate::error::FramingError;
+use crate::length::wire_size_of;
 use crate::ops::xattr::XattrNameHeader;
 
 #[cfg(feature = "userspace")]
@@ -46,11 +45,10 @@ impl Limits {
             Part::Path => Some(self.path_max.saturating_sub(1)),
             Part::XattrName => Some(self.xattr_name_max),
             Part::XattrValue => Some(self.xattr_size_max),
-            Part::XattrList => {
-                Some(self.xattr_list_max.saturating_mul(
-                    u32::try_from(size_of::<XattrNameHeader>()).unwrap_or(u32::MAX),
-                ))
-            }
+            Part::XattrList => Some(
+                self.xattr_list_max
+                    .saturating_mul(wire_size_of::<XattrNameHeader>()),
+            ),
             Part::Handshake => None,
         }
     }
