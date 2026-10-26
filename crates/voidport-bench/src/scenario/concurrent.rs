@@ -24,24 +24,21 @@ pub fn one_writer_many_readers(
     readers: usize,
     records: usize,
     record_bytes: usize,
-    interval_ms: u64,
-    timeout_ms: u64,
-    poll_us: u64,
+    interval: Duration,
+    timeout: Duration,
+    poll: Duration,
 ) -> Result<Run> {
     anyhow::ensure!(readers > 0 && records > 0, "the scenario needs both");
     anyhow::ensure!(record_bytes >= 8, "a record carries its sequence number");
     let directory = fsutil::work_directory(&common.dir, "one-writer-many-readers")?;
     let path = directory.join("stream.bin");
-    let interval = Duration::from_millis(interval_ms);
-    let timeout = Duration::from_millis(timeout_ms);
-    let poll = Duration::from_micros(poll_us);
     let params = json!({
         "readers": readers,
         "records": records,
         "record_bytes": record_bytes,
-        "interval_ms": interval_ms,
-        "timeout_ms": timeout_ms,
-        "poll_us": poll_us,
+        "interval_ms": u64::try_from(interval.as_millis())?,
+        "timeout_ms": u64::try_from(timeout.as_millis())?,
+        "poll_us": u64::try_from(poll.as_micros())?,
     });
 
     report::drive("one-writer-many-readers", common, params, |_| {
