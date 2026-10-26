@@ -25,6 +25,12 @@ pub enum Stored {
 /// Reads the corpus in `directory` without taking its lock. A segment is
 /// written before the root that contains its name and never changes, so the
 /// corpus read is one complete generation, also while a writer publishes.
+///
+/// # Errors
+///
+/// Fails when the manifest or a segment cannot be read, parsed or checked
+/// against its digest, when the format version is unsupported, and when the
+/// records are invalid.
 pub fn read(directory: &Directory) -> Result<Stored, StorageError> {
     if !directory.exists("manifest.json")? {
         return Ok(Stored::Missing);

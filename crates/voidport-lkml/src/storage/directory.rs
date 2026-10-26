@@ -11,6 +11,10 @@ use std::{
 
 pub struct Directory(pub File);
 impl Directory {
+    /// # Errors
+    ///
+    /// Fails when `path` cannot be opened as a directory without following a
+    /// symlink.
     pub fn open(path: &Path) -> Result<Self, DirectoryError> {
         let directory = fs::open(
             path,
@@ -20,7 +24,7 @@ impl Directory {
         .map_err(DirectoryError::Open)?;
         Ok(Self(File::from(directory)))
     }
-    pub fn child(&self, name: impl AsRef<OsStr>) -> Result<Self, DirectoryError> {
+    pub(crate) fn child(&self, name: impl AsRef<OsStr>) -> Result<Self, DirectoryError> {
         component(name.as_ref())?;
         let directory = fs::openat(
             &self.0,
@@ -31,16 +35,24 @@ impl Directory {
         .map_err(DirectoryError::Open)?;
         Ok(Self(File::from(directory)))
     }
+    /// # Errors
+    ///
+    /// Fails when `name` is not one path component, and when the directory
+    /// cannot be created or synced.
     pub fn create(&self, name: &str) -> Result<(), DirectoryError> {
         component(OsStr::new(name))?;
         fs::mkdirat(&self.0, name, Mode::RUSR | Mode::WUSR | Mode::XUSR)
             .map_err(DirectoryError::Create)?;
         self.sync()
     }
-    pub fn mkdir(&self, name: &str) -> Result<Self, DirectoryError> {
+    pub(crate) fn mkdir(&self, name: &str) -> Result<Self, DirectoryError> {
         self.create(name)?;
         self.child(name)
     }
+    /// # Errors
+    ///
+    /// Fails when `name` is not one path component, when the file cannot be
+    /// opened, and when it is not a regular file with one link.
     pub fn file(&self, name: impl AsRef<OsStr>, flags: OFlags) -> Result<File, DirectoryError> {
         component(name.as_ref())?;
         let file = File::from(
@@ -61,7 +73,7 @@ impl Directory {
         Ok(file)
     }
     /// Delivered Maildir files may have aliases; they are copied, never adopted.
-    pub fn maildir_input(&self, name: impl AsRef<OsStr>) -> Result<File, DirectoryError> {
+    pub(crate) fn maildir_input(&self, name: impl AsRef<OsStr>) -> Result<File, DirectoryError> {
         component(name.as_ref())?;
         let file = File::from(
             fs::openat(
@@ -78,18 +90,19 @@ impl Directory {
         }
         Ok(file)
     }
-    pub fn check_file(&self, name: impl AsRef<OsStr>) -> Result<(), DirectoryError> {
+    pub(crate) fn check_file(&self, name: impl AsRef<OsStr>) -> Result<(), DirectoryError> {
         let _checked = self.file(name, OFlags::RDONLY)?;
         Ok(())
     }
-    pub fn read(&self, name: impl AsRef<OsStr>) -> Result<Vec<u8>, DirectoryError> {
+    pub(crate) fn read(&self, name: impl AsRef<OsStr>) -> Result<Vec<u8>, DirectoryError> {
         let mut bytes = Vec::new();
         self.file(name, OFlags::RDONLY)?
             .read_to_end(&mut bytes)
+            .map(drop)
             .map_err(DirectoryError::Read)?;
         Ok(bytes)
     }
-    pub fn entries(&self) -> Result<Vec<std::ffi::OsString>, DirectoryError> {
+    pub(crate) fn entries(&self) -> Result<Vec<std::ffi::OsString>, DirectoryError> {
         let mut names = Vec::new();
         for entry in fs::Dir::read_from(&self.0).map_err(DirectoryError::List)? {
             let entry = entry.map_err(DirectoryError::List)?;
@@ -101,6 +114,10 @@ impl Directory {
         names.sort();
         Ok(names)
     }
+    /// # Errors
+    ///
+    /// Fails when `name` is not one path component, and when the entry cannot
+    /// be examined.
     pub fn exists(&self, name: &str) -> Result<bool, DirectoryError> {
         component(OsStr::new(name))?;
         match fs::statat(&self.0, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
@@ -109,10 +126,10 @@ impl Directory {
             Err(error) => Err(DirectoryError::Stat(error)),
         }
     }
-    pub fn sync(&self) -> Result<(), DirectoryError> {
+    pub(crate) fn sync(&self) -> Result<(), DirectoryError> {
         self.0.sync_all().map_err(DirectoryError::Sync)
     }
-    pub fn process_path(&self) -> String {
+    pub(crate) fn process_path(&self) -> String {
         format!("/proc/{}/fd/{}", std::process::id(), self.0.as_raw_fd())
     }
 }
@@ -126,6 +143,7 @@ pub(super) fn component(name: &OsStr) -> Result<(), InvalidComponent> {
         Err(InvalidComponent)
     }
 }
+#[must_use]
 pub fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }

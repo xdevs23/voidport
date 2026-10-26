@@ -22,6 +22,7 @@ use rustix::{
 pub use signals::{Cancelled, UnconfirmedPublication};
 use signals::{Signals, check_cancellation};
 use std::{
+    ffi::OsString,
     os::fd::AsFd,
     path::{Path, PathBuf},
     time::Duration,
@@ -62,7 +63,7 @@ impl AttemptLog {
     }
 }
 
-pub fn tool() -> Result<Tool, ToolError> {
+pub(crate) fn tool() -> Result<Tool, ToolError> {
     let supplied = std::env::var_os("VOIDPORT_LKML_LEI");
     let requested = supplied.unwrap_or_else(|| "lei".into());
     let candidates: Vec<PathBuf> = if Path::new(&requested).components().count() > 1 {
@@ -133,22 +134,22 @@ impl Session {
             .directory
             .file(log.stderr(), create)
             .map_err(StartError::Log)?;
-        let mut program = Program::new(&self.tool.executable);
-        program.args(arguments).current_dir(&base).env_clear();
-        for name in ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE"] {
-            if let Some(value) = std::env::var_os(name) {
-                program.env(name, value);
-            }
-        }
-        for (name, subdir) in [
+        let inherited = ["PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE"]
+            .into_iter()
+            .filter_map(|name| Some((name, std::env::var_os(name)?)));
+        let private = [
             ("HOME", "home"),
             ("XDG_CONFIG_HOME", "config"),
             ("XDG_DATA_HOME", "data"),
             ("XDG_CACHE_HOME", "cache"),
             ("XDG_STATE_HOME", "state"),
-        ] {
-            program.env(name, format!("{base}/{subdir}"));
-        }
+        ]
+        .map(|(name, subdir)| (name, OsString::from(format!("{base}/{subdir}"))));
+        let mut program = Program::new(&self.tool.executable);
+        let program = program.args(arguments).current_dir(&base).env_clear();
+        let program = inherited
+            .chain(private)
+            .fold(program, |program, (name, value)| program.env(name, value));
         let child = program
             .env("XDG_RUNTIME_DIR", self.runtime.path())
             .env("TMPDIR", format!("{base}/temporary"))
@@ -315,6 +316,12 @@ impl Session {
     }
 }
 
+/// # Errors
+///
+/// Fails when `lei` is not found, when the signal handlers cannot be
+/// installed, when the sources or authors are invalid or differ from those of
+/// the corpus, when the corpus cannot be opened, verified or written, when an
+/// attempt fails to complete, and when a signal cancels the run.
 pub async fn collect(options: Collect) -> Result<(), CollectError> {
     let tool = tool()?;
     let mut signals = Signals::new().map_err(CollectError::Signals)?;
@@ -362,7 +369,7 @@ pub async fn collect(options: Collect) -> Result<(), CollectError> {
         let outcome = Outcome {
             state: AttemptState::Interrupted,
             exit_code: unfinished.exit_code,
-            finished: model::now(),
+            finished: model::now().map_err(CollectError::Clock)?,
             cleanup: "unknown after interruption; possible leftover client state; no stale PID or runtime is reused".into(),
             errors,
         };
@@ -395,7 +402,7 @@ pub async fn collect(options: Collect) -> Result<(), CollectError> {
             if remaining > 0 {
                 let delay =
                     Duration::from_nanos(u64::try_from(remaining).map_err(CollectError::Delay)?);
-                tokio::select! { _ = tokio::time::sleep(delay) => {}, _ = signals.cancelled() => {} }
+                tokio::select! { () = tokio::time::sleep(delay) => {}, () = signals.cancelled() => {} }
                 check_cancellation(&mut corpus, &signals, None)?;
             }
         }

@@ -6,7 +6,7 @@ use super::{
 use crate::{
     error::{error_text, list_text},
     mail::AuthorError,
-    model::{MaildirFolder, SourceListError, TimestampError},
+    model::{ClockError, MaildirFolder, SourceListError, TimestampError},
     storage::{DirectoryError, StorageError},
 };
 use rustix::io::Errno;
@@ -29,6 +29,8 @@ pub enum CollectError {
     Sources(SourceListError),
     #[error(transparent)]
     Authors(AuthorError),
+    #[error(transparent)]
+    Clock(ClockError),
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error("source configuration differs; use a new corpus")]
@@ -187,6 +189,7 @@ pub enum AcquisitionError {
     OpenDaemon(Errno),
 }
 impl AcquisitionError {
+    #[must_use]
     pub fn is_cancellation(&self) -> bool {
         matches!(
             self,

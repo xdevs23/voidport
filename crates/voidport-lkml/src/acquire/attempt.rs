@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     cli::Collect,
-    model::{self, Attempt, AttemptState, Outcome, Tool, Unit},
+    model::{self, Attempt, AttemptState, ClockError, Outcome, Tool, Unit},
     storage::{DataDirectory, Directory, Writer, attempt_name},
 };
 use std::{io::Write as _, time::Duration};
@@ -65,7 +65,7 @@ pub(super) async fn run_attempt(
         arguments: arguments.clone(),
         timeout_seconds: options.timeout_seconds.get(),
         delay_seconds: options.delay_seconds.get(),
-        started: model::now(),
+        started: model::now().map_err(CollectError::Clock)?,
         finished: None,
         state: AttemptState::Running,
         exit_code: None,
@@ -86,7 +86,8 @@ pub(super) async fn run_attempt(
     let (exit_code, mut failures) = session
         .acquire(corpus, attempt, &arguments, deadline, signals)
         .await;
-    corpus.record_outcome(attempt, outcome(exit_code, &failures))?;
+    let outcome = outcome(exit_code, &failures).map_err(CollectError::Clock)?;
+    corpus.record_outcome(attempt, outcome)?;
     if let Err(error) = corpus.publish() {
         if failures.iter().any(AttemptFailure::is_cancellation) {
             return Err(CollectError::Cancelled(Cancelled {
@@ -131,19 +132,19 @@ fn replay(directory: &Directory, log: AttemptLog) -> Result<(), ReplayError> {
 
 /// The daemon is recorded as terminated when no failure of the cleanup is among
 /// `failures`.
-fn outcome(exit_code: Option<i32>, failures: &[AttemptFailure]) -> Outcome {
-    Outcome {
+fn outcome(exit_code: Option<i32>, failures: &[AttemptFailure]) -> Result<Outcome, ClockError> {
+    Ok(Outcome {
         state: if failures.is_empty() {
             AttemptState::Complete
         } else {
             AttemptState::Failed
         },
         exit_code,
-        finished: model::now(),
+        finished: model::now()?,
         cleanup: failures
             .iter()
             .find(|failure| matches!(failure, AttemptFailure::Cleanup(_)))
             .map_or_else(|| "terminated".into(), ToString::to_string),
         errors: failures.iter().map(ToString::to_string).collect(),
-    }
+    })
 }

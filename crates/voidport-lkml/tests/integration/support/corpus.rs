@@ -48,7 +48,7 @@ pub fn reserve(corpus: &mut Writer, query: usize) -> AttemptHandle {
             arguments,
             timeout_seconds: 10,
             delay_seconds: 1,
-            started: model::now(),
+            started: model::now().unwrap(),
             finished: None,
             state: AttemptState::Running,
             exit_code: None,
@@ -74,7 +74,7 @@ pub fn completion() -> Outcome {
     Outcome {
         state: AttemptState::Complete,
         exit_code: Some(0),
-        finished: model::now(),
+        finished: model::now().unwrap(),
         cleanup: "terminated".into(),
         errors: vec![],
     }

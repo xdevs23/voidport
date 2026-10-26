@@ -2,7 +2,10 @@
 use email_address::EmailAddress;
 use mail_parser::{Address, HeaderName, HeaderValue, MessageParser};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub const DEFAULT_AUTHORS: &[&str] = &[
     "torvalds@klaava.helsinki.fi",
@@ -19,6 +22,9 @@ pub struct Mailbox {
     pub domain: String,
 }
 impl Mailbox {
+    /// # Errors
+    ///
+    /// Fails when `value` is not an email address.
     pub fn parse(value: &str) -> Result<Self, AddressError> {
         let address: EmailAddress = value.parse().map_err(AddressError)?;
         Ok(Self {
@@ -44,6 +50,9 @@ pub enum AuthorError {
     Address(#[from] AddressError),
 }
 
+/// # Errors
+///
+/// Fails when `values` is empty or one of them is not an email address.
 pub fn authors(values: &[String]) -> Result<Vec<Mailbox>, AuthorError> {
     if values.is_empty() {
         return Err(AuthorError::Empty);
@@ -168,14 +177,12 @@ pub fn interpret(raw: &[u8], policy: &[Mailbox]) -> Metadata {
     let Some(message) = MessageParser::default().parse(raw) else {
         return out;
     };
-    out.headers = match serde_json::to_value(message.headers()) {
-        Ok(headers) => headers,
-        Err(_) => {
-            out.headers = serde_json::Value::Null;
-            out.ambiguities.push("header_serialization_failed".into());
-            return out;
-        }
+    let Ok(headers) = serde_json::to_value(message.headers()) else {
+        out.headers = serde_json::Value::Null;
+        out.ambiguities.push("header_serialization_failed".into());
+        return out;
     };
+    out.headers = headers;
     if !message
         .headers()
         .iter()
@@ -184,10 +191,10 @@ pub fn interpret(raw: &[u8], policy: &[Mailbox]) -> Metadata {
         return out;
     }
     out.text = (0..message.text_body.len())
-        .filter_map(|index| message.body_text(index).map(|text| text.into_owned()))
+        .filter_map(|index| message.body_text(index).map(Cow::into_owned))
         .collect();
     out.html = (0..message.html_body.len())
-        .filter_map(|index| message.body_html(index).map(|text| text.into_owned()))
+        .filter_map(|index| message.body_html(index).map(Cow::into_owned))
         .collect();
     let from: Vec<_> = message.header_values(HeaderName::From).collect();
     if let [HeaderValue::Address(Address::List(list))] = from.as_slice()
@@ -267,6 +274,7 @@ impl Links {
             self.threads.extend([(key, thread)]);
         }
     }
+    #[must_use]
     pub fn changes(&self, recomputed: Links) -> Links {
         fn changed<V: PartialEq>(
             current: &BTreeMap<String, V>,
@@ -339,26 +347,27 @@ pub fn links<'a>(messages: impl IntoIterator<Item = (&'a String, &'a Metadata)>)
         let mut stack = vec![((*digest).clone(), false)];
         while let Some((current, exit)) = stack.pop() {
             if exit {
-                active.remove(&current);
+                let was_active = active.remove(&current);
+                debug_assert!(was_active, "an exit follows the entry of its message");
                 continue;
             }
             if active.contains(&current) {
-                relation.cycles.insert(current);
+                relation.cycles.extend([current]);
                 continue;
             }
             if !visited.insert(current.clone()) {
                 continue;
             }
-            active.insert(current.clone());
+            active.extend([current.clone()]);
             stack.push((current.clone(), true));
             if let Some(parent) = &messages[&current].parent {
                 match out.message_ids.get(&parent.id) {
                     None => {
-                        relation.missing.insert(parent.id.clone());
+                        relation.missing.extend([parent.id.clone()]);
                     }
                     Some(targets) => {
                         for target in targets.iter().rev() {
-                            relation.ancestors.insert(target.clone());
+                            relation.ancestors.extend([target.clone()]);
                             stack.push((target.clone(), false));
                         }
                     }

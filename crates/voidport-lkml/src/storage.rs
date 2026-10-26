@@ -23,6 +23,7 @@ mod read;
 mod validate;
 mod version3;
 
+#[must_use]
 pub fn attempt_name(id: u64) -> String {
     format!("{id:020}")
 }
@@ -34,6 +35,7 @@ pub enum DataDirectory {
     Attempts,
 }
 impl DataDirectory {
+    #[must_use]
     pub fn name(self) -> &'static str {
         match self {
             Self::Raw => "raw",
@@ -41,6 +43,7 @@ impl DataDirectory {
             Self::Attempts => "attempts",
         }
     }
+    #[must_use]
     pub fn path(self, name: &str) -> String {
         format!("{}/{name}", self.name())
     }
@@ -140,6 +143,11 @@ pub struct Corpus {
 }
 impl Corpus {
     /// A corpus of format version 3 is rejected, as only a writer converts it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the corpus is missing, owned by another user, locked by a
+    /// writer, unreadable or invalid, and when it has format version 3.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         let (root, lock) = lock(path, Access::Read)?;
         match read(&root)? {
@@ -155,9 +163,16 @@ impl Corpus {
             Stored::Missing => Err(StorageError::Missing),
         }
     }
+    #[must_use]
     pub fn state(&self) -> &CorpusState {
         &self.state
     }
+    /// Returns the partial files and the attempt directories of the corpus.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the corpus has an entry that does not belong to it or an
+    /// entry that cannot be read.
     pub fn inventory(&self) -> Result<(Vec<String>, Vec<String>), StorageError> {
         let mut partial = Vec::new();
         let mut attempts = Vec::new();
@@ -220,6 +235,12 @@ impl Corpus {
         }
         Ok(paths)
     }
+    /// # Errors
+    ///
+    /// Fails when the records are invalid, when the corpus has an entry that
+    /// does not belong to it, when a raw file differs from its digest or
+    /// length, and when the records derived from the raw files differ from
+    /// the stored ones.
     pub fn verify(&self) -> Result<(), StorageError> {
         self.state.validate()?;
         let _entries_checked = self.inventory()?;
@@ -251,6 +272,11 @@ pub struct Writer {
 impl Writer {
     /// A corpus of format version 3 is opened as it is stored, and `carry_over`
     /// converts it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the corpus cannot be created, locked or read, and when it
+    /// is a directory that is neither empty nor a corpus.
     pub fn open(path: &Path, configuration: Configuration) -> Result<Self, StorageError> {
         let (root, lock) = lock(path, Access::Write)?;
         let stored = read(&root)?;
@@ -283,21 +309,32 @@ impl Writer {
         }
         Ok(writer)
     }
+    #[must_use]
     pub fn state(&self) -> &CorpusState {
         self.corpus.state()
     }
+    /// # Errors
+    ///
+    /// As [`Corpus::inventory`].
     pub fn inventory(&self) -> Result<(Vec<String>, Vec<String>), StorageError> {
         self.corpus.inventory()
     }
+    /// # Errors
+    ///
+    /// As [`Corpus::verify`].
     pub fn verify(&self) -> Result<(), StorageError> {
         self.corpus.verify()
     }
-    pub fn carry_over(&mut self) -> Result<(), StorageError> {
+    pub(crate) fn carry_over(&mut self) -> Result<(), StorageError> {
         if self.corpus.state.head.is_some() {
             return Ok(());
         }
         self.publish()
     }
+    /// # Errors
+    ///
+    /// Fails when the directory exists and cannot be opened, or does not exist
+    /// and cannot be created.
     pub fn data_dir(&self, directory: DataDirectory) -> Result<Directory, StorageError> {
         let root = &self.corpus.root;
         let name = directory.name();
@@ -307,6 +344,10 @@ impl Writer {
             Ok(root.mkdir(name)?)
         }
     }
+    /// # Errors
+    ///
+    /// Fails when the bytes cannot be written durably, and when a file of the
+    /// same digest holds other bytes.
     pub fn store(&self, bytes: &[u8]) -> Result<Artifact, StorageError> {
         let key = self.retain(DataDirectory::Raw, bytes, |_| StorageError::RawDiffers)?;
         // Interpretation runs only after the bytes are durably stored.
@@ -355,15 +396,25 @@ impl Writer {
         files.sync()?;
         Ok(key)
     }
+    /// # Errors
+    ///
+    /// Fails when the ID of `attempt` does not follow that of the last one.
     pub fn add_attempt(&mut self, attempt: Attempt) -> Result<AttemptHandle, StorageError> {
         self.staging.add_attempt(&self.corpus.state, attempt)
     }
+    /// # Errors
+    ///
+    /// Fails when the corpus has no attempt for `attempt`.
     pub fn attempt(&self, attempt: AttemptHandle) -> Result<&Attempt, StorageError> {
         self.staging.attempt(&self.corpus.state, attempt)
     }
+    #[must_use]
     pub fn running_attempts(&self) -> Vec<AttemptHandle> {
         self.staging.running(&self.corpus.state)
     }
+    /// # Errors
+    ///
+    /// Fails when the corpus has no attempt for `attempt`.
     pub fn record_outcome(
         &mut self,
         attempt: AttemptHandle,
@@ -372,9 +423,16 @@ impl Writer {
         self.staging
             .record_outcome(&self.corpus.state, attempt, outcome)
     }
-    pub fn fail(&mut self, attempt: AttemptHandle, error: String) -> Result<(), StorageError> {
+    pub(crate) fn fail(
+        &mut self,
+        attempt: AttemptHandle,
+        error: String,
+    ) -> Result<(), StorageError> {
         self.staging.fail(&self.corpus.state, attempt, error)
     }
+    /// # Errors
+    ///
+    /// Fails when the corpus has no attempt for `attempt`.
     pub fn deliver(
         &mut self,
         attempt: AttemptHandle,
@@ -385,6 +443,10 @@ impl Writer {
         self.staging
             .deliver(&self.corpus.state, attempt, folder, filename, artifact)
     }
+    /// # Errors
+    ///
+    /// Fails when the segment or the root cannot be written durably, when the
+    /// generation is exhausted, and when the commit of the root is uncertain.
     pub fn publish(&mut self) -> Result<(), StorageError> {
         let records = self.staging.records(&self.corpus.state);
         self.commit(records)
@@ -397,22 +459,21 @@ impl Writer {
             .generation
             .checked_add(1)
             .ok_or(StorageError::GenerationExhausted)?;
-        let segment = match &state.head {
-            Some(previous) => Segment {
+        let segment = if let Some(previous) = &state.head {
+            Segment {
                 generation,
                 previous: Some(previous.clone()),
                 records,
-            },
+            }
+        } else {
             // The first segment contains every record of the corpus, such as
             // those of a corpus of format version 3.
-            None => {
-                let mut whole = state.records.clone();
-                whole.fold(records);
-                Segment {
-                    generation,
-                    previous: None,
-                    records: whole,
-                }
+            let mut whole = state.records.clone();
+            whole.fold(records);
+            Segment {
+                generation,
+                previous: None,
+                records: whole,
             }
         };
         let encoded = segment.encode().map_err(StorageError::Encode)?;

@@ -59,12 +59,14 @@ impl From<Source> for String {
     }
 }
 impl Source {
+    #[must_use]
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
     fn archive_link(&self, id: &str) -> String {
         let mut url = self.0.clone();
-        url.path_segments_mut()
+        let _segments = url
+            .path_segments_mut()
             .expect("a source can be a base")
             .pop_if_empty()
             .push(id)
@@ -72,6 +74,10 @@ impl Source {
         url.into()
     }
 }
+/// # Errors
+///
+/// Fails when `values` is empty, when a value is not a hierarchical URL, and
+/// when a source is listed twice.
 pub fn sources(values: &[String]) -> Result<Vec<Source>, SourceListError> {
     let sources: Vec<Source> = values
         .iter()
@@ -81,7 +87,7 @@ pub fn sources(values: &[String]) -> Result<Vec<Source>, SourceListError> {
     check_sources(&sources)?;
     Ok(sources)
 }
-pub fn check_sources(sources: &[Source]) -> Result<(), SourceListError> {
+pub(crate) fn check_sources(sources: &[Source]) -> Result<(), SourceListError> {
     if sources.is_empty() {
         return Err(SourceListError::Empty);
     }
@@ -135,7 +141,7 @@ pub enum MaildirFolder {
 }
 impl MaildirFolder {
     pub const ALL: [Self; 2] = [Self::New, Self::Cur];
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::New => "new",
             Self::Cur => "cur",
@@ -220,6 +226,9 @@ pub struct Root {
     pub head: String,
 }
 impl Root {
+    /// # Errors
+    ///
+    /// Fails when the root cannot be serialized to JSON.
     pub fn encode(&self) -> serde_json::Result<Vec<u8>> {
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');
@@ -241,6 +250,9 @@ pub struct Segment {
     pub records: Records,
 }
 impl Segment {
+    /// # Errors
+    ///
+    /// Fails when the segment cannot be serialized to JSON.
     pub fn encode(&self) -> serde_json::Result<Vec<u8>> {
         serde_json::to_vec(self)
     }
@@ -281,7 +293,7 @@ pub struct CorpusState {
     pub records: Records,
 }
 impl CorpusState {
-    pub fn new(configuration: Configuration) -> Self {
+    pub(crate) fn new(configuration: Configuration) -> Self {
         Self {
             generation: 0,
             configuration,
@@ -300,6 +312,7 @@ impl CorpusState {
             None => self.records = segment.records,
         }
     }
+    #[must_use]
     pub fn units(&self) -> Vec<Unit> {
         let configuration = &self.configuration;
         (0..configuration.sources.len())
@@ -308,6 +321,7 @@ impl CorpusState {
             })
             .collect()
     }
+    #[must_use]
     pub fn complete(&self, unit: Unit) -> bool {
         self.records
             .attempts
@@ -342,14 +356,23 @@ impl CorpusState {
         self.records.observations = observations;
     }
 }
-pub fn now() -> String {
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct ClockError(time::error::Format);
+/// # Errors
+///
+/// Fails when the clock is set to a year that RFC 3339 cannot write.
+pub fn now() -> Result<String, ClockError> {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
-        .expect("UTC timestamp")
+        .map_err(ClockError)
 }
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub struct TimestampError(time::error::Parse);
+/// # Errors
+///
+/// Fails when `value` is not an RFC 3339 timestamp.
 pub fn timestamp(value: &str) -> Result<time::OffsetDateTime, TimestampError> {
     time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
         .map_err(TimestampError)
@@ -384,30 +407,31 @@ pub struct UnitStatus<'a> {
     pub query: &'a str,
     pub complete: bool,
 }
-pub fn status<'a>(
-    state: &'a CorpusState,
+#[must_use]
+pub fn status(
+    state: &CorpusState,
     partial_files: Vec<String>,
     retained_attempt_directories: Vec<String>,
-) -> Status<'a> {
-    let mut counts = BTreeMap::new();
-    for (name, class) in [
+) -> Status<'_> {
+    let mut counts: BTreeMap<_, _> = [
         ("invalid", Class::Invalid),
         ("ambiguous_from", Class::AmbiguousFrom),
         ("context", Class::Context),
         ("unlinked_author", Class::UnlinkedAuthor),
         ("ambiguous_reply", Class::AmbiguousReply),
         ("response", Class::Response),
-    ] {
-        counts.insert(
+    ]
+    .into_iter()
+    .map(|(name, class)| {
+        let artifacts = state.records.artifacts.values();
+        (
             name,
-            state
-                .records
-                .artifacts
-                .values()
+            artifacts
                 .filter(|artifact| artifact.metadata.class == class)
                 .count(),
-        );
-    }
+        )
+    })
+    .collect();
     let units: Vec<_> = state
         .units()
         .into_iter()
