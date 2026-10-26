@@ -1636,12 +1636,14 @@ impl Connection {
     /// of the connection feeds a stream.
     fn record(&self, death: Death) -> bool {
         let mut state = self.state.lock();
-        debug_assert!(state.death.is_none());
+        if let Some(recorded) = state.death {
+            pr_err!("voidport: a connection dead of {recorded:?} died again of {death:?}\n");
+        }
         state.death = Some(death);
         if let Some(handoff) = &state.stream {
             handoff.bury(death);
         }
-        let mut owed = None;
+        let mut owed: Option<Owed> = None;
         state.requests.bury_with(|request_id, opcode, armed| {
             let Some(armed) = armed else {
                 return;
@@ -1649,7 +1651,10 @@ impl Connection {
             let reply = armed.into_reply();
             if let Failed::Thread = reply.fail() {
                 // The pool lends a connection to one request at a time.
-                debug_assert!(owed.is_none(), "two requests without a caller");
+                if let Some(earlier) = &owed {
+                    let earlier = earlier.request_id;
+                    pr_err!("voidport: requests {earlier} and {request_id} both lack a caller\n");
+                }
                 owed = Some(Owed {
                     request_id,
                     opcode,
@@ -1722,7 +1727,10 @@ impl Connection {
         if let Failed::Thread = removed.reply.fail() {
             let mut state = self.state.lock();
             // The pool lends a connection to one request at a time.
-            debug_assert!(state.owed.is_none(), "two requests without a caller");
+            if let Some(earlier) = &state.owed {
+                let (earlier, request_id) = (earlier.request_id, removed.request_id);
+                pr_err!("voidport: requests {earlier} and {request_id} both lack a caller\n");
+            }
             state.owed = Some(Owed {
                 request_id: removed.request_id,
                 opcode: removed.opcode,
