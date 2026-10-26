@@ -3,6 +3,8 @@
 //! latency by less than a factor of two. No invariant reads latencies,
 //! because the duration of an operation depends on the load of the machine.
 
+use std::fmt;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -78,17 +80,36 @@ impl Class {
             _ => intensity,
         }
     }
+}
 
-    /// # Errors
-    ///
-    /// Returns `name` where it names no class.
-    pub fn parse(name: &str) -> Result<Self, String> {
+impl FromStr for Class {
+    type Err = UnknownClass;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
         Self::ALL
             .into_iter()
             .find(|class| class.name() == name)
-            .ok_or_else(|| name.to_owned())
+            .ok_or_else(|| UnknownClass(name.to_owned()))
     }
 }
+
+/// A name that names no class.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownClass(pub String);
+
+impl fmt::Display for UnknownClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<_> = Class::ALL.iter().map(|class| class.name()).collect();
+        write!(
+            f,
+            "unknown class {:?}; the classes are {}",
+            self.0,
+            names.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for UnknownClass {}
 
 /// Bucket `i` contains the samples whose microsecond count has `i` significant
 /// bits, so it covers `[2^(i-1), 2^i)` microseconds. Thirty-two buckets reach
@@ -240,9 +261,12 @@ mod tests {
     #[test]
     fn every_class_names_itself_and_parses_back() {
         for class in Class::ALL {
-            assert_eq!(Class::parse(class.name()), Ok(class));
+            assert_eq!(class.name().parse(), Ok(class));
         }
-        assert!(Class::parse("nonesuch").is_err());
+        assert_eq!(
+            "nonesuch".parse::<Class>(),
+            Err(UnknownClass("nonesuch".to_owned()))
+        );
     }
 
     #[test]

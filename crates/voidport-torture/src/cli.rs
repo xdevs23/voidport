@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser};
 
-use voidport_torture::metrics::Class;
+use voidport_torture::metrics::{Class, UnknownClass};
 use voidport_torture::mounts::GUARDIAN;
 
 /// The voidport torture harness.
@@ -79,25 +79,11 @@ pub struct Run {
 }
 
 impl Run {
-    pub fn classes(&self) -> anyhow::Result<Vec<Class>> {
+    pub fn classes(&self) -> Result<Vec<Class>, UnknownClass> {
         if self.classes.is_empty() {
             return Ok(Class::ALL.to_vec());
         }
-        self.classes
-            .iter()
-            .map(|name| {
-                Class::parse(name).map_err(|unknown| {
-                    anyhow::anyhow!(
-                        "unknown class {unknown:?}; the classes are {}",
-                        Class::ALL
-                            .iter()
-                            .map(|class| class.name())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                })
-            })
-            .collect()
+        self.classes.iter().map(|name| name.parse()).collect()
     }
 
     #[must_use]
