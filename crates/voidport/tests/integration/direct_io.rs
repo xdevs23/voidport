@@ -17,7 +17,7 @@ use support::relay::{Cut, Latch, Relay};
 use support::{signal, splice};
 use voidport::mount::MountOptions;
 use voidport_proto::opcode::Opcode;
-use voidport_spawn::{Program, Stream};
+use voidport_spawn::Stream;
 use voidport_test_support::test_name;
 
 use crate::page_cache::{
@@ -71,7 +71,7 @@ fn every_read_of_a_thread_that_catches_sigchld_returns_the_file() {
         &direct_io(),
     );
 
-    let status = Program::new(std::env::current_exe().expect("the test binary"))
+    let status = support::this_test_binary()
         .args([
             "--exact",
             &test_name!(reads_beside_a_caught_sigchld_in_their_own_process),

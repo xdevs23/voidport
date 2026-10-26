@@ -14,7 +14,7 @@ use procfs::ProcError;
 use procfs::process::{Process, Syscall};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, retry_on_intr};
-use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, Signal, getrlimit, pidfd_open, prlimit};
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open};
 use support::daemon::{Ground, PATIENCE, eventually, runtime};
 use support::mapping::SharedMapping;
 use support::namespace::{NamespaceCopy, spawn_in_copy};
@@ -570,7 +570,6 @@ fn a_killed_client_leaves_no_page_of_a_leased_file_behind() {
             .spawn()
             .expect("the program runs from the mount"),
     );
-    limit_core_dump_to_one_byte(&running.0);
     let mut input = running.0.stdin.take().expect("a piped stdin");
     let mut output = BufReader::new(running.0.stdout.take().expect("a piped stdout"));
     let mut echoed = String::new();
@@ -656,33 +655,6 @@ fn the_wait_for_input_fails_once_the_program_has_exited() {
             .expect("true runs"),
     );
     wait_for_input(&finished.0);
-}
-
-/// Sets the soft core-dump limit of `program` to one byte, which stops the
-/// kernel from starting the helper of a `core_pattern` pipe when `program` ends
-/// with a signal that dumps core, such as `SIGBUS` (`coredump_pipe` in
-/// `fs/coredump.c`). `systemd-coredump`, such a helper, copies every mount of
-/// the machine into a namespace of its own, which makes an unmount of a mount
-/// used by another test fail with `EBUSY` meanwhile.
-///
-/// The hard limit is left as it is. Where it is zero, the soft limit cannot
-/// become one, and the test fails.
-fn limit_core_dump_to_one_byte(program: &Child) {
-    let maximum = getrlimit(Resource::Core).maximum;
-    assert_ne!(
-        maximum,
-        Some(0),
-        "the hard core-dump limit is zero, so a SIGBUS of the program would start the core helper"
-    );
-    prlimit(
-        Some(Pid::from_child(program)),
-        Resource::Core,
-        Rlimit {
-            current: Some(1),
-            maximum,
-        },
-    )
-    .expect("the core-dump limit of the program is set to one byte");
 }
 
 #[test]
@@ -780,7 +752,7 @@ fn run_client_of_its_own_mount(
     mountpoint: &Path,
     namespace: ClientNamespace<'_>,
 ) -> KilledOnDrop {
-    let mut client = Program::new(std::env::current_exe().expect("the test binary"));
+    let mut client = support::this_test_binary();
     client
         .args(["--exact", test, "--nocapture"])
         .env(CLIENT_URL, url)
@@ -999,7 +971,7 @@ fn a_killed_test_process_leaves_no_server_and_no_mount_behind() {
     }
     preflight();
     let mut test = KilledOnDrop(
-        Program::new(std::env::current_exe().expect("the test binary"))
+        support::this_test_binary()
             .args([
                 "--exact",
                 &test_name!(a_killed_test_process_leaves_no_server_and_no_mount_behind),
@@ -1104,7 +1076,7 @@ fn a_signalled_mount_exits_while_another_namespace_has_a_copy_of_the_mount() {
 #[test]
 fn a_mount_of_another_test_ends_with_its_unmount_while_a_copy_of_the_namespace_exists() {
     preflight();
-    let (_other, mut guest) = std::thread::spawn(|| {
+    let (_other, guest) = std::thread::spawn(|| {
         let other = Ground::start("mounted-elsewhere");
         let Some(guest) = Foreground::start(&other, "elsewhere", &[]) else {
             panic!("the mount of the other test never came up");
@@ -1114,27 +1086,43 @@ fn a_mount_of_another_test_ends_with_its_unmount_while_a_copy_of_the_namespace_e
     .join()
     .expect("the other test mounts");
 
-    let mut copy = NamespaceCopy::start(&[]);
+    assert_unmount_ends_the_mount_beside(NamespaceCopy::start(&[]), guest);
+}
+
+#[test]
+fn a_mount_ends_with_its_unmount_while_a_process_outside_the_test_copies_the_namespace() {
+    preflight();
+    let ground = Ground::start("copied-outside");
+    let Some(guest) = Foreground::start(&ground, "outside", &[]) else {
+        panic!("the mount never came up");
+    };
+
+    assert_unmount_ends_the_mount_beside(NamespaceCopy::start_of_started_in_namespace(), guest);
+}
+
+/// The copy has no mount of `guest`, so the unmount ends the mount process
+/// while the copy exists.
+fn assert_unmount_ends_the_mount_beside(mut copy: NamespaceCopy, mut guest: Foreground) {
     assert!(
         !copy.has_mount_of(guest.mountpoint()),
-        "the copy has a mount of the other test"
+        "the copy has a mount of the test"
     );
     assert!(
         umount_with_client(guest.mountpoint())
             .expect("the client binary runs")
             .success(),
-        "the other test unmounts its mount"
+        "the mount unmounts"
     );
     let exited = guest.wait();
     let copy_exists = copy.exists();
     copy.release();
     assert!(
         exited.success(),
-        "the mount process exits cleanly, and it exited with {exited}:\n{}",
+        "the mount process exited with {exited} after the unmount:\n{}",
         guest.said()
     );
     assert!(
         copy_exists,
-        "the copy ended before the connection of the other mount did"
+        "the copy ended before the connection of the mount did"
     );
 }

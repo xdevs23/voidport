@@ -1,6 +1,6 @@
 [package]
 name = "voidport-test-client"
-description = "voidport test scaffolding for the suites of the guest client: a server with its host tree, mounts of it, a server process that can be killed, a relay, a shared mapping and a splice through a pipe. Unpublished, dev-only."
+description = "voidport test scaffolding for the suites of the guest client: a server with its host tree, mounts of it, a server process that can be killed, a relay, a shared mapping and a splice through a pipe. Linking it moves a test binary into a mount namespace of its own. Unpublished, dev-only."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

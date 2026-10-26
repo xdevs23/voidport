@@ -1,12 +1,11 @@
 //! The filesystem in the image is mounted in a mount namespace of its own, by
-//! this test binary run again under `unshare`. A sandboxed build on the same
-//! machine runs in a copy of the mount namespace, made when the build starts. A
-//! copy made while the image is mounted in the namespace of the test keeps the
-//! filesystem alive after the test unmounts it, and the last writes of the
-//! filesystem then reach the image later, while the test compares the guest
-//! copy with the host copy. The test makes such a copy itself while the image
-//! is mounted, and ends it between reading the guest copy and reading the host
-//! copy.
+//! this test binary run again under `unshare`, so a copy of the namespace of
+//! the test, such as one another test makes, has no mount of it. A copy with a
+//! mount of it would have the filesystem mounted after the test unmounts it,
+//! and the last writes of the filesystem would then reach the image later,
+//! while the test compares the guest copy with the host copy. The test makes a
+//! copy of its namespace itself while the image is mounted, and ends it between
+//! reading the guest copy and reading the host copy.
 
 use voidport_test_client as support;
 
@@ -88,7 +87,7 @@ struct Filler {
 
 impl Filler {
     fn start(kept: &Path, device: &str, mountpoint: &Path) -> Self {
-        let mut filler = Program::new(std::env::current_exe().expect("the test binary"));
+        let mut filler = support::this_test_binary();
         filler
             .args([
                 "--exact",
@@ -205,8 +204,8 @@ fn a_btrfs_image_on_the_mount_formats_mounts_and_checks_clean() {
 
     let inside = support::TempDir::new("image-mnt");
     let filler = Filler::start(fixture.directory.path(), loopback.device(), inside.path());
-    // A copy of the mount namespace of this test, as a sandboxed build makes
-    // one, made while the image is mounted in the namespace of the filler.
+    // A copy of the mount namespace of this test, made while the image is
+    // mounted in the namespace of the filler.
     let copy = NamespaceCopy::start(&[fixture.directory.path()]);
     filler.unmount();
     drop(loopback);

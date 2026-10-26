@@ -11,7 +11,7 @@ use std::thread;
 use support::Fixture;
 use support::mapping::SharedMapping;
 use voidport::mount::MountOptions;
-use voidport_spawn::{Program, Stream};
+use voidport_spawn::Stream;
 use voidport_test_support::test_name;
 
 pub(crate) const PAGE: usize = 4096;
@@ -103,7 +103,7 @@ pub(crate) struct Mapper {
 
 impl Mapper {
     pub(crate) fn start(path: &Path) -> Self {
-        let mut process = Program::new(std::env::current_exe().expect("the test binary"))
+        let mut process = support::this_test_binary()
             .args([
                 "--exact",
                 &test_name!(a_mapping_in_its_own_process),

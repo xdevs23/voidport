@@ -1180,7 +1180,7 @@ const LOCK_WAITER: &str = "VOIDPORT_TEST_LOCK_WAITER";
 /// server has parked the lock request sent by that process.
 fn parked_lock_waiter(fixture: &Fixture, path: &Path) -> KilledOnDrop {
     let waiter = KilledOnDrop(
-        Program::new(std::env::current_exe().expect("the test binary"))
+        support::this_test_binary()
             .args([
                 "--exact",
                 &test_name!(a_blocking_lock_waiter_in_its_own_process),

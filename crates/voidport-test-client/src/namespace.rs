@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
@@ -11,33 +12,44 @@ use rustix::thread::CapabilitySet;
 use voidport_spawn::{Program, Stream};
 
 use crate::mount_table::ReachableMounts;
+use crate::own_namespace::started_in_namespace;
 use crate::{KilledOnDrop, is_in_temp_dir};
 
 const STOP_BEFORE_PROGRAM: &str = r#"kill -STOP "$$"; exec "$@""#;
+
+const COPY_STOPPED: [&str; 7] = [
+    "--mount",
+    "--propagation",
+    "private",
+    "sh",
+    "-c",
+    STOP_BEFORE_PROGRAM,
+    "sh",
+];
 
 /// The copy has a mount of every filesystem mounted at that moment, and the
 /// kernel does not end a FUSE connection while any mount of it exists, so the
 /// mounts of other tests that a path resolves to are detached in the copy
 /// before `program` starts. A hidden mount of another test stays, because no
 /// path resolves to it. The mounts below `kept` are not detached.
-pub fn spawn_in_copy(mut program: Program<'_>, kept: &[&Path]) -> KilledOnDrop {
-    let copy = KilledOnDrop(
-        program
-            .run_through(
-                "unshare",
-                [
-                    "--mount",
-                    "--propagation",
-                    "private",
-                    "sh",
-                    "-c",
-                    STOP_BEFORE_PROGRAM,
-                    "sh",
-                ],
-            )
-            .spawn()
-            .expect("unshare runs"),
-    );
+pub fn spawn_in_copy(program: Program<'_>, kept: &[&Path]) -> KilledOnDrop {
+    spawn_in_copy_of(program, None, |copy| detach_other_tests(copy, kept))
+}
+
+/// Starts `program` in a copy of the namespace at `namespace`, or of the
+/// namespace of the test, and runs `while_stopped` in between.
+fn spawn_in_copy_of(
+    mut program: Program<'_>,
+    namespace: Option<&Path>,
+    while_stopped: impl FnOnce(Pid),
+) -> KilledOnDrop {
+    program.run_through("unshare", COPY_STOPPED);
+    if let Some(namespace) = namespace {
+        let mut entered = OsString::from("--mount=");
+        entered.push(namespace);
+        program.run_through("nsenter", [entered]);
+    }
+    let copy = KilledOnDrop(program.spawn().expect("the copy starts"));
     let pid = Pid::from_child(&copy.0);
     let options = WaitIdOptions::STOPPED | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
     let status = retry_on_intr(|| waitid(WaitId::Pid(pid), options))
@@ -45,9 +57,9 @@ pub fn spawn_in_copy(mut program: Program<'_>, kept: &[&Path]) -> KilledOnDrop {
         .expect("a wait without NOHANG returns a status");
     assert!(
         status.stopped(),
-        "unshare did not copy the mount namespace, and ended with {status:?}"
+        "the copy ended before it stopped itself, with {status:?}"
     );
-    detach_other_tests(pid, kept);
+    while_stopped(pid);
     kill_process(pid, Signal::CONT).expect("the copy continues");
     copy
 }
@@ -92,21 +104,6 @@ fn mounts_of(process: Pid) -> Vec<MountInfo> {
         .0
 }
 
-#[derive(PartialEq, Eq, Hash)]
-struct Filesystem<'table> {
-    device: Dev,
-    root: &'table str,
-}
-
-impl<'table> Filesystem<'table> {
-    fn of(mounted: &'table MountInfo) -> Self {
-        Self {
-            device: device(mounted),
-            root: &mounted.root,
-        }
-    }
-}
-
 fn device(mounted: &MountInfo) -> Dev {
     let (major, minor) = mounted
         .majmin
@@ -116,38 +113,30 @@ fn device(mounted: &MountInfo) -> Dev {
     rustix::fs::makedev(major, minor)
 }
 
-/// A filesystem mounted in the directory of a test also appears wherever a
-/// peer of the mount containing that directory is, such as at the source of
-/// `/tmp` where `/tmp` is a bind mount with shared propagation. That mount has
-/// the device and the root of the one in the directory of the test.
-///
 /// A hidden mount is left out. Such a mount exists when a test runs in a
 /// namespace copied from one with test mounts in `/tmp`, and then mounts a
 /// scratch filesystem on `/tmp`. The namespace of the test has the same
 /// hidden mount, so the connection of that mount remains open whether or not
 /// the copy detaches it.
 fn mounts_to_detach<'table>(table: &'table [MountInfo], kept: &[&Path]) -> Vec<&'table MountInfo> {
-    let of_other_tests: HashSet<Filesystem<'_>> = table
+    let reachable = ReachableMounts::of(table);
+    table
         .iter()
         .filter(|mounted| {
             is_in_temp_dir(&mounted.mount_point)
                 && !kept
                     .iter()
                     .any(|directory| mounted.mount_point.starts_with(directory))
-        })
-        .map(Filesystem::of)
-        .collect();
-    let reachable = ReachableMounts::of(table);
-    table
-        .iter()
-        .filter(|mounted| {
-            of_other_tests.contains(&Filesystem::of(mounted)) && reachable.contains(mounted)
+                && reachable.contains(mounted)
         })
         .collect()
 }
 
-/// An unmount in the test process does not affect the copy, so the copy still
-/// has every filesystem mounted below `kept` until it ends.
+/// An unmount in the test process does not affect the copy. A copy made by
+/// [`Self::start`] has every filesystem mounted below `kept` until it ends. A
+/// copy made by [`Self::start_of_started_in_namespace`] copies the namespace
+/// the test binary started in, as a process outside the test binary does, and
+/// has no mount of the test.
 #[derive(Debug)]
 pub struct NamespaceCopy {
     child: KilledOnDrop,
@@ -156,6 +145,15 @@ pub struct NamespaceCopy {
 impl NamespaceCopy {
     #[must_use]
     pub fn start(kept: &[&Path]) -> Self {
+        Self::start_with(|cat| spawn_in_copy(cat, kept))
+    }
+
+    #[must_use]
+    pub fn start_of_started_in_namespace() -> Self {
+        Self::start_with(|cat| spawn_in_copy_of(cat, Some(started_in_namespace()), |_| {}))
+    }
+
+    fn start_with(spawn: impl FnOnce(Program<'_>) -> KilledOnDrop) -> Self {
         let capabilities =
             rustix::thread::capabilities(None).expect("the capabilities of the test are readable");
         assert!(
@@ -166,9 +164,7 @@ impl NamespaceCopy {
         cat.stdin(Stream::Piped)
             .stdout(Stream::Null)
             .stderr(Stream::Inherit);
-        Self {
-            child: spawn_in_copy(cat, kept),
-        }
+        Self { child: spawn(cat) }
     }
 
     #[must_use]
@@ -210,12 +206,10 @@ mod tests {
     }
 
     #[test]
-    fn the_mounts_of_other_tests_and_their_peers_are_detached() {
+    fn the_mounts_of_other_tests_are_detached() {
         let kept = TempDir::unique_path("kept");
         let other = TempDir::unique_path("other");
         let scratch = kept.parent().expect("the scratch root");
-        let backing = Path::new("/srv/backing");
-        let peer_of = |path: &Path| backing.join(path.strip_prefix("/").expect("an absolute path"));
         let slash = Path::new("/");
         let mut table = Table::default();
         let root = table.mount(&TestMount {
@@ -223,12 +217,6 @@ mod tests {
             device: "0:30",
             root: slash,
             mount_point: slash,
-        });
-        let backing_mount = table.mount(&TestMount {
-            parent: Parent::Mount(root),
-            device: "254:16",
-            root: slash,
-            mount_point: backing,
         });
         let scratch_mount = table.mount(&TestMount {
             parent: Parent::Mount(root),
@@ -260,39 +248,15 @@ mod tests {
             root: slash,
             mount_point: &other.join("mnt/tree"),
         });
-        let peer_of_other_mnt = table.mount(&TestMount {
-            parent: Parent::Mount(backing_mount),
-            device: "0:61",
-            root: slash,
-            mount_point: &peer_of(&other.join("mnt")),
-        });
-        let _peer_of_other_tree = table.mount(&TestMount {
-            parent: Parent::Mount(peer_of_other_mnt),
-            device: "0:62",
-            root: slash,
-            mount_point: &peer_of(&other.join("mnt/tree")),
-        });
         let _unrelated = table.mount(&TestMount {
             parent: Parent::Mount(scratch_mount),
             device: "0:63",
             root: slash,
             mount_point: &scratch.join("unrelated/mnt"),
         });
-        let _peer_of_kept_mnt = table.mount(&TestMount {
-            parent: Parent::Mount(backing_mount),
-            device: "0:60",
-            root: slash,
-            mount_point: &peer_of(&kept.join("mnt")),
-        });
         assert_eq!(
             mount_points_to_detach(&table, &[&kept]),
-            [
-                other.clone(),
-                other.join("mnt"),
-                other.join("mnt/tree"),
-                peer_of(&other.join("mnt")),
-                peer_of(&other.join("mnt/tree")),
-            ]
+            [other.clone(), other.join("mnt"), other.join("mnt/tree")]
         );
     }
 

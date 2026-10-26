@@ -1,7 +1,10 @@
+//! Linking this crate moves a test binary into a mount namespace of its own.
+
 pub mod daemon;
 pub mod mapping;
 mod mount_table;
 pub mod namespace;
+mod own_namespace;
 pub mod relay;
 pub mod signal;
 pub mod splice;
@@ -39,6 +42,7 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const TEMP_DIR_PREFIX: &str = "voidport-e2e-";
 
 pub fn preflight() {
+    own_namespace::expect_own_namespace();
     if let Err(error) = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -48,6 +52,7 @@ pub fn preflight() {
     }
 }
 
+pub use own_namespace::this_test_binary;
 pub use voidport_test_support::cleanup_failed;
 pub use voidport_test_support::vsock::preflight as vsock_preflight;
 
