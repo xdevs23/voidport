@@ -1,10 +1,7 @@
 //! `tokio::io::split` puts the whole stream behind one mutex that both halves
-//! take on every poll, so a reply being read contends with a request being
-//! written on the same connection. `TcpStream` and `UnixStream` have a
-//! lock-free split of their own. The owned split of `tokio-vsock` is that mutex,
-//! so a vsock stream is split by duplicating its descriptor: `read(2)` and
-//! `write(2)` act on the socket, not on the descriptor, so two descriptors of
-//! one socket are two independent halves.
+//! take on every poll. A reply being read and a request being written on the
+//! same connection would share that mutex. `TcpStream` and `UnixStream` have a
+//! lock-free split of their own. `voidport_vsock` splits a vsock stream.
 
 use std::io::{self, IoSliceMut};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -64,11 +61,8 @@ impl Stream {
                 Ok((ReadHalf::Unix(reader), WriteHalf::Unix(writer)))
             }
             Self::Vsock(stream) => {
-                let duplicate = vsock::VsockStream::from(stream.as_fd().try_clone_to_owned()?);
-                Ok((
-                    ReadHalf::Vsock(stream),
-                    WriteHalf::Vsock(VsockStream::new(duplicate)?),
-                ))
+                let (reader, writer) = voidport_vsock::split(stream.as_fd())?;
+                Ok((ReadHalf::Vsock(reader), WriteHalf::Vsock(writer)))
             }
         }
     }
@@ -78,24 +72,14 @@ impl Stream {
 pub enum ReadHalf {
     Tcp(tcp::OwnedReadHalf),
     Unix(unix::OwnedReadHalf),
-    Vsock(VsockStream),
+    Vsock(voidport_vsock::ReadHalf),
 }
 
 #[derive(Debug)]
 pub enum WriteHalf {
     Tcp(tcp::OwnedWriteHalf),
     Unix(unix::OwnedWriteHalf),
-    Vsock(VsockStream),
-}
-
-impl AsFd for ReadHalf {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        match self {
-            Self::Tcp(reader) => reader.as_ref().as_fd(),
-            Self::Unix(reader) => reader.as_ref().as_fd(),
-            Self::Vsock(reader) => reader.as_fd(),
-        }
-    }
+    Vsock(voidport_vsock::WriteHalf),
 }
 
 impl AsyncRead for ReadHalf {
@@ -146,8 +130,7 @@ impl ReadVectored for ReadHalf {
                     reader.readable().await?;
                     reader.try_read_vectored(parts)
                 }
-                // `tokio-vsock` has no vectored read.
-                Self::Vsock(reader) => return read_first(reader, parts).await,
+                Self::Vsock(reader) => return reader.read_vectored(parts).await,
             };
             match read {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}

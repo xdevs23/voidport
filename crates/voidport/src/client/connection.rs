@@ -1304,6 +1304,7 @@ pub(crate) mod tests {
     use voidport_proto::attr::EntryOut;
     use voidport_proto::ops::dir::{DirEntryWriter, EntryType, ReaddirplusResponse};
     use voidport_proto::ops::file::ReadResponse;
+    use voidportd::data::SocketTransport;
     use zerocopy::FromZeros as _;
 
     use crate::client::ops::{Streamed, settle};
@@ -1339,12 +1340,15 @@ pub(crate) mod tests {
 
     /// The reads `read_one` makes for a whole reply of `pieces`.
     async fn reads_of<D: Destination + 'static, M: voidport_proto::message::ResponseBody>(
+        transport: SocketTransport,
         opcode: Opcode,
         destination: D,
         response: &M,
         pieces: &[Vec<u8>],
     ) -> usize {
-        let (connection, reader, mut server) = pair();
+        let (client, mut server) = socket_pair(transport);
+        let Established { connection, reader } = established(client, 1);
+        let connection = Arc::new(connection);
         let (id, call) = request(&connection, &mut server, opcode, destination).await;
         let mut stream = head(id, response);
         for bytes in pieces {
@@ -1363,34 +1367,50 @@ pub(crate) mod tests {
         reader.reads
     }
 
+    async fn assert_one_read_per_piece<P>(
+        pieces: &[P],
+        count_reads: impl AsyncFn(SocketTransport, &[P]) -> usize,
+    ) {
+        let transports = SocketTransport::ALL.into_iter().filter(|transport| {
+            *transport != SocketTransport::Vsock || voidport_test_host::vsock::preflight()
+        });
+        for transport in transports {
+            let first = count_reads(transport, &pieces[..1]).await;
+            let all = count_reads(transport, pieces).await;
+            assert_eq!(
+                all - first,
+                pieces.len() - 1,
+                "{transport}: one system call for each piece"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn each_piece_of_a_listing_reply_takes_one_read() {
         let entries: Vec<Vec<u8>> = (1..=9).map(|node_id| entry(node_id, b"name")).collect();
-        let mut reads = Vec::new();
-        for pieces in [&entries[..1], &entries[..]] {
+        assert_one_read_per_piece(&entries, async |transport, pieces| {
             let piece_buffer = Memory::host().buffer(Entries::piece_len(), 1).await;
             let destination = Entries::new(piece_buffer);
-            reads.push(
-                reads_of(
-                    Opcode::Readdirplus,
-                    destination,
-                    &ReaddirplusResponse,
-                    pieces,
-                )
-                .await,
-            );
-        }
-        assert_eq!(reads[1] - reads[0], 8, "one read for each piece");
+            reads_of(
+                transport,
+                Opcode::Readdirplus,
+                destination,
+                &ReaddirplusResponse,
+                pieces,
+            )
+            .await
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn each_piece_of_a_read_reply_takes_one_read() {
         let pieces: Vec<Vec<u8>> = (0..9u8).map(|at| vec![at; 16]).collect();
-        let mut reads = Vec::new();
-        for pieces in [&pieces[..1], &pieces[..]] {
-            reads.push(reads_of(Opcode::Read, data(1024).await, &ReadResponse, pieces).await);
-        }
-        assert_eq!(reads[1] - reads[0], 8, "one read for each piece");
+        assert_one_read_per_piece(&pieces, async |transport, pieces| {
+            let destination = data(1024).await;
+            reads_of(transport, Opcode::Read, destination, &ReadResponse, pieces).await
+        })
+        .await;
     }
 
     #[test]
@@ -1409,11 +1429,41 @@ pub(crate) mod tests {
 
     pub(crate) fn over_pair(id: u64) -> (Established, tokio::net::UnixStream) {
         let (client, server) = tokio::net::UnixStream::pair().expect("a socket pair");
-        let stream = Transport::Unix(client);
+        (established(Transport::Unix(client), id), server)
+    }
+
+    fn established(stream: Transport, id: u64) -> Established {
         let socket = stream.duplicate().expect("a duplicate");
         let (reader, writer) = stream.split().expect("two halves");
         let connection = Connection::over(1, id, socket, writer).expect("a connection");
-        (Established { connection, reader }, server)
+        Established { connection, reader }
+    }
+
+    /// Returns the client end and the server end.
+    fn socket_pair(transport: SocketTransport) -> (Transport, Transport) {
+        match transport {
+            SocketTransport::Tcp => {
+                let (client, server) =
+                    voidport_test_host::tcp::loopback_pair().expect("a tcp pair");
+                let registered = |stream: std::net::TcpStream| {
+                    stream.set_nonblocking(true).expect("nonblocking");
+                    Transport::Tcp(tokio::net::TcpStream::from_std(stream).expect("registered"))
+                };
+                (registered(client), registered(server))
+            }
+            SocketTransport::Unix => {
+                let (client, server) = tokio::net::UnixStream::pair().expect("a socket pair");
+                (Transport::Unix(client), Transport::Unix(server))
+            }
+            SocketTransport::Vsock => {
+                let (client, server) =
+                    voidport_test_host::vsock::loopback_pair().expect("a vsock pair");
+                let registered = |stream| {
+                    Transport::Vsock(tokio_vsock::VsockStream::new(stream).expect("registered"))
+                };
+                (registered(client), registered(server))
+            }
+        }
     }
 
     fn pair() -> (Arc<Connection>, ReadHalf, tokio::net::UnixStream) {
@@ -1423,7 +1473,7 @@ pub(crate) mod tests {
 
     async fn request<D: Destination + 'static>(
         connection: &Arc<Connection>,
-        server: &mut tokio::net::UnixStream,
+        server: &mut (impl AsyncRead + Unpin),
         opcode: Opcode,
         destination: D,
     ) -> (u64, tokio::task::JoinHandle<(D, Result<Answer, Decision>)>) {
