@@ -14,13 +14,12 @@ use voidport_torture::mounts::GUARDIAN;
 use voidport_torture::{Plan, Probe, Seed, ServerPid, Supervisor};
 
 fn main() -> ExitCode {
-    let arguments = cli::Cli::parse();
-    let outcome = match (arguments.command, arguments.run) {
-        (Some(cli::Command::Guardian), _) => voidport::guardian::serve()
+    let outcome = if cli::runs_the_guardian(std::env::args_os()) {
+        voidport::guardian::serve()
             .map(|()| true)
-            .map_err(|error| anyhow::Error::new(error).context("the guardian of a mount failed")),
-        (None, Some(run)) => torture(&run),
-        (None, None) => Err(anyhow::anyhow!("a run needs its arguments")),
+            .map_err(|error| anyhow::Error::new(error).context("the guardian of a mount failed"))
+    } else {
+        torture(&cli::Cli::parse().run)
     };
     match outcome {
         Ok(passed) => {

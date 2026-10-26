@@ -1,36 +1,25 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser};
 
 use voidport_torture::metrics::Class;
 use voidport_torture::mounts::GUARDIAN;
 
 /// The voidport torture harness.
 #[derive(Debug, Parser)]
-#[command(
-    name = "voidport-torture",
-    version,
-    about,
-    args_conflicts_with_subcommands = true,
-    subcommand_negates_reqs = true
-)]
+#[command(name = "voidport-torture", version, about)]
 pub struct Cli {
-    /// The command that runs the guardian of a mount, in place of a run.
-    #[command(subcommand)]
-    pub command: Option<Command>,
-    /// The run.
     #[command(flatten)]
-    pub run: Option<Run>,
+    pub run: Run,
 }
 
-/// What runs in place of a run.
-#[derive(Debug, Subcommand)]
-pub enum Command {
-    /// Runs the guardian of a mount, which every mount of a run starts with
-    /// its end of a socket pair as standard input.
-    #[command(name = GUARDIAN, hide = true)]
-    Guardian,
+/// Every mount of a run starts the guardian of the mount as this program with
+/// the hidden first argument [`GUARDIAN`], so the command line of a run never
+/// has to make room for it.
+pub fn runs_the_guardian(mut arguments: impl Iterator<Item = OsString>) -> bool {
+    arguments.nth(1).is_some_and(|first| first == GUARDIAN)
 }
 
 /// What a run does.
@@ -130,4 +119,41 @@ fn default_control_socket(state: &Path) -> PathBuf {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("control.sock")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(arguments: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("voidport-torture").chain(arguments.iter().copied()))
+    }
+
+    fn command_line(arguments: &[&str]) -> impl Iterator<Item = OsString> {
+        std::iter::once("voidport-torture")
+            .chain(arguments.iter().copied())
+            .map(OsString::from)
+    }
+
+    #[test]
+    fn only_the_hidden_first_argument_runs_the_guardian() {
+        assert!(runs_the_guardian(command_line(&[GUARDIAN])));
+        assert!(!runs_the_guardian(command_line(&[])));
+        assert!(!runs_the_guardian(command_line(&["--work-dir", GUARDIAN])));
+    }
+
+    #[test]
+    fn a_run_is_given_by_its_arguments() {
+        let run = parse(&["--url", "voidport+unix://x/@ns", "--work-dir", "/w"])
+            .expect("a run parses")
+            .run;
+        assert_eq!(run.urls, ["voidport+unix://x/@ns"]);
+        assert_eq!(run.work_dir, Path::new("/w"));
+    }
+
+    #[test]
+    fn a_run_needs_its_required_arguments() {
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--work-dir", "/w"]).is_err());
+    }
 }
