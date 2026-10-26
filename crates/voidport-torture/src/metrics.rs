@@ -79,6 +79,9 @@ impl Class {
         }
     }
 
+    /// # Errors
+    ///
+    /// Returns `name` where it names no class.
     pub fn parse(name: &str) -> Result<Self, String> {
         Self::ALL
             .into_iter()
@@ -99,7 +102,7 @@ impl Histogram {
     pub fn record(&self, latency: Duration) {
         let micros = u64::try_from(latency.as_micros()).unwrap_or(u64::MAX);
         let bucket = (64 - micros.leading_zeros()) as usize;
-        self.buckets[bucket.min(31)].fetch_add(1, Ordering::Relaxed);
+        let _previous = self.buckets[bucket.min(31)].fetch_add(1, Ordering::Relaxed);
     }
 
     #[must_use]
@@ -163,12 +166,13 @@ impl Default for ClassMetrics {
 
 impl ClassMetrics {
     pub fn record(&self, latency: Duration, errno: Option<i32>, elapsed: Duration) {
-        self.completed.fetch_add(1, Ordering::Relaxed);
+        let _previous_completed = self.completed.fetch_add(1, Ordering::Relaxed);
         self.histogram.record(latency);
         if let Some(errno) = errno {
-            self.failed.fetch_add(1, Ordering::Relaxed);
+            let _previous_failed = self.failed.fetch_add(1, Ordering::Relaxed);
             let slot = usize::try_from(errno).unwrap_or(0);
-            self.errnos[if slot < 256 { slot } else { 0 }].fetch_add(1, Ordering::Relaxed);
+            let _previous_errnos =
+                self.errnos[if slot < 256 { slot } else { 0 }].fetch_add(1, Ordering::Relaxed);
         }
         self.last_completion_ms.store(
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),

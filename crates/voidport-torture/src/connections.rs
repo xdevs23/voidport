@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use voidport::mount::AbortHandle;
 use voidport_control::{Client, Closer};
@@ -75,6 +75,9 @@ impl Connections {
 
     /// The connect itself waits for room in the backlog of the listener before
     /// the connection is listed, so only the listener or a signal ends that wait.
+    /// # Errors
+    ///
+    /// Returns why the control socket does not accept the connection.
     pub fn connect_control(self: &Arc<Self>, socket: &Path) -> io::Result<Control> {
         let client = Client::connect(socket).map_err(io::Error::other)?;
         let listed = self.register(Connection::Control(client.closer()));
@@ -93,9 +96,7 @@ impl Connections {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Listed> {
-        self.listed
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.listed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -146,7 +147,8 @@ mod tests {
 
         let (stream, _) = listener.accept().expect("a connection");
         let mut held = BufReader::new(stream);
-        held.read_line(&mut String::new()).expect("a request line");
+        let read = held.read_line(&mut String::new()).expect("a request line");
+        assert_ne!(read, 0, "the request arrives before the end of the stream");
         connections.end_all();
         let ended = caller.join().expect("the call returns");
         assert!(matches!(ended, Err(ClientError::Closed)), "{ended:?}");

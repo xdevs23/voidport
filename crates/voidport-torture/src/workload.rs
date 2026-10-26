@@ -3,7 +3,7 @@ use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use voidport::mount::TeardownError;
@@ -16,7 +16,7 @@ use voidport_control::{
 use crate::connections::Connections;
 use crate::invariant::{Findings, Outage, Violation};
 use crate::metrics::Class;
-use crate::mounts::{Fleet, TortureMount};
+use crate::mounts::{Fleet, TortureMount, mount_index};
 use crate::server::{Stop, Supervisor};
 use crate::wire;
 
@@ -97,6 +97,10 @@ impl Seed {
     /// Everything is created through the filesystem under test, because a working
     /// set written behind the back of the mount would never be admitted by the
     /// server.
+    ///
+    /// # Errors
+    ///
+    /// Returns why a directory or a file of the working set cannot be created.
     pub fn build(&self, root: &Path) -> io::Result<()> {
         for directory in [names::TREE, names::CROWDED, names::SHARED, names::WORK] {
             fs::create_dir_all(root.join(directory))?;
@@ -208,13 +212,6 @@ pub struct Site<'a> {
     pub outage: &'a Outage,
     pub started: Instant,
     pub restart_interval: Duration,
-}
-
-/// The one selector: the mount, the neighbour mount and the URL of a worker
-/// are all computed with this, so none of them can be computed over a different
-/// length and point at a different server.
-const fn mount_index(index: u64, mounts: usize) -> usize {
-    (index as usize) % mounts
 }
 
 impl Site<'_> {
@@ -337,6 +334,10 @@ fn eventually(patience: Duration, mut condition: impl FnMut() -> bool) -> bool {
 
 /// Returns the result of the filesystem call. The caller records it, and almost
 /// none of the errors are violations.
+///
+/// # Errors
+///
+/// Returns the error of the filesystem call that the class makes.
 pub fn step(class: Class, site: &Site<'_>, state: &mut State) -> io::Result<()> {
     match class {
         Class::Walk => walk(site, state),
@@ -377,7 +378,7 @@ fn walk(site: &Site<'_>, state: &mut State) -> io::Result<()> {
 fn list(site: &Site<'_>) -> io::Result<()> {
     let mut entries = 0;
     for entry in fs::read_dir(site.mount().join(names::CROWDED))? {
-        entry?;
+        drop(entry?);
         entries += 1;
     }
     debug_assert!(entries >= 0);
@@ -549,10 +550,9 @@ fn special_files(scratch: &Path, counter: u64) -> io::Result<Vec<(PathBuf, fs::M
             rustix::fs::Mode::from_bits_truncate(0o644),
             0,
         ) {
-            Ok(()) => {}
             // Another cycle left the name behind, or the mount is going down under the
             // remount class. The removal below cleans up either way.
-            Err(rustix::io::Errno::EXIST) => {}
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(errno) => return Err(io::Error::from_raw_os_error(errno.raw_os_error())),
         }
         let metadata = fs::symlink_metadata(&path)?;
@@ -585,8 +585,9 @@ fn symbolic_link(scratch: &Path, counter: u64) -> io::Result<(PathBuf, fs::Metad
     let read = fs::read_link(&path)?;
     if read != Path::new(&target) {
         return Err(io::Error::other(format!(
-            "{} was made to point at {target:?} and reads back as {read:?}",
-            path.display()
+            "{} was made to point at {target:?} and reads back as {}",
+            path.display(),
+            read.display()
         )));
     }
     let metadata = fs::symlink_metadata(&path)?;
@@ -653,10 +654,9 @@ fn rename(site: &Site<'_>, state: &mut State) -> io::Result<()> {
 
     fs::remove_file(&renamed)?;
     file.write_all(b"after the unlink")?;
-    file.seek(SeekFrom::Start(0))?;
+    file.rewind()?;
     let mut contents = Vec::new();
-    file.read_to_end(&mut contents)?;
-    if contents.is_empty() {
+    if file.read_to_end(&mut contents)? == 0 {
         return Err(io::Error::other("an unlinked open file read back empty"));
     }
     Ok(())
@@ -696,15 +696,15 @@ fn contend(site: &Site<'_>, state: &mut State) -> io::Result<()> {
 
     let offset = (counter % 4) * BLOCK as u64;
     let mut file = OpenOptions::new().read(true).write(true).open(&mine)?;
-    file.seek(SeekFrom::Start(offset))?;
+    let _position = file.seek(SeekFrom::Start(offset))?;
     file.write_all(&vec![b'w'; BLOCK])?;
     drop(file);
 
     let mut file = File::open(&theirs)?;
-    file.seek(SeekFrom::Start(offset))?;
+    let _position = file.seek(SeekFrom::Start(offset))?;
     let mut block = vec![0u8; BLOCK];
     file.read_exact(&mut block)?;
-    fs::metadata(&theirs)?;
+    let _stat = fs::metadata(&theirs)?;
     Ok(())
 }
 
@@ -718,8 +718,9 @@ fn streamed_write(site: &Site<'_>, state: &mut State) -> io::Result<()> {
 
     // Bytes whose value depends on position and round, so a wrong offset or a
     // stale byte fails the comparison.
+    let round = usize::from(u8::try_from(counter % 251).expect("a remainder below 251"));
     let block: Vec<u8> = (0..STREAM_BLOCK)
-        .map(|at| ((at + counter as usize) % 251 + 1) as u8)
+        .map(|at| u8::try_from((at + round) % 251 + 1).expect("a byte"))
         .collect();
     let offset = (counter % STREAM_BLOCKS) * STREAM_BLOCK as u64;
     let path = scratch.join("streamed.bin");
@@ -910,7 +911,7 @@ fn attribute_rule(
         );
     }
 
-    let _ = rustix::fs::removexattr(target.as_str(), &attribute);
+    let _removed = rustix::fs::removexattr(target.as_str(), &attribute);
     Ok(())
 }
 
@@ -993,7 +994,7 @@ fn one_listener(site: &Site<'_>, generation: u64, endpoint: &str) -> io::Result<
             return Err(io::Error::other(error.to_string()));
         }
     };
-    session.lookup(names::SHARED).map_err(io::Error::other)?;
+    let _node = session.lookup(names::SHARED).map_err(io::Error::other)?;
 
     if let Err(RemovalFailure::Unreachable) = remove_listener(site, endpoint) {
         return Err(io::Error::other(format!("{endpoint} could not be removed")));
@@ -1058,10 +1059,11 @@ struct ReservedPort {
 
 impl Drop for ReservedPort {
     fn drop(&mut self) {
-        IN_USE
+        let was_reserved = IN_USE
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.address.port());
+        debug_assert!(was_reserved, "a reserved port is in the set until it drops");
     }
 }
 
@@ -1078,7 +1080,7 @@ fn spare_port() -> io::Result<ReservedPort> {
         let address = listener.local_addr()?;
         let reserved = IN_USE
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(address.port());
         if reserved {
             drop(listener);
@@ -1202,7 +1204,7 @@ fn hard_stop(site: &Site<'_>, server: &Supervisor, attempt: u64) -> io::Result<(
     // The rule of the previous cycle comes out first, so this addition is a
     // change that the server must persist and not a duplicate it can reject
     // without writing.
-    let _ = one_call(
+    drop(one_call(
         site,
         socket,
         &Request::RuleRemove {
@@ -1210,7 +1212,7 @@ fn hard_stop(site: &Site<'_>, server: &Supervisor, attempt: u64) -> io::Result<(
             path: probe.clone(),
             r#match: None,
         },
-    );
+    ));
 
     let before = fs::read(server.state_file())?;
     let publish = Request::RuleAdd {
@@ -1278,11 +1280,13 @@ fn one_call_from(
     let line = serde_json::to_vec(request).map_err(io::Error::other)?;
     control.client.send_line(&line).map_err(io::Error::other)?;
     sent.store(true, std::sync::atomic::Ordering::SeqCst);
-    control
-        .client
-        .read_line()
-        .map_err(io::Error::other)?
-        .ok_or_else(|| io::Error::other("the server closed without answering"))?;
+    drop(
+        control
+            .client
+            .read_line()
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("the server closed without answering"))?,
+    );
     Ok(())
 }
 
@@ -1362,7 +1366,7 @@ fn heal(site: &Site<'_>) {
 fn heal_all(roots: &[&Path], patience: Duration, findings: &Findings) {
     std::thread::scope(|scope| {
         for root in roots {
-            scope.spawn(move || {
+            drop(scope.spawn(move || {
                 let mut last = String::from("it was never reached");
                 let healed = eventually(patience, || match probe_mount(root) {
                     Ok(()) => true,
@@ -1378,16 +1382,16 @@ fn heal_all(roots: &[&Path], patience: Duration, findings: &Findings) {
                         detail: last,
                     });
                 }
-            });
+            }));
         }
     });
 }
 
 fn probe_mount(root: &Path) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
-        entry?;
+        drop(entry?);
     }
-    fs::metadata(root.join(names::LOCK_FILE))?;
+    let _stat = fs::metadata(root.join(names::LOCK_FILE))?;
     Ok(())
 }
 
@@ -1407,13 +1411,18 @@ mod tests {
     }
 
     fn document(rules: &[&str]) -> Vec<u8> {
-        let mut text = String::from("[server]\n\n[[namespaces]]\nname = \"torture\"\n");
-        for path in rules {
-            text.push_str(&format!(
-                "\n[[namespaces.rules]]\npath = \"{path}\"\nmode = \"hidden\"\n"
-            ));
-        }
-        text.into_bytes()
+        let rules: String = rules
+            .iter()
+            .map(|path| {
+                [
+                    "\n[[namespaces.rules]]\npath = \"",
+                    path,
+                    "\"\nmode = \"hidden\"\n",
+                ]
+                .concat()
+            })
+            .collect();
+        format!("[server]\n\n[[namespaces]]\nname = \"torture\"\n{rules}").into_bytes()
     }
 
     #[test]

@@ -50,7 +50,7 @@ impl Reference {
     }
 
     pub(crate) fn record(&self) {
-        self.completed.fetch_add(1, Ordering::SeqCst);
+        let _previous = self.completed.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn completed(&self) -> u64 {
@@ -58,6 +58,6 @@ impl Reference {
     }
 
     pub(crate) fn remove(&self) {
-        let _ = fs::remove_file(&self.file);
+        drop(fs::remove_file(&self.file));
     }
 }

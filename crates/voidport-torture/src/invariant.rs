@@ -10,8 +10,8 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -205,28 +205,25 @@ const REMEMBERED_OUTAGES: usize = 64;
 
 impl Outage {
     pub fn open(&self, elapsed_ms: u64) {
-        let mut windows = self
-            .windows
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
         if windows.len() == REMEMBERED_OUTAGES {
-            windows.pop_front();
+            let _evicted = windows.pop_front();
         }
         windows.push_back((elapsed_ms, u64::MAX));
-        self.open.fetch_add(1, Ordering::SeqCst);
+        let _previous_open = self.open.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn close(&self, elapsed_ms: u64) {
         if let Some(window) = self
             .windows
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .back_mut()
         {
             window.1 = elapsed_ms;
         }
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        self.open.fetch_sub(1, Ordering::SeqCst);
+        let _previous_generation = self.generation.fetch_add(1, Ordering::SeqCst);
+        let _previous_open = self.open.fetch_sub(1, Ordering::SeqCst);
     }
 
     #[must_use]
@@ -243,7 +240,7 @@ impl Outage {
     pub fn overlaps(&self, from_ms: u64, to_ms: u64) -> bool {
         self.windows
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .any(|(opened, closed)| *opened <= to_ms && *closed >= from_ms)
     }
@@ -262,18 +259,13 @@ impl Findings {
         eprintln!("!!! voidport-torture: {violation}");
         self.filed
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .push(violation);
     }
 
     #[must_use]
     pub fn drain(&self) -> Vec<Violation> {
-        std::mem::take(
-            &mut *self
-                .filed
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()),
-        )
+        std::mem::take(&mut *self.filed.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -295,7 +287,7 @@ impl Ending {
         }
     }
 
-    pub(crate) fn stalled(&self, reference: &Reference) -> bool {
+    pub(crate) fn stalled(self, reference: &Reference) -> bool {
         reference.completed().saturating_sub(self.during_the_load) >= self.during_the_load.max(1)
     }
 }
@@ -815,12 +807,12 @@ mod tests {
                 Some(2),
                 Duration::from_secs(second),
             );
-            let _ = watch.observe(
+            drop(watch.observe(
                 Duration::from_secs(second),
                 &metrics,
                 &sample(),
                 &Outage::default(),
-            );
+            ));
         }
         assert!(
             watch
@@ -924,7 +916,7 @@ mod tests {
         let churn = metrics.class(Class::Churn);
         for second in 0..16 {
             churn.record(Duration::from_millis(1), None, Duration::from_secs(second));
-            let _ = watch.observe(Duration::from_secs(second), &metrics, &sample(), &outage);
+            drop(watch.observe(Duration::from_secs(second), &metrics, &sample(), &outage));
         }
 
         outage.open(16_200);
@@ -1064,12 +1056,12 @@ mod tests {
         let remount = metrics.class(Class::Remount);
         for second in 0..16 {
             remount.record(Duration::from_millis(1), None, Duration::from_secs(second));
-            let _ = watch.observe(
+            drop(watch.observe(
                 Duration::from_secs(second),
                 &metrics,
                 &sample(),
                 &Outage::default(),
-            );
+            ));
         }
         remount.record(Duration::from_millis(1), Some(19), Duration::from_secs(20));
         assert!(

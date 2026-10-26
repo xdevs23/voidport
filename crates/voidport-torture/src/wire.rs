@@ -79,6 +79,10 @@ pub struct Session {
 impl Session {
     /// `read_timeout` bounds every read, so a storm worker cannot hang for the
     /// whole run on a server that owes it an answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the connection or the handshake fails.
     pub fn mount(url: &MountUrl, read_timeout: Duration) -> anyhow::Result<Self> {
         let stream = match &url.endpoint {
             Endpoint::Tcp { host, port } => {
@@ -102,26 +106,38 @@ impl Session {
 
     fn hello(&mut self, namespace: &str, subpath: &[u8]) -> anyhow::Result<()> {
         let namespace = namespace.as_bytes();
-        let body = HelloRequest::new(namespace.len() as u32, subpath.len() as u32);
+        let body = HelloRequest::new(
+            u32::try_from(namespace.len())?,
+            u32::try_from(subpath.len())?,
+        );
         let mut payload = Vec::with_capacity(namespace.len() + subpath.len());
         payload.extend_from_slice(namespace);
         payload.extend_from_slice(subpath);
-        self.call::<_, HelloReply>(0, &body, &payload)?;
+        let _reply = self.call::<_, HelloReply>(0, &body, &payload)?;
         Ok(())
     }
 
+    /// # Errors
+    ///
+    /// Returns why the lookup fails.
     pub fn lookup(&mut self, name: &str) -> anyhow::Result<u64> {
         self.lookup_in(ROOT, name)
     }
 
+    /// # Errors
+    ///
+    /// Returns why the lookup fails.
     pub fn lookup_in(&mut self, parent: u64, name: &str) -> anyhow::Result<u64> {
         let body = LookupRequest {
-            name_len: U32::new(name.len() as u32),
+            name_len: U32::new(u32::try_from(name.len())?),
         };
         let reply = self.call::<_, LookupResponse>(parent, &body, name.as_bytes())?;
         Ok(reply.entry.node_id.get())
     }
 
+    /// # Errors
+    ///
+    /// Returns why the open fails.
     pub fn open(&mut self, node_id: u64) -> anyhow::Result<u64> {
         let body = OpenRequest {
             flags: U32::new(O_RDWR),
@@ -133,6 +149,10 @@ impl Session {
 
     /// A hundred of these on one connection are a hundred waiters that the
     /// server has at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the request cannot be sent.
     pub fn send_lock(&mut self, handle: u64, owner: u64, wait: bool) -> anyhow::Result<u64> {
         self.send(
             0,
@@ -146,6 +166,9 @@ impl Session {
         )
     }
 
+    /// # Errors
+    ///
+    /// Returns why the request cannot be sent.
     pub fn send_unlock(&mut self, handle: u64, owner: u64) -> anyhow::Result<u64> {
         self.send(
             0,
@@ -159,6 +182,10 @@ impl Session {
         )
     }
 
+    /// # Errors
+    ///
+    /// Returns why no reply to a lock request is received, or the reply is not
+    /// one.
     pub fn receive_lock(&mut self) -> anyhow::Result<(u64, i32)> {
         let bytes = self.receive()?;
         let frame = Frame::parse(&bytes, &LIMITS)?;

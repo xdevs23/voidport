@@ -173,7 +173,8 @@ mod tests {
         // The accepted connection stays open, so only the end can free the sample.
         let (stream, _) = listener.accept().expect("a connection");
         let mut held = BufReader::new(stream);
-        held.read_line(&mut String::new()).expect("a request line");
+        let read = held.read_line(&mut String::new()).expect("a request line");
+        assert_ne!(read, 0, "the request arrives before the end of the stream");
         connections.end_all();
         let sample = sampler.join().expect("the sample returns");
         assert_eq!(sample.sessions, None);

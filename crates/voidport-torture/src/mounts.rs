@@ -53,6 +53,10 @@ impl TortureMount {
         }
     }
 
+    /// # Errors
+    ///
+    /// Returns why the mount cannot be taken down, once a busy mount has been
+    /// waited for.
     pub fn unmount(&mut self) -> Result<(), TeardownError> {
         let Some(mount) = self.mount.as_mut() else {
             return Ok(());
@@ -64,7 +68,7 @@ impl TortureMount {
                     self.mount = None;
                     self.listed = None;
                     // An unmounted mountpoint is litter, not state.
-                    let _ = std::fs::remove_dir(&self.mountpoint);
+                    drop(std::fs::remove_dir(&self.mountpoint));
                     return Ok(());
                 }
                 Err(TeardownError::Unmount(busy))
@@ -102,6 +106,9 @@ pub struct Fleet {
 }
 
 impl Fleet {
+    /// # Errors
+    ///
+    /// Returns an error where no URL is given or one of them does not parse.
     pub fn new(
         urls: &[String],
         root: &Path,
@@ -123,7 +130,7 @@ impl Fleet {
 
     #[must_use]
     pub fn url(&self, index: u64) -> &MountUrl {
-        &self.urls[index as usize % self.urls.len()]
+        &self.urls[mount_index(index, self.urls.len())]
     }
 
     #[must_use]
@@ -134,6 +141,11 @@ impl Fleet {
     /// The caller passes the URL instead of an index into the fleet, so that
     /// the mount and everything a worker derives from that URL cannot come
     /// apart.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the mountpoint cannot be made or the mount cannot be
+    /// established.
     pub fn mount(&self, label: &str, url: &MountUrl) -> anyhow::Result<TortureMount> {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
         let mountpoint = self.root.join(format!("mnt-{label}-{sequence}"));
@@ -150,6 +162,14 @@ impl Fleet {
             listed: Some(listed),
         })
     }
+}
+
+/// The one selector: the mount, the neighbour mount and the URL of a worker
+/// are all computed with this, so none of them can be computed over a different
+/// length and point at a different server.
+pub(crate) fn mount_index(index: u64, count: usize) -> usize {
+    let count = u64::try_from(count).expect("a count of mounts");
+    usize::try_from(index % count).expect("an index below a count of mounts")
 }
 
 /// Mountpoints under `root` that the kernel still knows about, read from the

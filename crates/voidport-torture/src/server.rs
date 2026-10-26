@@ -15,9 +15,10 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
+use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 use voidport::url::MountUrl;
 use voidport_spawn::{Program, Stream};
@@ -89,6 +90,11 @@ impl Supervisor {
     /// descriptor table when it starts, so a launcher started after a mount is
     /// open closes its copies of the descriptors on that mount, and each close
     /// issues a `FLUSH` (see `voidport_spawn::start_launcher`).
+    ///
+    /// # Errors
+    ///
+    /// Returns why the launcher or the server cannot be started, or the server
+    /// completes no handshake in time.
     pub fn start(
         binary: &Path,
         state: &Path,
@@ -136,34 +142,32 @@ impl Supervisor {
     }
 
     pub fn note_stop_inside_mutation(&self) {
-        self.inside_mutation.fetch_add(1, Ordering::Relaxed);
+        let _previous = self.inside_mutation.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn mutating(&self) -> RwLockReadGuard<'_, ()> {
-        self.quiet
-            .read()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.quiet.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn quiesce(&self) -> RwLockWriteGuard<'_, ()> {
-        self.quiet
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner())
+        self.quiet.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Waits for the process, not for a refused connection: a killed server
     /// leaves its unix socket file behind and a terminated one unlinks it. A stop
     /// that did not take still has the pid, because forgetting it would leave the
     /// next start racing a server that still listens on the address.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the signal cannot be sent, or an error where the server is
+    /// still alive when the patience ends.
     pub fn stop(&self, stop: Stop) -> anyhow::Result<()> {
-        let mut running = self
-            .running
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(pid) = *running else {
             return Ok(());
         };
-        self.stops[usize::from(stop == Stop::Hard)].fetch_add(1, Ordering::Relaxed);
+        let _previous = self.stops[usize::from(stop == Stop::Hard)].fetch_add(1, Ordering::Relaxed);
         self.pid.clear();
         rustix::process::kill_process(pid, stop.signal())?;
         let deadline = Instant::now() + PATIENCE;
@@ -179,7 +183,7 @@ impl Supervisor {
         *running = None;
         self.launcher
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .forget(pid);
         Ok(())
     }
@@ -187,16 +191,18 @@ impl Supervisor {
     /// "Serves" is a completed handshake on the data URL, not a bound socket: a
     /// server that accepts and then rejects the hello is not one a mount can
     /// heal against.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error where a server is already running, the launcher cannot
+    /// start one, or it completes no handshake in time.
     pub fn start_again(&self) -> anyhow::Result<()> {
-        let mut running = self
-            .running
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         anyhow::ensure!(running.is_none(), "a server is already running");
         let pid = self
             .launcher
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .launch()?;
         *running = Some(pid);
         self.pid.set(pid.as_raw_nonzero().get().unsigned_abs());
@@ -292,7 +298,8 @@ impl Launcher {
         writeln!(self.commands, "start")?;
         self.commands.flush()?;
         let mut reported = String::new();
-        self.started.read_line(&mut reported)?;
+        let read = self.started.read_line(&mut reported)?;
+        anyhow::ensure!(read > 0, "the launcher ended before it answered");
         let raw: i32 = reported
             .trim()
             .parse()
@@ -312,11 +319,14 @@ impl Launcher {
 
 impl Drop for Launcher {
     fn drop(&mut self) {
-        if let Some(pid) = self.last.take() {
-            let _ = rustix::process::kill_process(pid, Signal::KILL);
+        if let Some(pid) = self.last.take()
+            && let Err(error) = rustix::process::kill_process(pid, Signal::KILL)
+            && error != Errno::SRCH
+        {
+            eprintln!("the server {pid} is not killed: {error}");
         }
-        let _ = self.shell.kill();
-        let _ = self.shell.wait();
+        drop(self.shell.kill());
+        drop(self.shell.wait());
     }
 }
 

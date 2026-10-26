@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use voidport::guardian::Launch;
 use voidport::url::{Endpoint, MountUrl};
-use voidport_test_support::{create_directory, scratch_root};
+use voidport_test_support::{create_directory, remove_directory, scratch_root};
 use voidport_torture::metrics::Class;
 use voidport_torture::mounts::GUARDIAN;
 use voidport_torture::{Plan, Probe, Seed, Supervisor};
@@ -53,7 +53,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        remove_directory(&self.path);
     }
 }
 
@@ -63,12 +63,9 @@ impl Drop for TempDir {
 /// test is skipped there.
 fn daemon_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().expect("the test binary has a path");
-    let mut directory = exe
-        .parent()
-        .expect("the test binary lives somewhere")
-        .to_path_buf();
+    let mut directory = exe.parent().expect("the test binary lives somewhere");
     if directory.ends_with("deps") {
-        directory.pop();
+        directory = directory.parent().expect("deps lies in a directory");
     }
     let binary = directory.join("voidportd");
     if !binary.exists() {
