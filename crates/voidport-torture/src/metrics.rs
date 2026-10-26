@@ -217,13 +217,11 @@ impl ClassMetrics {
 
     #[must_use]
     pub fn errnos(&self) -> Vec<(i32, u64)> {
-        let mut counted: Vec<(i32, u64)> = self
-            .errnos
-            .iter()
-            .enumerate()
+        let mut counted: Vec<(i32, u64)> = (0..)
+            .zip(&self.errnos)
             .filter_map(|(errno, count)| {
                 let count = count.load(Ordering::Relaxed);
-                (count > 0).then(|| (i32::try_from(errno).unwrap_or(0), count))
+                (count > 0).then_some((errno, count))
             })
             .collect();
         counted.sort_unstable_by_key(|(_, count)| std::cmp::Reverse(*count));
