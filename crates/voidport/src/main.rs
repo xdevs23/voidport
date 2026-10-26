@@ -212,8 +212,8 @@ mod tests {
             voidport::mount::DEFAULT_DISPATCH_THREADS
         );
         assert_eq!(
-            cli::DEFAULT_RECONNECT_STALL_SECONDS,
-            voidport::client::DEFAULT_RECONNECT_STALL.as_secs_f64()
+            Duration::from_secs_f64(cli::DEFAULT_RECONNECT_STALL_SECONDS),
+            voidport::client::DEFAULT_RECONNECT_STALL
         );
         assert_eq!(cli::GUARDIAN, voidport::guardian::COMMAND);
     }
