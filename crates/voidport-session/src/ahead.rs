@@ -142,13 +142,13 @@ mod tests {
     /// A stream that the tests tell apart by its number.
     type Reads = super::Reads<u32>;
 
-    fn at(next: u64, stream: u32) -> Option<Positioned<u32>> {
-        Some(Positioned { next, stream })
+    fn at(next: u64, stream: u32) -> Positioned<u32> {
+        Positioned { next, stream }
     }
 
     fn started(reads: &mut Reads, offset: u64, len: u64, stream: u32) {
         assert_eq!(reads.read(offset, len), Read::Start);
-        assert_eq!(reads.back(at(offset + len, stream)), None);
+        assert_eq!(reads.back(Some(at(offset + len, stream))), None);
     }
 
     #[test]
@@ -156,9 +156,9 @@ mod tests {
         let mut reads = Reads::default();
         assert_eq!(reads.read(0, 10), Read::Plain { ended: None });
         assert_eq!(reads.read(10, 10), Read::Start);
-        assert_eq!(reads.back(at(20, 1)), None);
+        assert_eq!(reads.back(Some(at(20, 1))), None);
         assert_eq!(reads.read(20, 10), Read::Take(1));
-        assert_eq!(reads.back(at(30, 1)), None);
+        assert_eq!(reads.back(Some(at(30, 1))), None);
         assert_eq!(reads.read(30, 5), Read::Take(1));
     }
 
@@ -178,7 +178,7 @@ mod tests {
         started(&mut reads, 10, 10, 1);
         assert_eq!(reads.read(20, 10), Read::Take(1));
         assert_eq!(reads.read(30, 10), Read::Plain { ended: None });
-        assert_eq!(reads.back(at(30, 1)), None);
+        assert_eq!(reads.back(Some(at(30, 1))), None);
         assert_eq!(
             reads.read(40, 10),
             Read::Plain { ended: Some(1) },
@@ -223,13 +223,13 @@ mod tests {
         assert_eq!(reads.read(0, 10), Read::Plain { ended: None });
         assert_eq!(reads.read(10, 10), Read::Start);
         assert_eq!(reads.end(), None);
-        assert_eq!(reads.back(at(20, 1)), Some(1));
+        assert_eq!(reads.back(Some(at(20, 1))), Some(1));
         assert_eq!(reads.read(20, 10), Read::Plain { ended: None });
 
         started(&mut reads, 30, 10, 2);
         assert_eq!(reads.read(40, 10), Read::Take(2));
         assert_eq!(reads.end(), None);
-        assert_eq!(reads.back(at(50, 2)), Some(2));
+        assert_eq!(reads.back(Some(at(50, 2))), Some(2));
         assert_eq!(reads.read(50, 10), Read::Plain { ended: None });
     }
 
@@ -257,6 +257,6 @@ mod tests {
         assert_eq!(reads.read(0, 10), Read::Plain { ended: None });
         assert_eq!(reads.read(10, 10), Read::Start);
         assert_eq!(reads.write(0, 1), None);
-        assert_eq!(reads.back(at(20, 1)), Some(1));
+        assert_eq!(reads.back(Some(at(20, 1))), Some(1));
     }
 }

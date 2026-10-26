@@ -64,10 +64,11 @@ pub fn of(opcode: Opcode, open: OpenFlags) -> InterruptClass {
         // The kernel has closed the descriptor already: a flush cut short
         // leaves the locks of that descriptor in the server, and a release
         // cut short leaves its handle open there.
-        Opcode::Flush | Opcode::Release => InterruptClass::NeverCutShort,
+        Opcode::Flush
+        | Opcode::Release
         // No program waits for these: the client sends them without a request
         // of the kernel.
-        Opcode::Hello
+        | Opcode::Hello
         | Opcode::Forget
         | Opcode::Subscribe
         | Opcode::Unsubscribe

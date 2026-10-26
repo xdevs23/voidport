@@ -278,7 +278,7 @@ mod tests {
                 Some(Duration::MAX),
                 PENDING
             ),
-            AttemptVerdict::Wait(Some(Duration::MAX - Duration::from_nanos(u64::MAX)))
+            AttemptVerdict::Wait(Duration::MAX.checked_sub(Duration::from_nanos(u64::MAX)))
         );
     }
 

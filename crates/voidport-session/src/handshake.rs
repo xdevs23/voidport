@@ -203,6 +203,10 @@ pub fn request_len(namespace: &[u8], subpath: &[u8]) -> usize {
     FrameWriter::request_len::<HelloRequest>(namespace.len() + subpath.len())
 }
 
+/// # Errors
+///
+/// [`TooLong`] when the namespace and the subpath do not fit their length
+/// fields, their bound in `limits` or `buffer`.
 pub fn request<'a>(
     buffer: &'a mut [u8],
     limits: &Limits,
@@ -225,6 +229,9 @@ pub fn join_request_len(token: &[u8]) -> usize {
     FrameWriter::request_len::<HelloRequest>(token.len())
 }
 
+/// # Errors
+///
+/// [`TooLong`] when the token does not fit its length field or `buffer`.
 pub fn join_request<'a>(
     buffer: &'a mut [u8],
     limits: &Limits,
@@ -241,6 +248,12 @@ pub fn join_request<'a>(
 /// The frame is matched to its request exactly like every later reply, not as
 /// the one frame exempt from that discipline. A reply without a token opens a
 /// session no other connection can join, and the core fails it.
+///
+/// # Errors
+///
+/// When the frame is malformed, answers another request, refuses the
+/// handshake, announces another protocol version, reserved flags or another
+/// root, or carries no token.
 pub fn session<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Accepted<'a>, HandshakeError> {
     let frame = Frame::parse(bytes, limits).map_err(|fault| HandshakeError::Malformed { fault })?;
     if frame.request_id() != HELLO_REQUEST_ID {
@@ -310,7 +323,7 @@ mod tests {
             protocol_version: U32::new(PROTOCOL_VERSION),
             flags: U32::ZERO,
             connection_id: U64::new(3),
-            token_len: U32::new(TOKEN.len() as u32),
+            token_len: U32::new(u32::try_from(TOKEN.len()).unwrap()),
             reserved: U32::ZERO,
         }
     }

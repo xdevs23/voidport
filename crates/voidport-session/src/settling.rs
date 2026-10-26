@@ -35,9 +35,12 @@ pub enum ServerErrno {
 }
 
 impl ServerErrno {
-    pub fn of_status(status: i32, stale: i32) -> Result<Self, FramingError> {
+    /// # Errors
+    ///
+    /// [`FramingError::InvalidStatus`] when `status` is not an error status.
+    pub fn of_status(status: i32, estale: i32) -> Result<Self, FramingError> {
         let errno = Errno::of_status(status).ok_or(FramingError::InvalidStatus { status })?;
-        Ok(if errno.get() == stale {
+        Ok(if errno.get() == estale {
             Self::Stale
         } else {
             Self::Other(errno)
@@ -59,21 +62,28 @@ pub enum OutcomeAnswer {
 }
 
 impl OutcomeAnswer {
+    /// # Errors
+    ///
+    /// [`FramingError::InvalidStatus`] when the closing piece carries a status
+    /// that is neither 0 nor an error status.
     pub fn of_state(
         state: u32,
         closing: Option<Closing>,
-        stale: i32,
+        estale: i32,
     ) -> Result<Self, FramingError> {
         let closing = match closing {
             None => PiecesEnded::Missing,
             Some(closing) if closing.status == 0 => PiecesEnded::Clean,
-            Some(closing) => PiecesEnded::Refused(ServerErrno::of_status(closing.status, stale)?),
+            Some(closing) => PiecesEnded::Refused(ServerErrno::of_status(closing.status, estale)?),
         };
         Ok(Self::State { state, closing })
     }
 
-    pub fn of_refusal(status: i32, stale: i32) -> Result<Self, FramingError> {
-        Ok(Self::Refused(ServerErrno::of_status(status, stale)?))
+    /// # Errors
+    ///
+    /// [`FramingError::InvalidStatus`] when `status` is not an error status.
+    pub fn of_refusal(status: i32, estale: i32) -> Result<Self, FramingError> {
+        Ok(Self::Refused(ServerErrno::of_status(status, estale)?))
     }
 }
 
@@ -210,9 +220,8 @@ pub enum Concluded<R> {
 pub fn conclude<R>(settled: Settled<R>, ended: Decision, restartable: bool) -> Concluded<R> {
     match settled {
         Settled::Answered(kept) => Concluded::Answer(kept),
-        Settled::Failed(_) => Concluded::Fail,
         Settled::Again if restartable => Concluded::SendAgain,
-        Settled::Again => Concluded::Fail,
+        Settled::Failed(_) | Settled::Again => Concluded::Fail,
         Settled::Ended => match ended {
             Decision::Resend => Concluded::SendAgain,
             Decision::Fail => Concluded::Fail,
@@ -244,6 +253,7 @@ pub fn forget_settled<R>(fate: Fate<R>) -> ForgetSettled {
 impl ForgetSettled {
     /// How the settling of a loss counts the lookups of the forget it took,
     /// or `None` for a forget sent again, which that new write counts.
+    #[must_use]
     pub fn discharge(self) -> Option<Discharge> {
         match self {
             ForgetSettled::Done => Some(Discharge::Sent),

@@ -76,6 +76,7 @@ pub const fn of(opcode: Opcode) -> Owed {
     }
 }
 
+#[must_use]
 pub const fn setlk_leaves_lock(lock_type: u32) -> bool {
     matches!(lock_type, lock_type::READ | lock_type::WRITE)
 }

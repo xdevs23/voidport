@@ -21,6 +21,7 @@ impl MaskedChmod {
 
 /// `None` when the mount rejects the chmod with `EPERM` before any request: a
 /// mount that shows no privileged bits sets none either.
+#[must_use]
 pub fn chmod_mode(requested: u32) -> Option<MaskedChmod> {
     (requested & PRIVILEGED == 0).then_some(MaskedChmod { requested })
 }

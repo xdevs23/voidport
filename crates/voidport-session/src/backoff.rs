@@ -79,7 +79,7 @@ impl Backoff {
         };
         // The next delay doubles the delay that was actually waited, so the
         // schedule follows the jittered wait and not a nominal figure.
-        let waited = delay - self.cut(delay);
+        let waited = delay.saturating_sub(self.cut(delay));
         self.previous = Some(waited);
         waited
     }
@@ -93,7 +93,7 @@ impl Backoff {
     }
 }
 
-/// SplitMix64, because it is four arithmetic operations of state and needs no
+/// `SplitMix64`, because it is four arithmetic operations of state and needs no
 /// dependency, which matters in the kernel build where every dependency needs
 /// a hand-written build rule, and a jitter spread is not a cryptographic
 /// question.

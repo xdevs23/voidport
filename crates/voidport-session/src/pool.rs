@@ -184,6 +184,9 @@ where
     C::Target: Pooled,
     S: Cells<C>,
 {
+    /// # Errors
+    ///
+    /// [`AllocationRefused`] when the storage cannot place the connection.
     pub fn first(storage: S, id: u64, connection: C) -> Result<(Self, Place), AllocationRefused> {
         let mut storage = Storage::new(storage);
         let idle = Role::Idle {
@@ -241,6 +244,10 @@ where
 
     /// An idle connection is taken while one is. Otherwise the request dials
     /// or waits as its dials so far call for ([`Taking`]).
+    ///
+    /// # Errors
+    ///
+    /// [`InvariantError`] when the record of the pool is damaged.
     pub fn take(&mut self, taking: &Taking, now: Instant) -> Result<Take<'_, C>, InvariantError> {
         let State::Live(live) = &mut self.state else {
             return Ok(Take::Next(Next::Ended));
@@ -284,6 +291,9 @@ where
         DialFailed::SessionEnds
     }
 
+    /// # Errors
+    ///
+    /// [`InvariantError`] when the record of the pool is damaged.
     pub fn join(&mut self, id: u64, connection: C) -> Result<Joined, InvariantError> {
         let State::Live(live) = &mut self.state else {
             return Ok(Joined::Ended);
@@ -303,6 +313,10 @@ where
     /// was already handled, while this request was being settled, is retired
     /// now when nothing else of it is still being settled. A connection that
     /// is not busy is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// [`InvariantError`] when the record of the pool is damaged.
     pub fn give_back(&mut self, place: Place) -> Result<Option<Retire>, InvariantError> {
         self.ended(place, Ended::GaveBack)
     }
@@ -311,6 +325,10 @@ where
     /// owed its reply, so a busy connection rests until its loss is reported.
     /// One whose loss was already handled counts its request as settled, and
     /// it is retired now when nothing else of it is still being settled.
+    ///
+    /// # Errors
+    ///
+    /// [`InvariantError`] when the record of the pool is damaged.
     pub fn departed(&mut self, place: Place) -> Result<Option<Retire>, InvariantError> {
         self.ended(place, Ended::Departed)
     }
@@ -320,6 +338,10 @@ where
     /// forgets are moot. Otherwise its forgets are settled, and once they and
     /// the request its caller is settling are, it is retired, unless no
     /// request was ever written to it: then the server stores nothing of it.
+    ///
+    /// # Errors
+    ///
+    /// [`InvariantError`] when the record of the pool is damaged.
     pub fn lost(&mut self, place: Place, forgets: usize) -> Result<Loss, InvariantError> {
         let State::Live(live) = &mut self.state else {
             return Ok(Loss::Handled);
@@ -376,6 +398,9 @@ where
         })
     }
 
+    /// # Errors
+    ///
+    /// [`InvariantError`] when the record of the pool is damaged.
     pub fn forgets_settled(&mut self, place: Place) -> Result<Option<Retire>, InvariantError> {
         if self.is_ended() {
             return Ok(None);
@@ -411,6 +436,10 @@ where
 
     /// It is installed only while it is busy, it lives and no other
     /// connection has the subscription, and it leaves the pool then.
+    ///
+    /// # Errors
+    ///
+    /// [`InvariantError`] when the record of the pool is damaged.
     pub fn install(&mut self, place: Place) -> Result<Install, InvariantError> {
         let State::Live(live) = &mut self.state else {
             return Ok(Install::Ended);
@@ -436,6 +465,9 @@ where
         Ok(Install::Installed)
     }
 
+    /// # Errors
+    ///
+    /// [`InvariantError`] when the record of the pool is damaged.
     pub fn unsubscribed(&mut self, place: Place) -> Result<Unsubscribed, InvariantError> {
         let State::Live(live) = &mut self.state else {
             return Ok(Unsubscribed::Unchanged);
@@ -523,15 +555,12 @@ where
             return Ok(None);
         };
         let id = *id;
-        match outstanding.without(settled) {
-            Some(left) => {
-                *outstanding = left;
-                Ok(None)
-            }
-            None => {
-                self.storage.vacate(index)?;
-                Ok(Some(Retire { connection_id: id }))
-            }
+        if let Some(left) = outstanding.without(settled) {
+            *outstanding = left;
+            Ok(None)
+        } else {
+            self.storage.vacate(index)?;
+            Ok(Some(Retire { connection_id: id }))
         }
     }
 }

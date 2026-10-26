@@ -46,6 +46,7 @@ pub enum Forgot {
 
 /// How the sender of a forget counts the lookups it gives back. It counts
 /// none for a forget left to a later pass or to the settling of a loss.
+#[must_use]
 pub fn forget_discharge(written: Written, forgot: Forgot) -> Option<Discharge> {
     match (written, forgot) {
         (Written::Sent, Forgot::Written) => Some(Discharge::Sent),
@@ -463,8 +464,8 @@ mod tests {
     fn each_retired_open_of_a_handle_owes_a_separate_release() {
         let mut count = ReferenceCount::opens();
         assert!(!count.aggregates());
-        let _ = count.admit();
-        let _ = count.admit();
+        assert_eq!(count.admit(), SessionState::Lasting);
+        assert_eq!(count.admit(), SessionState::Lasting);
         let mut retirement = Retirement::new(2);
         let first = retirement.charge(&mut count);
         assert_eq!(
@@ -523,7 +524,7 @@ mod tests {
         assert!(Retirement::new(1).charge(&mut count).emptied);
 
         let mut opens = ReferenceCount::opens();
-        let _ = opens.admit();
+        assert_eq!(opens.admit(), SessionState::Lasting);
         assert_eq!(opens.mount_closed(), SessionState::Lasting);
         assert!(Retirement::new(1).charge(&mut opens).emptied);
     }

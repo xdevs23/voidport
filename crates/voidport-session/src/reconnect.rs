@@ -253,6 +253,11 @@ impl<C> Machine<C> {
     /// paused the recovery, or after a replacement attempt took the place.
     /// `Err(connection)` hands the connection back for the adapter to bury, so
     /// a mount never has two live sessions.
+    ///
+    /// # Errors
+    ///
+    /// The connection itself when the mount does not wait for one under
+    /// `probe`.
     pub fn install(&mut self, probe: u64, generation: u64, connection: C) -> Result<(), C> {
         if self.recovery != Recovery::Running || !self.waits_for_connection() || !self.owns(probe) {
             return Err(connection);
@@ -569,7 +574,10 @@ mod tests {
     #[test]
     fn the_window_bounds_an_attempt_and_the_degraded_schedule_takes_over() {
         let mut machine = machine();
-        machine.lost(1, START, STALL);
+        assert!(matches!(
+            machine.lost(1, START, STALL),
+            Lost::Stalling { .. }
+        ));
         let probe = machine.start_probe().expect("a probe");
         assert_eq!(machine.schedule(), Schedule::Stalling);
         assert_eq!(
@@ -599,7 +607,10 @@ mod tests {
     fn only_the_current_probe_owns_the_recovery() {
         let mut machine = machine();
         assert!(!machine.owns(1), "a mount with no probe running owns none");
-        machine.lost(1, START, STALL);
+        assert!(matches!(
+            machine.lost(1, START, STALL),
+            Lost::Stalling { .. }
+        ));
         let first = machine.start_probe().expect("a probe");
         assert!(machine.owns(first));
         assert_eq!(machine.start_probe(), None, "one attempt at a time");
@@ -627,7 +638,10 @@ mod tests {
     #[test]
     fn a_refusal_cuts_the_window_short_and_the_probe_runs_on() {
         let mut machine = machine();
-        machine.lost(1, START, STALL);
+        assert!(matches!(
+            machine.lost(1, START, STALL),
+            Lost::Stalling { .. }
+        ));
         let probe = machine.start_probe().expect("a probe");
         assert!(machine.degrade(probe));
         assert_eq!(machine.phase(), Phase::Degraded);
@@ -642,7 +656,10 @@ mod tests {
     #[test]
     fn a_teardown_that_never_comes_back_stops_everything() {
         let mut machine = machine();
-        machine.lost(1, START, STALL);
+        assert!(matches!(
+            machine.lost(1, START, STALL),
+            Lost::Stalling { .. }
+        ));
         let probe = machine.start_probe().expect("a probe");
         assert!(
             machine.stop_reconnecting(),
@@ -680,7 +697,10 @@ mod tests {
     #[test]
     fn closing_retires_the_probe_and_nothing_reconnects() {
         let mut machine = machine();
-        machine.lost(1, START, STALL);
+        assert!(matches!(
+            machine.lost(1, START, STALL),
+            Lost::Stalling { .. }
+        ));
         let probe = machine.start_probe().expect("a probe");
         assert_eq!(
             machine.close(),

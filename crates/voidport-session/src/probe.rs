@@ -144,7 +144,7 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reconnect::Phase;
+    use crate::reconnect::{Lost, Phase};
 
     fn at(seconds: u64) -> Instant {
         Instant::from_nanos(seconds * 1_000_000_000)
@@ -152,7 +152,10 @@ mod tests {
 
     fn setup() -> (Machine<()>, Backoff, Driver) {
         let mut machine = Machine::connected(());
-        machine.lost(1, at(0), Duration::from_secs(5));
+        assert!(matches!(
+            machine.lost(1, at(0), Duration::from_secs(5)),
+            Lost::Stalling { .. }
+        ));
         let token = machine.start_probe().unwrap();
         (machine, Backoff::seeded(1), Driver::new(token))
     }
@@ -186,7 +189,10 @@ mod tests {
     #[test]
     fn refusal_precedes_expiry_and_backoff() {
         let (mut machine, mut backoff, mut driver) = setup();
-        driver.advance(Event::Continue, &mut machine, &mut backoff, at(0));
+        assert!(matches!(
+            driver.advance(Event::Continue, &mut machine, &mut backoff, at(0)),
+            Action::Dial { generation: 2, .. }
+        ));
         assert_eq!(
             driver.advance(
                 Event::Dialed(Err(Disposition::Degrade)),
@@ -206,7 +212,10 @@ mod tests {
     #[test]
     fn allocation_failure_keeps_probe_and_retries_after_expiry() {
         let (mut machine, mut backoff, mut driver) = setup();
-        driver.advance(Event::Continue, &mut machine, &mut backoff, at(0));
+        assert!(matches!(
+            driver.advance(Event::Continue, &mut machine, &mut backoff, at(0)),
+            Action::Dial { generation: 2, .. }
+        ));
         assert_eq!(
             driver.advance(Event::Dialed(Ok(())), &mut machine, &mut backoff, at(1)),
             Action::Prepare
@@ -236,13 +245,16 @@ mod tests {
             driver.advance(Event::Continue, &mut machine, &mut backoff, at(5)),
             Action::Dial { generation: 2, .. }
         ));
-        machine.close();
-        driver.advance(
-            Event::Dialed(Err(Disposition::Retry)),
-            &mut machine,
-            &mut backoff,
-            at(5),
-        );
+        assert_eq!(machine.close(), None);
+        assert!(matches!(
+            driver.advance(
+                Event::Dialed(Err(Disposition::Retry)),
+                &mut machine,
+                &mut backoff,
+                at(5),
+            ),
+            Action::Sleep(_)
+        ));
         assert_eq!(
             driver.advance(Event::Continue, &mut machine, &mut backoff, at(6)),
             Action::Stop

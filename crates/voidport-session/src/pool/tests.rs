@@ -221,7 +221,7 @@ fn a_refused_join_ends_the_session_at_once_whatever_the_pool_has() {
         Failure::Local,
     ] {
         let (mut pool, one, _) = opened(8);
-        subscribed(&mut pool, 2, "subscribed");
+        let _subscription = subscribed(&mut pool, 2, "subscribed");
         assert_eq!(take_idle(&mut pool), (one, "one"));
         let mut taking = Taking::default();
         assert_eq!(next(&mut pool, &taking, NOW), Next::Dial);
@@ -273,7 +273,7 @@ fn a_failed_dial_with_only_the_subscription_left_dials_again_after_each_stall_de
 #[test]
 fn a_waiting_request_whose_pool_loses_its_last_connection_dials_at_once() {
     let (mut pool, _, _) = opened(8);
-    subscribed(&mut pool, 2, "subscribed");
+    let _subscription = subscribed(&mut pool, 2, "subscribed");
     let (one, _) = take_idle(&mut pool);
     let taking = first_dial_failed(&mut pool, NOW);
     assert_eq!(next(&mut pool, &taking, NOW), Next::Wait);
@@ -364,8 +364,8 @@ fn a_dial_that_fails_after_the_session_ended_leaves_the_session_ended() {
 #[test]
 fn a_joined_connection_is_busy_and_one_that_joins_an_ended_session_is_not_added() {
     let (mut pool, _, _) = opened(8);
-    take_idle(&mut pool);
-    joined(&mut pool, 2, "two");
+    assert_eq!(take_idle(&mut pool).1, "one");
+    let _busy = joined(&mut pool, 2, "two");
     assert_eq!(pool.connections(), 2);
     assert_eq!(fresh(&mut pool), Next::Dial, "nothing idle");
     pool.end();
@@ -406,7 +406,7 @@ fn every_vacated_cell_is_used_again_before_the_storage_grows() {
 #[test]
 fn a_place_whose_connection_left_refers_to_no_connection_after_another_took_it() {
     let (mut pool, _, _) = opened(8);
-    take_idle(&mut pool);
+    assert_eq!(take_idle(&mut pool).1, "one");
     let (two, _) = joined(&mut pool, 2, "two");
     assert_eq!(lost(&mut pool, two, 0), left(Remaining::Nothing));
     assert_eq!(
@@ -573,7 +573,7 @@ fn a_lost_connection_whose_request_departs_is_retired_once_everything_of_it_is_s
 #[test]
 fn a_connection_given_back_after_the_session_ended_goes_nowhere() {
     let (mut pool, one, _) = opened(8);
-    take_idle(&mut pool);
+    assert_eq!(take_idle(&mut pool), (one, "one"));
     pool.end();
     assert_eq!(given_back(&mut pool, one), None);
     assert_eq!(departed(&mut pool, one), None);
@@ -802,7 +802,7 @@ fn a_broken_record_of_the_pool_is_reported() {
     assert_eq!(pool.take(&Taking::default(), NOW), Err(InvariantError));
 
     let (mut pool, one, _) = opened(8);
-    take_idle(&mut pool);
+    assert_eq!(take_idle(&mut pool), (one, "one"));
     let State::Live(live) = &mut pool.state else {
         panic!("a live session");
     };
@@ -834,7 +834,7 @@ fn a_subscription_is_used_only_while_its_connection_lives() {
     );
     assert_eq!(pool.subscription(), Subscription::Vacant);
 
-    subscribed(&mut pool, 3, "again");
+    let _subscription = subscribed(&mut pool, 3, "again");
     pool.end();
     assert_eq!(
         pool.subscription(),
@@ -916,7 +916,7 @@ fn an_ended_subscription_gives_a_living_connection_back_to_the_pool() {
         "nothing was subscribed"
     );
     let (two, _) = subscribed(&mut pool, 2, "subscribed");
-    take_idle(&mut pool);
+    assert_eq!(take_idle(&mut pool), (one, "one"));
     assert_eq!(unsubscribed(&mut pool, two), Unsubscribed::Returned);
     assert_eq!(pool.subscribed(), None);
     assert_eq!(pool.connections(), 2);
@@ -946,7 +946,7 @@ fn an_ended_subscription_whose_connection_died_leaves_it_out_of_the_pool() {
     assert_eq!(unsubscribed(&mut pool, two), Unsubscribed::Leaving);
     assert_eq!(pool.subscribed(), None);
     assert_eq!(pool.connections(), 1);
-    take_idle(&mut pool);
+    assert_eq!(take_idle(&mut pool).1, "one");
     assert_eq!(fresh(&mut pool), Next::Dial);
     assert_eq!(lost(&mut pool, two, 0), retired_now(2));
 
@@ -959,9 +959,9 @@ fn an_ended_subscription_whose_connection_died_leaves_it_out_of_the_pool() {
 #[test]
 fn ending_the_session_hands_every_open_connection_over_once() {
     let (mut pool, _, _) = opened(8);
-    idle(&mut pool, 2, "idle");
+    let _idle = idle(&mut pool, 2, "idle");
     let (subscribed_at, _) = subscribed(&mut pool, 3, "subscribed");
-    joined(&mut pool, 4, "busy");
+    let _busy = joined(&mut pool, 4, "busy");
     let (resting, rested) = joined(&mut pool, 5, "resting");
     rested.died.set(true);
     assert_eq!(given_back(&mut pool, resting), None);

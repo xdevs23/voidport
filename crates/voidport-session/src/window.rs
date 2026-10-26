@@ -257,7 +257,10 @@ mod tests {
         for seconds in [1, 45, 300] {
             let break_time = Duration::from_secs(seconds);
             let window = Window::of(break_time).expect("a window");
-            assert!(window.length < break_time - window.period, "{seconds} s");
+            assert!(
+                Some(window.length) < break_time.checked_sub(window.period),
+                "{seconds} s"
+            );
             assert!(window.surely_passed() < break_time, "{seconds} s");
         }
     }

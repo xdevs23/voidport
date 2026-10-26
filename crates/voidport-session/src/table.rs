@@ -113,6 +113,10 @@ pub trait Slots<W> {
     /// Enlarge to exactly `len`, preserving existing slots and appending vacant ones.
     /// A length no larger than the current length succeeds without changing slots.
     /// On refusal, the length and every existing slot must remain unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocationRefused`] when the storage cannot be enlarged.
     fn grow(&mut self, len: usize) -> Result<(), AllocationRefused>;
 }
 
@@ -205,6 +209,10 @@ pub struct RoutingFailure<W> {
 }
 
 impl<W> Answer<W> {
+    /// # Errors
+    ///
+    /// Every answer but a delivery, as the fault it shows together with the
+    /// removed waiter of a mismatch.
     pub fn route(self, request_id: u64, opcode: u16) -> Result<W, RoutingFailure<W>> {
         match self {
             Self::Invariant(error) => Err(RoutingFailure {
@@ -243,6 +251,11 @@ pub struct Requests<W, S> {
 impl<W, S: Slots<W>> Requests<W, S> {
     /// Ids start after the handshake and wrap, skipping zero and held ids.
     /// Storage must contain a nonzero power-of-two number of vacant slots.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError::InvalidLength`] when the number of slots is not a power
+    /// of two.
     pub fn new(storage: S) -> Result<Self, StorageError> {
         if !storage.slots().len().is_power_of_two() {
             return Err(StorageError::InvalidLength);
@@ -274,6 +287,10 @@ impl<W, S: Slots<W>> Requests<W, S> {
 
     /// A request that expects no reply occupies no slot: its id retires the moment
     /// the frame reaches the transport.
+    ///
+    /// # Errors
+    ///
+    /// [`InvariantError`] when the index is damaged.
     pub fn take_request_id(&mut self) -> Result<u64, InvariantError> {
         loop {
             let id = self.next_request_id;
@@ -284,6 +301,10 @@ impl<W, S: Slots<W>> Requests<W, S> {
         }
     }
 
+    /// # Errors
+    ///
+    /// [`ClaimError::Allocation`] when the storage is full and cannot grow, and
+    /// [`ClaimError::Invariant`] when the index is damaged.
     pub fn claim(&mut self, opcode: Opcode, replay: Replay) -> Result<Ticket, ClaimError> {
         let request_id = self.take_request_id()?;
         if self.free_leaf.is_none() {
@@ -465,6 +486,12 @@ impl<W, S: Slots<W>> Requests<W, S> {
     /// Armed before the frame is written, so a reply can never arrive before the
     /// waiter that is owed it is in the table. A stale ticket arms nothing,
     /// and `wake` makes the wakeup only for a claim that takes it.
+    ///
+    /// # Errors
+    ///
+    /// [`LifecycleError::Armed`] or [`LifecycleError::Retired`] when the ticket
+    /// is past its claim, and [`LifecycleError::Invariant`] when the index is
+    /// damaged.
     pub fn arm(
         &mut self,
         ticket: &mut Ticket,
@@ -480,9 +507,13 @@ impl<W, S: Slots<W>> Requests<W, S> {
         Ok(())
     }
 
+    /// # Errors
+    ///
+    /// The errors of [`Requests::arm`].
     pub fn abandon(&mut self, ticket: &mut Ticket) -> Result<(), LifecycleError> {
-        self.claimed(ticket)?;
-        self.remove(ticket.request_id)?;
+        let index = self.claimed(ticket)?;
+        // A claimed request has no waiter to hand back.
+        drop(self.remove_at(ticket.request_id, index)?);
         ticket.phase = Phase::Retired;
         Ok(())
     }
@@ -571,9 +602,17 @@ impl<W, S: Slots<W>> Requests<W, S> {
     }
 
     fn remove(&mut self, id: u64) -> Result<Option<Outstanding<W>>, InvariantError> {
-        let Some(index) = self.index_of(id)? else {
-            return Ok(None);
-        };
+        match self.index_of(id)? {
+            Some(index) => self.remove_at(id, index),
+            None => Ok(None),
+        }
+    }
+
+    fn remove_at(
+        &mut self,
+        id: u64,
+        index: usize,
+    ) -> Result<Option<Outstanding<W>>, InvariantError> {
         let held = self.storage.slots()[index]
             .held
             .as_ref()
@@ -658,8 +697,11 @@ impl<W, S: Slots<W>> Requests<W, S> {
         loop {
             match link {
                 Link::Leaf(index) => {
-                    self.storage.slots().get(index).ok_or(InvariantError)?;
-                    return Ok(Some(index));
+                    return if index < self.storage.slots().len() {
+                        Ok(Some(index))
+                    } else {
+                        Err(InvariantError)
+                    };
                 }
                 Link::Branch(index) => {
                     let branch = self
@@ -761,11 +803,11 @@ mod tests {
                 1 => requests.storage[root].branch.as_mut().unwrap().bit = 64,
                 2 => {
                     requests.storage[root].branch.as_mut().unwrap().children =
-                        [Link::Branch(root); 2]
+                        [Link::Branch(root); 2];
                 }
                 _ => {
                     requests.storage[root].branch.as_mut().unwrap().children =
-                        [Link::Leaf(usize::MAX); 2]
+                        [Link::Leaf(usize::MAX); 2];
                 }
             }
             assert_eq!(requests.take_request_id(), Err(InvariantError));
@@ -806,11 +848,11 @@ mod tests {
                         .held
                         .as_mut()
                         .unwrap()
-                        .previous = Some(99)
+                        .previous = Some(99);
                 }
                 2 => {
                     requests.storage[first_index].held.as_mut().unwrap().next =
-                        Some(first.request_id())
+                        Some(first.request_id());
                 }
                 _ => requests.first = None,
             }
@@ -980,10 +1022,7 @@ mod tests {
         }
         assert_eq!(
             observed,
-            tickets
-                .iter()
-                .map(|ticket| ticket.request_id())
-                .collect::<Vec<_>>()
+            tickets.iter().map(Ticket::request_id).collect::<Vec<_>>()
         );
         for mut ticket in tickets {
             assert!(requests.arm(&mut ticket, || "read").is_ok());
@@ -1094,9 +1133,8 @@ mod tests {
         for index in (0..64).step_by(2) {
             requests.abandon(&mut tickets[index]).unwrap();
         }
-        for _ in 0..32 {
-            requests.claim(Opcode::Getattr, Replay::Idempotent).unwrap();
-        }
+        tickets
+            .extend((0..32).map(|_| requests.claim(Opcode::Getattr, Replay::Idempotent).unwrap()));
         assert_eq!(requests.storage_len(), 64);
         for index in (1..64).step_by(2) {
             assert!(requests.arm(&mut tickets[index], || "retained").is_ok());

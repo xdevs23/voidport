@@ -31,6 +31,9 @@ impl<C> Default for Cell<C> {
 pub trait Cells<C> {
     fn cells(&self) -> &[Cell<C>];
     fn cells_mut(&mut self) -> &mut [Cell<C>];
+    /// # Errors
+    ///
+    /// [`AllocationRefused`] when the storage cannot be enlarged to `len`.
     fn grow(&mut self, len: usize) -> Result<(), AllocationRefused>;
 }
 
@@ -141,18 +144,17 @@ impl<C, S: Cells<C>> Storage<C, S> {
     }
 
     pub(super) fn put(&mut self, id: u64, connection: C, role: Role) -> Result<Place, Unplaced> {
-        let index = match self.vacated {
-            Some(vacated) => vacated,
-            None => {
-                let len = self.cells.cells().len();
-                if self.fresh == len {
-                    let grown = len.checked_add(1).ok_or(Unplaced::Refused)?;
-                    self.cells
-                        .grow(grown)
-                        .map_err(|AllocationRefused| Unplaced::Refused)?;
-                }
-                self.fresh
+        let index = if let Some(vacated) = self.vacated {
+            vacated
+        } else {
+            let len = self.cells.cells().len();
+            if self.fresh == len {
+                let grown = len.checked_add(1).ok_or(Unplaced::Refused)?;
+                self.cells
+                    .grow(grown)
+                    .map_err(|AllocationRefused| Unplaced::Refused)?;
             }
+            self.fresh
         };
         let stamp = Stamp(self.stamp);
         let content = self.content_mut(index).ok_or(Unplaced::Broken)?;
