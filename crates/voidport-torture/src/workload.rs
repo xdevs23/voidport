@@ -1414,19 +1414,44 @@ mod tests {
         assert!(parses_as_state(whole, "elsewhere").is_err());
     }
 
+    #[derive(serde::Serialize)]
+    struct StateDocument<'a> {
+        server: Server,
+        namespaces: [Namespace<'a>; 1],
+    }
+
+    #[derive(serde::Serialize)]
+    struct Server {}
+
+    #[derive(serde::Serialize)]
+    struct Namespace<'a> {
+        name: &'a str,
+        rules: Vec<HiddenRule<'a>>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct HiddenRule<'a> {
+        path: &'a str,
+        mode: &'a str,
+    }
+
     fn document(rules: &[&str]) -> Vec<u8> {
-        let rules: String = rules
-            .iter()
-            .map(|path| {
-                [
-                    "\n[[namespaces.rules]]\npath = \"",
-                    path,
-                    "\"\nmode = \"hidden\"\n",
-                ]
-                .concat()
-            })
-            .collect();
-        format!("[server]\n\n[[namespaces]]\nname = \"torture\"\n{rules}").into_bytes()
+        let document = StateDocument {
+            server: Server {},
+            namespaces: [Namespace {
+                name: "torture",
+                rules: rules
+                    .iter()
+                    .map(|&path| HiddenRule {
+                        path,
+                        mode: "hidden",
+                    })
+                    .collect(),
+            }],
+        };
+        toml::to_string(&document)
+            .expect("a state document serializes")
+            .into_bytes()
     }
 
     #[test]
