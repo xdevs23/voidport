@@ -58,16 +58,14 @@ pub struct Percentiles {
 
 impl Percentiles {
     pub fn of(samples: &[f64]) -> Result<Option<Self>, InexactFloat> {
-        if samples.is_empty() {
+        let Some(sorted) = Sorted::of(samples) else {
             return Ok(None);
-        }
-        let mut sorted = samples.to_vec();
-        sorted.sort_by(f64::total_cmp);
+        };
         Ok(Some(Self {
-            mean: mean(&sorted)?,
-            p50: nearest_rank(&sorted, 50),
-            p99: nearest_rank(&sorted, 99),
-            max: sorted[sorted.len() - 1],
+            mean: sorted.mean()?,
+            p50: sorted.nearest_rank(50),
+            p99: sorted.nearest_rank(99),
+            max: sorted.max(),
         }))
     }
 
@@ -91,28 +89,47 @@ pub struct Spread {
 
 impl Spread {
     pub fn of(samples: &[f64]) -> Result<Option<Self>, InexactFloat> {
-        if samples.is_empty() {
+        let Some(sorted) = Sorted::of(samples) else {
             return Ok(None);
-        }
-        let mut sorted = samples.to_vec();
-        sorted.sort_by(f64::total_cmp);
+        };
         Ok(Some(Self {
-            mean: mean(&sorted)?,
-            p50: nearest_rank(&sorted, 50),
-            min: sorted[0],
-            max: sorted[sorted.len() - 1],
+            mean: sorted.mean()?,
+            p50: sorted.nearest_rank(50),
+            min: sorted.min(),
+            max: sorted.max(),
         }))
     }
 }
 
-fn mean(samples: &[f64]) -> Result<f64, InexactFloat> {
-    Ok(samples.iter().sum::<f64>() / to_float(samples.len() as u64)?)
-}
+/// Samples in ascending order, at least one.
+struct Sorted(Vec<f64>);
 
-fn nearest_rank(sorted: &[f64], percent: usize) -> f64 {
-    debug_assert!(!sorted.is_empty());
-    let rank = (percent * sorted.len()).div_ceil(100);
-    sorted[rank.clamp(1, sorted.len()) - 1]
+impl Sorted {
+    fn of(samples: &[f64]) -> Option<Self> {
+        if samples.is_empty() {
+            return None;
+        }
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        Some(Self(sorted))
+    }
+
+    fn mean(&self) -> Result<f64, InexactFloat> {
+        Ok(self.0.iter().sum::<f64>() / to_float(self.0.len() as u64)?)
+    }
+
+    fn nearest_rank(&self, percent: usize) -> f64 {
+        let rank = (percent * self.0.len()).div_ceil(100);
+        self.0[rank.clamp(1, self.0.len()) - 1]
+    }
+
+    fn min(&self) -> f64 {
+        self.0[0]
+    }
+
+    fn max(&self) -> f64 {
+        self.0[self.0.len() - 1]
+    }
 }
 
 /// A count past 2^53, from where on not every integer has an `f64`.
@@ -339,10 +356,13 @@ mod tests {
 
     #[test]
     fn nearest_rank_picks_the_documented_samples() {
-        let sorted: Vec<f64> = (1..=100).map(f64::from).collect();
-        assert!((nearest_rank(&sorted, 50) - 50.0).abs() < f64::EPSILON);
-        assert!((nearest_rank(&sorted, 99) - 99.0).abs() < f64::EPSILON);
-        assert!((nearest_rank(&[7.0], 99) - 7.0).abs() < f64::EPSILON);
+        let samples: Vec<f64> = (1..=100).rev().map(f64::from).collect();
+        let sorted = Sorted::of(&samples).expect("samples");
+        assert!((sorted.nearest_rank(50) - 50.0).abs() < f64::EPSILON);
+        assert!((sorted.nearest_rank(99) - 99.0).abs() < f64::EPSILON);
+        let single = Sorted::of(&[7.0]).expect("one sample");
+        assert!((single.nearest_rank(99) - 7.0).abs() < f64::EPSILON);
+        assert!(Sorted::of(&[]).is_none());
     }
 
     #[test]
