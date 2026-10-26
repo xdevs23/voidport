@@ -193,8 +193,6 @@ impl Drop for Probe {
 
 /// The tasks that hit a probe, in the order they hit it.
 pub(super) struct ProbeHits {
-    // The pipe is dropped before the probe, which cannot be removed while the
-    // pipe is open.
     pipe: BufReader<File>,
     _probe: Probe,
 }
@@ -221,12 +219,31 @@ impl ProbeHits {
         Self::read(Probe::tracepoint("sched/sched_waking", &filter)?)
     }
 
+    /// Records from here on, in place of the probe before, each time the task
+    /// `task` goes to sleep in a wait that no signal but a fatal one ends. The
+    /// trace has one pipe at a time, and a child forked while the probe before
+    /// recorded holds this pipe open as well.
+    pub(super) fn then_uninterruptible_sleeps_of(self, task: libc::pid_t) -> Result<Self> {
+        drop(self._probe);
+        // The tracepoint reports such a sleep as TASK_UNINTERRUPTIBLE, 2,
+        // also for a killable one.
+        let filter = format!("prev_pid == {task} && prev_state == 2");
+        let probe = Probe::tracepoint("sched/sched_switch", &filter)?;
+        // The probe empties the trace as it starts, and the hits of the probe
+        // before that the pipe already read go with its buffer.
+        Ok(Self::through(self.pipe.into_inner(), probe))
+    }
+
     fn read(probe: Probe) -> Result<Self> {
         let pipe = File::open(format!("{TRACING}/trace_pipe"))?;
-        Ok(Self {
+        Ok(Self::through(pipe, probe))
+    }
+
+    fn through(pipe: File, probe: Probe) -> Self {
+        Self {
             pipe: BufReader::new(pipe),
             _probe: probe,
-        })
+        }
     }
 
     /// Waits for the next hit by a task whose name starts with `prefix`.
@@ -256,6 +273,11 @@ impl ProbeHits {
                 return Ok(task.parse()?);
             }
         }
+    }
+
+    /// Waits for the next hit.
+    pub(super) fn next_hit(&mut self) -> Result {
+        self.next_line().map(drop)
     }
 
     fn next_line(&mut self) -> Result<String> {

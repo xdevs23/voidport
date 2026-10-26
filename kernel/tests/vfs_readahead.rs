@@ -292,8 +292,15 @@ fn signal_during_the_fill_ends_the_stream(peer: &Peer) -> Result {
         ProbeHits::record_of("vfs_options/stream_fill", "kernel_recvmsg", stream_thread)?;
     let child = signalled_read(&file, 3, Signal::DuringTheFill)?;
     socket_reads.next_task(CONNECTION_TASK)?;
-    drop(socket_reads);
+    // The read sees the signal only once it runs again, and the thread of
+    // the stream could fill the page before that once the reply goes on. A
+    // read that the signal ends leaves its page to that thread and waits for
+    // the fill in a sleep that the signal does not end, so the reply goes on
+    // only after that sleep.
+    let mut sleeps = socket_reads.then_uninterruptible_sleeps_of(child)?;
     assert_eq!(unsafe { libc::kill(child, libc::SIGUSR1) }, 0);
+    sleeps.next_hit()?;
+    drop(sleeps);
     peer.resume_stream();
     assert_eq!(Supervision::new().reap(child)?, 0, "the signalled read");
     // A stream still open would give the page without a request, and would
