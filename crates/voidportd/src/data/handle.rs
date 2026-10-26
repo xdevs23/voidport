@@ -397,7 +397,7 @@ mod tests {
     #[test]
     fn handles_are_typed_and_named_once() {
         let scratch = Scratch::new("handle");
-        let mut table = HandleTable::new(crate::data::ids::Generations::shared().space());
+        let mut table = HandleTable::new(crate::data::ids::Generations::seeded().space());
         assert!(table.is_empty());
 
         let file = table.insert(1, Handle::File(Arc::new(handle(&scratch))));

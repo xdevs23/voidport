@@ -14,8 +14,6 @@
 //! [`seed`] can reach `0xFF_FFFF_FF00`, which leaves 255 generations below the
 //! end of the 40-bit field, so [`Generations::take`] skips a wrapped zero.
 
-use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,45 +30,28 @@ pub const GENERATIONS_PER_TICK: u64 = 1 << 8;
 /// Two servers built inside one process can start inside one millisecond, so
 /// their seeds can be equal. Both take numbers from this one counter by
 /// `fetch_add`, and the seed only raises it.
-static GENERATIONS: AtomicU64 = AtomicU64::new(0);
+static GENERATIONS: Generations = Generations {
+    counter: AtomicU64::new(0),
+};
 
+#[derive(Debug)]
 pub struct Generations {
-    counter: &'static AtomicU64,
-    seeded: u64,
-}
-
-impl Default for Generations {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Debug for Generations {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Generations(seeded at {})", self.seeded)
-    }
+    counter: AtomicU64,
 }
 
 impl Generations {
+    /// Raises the counter of the process to the seed of a server starting
+    /// now.
     #[must_use]
-    pub fn new() -> Self {
-        let seeded = seed();
-        let _before = GENERATIONS.fetch_max(seeded, Ordering::Relaxed);
-        Self {
-            counter: &GENERATIONS,
-            seeded,
-        }
+    pub fn seeded() -> &'static Self {
+        let _before = GENERATIONS.counter.fetch_max(seed(), Ordering::Relaxed);
+        &GENERATIONS
     }
 
     #[must_use]
-    pub fn shared() -> Arc<Self> {
-        Arc::new(Self::new())
-    }
-
-    #[must_use]
-    pub fn space(self: &Arc<Self>) -> IdSpace {
+    pub fn space(&'static self) -> IdSpace {
         IdSpace {
-            generations: Arc::clone(self),
+            generations: self,
             generation: self.take(),
             counter: 0,
         }
@@ -92,7 +73,7 @@ impl Generations {
 /// Not `Clone`: two clones would hand out the same numbers.
 #[derive(Debug)]
 pub struct IdSpace {
-    generations: Arc<Generations>,
+    generations: &'static Generations,
     generation: u64,
     counter: u64,
 }
@@ -146,7 +127,7 @@ mod tests {
 
     #[test]
     fn ids_are_monotonic_within_a_space_and_never_name_the_root() {
-        let generations = Generations::shared();
+        let generations = Generations::seeded();
         let mut space = generations.space();
         let mut previous = 0;
         for _ in 0..1000 {
@@ -160,7 +141,7 @@ mod tests {
 
     #[test]
     fn two_spaces_of_one_server_never_share_an_id() {
-        let generations = Generations::shared();
+        let generations = Generations::seeded();
         let mut first = generations.space();
         let mut second = generations.space();
         let mine: HashSet<u64> = (0..500).map(|_| first.take()).collect();
@@ -172,7 +153,7 @@ mod tests {
 
     #[test]
     fn a_restarted_server_hands_out_none_of_the_previous_lifetimes_ids() {
-        let take = |generations: &Arc<Generations>| {
+        let take = |generations: &'static Generations| {
             let mut nodes = generations.space();
             let mut handles = generations.space();
             (0..2000)
@@ -185,8 +166,8 @@ mod tests {
                 })
                 .collect::<HashSet<u64>>()
         };
-        let before = take(&Generations::shared());
-        for id in take(&Generations::shared()) {
+        let before = take(Generations::seeded());
+        for id in take(Generations::seeded()) {
             assert!(
                 !before.contains(&id),
                 "a restarted server handed out {id}, which the previous lifetime had used"
@@ -196,7 +177,7 @@ mod tests {
 
     #[test]
     fn an_exhausted_counter_takes_another_generation_instead_of_reusing_ids() {
-        let generations = Generations::shared();
+        let generations = Generations::seeded();
         let mut space = generations.space();
         let first = space.generation();
         // Walk the counter to its last value without allocating sixteen
@@ -211,8 +192,8 @@ mod tests {
 
     #[test]
     fn two_servers_built_before_either_allocates_still_share_no_id() {
-        let first = Generations::shared();
-        let second = Generations::shared();
+        let first = Generations::seeded();
+        let second = Generations::seeded();
         let mut mine = first.space();
         let mut theirs = second.space();
         let taken: HashSet<u64> = (0..500).map(|_| mine.take()).collect();
@@ -252,10 +233,10 @@ mod tests {
 
     #[test]
     fn a_new_server_starts_above_everything_this_process_has_allocated() {
-        let first = Generations::shared();
+        let first = Generations::seeded();
         let mut space = first.space();
         let highest = (0..64).map(|_| space.take()).last().expect("allocated");
-        let second = Generations::shared();
+        let second = Generations::seeded();
         let mut fresh = second.space();
         assert!(
             fresh.take() > highest,

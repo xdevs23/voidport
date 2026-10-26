@@ -573,7 +573,7 @@ mod tests {
     }
 
     fn table() -> NodeTable {
-        let mut table = NodeTable::new(crate::data::ids::Generations::shared().space());
+        let mut table = NodeTable::new(crate::data::ids::Generations::seeded().space());
         table.install_root(
             NodeKey::Directory(path("/")),
             1,

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use voidport_control::NamespaceName;
 
@@ -30,7 +30,7 @@ struct State {
 
 impl InoAllocator {
     #[must_use]
-    pub fn new(generations: &Arc<Generations>) -> Self {
+    pub fn new(generations: &'static Generations) -> Self {
         Self {
             state: Mutex::new(State {
                 space: generations.space(),
@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn a_host_inode_keeps_its_number() {
-        let allocator = InoAllocator::new(&Generations::shared());
+        let allocator = InoAllocator::new(Generations::seeded());
         let first = allocator.host(entry(7, 11));
         assert_eq!(allocator.host(entry(7, 11)), first);
         assert_eq!(allocator.host(entry(7, 11)), first);
@@ -100,7 +100,7 @@ mod tests {
 
     #[test]
     fn host_entries_and_synthesized_directories_never_share_an_ino() {
-        let allocator = InoAllocator::new(&Generations::shared());
+        let allocator = InoAllocator::new(Generations::seeded());
         let host = allocator.host(entry(7, 11));
         let synthetic = allocator.synthesized(&namespace("p"), &path("/a"));
         assert_ne!(host, synthetic);
@@ -120,7 +120,7 @@ mod tests {
 
     #[test]
     fn allocation_is_monotonic_across_host_entries_and_synthesized_directories() {
-        let allocator = InoAllocator::new(&Generations::shared());
+        let allocator = InoAllocator::new(Generations::seeded());
         let mut seen = Vec::new();
         for index in 0..4u64 {
             seen.push(allocator.host(entry(1, index)));
@@ -142,8 +142,8 @@ mod tests {
                 .map(|inode| allocator.host(entry(1, inode)))
                 .collect::<Vec<u64>>()
         };
-        let before = number(&InoAllocator::new(&Generations::shared()));
-        let after = number(&InoAllocator::new(&Generations::shared()));
+        let before = number(&InoAllocator::new(Generations::seeded()));
+        let after = number(&InoAllocator::new(Generations::seeded()));
         for ino in after {
             assert!(
                 !before.contains(&ino),
