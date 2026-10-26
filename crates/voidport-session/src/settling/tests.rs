@@ -173,14 +173,14 @@ fn a_settled_request_is_answered_sent_again_failed_or_decided_by_the_ended_sessi
 #[test]
 fn a_forget_of_a_lost_connection_is_sent_again_only_when_it_never_started() {
     assert_eq!(
-        forget_settled::<()>(Fate::NotStarted),
+        forget_settled::<()>(&Fate::NotStarted),
         ForgetSettled::SendAgain
     );
     for done in [Fate::Applied, Fate::Replied(())] {
-        assert_eq!(forget_settled(done), ForgetSettled::Done, "{done:?}");
+        assert_eq!(forget_settled(&done), ForgetSettled::Done, "{done:?}");
     }
     assert_eq!(
-        forget_settled::<()>(Fate::Ended),
+        forget_settled::<()>(&Fate::Ended),
         ForgetSettled::SessionEnded
     );
 }
@@ -189,7 +189,7 @@ fn a_forget_of_a_lost_connection_is_sent_again_only_when_it_never_started() {
 fn a_forget_whose_fate_remains_unknown_is_reported_with_its_reason_and_not_sent_again() {
     for unsettled in [Unsettled::Refused(errno(22)), Unsettled::Unanswerable] {
         assert_eq!(
-            forget_settled::<()>(Fate::Unsettled(unsettled)),
+            forget_settled::<()>(&Fate::Unsettled(unsettled)),
             ForgetSettled::Unknown(unsettled)
         );
     }

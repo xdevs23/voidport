@@ -241,11 +241,11 @@ pub enum ForgetSettled {
     SessionEnded,
 }
 
-pub fn forget_settled<R>(fate: Fate<R>) -> ForgetSettled {
+pub fn forget_settled<R>(fate: &Fate<R>) -> ForgetSettled {
     match fate {
         Fate::NotStarted => ForgetSettled::SendAgain,
         Fate::Applied | Fate::Replied(_) => ForgetSettled::Done,
-        Fate::Unsettled(unsettled) => ForgetSettled::Unknown(unsettled),
+        Fate::Unsettled(unsettled) => ForgetSettled::Unknown(*unsettled),
         Fate::Ended => ForgetSettled::SessionEnded,
     }
 }

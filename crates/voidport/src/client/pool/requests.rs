@@ -178,7 +178,7 @@ impl Pool {
                 connection_id: U64::new(lost_id),
                 request_id: U64::new(forgotten.request_id),
             };
-            match forget_settled(self.ask(question, NO_REPLY).await) {
+            match forget_settled(&self.ask(question, NO_REPLY).await) {
                 ForgetSettled::Done | ForgetSettled::Unknown(_) => {}
                 ForgetSettled::SendAgain => self.forget(&[forgotten.forget]).await,
                 ForgetSettled::SessionEnded => return,

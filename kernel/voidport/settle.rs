@@ -145,7 +145,7 @@ impl Session {
         let fate = self
             .fate_after_loss(pool, lost, Opcode::Forget, forgotten.request_id, 0)
             .unwrap_or(Fate::Unsettled(Unsettled::Unanswerable));
-        match forget_settled(fate).discharge() {
+        match forget_settled(&fate).discharge() {
             Some(by) => forgotten.count.record_owed(forgotten.nlookup, by),
             None => {
                 self.write_until_settled(&mut || {
