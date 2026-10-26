@@ -124,14 +124,10 @@ impl Memory {
     pub async fn parks(&self) {
         loop {
             let parking = self.parking.notified();
-            tokio::pin!(parking);
-            let notified = parking.as_mut().enable();
             if self.parked() > 0 {
                 return;
             }
-            if !notified {
-                parking.await;
-            }
+            parking.await;
         }
     }
 }

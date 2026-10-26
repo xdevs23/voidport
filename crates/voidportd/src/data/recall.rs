@@ -189,8 +189,6 @@ impl Recalls {
     pub async fn renew(&self, window: Window) -> Option<Window> {
         loop {
             let idle = self.idle.notified();
-            tokio::pin!(idle);
-            let _notified = idle.as_mut().enable();
             {
                 let mut state = self.locked();
                 if matches!(state.grant, Grant::Relinquished) {

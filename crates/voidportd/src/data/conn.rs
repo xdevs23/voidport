@@ -716,8 +716,6 @@ impl<P: Replies> Connection<P> {
     async fn cancelled(&self, request_id: u64) {
         loop {
             let named = self.cancels.notified();
-            tokio::pin!(named);
-            let _notified = named.as_mut().enable();
             if self.outstanding().get(&request_id) == Some(&true) {
                 return;
             }

@@ -130,8 +130,6 @@ impl Grant {
     pub async fn stops_reading_ahead(&self) {
         loop {
             let changed = self.cache.changed.notified();
-            tokio::pin!(changed);
-            let _notified = changed.as_mut().enable();
             if !self.reads_ahead() {
                 return;
             }
@@ -227,8 +225,6 @@ impl Postponed {
     pub async fn ended(&self) -> Result<(), Errno> {
         loop {
             let changed = self.changes().notified();
-            tokio::pin!(changed);
-            let _notified = changed.as_mut().enable();
             if let Some(ended) = self.ended_now() {
                 return ended;
             }
