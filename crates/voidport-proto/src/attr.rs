@@ -34,8 +34,8 @@ wire_struct! {
     /// lifetime of the server and equal for every hardlink of one host inode.
     /// It is not the node id that identifies the file in wire operations.
     ///
-    /// The `mode` bits are for presentation: a read-only graft strips write
-    /// bits here, and the server enforces access.
+    /// The `mode` bits are the bits of the host entry, whatever the share mode,
+    /// and the server enforces access.
     pub struct Attr {
         pub ino: U64,
         pub size: U64,

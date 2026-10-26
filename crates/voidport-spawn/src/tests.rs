@@ -162,6 +162,16 @@ fn a_child_runs_in_the_working_directory_given() {
 }
 
 #[test]
+fn a_child_runs_as_the_user_given() {
+    let output = Program::new("id")
+        .arg("-u")
+        .uid(65534)
+        .output()
+        .expect("id starts");
+    assert_eq!(output.stdout, b"65534\n");
+}
+
+#[test]
 fn a_child_in_a_new_session_has_its_input_as_the_controlling_terminal() {
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
     let terminal = rustix::pty::openpt(flags).expect("a pseudoterminal");

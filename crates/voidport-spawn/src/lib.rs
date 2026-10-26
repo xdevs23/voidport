@@ -46,6 +46,7 @@ pub struct Program<'fd> {
     working_directory: Option<PathBuf>,
     clear_environment: bool,
     environment: Vec<(OsString, Option<OsString>)>,
+    user: Option<u32>,
     grouping: Grouping,
     streams: [Stream<'fd>; 3],
     descriptors: BTreeMap<RawFd, BorrowedFd<'fd>>,
@@ -89,6 +90,7 @@ impl<'fd> Program<'fd> {
             working_directory: None,
             clear_environment: false,
             environment: Vec::new(),
+            user: None,
             grouping: Grouping::Inherited,
             streams: [Stream::Null; 3],
             descriptors: BTreeMap::new(),
@@ -141,6 +143,11 @@ impl<'fd> Program<'fd> {
 
     pub fn current_dir(&mut self, directory: impl AsRef<Path>) -> &mut Self {
         self.working_directory = Some(directory.as_ref().to_owned());
+        self
+    }
+
+    pub fn uid(&mut self, uid: u32) -> &mut Self {
+        self.user = Some(uid);
         self
     }
 
@@ -201,6 +208,7 @@ impl<'fd> Program<'fd> {
             working_directory: self.working_directory.clone(),
             clear_environment: self.clear_environment,
             environment: self.environment.clone(),
+            user: self.user,
             grouping: self.grouping,
             streams: [stdin.0, stdout.0, stderr.0],
             descriptors: self

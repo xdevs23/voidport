@@ -1,6 +1,5 @@
 //! Every unprivileged caller here is a thread that dropped its effective uid,
-//! and every mount such a thread reaches is mounted with `allow_other`, so the
-//! refusal under test is never the owner check of FUSE.
+//! and every mount such a thread reaches is mounted with `allow_other`.
 
 use voidport_test_client as support;
 
@@ -13,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use support::{Fixture, Guest, NOBODY_ID, errno};
+use support::{Fixture, Guest, NOBODY_ID, as_unprivileged, errno};
 use voidport::mount::MountOptions;
 use voidport_proto::frame::{Frame, FrameKind, Parsed};
 use voidport_proto::ops::file::{WriteRequest, write_flags};
@@ -37,23 +36,6 @@ const SPLIT_WRITE: usize = 4 * 1024 * 1024;
 /// An id no caller in this suite is a member of, used as a file's group so that
 /// a chmod by its owner is a chmod by somebody outside its group.
 const FOREIGN_GROUP: u32 = 65534;
-
-/// Per-thread credentials: only this thread drops privilege. Dropping the
-/// effective uid also empties the effective capability set, and `CAP_FSETID` is
-/// what the strip predicate of the kernel asks about.
-fn as_unprivileged<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    thread::spawn(move || {
-        rustix::thread::set_thread_res_uid(
-            None,
-            Some(rustix::process::Uid::from_raw(NOBODY_ID)),
-            None,
-        )
-        .expect("a thread may drop privilege");
-        work()
-    })
-    .join()
-    .expect("the unprivileged thread finishes")
-}
 
 fn mode_of(path: &Path) -> u32 {
     std::fs::symlink_metadata(path)

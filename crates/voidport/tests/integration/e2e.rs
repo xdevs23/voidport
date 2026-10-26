@@ -14,8 +14,8 @@ use rustix::fs::{FlockOperation, XattrFlags};
 use rustix::process::Pid;
 use support::mapping::SharedMapping;
 use support::{
-    Fixture, KilledOnDrop, MAPPED_GUEST_ID, MAPPED_HOST_ID, NOBODY_ID, errno, eventually,
-    presented_mode,
+    Fixture, KilledOnDrop, MAPPED_GUEST_ID, MAPPED_HOST_ID, NOBODY_ID, allow_other_options,
+    as_unprivileged, errno, eventually, presented_mode, refuses_writes,
 };
 use voidport::mount::{MountOptions, TeardownError};
 use voidport_spawn::{Program, Stream};
@@ -32,8 +32,11 @@ fn the_worked_example_is_what_the_guest_sees() {
     let guest = fixture.mount("worked", "project", "/project");
 
     assert_eq!(presented_mode(&guest.path("foo")), "rwx------");
-    assert_eq!(presented_mode(&guest.path("bar")), "r-x------");
+    assert_eq!(presented_mode(&guest.path("bar")), "rwx------");
     assert_eq!(presented_mode(&guest.path("file.txt")), "rw-------");
+    assert!(!refuses_writes(&guest.path("foo")));
+    assert!(refuses_writes(&guest.path("bar")));
+    assert!(!refuses_writes(&guest.path("file.txt")));
 
     let hidden = fs::metadata(guest.path("secret")).expect_err("secret is hidden");
     assert_eq!(errno(&hidden), libc_errno::NOENT, "{hidden}");
@@ -70,7 +73,7 @@ fn a_unix_socket_mount_serves_the_same_namespace() {
         fs::read(guest.path("file.txt")).expect("readable"),
         b"worked example"
     );
-    assert_eq!(presented_mode(&guest.path("bar")), "r-x------");
+    assert!(refuses_writes(&guest.path("bar")));
     let sessions = fixture.sessions();
     assert_eq!(sessions.len(), 1, "{sessions:?}");
     assert_eq!(sessions[0].transport, "unix");
@@ -268,38 +271,91 @@ fn every_write_class_operation_in_a_read_only_graft_fails() {
 }
 
 #[test]
+fn a_copy_out_of_a_read_only_graft_can_be_copied_over_without_privilege() {
+    support::preflight();
+    let fixture = Fixture::start("read-only-copy");
+    fs::set_permissions(
+        fixture.host("tree/data.bin"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .expect("the host file mode can be set");
+    for owned in ["tree", "tree/data.bin"] {
+        rustix::fs::chown(
+            fixture.host(owned),
+            Some(rustix::process::Uid::from_raw(NOBODY_ID)),
+            None,
+        )
+        .expect("the suite runs as root");
+    }
+    let guest = fixture.mount_with(
+        "copy",
+        &fixture.tcp_url("plain", ""),
+        &allow_other_options(),
+    );
+
+    let original = guest.path("readonly/data.bin");
+    let copy = guest.path("tree/copy.bin");
+    for step in ["creates the copy", "copies over the earlier copy"] {
+        // A fixed umask keeps the mode of the copy the one the source shows.
+        let copied = Program::new("sh")
+            .args(["-c", "umask 022 && cp \"$1\" \"$2\"", "sh"])
+            .arg(&original)
+            .arg(&copy)
+            .uid(NOBODY_ID)
+            .output()
+            .expect("sh starts");
+        assert!(
+            copied.status.success(),
+            "cp {step}: {}",
+            String::from_utf8_lossy(&copied.stderr)
+        );
+    }
+    assert_eq!(fs::read(&copy).expect("readable"), b"0123456789");
+
+    let (checked, opened) = as_unprivileged(move || {
+        (
+            rustix::fs::accessat(
+                rustix::fs::CWD,
+                &original,
+                rustix::fs::Access::WRITE_OK,
+                rustix::fs::AtFlags::EACCESS,
+            ),
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&original)
+                .map(drop)
+                .map_err(|error| errno(&error)),
+        )
+    });
+    checked.expect("the guest kernel admits the owner by the bits shown");
+    assert_eq!(
+        opened.expect_err("the server refuses the write"),
+        libc_errno::ROFS
+    );
+    assert_eq!(
+        fs::read(fixture.host("tree/data.bin")).expect("the host file is readable"),
+        b"0123456789"
+    );
+}
+
+#[test]
 fn an_unprivileged_caller_is_refused_by_the_guest_kernel() {
     support::preflight();
     let fixture = Fixture::start("presented-bits");
-    // `allow_other` is what lets another user's request reach the mount at
-    // all; without it the refusal would be FUSE's owner check, not the
-    // presented-bits check under test.
     let guest = fixture.mount_with(
         "other",
         &fixture.tcp_url("project", "/project"),
-        &MountOptions {
-            allow_other: true,
-            ..MountOptions::default()
-        },
+        &allow_other_options(),
     );
 
     let public = guest.path("public.txt");
     let private = guest.path("file.txt");
-    let outcome = std::thread::spawn(move || {
-        // Per-thread credentials: only this thread drops privilege.
-        rustix::thread::set_thread_res_uid(
-            None,
-            Some(rustix::process::Uid::from_raw(NOBODY_ID)),
-            None,
-        )
-        .expect("a thread may drop privilege");
+    let outcome = as_unprivileged(move || {
         (
             fs::read(&public).map_err(|error| errno(&error)),
             fs::read(&private).map_err(|error| errno(&error)),
         )
-    })
-    .join()
-    .expect("the unprivileged thread finishes");
+    });
 
     assert_eq!(
         outcome

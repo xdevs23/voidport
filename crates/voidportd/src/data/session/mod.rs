@@ -164,7 +164,7 @@ impl Session {
                 } else {
                     crate::records::Privileged::Masked
                 };
-                host.present(root_ino, *mode, namespace.ownership(), privileged)
+                host.present(root_ino, namespace.ownership(), privileged)
                     .ok_or(Errno::NOENT)?;
                 // The mount root has no ancestor inside the namespace, so it
                 // reopens by descending from its graft.

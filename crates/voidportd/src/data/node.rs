@@ -4,11 +4,10 @@
 //!
 //! Non-directories are keyed by `(host_dev, host_ino, effective mode)`: one
 //! host inode reachable through rules with different share modes is one node id
-//! per mode, each with its own enforcement and presented bits, while all of
-//! them share one `ino`. Directories are keyed by namespace path: one host
-//! directory grafted at two namespace paths is two nodes, since their children
-//! may differ by policy. Directories cannot be hardlinked, so this costs no
-//! identity.
+//! per mode, each with its own enforcement, while all of them share one `ino`.
+//! Directories are keyed by namespace path: one host directory grafted at two
+//! namespace paths is two nodes, since their children may differ by policy.
+//! Directories cannot be hardlinked, so this costs no identity.
 //!
 //! A node has the mode it was admitted under for its whole life. The policy of
 //! its directory is derived again per operation
@@ -122,7 +121,8 @@ impl Node {
         self.kind().is_directory()
     }
 
-    /// The presented permission bits only show the mode. This check enforces it.
+    /// The shown permission bits are the host bits whatever the share mode, so
+    /// this check is what enforces a read-only graft.
     pub fn require_writable(&self) -> Result<(), Errno> {
         match self.mode() {
             Some(mode) if mode.is_writable() => Ok(()),
