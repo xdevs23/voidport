@@ -12,7 +12,6 @@ use rustix::event::{PollFd, PollFlags, Timespec};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncWrite, Interest};
 use tokio::net::{tcp, unix};
-use tokio_vsock::VsockStream;
 use voidport_proto::ops::file::read_flags;
 
 use super::{Connection, Replies};
@@ -37,7 +36,7 @@ impl Socket for unix::OwnedWriteHalf {
     }
 }
 
-impl Socket for VsockStream {
+impl Socket for voidport_vsock::WriteHalf {
     fn socket(&self) -> BorrowedFd<'_> {
         self.as_fd()
     }

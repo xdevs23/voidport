@@ -2,20 +2,15 @@
 //! `tokio_vsock::VsockListener::bind` registers the descriptor with the reactor
 //! and panics without a runtime. The synchronous `vsock` crate binds instead,
 //! and [`Acceptor`] hands the descriptor to the reactor later.
-//!
-//! A connection is split by duplicating its descriptor, because the owned split
-//! of `tokio_vsock` puts the stream behind a mutex that both halves take on
-//! every poll, which [`DataStream`] exists to rule out. `shutdown(2)`,
-//! `read(2)` and `write(2)` act on the socket, so two descriptors for one
-//! socket are two independent halves.
 
 use std::io;
 use std::ops::RangeInclusive;
 use std::os::fd::AsFd as _;
 
 use tokio::io::unix::AsyncFd;
-use tokio_vsock::{VsockAddr, VsockStream};
+use tokio_vsock::VsockAddr;
 use voidport_control::{VSOCK_PORTS, VsockPort};
+use voidport_vsock::{ReadHalf, WriteHalf};
 
 use super::conn::DataStream;
 use crate::random;
@@ -39,7 +34,7 @@ impl Acceptor {
         loop {
             let mut ready = self.inner.readable().await?;
             match ready.try_io(|listener| listener.get_ref().accept()) {
-                Ok(Ok((socket, address))) => return Ok((Connection::new(socket)?, address)),
+                Ok(Ok((socket, address))) => return Ok((Connection::new(&socket)?, address)),
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(Err(error)) => return Err(error),
                 // The readiness was stale: `try_io` has cleared it, so the next
@@ -103,23 +98,20 @@ fn bind_in(cid: u32, ports: &RangeInclusive<u32>, first: u32) -> io::Result<vsoc
 /// declines a connection that cannot be split.
 #[derive(Debug)]
 pub struct Connection {
-    reader: VsockStream,
-    writer: VsockStream,
+    reader: ReadHalf,
+    writer: WriteHalf,
 }
 
 impl Connection {
-    pub fn new(socket: vsock::VsockStream) -> io::Result<Self> {
-        let duplicate = vsock::VsockStream::from(socket.as_fd().try_clone_to_owned()?);
-        Ok(Self {
-            reader: VsockStream::new(socket)?,
-            writer: VsockStream::new(duplicate)?,
-        })
+    pub fn new(socket: &vsock::VsockStream) -> io::Result<Self> {
+        let (reader, writer) = voidport_vsock::split(socket.as_fd())?;
+        Ok(Self { reader, writer })
     }
 }
 
 impl DataStream for Connection {
-    type Reader = VsockStream;
-    type Writer = VsockStream;
+    type Reader = ReadHalf;
+    type Writer = WriteHalf;
 
     fn split(self) -> (Self::Reader, Self::Writer) {
         (self.reader, self.writer)
@@ -130,6 +122,7 @@ impl DataStream for Connection {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio_vsock::VsockStream;
 
     fn port_of(listener: &vsock::VsockListener) -> u32 {
         listener.local_addr().expect("a bound address").port()

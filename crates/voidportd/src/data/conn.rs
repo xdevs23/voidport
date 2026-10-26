@@ -1929,10 +1929,11 @@ mod tests {
         use voidport_proto::piece::ClosingBody;
 
         use crate::control::Service;
-        use crate::data::Transport;
         use crate::data::descriptor_budget::DescriptorLimit;
+        use crate::data::{SocketTransport, Transport};
         use crate::state::{Environment, load};
         use voidport_test_host::Scratch;
+        use voidport_test_server::wire::WireClient;
 
         pub struct Plane {
             pub scratch: Scratch,
@@ -1986,21 +1987,56 @@ mod tests {
                 (client, serving)
             }
 
-            /// Serves a connection whose successful writes to the socket are
-            /// counted, and returns the client end of it with the count.
-            pub fn serve_counted(&self) -> (std::os::unix::net::UnixStream, Arc<AtomicUsize>) {
-                let (near, far) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
-                far.set_nonblocking(true).expect("nonblocking");
+            /// Starts a connection over `transport` and counts its successful
+            /// calls to the socket. Returns the client with that count.
+            pub fn serve_counted(
+                &self,
+                transport: SocketTransport,
+            ) -> (WireClient, Arc<AtomicUsize>) {
                 let writes = Arc::new(AtomicUsize::new(0));
+                let guest = match transport {
+                    SocketTransport::Tcp => {
+                        let (guest, served) =
+                            voidport_test_host::tcp::loopback_pair().expect("a tcp pair");
+                        served.set_nonblocking(true).expect("nonblocking");
+                        let served = TcpStream::from_std(served).expect("a tokio socket");
+                        self.serve_counting(served, transport, &writes);
+                        WireClient::from(guest)
+                    }
+                    SocketTransport::Unix => {
+                        let (guest, served) =
+                            std::os::unix::net::UnixStream::pair().expect("a socket pair");
+                        served.set_nonblocking(true).expect("nonblocking");
+                        let served = UnixStream::from_std(served).expect("a tokio socket");
+                        self.serve_counting(served, transport, &writes);
+                        WireClient::from(guest)
+                    }
+                    SocketTransport::Vsock => {
+                        let (guest, served) =
+                            voidport_test_host::vsock::loopback_pair().expect("a vsock pair");
+                        let served = crate::data::vsock::Connection::new(&served)
+                            .expect("the connection splits");
+                        self.serve_counting(served, transport, &writes);
+                        WireClient::from(guest)
+                    }
+                };
+                (guest, writes)
+            }
+
+            fn serve_counting<S: DataStream>(
+                &self,
+                stream: S,
+                transport: SocketTransport,
+                writes: &Arc<AtomicUsize>,
+            ) {
                 drop(tokio::spawn(serve(
                     CountedStream {
-                        stream: UnixStream::from_std(far).expect("a tokio socket"),
-                        writes: Arc::clone(&writes),
+                        stream,
+                        writes: Arc::clone(writes),
                     },
                     Arc::clone(&self.plane),
-                    Peer::new(Transport::Unix, "harness"),
+                    Peer::new(transport.into(), "harness"),
                 )));
-                (near, writes)
             }
 
             pub async fn connect(&self) -> (Client, tokio::task::JoinHandle<()>) {
@@ -2019,17 +2055,23 @@ mod tests {
             }
         }
 
-        struct CountedStream {
-            stream: UnixStream,
+        pub fn socket_transports() -> impl Iterator<Item = SocketTransport> {
+            SocketTransport::ALL.into_iter().filter(|transport| {
+                *transport != SocketTransport::Vsock || voidport_test_host::vsock::preflight()
+            })
+        }
+
+        struct CountedStream<S> {
+            stream: S,
             writes: Arc<AtomicUsize>,
         }
 
-        impl DataStream for CountedStream {
-            type Reader = unix::OwnedReadHalf;
-            type Writer = CountingWriter;
+        impl<S: DataStream> DataStream for CountedStream<S> {
+            type Reader = S::Reader;
+            type Writer = CountingWriter<S::Writer>;
 
             fn split(self) -> (Self::Reader, Self::Writer) {
-                let (reader, writer) = self.stream.into_split();
+                let (reader, writer) = self.stream.split();
                 (
                     reader,
                     CountingWriter {
@@ -2040,17 +2082,17 @@ mod tests {
             }
         }
 
-        struct CountingWriter {
-            writer: unix::OwnedWriteHalf,
+        struct CountingWriter<W> {
+            writer: W,
             writes: Arc<AtomicUsize>,
         }
 
-        impl CountingWriter {
+        impl<W: Socket> CountingWriter<W> {
             /// A write is counted before it is made, so a peer that has read
             /// the bytes of the write also sees the write counted.
             fn count<T>(
                 &mut self,
-                write: impl FnOnce(Pin<&mut unix::OwnedWriteHalf>) -> Poll<io::Result<T>>,
+                write: impl FnOnce(Pin<&mut W>) -> Poll<io::Result<T>>,
             ) -> Poll<io::Result<T>> {
                 self.writes.fetch_add(1, Ordering::SeqCst);
                 let written = write(Pin::new(&mut self.writer));
@@ -2061,7 +2103,7 @@ mod tests {
             }
         }
 
-        impl AsyncWrite for CountingWriter {
+        impl<W: Socket> AsyncWrite for CountingWriter<W> {
             fn poll_write(
                 mut self: Pin<&mut Self>,
                 cx: &mut Context<'_>,
@@ -2094,7 +2136,7 @@ mod tests {
             }
         }
 
-        impl Socket for CountingWriter {
+        impl<W: Socket> Socket for CountingWriter<W> {
             fn socket(&self) -> BorrowedFd<'_> {
                 self.writer.socket()
             }
@@ -2285,7 +2327,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn each_piece_of_a_read_reply_is_written_to_the_socket_with_one_write() {
             use rustix::fs::OFlags;
-            use voidport_test_server::wire::{ROOT, WireClient};
+            use voidport_test_server::wire::ROOT;
 
             let plane = Plane::start("conn-read-writes");
             let file = plane.file("data.bin", b"");
@@ -2293,29 +2335,32 @@ mod tests {
             let contents: Vec<u8> = (0..=250u8).cycle().take(4 * block).collect();
             plane.file("data.bin", &contents);
             let size = contents.len();
-            let (near, writes) = plane.serve_counted();
+            for transport in super::harness::socket_transports() {
+                let (mut guest, writes) = plane.serve_counted(transport);
+                let (received, written) = tokio::task::spawn_blocking(move || {
+                    guest.hello("plain", "/tree").expect("the session opens");
+                    let file = guest.lookup(ROOT, "data.bin").expect("the file").node_id;
+                    let handle = guest.open(file, OFlags::RDONLY).expect("the file opens");
+                    let before = writes.load(Ordering::SeqCst);
+                    let received = guest
+                        .exchange(0, &read(handle, size), &[])
+                        .expect("the file reads");
+                    (received, writes.load(Ordering::SeqCst) - before)
+                })
+                .await
+                .expect("the client ran");
 
-            let (received, written) = tokio::task::spawn_blocking(move || {
-                let mut guest = WireClient::over(near);
-                guest.hello("plain", "/tree").expect("the session opens");
-                let file = guest.lookup(ROOT, "data.bin").expect("the file").node_id;
-                let handle = guest.open(file, OFlags::RDONLY).expect("the file opens");
-                let before = writes.load(Ordering::SeqCst);
-                let received = guest
-                    .exchange(0, &read(handle, size), &[])
-                    .expect("the file reads");
-                (received, writes.load(Ordering::SeqCst) - before)
-            })
-            .await
-            .expect("the client ran");
-
-            assert_eq!(received.pieces.concat(), contents);
-            assert!(received.pieces.len() > 1, "the reply has several pieces");
-            assert_eq!(
-                written,
-                received.pieces.len() + 2,
-                "one write for the head, each piece and the closing piece"
-            );
+                assert_eq!(received.pieces.concat(), contents, "{transport}");
+                assert!(
+                    received.pieces.len() > 1,
+                    "{transport}: the reply has several pieces"
+                );
+                assert_eq!(
+                    written,
+                    received.pieces.len() + 2,
+                    "{transport}: one system call for the head, each piece and the closing piece"
+                );
+            }
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2512,7 +2557,7 @@ mod tests {
 
             let size = u32::try_from(piece).expect("a block size");
             let (mut guest, read) = tokio::task::spawn_blocking(move || {
-                let mut guest = WireClient::over(near);
+                let mut guest = WireClient::from(near);
                 guest.hello("plain", "/tree").expect("the session opens");
                 guest.lease_files();
                 let file = guest.lookup(ROOT, "data.bin").expect("the file").node_id;

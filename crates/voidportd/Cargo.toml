@@ -13,6 +13,7 @@ voidport-proto = { workspace = true, features = ["userspace"] }
 voidport-session = { workspace = true }
 voidport-tui = { workspace = true }
 voidport-vhost = { workspace = true }
+voidport-vsock = { workspace = true }
 
 anyhow = { workspace = true }
 clap = { workspace = true }

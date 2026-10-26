@@ -24,7 +24,9 @@ pub mod vsock;
 pub mod wire;
 
 pub use descriptor_budget::{DescriptorBudget, NodePin};
-pub use listener::{BoundListener, DataListeners, Endpoint, ListenerError, Transport};
+pub use listener::{
+    BoundListener, DataListeners, Endpoint, ListenerError, SocketTransport, Transport,
+};
 pub use server::{DataPlane, Identity};
 pub use session::{Peer, Session};
 pub use sessions::Sessions;

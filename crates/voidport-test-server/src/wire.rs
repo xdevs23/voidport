@@ -206,6 +206,24 @@ pub struct WireClient {
     connection_id: u64,
 }
 
+impl From<TcpStream> for WireClient {
+    fn from(stream: TcpStream) -> Self {
+        Self::new(Transport::Tcp(stream))
+    }
+}
+
+impl From<UnixStream> for WireClient {
+    fn from(stream: UnixStream) -> Self {
+        Self::new(Transport::Unix(stream))
+    }
+}
+
+impl From<vsock::VsockStream> for WireClient {
+    fn from(stream: vsock::VsockStream) -> Self {
+        Self::new(Transport::Vsock(stream))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Settled {
     NotStarted,
@@ -224,13 +242,6 @@ impl WireClient {
 
     pub fn unix(path: &Path) -> io::Result<Self> {
         Ok(Self::new(Transport::Unix(UnixStream::connect(path)?)))
-    }
-
-    /// Over a connection made by the caller, such as one end of a socket pair
-    /// whose other end a server in the same process uses.
-    #[must_use]
-    pub fn over(stream: UnixStream) -> Self {
-        Self::new(Transport::Unix(stream))
     }
 
     /// Dials the local cid, because the loopback transport connects to a listener on

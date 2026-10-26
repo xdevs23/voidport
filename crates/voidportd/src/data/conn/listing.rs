@@ -132,14 +132,14 @@ fn fill(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::harness::Plane;
+    use super::super::tests::harness::{Plane, socket_transports};
     use super::*;
     use std::sync::atomic::Ordering;
 
     use rustix::fs::OFlags;
     use voidport_proto::frame::FrameWriter;
     use voidport_proto::piece::{self, Closing, PIECE_LEN_LEN};
-    use voidport_test_server::wire::{DirEntry, ROOT, WireClient};
+    use voidport_test_server::wire::{DirEntry, ROOT};
 
     #[tokio::test]
     async fn a_listing_reply_that_does_not_fit_its_buffer_is_never_built() {
@@ -203,27 +203,33 @@ mod tests {
         for name in &names {
             plane.file(name, b"");
         }
-        let (near, writes) = plane.serve_counted();
+        for transport in socket_transports() {
+            let (mut guest, writes) = plane.serve_counted(transport);
+            let (listed, exhausted, written) = tokio::task::spawn_blocking(move || {
+                guest.hello("plain", "/tree").expect("the session opens");
+                let handle = guest
+                    .open(ROOT, OFlags::RDONLY)
+                    .expect("the directory opens");
+                let before = writes.load(Ordering::SeqCst);
+                let (listed, exhausted) = guest
+                    .readdirplus_page(ROOT, handle, 0, 64 * 1024)
+                    .expect("the directory lists");
+                (listed, exhausted, writes.load(Ordering::SeqCst) - before)
+            })
+            .await
+            .expect("the client ran");
 
-        let (listed, exhausted, written) = tokio::task::spawn_blocking(move || {
-            let mut guest = WireClient::over(near);
-            guest.hello("plain", "/tree").expect("the session opens");
-            let handle = guest
-                .open(ROOT, OFlags::RDONLY)
-                .expect("the directory opens");
-            let before = writes.load(Ordering::SeqCst);
-            let (listed, exhausted) = guest
-                .readdirplus_page(ROOT, handle, 0, 64 * 1024)
-                .expect("the directory lists");
-            (listed, exhausted, writes.load(Ordering::SeqCst) - before)
-        })
-        .await
-        .expect("the client ran");
-
-        let mut listed: Vec<String> = listed.iter().map(DirEntry::name).collect();
-        listed.sort();
-        assert_eq!(listed, names);
-        assert!(exhausted, "one reply contains the whole directory");
-        assert_eq!(written, 1, "the reply went to the socket in one write");
+            let mut listed: Vec<String> = listed.iter().map(DirEntry::name).collect();
+            listed.sort();
+            assert_eq!(listed, names, "{transport}");
+            assert!(
+                exhausted,
+                "{transport}: one reply contains the whole directory"
+            );
+            assert_eq!(
+                written, 1,
+                "{transport}: the reply went to the socket in one system call"
+            );
+        }
     }
 }

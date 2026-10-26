@@ -46,6 +46,33 @@ impl fmt::Display for Transport {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocketTransport {
+    Tcp,
+    Unix,
+    Vsock,
+}
+
+impl SocketTransport {
+    pub const ALL: [Self; 3] = [Self::Tcp, Self::Unix, Self::Vsock];
+}
+
+impl From<SocketTransport> for Transport {
+    fn from(transport: SocketTransport) -> Self {
+        match transport {
+            SocketTransport::Tcp => Self::Tcp,
+            SocketTransport::Unix => Self::Unix,
+            SocketTransport::Vsock => Self::Vsock,
+        }
+    }
+}
+
+impl fmt::Display for SocketTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Transport::from(*self).fmt(f)
+    }
+}
+
 /// Distinct from the [`Listener`] it came from because the two disagree wherever
 /// the kernel chose something: a tcp listener configured on port 0 has `:0` in
 /// the state file and its real port here.

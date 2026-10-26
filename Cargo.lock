@@ -3155,6 +3155,7 @@ dependencies = [
  "voidport-test-support",
  "voidport-tui",
  "voidport-vhost",
+ "voidport-vsock",
  "vsock",
  "zerocopy",
 ]
