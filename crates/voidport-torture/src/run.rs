@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::fmt;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -547,7 +548,12 @@ impl<'a> Running<'a> {
             self.connections.end_all();
         }
         self.sampler_connections.end_all();
-        let _panic_was_printed = watcher.join();
+        if let Err(panic) = watcher.join() {
+            self.verdicts.report(Violation::WatcherPanicked {
+                detail: panic_message(panic.as_ref()),
+                elapsed_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            });
+        }
 
         let deadline = Instant::now() + JOIN_PATIENCE;
         while self.finished.load(Ordering::Relaxed) < self.crew.len() && Instant::now() < deadline {
@@ -701,10 +707,33 @@ fn max_bucket_ms(counts: &ClassSnapshot) -> u64 {
         .map_or(0, |index| (1u64 << index.min(63)) / 1000)
 }
 
+/// `panic!` with a literal message carries a `&str`, and with a formatted one
+/// a `String`.
+fn panic_message(panic: &(dyn Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without a message".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::invariant::Ceilings;
+
+    #[test]
+    fn a_panic_is_told_by_its_message() {
+        let literal = std::thread::spawn(|| panic!("literal")).join();
+        let formatted = std::thread::spawn(|| panic!("{}", "formatted")).join();
+        let silent = std::thread::spawn(|| std::panic::panic_any(7_u8)).join();
+        let message = |joined: std::thread::Result<()>| {
+            panic_message(joined.expect_err("the thread panicked").as_ref())
+        };
+        assert_eq!(message(literal), "literal");
+        assert_eq!(message(formatted), "formatted");
+        assert_eq!(message(silent), "a panic without a message");
+    }
 
     #[test]
     fn the_restart_cadence_scales_and_stays_inside_its_bounds() {

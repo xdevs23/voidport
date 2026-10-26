@@ -73,6 +73,10 @@ pub enum Violation {
     UnfinishedWorkers {
         count: usize,
     },
+    WatcherPanicked {
+        detail: String,
+        elapsed_ms: u64,
+    },
     MountUnhealed {
         mountpoint: String,
         patience_ms: u64,
@@ -154,6 +158,11 @@ impl fmt::Display for Violation {
             Self::UnfinishedWorkers { count } => {
                 write!(f, "{count} workers never finished")
             }
+            Self::WatcherPanicked { detail, elapsed_ms } => write!(
+                f,
+                "the watcher panicked and checked nothing after {elapsed_ms} ms into the \
+                 run: {detail}"
+            ),
             Self::MountUnhealed {
                 mountpoint,
                 patience_ms,
