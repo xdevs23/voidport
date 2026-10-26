@@ -785,9 +785,10 @@ impl Connection {
             request_id: U64::new(request_id),
         };
         match encode(id, Caller::default(), 0, &body, &[]) {
-            Ok(frame) => {
-                self.send(&frame).await;
-            }
+            Ok(frame) => match self.send(&frame).await {
+                Sent::Written => {}
+                Sent::Queued => tracing::debug!(request_id, "a cancel was not sent"),
+            },
             Err(error) => tracing::error!(%error, "a cancel could not be encoded"),
         }
     }
@@ -1375,7 +1376,7 @@ pub(crate) mod tests {
                 .expect("in frame")
         );
         let (_, answered) = call.await.expect("joined");
-        answered.expect("answered");
+        drop(answered.expect("answered"));
         reader.reads
     }
 
@@ -1493,8 +1494,7 @@ pub(crate) mod tests {
         let request_id = ticket.request_id();
         let calling = Arc::clone(connection);
         let call = tokio::spawn(async move { calling.call(ticket, b"q", &[], destination).await });
-        let mut sent = [0u8; 1];
-        server.read_exact(&mut sent).await.expect("the request");
+        let _filled = server.read_exact(&mut [0u8; 1]).await.expect("the request");
         (request_id, call)
     }
 
@@ -1624,7 +1624,7 @@ pub(crate) mod tests {
         let death = read_replies(Arc::clone(&connection), reader).await;
         assert!(matches!(death, Death::Protocol(_)), "{death:?}");
         let (data, outcome) = call.await.expect("joined");
-        outcome.expect_err("the connection died");
+        assert!(outcome.is_err(), "the connection died");
         assert!(data.filled().is_empty(), "nothing was copied");
     }
 

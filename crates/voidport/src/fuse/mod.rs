@@ -257,10 +257,10 @@ impl VoidportFs {
     {
         let (owed, interrupt) = self.inflight.owe(request.unique, request.thread(), wait);
         let work = work(interrupt);
-        self.runtime.spawn(async move {
+        drop(self.runtime.spawn(async move {
             work.await;
             drop(owed);
-        });
+        }));
     }
 }
 
@@ -357,11 +357,11 @@ impl VoidportFs {
             Delivery::Raised => {}
             Delivery::Declined => {
                 let inflight = Arc::clone(&self.inflight);
-                self.runtime.spawn(async move {
+                drop(self.runtime.spawn(async move {
                     inflight
                         .ask_again_while_owed(target, || reply.retry())
                         .await;
-                });
+                }));
             }
         }
     }
@@ -1334,7 +1334,7 @@ mod tests {
 
     async fn next_request(server: &mut tokio::net::UnixStream) -> u64 {
         let mut bytes = vec![0u8; FRAME_HEADER_LEN];
-        server.read_exact(&mut bytes).await.expect("a request");
+        let _filled = server.read_exact(&mut bytes).await.expect("a request");
         loop {
             let needed = match Frame::parse_prefix(&bytes, &LIMITS).expect("a frame") {
                 Parsed::Frame(frame) => return frame.request_id(),
@@ -1342,7 +1342,7 @@ mod tests {
             };
             let have = bytes.len();
             bytes.resize(needed, 0);
-            server
+            let _filled = server
                 .read_exact(&mut bytes[have..])
                 .await
                 .expect("the rest of the request");

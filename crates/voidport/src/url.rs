@@ -131,16 +131,17 @@ impl MountUrl {
             }
         };
 
-        let mut segments = url
+        let segments = url
             .path_segments()
             .ok_or(UrlError::MissingNamespace)?
             .collect::<Vec<_>>();
         // A trailing slash is a spelling of "the thing itself", not an empty
         // final component.
-        if segments.last().is_some_and(|segment| segment.is_empty()) {
-            segments.pop();
-        }
-        let mut segments = segments.into_iter();
+        let mut segments = segments
+            .strip_suffix(&[""])
+            .unwrap_or(&segments)
+            .iter()
+            .copied();
 
         let first = segments.next().ok_or(UrlError::MissingNamespace)?;
         let name = first.strip_prefix('@').ok_or(UrlError::MissingNamespace)?;

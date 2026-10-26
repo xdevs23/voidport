@@ -35,7 +35,7 @@ pub struct Raise(watch::Sender<bool>);
 
 impl Raise {
     pub fn raise(&self) {
-        self.0.send_replace(true);
+        self.0.send_modify(|raised| *raised = true);
     }
 }
 

@@ -205,11 +205,11 @@ impl Mount {
             // The server leases a file only within the window the mount renews,
             // so the first renewal is answered before the mount serves.
             let (renewed, first) = tokio::sync::oneshot::channel();
-            runtime.spawn(renew_window(
+            drop(runtime.spawn(renew_window(
                 Arc::clone(&cache),
                 Arc::clone(&client),
                 renewed,
-            ));
+            )));
             if runtime.block_on(first).is_err() {
                 tracing::warn!(
                     "the first renewal of the window ended without an answer, so the mount serves before the server leased it a window"
@@ -255,12 +255,12 @@ impl Mount {
         };
 
         if let Some(mut shares) = shares {
-            runtime.spawn(async move { while shares.next().await.is_some() {} });
-            runtime.spawn(answer_recalls(
+            drop(runtime.spawn(async move { while shares.next().await.is_some() {} }));
+            drop(runtime.spawn(answer_recalls(
                 Arc::clone(&cache),
                 Arc::clone(&client),
                 recalled,
-            ));
+            )));
         }
 
         if options.auto_unmount {
@@ -334,7 +334,7 @@ impl Mount {
         // The handlers live on the runtime of the mount, the only reactor this
         // process has. The teardown they trigger runs on the thread that calls
         // `serve_until_signalled`.
-        runtime.spawn(async move {
+        drop(runtime.spawn(async move {
             let signal = tokio::select! {
                 _ = cancelled => return,
                 _ = interrupt.recv() => "SIGINT",
@@ -342,7 +342,7 @@ impl Mount {
             };
             // Nothing receives this once the mount has ended.
             let _mount_ended = raised.send(Ending::Signal(signal));
-        });
+        }));
         Ok(Signals {
             ended,
             endings,
@@ -405,7 +405,7 @@ impl Mount {
                 }
                 drop(self.guardian.take());
                 self.client.close();
-                self.runtime.take();
+                drop(self.runtime.take());
                 served.map_err(TeardownError::Session)
             }
             Ending::Signal(signal) => {
@@ -447,7 +447,7 @@ impl Mount {
             }
             Ok(Ending::Signal(_)) | Err(_) => Ok(()),
         };
-        self.runtime.take();
+        drop(self.runtime.take());
         joined
     }
 
@@ -525,7 +525,7 @@ impl Mount {
         // the kernel, so the runtime that the replying tasks run on is released
         // last.
         let ended = self.end_session(session);
-        self.runtime.take();
+        drop(self.runtime.take());
         ended.map_err(TeardownError::Session)
     }
 

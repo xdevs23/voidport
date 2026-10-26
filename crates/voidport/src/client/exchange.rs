@@ -335,7 +335,7 @@ impl Client {
                 match connection.compose(opcode, open, origin.caller, node_id, body, payload) {
                     Ok(composed) => composed,
                     Err(unsent) => {
-                        connection.give_back();
+                        drop(connection.give_back());
                         return Exchanged::Finished(destination, Err(unsent_errno(unsent)));
                     }
                 };

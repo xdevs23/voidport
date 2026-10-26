@@ -258,8 +258,6 @@ impl Pool {
         let mut taking = Taking::default();
         loop {
             let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
             let now = self.now();
             let next = match self.lock().take(&taking, now) {
                 Ok(Take::Idle(open)) => return Ok(self.checkout(open.into())),
@@ -408,11 +406,11 @@ impl Pool {
         let pool = Arc::clone(self);
         let place = placed.place;
         let lost_id = placed.id();
-        self.runtime.spawn(async move {
+        drop(self.runtime.spawn(async move {
             pool.settle_forgets(lost_id, forgets).await;
             let settled = pool.lock().forgets_settled(place);
             pool.retire_if(settled);
-        });
+        }));
     }
 
     /// The subscribed connection is closed too, which ends the session on the
@@ -487,7 +485,7 @@ impl Pool {
             match installed {
                 Ok(Install::Installed) => return Ok(connection.into_subscribed()),
                 Ok(Install::Again) => {
-                    connection.give_back();
+                    drop(connection.give_back());
                 }
                 Ok(Install::Ended) => return Err(Ended),
                 Err(InvariantError) => {
@@ -514,12 +512,12 @@ impl Pool {
 
     fn watch(self: &Arc<Self>, placed: Placed, reader: Replies) {
         let pool = Arc::downgrade(self);
-        self.runtime.spawn(async move {
-            read_replies(Arc::clone(&placed.connection), reader).await;
+        drop(self.runtime.spawn(async move {
+            drop(read_replies(Arc::clone(&placed.connection), reader).await);
             if let Some(pool) = pool.upgrade() {
                 pool.lost(&placed);
             }
-        });
+        }));
     }
 
     fn now(&self) -> Instant {

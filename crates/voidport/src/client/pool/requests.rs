@@ -53,7 +53,7 @@ impl Pool {
                 Fate::Unsettled(Unsettled::Unanswerable)
             }
         };
-        connection.give_back();
+        drop(connection.give_back());
         fate
     }
 
@@ -122,7 +122,7 @@ impl Pool {
     ) -> Result<Option<Answer>, Unsent> {
         match self.call_until_answered(opcode, body, Nothing).await {
             Ok((connection, Nothing, answer)) => {
-                connection.give_back();
+                drop(connection.give_back());
                 Ok(Some(answer))
             }
             Err(Uncarried::Ended) => Ok(None),
@@ -132,7 +132,7 @@ impl Pool {
 
     pub(super) fn spawn_retire(self: &Arc<Self>, retire: Retire) {
         let pool = Arc::clone(self);
-        self.runtime.spawn(pool.retire(retire));
+        drop(self.runtime.spawn(pool.retire(retire)));
     }
 
     /// `destination` is always [`Destination::restartable`], and is made ready
@@ -155,7 +155,7 @@ impl Pool {
             ) {
                 Ok(composed) => composed,
                 Err(unsent) => {
-                    connection.give_back();
+                    drop(connection.give_back());
                     return Err(Uncarried::Unsent(unsent));
                 }
             };
@@ -165,7 +165,7 @@ impl Pool {
                 Attempted::Answered(answer) => return Ok((connection, destination, answer)),
                 Attempted::SendAgain => {
                     connection.lost();
-                    connection.give_back();
+                    drop(connection.give_back());
                     destination.restart();
                 }
             }
@@ -196,7 +196,7 @@ impl Pool {
                 return;
             };
             unsent = write_forgets(&connection, unsent).await;
-            connection.give_back();
+            drop(connection.give_back());
         }
     }
 }

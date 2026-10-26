@@ -67,9 +67,15 @@ impl Streams {
         }
         let handles = nodes.entry(node_id).or_default();
         if handles.try_reserve(1).is_ok() {
-            handles.insert(handle, Reads::default());
+            if handles.insert(handle, Reads::default()).is_some() {
+                tracing::warn!(
+                    node_id,
+                    handle,
+                    "a handle was opened again, so the reads ahead of its earlier open end"
+                );
+            }
         } else if handles.is_empty() {
-            nodes.remove(&node_id);
+            drop(nodes.remove(&node_id));
         }
     }
 
@@ -77,9 +83,9 @@ impl Streams {
     pub(crate) fn released(&self, node_id: u64, handle: u64) {
         let mut nodes = self.shard(node_id);
         if let Some(handles) = nodes.get_mut(&node_id) {
-            handles.remove(&handle);
+            drop(handles.remove(&handle));
             if handles.is_empty() {
-                nodes.remove(&node_id);
+                drop(nodes.remove(&node_id));
             }
         }
     }

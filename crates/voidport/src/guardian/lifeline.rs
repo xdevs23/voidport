@@ -35,8 +35,7 @@ use std::thread::JoinHandle;
 
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{MemfdFlags, fstat, ftruncate, memfd_create};
-use rustix::io::Errno;
-use rustix::io::retry_on_intr;
+use rustix::io::{Errno, retry_on_intr};
 use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
 use rustix::process::{PidfdFlags, pidfd_open};
@@ -203,7 +202,9 @@ fn watch(mut threads: Vec<DispatchThread>) -> Result<(), LifelineError> {
         let seen: Vec<(bool, bool)> = {
             let mut ready: Vec<PollFd<'_>> =
                 threads.iter().flat_map(DispatchThread::polled).collect();
-            retry_on_intr(|| poll(&mut ready, None)).map_err(LifelineError::Poll)?;
+            retry_on_intr(|| poll(&mut ready, None))
+                .map(drop)
+                .map_err(LifelineError::Poll)?;
             let readable = |fd: &PollFd<'_>| !fd.revents().is_empty();
             ready
                 .chunks(2)
@@ -297,8 +298,7 @@ impl Drop for Mapping {
 mod tests {
     use std::sync::mpsc;
 
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use rustix::io::retry_on_intr;
+    use rustix::event::Timespec;
 
     use super::*;
 
@@ -348,8 +348,11 @@ mod tests {
         );
         drop(end_last);
         last.join().expect("the last thread ends");
-        retry_on_intr(|| poll(&mut [PollFd::new(&gone, PollFlags::IN)], None))
-            .expect("every dispatch thread has ended");
+        assert_eq!(
+            retry_on_intr(|| poll(&mut [PollFd::new(&gone, PollFlags::IN)], None)).expect("a poll"),
+            1,
+            "every dispatch thread has ended"
+        );
         watcher
             .join()
             .expect("the watch ends")
@@ -375,8 +378,11 @@ mod tests {
         );
         drop(end_last);
         last.join().expect("the last thread ends");
-        retry_on_intr(|| poll(&mut [PollFd::new(&gone, PollFlags::IN)], None))
-            .expect("every dispatch thread has ended");
+        assert_eq!(
+            retry_on_intr(|| poll(&mut [PollFd::new(&gone, PollFlags::IN)], None)).expect("a poll"),
+            1,
+            "every dispatch thread has ended"
+        );
         watcher
             .join()
             .expect("the watch ends")

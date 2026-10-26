@@ -52,7 +52,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, retry_on_intr};
@@ -225,6 +225,10 @@ pub enum GuardianError {
     UnknownMessage,
     #[error("the mount sent its guardian a message that only a guardian sends")]
     MisplacedReady,
+    #[error("the mount told its guardian of node {0} again before it forgot the node")]
+    CachedTwice(u64),
+    #[error("the mount told its guardian to forget node {0}, which it had not told of")]
+    ForgotUntold(u64),
     #[error("the standard input of the guardian could not be taken")]
     Stdin(#[source] io::Error),
     #[error("the watch of the dispatch threads panicked")]
@@ -256,7 +260,7 @@ struct Held {
     /// Set once the guardian follows the lifeline, or once the session is stopped
     /// because the guardian could not be started. The dispatch threads wait for
     /// it before they read.
-    reads: Arc<OnceLock<()>>,
+    reads: Arc<Once>,
     session: Serving,
 }
 
@@ -327,7 +331,7 @@ impl HandOver {
             ),
             None => (&[][..], &[][..]),
         };
-        path_length(helper)?;
+        let _helper_fits = path_length(helper)?;
         let data = HandOverData {
             max_write: self.negotiated.max_write,
             mountpoint_length: path_length(mountpoint)?,
@@ -335,8 +339,9 @@ impl HandOver {
             reserved: [0; 3],
         };
         // The message has a header, so it is never empty, which a receive could
-        // not tell from the end of the socket.
-        sendmsg(
+        // not tell from the end of the socket. A SEQPACKET socket sends it whole
+        // or not at all.
+        let _whole = sendmsg(
             socket,
             &[
                 IoSlice::new(data.as_bytes()),
@@ -542,7 +547,7 @@ impl Guardian {
     /// once it has exited, which it does without dropping anything.
     pub fn end(mut self) {
         self.watch.abort();
-        self.feed.tell(Event::End);
+        let _not_awaited = self.feed.tell(Event::End);
         self.feed.close();
         if let Err(error) = self.process.wait() {
             tracing::warn!(%error, "the exit of the guardian of the mount could not be awaited");
@@ -586,7 +591,7 @@ impl Held {
     ) -> Result<Self, Unserved> {
         let lifeline =
             Arc::new(Lifeline::new(threads).map_err(|error| Unserved::Guardian(error.into()))?);
-        let reads = Arc::new(OnceLock::new());
+        let reads = Arc::new(Once::new());
         let (started, starts) = std::sync::mpsc::channel();
         let hold = {
             let (lifeline, reads, started) =
@@ -643,7 +648,7 @@ impl Held {
     }
 
     fn serve(self) -> Serving {
-        self.reads.get_or_init(|| ());
+        self.reads.call_once(|| ());
         self.session
     }
 
@@ -652,7 +657,7 @@ impl Held {
         // Requested before the dispatch threads are let go, so that none of them
         // reads a request that no guardian follows.
         drop(stopper);
-        self.reads.get_or_init(|| ());
+        self.reads.call_once(|| ());
         if let Err(error) = join_session(thread) {
             tracing::warn!(%error, "the session of a mount whose guardian did not start ended with an error");
         }
@@ -726,7 +731,7 @@ impl Feed {
     }
 
     pub(crate) fn close(&self) {
-        self.queue().take();
+        drop(self.queue().take());
     }
 
     fn queue(&self) -> MutexGuard<'_, Option<Queue>> {
@@ -743,11 +748,11 @@ impl Writer {
     }
 
     pub(crate) fn start(self, runtime: &Handle) {
-        runtime.spawn(async move {
+        drop(runtime.spawn(async move {
             if let Err(error) = self.write().await {
                 tracing::error!(%error, "a message could not be sent to the guardian of the mount");
             }
-        });
+        }));
     }
 
     async fn write(self) -> io::Result<()> {
@@ -771,9 +776,11 @@ impl Writer {
                     })
                     .map_err(io::Error::from)
                 });
-                if let Ok(sent) = sent {
-                    sent?;
-                    break;
+                match sent {
+                    // A SEQPACKET socket sends a message whole or not at all.
+                    Ok(Ok(_)) => break,
+                    Ok(Err(error)) => return Err(error),
+                    Err(_would_block) => {}
                 }
             }
             written.send_modify(|count| *count += 1);
@@ -902,7 +909,9 @@ fn follow(
             PollFd::new(gone, PollFlags::IN),
             PollFd::new(socket, PollFlags::IN),
         ];
-        retry_on_intr(|| poll(&mut ready, None)).map_err(GuardianError::Socket)?;
+        retry_on_intr(|| poll(&mut ready, None))
+            .map(drop)
+            .map_err(GuardianError::Socket)?;
         if !ready[0].revents().is_empty() {
             break;
         }
@@ -910,6 +919,7 @@ fn follow(
             // The mount closed the socket without an end, so the pages are
             // dropped once the client can no longer reply.
             retry_on_intr(|| poll(&mut [PollFd::new(gone, PollFlags::IN)], None))
+                .map(drop)
                 .map_err(GuardianError::Socket)?;
             break;
         };
@@ -936,17 +946,23 @@ fn follow(
 /// (`fuse_dev_poll`, `fs/fuse/dev.c`).
 fn ended(device: &Connection) -> Result<bool, GuardianError> {
     let mut polled = [PollFd::new(device, PollFlags::empty())];
-    retry_on_intr(|| poll(&mut polled, Some(&Timespec::default()))).map_err(GuardianError::Poll)?;
+    retry_on_intr(|| poll(&mut polled, Some(&Timespec::default())))
+        .map(drop)
+        .map_err(GuardianError::Poll)?;
     Ok(polled[0].revents().contains(PollFlags::ERR))
 }
 
 fn apply(nodes: &mut HashSet<u64>, event: Event) -> Result<ControlFlow<Outcome>, GuardianError> {
     match event {
         Event::Cached(node_id) => {
-            nodes.insert(node_id);
+            if !nodes.insert(node_id) {
+                return Err(GuardianError::CachedTwice(node_id));
+            }
         }
         Event::Forgot(node_id) => {
-            nodes.remove(&node_id);
+            if !nodes.remove(&node_id) {
+                return Err(GuardianError::ForgotUntold(node_id));
+            }
         }
         Event::End => return Ok(ControlFlow::Break(Outcome::EndedCleanly)),
         Event::Ready => return Err(GuardianError::MisplacedReady),
@@ -994,7 +1010,9 @@ mod tests {
 
     fn tell(socket: &OwnedFd, events: &[Event]) {
         for &event in events {
-            send(socket, Wire::from(event).as_bytes(), SendFlags::NOSIGNAL).expect("a message");
+            let wire = Wire::from(event);
+            let sent = send(socket, wire.as_bytes(), SendFlags::NOSIGNAL).expect("a message");
+            assert_eq!(sent, size_of::<Wire>());
         }
     }
 
@@ -1003,7 +1021,8 @@ mod tests {
     }
 
     fn die(client: &OwnedFd) {
-        rustix::io::write(client, &1_u64.to_ne_bytes()).expect("the client died");
+        let written = rustix::io::write(client, &1_u64.to_ne_bytes()).expect("the client died");
+        assert_eq!(written, size_of::<u64>());
     }
 
     #[test]
@@ -1085,13 +1104,14 @@ mod tests {
             vec![MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(descriptors.len()))];
         let mut control = SendAncillaryBuffer::new(&mut space);
         assert!(control.push(SendAncillaryMessage::ScmRights(&descriptors)));
-        sendmsg(
+        let sent = sendmsg(
             &mount,
             &[IoSlice::new(payload)],
             &mut control,
             SendFlags::NOSIGNAL,
         )
         .expect("sent");
+        assert_eq!(sent, payload.len());
         HandOver::receive(&guardian)
     }
 
@@ -1204,6 +1224,19 @@ mod tests {
             follow(&guardian, &client, || Ok(())).expect("followed"),
             Outcome::ClientDied(HashSet::from([7, 9]))
         );
+    }
+
+    #[test]
+    fn a_node_told_twice_or_forgotten_untold_is_an_error() {
+        let mut nodes = HashSet::from([7]);
+        assert!(matches!(
+            apply(&mut nodes, Event::Cached(7)),
+            Err(GuardianError::CachedTwice(7))
+        ));
+        assert!(matches!(
+            apply(&mut nodes, Event::Forgot(8)),
+            Err(GuardianError::ForgotUntold(8))
+        ));
     }
 
     #[test]

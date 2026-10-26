@@ -155,13 +155,13 @@ pub async fn answer_recalls(
                     return;
                 };
                 let (cache, client) = (Arc::clone(&cache), Arc::clone(&client));
-                answering.spawn(async move {
+                drop(answering.spawn(async move {
                     let held = cache.recall(node_id, covers).await;
                     if let Err(errno) = client.recalled(Caller::default(), node_id, recall).await {
                         tracing::warn!(node_id, %errno, "the server did not receive the reply to a recall");
                     }
                     drop(held);
-                });
+                }));
             }
             Some(_) = answering.join_next(), if !answering.is_empty() => {}
         }

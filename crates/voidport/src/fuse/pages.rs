@@ -226,8 +226,6 @@ impl PageCache {
         let mut waiting = None;
         loop {
             let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
             {
                 let mut shard = self.shard(node_id);
                 let lapsed = shard.lapses > 0;
@@ -311,10 +309,10 @@ impl PageCache {
             return true;
         };
         if fills.told.take().is_some() {
-            self.feed.tell(Event::Forgot(node_id));
+            let _not_awaited = self.feed.tell(Event::Forgot(node_id));
         }
         if fills.holds == 0 && fills.dropping.is_none() && fills.waiting.is_empty() {
-            shard.nodes.remove(&node_id);
+            drop(shard.nodes.remove(&node_id));
         }
         true
     }
@@ -385,8 +383,6 @@ impl PageCache {
         self.streams.end(Changes::Node(node_id));
         loop {
             let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
             let spans = {
                 let mut shard = self.shard(node_id);
                 let fills = shard.nodes.entry(node_id).or_default();
@@ -468,7 +464,7 @@ impl PageCache {
         let mut drops = JoinSet::new();
         for (node_id, retry) in nodes {
             let pages = Arc::clone(self);
-            drops.spawn(async move {
+            drop(drops.spawn(async move {
                 match retry {
                     Retry::UntilDropped(held) => {
                         pages.drop_pages(node_id).await;
@@ -477,7 +473,7 @@ impl PageCache {
                     }
                     Retry::Once => pages.try_drop_pages(node_id).await,
                 }
-            });
+            }));
         }
         let mut ended = Drops::Succeeded;
         while let Some(drop) = drops.join_next().await {
@@ -614,7 +610,7 @@ impl Drop for Waiting<'_> {
         if let Some(fills) = self.pages.shard(self.node_id).nodes.get_mut(&self.node_id)
             && let Some(at) = fills.waiting.iter().position(|span| *span == self.span)
         {
-            fills.waiting.swap_remove(at);
+            let _own_span = fills.waiting.swap_remove(at);
         }
     }
 }

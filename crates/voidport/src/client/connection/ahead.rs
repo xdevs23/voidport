@@ -158,9 +158,6 @@ impl Tap {
         loop {
             let changed = self.changed.notified();
             let buried = connection.buried.notified();
-            tokio::pin!(changed, buried);
-            changed.as_mut().enable();
-            buried.as_mut().enable();
             if connection.death().is_some() {
                 return Next::Buried;
             }
@@ -386,7 +383,7 @@ mod tests {
         let pending = checkout
             .send_request(ticket, b"q", &[], data(room).await, Overflow::Park)
             .await;
-        server.read_exact(&mut [0u8; 1]).await.expect("the request");
+        let _filled = server.read_exact(&mut [0u8; 1]).await.expect("the request");
         let mut reply = head(request_id, &ReadResponse);
         reply.extend(pieces.concat());
         server.write_all(&reply).await.expect("sent");
@@ -409,8 +406,8 @@ mod tests {
     /// The id of the request that the cancel written to `server` refers to.
     async fn cancelled(server: &mut UnixStream) -> u64 {
         let mut frame = vec![0u8; FrameWriter::request_len::<CancelRequest>(0)];
-        server.read_exact(&mut frame).await.expect("the cancel");
-        let parsed = Frame::parse(&frame, &LIMITS).expect("a frame");
+        let length = server.read_exact(&mut frame).await.expect("the cancel");
+        let parsed = Frame::parse(&frame[..length], &LIMITS).expect("a frame");
         parsed
             .request::<CancelRequest>()
             .expect("a cancel")
@@ -487,7 +484,7 @@ mod tests {
         let pending = checkout
             .send_request(ticket, b"q", &[], Nothing, Overflow::Fault)
             .await;
-        server.read_exact(&mut [0u8; 1]).await.expect("the request");
+        let _filled = server.read_exact(&mut [0u8; 1]).await.expect("the request");
         let mut error = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
         let refused = FrameWriter::error_response(&mut error, getattr, Opcode::Getattr, -2)
             .expect("encodable")

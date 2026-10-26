@@ -355,7 +355,7 @@ async fn a_node_is_forgotten_once_the_kernel_gave_every_lookup_back() {
     // A lookup gives the node a new inode before the forget of the old
     // inode arrives.
     pages.looked_up(7);
-    pages.forget(7, 1);
+    assert!(!pages.forget(7, 1), "a lookup is left");
     lapsed(&pages).await;
     assert_eq!(
         dropper.drops(),
@@ -363,7 +363,7 @@ async fn a_node_is_forgotten_once_the_kernel_gave_every_lookup_back() {
         "the pages of the new inode are dropped"
     );
 
-    pages.forget(7, 1);
+    assert!(pages.forget(7, 1), "no lookup is left");
     lapsed(&pages).await;
     assert_eq!(
         dropper.drops(),
@@ -379,8 +379,8 @@ async fn the_guardian_is_told_of_a_node_once_and_of_its_forget_at_a_lookup_count
     pages.fill(7, 0, 4096, Access::PageCache).await;
     pages.fill(7, 0, 4096, Access::PageCache).await;
     pages.looked_up(7);
-    pages.forget(7, 1);
-    pages.forget(7, 1);
+    assert!(!pages.forget(7, 1), "a lookup is left");
+    assert!(pages.forget(7, 1), "no lookup is left");
     pages.looked_up(7);
     pages.fill(7, 0, 4096, Access::PageCache).await;
 

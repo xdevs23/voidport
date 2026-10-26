@@ -62,14 +62,17 @@ impl InFlight {
         wait: Wait,
     ) -> (Ticket, Interrupt) {
         let (raise, interrupt) = Interrupt::new();
-        self.lock().insert(
-            unique,
-            OwedCallback {
-                raise,
-                caller_thread,
-                wait,
-            },
-        );
+        let owed = OwedCallback {
+            raise,
+            caller_thread,
+            wait,
+        };
+        if self.lock().insert(unique, owed).is_some() {
+            tracing::warn!(
+                unique,
+                "the kernel sent a request whose callback is still owed"
+            );
+        }
         let ticket = Ticket {
             owed: Arc::clone(self),
             unique,
@@ -139,7 +142,7 @@ pub(super) struct Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         let mut owed = self.owed.lock();
-        owed.remove(&self.unique);
+        drop(owed.remove(&self.unique));
         if owed.is_empty() {
             self.owed.settled.notify_all();
         }

@@ -435,8 +435,6 @@ async fn a_connection_lost_while_taken_for_the_subscription_is_never_installed()
     };
     loop {
         let changed = pool.changed.notified();
-        tokio::pin!(changed);
-        changed.as_mut().enable();
         if pool.connections() == handled {
             break;
         }
@@ -458,7 +456,7 @@ async fn connections_announced_with_the_same_id_are_told_apart() {
     assert!(!Arc::ptr_eq(&other.connection, &twin.connection));
 
     lost.lost();
-    lost.give_back();
+    drop(lost.give_back());
     assert_eq!(
         pool.connections(),
         Connections {
@@ -510,7 +508,7 @@ async fn after_the_last_connection_is_lost_neither_a_waiter_nor_a_join_is_served
     );
     accepted.set_nonblocking(false).expect("blocking");
     let mut rest = Vec::new();
-    accepted
+    let _unread = accepted
         .read_to_end(&mut rest)
         .expect("the joined socket is closed");
     let _absent_on_a_fresh_run = std::fs::remove_file(&path);

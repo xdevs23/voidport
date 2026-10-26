@@ -31,7 +31,6 @@ use voidport_proto::ops::recall::{Grants, Recall as RecallBody};
 use voidport_proto::ops::share::{
     SHARE_END_NAMESPACE_REMOVED, SHARE_KIND_DIRECTORY, SHARE_KIND_FILE, SHARE_MODE_RW, ShareAdded,
     ShareChanged, ShareEnded, ShareEntryHeader, ShareRemoved, ShareSnapshotBegin, ShareSnapshotEnd,
-    ShareSnapshotPart,
 };
 use voidport_proto::piece;
 
@@ -370,12 +369,11 @@ impl Subscription {
                     Some(ShareEvent::Lapsed)
                 }
             }
-            NotificationOpcode::ShareSnapshotPart => {
-                frame.notification::<ShareSnapshotPart>().ok()?;
-                None
-            }
+            NotificationOpcode::ShareSnapshotPart => None,
             NotificationOpcode::ShareSnapshotEnd => {
-                frame.notification::<ShareSnapshotEnd>().ok()?;
+                if frame.notification::<ShareSnapshotEnd>().is_err() {
+                    return None;
+                }
                 let entries = self.building.take()?;
                 Some(ShareEvent::Snapshot { entries })
             }

@@ -124,6 +124,6 @@ mod tests {
         });
         assert!(rendered.contains(r#""event":"removed""#), "{rendered}");
         assert!(rendered.starts_with('{') && rendered.ends_with('}'));
-        serde_json::from_str::<Value>(&rendered).expect("a line is always JSON");
+        drop(serde_json::from_str::<Value>(&rendered).expect("a line is always JSON"));
     }
 }
