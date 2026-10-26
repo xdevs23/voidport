@@ -18,11 +18,15 @@ use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::handshake::HelloReply;
-use voidport_proto::ops::share::{ShareSnapshotBegin, ShareSnapshotEnd};
+use voidport_proto::ops::share::{
+    SHARE_KIND_DIRECTORY, SHARE_MODE_RO, ShareEntryHeader, ShareSnapshotBegin, ShareSnapshotEnd,
+    ShareSnapshotPart,
+};
 use voidport_proto::ops::subscribe::SubscribeResponse;
+use voidport_proto::piece::{self, Closing};
 use voidport_spawn::Program;
-use zerocopy::FromBytes as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
+use zerocopy::{FromBytes as _, IntoBytes as _};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -447,6 +451,48 @@ fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
     replaying.join().expect("the replaying server returns");
 }
 
+/// The count in the start of a snapshot comes from the server and nothing
+/// checks it, so the client builds the snapshot from the entries that arrive. A
+/// list reserved from this count asks for about 128 GiB, and a refused
+/// allocation aborts the process.
+#[test]
+fn a_snapshot_is_built_from_its_entries_not_from_the_count_it_announces() {
+    use std::sync::Arc;
+
+    use voidport::client::Client;
+    use voidport::subscribe::{ShareEvent, Subscription};
+    use voidport::url::Endpoint;
+
+    let (address, serving) = snapshot_server(snapshot(u32::MAX, &[b"/first", b"/second"]));
+    let endpoint = Endpoint::Tcp {
+        host: address.ip().to_string(),
+        port: address.port(),
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+
+    let paths = runtime.block_on(async move {
+        let client = Client::mount(&endpoint, "work", b"")
+            .await
+            .expect("the handshake succeeds");
+        let mut shares = Subscription::open(Arc::clone(&client))
+            .await
+            .expect("the subscribe is confirmed");
+        match shares.next().await {
+            Some(ShareEvent::Snapshot { entries }) => entries
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect::<Vec<_>>(),
+            other => panic!("the stream opens with the snapshot, not {other:?}"),
+        }
+    });
+
+    assert_eq!(paths, [b"/first".to_vec(), b"/second".to_vec()]);
+    serving.join().expect("the snapshot server returns");
+}
+
 const QUIET: Duration = Duration::from_secs(2);
 
 fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
@@ -500,6 +546,74 @@ fn notification<M: voidport_proto::message::NotificationBody>(body: &M) -> Vec<u
         .to_vec()
 }
 
+/// The confirm of a subscribe, followed by `frames`.
+fn answer_subscribe(stream: &mut TcpStream, request_id: u64, frames: &[Vec<u8>]) {
+    let mut buffer = [0u8; 64];
+    let confirm = FrameWriter::response(
+        &mut buffer,
+        &LIMITS,
+        request_id,
+        &SubscribeResponse {
+            reserved: U32::ZERO,
+        },
+    )
+    .and_then(FrameWriter::finish)
+    .expect("encodable")
+    .to_vec();
+    stream.write_all(&confirm).expect("the client is listening");
+    for frame in frames {
+        stream.write_all(frame).expect("the client is listening");
+    }
+}
+
+/// A snapshot as the server sends it: the part with the entries only when there
+/// are entries, each in a piece of its own.
+fn snapshot(announced: u32, paths: &[&[u8]]) -> Vec<Vec<u8>> {
+    let mut frames = vec![notification(&ShareSnapshotBegin {
+        entries: U32::new(announced),
+        reserved: U32::ZERO,
+    })];
+    if !paths.is_empty() {
+        let mut part = notification(&ShareSnapshotPart);
+        for path in paths {
+            let header = ShareEntryHeader::new(
+                SHARE_MODE_RO,
+                SHARE_KIND_DIRECTORY,
+                wire_len(path.len()).expect("a path the wire carries"),
+            );
+            let entry = [header.as_bytes(), path].concat();
+            part.extend(piece::length(entry.len()).expect("a piece length"));
+            part.extend(entry);
+        }
+        part.extend(Closing::done(false).encode());
+        frames.push(part);
+    }
+    frames.push(notification(&ShareSnapshotEnd {
+        reserved: U32::ZERO,
+    }));
+    frames
+}
+
+/// Answers the one subscribe of one connection with `frames`, then serves
+/// nothing until the client goes away.
+fn snapshot_server(frames: Vec<Vec<u8>>) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let address = listener.local_addr().expect("a bound address");
+    let serving = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("the client connects");
+        stream
+            .set_read_timeout(Some(PATIENCE))
+            .expect("a settable timeout");
+        handshake(&mut stream);
+        let subscribe = read_frame(&mut stream).expect("a subscribe");
+        let (header, _) = FrameHeader::ref_from_prefix(&subscribe).expect("a header");
+        assert_eq!(header.opcode.get(), Opcode::Subscribe.as_u16());
+        answer_subscribe(&mut stream, header.request_id.get(), &frames);
+        while read_frame(&mut stream).is_some() {}
+    });
+    (address, serving)
+}
+
 fn replaying_server() -> (SocketAddr, mpsc::Receiver<usize>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
     let address = listener.local_addr().expect("a bound address");
@@ -532,30 +646,7 @@ fn replaying_server() -> (SocketAddr, mpsc::Receiver<usize>, JoinHandle<()>) {
                 "this server is asked nothing else"
             );
             subscribes += 1;
-            let mut buffer = [0u8; 64];
-            let confirm = FrameWriter::response(
-                &mut buffer,
-                &LIMITS,
-                header.request_id.get(),
-                &SubscribeResponse {
-                    reserved: U32::ZERO,
-                },
-            )
-            .and_then(FrameWriter::finish)
-            .expect("encodable")
-            .to_vec();
-            second.write_all(&confirm).expect("the client is listening");
-            for frame in [
-                notification(&ShareSnapshotBegin {
-                    entries: U32::ZERO,
-                    reserved: U32::ZERO,
-                }),
-                notification(&ShareSnapshotEnd {
-                    reserved: U32::ZERO,
-                }),
-            ] {
-                second.write_all(&frame).expect("the client is listening");
-            }
+            answer_subscribe(&mut second, header.request_id.get(), &snapshot(0, &[]));
             // From here the client owes this server nothing, so a quiet
             // stretch ends the loop and reports.
             second

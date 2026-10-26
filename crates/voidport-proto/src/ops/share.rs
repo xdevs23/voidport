@@ -57,6 +57,8 @@ impl StreamEntry for ShareEntryHeader {
 
 wire_struct! {
     pub struct ShareSnapshotBegin {
+        /// How many entries the server sends after this frame. Nothing checks
+        /// it, so a peer never sizes an allocation from it.
         pub entries: U32,
         pub reserved: U32,
     }

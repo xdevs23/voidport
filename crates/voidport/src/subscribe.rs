@@ -364,8 +364,10 @@ impl Subscription {
         }
         match frame.notification_opcode().ok()? {
             NotificationOpcode::ShareSnapshotBegin => {
-                let begin = frame.notification::<ShareSnapshotBegin>().ok()?;
-                self.building = Some(Vec::with_capacity(begin.body().entries.get() as usize));
+                if frame.notification::<ShareSnapshotBegin>().is_err() {
+                    return None;
+                }
+                self.building = Some(Vec::new());
                 if self.expected {
                     self.expected = false;
                     None
