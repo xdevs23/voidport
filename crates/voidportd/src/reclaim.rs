@@ -103,7 +103,7 @@ fn ring() {
     LEDGER.wake.notify_one();
 }
 
-fn reclaim() {
+fn reclaim() -> ! {
     loop {
         wait_for_the_doorbell();
         reclaim_cycle(&LEDGER, std::thread::sleep, trim);
@@ -132,9 +132,15 @@ fn wait_for_the_doorbell() {
 
 #[cfg(target_env = "gnu")]
 fn spawn_reclaimer() {
+    // The reclaimer serves the process until it ends, so nothing joins it.
     if let Err(error) = std::thread::Builder::new()
         .name("voidportd-reclaim".to_owned())
-        .spawn(reclaim)
+        .spawn(|| {
+            let Err(_) = std::panic::catch_unwind(reclaim);
+            tracing::error!(
+                "the memory reclaimer panicked: freed entries no longer return to the OS"
+            );
+        })
     {
         tracing::warn!(%error, "no memory reclaimer: freed entries will not return to the OS");
     }
