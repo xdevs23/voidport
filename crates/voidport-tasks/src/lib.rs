@@ -1,6 +1,8 @@
 //! A task belongs to the object whose life it shares. That object keeps the
 //! task in a [`Tasks`], and joins or aborts it where its own life ends.
 
+#![forbid(unsafe_code)]
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tokio::runtime::Handle;
