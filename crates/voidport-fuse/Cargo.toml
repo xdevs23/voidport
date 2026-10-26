@@ -13,7 +13,7 @@ voidport-spawn = { workspace = true }
 bitflags = { workspace = true }
 linux-raw-sys = { workspace = true }
 rustix = { workspace = true }
-thiserror = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
 tracing = { workspace = true }
 zerocopy = { workspace = true }
 

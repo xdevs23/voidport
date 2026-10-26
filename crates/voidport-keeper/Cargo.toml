@@ -12,7 +12,7 @@ voidport-vhost = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 rustix = { workspace = true }
-thiserror = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 vhost = { workspace = true, features = ["vhost-user-frontend"] }

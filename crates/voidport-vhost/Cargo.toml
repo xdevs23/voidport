@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 rustix = { workspace = true }
-thiserror = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
 vhost = { workspace = true }
 virtio-bindings = { workspace = true }
 virtio-queue = { workspace = true }

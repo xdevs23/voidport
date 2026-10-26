@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 rustix = { workspace = true }
-thiserror = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true }
 
 [lints]

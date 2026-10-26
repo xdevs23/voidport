@@ -102,7 +102,9 @@ sha2 = "0.10"
 signal-hook = "0.3"
 hex = "0.4"
 serde_json = "1.0"
-thiserror = "2.0"
+# Without default features, so that a crate without std can inherit it. Every
+# crate with std asks for `features = ["std"]`.
+thiserror = { version = "=2.0.20", default-features = false }
 tokio = { version = "1.53", features = ["full"] }
 # Its listener needs a runtime to bind, and binding happens before any runtime
 # exists. `vsock` binds the listener, and this crate then accepts its

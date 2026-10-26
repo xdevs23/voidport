@@ -10,7 +10,7 @@ license.workspace = true
 # does not offer.
 libc = { workspace = true }
 rustix = { workspace = true }
-thiserror = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 rustix = { workspace = true, features = ["pty"] }

@@ -25,7 +25,7 @@ procfs = { workspace = true }
 rustix = { workspace = true }
 sd-notify = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true }
 tokio-vsock = { workspace = true }
 tracing = { workspace = true }
