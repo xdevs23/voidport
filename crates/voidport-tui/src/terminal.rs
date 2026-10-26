@@ -96,12 +96,14 @@ fn enable() -> io::Result<()> {
     })
 }
 
+/// Every step runs, also after one failed, so the terminal is restored as far
+/// as it can be, and the first failure is returned.
 fn restore_terminal() -> io::Result<()> {
     let mut out = stdout();
-    drop(execute!(out, LeaveAlternateScreen, Show));
-    let result = disable_raw_mode();
-    drop(out.flush());
-    result
+    let left = execute!(out, LeaveAlternateScreen, Show);
+    let cooked = disable_raw_mode();
+    let flushed = out.flush();
+    left.and(cooked).and(flushed)
 }
 
 fn install_panic_hook() {
@@ -136,18 +138,20 @@ impl Input {
         }
     }
 
-    pub fn stop(&mut self) {
+    /// # Errors
+    ///
+    /// The panic of the input thread, whose message the panic hook printed.
+    pub fn stop(&mut self) -> std::thread::Result<()> {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            // A panic of the input thread is reported by the panic hook.
-            drop(thread.join());
-        }
+        self.thread.take().map_or(Ok(()), JoinHandle::join)
     }
 }
 
 impl Drop for Input {
     fn drop(&mut self) {
-        self.stop();
+        if self.stop().is_err() {
+            eprintln!("the input thread of the interface panicked");
+        }
     }
 }
 

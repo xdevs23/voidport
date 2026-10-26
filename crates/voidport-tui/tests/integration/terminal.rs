@@ -55,20 +55,22 @@ fn attach_child() {
 
 fn serving_failure_child() {
     let socket = std::env::var(SOCKET).expect("the parent names a control socket");
-    let (report, stopped) = std::sync::mpsc::channel();
-    drop(std::thread::spawn(move || {
-        await_observation();
-        report
-            .send(Err(INJECTED.to_owned()))
-            .expect("the report channel is still open");
-    }));
     let serving = Presentation::Serving(voidport_tui::Serving {
         notes: None,
         shutdown: Box::new(|| {}),
-        stopped,
     });
-    let error = voidport_tui::run(&Options::new(socket), serving, |_| {})
-        .expect_err("the presented server died");
+    let mut reporting = None;
+    let error = voidport_tui::run(&Options::new(socket), serving, |stopper| {
+        reporting = Some(std::thread::spawn(move || {
+            await_observation();
+            stopper.server_stopped(Err(INJECTED.to_owned()));
+        }));
+    })
+    .expect_err("the presented server died");
+    reporting
+        .expect("the interface hands out its stopper")
+        .join()
+        .expect("the report thread returns");
     eprintln!("{REFUSED}: {error}");
     std::process::exit(5);
 }
@@ -82,23 +84,24 @@ fn real_serving_failure_child() {
     let mut server = RunningServer::start(&daemon_config(&state_file)).expect("the server starts");
     let socket = server.socket().to_path_buf();
 
-    let (report, stopped) = std::sync::mpsc::channel();
-    drop(std::thread::spawn(move || {
-        await_observation();
-        server.stop();
-        report
-            .send(Ok(()))
-            .expect("the report channel is still open");
-    }));
-
     let serving = Presentation::Serving(voidport_tui::Serving {
         notes: None,
         // Never called: the daemon is gone before the interface asks for it.
         shutdown: Box::new(|| {}),
-        stopped,
     });
-    let error = voidport_tui::run(&Options::new(socket), serving, |_| {})
-        .expect_err("the presented server stopped under the interface");
+    let mut reporting = None;
+    let error = voidport_tui::run(&Options::new(socket), serving, |stopper| {
+        reporting = Some(std::thread::spawn(move || {
+            await_observation();
+            server.stop();
+            stopper.server_stopped(Ok(()));
+        }));
+    })
+    .expect_err("the presented server stopped under the interface");
+    reporting
+        .expect("the interface hands out its stopper")
+        .join()
+        .expect("the report thread returns");
     eprintln!("{REFUSED}: {error}");
     std::process::exit(7);
 }

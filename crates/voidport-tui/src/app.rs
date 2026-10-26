@@ -34,11 +34,11 @@ impl Options {
 }
 
 /// The server crate depends on this one, so supervision of the daemon is
-/// expressed as three plain capabilities.
+/// expressed as plain capabilities. The daemon reports its stop through
+/// [`Stopper::server_stopped`].
 pub struct Serving {
     pub notes: Option<LaunchNotes>,
     pub shutdown: Box<dyn FnOnce() + Send>,
-    pub stopped: Receiver<Result<(), String>>,
 }
 
 impl std::fmt::Debug for Serving {
@@ -60,8 +60,15 @@ pub struct Stopper(Sender<Event>);
 
 impl Stopper {
     pub fn stop(&self) {
-        // The interface has ended already when the receiver is gone.
-        drop(self.0.send(Event::Stop));
+        let _interface_ended = self.0.send(Event::Stop);
+    }
+
+    /// Reports that the presented server stopped, with the reason where it
+    /// failed.
+    pub fn server_stopped(&self, outcome: Result<(), String>) {
+        let _interface_ended = self.0.send(Event::ServerStopped {
+            reason: outcome.err(),
+        });
     }
 }
 
@@ -75,10 +82,13 @@ pub enum Error {
     Terminal(#[source] std::io::Error),
     #[error("the server stopped: {0}")]
     Server(String),
+    #[error("the {0} thread of the interface panicked")]
+    Panicked(&'static str),
 }
 
 /// `ready` is called with a [`Stopper`] once the event channel exists and
-/// before the terminal is taken over.
+/// before the terminal is taken over. A presented server reports its stop
+/// through it.
 ///
 /// # Errors
 ///
@@ -98,23 +108,7 @@ pub fn run(
     let (mode, notes, supervision) = match presentation {
         Presentation::Attach => (Mode::Attach, None, None),
         Presentation::Serving(serving) => {
-            let Serving {
-                notes,
-                shutdown,
-                stopped,
-            } = serving;
-            drop(std::thread::spawn({
-                let sender = sender.clone();
-                move || {
-                    let reason = match stopped.recv() {
-                        Ok(Ok(())) => None,
-                        Ok(Err(reason)) => Some(reason),
-                        Err(_) => Some("the server thread ended unexpectedly".to_owned()),
-                    };
-                    // The interface has ended already when the receiver is gone.
-                    drop(sender.send(Event::ServerStopped { reason }));
-                }
-            }));
+            let Serving { notes, shutdown } = serving;
             (Mode::Serving, notes, Some(shutdown))
         }
     };
@@ -142,24 +136,22 @@ pub fn run(
     // the server, and report.
     let restored = terminal.restore().map_err(Error::Terminal);
     drop(terminal);
-    input.stop();
+    let input_stopped = input.stop().map_err(|_| Error::Panicked("input"));
 
-    let server = match supervision {
-        None => Ok(()),
-        Some(shutdown) => {
-            let stopped = matches!(outcome, Ok(Stopped::ServerStopped(_)));
-            if !stopped {
-                shutdown();
-            }
-            worker.stop();
-            join_server(&events, outcome.as_ref().ok())
+    let supervised = supervision.map(|shutdown| {
+        if !matches!(outcome, Ok(Stopped::ServerStopped(_))) {
+            shutdown();
         }
+    });
+    let worker_stopped = worker.stop().map_err(|_| Error::Panicked("client worker"));
+    let server = match supervised {
+        None => Ok(()),
+        Some(()) => join_server(&events, outcome.as_ref().ok()),
     };
-    worker.stop();
 
     match outcome {
         Err(error) => Err(error),
-        Ok(_) => server.and(restored),
+        Ok(_) => server.and(restored).and(input_stopped).and(worker_stopped),
     }
 }
 
@@ -204,8 +196,7 @@ fn pump(
                     request,
                 }),
                 Effect::ReadLog { path } => {
-                    // The interface has ended already when the receiver is gone.
-                    drop(sender.send(Event::LogRead(tail.read(&path))));
+                    let _interface_ended = sender.send(Event::LogRead(tail.read(&path)));
                 }
                 Effect::Suspend => terminal.suspend(model).map_err(Error::Terminal)?,
                 Effect::Quit => model.finished = true,

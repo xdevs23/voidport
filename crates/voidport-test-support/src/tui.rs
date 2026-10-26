@@ -97,7 +97,12 @@ impl Harness {
         self.until(PATIENCE, predicate)
     }
 
+    /// # Panics
+    ///
+    /// Panics with the panic of the client worker thread.
     pub fn stop(&mut self) {
-        self.worker.stop();
+        if let Err(panic) = self.worker.stop() {
+            std::panic::resume_unwind(panic);
+        }
     }
 }

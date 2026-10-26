@@ -1,6 +1,5 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::channel;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context as _, Result};
@@ -145,7 +144,13 @@ pub async fn attach(
     terminated: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), voidport_tui::Error> {
     let options = Options::new(socket);
-    present(options, Presentation::Attach, terminated).await
+    present(
+        options,
+        Presentation::Attach,
+        terminated,
+        std::future::pending(),
+    )
+    .await
 }
 
 /// # Errors
@@ -161,14 +166,14 @@ pub async fn serve_and_present(
 
     // The daemon runs on the runtime, the interface on a blocking thread.
     let (shutdown, shutdown_signal) = tokio::sync::oneshot::channel::<()>();
-    let (report, stopped) = channel();
+    let (report, stopped) = tokio::sync::oneshot::channel();
     let serving = tokio::spawn(async move {
         let result = daemon
             .serve(async {
                 drop(shutdown_signal.await);
             })
             .await;
-        drop(report.send(result.map_err(|error| error.to_string())));
+        let _interface_ended = report.send(result.map_err(|error| error.to_string()));
     });
 
     let options = Options::new(socket);
@@ -179,9 +184,13 @@ pub async fn serve_and_present(
             shutdown: Box::new(move || {
                 let _delivered = shutdown.send(());
             }),
-            stopped,
         }),
         terminated,
+        async move {
+            stopped
+                .await
+                .unwrap_or_else(|_| Err("the server task ended unexpectedly".to_owned()))
+        },
     )
     .await;
     // The interface has seen the daemon stop or stopped waiting for it, and
@@ -192,16 +201,24 @@ pub async fn serve_and_present(
 
 /// In raw mode Ctrl-C is a key, not a signal, so a SIGTERM or a SIGINT from
 /// another terminal arrives here and is handed to the interface as a stop.
+/// The end of a presented server goes to the interface the same way.
 async fn present(
     options: Options,
     presentation: Presentation,
     terminated: impl Future<Output = ()> + Send + 'static,
+    server_stopped: impl Future<Output = Result<(), String>> + Send + 'static,
 ) -> Result<(), voidport_tui::Error> {
     let (ready, stopper) = tokio::sync::oneshot::channel::<voidport_tui::Stopper>();
     let forwarding = tokio::spawn(async move {
         if let Ok(stopper) = stopper.await {
-            terminated.await;
-            stopper.stop();
+            let stopper = &stopper;
+            tokio::join!(
+                async move {
+                    terminated.await;
+                    stopper.stop();
+                },
+                async move { stopper.server_stopped(server_stopped.await) },
+            );
         }
     });
     let presented = tokio::task::spawn_blocking(move || {

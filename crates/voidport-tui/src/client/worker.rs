@@ -83,29 +83,32 @@ impl Worker {
     /// A command issued while the socket is down waits for the reconnection.
     pub fn send(&self, command: Command) {
         if let Some(commands) = &self.commands {
-            // A worker that has ended takes no command.
-            drop(commands.send(command));
+            let _worker_ended = commands.send(command);
         }
     }
 
     /// A thread inside a connect is left behind instead of joined, because only
     /// the listener or a signal ends a connect, and it returns without a trace
     /// once the connect does.
-    pub fn stop(&mut self) {
+    ///
+    /// # Errors
+    ///
+    /// The panic of the worker thread, whose message the panic hook printed.
+    pub fn stop(&mut self) -> std::thread::Result<()> {
         self.commands = None;
         let joinable = self.stop.trigger();
-        if let Some(thread) = self.thread.take()
-            && joinable
-        {
-            // A panic of the worker thread is reported by the panic hook.
-            drop(thread.join());
+        match self.thread.take() {
+            Some(thread) if joinable => thread.join(),
+            Some(_) | None => Ok(()),
         }
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.stop();
+        if self.stop().is_err() {
+            eprintln!("the client worker thread of the interface panicked");
+        }
     }
 }
 
@@ -140,8 +143,7 @@ impl Stop {
         self.stopped.notify_all();
         match previous {
             Phase::Connected(closer) => {
-                // A connection the server already closed has no call to end.
-                drop(closer.close());
+                let _closed_by_the_server_already = closer.close();
                 true
             }
             Phase::Connecting => false,
