@@ -1,6 +1,7 @@
 //! Linking this crate moves a test binary into a mount namespace of its own.
 
 pub mod daemon;
+mod loopback;
 pub mod mapping;
 mod mount_table;
 pub mod namespace;
@@ -56,6 +57,7 @@ pub fn preflight() {
     }
 }
 
+pub use loopback::LoopbackListener;
 pub use own_namespace::this_test_binary;
 pub use voidport_test_support::cleanup_failed;
 pub use voidport_test_support::vsock::preflight as vsock_preflight;

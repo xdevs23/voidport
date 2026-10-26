@@ -1,9 +1,9 @@
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
 
 use rustix::io::Errno;
@@ -17,6 +17,8 @@ use voidport_proto::message::Follows;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::piece::{self, CLOSING_LEN, Closing, PIECE_LEN_LEN};
 use zerocopy::FromBytes as _;
+
+use crate::LoopbackListener;
 
 #[derive(Clone, Debug)]
 pub enum Cut {
@@ -57,6 +59,24 @@ pub enum Cut {
     ClosePieces {
         after: usize,
     },
+}
+
+impl Cut {
+    fn latch(&self) -> Option<&Latch> {
+        match self {
+            Self::HoldRequest(latch)
+            | Self::AfterRequestUntil(latch)
+            | Self::HoldReply(latch)
+            | Self::HoldPieces { latch, .. } => Some(latch),
+            Self::DropRequest
+            | Self::Request { .. }
+            | Self::AfterRequest
+            | Self::Fail(_)
+            | Self::DiscardReply
+            | Self::Reply { .. }
+            | Self::ClosePieces { .. } => None,
+        }
+    }
 }
 
 /// How many pieces of a reply the relay reads.
@@ -108,12 +128,9 @@ impl Latch {
         latch
     }
 
-    /// # Panics
-    ///
-    /// Panics where a thread panicked while it held a lock of the relay.
     pub fn release(&self) {
         let (open, changed) = &*self.0;
-        *open.lock().expect("unpoisoned") = true;
+        *open.lock().unwrap_or_else(PoisonError::into_inner) = true;
         changed.notify_all();
     }
 
@@ -133,10 +150,12 @@ struct Trap {
     sprung: mpsc::Sender<usize>,
 }
 
+/// Its drop releases every latch a trap was armed with, so that no connection
+/// thread waits on one when the listener joins it.
 #[derive(Debug)]
 pub struct Relay {
-    address: SocketAddr,
     state: Arc<State>,
+    listener: LoopbackListener,
 }
 
 #[derive(Debug)]
@@ -155,6 +174,7 @@ struct State {
     /// Connections are numbered from one in the order they were accepted.
     log: Mutex<Vec<(usize, u16)>>,
     ends: Mutex<Vec<(usize, Ends)>>,
+    latches: Mutex<Vec<Latch>>,
 }
 
 impl Relay {
@@ -163,8 +183,6 @@ impl Relay {
     /// Panics where no port can be bound.
     #[must_use]
     pub fn start(server: &Path) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
-        let address = listener.local_addr().expect("a bound address");
         let state = Arc::new(State {
             server: Mutex::new(server.to_path_buf()),
             accepting: AtomicBool::new(true),
@@ -175,33 +193,33 @@ impl Relay {
             read_bytes: AtomicUsize::new(0),
             log: Mutex::new(Vec::new()),
             ends: Mutex::new(Vec::new()),
+            latches: Mutex::new(Vec::new()),
         });
         let accepting = Arc::clone(&state);
-        drop(thread::spawn(move || {
-            while let Ok((client, _)) = listener.accept() {
-                if !accepting.accepting.load(Ordering::SeqCst) {
-                    let _peer_may_be_gone = client.shutdown(Shutdown::Both);
-                    let _previous_count = accepting.refused.fetch_add(1, Ordering::SeqCst);
-                    continue;
-                }
-                let number = accepting.connections.fetch_add(1, Ordering::SeqCst) + 1;
-                let state = Arc::clone(&accepting);
-                drop(thread::spawn(move || state.serve(number, client)));
+        let listener = LoopbackListener::start(move |client: TcpStream| {
+            if !accepting.accepting.load(Ordering::SeqCst) {
+                let _peer_may_be_gone = client.shutdown(Shutdown::Both);
+                let _previous_count = accepting.refused.fetch_add(1, Ordering::SeqCst);
+                return None;
             }
-        }));
-        Self { address, state }
+            let number = accepting.connections.fetch_add(1, Ordering::SeqCst) + 1;
+            let state = Arc::clone(&accepting);
+            Some(move || state.serve(number, client))
+        });
+        Self { state, listener }
     }
 
     #[must_use]
     pub fn url(&self, namespace: &str, subpath: &str) -> String {
-        crate::tcp_url(self.address, namespace, subpath)
+        crate::tcp_url(self.listener.address(), namespace, subpath)
     }
 
     #[must_use]
     pub fn endpoint(&self) -> Endpoint {
+        let address = self.listener.address();
         Endpoint::Tcp {
-            host: self.address.ip().to_string(),
-            port: self.address.port(),
+            host: address.ip().to_string(),
+            port: address.port(),
         }
     }
 
@@ -215,6 +233,13 @@ impl Relay {
     #[must_use]
     pub fn arm(&self, opcode: Opcode, cut: Cut) -> mpsc::Receiver<usize> {
         let (sprung, fired) = mpsc::channel();
+        if let Some(latch) = cut.latch() {
+            self.state
+                .latches
+                .lock()
+                .expect("unpoisoned")
+                .push(latch.clone());
+        }
         self.state.traps.lock().expect("unpoisoned").push(Trap {
             opcode: opcode.as_u16(),
             cut,
@@ -352,6 +377,17 @@ impl Relay {
     }
 }
 
+impl Drop for Relay {
+    fn drop(&mut self) {
+        let latches = self
+            .state
+            .latches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        latches.iter().for_each(Latch::release);
+    }
+}
+
 impl State {
     /// Whichever direction ends first ends the other.
     fn serve(self: Arc<Self>, number: usize, client: TcpStream) {
@@ -384,7 +420,9 @@ impl State {
             })
         };
         ends.end_after(&self.replies(number, server, &to_client));
-        let _panic_was_printed = upstream.join();
+        if let Err(panic) = upstream.join() {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     fn take(&self, opcode: u16, reply: bool) -> Option<(Cut, mpsc::Sender<usize>)> {

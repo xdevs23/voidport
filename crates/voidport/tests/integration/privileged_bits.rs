@@ -4,14 +4,16 @@
 use voidport_test_client as support;
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use support::{Fixture, Guest, NOBODY_ID, allow_other_options, as_unprivileged, errno};
+use support::{
+    Fixture, Guest, LoopbackListener, NOBODY_ID, allow_other_options, as_unprivileged, errno,
+};
 use voidport::mount::{MountOptions, Privileged};
 use voidport_proto::frame::{Frame, FrameKind, Parsed};
 use voidport_proto::ops::file::{WriteRequest, write_flags};
@@ -256,29 +258,25 @@ enum Sent {
 /// A claim about what the kernel sent cannot be checked against the bookkeeping
 /// of the client, because the client is what would be at fault.
 struct WireCensus {
-    address: SocketAddr,
+    listener: LoopbackListener,
     sent: Arc<Mutex<Vec<Sent>>>,
 }
 
 impl WireCensus {
     fn start(server: &Path) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
-        let address = listener.local_addr().expect("a bound address");
         let sent = Arc::new(Mutex::new(Vec::new()));
         let recording = Arc::clone(&sent);
         let server = server.to_path_buf();
-        drop(thread::spawn(move || {
-            while let Ok((client, _)) = listener.accept() {
-                let sent = Arc::clone(&recording);
-                let server = server.clone();
-                drop(thread::spawn(move || serve(&client, &server, &sent)));
-            }
-        }));
-        Self { address, sent }
+        let listener = LoopbackListener::start(move |client| {
+            let sent = Arc::clone(&recording);
+            let server = server.clone();
+            Some(move || serve(&client, &server, &sent))
+        });
+        Self { listener, sent }
     }
 
     fn url(&self, namespace: &str, subpath: &str) -> String {
-        support::tcp_url(self.address, namespace, subpath)
+        support::tcp_url(self.listener.address(), namespace, subpath)
     }
 
     fn reset(&self) {
@@ -339,7 +337,9 @@ fn serve(client: &TcpStream, server: &Path, sent: &Arc<Mutex<Vec<Sent>>>) {
     pump(from_server, to_client, |_| {});
     let _client_side_may_be_shut_already = client.shutdown(Shutdown::Both);
     let _server_side_may_be_shut_already = upstream.shutdown(Shutdown::Both);
-    let _panic_was_printed = requests.join();
+    if let Err(panic) = requests.join() {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 fn record(frame: &[u8], sent: &Arc<Mutex<Vec<Sent>>>) {

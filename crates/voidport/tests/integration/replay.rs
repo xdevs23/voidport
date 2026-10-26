@@ -7,7 +7,7 @@
 use voidport_test_client as support;
 
 use std::io;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,6 +16,7 @@ use std::thread;
 use std::time::Duration;
 
 use rustix::io::Errno;
+use support::LoopbackListener;
 use support::daemon::{Ground, reconnected_after, runtime, state_is};
 use voidport::client::{Caller, MountState, Origin};
 use voidport::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
@@ -31,8 +32,8 @@ use zerocopy::FromBytes as _;
 const STALL: Duration = Duration::MAX;
 
 struct Relay {
-    address: SocketAddr,
     state: Arc<RelayState>,
+    listener: LoopbackListener,
 }
 
 struct RelayState {
@@ -51,8 +52,6 @@ struct Trap {
 
 impl Relay {
     fn start(server: &std::path::Path) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
-        let address = listener.local_addr().expect("a bound address");
         let state = Arc::new(RelayState {
             server: server.to_path_buf(),
             forwarded: Mutex::new(Vec::new()),
@@ -60,22 +59,19 @@ impl Relay {
             connections: AtomicUsize::new(0),
         });
         let accepting = Arc::clone(&state);
-        drop(thread::spawn(move || {
-            let mut accepted = 0;
-            while let Ok((client, _)) = listener.accept() {
-                accepted += 1;
-                accepting.connections.store(accepted, Ordering::Relaxed);
-                let state = Arc::clone(&accepting);
-                drop(thread::spawn(move || state.serve(client)));
-            }
-        }));
-        Self { address, state }
+        let listener = LoopbackListener::start(move |client| {
+            let _previous_count = accepting.connections.fetch_add(1, Ordering::Relaxed);
+            let state = Arc::clone(&accepting);
+            Some(move || state.serve(client))
+        });
+        Self { state, listener }
     }
 
     fn endpoint(&self) -> Endpoint {
+        let address = self.listener.address();
         Endpoint::Tcp {
-            host: self.address.ip().to_string(),
-            port: self.address.port(),
+            host: address.ip().to_string(),
+            port: address.port(),
         }
     }
 
@@ -138,7 +134,9 @@ impl RelayState {
         pump(server_out, client_out, |frame| self.judge(frame));
         let _client_side_may_be_shut_already = client_end.shutdown(Shutdown::Both);
         let _server_side_may_be_shut_already = server_end.shutdown(Shutdown::Both);
-        let _panic_was_printed = upstream.join();
+        if let Err(panic) = upstream.join() {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     fn record(&self, frame: &[u8]) {
