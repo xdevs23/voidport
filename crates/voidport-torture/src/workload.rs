@@ -911,8 +911,7 @@ fn attribute_rule(
         );
     }
 
-    let _removed = rustix::fs::removexattr(target.as_str(), &attribute);
-    Ok(())
+    tolerating(rustix::fs::removexattr(target.as_str(), &attribute))
 }
 
 /// The port is picked by binding one and letting go, so two workers never ask

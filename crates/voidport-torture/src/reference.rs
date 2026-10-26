@@ -58,6 +58,10 @@ impl Reference {
     }
 
     pub(crate) fn remove(&self) {
-        drop(fs::remove_file(&self.file));
+        if let Err(error) = fs::remove_file(&self.file)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("{} is not removed: {error}", self.file.display());
+        }
     }
 }

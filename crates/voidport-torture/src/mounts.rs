@@ -68,7 +68,11 @@ impl TortureMount {
                     self.mount = None;
                     self.listed = None;
                     // An unmounted mountpoint is litter, not state.
-                    drop(std::fs::remove_dir(&self.mountpoint));
+                    if let Err(error) = std::fs::remove_dir(&self.mountpoint)
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        eprintln!("{} is not removed: {error}", self.mountpoint.display());
+                    }
                     return Ok(());
                 }
                 Err(TeardownError::Unmount(busy))

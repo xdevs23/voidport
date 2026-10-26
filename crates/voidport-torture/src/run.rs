@@ -270,19 +270,23 @@ impl Log {
         })
     }
 
-    /// Ignores a log that cannot be written: losing a log line must not end the
-    /// run.
+    /// Reports a line that cannot be written and goes on: losing a log line
+    /// must not end the run.
     fn write(&self, line: &LogLine<'_>) {
         let Some(file) = self.file.as_ref() else {
             return;
         };
-        let Ok(mut encoded) = serde_json::to_vec(line) else {
-            return;
-        };
-        encoded.push(b'\n');
         let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(file.write_all(&encoded));
-        drop(file.flush());
+        let written = serde_json::to_vec(line)
+            .map_err(std::io::Error::from)
+            .and_then(|mut encoded| {
+                encoded.push(b'\n');
+                file.write_all(&encoded)?;
+                file.flush()
+            });
+        if let Err(error) = written {
+            eprintln!("voidport-torture: a line of the log was not written: {error}");
+        }
     }
 }
 

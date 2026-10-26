@@ -325,8 +325,10 @@ impl Drop for Launcher {
         {
             eprintln!("the server {pid} is not killed: {error}");
         }
-        drop(self.shell.kill());
-        drop(self.shell.wait());
+        // The shell is killed on purpose, so how it ended tells nothing.
+        if let Err(error) = self.shell.kill().and_then(|()| self.shell.wait()) {
+            eprintln!("the shell that starts the servers is not ended: {error}");
+        }
     }
 }
 
