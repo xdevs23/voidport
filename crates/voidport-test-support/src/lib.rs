@@ -11,7 +11,7 @@ mod wait;
 
 pub use control::ControlClient;
 pub use leases::grants_leases;
-pub use loop_mount::{ImageFilesystem, LoopMount, run};
+pub use loop_mount::{ImageFilesystem, LoopMount, run, stdout_of};
 pub use readiness::{ReadinessSocket, Startup};
 pub use reported::{bound_vsock_port, vsock_port};
 pub use server::{

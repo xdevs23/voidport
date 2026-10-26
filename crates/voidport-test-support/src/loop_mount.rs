@@ -1,8 +1,9 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 
-use voidport_spawn::{Program, Stream};
+use voidport_spawn::{Program, SpawnError, Stream};
 
 use crate::{Scratch, cleanup_failed};
 
@@ -23,8 +24,8 @@ impl ImageFilesystem {
 
     fn format(self, image: &str) {
         match self {
-            Self::Ext4 => drop(run("mkfs.ext4", &["-q", "-F", image])),
-            Self::Btrfs => drop(run("mkfs.btrfs", &["-f", "--nodiscard", image])),
+            Self::Ext4 => run("mkfs.ext4", &["-q", "-F", image]),
+            Self::Btrfs => run("mkfs.btrfs", &["-f", "--nodiscard", image]),
         }
     }
 }
@@ -67,10 +68,10 @@ impl LoopMount {
         // Named, because mount would otherwise read the filesystem type from
         // the udev database. The udev entry can still show the image attached
         // before.
-        drop(run(
+        run(
             "mount",
             &["-t", filesystem.name(), "-o", "loop", &image, &mountpoint],
-        ));
+        );
         Ok(Self {
             directory: Some(directory),
             mountpoint: mountpoint.into(),
@@ -105,22 +106,35 @@ impl Drop for LoopMount {
     }
 }
 
+/// # Panics
+///
+/// Panics where the program cannot be started or exits unsuccessfully.
+pub fn run(program: &str, arguments: &[&str]) {
+    let output = Program::new(program)
+        .args(arguments)
+        .stderr(Stream::Piped)
+        .spawn()
+        .and_then(|child| child.wait_with_output().map_err(SpawnError::Wait))
+        .unwrap_or_else(|error| unavailable(program, &error));
+    check_success(program, arguments, &output);
+}
+
 /// Returns what the program wrote to its standard output.
 ///
 /// # Panics
 ///
 /// Panics where the program cannot be started or exits unsuccessfully.
 #[must_use]
-pub fn run(program: &str, arguments: &[&str]) -> String {
+pub fn stdout_of(program: &str, arguments: &[&str]) -> String {
     let output = Program::new(program)
         .args(arguments)
         .output()
-        .unwrap_or_else(|error| {
-            panic!(
-                "{program} could not be run ({error:?}); the development shell \
-                 (`./check`, or `nix develop`) provides the tools this test needs"
-            )
-        });
+        .unwrap_or_else(|error| unavailable(program, &error));
+    check_success(program, arguments, &output);
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn check_success(program: &str, arguments: &[&str], output: &Output) {
     assert!(
         output.status.success(),
         "{program} {arguments:?} failed ({}):\n{}{}",
@@ -128,5 +142,11 @@ pub fn run(program: &str, arguments: &[&str]) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn unavailable(program: &str, error: &SpawnError) -> ! {
+    panic!(
+        "{program} could not be run ({error:?}); the development shell \
+         (`./check`, or `nix develop`) provides the tools this test needs"
+    )
 }

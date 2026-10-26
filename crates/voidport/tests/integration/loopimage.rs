@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 use support::namespace::{NamespaceCopy, spawn_in_copy};
 use support::{Fixture, KilledOnDrop};
 use voidport_spawn::{Program, Stream};
-use voidport_test_support::{run, test_name};
+use voidport_test_support::{run, stdout_of, test_name};
 
 const IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -48,7 +48,7 @@ struct Loopback {
 
 impl Loopback {
     fn attach(image: &Path) -> Self {
-        let device = run(
+        let device = stdout_of(
             "losetup",
             &["--find", "--show", &image.display().to_string()],
         );
@@ -137,10 +137,10 @@ fn image_to_fill() -> Option<(String, PathBuf)> {
 }
 
 fn fill(device: &str, mountpoint: &Path) {
-    drop(run(
+    run(
         "mount",
         &["-t", "btrfs", device, &mountpoint.display().to_string()],
-    ));
+    );
     let path = |name: &str| mountpoint.join(name);
     fs::create_dir(path("nested")).expect("the image is writable");
     for index in 0..FILES {
@@ -160,7 +160,7 @@ fn fill(device: &str, mountpoint: &Path) {
         .read_to_end(&mut Vec::new())
         .map(drop)
         .expect("the test tells the filler to unmount");
-    drop(run("umount", &[&mountpoint.display().to_string()]));
+    run("umount", &[&mountpoint.display().to_string()]);
 }
 
 fn payload(index: u8) -> Vec<u8> {
@@ -201,10 +201,10 @@ fn a_btrfs_image_on_the_mount_formats_mounts_and_checks_clean() {
     // `--nodiscard`: a discard on the loop device becomes a hole punch on the
     // backing file, which voidport does not implement, and an image that is
     // never discarded is exactly as valid.
-    drop(run(
+    run(
         "mkfs.btrfs",
         &["-f", "--nodiscard", "-L", "voidport", loopback.device()],
-    ));
+    );
 
     let inside = support::TempDir::new("image-mnt");
     let filler = Filler::start(fixture.directory.path(), loopback.device(), inside.path());
@@ -219,7 +219,7 @@ fn a_btrfs_image_on_the_mount_formats_mounts_and_checks_clean() {
     // the image then.
     assert_identical(&image, &fixture.host("tree/disk.img"), || copy.release());
 
-    let report = run(
+    let report = stdout_of(
         "btrfs",
         &[
             "check",
