@@ -75,22 +75,18 @@ impl Fixture {
         fs::write(&self.client, script.replace(original, replacement)).unwrap();
     }
     pub fn command(&self, operation: &str) -> Program<'static> {
-        let mut command = Program::new(env!("CARGO_BIN_EXE_voidport-lkml"));
-        let _configured = command
+        Program::new(env!("CARGO_BIN_EXE_voidport-lkml"))
             .arg(operation)
             .arg("--output")
             .arg(&self.output)
             .env("VOIDPORT_LKML_LEI", &self.client)
             .env("VOIDPORT_LKML_LEI_VERSION", "fixture-1")
-            .env("UNRELATED_SECRET", "must-not-reach-client");
-        command
+            .env("UNRELATED_SECRET", "must-not-reach-client")
     }
     pub fn collect(&self, queries: &[&str], extra: &[&str]) -> Output {
-        let mut command = self.command("collect");
-        let command = command.args(["--delay-seconds", "1"]);
-        queries
-            .iter()
-            .fold(command, |command, query| command.args(["--query", query]))
+        self.command("collect")
+            .args(["--delay-seconds", "1"])
+            .args(queries.iter().flat_map(|query| ["--query", query]))
             .args(extra)
             .output()
             .unwrap()

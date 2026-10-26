@@ -141,9 +141,8 @@ fn started_in() -> &'static io::Result<PathBuf> {
 /// is started in, so it has the mounts of the test.
 #[must_use]
 pub fn this_test_binary() -> Program<'static> {
-    let mut program = Program::new(env::current_exe().expect("the test binary has a path"));
-    program.env(STARTED_IN_VARIABLE, started_in_namespace());
-    program
+    Program::new(env::current_exe().expect("the test binary has a path"))
+        .env(STARTED_IN_VARIABLE, started_in_namespace())
 }
 
 #[cfg(test)]

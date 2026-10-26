@@ -145,12 +145,11 @@ impl Session {
             ("XDG_STATE_HOME", "state"),
         ]
         .map(|(name, subdir)| (name, OsString::from(format!("{base}/{subdir}"))));
-        let mut program = Program::new(&self.tool.executable);
-        let program = program.args(arguments).current_dir(&base).env_clear();
-        let program = inherited
-            .chain(private)
-            .fold(program, |program, (name, value)| program.env(name, value));
-        let child = program
+        let child = Program::new(&self.tool.executable)
+            .args(arguments)
+            .current_dir(&base)
+            .env_clear()
+            .envs(inherited.chain(private))
             .env("XDG_RUNTIME_DIR", self.runtime.path())
             .env("TMPDIR", format!("{base}/temporary"))
             .stdout(Stream::Descriptor(stdout.as_fd()))

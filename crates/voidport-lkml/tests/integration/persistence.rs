@@ -23,23 +23,18 @@ use voidport_spawn::{Program, Stream};
 use voidport_test_host::test_name;
 
 fn rerun(test: &str) -> Program<'static> {
-    let mut program = Program::new(std::env::current_exe().unwrap());
-    let _configured = program
+    Program::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture", "--include-ignored"])
         .stdout(Stream::Inherit)
-        .stderr(Stream::Inherit);
-    program
+        .stderr(Stream::Inherit)
 }
 fn run_with_write_limit(test: &str, corpus: &Path, terminate: bool) {
-    let mut command = rerun(test);
-    let command = command.env("LKML_LIMITED_CORPUS", corpus);
-    let command = if terminate {
-        command.env("LKML_LIMIT_TERMINATES", "1")
-    } else {
-        command
-    };
     // Pipes are not files, so the limit leaves the output of the copy alone.
-    let output = command.output().unwrap();
+    let output = rerun(test)
+        .env("LKML_LIMITED_CORPUS", corpus)
+        .envs(terminate.then_some(("LKML_LIMIT_TERMINATES", "1")))
+        .output()
+        .unwrap();
     let ended = if terminate {
         output.status.signal() == Some(signal_hook::consts::SIGXFSZ)
     } else {

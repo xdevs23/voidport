@@ -93,24 +93,22 @@ impl Pty {
         .expect("the pty size is set");
         let slave = ioctl_tiocgptpeer(&master, flags).expect("the slave of the pty");
 
-        let mut program = Program::new(spawn.program);
-        let program = spawn.environment.iter().fold(
-            program
-                .args(&spawn.arguments)
-                .current_dir(spawn.directory)
-                .stdin(Stream::Descriptor(slave.as_fd()))
-                .stdout(Stream::Descriptor(slave.as_fd()))
-                .stderr(Stream::Descriptor(slave.as_fd()))
-                .in_new_session_on_terminal(),
-            |program, (key, value)| program.env(key, value),
-        );
-        let child = program.spawn().unwrap_or_else(|error| {
-            panic!(
-                "the child {} starts in {}: {error:?}",
-                spawn.program.display(),
-                spawn.directory.display()
-            )
-        });
+        let child = Program::new(spawn.program)
+            .args(&spawn.arguments)
+            .current_dir(spawn.directory)
+            .stdin(Stream::Descriptor(slave.as_fd()))
+            .stdout(Stream::Descriptor(slave.as_fd()))
+            .stderr(Stream::Descriptor(slave.as_fd()))
+            .in_new_session_on_terminal()
+            .envs(spawn.environment.iter().copied())
+            .spawn()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "the child {} starts in {}: {error:?}",
+                    spawn.program.display(),
+                    spawn.directory.display()
+                )
+            });
         // While a slave is open, the pty is alive after the child exits, and its
         // EOF is hidden.
         drop(slave);

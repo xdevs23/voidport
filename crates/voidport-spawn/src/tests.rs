@@ -94,7 +94,7 @@ fn a_program_run_through_a_wrapper_follows_the_arguments_of_the_wrapper() {
 
 /// Returns once the shell has started, so `/proc` shows the program that the
 /// child runs and no longer the process before its exec.
-fn waiting(program: &mut Program<'_>) -> Child {
+fn waiting(program: Program<'_>) -> Child {
     let mut child = program
         .args(["-c", "echo started; read -r line || true"])
         .stdin(Stream::Piped)
@@ -132,8 +132,10 @@ fn finish(mut child: Child) {
 fn the_environment_of_a_child_follows_the_calls() {
     let child = waiting(
         Program::new("sh")
-            .env("VOIDPORT_SPAWN_KEPT", "1")
-            .env("VOIDPORT_SPAWN_REMOVED", "2")
+            .envs([
+                ("VOIDPORT_SPAWN_KEPT", "1"),
+                ("VOIDPORT_SPAWN_REMOVED", "2"),
+            ])
             .env_remove("VOIDPORT_SPAWN_REMOVED"),
     );
     let inherited = std::env::vars_os().count();

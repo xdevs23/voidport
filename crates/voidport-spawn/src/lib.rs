@@ -88,12 +88,14 @@ impl<'fd> Program<'fd> {
         }
     }
 
-    pub fn arg(&mut self, argument: impl AsRef<OsStr>) -> &mut Self {
+    #[must_use]
+    pub fn arg(mut self, argument: impl AsRef<OsStr>) -> Self {
         self.arguments.push(argument.as_ref().to_owned());
         self
     }
 
-    pub fn args<A: AsRef<OsStr>>(&mut self, arguments: impl IntoIterator<Item = A>) -> &mut Self {
+    #[must_use]
+    pub fn args<A: AsRef<OsStr>>(mut self, arguments: impl IntoIterator<Item = A>) -> Self {
         self.arguments.extend(
             arguments
                 .into_iter()
@@ -104,45 +106,63 @@ impl<'fd> Program<'fd> {
 
     /// Starts `wrapper` with `arguments`, followed by the program and the
     /// arguments given so far.
+    #[must_use]
     pub fn run_through<A: AsRef<OsStr>>(
-        &mut self,
+        mut self,
         wrapper: impl AsRef<OsStr>,
         arguments: impl IntoIterator<Item = A>,
-    ) -> &mut Self {
+    ) -> Self {
         let program = std::mem::replace(&mut self.executable, wrapper.as_ref().to_owned());
         let program_arguments = std::mem::take(&mut self.arguments);
         self.args(arguments).arg(program).args(program_arguments)
     }
 
-    pub fn env(&mut self, name: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> &mut Self {
-        self.environment
-            .push((name.as_ref().to_owned(), Some(value.as_ref().to_owned())));
+    #[must_use]
+    pub fn env(self, name: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Self {
+        self.envs([(name, value)])
+    }
+
+    #[must_use]
+    pub fn envs<K: AsRef<OsStr>, V: AsRef<OsStr>>(
+        mut self,
+        variables: impl IntoIterator<Item = (K, V)>,
+    ) -> Self {
+        self.environment.extend(
+            variables
+                .into_iter()
+                .map(|(name, value)| (name.as_ref().to_owned(), Some(value.as_ref().to_owned()))),
+        );
         self
     }
 
-    pub fn env_remove(&mut self, name: impl AsRef<OsStr>) -> &mut Self {
+    #[must_use]
+    pub fn env_remove(mut self, name: impl AsRef<OsStr>) -> Self {
         self.environment.push((name.as_ref().to_owned(), None));
         self
     }
 
     /// Starts the child with only the variables set after this call.
-    pub fn env_clear(&mut self) -> &mut Self {
+    #[must_use]
+    pub fn env_clear(mut self) -> Self {
         self.clear_environment = true;
         self.environment.clear();
         self
     }
 
-    pub fn current_dir(&mut self, directory: impl AsRef<Path>) -> &mut Self {
+    #[must_use]
+    pub fn current_dir(mut self, directory: impl AsRef<Path>) -> Self {
         self.working_directory = Some(directory.as_ref().to_owned());
         self
     }
 
-    pub fn uid(&mut self, uid: u32) -> &mut Self {
+    #[must_use]
+    pub fn uid(mut self, uid: u32) -> Self {
         self.user = Some(uid);
         self
     }
 
-    pub fn in_new_process_group(&mut self) -> &mut Self {
+    #[must_use]
+    pub fn in_new_process_group(mut self) -> Self {
         self.grouping = Grouping::NewProcessGroup;
         self
     }
@@ -150,28 +170,33 @@ impl<'fd> Program<'fd> {
     /// Starts the child as the leader of a new session whose controlling
     /// terminal is the standard input of the child. The start fails with
     /// [`SpawnError::Program`] when the standard input is not a terminal.
-    pub fn in_new_session_on_terminal(&mut self) -> &mut Self {
+    #[must_use]
+    pub fn in_new_session_on_terminal(mut self) -> Self {
         self.grouping = Grouping::NewSessionOnTerminal;
         self
     }
 
-    pub fn stdin(&mut self, stream: Stream<'fd>) -> &mut Self {
+    #[must_use]
+    pub fn stdin(mut self, stream: Stream<'fd>) -> Self {
         self.streams[0] = stream;
         self
     }
 
-    pub fn stdout(&mut self, stream: Stream<'fd>) -> &mut Self {
+    #[must_use]
+    pub fn stdout(mut self, stream: Stream<'fd>) -> Self {
         self.streams[1] = stream;
         self
     }
 
-    pub fn stderr(&mut self, stream: Stream<'fd>) -> &mut Self {
+    #[must_use]
+    pub fn stderr(mut self, stream: Stream<'fd>) -> Self {
         self.streams[2] = stream;
         self
     }
 
     /// A later call with the same `number` replaces the descriptor.
-    pub fn descriptor(&mut self, number: RawFd, descriptor: BorrowedFd<'fd>) -> &mut Self {
+    #[must_use]
+    pub fn descriptor(mut self, number: RawFd, descriptor: BorrowedFd<'fd>) -> Self {
         let _replaced = self.descriptors.insert(number, descriptor);
         self
     }
@@ -225,7 +250,7 @@ impl<'fd> Program<'fd> {
     /// # Errors
     ///
     /// The errors of [`Program::spawn`], and [`SpawnError::Wait`].
-    pub fn output(&mut self) -> Result<Output, SpawnError> {
+    pub fn output(self) -> Result<Output, SpawnError> {
         self.stdout(Stream::Piped)
             .stderr(Stream::Piped)
             .spawn()?

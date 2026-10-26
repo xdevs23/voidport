@@ -485,9 +485,9 @@ pub fn fuse_client() -> Program<'static> {
         Some(voidport::kernel::Availability::Usable),
         "the voidport kernel module is loaded; these tests exercise the FUSE client"
     );
-    let mut program = Program::new(workspace_binary("voidport"));
-    let _builder = program.stdout(Stream::Inherit).stderr(Stream::Inherit);
-    program
+    Program::new(workspace_binary("voidport"))
+        .stdout(Stream::Inherit)
+        .stderr(Stream::Inherit)
 }
 
 #[must_use]
