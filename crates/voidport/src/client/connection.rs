@@ -1522,7 +1522,8 @@ pub(crate) mod tests {
     fn entry(node_id: u64, name: &[u8]) -> Vec<u8> {
         let mut out = EntryOut::new_zeroed();
         out.node_id = zerocopy::byteorder::little_endian::U64::new(node_id);
-        let header = DirEntryHeader::new(out, node_id, EntryType::Regular, name.len() as u32);
+        let name_len = u32::try_from(name.len()).expect("a short name");
+        let header = DirEntryHeader::new(out, node_id, EntryType::Regular, name_len);
         let mut buffer = [0u8; 512];
         let mut writer = DirEntryWriter::new(&mut buffer);
         writer.push(&header, name).expect("fits");
@@ -1795,7 +1796,8 @@ pub(crate) mod tests {
         use voidport_proto::ops::share::{SHARE_KIND_FILE, SHARE_MODE_RW, ShareEntryHeader};
         use zerocopy::IntoBytes as _;
 
-        let header = ShareEntryHeader::new(SHARE_MODE_RW, SHARE_KIND_FILE, path.len() as u32);
+        let path_len = u32::try_from(path.len()).expect("a short path");
+        let header = ShareEntryHeader::new(SHARE_MODE_RW, SHARE_KIND_FILE, path_len);
         let mut out = header.as_bytes().to_vec();
         out.extend_from_slice(path);
         out

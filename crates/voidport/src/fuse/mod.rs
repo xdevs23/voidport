@@ -1130,13 +1130,15 @@ async fn serial_write(
     loop {
         match next {
             Next::Send { from } => {
+                let rest = usize::try_from(from)
+                    .ok()
+                    .and_then(|from| data.get(from..))
+                    .ok_or(rustix::io::Errno::IO)?;
                 let from_here = Placement {
                     offset: at.offset + from,
                     ..at
                 };
-                let reply = client
-                    .write(origin, from_here, &data[from as usize..], strip)
-                    .await;
+                let reply = client.write(origin, from_here, rest, strip).await;
                 next = write::next(length, from, reply);
             }
             Next::Return(written) => return Ok(u32::try_from(written).unwrap_or(u32::MAX)),

@@ -361,7 +361,7 @@ pub(crate) fn join_reply(request_id: u64, connection_id: u64, token: &[u8]) -> V
             protocol_version: U32::new(voidport_proto::PROTOCOL_VERSION),
             flags: U32::ZERO,
             connection_id: U64::new(connection_id),
-            token_len: U32::new(token.len() as u32),
+            token_len: U32::new(u32::try_from(token.len()).expect("a short token")),
             reserved: U32::ZERO,
         },
     )
