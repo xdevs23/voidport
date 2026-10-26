@@ -57,21 +57,21 @@ pub struct Percentiles {
 }
 
 impl Percentiles {
-    pub fn of(samples: &[f64]) -> Option<Self> {
+    pub fn of(samples: &[f64]) -> Result<Option<Self>, InexactFloat> {
         if samples.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut sorted = samples.to_vec();
         sorted.sort_by(f64::total_cmp);
-        Some(Self {
-            mean: mean(&sorted),
+        Ok(Some(Self {
+            mean: mean(&sorted)?,
             p50: nearest_rank(&sorted, 50),
             p99: nearest_rank(&sorted, 99),
             max: sorted[sorted.len() - 1],
-        })
+        }))
     }
 
-    pub fn of_micros(samples: &[Duration]) -> Option<Self> {
+    pub fn of_micros(samples: &[Duration]) -> Result<Option<Self>, InexactFloat> {
         let micros: Vec<f64> = samples
             .iter()
             .map(|sample| sample.as_secs_f64() * 1e6)
@@ -90,23 +90,23 @@ pub struct Spread {
 }
 
 impl Spread {
-    pub fn of(samples: &[f64]) -> Option<Self> {
+    pub fn of(samples: &[f64]) -> Result<Option<Self>, InexactFloat> {
         if samples.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut sorted = samples.to_vec();
         sorted.sort_by(f64::total_cmp);
-        Some(Self {
-            mean: mean(&sorted),
+        Ok(Some(Self {
+            mean: mean(&sorted)?,
             p50: nearest_rank(&sorted, 50),
             min: sorted[0],
             max: sorted[sorted.len() - 1],
-        })
+        }))
     }
 }
 
-fn mean(samples: &[f64]) -> f64 {
-    samples.iter().sum::<f64>() / to_float(samples.len() as u64)
+fn mean(samples: &[f64]) -> Result<f64, InexactFloat> {
+    Ok(samples.iter().sum::<f64>() / to_float(samples.len() as u64)?)
 }
 
 fn nearest_rank(sorted: &[f64], percent: usize) -> f64 {
@@ -115,11 +115,30 @@ fn nearest_rank(sorted: &[f64], percent: usize) -> f64 {
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
-/// Exact up to 2^53, rounded to the nearest float above.
-pub fn to_float(value: u64) -> f64 {
+/// A count past 2^53, from where on not every integer has an `f64`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InexactFloat(pub u64);
+
+impl fmt::Display for InexactFloat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} has no exact float, since it is past 2^53", self.0)
+    }
+}
+
+impl std::error::Error for InexactFloat {}
+
+/// Each half converts exactly, and up to 2^53 their sum has no rounding.
+///
+/// # Errors
+///
+/// [`InexactFloat`] for a value past 2^53.
+pub fn to_float(value: u64) -> Result<f64, InexactFloat> {
+    if value > 1 << f64::MANTISSA_DIGITS {
+        return Err(InexactFloat(value));
+    }
     let high = f64::from((value >> 32) as u32);
     let low = f64::from((value & 0xFFFF_FFFF) as u32);
-    high * 4_294_967_296.0 + low
+    Ok(high * 4_294_967_296.0 + low)
 }
 
 #[derive(Debug, Serialize)]
@@ -136,17 +155,17 @@ pub struct RepReport {
 }
 
 impl RepReport {
-    fn of(rep: &Rep) -> Self {
+    fn of(rep: &Rep) -> Result<Self, InexactFloat> {
         let seconds = rep.duration.as_secs_f64();
-        Self {
+        Ok(Self {
             seconds,
             ops: rep.ops,
             bytes: rep.bytes,
-            ops_per_second: per_second(to_float(rep.ops), seconds),
-            mib_per_second: per_second(to_float(rep.bytes) / MIB, seconds),
-            latency_us: Percentiles::of_micros(&rep.latencies),
+            ops_per_second: per_second(to_float(rep.ops)?, seconds),
+            mib_per_second: per_second(to_float(rep.bytes)? / MIB, seconds),
+            latency_us: Percentiles::of_micros(&rep.latencies)?,
             extra: rep.extra.clone(),
-        }
+        })
     }
 }
 
@@ -278,17 +297,17 @@ pub fn drive(
             "repetition {index} reported a window longer than it ran"
         );
         latencies.extend_from_slice(&rep.latencies);
-        reps.push(RepReport::of(&rep));
+        reps.push(RepReport::of(&rep)?);
     }
 
     let seconds: Vec<f64> = reps.iter().map(|rep| rep.seconds).collect();
     let ops: Vec<f64> = reps.iter().map(|rep| rep.ops_per_second).collect();
     let mib: Vec<f64> = reps.iter().map(|rep| rep.mib_per_second).collect();
     let summary = Summary {
-        seconds: Percentiles::of(&seconds).expect("at least one repetition"),
-        ops_per_second: Spread::of(&ops).expect("at least one repetition"),
-        mib_per_second: Spread::of(&mib).expect("at least one repetition"),
-        latency_us: Percentiles::of_micros(&latencies),
+        seconds: Percentiles::of(&seconds)?.expect("at least one repetition"),
+        ops_per_second: Spread::of(&ops)?.expect("at least one repetition"),
+        mib_per_second: Spread::of(&mib)?.expect("at least one repetition"),
+        latency_us: Percentiles::of_micros(&latencies)?,
     };
 
     Ok(Run {
@@ -307,11 +326,11 @@ pub fn drive(
     })
 }
 
-pub fn latency_value(samples: &[Duration]) -> Value {
-    match Percentiles::of_micros(samples) {
+pub fn latency_value(samples: &[Duration]) -> Result<Value, InexactFloat> {
+    Ok(match Percentiles::of_micros(samples)? {
         Some(percentiles) => json!(percentiles),
         None => Value::Null,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -327,16 +346,17 @@ mod tests {
     }
 
     #[test]
-    fn a_count_becomes_the_float_of_the_same_value() {
-        assert!((to_float(0)).abs() < f64::EPSILON);
-        assert!((to_float(u64::from(u32::MAX) + 1) - 4_294_967_296.0).abs() < f64::EPSILON);
-        assert!((to_float((1 << 53) + 1) - 9_007_199_254_740_992.0).abs() < f64::EPSILON);
+    fn a_count_becomes_the_float_of_the_same_value_or_fails() {
+        assert_eq!(to_float(0), Ok(0.0));
+        assert_eq!(to_float(u64::from(u32::MAX) + 1), Ok(4_294_967_296.0));
+        assert_eq!(to_float(1 << 53), Ok(9_007_199_254_740_992.0));
+        assert_eq!(to_float((1 << 53) + 1), Err(InexactFloat((1 << 53) + 1)));
     }
 
     #[test]
     fn percentiles_refuse_to_invent_an_empty_distribution() {
-        assert!(Percentiles::of(&[]).is_none());
-        assert!(Spread::of(&[]).is_none());
+        assert_eq!(Percentiles::of(&[]).map(|none| none.is_none()), Ok(true));
+        assert_eq!(Spread::of(&[]).map(|none| none.is_none()), Ok(true));
     }
 
     #[test]

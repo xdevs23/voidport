@@ -87,7 +87,7 @@ pub fn one_writer_many_readers(
         let elapsed = stream.base.elapsed();
         let bytes = records as u64 * record_bytes as u64;
         let active_rate = if active > Duration::ZERO {
-            report::to_float(bytes) / MIB / active.as_secs_f64()
+            report::to_float(bytes)? / MIB / active.as_secs_f64()
         } else {
             0.0
         };
@@ -96,11 +96,11 @@ pub fn one_writer_many_readers(
             .with_extra(json!({
                 "readers": readers,
                 "visibility_timeouts": timeouts,
-                "writer_append_us": report::latency_value(&appends),
+                "writer_append_us": report::latency_value(&appends)?,
                 "writer_active_mib_per_second": active_rate,
                 "reader_bytes": reader_bytes,
                 "reader_mib_per_second":
-                    report::to_float(reader_bytes) / MIB / elapsed.as_secs_f64(),
+                    report::to_float(reader_bytes)? / MIB / elapsed.as_secs_f64(),
             })))
     })
 }

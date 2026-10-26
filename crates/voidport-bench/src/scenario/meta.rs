@@ -166,7 +166,7 @@ pub fn readdir_loop(common: &Common, entries: usize, listings: usize) -> Result<
         Ok(Rep::new(elapsed, listings as u64, 0)
             .with_latencies(latencies)
             .with_extra(json!({
-                "entries_per_second": report::to_float(listed) / elapsed.as_secs_f64(),
+                "entries_per_second": report::to_float(listed)? / elapsed.as_secs_f64(),
             })))
     })
 }
@@ -192,7 +192,7 @@ pub fn walk(common: &Common, depth: u32, fanout: usize, files_per_dir: usize) ->
             "the walk saw {seen} entries of the {entries} the tree holds"
         );
         Ok(Rep::new(elapsed, seen, 0).with_extra(json!({
-            "entries_per_second": report::to_float(seen) / elapsed.as_secs_f64(),
+            "entries_per_second": report::to_float(seen)? / elapsed.as_secs_f64(),
         })))
     })
 }
