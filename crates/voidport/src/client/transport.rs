@@ -6,12 +6,12 @@
 //! `write(2)` act on the socket, not on the descriptor, so two descriptors of
 //! one socket are two independent halves.
 
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UnixStream, tcp, unix};
 use tokio_vsock::{VsockAddr, VsockStream};
 
@@ -111,6 +111,53 @@ impl AsyncRead for ReadHalf {
         }
     }
 }
+
+pub trait ReadVectored: AsyncRead + Unpin + Send {
+    /// Fills the parts in order with the bytes one read returns, where the
+    /// transport reads into several buffers at once, and otherwise only the
+    /// first part with room.
+    fn read_vectored(
+        &mut self,
+        parts: &mut [IoSliceMut<'_>],
+    ) -> impl Future<Output = io::Result<usize>> + Send {
+        read_first(self, parts)
+    }
+}
+
+async fn read_first<R: AsyncRead + Unpin + Send + ?Sized>(
+    reader: &mut R,
+    parts: &mut [IoSliceMut<'_>],
+) -> io::Result<usize> {
+    match parts.iter_mut().find(|part| !part.is_empty()) {
+        Some(part) => reader.read(part).await,
+        None => Ok(0),
+    }
+}
+
+impl ReadVectored for ReadHalf {
+    async fn read_vectored(&mut self, parts: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        loop {
+            let read = match self {
+                Self::Tcp(reader) => {
+                    reader.readable().await?;
+                    reader.try_read_vectored(parts)
+                }
+                Self::Unix(reader) => {
+                    reader.readable().await?;
+                    reader.try_read_vectored(parts)
+                }
+                // `tokio-vsock` has no vectored read.
+                Self::Vsock(reader) => return read_first(reader, parts).await,
+            };
+            match read {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                read => return read,
+            }
+        }
+    }
+}
+
+impl ReadVectored for &[u8] {}
 
 impl AsyncWrite for WriteHalf {
     fn poll_write(

@@ -13,7 +13,7 @@
 //! ([`ahead`]).
 
 use std::fmt;
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 
@@ -37,7 +37,7 @@ use voidport_session::table::{
 use zerocopy::byteorder::little_endian::U64;
 
 use super::storage::grow_vacant;
-use super::transport::{ReadHalf, Stream as Transport, WriteHalf};
+use super::transport::{ReadHalf, ReadVectored, Stream as Transport, WriteHalf};
 use super::{Caller, ConnectError, Death, DirEntry, Entry, Target};
 
 pub(crate) mod ahead;
@@ -910,7 +910,7 @@ impl Connection {
     }
 }
 
-pub async fn read_replies<R: AsyncRead + Unpin>(
+pub async fn read_replies<R: ReadVectored>(
     connection: std::sync::Arc<Connection>,
     mut reader: R,
 ) -> Death {
@@ -945,7 +945,7 @@ fn share_entry_bound() -> u32 {
 
 /// `discarded` receives the bytes of a stream that ended before they were
 /// read.
-async fn read_one<R: AsyncRead + Unpin>(
+async fn read_one<R: ReadVectored>(
     connection: &Connection,
     reader: &mut R,
     entry: &mut [u8],
@@ -1068,31 +1068,72 @@ enum Received {
 
 /// A reply that may park stops where the room of `destination` ends, also
 /// inside a piece.
-async fn stream_into<R: AsyncRead + Unpin>(
+async fn stream_into<R: ReadVectored>(
     reader: &mut R,
     destination: &mut dyn Destination,
     overflow: Overflow,
 ) -> Result<Received, ReadError> {
+    let mut next = None;
     loop {
-        if overflow == Overflow::Park && destination.room() == 0 {
-            return Ok(Received::Parked { rest: 0 });
-        }
-        match read_length(reader).await? {
-            Piece::Closing(closing) => return Ok(Received::Closed(closing)),
-            Piece::Of(len) => {
-                let taken = match overflow {
-                    Overflow::Park => len.min(destination.room()),
-                    Overflow::Fault => len,
-                };
-                let slot = destination.slot(taken).map_err(Fault::Framing)?;
-                fill_whole(reader, slot).await?;
-                destination.took(taken as usize).map_err(Fault::Framing)?;
-                if taken < len {
-                    return Ok(Received::Parked { rest: len - taken });
-                }
+        let piece = match next.take() {
+            Some(piece) => piece,
+            None if overflow == Overflow::Park && destination.room() == 0 => {
+                return Ok(Received::Parked { rest: 0 });
             }
+            None => read_length(reader).await?,
+        };
+        let len = match piece {
+            Piece::Closing(closing) => return Ok(Received::Closed(closing)),
+            Piece::Of(len) => len,
+        };
+        let taken = match overflow {
+            Overflow::Park => len.min(destination.room()),
+            Overflow::Fault => len,
+        };
+        // A destination this piece fills parks the reply, and the server may
+        // not have sent the length of the next piece yet.
+        let fills = overflow == Overflow::Park && taken == destination.room();
+        let slot = destination.slot(taken).map_err(Fault::Framing)?;
+        if fills {
+            fill_whole(reader, slot).await?;
+            destination.took(taken as usize).map_err(Fault::Framing)?;
+        } else {
+            let mut length = [0u8; PIECE_LEN_LEN];
+            let read = read_piece(reader, slot, &mut length).await?;
+            destination.took(taken as usize).map_err(Fault::Framing)?;
+            fill_whole(reader, &mut length[read..]).await?;
+            next = Some(next_piece(reader, &length).await?);
+        }
+        if taken < len {
+            return Ok(Received::Parked { rest: len - taken });
         }
     }
+}
+
+/// Reads `piece` whole, and with it as much of the length of the next piece
+/// of the same reply as the last read returns. Returns how many bytes of that
+/// length it read.
+async fn read_piece<R: ReadVectored>(
+    reader: &mut R,
+    piece: &mut [u8],
+    length: &mut [u8; PIECE_LEN_LEN],
+) -> Result<usize, ReadError> {
+    let mut filled = 0;
+    while filled < piece.len() {
+        let mut parts = [
+            IoSliceMut::new(&mut piece[filled..]),
+            IoSliceMut::new(length),
+        ];
+        match reader
+            .read_vectored(&mut parts)
+            .await
+            .map_err(ReadError::Transport)?
+        {
+            0 => return Err(Fault::Truncated.into()),
+            read => filled += read,
+        }
+    }
+    Ok(filled - piece.len())
 }
 
 async fn read_entries<R: AsyncRead + Unpin>(
@@ -1123,7 +1164,14 @@ enum Piece {
 async fn read_length<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Piece, ReadError> {
     let mut len = [0u8; PIECE_LEN_LEN];
     fill_whole(reader, &mut len).await?;
-    match piece::read_length(&len) {
+    next_piece(reader, &len).await
+}
+
+async fn next_piece<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: &[u8; PIECE_LEN_LEN],
+) -> Result<Piece, ReadError> {
+    match piece::read_length(len) {
         0 => {
             let mut body = [0u8; CLOSING_LEN];
             fill_whole(reader, &mut body).await?;
@@ -1259,6 +1307,91 @@ pub(crate) mod tests {
     use zerocopy::FromZeros as _;
 
     use crate::client::ops::{Streamed, settle};
+
+    impl ReadVectored for tokio::io::DuplexStream {}
+
+    struct CountedReads<R> {
+        reader: R,
+        reads: usize,
+    }
+
+    impl<R: AsyncRead + Unpin + Send> AsyncRead for CountedReads<R> {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            context: &mut std::task::Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let counted = self.get_mut();
+            let read = std::pin::Pin::new(&mut counted.reader).poll_read(context, buffer);
+            if read.is_ready() {
+                counted.reads += 1;
+            }
+            read
+        }
+    }
+
+    impl<R: ReadVectored> ReadVectored for CountedReads<R> {
+        async fn read_vectored(&mut self, parts: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+            self.reads += 1;
+            self.reader.read_vectored(parts).await
+        }
+    }
+
+    /// The reads `read_one` makes for a whole reply of `pieces`.
+    async fn reads_of<D: Destination + 'static, M: voidport_proto::message::ResponseBody>(
+        opcode: Opcode,
+        destination: D,
+        response: &M,
+        pieces: &[Vec<u8>],
+    ) -> usize {
+        let (connection, reader, mut server) = pair();
+        let (id, call) = request(&connection, &mut server, opcode, destination).await;
+        let mut stream = head(id, response);
+        for bytes in pieces {
+            stream.extend(piece(bytes));
+        }
+        stream.extend(closing(0, true));
+        server.write_all(&stream).await.expect("sent");
+        let mut reader = CountedReads { reader, reads: 0 };
+        assert!(
+            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
+                .await
+                .expect("in frame")
+        );
+        let (_, answered) = call.await.expect("joined");
+        answered.expect("answered");
+        reader.reads
+    }
+
+    #[tokio::test]
+    async fn each_piece_of_a_listing_reply_takes_one_read() {
+        let entries: Vec<Vec<u8>> = (1..=9).map(|node_id| entry(node_id, b"name")).collect();
+        let mut reads = Vec::new();
+        for pieces in [&entries[..1], &entries[..]] {
+            let piece_buffer = Memory::host().buffer(Entries::piece_len(), 1).await;
+            let destination = Entries::new(piece_buffer);
+            reads.push(
+                reads_of(
+                    Opcode::Readdirplus,
+                    destination,
+                    &ReaddirplusResponse,
+                    pieces,
+                )
+                .await,
+            );
+        }
+        assert_eq!(reads[1] - reads[0], 8, "one read for each piece");
+    }
+
+    #[tokio::test]
+    async fn each_piece_of_a_read_reply_takes_one_read() {
+        let pieces: Vec<Vec<u8>> = (0..9u8).map(|at| vec![at; 16]).collect();
+        let mut reads = Vec::new();
+        for pieces in [&pieces[..1], &pieces[..]] {
+            reads.push(reads_of(Opcode::Read, data(1024).await, &ReadResponse, pieces).await);
+        }
+        assert_eq!(reads[1] - reads[0], 8, "one read for each piece");
+    }
 
     #[test]
     fn storage_growth_ignores_nonincreasing_lengths() {
