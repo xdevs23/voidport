@@ -1875,7 +1875,7 @@ mod tests {
             read_request(&mut reader).await.expect("readable"),
             Some(request(1, &getattr()))
         );
-        let position = reader.position() as usize;
+        let position = usize::try_from(reader.position()).expect("a position in memory");
         assert_eq!(
             &reader.get_ref()[position..],
             second.as_slice(),
@@ -2001,7 +2001,8 @@ mod tests {
             pub async fn mount(&self) -> (Client, tokio::task::JoinHandle<()>) {
                 let (mut client, serving) = self.connect();
                 let namespace = b"plain";
-                let body = HelloRequest::new(namespace.len() as u32, 0);
+                let body =
+                    HelloRequest::new(u32::try_from(namespace.len()).expect("a short name"), 0);
                 let reply = client.call_raw(0, &body, namespace).await;
                 assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "mounted");
                 client.token = match parsed(&reply.0)
@@ -2295,7 +2296,9 @@ mod tests {
                         .call_raw(
                             tree,
                             &LookupRequest {
-                                name_len: U32::new(name.len() as u32),
+                                name_len: U32::new(
+                                    u32::try_from(name.len()).expect("a short name"),
+                                ),
                             },
                             name.as_bytes(),
                         )
@@ -2335,7 +2338,7 @@ mod tests {
             WriteRequest {
                 handle: U64::new(handle),
                 offset: U64::ZERO,
-                data_len: U32::new(data_len as u32),
+                data_len: U32::new(u32::try_from(data_len).expect("a short write")),
                 flags: U32::ZERO,
                 write_flags: U32::ZERO,
                 reserved: U32::ZERO,
@@ -2346,7 +2349,7 @@ mod tests {
             ReadRequest {
                 handle: U64::new(handle),
                 offset: U64::ZERO,
-                size: U32::new(size as u32),
+                size: U32::new(u32::try_from(size).expect("a short read")),
                 flags: U32::ZERO,
             }
         }
@@ -2362,7 +2365,8 @@ mod tests {
 
             let plane = Plane::start("conn-read-writes");
             let file = plane.file("data.bin", b"");
-            let block = std::fs::metadata(&file).expect("a file").blksize() as usize;
+            let block = usize::try_from(std::fs::metadata(&file).expect("a file").blksize())
+                .expect("a block size");
             let contents: Vec<u8> = (0..=250u8).cycle().take(4 * block).collect();
             plane.file("data.bin", &contents);
             let size = contents.len();
@@ -2401,7 +2405,7 @@ mod tests {
             let plane = Plane::start("conn-end");
             let (first, first_serving) = plane.mount().await;
             let token = first.token.clone();
-            let join = HelloRequest::join(token.len() as u32);
+            let join = HelloRequest::join(u32::try_from(token.len()).expect("a short token"));
             let (mut joined, joined_serving) = plane.connect();
             let reply = joined.call_raw(0, &join, &token).await;
             assert_eq!(hello_status(&reply), 0, "joined");
@@ -2531,7 +2535,8 @@ mod tests {
         async fn a_connection_ending_mid_data_ends_without_the_rest() {
             let plane = Plane::start("conn-stop-data");
             let target = plane.file("target.bin", b"");
-            let block = std::fs::metadata(&target).expect("stat").blksize() as usize;
+            let block = usize::try_from(std::fs::metadata(&target).expect("stat").blksize())
+                .expect("a block size");
             let (mut client, serving) = plane.mount().await;
             let (node, handle) = client.open("target.bin", O_RDWR).await;
             let data = vec![b'd'; 2 * block];

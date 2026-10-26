@@ -330,7 +330,10 @@ mod tests {
         let transfer = io.transfer();
         assert!(!transfer.is_direct());
         let stat = rustix::fs::fstat(io.fd()).expect("stat");
-        assert_eq!(transfer.piece_len(), stat.st_blksize as usize);
+        assert_eq!(
+            transfer.piece_len(),
+            usize::try_from(stat.st_blksize).expect("a block size")
+        );
         assert_eq!(transfer.memory_alignment(), 1);
         assert_eq!(transfer.offset_alignment(), None);
 
@@ -364,8 +367,8 @@ mod tests {
 
         let memory = Memory::host();
         let mut written = memory.buffer(PAGE, transfer.memory_alignment()).await;
-        for (at, byte) in written.iter_mut().enumerate() {
-            *byte = at as u8;
+        for (byte, value) in written.iter_mut().zip((0..=u8::MAX).cycle()) {
+            *byte = value;
         }
         assert_eq!(
             io.write(&[IoSlice::new(&written)], 0, ReadWriteFlags::empty())

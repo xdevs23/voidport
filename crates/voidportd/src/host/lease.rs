@@ -73,8 +73,18 @@ impl Kind {
 /// has:
 /// <https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/linux/fcntl.h?h=v6.19>
 /// (checked 2026-10-25).
-const F_GETDELEG: libc::c_int = linux_raw_sys::general::F_LINUX_SPECIFIC_BASE as libc::c_int + 15;
-const F_SETDELEG: libc::c_int = linux_raw_sys::general::F_LINUX_SPECIFIC_BASE as libc::c_int + 16;
+const F_GETDELEG: libc::c_int = c_int_of(linux_raw_sys::general::F_LINUX_SPECIFIC_BASE + 15);
+const F_SETDELEG: libc::c_int = c_int_of(linux_raw_sys::general::F_LINUX_SPECIFIC_BASE + 16);
+
+const F_SETSIG: libc::c_int = c_int_of(linux_raw_sys::general::F_SETSIG);
+const F_SETOWN_EX: libc::c_int = c_int_of(linux_raw_sys::general::F_SETOWN_EX);
+const F_OWNER_TID: libc::c_int = c_int_of(linux_raw_sys::general::F_OWNER_TID);
+
+/// A constant that does not fit the `c_int` of `fcntl` stops the build.
+const fn c_int_of(raw: u32) -> libc::c_int {
+    assert!(raw <= libc::c_int::MAX.cast_unsigned());
+    raw.cast_signed()
+}
 
 /// `struct delegation`, whose flags and padding must be zero.
 #[repr(C)]
@@ -86,10 +96,18 @@ struct DelegationArg {
 
 /// The type of a delegation in [`DelegationArg`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u16)]
 enum Delegated {
-    Read = linux_raw_sys::general::F_RDLCK as u16,
-    None = linux_raw_sys::general::F_UNLCK as u16,
+    Read,
+    None,
+}
+
+impl Delegated {
+    fn raw(self) -> u32 {
+        match self {
+            Self::Read => linux_raw_sys::general::F_RDLCK,
+            Self::None => linux_raw_sys::general::F_UNLCK,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -146,8 +164,7 @@ fn placed(
     place: impl FnOnce() -> Result<(), Errno>,
     remove: fn(BorrowedFd<'_>),
 ) -> Result<(), LeaseError> {
-    let signal = linux_raw_sys::general::F_SETSIG as libc::c_int;
-    fcntl(file, signal, break_signal()).map_err(LeaseError::Unavailable)?;
+    fcntl(file, F_SETSIG, break_signal()).map_err(LeaseError::Unavailable)?;
     place().map_err(|errno| match errno {
         Errno::AGAIN => LeaseError::Blocked,
         errno => LeaseError::Unavailable(errno),
@@ -165,15 +182,14 @@ fn placed(
 
 fn signal_thread(file: BorrowedFd<'_>, thread: Pid) -> Result<(), Errno> {
     let signalled = linux_raw_sys::general::f_owner_ex {
-        type_: linux_raw_sys::general::F_OWNER_TID as libc::c_int,
+        type_: F_OWNER_TID,
         pid: thread.as_raw_nonzero().get(),
     };
-    let command = linux_raw_sys::general::F_SETOWN_EX as libc::c_int;
     // SAFETY: Unavoidable: rustix and libc have no `F_SETOWN_EX`. The kernel
     // copies the `f_owner_ex` behind the pointer during the call and stores no
     // pointer. `signalled` lives until the call returns, and `file` is a valid
     // descriptor for the duration of the borrow.
-    checked(unsafe { libc::fcntl(file.as_raw_fd(), command, &raw const signalled) })
+    checked(unsafe { libc::fcntl(file.as_raw_fd(), F_SETOWN_EX, &raw const signalled) })
 }
 
 /// While a break runs, the kernel returns the type the lease is being broken
@@ -226,7 +242,7 @@ fn delegation(
 ) -> Result<Delegated, Errno> {
     let mut argument = DelegationArg {
         flags: 0,
-        kind: kind as u16,
+        kind: u16::try_from(kind.raw()).map_err(|_| Errno::INVAL)?,
         padding: 0,
     };
     // SAFETY: Unavoidable: rustix and libc have no delegation command. The
@@ -235,7 +251,7 @@ fn delegation(
     // until the call returns, and `file` is a valid descriptor for the
     // duration of the borrow.
     checked(unsafe { libc::fcntl(file.as_raw_fd(), command, &raw mut argument) })?;
-    Ok(if argument.kind == Delegated::Read as u16 {
+    Ok(if u32::from(argument.kind) == Delegated::Read.raw() {
         Delegated::Read
     } else {
         Delegated::None

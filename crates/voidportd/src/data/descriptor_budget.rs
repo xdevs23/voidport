@@ -872,19 +872,14 @@ mod tests {
     #[test]
     fn the_budget_is_derived_from_the_limit_startup_reached() {
         let budget = |configured, soft| {
-            DescriptorBudget::sized(configured, DescriptorLimit::reached(soft)).budget()
+            let budget =
+                DescriptorBudget::sized(configured, DescriptorLimit::reached(soft)).budget();
+            u64::try_from(budget).expect("a budget")
         };
         assert_eq!(budget(Some(200), 1_048_576), 200, "taken as written");
-        assert_eq!(
-            budget(None, 65_536),
-            65_536 / 2 - DESCRIPTOR_RESERVE as usize
-        );
-        assert_eq!(budget(None, 1024), DERIVED_FLOOR as usize, "the floor");
-        assert_eq!(
-            budget(None, u64::MAX),
-            DERIVED_CEILING as usize,
-            "the ceiling"
-        );
+        assert_eq!(budget(None, 65_536), 65_536 / 2 - DESCRIPTOR_RESERVE);
+        assert_eq!(budget(None, 1024), DERIVED_FLOOR, "the floor");
+        assert_eq!(budget(None, u64::MAX), DERIVED_CEILING, "the ceiling");
     }
 
     /// A filesystem that records no birth time falls back to the triple.

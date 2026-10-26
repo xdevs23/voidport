@@ -554,7 +554,7 @@ fn conflict_reply(request: &FileLock, conflict: Option<Conflict>) -> FileLock {
         end: U64::new(conflict.range.end),
         owner: request.owner,
         // An OFD lock belongs to no process, and the kernel reports that with -1.
-        pid: U32::new(conflict.pid as u32),
+        pid: U32::new(conflict.pid.cast_unsigned()),
         lock_type: U32::new(match conflict.kind {
             LockKind::Read => lock_type::READ,
             LockKind::Write => lock_type::WRITE,
@@ -683,7 +683,7 @@ mod tests {
         );
         assert_eq!(held.lock_type.get(), lock_type::READ);
         assert_eq!((held.start.get(), held.end.get()), (0, 3));
-        assert_eq!(held.pid.get() as i32, -1);
+        assert_eq!(held.pid.get().cast_signed(), -1);
     }
 
     #[test]

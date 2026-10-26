@@ -25,12 +25,12 @@ pub enum LockKind {
 }
 
 impl LockKind {
-    fn as_raw(self) -> libc::c_short {
-        (match self {
+    fn as_raw(self) -> Result<libc::c_short, Errno> {
+        short(match self {
             Self::Read => libc::F_RDLCK,
             Self::Write => libc::F_WRLCK,
             Self::Unlock => libc::F_UNLCK,
-        }) as libc::c_short
+        })
     }
 
     fn from_raw(raw: libc::c_short) -> Option<Self> {
@@ -103,11 +103,13 @@ impl LockRange {
     }
 
     fn from_raw(start: libc::off_t, length: libc::off_t) -> Self {
-        let start = start.max(0) as u64;
-        if length <= 0 {
-            return Self::new(start, u64::MAX);
+        let start = u64::try_from(start).unwrap_or(0);
+        match u64::try_from(length) {
+            Ok(length) if length > 0 => {
+                Self::new(start, start.saturating_add(length).saturating_sub(1))
+            }
+            _ => Self::new(start, u64::MAX),
         }
-        Self::new(start, start.saturating_add(length as u64).saturating_sub(1))
     }
 }
 
@@ -167,11 +169,16 @@ pub fn test(
     }
 }
 
+/// The fields of `struct flock` are `short`, the constants of libc `int`.
+fn short(value: libc::c_int) -> Result<libc::c_short, Errno> {
+    libc::c_short::try_from(value).map_err(|_| Errno::INVAL)
+}
+
 fn flock(kind: LockKind, range: LockRange) -> Result<libc::flock, Errno> {
     let (start, length) = range.as_raw()?;
     Ok(libc::flock {
-        l_type: kind.as_raw(),
-        l_whence: libc::SEEK_SET as libc::c_short,
+        l_type: kind.as_raw()?,
+        l_whence: short(libc::SEEK_SET)?,
         l_start: start,
         l_len: length,
         l_pid: 0,

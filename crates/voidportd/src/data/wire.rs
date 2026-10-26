@@ -539,8 +539,8 @@ pub fn after_read(file: &Io, offset: u64, len: usize, read: usize) -> Result<The
     if read == len || !file.transfer().is_direct() {
         return Ok(Then::More);
     }
-    let stat = rustix::fs::fstat(file.fd())?;
-    Ok(if offset + read as u64 >= stat.st_size as u64 {
+    let size = u64::try_from(rustix::fs::fstat(file.fd())?.st_size).map_err(|_| Errno::IO)?;
+    Ok(if offset + read as u64 >= size {
         Then::Exhausted
     } else {
         Then::Stop
@@ -783,7 +783,7 @@ mod tests {
         let reads = Arc::new(Mutex::new(Vec::new()));
         (
             Recording {
-                data: (0..len).map(|at| (at % 251) as u8).collect(),
+                data: (0..=250u8).cycle().take(len).collect(),
                 at: 0,
                 reads: Arc::clone(&reads),
                 fails_at,

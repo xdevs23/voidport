@@ -383,7 +383,8 @@ mod tests {
         );
         let flags = OFlags::WRONLY | OFlags::APPEND;
         let io = Io::reopen(pinned.as_fd(), flags).expect("reopens");
-        let blksize = rustix::fs::fstat(io.fd()).expect("stat").st_blksize as usize;
+        let blksize = usize::try_from(rustix::fs::fstat(io.fd()).expect("stat").st_blksize)
+            .expect("a block size");
         let handle = FileHandle::new(Backing::Own(io), membership(&pinned), flags);
         assert!(handle.appends());
         assert_eq!(
