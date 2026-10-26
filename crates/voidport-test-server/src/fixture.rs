@@ -264,6 +264,10 @@ write = "allow"
 /// Whether the filesystem under `path` supports `user.*` extended attributes.
 ///
 /// tmpfs did not before Linux 6.6.
+///
+/// # Panics
+///
+/// Panics where the probe file it wrote cannot be removed again.
 #[must_use]
 pub fn supports_user_xattrs(path: &Path) -> bool {
     let probe = path.join(".xattr-probe");
@@ -272,6 +276,6 @@ pub fn supports_user_xattrs(path: &Path) -> bool {
     }
     let supported =
         rustix::fs::setxattr(&probe, "user.probe", b"1", rustix::fs::XattrFlags::empty()).is_ok();
-    drop(fs::remove_file(&probe));
+    fs::remove_file(&probe).expect("the probe written here is removable");
     supported
 }
