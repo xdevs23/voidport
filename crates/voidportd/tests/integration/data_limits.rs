@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 
+use crate::expect_done::ExpectDone as _;
 use rustix::fs::OFlags;
 use support::fixture::Fixture;
 use support::wire::{ROOT, WireClient, status, whole_file_lock};
@@ -52,13 +53,13 @@ fn tcp_and_unix_serve_sessions() {
     let mut over_tcp = WireClient::tcp(fixture.server.data_tcp()).expect("tcp accepts");
     over_tcp
         .hello("plain", "/tree")
-        .expect("the mount resolves");
+        .expect_done("the mount resolves");
     assert!(over_tcp.lookup(ROOT, "data.bin").is_ok());
 
     let mut over_unix = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
     over_unix
         .hello("plain", "/tree")
-        .expect("the mount resolves");
+        .expect_done("the mount resolves");
     assert!(over_unix.lookup(ROOT, "data.bin").is_ok());
 
     let path = fixture.server.data_unix().to_path_buf();
@@ -168,7 +169,11 @@ const RETIRED_HANDLE_DEFAULT: usize = 16_384;
 const PACKAGES: usize = 100;
 const FILES: usize = 1_000;
 
-fn build_synthetic_tree(root: &std::path::Path) -> usize {
+/// The entries of the tree built by `build_synthetic_tree`, counting each
+/// package directory.
+const SYNTHETIC_ENTRIES: usize = PACKAGES * (FILES + 1);
+
+fn build_synthetic_tree(root: &std::path::Path) {
     create_directory(root);
     for package in 0..PACKAGES {
         let directory = root.join(format!("package-{package:04}"));
@@ -177,17 +182,18 @@ fn build_synthetic_tree(root: &std::path::Path) -> usize {
             fs::write(directory.join(format!("source-{file:04}.txt")), b"x").expect("writable");
         }
     }
-    PACKAGES * (FILES + 1)
 }
 
 #[test]
 fn a_walk_past_the_retired_defaults_succeeds() {
     let fixture = Fixture::start("big-walk");
-    let entries = build_synthetic_tree(&fixture.tree("big"));
-    assert!(
-        entries > RETIRED_NODE_DEFAULT,
-        "{entries} entries is too few"
-    );
+    build_synthetic_tree(&fixture.tree("big"));
+    const {
+        assert!(
+            SYNTHETIC_ENTRIES > RETIRED_NODE_DEFAULT,
+            "the tree has too few entries"
+        );
+    }
 
     let mut control = fixture.server.connect();
     let mut client = fixture.server.mount("plain", "/tree");
@@ -209,7 +215,7 @@ fn a_walk_past_the_retired_defaults_succeeds() {
         walked += listed.len();
         files.extend(listed.into_iter().map(|entry| entry.entry.node_id));
     }
-    assert_eq!(walked, entries);
+    assert_eq!(walked, SYNTHETIC_ENTRIES);
 
     let held = sessions(&mut control)[0].nodes;
     assert!(
@@ -220,9 +226,9 @@ fn a_walk_past_the_retired_defaults_succeeds() {
     let wanted = RETIRED_HANDLE_DEFAULT + 1;
     assert!(files.len() > wanted, "{} files to open", files.len());
     for (index, node) in files.iter().take(wanted).enumerate() {
-        client
-            .open(*node, OFlags::RDONLY)
-            .unwrap_or_else(|status| panic!("open {index} failed with {status}"));
+        if let Err(status) = client.open(*node, OFlags::RDONLY) {
+            panic!("open {index} failed with {status}");
+        }
     }
     let session = &sessions(&mut control)[0];
     assert!(
@@ -262,13 +268,14 @@ fn a_burst_of_forgets_is_served_and_leaves_no_node_behind() {
     assert_eq!(held, held_before + FILES, "one node per entry");
 
     for entry in &entries {
-        client.send(
+        let (_, forget) = client.encoded(
             entry.entry.node_id,
             &voidport_proto::ops::node::ForgetRequest {
                 nlookup: U64::new(1),
             },
             &[],
         );
+        client.send_bytes(&forget);
     }
     // The server applies a forget before it reads the next request, so the answer
     // to the request behind the burst means every forget was applied.
@@ -392,7 +399,7 @@ fn the_control_plane_lists_live_sessions_with_their_counts() {
     assert_eq!(session.handles, 1);
 
     let mut other = fixture.server.mount("plain", "/tree");
-    other.lookup(ROOT, "sub").expect("resolves");
+    other.lookup(ROOT, "sub").expect_done("resolves");
     let listed = sessions(&mut control);
     assert_eq!(listed.len(), 2);
     assert_ne!(listed[0].id, listed[1].id);
@@ -438,10 +445,10 @@ fn a_rule_added_or_removed_reaches_a_mounted_session_at_its_next_lookup() {
         status::NOENT
     );
 
-    control.expect_ok(&Request::RuleAdd {
+    drop(control.expect_ok(&Request::RuleAdd {
         namespace: project.clone(),
         rule: Rule::new("/project/secret", ShareMode::Ro),
-    });
+    }));
     let secret = client.lookup(ROOT, "secret").expect("the rule is live");
     assert!(secret.is_directory());
     assert!(
@@ -453,11 +460,11 @@ fn a_rule_added_or_removed_reaches_a_mounted_session_at_its_next_lookup() {
         "and a fresh listing shows it too"
     );
 
-    control.expect_ok(&Request::RuleRemove {
+    drop(control.expect_ok(&Request::RuleRemove {
         namespace: project.clone(),
         path: "/project/secret".to_owned(),
         r#match: None,
-    });
+    }));
     assert_eq!(
         client.lookup(ROOT, "secret").expect_err("hidden again"),
         status::NOENT
@@ -482,10 +489,10 @@ fn a_downgrade_to_read_only_binds_at_the_next_lookup_and_spares_open_handles() {
     let handle = client.open(before.node_id, OFlags::RDWR).expect("opens");
     assert_eq!(client.write(handle, 0, b"A").expect("writes"), 1);
 
-    control.expect_ok(&Request::RuleAdd {
+    drop(control.expect_ok(&Request::RuleAdd {
         namespace: plain.clone(),
         rule: Rule::new("/tree/data.bin", ShareMode::Ro),
-    });
+    }));
 
     let after = client.lookup(ROOT, "data.bin").expect("still resolves");
     assert_ne!(after.node_id, before.node_id);
@@ -520,23 +527,27 @@ fn a_directory_graft_downgraded_to_read_only_binds_at_the_next_child_operation()
 
     let tree = client.lookup(ROOT, "tree").expect("resolves");
     assert!(tree.is_directory());
-    client.mkdir(tree.node_id, "before", 0o755).expect("rw");
+    client
+        .mkdir(tree.node_id, "before", 0o755)
+        .expect_done("rw");
 
-    control.expect_ok(&Request::RuleRemove {
+    drop(control.expect_ok(&Request::RuleRemove {
         namespace: plain.clone(),
         path: "/tree".to_owned(),
         r#match: None,
-    });
-    control.expect_ok(&Request::RuleAdd {
-        namespace: plain.clone(),
-        rule: Rule::new("/tree", ShareMode::Ro).with_target(
-            fixture
-                .join("tree")
-                .to_str()
-                .expect("a utf-8 fixture path")
-                .to_owned(),
-        ),
-    });
+    }));
+    drop(
+        control.expect_ok(&Request::RuleAdd {
+            namespace: plain.clone(),
+            rule: Rule::new("/tree", ShareMode::Ro).with_target(
+                fixture
+                    .join("tree")
+                    .to_str()
+                    .expect("a utf-8 fixture path")
+                    .to_owned(),
+            ),
+        }),
+    );
 
     // Children resolve under the current mode of the graft, so everything through
     // that node is read-only now.
@@ -580,11 +591,11 @@ fn removing_a_directory_graft_reaches_a_mounted_session_at_its_next_child_lookup
     let file = client.lookup(tree.node_id, "data.bin").expect("resolves");
     let handle = client.open(file.node_id, OFlags::RDWR).expect("opens");
 
-    control.expect_ok(&Request::RuleRemove {
+    drop(control.expect_ok(&Request::RuleRemove {
         namespace: plain.clone(),
         path: "/tree".to_owned(),
         r#match: None,
-    });
+    }));
 
     assert_eq!(
         client.lookup(ROOT, "tree").expect_err("the graft is gone"),
@@ -626,16 +637,18 @@ fn re_targeting_a_directory_graft_reaches_a_mounted_session_at_its_next_child_lo
     create_directory(&elsewhere);
     fs::write(elsewhere.join("moved.bin"), b"moved").expect("writable");
 
-    control.expect_ok(&Request::RuleRemove {
+    drop(control.expect_ok(&Request::RuleRemove {
         namespace: plain.clone(),
         path: "/tree".to_owned(),
         r#match: None,
-    });
-    control.expect_ok(&Request::RuleAdd {
-        namespace: plain.clone(),
-        rule: Rule::new("/tree", ShareMode::Rw)
-            .with_target(elsewhere.to_str().expect("a utf-8 fixture path").to_owned()),
-    });
+    }));
+    drop(
+        control.expect_ok(&Request::RuleAdd {
+            namespace: plain.clone(),
+            rule: Rule::new("/tree", ShareMode::Rw)
+                .with_target(elsewhere.to_str().expect("a utf-8 fixture path").to_owned()),
+        }),
+    );
 
     // The cached descriptor of the directory node names the old host directory,
     // but what it resolves is decided by where the namespace points now.
@@ -661,7 +674,7 @@ fn re_targeting_a_directory_graft_reaches_a_mounted_session_at_its_next_child_lo
 
     client
         .create(tree.node_id, "fresh", OFlags::RDWR, 0o644)
-        .expect("creates");
+        .expect_done("creates");
     assert!(elsewhere.join("fresh").exists());
     assert!(!fixture.tree("fresh").exists());
 }
@@ -674,9 +687,9 @@ fn a_deleted_namespace_keeps_serving_the_sessions_that_mounted_it() {
     let handle = client.open(file.node_id, OFlags::RDWR).expect("opens");
 
     let mut control = fixture.server.connect();
-    control.expect_ok(&Request::NamespaceDelete {
+    drop(control.expect_ok(&Request::NamespaceDelete {
         name: voidport_control::NamespaceName::new("plain").expect("valid"),
-    });
+    }));
 
     // The registry has nothing left under the name, so the session falls back to
     // the tombstone it captured at handshake time.

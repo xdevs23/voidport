@@ -17,6 +17,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::sync::mpsc;
 
+use crate::expect_done::ExpectDone as _;
 use rustix::fs::{OFlags, inotify};
 use support::fixture::Fixture;
 use support::grants_leases;
@@ -45,7 +46,9 @@ impl Written {
 fn mounted(fixture: &Fixture) -> WireClient {
     let mut guest =
         WireClient::unix(fixture.server.data_unix()).expect("the unix listener accepts");
-    guest.hello("plain", "/tree").expect("the session opens");
+    guest
+        .hello("plain", "/tree")
+        .expect_done("the session opens");
     guest.lease_files();
     guest
 }
@@ -88,10 +91,10 @@ fn replied(guest: &mut WireClient, request: u64) -> (Vec<u8>, Closing) {
 /// The namespace reads and writes the host files with `O_DIRECT` from the next
 /// open on.
 fn uncached_on_the_host(fixture: &Fixture) {
-    fixture.server.connect().expect_ok(&Request::DirectIoSet {
+    drop(fixture.server.connect().expect_ok(&Request::DirectIoSet {
         namespace: NamespaceName::new("plain").expect("a valid namespace name"),
         posture: HostDirectIo::Always,
-    });
+    }));
 }
 
 /// `None` where the filesystem of the fixture does not open files `O_DIRECT`.
@@ -163,7 +166,7 @@ fn a_cancel_closes_a_read_ahead_and_the_connection_goes_on() {
     let handle = leased_handle(&fixture, &mut guest, file.node);
     let watch = inotify::init(inotify::CreateFlags::CLOEXEC).expect("an inotify instance");
     inotify::add_watch(&watch, fixture.graft_root(), inotify::WatchFlags::CREATE)
-        .expect("the tree is watched");
+        .expect_done("the tree is watched");
 
     let read = guest.read_ahead(handle, 0, file.piece);
     guest.cancel(read);
@@ -201,7 +204,9 @@ fn a_host_writer_stops_a_read_ahead_and_waits_for_the_reply_to_the_recall() {
     let mut guest = mounted(&fixture);
     let mut reader =
         WireClient::unix(fixture.server.data_unix()).expect("the unix listener accepts");
-    reader.join(guest.token()).expect("the connection joins");
+    reader
+        .join(guest.token())
+        .expect_done("the connection joins");
     let file = written(&fixture, &mut guest);
     let handle = leased_handle(&fixture, &mut reader, file.node);
     let read = reader.read_ahead(handle, 0, file.piece);

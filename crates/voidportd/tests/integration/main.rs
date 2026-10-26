@@ -8,6 +8,7 @@ mod data;
 mod data_limits;
 mod descriptors;
 mod direct_io;
+mod expect_done;
 mod frontend;
 mod inline;
 mod keeper;

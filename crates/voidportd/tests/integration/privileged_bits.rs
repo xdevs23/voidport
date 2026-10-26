@@ -5,6 +5,7 @@ use voidport_test_server as support;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 
+use crate::expect_done::ExpectDone as _;
 use rustix::fs::OFlags;
 use support::Dial as _;
 use support::TempDir;
@@ -76,9 +77,10 @@ fn host_mode(fixture: &Fixture, name: &str) -> u32 {
 /// writer does not hold the file-mode privilege.
 fn marked_write(client: &mut WireClient, node: u64, name: &str) {
     let handle = client.open(node, OFlags::WRONLY).expect("the file opens");
-    client
+    let written = client
         .write_marked(node, handle, 0, b"x", write_flags::PRIVILEGED_STRIP)
         .unwrap_or_else(|error| panic!("the write of {name} failed: {error}"));
+    assert_eq!(written, 1, "the write of {name} is whole");
     client.release(handle).expect("the handle releases");
 }
 
@@ -156,11 +158,11 @@ fn every_name_of_a_hard_link_presents_and_strips_the_one_record() {
     let entry = client.lookup(ROOT, "data.bin").expect("resolves");
     client
         .link(ROOT, entry.node_id, "second.bin")
-        .expect("the link lands");
+        .expect_done("the link lands");
 
     client
         .setattr(entry.node_id, chmod(0o6755))
-        .expect("the chmod succeeds");
+        .expect_done("the chmod succeeds");
     assert_eq!(presented(&mut client, "data.bin"), 0o6755);
     assert_eq!(
         presented(&mut client, "second.bin"),
@@ -221,9 +223,12 @@ fn a_marked_write_strips_setuid_always_and_setgid_with_group_execute() {
     let handle = client
         .open(unknown.0.node_id, OFlags::WRONLY)
         .expect("the file opens");
-    client
-        .write_marked(unknown.0.node_id, handle, 0, b"x", 1 << 31)
-        .expect("an unknown write flag is not a framing error");
+    assert_eq!(
+        client
+            .write_marked(unknown.0.node_id, handle, 0, b"x", 1 << 31)
+            .expect("an unknown write flag is not a framing error"),
+        1
+    );
     client.release(handle).expect("the handle releases");
     client.release(unknown.1).expect("the handle releases");
     assert_eq!(presented(&mut client, "unknown.bin"), 0o4755);
@@ -234,7 +239,7 @@ fn a_marked_write_strips_setuid_always_and_setgid_with_group_execute() {
     let handle = client
         .open(kept.0.node_id, OFlags::WRONLY)
         .expect("the file opens");
-    client.write(handle, 0, b"x").expect("the write lands");
+    assert_eq!(client.write(handle, 0, b"x").expect("the write lands"), 1);
     client.release(handle).expect("the handle releases");
     client.release(kept.1).expect("the handle releases");
     assert_eq!(presented(&mut client, "kept.bin"), 0o4755);
@@ -248,17 +253,17 @@ fn a_plain_chmod_clears_the_record_and_nothing_resurrects_it() {
 
     client
         .setattr(entry.node_id, chmod(0o6755))
-        .expect("the chmod succeeds");
+        .expect_done("the chmod succeeds");
     assert_eq!(presented(&mut client, "data.bin"), 0o6755);
 
     client
         .setattr(entry.node_id, chmod(0o2755))
-        .expect("the chmod succeeds");
+        .expect_done("the chmod succeeds");
     assert_eq!(presented(&mut client, "data.bin"), 0o2755);
 
     client
         .setattr(entry.node_id, chmod(0o0644))
-        .expect("the chmod succeeds");
+        .expect_done("the chmod succeeds");
     assert_eq!(presented(&mut client, "data.bin"), 0o0644);
     assert_eq!(host_mode(&fixture, "data.bin"), 0o0644);
 }
@@ -271,12 +276,12 @@ fn a_disabled_namespace_masks_refuses_and_keeps_what_it_recorded() {
     let entry = client.lookup(ROOT, "data.bin").expect("resolves");
     client
         .setattr(entry.node_id, chmod(0o6755))
-        .expect("the chmod succeeds");
+        .expect_done("the chmod succeeds");
 
-    control.expect_ok(&Request::PrivilegedBitsSet {
+    drop(control.expect_ok(&Request::PrivilegedBitsSet {
         namespace: NamespaceName::new("plain").expect("a valid namespace name"),
         enabled: false,
-    });
+    }));
 
     assert_eq!(
         presented(&mut client, "data.bin"),
@@ -293,13 +298,13 @@ fn a_disabled_namespace_masks_refuses_and_keeps_what_it_recorded() {
     // so a chmod carrying none must not destroy what other mounts present.
     client
         .setattr(entry.node_id, chmod(0o0700))
-        .expect("a plain chmod still works");
+        .expect_done("a plain chmod still works");
     assert_eq!(presented(&mut client, "data.bin"), 0o0700);
 
-    control.expect_ok(&Request::PrivilegedBitsSet {
+    drop(control.expect_ok(&Request::PrivilegedBitsSet {
         namespace: NamespaceName::new("plain").expect("a valid namespace name"),
         enabled: true,
-    });
+    }));
     assert_eq!(
         presented(&mut client, "data.bin"),
         0o6700,
@@ -360,7 +365,7 @@ fn the_records_survive_a_restart_through_the_sidecar() {
     let entry = client.lookup(ROOT, "data.bin").expect("resolves");
     client
         .setattr(entry.node_id, chmod(0o4755))
-        .expect("the chmod succeeds");
+        .expect_done("the chmod succeeds");
 
     // Teardown flushes every store before the instance lock drops, which is
     // what makes the sidecar complete without waiting for the debounce.
@@ -395,7 +400,7 @@ fn a_rename_through_the_server_carries_the_records_across_a_restart() {
     let entry = client.lookup(ROOT, "data.bin").expect("resolves");
     client
         .setattr(entry.node_id, chmod(0o4755))
-        .expect("the chmod succeeds");
+        .expect_done("the chmod succeeds");
     client
         .rename(ROOT, "data.bin", ROOT, "renamed.bin")
         .expect("the rename lands");
@@ -404,7 +409,7 @@ fn a_rename_through_the_server_carries_the_records_across_a_restart() {
     let inner = client.lookup(sub.node_id, "inner").expect("resolves");
     client
         .setattr(inner.node_id, chmod(0o2755))
-        .expect("the chmod succeeds");
+        .expect_done("the chmod succeeds");
     client
         .rename(ROOT, "sub", ROOT, "moved")
         .expect("the rename lands");
@@ -481,7 +486,7 @@ fn records_made_under_a_renamed_directory_name_where_the_host_has_them() {
     client.release(handle).expect("the handle releases");
     client
         .setattr(plain.node_id, chmod(0o2750))
-        .expect("the chmod succeeds");
+        .expect_done("the chmod succeeds");
 
     let (directory, server) = restarted(fixture);
     let mut client = server.mount("plain", "/tree");
@@ -509,7 +514,7 @@ fn deleting_a_namespace_deletes_its_records() {
     let entry = client.lookup(ROOT, "data.bin").expect("resolves");
     client
         .setattr(entry.node_id, chmod(0o4755))
-        .expect("the chmod succeeds");
+        .expect_done("the chmod succeeds");
 
     let sidecars = || {
         fs::read_dir(fixture.directory.path())
@@ -527,13 +532,13 @@ fn deleting_a_namespace_deletes_its_records() {
     // must delete the sidecar whether or not the debounce has fired, so the
     // assertion is on what is left afterwards.
     let name = NamespaceName::new("plain").expect("a valid namespace name");
-    control.expect_ok(&Request::NamespaceDelete { name: name.clone() });
+    drop(control.expect_ok(&Request::NamespaceDelete { name: name.clone() }));
     assert_eq!(sidecars(), 0, "recorded truth dies with the namespace");
 
     assert_eq!(presented(&mut client, "data.bin"), 0o4755);
     client
         .setattr(entry.node_id, chmod(0o2755))
-        .expect("the chmod still reaches the host");
+        .expect_done("the chmod still reaches the host");
     assert_eq!(
         host_mode(&fixture, "data.bin"),
         0o0755,
@@ -566,7 +571,7 @@ fn a_marked_write_whose_clear_cannot_be_carried_out_writes_nothing() {
     let entry = client.lookup(ROOT, "data.bin").expect("resolves");
     client
         .setattr(entry.node_id, chmod(0o4755))
-        .expect("the chmod records setuid");
+        .expect_done("the chmod records setuid");
     let handle = client
         .open(entry.node_id, OFlags::RDWR)
         .expect("the file opens");
@@ -574,7 +579,7 @@ fn a_marked_write_whose_clear_cannot_be_carried_out_writes_nothing() {
     for index in 0..BUDGET * 4 {
         client
             .lookup(ROOT, &format!("other-{index}"))
-            .expect("resolves");
+            .expect_done("resolves");
     }
     fs::write(fixture.join("replacement"), b"replacement").expect("writable");
     fs::rename(fixture.join("replacement"), fixture.tree("data.bin")).expect("same filesystem");
@@ -615,7 +620,7 @@ fn a_marked_write_through_a_read_only_handle_is_refused_and_clears_nothing() {
     let entry = client.lookup(ROOT, "data.bin").expect("resolves");
     client
         .setattr(entry.node_id, chmod(0o4755))
-        .expect("the chmod records setuid");
+        .expect_done("the chmod records setuid");
 
     let handle = client
         .open(entry.node_id, OFlags::RDONLY)

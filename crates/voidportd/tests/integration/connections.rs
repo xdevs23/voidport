@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
+use crate::expect_done::ExpectDone as _;
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey as _;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
@@ -44,13 +45,15 @@ fn join(fixture: &Fixture, first: &WireClient) -> WireClient {
     let mut joined = fixture.server.dial();
     joined
         .join(first.token())
-        .unwrap_or_else(|status| panic!("the join was refused with {status}"));
+        .expect_done("the join was refused");
     joined
 }
 
 fn key_file(directory: &TempDir, name: &str) -> (std::path::PathBuf, SigningKey) {
     let mut seed = [0u8; 32];
-    rustix::rand::getrandom(&mut seed, rustix::rand::GetRandomFlags::empty()).expect("random");
+    let filled =
+        rustix::rand::getrandom(&mut seed, rustix::rand::GetRandomFlags::empty()).expect("random");
+    assert_eq!(filled, seed.len(), "the seed is filled");
     let key = SigningKey::from_bytes(&seed);
     let pem = key.to_pkcs8_pem(LineEnding::LF).expect("an encodable key");
     (directory.write(name, &pem), key)
@@ -238,14 +241,14 @@ fn a_join_to_a_server_with_no_session_is_judged_by_its_token() {
 fn the_session_ends_with_its_last_connection_and_not_before() {
     let fixture = Fixture::start("session-last");
     let mut first = fixture.server.mount("plain", "/tree");
-    first.lookup(ROOT, "data.bin").expect("a file");
+    first.lookup(ROOT, "data.bin").expect_done("a file");
     let mut second = join(&fixture, &first);
     let nodes = session(&fixture).nodes;
     drop(first);
     // A request answered after the other connection left is answered in the same
     // session.
     fixture.server.until(|| session(&fixture).connections == 1);
-    second.getattr(ROOT).expect("the session serves on");
+    second.getattr(ROOT).expect_done("the session serves on");
     assert_eq!(session(&fixture).nodes, nodes, "nothing was torn down");
     second.disconnect(&fixture.server);
     assert!(
@@ -295,7 +298,7 @@ fn a_token_of_another_server_sharing_the_key_is_refused_with_enoent() {
         two.server.dial().join(mounted.token()).err(),
         Some(status::NOENT)
     );
-    join(&one, &mounted);
+    drop(join(&one, &mounted));
 }
 
 #[test]
@@ -384,7 +387,7 @@ fn an_outcome_closes_the_connection_it_names_and_answers_the_kept_reply() {
 fn retiring_a_connection_closes_it_and_drops_its_records() {
     let fixture = Fixture::start("retire");
     let mut first = fixture.server.mount("plain", "/tree");
-    first.lookup(ROOT, "data.bin").expect("a file");
+    first.lookup(ROOT, "data.bin").expect_done("a file");
     let mut second = join(&fixture, &first);
     second.retire(first.connection_id()).expect("retired");
     assert!(
@@ -479,8 +482,8 @@ fn settlement_requests_naming_each_other_both_end() {
     asking.send_bytes(&outcome);
     retiring.send_bytes(&retire);
 
-    asking.receive();
-    retiring.receive();
+    drop(asking.receive());
+    drop(retiring.receive());
 }
 
 #[test]
@@ -697,11 +700,12 @@ fn a_lock_granted_as_its_connection_closes_is_cancelled_or_kept() {
         flags: U32::ZERO,
         reserved: U32::ZERO,
     };
-    holder.send(0, &unlock, &[]);
+    let (_, unlock_request) = holder.encoded(0, &unlock, &[]);
+    holder.send_bytes(&unlock_request);
     let answer = asking
         .outcome(first.connection_id(), waiting)
         .expect("an answer");
-    holder.receive().expect("the unlock is answered");
+    drop(holder.receive().expect("the unlock is answered"));
     let conflict = |client: &mut WireClient| {
         client
             .getlk(handle, whole(3, lock_type::WRITE))
@@ -938,14 +942,14 @@ fn a_listing_skips_a_hidden_entry_too_long_for_the_room_left() {
         .expect("a utf-8 fixture path")
         .to_owned();
     for path in [format!("/{LONG_NAME}"), "/s/inside".to_owned()] {
-        control.expect_ok(&Request::RuleAdd {
+        drop(control.expect_ok(&Request::RuleAdd {
             namespace: NamespaceName::new("plain").expect("a valid namespace name"),
             rule: Rule::new(path, ShareMode::Ro).with_target(external.clone()),
-        });
+        }));
     }
     let mut first = fixture.server.mount("plain", "/");
     let handle = first.open(ROOT, OFlags::RDONLY).expect("the root opens");
-    control.expect_ok(&Request::OwnershipSet {
+    drop(control.expect_ok(&Request::OwnershipSet {
         namespace: NamespaceName::new("plain").expect("a valid namespace name"),
         ownership: OwnershipSpec::Map {
             unmapped: UnmappedPolicy::Hide,
@@ -954,7 +958,7 @@ fn a_listing_skips_a_hidden_entry_too_long_for_the_room_left() {
             uid_map: Vec::new(),
             gid_map: Vec::new(),
         },
-    });
+    }));
     let base = session(&fixture).nodes;
 
     let (names, exhausted) = page_for_s(&mut first, ROOT, handle);
@@ -1015,8 +1019,8 @@ fn a_kept_reply_goes_when_the_next_request_arrives() {
     let mut first = fixture.server.mount("plain", "/tree");
     let (lookup, bytes) = first.encoded(ROOT, &lookup_request(), b"data.bin");
     first.send_bytes(&bytes);
-    first.receive().expect("answered");
-    first.getattr(ROOT).expect("the next request");
+    drop(first.receive().expect("answered"));
+    first.getattr(ROOT).expect_done("the next request");
     let mut asking = join(&fixture, &first);
     assert_eq!(
         asking.outcome(first.connection_id(), lookup),

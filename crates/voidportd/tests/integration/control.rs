@@ -34,7 +34,7 @@ target = "project"
 fn temp(label: &str) -> TempDir {
     let directory = TempDir::new(label);
     for target in ["project", "data", "elsewhere"] {
-        directory.directory(target);
+        drop(directory.directory(target));
     }
     directory
 }
@@ -105,9 +105,9 @@ fn every_operation_works_over_the_socket() {
     assert!(node_descriptor_budget >= 4096, "{node_descriptor_budget}");
     assert_eq!(log_file, None);
 
-    client.expect_ok(&Request::NamespaceCreate {
+    drop(client.expect_ok(&Request::NamespaceCreate {
         namespace: NamespaceSpec::new(name("scratch")),
-    });
+    }));
 
     let Reply::NamespaceList { namespaces } = client.expect_ok(&Request::NamespaceList {}) else {
         panic!("expected a namespace list");
@@ -118,23 +118,23 @@ fn every_operation_works_over_the_socket() {
         .collect();
     assert_eq!(listed, ["project", "scratch"]);
 
-    client.expect_ok(&Request::RuleAdd {
+    drop(client.expect_ok(&Request::RuleAdd {
         namespace: name("scratch"),
         rule: Rule::new("/data", ShareMode::Ro).with_target("data"),
-    });
-    client.expect_ok(&Request::RuleAdd {
+    }));
+    drop(client.expect_ok(&Request::RuleAdd {
         namespace: name("scratch"),
         rule: Rule::new("/data/*", ShareMode::Hidden),
-    });
+    }));
 
-    client.expect_ok(&Request::XattrAdd {
+    drop(client.expect_ok(&Request::XattrAdd {
         namespace: name("scratch"),
         rule: XattrRule::new("user.*").with_write(XattrVerdict::Deny),
-    });
-    client.expect_ok(&Request::XattrAdd {
+    }));
+    drop(client.expect_ok(&Request::XattrAdd {
         namespace: name("scratch"),
         rule: XattrRule::new("user.build.id").with_write(XattrVerdict::Allow),
-    });
+    }));
     let duplicate = client.expect_error(&Request::XattrAdd {
         namespace: name("scratch"),
         rule: XattrRule::new("user.*").with_read(XattrVerdict::Deny),
@@ -142,10 +142,10 @@ fn every_operation_works_over_the_socket() {
     assert_eq!(duplicate.code, ErrorCode::AlreadyExists);
     assert!(duplicate.message.contains("user.*"), "{duplicate}");
     let long = format!("user.long.{}id", "*".repeat(256));
-    client.expect_ok(&Request::XattrAdd {
+    drop(client.expect_ok(&Request::XattrAdd {
         namespace: name("scratch"),
         rule: XattrRule::new(&long).with_write(XattrVerdict::Allow),
-    });
+    }));
     assert!(
         server
             .service()
@@ -156,10 +156,10 @@ fn every_operation_works_over_the_socket() {
             .xattr()
             .writable(b"user.long.id")
     );
-    client.expect_ok(&Request::XattrRemove {
+    drop(client.expect_ok(&Request::XattrRemove {
         namespace: name("scratch"),
         r#match: long,
-    });
+    }));
     let silent = client.expect_error(&Request::XattrAdd {
         namespace: name("scratch"),
         rule: XattrRule::new("user.silent"),
@@ -167,7 +167,7 @@ fn every_operation_works_over_the_socket() {
     assert_eq!(silent.code, ErrorCode::InvalidConfiguration);
     assert!(silent.message.contains("user.silent"), "{silent}");
 
-    client.expect_ok(&Request::OwnershipSet {
+    drop(client.expect_ok(&Request::OwnershipSet {
         namespace: name("scratch"),
         ownership: OwnershipSpec::Map {
             unmapped: UnmappedPolicy::Hide,
@@ -176,20 +176,20 @@ fn every_operation_works_over_the_socket() {
             uid_map: vec![IdMapping::new(IdSentinel::Uid, 0)],
             gid_map: vec![IdMapping::new(IdSentinel::Gid, 0)],
         },
-    });
+    }));
 
-    client.expect_ok(&Request::PermissionSet {
+    drop(client.expect_ok(&Request::PermissionSet {
         namespace: name("scratch"),
         mode: PermissionMode::Passthrough,
-    });
-    client.expect_ok(&Request::DirectIoSet {
+    }));
+    drop(client.expect_ok(&Request::DirectIoSet {
         namespace: name("scratch"),
         posture: HostDirectIo::Always,
-    });
-    client.expect_ok(&Request::AuthSet {
+    }));
+    drop(client.expect_ok(&Request::AuthSet {
         namespace: name("scratch"),
         mode: AuthMode::None,
-    });
+    }));
 
     let Reply::Namespace { namespace } = client.expect_ok(&Request::NamespaceShow {
         name: name("scratch"),
@@ -217,11 +217,11 @@ fn every_operation_works_over_the_socket() {
         }
     );
 
-    client.expect_ok(&Request::RuleRemove {
+    drop(client.expect_ok(&Request::RuleRemove {
         namespace: name("scratch"),
         path: "/data/*".to_owned(),
         r#match: None,
-    });
+    }));
     let Reply::Namespace { namespace } = client.expect_ok(&Request::NamespaceShow {
         name: name("scratch"),
     }) else {
@@ -229,10 +229,10 @@ fn every_operation_works_over_the_socket() {
     };
     assert_eq!(namespace.rules.len(), 1);
 
-    client.expect_ok(&Request::XattrRemove {
+    drop(client.expect_ok(&Request::XattrRemove {
         namespace: name("scratch"),
         r#match: "user.build.id".to_owned(),
-    });
+    }));
     let gone = client.expect_error(&Request::XattrRemove {
         namespace: name("scratch"),
         r#match: "user.build.id".to_owned(),
@@ -248,9 +248,9 @@ fn every_operation_works_over_the_socket() {
         vec![XattrRule::new("user.*").with_write(XattrVerdict::Deny)]
     );
 
-    client.expect_ok(&Request::NamespaceDelete {
+    drop(client.expect_ok(&Request::NamespaceDelete {
         name: name("scratch"),
-    });
+    }));
     let error = client.expect_error(&Request::NamespaceShow {
         name: name("scratch"),
     });
@@ -514,7 +514,7 @@ fn an_oversized_line_is_answered_and_then_the_connection_closes() {
     assert_eq!(client.read_line(), None, "the connection must close");
 
     let mut next = server.connect();
-    next.expect_ok(&Request::NamespaceList {});
+    drop(next.expect_ok(&Request::NamespaceList {}));
 }
 
 #[test]
@@ -546,10 +546,10 @@ fn a_rejected_mutation_changes_neither_memory_nor_file() {
     let mut client = server.connect();
     let before = fs::read_to_string(directory.join("state.toml")).expect("readable");
 
-    client.expect_ok(&Request::RuleAdd {
+    drop(client.expect_ok(&Request::RuleAdd {
         namespace: name("project"),
         rule: Rule::new("/project/secret", ShareMode::Hidden),
-    });
+    }));
     let after_valid = fs::read_to_string(directory.join("state.toml")).expect("readable");
 
     let error = client.expect_error(&Request::RuleAdd {
@@ -580,18 +580,18 @@ fn pattern_rules_add_persist_and_remove_by_path_and_match() {
     let server = server(&directory, STATE);
     let mut client = server.connect();
 
-    client.expect_ok(&Request::RuleAdd {
+    drop(client.expect_ok(&Request::RuleAdd {
         namespace: name("project"),
         rule: Rule::new("/project/*", ShareMode::Hidden),
-    });
-    client.expect_ok(&Request::RuleAdd {
+    }));
+    drop(client.expect_ok(&Request::RuleAdd {
         namespace: name("project"),
         rule: Rule::new("/project", ShareMode::Rw).with_match("project-*"),
-    });
-    client.expect_ok(&Request::RuleAdd {
+    }));
+    drop(client.expect_ok(&Request::RuleAdd {
         namespace: name("project"),
         rule: Rule::new("/project", ShareMode::Ro).with_match("docs-*"),
-    });
+    }));
 
     let document = load_document(&directory.join("state.toml")).expect("the file parses");
     let namespace = document.namespace(&name("project")).expect("the namespace");
@@ -633,10 +633,10 @@ fn pattern_rules_add_persist_and_remove_by_path_and_match() {
             Rule::new("/project/vanished", ShareMode::Ro).with_match("x-*"),
         ),
     ];
-    client.expect_ok(&Request::RuleAdd {
+    drop(client.expect_ok(&Request::RuleAdd {
         namespace: name("project"),
         rule: Rule::new("/project/vanished", ShareMode::Hidden),
-    });
+    }));
     for (why, rule) in refusals {
         let error = client.expect_error(&Request::RuleAdd {
             namespace: name("project"),
@@ -676,11 +676,11 @@ fn pattern_rules_add_persist_and_remove_by_path_and_match() {
             .code,
         ErrorCode::NotFound
     );
-    client.expect_ok(&Request::RuleRemove {
+    drop(client.expect_ok(&Request::RuleRemove {
         namespace: name("project"),
         path: "/project".to_owned(),
         r#match: Some("project-*".to_owned()),
-    });
+    }));
     let Reply::Namespace { namespace } = client.expect_ok(&Request::NamespaceShow {
         name: name("project"),
     }) else {
@@ -766,9 +766,9 @@ fn a_deleted_namespace_leaves_an_existing_holder_with_its_snapshot() {
         .registry
         .get(&name("project"))
         .expect("published");
-    client.expect_ok(&Request::NamespaceDelete {
+    drop(client.expect_ok(&Request::NamespaceDelete {
         name: name("project"),
-    });
+    }));
 
     assert!(
         !server
@@ -812,7 +812,7 @@ fn an_idle_connection_does_not_hold_shutdown_open() {
     // sends nothing must not stall it.
     let mut idle = server.connect();
     let mut busy = server.connect();
-    busy.expect_ok(&Request::NamespaceList {});
+    drop(busy.expect_ok(&Request::NamespaceList {}));
 
     server.stop();
     assert!(
@@ -861,7 +861,7 @@ fn a_bound_path_stays_owned_when_the_socket_file_is_removed() {
     assert!(matches!(error, BindError::InUse { .. }), "{error}");
 
     drop(socket);
-    ControlSocket::bind(&path).expect("a released path is free again");
+    drop(ControlSocket::bind(&path).expect("a released path is free again"));
 }
 
 #[test]
@@ -885,7 +885,7 @@ fn a_live_socket_is_refused() {
     let error = ControlSocket::bind(server.socket()).expect_err("a live socket is not ours");
     assert!(matches!(error, BindError::InUse { .. }), "{error}");
     let mut client = server.connect();
-    client.expect_ok(&Request::NamespaceList {});
+    drop(client.expect_ok(&Request::NamespaceList {}));
 }
 
 #[test]
@@ -937,7 +937,7 @@ fn the_command_lines_control_socket_wins_over_the_state_file() {
     let server = RunningServer::start(&config).expect("the server starts");
     assert_eq!(server.socket(), flag);
     assert!(!configured.exists());
-    server.connect().expect_ok(&Request::NamespaceList {});
+    drop(server.connect().expect_ok(&Request::NamespaceList {}));
 }
 
 #[test]
@@ -953,5 +953,5 @@ fn the_state_files_control_socket_is_used_when_the_command_line_is_silent() {
     let server = RunningServer::start(&config).expect("the server starts");
     assert_eq!(server.socket(), configured);
     let mut client = server.connect();
-    client.expect_ok(&Request::NamespaceList {});
+    drop(client.expect_ok(&Request::NamespaceList {}));
 }

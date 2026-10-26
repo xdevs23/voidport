@@ -21,7 +21,7 @@ const BUDGET_SETTING: &str = "node_descriptor_budget = 4096\n";
 fn populate(directory: &Path, count: usize) {
     create_directory(directory);
     for index in 0..count {
-        File::create(directory.join(format!("entry-{index:06}"))).expect("writable");
+        drop(File::create(directory.join(format!("entry-{index:06}"))).expect("writable"));
     }
 }
 

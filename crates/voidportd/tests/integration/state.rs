@@ -39,7 +39,7 @@ target = "project"
 
 fn temp(label: &str) -> TempDir {
     let directory = TempDir::new(label);
-    directory.directory("project");
+    drop(directory.directory("project"));
     directory
 }
 
@@ -118,9 +118,9 @@ fn the_commented_example_state_file_loads() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/state.toml");
     let example = fs::read_to_string(&source).expect("the example state file is readable");
     let directory = TempDir::new("example");
-    directory.directory("project");
-    directory.directory("vendor-snapshot");
-    directory.write("logs/app.log", "");
+    drop(directory.directory("project"));
+    drop(directory.directory("vendor-snapshot"));
+    drop(directory.write("logs/app.log", ""));
     let path = directory.write("state.toml", &example);
 
     let loaded = load(&path, &environment(directory.path())).expect("the example state file loads");
@@ -471,7 +471,7 @@ fn a_second_instance_is_refused_while_the_first_holds_the_lock() {
     ));
 
     drop(first);
-    InstanceLock::acquire(&path).expect("the lock is released with the instance");
+    drop(InstanceLock::acquire(&path).expect("the lock is released with the instance"));
 }
 
 #[test]

@@ -5,6 +5,7 @@ use voidport_test_server as support;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 
+use crate::expect_done::ExpectDone as _;
 use rustix::fs::OFlags;
 use support::fixture::{Fixture, supports_user_xattrs};
 use support::wire::{ROOT, status};
@@ -168,16 +169,18 @@ fn a_synthesized_directory_carries_the_server_start_time() {
     let again = client.getattr(ROOT).expect("the root stats again");
     assert_eq!(again, attr);
 
-    control.expect_ok(&Request::RuleAdd {
-        namespace: NamespaceName::new("deep").expect("a valid namespace name"),
-        rule: Rule::new("/deep/elsewhere", ShareMode::Ro).with_target(
-            fixture
-                .graft_root()
-                .to_str()
-                .expect("a utf-8 fixture path")
-                .to_owned(),
-        ),
-    });
+    drop(
+        control.expect_ok(&Request::RuleAdd {
+            namespace: NamespaceName::new("deep").expect("a valid namespace name"),
+            rule: Rule::new("/deep/elsewhere", ShareMode::Ro).with_target(
+                fixture
+                    .graft_root()
+                    .to_str()
+                    .expect("a utf-8 fixture path")
+                    .to_owned(),
+            ),
+        }),
+    );
     assert!(client.lookup(ROOT, "elsewhere").is_ok(), "the rule is live");
     let mutated = client.getattr(ROOT).expect("the root stats once more");
     assert_eq!(mutated, attr);
@@ -445,7 +448,7 @@ fn a_read_only_node_cannot_be_given_a_writable_name_by_a_hard_link() {
         .expect("resolves");
     client
         .link(writable.node_id, admitted.node_id, "allowed")
-        .expect("a read-write node links");
+        .expect_done("a read-write node links");
     assert!(fixture.tree("allowed").exists());
 }
 
@@ -453,7 +456,7 @@ fn a_read_only_node_cannot_be_given_a_writable_name_by_a_hard_link() {
 fn a_create_lands_with_reverse_mapped_ownership_and_presents_forward() {
     let fixture = Fixture::start("ownership");
     let mut client = fixture.server.mount("project", "/project");
-    client.as_user(0, 0);
+    let client = client.as_user(0, 0);
 
     let (entry, handle) = client
         .create(ROOT, "new", OFlags::RDWR, 0o600)
@@ -490,8 +493,8 @@ fn every_created_kind_carries_the_ownership_contract_into_the_host() {
     let privileged = rustix::process::getuid().is_root();
 
     let mut plain = fixture.server.mount("plain", "/tree");
-    plain.as_user(4242, 4242);
-    for (kind, name, entry) in made_by(&mut plain, ROOT, "plain") {
+    let plain = plain.as_user(4242, 4242);
+    for (kind, name, entry) in made_by(plain, ROOT, "plain") {
         let host = fs::symlink_metadata(fixture.tree(&name)).expect("the host entry exists");
         let expected = if privileged { (4242, 4242) } else { server };
         assert_eq!(
@@ -507,9 +510,9 @@ fn every_created_kind_carries_the_ownership_contract_into_the_host() {
     }
 
     let mut project = fixture.server.mount("project", "/project");
-    project.as_user(4242, 4242);
+    let project = project.as_user(4242, 4242);
     let foo = project.lookup(ROOT, "foo").expect("resolves");
-    for (kind, name, entry) in made_by(&mut project, foo.node_id, "mapped") {
+    for (kind, name, entry) in made_by(project, foo.node_id, "mapped") {
         let host = fs::symlink_metadata(fixture.join(&format!("project/foo/{name}")))
             .expect("the host entry exists");
         assert_eq!(
@@ -555,14 +558,16 @@ fn a_created_symlink_carries_the_ownership_contract_too() {
 
     let fixture = Fixture::start("symlink-ownership");
     let mut client = fixture.server.mount("plain", "/tree");
-    client.as_user(GUEST.0, GUEST.1);
+    let client = client.as_user(GUEST.0, GUEST.1);
 
     let link = client
         .symlink(ROOT, "link", "data.bin")
         .expect("a guest may create a symlink");
     assert!(link.is_symlink());
-    client.mkdir(ROOT, "dir", 0o755).expect("creatable");
-    client.mknod(ROOT, "pipe", 0o010_644).expect("creatable");
+    client.mkdir(ROOT, "dir", 0o755).expect_done("creatable");
+    client
+        .mknod(ROOT, "pipe", 0o010_644)
+        .expect_done("creatable");
 
     let owner = |name: &str| {
         let metadata = fs::symlink_metadata(fixture.tree(name)).expect("the host entry exists");
@@ -614,16 +619,18 @@ fn a_listing_keeps_the_order_the_host_returned() {
     }
     let mut control = fixture.server.connect();
     for name in ["rule-zulu", "rule-alpha"] {
-        control.expect_ok(&Request::RuleAdd {
-            namespace: NamespaceName::new("plain").expect("a valid namespace name"),
-            rule: Rule::new(format!("/tree/{name}"), ShareMode::Ro).with_target(
-                fixture
-                    .join("external")
-                    .to_str()
-                    .expect("a utf-8 fixture path")
-                    .to_owned(),
-            ),
-        });
+        drop(
+            control.expect_ok(&Request::RuleAdd {
+                namespace: NamespaceName::new("plain").expect("a valid namespace name"),
+                rule: Rule::new(format!("/tree/{name}"), ShareMode::Ro).with_target(
+                    fixture
+                        .join("external")
+                        .to_str()
+                        .expect("a utf-8 fixture path")
+                        .to_owned(),
+                ),
+            }),
+        );
     }
     let mut client = fixture.server.mount("plain", "/tree");
 
@@ -706,23 +713,25 @@ fn a_rule_that_names_a_link_presents_the_link() {
     let namespace = NamespaceName::new("deep").expect("a valid namespace name");
     for (name, text) in &links {
         symlink(text, fixture.join(name)).expect("writable");
-        control.expect_ok(&Request::RuleAdd {
-            namespace: namespace.clone(),
-            rule: Rule::new(format!("/deep/{name}"), ShareMode::Rw).with_target(
-                fixture
-                    .join(name)
-                    .to_str()
-                    .expect("a utf-8 fixture path")
-                    .to_owned(),
-            ),
-        });
+        drop(
+            control.expect_ok(&Request::RuleAdd {
+                namespace: namespace.clone(),
+                rule: Rule::new(format!("/deep/{name}"), ShareMode::Rw).with_target(
+                    fixture
+                        .join(name)
+                        .to_str()
+                        .expect("a utf-8 fixture path")
+                        .to_owned(),
+                ),
+            }),
+        );
     }
     // What the path names is the state of the host, so the table is not refused for
     // it.
-    control.expect_ok(&Request::RuleAdd {
+    drop(control.expect_ok(&Request::RuleAdd {
         namespace,
         rule: Rule::new("/deep/to-directory/sub", ShareMode::Ro),
-    });
+    }));
     let mut client = fixture.server.mount("deep", "/deep");
 
     for (name, text) in &links {
@@ -776,7 +785,7 @@ fn a_symlink_node_gains_a_second_name_by_a_hard_link() {
     symlink("/nowhere/at/all", fixture.tree("dangling")).expect("writable");
     client
         .symlink(ROOT, "escape", outside_path)
-        .expect("a guest may create a symlink");
+        .expect_done("a guest may create a symlink");
 
     for (name, target) in [("dangling", "/nowhere/at/all"), ("escape", outside_path)] {
         let original = client.lookup(ROOT, name).expect("resolves");
@@ -981,12 +990,12 @@ fn a_disconnect_releases_the_session_behind_a_blocking_lock_request() {
     // The reference of the session on this unrelated node is what its teardown has
     // to release.
     let sub = fixture.tree("sub");
-    client.lookup(ROOT, "sub").expect("resolves");
+    client.lookup(ROOT, "sub").expect_done("resolves");
     assert!(open_descriptors(&sub) > 0, "the session pinned it");
 
     let file = client.lookup(ROOT, "data.bin").expect("resolves");
     let handle = client.open(file.node_id, OFlags::RDWR).expect("opens");
-    client.send(
+    let (_, request) = client.encoded(
         0,
         &voidport_proto::ops::file::SetlkRequest {
             handle: U64::new(handle),
@@ -996,6 +1005,7 @@ fn a_disconnect_releases_the_session_behind_a_blocking_lock_request() {
         },
         &[],
     );
+    client.send_bytes(&request);
     // A reply to a later request shows the server has read the lock request.
     client.fence();
 
@@ -1024,7 +1034,7 @@ fn a_listing_entry_hidden_before_its_reply_gives_its_lookup_back() {
     let entry = client.lookup(ROOT, "data.bin").expect("resolves");
     let handle = client.open(ROOT, OFlags::RDONLY).expect("the root opens");
 
-    control.expect_ok(&Request::OwnershipSet {
+    drop(control.expect_ok(&Request::OwnershipSet {
         namespace: NamespaceName::new("plain").expect("a valid namespace name"),
         ownership: OwnershipSpec::Map {
             unmapped: UnmappedPolicy::Hide,
@@ -1033,7 +1043,7 @@ fn a_listing_entry_hidden_before_its_reply_gives_its_lookup_back() {
             uid_map: Vec::new(),
             gid_map: Vec::new(),
         },
-    });
+    }));
 
     let entries = client
         .readdirplus(ROOT, handle, 0, 64 * 1024)
@@ -1140,7 +1150,7 @@ fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
 
     // The bystander works before the storm, so the storm is measured and not a
     // first-time resolution.
-    bystander.lookup(ROOT, "data.bin").expect("resolves");
+    bystander.lookup(ROOT, "data.bin").expect_done("resolves");
     let retained = open_descriptors(&path);
 
     let witnessed = witness.lookup(ROOT, "data.bin").expect("resolves");
@@ -1157,7 +1167,7 @@ fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
     }
 
     for (storm, handle) in fleet.iter_mut().zip(&handles) {
-        storm.send(
+        let (_, request) = storm.encoded(
             0,
             &voidport_proto::ops::file::SetlkRequest {
                 handle: U64::new(*handle),
@@ -1167,6 +1177,7 @@ fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
             },
             &[],
         );
+        storm.send_bytes(&request);
     }
     let witness_request = witness.send(
         0,
@@ -1187,7 +1198,7 @@ fn hundreds_of_blocking_lock_requests_leave_the_blocking_pool_free() {
 
     bystander
         .lookup(ROOT, "sub")
-        .expect("the server still serves");
+        .expect_done("the server still serves");
 
     holder
         .setlk(held_handle, lock(1, lock_type::UNLOCK, 100, 200), false)
@@ -1270,7 +1281,7 @@ fn two_sessions_see_each_others_writes_through_the_server() {
     let read = reader.lookup(ROOT, "data.bin").expect("resolves");
     let read_handle = reader.open(read.node_id, OFlags::RDONLY).expect("opens");
 
-    writer.write(write_handle, 0, b"AAAA").expect("writes");
+    assert_eq!(writer.write(write_handle, 0, b"AAAA").expect("writes"), 4);
     assert_eq!(
         reader.read(read_handle, 0, 4).expect("reads"),
         b"AAAA",
@@ -1322,7 +1333,7 @@ fn a_framing_error_closes_the_connection() {
 
     let mut twice = fixture.server.mount("plain", "/tree");
     let namespace = b"plain";
-    twice.send(
+    let (_, hello) = twice.encoded(
         0,
         &voidport_proto::ops::handshake::HelloRequest {
             protocol_version: U32::new(PROTOCOL_VERSION),
@@ -1336,6 +1347,7 @@ fn a_framing_error_closes_the_connection() {
         },
         namespace,
     );
+    twice.send_bytes(&hello);
     assert!(
         twice.receive().is_none(),
         "a second handshake poisons the stream, and the connection closes"
@@ -1890,9 +1902,12 @@ fn a_read_only_handle_takes_no_write_lock() {
     let mut writer = fixture.server.mount("plain", "/tree");
     let same = writer.lookup(ROOT, "data.bin").expect("resolves");
     let writable = writer.open(same.node_id, OFlags::RDWR).expect("opens");
-    writer
-        .setlk(writable, lock(1, lock_type::WRITE, 0, u64::MAX), false)
-        .expect_err("the read-only handle's read lock conflicts");
+    assert!(
+        writer
+            .setlk(writable, lock(1, lock_type::WRITE, 0, u64::MAX), false)
+            .is_err(),
+        "the read-only handle's read lock conflicts"
+    );
 }
 
 #[test]

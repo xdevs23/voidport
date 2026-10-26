@@ -92,7 +92,7 @@ fn attaching_presents_a_running_server_and_leaves_it_serving() {
     assert!(pty.wait_until(Pty::is_cooked), "the terminal was left raw");
 
     let mut client = ControlClient::connect(server.socket()).expect("the server still serves");
-    client.expect_ok(&Request::ServerInfo {});
+    drop(client.expect_ok(&Request::ServerInfo {}));
 }
 
 #[test]

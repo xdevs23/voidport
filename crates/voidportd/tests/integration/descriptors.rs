@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
+use crate::expect_done::ExpectDone as _;
 use rustix::fs::OFlags;
 use support::Dial as _;
 use support::fixture::Fixture;
@@ -62,7 +63,9 @@ fn a_walk_ten_times_the_budget_in_names_completes_without_a_single_error() {
     let fixture = budgeted("walk-budget");
     let names = populate(&fixture.tree("walk"), BUDGET * 10);
     let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
-    client.hello("plain", "/tree").expect("the mount resolves");
+    client
+        .hello("plain", "/tree")
+        .expect_done("the mount resolves");
     let directory = client.lookup(ROOT, "walk").expect("the directory resolves");
 
     let mut resolved = Vec::new();
@@ -70,9 +73,9 @@ fn a_walk_ten_times_the_budget_in_names_completes_without_a_single_error() {
         let entry = client
             .lookup(directory.node_id, name)
             .unwrap_or_else(|status| panic!("{name} failed with {status}"));
-        client
-            .getattr(entry.node_id)
-            .unwrap_or_else(|status| panic!("{name} attributes failed with {status}"));
+        if let Err(status) = client.getattr(entry.node_id) {
+            panic!("{name} attributes failed with {status}");
+        }
         resolved.push(entry.node_id);
 
         if index % 25 == 0 {
@@ -110,7 +113,9 @@ fn an_evicted_node_answers_metadata_identically_to_a_resident_one() {
     let fixture = budgeted("evict-attr");
     fs::write(fixture.tree("subject"), b"0123456789").expect("writable");
     let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
-    client.hello("plain", "/tree").expect("the mount resolves");
+    client
+        .hello("plain", "/tree")
+        .expect_done("the mount resolves");
 
     let subject = client.lookup(ROOT, "subject").expect("resolves");
     let before = client.getattr(subject.node_id).expect("resident");
@@ -118,7 +123,7 @@ fn an_evicted_node_answers_metadata_identically_to_a_resident_one() {
     let names = populate(&fixture.tree("filler"), BUDGET * 3);
     let filler = client.lookup(ROOT, "filler").expect("resolves");
     for name in &names {
-        client.lookup(filler.node_id, name).expect("resolves");
+        client.lookup(filler.node_id, name).expect_done("resolves");
     }
 
     let after = client
@@ -140,7 +145,9 @@ fn an_externally_recreated_entry_answers_stale_to_the_old_node_id() {
     fs::write(fixture.tree("victim"), b"original").expect("writable");
     create_directory(&fixture.tree("victim-dir"));
     let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
-    client.hello("plain", "/tree").expect("the mount resolves");
+    client
+        .hello("plain", "/tree")
+        .expect_done("the mount resolves");
 
     let file = client.lookup(ROOT, "victim").expect("resolves");
     let directory = client.lookup(ROOT, "victim-dir").expect("resolves");
@@ -210,7 +217,9 @@ fn an_ext4_recreate_never_serves_the_impostor() {
     create_directory(&image.root().join("victim-dir"));
 
     let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
-    client.hello("plain", "/tree").expect("the mount resolves");
+    client
+        .hello("plain", "/tree")
+        .expect_done("the mount resolves");
     let file = client.lookup(ROOT, "victim").expect("resolves");
     let directory = client.lookup(ROOT, "victim-dir").expect("resolves");
     let recorded = client.getattr(file.node_id).expect("resident");
@@ -278,7 +287,9 @@ fn an_open_handle_survives_its_nodes_eviction() {
     let fixture = budgeted("handle-survives");
     fs::write(fixture.tree("open-me"), b"0123456789").expect("writable");
     let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
-    client.hello("plain", "/tree").expect("the mount resolves");
+    client
+        .hello("plain", "/tree")
+        .expect_done("the mount resolves");
 
     let node = client.lookup(ROOT, "open-me").expect("resolves");
     let handle = client.open(node.node_id, OFlags::RDWR).expect("opens");
@@ -308,17 +319,19 @@ fn an_open_handle_survives_its_nodes_eviction() {
 fn a_removed_rule_stales_the_evicted_nodes_beneath_it() {
     let fixture = budgeted("rule-removed");
     let target = fixture.tree("solo");
-    populate(&target, 1);
+    drop(populate(&target, 1));
     let namespace = NamespaceName::new("solo").expect("valid");
     let mut control = fixture.server.connect();
-    control.expect_ok(&Request::NamespaceCreate {
+    drop(control.expect_ok(&Request::NamespaceCreate {
         namespace: NamespaceSpec::new(namespace.clone()),
-    });
-    control.expect_ok(&Request::RuleAdd {
-        namespace: namespace.clone(),
-        rule: Rule::new("/solo", ShareMode::Rw)
-            .with_target(target.to_str().expect("a utf-8 path").to_owned()),
-    });
+    }));
+    drop(
+        control.expect_ok(&Request::RuleAdd {
+            namespace: namespace.clone(),
+            rule: Rule::new("/solo", ShareMode::Rw)
+                .with_target(target.to_str().expect("a utf-8 path").to_owned()),
+        }),
+    );
 
     let mut client = fixture.server.mount("solo", "/solo");
     let node = client.lookup(ROOT, "entry-0000").expect("resolves");
@@ -329,11 +342,11 @@ fn a_removed_rule_stales_the_evicted_nodes_beneath_it() {
     let mut churn = fixture.server.mount("plain", "/tree");
     evict_everything(&fixture, &mut churn, ROOT);
 
-    control.expect_ok(&Request::RuleRemove {
+    drop(control.expect_ok(&Request::RuleRemove {
         namespace,
         path: "/solo".to_owned(),
         r#match: None,
-    });
+    }));
 
     assert_eq!(
         client
@@ -351,7 +364,9 @@ fn a_rename_through_the_mount_never_stales_what_it_moved() {
     fs::write(fixture.tree("loose"), b"loose").expect("writable");
 
     let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
-    client.hello("plain", "/tree").expect("the mount resolves");
+    client
+        .hello("plain", "/tree")
+        .expect_done("the mount resolves");
 
     let directory = client.lookup(ROOT, "movable").expect("resolves");
     let children: Vec<u64> = names
@@ -403,7 +418,9 @@ fn an_entry_created_under_a_renamed_directory_records_where_it_landed() {
     let fixture = budgeted("create-under-renamed");
     create_directory(&fixture.tree("holder"));
     let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
-    client.hello("plain", "/tree").expect("the mount resolves");
+    client
+        .hello("plain", "/tree")
+        .expect_done("the mount resolves");
     let directory = client.lookup(ROOT, "holder").expect("resolves");
 
     client
@@ -476,7 +493,7 @@ fn a_rename_moves_every_namespace_alias_of_the_entry() {
     let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
     client
         .hello("plain", "/")
-        .expect("the whole namespace mounts");
+        .expect_done("the whole namespace mounts");
 
     let writable_tree = client.lookup(ROOT, "tree").expect("resolves");
     let readonly_tree = client.lookup(ROOT, "readonly").expect("resolves");
@@ -538,7 +555,9 @@ fn an_exchange_moves_both_subtrees_and_carries_neither_back() {
     fs::write(right.join("child"), b"right-child").expect("writable");
 
     let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
-    client.hello("plain", "/tree").expect("the mount resolves");
+    client
+        .hello("plain", "/tree")
+        .expect_done("the mount resolves");
     let left_node = client.lookup(ROOT, "left").expect("resolves");
     let right_node = client.lookup(ROOT, "right").expect("resolves");
     let left_child = client.lookup(left_node.node_id, "child").expect("resolves");
@@ -579,10 +598,12 @@ fn a_link_and_an_unlink_leave_the_node_re_pinnable_either_way() {
     let fixture = budgeted("link-unlink");
     fs::write(fixture.tree("subject"), b"subject").expect("writable");
     let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
-    client.hello("plain", "/tree").expect("the mount resolves");
+    client
+        .hello("plain", "/tree")
+        .expect_done("the mount resolves");
     let node = client.lookup(ROOT, "subject").expect("resolves");
 
-    client.link(ROOT, node.node_id, "copy").expect("links");
+    client.link(ROOT, node.node_id, "copy").expect_done("links");
     client.unlink(ROOT, "copy").expect("unlinks");
     evict_everything(&fixture, &mut client, ROOT);
     assert_eq!(
@@ -594,7 +615,9 @@ fn a_link_and_an_unlink_leave_the_node_re_pinnable_either_way() {
         7
     );
 
-    client.link(ROOT, node.node_id, "second").expect("links");
+    client
+        .link(ROOT, node.node_id, "second")
+        .expect_done("links");
     client.unlink(ROOT, "subject").expect("unlinks");
     evict_everything(&fixture, &mut client, ROOT);
     assert!(
@@ -678,7 +701,9 @@ fn evict_everything(fixture: &Fixture, client: &mut WireClient, under: u64) {
     let names = populate(&fixture.tree(&label), BUDGET * 3);
     let directory = client.lookup(under, &label).expect("resolves");
     for name in &names {
-        client.lookup(directory.node_id, name).expect("resolves");
+        client
+            .lookup(directory.node_id, name)
+            .expect_done("resolves");
     }
     let (resident, budget) = cache(fixture);
     assert!(resident <= budget, "{resident} > {budget}");

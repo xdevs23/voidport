@@ -68,7 +68,7 @@ fn a_cleanly_missing_state_file_is_created_and_served() {
             & 0o7777,
         0o600
     );
-    server.connect().expect_ok(&Request::NamespaceList {});
+    drop(server.connect().expect_ok(&Request::NamespaceList {}));
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn a_server_with_no_listeners_serves_its_control_socket() {
     let directory = TempDir::new("startup-no-listeners");
     let state_file = directory.write("state.toml", "");
     let server = RunningServer::start(&config(&state_file)).expect("the server starts");
-    server.connect().expect_ok(&Request::NamespaceList {});
+    drop(server.connect().expect_ok(&Request::NamespaceList {}));
 }
 
 #[test]
@@ -148,7 +148,7 @@ fn a_seeded_launch_on_a_link_shares_the_link() {
         ("startup-seed-dangling", "nowhere"),
     ] {
         let directory = TempDir::new(label);
-        directory.directory("project");
+        drop(directory.directory("project"));
         std::os::unix::fs::symlink(target, directory.join("link")).expect("writable");
         let shared = SharedPath::from_typed(std::path::Path::new("link"), directory.path())
             .expect("a link is shareable");

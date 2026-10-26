@@ -168,13 +168,13 @@ fn appends_from_two_connections_stay_whole() {
     let record_len = u32::try_from(RECORD).expect("the record fits the field");
     std::thread::scope(|scope| {
         for ((client, handle), record) in clients.iter_mut().zip(&records) {
-            scope.spawn(move || {
+            drop(scope.spawn(move || {
                 assert_eq!(
                     client.write(*handle, 0, record),
                     Ok(record_len),
                     "an append is written whole"
                 );
-            });
+            }));
         }
     });
 
@@ -243,7 +243,7 @@ fn every_writer_of_a_connection_writes_whole_messages() {
     let fixture = Fixture::start("inline-three-writers");
     let mut client = fixture.server.mount("plain", "");
     client.subscribe().expect("subscribed");
-    client.share_snapshot();
+    drop(client.share_snapshot());
 
     let mut holder = fixture.server.mount("plain", "/tree");
     let held = holder.lookup(ROOT, "data.bin").expect("resolves");
@@ -270,7 +270,7 @@ fn every_writer_of_a_connection_writes_whole_messages() {
 
     let mut asked = Vec::new();
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        drop(scope.spawn(|| {
             for index in 0..RULES {
                 let mut control = fixture.server.connect();
                 assert_eq!(
@@ -282,12 +282,12 @@ fn every_writer_of_a_connection_writes_whole_messages() {
                     Reply::Done {}
                 );
             }
-        });
-        scope.spawn(|| {
+        }));
+        drop(scope.spawn(|| {
             holder
                 .setlk(held_handle, lock(1, lock_type::UNLOCK), false)
                 .expect("releases");
-        });
+        }));
         for _ in 0..REQUESTS {
             asked.push(client.send(ROOT, &getattr(), &[]));
         }
