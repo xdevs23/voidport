@@ -191,17 +191,39 @@ pub fn cut(piece: usize, remaining: u64, alignment: Option<usize>) -> usize {
 }
 
 pub trait Out: Send {
-    fn put(&mut self, bytes: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
+    /// Puts every part, in order, with as few writes as the end accepts.
+    fn put_vectored(
+        &mut self,
+        parts: &mut [IoSlice<'_>],
+    ) -> impl Future<Output = io::Result<()>> + Send;
 
     fn flush(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+
+    fn put(&mut self, bytes: &[u8]) -> impl Future<Output = io::Result<()>> + Send {
+        async move { self.put_vectored(&mut [IoSlice::new(bytes)]).await }
+    }
+}
+
+pub async fn write_all_vectored<W: AsyncWrite + Unpin + Send>(
+    writer: &mut W,
+    mut parts: &mut [IoSlice<'_>],
+) -> io::Result<()> {
+    IoSlice::advance_slices(&mut parts, 0);
+    while !parts.is_empty() {
+        match writer.write_vectored(parts).await? {
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            written => IoSlice::advance_slices(&mut parts, written),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
 pub struct Plain<W>(pub W);
 
 impl<W: AsyncWrite + Unpin + Send> Out for Plain<W> {
-    async fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.0.write_all(bytes).await
+    async fn put_vectored(&mut self, parts: &mut [IoSlice<'_>]) -> io::Result<()> {
+        write_all_vectored(&mut self.0, parts).await
     }
 
     async fn flush(&mut self) -> io::Result<()> {
@@ -240,6 +262,10 @@ fn write_head<M: ResponseBody + Default>(
             .finish()?
             .len(),
     )
+}
+
+fn length_word(len: usize) -> io::Result<[u8; PIECE_LEN_LEN]> {
+    piece::length(len).map_err(|error| io::Error::other(error.to_string()))
 }
 
 /// A reply that fails before its first piece is the error reply alone.
@@ -292,14 +318,16 @@ impl<'o, O: Out> ReplySink<'o, O> {
     }
 
     pub async fn piece(&mut self, piece: &[u8]) -> io::Result<()> {
-        self.placed(piece.len()).await?;
-        self.out.put(piece).await
+        self.start().await?;
+        let length = length_word(piece.len())?;
+        self.out
+            .put_vectored(&mut [IoSlice::new(&length), IoSlice::new(piece)])
+            .await
     }
 
     pub async fn placed(&mut self, len: usize) -> io::Result<()> {
         self.start().await?;
-        let length = piece::length(len).map_err(|error| io::Error::other(error.to_string()))?;
-        self.out.put(&length).await
+        self.out.put(&length_word(len)?).await
     }
 
     pub async fn close(&mut self, ended: Ended) -> io::Result<()> {

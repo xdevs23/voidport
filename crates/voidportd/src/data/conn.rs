@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::io;
+use std::io::{self, IoSlice};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -420,8 +420,8 @@ impl<W: Socket> Replies for Stream<W> {
 struct Locked<'a, W>(tokio::sync::MutexGuard<'a, W>);
 
 impl<W: AsyncWrite + Unpin + Send> Out for Locked<'_, W> {
-    async fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.0.write_all(bytes).await
+    async fn put_vectored(&mut self, parts: &mut [IoSlice<'_>]) -> io::Result<()> {
+        wire::write_all_vectored(&mut *self.0, parts).await
     }
 
     async fn flush(&mut self) -> io::Result<()> {
@@ -519,13 +519,13 @@ struct Held<'a, P: Replies> {
 }
 
 impl<P: Replies> Out for Held<'_, P> {
-    async fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
+    async fn put_vectored(&mut self, parts: &mut [IoSlice<'_>]) -> io::Result<()> {
         tokio::select! {
             biased;
             _ = self.stopped.wait_for(|stopped| *stopped) => {
                 Err(io::Error::other("the connection is stopping"))
             }
-            written = self.reply.put(bytes) => written,
+            written = self.reply.put_vectored(parts) => written,
         }
     }
 
@@ -1801,8 +1801,9 @@ async fn stream_part<O: Out>(
             tracing::error!(path, "a share entry could not be encoded");
             continue;
         };
-        sink.put(&piece::length(len).map_err(framing)?).await?;
-        sink.put(&piece[..len]).await?;
+        let length = piece::length(len).map_err(framing)?;
+        sink.put_vectored(&mut [IoSlice::new(&length), IoSlice::new(&piece[..len])])
+            .await?;
     }
     sink.put(&Closing::done(false).encode()).await
 }
@@ -2279,6 +2280,42 @@ mod tests {
 
         fn hello_status(reply: &super::harness::Reply) -> i32 {
             super::harness::parsed(&reply.0).status().expect("a reply")
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn each_piece_of_a_read_reply_is_written_to_the_socket_with_one_write() {
+            use rustix::fs::OFlags;
+            use voidport_test_server::wire::{ROOT, WireClient};
+
+            let plane = Plane::start("conn-read-writes");
+            let file = plane.file("data.bin", b"");
+            let block = std::fs::metadata(&file).expect("a file").blksize() as usize;
+            let contents: Vec<u8> = (0..=250u8).cycle().take(4 * block).collect();
+            plane.file("data.bin", &contents);
+            let size = contents.len();
+            let (near, writes) = plane.serve_counted();
+
+            let (received, written) = tokio::task::spawn_blocking(move || {
+                let mut guest = WireClient::over(near);
+                guest.hello("plain", "/tree").expect("the session opens");
+                let file = guest.lookup(ROOT, "data.bin").expect("the file").node_id;
+                let handle = guest.open(file, OFlags::RDONLY).expect("the file opens");
+                let before = writes.load(Ordering::SeqCst);
+                let received = guest
+                    .exchange(0, &read(handle, size), &[])
+                    .expect("the file reads");
+                (received, writes.load(Ordering::SeqCst) - before)
+            })
+            .await
+            .expect("the client ran");
+
+            assert_eq!(received.pieces.concat(), contents);
+            assert!(received.pieces.len() > 1, "the reply has several pieces");
+            assert_eq!(
+                written,
+                received.pieces.len() + 2,
+                "one write for the head, each piece and the closing piece"
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

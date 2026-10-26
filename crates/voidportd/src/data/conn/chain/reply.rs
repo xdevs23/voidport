@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::io;
+use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
@@ -93,12 +93,14 @@ impl Answer {
 }
 
 impl Out for Answer {
-    async fn put(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.framed
-            .chain
-            .copy_in(&self.framed.reply.starting_at(self.at), bytes)
-            .map_err(io::Error::other)?;
-        self.at += bytes.len();
+    async fn put_vectored(&mut self, parts: &mut [IoSlice<'_>]) -> io::Result<()> {
+        for part in parts.iter() {
+            self.framed
+                .chain
+                .copy_in(&self.framed.reply.starting_at(self.at), part)
+                .map_err(io::Error::other)?;
+            self.at += part.len();
+        }
         Ok(())
     }
 
