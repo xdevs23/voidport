@@ -739,7 +739,10 @@ fn a_child_started_while_the_fusermount_helper_starts_gets_no_copy_of_its_socket
     state_is(&client, |state| state == MountState::Connected);
     let sockets = sockets_of(bystander.id());
     drop(bystander.stdin.take());
-    let _ended = bystander.wait().expect("cat ends");
+    assert!(
+        bystander.wait().expect("cat ends").success(),
+        "cat ends cleanly once its input is closed"
+    );
     drop(session);
     drop(held);
     assert!(
