@@ -230,8 +230,7 @@ impl<F: Filesystem> Session<F> {
                         })
                 })
                 .collect();
-            let decided = start.set(spawned.is_ok());
-            debug_assert_eq!(decided, Ok(()), "nothing else sets `start`");
+            let _decided = start.get_or_init(|| spawned.is_ok());
             join(spawned.map_err(ServeError::Spawn)?)
         })
     }
