@@ -6,6 +6,7 @@ use core::fmt;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{Frame, FrameWriter};
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::Limits;
 use voidport_proto::message::{RequestHead, ResponseOutcome};
 use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
@@ -305,7 +306,7 @@ fn accept(reply: &HelloReply) -> Result<Negotiated, HandshakeError> {
 }
 
 fn len_of(field: &[u8]) -> Result<u32, TooLong> {
-    u32::try_from(field.len()).map_err(|_| TooLong)
+    wire_len(field.len()).map_err(|_| TooLong)
 }
 
 #[cfg(test)]
@@ -323,7 +324,7 @@ mod tests {
             protocol_version: U32::new(PROTOCOL_VERSION),
             flags: U32::ZERO,
             connection_id: U64::new(3),
-            token_len: U32::new(u32::try_from(TOKEN.len()).unwrap()),
+            token_len: wire_len(TOKEN.len()).unwrap(),
             reserved: U32::ZERO,
         }
     }

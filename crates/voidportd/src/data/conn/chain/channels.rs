@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use voidport_proto::chain::{ChainHead, ChainKind, ChannelNumber};
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::Frame;
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::WriteRequest;
@@ -297,7 +298,7 @@ fn fitting(bytes: &[u8], payload: &Areas) -> Result<(u64, Opcode), FramingError>
         Opcode::Write => frame.request::<WriteRequest>()?.body().data_len.get(),
         _ => 0,
     };
-    if u32::try_from(payload.len()) != Ok(declared) {
+    if wire_len(payload.len()) != Ok(declared) {
         return Err(FramingError::PayloadLengthMismatch {
             declared,
             found: payload.len(),

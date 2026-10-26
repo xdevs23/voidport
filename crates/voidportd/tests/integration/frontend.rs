@@ -26,6 +26,7 @@ use vm_memory::{Bytes as _, FileOffset, GuestAddress, GuestMemoryMmap};
 use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
 use voidport_proto::chain::{ChainHead, ChainKind, ChannelNumber};
 use voidport_proto::frame::{Frame, FrameWriter};
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{Follows, RequestBody, RequestHead, ResponseBody, ResponseOutcome};
 use voidport_proto::ops::file::{FileLock, OpenResponse, SetlkRequest, lock_type, setlk_flags};
@@ -503,7 +504,7 @@ pub fn hello(request_id: u64) -> Vec<u8> {
 }
 
 fn lookup(request_id: u64, parent: u64, name: &str) -> Vec<u8> {
-    let name_len = U32::new(u32::try_from(name.len()).expect("a short name"));
+    let name_len = wire_len(name.len()).expect("a short name");
     frame(
         request_id,
         parent,

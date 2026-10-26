@@ -11,6 +11,7 @@ use support::Dial as _;
 use support::fixture::Fixture;
 use support::wire::{ROOT, ShareNotification, status};
 use voidport_control::{Reply, Request, Rule, ShareMode};
+use voidport_proto::length::wire_len;
 use voidport_proto::message::ResponseOutcome;
 use voidport_proto::ops::file::{FileLock, ReadRequest, SetlkResponse, WriteRequest, lock_type};
 use voidport_proto::ops::node::{GetattrRequest, GetattrResponse};
@@ -65,7 +66,7 @@ fn a_write_waiting_for_its_data_does_not_stop_another_connection() {
     assert_eq!(answered, id);
     assert_eq!(
         written,
-        Ok(u32::try_from(data.len()).expect("the data fits the field"))
+        Ok(wire_len(data.len()).expect("the data fits the field"))
     );
     assert_eq!(fs::read(&path).expect("host bytes"), data);
 }
@@ -107,7 +108,7 @@ fn a_client_that_stops_reading_costs_no_other_connection() {
         let body = ReadRequest {
             handle: U64::new(handle),
             offset: U64::new((index * SIZE) as u64),
-            size: U32::new(u32::try_from(SIZE).expect("the size fits the field")),
+            size: wire_len(SIZE).expect("the size fits the field"),
             flags: U32::ZERO,
         };
         let (id, bytes) = stalled.encoded(file.node_id, &body, &[]);

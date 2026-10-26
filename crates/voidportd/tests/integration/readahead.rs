@@ -22,6 +22,7 @@ use support::fixture::Fixture;
 use support::grants_leases;
 use support::wire::{ROOT, ShareNotification, WireClient};
 use voidport_control::{HostDirectIo, NamespaceName, Request};
+use voidport_proto::length::wire_len;
 use voidport_proto::ops::dir::MkdirRequest;
 use voidport_proto::ops::file::open_flags::UNCACHED;
 use voidport_proto::piece::Closing;
@@ -177,7 +178,7 @@ fn a_cancel_closes_a_read_ahead_and_the_connection_goes_on() {
         &MkdirRequest {
             mode: U32::new(0o755),
             umask: U32::ZERO,
-            name_len: U32::new(u32::try_from(marker.len()).expect("a short name")),
+            name_len: wire_len(marker.len()).expect("a short name"),
             reserved: U32::ZERO,
         },
         marker.as_bytes(),
@@ -248,11 +249,7 @@ fn a_host_writer_stops_a_read_ahead_and_waits_for_the_reply_to_the_recall() {
     host_writer.join().expect("the host writer ends");
     assert_eq!(
         reader
-            .read(
-                handle,
-                0,
-                u32::try_from(fresh.len()).expect("a short write")
-            )
+            .read(handle, 0, wire_len(fresh.len()).expect("a short write"))
             .expect("a read after the host write"),
         fresh
     );

@@ -9,6 +9,7 @@ use core::fmt;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::attr::{Attr, EntryOut, Timespec};
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameKind, FrameWriter, Parsed};
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::Limits;
 use voidport_proto::message::{
     Follows, Notification, NotificationBody, REQUEST_HEAD_LEN, RESPONSE_HEAD_LEN, Request,
@@ -1234,7 +1235,7 @@ fn xattr_response_samples() -> Vec<Sample> {
             "listxattr response",
             &ListxattrResponse {
                 size: U32::new(20),
-                list_len: U32::new(u32::try_from(names.len()).unwrap()),
+                list_len: wire_len(names.len()).unwrap(),
             },
             &names,
         ),

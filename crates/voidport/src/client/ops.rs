@@ -1,6 +1,7 @@
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use voidport_proto::attr::{Attr, Timespec};
+use voidport_proto::length::wire_len;
 use voidport_proto::ops::dir::{
     LinkRequest, LinkResponse, MkdirRequest, MkdirResponse, MknodRequest, MknodResponse,
     ReaddirplusRequest, ReaddirplusResponse, RenameRequest, RenameResponse, RmdirRequest,
@@ -1525,7 +1526,7 @@ pub(crate) fn release_request(
 }
 
 fn length(region: &[u8]) -> Result<u32, Errno> {
-    u32::try_from(region.len()).map_err(|_| Errno::OVERFLOW)
+    wire_len(region.len()).map_err(|_| Errno::OVERFLOW)
 }
 
 fn instant(change: Option<TimeChange>) -> Timespec {

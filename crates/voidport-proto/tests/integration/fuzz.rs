@@ -1,5 +1,6 @@
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{FLAG_RESPONSE, Frame, FrameHeader, FrameKind, FrameWriter, Parsed};
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::Limits;
 use voidport_proto::message::{Follows, RequestHead, ResponseOutcome};
 use voidport_proto::opcode::{NotificationOpcode, Opcode};
@@ -40,7 +41,6 @@ use voidport_proto::ops::xattr::{
 };
 use voidport_proto::piece::{self, ClosingBody, PIECE_LEN_LEN, Stream};
 use zerocopy::IntoBytes;
-use zerocopy::byteorder::little_endian::U32;
 
 const LIMITS: Limits = Limits {
     name_max: linux_raw_sys::general::NAME_MAX,
@@ -296,7 +296,7 @@ fn plausible_headers_never_panic() {
 fn mutations_and_truncations_of_valid_frames_never_panic() {
     let name = b"a-name";
     let body = LookupRequest {
-        name_len: U32::new(u32::try_from(name.len()).unwrap()),
+        name_len: wire_len(name.len()).unwrap(),
     };
     let mut scratch = [0u8; 128];
     let mut writer = FrameWriter::request(

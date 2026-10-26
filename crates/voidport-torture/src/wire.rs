@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use voidport::url::{Endpoint, MountUrl};
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameWriter, Parsed};
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{Follows, RequestBody, RequestHead, ResponseBody, ResponseOutcome};
 use voidport_proto::ops::file::{
@@ -106,10 +107,7 @@ impl Session {
 
     fn hello(&mut self, namespace: &str, subpath: &[u8]) -> anyhow::Result<()> {
         let namespace = namespace.as_bytes();
-        let body = HelloRequest::new(
-            u32::try_from(namespace.len())?,
-            u32::try_from(subpath.len())?,
-        );
+        let body = HelloRequest::new(wire_len(namespace.len())?, wire_len(subpath.len())?);
         let mut payload = Vec::with_capacity(namespace.len() + subpath.len());
         payload.extend_from_slice(namespace);
         payload.extend_from_slice(subpath);
@@ -129,7 +127,7 @@ impl Session {
     /// Returns why the lookup fails.
     pub fn lookup_in(&mut self, parent: u64, name: &str) -> anyhow::Result<u64> {
         let body = LookupRequest {
-            name_len: U32::new(u32::try_from(name.len())?),
+            name_len: wire_len(name.len())?,
         };
         let reply = self.call::<_, LookupResponse>(parent, &body, name.as_bytes())?;
         Ok(reply.entry.node_id.get())

@@ -13,6 +13,7 @@ use support::daemon::Restartable;
 use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, FrameWriter, Parsed};
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::handshake::HelloReply;
@@ -517,7 +518,7 @@ fn handshake(stream: &mut TcpStream) {
             protocol_version: U32::new(PROTOCOL_VERSION),
             flags: U32::ZERO,
             connection_id: U64::new(1),
-            token_len: U32::new(u32::try_from(token.len()).expect("a token the frame carries")),
+            token_len: wire_len(token.len()).expect("a token the frame carries"),
             reserved: U32::ZERO,
         },
     )

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use tokio::io::AsyncWriteExt as _;
 use voidport_proto::frame::FrameWriter;
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::ops::share::ShareSnapshotPart;
 use voidport_proto::piece::Closing;
@@ -361,7 +362,7 @@ pub(crate) fn join_reply(request_id: u64, connection_id: u64, token: &[u8]) -> V
             protocol_version: U32::new(voidport_proto::PROTOCOL_VERSION),
             flags: U32::ZERO,
             connection_id: U64::new(connection_id),
-            token_len: U32::new(u32::try_from(token.len()).expect("a short token")),
+            token_len: wire_len(token.len()).expect("a short token"),
             reserved: U32::ZERO,
         },
     )

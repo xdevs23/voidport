@@ -57,7 +57,7 @@ pub mod attr;
 pub mod chain;
 pub mod error;
 pub mod frame;
-mod length;
+pub mod length;
 pub mod limits;
 mod macros;
 pub mod message;

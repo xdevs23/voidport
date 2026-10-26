@@ -17,6 +17,7 @@ use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::frame::{
     FLAG_RESPONSE, FRAME_HEADER_LEN, Frame, FrameHeader, FrameWriter, Parsed,
 };
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::ResponseHead;
 use voidport_proto::ops::handshake::HelloReply;
@@ -84,7 +85,7 @@ fn fault_server(fault: Fault) -> (SocketAddr, JoinHandle<usize>) {
             &LIMITS,
             request_id,
             &HelloReply {
-                token_len: U32::new(u32::try_from(token.len()).expect("a token the frame carries")),
+                token_len: wire_len(token.len()).expect("a token the frame carries"),
                 ..reply
             },
         )

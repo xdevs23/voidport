@@ -16,6 +16,7 @@ use vm_memory::GuestMemoryMmap;
 use voidport_control::SessionSummary;
 use voidport_proto::chain::{ChainHead, ChainKind, ChannelNumber};
 use voidport_proto::frame::{Frame, Parsed};
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::ops::file::{ReadRequest, SetlkResponse, WriteRequest, WriteResponse};
 use voidport_proto::ops::node::GetattrRequest;
@@ -117,7 +118,7 @@ fn session_moves_file_data_in_guest_memory(label: &str, features: u64) {
     let read = ReadRequest {
         handle: U64::new(handle),
         offset: U64::ZERO,
-        size: U32::new(u32::try_from(contents.len()).expect("a short file")),
+        size: wire_len(contents.len()).expect("a short file"),
         flags: U32::ZERO,
     };
     let readable = frame_chain(1, &frame(5, node, &read, &[]), REPLY_LEN);

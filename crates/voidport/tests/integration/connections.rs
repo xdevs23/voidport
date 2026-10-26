@@ -16,6 +16,7 @@ use voidport::client::{
 };
 use voidport::subscribe::{ShareEvent, Subscription};
 use voidport_control::{NamespaceName, Reply, Request, Response, Rule, SessionSummary, ShareMode};
+use voidport_proto::length::wire_len;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::ReadInto;
 use voidport_test_support::create_directory;
@@ -329,7 +330,7 @@ fn a_write_cut_off_mid_data_is_a_short_write_and_the_rest_is_sent_again() {
     // As after any short write: the rest, from where it stopped.
     assert_eq!(
         rig.write(file, written as u64, &data[written..]),
-        Ok(u32::try_from(data.len() - written).expect("a count the write reports"))
+        Ok(wire_len(data.len() - written).expect("a count the write reports"))
     );
     assert_eq!(fs::read(rig.ground.tree.join("beta")).expect("host"), data);
 }

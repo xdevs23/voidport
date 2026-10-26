@@ -12,6 +12,7 @@ use support::{Dial as _, host_permissions, open_descriptors};
 use voidport_control::{NamespaceName, OwnershipSpec, Request, Rule, ShareMode, UnmappedPolicy};
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::frame::FRAME_HEADER_LEN;
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::RequestHead;
 use voidport_proto::ops::file::{FileLock, lock_type};
@@ -1342,7 +1343,7 @@ fn a_framing_error_closes_the_connection() {
             protocol_version: U32::new(PROTOCOL_VERSION),
             flags: U32::ZERO,
             namespace_len: U32::new(
-                u32::try_from(namespace.len()).expect("the namespace length fits the field"),
+                wire_len(namespace.len()).expect("the namespace length fits the field"),
             ),
             subpath_len: U32::ZERO,
             auth_len: U32::ZERO,
@@ -1510,7 +1511,7 @@ fn user_xattrs_round_trip_and_the_default_write_denials_hold() {
 fn name_list_size(names: &[String]) -> u32 {
     names
         .iter()
-        .map(|name| u32::try_from(name.len()).expect("a short name") + 1)
+        .map(|name| wire_len::<u32>(name.len()).expect("a short name") + 1)
         .sum()
 }
 

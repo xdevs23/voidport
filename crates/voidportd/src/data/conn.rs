@@ -30,6 +30,7 @@ use voidport_memory::Buffer;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, FrameKind, FrameWriter, Parsed};
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{REQUEST_HEAD_LEN, Request, RequestHead};
 use voidport_proto::opcode::{Opcode, values};
@@ -355,9 +356,7 @@ fn hello_reply(request_id: u64, connection_id: u64, token: &str) -> Result<Vec<u
             protocol_version: U32::new(PROTOCOL_VERSION),
             flags: U32::ZERO,
             connection_id: U64::new(connection_id),
-            token_len: U32::new(
-                u32::try_from(token.len()).map_err(|_| FramingError::LengthOverflow)?,
-            ),
+            token_len: U32::new(wire_len(token.len())?),
             reserved: U32::ZERO,
         },
     )?;
@@ -1949,8 +1948,7 @@ mod tests {
             pub async fn mount(&self) -> (Client, tokio::task::JoinHandle<()>) {
                 let (mut client, serving) = self.connect();
                 let namespace = b"plain";
-                let body =
-                    HelloRequest::new(u32::try_from(namespace.len()).expect("a short name"), 0);
+                let body = HelloRequest::new(wire_len(namespace.len()).expect("a short name"), 0);
                 let reply = client.call_raw(0, &body, namespace).await;
                 assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "mounted");
                 client.token = match parsed(&reply.0)
@@ -2246,9 +2244,7 @@ mod tests {
                         .call_raw(
                             tree,
                             &LookupRequest {
-                                name_len: U32::new(
-                                    u32::try_from(name.len()).expect("a short name"),
-                                ),
+                                name_len: U32::new(wire_len(name.len()).expect("a short name")),
                             },
                             name.as_bytes(),
                         )
@@ -2355,7 +2351,7 @@ mod tests {
             let plane = Plane::start("conn-end");
             let (first, first_serving) = plane.mount().await;
             let token = first.token.clone();
-            let join = HelloRequest::join(u32::try_from(token.len()).expect("a short token"));
+            let join = HelloRequest::join(wire_len(token.len()).expect("a short token"));
             let (mut joined, joined_serving) = plane.connect();
             let reply = joined.call_raw(0, &join, &token).await;
             assert_eq!(hello_status(&reply), 0, "joined");

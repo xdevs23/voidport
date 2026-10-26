@@ -4,6 +4,7 @@
 //! of fields shows up immediately.
 
 use core::fmt::Debug;
+use voidport_proto::length::wire_len;
 use voidport_proto::ops::dir::EntryType;
 
 use voidport_proto::PROTOCOL_VERSION;
@@ -1008,7 +1009,7 @@ fn share_snapshot_part_is_pinned() {
     let reencoded: Vec<Vec<u8>> = decoded
         .iter()
         .map(|(mode, kind, path)| {
-            let mut entry = ShareEntryHeader::new(*mode, *kind, u32::try_from(path.len()).unwrap())
+            let mut entry = ShareEntryHeader::new(*mode, *kind, wire_len(path.len()).unwrap())
                 .as_bytes()
                 .to_vec();
             entry.extend_from_slice(path);
@@ -1025,7 +1026,7 @@ fn share_delta_frames_round_trip() {
     let body = ShareAdded {
         mode: U16::new(SHARE_MODE_RO),
         kind: U16::new(SHARE_KIND_DIRECTORY),
-        path_len: U32::new(u32::try_from(path.len()).unwrap()),
+        path_len: wire_len(path.len()).unwrap(),
     };
     let mut buffer = [0u8; 64];
     let mut writer = FrameWriter::notification(&mut buffer, &LIMITS, &body).expect("encodable");
@@ -1179,7 +1180,7 @@ fn a_joined_hello_reply_names_its_own_connection() {
         protocol_version: U32::new(PROTOCOL_VERSION),
         flags: U32::ZERO,
         connection_id: U64::new(7),
-        token_len: U32::new(u32::try_from(token.len()).unwrap()),
+        token_len: wire_len(token.len()).unwrap(),
         reserved: U32::ZERO,
     };
     let mut buf = [0u8; 64];
@@ -1483,7 +1484,7 @@ fn readdirplus_reply_streams_one_entry_per_piece() {
         let mut stream = DirEntryWriter::new(&mut stream_buf);
         stream
             .push(
-                &DirEntryHeader::new(entry, *cookie, *kind, u32::try_from(name.len()).unwrap()),
+                &DirEntryHeader::new(entry, *cookie, *kind, wire_len(name.len()).unwrap()),
                 name,
             )
             .unwrap();
@@ -1563,7 +1564,7 @@ fn listxattr_frame_round_trips() {
 
     let body = ListxattrResponse {
         size: U32::new(size),
-        list_len: U32::new(u32::try_from(list.len()).unwrap()),
+        list_len: wire_len(list.len()).unwrap(),
     };
     let mut buf = [0u8; 256];
     let mut writer = FrameWriter::response(&mut buf, &LIMITS, 3, &body).unwrap();
@@ -1593,8 +1594,8 @@ fn multi_region_payloads_round_trip() {
     let body = RenameRequest {
         new_parent_node_id: U64::new(9),
         flags: U32::ZERO,
-        old_name_len: U32::new(u32::try_from(old_name.len()).unwrap()),
-        new_name_len: U32::new(u32::try_from(new_name.len()).unwrap()),
+        old_name_len: wire_len(old_name.len()).unwrap(),
+        new_name_len: wire_len(new_name.len()).unwrap(),
         reserved: U32::ZERO,
     };
     let mut buf = [0u8; 128];
@@ -1612,7 +1613,7 @@ fn multi_region_payloads_round_trip() {
     let target = b"../elsewhere";
     let body = SymlinkRequest {
         name_len: U32::new(4),
-        target_len: U32::new(u32::try_from(target.len()).unwrap()),
+        target_len: wire_len(target.len()).unwrap(),
     };
     let mut writer =
         FrameWriter::request(&mut buf, &LIMITS, 5, &RequestHead::new(2, 0, 0, 0), &body).unwrap();
@@ -1628,7 +1629,7 @@ fn multi_region_payloads_round_trip() {
     let body = SetxattrRequest {
         flags: U32::ZERO,
         name_len: U32::new(8),
-        value_len: U32::new(u32::try_from(value.len()).unwrap()),
+        value_len: wire_len(value.len()).unwrap(),
         reserved: U32::ZERO,
     };
     let mut writer =

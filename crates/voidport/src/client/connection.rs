@@ -1305,6 +1305,7 @@ pub(crate) mod tests {
 
     use voidport_memory::Memory;
     use voidport_proto::attr::EntryOut;
+    use voidport_proto::length::wire_len;
     use voidport_proto::ops::dir::{DirEntryWriter, EntryType, ReaddirplusResponse};
     use voidport_proto::ops::file::ReadResponse;
     use voidportd::data::SocketTransport;
@@ -1512,7 +1513,7 @@ pub(crate) mod tests {
     fn entry(node_id: u64, name: &[u8]) -> Vec<u8> {
         let mut out = EntryOut::new_zeroed();
         out.node_id = zerocopy::byteorder::little_endian::U64::new(node_id);
-        let name_len = u32::try_from(name.len()).expect("a short name");
+        let name_len = wire_len(name.len()).expect("a short name");
         let header = DirEntryHeader::new(out, node_id, EntryType::Regular, name_len);
         let mut buffer = [0u8; 512];
         let mut writer = DirEntryWriter::new(&mut buffer);
@@ -1786,7 +1787,7 @@ pub(crate) mod tests {
         use voidport_proto::ops::share::{SHARE_KIND_FILE, SHARE_MODE_RW, ShareEntryHeader};
         use zerocopy::IntoBytes as _;
 
-        let path_len = u32::try_from(path.len()).expect("a short path");
+        let path_len = wire_len(path.len()).expect("a short path");
         let header = ShareEntryHeader::new(SHARE_MODE_RW, SHARE_KIND_FILE, path_len);
         let mut out = header.as_bytes().to_vec();
         out.extend_from_slice(path);

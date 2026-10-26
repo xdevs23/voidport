@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use rustix::fs::{AtFlags, CWD, Mode, RenameFlags};
 use rustix::io::Errno;
+use voidport_proto::length::wire_len;
 use voidport_proto::message::Request;
 use voidport_proto::ops::dir::{
     DirEntryHeader, DirEntryWriter, LinkRequest, LinkResponse, MkdirRequest, MkdirResponse,
@@ -349,7 +350,7 @@ impl Listing {
             return Ok(Admit::Unfit);
         }
         let encoded = (|| {
-            let name_len = u32::try_from(name.len()).map_err(|_| Errno::NAMETOOLONG)?;
+            let name_len = wire_len(name.len()).map_err(|_| Errno::NAMETOOLONG)?;
             let header = DirEntryHeader::new(
                 entry_of(&resolved),
                 self.cookie + index as u64 + 1,

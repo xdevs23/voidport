@@ -10,6 +10,7 @@ use std::os::fd::AsFd as _;
 use rustix::io::Errno;
 use voidport_memory::Buffer;
 use voidport_proto::frame::FrameWriter;
+use voidport_proto::length::wire_len;
 use voidport_proto::message::Request;
 use voidport_proto::ops::xattr::{
     GetxattrRequest, GetxattrResponse, ListxattrRequest, ListxattrResponse, RemovexattrRequest,
@@ -118,7 +119,7 @@ pub fn listxattr(
     let mut guest_size: u32 = 0;
     let mut stream_len = 0usize;
     for name in names() {
-        let len = u32::try_from(name.len()).map_err(|_| Errno::OVERFLOW)?;
+        let len = wire_len(name.len()).map_err(|_| Errno::OVERFLOW)?;
         guest_size = guest_size
             .checked_add(len)
             .and_then(|size| size.checked_add(1))
@@ -145,8 +146,7 @@ pub fn listxattr(
                 .ok_or(Errno::RANGE)?,
         );
         for name in names() {
-            let header =
-                XattrNameHeader::new(u32::try_from(name.len()).map_err(|_| Errno::OVERFLOW)?);
+            let header = XattrNameHeader::new(wire_len(name.len()).map_err(|_| Errno::OVERFLOW)?);
             stream.push(&header, name).map_err(|_| Errno::OVERFLOW)?;
         }
         stream.written()

@@ -189,6 +189,7 @@ fn listener_add_list_and_remove_round_trip_through_the_cli() {
 
 fn mount(server: &RunningServer, namespace: &str, subpath: &str) -> TcpStream {
     use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameWriter, Parsed};
+    use voidport_proto::length::wire_len;
     use voidport_proto::limits::LIMITS;
     use voidport_proto::message::{RequestHead, ResponseOutcome};
     use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
@@ -198,8 +199,8 @@ fn mount(server: &RunningServer, namespace: &str, subpath: &str) -> TcpStream {
     let body = HelloRequest {
         protocol_version: U32::new(voidport_proto::PROTOCOL_VERSION),
         flags: U32::ZERO,
-        namespace_len: U32::new(u32::try_from(namespace.len()).expect("the name is short")),
-        subpath_len: U32::new(u32::try_from(subpath.len()).expect("the subpath is short")),
+        namespace_len: wire_len(namespace.len()).expect("the name is short"),
+        subpath_len: wire_len(subpath.len()).expect("the subpath is short"),
         auth_len: U32::ZERO,
         token_len: U32::ZERO,
     };

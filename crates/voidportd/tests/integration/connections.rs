@@ -18,6 +18,7 @@ use voidport_control::{
     NamespaceName, OwnershipSpec, Request, Rule, SessionSummary, ShareMode, UnmappedPolicy,
 };
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame};
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{REQUEST_HEAD_LEN, ResponseOutcome};
 use voidport_proto::ops::connection::{OutcomeRequest, RetireRequest};
@@ -434,7 +435,7 @@ fn joins_dropped_before_a_request_leave_nothing_held() {
     // end of the stream closes it; the reply is never read.
     let mut unread = fixture.server.dial();
     let token = first.token().to_vec();
-    let token_len = u32::try_from(token.len()).expect("the token length fits the field");
+    let token_len = wire_len(token.len()).expect("the token length fits the field");
     let (_, hello) = unread.encoded(0, &HelloRequest::join(token_len), &token);
     unread.send_bytes(&hello);
     unread.shutdown_write();

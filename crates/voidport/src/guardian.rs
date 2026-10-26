@@ -71,6 +71,7 @@ use voidport_fuse::{
     AutoUnmountCopy, ClonedConnection, Connection, Filesystem, Fusermount, Negotiated, ServeError,
     Session, Stopper, UnmountError,
 };
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::{LIMITS, Part};
 use voidport_spawn::{Program, SpawnError, Stream};
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
@@ -300,7 +301,7 @@ fn longest_path() -> u32 {
 }
 
 fn path_length(path: &[u8]) -> Result<u32, GuardianError> {
-    u32::try_from(path.len())
+    wire_len(path.len())
         .ok()
         .filter(|&length| length <= longest_path())
         .ok_or(GuardianError::PathTooLong)

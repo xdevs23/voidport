@@ -2,6 +2,7 @@ use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::attr::EntryOut;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{FLAG_RESPONSE, Frame, FrameHeader, FrameKind, FrameWriter, Parsed};
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::{Limits, Part};
 use voidport_proto::message::{MAX_ERRNO, RequestHead, ResponseHead};
 use voidport_proto::opcode::{Opcode, values};
@@ -51,7 +52,7 @@ fn response_body(status: i32, message: &[u8], payload: &[u8]) -> Vec<u8> {
 
 fn lookup_frame(name: &[u8]) -> Vec<u8> {
     let message = LookupRequest {
-        name_len: U32::new(u32::try_from(name.len()).unwrap()),
+        name_len: wire_len(name.len()).unwrap(),
     };
     frame(
         values::LOOKUP,
@@ -125,7 +126,7 @@ fn a_frame_of_the_old_layout_ends_the_connection() {
     let body = HelloRequest {
         protocol_version: U32::new(1),
         flags: U32::ZERO,
-        namespace_len: U32::new(u32::try_from(namespace.len()).unwrap()),
+        namespace_len: wire_len(namespace.len()).unwrap(),
         subpath_len: U32::ZERO,
         auth_len: U32::ZERO,
         token_len: U32::ZERO,

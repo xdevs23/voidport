@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 use voidport_control::NamespaceName;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::FrameWriter;
+use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::ops::recall::Recall;
 use voidport_proto::ops::share::{
@@ -335,7 +336,7 @@ pub fn encode_entry(path: &str, entry: &ShareEntry, piece: &mut [u8]) -> Option<
     let header = ShareEntryHeader::new(
         wire_mode(entry.mode),
         wire_kind(entry.kind),
-        u32::try_from(path.len()).ok()?,
+        wire_len(path.len()).ok()?,
     );
     let header = header.as_bytes();
     let len = header.len() + path.len();

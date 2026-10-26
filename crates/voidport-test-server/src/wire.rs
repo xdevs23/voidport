@@ -10,6 +10,7 @@ use voidport_proto::attr::{Attr, EntryOut};
 use voidport_proto::frame::{
     FLAG_RESPONSE, FRAME_HEADER_LEN, Frame, FrameKind, FrameWriter, Parsed,
 };
+use voidport_proto::length;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::limits::Limits;
 use voidport_proto::message::{
@@ -64,8 +65,8 @@ const UNBOUNDED: Limits = Limits {
 };
 
 /// A length of a part of a message, as the wire carries it.
-fn wire_len(length: usize) -> U32 {
-    U32::new(u32::try_from(length).expect("a part that the wire can carry"))
+fn wire_len<T: From<u32>>(length: usize) -> T {
+    length::wire_len(length).expect("a part that the wire can carry")
 }
 
 /// The errnos the tests assert on, as the wire carries them: negated.
@@ -311,7 +312,7 @@ impl WireClient {
         let body = HelloRequest {
             namespace_len: wire_len(namespace.len()),
             subpath_len: wire_len(subpath.len()),
-            ..HelloRequest::join(wire_len(token.len()).get())
+            ..HelloRequest::join(wire_len(token.len()))
         };
         let mut payload = Vec::new();
         payload.extend_from_slice(namespace);
