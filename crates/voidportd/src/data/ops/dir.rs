@@ -11,6 +11,7 @@ use voidport_proto::ops::dir::{
     RmdirResponse, SymlinkRequest, SymlinkResponse, UnlinkRequest, UnlinkResponse,
     listing_reply_bound_for, rename_flags,
 };
+use voidport_rules::GuestIds;
 
 use super::node::entry_of;
 use super::{Context, OpResult, name_of};
@@ -20,7 +21,6 @@ use crate::data::session::{ParentDir, PrivilegedView, Resolved, Session, Site};
 use crate::host::open::{MadeEntry, dup, pin_child, proc_path};
 use crate::host::{HostAttr, HostIdentity};
 use crate::namespace::Namespace;
-use crate::rules::GuestIds;
 
 pub fn mkdir(context: &Context<'_>, request: Request<'_, MkdirRequest>) -> OpResult {
     let session = context.session;
@@ -388,7 +388,7 @@ fn adopt(
     session: &Session,
     site: &Site,
     parent: &crate::data::node::Node,
-    name: &crate::rules::Name,
+    name: &voidport_rules::Name,
     adoption: &Adoption<'_>,
 ) -> Result<Resolved, Errno> {
     let fd = pin_child(site.directory.as_fd(), &site.name)?;

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 use voidport_proto::attr::Attr;
+use voidport_rules::{GuestIds, HostBacking};
 
 use super::Session;
 use crate::data::node::{Node, NodeBacking};
@@ -10,7 +11,6 @@ use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::host::synthesized_attr;
 use crate::namespace::Namespace;
 use crate::records::{HostLocator, Privileged, PrivilegedBits, Records};
-use crate::rules::{GuestIds, HostBacking};
 
 /// Resolved once per operation, so a listing costs a map lookup per entry and
 /// needs no cache or invalidation.

@@ -3,6 +3,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 
 use rustix::fs::{Dir, OFlags};
 use rustix::io::Errno;
+use voidport_rules::{HostBacking, Name, Resolution};
 
 use super::resolve::EntrySite;
 use super::{ParentDir, Session};
@@ -12,7 +13,6 @@ use crate::host::HostIdentity;
 use crate::host::attr::HostAttr;
 use crate::host::open::{pin_relative, reopen};
 use crate::namespace::Namespace;
-use crate::rules::{HostBacking, Name, Resolution};
 
 /// A synthesized directory has no ids to judge.
 enum Listed {

@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 use voidport_control::NamespaceName;
+use voidport_rules::NamespacePath;
 
 use crate::data::ids::{Generations, IdSpace};
 use crate::host::HostIdentity;
-use crate::rules::NamespacePath;
 
 /// Server-global: a table in a namespace snapshot would renumber every
 /// unchanged directory on each mutation.

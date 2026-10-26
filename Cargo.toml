@@ -6,6 +6,7 @@ members = [
     "crates/voidport-tasks",
     "crates/voidport-session",
     "crates/voidport-control",
+    "crates/voidport-rules",
     "crates/voidportd",
     "crates/voidport-spawn",
     "crates/voidport-fuse",
@@ -45,6 +46,7 @@ voidport-proto = { path = "crates/voidport-proto" }
 # no_std and MIT, so the GPL-2.0-only kernel client may link it.
 voidport-session = { path = "crates/voidport-session" }
 voidport-pty = { path = "crates/voidport-pty" }
+voidport-rules = { path = "crates/voidport-rules" }
 voidport-test-host = { path = "crates/voidport-test-host" }
 voidport-test-support = { path = "crates/voidport-test-support" }
 voidport-test-client = { path = "crates/voidport-test-client" }
@@ -79,7 +81,8 @@ linux-raw-sys = { version = "0.12.1", default-features = false, features = [
     "general",
     "no_std",
 ] }
-memchr = "2.8"
+# Without default features, so that voidport-rules builds without std.
+memchr = { version = "=2.8.3", default-features = false }
 percent-encoding = "2.3"
 procfs = { version = "=0.18.0", default-features = false }
 ratatui = { version = "0.30", features = ["crossterm_0_29"] }

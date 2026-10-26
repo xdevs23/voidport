@@ -20,12 +20,12 @@ use voidport_proto::ops::share::{
     SHARE_MODE_RO, SHARE_MODE_RW, ShareAdded, ShareChanged, ShareEnded, ShareEntryHeader,
     ShareRemoved, ShareSnapshotBegin, ShareSnapshotEnd,
 };
+use voidport_rules::{EffectiveMode, NamespacePath};
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 
 use crate::data::recall::RecallNotice;
 use crate::registry::Registry;
-use crate::rules::{EffectiveMode, NamespacePath};
 use crate::share::{ShareEntry, ShareKind, ShareSet, share_set};
 
 /// A handoff depth: a consumer that drains at all never reaches it. Sized so an

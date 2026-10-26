@@ -6,7 +6,8 @@
 //! Evaluation is live: nothing is precomputed per host entry, so a host
 //! directory created after a rule was written is covered at its next lookup.
 
-use std::collections::BTreeSet;
+use alloc::collections::BTreeSet;
+use alloc::vec::Vec;
 
 use super::mode::EffectiveMode;
 use super::name::Name;
@@ -303,10 +304,14 @@ impl<V, K: FnMut(&Name, &Resolution) -> Option<V>> Listing<V, K> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::borrow::ToOwned;
+    use alloc::format;
+    use alloc::string::{String, ToString};
+
     use super::*;
-    use crate::rules::mode::ShareMode;
-    use crate::rules::table::RuleSpec;
-    use crate::rules::test_support::{
+    use crate::mode::ShareMode;
+    use crate::table::RuleSpec;
+    use crate::test_support::{
         describe, describe_backing, dir, enumerate, listing, name, path, table,
     };
 
@@ -710,7 +715,7 @@ mod tests {
         ]);
         let listed = enumerate(&table, &dir(&table, "/"), [name("ignored")]);
         let expected: Vec<Name> = table
-            .structural_children(&crate::rules::path::NamespacePath::root())
+            .structural_children(&crate::path::NamespacePath::root())
             .into_iter()
             .collect();
         assert_eq!(

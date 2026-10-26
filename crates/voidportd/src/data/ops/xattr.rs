@@ -17,11 +17,11 @@ use voidport_proto::ops::xattr::{
     RemovexattrResponse, SetxattrRequest, SetxattrResponse, XattrNameHeader, XattrNameWriter,
     setxattr_flags,
 };
+use voidport_rules::XattrRules;
 use zerocopy::byteorder::little_endian::U32;
 
 use super::{Buffers, Context, OpResult};
 use crate::host::xattr;
-use crate::rules::XattrRules;
 
 pub fn getxattr(
     context: &Context<'_>,
@@ -211,8 +211,9 @@ fn flags_of(flags: u32) -> rustix::fs::XattrFlags {
 
 #[cfg(test)]
 mod tests {
+    use voidport_rules::{XattrSpec, XattrVerdict};
+
     use super::*;
-    use crate::rules::{XattrSpec, XattrVerdict};
 
     #[test]
     fn the_two_guards_answer_the_errnos_the_design_pins() {

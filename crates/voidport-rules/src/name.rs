@@ -2,8 +2,9 @@
 //! and the wire protocol sends them as such, so the engine does not force them
 //! through UTF-8.
 
-use std::fmt;
-use std::sync::Arc;
+use alloc::string::String;
+use alloc::sync::Arc;
+use core::fmt;
 
 /// The rule engine assumes lookup components are single names. [`Name::new`]
 /// rejects anything containing `/`, `.` or `..`, so the type enforces it. A clone
@@ -70,6 +71,9 @@ pub enum NameError {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+    use alloc::{format, vec};
+
     use super::*;
 
     #[test]

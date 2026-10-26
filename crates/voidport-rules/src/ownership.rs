@@ -13,7 +13,7 @@
 //!
 //! The module is pure: the server identity and the squash ids are injected.
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
 
 /// Used numerically, never resolved through NSS.
 pub const DEFAULT_SQUASH_ID: u32 = 65534;

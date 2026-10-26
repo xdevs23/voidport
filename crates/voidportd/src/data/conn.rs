@@ -366,11 +366,11 @@ fn hello_reply(request_id: u64, connection_id: u64, token: &str) -> Result<Vec<u
     Ok(buffer)
 }
 
-fn parse_subpath(raw: &[u8]) -> Result<crate::rules::NamespacePath, Errno> {
+fn parse_subpath(raw: &[u8]) -> Result<voidport_rules::NamespacePath, Errno> {
     if raw.is_empty() {
-        return Ok(crate::rules::NamespacePath::root());
+        return Ok(voidport_rules::NamespacePath::root());
     }
-    crate::rules::NamespacePath::parse_bytes(raw).map_err(|_| Errno::INVAL)
+    voidport_rules::NamespacePath::parse_bytes(raw).map_err(|_| Errno::INVAL)
 }
 
 /// Everything else a request does is the same on both transports, so one
@@ -1923,11 +1923,11 @@ mod tests {
     fn an_empty_subpath_mounts_the_namespace_root() {
         assert_eq!(
             parse_subpath(b"").expect("valid"),
-            crate::rules::NamespacePath::root()
+            voidport_rules::NamespacePath::root()
         );
         assert_eq!(
             parse_subpath(b"/a/b").expect("valid"),
-            crate::rules::NamespacePath::parse("/a/b").expect("valid")
+            voidport_rules::NamespacePath::parse("/a/b").expect("valid")
         );
         assert_eq!(parse_subpath(b"a/b").expect_err("relative"), Errno::INVAL);
         assert_eq!(parse_subpath(b"/a/..").expect_err("escape"), Errno::INVAL);

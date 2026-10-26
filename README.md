@@ -230,7 +230,7 @@ The full texts are in `LICENSES/`.
 
 | Component | License |
 |---|---|
-| `voidportd` | AGPL-3.0-only |
+| `voidportd`, `voidport-rules` | AGPL-3.0-only |
 | `voidport-proto`, `voidport-session` | MIT |
 | `kernel/` | GPL-2.0-only |
 | every other crate | GPL-3.0-only |

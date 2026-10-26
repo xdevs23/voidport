@@ -1,3 +1,8 @@
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 use super::name::Name;
 use super::path::NamespacePath;
 use super::resolve::{DirContext, DirEntry, Resolution};

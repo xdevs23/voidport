@@ -4,15 +4,14 @@ use voidport_control::{
     HostId, IdSentinel, NamespaceSpec, OwnershipSpec, Rule, ShareMode, UnmappedPolicy, XattrRule,
     XattrVerdict,
 };
+use voidport_rules::{
+    HostTarget, IdMap, IdMapError, IdMapping, Ownership, OwnershipError, OwnershipMode, RuleSpec,
+    RuleTable, ServerIdentity, SquashIds, TableError, XattrRules, XattrRulesError, XattrSpec,
+};
 
 use super::Environment;
 use crate::host::{GraftError, Grafts};
 use crate::namespace::{Namespace, PolicyModes};
-use crate::rules::{
-    self, HostTarget, IdMap, IdMapError, IdMapping, Ownership, OwnershipError, OwnershipMode,
-    RuleSpec, RuleTable, ServerIdentity, SquashIds, TableError, XattrRules, XattrRulesError,
-    XattrSpec,
-};
 
 /// # Errors
 ///
@@ -53,10 +52,10 @@ pub fn build_xattr_rules(rules: &[XattrRule]) -> Result<XattrRules, NamespaceErr
     .map_err(NamespaceError::XattrRules)
 }
 
-fn verdict(verdict: XattrVerdict) -> rules::XattrVerdict {
+fn verdict(verdict: XattrVerdict) -> voidport_rules::XattrVerdict {
     match verdict {
-        XattrVerdict::Allow => rules::XattrVerdict::Allow,
-        XattrVerdict::Deny => rules::XattrVerdict::Deny,
+        XattrVerdict::Allow => voidport_rules::XattrVerdict::Allow,
+        XattrVerdict::Deny => voidport_rules::XattrVerdict::Deny,
     }
 }
 
@@ -89,9 +88,9 @@ pub fn build_ownership(
                 uid: build_id_map(uid_map, IdTable::Uid, environment)?,
                 gid: build_id_map(gid_map, IdTable::Gid, environment)?,
                 unmapped: match unmapped {
-                    UnmappedPolicy::Squash => rules::UnmappedPolicy::Squash,
-                    UnmappedPolicy::Hide => rules::UnmappedPolicy::Hide,
-                    UnmappedPolicy::Passthrough => rules::UnmappedPolicy::Passthrough,
+                    UnmappedPolicy::Squash => voidport_rules::UnmappedPolicy::Squash,
+                    UnmappedPolicy::Hide => voidport_rules::UnmappedPolicy::Hide,
+                    UnmappedPolicy::Passthrough => voidport_rules::UnmappedPolicy::Passthrough,
                 },
             },
             SquashIds::new(*squash_uid, *squash_gid),
@@ -126,11 +125,11 @@ pub fn build_rules(rules: &[Rule], environment: &Environment) -> Result<RuleTabl
     RuleTable::build(specs).map_err(NamespaceError::Rules)
 }
 
-fn share_mode(mode: ShareMode) -> rules::ShareMode {
+fn share_mode(mode: ShareMode) -> voidport_rules::ShareMode {
     match mode {
-        ShareMode::Rw => rules::ShareMode::Rw,
-        ShareMode::Ro => rules::ShareMode::Ro,
-        ShareMode::Hidden => rules::ShareMode::Hidden,
+        ShareMode::Rw => voidport_rules::ShareMode::Rw,
+        ShareMode::Ro => voidport_rules::ShareMode::Ro,
+        ShareMode::Hidden => voidport_rules::ShareMode::Hidden,
     }
 }
 
@@ -209,8 +208,8 @@ pub enum NamespaceError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::{EffectiveMode, GuestIds, HostIds, NamespacePath, OwnerPresentation};
     use voidport_control::{IdMapping as SpecMapping, NamespaceName};
+    use voidport_rules::{EffectiveMode, GuestIds, HostIds, NamespacePath, OwnerPresentation};
     use voidport_test_host::Scratch;
 
     fn environment() -> Environment {
@@ -434,17 +433,20 @@ mod tests {
         let path = |raw: &str| NamespacePath::parse(raw).expect("valid path");
         assert_eq!(
             table.literal(&path("/a")).map(|rule| rule.mode),
-            Some(rules::ShareMode::Rw)
+            Some(voidport_rules::ShareMode::Rw)
         );
         assert_eq!(
             table.literal(&path("/a/ro")).map(|rule| rule.mode),
-            Some(rules::ShareMode::Ro)
+            Some(voidport_rules::ShareMode::Ro)
         );
         assert_eq!(
             table.literal(&path("/a/secret")).map(|rule| rule.mode),
-            Some(rules::ShareMode::Hidden)
+            Some(voidport_rules::ShareMode::Hidden)
         );
-        assert_eq!(table.wildcard(&path("/a")), Some(rules::ShareMode::Ro));
+        assert_eq!(
+            table.wildcard(&path("/a")),
+            Some(voidport_rules::ShareMode::Ro)
+        );
         assert_eq!(
             table
                 .literal(&path("/a/ro"))

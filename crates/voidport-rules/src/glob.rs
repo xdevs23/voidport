@@ -38,6 +38,8 @@ pub(super) fn covers_bytes(pattern: &[u8], name: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use alloc::{format, vec};
+
     use super::covers_bytes;
 
     fn covers(pattern: &str, name: &str) -> bool {

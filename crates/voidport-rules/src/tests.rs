@@ -1,7 +1,10 @@
 //! Properties that only exist across pieces: insertion-order independence over
-//! whole tables, alias directories, and the purity of the engine.
+//! whole tables and alias directories.
 
-use std::collections::BTreeSet;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec::Vec;
+use alloc::{format, vec};
 
 use super::mode::{EffectiveMode, ShareMode};
 use super::name::Name;
@@ -295,83 +298,4 @@ fn insertion_order_never_changes_which_defect_is_reported() {
         let error = RuleTable::build(ordering.clone()).expect_err("two defects");
         assert_eq!(error, expected, "error differs for ordering {ordering:?}");
     }
-}
-
-/// `include_str!` reads at compile time, so the check below does no I/O. This
-/// module is absent from the list because it names the forbidden paths in order
-/// to reject them.
-const MODULE_SOURCES: [(&str, &str); 9] = [
-    ("mod.rs", include_str!("mod.rs")),
-    ("mode.rs", include_str!("mode.rs")),
-    ("name.rs", include_str!("name.rs")),
-    ("ownership.rs", include_str!("ownership.rs")),
-    ("path.rs", include_str!("path.rs")),
-    ("pattern.rs", include_str!("pattern.rs")),
-    ("resolve.rs", include_str!("resolve.rs")),
-    ("table.rs", include_str!("table.rs")),
-    ("xattr.rs", include_str!("xattr.rs")),
-];
-
-const ALLOWED_STD_IMPORTS: [&str; 3] = ["std::collections", "std::fmt", "std::sync"];
-
-const FORBIDDEN_IMPORTS: [&str; 9] = [
-    "rustix",
-    "tokio",
-    "std::env",
-    "std::fs",
-    "std::io",
-    "std::net",
-    "std::process",
-    "std::thread",
-    "std::time",
-];
-
-#[test]
-fn the_engine_imports_nothing_that_can_touch_the_world() {
-    for (module, source) in MODULE_SOURCES {
-        for line in source.lines().map(str::trim) {
-            let Some(item) = line.strip_prefix("use ") else {
-                continue;
-            };
-            let allowed = item.starts_with("super::")
-                || item.starts_with("crate::")
-                || ALLOWED_STD_IMPORTS
-                    .iter()
-                    .any(|prefix| item.starts_with(prefix));
-            assert!(
-                allowed,
-                "{module} imports `{item}`, which the engine may not depend on"
-            );
-            for forbidden in FORBIDDEN_IMPORTS {
-                assert!(
-                    !item.starts_with(forbidden),
-                    "{module} imports `{item}`, which the engine may not depend on"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn every_engine_module_is_covered_by_the_purity_check() {
-    let covered: BTreeSet<String> = MODULE_SOURCES
-        .iter()
-        .map(|(module, _)| (*module).to_owned())
-        .collect();
-    let declared: BTreeSet<String> = include_str!("mod.rs")
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("pub mod "))
-        .filter_map(|line| line.strip_suffix(';'))
-        .map(|module| format!("{module}.rs"))
-        .collect();
-    assert!(
-        !declared.is_empty(),
-        "the module list was parsed from `mod.rs`"
-    );
-    assert!(
-        declared.is_subset(&covered),
-        "unchecked engine modules: {:?}",
-        declared.difference(&covered).collect::<Vec<_>>()
-    );
-    assert!(covered.contains("mod.rs"), "`mod.rs` itself is checked too");
 }

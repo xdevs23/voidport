@@ -14,13 +14,13 @@ use std::sync::Arc;
 use rustix::fs::OFlags;
 use rustix::io::{Errno, ReadWriteFlags};
 use voidport_proto::ops::file::ReadInto;
+use voidport_rules::{Name, Resolution};
 
 use crate::data::cache::{Grant, Unserved};
 use crate::data::ids::IdSpace;
 use crate::data::locks::{FileLocks, LockAccess, Membership};
 use crate::host::lock::LockKind;
 use crate::host::{HostIdentity, Io, Transfer};
-use crate::rules::{Name, Resolution};
 
 #[derive(Clone, Debug)]
 pub struct ListingEntry {
@@ -285,7 +285,7 @@ mod tests {
 
     use crate::data::locks::LockSets;
     use crate::host::lock::LockKind;
-    use crate::rules::{EffectiveMode, HostBacking, HostTarget};
+    use voidport_rules::{EffectiveMode, HostBacking, HostTarget};
     use voidport_test_host::Scratch;
 
     fn name(raw: &str) -> Name {

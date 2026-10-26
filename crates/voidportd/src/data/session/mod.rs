@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, Weak};
 use rustix::io::Errno;
 use voidport_control::NamespaceName;
 use voidport_proto::attr::Attr;
+use voidport_rules::NamespacePath;
 
 use crate::control::service::Published;
 use crate::data::descriptor_budget::{DescriptorBudget, Pinned};
@@ -35,7 +36,6 @@ use crate::host::open::pin_relative_no_symlinks;
 use crate::host::{FileKind, SynthesizedTimes};
 use crate::namespace::Namespace;
 use crate::records::RecordStore;
-use crate::rules::NamespacePath;
 
 pub use attr::PrivilegedView;
 pub use connections::{Kept, Left, Link, Outcome};
@@ -140,7 +140,7 @@ impl Session {
         let recalls = Recalls::new();
         let mut nodes = NodeTable::new(generations.space());
         match context.state() {
-            crate::rules::DirState::Synthesized => {
+            voidport_rules::DirState::Synthesized => {
                 let root_ino = ino.synthesized(namespace.name(), context.path());
                 nodes.install_root(
                     NodeKey::Directory(context.path().clone()),
@@ -149,7 +149,7 @@ impl Session {
                     NodeBacking::Synthesized,
                 );
             }
-            crate::rules::DirState::HostBacked { backing, mode } => {
+            voidport_rules::DirState::HostBacked { backing, mode } => {
                 let graft = namespace.grafts().graft_of(backing).ok_or(Errno::NOENT)?;
                 let fd = pin_relative_no_symlinks(graft, backing.relative())?;
                 let host = HostAttr::of(fd.as_fd())?;

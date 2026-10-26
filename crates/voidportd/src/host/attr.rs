@@ -7,10 +7,10 @@ use std::os::fd::BorrowedFd;
 use rustix::fs::{AtFlags, FileType, Statx, StatxFlags, makedev, statx};
 use rustix::io::Errno;
 use voidport_proto::attr::{Attr, Timespec, file_type};
+use voidport_rules::{HostIds, OwnerPresentation, Ownership};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::records::Privileged;
-use crate::rules::{HostIds, OwnerPresentation, Ownership};
 
 /// Captured once at startup and never read from the clock again, so the
 /// structural skeleton of a namespace does not appear to change under a guest
@@ -210,7 +210,7 @@ impl HostAttr {
     ///
     /// Returns the host errno — `ENOENT` for an entry that has gone since the
     /// directory was read.
-    pub fn of_child(parent: BorrowedFd<'_>, name: &crate::rules::Name) -> Result<Self, Errno> {
+    pub fn of_child(parent: BorrowedFd<'_>, name: &voidport_rules::Name) -> Result<Self, Errno> {
         let stat = statx(parent, name.as_bytes(), AtFlags::SYMLINK_NOFOLLOW, WANTED)?;
         Ok(Self { stat })
     }
@@ -314,7 +314,7 @@ pub fn synthesized_attr(ino: u64, ownership: &Ownership, times: SynthesizedTimes
         OwnerPresentation::Visible(guest) => guest,
         OwnerPresentation::Hidden => {
             let squash = ownership.squash();
-            crate::rules::GuestIds::new(squash.uid, squash.gid)
+            voidport_rules::GuestIds::new(squash.uid, squash.gid)
         }
     };
     Attr {
@@ -341,11 +341,11 @@ fn timespec(sec: i64, nsec: u32) -> Timespec {
 mod tests {
     use super::*;
     use crate::records::PrivilegedBits;
-    use crate::rules::{
-        IdMap, IdMapping, OwnershipMode, ServerIdentity, SquashIds, UnmappedPolicy,
-    };
     use std::os::fd::AsFd;
     use std::os::unix::fs::symlink;
+    use voidport_rules::{
+        IdMap, IdMapping, OwnershipMode, ServerIdentity, SquashIds, UnmappedPolicy,
+    };
     use voidport_test_host::Scratch;
 
     fn passthrough() -> Ownership {

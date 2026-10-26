@@ -10,6 +10,7 @@ use rustix::fs::StatVfsMountFlags;
 use rustix::io::Errno;
 use voidport_proto::attr::Attr;
 use voidport_proto::ops::recall::{Granted, Grants};
+use voidport_rules::Name;
 
 use super::{PrivilegedView, Resolved, Session};
 use crate::data::delegation::{Delegation, grant_under};
@@ -17,7 +18,6 @@ use crate::data::node::Node;
 use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::namespace::Namespace;
 use crate::records::{HostLocator, PrivilegedBits};
-use crate::rules::Name;
 
 impl Session {
     /// A host read changes the access time without breaking a delegation, so

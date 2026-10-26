@@ -10,11 +10,11 @@ use support::{TempDir, daemon_config, environment};
 use voidport_control::{
     HostDirectIo, NamespaceName, NamespaceSpec, Request, Response, Rule, ShareMode,
 };
+use voidport_rules::{GuestIds, HostIds, NamespacePath, OwnerPresentation};
 use voidport_test_support::create_directory;
 use voidportd::control::service::Service;
 use voidportd::data::descriptor_budget::DescriptorLimit;
 use voidportd::error::render;
-use voidportd::rules::{GuestIds, HostIds, NamespacePath, OwnerPresentation};
 use voidportd::state::{
     InstanceLock, LoadError, LockError, StateDocument, load, load_document, persist,
 };
@@ -285,11 +285,11 @@ fn a_pattern_rule_loads_round_trips_and_resolves() {
 
     let namespace = loaded.registry.get(&name("family")).expect("built");
     let project = NamespacePath::parse("/project").expect("valid path");
-    let covered = voidportd::rules::Name::new("project-one").expect("valid name");
-    let uncovered = voidportd::rules::Name::new("other").expect("valid name");
+    let covered = voidport_rules::Name::new("project-one").expect("valid name");
+    let uncovered = voidport_rules::Name::new("other").expect("valid name");
     assert_eq!(
         namespace.rules().pattern(&project, &covered),
-        Some(voidportd::rules::ShareMode::Rw)
+        Some(voidport_rules::ShareMode::Rw)
     );
     assert_eq!(namespace.rules().pattern(&project, &uncovered), None);
 
@@ -541,9 +541,9 @@ fn an_accepted_mutation_reaches_both_memory_and_the_file() {
     assert_eq!(
         namespace
             .rules()
-            .literal(&voidportd::rules::NamespacePath::parse("/project/notes.txt").expect("valid"))
+            .literal(&voidport_rules::NamespacePath::parse("/project/notes.txt").expect("valid"))
             .map(|rule| rule.mode),
-        Some(voidportd::rules::ShareMode::Ro)
+        Some(voidport_rules::ShareMode::Ro)
     );
 }
 

@@ -20,10 +20,10 @@ use voidport_proto::ops::subscribe::{
 use zerocopy::byteorder::little_endian::U32;
 
 pub use file::LockWait;
+use voidport_rules::Name;
 
 use super::cache::{Postponed, Unserved};
 use super::session::Session;
-use crate::rules::Name;
 
 #[derive(Debug)]
 pub enum Reply {

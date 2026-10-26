@@ -503,8 +503,8 @@ mod tests {
     }
 
     fn locator(path: &Path) -> HostLocator {
-        HostLocator::of(&crate::rules::HostBacking::graft_root(
-            crate::rules::HostTarget::new(path.to_string_lossy().into_owned()),
+        HostLocator::of(&voidport_rules::HostBacking::graft_root(
+            voidport_rules::HostTarget::new(path.to_string_lossy().into_owned()),
         ))
     }
 
@@ -739,7 +739,7 @@ mod tests {
 
     #[test]
     fn a_rename_through_the_server_moves_the_locator_with_the_entry() {
-        use crate::rules::{HostTarget, Name};
+        use voidport_rules::{HostTarget, Name};
 
         let scratch = Scratch::new("records-relocate");
         let directory = std::path::PathBuf::from(scratch.directory("tree"));
@@ -747,7 +747,7 @@ mod tests {
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let held = identity(&file);
-        let graft = crate::rules::HostBacking::graft_root(HostTarget::new(
+        let graft = voidport_rules::HostBacking::graft_root(HostTarget::new(
             scratch.path().to_string_lossy().into_owned(),
         ));
         let old = graft

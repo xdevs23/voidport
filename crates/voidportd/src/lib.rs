@@ -10,7 +10,6 @@ mod random;
 pub mod reclaim;
 pub mod records;
 pub mod registry;
-pub mod rules;
 pub mod seed;
 pub mod share;
 pub mod socket;

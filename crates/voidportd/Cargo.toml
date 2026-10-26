@@ -10,6 +10,7 @@ autotests = false
 voidport-control = { workspace = true, features = ["client"] }
 voidport-memory = { workspace = true }
 voidport-proto = { workspace = true, features = ["userspace"] }
+voidport-rules = { workspace = true }
 voidport-session = { workspace = true }
 voidport-tasks = { workspace = true }
 voidport-tui = { workspace = true }
@@ -22,7 +23,6 @@ ed25519-dalek = { workspace = true }
 jsonwebtoken = { workspace = true }
 libc = { workspace = true }
 linux-raw-sys = { workspace = true }
-memchr = { workspace = true }
 percent-encoding = { workspace = true }
 rustix = { workspace = true }
 sd-notify = { workspace = true }

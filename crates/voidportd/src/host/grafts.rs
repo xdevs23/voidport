@@ -7,9 +7,9 @@ use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use rustix::io::Errno;
+use voidport_rules::{HostBacking, HostTarget, RuleTable};
 
 use crate::host::attr::{FileKind, HostAttr};
-use crate::rules::{HostBacking, HostTarget, RuleTable};
 
 /// With `O_NOFOLLOW`, a target whose last component is a symbolic link as that
 /// link, dangling or not.
@@ -101,7 +101,7 @@ pub struct GraftError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::{RuleSpec, ShareMode};
+    use voidport_rules::{RuleSpec, ShareMode};
     use voidport_test_host::Scratch;
 
     #[test]

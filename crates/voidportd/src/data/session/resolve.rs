@@ -2,6 +2,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use voidport_rules::{DirContext, EffectiveMode, HostBacking, Name, NamespacePath, Resolution};
 
 use super::{PrivilegedView, Resolved, Session};
 use crate::data::descriptor_budget::{NodePin, Pinned};
@@ -11,7 +12,6 @@ use crate::host::attr::HostAttr;
 use crate::host::open::{pin_child, pin_relative};
 use crate::host::{FileKind, synthesized_attr};
 use crate::namespace::Namespace;
-use crate::rules::{DirContext, EffectiveMode, HostBacking, Name, NamespacePath, Resolution};
 
 #[derive(Debug)]
 struct PinnedEntry {

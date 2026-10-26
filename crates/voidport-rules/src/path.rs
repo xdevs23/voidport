@@ -1,5 +1,7 @@
-use std::fmt;
-use std::sync::Arc;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
 
 use super::name::{Name, NameError};
 use super::pattern::{Pattern, PatternError};
@@ -228,9 +230,8 @@ impl RulePath {
 impl fmt::Display for RulePath {
     /// The path of a literal rule, `<directory>/*` for a wildcard, and
     /// `<directory> --match '<glob>'` for a pattern. This is a second spelling of
-    /// `voidport_control::RuleKey`: the engine may not import the protocol crate
-    /// (enforced by `rules::tests::the_engine_imports_nothing_that_can_touch_the_world`),
-    /// and the protocol crate cannot depend on this one.
+    /// `voidport_control::RuleKey`. The engine does not depend on the protocol
+    /// crate. The protocol crate cannot depend on this one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Literal(path) => write!(f, "{path}"),
@@ -265,6 +266,9 @@ pub enum PathError {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::ToString;
+
     use super::*;
 
     fn name(raw: &str) -> Name {
@@ -367,10 +371,10 @@ mod tests {
     #[test]
     fn clones_and_children_share_the_components_they_were_built_from() {
         let path = NamespacePath::parse("/a/b").unwrap();
-        assert!(std::ptr::eq(path.components(), path.clone().components()));
+        assert!(core::ptr::eq(path.components(), path.clone().components()));
         let child = path.child(&name("c"));
         for (parent, inherited) in path.components().iter().zip(child.components()) {
-            assert!(std::ptr::eq(parent.as_bytes(), inherited.as_bytes()));
+            assert!(core::ptr::eq(parent.as_bytes(), inherited.as_bytes()));
         }
     }
 
@@ -439,13 +443,13 @@ mod tests {
         assert_eq!(
             RulePath::parse_match("/a", "*"),
             Err(PathError::InvalidMatch {
-                source: crate::rules::pattern::PatternError::MatchesEverything,
+                source: crate::pattern::PatternError::MatchesEverything,
             })
         );
         assert_eq!(
             RulePath::parse_match("/a", ""),
             Err(PathError::InvalidMatch {
-                source: crate::rules::pattern::PatternError::Empty,
+                source: crate::pattern::PatternError::Empty,
             })
         );
         assert_eq!(

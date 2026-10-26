@@ -13,10 +13,10 @@ use voidport_control::{
     NamespaceSpec, OwnershipSpec, PathResolution, PermissionMode, Reply, Request, Response, Rule,
     ShareMode, UnmappedPolicy, XattrRule, XattrVerdict,
 };
+use voidport_rules::MAX_RULE_PATH_LEN;
 use voidport_test_support::create_directory;
 use voidportd::control::{CONTROL_SOCKET_MODE, ControlSocket, MAX_REQUEST_LINE, socket::BindError};
 use voidportd::daemon::{DaemonConfig, StartupError};
-use voidportd::rules::MAX_RULE_PATH_LEN;
 use voidportd::state::load_document;
 
 const STATE: &str = r#"
@@ -780,7 +780,7 @@ fn a_deleted_namespace_leaves_an_existing_holder_with_its_snapshot() {
     assert_eq!(held.name().as_str(), "project");
     assert!(
         held.rules()
-            .literal(&voidportd::rules::NamespacePath::parse("/project").expect("valid"))
+            .literal(&voidport_rules::NamespacePath::parse("/project").expect("valid"))
             .is_some()
     );
 }

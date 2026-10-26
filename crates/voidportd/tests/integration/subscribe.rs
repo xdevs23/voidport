@@ -688,8 +688,8 @@ fn rule_paths_are_capped_at_add_time_and_at_load() {
     use voidport_control::ErrorCode;
 
     let fixture = Fixture::start("subscribe-path-cap");
-    let over = format!("/{}", "a".repeat(voidportd::rules::MAX_RULE_PATH_LEN));
-    assert_eq!(over.len(), voidportd::rules::MAX_RULE_PATH_LEN + 1);
+    let over = format!("/{}", "a".repeat(voidport_rules::MAX_RULE_PATH_LEN));
+    assert_eq!(over.len(), voidport_rules::MAX_RULE_PATH_LEN + 1);
 
     let mut control = fixture.server.connect();
     let error = control.expect_error(&Request::RuleAdd {
@@ -706,7 +706,7 @@ fn rule_paths_are_capped_at_add_time_and_at_load() {
     control.apply(&Request::RuleAdd {
         namespace: name("plain"),
         rule: Rule::new(
-            &over[..voidportd::rules::MAX_RULE_PATH_LEN],
+            &over[..voidport_rules::MAX_RULE_PATH_LEN],
             ShareMode::Hidden,
         ),
     });

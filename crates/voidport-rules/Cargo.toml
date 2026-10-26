@@ -1,0 +1,13 @@
+[package]
+name = "voidport-rules"
+description = "voidport rule engine: resolves namespace paths, ownership and extended-attribute access under the rules of a namespace"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+
+[dependencies]
+memchr = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

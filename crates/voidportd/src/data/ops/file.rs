@@ -17,6 +17,7 @@ use voidport_proto::ops::file::{
 use voidport_proto::ops::recall::{
     RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
 };
+use voidport_rules::GuestIds;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::node::entry_of;
@@ -29,7 +30,6 @@ use crate::data::session::{Link, Session};
 use crate::host::Io;
 use crate::host::lock::{Conflict, LockKind, LockRange};
 use crate::host::open::{IfExists, Opened, create_or_pin, reopen};
-use crate::rules::GuestIds;
 
 /// `O_CREAT`, `O_EXCL`, `O_NOFOLLOW`, `O_DIRECTORY` and `O_PATH` are dropped,
 /// because the server has already resolved the node under containment.
@@ -516,7 +516,7 @@ pub(super) fn apply_mode(fd: std::os::fd::BorrowedFd<'_>, mode: u32) -> Result<(
 pub(super) fn record_created_mode(
     session: &crate::data::session::Session,
     fd: std::os::fd::BorrowedFd<'_>,
-    recipe: &crate::rules::HostBacking,
+    recipe: &voidport_rules::HostBacking,
     delivered: u32,
 ) -> Result<(), Errno> {
     if crate::records::PrivilegedBits::of(delivered).is_empty() {

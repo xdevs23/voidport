@@ -10,9 +10,10 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
+use voidport_rules::{EffectiveMode, HostBacking, NamespacePath};
+
 use crate::host::FileKind;
 use crate::namespace::Namespace;
-use crate::rules::{EffectiveMode, HostBacking, NamespacePath};
 
 /// `Unknown` for a targetless mode-override island, whose derived path is never
 /// opened, so no host I/O is needed to report a kind.
@@ -126,10 +127,10 @@ fn relative(path: &NamespacePath, depth: usize) -> String {
 mod tests {
     use super::*;
     use crate::namespace::PolicyModes;
-    use crate::rules::{
+    use voidport_control::NamespaceName;
+    use voidport_rules::{
         Ownership, OwnershipMode, RuleSpec, RuleTable, ServerIdentity, ShareMode, SquashIds,
     };
-    use voidport_control::NamespaceName;
     use voidport_test_host::Scratch;
 
     fn namespace(rules: Vec<RuleSpec>) -> Namespace {
@@ -145,7 +146,7 @@ mod tests {
             )
             .expect("valid ownership"),
             table,
-            crate::rules::XattrRules::default(),
+            voidport_rules::XattrRules::default(),
             true,
             grafts,
         )

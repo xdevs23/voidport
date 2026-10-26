@@ -14,8 +14,8 @@ pub mod shared_path;
 use std::path::{Path, PathBuf};
 
 use voidport_control::{NamespaceName, NamespaceSpec, OwnershipSpec, Rule, ShareMode};
+use voidport_rules::{PathError, RulePath};
 
-use crate::rules::{PathError, RulePath};
 use crate::state::{Listener, StateDocument};
 
 pub const DEFAULT_NAMESPACE: &str = "share";

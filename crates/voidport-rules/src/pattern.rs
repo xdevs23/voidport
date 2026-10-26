@@ -18,7 +18,11 @@
 //! rule encoded inside the automata, because a checker that ignores it wrongly
 //! refuses `*x` beside `.x*`.
 
-use std::fmt;
+use alloc::borrow::ToOwned;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
 
 use super::glob::covers_bytes;
 use super::name::Name;
@@ -74,7 +78,7 @@ impl Pattern {
         let mut frontier: Vec<(usize, usize)> = Vec::new();
         let discover = |frontier: &mut Vec<(usize, usize)>, seen: &mut Vec<bool>, pair| {
             let (row, column): (usize, usize) = pair;
-            if !std::mem::replace(&mut seen[row * width + column], true) {
+            if !core::mem::replace(&mut seen[row * width + column], true) {
                 frontier.push(pair);
             }
         };
@@ -100,7 +104,7 @@ impl fmt::Display for Pattern {
     }
 }
 
-fn closure(pattern: &[u8], position: usize) -> std::ops::RangeInclusive<usize> {
+fn closure(pattern: &[u8], position: usize) -> core::ops::RangeInclusive<usize> {
     let mut end = position;
     while end < pattern.len() && pattern[end] == STAR {
         end += 1;
@@ -184,6 +188,8 @@ pub enum PatternError {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString;
+
     use super::*;
 
     fn pattern(raw: &str) -> Pattern {

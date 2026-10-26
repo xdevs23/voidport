@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use voidport_control::{AuthMode, HostDirectIo, NamespaceName, PermissionMode};
+use voidport_rules::{Ownership, RuleTable, XattrRules};
 
 use crate::host::Grafts;
-use crate::rules::{Ownership, RuleTable, XattrRules};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PolicyModes {

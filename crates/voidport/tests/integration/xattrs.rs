@@ -173,7 +173,7 @@ fn xattr_rules_round_trip_through_the_operator_cli() {
         .as_error()
         .expect("server refuses no verdict")
         .message;
-    let expected = voidportd::rules::xattr::XattrRulesError::NoVerdict {
+    let expected = voidport_rules::xattr::XattrRulesError::NoVerdict {
         matches: "user.no-verdict".to_owned(),
     }
     .to_string();

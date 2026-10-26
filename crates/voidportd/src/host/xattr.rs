@@ -2,8 +2,8 @@
 //! is `O_PATH`, which the `f*xattr` calls reject. The path is the
 //! `/proc/self/fd` entry of the node, as in [`super::open::reopen`].
 //!
-//! This layer has no policy: which names a guest may touch is decided in
-//! [`crate::rules::xattr`].
+//! The names a guest may touch are checked against [`voidport_rules::xattr`]
+//! before a call reaches this layer.
 
 use std::os::fd::BorrowedFd;
 

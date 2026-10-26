@@ -21,12 +21,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use voidport_control::NamespaceName;
+use voidport_rules::HostBacking;
 
 use super::bits::PrivilegedBits;
 use super::store::{Record, Records};
 use crate::host::FileKind;
 use crate::host::attr::HostAttr;
-use crate::rules::HostBacking;
 
 /// A locator is where to look, never an identity: the stat that follows decides.
 /// It is absolute because that is what a fresh process can stat, as the graft

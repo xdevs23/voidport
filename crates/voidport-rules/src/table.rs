@@ -1,6 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::sync::Arc;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
 
 use super::mode::ShareMode;
 use super::name::Name;
@@ -78,7 +80,7 @@ impl HostBacking {
 
     #[must_use]
     pub fn child(&self, name: &Name) -> Self {
-        self.extend(std::slice::from_ref(name))
+        self.extend(core::slice::from_ref(name))
     }
 
     /// The subtree test of the rewrite after a rename: swapping the old prefix
@@ -530,9 +532,12 @@ pub enum TableError {
 
 #[cfg(test)]
 mod tests {
+    use alloc::borrow::ToOwned;
+    use alloc::format;
+
     use super::*;
-    use crate::rules::name::NameError;
-    use crate::rules::test_support::describe_backing;
+    use crate::name::NameError;
+    use crate::test_support::describe_backing;
 
     fn path(raw: &str) -> NamespacePath {
         NamespacePath::parse(raw).expect("valid namespace path")
@@ -713,8 +718,8 @@ mod tests {
     #[test]
     fn a_match_the_pattern_syntax_refuses_is_refused_at_build() {
         for (matches, expected) in [
-            ("*", crate::rules::pattern::PatternError::MatchesEverything),
-            ("", crate::rules::pattern::PatternError::Empty),
+            ("*", crate::pattern::PatternError::MatchesEverything),
+            ("", crate::pattern::PatternError::Empty),
         ] {
             let error = RuleTable::build([
                 RuleSpec::new("/a", ShareMode::Rw).with_target("/srv/a"),

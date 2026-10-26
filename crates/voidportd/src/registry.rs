@@ -117,9 +117,9 @@ pub fn summarize(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rules::NamespacePath;
     use crate::state::{Environment, build_namespace};
     use voidport_control::{NamespaceSpec, OwnershipSpec, Rule, ShareMode};
+    use voidport_rules::NamespacePath;
     use voidport_test_host::Scratch;
 
     fn name(raw: &str) -> NamespaceName {

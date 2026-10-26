@@ -22,6 +22,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use voidport_rules::{EffectiveMode, HostBacking, NamespacePath};
 
 use crate::data::cache::FileCache;
 use crate::data::delegation::Delegation;
@@ -33,7 +34,6 @@ use crate::host::attr::NodeIdentity;
 use crate::host::{FileKind, HostIdentity};
 use crate::namespace::Namespace;
 use crate::reclaim;
-use crate::rules::{EffectiveMode, HostBacking, NamespacePath};
 
 pub const ROOT_NODE_ID: u64 = 1;
 
@@ -202,7 +202,7 @@ impl NodeKey {
     #[must_use]
     pub fn listed(
         parent: &NamespacePath,
-        name: &crate::rules::Name,
+        name: &voidport_rules::Name,
         identity: HostIdentity,
         mode: EffectiveMode,
     ) -> Self {
@@ -565,8 +565,8 @@ mod tests {
     use super::*;
     use crate::data::descriptor_budget::{DescriptorBudget, Pinned};
     use crate::host::attr::HostAttr;
-    use crate::rules::{HostTarget, Name};
     use std::os::fd::AsFd as _;
+    use voidport_rules::{HostTarget, Name};
 
     fn path(raw: &str) -> NamespacePath {
         NamespacePath::parse(raw).expect("valid namespace path")

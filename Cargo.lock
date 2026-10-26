@@ -2830,6 +2830,7 @@ dependencies = [
  "voidport-fuse",
  "voidport-memory",
  "voidport-proto",
+ "voidport-rules",
  "voidport-session",
  "voidport-spawn",
  "voidport-tasks",
@@ -2972,6 +2973,14 @@ dependencies = [
  "rustix",
  "voidport-spawn",
  "vt100",
+]
+
+[[package]]
+name = "voidport-rules"
+version = "2.0.0"
+dependencies = [
+ "memchr",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -3135,7 +3144,6 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "linux-raw-sys",
- "memchr",
  "percent-encoding",
  "rustix",
  "sd-notify",
@@ -3160,6 +3168,7 @@ dependencies = [
  "voidport-memory",
  "voidport-proto",
  "voidport-pty",
+ "voidport-rules",
  "voidport-session",
  "voidport-spawn",
  "voidport-tasks",

@@ -17,9 +17,9 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
 use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, openat2, readlinkat};
 use rustix::io::Errno;
+use voidport_rules::Name;
 
 use super::attr::HostAttr;
-use crate::rules::Name;
 
 /// `RESOLVE_NO_MAGICLINKS` refuses `/proc`-style links, which are not filesystem
 /// contents and would otherwise be a way out.

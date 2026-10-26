@@ -5,6 +5,7 @@ use voidport_control::{
     AdmittedMode, ControlError, ErrorCode, Listener, ListenerInfo, NamespaceName, NamespaceSpec,
     NamespaceSummary, PathResolution, Reply, Request, Response, Rule, XattrRule,
 };
+use voidport_rules::{EffectiveMode, NamespacePath, Resolution, TableError, XattrRulesError};
 
 use crate::data::descriptor_budget::{DescriptorBudget, DescriptorLimit};
 use crate::data::listener::{BoundListener, DataListeners, ListenerError};
@@ -14,7 +15,6 @@ use crate::error::render;
 use crate::namespace::Namespace;
 use crate::records::{HostLocator, RecordHome, RecordStore};
 use crate::registry::{Registry, summarize};
-use crate::rules::{EffectiveMode, NamespacePath, Resolution, TableError, XattrRulesError};
 use crate::state::{
     Environment, LoadedState, PersistError, StateDocument, build_namespace, persist,
 };
@@ -679,19 +679,17 @@ fn describe(listener: &Listener) -> String {
     }
 }
 
-impl From<EffectiveMode> for AdmittedMode {
-    fn from(mode: EffectiveMode) -> Self {
-        match mode {
-            EffectiveMode::Rw => Self::Rw,
-            EffectiveMode::Ro => Self::Ro,
-        }
+fn admitted_mode(mode: EffectiveMode) -> AdmittedMode {
+    match mode {
+        EffectiveMode::Rw => AdmittedMode::Rw,
+        EffectiveMode::Ro => AdmittedMode::Ro,
     }
 }
 
 fn path_resolution(resolution: Resolution) -> PathResolution {
     match resolution {
         Resolution::HostBacked { backing, mode } => PathResolution::Host {
-            mode: mode.into(),
+            mode: admitted_mode(mode),
             host_path: HostLocator::of(&backing)
                 .path()
                 .components()
@@ -807,7 +805,7 @@ mod tests {
 
     #[test]
     fn a_host_backed_resolution_reports_its_mode_and_host_path() {
-        use crate::rules::{HostBacking, HostTarget, Name};
+        use voidport_rules::{HostBacking, HostTarget, Name};
         let name = |raw: &str| Name::new(raw).expect("valid name");
         let graft = |target: &str| HostBacking::graft_root(HostTarget::new(target));
         let resolved = |backing, mode| path_resolution(Resolution::HostBacked { backing, mode });

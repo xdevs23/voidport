@@ -34,6 +34,7 @@ url = { workspace = true }
 zerocopy = { workspace = true }
 
 [dev-dependencies]
+voidport-rules = { workspace = true }
 voidport-tui = { workspace = true }
 voidportd = { path = "../voidportd" }
 voidport-test-client = { workspace = true }

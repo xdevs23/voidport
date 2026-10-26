@@ -24,11 +24,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rustix::io::Errno;
 use tokio::sync::Notify;
+use voidport_rules::{HostBacking, NamespacePath};
 
 use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::host::open::pin_relative;
 use crate::namespace::Namespace;
-use crate::rules::{HostBacking, NamespacePath};
 
 /// Shared by every clone of the node: a node taken out of the table to be worked
 /// on and the entry left behind must agree about whether the descriptor is still
@@ -567,11 +567,11 @@ mod tests {
     use super::*;
     use crate::data::pending;
     use crate::host::{FileKind, Grafts};
-    use crate::rules::{
+    use std::path::Path;
+    use voidport_rules::{
         HostTarget, Name, Ownership, OwnershipMode, RuleSpec, RuleTable, ServerIdentity, ShareMode,
         SquashIds,
     };
-    use std::path::Path;
     use voidport_test_host::Scratch;
 
     fn namespace_grafting(root: &Path) -> Namespace {
@@ -590,7 +590,7 @@ mod tests {
             )
             .expect("valid ownership"),
             table,
-            crate::rules::XattrRules::default(),
+            voidport_rules::XattrRules::default(),
             true,
             grafts,
         )

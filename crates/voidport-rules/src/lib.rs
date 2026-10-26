@@ -1,8 +1,10 @@
-//! Pure logic: no syscalls, no I/O, no clock. The server identity, the squash ids
-//! and the host directory listings are injected by the caller.
+//! The rule engine of voidport. It resolves namespace paths, ownership and
+//! extended-attribute access under the rules of a namespace, with `core` and
+//! `alloc` only. The caller injects the server identity, the squash ids and the
+//! entries read from host directories.
 //!
 //! ```
-//! use voidportd::rules::{
+//! use voidport_rules::{
 //!     DirContext, EffectiveMode, Name, NamespacePath, Resolution, RuleSpec, RuleTable, ShareMode,
 //! };
 //!
@@ -23,6 +25,11 @@
 //! assert_eq!(secret, Resolution::Nonexistent);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+
+#![forbid(unsafe_code)]
+#![no_std]
+
+extern crate alloc;
 
 mod glob;
 pub mod mode;

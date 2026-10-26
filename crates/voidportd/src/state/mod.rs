@@ -76,7 +76,7 @@ mod tests {
     fn the_squash_default_agrees_with_the_rule_engine() {
         assert_eq!(
             voidport_control::DEFAULT_SQUASH_ID,
-            crate::rules::DEFAULT_SQUASH_ID
+            voidport_rules::DEFAULT_SQUASH_ID
         );
     }
 }

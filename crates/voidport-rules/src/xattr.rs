@@ -7,12 +7,16 @@
 //! A write to `system.posix_acl_*` is refused whatever the rules say, because a
 //! valid ACL blob written by the user that owns a file rewrites its mode bits
 //! outside `setattr`, the one path where the server handles a mode change.
-//! Removing an ACL name that the host does not have, or whose read the rules
-//! hide, returns `ENODATA` in the operations layer (`data::ops::xattr`),
-//! because removing what is not there is not a write.
+//! The caller answers the removal of an ACL name that the host does not have,
+//! or whose read the rules hide, with `ENODATA`, because removing what is not
+//! there is not a write.
 
-use std::collections::HashSet;
-use std::fmt;
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cmp::Reverse;
+use core::fmt;
 
 use super::glob::covers_bytes;
 
@@ -125,12 +129,7 @@ struct XattrRule {
 /// Most specific first, and deny before allow on a tie, so the answer does not
 /// depend on the order the rules were written in.
 fn order(rules: &mut [XattrRule]) {
-    rules.sort_by_key(|rule| {
-        (
-            std::cmp::Reverse(rule.glob.specificity()),
-            std::cmp::Reverse(rule.verdict),
-        )
-    });
+    rules.sort_by_key(|rule| (Reverse(rule.glob.specificity()), Reverse(rule.verdict)));
 }
 
 /// Immutable, so an operation that took a namespace snapshot resolves every
@@ -147,8 +146,7 @@ impl XattrRules {
     /// Returns [`XattrRulesError`] naming the offending rule. Load and `xattr add`
     /// build through this boundary, so both refuse identically.
     pub fn build(specs: impl IntoIterator<Item = XattrSpec>) -> Result<Self, XattrRulesError> {
-        // Membership only: hash iteration order cannot affect rule ordering.
-        let mut claimed = HashSet::new();
+        let mut claimed = BTreeSet::new();
         let mut read: Vec<XattrRule> = Vec::new();
         let mut write: Vec<XattrRule> = Vec::new();
         for spec in specs {
@@ -265,6 +263,9 @@ pub enum XattrRulesError {
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+    use alloc::string::ToString;
+
     use super::XattrAccess::{Read, Write};
     use super::XattrVerdict::{Allow, Deny};
     use super::*;
