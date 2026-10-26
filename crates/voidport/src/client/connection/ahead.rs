@@ -8,11 +8,10 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::io::AsyncRead;
 use tokio::sync::{Notify, oneshot};
 use voidport_proto::piece::Closing;
 
-use super::{Connection, Data, Piece, ReadError, fill_whole, read_length};
+use super::{Connection, Data, Piece, ReadError, ReadVectored, read_length, read_piece};
 
 /// How the reply of a stream ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,7 +241,7 @@ impl Drop for Serving<'_> {
 /// piece read last. Between two buffers, the next piece length is read, so a
 /// reply that closes there ends without a read. Returns `false` once the
 /// connection is discarded, which ends its reader.
-pub(super) async fn serve<R: AsyncRead + Unpin>(
+pub(super) async fn serve<R: ReadVectored>(
     connection: &Connection,
     reader: &mut R,
     request_id: u64,
@@ -284,7 +283,7 @@ pub(super) async fn serve<R: AsyncRead + Unpin>(
 }
 
 impl Data {
-    async fn receive<R: AsyncRead + Unpin>(
+    async fn receive<R: ReadVectored>(
         &mut self,
         reader: &mut R,
         rest: &mut u32,
@@ -297,7 +296,7 @@ impl Data {
 
 /// Reads the rest of a reply to its closing piece into `discarded`, which is
 /// not empty.
-async fn drain<R: AsyncRead + Unpin>(
+async fn drain<R: ReadVectored>(
     reader: &mut R,
     mut rest: u32,
     discarded: &mut [u8],
@@ -312,7 +311,7 @@ async fn drain<R: AsyncRead + Unpin>(
 /// Reads the pieces of a reply into `room` until it is full or the closing
 /// piece arrives, and returns how many bytes it read. `rest` is what is left of
 /// the piece read last, which the next call reads first.
-async fn fill_from<R: AsyncRead + Unpin>(
+async fn fill_from<R: ReadVectored>(
     reader: &mut R,
     room: &mut [u8],
     rest: &mut u32,
@@ -327,9 +326,16 @@ async fn fill_from<R: AsyncRead + Unpin>(
         }
         let step = (*rest).min(u32::try_from(room.len() - filled).unwrap_or(u32::MAX));
         let end = filled + step as usize;
-        fill_whole(reader, &mut room[filled..end]).await?;
+        let fills = end == room.len();
+        let length = read_piece(reader, &mut room[filled..end], fills).await?;
         *rest -= step;
         filled = end;
+        if let Some(length) = length {
+            match length.finish(reader).await? {
+                Piece::Closing(closing) => return Ok((filled, Some(closing))),
+                Piece::Of(len) => *rest = len,
+            }
+        }
     }
     Ok((filled, None))
 }
@@ -346,8 +352,11 @@ mod tests {
     use voidport_proto::ops::connection::CancelRequest;
     use voidport_proto::ops::file::ReadResponse;
     use voidport_session::replay::OpenFlags;
+    use voidportd::data::SocketTransport;
 
-    use crate::client::connection::tests::{closing, data, head, over_pair, piece};
+    use crate::client::connection::tests::{
+        CountedReads, assert_one_read_per_piece, closing, data, head, over_pair, piece, socket_pair,
+    };
     use crate::client::connection::{Nothing, Overflow, Tail};
     use crate::client::pool::Pool;
     use crate::client::pool::tests::{endpoint_path, poll_once, pool_at};
@@ -507,6 +516,51 @@ mod tests {
         server.write_all(&closing(0, true)).await.expect("sent");
         let checkout = pool.take().await.expect("the connection goes back");
         drop(checkout.give_back());
+    }
+
+    #[tokio::test]
+    async fn each_piece_read_into_a_buffer_of_a_stream_takes_one_read() {
+        let bodies: Vec<Vec<u8>> = (0..9u8).map(|at| vec![at; 16]).collect();
+        assert_one_read_per_piece(&bodies, async |transport, bodies| {
+            let (client, mut server) = socket_pair(transport);
+            let (reader, _writer) = client.split().expect("two halves");
+            let mut sent: Vec<u8> = bodies.iter().flat_map(|body| piece(body)).collect();
+            sent.extend(closing(0, true));
+            server.write_all(&sent).await.expect("sent");
+
+            let mut reader = CountedReads { reader, reads: 0 };
+            let mut room = [0u8; 1024];
+            let mut rest = 0;
+            let (filled, closed) = fill_from(&mut reader, &mut room, &mut rest)
+                .await
+                .expect("in frame");
+            assert_eq!(room[..filled], bodies.concat(), "{transport}");
+            assert_eq!(
+                (closed, rest),
+                (Some(Closing::done(true)), 0),
+                "{transport}"
+            );
+            reader.reads
+        })
+        .await;
+    }
+
+    /// The server is gone after the piece. A call for the length after it
+    /// would fail.
+    #[tokio::test]
+    async fn a_piece_that_fills_a_buffer_is_read_without_the_length_after_it() {
+        let (client, mut server) = socket_pair(SocketTransport::Unix);
+        let (mut reader, _writer) = client.split().expect("two halves");
+        server.write_all(&piece(b"abcd")).await.expect("sent");
+        drop(server);
+
+        let mut room = [0u8; 4];
+        let mut rest = 0;
+        let (filled, closed) = fill_from(&mut reader, &mut room, &mut rest)
+            .await
+            .expect("in frame");
+        assert_eq!((filled, closed, rest), (4, None, 0));
+        assert_eq!(&room, b"abcd");
     }
 
     #[tokio::test]

@@ -1090,19 +1090,12 @@ async fn stream_into<R: ReadVectored>(
             Overflow::Park => len.min(destination.room()),
             Overflow::Fault => len,
         };
-        // A destination this piece fills parks the reply, and the server may
-        // not have sent the length of the next piece yet.
         let fills = overflow == Overflow::Park && taken == destination.room();
         let slot = destination.slot(taken).map_err(Fault::Framing)?;
-        if fills {
-            fill_whole(reader, slot).await?;
-            destination.took(taken as usize).map_err(Fault::Framing)?;
-        } else {
-            let mut length = [0u8; PIECE_LEN_LEN];
-            let read = read_piece(reader, slot, &mut length).await?;
-            destination.took(taken as usize).map_err(Fault::Framing)?;
-            fill_whole(reader, &mut length[read..]).await?;
-            next = Some(next_piece(reader, &length).await?);
+        let length = read_piece(reader, slot, fills).await?;
+        destination.took(taken as usize).map_err(Fault::Framing)?;
+        if let Some(length) = length {
+            next = Some(length.finish(reader).await?);
         }
         if taken < len {
             return Ok(Received::Parked { rest: len - taken });
@@ -1110,19 +1103,26 @@ async fn stream_into<R: ReadVectored>(
     }
 }
 
-/// Reads `piece` whole, and with it as much of the length of the next piece
-/// of the same reply as the last read returns. Returns how many bytes of that
-/// length it read.
+/// Reads `piece` whole. A piece that does not fill its buffer is read together
+/// with as much of the next length as the last call returns. That length is
+/// always part of the same reply. A piece that fills its buffer is read alone.
+/// A full buffer returns without waiting. The server may not have sent the next
+/// length yet.
 async fn read_piece<R: ReadVectored>(
     reader: &mut R,
     piece: &mut [u8],
-    length: &mut [u8; PIECE_LEN_LEN],
-) -> Result<usize, ReadError> {
+    fills: bool,
+) -> Result<Option<Length>, ReadError> {
+    if fills {
+        fill_whole(reader, piece).await?;
+        return Ok(None);
+    }
+    let mut length = Length::default();
     let mut filled = 0;
     while filled < piece.len() {
         let mut parts = [
             IoSliceMut::new(&mut piece[filled..]),
-            IoSliceMut::new(length),
+            IoSliceMut::new(&mut length.bytes),
         ];
         match reader
             .read_vectored(&mut parts)
@@ -1133,7 +1133,21 @@ async fn read_piece<R: ReadVectored>(
             read => filled += read,
         }
     }
-    Ok(filled - piece.len())
+    length.read = filled - piece.len();
+    Ok(Some(length))
+}
+
+#[derive(Default)]
+struct Length {
+    bytes: [u8; PIECE_LEN_LEN],
+    read: usize,
+}
+
+impl Length {
+    async fn finish<R: AsyncRead + Unpin>(mut self, reader: &mut R) -> Result<Piece, ReadError> {
+        fill_whole(reader, &mut self.bytes[self.read..]).await?;
+        next_piece(reader, &self.bytes).await
+    }
 }
 
 async fn read_entries<R: AsyncRead + Unpin>(
@@ -1162,9 +1176,7 @@ enum Piece {
 }
 
 async fn read_length<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Piece, ReadError> {
-    let mut len = [0u8; PIECE_LEN_LEN];
-    fill_whole(reader, &mut len).await?;
-    next_piece(reader, &len).await
+    Length::default().finish(reader).await
 }
 
 async fn next_piece<R: AsyncRead + Unpin>(
@@ -1311,9 +1323,9 @@ pub(crate) mod tests {
 
     impl ReadVectored for tokio::io::DuplexStream {}
 
-    struct CountedReads<R> {
-        reader: R,
-        reads: usize,
+    pub(super) struct CountedReads<R> {
+        pub(super) reader: R,
+        pub(super) reads: usize,
     }
 
     impl<R: AsyncRead + Unpin + Send> AsyncRead for CountedReads<R> {
@@ -1367,7 +1379,7 @@ pub(crate) mod tests {
         reader.reads
     }
 
-    async fn assert_one_read_per_piece<P>(
+    pub(super) async fn assert_one_read_per_piece<P>(
         pieces: &[P],
         count_reads: impl AsyncFn(SocketTransport, &[P]) -> usize,
     ) {
@@ -1440,7 +1452,7 @@ pub(crate) mod tests {
     }
 
     /// Returns the client end and the server end.
-    fn socket_pair(transport: SocketTransport) -> (Transport, Transport) {
+    pub(super) fn socket_pair(transport: SocketTransport) -> (Transport, Transport) {
         match transport {
             SocketTransport::Tcp => {
                 let (client, server) =
