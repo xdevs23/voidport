@@ -306,6 +306,15 @@ mod tests {
     const MEMORY: u64 = 0x10_0000;
     const USED: u64 = 0x1000;
 
+    /// `VRING_DESC_F_WRITE` in the 16 bits of the flags of a descriptor. A flag
+    /// past them stops the build.
+    const DEVICE_WRITES: u16 = {
+        let [low, high, ..] = VRING_DESC_F_WRITE.to_le_bytes();
+        let flag = u16::from_le_bytes([low, high]);
+        assert!(flag as u32 == VRING_DESC_F_WRITE);
+        flag
+    };
+
     fn memory() -> Memory {
         let file = File::from(
             memfd_create("voidport-keeper-test", MemfdFlags::ALLOW_SEALING).expect("a memfd"),
@@ -318,12 +327,8 @@ mod tests {
 
     fn make_available(queue: &MockSplitQueue<'_, GuestMemoryMmap>, heads: &[u16]) {
         for &head in heads {
-            let descriptor = Descriptor::new(
-                0x2000 + 0x100 * u64::from(head),
-                0x100,
-                u16::try_from(VRING_DESC_F_WRITE).unwrap(),
-                0,
-            );
+            let descriptor =
+                Descriptor::new(0x2000 + 0x100 * u64::from(head), 0x100, DEVICE_WRITES, 0);
             queue
                 .desc_table()
                 .store(head, RawDescriptor::from(descriptor))
