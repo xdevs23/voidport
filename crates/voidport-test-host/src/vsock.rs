@@ -31,6 +31,10 @@ pub fn probe() -> io::Result<()> {
 }
 
 /// Returns the dialed end and the accepted end.
+///
+/// # Errors
+///
+/// Returns the error of the first socket call that fails.
 pub fn loopback_pair() -> io::Result<(vsock::VsockStream, vsock::VsockStream)> {
     // The kernel picks the port as part of the bind, so no other process can take it first.
     let listener =
