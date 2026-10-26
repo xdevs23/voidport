@@ -54,11 +54,11 @@ impl ControlClient {
     /// Panics where the socket cannot be read.
     pub fn read_line(&mut self) -> Option<String> {
         let mut line = String::new();
-        let read = self
-            .stream
+        self.stream
             .read_line(&mut line)
+            .map(drop)
             .expect("the socket is readable");
-        (read > 0 && line.ends_with('\n')).then_some(line)
+        line.ends_with('\n').then_some(line)
     }
 
     /// # Panics

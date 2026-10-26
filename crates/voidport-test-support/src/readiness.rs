@@ -59,8 +59,9 @@ impl ReadinessSocket {
                 PollFd::new(&self.socket, PollFlags::IN),
                 PollFd::new(&exited, PollFlags::IN),
             ];
-            let ready = poll(&mut events, None).expect("waiting on readiness and exit");
-            assert_ne!(ready, 0, "a wait without a timeout ends on a descriptor");
+            poll(&mut events, None)
+                .map(drop)
+                .expect("waiting on readiness and exit");
             if events[0].revents().contains(PollFlags::IN) {
                 if self.receive_ready() {
                     return Startup::Ready;
