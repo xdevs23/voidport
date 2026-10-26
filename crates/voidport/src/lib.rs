@@ -1,4 +1,5 @@
 pub mod client;
+pub mod defaults;
 pub mod fuse;
 pub mod guardian;
 pub mod kernel;

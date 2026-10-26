@@ -80,8 +80,6 @@ use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 pub use self::lifeline::LifelineError;
 use self::lifeline::{Lifeline, Waiting};
 
-pub const COMMAND: &str = "guardian";
-
 /// The program runs [`serve`] in the PID namespace of the mount, since the
 /// lifeline of the mount identifies its dispatch threads by thread ID.
 #[derive(Clone, Debug, PartialEq, Eq)]

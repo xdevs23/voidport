@@ -15,6 +15,7 @@ use anyhow::{Context as _, Result};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _};
 use voidport::client::{Client, Resilience};
+use voidport::defaults;
 use voidport::fuse::FileIo;
 use voidport::fuse::attr::Privileged;
 use voidport::guardian::Launch;
@@ -108,7 +109,7 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
             }
             let guardian = Launch {
                 program: PathBuf::from("/proc/self/exe"),
-                arguments: vec![cli::GUARDIAN.into()],
+                arguments: vec![defaults::GUARDIAN_COMMAND.into()],
             };
             let mount = Mount::new(&parsed, &mountpoint, &options, &guardian)
                 .with_context(|| format!("cannot mount {url}"))?;
@@ -223,22 +224,6 @@ fn seconds(value: f64) -> Result<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_command_line_restates_the_values_of_the_library() {
-        // The command line is compiled into this binary and into the build
-        // script that writes the manual page, so it cannot use the library for
-        // these values.
-        assert_eq!(
-            cli::DEFAULT_DISPATCH_THREADS,
-            voidport::mount::DEFAULT_DISPATCH_THREADS
-        );
-        assert_eq!(
-            Duration::from_secs_f64(cli::DEFAULT_RECONNECT_STALL_SECONDS),
-            voidport::client::DEFAULT_RECONNECT_STALL
-        );
-        assert_eq!(cli::GUARDIAN, voidport::guardian::COMMAND);
-    }
 
     #[test]
     fn a_flag_counts_as_given_only_on_the_command_line() {

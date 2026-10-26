@@ -55,7 +55,8 @@ use voidport_tasks::Tasks;
 
 pub use self::connection::{AbortError, AbortHandle};
 use self::connection::{KernelConnection, report_unended};
-use crate::client::{Caller, Client, ConnectError, DEFAULT_RECONNECT_STALL, Resilience};
+use crate::client::{Caller, Client, ConnectError, Resilience};
+use crate::defaults;
 use crate::fuse::attr::Privileged;
 use crate::fuse::cache::{Lapse, MountCache, answer_recalls, relinquish, renew_window};
 use crate::fuse::{FileIo, InFlight, Presentation, VoidportFs};
@@ -66,8 +67,6 @@ use crate::subscribe::{Recall, Subscription};
 use crate::url::MountUrl;
 
 pub const FSNAME: &str = "voidport";
-
-pub const DEFAULT_DISPATCH_THREADS: NonZeroUsize = NonZeroUsize::new(1).expect("1 is not zero");
 
 /// A server that never answers may not keep this process alive, so the teardown
 /// waits this long for the callbacks the kernel is owed and then goes on with
@@ -110,8 +109,8 @@ impl Default for MountOptions {
         Self {
             reach: Reach::MountingUser,
             access: Access::ReadWrite,
-            dispatch_threads: DEFAULT_DISPATCH_THREADS,
-            reconnect_stall: DEFAULT_RECONNECT_STALL,
+            dispatch_threads: defaults::DISPATCH_THREADS,
+            reconnect_stall: defaults::RECONNECT_STALL,
             auto_unmount: AutoUnmount::IfPossible,
             privileged_bits: Privileged::Present,
             file_io: FileIo::AsServed,
@@ -838,7 +837,7 @@ mod tests {
     fn the_stall_window_is_passed_to_the_client() {
         assert_eq!(
             MountOptions::default().resilience().stall,
-            DEFAULT_RECONNECT_STALL
+            defaults::RECONNECT_STALL
         );
         assert_eq!(
             MountOptions {

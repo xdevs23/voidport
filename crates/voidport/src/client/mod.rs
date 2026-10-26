@@ -58,8 +58,6 @@ use pool::{Counted, Pool};
 pub use voidport_session::cache::Pages;
 pub use voidport_session::handshake::ROOT_NODE_ID;
 
-pub const DEFAULT_RECONNECT_STALL: Duration = voidport_session::options::DEFAULT_RECONNECT_STALL;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Caller {
     pub uid: u32,
@@ -103,7 +101,7 @@ pub struct Resilience {
 impl Default for Resilience {
     fn default() -> Self {
         Self {
-            stall: DEFAULT_RECONNECT_STALL,
+            stall: crate::defaults::RECONNECT_STALL,
         }
     }
 }

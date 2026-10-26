@@ -1,19 +1,13 @@
-//! Compiled by `build.rs` as well, so it cannot use the library. The defaults
-//! restated here are checked against the library by a test in `main.rs`.
+//! Compiled by `build.rs` as well, so it cannot use the library. The values it
+//! shares with the library come from the defaults module, which `build.rs`
+//! compiles too.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-/// The same value as `voidport::mount::DEFAULT_DISPATCH_THREADS`.
-pub const DEFAULT_DISPATCH_THREADS: NonZeroUsize = NonZeroUsize::new(1).expect("1 is not zero");
-
-/// The same value as `voidport::client::DEFAULT_RECONNECT_STALL`.
-pub const DEFAULT_RECONNECT_STALL_SECONDS: f64 = 5.0;
-
-/// The same value as `voidport::guardian::COMMAND`.
-pub const GUARDIAN: &str = "guardian";
+use crate::defaults;
 
 /// The voidport guest client: mounts a namespace through the voidport kernel
 /// module or over FUSE.
@@ -55,13 +49,13 @@ pub enum Command {
         /// parallel. Raise it for many concurrent guest processes; one client
         /// doing one thing at a time cannot use more than one. A mount through
         /// the kernel module fails with an error when this is given.
-        #[arg(long, value_name = "COUNT", default_value_t = DEFAULT_DISPATCH_THREADS)]
+        #[arg(long, value_name = "COUNT", default_value_t = defaults::DISPATCH_THREADS)]
         dispatch_threads: NonZeroUsize,
         /// How long requests wait, in seconds, when the server breaks away,
         /// before the mount starts failing them immediately. The mount keeps
         /// trying to reconnect either way and resumes as soon as the server is
         /// back. Zero fails requests the moment the connection dies.
-        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_RECONNECT_STALL_SECONDS)]
+        #[arg(long, value_name = "SECONDS", default_value_t = defaults::RECONNECT_STALL.as_secs_f64())]
         reconnect_stall: f64,
         /// Do not ask the kernel to release this mountpoint if the client is
         /// killed. Auto-unmount is opportunistic anyway: it needs the
@@ -112,11 +106,11 @@ pub enum Command {
         /// How long to wait, in seconds, when the server breaks away, before
         /// reporting the outage. The stream keeps trying to reconnect either
         /// way and resumes with a fresh snapshot as soon as the server is back.
-        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_RECONNECT_STALL_SECONDS)]
+        #[arg(long, value_name = "SECONDS", default_value_t = defaults::RECONNECT_STALL.as_secs_f64())]
         reconnect_stall: f64,
     },
     /// Runs the guardian of a mount, which `voidport mount` starts with its
     /// end of a socket pair as standard input.
-    #[command(name = GUARDIAN, hide = true)]
+    #[command(name = defaults::GUARDIAN_COMMAND, hide = true)]
     Guardian,
 }

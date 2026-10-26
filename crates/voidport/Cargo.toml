@@ -46,6 +46,7 @@ vsock = { workspace = true }
 [build-dependencies]
 clap = { workspace = true }
 clap_mangen = { workspace = true }
+voidport-session = { workspace = true }
 
 [[test]]
 name = "integration"

@@ -468,7 +468,7 @@ impl Drop for Guest {
 pub fn guardian() -> Launch {
     Launch {
         program: workspace_binary("voidport"),
-        arguments: vec![voidport::guardian::COMMAND.into()],
+        arguments: vec![voidport::defaults::GUARDIAN_COMMAND.into()],
     }
 }
 
