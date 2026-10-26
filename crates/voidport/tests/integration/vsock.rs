@@ -127,7 +127,7 @@ fn a_vsock_mount_lists_reads_writes_and_unmounts() {
         b"over vsock"
     );
 
-    let sessions = match control(&ground.server, &Request::SessionList {}) {
+    let sessions = match ground.server.connect().expect_ok(&Request::SessionList {}) {
         Reply::SessionList { sessions } => sessions,
         other => panic!("session-list answered {other:?}"),
     };
@@ -250,23 +250,17 @@ fn a_subscription_streams_a_delta_and_ends_cleanly_over_vsock() {
     assert_eq!(snapshot["v"], 1);
     assert_eq!(snapshot["entries"][0]["path"], "/tree");
 
-    apply_change(
-        &server,
-        &Request::RuleAdd {
-            namespace: namespace("work"),
-            rule: Rule::new("/tree/docs", ShareMode::Ro),
-        },
-    );
+    server.connect().apply(&Request::RuleAdd {
+        namespace: namespace("work"),
+        rule: Rule::new("/tree/docs", ShareMode::Ro),
+    });
     let added = stream.next_named("added");
     assert_eq!(added["path"], "/tree/docs");
     assert_eq!(added["mode"], "ro");
 
-    apply_change(
-        &server,
-        &Request::NamespaceDelete {
-            name: namespace("work"),
-        },
-    );
+    server.connect().apply(&Request::NamespaceDelete {
+        name: namespace("work"),
+    });
     let ended = stream.next_named("ended");
     assert_eq!(ended["reason"], "namespace-removed");
     assert!(
@@ -282,20 +276,6 @@ fn stale(error: &std::io::Error) -> bool {
 
 fn namespace(name: &str) -> NamespaceName {
     NamespaceName::new(name).expect("a valid namespace name")
-}
-
-fn control(server: &Restartable, request: &Request) -> Reply {
-    let mut client = voidport_control::Client::connect(server.control_socket())
-        .expect("the control socket accepts connections");
-    let answer = client.call(request).expect("the server answers");
-    match answer.response {
-        voidport_control::Response::Ok { result } => result,
-        voidport_control::Response::Error { error } => panic!("the server refused: {error}"),
-    }
-}
-
-fn apply_change(server: &Restartable, request: &Request) {
-    assert_eq!(control(server, request), Reply::Done {});
 }
 
 /// The lines are pumped off the pipe by a thread of its own, so a test waiting

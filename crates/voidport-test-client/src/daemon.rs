@@ -181,6 +181,14 @@ impl Restartable {
         &self.control
     }
 
+    /// # Panics
+    ///
+    /// Panics where the control socket does not accept the connection.
+    #[must_use]
+    pub fn connect(&self) -> ControlClient {
+        ControlClient::connect(&self.control).expect("the control socket accepts connections")
+    }
+
     #[must_use]
     pub fn data(&self) -> &DataAddress {
         &self.data

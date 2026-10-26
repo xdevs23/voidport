@@ -13,37 +13,28 @@ fn name(raw: &str) -> voidport_control::NamespaceName {
 
 fn add_rule(fixture: &Fixture, namespace: &str, rule: Rule) {
     let mut control = fixture.server.connect();
-    assert_eq!(
-        control.expect_ok(&Request::RuleAdd {
-            namespace: name(namespace),
-            rule,
-        }),
-        Reply::Done {}
-    );
+    control.apply(&Request::RuleAdd {
+        namespace: name(namespace),
+        rule,
+    });
 }
 
 fn remove_rule(fixture: &Fixture, namespace: &str, path: &str) {
     let mut control = fixture.server.connect();
-    assert_eq!(
-        control.expect_ok(&Request::RuleRemove {
-            namespace: name(namespace),
-            path: path.to_owned(),
-            r#match: None,
-        }),
-        Reply::Done {}
-    );
+    control.apply(&Request::RuleRemove {
+        namespace: name(namespace),
+        path: path.to_owned(),
+        r#match: None,
+    });
 }
 
 fn remove_pattern(fixture: &Fixture, namespace: &str, path: &str, matches: &str) {
     let mut control = fixture.server.connect();
-    assert_eq!(
-        control.expect_ok(&Request::RuleRemove {
-            namespace: name(namespace),
-            path: path.to_owned(),
-            r#match: Some(matches.to_owned()),
-        }),
-        Reply::Done {}
-    );
+    control.apply(&Request::RuleRemove {
+        namespace: name(namespace),
+        path: path.to_owned(),
+        r#match: Some(matches.to_owned()),
+    });
 }
 
 fn assert_silent(
@@ -475,12 +466,9 @@ fn deleting_the_namespace_ends_the_stream_and_the_session_serves_on() {
         .expect("the graft resolves");
 
     let mut control = fixture.server.connect();
-    assert_eq!(
-        control.expect_ok(&Request::NamespaceDelete {
-            name: name("plain")
-        }),
-        Reply::Done {}
-    );
+    control.apply(&Request::NamespaceDelete {
+        name: name("plain"),
+    });
 
     assert_eq!(
         client.share_event(),
@@ -715,16 +703,13 @@ fn rule_paths_are_capped_at_add_time_and_at_load() {
         error.message
     );
 
-    assert_eq!(
-        control.expect_ok(&Request::RuleAdd {
-            namespace: name("plain"),
-            rule: Rule::new(
-                &over[..voidportd::rules::MAX_RULE_PATH_LEN],
-                ShareMode::Hidden
-            ),
-        }),
-        Reply::Done {}
-    );
+    control.apply(&Request::RuleAdd {
+        namespace: name("plain"),
+        rule: Rule::new(
+            &over[..voidportd::rules::MAX_RULE_PATH_LEN],
+            ShareMode::Hidden,
+        ),
+    });
 
     let directory = support::TempDir::new("subscribe-path-cap-load");
     let graft = directory.directory("tree");

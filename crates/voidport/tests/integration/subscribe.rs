@@ -124,20 +124,6 @@ fn paths(snapshot: &Value) -> Vec<String> {
         .collect()
 }
 
-fn control(server: &Restartable, request: &Request) -> Reply {
-    let mut client = voidport_control::Client::connect(server.control_socket())
-        .expect("the control socket accepts connections");
-    let answer = client.call(request).expect("the server answers");
-    match answer.response {
-        voidport_control::Response::Ok { result } => result,
-        voidport_control::Response::Error { error } => panic!("the server refused: {error}"),
-    }
-}
-
-fn apply_change(server: &Restartable, request: &Request) {
-    assert_eq!(control(server, request), Reply::Done {});
-}
-
 fn namespace(name: &str) -> NamespaceName {
     NamespaceName::new(name).expect("a valid namespace name")
 }
@@ -164,27 +150,21 @@ fn the_command_emits_the_documented_json_lines() {
         "an entry carries exactly path, mode and kind"
     );
 
-    apply_change(
-        &server,
-        &Request::RuleAdd {
-            namespace: namespace("work"),
-            rule: Rule::new("/tree/docs", ShareMode::Ro),
-        },
-    );
+    server.connect().apply(&Request::RuleAdd {
+        namespace: namespace("work"),
+        rule: Rule::new("/tree/docs", ShareMode::Ro),
+    });
     let added = stream.next_named("added");
     assert_eq!(added["v"], 1);
     assert_eq!(added["path"], "/tree/docs");
     assert_eq!(added["mode"], "ro");
     assert_eq!(added["kind"], "unknown");
 
-    apply_change(
-        &server,
-        &Request::RuleRemove {
-            namespace: namespace("work"),
-            path: "/tree/docs".to_owned(),
-            r#match: None,
-        },
-    );
+    server.connect().apply(&Request::RuleRemove {
+        namespace: namespace("work"),
+        path: "/tree/docs".to_owned(),
+        r#match: None,
+    });
     let removed = stream.next_named("removed");
     assert_eq!(removed["v"], 1);
     assert_eq!(removed["path"], "/tree/docs");
@@ -194,12 +174,9 @@ fn the_command_emits_the_documented_json_lines() {
         "removed carries v, event and path"
     );
 
-    apply_change(
-        &server,
-        &Request::NamespaceDelete {
-            name: namespace("work"),
-        },
-    );
+    server.connect().apply(&Request::NamespaceDelete {
+        name: namespace("work"),
+    });
     let ended = stream.next_named("ended");
     assert_eq!(ended["v"], 1);
     assert_eq!(ended["reason"], "namespace-removed");
@@ -279,13 +256,10 @@ target = "{other}"
 
     // A further edit reaches the stream as an ordinary delta, which proves the
     // resubscription was re-established and not merely reported.
-    apply_change(
-        &server,
-        &Request::RuleAdd {
-            namespace: namespace("work"),
-            rule: Rule::new("/other/inner", ShareMode::Rw),
-        },
-    );
+    server.connect().apply(&Request::RuleAdd {
+        namespace: namespace("work"),
+        rule: Rule::new("/other/inner", ShareMode::Rw),
+    });
     let added = stream.next_named("added");
     assert_eq!(added["path"], "/other/inner");
 }
@@ -350,7 +324,8 @@ fn subscribe_and_unsubscribe_replay_idempotently() {
             .expect("a replayed subscribe is the resync");
     });
 
-    let Reply::SessionList { sessions } = control(&server, &Request::SessionList {}) else {
+    let Reply::SessionList { sessions } = server.connect().expect_ok(&Request::SessionList {})
+    else {
         panic!("a session list answers a session list");
     };
     assert!(
@@ -405,13 +380,10 @@ fn one_subscription_per_mount_and_the_second_is_refused() {
         "a second subscription on one mount is refused, not silently served"
     );
 
-    apply_change(
-        &server,
-        &Request::RuleAdd {
-            namespace: namespace("work"),
-            rule: Rule::new("/tree/inner", ShareMode::Ro),
-        },
-    );
+    server.connect().apply(&Request::RuleAdd {
+        namespace: namespace("work"),
+        rule: Rule::new("/tree/inner", ShareMode::Ro),
+    });
     assert!(matches!(
         runtime.block_on(first.next()),
         Some(ShareEvent::Added(_))
@@ -667,44 +639,32 @@ fn the_example_mount_manager_drives_real_mounts() {
         panic!("the snapshot's share was never mounted");
     }
 
-    apply_change(
-        &server,
-        &Request::RuleAdd {
-            namespace: namespace("work"),
-            rule: Rule::new("/docs", ShareMode::Rw).with_target(docs.display().to_string()),
-        },
-    );
+    server.connect().apply(&Request::RuleAdd {
+        namespace: namespace("work"),
+        rule: Rule::new("/docs", ShareMode::Rw).with_target(docs.display().to_string()),
+    });
     let appeared = support::eventually(PATIENCE, || root.join("docs").join("note.txt").exists());
 
     // The control plane has no modify operation, so a re-mode is a remove
     // followed by an add, and the manager unmounts and remounts accordingly.
-    apply_change(
-        &server,
-        &Request::RuleRemove {
-            namespace: namespace("work"),
-            path: "/docs".to_owned(),
-            r#match: None,
-        },
-    );
+    server.connect().apply(&Request::RuleRemove {
+        namespace: namespace("work"),
+        path: "/docs".to_owned(),
+        r#match: None,
+    });
     let unmounted = support::eventually(PATIENCE, || !root.join("docs").join("note.txt").exists());
-    apply_change(
-        &server,
-        &Request::RuleAdd {
-            namespace: namespace("work"),
-            rule: Rule::new("/docs", ShareMode::Ro).with_target(docs.display().to_string()),
-        },
-    );
+    server.connect().apply(&Request::RuleAdd {
+        namespace: namespace("work"),
+        rule: Rule::new("/docs", ShareMode::Ro).with_target(docs.display().to_string()),
+    });
     let read_only = support::eventually(PATIENCE, || {
         let note = root.join("docs").join("note.txt");
         note.exists() && std::fs::write(&note, b"nope").is_err()
     });
 
-    apply_change(
-        &server,
-        &Request::NamespaceDelete {
-            name: namespace("work"),
-        },
-    );
+    server.connect().apply(&Request::NamespaceDelete {
+        name: namespace("work"),
+    });
     let ended = support::eventually(PATIENCE, || manager.try_wait().ok().flatten().is_some());
     let torn_down = support::eventually(PATIENCE, || !mounted("tree"));
 
