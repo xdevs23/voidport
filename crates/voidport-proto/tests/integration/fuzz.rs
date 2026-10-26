@@ -77,29 +77,27 @@ impl Rng {
     }
 }
 
-/// Each parse runs for its panics alone, so what it returns is not checked.
-fn ignore<T>(_outcome: T) {}
-
 /// Parses the request and the response of one opcode, and reads the named
-/// regions of a request that parses.
+/// regions of a request that parses. Each parse runs for its panics alone, so
+/// what it returns is not checked, here and below.
 macro_rules! exercise_bodies {
     ($frame:expr, $request:ty { $($region:ident),+ }, $response:ty) => {{
-        ignore($frame.request::<$request>().map(|request| ($(request.$region(),)+)));
-        ignore($frame.response::<$response>());
+        let _regions = $frame.request::<$request>().map(|request| ($(request.$region(),)+));
+        let _response = $frame.response::<$response>();
     }};
     ($frame:expr, $request:ty, $response:ty) => {{
-        ignore($frame.request::<$request>());
-        ignore($frame.response::<$response>());
+        let _request = $frame.request::<$request>();
+        let _response = $frame.response::<$response>();
     }};
 }
 
 fn exercise(buf: &[u8]) {
-    ignore(FrameHeader::parse(buf));
-    ignore(Frame::parse(buf, &LIMITS));
+    let _header = FrameHeader::parse(buf);
+    let _frame = Frame::parse(buf, &LIMITS);
     let Ok(Parsed::Frame(frame)) = Frame::parse_prefix(buf, &LIMITS) else {
         return;
     };
-    ignore((frame.request_id(), frame.body(), frame.status()));
+    let _fields = (frame.request_id(), frame.body(), frame.status());
     if let Follows::Pieces(stream) = frame.follows() {
         exercise_pieces(&buf[frame.len()..], stream);
     }
@@ -114,13 +112,15 @@ fn exercise_operation(frame: &Frame<'_>, opcode: Opcode) {
     match opcode {
         Opcode::Hello => exercise_hello(frame),
         Opcode::Lookup => exercise_bodies!(frame, LookupRequest { name }, LookupResponse),
-        Opcode::Forget => ignore(frame.request::<ForgetRequest>()),
+        Opcode::Forget => {
+            let _request = frame.request::<ForgetRequest>();
+        }
         Opcode::Getattr => exercise_bodies!(frame, GetattrRequest, GetattrResponse),
         Opcode::Setattr => exercise_bodies!(frame, SetattrRequest, SetattrResponse),
         Opcode::Readlink => {
-            ignore(frame.request::<ReadlinkRequest>());
+            let _request = frame.request::<ReadlinkRequest>();
             if let Ok(ResponseOutcome::Success(response)) = frame.response::<ReadlinkResponse>() {
-                ignore(response.target());
+                let _target = response.target();
             }
         }
         Opcode::Symlink => {
@@ -144,13 +144,11 @@ fn exercise_operation(frame: &Frame<'_>, opcode: Opcode) {
             exercise_bodies!(frame, SetxattrRequest { name, value }, SetxattrResponse);
         }
         Opcode::Getxattr => {
-            ignore(
-                frame
-                    .request::<GetxattrRequest>()
-                    .map(|request| request.name()),
-            );
+            let _name = frame
+                .request::<GetxattrRequest>()
+                .map(|request| request.name());
             if let Ok(ResponseOutcome::Success(response)) = frame.response::<GetxattrResponse>() {
-                ignore(response.value());
+                let _value = response.value();
             }
         }
         Opcode::Listxattr => exercise_listxattr(frame),
@@ -168,30 +166,32 @@ fn exercise_operation(frame: &Frame<'_>, opcode: Opcode) {
         Opcode::Retire => exercise_bodies!(frame, RetireRequest, RetireResponse),
         Opcode::Recalled => exercise_bodies!(frame, RecalledRequest, RecalledResponse),
         Opcode::Renew => exercise_bodies!(frame, RenewRequest, RenewResponse),
-        Opcode::Cancel => ignore(frame.request::<CancelRequest>()),
+        Opcode::Cancel => {
+            let _request = frame.request::<CancelRequest>();
+        }
         Opcode::Relinquish => exercise_bodies!(frame, RelinquishRequest, RelinquishResponse),
     }
 }
 
 fn exercise_hello(frame: &Frame<'_>) {
-    ignore(frame.request::<HelloRequest>().map(|request| {
+    let _regions = frame.request::<HelloRequest>().map(|request| {
         (
             request.namespace(),
             request.subpath(),
             request.auth(),
             request.token(),
         )
-    }));
+    });
     if let Ok(ResponseOutcome::Success(reply)) = frame.response::<HelloReply>() {
-        ignore(reply.token());
+        let _token = reply.token();
     }
 }
 
 fn exercise_listxattr(frame: &Frame<'_>) {
-    ignore(frame.request::<ListxattrRequest>());
+    let _request = frame.request::<ListxattrRequest>();
     if let Ok(ResponseOutcome::Success(response)) = frame.response::<ListxattrResponse>() {
-        response.names().for_each(ignore);
-        ignore(guest_list_size(response.names()));
+        for _name in response.names() {}
+        let _size = guest_list_size(response.names());
     }
 }
 
@@ -201,7 +201,7 @@ fn exercise_pieces(mut rest: &[u8], stream: Stream) {
         let len = piece::read_length(length);
         if len == 0 {
             if let Some((closing, _)) = tail.split_first_chunk::<8>() {
-                ignore(ClosingBody::parse(closing));
+                let _closing = ClosingBody::parse(closing);
             }
             return;
         }
@@ -213,9 +213,11 @@ fn exercise_pieces(mut rest: &[u8], stream: Stream) {
         };
         match stream {
             Stream::Data => {}
-            Stream::DirEntries => ignore(piece::entry::<DirEntryHeader>(bytes, LIMITS.name_max)),
+            Stream::DirEntries => {
+                let _entry = piece::entry::<DirEntryHeader>(bytes, LIMITS.name_max);
+            }
             Stream::ShareEntries => {
-                ignore(piece::entry::<ShareEntryHeader>(bytes, LIMITS.path_max - 1));
+                let _entry = piece::entry::<ShareEntryHeader>(bytes, LIMITS.path_max - 1);
             }
         }
         rest = &tail[len as usize..];
@@ -228,29 +230,33 @@ fn exercise_notification(frame: &Frame<'_>) {
     };
     match opcode {
         NotificationOpcode::ShareSnapshotBegin => {
-            ignore(frame.notification::<ShareSnapshotBegin>());
+            let _notification = frame.notification::<ShareSnapshotBegin>();
         }
-        NotificationOpcode::ShareSnapshotPart => ignore(frame.notification::<ShareSnapshotPart>()),
-        NotificationOpcode::ShareSnapshotEnd => ignore(frame.notification::<ShareSnapshotEnd>()),
+        NotificationOpcode::ShareSnapshotPart => {
+            let _notification = frame.notification::<ShareSnapshotPart>();
+        }
+        NotificationOpcode::ShareSnapshotEnd => {
+            let _notification = frame.notification::<ShareSnapshotEnd>();
+        }
         NotificationOpcode::ShareAdded => {
-            ignore(frame.notification::<ShareAdded>().map(|event| event.path()));
+            let _path = frame.notification::<ShareAdded>().map(|event| event.path());
         }
         NotificationOpcode::ShareRemoved => {
-            ignore(
-                frame
-                    .notification::<ShareRemoved>()
-                    .map(|event| event.path()),
-            );
+            let _path = frame
+                .notification::<ShareRemoved>()
+                .map(|event| event.path());
         }
         NotificationOpcode::ShareChanged => {
-            ignore(
-                frame
-                    .notification::<ShareChanged>()
-                    .map(|event| event.path()),
-            );
+            let _path = frame
+                .notification::<ShareChanged>()
+                .map(|event| event.path());
         }
-        NotificationOpcode::ShareEnded => ignore(frame.notification::<ShareEnded>()),
-        NotificationOpcode::Recall => ignore(frame.notification::<Recall>()),
+        NotificationOpcode::ShareEnded => {
+            let _notification = frame.notification::<ShareEnded>();
+        }
+        NotificationOpcode::Recall => {
+            let _notification = frame.notification::<Recall>();
+        }
     }
 }
 
