@@ -216,8 +216,7 @@ fn relay(
             shut(source, Shutdown::Both).and(shut(destination, Shutdown::Both))
         }
     };
-    ended?;
-    closed
+    ended.and(closed)
 }
 
 fn copy(
@@ -358,16 +357,12 @@ mod tests {
         TcpListener::bind("127.0.0.1:0").expect("a loopback listener")
     }
 
-    fn ended<T: Default>(result: io::Result<T>) -> T {
-        result
-            .or_else(|error| {
-                if broken(&error) {
-                    Ok(T::default())
-                } else {
-                    Err(error)
-                }
-            })
-            .expect("the connection")
+    /// A connection that the other side broke ends the step as one that
+    /// finished does.
+    fn ended<T>(result: io::Result<T>) {
+        if let Err(error) = result {
+            assert!(broken(&error), "the connection: {error:?}");
+        }
     }
 
     fn length(bytes: &[u8]) -> u64 {
@@ -444,7 +439,7 @@ mod tests {
                 assert_eq!(totals.requests, 3);
             }
             drop((client, connection, asking));
-            joined(counted).expect("the census counts");
+            assert_eq!(joined(counted).expect("the census counts").requests, 3);
         });
     }
 
