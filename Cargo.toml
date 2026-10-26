@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/voidport-proto",
     "crates/voidport-memory",
+    "crates/voidport-tasks",
     "crates/voidport-session",
     "crates/voidport-control",
     "crates/voidportd",
@@ -39,6 +40,7 @@ voidport-fuse = { path = "crates/voidport-fuse" }
 voidport-lkml-cli = { path = "crates/voidport-lkml-cli" }
 voidport-keeper = { path = "crates/voidport-keeper" }
 voidport-memory = { path = "crates/voidport-memory" }
+voidport-tasks = { path = "crates/voidport-tasks" }
 voidport-proto = { path = "crates/voidport-proto" }
 # no_std and MIT, so the GPL-2.0-only kernel client may link it.
 voidport-session = { path = "crates/voidport-session" }

@@ -6,10 +6,10 @@ use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::watch;
 use voidport_control::{ControlError, ErrorCode, Response};
+use voidport_tasks::Tasks;
 
 use super::service::Service;
 use super::socket::ControlSocket;
-use crate::tasks::Tasks;
 
 pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
 

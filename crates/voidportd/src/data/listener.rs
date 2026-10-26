@@ -11,6 +11,7 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use voidport_control::{ANY_CID, Listener, ListenerInfo, VsockPort};
+use voidport_tasks::Tasks;
 
 use super::conn;
 use super::server::DataPlane;
@@ -18,7 +19,6 @@ use super::session::Peer;
 use super::virtio::{self, Conversation};
 use super::vsock;
 use crate::socket::{BindError, UnixSocket};
-use crate::tasks::Tasks;
 
 /// The same set [`Listener`] tags itself with, so a session, a bound endpoint
 /// and a configured listener cannot name a transport that does not exist.

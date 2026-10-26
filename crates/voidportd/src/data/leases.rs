@@ -20,6 +20,7 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
+use voidport_tasks::Tasks;
 
 use crate::data::cache::FileCache;
 use crate::data::delegation::Delegation;
@@ -28,7 +29,6 @@ use crate::host::Description;
 use crate::host::attr::NodeIdentity;
 use crate::host::closes::{Closed, Closes, WatchId};
 use crate::host::lease::{self as host_lease, Breaks, Kind, LeaseError};
-use crate::tasks::Tasks;
 
 /// What holds a lease or a delegation, to which the lease thread passes the
 /// breaks.

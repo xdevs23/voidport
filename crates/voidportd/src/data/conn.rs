@@ -45,6 +45,7 @@ use voidport_proto::ops::xattr::{
 };
 use voidport_proto::piece::{self, Closing};
 use voidport_session::replay::{self, Settle};
+use voidport_tasks::Tasks;
 use zerocopy::FromBytes as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -59,7 +60,6 @@ use super::wire::{self, End, Ending, FileSink, FileSource, Out, ReplySink, Socke
 use crate::data::cache::{Postponed, Unserved};
 use crate::data::node::ROOT_NODE_ID;
 use crate::host::{Io, Transfer};
-use crate::tasks::Tasks;
 
 mod ahead;
 mod chain;

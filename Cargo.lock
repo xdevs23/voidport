@@ -2991,6 +2991,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "voidport-tasks"
+version = "2.0.0"
+dependencies = [
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "voidport-test-client"
 version = "2.0.0"
 dependencies = [
@@ -3153,6 +3161,7 @@ dependencies = [
  "voidport-pty",
  "voidport-session",
  "voidport-spawn",
+ "voidport-tasks",
  "voidport-test-host",
  "voidport-test-server",
  "voidport-test-support",

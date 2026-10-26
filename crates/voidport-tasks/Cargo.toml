@@ -1,0 +1,13 @@
+[package]
+name = "voidport-tasks"
+description = "voidport task sets: the tasks of one owner, joined or aborted where the owner ends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

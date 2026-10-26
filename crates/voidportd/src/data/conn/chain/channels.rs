@@ -12,6 +12,7 @@ use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::WriteRequest;
+use voidport_tasks::Tasks;
 use zerocopy::IntoBytes as _;
 
 use super::super::{Connection, Hello, dispatch, handshake, hello_reply, leave, read_request};
@@ -21,7 +22,6 @@ use crate::data::ops;
 use crate::data::server::DataPlane;
 use crate::data::session::Peer;
 use crate::data::virtio::guest::{Areas, Chain};
-use crate::tasks::Tasks;
 
 pub(in crate::data) struct Channels {
     plane: Arc<DataPlane>,
