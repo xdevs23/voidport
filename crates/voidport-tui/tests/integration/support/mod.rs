@@ -64,10 +64,8 @@ impl TempDir {
 
     /// The server opens graft targets when a namespace is built, so they have
     /// to exist before the server starts.
-    pub fn directory(&self, name: &str) -> PathBuf {
-        let path = self.join(name);
-        create_directory(&path);
-        path
+    pub fn directory(&self, name: &str) {
+        create_directory(&self.join(name));
     }
 }
 

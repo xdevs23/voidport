@@ -22,8 +22,16 @@ fn model() -> Model {
     Model::new(Mode::Attach, "/run/voidport/control.sock", None)
 }
 
-fn press(model: &mut Model, code: KeyCode) -> Vec<Effect> {
+fn apply(model: &mut Model, event: Event) {
+    drop(update(model, event));
+}
+
+fn press_for_effects(model: &mut Model, code: KeyCode) -> Vec<Effect> {
     update(model, Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+}
+
+fn press(model: &mut Model, code: KeyCode) {
+    drop(press_for_effects(model, code));
 }
 
 fn chord(code: KeyCode) -> KeyEvent {
@@ -75,7 +83,7 @@ fn session(id: u64) -> SessionSummary {
 }
 
 fn loaded(model: &mut Model) {
-    update(
+    apply(
         model,
         Event::Fetched {
             fetch: Fetch::Namespaces,
@@ -87,7 +95,7 @@ fn loaded(model: &mut Model) {
     let selected = model
         .selected_namespace()
         .expect("the list selected something");
-    update(
+    apply(
         model,
         Event::Fetched {
             fetch: Fetch::Namespace(selected.clone()),
@@ -101,7 +109,7 @@ fn loaded(model: &mut Model) {
 const LOG_FILE: &str = "/srv/voidport/voidportd.log";
 
 fn informed(model: &mut Model, log_file: Option<&str>) {
-    update(
+    apply(
         model,
         Event::Fetched {
             fetch: Fetch::ServerInfo,
@@ -130,7 +138,7 @@ fn records(count: usize) -> Vec<String> {
 }
 
 fn tailed(model: &mut Model, path: &str, lines: &[String]) {
-    update(
+    apply(
         model,
         Event::LogRead(LogRead {
             path: PathBuf::from(path),
@@ -177,12 +185,12 @@ fn the_tick_re_reads_every_visible_view() {
 #[test]
 fn focusing_a_screen_re_reads_it_at_once() {
     let mut model = model();
-    let effects = press(&mut model, KeyCode::Char('2'));
+    let effects = press_for_effects(&mut model, KeyCode::Char('2'));
     assert_eq!(model.screen, Screen::Namespaces);
     assert_eq!(effects, vec![Effect::Fetch(Fetch::Namespaces)]);
 
     loaded(&mut model);
-    let effects = press(&mut model, KeyCode::Tab);
+    let effects = press_for_effects(&mut model, KeyCode::Tab);
     assert_eq!(model.screen, Screen::Rules);
     assert_eq!(
         effects,
@@ -205,7 +213,7 @@ fn an_external_mutation_is_visible_within_one_tick() {
         update(&mut model, Event::Tick),
         vec![Effect::Fetch(Fetch::Namespaces)]
     );
-    update(
+    apply(
         &mut model,
         Event::Fetched {
             fetch: Fetch::Namespaces,
@@ -233,7 +241,7 @@ fn an_item_deleted_elsewhere_clears_the_selection_with_a_note() {
     loaded(&mut model);
     model.namespace_selection.select("project");
 
-    update(
+    apply(
         &mut model,
         Event::Fetched {
             fetch: Fetch::Namespaces,
@@ -254,7 +262,7 @@ fn an_item_deleted_elsewhere_clears_the_selection_with_a_note() {
     );
     assert_eq!(model.namespace.ready(), None, "its views went with it");
 
-    update(
+    apply(
         &mut model,
         Event::Fetched {
             fetch: Fetch::Namespaces,
@@ -273,7 +281,7 @@ fn a_failed_re_read_renders_as_a_failure_and_never_as_stale_data() {
     loaded(&mut model);
     assert!(model.namespaces.ready().is_some());
 
-    update(
+    apply(
         &mut model,
         Event::Fetched {
             fetch: Fetch::Namespaces,
@@ -287,7 +295,7 @@ fn a_failed_re_read_renders_as_a_failure_and_never_as_stale_data() {
 #[test]
 fn a_reply_of_the_wrong_shape_is_a_failure_too() {
     let mut model = model();
-    update(
+    apply(
         &mut model,
         Event::Fetched {
             fetch: Fetch::ServerInfo,
@@ -305,7 +313,7 @@ fn a_mutation_is_pending_until_it_is_answered_then_re_reads() {
     model.namespace_selection.select("project");
 
     press(&mut model, KeyCode::Char('d'));
-    let effects = press(&mut model, KeyCode::Char('y'));
+    let effects = press_for_effects(&mut model, KeyCode::Char('y'));
     let Some(Effect::Mutate {
         correlation,
         request,
@@ -349,7 +357,7 @@ fn a_rejection_renders_the_servers_error_and_changes_nothing_else() {
     let before = model.namespaces.ready().cloned();
 
     press(&mut model, KeyCode::Char('d'));
-    let effects = press(&mut model, KeyCode::Enter);
+    let effects = press_for_effects(&mut model, KeyCode::Enter);
     let Some(Effect::Mutate { correlation, .. }) = effects.first().cloned() else {
         panic!("expected a mutation");
     };
@@ -386,7 +394,7 @@ fn an_answer_to_something_else_is_ignored() {
     model.screen = Screen::Namespaces;
     loaded(&mut model);
     press(&mut model, KeyCode::Char('d'));
-    let effects = press(&mut model, KeyCode::Char('y'));
+    let effects = press_for_effects(&mut model, KeyCode::Char('y'));
     let Some(Effect::Mutate { correlation, .. }) = effects.first().cloned() else {
         panic!("expected a mutation");
     };
@@ -415,7 +423,7 @@ fn only_one_mutation_is_in_flight_at_a_time() {
     press(&mut model, KeyCode::Char('y'));
 
     press(&mut model, KeyCode::Char('d'));
-    let effects = press(&mut model, KeyCode::Char('y'));
+    let effects = press_for_effects(&mut model, KeyCode::Char('y'));
     assert!(effects.is_empty(), "the second is refused, not queued");
     assert_eq!(model.status.tone, Tone::Failure);
 }
@@ -426,7 +434,7 @@ fn losing_the_connection_banners_and_reconnecting_re_reads_everything() {
     model.screen = Screen::Namespaces;
     loaded(&mut model);
 
-    update(
+    apply(
         &mut model,
         Event::Disconnected {
             reason: "the socket died".to_owned(),
@@ -465,14 +473,14 @@ fn a_form_in_progress_survives_a_reconnect() {
     press(&mut model, KeyCode::Char('n'));
     type_text(&mut model, "keepme");
 
-    update(
+    apply(
         &mut model,
         Event::Disconnected {
             reason: "gone".to_owned(),
             attempt: 1,
         },
     );
-    update(&mut model, Event::Connected);
+    apply(&mut model, Event::Connected);
     let Some(Dialog::Form(form)) = &model.dialog else {
         panic!("the form was thrown away");
     };
@@ -482,7 +490,10 @@ fn a_form_in_progress_survives_a_reconnect() {
 #[test]
 fn quitting_asks_the_edge_to_leave() {
     let mut quitting = model();
-    assert_eq!(press(&mut quitting, KeyCode::Char('q')), vec![Effect::Quit]);
+    assert_eq!(
+        press_for_effects(&mut quitting, KeyCode::Char('q')),
+        vec![Effect::Quit]
+    );
     assert!(quitting.finished);
 
     let mut model = model();
@@ -507,7 +518,7 @@ fn help_opens_scrolls_and_closes() {
     press(&mut model, KeyCode::Char('?'));
     assert!(model.help);
     assert_eq!(model.help_scroll, 0, "it opens at its first line");
-    let effects = press(&mut model, KeyCode::Char('q'));
+    let effects = press_for_effects(&mut model, KeyCode::Char('q'));
     assert!(effects.is_empty());
     assert!(!model.finished);
 
@@ -615,7 +626,7 @@ fn refreshing_re_reads_now() {
     let mut model = model();
     model.screen = Screen::Sessions;
     assert_eq!(
-        press(&mut model, KeyCode::Char('r')),
+        press_for_effects(&mut model, KeyCode::Char('r')),
         vec![Effect::Fetch(Fetch::Sessions)]
     );
 }
@@ -634,7 +645,7 @@ fn suspending_asks_the_edge_to_suspend() {
 fn the_list_bindings_move_the_selection() {
     let mut model = model();
     model.screen = Screen::Sessions;
-    update(
+    apply(
         &mut model,
         Event::Fetched {
             fetch: Fetch::Sessions,
@@ -706,7 +717,7 @@ fn opening_a_namespace_shows_its_rules() {
     let mut model = model();
     model.screen = Screen::Namespaces;
     loaded(&mut model);
-    let effects = press(&mut model, KeyCode::Enter);
+    let effects = press_for_effects(&mut model, KeyCode::Enter);
     assert_eq!(model.screen, Screen::Rules);
     assert!(effects.contains(&Effect::Fetch(Fetch::Namespace(name("alpha")))));
 }
@@ -718,7 +729,7 @@ fn moving_the_namespace_selection_re_reads_the_per_namespace_views() {
     loaded(&mut model);
     assert!(model.namespace_spec().is_some());
 
-    let effects = press(&mut model, KeyCode::Char('j'));
+    let effects = press_for_effects(&mut model, KeyCode::Char('j'));
     assert_eq!(model.namespace_selection.selected(), Some("project"));
     assert_eq!(
         effects,
@@ -739,7 +750,7 @@ fn creating_a_namespace_goes_through_a_form() {
     press(&mut model, KeyCode::Char('n'));
     assert!(matches!(model.dialog, Some(Dialog::Form(_))));
     type_text(&mut model, "fresh");
-    let effects = press(&mut model, KeyCode::Enter);
+    let effects = press_for_effects(&mut model, KeyCode::Enter);
     assert_eq!(
         effects
             .iter()
@@ -762,7 +773,7 @@ fn a_form_refused_locally_stays_open_and_sends_nothing() {
     loaded(&mut model);
     press(&mut model, KeyCode::Char('n'));
     type_text(&mut model, "a/b");
-    let effects = press(&mut model, KeyCode::Enter);
+    let effects = press_for_effects(&mut model, KeyCode::Enter);
     assert!(effects.is_empty());
     assert!(matches!(model.dialog, Some(Dialog::Form(_))));
     assert_eq!(model.status.tone, Tone::Failure);
@@ -807,7 +818,7 @@ fn deleting_a_namespace_asks_first_and_can_be_refused() {
         panic!("no confirmation");
     };
     assert!(confirm.prompt.contains("alpha"), "{}", confirm.prompt);
-    let effects = press(&mut model, KeyCode::Char('n'));
+    let effects = press_for_effects(&mut model, KeyCode::Char('n'));
     assert!(effects.is_empty(), "answering no sends nothing");
     assert!(model.dialog.is_none());
     assert!(model.pending.is_none());
@@ -821,7 +832,7 @@ fn rules_are_added_and_removed_from_the_rules_screen() {
 
     press(&mut model, KeyCode::Char('a'));
     type_text(&mut model, "added");
-    let effects = press(&mut model, KeyCode::Enter);
+    let effects = press_for_effects(&mut model, KeyCode::Enter);
     assert!(effects.iter().any(|effect| matches!(
         effect,
         Effect::Mutate {
@@ -831,7 +842,7 @@ fn rules_are_added_and_removed_from_the_rules_screen() {
     )));
 
     let correlation = model.pending.as_ref().expect("pending").correlation;
-    update(
+    apply(
         &mut model,
         Event::Answered {
             correlation,
@@ -840,7 +851,7 @@ fn rules_are_added_and_removed_from_the_rules_screen() {
     );
     model.rule_selection.select("/project/*");
     press(&mut model, KeyCode::Char('d'));
-    let effects = press(&mut model, KeyCode::Char('y'));
+    let effects = press_for_effects(&mut model, KeyCode::Char('y'));
     assert!(effects.iter().any(|effect| matches!(
         effect,
         Effect::Mutate {
@@ -875,7 +886,7 @@ fn a_pattern_rule_is_its_own_row_and_is_removed_by_its_own_key() {
         "{}",
         confirm.prompt
     );
-    let effects = press(&mut model, KeyCode::Char('y'));
+    let effects = press_for_effects(&mut model, KeyCode::Char('y'));
     assert!(
         effects.iter().any(|effect| matches!(
             effect,
@@ -888,7 +899,7 @@ fn a_pattern_rule_is_its_own_row_and_is_removed_by_its_own_key() {
     );
 
     let correlation = model.pending.as_ref().expect("pending").correlation;
-    update(
+    apply(
         &mut model,
         Event::Answered {
             correlation,
@@ -898,7 +909,7 @@ fn a_pattern_rule_is_its_own_row_and_is_removed_by_its_own_key() {
 
     model.rule_selection.select("/project");
     press(&mut model, KeyCode::Char('d'));
-    let effects = press(&mut model, KeyCode::Char('y'));
+    let effects = press_for_effects(&mut model, KeyCode::Char('y'));
     assert!(
         effects.iter().any(|effect| matches!(
             effect,
@@ -921,7 +932,7 @@ fn a_rule_row_the_server_no_longer_has_clears_the_selection() {
     let selected = model.selected_namespace().expect("a selection");
     let mut without_pattern = spec(selected.as_str());
     without_pattern.rules.retain(|rule| rule.r#match.is_none());
-    update(
+    apply(
         &mut model,
         Event::Fetched {
             fetch: Fetch::Namespace(selected),
@@ -945,7 +956,7 @@ fn the_ownership_editor_opens_pre_filled_and_submits_the_whole_policy() {
     model.screen = Screen::Ownership;
     loaded(&mut model);
     let selected = model.selected_namespace().expect("a selection");
-    update(
+    apply(
         &mut model,
         Event::Fetched {
             fetch: Fetch::Namespace(selected.clone()),
@@ -974,7 +985,7 @@ fn the_ownership_editor_opens_pre_filled_and_submits_the_whole_policy() {
         "the sentinel stays a sentinel"
     );
 
-    let effects = press(&mut model, KeyCode::Enter);
+    let effects = press_for_effects(&mut model, KeyCode::Enter);
     assert!(effects.iter().any(|effect| matches!(
         effect,
         Effect::Mutate {
@@ -997,7 +1008,7 @@ fn the_mode_setters_move_cycle_and_apply() {
         model.modes.permission, "passthrough",
         "v1 defines exactly one permission mode, so cycling returns to it"
     );
-    let effects = press(&mut model, KeyCode::Enter);
+    let effects = press_for_effects(&mut model, KeyCode::Enter);
     assert!(effects.iter().any(|effect| matches!(
         effect,
         Effect::Mutate {
@@ -1006,7 +1017,7 @@ fn the_mode_setters_move_cycle_and_apply() {
         }
     )));
     let correlation = model.pending.as_ref().expect("pending").correlation;
-    update(
+    apply(
         &mut model,
         Event::Answered {
             correlation,
@@ -1018,7 +1029,7 @@ fn the_mode_setters_move_cycle_and_apply() {
     assert_eq!(model.modes.row, 1);
     press(&mut model, KeyCode::Right);
     assert_eq!(model.modes.auth, "none");
-    let effects = press(&mut model, KeyCode::Enter);
+    let effects = press_for_effects(&mut model, KeyCode::Enter);
     assert!(effects.iter().any(|effect| matches!(
         effect,
         Effect::Mutate {
@@ -1047,7 +1058,7 @@ fn an_untouched_mode_buffer_follows_the_server_and_a_touched_one_does_not() {
             ..spec(selected.as_str())
         },
     };
-    update(
+    apply(
         &mut model,
         Event::Fetched {
             fetch: Fetch::Namespace(selected.clone()),
@@ -1059,7 +1070,7 @@ fn an_untouched_mode_buffer_follows_the_server_and_a_touched_one_does_not() {
     press(&mut model, KeyCode::Char(' '));
     assert!(model.modes.edited, "cycling is an edit");
     model.modes.permission = "the operator's own".to_owned();
-    update(
+    apply(
         &mut model,
         Event::Fetched {
             fetch: Fetch::Namespace(selected.clone()),
@@ -1069,11 +1080,11 @@ fn an_untouched_mode_buffer_follows_the_server_and_a_touched_one_does_not() {
     assert_eq!(model.modes.permission, "the operator's own");
 
     model.modes.permission = "passthrough".to_owned();
-    let effects = press(&mut model, KeyCode::Enter);
+    let effects = press_for_effects(&mut model, KeyCode::Enter);
     let Some(Effect::Mutate { correlation, .. }) = effects.first().cloned() else {
         panic!("expected a mutation, got {effects:?}");
     };
-    update(
+    apply(
         &mut model,
         Event::Answered {
             correlation,
@@ -1090,16 +1101,16 @@ fn an_untouched_mode_buffer_follows_the_server_and_a_touched_one_does_not() {
 fn an_operation_needing_a_selection_says_so() {
     let mut model = model();
     model.screen = Screen::Namespaces;
-    assert!(press(&mut model, KeyCode::Char('d')).is_empty());
+    assert!(press_for_effects(&mut model, KeyCode::Char('d')).is_empty());
     assert_eq!(model.status.tone, Tone::Failure);
 
     model.screen = Screen::Rules;
-    assert!(press(&mut model, KeyCode::Char('a')).is_empty());
-    assert!(press(&mut model, KeyCode::Char('d')).is_empty());
+    assert!(press_for_effects(&mut model, KeyCode::Char('a')).is_empty());
+    assert!(press_for_effects(&mut model, KeyCode::Char('d')).is_empty());
     model.screen = Screen::Ownership;
-    assert!(press(&mut model, KeyCode::Char('e')).is_empty());
+    assert!(press_for_effects(&mut model, KeyCode::Char('e')).is_empty());
     model.screen = Screen::Modes;
-    assert!(press(&mut model, KeyCode::Enter).is_empty());
+    assert!(press_for_effects(&mut model, KeyCode::Enter).is_empty());
 }
 
 /// [`exercise`] is an exhaustive match over [`Action`], so an action added to
@@ -1125,19 +1136,11 @@ fn every_help_listed_binding_is_driven_through_the_reducer() {
 
 const NONE: KeyModifiers = KeyModifiers::NONE;
 
-fn exercise(context: Context, key: KeyEvent) {
-    let action = keys::action(context, key)
-        .or_else(|| {
-            (context == Context::Form || context == Context::Filter).then_some(Action::TypeText)
-        })
-        .unwrap_or_else(|| panic!("{key:?} resolves to nothing in {context:?}"));
+/// Puts a model into the state that `context` needs, sends it `key`, and
+/// returns the model and what the key made it ask for.
+fn apply_key(context: Context, key: KeyEvent) -> (Model, Vec<Effect>) {
     let mut model = model();
     let effects = match context {
-        Context::Anywhere | Context::Global => {
-            model.screen = Screen::Namespaces;
-            loaded(&mut model);
-            update(&mut model, Event::Key(key))
-        }
         Context::List | Context::Sessions => {
             model.screen = Screen::Sessions;
             sessions(&mut model);
@@ -1149,7 +1152,7 @@ fn exercise(context: Context, key: KeyEvent) {
             model.logs.scroll(5);
             update(&mut model, Event::Key(key))
         }
-        Context::Namespaces => {
+        Context::Anywhere | Context::Global | Context::Namespaces => {
             model.screen = Screen::Namespaces;
             loaded(&mut model);
             update(&mut model, Event::Key(key))
@@ -1196,6 +1199,16 @@ fn exercise(context: Context, key: KeyEvent) {
             update(&mut model, Event::Key(key))
         }
     };
+    (model, effects)
+}
+
+fn exercise(context: Context, key: KeyEvent) {
+    let action = keys::action(context, key)
+        .or_else(|| {
+            (context == Context::Form || context == Context::Filter).then_some(Action::TypeText)
+        })
+        .unwrap_or_else(|| panic!("{key:?} resolves to nothing in {context:?}"));
+    let (model, effects) = apply_key(context, key);
     let what = format!("{action:?} through {key:?} in {context:?}");
     match action {
         Action::Quit => {
@@ -1210,81 +1223,14 @@ fn exercise(context: Context, key: KeyEvent) {
         Action::Focus(screen) => assert_eq!(model.screen, screen, "{what}"),
         Action::Refresh => assert!(!effects.is_empty(), "{what} read nothing"),
         Action::Suspend => assert_eq!(effects, vec![Effect::Suspend], "{what}"),
-        Action::SelectNext if context == Context::Help => {
-            assert_eq!(model.help_scroll, 4, "{what}");
-        }
-        Action::SelectPrevious if context == Context::Help => {
-            assert_eq!(model.help_scroll, 2, "{what}");
-        }
-        Action::PageDown if context == Context::Help => {
-            assert!(model.help_scroll > 3, "{what}");
-        }
-        Action::PageUp if context == Context::Help => {
-            assert_eq!(model.help_scroll, 0, "{what}");
-        }
-        Action::SelectFirst if context == Context::Help => {
-            assert_eq!(model.help_scroll, 0, "{what}");
-        }
-        Action::SelectLast if context == Context::Help => {
-            assert_eq!(model.help_scroll, crate::keys::help_rows() - 1, "{what}");
-        }
-        Action::SelectNext if context == Context::Logs => {
-            assert_eq!(
-                model.logs.offset(),
-                4,
-                "{what} did not move towards the newest"
-            );
-        }
-        Action::SelectPrevious if context == Context::Logs => {
-            assert_eq!(
-                model.logs.offset(),
-                6,
-                "{what} did not move towards the oldest"
-            );
-        }
-        Action::PageDown if context == Context::Logs => {
-            assert!(model.logs.following(), "{what}");
-        }
-        Action::PageUp if context == Context::Logs => {
-            assert_eq!(model.logs.offset(), 15, "{what}");
-        }
-        Action::SelectFirst if context == Context::Logs => {
-            assert_eq!(
-                model.logs.offset(),
-                29,
-                "{what} did not reach the oldest line"
-            );
-        }
-        Action::SelectLast if context == Context::Logs => {
-            assert!(
-                model.logs.following(),
-                "{what} did not return to the newest"
-            );
-        }
         Action::Follow => assert!(model.logs.following(), "{what}"),
         Action::CycleLevel => assert_eq!(model.logs.level(), Level::Debug, "{what}"),
-        Action::SelectNext | Action::PageDown if context == Context::Modes => {
-            assert_eq!(model.modes.row, 1, "{what}");
-        }
-        Action::SelectPrevious | Action::PageUp if context == Context::Modes => {
-            assert_eq!(model.modes.row, 0, "{what}");
-        }
-        Action::SelectNext => assert_eq!(model.session_selection.selected(), Some("2"), "{what}"),
-        Action::SelectPrevious => {
-            assert_eq!(model.session_selection.selected(), Some("1"), "{what}");
-        }
-        Action::SelectFirst => {
-            assert_eq!(model.session_selection.selected(), Some("1"), "{what}");
-        }
-        Action::SelectLast => {
-            assert_eq!(model.session_selection.selected(), Some("30"), "{what}");
-        }
-        Action::PageDown => {
-            assert_eq!(model.session_selection.selected(), Some("11"), "{what}");
-        }
-        Action::PageUp => {
-            assert_eq!(model.session_selection.selected(), Some("1"), "{what}");
-        }
+        Action::SelectNext
+        | Action::SelectPrevious
+        | Action::SelectFirst
+        | Action::SelectLast
+        | Action::PageDown
+        | Action::PageUp => assert_moved(action, context, &model, &what),
         Action::StartFilter => assert!(
             model
                 .selection()
@@ -1349,29 +1295,98 @@ fn exercise(context: Context, key: KeyEvent) {
                 .any(|effect| matches!(effect, Effect::Mutate { .. })),
             "{what} submitted nothing"
         ),
-        Action::Backspace if context == Context::Filter => {
-            assert_eq!(model.namespace_selection.filter(), Some("pr"), "{what}");
+        Action::Backspace | Action::TypeText => assert_typed(action, context, &model, &what),
+    }
+}
+
+/// What a typed character or a deletion did to the text of the filter or of the
+/// first field of the form.
+fn assert_typed(action: Action, context: Context, model: &Model, what: &str) {
+    let filtering = context == Context::Filter;
+    let text = if filtering {
+        model.namespace_selection.filter().map(str::to_owned)
+    } else {
+        let Some(Dialog::Form(form)) = &model.dialog else {
+            panic!("{what} lost the form");
+        };
+        Some(form.fields[0].value.clone())
+    };
+    let expected = match (filtering, action) {
+        (true, Action::Backspace) => "pr",
+        (true, Action::TypeText) => "prox",
+        (false, Action::Backspace) => "fres",
+        (false, Action::TypeText) => "freshx",
+        (_, other) => panic!("{other:?} is not typing"),
+    };
+    assert_eq!(text.as_deref(), Some(expected), "{what}");
+}
+
+/// What moving the selection, a page or the scroll did, in the context that
+/// owns the movement.
+fn assert_moved(action: Action, context: Context, model: &Model, what: &str) {
+    match (context, action) {
+        (Context::Help, Action::SelectNext) => assert_eq!(model.help_scroll, 4, "{what}"),
+        (Context::Help, Action::SelectPrevious) => assert_eq!(model.help_scroll, 2, "{what}"),
+        (Context::Help, Action::PageDown) => assert!(model.help_scroll > 3, "{what}"),
+        (Context::Help, Action::PageUp | Action::SelectFirst) => {
+            assert_eq!(model.help_scroll, 0, "{what}");
         }
-        Action::Backspace => {
-            let Some(Dialog::Form(form)) = &model.dialog else {
-                panic!("{what} lost the form");
-            };
-            assert_eq!(form.fields[0].value, "fres", "{what}");
+        (Context::Help, Action::SelectLast) => {
+            assert_eq!(model.help_scroll, crate::keys::help_rows() - 1, "{what}");
         }
-        Action::TypeText if context == Context::Filter => {
-            assert_eq!(model.namespace_selection.filter(), Some("prox"), "{what}");
+        (Context::Logs, Action::SelectNext) => {
+            assert_eq!(
+                model.logs.offset(),
+                4,
+                "{what} did not move towards the newest"
+            );
         }
-        Action::TypeText => {
-            let Some(Dialog::Form(form)) = &model.dialog else {
-                panic!("{what} lost the form");
-            };
-            assert_eq!(form.fields[0].value, "freshx", "{what}");
+        (Context::Logs, Action::SelectPrevious) => {
+            assert_eq!(
+                model.logs.offset(),
+                6,
+                "{what} did not move towards the oldest"
+            );
         }
+        (Context::Logs, Action::PageDown) => assert!(model.logs.following(), "{what}"),
+        (Context::Logs, Action::PageUp) => assert_eq!(model.logs.offset(), 15, "{what}"),
+        (Context::Logs, Action::SelectFirst) => {
+            assert_eq!(
+                model.logs.offset(),
+                29,
+                "{what} did not reach the oldest line"
+            );
+        }
+        (Context::Logs, Action::SelectLast) => {
+            assert!(
+                model.logs.following(),
+                "{what} did not return to the newest"
+            );
+        }
+        (Context::Modes, Action::SelectNext | Action::PageDown) => {
+            assert_eq!(model.modes.row, 1, "{what}");
+        }
+        (Context::Modes, Action::SelectPrevious | Action::PageUp) => {
+            assert_eq!(model.modes.row, 0, "{what}");
+        }
+        (_, Action::SelectNext) => {
+            assert_eq!(model.session_selection.selected(), Some("2"), "{what}");
+        }
+        (_, Action::SelectPrevious | Action::SelectFirst | Action::PageUp) => {
+            assert_eq!(model.session_selection.selected(), Some("1"), "{what}");
+        }
+        (_, Action::SelectLast) => {
+            assert_eq!(model.session_selection.selected(), Some("30"), "{what}");
+        }
+        (_, Action::PageDown) => {
+            assert_eq!(model.session_selection.selected(), Some("11"), "{what}");
+        }
+        (_, other) => panic!("{other:?} is not a movement"),
     }
 }
 
 fn sessions(model: &mut Model) {
-    update(
+    apply(
         model,
         Event::Fetched {
             fetch: Fetch::Sessions,
@@ -1385,7 +1400,7 @@ fn sessions(model: &mut Model) {
 #[test]
 fn a_presented_server_stopping_ends_the_interface() {
     let mut model = Model::new(Mode::Serving, "/srv/control.sock", None);
-    update(
+    apply(
         &mut model,
         Event::ServerStopped {
             reason: Some("a listener died".to_owned()),
@@ -1416,7 +1431,7 @@ fn a_resize_is_remembered_so_the_placeholder_can_be_decided() {
 #[test]
 fn the_overview_reports_what_the_server_said_including_its_endpoints() {
     let mut model = model();
-    update(
+    apply(
         &mut model,
         Event::Fetched {
             fetch: Fetch::ServerInfo,
@@ -1443,7 +1458,7 @@ fn the_logs_screen_tails_the_file_the_server_named() {
     let mut model = model();
     informed(&mut model, Some(LOG_FILE));
 
-    let effects = press(&mut model, KeyCode::Char('7'));
+    let effects = press_for_effects(&mut model, KeyCode::Char('7'));
     assert_eq!(model.screen, Screen::Logs);
     assert_eq!(
         effects,
@@ -1542,7 +1557,7 @@ fn a_log_file_that_cannot_be_read_is_named_and_the_interface_stays_healthy() {
     let mut model = model();
     informed(&mut model, Some("/elsewhere/voidportd.log"));
     model.screen = Screen::Logs;
-    update(
+    apply(
         &mut model,
         Event::LogRead(LogRead {
             path: PathBuf::from("/elsewhere/voidportd.log"),

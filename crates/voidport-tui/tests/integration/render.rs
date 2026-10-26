@@ -17,6 +17,7 @@ fn frame(model: &Model, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("a test backend");
     terminal
         .draw(|frame| render::draw(frame, model))
+        .map(drop)
         .expect("the frame draws");
     let buffer = terminal.backend().buffer().clone();
     let area = buffer.area;
@@ -116,8 +117,8 @@ fn namespace(model: &mut Model) {
         ],
         ..NamespaceSpec::new(name("project"))
     });
-    model.modes.permission = "passthrough".to_owned();
-    model.modes.auth = "none".to_owned();
+    "passthrough".clone_into(&mut model.modes.permission);
+    "none".clone_into(&mut model.modes.auth);
     model.rule_selection.select("/project");
 }
 

@@ -78,7 +78,7 @@ fn attaching_reads_every_screen_and_quitting_leaves_the_server_serving() {
     harness.stop();
 
     let mut client = server.connect();
-    client.expect_ok(&Request::ServerInfo {});
+    drop(client.expect_ok(&Request::ServerInfo {}));
     drop(directory);
 }
 
@@ -94,9 +94,9 @@ fn the_overview_follows_a_listener_added_and_removed_while_it_watches() {
 
     let path = directory.join("added.sock");
     let mut client = server.connect();
-    client.expect_ok(&Request::ListenerAdd {
+    drop(client.expect_ok(&Request::ListenerAdd {
         listener: Listener::Unix { path: path.clone() },
-    });
+    }));
 
     let endpoint = path.display().to_string();
     let shows = |model: &voidport_tui::Model, endpoint: &str| {
@@ -117,9 +117,9 @@ fn the_overview_follows_a_listener_added_and_removed_while_it_watches() {
             .map(|facts| facts.listeners.clone())
     );
 
-    client.expect_ok(&Request::ListenerRemove {
+    drop(client.expect_ok(&Request::ListenerRemove {
         endpoint: endpoint.clone(),
-    });
+    }));
     assert!(
         harness.until(PATIENCE, |model| !shows(model, &endpoint)),
         "the removed listener never went away: {:?}",
@@ -358,11 +358,11 @@ fn a_restarted_server_is_reconnected_to_and_every_view_is_re_read() {
     let restarted = RunningServer::start(&daemon_config(&state_file)).expect("the server starts");
     {
         let mut client = restarted.connect();
-        client.expect_ok(&Request::NamespaceCreate {
+        drop(client.expect_ok(&Request::NamespaceCreate {
             namespace: voidport_control::NamespaceSpec::new(
                 voidport_control::NamespaceName::new("after-restart").expect("valid"),
             ),
-        });
+        }));
     }
     assert!(
         harness.until(Duration::from_secs(20), |model| model
@@ -410,7 +410,10 @@ fn quitting_ends_a_request_that_gets_no_response() {
         let (stream, _) = listener.accept().expect("a connection");
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        reader.read_line(&mut line).expect("a request line");
+        reader
+            .read_line(&mut line)
+            .map(drop)
+            .expect("a request line");
         arrived.send(()).expect("the test waits");
         line.clear();
         reader.read_line(&mut line).expect("the end of the stream")
@@ -463,7 +466,7 @@ fn a_reply_the_client_cannot_read_is_reported_without_dropping_the_connection() 
         harness.model.connection
     );
     harness.stop();
-    let _ = skewed.join();
+    skewed.join().expect("the skewed server finishes");
 }
 
 #[test]
@@ -540,7 +543,7 @@ fn an_unreadable_log_file_is_named_and_the_interface_keeps_working() {
         Some(log.display().to_string().as_str()),
         "the placeholder cannot name a path it was not given"
     );
-    assert!(harness.model.logs.lines().len() == 0);
+    assert_eq!(harness.model.logs.lines().len(), 0);
 
     press(&mut harness, KeyCode::Char('2'));
     assert!(

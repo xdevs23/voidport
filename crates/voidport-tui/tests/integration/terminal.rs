@@ -56,12 +56,12 @@ fn attach_child() {
 fn serving_failure_child() {
     let socket = std::env::var(SOCKET).expect("the parent names a control socket");
     let (report, stopped) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    drop(std::thread::spawn(move || {
         await_observation();
         report
             .send(Err(INJECTED.to_owned()))
             .expect("the report channel is still open");
-    });
+    }));
     let serving = Presentation::Serving(voidport_tui::Serving {
         notes: None,
         shutdown: Box::new(|| {}),
@@ -83,13 +83,13 @@ fn real_serving_failure_child() {
     let socket = server.socket().to_path_buf();
 
     let (report, stopped) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    drop(std::thread::spawn(move || {
         await_observation();
         server.stop();
         report
             .send(Ok(()))
             .expect("the report channel is still open");
-    });
+    }));
 
     let serving = Presentation::Serving(voidport_tui::Serving {
         notes: None,
