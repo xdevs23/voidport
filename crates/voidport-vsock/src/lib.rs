@@ -42,6 +42,11 @@ impl From<SplitError> for io::Error {
 
 /// Makes the socket nonblocking. Each half uses its own duplicate of `socket`.
 /// The caller closes `socket`.
+///
+/// # Errors
+///
+/// Returns the step that failed: making the socket nonblocking, duplicating
+/// its descriptor or registering a half with the reactor.
 pub fn split(socket: BorrowedFd<'_>) -> Result<(ReadHalf, WriteHalf), SplitError> {
     rustix::io::ioctl_fionbio(socket, true)
         .map_err(|error| SplitError::Nonblocking(error.into()))?;
@@ -56,6 +61,9 @@ pub fn split(socket: BorrowedFd<'_>) -> Result<(ReadHalf, WriteHalf), SplitError
 }
 
 impl ReadHalf {
+    /// # Errors
+    ///
+    /// Returns the error of `readv(2)`.
     pub async fn read_vectored(&mut self, parts: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
         self.0
             .async_io(Interest::READABLE, |socket| {
