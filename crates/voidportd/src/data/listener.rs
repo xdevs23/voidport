@@ -353,9 +353,10 @@ impl Serving {
     /// pool ([`crate::control::listener`]).
     fn close_blocking(self) {
         self.stop.send_modify(|stopped| *stopped = true);
-        // `Err` is the expected outcome: nothing is ever sent, and the channel
-        // disconnects when the accept task drops its end.
-        let _disconnected = self.closed.recv();
+        // Nothing is ever sent, and the channel disconnects when the accept
+        // task drops its end.
+        let received = self.closed.recv();
+        debug_assert!(received.is_err(), "nothing is sent on the closing channel");
         drop(self.task);
     }
 }

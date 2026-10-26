@@ -319,7 +319,8 @@ impl Breaks {
             })
         };
         let plain = plain.inspect_err(|_| {
-            let _registered = signal_hook_registry::unregister(broken);
+            let registered = signal_hook_registry::unregister(broken);
+            debug_assert!(registered, "the break action was registered just before");
         })?;
         Ok(Self {
             descriptors,
@@ -346,7 +347,8 @@ impl Breaks {
 impl Drop for Breaks {
     fn drop(&mut self) {
         for action in self.actions {
-            let _registered = signal_hook_registry::unregister(action);
+            let registered = signal_hook_registry::unregister(action);
+            debug_assert!(registered, "only this drop unregisters the actions");
         }
     }
 }

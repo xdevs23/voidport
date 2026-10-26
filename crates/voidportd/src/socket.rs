@@ -161,9 +161,11 @@ fn is_socket(metadata: &fs::Metadata) -> bool {
 
 fn bind_owner_only(path: &Path) -> Result<UnixListener, BindError> {
     let _umask = umask_lock();
-    let previous = rustix::process::umask(Mode::from_bits_truncate(BIND_UMASK));
+    let bind_umask = Mode::from_bits_truncate(BIND_UMASK);
+    let previous = rustix::process::umask(bind_umask);
     let bound = UnixListener::bind(path);
-    let _bind_umask = rustix::process::umask(previous);
+    let replaced = rustix::process::umask(previous);
+    debug_assert_eq!(replaced, bind_umask, "another thread changed the umask");
     bound.map_err(|source| BindError::Io {
         path: path.to_path_buf(),
         source,

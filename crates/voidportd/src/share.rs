@@ -63,17 +63,19 @@ pub fn share_set(namespace: &Namespace, subpath: &NamespacePath) -> ShareSet {
             // excludes.
             continue;
         }
-        let _replaced = entries.insert(
+        let replaced = entries.insert(
             relative(path, subpath.depth()),
             ShareEntry {
                 mode,
                 kind: kind_of(namespace, rule.backing.as_ref()),
             },
         );
+        debug_assert!(replaced.is_none(), "a literal rule names its path once");
     }
 
     if let Some(entry) = root_entry(namespace, subpath) {
-        let _replaced = entries.insert("/".to_owned(), entry);
+        let replaced = entries.insert("/".to_owned(), entry);
+        debug_assert!(replaced.is_none(), "only the mount root is the `/` entry");
     }
     entries
 }
