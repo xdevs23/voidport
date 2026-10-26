@@ -26,6 +26,9 @@ pub struct Harness {
 }
 
 impl Harness {
+    /// # Errors
+    ///
+    /// Returns why the session does not connect to the socket.
     pub fn attach(socket: &Path) -> Result<Self, ClientError> {
         let session = Session::connect(socket)?;
         let (sender, events) = channel();
@@ -43,6 +46,9 @@ impl Harness {
         })
     }
 
+    /// # Panics
+    ///
+    /// Panics where the harness has lost the receiver of its own events.
     pub fn feed(&mut self, event: Event) {
         for effect in update(&mut self.model, event) {
             match effect {
@@ -56,7 +62,9 @@ impl Harness {
                 }),
                 Effect::ReadLog { path } => {
                     let read = self.tail.read(&path);
-                    let _ = self.sender.send(Event::LogRead(read));
+                    self.sender
+                        .send(Event::LogRead(read))
+                        .expect("the harness holds the receiver of its events");
                 }
                 Effect::Suspend | Effect::Quit => {}
             }

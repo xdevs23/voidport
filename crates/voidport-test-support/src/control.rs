@@ -10,6 +10,9 @@ pub struct ControlClient {
 }
 
 impl ControlClient {
+    /// # Errors
+    ///
+    /// Returns why the socket does not accept the connection.
     pub fn connect(socket: &Path) -> io::Result<Self> {
         Ok(Self {
             stream: BufReader::new(UnixStream::connect(socket)?),
@@ -32,24 +35,36 @@ impl ControlClient {
 
     /// The server may close while the bytes are written.
     pub fn send_raw(&mut self, bytes: &[u8]) -> Option<String> {
-        let _ = self.stream.get_mut().write_all(bytes);
+        drop(self.stream.get_mut().write_all(bytes));
         self.read_line()
     }
 
+    /// # Panics
+    ///
+    /// Panics where the request cannot be written to the socket.
     pub fn send_unread(&mut self, request: &Request) {
         self.write_line(&serde_json::to_vec(request).expect("the request encodes"));
     }
 
     /// A last line without its newline does not count as a reply, as in the real
     /// client.
+    ///
+    /// # Panics
+    ///
+    /// Panics where the socket cannot be read.
     pub fn read_line(&mut self) -> Option<String> {
         let mut line = String::new();
-        self.stream
+        let read = self
+            .stream
             .read_line(&mut line)
             .expect("the socket is readable");
-        line.ends_with('\n').then_some(line)
+        (read > 0 && line.ends_with('\n')).then_some(line)
     }
 
+    /// # Panics
+    ///
+    /// Panics where the request cannot be written, is not answered or is
+    /// answered with something other than a control response.
     #[must_use]
     pub fn call(&mut self, request: &Request) -> Response {
         self.send_unread(request);
@@ -59,6 +74,9 @@ impl ControlClient {
         serde_json::from_str(&line).expect("a valid control response")
     }
 
+    /// # Panics
+    ///
+    /// Panics where the server rejects the request, and where `call` panics.
     pub fn expect_ok(&mut self, request: &Request) -> Reply {
         match self.call(request) {
             Response::Ok { result } => result,
@@ -66,6 +84,9 @@ impl ControlClient {
         }
     }
 
+    /// # Panics
+    ///
+    /// Panics where the request succeeds, and where `call` panics.
     pub fn expect_error(&mut self, request: &Request) -> ControlError {
         match self.call(request) {
             Response::Ok { result } => panic!("{request:?} unexpectedly succeeded: {result:?}"),

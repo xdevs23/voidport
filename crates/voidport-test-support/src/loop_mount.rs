@@ -23,9 +23,9 @@ impl ImageFilesystem {
 
     fn format(self, image: &str) {
         match self {
-            Self::Ext4 => run("mkfs.ext4", &["-q", "-F", image]),
-            Self::Btrfs => run("mkfs.btrfs", &["-f", "--nodiscard", image]),
-        };
+            Self::Ext4 => drop(run("mkfs.ext4", &["-q", "-F", image])),
+            Self::Btrfs => drop(run("mkfs.btrfs", &["-f", "--nodiscard", image])),
+        }
     }
 }
 
@@ -40,9 +40,15 @@ pub struct LoopMount {
 }
 
 impl LoopMount {
-    /// `Err` is why `/dev/loop-control` does not open, so no loop device can
-    /// hold the image. Every later step panics on failure, so a missing tool is
-    /// never reported as a missing loop device.
+    /// # Errors
+    ///
+    /// Returns why `/dev/loop-control` does not open, so no loop device can
+    /// hold the image.
+    ///
+    /// # Panics
+    ///
+    /// Panics on the failure of every later step, so a missing tool is never
+    /// reported as a missing loop device.
     pub fn create(filesystem: ImageFilesystem, label: &str, mib: u64) -> io::Result<Self> {
         drop(
             fs::OpenOptions::new()
@@ -61,10 +67,10 @@ impl LoopMount {
         // Named, because mount would otherwise read the filesystem type from
         // the udev database. The udev entry can still show the image attached
         // before.
-        run(
+        drop(run(
             "mount",
             &["-t", filesystem.name(), "-o", "loop", &image, &mountpoint],
-        );
+        ));
         Ok(Self {
             directory: Some(directory),
             mountpoint: mountpoint.into(),
@@ -99,8 +105,12 @@ impl Drop for LoopMount {
     }
 }
 
-/// Returns what the program wrote to its standard output, and panics where it
-/// cannot be started or exits unsuccessfully.
+/// Returns what the program wrote to its standard output.
+///
+/// # Panics
+///
+/// Panics where the program cannot be started or exits unsuccessfully.
+#[must_use]
 pub fn run(program: &str, arguments: &[&str]) -> String {
     let output = Program::new(program)
         .args(arguments)

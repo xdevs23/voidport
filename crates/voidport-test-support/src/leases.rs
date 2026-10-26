@@ -6,6 +6,10 @@ use voidportd::host::lease;
 
 /// Whether the filesystem of `directory` grants a read lease, asked on a probe
 /// file written there and removed again.
+///
+/// # Panics
+///
+/// Panics where the probe file cannot be written, opened or removed.
 #[must_use]
 pub fn grants_leases(directory: &Path) -> bool {
     let probe = directory.join("lease-probe");

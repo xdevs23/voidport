@@ -3,8 +3,11 @@ use std::os::fd::AsFd;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 /// Waits until `condition` is true. It describes a state that the sockets cannot
-/// report, so it is checked again after every yield. The wait ends with a panic
-/// when `ended` reports that nothing can bring the state about any more.
+/// report, so it is checked again after every yield.
+///
+/// # Panics
+///
+/// Panics when `ended` reports that nothing can bring the state about any more.
 pub fn until(ended: impl Fn() -> bool, mut condition: impl FnMut() -> bool) {
     while !condition() {
         assert!(
@@ -15,6 +18,9 @@ pub fn until(ended: impl Fn() -> bool, mut condition: impl FnMut() -> bool) {
     }
 }
 
+/// # Panics
+///
+/// Panics where the descriptor cannot be polled.
 #[must_use]
 pub fn readable(descriptor: impl AsFd) -> bool {
     let mut events = [PollFd::new(&descriptor, PollFlags::IN)];

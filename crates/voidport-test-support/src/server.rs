@@ -24,6 +24,15 @@ pub struct RunningServer {
 }
 
 impl RunningServer {
+    /// # Errors
+    ///
+    /// Returns why the daemon does not start.
+    ///
+    /// # Panics
+    ///
+    /// Panics where a listener reports an endpoint that does not parse, the
+    /// runtime cannot be built or the control plane stops serving with an
+    /// error.
     pub fn start(config: &DaemonConfig) -> Result<Self, StartupError> {
         let daemon = Daemon::start(config)?;
         let socket = daemon.control_socket().to_path_buf();
@@ -52,7 +61,7 @@ impl RunningServer {
             runtime.block_on(async move {
                 daemon
                     .serve(async {
-                        let _ = shutdown_signal.await;
+                        drop(shutdown_signal.await);
                     })
                     .await
                     .expect("the control plane serves");
@@ -78,11 +87,17 @@ impl RunningServer {
         &self.service
     }
 
+    /// # Panics
+    ///
+    /// Panics where no tcp data listener is configured.
     #[must_use]
     pub fn data_tcp(&self) -> SocketAddr {
         self.data_tcp.expect("a tcp data listener is configured")
     }
 
+    /// # Panics
+    ///
+    /// Panics where no unix data listener is configured.
     #[must_use]
     pub fn data_unix(&self) -> &Path {
         self.data_unix
@@ -90,6 +105,9 @@ impl RunningServer {
             .expect("a unix data listener is configured")
     }
 
+    /// # Panics
+    ///
+    /// Panics where the control socket does not accept the connection.
     #[must_use]
     pub fn connect(&self) -> ControlClient {
         ControlClient::connect(&self.socket).expect("the control socket accepts connections")
@@ -102,14 +120,12 @@ impl RunningServer {
         );
     }
 
-    pub fn signal_stop(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-    }
-
+    /// # Panics
+    ///
+    /// Panics where the server thread panicked.
     pub fn stop(&mut self) {
-        self.signal_stop();
+        // The sender dropped ends the wait of the server, as a sent value would.
+        drop(self.shutdown.take());
         if let Some(thread) = self.thread.take() {
             thread.join().expect("the server thread exits cleanly");
         }

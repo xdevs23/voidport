@@ -1,6 +1,10 @@
 use voidport_control::{ListenerInfo, VsockPort};
 use voidportd::data::Transport;
 
+/// # Panics
+///
+/// Panics where the listener is not a vsock listener or its endpoint is not
+/// `cid:port`.
 #[must_use]
 pub fn vsock_port(listener: &ListenerInfo) -> u32 {
     assert_eq!(
@@ -15,6 +19,10 @@ pub fn vsock_port(listener: &ListenerInfo) -> u32 {
         .unwrap_or_else(|| panic!("a vsock endpoint is cid:port, not {:?}", listener.endpoint))
 }
 
+/// # Panics
+///
+/// Panics unless exactly one listener is reported, with a port that is not
+/// the wildcard.
 #[must_use]
 pub fn bound_vsock_port(listeners: &[ListenerInfo]) -> u32 {
     let [listener] = listeners else {
