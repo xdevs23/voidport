@@ -49,7 +49,7 @@ pub enum Scenario {
         size_mib: u64,
         /// The write size.
         #[arg(long, value_name = "KIB", default_value_t = 128)]
-        chunk_kib: u64,
+        chunk_kib: usize,
     },
     /// Read a prepared file sequentially from start to end.
     #[command(name = "seq-read")]
@@ -59,7 +59,7 @@ pub enum Scenario {
         size_mib: u64,
         /// The read size.
         #[arg(long, value_name = "KIB", default_value_t = 128)]
-        chunk_kib: u64,
+        chunk_kib: usize,
     },
     /// Read small blocks at pseudorandom offsets of one prepared file.
     #[command(name = "rand-read-4k")]
@@ -69,53 +69,53 @@ pub enum Scenario {
         size_mib: u64,
         /// The block size.
         #[arg(long, value_name = "KIB", default_value_t = 4)]
-        block_kib: u64,
+        block_kib: usize,
         /// How many reads one repetition performs.
         #[arg(long, value_name = "N", default_value_t = 20000)]
-        ops: u64,
+        ops: usize,
     },
     /// Create, write, fsync and close many small files.
     #[command(name = "small-files")]
     SmallFiles {
         /// How many files one repetition creates.
         #[arg(long, value_name = "N", default_value_t = 1000)]
-        count: u64,
+        count: usize,
         /// The size of each file.
         #[arg(long, value_name = "BYTES", default_value_t = 4096)]
-        size_bytes: u64,
+        size_bytes: usize,
     },
     /// Create a directory tree of small files, read them back, remove the tree.
     #[command(name = "build-tree")]
     BuildTree {
         /// How many directories the tree has.
         #[arg(long, value_name = "N", default_value_t = 32)]
-        dirs: u64,
+        dirs: usize,
         /// How many files each directory has.
         #[arg(long, value_name = "N", default_value_t = 64)]
-        files_per_dir: u64,
+        files_per_dir: usize,
         /// The size of each file.
         #[arg(long, value_name = "BYTES", default_value_t = 4096)]
-        size_bytes: u64,
+        size_bytes: usize,
     },
     /// Stat files by path, round-robin over a prepared set.
     #[command(name = "stat-loop")]
     StatLoop {
         /// How many files the set holds.
         #[arg(long, value_name = "N", default_value_t = 512)]
-        files: u64,
+        files: usize,
         /// How many stats one repetition performs.
         #[arg(long, value_name = "N", default_value_t = 20000)]
-        ops: u64,
+        ops: usize,
     },
     /// List a directory of many entries, repeatedly.
     #[command(name = "readdir-loop")]
     ReaddirLoop {
         /// How many entries the directory holds.
         #[arg(long, value_name = "N", default_value_t = 1000)]
-        entries: u64,
+        entries: usize,
         /// How many full listings one repetition performs.
         #[arg(long, value_name = "N", default_value_t = 200)]
-        listings: u64,
+        listings: usize,
     },
     /// Walk a whole directory tree, stat'ing every entry.
     #[command(name = "walk")]
@@ -125,33 +125,33 @@ pub enum Scenario {
         depth: u32,
         /// How many subdirectories each level holds.
         #[arg(long, value_name = "N", default_value_t = 8)]
-        fanout: u64,
+        fanout: usize,
         /// How many files each directory holds.
         #[arg(long, value_name = "N", default_value_t = 8)]
-        files_per_dir: u64,
+        files_per_dir: usize,
     },
     /// Open and immediately close files, round-robin over a prepared set.
     #[command(name = "open-close-loop")]
     OpenCloseLoop {
         /// How many files the set holds.
         #[arg(long, value_name = "N", default_value_t = 64)]
-        files: u64,
+        files: usize,
         /// How many open/close pairs one repetition performs.
         #[arg(long, value_name = "N", default_value_t = 20000)]
-        ops: u64,
+        ops: usize,
     },
     /// One writer appending records while readers poll for them.
     #[command(name = "one-writer-many-readers")]
     OneWriterManyReaders {
         /// How many reader threads poll.
         #[arg(long, value_name = "N", default_value_t = 4)]
-        readers: u64,
+        readers: usize,
         /// How many records the writer appends.
         #[arg(long, value_name = "N", default_value_t = 40)]
-        records: u64,
+        records: usize,
         /// The size of one record.
         #[arg(long, value_name = "BYTES", default_value_t = 4096)]
-        record_bytes: u64,
+        record_bytes: usize,
         /// How long the writer waits between records. Pacing is what makes the
         /// visibility latency a visibility latency and not a queue depth.
         #[arg(long, value_name = "MS", default_value_t = 100)]
@@ -168,13 +168,13 @@ pub enum Scenario {
     ParallelRw {
         /// How many threads.
         #[arg(long, value_name = "N", default_value_t = 8)]
-        threads: u64,
+        threads: usize,
         /// How many write+read pairs each thread performs.
         #[arg(long, value_name = "N", default_value_t = 500)]
-        ops_per_thread: u64,
+        ops_per_thread: usize,
         /// The size of one read and of one write.
         #[arg(long, value_name = "KIB", default_value_t = 64)]
-        block_kib: u64,
+        block_kib: usize,
         /// The size of each thread's file.
         #[arg(long, value_name = "MIB", default_value_t = 32)]
         file_mib: u64,

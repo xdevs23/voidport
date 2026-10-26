@@ -10,10 +10,10 @@ use crate::cli::Common;
 use crate::fsutil;
 use crate::report::{self, Rep, Run};
 
-pub fn small_files(common: &Common, count: u64, size_bytes: u64) -> Result<Run> {
+pub fn small_files(common: &Common, count: usize, size_bytes: usize) -> Result<Run> {
     anyhow::ensure!(count > 0, "the scenario needs files to create");
     let directory = fsutil::work_directory(&common.dir, "small-files")?;
-    let buffer = fsutil::filler(size_bytes as usize);
+    let buffer = fsutil::filler(size_bytes);
     let params = json!({ "count": count, "size_bytes": size_bytes, "fsync": true });
 
     report::drive("small-files", common, params, move |_| {
@@ -23,7 +23,7 @@ pub fn small_files(common: &Common, count: u64, size_bytes: u64) -> Result<Run> 
         }
         fs::create_dir(&batch).context("cannot create the batch directory")?;
 
-        let mut latencies: Vec<Duration> = Vec::with_capacity(count as usize);
+        let mut latencies: Vec<Duration> = Vec::with_capacity(count);
         let started = Instant::now();
         for index in 0..count {
             let path = batch.join(format!("file-{index}"));
@@ -35,25 +35,31 @@ pub fn small_files(common: &Common, count: u64, size_bytes: u64) -> Result<Run> 
             latencies.push(at.elapsed());
         }
         let elapsed = started.elapsed();
-        Ok(Rep::new(elapsed, count, count * size_bytes).with_latencies(latencies))
+        Ok(
+            Rep::new(elapsed, count as u64, count as u64 * size_bytes as u64)
+                .with_latencies(latencies),
+        )
     })
 }
 
-pub fn build_tree(common: &Common, dirs: u64, files_per_dir: u64, size_bytes: u64) -> Result<Run> {
+pub fn build_tree(
+    common: &Common,
+    dirs: usize,
+    files_per_dir: usize,
+    size_bytes: usize,
+) -> Result<Run> {
     anyhow::ensure!(
         dirs > 0 && files_per_dir > 0,
         "the scenario needs files to create"
     );
-    let files = dirs
-        .checked_mul(files_per_dir)
+    let files = (dirs as u64)
+        .checked_mul(files_per_dir as u64)
         .context("the number of files in the tree does not fit in 64 bits")?;
     let bytes = files
-        .checked_mul(size_bytes)
+        .checked_mul(size_bytes as u64)
         .and_then(|written| written.checked_mul(2))
         .context("the bytes written and read back do not fit in 64 bits")?;
-    let content = fsutil::filler(
-        usize::try_from(size_bytes).context("the file size does not fit in memory")?,
-    );
+    let content = fsutil::filler(size_bytes);
     let directory = fsutil::work_directory(&common.dir, "build-tree")?;
     let root = directory.join("tree");
     let params = json!({
@@ -70,13 +76,14 @@ pub fn build_tree(common: &Common, dirs: u64, files_per_dir: u64, size_bytes: u6
         let mut buffer = Vec::with_capacity(content.len());
         for path in &paths {
             buffer.clear();
-            File::open(path)
+            let read = File::open(path)
                 .and_then(|mut file| file.read_to_end(&mut buffer))
                 .with_context(|| format!("cannot read {}", path.display()))?;
             anyhow::ensure!(
                 buffer == content,
-                "reading {} returned bytes that differ from the bytes written",
-                path.display()
+                "reading {} returned {read} bytes that differ from the {} bytes written",
+                path.display(),
+                content.len()
             );
         }
         let read = started.elapsed();
@@ -84,13 +91,18 @@ pub fn build_tree(common: &Common, dirs: u64, files_per_dir: u64, size_bytes: u6
         let elapsed = started.elapsed();
         Ok(Rep::new(elapsed, files, bytes).with_extra(json!({
             "write_seconds": written.as_secs_f64(),
-            "read_seconds": (read - written).as_secs_f64(),
-            "remove_seconds": (elapsed - read).as_secs_f64(),
+            "read_seconds": read.saturating_sub(written).as_secs_f64(),
+            "remove_seconds": elapsed.saturating_sub(read).as_secs_f64(),
         })))
     })
 }
 
-fn write_tree(root: &Path, dirs: u64, files_per_dir: u64, content: &[u8]) -> Result<Vec<PathBuf>> {
+fn write_tree(
+    root: &Path,
+    dirs: usize,
+    files_per_dir: usize,
+    content: &[u8],
+) -> Result<Vec<PathBuf>> {
     fs::create_dir(root).with_context(|| format!("cannot create {}", root.display()))?;
     let mut paths = Vec::new();
     for index in 0..dirs {
@@ -107,58 +119,59 @@ fn write_tree(root: &Path, dirs: u64, files_per_dir: u64, content: &[u8]) -> Res
     Ok(paths)
 }
 
-pub fn stat_loop(common: &Common, files: u64, ops: u64) -> Result<Run> {
+pub fn stat_loop(common: &Common, files: usize, ops: usize) -> Result<Run> {
     anyhow::ensure!(files > 0 && ops > 0, "the scenario needs files and ops");
     let directory = fsutil::work_directory(&common.dir, "stat-loop")?;
     let paths = fsutil::populate(&directory, files, 4096)?;
     let params = json!({ "files": files, "ops": ops });
 
     report::drive("stat-loop", common, params, |_| {
-        let mut latencies: Vec<Duration> = Vec::with_capacity(ops as usize);
+        let mut latencies: Vec<Duration> = Vec::with_capacity(ops);
         let started = Instant::now();
         for index in 0..ops {
-            let path = &paths[(index % files) as usize];
+            let path = &paths[index % files];
             let at = Instant::now();
             let metadata = fs::metadata(path).context("cannot stat")?;
             latencies.push(at.elapsed());
             anyhow::ensure!(metadata.len() == 4096, "a file changed size under the loop");
         }
         let elapsed = started.elapsed();
-        Ok(Rep::new(elapsed, ops, 0).with_latencies(latencies))
+        Ok(Rep::new(elapsed, ops as u64, 0).with_latencies(latencies))
     })
 }
 
-pub fn readdir_loop(common: &Common, entries: u64, listings: u64) -> Result<Run> {
+pub fn readdir_loop(common: &Common, entries: usize, listings: usize) -> Result<Run> {
     anyhow::ensure!(entries > 0 && listings > 0, "the scenario needs both");
     let directory = fsutil::work_directory(&common.dir, "readdir-loop")?;
     let listing = directory.join("entries");
     fs::create_dir(&listing).context("cannot create the listing directory")?;
-    fsutil::populate(&listing, entries, 0)?;
+    drop(fsutil::populate(&listing, entries, 0)?);
     let params = json!({ "entries": entries, "listings": listings });
 
     report::drive("readdir-loop", common, params, |_| {
-        let mut latencies: Vec<Duration> = Vec::with_capacity(listings as usize);
+        let mut latencies: Vec<Duration> = Vec::with_capacity(listings);
         let started = Instant::now();
         for _ in 0..listings {
             let at = Instant::now();
-            let mut seen = 0u64;
+            let mut seen = 0usize;
             for entry in fs::read_dir(&listing).context("cannot open the directory")? {
-                let _ = entry.context("cannot read a directory entry")?.file_name();
+                drop(entry.context("cannot read a directory entry")?.file_name());
                 seen += 1;
             }
             latencies.push(at.elapsed());
             anyhow::ensure!(seen == entries, "listing returned {seen} of {entries}");
         }
         let elapsed = started.elapsed();
-        Ok(Rep::new(elapsed, listings, 0)
+        let listed = entries as u64 * listings as u64;
+        Ok(Rep::new(elapsed, listings as u64, 0)
             .with_latencies(latencies)
             .with_extra(json!({
-                "entries_per_second": entries as f64 * listings as f64 / elapsed.as_secs_f64(),
+                "entries_per_second": report::to_float(listed) / elapsed.as_secs_f64(),
             })))
     })
 }
 
-pub fn walk(common: &Common, depth: u32, fanout: u64, files_per_dir: u64) -> Result<Run> {
+pub fn walk(common: &Common, depth: u32, fanout: usize, files_per_dir: usize) -> Result<Run> {
     anyhow::ensure!(fanout > 0, "the scenario needs a branching factor");
     let directory = fsutil::work_directory(&common.dir, "walk")?;
     let root = directory.join("tree");
@@ -179,17 +192,17 @@ pub fn walk(common: &Common, depth: u32, fanout: u64, files_per_dir: u64) -> Res
             "the walk saw {seen} entries of the {entries} the tree holds"
         );
         Ok(Rep::new(elapsed, seen, 0).with_extra(json!({
-            "entries_per_second": seen as f64 / elapsed.as_secs_f64(),
+            "entries_per_second": report::to_float(seen) / elapsed.as_secs_f64(),
         })))
     })
 }
 
-fn create_tree(root: &Path, depth: u32, fanout: u64, files_per_dir: u64) -> Result<u64> {
+fn create_tree(root: &Path, depth: u32, fanout: usize, files_per_dir: usize) -> Result<u64> {
     fs::create_dir_all(root).with_context(|| format!("cannot create {}", root.display()))?;
     let mut entries = 0;
     for index in 0..files_per_dir {
         let path = root.join(format!("file-{index}"));
-        File::create(&path).with_context(|| format!("cannot create {}", path.display()))?;
+        drop(File::create(&path).with_context(|| format!("cannot create {}", path.display()))?);
         entries += 1;
     }
     if depth > 0 {
@@ -223,24 +236,24 @@ fn walk_tree(root: &Path) -> Result<u64> {
 
 /// FUSE sends every open and every release to the server, so neither is
 /// served from a cache of the guest.
-pub fn open_close_loop(common: &Common, files: u64, ops: u64) -> Result<Run> {
+pub fn open_close_loop(common: &Common, files: usize, ops: usize) -> Result<Run> {
     anyhow::ensure!(files > 0 && ops > 0, "the scenario needs files and ops");
     let directory = fsutil::work_directory(&common.dir, "open-close-loop")?;
     let paths = fsutil::populate(&directory, files, 4096)?;
     let params = json!({ "files": files, "ops": ops });
 
     report::drive("open-close-loop", common, params, |_| {
-        let mut latencies: Vec<Duration> = Vec::with_capacity(ops as usize);
+        let mut latencies: Vec<Duration> = Vec::with_capacity(ops);
         let started = Instant::now();
         for index in 0..ops {
-            let path = &paths[(index % files) as usize];
+            let path = &paths[index % files];
             let at = Instant::now();
             let file = File::open(path).context("cannot open")?;
             drop(file);
             latencies.push(at.elapsed());
         }
         let elapsed = started.elapsed();
-        Ok(Rep::new(elapsed, ops, 0).with_latencies(latencies))
+        Ok(Rep::new(elapsed, ops as u64, 0).with_latencies(latencies))
     })
 }
 
@@ -280,7 +293,10 @@ mod tests {
     #[test]
     fn a_build_tree_too_large_to_count_fails_before_it_creates_anything() {
         let scratch = Scratch::new("bench-build-tree-overflow");
-        build_tree(&common(&scratch), u64::MAX, 2, 1).expect_err("the number of files overflows");
+        drop(
+            build_tree(&common(&scratch), usize::MAX, 2, 1)
+                .expect_err("the number of files overflows"),
+        );
         assert!(!fsutil::work_path(scratch.path(), "build-tree").exists());
     }
 }

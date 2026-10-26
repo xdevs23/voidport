@@ -14,10 +14,10 @@ const MIB: u64 = 1024 * 1024;
 
 /// The fsync is inside the window on purpose: without it the measurement
 /// covers the page cache of the guest on every backend that has one.
-pub fn seq_write(common: &Common, size_mib: u64, chunk_kib: u64) -> Result<Run> {
+pub fn seq_write(common: &Common, size_mib: u64, chunk_kib: usize) -> Result<Run> {
     let directory = fsutil::work_directory(&common.dir, "seq-write")?;
     let size = size_mib * MIB;
-    let chunk = (chunk_kib * 1024) as usize;
+    let chunk = chunk_kib * 1024;
     anyhow::ensure!(size > 0 && chunk > 0, "the file and the chunk need a size");
     let buffer = fsutil::filler(chunk);
     let path = directory.join("stream.bin");
@@ -31,7 +31,7 @@ pub fn seq_write(common: &Common, size_mib: u64, chunk_kib: u64) -> Result<Run> 
         let mut file = File::create(&path).context("cannot create the file")?;
         let mut written = 0u64;
         while written < size {
-            let take = chunk.min((size - written) as usize);
+            let take = fsutil::clamp_chunk(chunk, size - written);
             file.write_all(&buffer[..take]).context("cannot write")?;
             written += take as u64;
         }
@@ -45,10 +45,10 @@ pub fn seq_write(common: &Common, size_mib: u64, chunk_kib: u64) -> Result<Run> 
     })
 }
 
-pub fn seq_read(common: &Common, size_mib: u64, chunk_kib: u64) -> Result<Run> {
+pub fn seq_read(common: &Common, size_mib: u64, chunk_kib: usize) -> Result<Run> {
     let directory = fsutil::work_directory(&common.dir, "seq-read")?;
     let size = size_mib * MIB;
-    let chunk = (chunk_kib * 1024) as usize;
+    let chunk = chunk_kib * 1024;
     anyhow::ensure!(size > 0 && chunk > 0, "the file and the chunk need a size");
     let path = directory.join("stream.bin");
     fsutil::write_file(&path, size, chunk)?;
@@ -74,10 +74,10 @@ pub fn seq_read(common: &Common, size_mib: u64, chunk_kib: u64) -> Result<Run> {
     })
 }
 
-pub fn rand_read(common: &Common, size_mib: u64, block_kib: u64, ops: u64) -> Result<Run> {
+pub fn rand_read(common: &Common, size_mib: u64, block_kib: usize, ops: usize) -> Result<Run> {
     let directory = fsutil::work_directory(&common.dir, "rand-read-4k")?;
     let size = size_mib * MIB;
-    let block = (block_kib * 1024) as usize;
+    let block = block_kib * 1024;
     anyhow::ensure!(block > 0 && size >= block as u64, "the block must fit");
     anyhow::ensure!(ops > 0, "the scenario needs operations to perform");
     let path = directory.join("stream.bin");
@@ -89,7 +89,7 @@ pub fn rand_read(common: &Common, size_mib: u64, block_kib: u64, ops: u64) -> Re
     report::drive("rand-read-4k", common, params, |_| {
         let file = File::open(&path).context("cannot open the file")?;
         let mut rng = fsutil::Rng::new(0x5EED_5EED);
-        let mut latencies: Vec<Duration> = Vec::with_capacity(ops as usize);
+        let mut latencies: Vec<Duration> = Vec::with_capacity(ops);
         let started = Instant::now();
         for _ in 0..ops {
             let offset = rng.below(blocks) * block as u64;
@@ -99,6 +99,6 @@ pub fn rand_read(common: &Common, size_mib: u64, block_kib: u64, ops: u64) -> Re
             latencies.push(at.elapsed());
         }
         let elapsed = started.elapsed();
-        Ok(Rep::new(elapsed, ops, ops * block as u64).with_latencies(latencies))
+        Ok(Rep::new(elapsed, ops as u64, ops as u64 * block as u64).with_latencies(latencies))
     })
 }

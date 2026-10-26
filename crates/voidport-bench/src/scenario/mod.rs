@@ -2,8 +2,6 @@ mod concurrent;
 mod file;
 mod meta;
 
-use std::time::Duration;
-
 use anyhow::Result;
 
 use crate::cli::{Common, Scenario};
@@ -52,9 +50,9 @@ pub fn run(scenario: &Scenario, common: &Common) -> Result<Run> {
             readers,
             records,
             record_bytes,
-            Duration::from_millis(interval_ms),
-            Duration::from_millis(timeout_ms),
-            Duration::from_micros(poll_us),
+            interval_ms,
+            timeout_ms,
+            poll_us,
         ),
         Scenario::ParallelRw {
             threads,

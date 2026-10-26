@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::Path;
@@ -63,9 +64,9 @@ impl Percentiles {
         let mut sorted = samples.to_vec();
         sorted.sort_by(f64::total_cmp);
         Some(Self {
-            mean: sorted.iter().sum::<f64>() / sorted.len() as f64,
-            p50: nearest_rank(&sorted, 0.50),
-            p99: nearest_rank(&sorted, 0.99),
+            mean: mean(&sorted),
+            p50: nearest_rank(&sorted, 50),
+            p99: nearest_rank(&sorted, 99),
             max: sorted[sorted.len() - 1],
         })
     }
@@ -96,18 +97,29 @@ impl Spread {
         let mut sorted = samples.to_vec();
         sorted.sort_by(f64::total_cmp);
         Some(Self {
-            mean: sorted.iter().sum::<f64>() / sorted.len() as f64,
-            p50: nearest_rank(&sorted, 0.50),
+            mean: mean(&sorted),
+            p50: nearest_rank(&sorted, 50),
             min: sorted[0],
             max: sorted[sorted.len() - 1],
         })
     }
 }
 
-fn nearest_rank(sorted: &[f64], quantile: f64) -> f64 {
+fn mean(samples: &[f64]) -> f64 {
+    samples.iter().sum::<f64>() / to_float(samples.len() as u64)
+}
+
+fn nearest_rank(sorted: &[f64], percent: usize) -> f64 {
     debug_assert!(!sorted.is_empty());
-    let rank = (quantile * sorted.len() as f64).ceil() as usize;
+    let rank = (percent * sorted.len()).div_ceil(100);
     sorted[rank.clamp(1, sorted.len()) - 1]
+}
+
+/// Exact up to 2^53, rounded to the nearest float above.
+pub fn to_float(value: u64) -> f64 {
+    let high = f64::from((value >> 32) as u32);
+    let low = f64::from((value & 0xFFFF_FFFF) as u32);
+    high * 4_294_967_296.0 + low
 }
 
 #[derive(Debug, Serialize)]
@@ -130,8 +142,8 @@ impl RepReport {
             seconds,
             ops: rep.ops,
             bytes: rep.bytes,
-            ops_per_second: per_second(rep.ops as f64, seconds),
-            mib_per_second: per_second(rep.bytes as f64 / MIB, seconds),
+            ops_per_second: per_second(to_float(rep.ops), seconds),
+            mib_per_second: per_second(to_float(rep.bytes) / MIB, seconds),
             latency_us: Percentiles::of_micros(&rep.latencies),
             extra: rep.extra.clone(),
         }
@@ -174,44 +186,52 @@ impl Run {
             writeln!(file, "{line}")
                 .with_context(|| format!("cannot append to {}", path.display()))?;
         }
-        eprint!("{}", self.human());
+        eprint!("{self}");
         Ok(())
     }
+}
 
-    fn human(&self) -> String {
+/// The summary a person reads on stderr.
+impl fmt::Display for Run {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let caches = if self.drop_caches {
             ", caches dropped"
         } else {
             ""
         };
-        let mut text = format!(
-            "{} [{}] {} ({} reps, {} warmup{caches})\n",
+        writeln!(
+            f,
+            "{} [{}] {} ({} reps, {} warmup{caches})",
             self.scenario, self.label, self.directory, self.reps, self.warmup
-        );
+        )?;
         let wall = &self.summary.seconds;
-        text.push_str(&format!(
-            "  wall        mean {:.4} s     p50 {:.4} s     p99 {:.4} s\n",
+        writeln!(
+            f,
+            "  wall        mean {:.4} s     p50 {:.4} s     p99 {:.4} s",
             wall.mean, wall.p50, wall.p99
-        ));
+        )?;
         let ops = &self.summary.ops_per_second;
-        text.push_str(&format!(
-            "  ops/s       mean {:.1}       p50 {:.1}       min {:.1}\n",
+        writeln!(
+            f,
+            "  ops/s       mean {:.1}       p50 {:.1}       min {:.1}",
             ops.mean, ops.p50, ops.min
-        ));
+        )?;
         if self.summary.mib_per_second.max > 0.0 {
             let mib = &self.summary.mib_per_second;
-            text.push_str(&format!(
-                "  MiB/s       mean {:.1}       p50 {:.1}       min {:.1}\n",
+            writeln!(
+                f,
+                "  MiB/s       mean {:.1}       p50 {:.1}       min {:.1}",
                 mib.mean, mib.p50, mib.min
-            ));
+            )?;
         }
         if let Some(latency) = self.summary.latency_us {
-            text.push_str(&format!(
-                "  latency us  mean {:.1}       p50 {:.1}       p99 {:.1}       max {:.1}\n",
+            writeln!(
+                f,
+                "  latency us  mean {:.1}       p50 {:.1}       p99 {:.1}       max {:.1}",
                 latency.mean, latency.p50, latency.p99, latency.max
-            ));
+            )?;
         }
-        text
+        Ok(())
     }
 }
 
@@ -241,7 +261,7 @@ pub fn drive(
         if common.drop_caches {
             fsutil::drop_caches()?;
         }
-        repetition(None).with_context(|| format!("warmup repetition {index} failed"))?;
+        drop(repetition(None).with_context(|| format!("warmup repetition {index} failed"))?);
     }
 
     let mut reps = Vec::with_capacity(common.reps as usize);
@@ -301,9 +321,16 @@ mod tests {
     #[test]
     fn nearest_rank_picks_the_documented_samples() {
         let sorted: Vec<f64> = (1..=100).map(f64::from).collect();
-        assert!((nearest_rank(&sorted, 0.50) - 50.0).abs() < f64::EPSILON);
-        assert!((nearest_rank(&sorted, 0.99) - 99.0).abs() < f64::EPSILON);
-        assert!((nearest_rank(&[7.0], 0.99) - 7.0).abs() < f64::EPSILON);
+        assert!((nearest_rank(&sorted, 50) - 50.0).abs() < f64::EPSILON);
+        assert!((nearest_rank(&sorted, 99) - 99.0).abs() < f64::EPSILON);
+        assert!((nearest_rank(&[7.0], 99) - 7.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_count_becomes_the_float_of_the_same_value() {
+        assert!((to_float(0)).abs() < f64::EPSILON);
+        assert!((to_float(u64::from(u32::MAX) + 1) - 4_294_967_296.0).abs() < f64::EPSILON);
+        assert!((to_float((1 << 53) + 1) - 9_007_199_254_740_992.0).abs() < f64::EPSILON);
     }
 
     #[test]

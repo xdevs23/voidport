@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::FileExt as _;
+use std::path::Path;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -20,25 +21,27 @@ const MIB: f64 = 1024.0 * 1024.0;
 /// in the extras is the append rate without the pacing.
 pub fn one_writer_many_readers(
     common: &Common,
-    readers: u64,
-    records: u64,
-    record_bytes: u64,
-    interval: Duration,
-    timeout: Duration,
-    poll: Duration,
+    readers: usize,
+    records: usize,
+    record_bytes: usize,
+    interval_ms: u64,
+    timeout_ms: u64,
+    poll_us: u64,
 ) -> Result<Run> {
     anyhow::ensure!(readers > 0 && records > 0, "the scenario needs both");
     anyhow::ensure!(record_bytes >= 8, "a record carries its sequence number");
     let directory = fsutil::work_directory(&common.dir, "one-writer-many-readers")?;
     let path = directory.join("stream.bin");
-    let record_size = record_bytes as usize;
+    let interval = Duration::from_millis(interval_ms);
+    let timeout = Duration::from_millis(timeout_ms);
+    let poll = Duration::from_micros(poll_us);
     let params = json!({
         "readers": readers,
         "records": records,
         "record_bytes": record_bytes,
-        "interval_ms": interval.as_millis() as u64,
-        "timeout_ms": timeout.as_millis() as u64,
-        "poll_us": poll.as_micros() as u64,
+        "interval_ms": interval_ms,
+        "timeout_ms": timeout_ms,
+        "poll_us": poll_us,
     });
 
     report::drive("one-writer-many-readers", common, params, |_| {
@@ -50,72 +53,19 @@ pub fn one_writer_many_readers(
             .sync_all()
             .context("cannot fsync the stream")?;
 
-        let stamps: Vec<AtomicU64> = (0..records).map(|_| AtomicU64::new(0)).collect();
-        let ready = Barrier::new(readers as usize + 1);
-        let base = Instant::now();
+        let stream = Stream {
+            path: &path,
+            record_bytes,
+            stamps: (0..records).map(|_| AtomicU64::new(0)).collect(),
+            ready: Barrier::new(readers + 1),
+            base: Instant::now(),
+        };
 
         let (visibility, timeouts, appends, active, reader_bytes) = thread::scope(|scope| {
             let polling: Vec<_> = (0..readers)
-                .map(|_| {
-                    let stamps = &stamps;
-                    let ready = &ready;
-                    let path = &path;
-                    scope.spawn(move || -> Result<(Vec<Duration>, u64, u64)> {
-                        let file = File::open(path).context("a reader cannot open the stream")?;
-                        let mut buffer = vec![0u8; record_size];
-                        let mut seen: Vec<Duration> = Vec::with_capacity(records as usize);
-                        let mut missed = 0u64;
-                        let mut bytes = 0u64;
-                        ready.wait();
-                        for index in 0..records {
-                            let offset = index * record_bytes;
-                            let deadline = Instant::now() + timeout;
-                            loop {
-                                if file.read_exact_at(&mut buffer, offset).is_ok()
-                                    && sequence(&buffer) == index
-                                {
-                                    let at = base.elapsed();
-                                    let written = await_stamp(&stamps[index as usize]);
-                                    seen.push(at.saturating_sub(written));
-                                    bytes += record_bytes;
-                                    break;
-                                }
-                                if Instant::now() >= deadline {
-                                    missed += 1;
-                                    break;
-                                }
-                                thread::sleep(poll);
-                            }
-                        }
-                        Ok((seen, missed, bytes))
-                    })
-                })
+                .map(|_| scope.spawn(|| stream.poll(timeout, poll)))
                 .collect();
-
-            let writer = scope.spawn(|| -> Result<(Vec<Duration>, Duration)> {
-                let mut file = OpenOptions::new()
-                    .append(true)
-                    .open(&path)
-                    .context("the writer cannot open the stream")?;
-                let mut record = fsutil::filler(record_size);
-                let mut appends: Vec<Duration> = Vec::with_capacity(records as usize);
-                let mut active = Duration::ZERO;
-                ready.wait();
-                for index in 0..records {
-                    record[..8].copy_from_slice(&index.to_le_bytes());
-                    let at = Instant::now();
-                    file.write_all(&record).context("cannot append a record")?;
-                    let took = at.elapsed();
-                    stamps[index as usize]
-                        .store(base.elapsed().as_nanos() as u64 + 1, Ordering::Release);
-                    appends.push(took);
-                    active += took;
-                    if index + 1 < records {
-                        thread::sleep(interval);
-                    }
-                }
-                Ok((appends, active))
-            });
+            let writer = scope.spawn(|| stream.append(interval));
 
             let (appends, active) = writer
                 .join()
@@ -134,14 +84,14 @@ pub fn one_writer_many_readers(
             Ok::<_, anyhow::Error>((visibility, timeouts, appends, active, bytes))
         })?;
 
-        let elapsed = base.elapsed();
-        let bytes = records * record_bytes;
+        let elapsed = stream.base.elapsed();
+        let bytes = records as u64 * record_bytes as u64;
         let active_rate = if active > Duration::ZERO {
-            bytes as f64 / MIB / active.as_secs_f64()
+            report::to_float(bytes) / MIB / active.as_secs_f64()
         } else {
             0.0
         };
-        Ok(Rep::new(elapsed, records, bytes)
+        Ok(Rep::new(elapsed, records as u64, bytes)
             .with_latencies(visibility)
             .with_extra(json!({
                 "readers": readers,
@@ -149,9 +99,88 @@ pub fn one_writer_many_readers(
                 "writer_append_us": report::latency_value(&appends),
                 "writer_active_mib_per_second": active_rate,
                 "reader_bytes": reader_bytes,
-                "reader_mib_per_second": reader_bytes as f64 / MIB / elapsed.as_secs_f64(),
+                "reader_mib_per_second":
+                    report::to_float(reader_bytes) / MIB / elapsed.as_secs_f64(),
             })))
     })
+}
+
+/// The file one repetition appends to, the readers that poll it, and the
+/// time each record became visible to be read.
+struct Stream<'a> {
+    path: &'a Path,
+    record_bytes: usize,
+    /// One for each record: 0 until the writer has appended it, then the
+    /// nanoseconds after `base` that it took to append, plus one.
+    stamps: Vec<AtomicU64>,
+    /// Released when the writer and every reader are ready.
+    ready: Barrier,
+    base: Instant,
+}
+
+impl Stream<'_> {
+    /// Returns the visibility latency of each record seen, the number of
+    /// records not seen before the timeout, and the bytes read.
+    fn poll(&self, timeout: Duration, poll: Duration) -> Result<(Vec<Duration>, u64, u64)> {
+        let file = File::open(self.path).context("a reader cannot open the stream")?;
+        let record_len = self.record_bytes as u64;
+        let mut buffer = vec![0u8; self.record_bytes];
+        let mut seen: Vec<Duration> = Vec::with_capacity(self.stamps.len());
+        let mut missed = 0u64;
+        let mut bytes = 0u64;
+        rendezvous(&self.ready);
+        for (index, stamp) in self.stamps.iter().enumerate() {
+            let number = index as u64;
+            let offset = number * record_len;
+            let deadline = Instant::now() + timeout;
+            loop {
+                if file.read_exact_at(&mut buffer, offset).is_ok() && sequence(&buffer) == number {
+                    let at = self.base.elapsed();
+                    let written = await_stamp(stamp);
+                    seen.push(at.saturating_sub(written));
+                    bytes += record_len;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    missed += 1;
+                    break;
+                }
+                thread::sleep(poll);
+            }
+        }
+        Ok((seen, missed, bytes))
+    }
+
+    /// Returns the duration of each append and their sum.
+    fn append(&self, interval: Duration) -> Result<(Vec<Duration>, Duration)> {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(self.path)
+            .context("the writer cannot open the stream")?;
+        let mut record = fsutil::filler(self.record_bytes);
+        let mut appends: Vec<Duration> = Vec::with_capacity(self.stamps.len());
+        let mut active = Duration::ZERO;
+        rendezvous(&self.ready);
+        for (index, stamp) in self.stamps.iter().enumerate() {
+            record[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            let at = Instant::now();
+            file.write_all(&record).context("cannot append a record")?;
+            let took = at.elapsed();
+            let nanos = u64::try_from(self.base.elapsed().as_nanos())
+                .context("the run lasted longer than 64 bits of nanoseconds")?;
+            stamp.store(nanos + 1, Ordering::Release);
+            appends.push(took);
+            active += took;
+            if index + 1 < self.stamps.len() {
+                thread::sleep(interval);
+            }
+        }
+        Ok((appends, active))
+    }
+}
+
+fn rendezvous(barrier: &Barrier) {
+    let _is_leader = barrier.wait().is_leader();
 }
 
 fn sequence(record: &[u8]) -> u64 {
@@ -175,14 +204,14 @@ fn await_stamp(stamp: &AtomicU64) -> Duration {
 
 pub fn parallel_rw(
     common: &Common,
-    threads: u64,
-    ops_per_thread: u64,
-    block_kib: u64,
+    threads: usize,
+    ops_per_thread: usize,
+    block_kib: usize,
     file_mib: u64,
 ) -> Result<Run> {
     anyhow::ensure!(threads > 0 && ops_per_thread > 0, "the scenario needs both");
     let directory = fsutil::work_directory(&common.dir, "parallel-rw")?;
-    let block = (block_kib * 1024) as usize;
+    let block = block_kib * 1024;
     let size = file_mib * 1024 * 1024;
     anyhow::ensure!(block > 0 && size >= block as u64, "the block must fit");
     let paths = fsutil::populate(&directory, threads, size)?;
@@ -195,12 +224,12 @@ pub fn parallel_rw(
     });
 
     report::drive("parallel-rw", common, params, |_| {
-        let ready = Barrier::new(threads as usize + 1);
+        let ready = Barrier::new(threads + 1);
         let latencies = thread::scope(|scope| {
             let workers: Vec<_> = (0..threads)
                 .map(|index| {
                     let ready = &ready;
-                    let path = &paths[index as usize];
+                    let path = &paths[index];
                     scope.spawn(move || -> Result<Vec<Duration>> {
                         let file = OpenOptions::new()
                             .read(true)
@@ -209,9 +238,9 @@ pub fn parallel_rw(
                             .context("a worker cannot open its file")?;
                         let write = fsutil::filler(block);
                         let mut read = vec![0u8; block];
-                        let mut rng = fsutil::Rng::new(0xA5A5 + index);
-                        let mut samples = Vec::with_capacity(ops_per_thread as usize);
-                        ready.wait();
+                        let mut rng = fsutil::Rng::new(0xA5A5 + index as u64);
+                        let mut samples = Vec::with_capacity(ops_per_thread);
+                        rendezvous(ready);
                         for _ in 0..ops_per_thread {
                             let at = Instant::now();
                             file.write_all_at(&write, rng.below(blocks) * block as u64)
@@ -225,7 +254,7 @@ pub fn parallel_rw(
                 })
                 .collect();
 
-            ready.wait();
+            rendezvous(&ready);
             let started = Instant::now();
             let mut samples = Vec::new();
             for worker in workers {
@@ -240,8 +269,8 @@ pub fn parallel_rw(
 
         let (samples, elapsed) = latencies;
         let ops = threads * ops_per_thread;
-        let bytes = ops * 2 * block as u64;
-        Ok(Rep::new(elapsed, ops, bytes)
+        let bytes = ops as u64 * 2 * block as u64;
+        Ok(Rep::new(elapsed, ops as u64, bytes)
             .with_latencies(samples)
             .with_extra(json!({ "threads": threads })))
     })

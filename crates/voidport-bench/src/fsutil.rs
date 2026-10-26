@@ -29,7 +29,7 @@ pub fn write_file(path: &Path, size: u64, chunk: usize) -> Result<()> {
         File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
     let mut written = 0u64;
     while written < size {
-        let take = chunk.min((size - written) as usize);
+        let take = clamp_chunk(chunk, size - written);
         file.write_all(&buffer[..take])
             .with_context(|| format!("cannot write {}", path.display()))?;
         written += take as u64;
@@ -39,8 +39,13 @@ pub fn write_file(path: &Path, size: u64, chunk: usize) -> Result<()> {
     Ok(())
 }
 
-pub fn populate(directory: &Path, count: u64, size: u64) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::with_capacity(count as usize);
+/// `chunk`, or what remains of a file when that is less.
+pub fn clamp_chunk(chunk: usize, remaining: u64) -> usize {
+    usize::try_from(remaining).map_or(chunk, |remaining| chunk.min(remaining))
+}
+
+pub fn populate(directory: &Path, count: usize, size: u64) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::with_capacity(count);
     for index in 0..count {
         let path = directory.join(format!("file-{index}"));
         write_file(&path, size, 64 * 1024)?;
@@ -51,7 +56,7 @@ pub fn populate(directory: &Path, count: u64, size: u64) -> Result<Vec<PathBuf>>
 
 /// A buffer of non-zero bytes, so nothing measured can be a hole.
 pub fn filler(size: usize) -> Vec<u8> {
-    (0..size).map(|index| (index % 251) as u8 | 1).collect()
+    (0..251u8).cycle().take(size).map(|byte| byte | 1).collect()
 }
 
 /// The same seed gives every backend the same access pattern, and the
@@ -99,6 +104,13 @@ mod tests {
         assert_eq!(first, second);
         assert!(first.iter().all(|value| *value < 1024));
         assert_ne!(first, vec![0; 8]);
+    }
+
+    #[test]
+    fn a_chunk_is_cut_to_what_remains_of_the_file() {
+        assert_eq!(clamp_chunk(10, 3), 3);
+        assert_eq!(clamp_chunk(10, 10), 10);
+        assert_eq!(clamp_chunk(10, u64::MAX), 10);
     }
 
     #[test]
