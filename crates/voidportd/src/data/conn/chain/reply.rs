@@ -10,7 +10,7 @@ use voidport_proto::chain::CHAIN_HEAD_LEN;
 
 use super::super::{Replies, Room};
 use crate::data::virtio::guest::{Areas, Chain};
-use crate::data::wire::Out;
+use crate::data::wire::{Out, when_polled};
 
 pub(super) struct Framed {
     pub(super) chain: Chain,
@@ -61,8 +61,10 @@ impl Replies for Chains {
     type Reply<'a> = Answer;
 
     fn reply(&self, request_id: u64) -> impl Future<Output = Option<Answer>> {
-        let framed = self.lock().get(&request_id).map(Arc::clone);
-        std::future::ready(framed.map(Answer::new))
+        when_polled(move || {
+            let framed = self.lock().get(&request_id).map(Arc::clone);
+            framed.map(Answer::new)
+        })
     }
 
     fn room(_reply: &Answer) -> io::Result<Room> {
@@ -105,12 +107,14 @@ impl Answer {
 
 impl Out for Answer {
     fn put_vectored(&mut self, parts: &mut [IoSlice<'_>]) -> impl Future<Output = io::Result<()>> {
-        std::future::ready(self.copy_in(parts))
+        when_polled(move || self.copy_in(parts))
     }
 
     fn flush(&mut self) -> impl Future<Output = io::Result<()>> {
-        self.framed.chain.keep();
-        std::future::ready(Ok(()))
+        when_polled(move || {
+            self.framed.chain.keep();
+            Ok(())
+        })
     }
 }
 

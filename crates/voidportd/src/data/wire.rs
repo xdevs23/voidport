@@ -16,6 +16,7 @@
 
 use std::future::Future;
 use std::io::{self, IoSlice};
+use std::task::Poll;
 
 use rustix::io::{Errno, ReadWriteFlags};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -61,6 +62,17 @@ pub struct Filled {
 pub struct Taken {
     pub buffer: Buffer,
     pub len: usize,
+}
+
+/// A future that does `work` when it is first polled, not when it is made, as
+/// an `async fn` does: a `select!` makes every branch, also on a connection
+/// that is stopping.
+pub(crate) fn when_polled<T>(work: impl FnOnce() -> T) -> impl Future<Output = T> {
+    let mut work = Some(work);
+    std::future::poll_fn(move |_| {
+        let work = work.take().expect("a finished future is not polled again");
+        Poll::Ready(work())
+    })
 }
 
 pub trait Source: Send {
@@ -698,6 +710,15 @@ mod tests {
     use voidport_proto::ops::file::ReadResponse;
     use voidport_proto::piece::ClosingBody;
 
+    #[tokio::test]
+    async fn the_work_of_a_future_runs_when_it_is_polled() {
+        let ran = std::cell::Cell::new(false);
+        let future = when_polled(|| ran.set(true));
+        assert!(!ran.get(), "making the future does no work");
+        future.await;
+        assert!(ran.get());
+    }
+
     struct Plain<W>(W);
 
     impl<W: AsyncWrite + Unpin + Send> Out for Plain<W> {
@@ -741,7 +762,7 @@ mod tests {
             buffer: Buffer,
             len: usize,
         ) -> impl Future<Output = Result<Filled, End>> {
-            std::future::ready(self.fill(buffer, len))
+            when_polled(move || self.fill(buffer, len))
         }
     }
 
@@ -924,11 +945,13 @@ mod tests {
                 buffer: Buffer,
                 len: usize,
             ) -> impl Future<Output = Result<Taken, End>> {
-                self.0 += 1;
-                std::future::ready(if self.0 == 2 {
-                    Err(End::File(Errno::NOSPC))
-                } else {
-                    Ok(Taken { buffer, len })
+                when_polled(move || {
+                    self.0 += 1;
+                    if self.0 == 2 {
+                        Err(End::File(Errno::NOSPC))
+                    } else {
+                        Ok(Taken { buffer, len })
+                    }
                 })
             }
         }
