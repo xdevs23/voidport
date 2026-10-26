@@ -9,6 +9,7 @@
 //! A document that already names a control socket is not a collision: its value
 //! wins and nothing is seeded.
 
+mod default_namespace;
 pub mod shared_path;
 
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use voidport_rules::{PathError, RulePath};
 
 use crate::state::{Listener, StateDocument};
 
-pub const DEFAULT_NAMESPACE: &str = "share";
+pub use default_namespace::DEFAULT_NAMESPACE;
 
 /// The directory must be absolute and spell a literal rule path, and at least
 /// one listener is needed, because there is no default bind.

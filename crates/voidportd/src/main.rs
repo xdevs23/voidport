@@ -260,12 +260,6 @@ fn cannot_listen(signal: &str, error: &io::Error) -> io::Error {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_command_lines_default_namespace_is_the_seeds() {
-        // The command line is also compiled into the build script.
-        assert_eq!(cli::DEFAULT_NAMESPACE, voidportd::seed::DEFAULT_NAMESPACE);
-    }
-
     #[tokio::test]
     async fn the_termination_future_is_pending_until_sigint_resolves_it() {
         use std::task::Poll;

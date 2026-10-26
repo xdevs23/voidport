@@ -6,9 +6,10 @@ use std::path::PathBuf;
 
 use clap::{Args as ClapArgs, Parser, Subcommand};
 
-/// Restated from `voidportd::seed::DEFAULT_NAMESPACE`, which `main.rs` tests it
-/// against.
-pub const DEFAULT_NAMESPACE: &str = "share";
+#[path = "seed/default_namespace.rs"]
+mod default_namespace;
+
+use default_namespace::DEFAULT_NAMESPACE;
 
 /// The voidport server: serves policy-composed namespaces of the host
 /// filesystem.
