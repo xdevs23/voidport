@@ -1,3 +1,5 @@
+use super::delete_last_character;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selection {
     selected: Option<String>,
@@ -38,7 +40,9 @@ impl Selection {
     }
 
     pub fn start_filter(&mut self) {
-        self.filter.get_or_insert_with(String::new);
+        if self.filter.is_none() {
+            self.filter = Some(String::new());
+        }
         self.editing = true;
     }
 
@@ -59,7 +63,7 @@ impl Selection {
 
     pub fn pop_filter(&mut self) {
         if let Some(filter) = &mut self.filter {
-            filter.pop();
+            delete_last_character(filter);
         }
     }
 

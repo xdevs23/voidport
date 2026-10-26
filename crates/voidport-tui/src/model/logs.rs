@@ -93,6 +93,7 @@ impl Logs {
         self.offset
     }
 
+    #[must_use]
     pub fn lines(&self) -> impl ExactSizeIterator<Item = &LogLine> {
         self.lines.iter()
     }
@@ -126,7 +127,7 @@ impl Logs {
             }
             self.lines.push_back(LogLine { text, level });
             if self.lines.len() > RING {
-                self.lines.pop_front();
+                drop(self.lines.pop_front());
             }
         }
         if !self.following() {

@@ -1,3 +1,4 @@
+use super::delete_last_character;
 use voidport_control::{
     AuthMode, HostDirectIo, HostId, IdMapping, IdSentinel, NamespaceName, NamespaceSpec,
     OwnershipSpec, PermissionMode, Request, Rule, ShareMode, UnmappedPolicy,
@@ -128,7 +129,7 @@ impl Form {
     /// policy whole, so the operator must see what is replaced.
     #[must_use]
     pub fn ownership(namespace: NamespaceName, current: &OwnershipSpec) -> Self {
-        let (unmapped, squash_uid, squash_gid, uid_map, gid_map) = match current {
+        let (unmapped, squash_user, squash_group, uid_map, gid_map) = match current {
             OwnershipSpec::Map {
                 unmapped,
                 squash_uid,
@@ -150,7 +151,7 @@ impl Form {
                 String::new(),
             ),
         };
-        let (static_uid, static_gid) = match current {
+        let (static_user, static_group) = match current {
             OwnershipSpec::Static { uid, gid } => (uid.to_string(), gid.to_string()),
             _ => ("0".to_owned(), "0".to_owned()),
         };
@@ -172,12 +173,12 @@ impl Form {
                 Field::text(
                     "squash uid",
                     "presented for an unmapped host uid",
-                    squash_uid,
+                    squash_user,
                 ),
                 Field::text(
                     "squash gid",
                     "presented for an unmapped host gid",
-                    squash_gid,
+                    squash_group,
                 ),
                 Field::text(
                     "uid map",
@@ -189,8 +190,8 @@ impl Form {
                     "host->guest pairs, comma separated; host may be the sentinel `gid`",
                     gid_map,
                 ),
-                Field::text("static uid", "used by the `static` mode only", static_uid),
-                Field::text("static gid", "used by the `static` mode only", static_gid),
+                Field::text("static uid", "used by the `static` mode only", static_user),
+                Field::text("static gid", "used by the `static` mode only", static_group),
             ],
         )
     }
@@ -242,7 +243,7 @@ impl Form {
     pub fn backspace(&mut self) {
         let field = &mut self.fields[self.focus];
         if !field.is_choice() {
-            field.value.pop();
+            delete_last_character(&mut field.value);
         }
     }
 
@@ -254,7 +255,7 @@ impl Form {
         self.fields[index].value.trim()
     }
 
-    pub fn request(&self) -> Result<Request, String> {
+    pub(crate) fn request(&self) -> Result<Request, String> {
         match &self.kind {
             FormKind::NamespaceCreate => {
                 let name = NamespaceName::new(self.value(0)).map_err(|error| error.to_string())?;

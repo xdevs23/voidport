@@ -60,7 +60,8 @@ pub struct Stopper(Sender<Event>);
 
 impl Stopper {
     pub fn stop(&self) {
-        let _ = self.0.send(Event::Stop);
+        // The interface has ended already when the receiver is gone.
+        drop(self.0.send(Event::Stop));
     }
 }
 
@@ -78,6 +79,11 @@ pub enum Error {
 
 /// `ready` is called with a [`Stopper`] once the event channel exists and
 /// before the terminal is taken over.
+///
+/// # Errors
+///
+/// Fails when the control socket cannot be connected to, when the terminal
+/// cannot be used or restored, and when a presented server stops.
 pub fn run(
     options: &Options,
     presentation: Presentation,
@@ -97,7 +103,7 @@ pub fn run(
                 shutdown,
                 stopped,
             } = serving;
-            std::thread::spawn({
+            drop(std::thread::spawn({
                 let sender = sender.clone();
                 move || {
                     let reason = match stopped.recv() {
@@ -105,9 +111,10 @@ pub fn run(
                         Ok(Err(reason)) => Some(reason),
                         Err(_) => Some("the server thread ended unexpectedly".to_owned()),
                     };
-                    let _ = sender.send(Event::ServerStopped { reason });
+                    // The interface has ended already when the receiver is gone.
+                    drop(sender.send(Event::ServerStopped { reason }));
                 }
-            });
+            }));
             (Mode::Serving, notes, Some(shutdown))
         }
     };
@@ -133,7 +140,7 @@ pub fn run(
     // A quit and a failure end in one order: restore the terminal, shut the
     // server down unless it already stopped, cancel the client worker, join
     // the server, and report.
-    let _ = terminal.restore();
+    let restored = terminal.restore().map_err(Error::Terminal);
     drop(terminal);
     input.stop();
 
@@ -152,7 +159,7 @@ pub fn run(
 
     match outcome {
         Err(error) => Err(error),
-        Ok(_) => server,
+        Ok(_) => server.and(restored),
     }
 }
 
@@ -197,7 +204,8 @@ fn pump(
                     request,
                 }),
                 Effect::ReadLog { path } => {
-                    let _ = sender.send(Event::LogRead(tail.read(&path)));
+                    // The interface has ended already when the receiver is gone.
+                    drop(sender.send(Event::LogRead(tail.read(&path))));
                 }
                 Effect::Suspend => terminal.suspend(model).map_err(Error::Terminal)?,
                 Effect::Quit => model.finished = true,

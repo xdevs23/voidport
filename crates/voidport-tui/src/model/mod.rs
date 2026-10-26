@@ -14,6 +14,15 @@ pub use view::View;
 
 use crate::event::Correlation;
 
+/// Removes the last character of `text`, if it has one.
+pub(crate) fn delete_last_character(text: &mut String) {
+    text.truncate(
+        text.char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index),
+    );
+}
+
 pub const MIN_WIDTH: u16 = 64;
 
 pub const MIN_HEIGHT: u16 = 16;
@@ -443,6 +452,16 @@ mod tests {
         assert!(!model.fits());
         model.size = (MIN_WIDTH, MIN_HEIGHT - 1);
         assert!(!model.fits());
+    }
+
+    #[test]
+    fn the_last_character_goes_whole_and_an_empty_text_stays_empty() {
+        let mut text = "añ".to_owned();
+        delete_last_character(&mut text);
+        assert_eq!(text, "a");
+        delete_last_character(&mut text);
+        delete_last_character(&mut text);
+        assert_eq!(text, "");
     }
 
     #[test]

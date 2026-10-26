@@ -137,7 +137,7 @@ fn step(model: &mut Model, delta: isize) -> Vec<Effect> {
     if let Some(selection) = model.selection_mut() {
         selection.step(&keys, delta);
     }
-    followed(model, before)
+    followed(model, before.as_deref())
 }
 
 fn jump(model: &mut Model, to_end: bool) -> Vec<Effect> {
@@ -154,7 +154,7 @@ fn jump(model: &mut Model, to_end: bool) -> Vec<Effect> {
     if let Some(selection) = model.selection_mut() {
         selection.jump(&keys, to_end);
     }
-    followed(model, before)
+    followed(model, before.as_deref())
 }
 
 fn selected_namespace(model: &Model) -> Option<String> {
@@ -164,8 +164,8 @@ fn selected_namespace(model: &Model) -> Option<String> {
         .map(std::borrow::ToOwned::to_owned)
 }
 
-fn followed(model: &mut Model, before: Option<String>) -> Vec<Effect> {
-    if before == selected_namespace(model) {
+fn followed(model: &mut Model, before: Option<&str>) -> Vec<Effect> {
+    if before == model.namespace_selection.selected() {
         return Vec::new();
     }
     model.namespace.invalidate();
@@ -260,7 +260,7 @@ fn cycle_mode(model: &mut Model) -> Vec<Effect> {
         .iter()
         .position(|choice| choice == current)
         .unwrap_or(0);
-    *current = choices[(index + 1) % choices.len()].to_owned();
+    choices[(index + 1) % choices.len()].clone_into(current);
     model.modes.edit();
     Vec::new()
 }

@@ -8,7 +8,6 @@
 //! changes.
 
 use std::fs::{File, Metadata};
-use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
@@ -58,7 +57,7 @@ impl Tail {
             Ok(mut lines) => {
                 // The ring would evict everything beyond its bound anyway.
                 if lines.len() > RING {
-                    lines.drain(..lines.len() - RING);
+                    lines = lines.split_off(lines.len() - RING);
                 }
                 self.following = Some(following);
                 LogRead {
@@ -132,8 +131,7 @@ impl Following {
 
     fn read(&mut self) -> std::io::Result<Vec<String>> {
         let mut buffer = vec![0_u8; usize::try_from(CHUNK).unwrap_or(usize::MAX)];
-        self.file.seek(SeekFrom::Start(self.offset))?;
-        let taken = self.file.read(&mut buffer)?;
+        let taken = self.file.read_at(&mut buffer, self.offset)?;
         self.offset += taken as u64;
         self.partial.extend_from_slice(&buffer[..taken]);
 
@@ -148,7 +146,7 @@ impl Following {
         if !self.aligned {
             self.aligned = true;
             if !lines.is_empty() {
-                lines.remove(0);
+                drop(lines.remove(0));
             }
         }
         Ok(lines)
@@ -172,29 +170,9 @@ fn head(file: &File) -> std::io::Result<Vec<u8>> {
 mod tests {
     use std::io::Write as _;
 
+    use voidport_test_host::Scratch;
+
     use super::*;
-
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(label: &str) -> Self {
-            let path = voidport_test_host::scratch_root()
-                .join(format!("voidport-tail-{label}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&path);
-            voidport_test_host::create_directory(&path);
-            Self(path)
-        }
-
-        fn join(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn append(path: &Path, text: &str) {
         let mut file = std::fs::OpenOptions::new()

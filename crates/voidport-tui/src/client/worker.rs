@@ -83,7 +83,8 @@ impl Worker {
     /// A command issued while the socket is down waits for the reconnection.
     pub fn send(&self, command: Command) {
         if let Some(commands) = &self.commands {
-            let _ = commands.send(command);
+            // A worker that has ended takes no command.
+            drop(commands.send(command));
         }
     }
 
@@ -96,7 +97,8 @@ impl Worker {
         if let Some(thread) = self.thread.take()
             && joinable
         {
-            let _ = thread.join();
+            // A panic of the worker thread is reported by the panic hook.
+            drop(thread.join());
         }
     }
 }
@@ -139,7 +141,7 @@ impl Stop {
         match previous {
             Phase::Connected(closer) => {
                 // A connection the server already closed has no call to end.
-                let _ = closer.close();
+                drop(closer.close());
                 true
             }
             Phase::Connecting => false,

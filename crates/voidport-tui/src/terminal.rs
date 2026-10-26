@@ -1,6 +1,6 @@
 use std::io::{self, Stdout, Write, stdout};
 use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
@@ -28,6 +28,10 @@ pub struct Terminal {
 
 impl Terminal {
     /// Nothing is left half-taken when this fails.
+    ///
+    /// # Errors
+    ///
+    /// Fails when raw mode, the alternate screen or the cursor cannot be set.
     pub fn acquire() -> io::Result<Self> {
         install_panic_hook();
         // The takeover below is the last step. A failure before it leaves the
@@ -38,17 +42,21 @@ impl Terminal {
         Ok(Self { inner, taken: true })
     }
 
-    pub fn size(&self) -> io::Result<(u16, u16)> {
+    pub(crate) fn size(&self) -> io::Result<(u16, u16)> {
         let size = self.inner.size()?;
         Ok((size.width, size.height))
     }
 
+    /// # Errors
+    ///
+    /// Fails when the frame cannot be written to the terminal.
     pub fn draw(&mut self, model: &Model) -> io::Result<()> {
-        self.inner.draw(|frame| render::draw(frame, model))?;
-        Ok(())
+        self.inner
+            .draw(|frame| render::draw(frame, model))
+            .map(drop)
     }
 
-    pub fn suspend(&mut self, model: &Model) -> io::Result<()> {
+    pub(crate) fn suspend(&mut self, model: &Model) -> io::Result<()> {
         self.restore()?;
         // Raising the signal on this process makes Ctrl-Z in raw mode behave like
         // Ctrl-Z anywhere else.
@@ -62,7 +70,7 @@ impl Terminal {
         self.draw(model)
     }
 
-    pub fn restore(&mut self) -> io::Result<()> {
+    pub(crate) fn restore(&mut self) -> io::Result<()> {
         if !self.taken {
             return Ok(());
         }
@@ -73,7 +81,8 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = self.restore();
+        // A failed restore cannot be reported from a destructor.
+        drop(self.restore());
     }
 }
 
@@ -83,25 +92,25 @@ impl Drop for Terminal {
 fn enable() -> io::Result<()> {
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen, Hide).inspect_err(|_| {
-        let _ = restore_terminal();
+        drop(restore_terminal());
     })
 }
 
 fn restore_terminal() -> io::Result<()> {
     let mut out = stdout();
-    let _ = execute!(out, LeaveAlternateScreen, Show);
+    drop(execute!(out, LeaveAlternateScreen, Show));
     let result = disable_raw_mode();
-    let _ = out.flush();
+    drop(out.flush());
     result
 }
 
 fn install_panic_hook() {
-    static INSTALLED: OnceLock<()> = OnceLock::new();
-    INSTALLED.get_or_init(|| {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             // The panic message is printed next and must be readable.
-            let _ = restore_terminal();
+            drop(restore_terminal());
             previous(info);
         }));
     });
@@ -130,7 +139,8 @@ impl Input {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // A panic of the input thread is reported by the panic hook.
+            drop(thread.join());
         }
     }
 }
@@ -148,9 +158,8 @@ fn pump(events: &Sender<Event>, stop: &AtomicBool) {
             Ok(true) => {}
             Err(_) => return,
         }
-        let event = match terminal_event::read() {
-            Ok(event) => event,
-            Err(_) => return,
+        let Ok(event) = terminal_event::read() else {
+            return;
         };
         let translated = match event {
             // Release events reach us only where the terminal supports the
