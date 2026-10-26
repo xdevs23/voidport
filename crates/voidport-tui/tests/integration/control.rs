@@ -410,10 +410,8 @@ fn quitting_ends_a_request_that_gets_no_response() {
         let (stream, _) = listener.accept().expect("a connection");
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map(drop)
-            .expect("a request line");
+        let read = reader.read_line(&mut line).expect("a request line");
+        assert_ne!(read, 0, "the interface sends a request");
         arrived.send(()).expect("the test waits");
         line.clear();
         reader.read_line(&mut line).expect("the end of the stream")
