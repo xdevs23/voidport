@@ -7,15 +7,13 @@
 use voidport_test_client as support;
 
 use std::fs;
-use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal};
 use support::daemon::LOOPBACK_CID;
-use support::{TempDir, daemon_binary, fuse_client, preflight, vsock_preflight};
+use support::{Lines, TempDir, daemon_binary, fuse_client, preflight, vsock_preflight};
 use voidport::url::{Endpoint, MountUrl};
 use voidport_spawn::{Program, Stream};
 use voidportd::launch::SECURITY_SECTION;
@@ -25,9 +23,8 @@ const PATIENCE: Duration = Duration::from_secs(20);
 struct Shared {
     child: Child,
     mounts: Vec<String>,
-    /// Kept alive so the reader thread below can keep draining the server's
-    /// stdout: a pipe nobody reads would block the server on a full buffer.
-    _printed: mpsc::Receiver<String>,
+    /// Kept so the server's stdout is drained to its end.
+    _printed: Lines,
 }
 
 impl Shared {
@@ -45,17 +42,9 @@ impl Shared {
             .spawn()
             .expect("the daemon binary runs");
 
-        // Read stdout on its own thread: a launch that fails must fail this
-        // test by timing out, not by blocking it forever.
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let (lines, printed) = mpsc::channel();
-        drop(std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if lines.send(line).is_err() {
-                    return;
-                }
-            }
-        }));
+        // A launch that fails must fail this test by timing out, not by
+        // blocking it forever.
+        let printed = Lines::read(child.stdout.take().expect("stdout is piped"));
 
         let mut mounts = Vec::new();
         let deadline = Instant::now() + PATIENCE;
@@ -64,7 +53,7 @@ impl Shared {
                 .checked_duration_since(Instant::now())
                 .expect("the server must print its mount commands");
             let line = printed
-                .recv_timeout(remaining)
+                .next_within(remaining)
                 .expect("the server must print its mount commands");
             let trimmed = line.trim();
             if let Some(command) = trimmed.strip_prefix("voidport mount ") {

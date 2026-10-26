@@ -89,13 +89,13 @@ fn a_fifo_carries_data_between_two_processes_of_one_guest() {
     // sees nothing.
     let (sender, receiver) = mpsc::channel();
     let reading = fifo.clone();
-    drop(thread::spawn(move || {
+    let reader = thread::spawn(move || {
         let outcome = fs::File::open(&reading).and_then(|mut file| {
             let mut text = String::new();
             file.read_to_string(&mut text).map(|_| text)
         });
         sender.send(outcome).expect("the test waits for the reader");
-    }));
+    });
 
     let mut writer = Program::new("sh")
         .arg("-c")
@@ -108,6 +108,7 @@ fn a_fifo_carries_data_between_two_processes_of_one_guest() {
         .recv_timeout(PATIENCE)
         .expect("the rendezvous completes")
         .expect("the read succeeds");
+    reader.join().expect("the reader returns");
     assert_eq!(contents, "through the pipe");
     assert!(writer.wait().expect("the writer exits").success());
 

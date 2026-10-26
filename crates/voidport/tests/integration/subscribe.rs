@@ -1,15 +1,16 @@
 use voidport_test_client as support;
 
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Child;
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use support::TempDir;
 use support::daemon::Restartable;
+use support::{Lines, TempDir};
 use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, FrameWriter, Parsed};
@@ -47,12 +48,11 @@ target = "{tree}"
     )
 }
 
-/// The lines are pumped off the pipe by a thread of their own, so a test that
-/// waits for an event the command never emits fails instead of hanging:
-/// `read_line` on a pipe has no timeout.
+/// The lines are read with a deadline, so a test that waits for an event the
+/// command never emits fails instead of hanging.
 struct Stream {
     child: Child,
-    lines: mpsc::Receiver<String>,
+    lines: Lines,
 }
 
 impl Stream {
@@ -62,21 +62,12 @@ impl Stream {
             .stdout(voidport_spawn::Stream::Piped)
             .spawn()
             .expect("the voidport binary runs");
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let (sender, lines) = mpsc::channel();
-        drop(std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { return };
-                if sender.send(line).is_err() {
-                    return;
-                }
-            }
-        }));
+        let lines = Lines::read(child.stdout.take().expect("stdout is piped"));
         Self { child, lines }
     }
 
     fn next(&mut self) -> Value {
-        let line = match self.lines.recv_timeout(PATIENCE) {
+        let line = match self.lines.next_within(PATIENCE) {
             Ok(line) => line,
             Err(error) => panic!(
                 "no event in time ({error:?}); child alive={:?}",
@@ -419,7 +410,7 @@ fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
     use voidport::subscribe::{ShareEvent, Subscription};
     use voidport::url::Endpoint;
 
-    let (address, observed) = replaying_server();
+    let (address, observed, replaying) = replaying_server();
     let endpoint = Endpoint::Tcp {
         host: address.ip().to_string(),
         port: address.port(),
@@ -453,6 +444,7 @@ fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
         1,
         "the replacement connection was asked to subscribe exactly once"
     );
+    replaying.join().expect("the replaying server returns");
 }
 
 const QUIET: Duration = Duration::from_secs(2);
@@ -508,12 +500,12 @@ fn notification<M: voidport_proto::message::NotificationBody>(body: &M) -> Vec<u
         .to_vec()
 }
 
-fn replaying_server() -> (SocketAddr, mpsc::Receiver<usize>) {
+fn replaying_server() -> (SocketAddr, mpsc::Receiver<usize>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
     let address = listener.local_addr().expect("a bound address");
     let (report, observed) = mpsc::channel();
 
-    drop(std::thread::spawn(move || {
+    let replaying = std::thread::spawn(move || {
         // The first connection takes the `Subscribe` and dies holding it: the
         // written-but-unanswered state.
         let (mut first, _) = listener.accept().expect("the client connects");
@@ -573,9 +565,9 @@ fn replaying_server() -> (SocketAddr, mpsc::Receiver<usize>) {
         report
             .send(subscribes)
             .expect("the test waits for the report");
-    }));
+    });
 
-    (address, observed)
+    (address, observed, replaying)
 }
 
 /// The example mount manager makes and removes real mounts from the stream, end

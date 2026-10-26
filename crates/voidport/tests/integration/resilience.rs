@@ -320,15 +320,18 @@ fn a_wedged_peer_does_not_hold_the_mount_past_the_deadline() {
     let socket = ground.socket();
     fs::remove_file(&socket).expect("the killed server left its socket file behind");
     let listener = UnixListener::bind(&socket).expect("the socket path is free");
+    let stopping = listener
+        .try_clone()
+        .expect("a second handle of the listener");
     let wedged = Arc::new(AtomicBool::new(false));
     let accepted = Arc::clone(&wedged);
-    drop(std::thread::spawn(move || {
+    let wedging = std::thread::spawn(move || {
         let mut held = Vec::new();
         while let Ok((stream, _)) = listener.accept() {
             accepted.store(true, Ordering::Relaxed);
             held.push(stream);
         }
-    }));
+    });
     assert!(
         eventually(PATIENCE, || accepts(&socket)),
         "the wedged listener never came up"
@@ -348,6 +351,10 @@ fn a_wedged_peer_does_not_hold_the_mount_past_the_deadline() {
         "the probe never reached the wedged peer, so nothing was proven"
     );
     assert_eq!(client.state(), MountState::Degraded);
+    // A shutdown of a listening socket wakes the accept that waits on it.
+    rustix::net::shutdown(&stopping, rustix::net::Shutdown::Read)
+        .expect("the wedged listener stops");
+    wedging.join().expect("the wedged listener returns");
 }
 
 #[test]

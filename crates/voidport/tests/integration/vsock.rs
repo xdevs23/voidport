@@ -10,16 +10,15 @@
 use voidport_test_client as support;
 
 use std::fs;
-use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::mpsc;
 use std::time::Duration;
 
 use rustix::io::Errno;
 use serde_json::Value;
 use support::daemon::{LOOPBACK_CID, PATIENCE, Restartable, eventually, state_is};
-use support::{Guest, TempDir, errno, preflight, vsock_preflight};
+use support::{Guest, Lines, TempDir, errno, preflight, vsock_preflight};
 use voidport::client::MountState;
 use voidport::mount::{Mount, MountOptions};
 use voidport::url::{Endpoint, MountUrl};
@@ -282,7 +281,7 @@ fn namespace(name: &str) -> NamespaceName {
 /// for an event that never comes fails instead of hanging.
 struct Subscription {
     child: Child,
-    lines: mpsc::Receiver<String>,
+    lines: Lines,
 }
 
 impl Subscription {
@@ -292,22 +291,13 @@ impl Subscription {
             .stdout(Stream::Piped)
             .spawn()
             .expect("the voidport binary runs");
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let (sender, lines) = mpsc::channel();
-        drop(std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { return };
-                if sender.send(line).is_err() {
-                    return;
-                }
-            }
-        }));
+        let lines = Lines::read(child.stdout.take().expect("stdout is piped"));
         Self { child, lines }
     }
 
     fn next_named(&mut self, event: &str) -> Value {
         loop {
-            let line = match self.lines.recv_timeout(PATIENCE) {
+            let line = match self.lines.next_within(PATIENCE) {
                 Ok(line) => line,
                 Err(error) => panic!(
                     "no {event} in time ({error:?}); child alive={:?}",
