@@ -30,7 +30,7 @@ fn a_mutation_made_through_the_cli_reaches_a_watching_interface() {
         "the interface never read the namespace list"
     );
 
-    server.expect_ok(&["namespace", "create", "from-the-cli"]);
+    server.require_ok(&["namespace", "create", "from-the-cli"]);
     assert!(
         interface.settle(|model| model
             .namespace_keys()
@@ -45,7 +45,7 @@ fn a_mutation_made_through_the_cli_reaches_a_watching_interface() {
         interface.settle(|model| model.rule_keys() == ["/project"]),
         "the interface never read the rule list"
     );
-    server.expect_ok(&[
+    server.require_ok(&[
         "rule", "add", "project", "/extra", "--mode", "ro", "--target", "extra",
     ]);
     assert!(
@@ -55,7 +55,7 @@ fn a_mutation_made_through_the_cli_reaches_a_watching_interface() {
 
     interface.focus(Screen::Namespaces);
     interface.model.namespace_selection.select("from-the-cli");
-    server.expect_ok(&["namespace", "delete", "from-the-cli"]);
+    server.require_ok(&["namespace", "delete", "from-the-cli"]);
     assert!(
         interface.settle(|model| model.namespace_selection.selected().is_none()),
         "the deleted namespace kept the selection"

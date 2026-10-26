@@ -95,26 +95,20 @@ fn namespace_name(name: &str) -> Result<NamespaceName> {
     Ok(NamespaceName::new(name)?)
 }
 
-impl Command {
-    /// # Errors
-    ///
-    /// Fails on a name the protocol cannot carry, on an inconsistent
-    /// combination of ownership flags, and on an `xattr add` stating no
-    /// verdict at all.
-    pub fn to_request(&self) -> Result<Request> {
+impl NamespaceCommand {
+    fn to_request(&self) -> Result<Request> {
         Ok(match self {
-            Self::Info => Request::ServerInfo {},
-            Self::Namespace(NamespaceCommand::List) => Request::NamespaceList {},
-            Self::Namespace(NamespaceCommand::Show { name }) => Request::NamespaceShow {
+            Self::List => Request::NamespaceList {},
+            Self::Show { name } => Request::NamespaceShow {
                 name: namespace_name(name)?,
             },
-            Self::Namespace(NamespaceCommand::Create {
+            Self::Create {
                 name,
                 ownership,
                 permission,
                 direct_io,
                 auth,
-            }) => Request::NamespaceCreate {
+            } => Request::NamespaceCreate {
                 namespace: NamespaceSpec {
                     name: namespace_name(name)?,
                     permission: (*permission).into(),
@@ -126,16 +120,23 @@ impl Command {
                     xattr: Vec::new(),
                 },
             },
-            Self::Namespace(NamespaceCommand::Delete { name }) => Request::NamespaceDelete {
+            Self::Delete { name } => Request::NamespaceDelete {
                 name: namespace_name(name)?,
             },
-            Self::Rule(RuleCommand::Add {
+        })
+    }
+}
+
+impl RuleCommand {
+    fn to_request(&self) -> Result<Request> {
+        Ok(match self {
+            Self::Add {
                 namespace,
                 path,
                 mode,
                 r#match,
                 target,
-            }) => Request::RuleAdd {
+            } => Request::RuleAdd {
                 namespace: namespace_name(namespace)?,
                 rule: Rule {
                     path: path.clone(),
@@ -144,21 +145,28 @@ impl Command {
                     target: target.clone(),
                 },
             },
-            Self::Rule(RuleCommand::Remove {
+            Self::Remove {
                 namespace,
                 path,
                 r#match,
-            }) => Request::RuleRemove {
+            } => Request::RuleRemove {
                 namespace: namespace_name(namespace)?,
                 path: path.clone(),
                 r#match: r#match.clone(),
             },
-            Self::Xattr(XattrCommand::Add {
+        })
+    }
+}
+
+impl XattrCommand {
+    fn to_request(&self) -> Result<Request> {
+        Ok(match self {
+            Self::Add {
                 namespace,
                 r#match,
                 read,
                 write,
-            }) => {
+            } => {
                 if read.is_none() && write.is_none() {
                     bail!("xattr add requires --read, --write, or both: a rule states a verdict");
                 }
@@ -171,13 +179,29 @@ impl Command {
                     },
                 }
             }
-            Self::Xattr(XattrCommand::Remove { namespace, r#match }) => Request::XattrRemove {
+            Self::Remove { namespace, r#match } => Request::XattrRemove {
                 namespace: namespace_name(namespace)?,
                 r#match: r#match.clone(),
             },
-            Self::Xattr(XattrCommand::List { namespace }) => Request::NamespaceShow {
+            Self::List { namespace } => Request::NamespaceShow {
                 name: namespace_name(namespace)?,
             },
+        })
+    }
+}
+
+impl Command {
+    /// # Errors
+    ///
+    /// Fails on a name the protocol cannot carry, on an inconsistent
+    /// combination of ownership flags, and on an `xattr add` stating no
+    /// verdict at all.
+    pub fn to_request(&self) -> Result<Request> {
+        Ok(match self {
+            Self::Info | Self::Listener(ListenerCommand::List) => Request::ServerInfo {},
+            Self::Namespace(command) => command.to_request()?,
+            Self::Rule(command) => command.to_request()?,
+            Self::Xattr(command) => command.to_request()?,
             Self::Ownership(OwnershipCommand::Set {
                 namespace,
                 ownership,
@@ -212,7 +236,6 @@ impl Command {
                 mode: (*mode).into(),
             },
             Self::Session(SessionCommand::List) => Request::SessionList {},
-            Self::Listener(ListenerCommand::List) => Request::ServerInfo {},
             Self::Listener(ListenerCommand::Add { endpoint }) => Request::ListenerAdd {
                 listener: endpoint.to_listener()?,
             },

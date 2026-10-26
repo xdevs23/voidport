@@ -54,14 +54,12 @@ impl TempDir {
         self.path.join(name)
     }
 
-    /// Creates a subdirectory and returns its path.
+    /// Creates a subdirectory.
     ///
     /// Graft targets are resolved when a namespace is built, so a rule naming
     /// one needs it to exist before the server starts or the change is applied.
-    pub fn directory(&self, name: &str) -> PathBuf {
-        let path = self.join(name);
-        create_directory(&path);
-        path
+    pub fn directory(&self, name: &str) {
+        create_directory(&self.join(name));
     }
 
     /// Writes a file inside the directory and returns its path.
@@ -74,7 +72,12 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if let Err(error) = fs::remove_dir_all(&self.path) {
+            eprintln!(
+                "the temporary directory {} is not removed: {error}",
+                self.path.display()
+            );
+        }
     }
 }
 
@@ -96,6 +99,11 @@ pub trait Ctl {
     /// Runs the CLI and requires success, returning its stdout.
     fn expect_ok(&self, arguments: &[&str]) -> String;
 
+    /// Runs the CLI and requires success.
+    fn require_ok(&self, arguments: &[&str]) {
+        require_success(arguments, &self.ctl(arguments));
+    }
+
     /// Runs the CLI and requires a nonzero exit, returning its stdout.
     fn expect_failure(&self, arguments: &[&str]) -> String;
 }
@@ -112,12 +120,7 @@ impl Ctl for RunningServer {
 
     fn expect_ok(&self, arguments: &[&str]) -> String {
         let output = self.ctl(arguments);
-        assert!(
-            output.status.success(),
-            "voidport-ctl {arguments:?} failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        require_success(arguments, &output);
         String::from_utf8(output.stdout).expect("utf-8 output")
     }
 
@@ -130,4 +133,13 @@ impl Ctl for RunningServer {
         );
         String::from_utf8(output.stdout).expect("utf-8 output")
     }
+}
+
+fn require_success(arguments: &[&str], output: &Output) {
+    assert!(
+        output.status.success(),
+        "voidport-ctl {arguments:?} failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

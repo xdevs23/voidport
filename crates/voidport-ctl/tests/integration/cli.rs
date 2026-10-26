@@ -47,16 +47,16 @@ fn every_operation_is_reachable_from_the_command_line() {
         "{info}"
     );
 
-    server.expect_ok(&["namespace", "create", "scratch"]);
+    server.require_ok(&["namespace", "create", "scratch"]);
     let list = server.expect_ok(&["namespace", "list"]);
     assert!(list.contains("project"), "{list}");
     assert!(list.contains("scratch"), "{list}");
 
-    server.expect_ok(&[
+    server.require_ok(&[
         "rule", "add", "scratch", "/data", "--mode", "ro", "--target", "data",
     ]);
-    server.expect_ok(&["rule", "add", "scratch", "/data/*", "--mode", "hidden"]);
-    server.expect_ok(&[
+    server.require_ok(&["rule", "add", "scratch", "/data/*", "--mode", "hidden"]);
+    server.require_ok(&[
         "ownership",
         "set",
         "scratch",
@@ -69,8 +69,8 @@ fn every_operation_is_reachable_from_the_command_line() {
         "--unmapped",
         "hide",
     ]);
-    server.expect_ok(&["permission", "set", "scratch", "--mode", "passthrough"]);
-    server.expect_ok(&["auth", "set", "scratch", "--mode", "none"]);
+    server.require_ok(&["permission", "set", "scratch", "--mode", "passthrough"]);
+    server.require_ok(&["auth", "set", "scratch", "--mode", "none"]);
 
     let shown = server.expect_ok(&["namespace", "show", "scratch"]);
     assert!(shown.contains("namespace:  scratch"), "{shown}");
@@ -81,8 +81,8 @@ fn every_operation_is_reachable_from_the_command_line() {
     assert!(shown.contains("ro     /data"), "{shown}");
     assert!(shown.contains("-> data"), "{shown}");
 
-    server.expect_ok(&["rule", "remove", "scratch", "/data/*"]);
-    server.expect_ok(&["namespace", "delete", "scratch"]);
+    server.require_ok(&["rule", "remove", "scratch", "/data/*"]);
+    server.require_ok(&["namespace", "delete", "scratch"]);
     let list = server.expect_ok(&["namespace", "list"]);
     assert!(!list.contains("scratch"), "{list}");
 }
@@ -166,7 +166,7 @@ fn listener_add_list_and_remove_round_trip_through_the_cli() {
         "the reply names the port the kernel gave, not the one asked for"
     );
 
-    server.expect_ok(&["listener", "remove", &path]);
+    server.require_ok(&["listener", "remove", &path]);
     assert!(!socket.exists(), "removal unlinked the socket");
     let listed = server.expect_ok(&["listener", "list"]);
     assert!(!listed.contains(&path), "{listed}");
@@ -198,8 +198,8 @@ fn mount(server: &RunningServer, namespace: &str, subpath: &str) -> TcpStream {
     let body = HelloRequest {
         protocol_version: U32::new(voidport_proto::PROTOCOL_VERSION),
         flags: U32::ZERO,
-        namespace_len: U32::new(namespace.len() as u32),
-        subpath_len: U32::new(subpath.len() as u32),
+        namespace_len: U32::new(u32::try_from(namespace.len()).expect("the name is short")),
+        subpath_len: U32::new(u32::try_from(subpath.len()).expect("the subpath is short")),
         auth_len: U32::ZERO,
         token_len: U32::ZERO,
     };
@@ -284,8 +284,8 @@ fn pattern_rules_round_trip_through_the_command_line() {
     let directory = directory("patterns");
     let server = server(&directory, STATE);
 
-    server.expect_ok(&["rule", "add", "project", "/project/*", "--mode", "hidden"]);
-    server.expect_ok(&[
+    server.require_ok(&["rule", "add", "project", "/project/*", "--mode", "hidden"]);
+    server.require_ok(&[
         "rule",
         "add",
         "project",
@@ -295,7 +295,7 @@ fn pattern_rules_round_trip_through_the_command_line() {
         "--match",
         "project-*",
     ]);
-    server.expect_ok(&[
+    server.require_ok(&[
         "rule", "add", "project", "/project", "--mode", "ro", "--match", "docs-*",
     ]);
 
@@ -329,7 +329,7 @@ fn pattern_rules_round_trip_through_the_command_line() {
     assert!(overlap.contains("project-*"), "{overlap}");
     assert!(overlap.contains("project-a*"), "{overlap}");
 
-    server.expect_ok(&[
+    server.require_ok(&[
         "rule",
         "remove",
         "project",
@@ -360,7 +360,7 @@ fn a_rejected_operation_exits_nonzero_in_both_modes() {
 
     // An invalid configuration is rejected by the server, named, and changes
     // nothing.
-    server.expect_ok(&[
+    server.require_ok(&[
         "rule",
         "add",
         "project",
@@ -450,7 +450,7 @@ fn ctl_without_socket(state_home: &std::path::Path, arguments: &[&str]) -> std::
 }
 
 fn per_user_server(directory: &TempDir) -> RunningServer {
-    let state_directory = directory.directory("voidport");
+    let state_directory = directory.join("voidport");
     // The graft target is relative to the state file's own directory.
     create_directory(&state_directory.join("project"));
     let state_file = state_directory.join("state.toml");
