@@ -283,10 +283,10 @@ fn a_disabled_namespace_masks_refuses_and_keeps_what_it_recorded() {
         .map(drop)
         .expect("the chmod succeeds");
 
-    drop(control.expect_ok(&Request::PrivilegedBitsSet {
+    control.apply(&Request::PrivilegedBitsSet {
         namespace: NamespaceName::new("plain").expect("a valid namespace name"),
         enabled: false,
-    }));
+    });
 
     assert_eq!(
         presented(&mut client, "data.bin"),
@@ -307,10 +307,10 @@ fn a_disabled_namespace_masks_refuses_and_keeps_what_it_recorded() {
         .expect("a plain chmod still works");
     assert_eq!(presented(&mut client, "data.bin"), 0o0700);
 
-    drop(control.expect_ok(&Request::PrivilegedBitsSet {
+    control.apply(&Request::PrivilegedBitsSet {
         namespace: NamespaceName::new("plain").expect("a valid namespace name"),
         enabled: true,
-    }));
+    });
     assert_eq!(
         presented(&mut client, "data.bin"),
         0o6700,
@@ -543,7 +543,7 @@ fn deleting_a_namespace_deletes_its_records() {
     // must delete the sidecar whether or not the debounce has fired, so the
     // assertion is on what is left afterwards.
     let name = NamespaceName::new("plain").expect("a valid namespace name");
-    drop(control.expect_ok(&Request::NamespaceDelete { name: name.clone() }));
+    control.apply(&Request::NamespaceDelete { name: name.clone() });
     assert_eq!(sidecars(), 0, "recorded truth dies with the namespace");
 
     assert_eq!(presented(&mut client, "data.bin"), 0o4755);

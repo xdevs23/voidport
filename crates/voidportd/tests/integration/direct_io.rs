@@ -156,10 +156,10 @@ fn every_posture_round_trips_the_state_file_the_summary_and_a_mutation() {
         assert_eq!(summary.direct_io, posture, "{namespace}");
     }
 
-    drop(control.expect_ok(&Request::DirectIoSet {
+    control.apply(&Request::DirectIoSet {
         namespace: name("cached"),
         posture: HostDirectIo::Always,
-    }));
+    });
     let document = load_document(&directory.join("state.toml")).expect("the file parses");
     let persisted = document
         .namespaces
@@ -223,10 +223,10 @@ fn a_posture_change_reaches_the_next_open_and_leaves_open_handles_alone() {
         .expect("the file opens");
     assert!(!is_uncached(only_backing(&path)));
 
-    drop(server.connect().expect_ok(&Request::DirectIoSet {
+    server.connect().apply(&Request::DirectIoSet {
         namespace: name("cached"),
         posture: HostDirectIo::Passthrough,
-    }));
+    });
 
     let uncached = guest
         .open(file.node_id, direct(OFlags::RDONLY))

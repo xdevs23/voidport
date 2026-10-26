@@ -446,10 +446,10 @@ fn a_rule_added_or_removed_reaches_a_mounted_session_at_its_next_lookup() {
         status::NOENT
     );
 
-    drop(control.expect_ok(&Request::RuleAdd {
+    control.apply(&Request::RuleAdd {
         namespace: project.clone(),
         rule: Rule::new("/project/secret", ShareMode::Ro),
-    }));
+    });
     let secret = client.lookup(ROOT, "secret").expect("the rule is live");
     assert!(secret.is_directory());
     assert!(
@@ -461,11 +461,11 @@ fn a_rule_added_or_removed_reaches_a_mounted_session_at_its_next_lookup() {
         "and a fresh listing shows it too"
     );
 
-    drop(control.expect_ok(&Request::RuleRemove {
+    control.apply(&Request::RuleRemove {
         namespace: project.clone(),
         path: "/project/secret".to_owned(),
         r#match: None,
-    }));
+    });
     assert_eq!(
         client.lookup(ROOT, "secret").expect_err("hidden again"),
         status::NOENT
@@ -490,10 +490,10 @@ fn a_downgrade_to_read_only_binds_at_the_next_lookup_and_spares_open_handles() {
     let handle = client.open(before.node_id, OFlags::RDWR).expect("opens");
     assert_eq!(client.write(handle, 0, b"A").expect("writes"), 1);
 
-    drop(control.expect_ok(&Request::RuleAdd {
+    control.apply(&Request::RuleAdd {
         namespace: plain.clone(),
         rule: Rule::new("/tree/data.bin", ShareMode::Ro),
-    }));
+    });
 
     let after = client.lookup(ROOT, "data.bin").expect("still resolves");
     assert_ne!(after.node_id, before.node_id);
@@ -533,23 +533,21 @@ fn a_directory_graft_downgraded_to_read_only_binds_at_the_next_child_operation()
         .map(drop)
         .expect("rw");
 
-    drop(control.expect_ok(&Request::RuleRemove {
+    control.apply(&Request::RuleRemove {
         namespace: plain.clone(),
         path: "/tree".to_owned(),
         r#match: None,
-    }));
-    drop(
-        control.expect_ok(&Request::RuleAdd {
-            namespace: plain.clone(),
-            rule: Rule::new("/tree", ShareMode::Ro).with_target(
-                fixture
-                    .join("tree")
-                    .to_str()
-                    .expect("a utf-8 fixture path")
-                    .to_owned(),
-            ),
-        }),
-    );
+    });
+    control.apply(&Request::RuleAdd {
+        namespace: plain.clone(),
+        rule: Rule::new("/tree", ShareMode::Ro).with_target(
+            fixture
+                .join("tree")
+                .to_str()
+                .expect("a utf-8 fixture path")
+                .to_owned(),
+        ),
+    });
 
     // Children resolve under the current mode of the graft, so everything through
     // that node is read-only now.
@@ -593,11 +591,11 @@ fn removing_a_directory_graft_reaches_a_mounted_session_at_its_next_child_lookup
     let file = client.lookup(tree.node_id, "data.bin").expect("resolves");
     let handle = client.open(file.node_id, OFlags::RDWR).expect("opens");
 
-    drop(control.expect_ok(&Request::RuleRemove {
+    control.apply(&Request::RuleRemove {
         namespace: plain.clone(),
         path: "/tree".to_owned(),
         r#match: None,
-    }));
+    });
 
     assert_eq!(
         client.lookup(ROOT, "tree").expect_err("the graft is gone"),
@@ -639,18 +637,16 @@ fn re_targeting_a_directory_graft_reaches_a_mounted_session_at_its_next_child_lo
     create_directory(&elsewhere);
     fs::write(elsewhere.join("moved.bin"), b"moved").expect("writable");
 
-    drop(control.expect_ok(&Request::RuleRemove {
+    control.apply(&Request::RuleRemove {
         namespace: plain.clone(),
         path: "/tree".to_owned(),
         r#match: None,
-    }));
-    drop(
-        control.expect_ok(&Request::RuleAdd {
-            namespace: plain.clone(),
-            rule: Rule::new("/tree", ShareMode::Rw)
-                .with_target(elsewhere.to_str().expect("a utf-8 fixture path").to_owned()),
-        }),
-    );
+    });
+    control.apply(&Request::RuleAdd {
+        namespace: plain.clone(),
+        rule: Rule::new("/tree", ShareMode::Rw)
+            .with_target(elsewhere.to_str().expect("a utf-8 fixture path").to_owned()),
+    });
 
     // The cached descriptor of the directory node names the old host directory,
     // but what it resolves is decided by where the namespace points now.
@@ -690,9 +686,9 @@ fn a_deleted_namespace_keeps_serving_the_sessions_that_mounted_it() {
     let handle = client.open(file.node_id, OFlags::RDWR).expect("opens");
 
     let mut control = fixture.server.connect();
-    drop(control.expect_ok(&Request::NamespaceDelete {
+    control.apply(&Request::NamespaceDelete {
         name: voidport_control::NamespaceName::new("plain").expect("valid"),
-    }));
+    });
 
     // The registry has nothing left under the name, so the session falls back to
     // the tombstone it captured at handshake time.

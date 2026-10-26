@@ -945,14 +945,14 @@ fn a_listing_skips_a_hidden_entry_too_long_for_the_room_left() {
         .expect("a utf-8 fixture path")
         .to_owned();
     for path in [format!("/{LONG_NAME}"), "/s/inside".to_owned()] {
-        drop(control.expect_ok(&Request::RuleAdd {
+        control.apply(&Request::RuleAdd {
             namespace: NamespaceName::new("plain").expect("a valid namespace name"),
             rule: Rule::new(path, ShareMode::Ro).with_target(external.clone()),
-        }));
+        });
     }
     let mut first = fixture.server.mount("plain", "/");
     let handle = first.open(ROOT, OFlags::RDONLY).expect("the root opens");
-    drop(control.expect_ok(&Request::OwnershipSet {
+    control.apply(&Request::OwnershipSet {
         namespace: NamespaceName::new("plain").expect("a valid namespace name"),
         ownership: OwnershipSpec::Map {
             unmapped: UnmappedPolicy::Hide,
@@ -961,7 +961,7 @@ fn a_listing_skips_a_hidden_entry_too_long_for_the_room_left() {
             uid_map: Vec::new(),
             gid_map: Vec::new(),
         },
-    }));
+    });
     let base = session(&fixture).nodes;
 
     let (names, exhausted) = page_for_s(&mut first, ROOT, handle);

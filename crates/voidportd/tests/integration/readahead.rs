@@ -91,10 +91,10 @@ fn replied(guest: &mut WireClient, request: u64) -> (Vec<u8>, Closing) {
 /// The namespace reads and writes the host files with `O_DIRECT` from the next
 /// open on.
 fn uncached_on_the_host(fixture: &Fixture) {
-    drop(fixture.server.connect().expect_ok(&Request::DirectIoSet {
+    fixture.server.connect().apply(&Request::DirectIoSet {
         namespace: NamespaceName::new("plain").expect("a valid namespace name"),
         posture: HostDirectIo::Always,
-    }));
+    });
 }
 
 /// `None` where the filesystem of the fixture does not open files `O_DIRECT`.

@@ -85,10 +85,10 @@ impl Fixture {
         let namespace = NamespaceName::new(namespace).expect("a valid namespace name");
         let marker = format!("{parent}/{SHARE_EVENT_MARKER}");
         let mut control = self.server.connect();
-        drop(control.expect_ok(&Request::RuleAdd {
+        control.apply(&Request::RuleAdd {
             namespace: namespace.clone(),
             rule: Rule::new(marker.clone(), ShareMode::Ro),
-        }));
+        });
         let events = clients
             .iter_mut()
             .map(|client| {
@@ -105,11 +105,11 @@ impl Fixture {
                 }
             })
             .collect();
-        drop(control.expect_ok(&Request::RuleRemove {
+        control.apply(&Request::RuleRemove {
             namespace,
             path: marker,
             r#match: None,
-        }));
+        });
         for client in clients {
             let removed = client.share_event();
             assert!(

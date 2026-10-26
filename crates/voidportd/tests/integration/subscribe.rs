@@ -571,10 +571,10 @@ fn registration_linearizes_against_publication() {
             std::thread::spawn(move || {
                 let mut control = voidport_test_support::ControlClient::connect(&socket)
                     .expect("the control socket accepts connections");
-                drop(control.expect_ok(&Request::RuleAdd {
+                control.apply(&Request::RuleAdd {
                     namespace: voidport_control::NamespaceName::new("plain").expect("valid"),
                     rule: Rule::new(path, ShareMode::Ro),
-                }));
+                });
             })
         };
 

@@ -168,18 +168,16 @@ fn a_synthesized_directory_carries_the_server_start_time() {
     let again = client.getattr(ROOT).expect("the root stats again");
     assert_eq!(again, attr);
 
-    drop(
-        control.expect_ok(&Request::RuleAdd {
-            namespace: NamespaceName::new("deep").expect("a valid namespace name"),
-            rule: Rule::new("/deep/elsewhere", ShareMode::Ro).with_target(
-                fixture
-                    .graft_root()
-                    .to_str()
-                    .expect("a utf-8 fixture path")
-                    .to_owned(),
-            ),
-        }),
-    );
+    control.apply(&Request::RuleAdd {
+        namespace: NamespaceName::new("deep").expect("a valid namespace name"),
+        rule: Rule::new("/deep/elsewhere", ShareMode::Ro).with_target(
+            fixture
+                .graft_root()
+                .to_str()
+                .expect("a utf-8 fixture path")
+                .to_owned(),
+        ),
+    });
     assert!(client.lookup(ROOT, "elsewhere").is_ok(), "the rule is live");
     let mutated = client.getattr(ROOT).expect("the root stats once more");
     assert_eq!(mutated, attr);
@@ -623,18 +621,16 @@ fn a_listing_keeps_the_order_the_host_returned() {
     }
     let mut control = fixture.server.connect();
     for name in ["rule-zulu", "rule-alpha"] {
-        drop(
-            control.expect_ok(&Request::RuleAdd {
-                namespace: NamespaceName::new("plain").expect("a valid namespace name"),
-                rule: Rule::new(format!("/tree/{name}"), ShareMode::Ro).with_target(
-                    fixture
-                        .join("external")
-                        .to_str()
-                        .expect("a utf-8 fixture path")
-                        .to_owned(),
-                ),
-            }),
-        );
+        control.apply(&Request::RuleAdd {
+            namespace: NamespaceName::new("plain").expect("a valid namespace name"),
+            rule: Rule::new(format!("/tree/{name}"), ShareMode::Ro).with_target(
+                fixture
+                    .join("external")
+                    .to_str()
+                    .expect("a utf-8 fixture path")
+                    .to_owned(),
+            ),
+        });
     }
     let mut client = fixture.server.mount("plain", "/tree");
 
@@ -717,25 +713,23 @@ fn a_rule_that_names_a_link_presents_the_link() {
     let namespace = NamespaceName::new("deep").expect("a valid namespace name");
     for (name, text) in &links {
         symlink(text, fixture.join(name)).expect("writable");
-        drop(
-            control.expect_ok(&Request::RuleAdd {
-                namespace: namespace.clone(),
-                rule: Rule::new(format!("/deep/{name}"), ShareMode::Rw).with_target(
-                    fixture
-                        .join(name)
-                        .to_str()
-                        .expect("a utf-8 fixture path")
-                        .to_owned(),
-                ),
-            }),
-        );
+        control.apply(&Request::RuleAdd {
+            namespace: namespace.clone(),
+            rule: Rule::new(format!("/deep/{name}"), ShareMode::Rw).with_target(
+                fixture
+                    .join(name)
+                    .to_str()
+                    .expect("a utf-8 fixture path")
+                    .to_owned(),
+            ),
+        });
     }
     // What the path names is the state of the host, so the table is not refused for
     // it.
-    drop(control.expect_ok(&Request::RuleAdd {
+    control.apply(&Request::RuleAdd {
         namespace,
         rule: Rule::new("/deep/to-directory/sub", ShareMode::Ro),
-    }));
+    });
     let mut client = fixture.server.mount("deep", "/deep");
 
     for (name, text) in &links {
@@ -1039,7 +1033,7 @@ fn a_listing_entry_hidden_before_its_reply_gives_its_lookup_back() {
     let entry = client.lookup(ROOT, "data.bin").expect("resolves");
     let handle = client.open(ROOT, OFlags::RDONLY).expect("the root opens");
 
-    drop(control.expect_ok(&Request::OwnershipSet {
+    control.apply(&Request::OwnershipSet {
         namespace: NamespaceName::new("plain").expect("a valid namespace name"),
         ownership: OwnershipSpec::Map {
             unmapped: UnmappedPolicy::Hide,
@@ -1048,7 +1042,7 @@ fn a_listing_entry_hidden_before_its_reply_gives_its_lookup_back() {
             uid_map: Vec::new(),
             gid_map: Vec::new(),
         },
-    }));
+    });
 
     let entries = client
         .readdirplus(ROOT, handle, 0, 64 * 1024)

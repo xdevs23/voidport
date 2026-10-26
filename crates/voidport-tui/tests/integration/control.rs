@@ -117,9 +117,9 @@ fn the_overview_follows_a_listener_added_and_removed_while_it_watches() {
             .map(|facts| facts.listeners.clone())
     );
 
-    drop(client.expect_ok(&Request::ListenerRemove {
+    client.apply(&Request::ListenerRemove {
         endpoint: endpoint.clone(),
-    }));
+    });
     assert!(
         harness.until(PATIENCE, |model| !shows(model, &endpoint)),
         "the removed listener never went away: {:?}",
@@ -358,11 +358,11 @@ fn a_restarted_server_is_reconnected_to_and_every_view_is_re_read() {
     let restarted = RunningServer::start(&daemon_config(&state_file)).expect("the server starts");
     {
         let mut client = restarted.connect();
-        drop(client.expect_ok(&Request::NamespaceCreate {
+        client.apply(&Request::NamespaceCreate {
             namespace: voidport_control::NamespaceSpec::new(
                 voidport_control::NamespaceName::new("after-restart").expect("valid"),
             ),
-        }));
+        });
     }
     assert!(
         harness.until(Duration::from_secs(20), |model| model

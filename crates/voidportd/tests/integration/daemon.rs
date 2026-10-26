@@ -210,9 +210,9 @@ fn a_second_daemon_process_on_the_same_state_file_is_refused() {
     // The link follows the state file through the rename, so the claim has to be
     // about the file and not about the spelling.
     let mut client = ControlClient::connect(&socket).expect("connects");
-    drop(client.expect_ok(&Request::NamespaceCreate {
+    client.apply(&Request::NamespaceCreate {
         namespace: NamespaceSpec::new(NamespaceName::new("mutated").expect("a valid name")),
-    }));
+    });
     drop(client);
 
     let alias = directory.join("alias.toml");

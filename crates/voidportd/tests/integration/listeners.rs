@@ -235,9 +235,9 @@ fn removing_a_listener_stops_new_connections_and_leaves_its_sessions_serving() {
         .map(drop)
         .expect("the mount resolves");
 
-    drop(client.expect_ok(&Request::ListenerRemove {
+    client.apply(&Request::ListenerRemove {
         endpoint: endpoint.clone(),
-    }));
+    });
 
     assert!(!path.exists(), "the removed listener unlinked its socket");
     assert!(
@@ -287,9 +287,9 @@ fn a_removed_tcp_listener_stops_accepting_and_gives_its_source_form_back() {
         .map(drop)
         .expect("the mount resolves");
 
-    drop(client.expect_ok(&Request::ListenerRemove {
+    client.apply(&Request::ListenerRemove {
         endpoint: endpoint.clone(),
-    }));
+    });
 
     assert!(
         WireClient::tcp(address).is_err(),
@@ -319,9 +319,9 @@ fn removing_the_last_listener_leaves_a_control_socket_only_server() {
     let mut case = Case::tcp("listener-remove-last");
     let endpoint = case.endpoints().pop().expect("one listener at startup");
     let mut client = case.control();
-    drop(client.expect_ok(&Request::ListenerRemove {
+    client.apply(&Request::ListenerRemove {
         endpoint: endpoint.clone(),
-    }));
+    });
 
     assert!(case.endpoints().is_empty());
     assert!(case.persisted().is_empty());

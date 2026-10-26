@@ -329,16 +329,14 @@ fn a_removed_rule_stales_the_evicted_nodes_beneath_it() {
     drop(populate(&target, 1));
     let namespace = NamespaceName::new("solo").expect("valid");
     let mut control = fixture.server.connect();
-    drop(control.expect_ok(&Request::NamespaceCreate {
+    control.apply(&Request::NamespaceCreate {
         namespace: NamespaceSpec::new(namespace.clone()),
-    }));
-    drop(
-        control.expect_ok(&Request::RuleAdd {
-            namespace: namespace.clone(),
-            rule: Rule::new("/solo", ShareMode::Rw)
-                .with_target(target.to_str().expect("a utf-8 path").to_owned()),
-        }),
-    );
+    });
+    control.apply(&Request::RuleAdd {
+        namespace: namespace.clone(),
+        rule: Rule::new("/solo", ShareMode::Rw)
+            .with_target(target.to_str().expect("a utf-8 path").to_owned()),
+    });
 
     let mut client = fixture.server.mount("solo", "/solo");
     let node = client.lookup(ROOT, "entry-0000").expect("resolves");
@@ -349,11 +347,11 @@ fn a_removed_rule_stales_the_evicted_nodes_beneath_it() {
     let mut churn = fixture.server.mount("plain", "/tree");
     evict_everything(&fixture, &mut churn, ROOT);
 
-    drop(control.expect_ok(&Request::RuleRemove {
+    control.apply(&Request::RuleRemove {
         namespace,
         path: "/solo".to_owned(),
         r#match: None,
-    }));
+    });
 
     assert_eq!(
         client

@@ -86,6 +86,14 @@ impl ControlClient {
 
     /// # Panics
     ///
+    /// Panics where the server does not apply the change, and where `call`
+    /// panics.
+    pub fn apply(&mut self, change: &Request) {
+        assert_eq!(self.expect_ok(change), Reply::Done {}, "{change:?}");
+    }
+
+    /// # Panics
+    ///
     /// Panics where the request succeeds, and where `call` panics.
     pub fn expect_error(&mut self, request: &Request) -> ControlError {
         match self.call(request) {

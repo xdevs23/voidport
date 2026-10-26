@@ -105,9 +105,9 @@ fn every_operation_works_over_the_socket() {
     assert!(node_descriptor_budget >= 4096, "{node_descriptor_budget}");
     assert_eq!(log_file, None);
 
-    drop(client.expect_ok(&Request::NamespaceCreate {
+    client.apply(&Request::NamespaceCreate {
         namespace: NamespaceSpec::new(name("scratch")),
-    }));
+    });
 
     let Reply::NamespaceList { namespaces } = client.expect_ok(&Request::NamespaceList {}) else {
         panic!("expected a namespace list");
@@ -118,23 +118,23 @@ fn every_operation_works_over_the_socket() {
         .collect();
     assert_eq!(listed, ["project", "scratch"]);
 
-    drop(client.expect_ok(&Request::RuleAdd {
+    client.apply(&Request::RuleAdd {
         namespace: name("scratch"),
         rule: Rule::new("/data", ShareMode::Ro).with_target("data"),
-    }));
-    drop(client.expect_ok(&Request::RuleAdd {
+    });
+    client.apply(&Request::RuleAdd {
         namespace: name("scratch"),
         rule: Rule::new("/data/*", ShareMode::Hidden),
-    }));
+    });
 
-    drop(client.expect_ok(&Request::XattrAdd {
+    client.apply(&Request::XattrAdd {
         namespace: name("scratch"),
         rule: XattrRule::new("user.*").with_write(XattrVerdict::Deny),
-    }));
-    drop(client.expect_ok(&Request::XattrAdd {
+    });
+    client.apply(&Request::XattrAdd {
         namespace: name("scratch"),
         rule: XattrRule::new("user.build.id").with_write(XattrVerdict::Allow),
-    }));
+    });
     let duplicate = client.expect_error(&Request::XattrAdd {
         namespace: name("scratch"),
         rule: XattrRule::new("user.*").with_read(XattrVerdict::Deny),
@@ -142,10 +142,10 @@ fn every_operation_works_over_the_socket() {
     assert_eq!(duplicate.code, ErrorCode::AlreadyExists);
     assert!(duplicate.message.contains("user.*"), "{duplicate}");
     let long = format!("user.long.{}id", "*".repeat(256));
-    drop(client.expect_ok(&Request::XattrAdd {
+    client.apply(&Request::XattrAdd {
         namespace: name("scratch"),
         rule: XattrRule::new(&long).with_write(XattrVerdict::Allow),
-    }));
+    });
     assert!(
         server
             .service()
@@ -156,10 +156,10 @@ fn every_operation_works_over_the_socket() {
             .xattr()
             .writable(b"user.long.id")
     );
-    drop(client.expect_ok(&Request::XattrRemove {
+    client.apply(&Request::XattrRemove {
         namespace: name("scratch"),
         r#match: long,
-    }));
+    });
     let silent = client.expect_error(&Request::XattrAdd {
         namespace: name("scratch"),
         rule: XattrRule::new("user.silent"),
@@ -167,7 +167,7 @@ fn every_operation_works_over_the_socket() {
     assert_eq!(silent.code, ErrorCode::InvalidConfiguration);
     assert!(silent.message.contains("user.silent"), "{silent}");
 
-    drop(client.expect_ok(&Request::OwnershipSet {
+    client.apply(&Request::OwnershipSet {
         namespace: name("scratch"),
         ownership: OwnershipSpec::Map {
             unmapped: UnmappedPolicy::Hide,
@@ -176,20 +176,20 @@ fn every_operation_works_over_the_socket() {
             uid_map: vec![IdMapping::new(IdSentinel::Uid, 0)],
             gid_map: vec![IdMapping::new(IdSentinel::Gid, 0)],
         },
-    }));
+    });
 
-    drop(client.expect_ok(&Request::PermissionSet {
+    client.apply(&Request::PermissionSet {
         namespace: name("scratch"),
         mode: PermissionMode::Passthrough,
-    }));
-    drop(client.expect_ok(&Request::DirectIoSet {
+    });
+    client.apply(&Request::DirectIoSet {
         namespace: name("scratch"),
         posture: HostDirectIo::Always,
-    }));
-    drop(client.expect_ok(&Request::AuthSet {
+    });
+    client.apply(&Request::AuthSet {
         namespace: name("scratch"),
         mode: AuthMode::None,
-    }));
+    });
 
     let Reply::Namespace { namespace } = client.expect_ok(&Request::NamespaceShow {
         name: name("scratch"),
@@ -217,11 +217,11 @@ fn every_operation_works_over_the_socket() {
         }
     );
 
-    drop(client.expect_ok(&Request::RuleRemove {
+    client.apply(&Request::RuleRemove {
         namespace: name("scratch"),
         path: "/data/*".to_owned(),
         r#match: None,
-    }));
+    });
     let Reply::Namespace { namespace } = client.expect_ok(&Request::NamespaceShow {
         name: name("scratch"),
     }) else {
@@ -229,10 +229,10 @@ fn every_operation_works_over_the_socket() {
     };
     assert_eq!(namespace.rules.len(), 1);
 
-    drop(client.expect_ok(&Request::XattrRemove {
+    client.apply(&Request::XattrRemove {
         namespace: name("scratch"),
         r#match: "user.build.id".to_owned(),
-    }));
+    });
     let gone = client.expect_error(&Request::XattrRemove {
         namespace: name("scratch"),
         r#match: "user.build.id".to_owned(),
@@ -248,9 +248,9 @@ fn every_operation_works_over_the_socket() {
         vec![XattrRule::new("user.*").with_write(XattrVerdict::Deny)]
     );
 
-    drop(client.expect_ok(&Request::NamespaceDelete {
+    client.apply(&Request::NamespaceDelete {
         name: name("scratch"),
-    }));
+    });
     let error = client.expect_error(&Request::NamespaceShow {
         name: name("scratch"),
     });
@@ -546,10 +546,10 @@ fn a_rejected_mutation_changes_neither_memory_nor_file() {
     let mut client = server.connect();
     let before = fs::read_to_string(directory.join("state.toml")).expect("readable");
 
-    drop(client.expect_ok(&Request::RuleAdd {
+    client.apply(&Request::RuleAdd {
         namespace: name("project"),
         rule: Rule::new("/project/secret", ShareMode::Hidden),
-    }));
+    });
     let after_valid = fs::read_to_string(directory.join("state.toml")).expect("readable");
 
     let error = client.expect_error(&Request::RuleAdd {
@@ -580,18 +580,18 @@ fn pattern_rules_add_persist_and_remove_by_path_and_match() {
     let server = server(&directory, STATE);
     let mut client = server.connect();
 
-    drop(client.expect_ok(&Request::RuleAdd {
+    client.apply(&Request::RuleAdd {
         namespace: name("project"),
         rule: Rule::new("/project/*", ShareMode::Hidden),
-    }));
-    drop(client.expect_ok(&Request::RuleAdd {
+    });
+    client.apply(&Request::RuleAdd {
         namespace: name("project"),
         rule: Rule::new("/project", ShareMode::Rw).with_match("project-*"),
-    }));
-    drop(client.expect_ok(&Request::RuleAdd {
+    });
+    client.apply(&Request::RuleAdd {
         namespace: name("project"),
         rule: Rule::new("/project", ShareMode::Ro).with_match("docs-*"),
-    }));
+    });
 
     let document = load_document(&directory.join("state.toml")).expect("the file parses");
     let namespace = document.namespace(&name("project")).expect("the namespace");
@@ -633,10 +633,10 @@ fn pattern_rules_add_persist_and_remove_by_path_and_match() {
             Rule::new("/project/vanished", ShareMode::Ro).with_match("x-*"),
         ),
     ];
-    drop(client.expect_ok(&Request::RuleAdd {
+    client.apply(&Request::RuleAdd {
         namespace: name("project"),
         rule: Rule::new("/project/vanished", ShareMode::Hidden),
-    }));
+    });
     for (why, rule) in refusals {
         let error = client.expect_error(&Request::RuleAdd {
             namespace: name("project"),
@@ -676,11 +676,11 @@ fn pattern_rules_add_persist_and_remove_by_path_and_match() {
             .code,
         ErrorCode::NotFound
     );
-    drop(client.expect_ok(&Request::RuleRemove {
+    client.apply(&Request::RuleRemove {
         namespace: name("project"),
         path: "/project".to_owned(),
         r#match: Some("project-*".to_owned()),
-    }));
+    });
     let Reply::Namespace { namespace } = client.expect_ok(&Request::NamespaceShow {
         name: name("project"),
     }) else {
@@ -766,9 +766,9 @@ fn a_deleted_namespace_leaves_an_existing_holder_with_its_snapshot() {
         .registry
         .get(&name("project"))
         .expect("published");
-    drop(client.expect_ok(&Request::NamespaceDelete {
+    client.apply(&Request::NamespaceDelete {
         name: name("project"),
-    }));
+    });
 
     assert!(
         !server
