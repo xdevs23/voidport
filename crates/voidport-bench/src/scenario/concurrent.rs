@@ -125,7 +125,7 @@ impl Stream<'_> {
         let mut seen: Vec<Duration> = Vec::with_capacity(self.stamps.len());
         let mut missed = 0u64;
         let mut bytes = 0u64;
-        rendezvous(&self.ready);
+        let _leader = self.ready.wait();
         for (index, stamp) in self.stamps.iter().enumerate() {
             let number = index as u64;
             let offset = number * record_len;
@@ -157,7 +157,7 @@ impl Stream<'_> {
         let mut record = fsutil::filler(self.record_bytes);
         let mut appends: Vec<Duration> = Vec::with_capacity(self.stamps.len());
         let mut active = Duration::ZERO;
-        rendezvous(&self.ready);
+        let _leader = self.ready.wait();
         for (index, stamp) in self.stamps.iter().enumerate() {
             record[..8].copy_from_slice(&(index as u64).to_le_bytes());
             let at = Instant::now();
@@ -174,10 +174,6 @@ impl Stream<'_> {
         }
         Ok((appends, active))
     }
-}
-
-fn rendezvous(barrier: &Barrier) {
-    let _is_leader = barrier.wait().is_leader();
 }
 
 fn sequence(record: &[u8]) -> u64 {
@@ -237,7 +233,7 @@ pub fn parallel_rw(
                         let mut read = vec![0u8; block];
                         let mut rng = fsutil::Rng::new(0xA5A5 + index as u64);
                         let mut samples = Vec::with_capacity(ops_per_thread);
-                        rendezvous(ready);
+                        let _leader = ready.wait();
                         for _ in 0..ops_per_thread {
                             let at = Instant::now();
                             file.write_all_at(&write, rng.below(blocks) * block as u64)
@@ -251,7 +247,7 @@ pub fn parallel_rw(
                 })
                 .collect();
 
-            rendezvous(&ready);
+            let _leader = ready.wait();
             let started = Instant::now();
             let mut samples = Vec::new();
             for worker in workers {

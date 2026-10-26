@@ -336,9 +336,9 @@ fn concurrent_initializers_and_shared_readers_keep_one_lock_inode() {
             let contenders: Vec<_> = (0..CONTENDERS)
                 .map(|_| {
                     scope.spawn(|| {
-                        let _is_leader = start.wait().is_leader();
+                        let _leader = start.wait();
                         let result = Writer::open(&racing_path, configuration(&["q"]));
-                        let _is_leader = returned.wait().is_leader();
+                        let _leader = returned.wait();
                         result.map(|_| ()).map_err(|error| error_text(&error))
                     })
                 })
