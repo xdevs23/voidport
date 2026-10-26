@@ -3090,6 +3090,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "voidport-vsock"
+version = "2.0.0"
+dependencies = [
+ "rustix",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "voidport-wire-census"
 version = "2.0.0"
 dependencies = [

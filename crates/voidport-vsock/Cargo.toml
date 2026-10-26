@@ -1,0 +1,14 @@
+[package]
+name = "voidport-vsock"
+description = "Splits a vsock socket into a reading half and a writing half, each with its own descriptor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustix = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
