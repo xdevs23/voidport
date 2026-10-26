@@ -43,8 +43,8 @@ impl InoAllocator {
     #[must_use]
     pub fn host(&self, entry: HostIdentity) -> u64 {
         let key = (entry.device, entry.inode);
-        let mut guard = self.locked();
-        let state = &mut *guard;
+        let mut locked = self.locked();
+        let state = &mut *locked;
         *state.host.entry(key).or_insert_with(|| state.space.take())
     }
 
@@ -52,8 +52,8 @@ impl InoAllocator {
     /// namespace paths is two directories with different children.
     #[must_use]
     pub fn synthesized(&self, namespace: &NamespaceName, path: &NamespacePath) -> u64 {
-        let mut guard = self.locked();
-        let state = &mut *guard;
+        let mut locked = self.locked();
+        let state = &mut *locked;
         let key = (namespace.clone(), path.clone());
         *state
             .synthesized
