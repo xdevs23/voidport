@@ -2059,3 +2059,22 @@ fn setattr_truncates_chmods_and_refuses_an_unexpressible_chown() {
         );
     }
 }
+
+#[test]
+fn a_setattr_truncates_before_it_sets_the_other_fields() {
+    let fixture = Fixture::start("setattr-order");
+    let mut client = fixture.server.mount("plain", "/tree");
+    let file = client.lookup(ROOT, "data.bin").expect("resolves");
+
+    let mut request = setattr(setattr_valid::SIZE | setattr_valid::MTIME);
+    request.size = U64::new(4);
+    request.mtime = voidport_proto::attr::Timespec::new(7, 0);
+    let attr = client.setattr(file.node_id, request).expect("truncates");
+    assert_eq!(attr.size.get(), 4);
+    let host = fs::metadata(fixture.tree("data.bin")).expect("the host file");
+    assert_eq!(
+        host.mtime(),
+        7,
+        "the explicit time replaces the one of the truncate"
+    );
+}

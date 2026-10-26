@@ -95,17 +95,9 @@ pub fn setattr(
     let namespace = session.namespace();
     let fd = node.descriptor(&namespace)?.ok_or(Errno::ROFS)?;
     let path = proc_path(fd.as_fd());
-    // A truncate obtains the description it writes through before anything
-    // else changes, because it may wait and serve the request again.
-    let truncating = match size {
-        Some(size) => {
-            let handle = (valid & setattr_valid::HANDLE != 0).then(|| body.handle.get());
-            Some((size, truncation(session, &node, &fd, handle)?))
-        }
-        None => None,
-    };
-
-    if valid & setattr_valid::MODE != 0 {
+    // Every field is checked before any is applied, so a refused field
+    // changes nothing.
+    let mode = if valid & setattr_valid::MODE != 0 {
         let delivered = body.mode.get();
         let privileged = session.privileged(&namespace);
         // Disabled, the namespace shows no privileged bits and rejects
@@ -113,18 +105,11 @@ pub fn setattr(
         if privileged.is_masked() && !PrivilegedBits::of(delivered).is_empty() {
             return Err(Errno::PERM.into());
         }
-        // The host mode never has a privileged bit this server set: the one
-        // shared masking rule, the same one every create goes through.
-        let mode = Mode::from_bits_truncate(crate::records::host_mode(delivered));
-        rustix::fs::chmodat(CWD, path.as_str(), mode, AtFlags::empty())?;
-        // The host accepted the change, so the record takes the delivered bits as
-        // its new value: present record, absent delete. A masked presentation
-        // does neither.
-        if let (Some(identity), Some(recipe)) = (node.identity(), node.host_recipe()) {
-            session.record_delivered_mode(&privileged, identity, &recipe, delivered);
-        }
-    }
-    if valid & (setattr_valid::UID | setattr_valid::GID) != 0 {
+        Some((delivered, privileged))
+    } else {
+        None
+    };
+    let owner = if valid & (setattr_valid::UID | setattr_valid::GID) != 0 {
         // One snapshot for both halves of the chown, so a mutation arriving
         // between them cannot map the uid and the gid through different
         // ownership algebras.
@@ -139,6 +124,37 @@ pub fn setattr(
             .transpose()
             .map_err(|_| Errno::PERM)?
             .map(rustix::process::Gid::from_raw);
+        Some((uid, gid))
+    } else {
+        None
+    };
+    // A truncate runs before anything else changes: obtaining its description
+    // may wait and serve the request again, a failed truncate leaves the other
+    // fields unapplied, and an explicit time set below replaces the one the
+    // truncate sets.
+    let _open_until_reply = match size {
+        Some(size) => {
+            let handle = (valid & setattr_valid::HANDLE != 0).then(|| body.handle.get());
+            let (io, opened) = truncation(session, &node, &fd, handle)?;
+            rustix::fs::ftruncate(io.fd(), size.get())?;
+            Some(opened)
+        }
+        None => None,
+    };
+
+    if let Some((delivered, privileged)) = mode {
+        // The host mode never has a privileged bit this server set: the one
+        // shared masking rule, the same one every create goes through.
+        let mode = Mode::from_bits_truncate(crate::records::host_mode(delivered));
+        rustix::fs::chmodat(CWD, path.as_str(), mode, AtFlags::empty())?;
+        // The host accepted the change, so the record takes the delivered bits as
+        // its new value: present record, absent delete. A masked presentation
+        // does neither.
+        if let (Some(identity), Some(recipe)) = (node.identity(), node.host_recipe()) {
+            session.record_delivered_mode(&privileged, identity, &recipe, delivered);
+        }
+    }
+    if let Some((uid, gid)) = owner {
         rustix::fs::chownat(CWD, path.as_str(), uid, gid, AtFlags::empty())?;
     }
     if valid
@@ -165,9 +181,6 @@ pub fn setattr(
             ),
         };
         rustix::fs::utimensat(CWD, path.as_str(), &times, AtFlags::empty())?;
-    }
-    if let Some((size, (io, _handle))) = &truncating {
-        rustix::fs::ftruncate(io.fd(), size.get())?;
     }
 
     let attr = session.attr(&node)?;
