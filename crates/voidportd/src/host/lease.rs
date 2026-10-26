@@ -32,6 +32,8 @@ use rustix::net::SendFlags;
 use rustix::process::Pid;
 use signal_hook_registry::SigId;
 
+use super::constant::{c_int_of, u16_of};
+
 /// A real-time signal, because those queue, one per break, with the descriptor
 /// of each.
 fn break_signal() -> libc::c_int {
@@ -80,12 +82,6 @@ const F_SETSIG: libc::c_int = c_int_of(linux_raw_sys::general::F_SETSIG);
 const F_SETOWN_EX: libc::c_int = c_int_of(linux_raw_sys::general::F_SETOWN_EX);
 const F_OWNER_TID: libc::c_int = c_int_of(linux_raw_sys::general::F_OWNER_TID);
 
-/// A constant that does not fit the `c_int` of `fcntl` stops the build.
-const fn c_int_of(raw: u32) -> libc::c_int {
-    assert!(raw <= libc::c_int::MAX.cast_unsigned());
-    raw.cast_signed()
-}
-
 /// `struct delegation`, whose flags and padding must be zero.
 #[repr(C)]
 struct DelegationArg {
@@ -102,10 +98,10 @@ enum Delegated {
 }
 
 impl Delegated {
-    fn raw(self) -> u32 {
+    fn raw(self) -> u16 {
         match self {
-            Self::Read => linux_raw_sys::general::F_RDLCK,
-            Self::None => linux_raw_sys::general::F_UNLCK,
+            Self::Read => const { u16_of(linux_raw_sys::general::F_RDLCK) },
+            Self::None => const { u16_of(linux_raw_sys::general::F_UNLCK) },
         }
     }
 }
@@ -242,7 +238,7 @@ fn delegation(
 ) -> Result<Delegated, Errno> {
     let mut argument = DelegationArg {
         flags: 0,
-        kind: u16::try_from(kind.raw()).map_err(|_| Errno::INVAL)?,
+        kind: kind.raw(),
         padding: 0,
     };
     // SAFETY: Unavoidable: rustix and libc have no delegation command. The
@@ -251,7 +247,7 @@ fn delegation(
     // until the call returns, and `file` is a valid descriptor for the
     // duration of the borrow.
     checked(unsafe { libc::fcntl(file.as_raw_fd(), command, &raw mut argument) })?;
-    Ok(if u32::from(argument.kind) == Delegated::Read.raw() {
+    Ok(if argument.kind == Delegated::Read.raw() {
         Delegated::Read
     } else {
         Delegated::None

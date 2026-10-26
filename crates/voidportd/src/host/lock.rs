@@ -17,6 +17,8 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 
 use rustix::io::Errno;
 
+use super::constant::c_short_of;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockKind {
     Read,
@@ -25,12 +27,12 @@ pub enum LockKind {
 }
 
 impl LockKind {
-    fn as_raw(self) -> Result<libc::c_short, Errno> {
-        short(match self {
-            Self::Read => libc::F_RDLCK,
-            Self::Write => libc::F_WRLCK,
-            Self::Unlock => libc::F_UNLCK,
-        })
+    fn as_raw(self) -> libc::c_short {
+        match self {
+            Self::Read => const { c_short_of(libc::F_RDLCK) },
+            Self::Write => const { c_short_of(libc::F_WRLCK) },
+            Self::Unlock => const { c_short_of(libc::F_UNLCK) },
+        }
     }
 
     fn from_raw(raw: libc::c_short) -> Option<Self> {
@@ -169,16 +171,11 @@ pub fn test(
     }
 }
 
-/// The fields of `struct flock` are `short`, the constants of libc `int`.
-fn short(value: libc::c_int) -> Result<libc::c_short, Errno> {
-    libc::c_short::try_from(value).map_err(|_| Errno::INVAL)
-}
-
 fn flock(kind: LockKind, range: LockRange) -> Result<libc::flock, Errno> {
     let (start, length) = range.as_raw()?;
     Ok(libc::flock {
-        l_type: kind.as_raw()?,
-        l_whence: short(libc::SEEK_SET)?,
+        l_type: kind.as_raw(),
+        l_whence: const { c_short_of(libc::SEEK_SET) },
         l_start: start,
         l_len: length,
         l_pid: 0,
