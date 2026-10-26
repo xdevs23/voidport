@@ -47,7 +47,7 @@ const STARTED_IN_VARIABLE: &str = "VOIDPORT_TEST_STARTED_IN_NAMESPACE";
 static STARTED_IN: OnceLock<io::Result<PathBuf>> = OnceLock::new();
 
 extern "C" fn enter_own_namespace() {
-    STARTED_IN.get_or_init(|| match env::var_os(STARTED_IN_VARIABLE) {
+    let _started_in = STARTED_IN.get_or_init(|| match env::var_os(STARTED_IN_VARIABLE) {
         Some(started_in) => check_started_by_test_binary(started_in.into()),
         None => move_into_own_namespace(),
     });

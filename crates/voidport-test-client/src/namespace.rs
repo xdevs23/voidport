@@ -32,6 +32,12 @@ const COPY_STOPPED: [&str; 7] = [
 /// mounts of other tests that a path resolves to are detached in the copy
 /// before `program` starts. A hidden mount of another test stays, because no
 /// path resolves to it. The mounts below `kept` are not detached.
+///
+/// # Panics
+///
+/// Panics where `unshare` does not run, does not stop before the program or
+/// does not copy the mount namespace, or where the copy cannot be continued.
+#[must_use]
 pub fn spawn_in_copy(program: Program<'_>, kept: &[&Path]) -> KilledOnDrop {
     spawn_in_copy_of(program, None, |copy| detach_other_tests(copy, kept))
 }
@@ -43,11 +49,11 @@ fn spawn_in_copy_of(
     namespace: Option<&Path>,
     while_stopped: impl FnOnce(Pid),
 ) -> KilledOnDrop {
-    program.run_through("unshare", COPY_STOPPED);
+    let _builder = program.run_through("unshare", COPY_STOPPED);
     if let Some(namespace) = namespace {
         let mut entered = OsString::from("--mount=");
         entered.push(namespace);
-        program.run_through("nsenter", [entered]);
+        let _builder = program.run_through("nsenter", [entered]);
     }
     let copy = KilledOnDrop(program.spawn().expect("the copy starts"));
     let pid = Pid::from_child(&copy.0);
@@ -143,11 +149,19 @@ pub struct NamespaceCopy {
 }
 
 impl NamespaceCopy {
+    /// # Panics
+    ///
+    /// Panics where the test lacks `CAP_SYS_ADMIN` or the copy cannot be
+    /// started.
     #[must_use]
     pub fn start(kept: &[&Path]) -> Self {
         Self::start_with(|cat| spawn_in_copy(cat, kept))
     }
 
+    /// # Panics
+    ///
+    /// Panics where the test lacks `CAP_SYS_ADMIN`, the test binary did not
+    /// move into a mount namespace of its own, or the copy cannot be started.
     #[must_use]
     pub fn start_of_started_in_namespace() -> Self {
         Self::start_with(|cat| spawn_in_copy_of(cat, Some(started_in_namespace()), |_| {}))
@@ -161,12 +175,16 @@ impl NamespaceCopy {
             "copying the mount namespace with `unshare --mount` needs CAP_SYS_ADMIN"
         );
         let mut cat = Program::new("cat");
-        cat.stdin(Stream::Piped)
+        let _builder = cat
+            .stdin(Stream::Piped)
             .stdout(Stream::Null)
             .stderr(Stream::Inherit);
         Self { child: spawn(cat) }
     }
 
+    /// # Panics
+    ///
+    /// Panics where the mountpoint cannot be read.
     #[must_use]
     pub fn has_mount_of(&self, mountpoint: &Path) -> bool {
         let mounted = fs::metadata(mountpoint).expect("the mount serves").dev();
@@ -175,6 +193,9 @@ impl NamespaceCopy {
             .any(|copied| device(copied) == mounted)
     }
 
+    /// # Panics
+    ///
+    /// Panics where the copy cannot be asked for its state.
     pub fn exists(&mut self) -> bool {
         self.child
             .0
@@ -183,6 +204,9 @@ impl NamespaceCopy {
             .is_none()
     }
 
+    /// # Panics
+    ///
+    /// Panics where the copy does not exit or exits unsuccessfully.
     pub fn release(mut self) {
         drop(self.child.0.stdin.take());
         let status = self.child.0.wait().expect("the copy exits");

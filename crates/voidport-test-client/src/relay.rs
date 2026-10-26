@@ -108,6 +108,9 @@ impl Latch {
         latch
     }
 
+    /// # Panics
+    ///
+    /// Panics where a thread panicked while it held a lock of the relay.
     pub fn release(&self) {
         let (open, changed) = &*self.0;
         *open.lock().expect("unpoisoned") = true;
@@ -155,6 +158,9 @@ struct State {
 }
 
 impl Relay {
+    /// # Panics
+    ///
+    /// Panics where no port can be bound.
     #[must_use]
     pub fn start(server: &Path) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
@@ -171,18 +177,18 @@ impl Relay {
             ends: Mutex::new(Vec::new()),
         });
         let accepting = Arc::clone(&state);
-        thread::spawn(move || {
+        drop(thread::spawn(move || {
             while let Ok((client, _)) = listener.accept() {
                 if !accepting.accepting.load(Ordering::SeqCst) {
                     let _peer_may_be_gone = client.shutdown(Shutdown::Both);
-                    accepting.refused.fetch_add(1, Ordering::SeqCst);
+                    let _previous_count = accepting.refused.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 let number = accepting.connections.fetch_add(1, Ordering::SeqCst) + 1;
                 let state = Arc::clone(&accepting);
-                thread::spawn(move || state.serve(number, client));
+                drop(thread::spawn(move || state.serve(number, client)));
             }
-        });
+        }));
         Self { address, state }
     }
 
@@ -202,6 +208,11 @@ impl Relay {
     /// Arms a trap for the next message of `opcode`: a request for the
     /// request cuts, a reply for the reply cuts. Once the trap fires, the
     /// receiver gets the number of the connection on which it fired.
+    ///
+    /// # Panics
+    ///
+    /// Panics where a thread panicked while it held a lock of the relay.
+    #[must_use]
     pub fn arm(&self, opcode: Opcode, cut: Cut) -> mpsc::Receiver<usize> {
         let (sprung, fired) = mpsc::channel();
         self.state.traps.lock().expect("unpoisoned").push(Trap {
@@ -218,6 +229,11 @@ impl Relay {
     /// finds no idle connection opens a new one, so a pool that did not grow proves
     /// that each getattr took a connection nobody else held. A pool that grew is
     /// fenced again.
+    ///
+    /// # Panics
+    ///
+    /// Panics where the client has no session, a held reply does not arrive or
+    /// a getattr is not answered.
     pub fn fence(&self, runtime: &tokio::runtime::Runtime, client: &Arc<Client>) {
         loop {
             let pool = client.connections().expect("a session").pooled;
@@ -235,7 +251,7 @@ impl Relay {
             .collect();
         let releasing = thread::spawn(move || {
             for reply in &held {
-                reply.recv().expect("the reply is held");
+                let _connection = reply.recv().expect("the reply is held");
             }
             latch.release();
         });
@@ -244,10 +260,13 @@ impl Relay {
             let mut asking = tokio::task::JoinSet::new();
             for _ in 0..pool {
                 let client = Arc::clone(client);
-                asking.spawn(async move { client.getattr(Origin::default(), root, None).await });
+                drop(
+                    asking
+                        .spawn(async move { client.getattr(Origin::default(), root, None).await }),
+                );
             }
             while let Some(asked) = asking.join_next().await {
-                asked.expect("joined").expect("the getattr is answered");
+                let _attributes = asked.expect("joined").expect("the getattr is answered");
             }
         });
         releasing.join().expect("every reply was held");
@@ -262,6 +281,9 @@ impl Relay {
         self.state.refused.load(Ordering::SeqCst)
     }
 
+    /// # Panics
+    ///
+    /// Panics where a thread panicked while it held a lock of the relay.
     #[must_use]
     pub fn carried(&self, opcode: Opcode) -> usize {
         self.state
@@ -285,10 +307,16 @@ impl Relay {
         self.state.read_bytes.load(Ordering::SeqCst)
     }
 
+    /// # Panics
+    ///
+    /// Panics where a thread panicked while it held a lock of the relay.
     pub fn redirect(&self, server: &Path) {
         *self.state.server.lock().expect("unpoisoned") = server.to_path_buf();
     }
 
+    /// # Panics
+    ///
+    /// Panics where a thread panicked while it held a lock of the relay.
     #[must_use]
     pub fn carried_beside(&self, opcode: Opcode) -> Vec<Opcode> {
         let log = self.state.log.lock().expect("unpoisoned");
@@ -303,6 +331,9 @@ impl Relay {
             .collect()
     }
 
+    /// # Panics
+    ///
+    /// Panics where a thread panicked while it held a lock of the relay.
     pub fn end_carriers(&self, opcode: Opcode) {
         let carriers: Vec<usize> = self
             .state
@@ -388,11 +419,11 @@ impl State {
         write().inspect_err(|_| {
             let mut carried = self.carried.lock().expect("unpoisoned");
             if let Some(at) = carried.iter().rposition(|carried| *carried == opcode) {
-                carried.remove(at);
+                let _opcode = carried.remove(at);
             }
             let mut log = self.log.lock().expect("unpoisoned");
             if let Some(at) = log.iter().rposition(|entry| *entry == (number, opcode)) {
-                log.remove(at);
+                let _entry = log.remove(at);
             }
         })
     }
@@ -481,7 +512,7 @@ impl State {
                 None => {
                     let mut to = client.lock().expect("unpoisoned");
                     to.write_all(&message)?;
-                    self.pass(&mut from, &mut to, opcode, bound)?;
+                    let _closing_passed = self.pass(&mut from, &mut to, opcode, bound)?;
                 }
                 Some((Cut::HoldPieces { after, latch }, sprung)) => {
                     let mut to = client.lock().expect("unpoisoned");
@@ -490,7 +521,7 @@ impl State {
                     let _unwatched_trap = sprung.send(number);
                     latch.wait();
                     if !closed {
-                        self.pass(&mut from, &mut to, opcode, bound)?;
+                        let _closing_passed = self.pass(&mut from, &mut to, opcode, bound)?;
                     }
                 }
                 Some((Cut::ClosePieces { after }, sprung)) => {
@@ -561,7 +592,7 @@ impl State {
     /// it finds it counted.
     fn passed(&self, to: &mut TcpStream, opcode: u16, piece: &Piece) -> io::Result<()> {
         if opcode == Opcode::Read.as_u16() {
-            self.read_bytes.fetch_add(piece.data, Ordering::SeqCst);
+            let _previous_total = self.read_bytes.fetch_add(piece.data, Ordering::SeqCst);
         }
         to.write_all(&piece.bytes)
     }

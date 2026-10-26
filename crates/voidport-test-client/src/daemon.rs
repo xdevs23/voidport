@@ -44,6 +44,9 @@ impl DataAddress {
         }
     }
 
+    /// # Panics
+    ///
+    /// Panics where a vsock port is not one that a mount URL can name.
     #[must_use]
     pub fn endpoint(&self) -> Endpoint {
         match self {
@@ -183,6 +186,9 @@ impl Restartable {
         &self.data
     }
 
+    /// # Panics
+    ///
+    /// Panics where the data plane of the server is a vsock port.
     #[must_use]
     pub fn data_socket(&self) -> &Path {
         match &self.data {
@@ -201,6 +207,9 @@ impl Restartable {
         self.data.url(namespace, subpath)
     }
 
+    /// # Panics
+    ///
+    /// Panics where the state file cannot be written.
     pub fn rewrite_state(&self, state: &str) {
         std::fs::write(&self.state, state).expect("a writable state file");
     }
@@ -240,12 +249,16 @@ impl Restartable {
             // reports that exit.
             Ok(()) | Err(Errno::SRCH) => {}
             Err(error) => {
-                crate::cleanup_failed(format_args!("the server {pid} is not signalled: {error}"))
+                crate::cleanup_failed(format_args!("the server {pid} is not signalled: {error}"));
             }
         }
         self.launcher.exited();
     }
 
+    /// # Panics
+    ///
+    /// Panics where a server is already running, or the started server does not
+    /// report readiness or accept connections.
     pub fn start_again(&mut self) {
         assert!(self.running.is_none(), "a server is already running");
         self.running = Some(self.launcher.launch());
@@ -506,6 +519,9 @@ pub struct Ground {
 }
 
 impl Ground {
+    /// # Panics
+    ///
+    /// Panics where the tree cannot be written or the server does not start.
     #[must_use]
     pub fn start(label: &str) -> Self {
         let directory = TempDir::new(label);
@@ -516,9 +532,9 @@ impl Ground {
         let socket = directory.join("data.sock");
         let server = Restartable::start(&directory, &state_file(&tree, &socket));
         Self {
+            server,
             directory,
             tree,
-            server,
         }
     }
 
@@ -532,6 +548,9 @@ impl Ground {
         self.connect_to(runtime, &self.server.endpoint(), stall)
     }
 
+    /// # Panics
+    ///
+    /// Panics where the mount is not established.
     #[must_use]
     pub fn connect_to(
         &self,
@@ -565,6 +584,9 @@ impl Ground {
         self.mount_with_url(label, &self.server.url("work", ""), options)
     }
 
+    /// # Panics
+    ///
+    /// Panics where the URL does not parse or the mount cannot be made.
     #[must_use]
     pub fn mount_with_url(&self, label: &str, url: &str, options: &MountOptions) -> Guest {
         let mountpoint = self.directory.directory(&format!("mnt-{label}"));
@@ -583,6 +605,11 @@ pub fn state_is(client: &Client, ready: impl Fn(MountState) -> bool) {
 /// until the client is connected over a newer one. A client that has not yet
 /// noticed the loss still reports `Connected` over the ended session, so waiting
 /// for that state right after the loss can return before the session is replaced.
+///
+/// # Panics
+///
+/// Panics where the client was not connected when `ending` ran, or closes
+/// before it is connected over a newer session.
 pub fn reconnected_after(client: &Client, ending: impl FnOnce()) {
     let ended = client
         .connected_generation()
@@ -618,6 +645,9 @@ fn wait_until(client: &Client, reached: impl Fn(&Client) -> bool) {
         });
 }
 
+/// # Panics
+///
+/// Panics where the runtime cannot be built.
 #[must_use]
 pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()

@@ -15,12 +15,19 @@ pub struct SharedMapping {
 
 impl SharedMapping {
     /// The file is closed on return, because the mapping has a reference to it.
-    /// `ENODEV` is what the kernel returns for a shared mapping of a
-    /// `FOPEN_DIRECT_IO` file that was not allowed.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the file does not open or map. `ENODEV` is what the kernel
+    /// returns for a shared mapping of a `FOPEN_DIRECT_IO` file that was not
+    /// allowed.
     pub fn open(path: &Path, length: usize) -> io::Result<Self> {
         Self::map(path, length, true)
     }
 
+    /// # Errors
+    ///
+    /// Returns why the file does not open or map.
     pub fn open_read_only(path: &Path, length: usize) -> io::Result<Self> {
         Self::map(path, length, false)
     }
@@ -69,6 +76,9 @@ impl SharedMapping {
         unsafe { std::slice::from_raw_parts(self.address.cast::<u8>(), self.length) }
     }
 
+    /// # Panics
+    ///
+    /// Panics where the mapping was opened read-only.
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         assert!(
             self.writable,
@@ -82,6 +92,9 @@ impl SharedMapping {
         unsafe { std::slice::from_raw_parts_mut(self.address.cast::<u8>(), self.length) }
     }
 
+    /// # Errors
+    ///
+    /// Returns why the mapping cannot be written back.
     pub fn flush(&self) -> io::Result<()> {
         // SAFETY: Unavoidable: `fsync(2)`, the safe form, does not write back
         // the pages a mapping dirtied before `msync` marks them. The mapping

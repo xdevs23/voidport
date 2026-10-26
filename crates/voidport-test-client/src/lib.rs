@@ -41,6 +41,9 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const TEMP_DIR_PREFIX: &str = "voidport-e2e-";
 
+/// # Panics
+///
+/// Panics where `/dev/fuse` cannot be opened.
 pub fn preflight() {
     own_namespace::expect_own_namespace();
     if let Err(error) = fs::OpenOptions::new()
@@ -60,6 +63,10 @@ pub use voidport_test_support::vsock::preflight as vsock_preflight;
 /// The write evicts the unused inodes of every mount on the machine, also those
 /// of tests running in parallel, so a test that counts the reads served from
 /// cached pages has the file open across those reads.
+///
+/// # Panics
+///
+/// Panics where the dentry cache cannot be dropped, which needs root.
 pub fn drop_dentry_cache() {
     fs::write("/proc/sys/vm/drop_caches", b"2\n").expect("a prunable dentry cache (needs root)");
 }
@@ -118,6 +125,10 @@ impl TempDir {
     /// be traversable, because one case mounts with `allow_other` and opens it as
     /// another user. The mode is set explicitly, so the suite does not depend on the
     /// inherited umask.
+    ///
+    /// # Panics
+    ///
+    /// Panics where the directory cannot be created or given its mode.
     #[must_use]
     pub fn new(label: &str) -> Self {
         let path = Self::unique_path(label);
@@ -148,6 +159,10 @@ impl TempDir {
         self.path.join(name)
     }
 
+    /// # Panics
+    ///
+    /// Panics where the directory cannot be created or given its mode.
+    #[must_use]
     pub fn directory(&self, name: &str) -> PathBuf {
         let path = self.join(name);
         create_directory(&path);
@@ -155,6 +170,11 @@ impl TempDir {
         path
     }
 
+    /// # Panics
+    ///
+    /// Panics where a directory cannot be created or the file cannot be
+    /// written.
+    #[must_use]
     pub fn write(&self, name: &str, contents: &str) -> PathBuf {
         let path = self.join(name);
         if let Some(parent) = path.parent() {
@@ -164,6 +184,10 @@ impl TempDir {
         path
     }
 
+    /// # Panics
+    ///
+    /// Panics where the file cannot be written or given its mode.
+    #[must_use]
     pub fn executable(&self, name: &str, contents: &str) -> PathBuf {
         let path = self.write(name, contents);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("a settable mode");
@@ -241,6 +265,10 @@ impl Fixture {
 
     /// Adds the namespace `image`, which grafts `graft` at `/fs`, so that a suite can
     /// put a host filesystem of its choosing behind a mount.
+    ///
+    /// # Panics
+    ///
+    /// Panics where the server does not start.
     #[must_use]
     pub fn start_over(label: &str, extra: &str, graft: Option<&Path>) -> Self {
         let directory = TempDir::new(label);
@@ -285,15 +313,27 @@ impl Fixture {
         self.mount_with(label, url, &MountOptions::default())
     }
 
+    /// # Panics
+    ///
+    /// Panics where the URL does not parse or the mount cannot be made.
     #[must_use]
     pub fn mount_with(&self, label: &str, url: &str, options: &MountOptions) -> Guest {
         let mountpoint = self.directory.directory(&format!("mnt-{label}"));
         let parsed = MountUrl::parse(url).unwrap_or_else(|error| panic!("{url}: {error}"));
-        let mount = Mount::new(&parsed, &mountpoint, options, &guardian())
-            .unwrap_or_else(|error| panic!("mounting {url} on {mountpoint:?} failed: {error:?}"));
+        let mount =
+            Mount::new(&parsed, &mountpoint, options, &guardian()).unwrap_or_else(|error| {
+                panic!(
+                    "mounting {url} on {} failed: {error:?}",
+                    mountpoint.display()
+                )
+            });
         Guest { mount, mountpoint }
     }
 
+    /// # Panics
+    ///
+    /// Panics where the CLI binary does not start or run.
+    #[must_use]
     pub fn ctl(&self, arguments: &[&str]) -> Output {
         Program::new(ctl_binary())
             .arg("--socket")
@@ -307,6 +347,10 @@ impl Fixture {
             .expect("the CLI binary runs")
     }
 
+    /// # Panics
+    ///
+    /// Panics where the CLI binary fails or writes output that is not UTF-8.
+    #[must_use]
     pub fn expect_ctl(&self, arguments: &[&str]) -> String {
         let output = self.ctl(arguments);
         assert!(
@@ -318,6 +362,9 @@ impl Fixture {
         String::from_utf8(output.stdout).expect("utf-8 output")
     }
 
+    /// # Panics
+    ///
+    /// Panics where the server does not answer with a session list.
     #[must_use]
     pub fn sessions(&self) -> Vec<SessionSummary> {
         let response = self.control(&Request::SessionList {});
@@ -329,6 +376,7 @@ impl Fixture {
         }
     }
 
+    #[must_use]
     pub fn control(&self, request: &Request) -> Response {
         self.server.connect().call(request)
     }
@@ -371,6 +419,9 @@ impl Guest {
         self.mount.guardian_id()
     }
 
+    /// # Errors
+    ///
+    /// Returns why the mount cannot be unmounted.
     pub fn unmount(&mut self) -> Result<(), TeardownError> {
         self.mount.unmount()
     }
@@ -379,6 +430,11 @@ impl Guest {
     /// kernel does not wait for the RELEASE reply, so an unmount issued the instant a
     /// test drops its last file can transiently report `EBUSY`. Only `EBUSY` is waited
     /// out, because retrying another error would only bury it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the last unmount, which is `EBUSY` only once the wait
+    /// has ended.
     pub fn unmount_patiently(&mut self) -> Result<(), TeardownError> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -416,9 +472,12 @@ pub fn guardian() -> Launch {
     }
 }
 
-/// The FUSE client program. `voidport mount` mounts through the voidport
-/// kernel module where this process can, so this panics there: these tests
-/// exercise the FUSE client.
+/// The FUSE client program.
+///
+/// # Panics
+///
+/// Panics where `voidport mount` mounts through the voidport kernel module,
+/// which this process can, because these tests exercise the FUSE client.
 #[must_use]
 pub fn fuse_client() -> Program<'static> {
     assert_ne!(
@@ -427,7 +486,7 @@ pub fn fuse_client() -> Program<'static> {
         "the voidport kernel module is loaded; these tests exercise the FUSE client"
     );
     let mut program = Program::new(workspace_binary("voidport"));
-    program.stdout(Stream::Inherit).stderr(Stream::Inherit);
+    let _builder = program.stdout(Stream::Inherit).stderr(Stream::Inherit);
     program
 }
 
@@ -441,15 +500,15 @@ pub fn daemon_binary() -> PathBuf {
     workspace_binary("voidportd")
 }
 
+/// # Panics
+///
+/// Panics where the binary is not built next to the test binary.
 #[must_use]
 pub fn workspace_binary(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("the test binary has a path");
-    let mut directory = exe
-        .parent()
-        .expect("the test binary lives somewhere")
-        .to_path_buf();
+    let mut directory = exe.parent().expect("the test binary lives somewhere");
     if directory.ends_with("deps") {
-        directory.pop();
+        directory = directory.parent().expect("deps lies in a directory");
     }
     let binary = directory.join(name);
     assert!(
@@ -493,6 +552,7 @@ fn build_tree(root: &Path) {
     fs::write(root.join("added/inside"), b"added").expect("writable");
 }
 
+#[derive(Clone, Copy)]
 enum Kind {
     File,
     Directory,
@@ -619,6 +679,9 @@ pub fn mode_string(mode: u32) -> String {
     rendered
 }
 
+/// # Panics
+///
+/// Panics where the path does not exist.
 #[must_use]
 pub fn presented_mode(path: &Path) -> String {
     let metadata = fs::symlink_metadata(path)
@@ -696,7 +759,11 @@ pub fn errno(error: &io::Error) -> i32 {
 }
 
 /// Returns the bytes that arrived, as the mount does for a read that failed after
-/// some pieces. A read that received nothing returns the errno.
+/// some pieces.
+///
+/// # Errors
+///
+/// Returns the errno of a read that received nothing.
 pub async fn read(
     client: &voidport::client::Client,
     caller: voidport::client::Caller,
@@ -732,6 +799,10 @@ pub async fn read(
     }
 }
 
+/// # Errors
+///
+/// Returns the error of reading the message, and an error where its frame is
+/// malformed.
 pub fn read_message(from: &mut impl io::Read) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0u8; voidport_proto::frame::FRAME_HEADER_LEN];
     from.read_exact(&mut bytes)?;
@@ -760,8 +831,8 @@ pub fn read_message(from: &mut impl io::Read) -> io::Result<Vec<u8>> {
         voidport_proto::message::Follows::Pieces(_) => loop {
             take(&mut bytes, voidport_proto::piece::PIECE_LEN_LEN)?;
             let at = bytes.len() - voidport_proto::piece::PIECE_LEN_LEN;
-            let len =
-                voidport_proto::piece::read_length(bytes[at..].try_into().expect("a length word"));
+            let word = bytes[at..].try_into().map_err(io::Error::other)?;
+            let len = voidport_proto::piece::read_length(&word);
             if len == 0 {
                 take(&mut bytes, voidport_proto::piece::CLOSING_LEN)?;
                 break;
