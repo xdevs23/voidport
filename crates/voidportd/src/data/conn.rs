@@ -1966,39 +1966,40 @@ mod tests {
             }
 
             /// Starts a connection over `transport` and counts its successful
-            /// calls to the socket. Returns the client with that count.
+            /// calls to the socket. Returns the client with that count and the
+            /// task that serves the connection.
             pub fn serve_counted(
                 &self,
                 transport: SocketTransport,
-            ) -> (WireClient, Arc<AtomicUsize>) {
+            ) -> (WireClient, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
                 let writes = Arc::new(AtomicUsize::new(0));
-                let guest = match transport {
+                let (guest, serving) = match transport {
                     SocketTransport::Tcp => {
                         let (guest, served) =
                             voidport_test_host::tcp::loopback_pair().expect("a tcp pair");
                         served.set_nonblocking(true).expect("nonblocking");
                         let served = TcpStream::from_std(served).expect("a tokio socket");
-                        self.serve_counting(served, transport, &writes);
-                        WireClient::from(guest)
+                        let serving = self.serve_counting(served, transport, &writes);
+                        (WireClient::from(guest), serving)
                     }
                     SocketTransport::Unix => {
                         let (guest, served) =
                             std::os::unix::net::UnixStream::pair().expect("a socket pair");
                         served.set_nonblocking(true).expect("nonblocking");
                         let served = UnixStream::from_std(served).expect("a tokio socket");
-                        self.serve_counting(served, transport, &writes);
-                        WireClient::from(guest)
+                        let serving = self.serve_counting(served, transport, &writes);
+                        (WireClient::from(guest), serving)
                     }
                     SocketTransport::Vsock => {
                         let (guest, served) =
                             voidport_test_host::vsock::loopback_pair().expect("a vsock pair");
                         let served = crate::data::vsock::Connection::new(&served)
                             .expect("the connection splits");
-                        self.serve_counting(served, transport, &writes);
-                        WireClient::from(guest)
+                        let serving = self.serve_counting(served, transport, &writes);
+                        (WireClient::from(guest), serving)
                     }
                 };
-                (guest, writes)
+                (guest, writes, serving)
             }
 
             fn serve_counting<S: DataStream>(
@@ -2006,15 +2007,15 @@ mod tests {
                 stream: S,
                 transport: SocketTransport,
                 writes: &Arc<AtomicUsize>,
-            ) {
-                drop(tokio::spawn(serve(
+            ) -> tokio::task::JoinHandle<()> {
+                tokio::spawn(serve(
                     CountedStream {
                         stream,
                         writes: Arc::clone(writes),
                     },
                     Arc::clone(&self.plane),
                     Peer::new(transport.into(), "harness"),
-                )));
+                ))
             }
 
             pub fn connect(&self) -> (Client, tokio::task::JoinHandle<()>) {
@@ -2317,7 +2318,7 @@ mod tests {
             drop(plane.file("data.bin", &contents));
             let size = contents.len();
             for transport in super::harness::socket_transports() {
-                let (mut guest, writes) = plane.serve_counted(transport);
+                let (mut guest, writes, serving) = plane.serve_counted(transport);
                 let (received, written) = tokio::task::spawn_blocking(move || {
                     let _hello = guest.hello("plain", "/tree").expect("the session opens");
                     let file = guest.lookup(ROOT, "data.bin").expect("the file").node_id;
@@ -2330,6 +2331,7 @@ mod tests {
                 })
                 .await
                 .expect("the client ran");
+                serving.await.expect("the connection ended");
 
                 assert_eq!(received.pieces.concat(), contents, "{transport}");
                 assert!(
@@ -2363,10 +2365,11 @@ mod tests {
             joined_serving.await.expect("the joined connection ended");
             assert!(plane.plane.sessions().is_empty(), "the session is gone");
             assert_eq!(session.link(1).err(), Some(Errno::NOENT));
-            let (mut late, _late_serving) = plane.connect();
+            let (mut late, late_serving) = plane.connect();
             let reply = late.call_raw(0, &join, &token).await;
             assert_eq!(hello_status(&reply), -Errno::NOENT.raw_os_error());
-            drop((first, joined));
+            drop((first, joined, late));
+            late_serving.await.expect("the late connection ended");
         }
 
         async fn drain(queue: &crate::data::subscribe::NotificationQueue) -> usize {
@@ -2390,7 +2393,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn subscribing_while_a_connection_closes_leaves_one_subscriber() {
             let plane = Plane::start("conn-subscribe-close");
-            let (_first, _serving) = plane.mount().await;
+            let (first, serving) = plane.mount().await;
             let session = plane.plane.sessions().live().remove(0);
             for round in 0..500 {
                 let one = session.attach(plane.plane.memory()).await.expect("one");
@@ -2442,12 +2445,14 @@ mod tests {
                     "round {round}: the subscription ends with its connection"
                 );
             }
+            drop(first);
+            serving.await.expect("the connection ended");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_subscription_on_a_closed_connection_installs_nothing() {
             let plane = Plane::start("conn-subscribe-closed");
-            let (_first, _serving) = plane.mount().await;
+            let (first, serving) = plane.mount().await;
             let session = plane.plane.sessions().live().remove(0);
             let closed = session
                 .attach(plane.plane.memory())
@@ -2459,6 +2464,8 @@ mod tests {
             assert_eq!(drain(closed.queue()).await, 0, "no snapshot was queued");
             drop(session.detach(&closed));
             closed.end();
+            drop(first);
+            serving.await.expect("the connection ended");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2531,7 +2538,7 @@ mod tests {
             let _file = plane.file("data.bin", &contents);
             far.set_nonblocking(true).expect("nonblocking");
             let far = UnixStream::from_std(far).expect("a tokio socket");
-            let _serving = tokio::spawn(serve(
+            let serving = tokio::spawn(serve(
                 far,
                 Arc::clone(&plane.plane),
                 Peer::new(Transport::Unix, "harness"),
@@ -2570,6 +2577,7 @@ mod tests {
             assert_eq!(closing, Closing::done(false));
             assert!(data.len() < contents.len(), "the stream stopped");
             assert_eq!(data, contents[..data.len()]);
+            serving.await.expect("the connection ended");
         }
     }
 

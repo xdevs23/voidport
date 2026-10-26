@@ -204,7 +204,7 @@ mod tests {
             drop(plane.file(name, b""));
         }
         for transport in socket_transports() {
-            let (mut guest, writes) = plane.serve_counted(transport);
+            let (mut guest, writes, serving) = plane.serve_counted(transport);
             let (listed, exhausted, written) = tokio::task::spawn_blocking(move || {
                 let _hello = guest.hello("plain", "/tree").expect("the session opens");
                 let handle = guest
@@ -218,6 +218,7 @@ mod tests {
             })
             .await
             .expect("the client ran");
+            serving.await.expect("the connection ended");
 
             let mut listed: Vec<String> = listed.iter().map(DirEntry::name).collect();
             listed.sort();
