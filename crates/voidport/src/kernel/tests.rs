@@ -6,7 +6,9 @@ use rustix::mount::{MountAttrFlags, MountFlags};
 use super::log::Logged;
 use super::options::Given;
 use super::*;
-use crate::mount::MountOptions;
+use crate::fuse::FileIo;
+use crate::fuse::attr::Privileged;
+use crate::mount::{Access, MountOptions};
 
 fn url(raw: &str) -> MountUrl {
     MountUrl::parse(raw).unwrap_or_else(|error| panic!("{raw} should parse: {error}"))
@@ -294,9 +296,9 @@ fn a_logged_record_is_read_with_its_level() {
 fn the_client_options_are_the_modules_own() {
     let options = KernelMountOptions::for_client(&MountOptions {
         reconnect_stall: Duration::from_millis(1500),
-        privileged_bits: false,
-        direct_io: true,
-        read_only: true,
+        privileged_bits: Privileged::Masked,
+        file_io: FileIo::Direct,
+        access: Access::ReadOnly,
         ..MountOptions::default()
     });
     assert_eq!(

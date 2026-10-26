@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use rustix::process::Pid;
 use voidport::guardian::Launch;
-use voidport::mount::{Mount, MountOptions, TeardownError};
+use voidport::mount::{Mount, MountOptions, Reach, TeardownError};
 use voidport::url::MountUrl;
 use voidport_control::{Reply, Request, Response, SessionSummary};
 use voidport_spawn::{Program, Stream};
@@ -733,7 +733,7 @@ pub fn as_unprivileged<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'sta
 #[must_use]
 pub fn allow_other_options() -> MountOptions {
     MountOptions {
-        allow_other: true,
+        reach: Reach::EveryUser,
         ..MountOptions::default()
     }
 }

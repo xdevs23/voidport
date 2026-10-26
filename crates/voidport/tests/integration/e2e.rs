@@ -17,7 +17,8 @@ use support::{
     Fixture, KilledOnDrop, MAPPED_GUEST_ID, MAPPED_HOST_ID, NOBODY_ID, allow_other_options,
     as_unprivileged, errno, eventually, presented_mode, refuses_writes,
 };
-use voidport::mount::{MountOptions, TeardownError};
+use voidport::fuse::FileIo;
+use voidport::mount::{Access, MountOptions, TeardownError};
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::test_name;
 
@@ -133,7 +134,7 @@ fn an_executable_maps_and_runs_from_the_mount() {
     // mapping is private, which a mount with `direct_io` also allows.
     let fixture = Fixture::start("mmap-exec");
     let direct_io = MountOptions {
-        direct_io: true,
+        file_io: FileIo::Direct,
         ..MountOptions::default()
     };
     for (label, options) in [
@@ -383,7 +384,7 @@ fn a_read_only_mount_refuses_writes_in_a_read_write_graft() {
         "ro-mount",
         &fixture.tcp_url("plain", "/tree"),
         &MountOptions {
-            read_only: true,
+            access: Access::ReadOnly,
             ..MountOptions::default()
         },
     );

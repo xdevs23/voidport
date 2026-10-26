@@ -23,7 +23,7 @@ use support::daemon::{
 use support::relay::{Cut, Latch, Relay};
 use support::{TempDir, errno, preflight};
 use voidport::client::{Caller, Client, MountState, Origin};
-use voidport::mount::{MountOptions, TeardownError};
+use voidport::mount::{MountOptions, Reach, TeardownError};
 use voidport_proto::opcode::Opcode;
 use voidport_spawn::{Program, Stream};
 
@@ -667,7 +667,7 @@ fn a_mount_comes_up_while_another_mount_of_the_process_stalls_with_a_file_open()
     let _late = late.mount_with(
         "late",
         &MountOptions {
-            allow_other: true,
+            reach: Reach::EveryUser,
             reconnect_stall: STALL,
             ..MountOptions::default()
         },

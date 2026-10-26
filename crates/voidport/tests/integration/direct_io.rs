@@ -15,6 +15,7 @@ use support::Fixture;
 use support::mapping::SharedMapping;
 use support::relay::{Cut, Latch, Relay};
 use support::{signal, splice};
+use voidport::fuse::FileIo;
 use voidport::mount::MountOptions;
 use voidport_proto::opcode::Opcode;
 use voidport_spawn::Stream;
@@ -27,7 +28,7 @@ use crate::page_cache::{
 
 pub(crate) fn direct_io() -> MountOptions {
     MountOptions {
-        direct_io: true,
+        file_io: FileIo::Direct,
         ..MountOptions::default()
     }
 }

@@ -14,11 +14,6 @@ pub enum Privileged {
 
 impl Privileged {
     #[must_use]
-    pub fn of(masked: bool) -> Self {
-        if masked { Self::Masked } else { Self::Present }
-    }
-
-    #[must_use]
     pub fn apply(self, mode: u32) -> u32 {
         match self {
             Self::Present => mode,
@@ -138,8 +133,8 @@ mod tests {
             present_attributes(&attr(0o101_777), Privileged::Masked).permissions,
             Permissions::from_mode(0o1777)
         );
-        assert!(Privileged::of(true).is_masked());
-        assert!(!Privileged::of(false).is_masked());
+        assert!(Privileged::Masked.is_masked());
+        assert!(!Privileged::Present.is_masked());
         assert_eq!(Privileged::default(), Privileged::Present);
     }
 

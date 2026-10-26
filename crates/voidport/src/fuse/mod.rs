@@ -75,8 +75,8 @@ fn fopen_flags(pages: Pages) -> FopenFlags {
 }
 
 /// How the guest kernel reads and writes the data of a file.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum FileIo {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileIo {
     /// Through the page cache whenever the server allows it for the open.
     AsServed,
     /// Past the page cache for every open.
@@ -84,10 +84,6 @@ pub(crate) enum FileIo {
 }
 
 impl FileIo {
-    pub(crate) fn of(direct: bool) -> Self {
-        if direct { Self::Direct } else { Self::AsServed }
-    }
-
     /// `Direct` adds `FOPEN_DIRECT_IO` to the flags for what the server
     /// returns. The flags of a leased file still contain `FOPEN_KEEP_CACHE`,
     /// since without it every open drops the pages that mappings of the file

@@ -22,7 +22,7 @@ use support::relay::{Cut, Latch, Relay};
 use support::{KilledOnDrop, cleanup_failed, fuse_client, kill_and_reap, preflight};
 use voidport::client::{MountState, Origin};
 use voidport::guardian::Launch;
-use voidport::mount::{Mount, MountError, MountOptions};
+use voidport::mount::{AutoUnmount, Mount, MountError, MountOptions, Reach};
 use voidport::url::MountUrl;
 use voidport_proto::opcode::Opcode;
 use voidport_session::Window;
@@ -241,7 +241,7 @@ fn a_signalled_mount_unmounts_itself() {
     let mut cases: Vec<(&str, Signal, &[&str], usize)> =
         vec![("int", Signal::INT, &[], 1), ("term", Signal::TERM, &[], 1)];
     let carries = MountOptions {
-        allow_other: true,
+        reach: Reach::EveryUser,
         ..MountOptions::default()
     }
     .auto_unmounts();
@@ -494,7 +494,7 @@ fn a_killed_client_leaves_no_mountpoint_or_a_recoverable_one() {
     // outcome would pass on a client that silently stopped asking for the
     // option.
     let carries = MountOptions {
-        allow_other: true,
+        reach: Reach::EveryUser,
         ..MountOptions::default()
     }
     .auto_unmounts();
@@ -674,7 +674,7 @@ fn a_mount_whose_guardian_fails_fails_and_leaves_no_mountpoint() {
     // Without the helper of an auto-unmount, the mount unmounts itself
     // before it returns.
     let options = MountOptions {
-        auto_unmount: false,
+        auto_unmount: AutoUnmount::Never,
         ..MountOptions::default()
     };
     let failing = Launch {
@@ -778,7 +778,7 @@ fn run_client_of_its_own_mount(
 fn mount_in_this_process(url: &str, mountpoint: &Path, dispatch_threads: usize) -> Mount {
     let parsed = MountUrl::parse(url).expect("a mount URL");
     let options = MountOptions {
-        auto_unmount: false,
+        auto_unmount: AutoUnmount::Never,
         dispatch_threads: NonZeroUsize::new(dispatch_threads).expect("a dispatch thread"),
         ..MountOptions::default()
     };

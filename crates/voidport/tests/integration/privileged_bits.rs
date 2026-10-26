@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use support::{Fixture, Guest, NOBODY_ID, allow_other_options, as_unprivileged, errno};
+use voidport::fuse::attr::Privileged;
 use voidport::mount::MountOptions;
 use voidport_proto::frame::{Frame, FrameKind, Parsed};
 use voidport_proto::ops::file::{WriteRequest, write_flags};
@@ -508,7 +509,7 @@ fn an_opted_out_mount_masks_refuses_and_keeps_the_record() {
         "opted-out",
         &fixture.tcp_url("plain", "/tree"),
         &MountOptions {
-            privileged_bits: false,
+            privileged_bits: Privileged::Masked,
             ..allow_other_options()
         },
     );

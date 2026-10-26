@@ -34,7 +34,7 @@
 //!
 //! The FUSE layer never unmounts, so the end of the session unmounts nothing.
 //! After a `SIGKILL`, only the `auto_unmount` option of the `fusermount3`
-//! helper removes the mountpoint ([`MountOptions::auto_unmount`]).
+//! helper removes the mountpoint ([`AutoUnmount`]).
 
 mod connection;
 
@@ -86,34 +86,58 @@ const JOIN_PATIENCE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountOptions {
-    pub allow_other: bool,
-    pub read_only: bool,
+    pub reach: Reach,
+    pub access: Access,
     pub dispatch_threads: NonZeroUsize,
     pub reconnect_stall: Duration,
-    pub auto_unmount: bool,
-    /// Off, every attribute this mount presents has the bits masked and a chmod
-    /// that would set one fails. A chmod through such a mount sends the bits
-    /// stored on the server back unchanged, so mounts that show them are
+    pub auto_unmount: AutoUnmount,
+    /// Masked, every attribute this mount presents has the bits masked and a
+    /// chmod that would set one fails. A chmod through such a mount sends the
+    /// bits stored on the server back unchanged, so mounts that show them are
     /// unaffected.
-    pub privileged_bits: bool,
-    /// When set, reads and writes through this mount go past the page cache of
+    pub privileged_bits: Privileged,
+    /// Direct, reads and writes through this mount go past the page cache of
     /// the guest. Mappings of a file still use it, and over FUSE so do splice,
     /// sendfile and readahead hints until no handle of the file is left open.
-    pub direct_io: bool,
+    pub file_io: FileIo,
 }
 
 impl Default for MountOptions {
     fn default() -> Self {
         Self {
-            allow_other: false,
-            read_only: false,
+            reach: Reach::MountingUser,
+            access: Access::ReadWrite,
             dispatch_threads: DEFAULT_DISPATCH_THREADS,
             reconnect_stall: DEFAULT_RECONNECT_STALL,
-            auto_unmount: true,
-            privileged_bits: true,
-            direct_io: false,
+            auto_unmount: AutoUnmount::IfPossible,
+            privileged_bits: Privileged::Present,
+            file_io: FileIo::AsServed,
         }
     }
+}
+
+/// Who may reach a mount over FUSE. A mount through the kernel module is
+/// reachable by every user already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    MountingUser,
+    EveryUser,
+}
+
+/// `ReadOnly` has the kernel refuse write-class operations as well, in
+/// addition to the share modes of the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    ReadWrite,
+    ReadOnly,
+}
+
+/// Whether the kernel is asked to release the mountpoint when the client is
+/// killed. Asking needs the fusermount helper and [`Reach::EveryUser`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoUnmount {
+    IfPossible,
+    Never,
 }
 
 impl MountOptions {
@@ -122,15 +146,15 @@ impl MountOptions {
         voidport_fuse::MountOptions {
             source: voidport_fuse::MountSource::new(FSNAME).expect("the name is a plain word"),
             default_permissions: true,
-            allow_other: self.allow_other,
-            read_only: self.read_only,
+            allow_other: self.reach == Reach::EveryUser,
+            read_only: self.access == Access::ReadOnly,
             auto_unmount,
         }
     }
 
     /// The helper found here is the one that mounts.
     fn auto_unmount_helper(&self) -> Option<Fusermount> {
-        (self.auto_unmount && self.allow_other)
+        (self.auto_unmount == AutoUnmount::IfPossible && self.reach == Reach::EveryUser)
             .then(voidport_fuse::fusermount)
             .flatten()
     }
@@ -198,9 +222,9 @@ impl Mount {
             Arc::clone(&client),
             runtime.handle().clone(),
             Presentation {
-                privileged: Privileged::of(!options.privileged_bits),
+                privileged: options.privileged_bits,
             },
-            FileIo::of(options.direct_io),
+            options.file_io,
             Arc::clone(&inflight),
             Arc::clone(&feed.feed),
         );
@@ -255,7 +279,7 @@ impl Mount {
             )));
         }
 
-        if options.auto_unmount {
+        if options.auto_unmount == AutoUnmount::IfPossible {
             report_auto_unmount(unmounts_itself);
         }
         tracing::info!(
@@ -737,8 +761,8 @@ mod tests {
     #[test]
     fn read_only_and_allow_other_are_passed_to_the_kernel() {
         let mounted = MountOptions {
-            read_only: true,
-            allow_other: true,
+            access: Access::ReadOnly,
+            reach: Reach::EveryUser,
             ..MountOptions::default()
         }
         .fuse_options(None);
@@ -754,14 +778,14 @@ mod tests {
         assert!(!user_only.auto_unmounts());
 
         let opted_out = MountOptions {
-            allow_other: true,
-            auto_unmount: false,
+            reach: Reach::EveryUser,
+            auto_unmount: AutoUnmount::Never,
             ..MountOptions::default()
         };
         assert!(!opted_out.auto_unmounts(), "--no-auto-unmount opts out");
 
         let widened = MountOptions {
-            allow_other: true,
+            reach: Reach::EveryUser,
             ..MountOptions::default()
         };
         let helper = voidport_fuse::fusermount();

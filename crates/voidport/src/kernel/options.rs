@@ -4,7 +4,9 @@ use std::os::fd::OwnedFd;
 use rustix::mount::{MountAttrFlags, MountFlags, fsconfig_set_flag, fsconfig_set_string};
 use voidport_session::options::{MountOption, Seconds};
 
-use crate::mount::MountOptions;
+use crate::fuse::FileIo;
+use crate::fuse::attr::Privileged;
+use crate::mount::{Access, MountOptions};
 
 const READ_ONLY: &str = "ro";
 
@@ -83,14 +85,17 @@ impl KernelMountOptions {
             name: option_name(MountOption::ReconnectStall).into_owned(),
             value: Seconds(options.reconnect_stall).to_string(),
         }];
-        if !options.privileged_bits {
+        if options.privileged_bits == Privileged::Masked {
             given.push(Given::flag(MountOption::NoPrivilegedBits));
         }
-        if options.direct_io {
+        if options.file_io == FileIo::Direct {
             given.push(Given::flag(MountOption::DirectIo));
         }
         let mut flags = GenericFlags::default();
-        flags.set(MountAttrFlags::MOUNT_ATTR_RDONLY, options.read_only);
+        flags.set(
+            MountAttrFlags::MOUNT_ATTR_RDONLY,
+            options.access == Access::ReadOnly,
+        );
         Self {
             flags,
             given,

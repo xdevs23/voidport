@@ -15,9 +15,11 @@ use anyhow::{Context as _, Result};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _};
 use voidport::client::{Client, Resilience};
+use voidport::fuse::FileIo;
+use voidport::fuse::attr::Privileged;
 use voidport::guardian::Launch;
 use voidport::kernel::{self, Availability, KernelError, KernelMountOptions, PendingMount};
-use voidport::mount::{Mount, MountOptions};
+use voidport::mount::{Access, AutoUnmount, Mount, MountOptions, Reach};
 use voidport::subscribe::Subscription;
 use voidport::url::MountUrl;
 
@@ -57,13 +59,33 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
         } => {
             let parsed = MountUrl::parse(&url).with_context(|| format!("cannot mount {url}"))?;
             let options = MountOptions {
-                allow_other,
-                read_only,
+                reach: if allow_other {
+                    Reach::EveryUser
+                } else {
+                    Reach::MountingUser
+                },
+                access: if read_only {
+                    Access::ReadOnly
+                } else {
+                    Access::ReadWrite
+                },
                 dispatch_threads,
                 reconnect_stall: seconds(reconnect_stall)?,
-                auto_unmount: !no_auto_unmount,
-                privileged_bits: !no_privileged_bits,
-                direct_io,
+                auto_unmount: if no_auto_unmount {
+                    AutoUnmount::Never
+                } else {
+                    AutoUnmount::IfPossible
+                },
+                privileged_bits: if no_privileged_bits {
+                    Privileged::Masked
+                } else {
+                    Privileged::Present
+                },
+                file_io: if direct_io {
+                    FileIo::Direct
+                } else {
+                    FileIo::AsServed
+                },
             };
             // The module dials only TCP and unix sockets, and a process that
             // may not mount gets its mount from the FUSE client.
