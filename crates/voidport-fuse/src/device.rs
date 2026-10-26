@@ -307,8 +307,9 @@ pub(crate) mod tests {
             auto_unmount: None,
         };
         std::thread::scope(|scope| {
-            scope.spawn(|| theirs.send(b"request").expect("sent"));
+            let sender = scope.spawn(|| theirs.send(b"request").expect("sent"));
             assert_eq!(device.read(&mut [0; 16]), Ok(7));
+            assert_eq!(sender.join().expect("the sender ends"), 7);
         });
     }
 }

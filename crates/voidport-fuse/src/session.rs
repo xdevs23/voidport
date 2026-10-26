@@ -34,10 +34,10 @@ pub enum StartError {
     Limits(#[from] LimitError),
     #[error(transparent)]
     Mount(#[from] MountError),
-    /// The FUSE_INIT exchange failed, and the mount was unmounted again.
+    /// The `FUSE_INIT` exchange failed, and the mount was unmounted again.
     #[error(transparent)]
     Init(InitError),
-    /// The FUSE_INIT exchange failed, and the mount could not be unmounted
+    /// The `FUSE_INIT` exchange failed, and the mount could not be unmounted
     /// again: the one start error that leaves a mount. Every request to it
     /// fails.
     #[error("FUSE_INIT failed ({init}), and the mount could not be unmounted again")]
@@ -201,43 +201,38 @@ impl<F: Filesystem> Session<F> {
         // ends those already started when one could not be.
         let start = OnceLock::<bool>::new();
         thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(devices.len());
-            for (index, device) in devices.iter().enumerate() {
-                let dispatcher = Dispatcher {
-                    filesystem: &self.filesystem,
-                    device: Arc::clone(device),
-                    devices: Arc::clone(&devices),
-                    stop,
-                    read_size: init::read_size(self.negotiated.max_write),
-                };
-                let (start, prepare) = (&start, &prepare);
-                let spawned = thread::Builder::new()
-                    .name(format!("fuse-dispatch-{index}"))
-                    .spawn_scoped(scope, move || {
-                        if !*start.wait() {
-                            return Ok(());
-                        }
-                        prepare(index).map_err(|source| ServeError::Prepare {
-                            thread: index,
-                            source,
-                        })?;
-                        dispatcher.run().map_err(|source| ServeError::Read {
-                            thread: index,
-                            source,
+            let spawned: io::Result<Vec<_>> = devices
+                .iter()
+                .enumerate()
+                .map(|(index, device)| {
+                    let dispatcher = Dispatcher {
+                        filesystem: &self.filesystem,
+                        device: Arc::clone(device),
+                        devices: Arc::clone(&devices),
+                        stop,
+                        read_size: init::read_size(self.negotiated.max_write),
+                    };
+                    let (start, prepare) = (&start, &prepare);
+                    thread::Builder::new()
+                        .name(format!("fuse-dispatch-{index}"))
+                        .spawn_scoped(scope, move || {
+                            if !*start.wait() {
+                                return Ok(());
+                            }
+                            prepare(index).map_err(|source| ServeError::Prepare {
+                                thread: index,
+                                source,
+                            })?;
+                            dispatcher.run().map_err(|source| ServeError::Read {
+                                thread: index,
+                                source,
+                            })
                         })
-                    });
-                match spawned {
-                    Ok(handle) => handles.push(handle),
-                    Err(error) => {
-                        // The threads started so far end without reading,
-                        // and the scope waits for them.
-                        start.get_or_init(|| false);
-                        return Err(ServeError::Spawn(error));
-                    }
-                }
-            }
-            start.get_or_init(|| true);
-            join(handles)
+                })
+                .collect();
+            let decided = start.set(spawned.is_ok());
+            debug_assert_eq!(decided, Ok(()), "nothing else sets `start`");
+            join(spawned.map_err(ServeError::Spawn)?)
         })
     }
 }
@@ -267,7 +262,7 @@ struct Dispatcher<'a, F> {
 }
 
 impl<F: Filesystem> Dispatcher<'_, F> {
-    /// Dispatches until the connection ends, the kernel sends FUSE_DESTROY,
+    /// Dispatches until the connection ends, the kernel sends `FUSE_DESTROY`,
     /// or the session stops.
     fn run(&self) -> Result<(), ReadError> {
         let mut buffer = vec![0; self.read_size];
@@ -449,7 +444,7 @@ impl Notifier {
     /// # Errors
     ///
     /// The error of the kernel: `EINVAL` from a kernel without
-    /// FUSE_NOTIFY_RESEND, and before FUSE_INIT is answered.
+    /// `FUSE_NOTIFY_RESEND`, and before `FUSE_INIT` is answered.
     pub fn resend(&self) -> Result<(), Errno> {
         self.device.notify(NotifyCode::Resend, &[])
     }
@@ -462,7 +457,7 @@ impl Notifier {
     ///
     /// # Errors
     ///
-    /// The kernel returns `EINVAL` when it lacks FUSE_NOTIFY_INC_EPOCH
+    /// The kernel returns `EINVAL` when it lacks `FUSE_NOTIFY_INC_EPOCH`
     /// ([`Notifier::expires_names`]).
     pub fn expire_names(&self) -> Result<(), Errno> {
         self.device.notify(NotifyCode::IncEpoch, &[])
@@ -482,7 +477,7 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// Takes a descriptor attached to a connection whose FUSE_INIT exchange
+    /// Takes a descriptor attached to a connection whose `FUSE_INIT` exchange
     /// settled `negotiated`, as [`Session::negotiated`] returns it.
     ///
     /// # Errors
@@ -505,8 +500,8 @@ impl Connection {
     }
 
     /// Answers every request read through this descriptor with `error`,
-    /// except FUSE_FORGET, FUSE_BATCH_FORGET and FUSE_INTERRUPT, which the
-    /// kernel does not expect a reply to. It returns once the connection
+    /// except `FUSE_FORGET`, `FUSE_BATCH_FORGET` and `FUSE_INTERRUPT`, which
+    /// the kernel does not expect a reply to. It returns once the connection
     /// ends, or once `stop` is requested.
     ///
     /// # Errors

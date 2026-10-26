@@ -388,9 +388,9 @@ impl<'a> Message<'a> {
         self.header.opcode.get()
     }
 
-    /// The kernel waits for every request but FUSE_FORGET, FUSE_BATCH_FORGET
-    /// and FUSE_INTERRUPT (`fuse_queue_forget` and `queue_interrupt` in
-    /// `fs/fuse/dev.c`, Linux 7.3).
+    /// The kernel waits for every request but `FUSE_FORGET`,
+    /// `FUSE_BATCH_FORGET` and `FUSE_INTERRUPT` (`fuse_queue_forget` and
+    /// `queue_interrupt` in `fs/fuse/dev.c`, Linux 7.3).
     pub(crate) fn expects_reply(&self) -> bool {
         !matches!(
             self.opcode(),

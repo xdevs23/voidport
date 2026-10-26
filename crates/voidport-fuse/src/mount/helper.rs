@@ -680,24 +680,28 @@ mod tests {
         let mut control = SendAncillaryBuffer::new(&mut space);
         let sent = [writer.as_fd()];
         assert!(control.push(SendAncillaryMessage::ScmRights(&sent)));
-        sendmsg(
+        let written = sendmsg(
             &theirs,
             &[std::io::IoSlice::new(b"\0")],
             &mut control,
             SendFlags::empty(),
         )
         .expect("sent");
+        assert_eq!(written, 1);
         drop(writer);
 
         let Received::Descriptor(received) = receive(&ours, RecvFlags::empty()).expect("received")
         else {
             panic!("no descriptor arrived");
         };
-        rustix::io::write(&received, b"x").expect("the descriptor received is the pipe");
+        let written =
+            rustix::io::write(&received, b"x").expect("the descriptor received is the pipe");
+        assert_eq!(written, 1);
         drop(received);
         let mut read = Vec::new();
         let mut reader = reader;
-        reader.read_to_end(&mut read).expect("read");
+        let length = reader.read_to_end(&mut read).expect("read");
+        assert_eq!(length, 1);
         assert_eq!(read, b"x");
     }
 }

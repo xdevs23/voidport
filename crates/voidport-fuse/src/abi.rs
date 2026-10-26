@@ -33,7 +33,7 @@ pub(crate) const MINOR: u32 = 46;
 /// and `fuse_create_in`, and take shorter entry and attribute replies.
 pub(crate) const OLDEST_MINOR: u32 = 23;
 
-/// The minor version that added FUSE_NOTIFY_INC_EPOCH: Linux 6.16.
+/// The minor version that added `FUSE_NOTIFY_INC_EPOCH`: Linux 6.16.
 pub(crate) const INC_EPOCH_MINOR: u32 = 44;
 
 /// The smallest buffer a read of the device may use, whatever was negotiated.
@@ -359,7 +359,7 @@ layouts! {
     }
 
     /// The first 8 bytes of `struct fuse_setxattr_in`, which is all a kernel
-    /// sends unless FUSE_SETXATTR_EXT was negotiated.
+    /// sends unless `FUSE_SETXATTR_EXT` was negotiated.
     pub(crate) struct SetxattrIn {
         size: U32,
         flags: U32,
@@ -424,7 +424,7 @@ layouts! {
         ino: U64,
         off: U64,
         namelen: U32,
-        dirent_type: U32,
+        file_type: U32,
     }
 
     /// `struct fuse_direntplus`, without the name that follows it.

@@ -345,7 +345,7 @@ fn dirent(ino: u64, offset: u64, kind: FileType, name: &[u8]) -> Option<abi::Dir
         ino: U64::new(ino),
         off: U64::new(offset),
         namelen: U32::new(u32::try_from(name.len()).ok()?),
-        dirent_type: U32::new(attributes::dirent_type(kind)),
+        file_type: U32::new(attributes::dirent_type(kind)),
     })
 }
 
@@ -465,7 +465,7 @@ mod tests {
             (first.ino.get(), first.off.get(), first.namelen.get()),
             (3, 1, 1)
         );
-        assert_eq!(first.dirent_type.get(), 4);
+        assert_eq!(first.file_type.get(), 4);
         assert_eq!(&rest[..8], b"a\0\0\0\0\0\0\0");
         let (second, name) = abi::Dirent::read_from_prefix(&rest[8..]).expect("a record");
         assert_eq!(second.ino.get(), 4);
@@ -485,7 +485,7 @@ mod tests {
         assert_eq!(record.entry_out.nodeid.get(), 5);
         assert_eq!(record.dirent.ino.get(), 9);
         assert_eq!(record.dirent.off.get(), 7);
-        assert_eq!(record.dirent.dirent_type.get(), 8);
+        assert_eq!(record.dirent.file_type.get(), 8);
         assert_eq!(&name[..4], b"file");
     }
 

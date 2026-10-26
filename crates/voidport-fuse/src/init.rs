@@ -1,4 +1,4 @@
-//! The kernel delays every request until FUSE_INIT is answered
+//! The kernel delays every request until `FUSE_INIT` is answered
 //! (`fuse_block_alloc` in `fs/fuse/dev.c`, Linux 7.3), so the exchange runs
 //! before any dispatch thread exists.
 
@@ -103,14 +103,14 @@ impl Init {
     }
 }
 
-/// What the FUSE_INIT exchange settled that every connection of the mount
+/// What the `FUSE_INIT` exchange settled that every connection of the mount
 /// needs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Negotiated {
     /// The most bytes of data one write request contains.
     pub max_write: u32,
     /// Whether the kernel takes [`Notifier::expire_names`](crate::Notifier::expire_names),
-    /// which no FUSE_INIT flag signals.
+    /// which no `FUSE_INIT` flag signals.
     pub expires_names: bool,
 }
 
@@ -215,7 +215,7 @@ fn answer(device: &Device, unique: u64, error: Errno) {
     }
 }
 
-/// The arguments of FUSE_INIT. Kernels before 7.36 send only the first four
+/// The arguments of `FUSE_INIT`. Kernels before 7.36 send only the first four
 /// fields, and every field they do not send is zero.
 fn init_in(arguments: &[u8]) -> Result<abi::InitIn, InitError> {
     if arguments.len() < offset_of!(abi::InitIn, flags2) {
@@ -351,7 +351,9 @@ mod tests {
             init_request(8, 0, KERNEL_OFFERS),
             init_request(7, 46, KERNEL_OFFERS),
         ]);
-        exchange(&device, LIMITS, |_| Ok(())).expect("the second exchange succeeds");
+        let ((), negotiated) =
+            exchange(&device, LIMITS, |_| Ok(())).expect("the second exchange succeeds");
+        assert!(negotiated.expires_names, "settled by the second request");
         let (_, version) = reply_of(&kernel);
         assert_eq!(version.len(), abi::COMPAT_INIT_OUT_SIZE);
         assert_eq!(&version[..4], 7_u32.to_ne_bytes());
@@ -385,14 +387,15 @@ mod tests {
         header.len = U32::new(u32::try_from(length).expect("small"));
 
         let (device, _kernel) = kernel(&[short]);
-        exchange(&device, LIMITS, |init| {
+        let (missing, _) = exchange(&device, LIMITS, |init| {
             let missing = init
                 .require(InitFlags::HAS_RESEND)
                 .expect_err("the second word is not offered");
-            assert_eq!(missing.0, InitFlags::HAS_RESEND);
-            init.require(InitFlags::DO_READDIRPLUS)
+            init.require(InitFlags::DO_READDIRPLUS)?;
+            Ok(missing)
         })
         .expect("the exchange succeeds");
+        assert_eq!(missing.0, InitFlags::HAS_RESEND);
     }
 
     #[test]
