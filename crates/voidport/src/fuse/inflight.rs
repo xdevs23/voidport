@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -15,10 +16,14 @@ use crate::signal::Wait;
 pub struct InFlight {
     owed: Mutex<HashMap<u64, OwedCallback>>,
     settled: Condvar,
+    /// Tells the callbacks owed for one `unique` apart, so the ticket of a
+    /// replaced callback leaves the callback that replaced it.
+    generations: AtomicU64,
 }
 
 #[derive(Debug)]
 struct OwedCallback {
+    generation: u64,
     raise: Raise,
     /// The thread that sent the request, `None` for one outside the pid
     /// namespace of the connection.
@@ -62,7 +67,9 @@ impl InFlight {
         wait: Wait,
     ) -> (Ticket, Interrupt) {
         let (raise, interrupt) = Interrupt::new();
+        let generation = self.generations.fetch_add(1, Ordering::Relaxed);
         let owed = OwedCallback {
+            generation,
             raise,
             caller_thread,
             wait,
@@ -76,6 +83,7 @@ impl InFlight {
         let ticket = Ticket {
             owed: Arc::clone(self),
             unique,
+            generation,
         };
         (ticket, interrupt)
     }
@@ -135,12 +143,18 @@ fn wait_left(owed: usize, deadline: Instant, now: Instant) -> Option<Duration> {
 pub(super) struct Ticket {
     owed: Arc<InFlight>,
     unique: u64,
+    generation: u64,
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
         let mut owed = self.owed.lock();
-        drop(owed.remove(&self.unique));
+        if owed
+            .get(&self.unique)
+            .is_some_and(|callback| callback.generation == self.generation)
+        {
+            drop(owed.remove(&self.unique));
+        }
         if owed.is_empty() {
             self.owed.settled.notify_all();
         }
@@ -210,6 +224,17 @@ mod tests {
         drop(first);
         assert!(!inflight.is_settled());
         drop(second);
+        assert!(inflight.is_settled());
+    }
+
+    #[test]
+    fn the_ticket_of_a_replaced_callback_leaves_the_callback_that_replaced_it() {
+        let inflight = Arc::<InFlight>::default();
+        let (older, _) = inflight.owe(1, None, Wait::Killable);
+        let (newer, _) = inflight.owe(1, None, Wait::Killable);
+        drop(older);
+        assert!(!inflight.is_settled(), "the newer request is still owed");
+        drop(newer);
         assert!(inflight.is_settled());
     }
 
