@@ -203,10 +203,15 @@ impl fmt::Debug for Entries {
 }
 
 impl Entries {
-    pub(crate) fn piece_len() -> usize {
+    /// Each entry is read into the one piece buffer of this length.
+    fn piece_bound() -> u32 {
         Stream::DirEntries
             .piece_bound(&LIMITS)
-            .map_or(0, |bound| bound as usize)
+            .expect("only the data stream has no piece bound")
+    }
+
+    pub(crate) fn piece_len() -> usize {
+        Self::piece_bound() as usize
     }
 
     pub(crate) fn new(piece: Buffer) -> Self {
@@ -268,7 +273,7 @@ impl Destination for Entries {
     }
 
     fn room(&self) -> u32 {
-        u32::try_from(self.piece.len()).unwrap_or(u32::MAX)
+        Self::piece_bound()
     }
 
     fn owed(lent: Lent<Self>) -> Owed {

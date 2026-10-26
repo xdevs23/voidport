@@ -1140,7 +1140,9 @@ async fn serial_write(
                 let reply = client.write(origin, from_here, rest, strip).await;
                 next = write::next(length, from, reply);
             }
-            Next::Return(written) => return Ok(u32::try_from(written).unwrap_or(u32::MAX)),
+            Next::Return(written) => {
+                return u32::try_from(written).map_err(|_| rustix::io::Errno::IO);
+            }
             Next::Fail(error) => return Err(error),
             Next::Overrun => return Err(rustix::io::Errno::IO),
         }

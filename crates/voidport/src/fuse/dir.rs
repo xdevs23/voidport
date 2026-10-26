@@ -74,6 +74,10 @@ impl<S: DirectorySink> EntrySink for Offer<S> {
 
 /// The sink comes back with the outcome. An errno means the kernel must be
 /// answered that errno, and the entries the sink took were given back.
+///
+/// # Panics
+///
+/// Panics where the page size of the machine does not fit a `u32`.
 pub async fn read_directory<S: DirectorySink>(
     client: &Client,
     origin: Origin<'_>,
@@ -92,7 +96,7 @@ pub async fn read_directory<S: DirectorySink>(
     // what the sink took over the earlier requests is owed back too, each batch
     // to the session that answered it.
     let mut taken: Vec<Taken> = Vec::new();
-    let page = u32::try_from(rustix::param::page_size()).unwrap_or(u32::MAX);
+    let page = u32::try_from(rustix::param::page_size()).expect("a page size fits a u32");
     let outcome = loop {
         let listing = client
             .readdirplus(origin, read.node_id, read.handle, offer.cookie, page, offer)

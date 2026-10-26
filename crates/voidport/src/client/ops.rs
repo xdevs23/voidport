@@ -818,7 +818,7 @@ impl Client {
             handle,
             offset,
         };
-        let len = u64::try_from(data.remaining()).unwrap_or(u64::MAX);
+        let len = data.remaining() as u64;
         match self.streams.read(at, len) {
             Read::Plain { ended } => {
                 drop(ended);
@@ -925,7 +925,7 @@ impl Client {
             changes: Changes::Bytes {
                 node_id: at.node_id,
                 offset: at.offset,
-                len: u64::try_from(data.len()).unwrap_or(u64::MAX),
+                len: data.len() as u64,
             },
         };
         let (Nothing, answered) = self
