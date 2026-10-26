@@ -14,6 +14,7 @@
 //! of each other. A fixed-width digest of the name satisfies both.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
@@ -202,7 +203,15 @@ impl SidecarDocument {
             if bits.is_empty() {
                 continue;
             }
-            drop(table.insert(identity, Record { bits, locator }));
+            match table.entry(identity) {
+                Entry::Vacant(vacant) => {
+                    let _kept = vacant.insert(Record { bits, locator });
+                }
+                Entry::Occupied(_) => tracing::error!(
+                    locator = %locator.path().display(),
+                    "two rows of the record sidecar name one file, and the first is kept"
+                ),
+            }
         }
         Records::of(table)
     }

@@ -8,6 +8,7 @@
 //! reports the innermost enclosing share as the entry `/`, see [`root_entry`].
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use crate::host::FileKind;
 use crate::namespace::Namespace;
@@ -63,21 +64,29 @@ pub fn share_set(namespace: &Namespace, subpath: &NamespacePath) -> ShareSet {
             // excludes.
             continue;
         }
-        let replaced = entries.insert(
-            relative(path, subpath.depth()),
-            ShareEntry {
-                mode,
-                kind: kind_of(namespace, rule.backing.as_ref()),
-            },
-        );
-        debug_assert!(replaced.is_none(), "a literal rule names its path once");
+        let entry = ShareEntry {
+            mode,
+            kind: kind_of(namespace, rule.backing.as_ref()),
+        };
+        add_once(&mut entries, relative(path, subpath.depth()), entry);
     }
 
     if let Some(entry) = root_entry(namespace, subpath) {
-        let replaced = entries.insert("/".to_owned(), entry);
-        debug_assert!(replaced.is_none(), "only the mount root is the `/` entry");
+        add_once(&mut entries, "/".to_owned(), entry);
     }
     entries
+}
+
+/// Each literal rule names its own path, and only the mount root is `/`.
+fn add_once(entries: &mut ShareSet, path: String, entry: ShareEntry) {
+    match entries.entry(path) {
+        Entry::Vacant(vacant) => {
+            let _added = vacant.insert(entry);
+        }
+        Entry::Occupied(taken) => {
+            tracing::error!(path = taken.key(), "two share entries name one path");
+        }
+    }
 }
 
 /// Resolves the mount root as the data plane does, not through the innermost

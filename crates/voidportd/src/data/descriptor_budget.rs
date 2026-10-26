@@ -18,6 +18,7 @@
 //! evicted node perform one reopen.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -305,7 +306,14 @@ impl LeaseSlot {
             drop(ledger.idle.remove(&filed));
         }
         let filed = (covers, ledger.next());
-        drop(ledger.idle.insert(filed, Weak::clone(&self.holder)));
+        match ledger.idle.entry(filed) {
+            Entry::Vacant(vacant) => {
+                let _filed = vacant.insert(Weak::clone(&self.holder));
+            }
+            Entry::Occupied(_) => {
+                tracing::error!(tick = filed.1, "an idle lease tick was filed twice");
+            }
+        }
         *idle = Some(filed);
         self.budget.room.notify_waiters();
     }
@@ -439,8 +447,13 @@ impl DescriptorBudget {
                 let mut slot = pin.state();
                 slot.tick = tick;
             }
-            drop(ledger.order.insert(tick, Arc::downgrade(pin)));
-            ledger.resident += 1;
+            match ledger.order.entry(tick) {
+                Entry::Vacant(vacant) => {
+                    let _filed = vacant.insert(Arc::downgrade(pin));
+                    ledger.resident += 1;
+                }
+                Entry::Occupied(_) => tracing::error!(tick, "a pin tick was filed twice"),
+            }
             ledger.trim(self.budget)
         };
         // Outside the ledger lock: closing a descriptor is a host syscall, and
@@ -502,7 +515,12 @@ impl DescriptorBudget {
             return;
         }
         slot.tick = ledger.next();
-        drop(ledger.order.insert(slot.tick, Arc::downgrade(pin)));
+        match ledger.order.entry(slot.tick) {
+            Entry::Vacant(vacant) => {
+                let _filed = vacant.insert(Arc::downgrade(pin));
+            }
+            Entry::Occupied(_) => tracing::error!(tick = slot.tick, "a pin tick was filed twice"),
+        }
     }
 
     fn retire(&self, tick: u64) {

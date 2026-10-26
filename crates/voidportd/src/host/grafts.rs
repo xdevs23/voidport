@@ -34,18 +34,21 @@ impl Grafts {
     ///
     /// Returns [`GraftError`] naming the first target that cannot be opened.
     pub fn pin(table: &RuleTable) -> Result<Self, GraftError> {
-        let mut pinned = BTreeMap::new();
-        for target in table.graft_targets() {
-            let fd =
-                openat(CWD, target.as_str(), GRAFT_FLAGS, Mode::empty()).map_err(|source| {
-                    GraftError {
-                        target: target.clone(),
-                        source,
-                    }
-                })?;
-            let kind = HostAttr::of(fd.as_fd()).ok().map(|attr| attr.kind());
-            drop(pinned.insert(target.clone(), PinnedGraft { fd, kind }));
-        }
+        let pinned = table
+            .graft_targets()
+            .into_iter()
+            .map(|target| {
+                let fd =
+                    openat(CWD, target.as_str(), GRAFT_FLAGS, Mode::empty()).map_err(|source| {
+                        GraftError {
+                            target: target.clone(),
+                            source,
+                        }
+                    })?;
+                let kind = HostAttr::of(fd.as_fd()).ok().map(|attr| attr.kind());
+                Ok((target.clone(), PinnedGraft { fd, kind }))
+            })
+            .collect::<Result<_, GraftError>>()?;
         Ok(Self { pinned })
     }
 

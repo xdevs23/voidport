@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::io::Errno;
@@ -34,8 +35,12 @@ impl Sessions {
     #[must_use]
     pub fn register(self: &Arc<Self>, session: Arc<Session>) -> Registered {
         let id = session.id();
-        let replaced = self.locked().live.insert(id, session);
-        debug_assert!(replaced.is_none(), "a session id is registered once");
+        match self.locked().live.entry(id) {
+            Entry::Vacant(vacant) => {
+                let _registered = vacant.insert(session);
+            }
+            Entry::Occupied(_) => tracing::error!(id, "a session id was registered twice"),
+        }
         Registered {
             sessions: Arc::clone(self),
             id,

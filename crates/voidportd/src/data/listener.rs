@@ -1,10 +1,12 @@
 //! Startup is all-or-nothing: every listener is bound before any of them is
 //! served, so a server that comes up is reachable on every configured endpoint.
 
+use std::convert::Infallible;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::mpsc::RecvError;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tokio::runtime::Handle;
@@ -342,8 +344,9 @@ enum State {
 struct Serving {
     stop: watch::Sender<bool>,
     /// Disconnected once the accept task has dropped its socket, so
-    /// `listener-remove` means closed by the time it returns.
-    closed: std::sync::mpsc::Receiver<()>,
+    /// `listener-remove` means closed by the time it returns. Nothing can be
+    /// sent on it.
+    closed: std::sync::mpsc::Receiver<Infallible>,
     task: JoinHandle<()>,
 }
 
@@ -353,10 +356,7 @@ impl Serving {
     /// pool ([`crate::control::listener`]).
     fn close_blocking(self) {
         self.stop.send_modify(|stopped| *stopped = true);
-        // Nothing is ever sent, and the channel disconnects when the accept
-        // task drops its end.
-        let received = self.closed.recv();
-        debug_assert!(received.is_err(), "nothing is sent on the closing channel");
+        let Err(RecvError) = self.closed.recv();
         drop(self.task);
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -108,11 +109,12 @@ impl Channels {
     async fn open(self: &Arc<Self>, channel: ChannelNumber, framed: Arc<Framed>) {
         let hello = self.hellos.fetch_add(1, Ordering::Relaxed);
         {
-            let mut slots = self.slots();
-            if slots.contains_key(&channel) {
-                return;
+            match self.slots().entry(channel) {
+                Entry::Occupied(_) => return,
+                Entry::Vacant(vacant) => {
+                    let _opening = vacant.insert(Slot::Opening(hello));
+                }
             }
-            drop(slots.insert(channel, Slot::Opening(hello)));
         }
         let mut reader = Reader::new(&framed.chain);
         let judged = handshake(&mut reader, &self.plane, &self.peer).await;

@@ -165,7 +165,14 @@ fn bind_owner_only(path: &Path) -> Result<UnixListener, BindError> {
     let previous = rustix::process::umask(bind_umask);
     let bound = UnixListener::bind(path);
     let replaced = rustix::process::umask(previous);
-    debug_assert_eq!(replaced, bind_umask, "another thread changed the umask");
+    // The mode of the socket is checked after the bind, so only the umask the
+    // other thread set is lost.
+    if replaced != bind_umask {
+        tracing::error!(
+            ?replaced,
+            "another thread changed the umask while a socket was bound"
+        );
+    }
     bound.map_err(|source| BindError::Io {
         path: path.to_path_buf(),
         source,

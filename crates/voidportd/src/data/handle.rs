@@ -8,6 +8,7 @@
 //! cookie indexes into one stable vector, and cookie 0 rewinds.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry as Slot;
 use std::sync::Arc;
 
 use rustix::fs::OFlags;
@@ -213,8 +214,12 @@ impl HandleTable {
     /// host limits how many the process may have.
     pub fn insert(&mut self, node_id: u64, handle: Handle) -> u64 {
         let id = self.ids.take();
-        let replaced = self.handles.insert(id, Entry { node_id, handle });
-        debug_assert!(replaced.is_none(), "a handle id is handed out once");
+        match self.handles.entry(id) {
+            Slot::Vacant(vacant) => {
+                let _inserted = vacant.insert(Entry { node_id, handle });
+            }
+            Slot::Occupied(_) => tracing::error!(id, "a handle id was handed out twice"),
+        }
         id
     }
 

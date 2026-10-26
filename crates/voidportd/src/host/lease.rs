@@ -319,8 +319,9 @@ impl Breaks {
             })
         };
         let plain = plain.inspect_err(|_| {
-            let registered = signal_hook_registry::unregister(broken);
-            debug_assert!(registered, "the break action was registered just before");
+            if !signal_hook_registry::unregister(broken) {
+                tracing::error!("the lease break action was gone before its registration failed");
+            }
         })?;
         Ok(Self {
             descriptors,
@@ -347,8 +348,9 @@ impl Breaks {
 impl Drop for Breaks {
     fn drop(&mut self) {
         for action in self.actions {
-            let registered = signal_hook_registry::unregister(action);
-            debug_assert!(registered, "only this drop unregisters the actions");
+            if !signal_hook_registry::unregister(action) {
+                tracing::error!("a lease signal action was gone before its owner dropped");
+            }
         }
     }
 }
@@ -356,7 +358,7 @@ impl Drop for Breaks {
 /// A raw `write(2)` sets no errno and locks nothing, and a counter that is full
 /// already counts.
 fn count(unknown: &OwnedFd) {
-    let _counted = rustix::io::write(unknown, &1u64.to_ne_bytes());
+    let _counter_may_be_full = rustix::io::write(unknown, &1u64.to_ne_bytes());
 }
 
 /// The descriptor reported by a lease break signal: `si_fd` of a

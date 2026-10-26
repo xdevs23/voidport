@@ -6,6 +6,7 @@
 //! open more descriptors than the budget allows.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -619,11 +620,14 @@ impl LeaseFile {
     ) -> Self {
         let fd = description.fd().as_raw_fd();
         let holder: Weak<H> = Arc::downgrade(holder);
-        let replaced = leases.locked().insert(fd, holder);
-        debug_assert!(
-            replaced.is_none(),
-            "an open descriptor number is registered once"
-        );
+        match leases.locked().entry(fd) {
+            Entry::Vacant(vacant) => {
+                let _registered = vacant.insert(holder);
+            }
+            Entry::Occupied(_) => {
+                tracing::error!(fd, "an open descriptor number was registered twice");
+            }
+        }
         Self {
             _registered: Registered {
                 leases: Arc::clone(leases),

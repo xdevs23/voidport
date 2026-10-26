@@ -3,6 +3,7 @@
 //! it from an id never given out.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::io::Errno;
@@ -169,8 +170,12 @@ impl Connections {
         // queue cannot be made fallibly.
         let link = Arc::new(Link::new(id));
         self.last_id = id;
-        let replaced = self.links.insert(id, Arc::clone(&link));
-        debug_assert!(replaced.is_none(), "a link id is handed out once");
+        match self.links.entry(id) {
+            Entry::Vacant(vacant) => {
+                let _linked = vacant.insert(Arc::clone(&link));
+            }
+            Entry::Occupied(_) => tracing::error!(id, "a link id was handed out twice"),
+        }
         self.open += 1;
         Ok(Ok(link))
     }

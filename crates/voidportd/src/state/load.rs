@@ -76,7 +76,11 @@ pub fn validate(
                 namespace: spec.name.clone(),
                 source,
             })?;
-        debug_assert!(replaced.is_none(), "the names were checked for duplicates");
+        if replaced.is_some() {
+            return Err(LoadError::DuplicateNamespace {
+                name: spec.name.clone(),
+            });
+        }
     }
     Ok(registry)
 }

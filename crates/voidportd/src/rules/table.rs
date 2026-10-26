@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -444,7 +445,14 @@ impl RuleTable {
                     }
                 })?),
             };
-            drop(literals.insert(path, LiteralRule { mode, backing }));
+            match literals.entry(path) {
+                Entry::Vacant(vacant) => {
+                    let _resolved = vacant.insert(LiteralRule { mode, backing });
+                }
+                Entry::Occupied(taken) => {
+                    tracing::error!(path = ?taken.key(), "a literal rule was resolved twice");
+                }
+            }
         }
         Ok(literals)
     }
@@ -472,12 +480,12 @@ impl RuleTable {
                 path.prefix(path.depth() - 1),
                 path.components()[path.depth() - 1].clone(),
             );
-            drop(
-                literal_children
-                    .entry(directory)
-                    .or_default()
-                    .insert(name, path.clone()),
-            );
+            match literal_children.entry(directory).or_default().entry(name) {
+                Entry::Vacant(vacant) => {
+                    let _indexed = vacant.insert(path.clone());
+                }
+                Entry::Occupied(_) => tracing::error!(?path, "a literal rule was indexed twice"),
+            }
             if !rule.mode.admits() {
                 // Nothing is reachable beneath a hidden rule.
                 continue;

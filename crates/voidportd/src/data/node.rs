@@ -17,6 +17,7 @@
 //! node is dropped at zero.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry as Slot;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
@@ -387,7 +388,9 @@ impl NodeTable {
     fn retire(&mut self, id: u64) {
         if let Some(entry) = self.nodes.remove(&id) {
             let indexed = self.index.remove(&entry.key);
-            debug_assert_eq!(indexed, Some(id), "the index names the node it keys");
+            if indexed != Some(id) {
+                tracing::error!(id, ?indexed, "the index did not name the node it keys");
+            }
             reclaim::released(1);
             self.shrink_if_drained();
         }
@@ -406,7 +409,9 @@ impl NodeTable {
         if entry.lookups == 0 {
             let entry = self.nodes.remove(&id).expect("just looked it up");
             let indexed = self.index.remove(&entry.key);
-            debug_assert_eq!(indexed, Some(id), "the index names the node it keys");
+            if indexed != Some(id) {
+                tracing::error!(id, ?indexed, "the index did not name the node it keys");
+            }
             reclaim::released(1);
             self.shrink_if_drained();
         }
@@ -524,20 +529,19 @@ impl NodeTable {
     }
 
     fn insert(&mut self, id: u64, key: NodeKey, node: Node) {
-        let indexed = self.index.insert(key.clone(), id);
-        let replaced = self.nodes.insert(
-            id,
-            Entry {
+        if let (Slot::Vacant(index), Slot::Vacant(nodes)) =
+            (self.index.entry(key.clone()), self.nodes.entry(id))
+        {
+            let _indexed = index.insert(id);
+            let _inserted = nodes.insert(Entry {
                 node,
                 key,
                 lookups: 1,
-            },
-        );
-        debug_assert!(
-            indexed.is_none() && replaced.is_none(),
-            "a key and an id name one node"
-        );
-        reclaim::admitted(1);
+            });
+            reclaim::admitted(1);
+        } else {
+            tracing::error!(id, "a node key or id was already in the table");
+        }
     }
 }
 

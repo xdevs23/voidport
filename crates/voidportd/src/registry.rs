@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use voidport_control::{NamespaceName, NamespaceSummary, OwnershipMode};
@@ -32,11 +33,8 @@ impl Registry {
         home: &RecordHome,
     ) -> Result<Option<Arc<Namespace>>, RecordError> {
         let name = namespace.name().clone();
-        if !self.records.contains_key(&name) {
-            drop(
-                self.records
-                    .insert(name.clone(), RecordStore::open(&name, home)?),
-            );
+        if let Entry::Vacant(vacant) = self.records.entry(name.clone()) {
+            let _opened = vacant.insert(RecordStore::open(&name, home)?);
         }
         Ok(self.namespaces.insert(name, Arc::new(namespace)))
     }

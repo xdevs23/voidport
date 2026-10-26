@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
@@ -134,8 +135,14 @@ impl Recalls {
             recall: state.last,
             covers,
         };
-        let replaced = state.open.insert(notice.recall, Open { notice, holder });
-        debug_assert!(replaced.is_none(), "a recall id is sent once");
+        match state.open.entry(notice.recall) {
+            Entry::Vacant(vacant) => {
+                let _open = vacant.insert(Open { notice, holder });
+            }
+            Entry::Occupied(_) => {
+                tracing::error!(recall = notice.recall, "a recall id was sent twice");
+            }
+        }
         if let Some(queue) = &state.route {
             queue.recall(&notice);
         }
