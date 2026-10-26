@@ -1,4 +1,5 @@
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +18,10 @@ pub fn scratch_root() -> &'static Path {
 /// Sets the mode of every directory it creates. The umask is process-global, and
 /// a `bind` on another thread tightens it to `0o177`, which would leave a
 /// directory without an execute bit.
+///
+/// # Panics
+///
+/// Panics where a directory cannot be created or cannot be given its mode.
 pub fn create_directory(path: &Path) {
     // One component at a time, because every directory created needs the mode,
     // also the ones above the last. Existing components are left as they are.
@@ -37,6 +42,16 @@ pub fn create_directory(path: &Path) {
     }
 }
 
+/// Prints what stops the removal of a directory tree, unless the tree is already
+/// gone. It runs in drops, where a panic during unwinding aborts the process.
+pub fn remove_directory(path: &Path) {
+    if let Err(error) = fs::remove_dir_all(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        eprintln!("{} could not be removed: {error}", path.display());
+    }
+}
+
 #[derive(Debug)]
 pub struct Scratch {
     path: PathBuf,
@@ -53,24 +68,32 @@ impl Scratch {
         Self { path }
     }
 
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    #[must_use]
     pub fn join(&self, name: &str) -> PathBuf {
         self.path.join(name)
     }
 
+    #[must_use]
     pub fn as_target(&self) -> String {
         self.path.display().to_string()
     }
 
+    #[must_use]
     pub fn directory(&self, name: &str) -> String {
         let path = self.join(name);
         create_directory(&path);
         path.display().to_string()
     }
 
+    /// # Panics
+    ///
+    /// Panics where a directory cannot be created or the file cannot be written.
+    #[must_use]
     pub fn file(&self, name: &str, contents: &[u8]) -> PathBuf {
         let path = self.join(name);
         if let Some(parent) = path.parent() {
@@ -83,7 +106,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        remove_directory(&self.path);
     }
 }
 
@@ -102,18 +125,23 @@ mod tests {
             "{} does not fit sun_path",
             path.display()
         );
-        UnixListener::bind(&path).expect("a scratch directory holds bindable socket paths");
+        drop(UnixListener::bind(&path).expect("a scratch directory holds bindable socket paths"));
     }
 
     #[test]
     fn a_scratch_directory_survives_a_concurrent_binds_umask() {
         let mode_of = |path: &Path| fs::metadata(path).expect("stat").permissions().mode() & 0o777;
 
-        let tightened = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o177));
+        let tight = rustix::fs::Mode::from_bits_truncate(0o177);
+        let tightened = rustix::process::umask(tight);
         let scratch = Scratch::new("umask-window");
         // Two levels: the intermediate directory needs the mode too.
         create_directory(&scratch.join("tree").join("sub"));
-        rustix::process::umask(tightened);
+        assert_eq!(
+            rustix::process::umask(tightened),
+            tight,
+            "something else changed the umask during the window"
+        );
 
         for directory in [
             scratch.path().to_path_buf(),

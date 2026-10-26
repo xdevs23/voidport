@@ -9,6 +9,10 @@ pub fn claims_support() -> bool {
     Path::new(LOOPBACK_MODULE).exists()
 }
 
+/// # Errors
+///
+/// Returns the error of the first step that fails, or an error where the echo
+/// differs from the bytes sent.
 pub fn probe() -> io::Result<()> {
     let (mut dialed, mut accepted) = loopback_pair()?;
     dialed.write_all(b"ping")?;
@@ -82,6 +86,6 @@ mod tests {
     #[test]
     #[should_panic(expected = "claims vsock support")]
     fn a_machine_that_claims_support_cannot_skip() {
-        decide(true, Err(io::Error::other("no transport")));
+        assert!(!decide(true, Err(io::Error::other("no transport"))));
     }
 }
