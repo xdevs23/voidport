@@ -32,8 +32,10 @@ path = "/run/voidport/vhost-user.sock"
 # bytes, without `/`, NUL or control characters, unique in this file.
 name = "project"
 
-# "passthrough": host permission bits as they are, without the write bits on a
-# read-only rule.
+# "passthrough": host permission bits as they are, also through a read-only
+# rule, where every write fails with EROFS. The guest kernel checks write
+# access (`access(W_OK)`, `test -w`) against these bits. For a caller these
+# bits admit, the check reports a read-only rule as writable.
 permission = "passthrough"
 
 # "cached" (default): backing I/O uses the host page cache.

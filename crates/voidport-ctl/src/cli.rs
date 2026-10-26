@@ -401,7 +401,7 @@ impl From<UnmappedArg> for UnmappedPolicy {
 pub enum ShareModeArg {
     /// Read-write.
     Rw,
-    /// Read-only.
+    /// Read-only. Entries show their host bits, and writes fail with EROFS.
     Ro,
     /// Hidden.
     Hidden,

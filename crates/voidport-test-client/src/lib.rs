@@ -621,6 +621,55 @@ pub fn presented_mode(path: &Path) -> String {
     mode_string(metadata.permissions().mode())
 }
 
+/// Whether a write through `path` fails with `EROFS`, whatever bits it shows.
+///
+/// The probe leaves nothing behind. For a file it opens the file for writing.
+/// For a directory it creates a fresh name in the directory and removes it
+/// again.
+#[must_use]
+pub fn refuses_writes(path: &Path) -> bool {
+    let metadata = fs::metadata(path)
+        .unwrap_or_else(|error| panic!("{} should exist: {error}", path.display()));
+    let probe = if metadata.is_dir() {
+        let fresh = path.join("write-probe");
+        fs::create_dir(&fresh).and_then(|()| fs::remove_dir(&fresh))
+    } else {
+        fs::OpenOptions::new().write(true).open(path).map(drop)
+    };
+    match probe {
+        Ok(()) => false,
+        Err(error) if errno(&error) == rustix::io::Errno::ROFS.raw_os_error() => true,
+        Err(error) => panic!("{} failed the write probe with {error}", path.display()),
+    }
+}
+
+/// Per-thread credentials: only this thread drops privilege. Dropping the
+/// effective uid also empties the effective capability set, and `CAP_FSETID` is
+/// what the strip predicate of the kernel asks about.
+pub fn as_unprivileged<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::spawn(move || {
+        rustix::thread::set_thread_res_uid(
+            None,
+            Some(rustix::process::Uid::from_raw(NOBODY_ID)),
+            None,
+        )
+        .expect("a thread may drop privilege");
+        work()
+    })
+    .join()
+    .expect("the unprivileged thread finishes")
+}
+
+/// A caller other than the one that mounted reaches such a mount, so what
+/// refuses it is the permission check and never the owner check of FUSE.
+#[must_use]
+pub fn allow_other_options() -> MountOptions {
+    MountOptions {
+        allow_other: true,
+        ..MountOptions::default()
+    }
+}
+
 /// The poll interval is short enough that a suite measuring a stall window
 /// measures the window itself.
 pub fn eventually(patience: Duration, mut condition: impl FnMut() -> bool) -> bool {

@@ -4,6 +4,7 @@ pub mod fixture;
 pub mod wire;
 
 use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -74,6 +75,16 @@ impl Drop for TempDir {
 #[must_use]
 pub fn environment(state_dir: &Path) -> Environment {
     Environment::new(4242, 4243, state_dir)
+}
+
+#[must_use]
+pub fn permission_bits(mode: u32) -> u32 {
+    mode & 0o7777
+}
+
+#[must_use]
+pub fn host_permissions(path: &Path) -> u32 {
+    permission_bits(fs::metadata(path).expect("the host entry exists").mode())
 }
 
 pub trait Dial {

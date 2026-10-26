@@ -6,10 +6,10 @@
 //!
 //! A write to `system.posix_acl_*` is refused whatever the rules say, because a
 //! valid ACL blob written by the user that owns a file rewrites its mode bits
-//! behind the presented-bits and share-mode machinery. The removal of an ACL
-//! name that the host does not have, or whose read the rules hide, returns
-//! `ENODATA` in the operations layer (`data::ops::xattr`), because removing
-//! what is not there is not a write.
+//! outside `setattr`, the one path where the server handles a mode change.
+//! Removing an ACL name that the host does not have, or whose read the rules
+//! hide, returns `ENODATA` in the operations layer (`data::ops::xattr`),
+//! because removing what is not there is not a write.
 
 use std::collections::HashSet;
 use std::fmt;

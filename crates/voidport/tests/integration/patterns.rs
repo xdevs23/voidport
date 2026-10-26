@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 
 use rustix::io::Errno;
-use support::{Fixture, errno, presented_mode};
+use support::{Fixture, errno, refuses_writes};
 use voidport_control::{NamespaceName, NamespaceSpec, Reply, Request, Response, Rule, ShareMode};
 use voidport_test_support::create_directory;
 
@@ -57,7 +57,7 @@ fn start(label: &str) -> Fixture {
         "dots/.b-a",
         "dots/.c-a",
     ] {
-        make(&fixture.host(relative));
+        create_directory(&fixture.host(relative));
     }
     fs::write(fixture.host("family/project-b/note.txt"), b"family member")
         .expect("the host is writable");
@@ -73,11 +73,6 @@ fn start(label: &str) -> Fixture {
         "the namespace must build"
     );
     fixture
-}
-
-fn make(path: &Path) {
-    create_directory(path);
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("a settable mode");
 }
 
 fn names(path: &Path) -> Vec<String> {
@@ -142,9 +137,9 @@ fn a_member_created_on_the_host_appears_without_any_control_plane_operation() {
     let guest = fixture.mount("family", "family", "/family");
     assert!(!guest.path("project-late").exists());
 
-    make(&fixture.host("family/project-late"));
+    create_directory(&fixture.host("family/project-late"));
     // A name the match does not cover must stay invisible.
-    make(&fixture.host("family/late"));
+    create_directory(&fixture.host("family/late"));
 
     assert!(
         guest.path("project-late").is_dir(),
@@ -161,14 +156,12 @@ fn the_specificity_chain_holds_through_a_real_mount() {
     let fixture = start("pattern-specificity");
     let guest = fixture.mount("family", "family", "");
 
-    assert_eq!(
-        presented_mode(&guest.path("family/project-pinned")),
-        "r-x------",
+    assert!(
+        refuses_writes(&guest.path("family/project-pinned")),
         "a literal rule beats the pattern covering the same name"
     );
-    assert_eq!(
-        presented_mode(&guest.path("family/project-a")),
-        "rwx------",
+    assert!(
+        !refuses_writes(&guest.path("family/project-a")),
         "the pattern beats the bare `*`"
     );
     assert!(
@@ -178,14 +171,12 @@ fn the_specificity_chain_holds_through_a_real_mount() {
 
     // The fourth tier is observable only where no bare `*` shadows it, which
     // takes a second directory.
-    assert_eq!(
-        presented_mode(&guest.path("plain/keep-one")),
-        "r-x------",
+    assert!(
+        refuses_writes(&guest.path("plain/keep-one")),
         "the pattern beats the enclosing default"
     );
-    assert_eq!(
-        presented_mode(&guest.path("plain/misc")),
-        "rwx------",
+    assert!(
+        !refuses_writes(&guest.path("plain/misc")),
         "and the enclosing default decides the rest"
     );
 }
@@ -196,14 +187,12 @@ fn a_host_entry_named_with_a_star_is_still_a_literal_name() {
     let fixture = start("pattern-literal-star");
     let guest = fixture.mount("family", "family", "/plain");
 
-    assert_eq!(
-        presented_mode(&guest.path("b*")),
-        "r-x------",
+    assert!(
+        refuses_writes(&guest.path("b*")),
         "the rule `/plain/b*` governs the entry really called `b*`"
     );
-    assert_eq!(
-        presented_mode(&guest.path("bx")),
-        "rwx------",
+    assert!(
+        !refuses_writes(&guest.path("bx")),
         "and it governs nothing else: a path component is never a glob"
     );
     assert!(names(guest.root()).contains(&"b*".to_owned()));
@@ -215,11 +204,10 @@ fn a_match_reaches_a_dotfile_only_when_it_begins_with_a_dot() {
     let fixture = start("pattern-dots");
     let guest = fixture.mount("family", "family", "/dots");
 
-    assert_eq!(presented_mode(&guest.path("x-a")), "r-x------");
+    assert!(refuses_writes(&guest.path("x-a")));
     // `*-a` cannot reach `.c-a`, which inherits the read-write mode of the graft.
-    assert_eq!(
-        presented_mode(&guest.path(".c-a")),
-        "rwx------",
+    assert!(
+        !refuses_writes(&guest.path(".c-a")),
         "a match starting with `*` never covers a name starting with `.`"
     );
     let hidden = fs::metadata(guest.path(".b-a")).expect_err("hidden by `.b-*`");

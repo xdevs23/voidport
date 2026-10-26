@@ -10,10 +10,7 @@ use voidport_proto::attr::{Attr, Timespec, file_type};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::records::Privileged;
-use crate::rules::{
-    EffectiveMode, HostIds, OwnerPresentation, Ownership, SYNTHESIZED_DIR_PERMISSIONS,
-    presented_mode,
-};
+use crate::rules::{HostIds, OwnerPresentation, Ownership};
 
 /// Captured once at startup and never read from the clock again, so the
 /// structural skeleton of a namespace does not appear to change under a guest
@@ -48,6 +45,10 @@ impl SynthesizedTimes {
 const SYNTHESIZED_BLKSIZE: u32 = 4096;
 
 const SYNTHESIZED_NLINK: u32 = 2;
+
+/// Nothing can be created in a synthesized directory, which has no host
+/// backing, so it shows only the read and execute bits.
+const SYNTHESIZED_DIR_PERMISSIONS: u32 = 0o555;
 
 const S_IFDIR: u32 = 0o040_000;
 
@@ -270,17 +271,13 @@ impl HostAttr {
     /// device.
     ///
     /// The caller allocates `ino`, because allocation is server-global state and
-    /// this function is otherwise pure. `privileged` is the third transformation
-    /// of the presented mode, resolved once by the caller for the whole
-    /// operation, so the per-entry cost of a listing is a table lookup.
+    /// this function is otherwise pure. `privileged` is the one change made to
+    /// the host mode, resolved once by the caller for the whole operation, so
+    /// the per-entry cost of a listing is a table lookup. A read-only graft
+    /// shows the host mode too, because the server fails every write through
+    /// it with `EROFS` whatever bits it shows.
     #[must_use]
-    pub fn present(
-        &self,
-        ino: u64,
-        mode: EffectiveMode,
-        ownership: &Ownership,
-        privileged: Privileged,
-    ) -> Option<Attr> {
+    pub fn present(&self, ino: u64, ownership: &Ownership, privileged: Privileged) -> Option<Attr> {
         let OwnerPresentation::Visible(guest) = ownership.forward(self.owner()) else {
             return None;
         };
@@ -293,7 +290,7 @@ impl HostAttr {
             atime: timespec(self.stat.stx_atime.tv_sec, self.stat.stx_atime.tv_nsec),
             mtime: timespec(self.stat.stx_mtime.tv_sec, self.stat.stx_mtime.tv_nsec),
             ctime: timespec(self.stat.stx_ctime.tv_sec, self.stat.stx_ctime.tv_nsec),
-            mode: U32::new(privileged.apply(presented_mode(self.host_mode(), mode))),
+            mode: U32::new(privileged.apply(self.host_mode())),
             nlink: U32::new(self.link_count()),
             uid: U32::new(guest.uid),
             gid: U32::new(guest.gid),
@@ -327,7 +324,7 @@ pub fn synthesized_attr(ino: u64, ownership: &Ownership, times: SynthesizedTimes
         atime: times.timestamp(),
         mtime: times.timestamp(),
         ctime: times.timestamp(),
-        mode: U32::new(S_IFDIR | presented_mode(SYNTHESIZED_DIR_PERMISSIONS, EffectiveMode::Ro)),
+        mode: U32::new(S_IFDIR | SYNTHESIZED_DIR_PERMISSIONS),
         nlink: U32::new(SYNTHESIZED_NLINK),
         uid: U32::new(guest.uid),
         gid: U32::new(guest.gid),
@@ -382,7 +379,6 @@ mod tests {
         let attr = host
             .present(
                 77,
-                EffectiveMode::Rw,
                 &passthrough(),
                 Privileged::Recorded(PrivilegedBits::NONE),
             )
@@ -392,23 +388,6 @@ mod tests {
         assert_eq!(attr.nlink.get(), 1);
         assert_eq!(attr.mode.get(), host.host_mode());
         assert_eq!(attr.uid.get(), host.owner().uid);
-    }
-
-    #[test]
-    fn read_only_presentation_clears_the_write_bits() {
-        let scratch = Scratch::new("attr");
-        let pinned = pin(&scratch.file("file", b"x"));
-        let host = HostAttr::of(pinned.as_fd()).expect("stattable");
-        let attr = host
-            .present(
-                1,
-                EffectiveMode::Ro,
-                &passthrough(),
-                Privileged::Recorded(PrivilegedBits::NONE),
-            )
-            .expect("visible");
-        assert_eq!(attr.mode.get() & 0o222, 0);
-        assert_eq!(attr.mode.get(), host.host_mode() & !0o222);
     }
 
     #[test]
@@ -428,7 +407,7 @@ mod tests {
         let mut host = HostAttr::of(pinned.as_fd()).expect("stattable");
         host.stat.stx_rdev_major = 1 << 12;
         assert!(
-            host.present(1, EffectiveMode::Rw, &passthrough(), Privileged::Masked)
+            host.present(1, &passthrough(), Privileged::Masked)
                 .is_none()
         );
     }
@@ -449,10 +428,7 @@ mod tests {
             SquashIds::default(),
         )
         .expect("valid ownership");
-        assert!(
-            host.present(1, EffectiveMode::Rw, &ownership, Privileged::Masked)
-                .is_none()
-        );
+        assert!(host.present(1, &ownership, Privileged::Masked).is_none());
     }
 
     #[test]

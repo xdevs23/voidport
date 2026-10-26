@@ -29,6 +29,7 @@ pub(crate) struct Request {
     pub(crate) working_directory: Option<PathBuf>,
     pub(crate) clear_environment: bool,
     pub(crate) environment: Vec<(OsString, Option<OsString>)>,
+    pub(crate) user: Option<u32>,
     pub(crate) grouping: Grouping,
     /// The standard input, output and error, in this order.
     pub(crate) streams: [Source; 3],
@@ -177,6 +178,9 @@ fn start(request: &Request, asker: Pid) -> Result<Child, SpawnError> {
     }
     if let Some(directory) = &request.working_directory {
         let _command = command.current_dir(directory);
+    }
+    if let Some(uid) = request.user {
+        let _command = command.uid(uid);
     }
     match request.grouping {
         Grouping::Inherited => {}

@@ -152,7 +152,7 @@ impl Entry {
 
     #[must_use]
     pub fn permissions(&self) -> u32 {
-        self.attr.mode.get() & 0o7777
+        crate::permission_bits(self.attr.mode.get())
     }
 
     #[must_use]

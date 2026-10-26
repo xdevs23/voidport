@@ -105,7 +105,8 @@ pub struct ShareArgs {
     /// the printed mount command shows the port it got.
     #[arg(long, value_name = "PORT")]
     pub vsock: Vec<u32>,
-    /// Share read-only.
+    /// Share read-only. Entries show their host bits, and writes fail with
+    /// EROFS.
     #[arg(long)]
     pub ro: bool,
     /// The namespace to share it in.

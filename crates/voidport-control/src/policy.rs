@@ -108,7 +108,8 @@ impl fmt::Display for ShareMode {
 )]
 #[serde(rename_all = "lowercase")]
 pub enum PermissionMode {
-    /// Host bits as-is, less the write bits on a read-only graft.
+    /// Host bits as-is, through a read-only graft too, where the server fails
+    /// every write with EROFS.
     #[default]
     Passthrough,
 }

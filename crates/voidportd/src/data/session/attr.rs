@@ -124,9 +124,8 @@ impl Session {
         if bits.is_empty() {
             return Ok(());
         }
-        // The predicate reads group-execute, and neither the presentation merge
-        // nor the write mask of a read-only graft changes that bit, so the host
-        // mode has it exactly.
+        // The predicate reads group-execute, and the step that presents the
+        // attributes does not change that bit, so the host mode has it exactly.
         let fd = node.descriptor(namespace)?.ok_or(Errno::STALE)?;
         let mode = HostAttr::of(fd.as_fd())?.host_mode();
         self.assign_record(identity, HostLocator::of(&recipe), bits.stripped(mode));
@@ -172,7 +171,7 @@ impl Session {
         node: &Node,
     ) -> Result<Attr, Errno> {
         let ownership = namespace.ownership();
-        let NodeBacking::Host { mode, .. } = &node.backing else {
+        let NodeBacking::Host { .. } = &node.backing else {
             return Ok(synthesized_attr(
                 node.ino,
                 ownership,
@@ -181,7 +180,7 @@ impl Session {
         };
         let fd = node.descriptor(namespace)?.ok_or(Errno::STALE)?;
         HostAttr::of(fd.as_fd())?
-            .present(node.ino, *mode, ownership, privileged.of_node(node))
+            .present(node.ino, ownership, privileged.of_node(node))
             .ok_or(Errno::NOENT)
     }
 }
