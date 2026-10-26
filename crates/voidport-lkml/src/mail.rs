@@ -314,6 +314,11 @@ pub struct Thread {
 /// Computes the links of `messages`, pairs of digest and metadata. Every
 /// thread is computed from its own members only, so the links of a set of
 /// whole threads equal the corpus-wide entries for those threads.
+///
+/// # Panics
+///
+/// Only where the walk over the parents is broken and leaves a message it
+/// never entered.
 pub fn links<'a>(messages: impl IntoIterator<Item = (&'a String, &'a Metadata)>) -> Links {
     let messages: BTreeMap<&String, &Metadata> = messages.into_iter().collect();
     let mut out = Links::default();
@@ -348,26 +353,27 @@ pub fn links<'a>(messages: impl IntoIterator<Item = (&'a String, &'a Metadata)>)
         while let Some((current, exit)) = stack.pop() {
             if exit {
                 let was_active = active.remove(&current);
-                debug_assert!(was_active, "an exit follows the entry of its message");
+                assert!(was_active, "an exit follows the entry of its message");
                 continue;
             }
             if active.contains(&current) {
-                relation.cycles.extend([current]);
+                let _new = relation.cycles.insert(current);
                 continue;
             }
             if !visited.insert(current.clone()) {
                 continue;
             }
-            active.extend([current.clone()]);
+            // Every active message is visited, so one visited just now is new here.
+            let _new = active.insert(current.clone());
             stack.push((current.clone(), true));
             if let Some(parent) = &messages[&current].parent {
                 match out.message_ids.get(&parent.id) {
                     None => {
-                        relation.missing.extend([parent.id.clone()]);
+                        let _new = relation.missing.insert(parent.id.clone());
                     }
                     Some(targets) => {
                         for target in targets.iter().rev() {
-                            relation.ancestors.extend([target.clone()]);
+                            let _new = relation.ancestors.insert(target.clone());
                             stack.push((target.clone(), false));
                         }
                     }

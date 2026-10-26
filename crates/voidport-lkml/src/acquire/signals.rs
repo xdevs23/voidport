@@ -50,8 +50,9 @@ impl Signals {
 impl Drop for Signals {
     fn drop(&mut self) {
         for registration in &self.registrations {
-            let was_registered = signal_hook::low_level::unregister(*registration);
-            debug_assert!(was_registered, "only this value removes its registrations");
+            if !signal_hook::low_level::unregister(*registration) {
+                eprintln!("voidport-lkml: a signal handler of the run was removed before its end");
+            }
         }
     }
 }
