@@ -94,16 +94,16 @@ impl Pty {
         let slave = ioctl_tiocgptpeer(&master, flags).expect("the slave of the pty");
 
         let mut program = Program::new(spawn.program);
-        program
-            .args(&spawn.arguments)
-            .current_dir(spawn.directory)
-            .stdin(Stream::Descriptor(slave.as_fd()))
-            .stdout(Stream::Descriptor(slave.as_fd()))
-            .stderr(Stream::Descriptor(slave.as_fd()))
-            .in_new_session_on_terminal();
-        for (key, value) in &spawn.environment {
-            program.env(key, value);
-        }
+        let program = spawn.environment.iter().fold(
+            program
+                .args(&spawn.arguments)
+                .current_dir(spawn.directory)
+                .stdin(Stream::Descriptor(slave.as_fd()))
+                .stdout(Stream::Descriptor(slave.as_fd()))
+                .stderr(Stream::Descriptor(slave.as_fd()))
+                .in_new_session_on_terminal(),
+            |program, (key, value)| program.env(key, value),
+        );
         let child = program.spawn().unwrap_or_else(|error| {
             panic!(
                 "the child {} starts in {}: {error:?}",
@@ -155,6 +155,9 @@ impl Pty {
         }
     }
 
+    /// # Panics
+    ///
+    /// When a thread panicked while it held the screen.
     #[must_use]
     pub fn output(&self) -> String {
         self.state.0.lock().expect("the screen").raw.clone()
@@ -163,6 +166,10 @@ impl Pty {
     /// A full-screen interface places every word with a separate cursor move,
     /// so the raw output never contains a phrase contiguously. The emulator
     /// does.
+    ///
+    /// # Panics
+    ///
+    /// When a thread panicked while it held the screen.
     #[must_use]
     pub fn text(&self) -> String {
         self.state
@@ -180,14 +187,19 @@ impl Pty {
         screen.contains(phrase) || collapsed(&screen).contains(&collapsed(phrase))
     }
 
+    #[must_use]
     pub fn wait_for_text(&self, phrase: &str) -> bool {
         self.wait_until(|pty| pty.shows(phrase))
     }
 
+    #[must_use]
     pub fn wait_for(&self, needle: &str) -> bool {
         self.wait_until(|pty| pty.output().contains(needle))
     }
 
+    /// # Panics
+    ///
+    /// When a thread panicked while it held the screen.
     pub fn wait_until(&self, predicate: impl Fn(&Self) -> bool) -> bool {
         loop {
             let (revision, ended) = {
@@ -212,6 +224,9 @@ impl Pty {
         }
     }
 
+    /// # Panics
+    ///
+    /// When the pty does not take the input.
     pub fn send(&mut self, bytes: &[u8]) {
         self.writer.write_all(bytes).expect("the pty accepts input");
         self.writer.flush().expect("the pty accepts input");
@@ -240,6 +255,10 @@ impl Pty {
         self.child.id()
     }
 
+    /// # Panics
+    ///
+    /// When the child cannot be waited for, or the thread that drains its
+    /// output panicked.
     pub fn wait(&mut self) -> ExitStatus {
         let status = self.child.wait().expect("the child exits");
         if let Some(reader) = self.reader.take() {
