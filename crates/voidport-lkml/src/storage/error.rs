@@ -89,6 +89,10 @@ pub enum StorageError {
     AttemptOrder { id: u64, last: u64 },
     #[error("no attempt {id} in the corpus")]
     UnknownAttempt { id: u64 },
+    #[error("attempt {id} is not running, so no outcome is recorded for it")]
+    AttemptNotRunning { id: u64 },
+    #[error("attempt {id} is complete and cannot be marked failed")]
+    AttemptComplete { id: u64 },
     #[error("thread without members")]
     ThreadWithoutMembers,
     #[error("thread {key} listed twice")]

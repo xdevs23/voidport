@@ -107,6 +107,9 @@ impl Staging {
         handle: AttemptHandle,
         outcome: Outcome,
     ) -> Result<(), StorageError> {
+        if self.attempt(committed, handle)?.state != AttemptState::Running {
+            return Err(StorageError::AttemptNotRunning { id: handle.id });
+        }
         let attempt = self.staged_attempt(committed, handle)?;
         let Outcome {
             state,
@@ -128,6 +131,9 @@ impl Staging {
         handle: AttemptHandle,
         error: String,
     ) -> Result<(), StorageError> {
+        if self.attempt(committed, handle)?.state == AttemptState::Complete {
+            return Err(StorageError::AttemptComplete { id: handle.id });
+        }
         let attempt = self.staged_attempt(committed, handle)?;
         attempt.state = AttemptState::Failed;
         attempt.errors.push(error);
@@ -193,4 +199,86 @@ fn published(committed: &CorpusState, id: u64) -> Option<&Attempt> {
         .binary_search_by_key(&id, |attempt| attempt.id)
         .ok()
         .map(|index| &attempts[index])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Configuration, Tool, Unit};
+
+    fn attempt() -> Attempt {
+        Attempt {
+            id: 1,
+            unit: Unit {
+                source: 0,
+                query: 0,
+            },
+            directory: String::new(),
+            runtime: String::new(),
+            tool: Tool {
+                executable: String::new(),
+                version: String::new(),
+                version_provenance: String::new(),
+            },
+            arguments: vec![],
+            timeout_seconds: 1,
+            delay_seconds: 1,
+            started: String::new(),
+            finished: None,
+            state: AttemptState::Running,
+            exit_code: None,
+            cleanup: String::new(),
+            errors: vec![],
+            deliveries: vec![],
+        }
+    }
+
+    fn outcome(state: AttemptState) -> Outcome {
+        Outcome {
+            state,
+            exit_code: None,
+            finished: String::new(),
+            cleanup: String::new(),
+            errors: vec![],
+        }
+    }
+
+    fn recorded(state: AttemptState) -> (CorpusState, Staging, AttemptHandle) {
+        let committed = CorpusState::new(Configuration {
+            sources: vec![],
+            queries: vec![],
+            authors: vec![],
+        });
+        let mut staging = Staging::new(&committed);
+        let handle = staging.add_attempt(&committed, attempt()).unwrap();
+        staging
+            .record_outcome(&committed, handle, outcome(state))
+            .unwrap();
+        (committed, staging, handle)
+    }
+
+    #[test]
+    fn an_outcome_is_recorded_only_for_a_running_attempt() {
+        let (committed, mut staging, handle) = recorded(AttemptState::Failed);
+        let again = staging.record_outcome(&committed, handle, outcome(AttemptState::Complete));
+        assert!(matches!(
+            again,
+            Err(StorageError::AttemptNotRunning { id: 1 })
+        ));
+        let attempt = staging.attempt(&committed, handle).unwrap();
+        assert_eq!(attempt.state, AttemptState::Failed);
+    }
+
+    #[test]
+    fn a_complete_attempt_cannot_be_marked_failed() {
+        let (committed, mut staging, handle) = recorded(AttemptState::Complete);
+        let failed = staging.fail(&committed, handle, "late".into());
+        assert!(matches!(
+            failed,
+            Err(StorageError::AttemptComplete { id: 1 })
+        ));
+        let attempt = staging.attempt(&committed, handle).unwrap();
+        assert_eq!(attempt.state, AttemptState::Complete);
+        assert!(attempt.errors.is_empty());
+    }
 }

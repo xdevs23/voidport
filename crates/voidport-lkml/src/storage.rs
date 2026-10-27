@@ -414,7 +414,8 @@ impl Writer {
     }
     /// # Errors
     ///
-    /// Fails when the corpus has no attempt for `attempt`.
+    /// Fails when the corpus has no attempt for `attempt`, and when the
+    /// attempt is not running.
     pub fn record_outcome(
         &mut self,
         attempt: AttemptHandle,
