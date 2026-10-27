@@ -37,7 +37,7 @@ use crate::host::{FileKind, SynthesizedTimes};
 use crate::namespace::Namespace;
 use crate::records::RecordStore;
 
-pub use attr::PrivilegedView;
+pub use attr::{PrivilegedView, record_locators};
 pub use connections::{Kept, Left, Link, Outcome};
 pub use resolve::{ParentDir, Site};
 

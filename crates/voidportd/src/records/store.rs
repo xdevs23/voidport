@@ -17,6 +17,7 @@ use voidport_control::NamespaceName;
 
 use super::bits::PrivilegedBits;
 use super::sidecar::{HostLocator, RecordHome, SidecarDocument};
+use crate::data::host_paths::HostPaths;
 use crate::data::node::Move;
 use crate::host::attr::NodeIdentity;
 use crate::state::PersistError;
@@ -30,7 +31,7 @@ pub const SIDECAR_CADENCE: Duration = Duration::from_millis(250);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
     pub bits: PrivilegedBits,
-    pub locator: HostLocator,
+    pub locators: HostPaths<HostLocator>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -154,7 +155,7 @@ impl RecordStore {
     pub fn assign(
         &self,
         identity: NodeIdentity,
-        locator: HostLocator,
+        locators: HostPaths<HostLocator>,
         bits: PrivilegedBits,
     ) -> bool {
         if self.is_retired() {
@@ -165,7 +166,7 @@ impl RecordStore {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         let held = published.get(&identity);
-        let wanted = (!bits.is_empty()).then_some(Record { bits, locator });
+        let wanted = (!bits.is_empty()).then_some(Record { bits, locators });
         if held == wanted.as_ref() {
             return false;
         }
@@ -184,8 +185,8 @@ impl RecordStore {
 
     /// The record of the entry follows it by identity, through every name of a
     /// hard link, and the records beneath a moved directory follow by prefix
-    /// rewrite. All moves apply in one pass, so an exchange applies at most one of
-    /// them to any record.
+    /// rewrite, as the host paths of a node do. All moves apply in one pass, so
+    /// an exchange applies at most one of them to any locator.
     pub fn relocate(&self, moves: &[Move]) {
         if self.is_retired() || moves.is_empty() {
             return;
@@ -196,14 +197,14 @@ impl RecordStore {
             .unwrap_or_else(PoisonError::into_inner);
         let mut table: Option<BTreeMap<NodeIdentity, Record>> = None;
         for (identity, record) in published.iter() {
-            let Some(locator) = relocated(moves, identity, &record.locator) else {
+            let Some(locators) = relocated(moves, identity, &record.locators) else {
                 continue;
             };
             drop(table.get_or_insert_with(|| published.0.clone()).insert(
                 *identity,
                 Record {
                     bits: record.bits,
-                    locator,
+                    locators,
                 },
             ));
         }
@@ -279,23 +280,28 @@ impl Drop for RecordStore {
     }
 }
 
-/// The record *is* the entry that moved, whatever name reached it, or its
-/// locator sits underneath a directory that moved.
+/// A locator at or underneath a path that moved follows it, and the record of
+/// the entry that moved, whatever name reached it, has the new path first.
 fn relocated(
     moves: &[Move],
     identity: &NodeIdentity,
-    locator: &HostLocator,
-) -> Option<HostLocator> {
-    let fresh = moves.iter().find_map(|moved| {
+    locators: &HostPaths<HostLocator>,
+) -> Option<HostPaths<HostLocator>> {
+    let mut fresh = locators.clone();
+    fresh.rewrite(|locator| {
+        moves.iter().find_map(|moved| {
+            locator.rebased(
+                &HostLocator::of(moved.from()?),
+                &HostLocator::of(moved.to()),
+            )
+        })
+    });
+    for moved in moves {
         if identity.names(moved.entry()) {
-            return Some(HostLocator::of(moved.to()));
+            fresh.put_first(HostLocator::of(moved.to()));
         }
-        locator.rebased(
-            &HostLocator::of(moved.from()?),
-            &HostLocator::of(moved.to()),
-        )
-    })?;
-    (fresh != *locator).then_some(fresh)
+    }
+    (fresh != *locators).then_some(fresh)
 }
 
 fn load(path: &Path) -> Result<Records, RecordError> {
@@ -539,10 +545,10 @@ mod tests {
             .node_identity()
     }
 
-    fn locator(path: &Path) -> HostLocator {
-        HostLocator::of(&voidport_rules::HostBacking::graft_root(
+    fn locators(path: &Path) -> HostPaths<HostLocator> {
+        HostPaths::new(HostLocator::of(&voidport_rules::HostBacking::graft_root(
             voidport_rules::HostTarget::new(path.to_string_lossy().into_owned()),
-        ))
+        )))
     }
 
     fn records_birth(path: &Path) -> bool {
@@ -554,7 +560,7 @@ mod tests {
             identity(file),
             Record {
                 bits: PrivilegedBits::of(mode),
-                locator: locator(file),
+                locators: locators(file),
             },
         )])))
     }
@@ -589,11 +595,11 @@ mod tests {
         let held = identity(&file);
 
         assert_eq!(store.bits(&held), PrivilegedBits::NONE);
-        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o6755));
+        let _changed = store.assign(held, locators(&file), PrivilegedBits::of(0o6755));
         assert_eq!(store.bits(&held), PrivilegedBits::of(0o6000));
-        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o2755));
+        let _changed = store.assign(held, locators(&file), PrivilegedBits::of(0o2755));
         assert_eq!(store.bits(&held), PrivilegedBits::new(false, true));
-        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o0644));
+        let _changed = store.assign(held, locators(&file), PrivilegedBits::of(0o0644));
         assert_eq!(store.bits(&held), PrivilegedBits::NONE);
         assert!(store.records().is_empty());
     }
@@ -606,13 +612,13 @@ mod tests {
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let held = identity(&file);
 
-        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o4755));
+        let _changed = store.assign(held, locators(&file), PrivilegedBits::of(0o4755));
         let published = store.records();
-        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o4755));
+        let _changed = store.assign(held, locators(&file), PrivilegedBits::of(0o4755));
         assert!(Arc::ptr_eq(&published, &store.records()));
         let _changed = store.assign(
             identity(&scratch.write("other", b"y")),
-            locator(&file),
+            locators(&file),
             PrivilegedBits::NONE,
         );
         assert!(Arc::ptr_eq(&published, &store.records()));
@@ -626,17 +632,17 @@ mod tests {
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let held = identity(&file);
 
-        assert!(store.assign(held, locator(&file), PrivilegedBits::of(0o4755)));
-        assert!(!store.assign(held, locator(&file), PrivilegedBits::of(0o4755)));
+        assert!(store.assign(held, locators(&file), PrivilegedBits::of(0o4755)));
+        assert!(!store.assign(held, locators(&file), PrivilegedBits::of(0o4755)));
         assert!(
             !store.assign(
                 held,
-                locator(&scratch.write("moved", b"x")),
+                locators(&scratch.write("moved", b"x")),
                 PrivilegedBits::of(0o4755)
             ),
             "a new locator alone changes no bits"
         );
-        assert!(store.assign(held, locator(&file), PrivilegedBits::NONE));
+        assert!(store.assign(held, locators(&file), PrivilegedBits::NONE));
     }
 
     #[test]
@@ -647,7 +653,7 @@ mod tests {
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let sidecar = store.sidecar().to_path_buf();
 
-        let _changed = store.assign(identity(&file), locator(&file), PrivilegedBits::of(0o4755));
+        let _changed = store.assign(identity(&file), locators(&file), PrivilegedBits::of(0o4755));
         assert!(
             !sidecar.exists(),
             "the write is owed, not taken: {}",
@@ -678,7 +684,7 @@ mod tests {
         let held = identity(&file);
         {
             let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
-            let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o6755));
+            let _changed = store.assign(held, locators(&file), PrivilegedBits::of(0o6755));
             store.flush().expect("the sidecar writes");
         }
         let reopened = RecordStore::open(&name("project"), &home).expect("the sidecar loads");
@@ -874,14 +880,14 @@ mod tests {
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let held = identity(&file);
-        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o4755));
+        let _changed = store.assign(held, locators(&file), PrivilegedBits::of(0o4755));
         store.flush().expect("the sidecar writes");
         assert!(store.sidecar().exists());
 
         store.retire();
         assert!(store.is_retired());
         assert!(!store.sidecar().exists(), "removal deletes the sidecar");
-        let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o6755));
+        let _changed = store.assign(held, locators(&file), PrivilegedBits::of(0o6755));
         assert_eq!(
             store.bits(&held),
             PrivilegedBits::of(0o4000),
@@ -901,6 +907,45 @@ mod tests {
     }
 
     #[test]
+    fn a_record_is_found_at_a_restart_through_the_name_left_after_a_link_and_an_unlink() {
+        use voidport_rules::{HostTarget, Name};
+
+        let scratch = TempDir::new("records-names");
+        let file = scratch.write("tool", b"x");
+        if !records_birth(&file) {
+            return;
+        }
+        let home = RecordHome::for_state_file(&scratch.join("state.toml"));
+        let held = identity(&file);
+        let graft = voidport_rules::HostBacking::graft_root(HostTarget::new(
+            scratch.path().to_string_lossy().into_owned(),
+        ));
+        let (first, linked) = (
+            graft.child(&Name::new("tool").expect("valid")),
+            graft.child(&Name::new("linked").expect("valid")),
+        );
+        {
+            let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
+            let _changed = store.assign(
+                held,
+                HostPaths::new(HostLocator::of(&first)),
+                PrivilegedBits::of(0o4755),
+            );
+            std::fs::hard_link(&file, scratch.join("linked")).expect("linkable");
+            store.relocate(&[Move::linked(held.host_identity(), linked)]);
+            std::fs::remove_file(scratch.join("linked")).expect("removable");
+            store.flush().expect("the sidecar writes");
+        }
+        let reopened = RecordStore::open(&name("project"), &home).expect("the sidecar loads");
+        assert_eq!(reopened.bits(&held), PrivilegedBits::of(0o4755));
+        assert_eq!(
+            reopened.records().get(&held).expect("recorded").locators,
+            HostPaths::new(HostLocator::of(&first)),
+            "the removed name is dropped"
+        );
+    }
+
+    #[test]
     fn a_rename_through_the_server_moves_the_locator_with_the_entry() {
         use voidport_rules::{HostTarget, Name};
 
@@ -916,7 +961,11 @@ mod tests {
         let old = graft
             .child(&Name::new("tree").expect("valid"))
             .child(&Name::new("tool").expect("valid"));
-        let _changed = store.assign(held, HostLocator::of(&old), PrivilegedBits::of(0o4755));
+        let _changed = store.assign(
+            held,
+            HostPaths::new(HostLocator::of(&old)),
+            PrivilegedBits::of(0o4755),
+        );
 
         let renamed = graft.child(&Name::new("renamed").expect("valid"));
         store.relocate(&[Move::renamed(
@@ -925,11 +974,15 @@ mod tests {
             renamed.clone(),
         )]);
         assert_eq!(
-            store.records().get(&held).expect("recorded").locator,
-            HostLocator::of(&renamed)
+            store.records().get(&held).expect("recorded").locators,
+            HostPaths::new(HostLocator::of(&renamed))
         );
 
-        let _changed = store.assign(held, HostLocator::of(&old), PrivilegedBits::of(0o4755));
+        let _changed = store.assign(
+            held,
+            HostPaths::new(HostLocator::of(&old)),
+            PrivilegedBits::of(0o4755),
+        );
         let moved = graft.child(&Name::new("moved").expect("valid"));
         store.relocate(&[Move::renamed(
             identity(&directory).host_identity(),
@@ -937,8 +990,10 @@ mod tests {
             moved.clone(),
         )]);
         assert_eq!(
-            store.records().get(&held).expect("recorded").locator,
-            HostLocator::of(&moved.child(&Name::new("tool").expect("valid")))
+            store.records().get(&held).expect("recorded").locators,
+            HostPaths::new(HostLocator::of(
+                &moved.child(&Name::new("tool").expect("valid"))
+            ))
         );
     }
 }

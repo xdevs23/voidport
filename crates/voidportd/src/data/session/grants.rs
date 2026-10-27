@@ -14,6 +14,7 @@ use voidport_rules::Name;
 
 use super::{PrivilegedView, Resolved, Session};
 use crate::data::delegation::{Delegation, grant_under};
+use crate::data::host_paths::HostPaths;
 use crate::data::node::Node;
 use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::namespace::Namespace;
@@ -114,10 +115,10 @@ impl Session {
     pub(super) fn assign_record(
         &self,
         identity: NodeIdentity,
-        locator: HostLocator,
+        locators: HostPaths<HostLocator>,
         bits: PrivilegedBits,
     ) {
-        if self.records.assign(identity, locator, bits) {
+        if self.records.assign(identity, locators, bits) {
             self.leases.recall_delegations(identity);
         }
     }

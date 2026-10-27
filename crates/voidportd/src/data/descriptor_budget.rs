@@ -45,7 +45,7 @@ pub struct NodePin {
     /// dropped. A rename through a mount of the namespace moves both.
     placement: Mutex<Placement>,
     identity: NodeIdentity,
-    host_paths: Mutex<HostPaths>,
+    host_paths: Mutex<HostPaths<HostBacking>>,
     state: Mutex<Slot>,
     /// Single-flight: one reopen per node, however many threads wait for it.
     repin: Mutex<()>,
@@ -119,7 +119,10 @@ impl NodePin {
     }
 
     /// The closure runs under the lock of the paths, so it makes no host call.
-    pub(crate) fn with_host_paths<T>(&self, use_paths: impl FnOnce(&mut HostPaths) -> T) -> T {
+    pub(crate) fn with_host_paths<T>(
+        &self,
+        use_paths: impl FnOnce(&mut HostPaths<HostBacking>) -> T,
+    ) -> T {
         use_paths(
             &mut self
                 .host_paths

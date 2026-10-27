@@ -395,6 +395,27 @@ fn the_records_survive_a_restart_through_the_sidecar() {
 /// place is revalidated against a name the server itself removed, and the row
 /// goes silently.
 #[test]
+fn a_record_survives_a_restart_after_the_newest_name_of_its_file_is_removed() {
+    let fixture = Fixture::start("privbits-link");
+    let mut client = fixture.server.mount("plain", "/tree");
+
+    let entry = client.lookup(ROOT, "data.bin").expect("resolves");
+    client
+        .setattr(entry.node_id, chmod(0o4755))
+        .map(drop)
+        .expect("the chmod succeeds");
+    client
+        .link(ROOT, entry.node_id, "linked.bin")
+        .map(drop)
+        .expect("the link lands");
+    client.unlink(ROOT, "linked.bin").expect("the unlink lands");
+
+    let server = restarted(fixture);
+    let mut client = server.mount("plain", "/tree");
+    assert_eq!(presented(&mut client, "data.bin"), 0o4755);
+}
+
+#[test]
 fn a_rename_through_the_server_carries_the_records_across_a_restart() {
     let fixture = Fixture::start("privbits-rename");
     let mut client = fixture.server.mount("plain", "/tree");

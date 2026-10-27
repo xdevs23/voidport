@@ -525,7 +525,9 @@ pub(super) fn record_created_mode(
     let namespace = session.namespace();
     let privileged = session.privileged(&namespace);
     let identity = crate::host::attr::HostAttr::of(fd)?.node_identity();
-    session.record_delivered_mode(&privileged, identity, host_path, delivered);
+    let locators =
+        crate::data::host_paths::HostPaths::new(crate::records::HostLocator::of(host_path));
+    session.record_delivered_mode(&privileged, identity, locators, delivered);
     Ok(())
 }
 

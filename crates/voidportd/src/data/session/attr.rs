@@ -3,14 +3,25 @@ use std::sync::Arc;
 
 use rustix::io::Errno;
 use voidport_proto::attr::Attr;
-use voidport_rules::{GuestIds, HostBacking};
+use voidport_rules::GuestIds;
 
 use super::Session;
+use crate::data::host_paths::HostPaths;
 use crate::data::node::{Node, NodeBacking};
 use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::host::synthesized_attr;
 use crate::namespace::Namespace;
 use crate::records::{HostLocator, Privileged, PrivilegedBits, Records};
+
+/// Every host path the node records, so the record of the file is found at a
+/// restart through any name of it that is left. `None` for a node without one.
+#[must_use]
+pub fn record_locators(node: &Node) -> Option<HostPaths<HostLocator>> {
+    let locators = node
+        .pin()?
+        .with_host_paths(|paths| paths.map(HostLocator::of));
+    locators.first().is_some().then_some(locators)
+}
 
 /// Resolved once per operation, so a listing costs a map lookup per entry and
 /// needs no cache or invalidation.
@@ -81,25 +92,20 @@ impl Session {
     /// read-modify-write chmod from it must not destroy recorded truth other
     /// mounts still present.
     ///
-    /// The locator is built from `host_path`, the whole host path of the entry
-    /// as the host has it now, because that is what the revalidating stat of a
-    /// restart can find, and it is the space a rename through the server
-    /// re-points.
+    /// The locators are built from whole host paths of the entry as the host
+    /// has them now, because that is what the revalidating stat of a restart
+    /// can find, and it is the space a rename through the server re-points.
     pub fn record_delivered_mode(
         &self,
         privileged: &PrivilegedView,
         identity: NodeIdentity,
-        host_path: &HostBacking,
+        locators: HostPaths<HostLocator>,
         delivered: u32,
     ) {
         if privileged.is_masked() {
             return;
         }
-        self.assign_record(
-            identity,
-            HostLocator::of(host_path),
-            PrivilegedBits::of(delivered),
-        );
+        self.assign_record(identity, locators, PrivilegedBits::of(delivered));
     }
 
     /// The running kernel marks a direct-io write by a caller without the
@@ -114,7 +120,7 @@ impl Session {
         privileged: &PrivilegedView,
         node: &Node,
     ) -> Result<(), Errno> {
-        let (Some(identity), Some(host_path)) = (node.identity(), node.first_host_path()) else {
+        let (Some(identity), Some(locators)) = (node.identity(), record_locators(node)) else {
             return Ok(());
         };
         let recorded = privileged.of(&identity);
@@ -128,7 +134,7 @@ impl Session {
         // attributes does not change that bit, so the host mode has it exactly.
         let fd = node.descriptor(namespace)?.ok_or(Errno::STALE)?;
         let mode = HostAttr::of(fd.as_fd())?.host_mode();
-        self.assign_record(identity, HostLocator::of(&host_path), bits.stripped(mode));
+        self.assign_record(identity, locators, bits.stripped(mode));
         Ok(())
     }
 

@@ -1,12 +1,14 @@
 //! On disk the node identity cannot be the key as it stands: a device number is
 //! not stable across a reboot, and an inode number recycles. A row therefore
-//! persists the identity without the device, plus the last known backing
-//! location as a locator, and every row is revalidated at load. The locator is
-//! stat'd, the row survives only if inode, kind and birth time match, and it
-//! rebinds to the fresh full identity. A backing that records no birth time
-//! cannot be revalidated, so its rows are dropped: records are lost
-//! conservatively and never resurrected onto an unrelated file. A host-side
-//! rename leaves the locator stale, which the next revalidation drops.
+//! persists the identity without the device, plus a known backing location as
+//! a locator, one row for each name of the file the server knows, and every
+//! row is revalidated at load. The locator is stat'd, the row survives only if
+//! inode, kind and birth time match, and it rebinds to the fresh full
+//! identity. A backing that records no birth time cannot be revalidated, so its
+//! rows are dropped: records are lost conservatively and never resurrected onto
+//! an unrelated file. A host-side rename leaves a locator stale, which the next
+//! revalidation drops, and the record survives where another name still leads
+//! to the file.
 //!
 //! The name of the file is derived from the namespace name and has to be
 //! bounded, because a namespace name and a filename may both be 255 bytes, and
@@ -25,6 +27,7 @@ use voidport_rules::HostBacking;
 
 use super::bits::PrivilegedBits;
 use super::store::{Record, Records};
+use crate::data::host_paths::HostPaths;
 use crate::host::FileKind;
 use crate::host::attr::HostAttr;
 
@@ -50,10 +53,15 @@ impl HostLocator {
     }
 
     /// Swaps `from` for `to` where this locator names `from` itself or anything
-    /// beneath it, as a directory rename requires.
+    /// beneath it, as a rename requires. A locator that is `from` itself
+    /// becomes `to` as it is spelled, since a join with the empty rest would
+    /// end it in a separator, which a stat of a file refuses.
     #[must_use]
     pub fn rebased(&self, from: &Self, to: &Self) -> Option<Self> {
         let below = self.0.strip_prefix(&from.0).ok()?;
+        if below.as_os_str().is_empty() {
+            return Some(to.clone());
+        }
         Some(Self(to.0.join(below)))
     }
 }
@@ -166,14 +174,16 @@ impl SidecarDocument {
         Self {
             records: records
                 .iter()
-                .map(|(identity, record)| Row {
-                    inode: identity.inode,
-                    kind: identity.kind.into(),
-                    birth_sec: identity.birth.map(|(sec, _)| sec),
-                    birth_nsec: identity.birth.map(|(_, nsec)| nsec),
-                    locator: record.locator.path().to_string_lossy().into_owned(),
-                    setuid: record.bits.setuid(),
-                    setgid: record.bits.setgid(),
+                .flat_map(|(identity, record)| {
+                    record.locators.iter().map(|locator| Row {
+                        inode: identity.inode,
+                        kind: identity.kind.into(),
+                        birth_sec: identity.birth.map(|(sec, _)| sec),
+                        birth_nsec: identity.birth.map(|(_, nsec)| nsec),
+                        locator: locator.path().to_string_lossy().into_owned(),
+                        setuid: record.bits.setuid(),
+                        setgid: record.bits.setgid(),
+                    })
                 })
                 .collect(),
         }
@@ -203,14 +213,15 @@ impl SidecarDocument {
             if bits.is_empty() {
                 continue;
             }
+            // A file with several names has a row for each of them.
             match table.entry(identity) {
                 Entry::Vacant(vacant) => {
-                    let _kept = vacant.insert(Record { bits, locator });
+                    let _kept = vacant.insert(Record {
+                        bits,
+                        locators: HostPaths::new(locator),
+                    });
                 }
-                Entry::Occupied(_) => tracing::error!(
-                    locator = %locator.path().display(),
-                    "two rows of the record sidecar name one file, and the first is kept"
-                ),
+                Entry::Occupied(mut occupied) => occupied.get_mut().locators.put_last(locator),
             }
         }
         Records::of(table)
@@ -311,6 +322,43 @@ mod tests {
             PrivilegedBits::new(true, false),
             "the surviving row rebound to the fresh identity"
         );
+    }
+
+    #[test]
+    fn the_rows_of_two_names_of_one_file_become_one_record() {
+        let scratch = TempDir::new("sidecar-names");
+        let first = scratch.write("first", b"x");
+        let second = scratch.join("second");
+        std::fs::hard_link(&first, &second).expect("linkable");
+        let identity = HostAttr::of_host_path(&first)
+            .expect("stattable")
+            .node_identity();
+        let Some((sec, nsec)) = identity.birth else {
+            return;
+        };
+        let row = |locator: &Path| Row {
+            inode: identity.inode,
+            kind: RecordedKind::Regular,
+            birth_sec: Some(sec),
+            birth_nsec: Some(nsec),
+            locator: locator.to_string_lossy().into_owned(),
+            setuid: true,
+            setgid: false,
+        };
+        let document = SidecarDocument {
+            records: vec![row(&second), row(&scratch.join("gone")), row(&first)],
+        };
+        let records = document.revalidate();
+        assert_eq!(records.len(), 1);
+        let locators: Vec<&Path> = records
+            .get(&identity)
+            .expect("recorded")
+            .locators
+            .iter()
+            .map(HostLocator::path)
+            .collect();
+        assert_eq!(locators, [second.as_path(), first.as_path()]);
+        assert_eq!(SidecarDocument::of(&records).records.len(), 2);
     }
 
     #[test]

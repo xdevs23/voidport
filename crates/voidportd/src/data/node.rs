@@ -132,14 +132,6 @@ impl Node {
         self.pin().map(|pin| pin.identity())
     }
 
-    /// Not the location the namespace described when the node was opened: the
-    /// two part company wherever the server has since moved the entry, or a
-    /// parent it was reached through.
-    #[must_use]
-    pub fn first_host_path(&self) -> Option<HostBacking> {
-        self.pin().and_then(|pin| pin.first_host_path())
-    }
-
     #[must_use]
     pub fn mode(&self) -> Option<EffectiveMode> {
         match &self.backing {

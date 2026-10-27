@@ -1,53 +1,68 @@
+use std::hash::Hash;
+
 use indexmap::IndexSet;
-use voidport_rules::HostBacking;
 
-/// The host paths at which the session has seen a file, the most recent first.
-/// A hard link gives a file several names, and the guest may remove any of them,
-/// so the file can still exist under a path other than the most recent one. A
-/// removed path is listed until a reopen finds that it no longer leads to the
-/// file.
+/// The host paths at which a file has been seen, the most recent first. A hard
+/// link gives a file several names, and the guest may remove any of them, so
+/// the file can still exist under a path other than the most recent one. A
+/// removed path is listed until a reopen of the node, or the revalidation of the
+/// record, finds that it no longer leads to the file.
+///
+/// A node lists its paths as [`voidport_rules::HostBacking`], the record of the
+/// privileged bits of a file as the absolute
+/// [`HostLocator`](crate::records::HostLocator) a restarted server can stat.
 #[derive(Clone, Debug)]
-pub struct HostPaths(IndexSet<HostBacking>);
+pub struct HostPaths<P>(IndexSet<P>);
 
-impl HostPaths {
+impl<P: Hash + Eq> HostPaths<P> {
     #[must_use]
-    pub fn new(first: HostBacking) -> Self {
+    pub fn new(first: P) -> Self {
         Self(IndexSet::from([first]))
     }
 
     #[must_use]
-    pub fn first(&self) -> Option<&HostBacking> {
+    pub fn first(&self) -> Option<&P> {
         self.0.first()
     }
 
     #[must_use]
-    pub fn contains(&self, path: &HostBacking) -> bool {
+    pub fn contains(&self, path: &P) -> bool {
         self.0.contains(path)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &HostBacking> {
+    pub fn iter(&self) -> impl Iterator<Item = &P> {
         self.0.iter()
     }
 
+    #[must_use]
+    pub fn map<Q: Hash + Eq>(&self, convert: impl Fn(&P) -> Q) -> HostPaths<Q> {
+        HostPaths(self.0.iter().map(convert).collect())
+    }
+
     /// Adds `path` where it is not listed.
-    pub fn put_first(&mut self, path: HostBacking) {
+    pub fn put_first(&mut self, path: P) {
         let _added = self.0.shift_insert(0, path);
+    }
+
+    /// Adds `path` where it is not listed, and leaves a listed one in place.
+    pub fn put_last(&mut self, path: P) {
+        let _added = self.0.insert(path);
     }
 
     /// Only a path still listed, unlike [`Self::put_first`]: a rename may have
     /// rewritten it since the caller read it.
-    pub fn promote(&mut self, path: &HostBacking) {
+    pub fn promote(&mut self, path: &P) {
         if let Some(index) = self.0.get_index_of(path) {
             self.0.move_index(index, 0);
         }
     }
 
-    pub fn remove(&mut self, path: &HostBacking) {
+    pub fn remove(&mut self, path: &P) {
         let _removed = self.0.shift_remove(path);
     }
 
     /// Two paths that become one are listed once, at the place of the first.
-    pub fn rewrite(&mut self, moved: impl Fn(&HostBacking) -> Option<HostBacking>) {
+    pub fn rewrite(&mut self, moved: impl Fn(&P) -> Option<P>) {
         self.0 = self
             .0
             .drain(..)
@@ -56,16 +71,25 @@ impl HostPaths {
     }
 }
 
+/// The order counts: the first path is the one tried first.
+impl<P: Hash + Eq> PartialEq for HostPaths<P> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.iter().eq(other.0.iter())
+    }
+}
+
+impl<P: Hash + Eq> Eq for HostPaths<P> {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use voidport_rules::{HostTarget, Name};
+    use voidport_rules::{HostBacking, HostTarget, Name};
 
     fn path(name: &str) -> HostBacking {
         HostBacking::graft_root(HostTarget::new("/srv")).child(&Name::new(name).expect("valid"))
     }
 
-    fn listed(paths: &HostPaths) -> Vec<HostBacking> {
+    fn listed(paths: &HostPaths<HostBacking>) -> Vec<HostBacking> {
         paths.iter().cloned().collect()
     }
 
@@ -75,7 +99,11 @@ mod tests {
         paths.put_first(path("b"));
         paths.put_first(path("a"));
         assert_eq!(listed(&paths), [path("a"), path("b")]);
+        paths.put_last(path("a"));
+        paths.put_last(path("c"));
+        assert_eq!(listed(&paths), [path("a"), path("b"), path("c")]);
         paths.remove(&path("a"));
+        paths.remove(&path("c"));
         assert_eq!(paths.first(), Some(&path("b")));
         paths.remove(&path("b"));
         assert_eq!(

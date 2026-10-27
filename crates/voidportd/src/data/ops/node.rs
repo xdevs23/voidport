@@ -20,7 +20,7 @@ use super::{Context, OpResult, Reply, name_of};
 use crate::data::cache::Unserved;
 use crate::data::handle::FileHandle;
 use crate::data::node::{GENERATION, Node};
-use crate::data::session::{Resolved, Session};
+use crate::data::session::{Resolved, Session, record_locators};
 use crate::host::lock::LockKind;
 use crate::host::open::proc_path;
 use crate::host::{FileOffset, Io};
@@ -150,8 +150,8 @@ pub fn setattr(
         // The host accepted the change, so the record takes the delivered bits as
         // its new value: present record, absent delete. A masked presentation
         // does neither.
-        if let (Some(identity), Some(host_path)) = (node.identity(), node.first_host_path()) {
-            session.record_delivered_mode(&privileged, identity, &host_path, delivered);
+        if let (Some(identity), Some(locators)) = (node.identity(), record_locators(&node)) {
+            session.record_delivered_mode(&privileged, identity, locators, delivered);
         }
     }
     if let Some((uid, gid)) = owner {
