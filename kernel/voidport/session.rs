@@ -25,7 +25,7 @@ use crate::connection::{
 use crate::diag::warn_limited;
 use crate::handle::Handle;
 use crate::handshake::{Dial, Dialed, Dialer, Server, Token};
-use crate::ops::{Expect, Operation, Request};
+use crate::ops::{Expect, Operation, Request, Unserved};
 use crate::part::fitting;
 use crate::pool::{Joiner, Member, Pool};
 use crate::socket::Network;
@@ -580,6 +580,15 @@ impl Session {
         }
     }
 
+    /// As [`Self::connected`], with `EAGAIN` in place of the wait.
+    fn connected_now(&self, since: Refusals) -> Result<Arc<Pool>> {
+        match self.state.lock().machine.serve(since) {
+            Serve::Now { connection: pool } => Ok(pool.clone()),
+            Serve::Wait => Err(EAGAIN),
+            Serve::Fail => Err(EIO),
+        }
+    }
+
     /// The pool of the installed session, or `None`. Never waits.
     fn current(&self) -> Option<Arc<Pool>> {
         self.state.lock().machine.installed().cloned()
@@ -622,9 +631,10 @@ impl Session {
     ) -> Result<Option<(Owned, Q)>> {
         let since = self.refusals();
         loop {
-            let pool = match generation {
-                None => self.connected(since)?,
-                Some(generation) => match self.serving(generation) {
+            let pool = match (generation, request.unserved) {
+                (None, Unserved::Waits) => self.connected(since)?,
+                (None, Unserved::Fails) => self.connected_now(since)?,
+                (Some(generation), _) => match self.serving(generation) {
                     Some(pool) => pool,
                     None => return Ok(None),
                 },
@@ -921,6 +931,18 @@ impl Session {
         drop(state);
         self.changes.notify_all();
         ended.complete();
+    }
+
+    /// The first step of a teardown that is decided: a mount without a session
+    /// answers its waiting and later requests with `EIO`, and a connected mount
+    /// keeps its connection for the final sync.
+    pub(crate) fn stop_reconnecting(&self) {
+        let mut state = self.state.lock();
+        if state.machine.stop_reconnecting() {
+            state.bump();
+            drop(state);
+            self.changes.notify_all();
+        }
     }
 
     /// Ends peer waits without joining, including from a worker handle's drop.

@@ -24,7 +24,7 @@ use crate::grants::FillGate;
 use crate::handle::{file_handle, Handle};
 use crate::inode::Inode;
 use crate::node::{inode_mount, session_and_id, SessionWrite};
-use crate::ops::{Privileged, Through};
+use crate::ops::{Privileged, Through, Unserved};
 use crate::part::{ended, Part, Step};
 use crate::rwsem::{Hold, Locked};
 use crate::session::Session;
@@ -243,8 +243,13 @@ impl Write<'_> {
                 source: &self.source,
                 from: from as usize,
             };
-            self.session
-                .write(self.through, self.offset + from, &rest, self.privileged)
+            self.session.write(
+                self.through,
+                self.offset + from,
+                &rest,
+                self.privileged,
+                Unserved::Waits,
+            )
         });
         let written = *outcome.as_ref().unwrap_or(&0);
         let mut change = cache::after_write(self.placement, written, size);

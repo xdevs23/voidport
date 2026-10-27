@@ -9,7 +9,7 @@ use voidport_proto::ops::file::{
 use voidport_session::owed;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
-use super::{acknowledged_operations, Operation, Paged, Request};
+use super::{acknowledged_operations, Operation, Paged, Request, Unserved};
 use crate::cleanup::Cleanup;
 use crate::connection::{Data, Landing};
 use crate::session::{ExtractError, Session};
@@ -129,6 +129,7 @@ impl Session {
         offset: u64,
         data: &dyn Data,
         privileged: Privileged,
+        unserved: Unserved,
     ) -> Result<u32> {
         let body = WriteRequest {
             handle: U64::new(through.handle),
@@ -141,7 +142,11 @@ impl Session {
             }),
             reserved: U32::ZERO,
         };
-        self.call(Request::new(through.caller, through.node_id, body).data(data))
+        self.call(
+            Request::new(through.caller, through.node_id, body)
+                .data(data)
+                .unserved(unserved),
+        )
     }
 
     /// Sends the server a notice that a descriptor of a handle closed, which

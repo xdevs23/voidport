@@ -119,6 +119,15 @@ pub(crate) enum Expect {
     Bytes(usize),
 }
 
+/// What a request does while no session serves the mount.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unserved {
+    /// It waits until a session serves the mount.
+    Waits,
+    /// It fails with `EAGAIN`, for a task that no signal can end a wait of.
+    Fails,
+}
+
 pub(crate) struct Request<'a, Q> {
     pub(crate) caller: Caller,
     pub(crate) node_id: u64,
@@ -129,6 +138,7 @@ pub(crate) struct Request<'a, Q> {
     /// Fits the request to the first bytes of its data in pages, set for a
     /// [`Paged`] operation, which alone has such data.
     pub(crate) cut: Option<fn(Q, usize) -> Q>,
+    pub(crate) unserved: Unserved,
 }
 
 impl<'a, Q> Request<'a, Q> {
@@ -141,7 +151,12 @@ impl<'a, Q> Request<'a, Q> {
             data: None,
             expect: Expect::Nothing,
             cut: None,
+            unserved: Unserved::Waits,
         }
+    }
+
+    pub(crate) fn unserved(self, unserved: Unserved) -> Self {
+        Self { unserved, ..self }
     }
 
     pub(crate) fn payload(self, payload: &'a [u8]) -> Self {

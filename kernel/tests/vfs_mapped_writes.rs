@@ -2,6 +2,7 @@
 
 use super::server::page;
 use super::writable::{FIRST_FILE, Held, Mapping, Peer, Received, mount, path, pattern, unmount};
+use crate::supervision::{Supervision, fork_child};
 use crate::{Result, load_module, unload_module};
 use std::fs::OpenOptions;
 use std::ops::Range;
@@ -144,8 +145,42 @@ pub(crate) fn run() -> Result {
 
     drop(periodic);
     unmount(session)?;
+    unmount_while_gone(page)?;
     println!(
-        "mapped write acceptance: one write request per run at msync, a failed writeback fails msync once, the release writes back before the handle goes, and a truncating open writes back first"
+        "mapped write acceptance: one write request per run at msync, a failed writeback fails msync once, the release writes back before the handle goes, a truncating open writes back first, and a mount with a dirty file unmounts while the server is gone"
     );
     unload_module()
+}
+
+/// A store that is dirty when the server goes away stays dirty through the
+/// release of its file in the exit of a task, which no signal can end a wait
+/// of, and the unmount ends its writeback.
+fn unmount_while_gone(page: u64) -> Result {
+    let peer = Peer::new(vec![Held::new(
+        "file",
+        libc::S_IFREG | 0o644,
+        pattern(0, 0..page),
+    )]);
+    let session = mount(&peer, "")?;
+    let periodic = NoPeriodicWriteback::new()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path("file"))?;
+    let mapping = Mapping::shared(&file, usize::try_from(page)?)?;
+    // The close writes back what is dirty, so the store comes after it.
+    drop(file);
+    mapping.store(1, 0..page);
+    // The mapping of the child holds the last reference to the file.
+    let supervision = Supervision::new();
+    let holder = fork_child(|| {
+        loop {
+            unsafe { libc::pause() };
+        }
+    });
+    drop(mapping);
+    peer.leave()?;
+    supervision.kill_and_reap(holder, "the holder of the mapping")?;
+    drop(periodic);
+    unmount(session)
 }

@@ -9,7 +9,7 @@ use voidport_session::cache::Pages;
 use crate::cleanup::Closing;
 use crate::connection::Data;
 use crate::mount::Mount;
-use crate::ops::{Opened, Privileged, Through};
+use crate::ops::{Opened, Privileged, Through, Unserved};
 use crate::session::Session;
 use crate::wire::Caller;
 
@@ -58,13 +58,20 @@ impl Handle {
         ) && !self.appends()
     }
 
-    pub(crate) fn write(&self, node_id: u64, offset: u64, data: &dyn Data) -> Result<u32> {
+    pub(crate) fn write(
+        &self,
+        node_id: u64,
+        offset: u64,
+        data: &dyn Data,
+        unserved: Unserved,
+    ) -> Result<u32> {
         let through = Through {
             caller: self.caller,
             node_id,
             handle: self.id,
         };
-        self.session.write(through, offset, data, Privileged::Keep)
+        self.session
+            .write(through, offset, data, Privileged::Keep, unserved)
     }
 
     pub(crate) fn id(&self) -> u64 {

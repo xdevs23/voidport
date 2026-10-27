@@ -476,9 +476,8 @@ pub(super) struct Peer {
     sending: Mutex<()>,
     /// How many sessions the peer serves, the last one until the unmount.
     sessions: u64,
-    /// Ends the session of the mount while the peer opens another one after
-    /// it.
-    restart: Mutex<Option<Box<dyn FnOnce() -> Result + Send>>>,
+    /// The serial of the session the mount is in, and the cut that ends it.
+    cut: Mutex<Option<(u64, Box<dyn FnOnce() -> Result + Send>)>>,
 }
 
 impl Peer {
@@ -523,15 +522,26 @@ impl Peer {
             subscription: Mutex::default(),
             sending: Mutex::default(),
             sessions,
-            restart: Mutex::default(),
+            cut: Mutex::default(),
         })
     }
 
     /// Ends the session of the mount, as a server that restarts does, so the
     /// mount goes on in the next session.
     pub(super) fn restart(&self) -> Result {
-        let restart = self.restart.lock().unwrap().take();
-        restart.ok_or("the peer did not open a later session")?()
+        match self.cut.lock().unwrap().take() {
+            Some((serial, cut)) if serial < self.sessions => cut(),
+            _ => Err("the peer did not open a later session".into()),
+        }
+    }
+
+    /// Ends the last session of the mount and stops listening, as a server
+    /// that goes away does, so the mount has no session from then on.
+    pub(super) fn leave(&self) -> Result {
+        match self.cut.lock().unwrap().take() {
+            Some((serial, cut)) if serial == self.sessions => cut(),
+            _ => Err("the mount is not in the last session of the peer".into()),
+        }
     }
 
     /// Recalls the lease of `node` on the connection the mount subscribed on.
@@ -1207,9 +1217,8 @@ fn mount_on<L: Listener + Endpoint>(
     let serving = peer.clone();
     let session = std::thread::spawn(move || -> Result {
         let keep = |opened: Opened<L::Stream>| -> Result {
-            if opened.serial() < serving.sessions {
-                *serving.restart.lock().unwrap() = Some(Box::new(move || opened.cut()));
-            }
+            let serial = opened.serial();
+            *serving.cut.lock().unwrap() = Some((serial, Box::new(opened.into_cut())));
             Ok(())
         };
         let served = serve_sessions(&listener, serving.sessions, &state, keep, &|_| {})

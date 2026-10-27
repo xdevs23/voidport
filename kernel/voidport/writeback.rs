@@ -6,6 +6,10 @@
 //! folios of its range under it. Writeback does not lock a folio while it
 //! waits for the connection, and a folio under writeback remains in the page
 //! cache, where the send looks it up.
+//!
+//! A task that no signal can reach, such as the flusher, never waits for a
+//! session: a folio it finds no session for is dirty again, and the wait
+//! happens in fsync, msync or close, which a fatal signal ends.
 
 use core::ops::{ControlFlow, Range};
 
@@ -19,9 +23,10 @@ use crate::folio::{extent, Folio};
 use crate::handle::{file_handle, Handle};
 use crate::inode::Inode;
 use crate::node::{refresh, session_and_id, size_doubted, writers, SessionWrite};
+use crate::ops::Unserved;
 use crate::part::{Part, Step};
 use crate::rwsem::{Hold, Locked};
-use crate::task::{FatalSignalsOnly, NoFsScope};
+use crate::task::{current_killable, FatalSignalsOnly, NoFsScope};
 use crate::vfs::status;
 use crate::vtable::Table;
 use crate::wire::Caller;
@@ -188,7 +193,7 @@ pub(crate) unsafe extern "C" fn writepages(
 }
 
 /// Sends the bytes `run` of the folios under writeback, and ends their
-/// writeback. A folio whose send a fatal signal ended is dirty again.
+/// writeback. A folio that [`unsent`] says was not sent is dirty again.
 ///
 /// # Safety
 ///
@@ -211,18 +216,28 @@ unsafe fn send_run(
         // SAFETY: the folio is under writeback, which blocks truncation and
         // ends here, once.
         unsafe {
-            if sent == Err(ERESTARTSYS) {
+            if sent.is_err_and(unsent) {
                 bindings::folio_redirty_for_writepage(wbc, folio.as_ptr());
             }
             bindings::folio_end_writeback(folio.as_ptr());
         }
         at = folio.extent().end;
     }
-    status(sent)
+    match sent {
+        Err(error) if error == EAGAIN => 0,
+        sent => status(sent),
+    }
+}
+
+/// Whether a send that failed with `error` left its bytes to a later one: a
+/// fatal signal ended it, or it found no session in a task that no signal can
+/// reach.
+fn unsent(error: Error) -> bool {
+    error == ERESTARTSYS || error == EAGAIN
 }
 
 /// Sends a dirty folio before an invalidation drops it from the page cache.
-/// A folio whose send a fatal signal ended remains, dirty, and fails the
+/// A folio that [`unsent`] says was not sent remains, dirty, and fails the
 /// invalidation.
 ///
 /// An invalidation locks the folio before it unmaps it and unlocks it once it
@@ -243,7 +258,7 @@ pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_
             return 0;
         }
         match write_back(inode, extent.start..extent.end.min(size)) {
-            Err(error) if error == ERESTARTSYS => {
+            Err(error) if unsent(error) => {
                 bindings::folio_mark_dirty(folio);
                 error.to_errno()
             }
@@ -254,7 +269,7 @@ pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_
 
 /// Sends the bytes `range` of the file of `inode` from its folios, through a
 /// handle of the file that writes in place, until `write::next` ends the
-/// write. An error other than a fatal signal goes to the mapping.
+/// write. An error other than one that [`unsent`] names goes to the mapping.
 ///
 /// # Safety
 ///
@@ -262,17 +277,21 @@ pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_
 /// page cache: it is under writeback, or locked by this task.
 unsafe fn write_back(inode: *mut bindings::inode, range: Range<u64>) -> Result {
     let _signals = FatalSignalsOnly::enter();
+    let unserved = match current_killable() {
+        Some(_) => Unserved::Waits,
+        None => Unserved::Fails,
+    };
     // SAFETY: `inode` is live, as the caller ensures.
     let (presented_inode, writer) = unsafe { (Inode::from_raw(inode), writers(inode).first()) };
     let sent = match writer {
         // SAFETY: as above.
-        Some(writer) => unsafe { send_through(&writer, inode, range) },
+        Some(writer) => unsafe { send_through(&writer, inode, range, unserved) },
         // A store outlived every handle that writes in place, as one into
         // pages that a program holds with `pin_user_pages` does.
         None => Err(EIO),
     };
     match sent {
-        Err(error) if error != ERESTARTSYS => presented_inode.mapping().set_error(error),
+        Err(error) if !unsent(error) => presented_inode.mapping().set_error(error),
         _ => {}
     }
     sent
@@ -281,7 +300,12 @@ unsafe fn write_back(inode: *mut bindings::inode, range: Range<u64>) -> Result {
 /// # Safety
 ///
 /// As [`write_back`].
-unsafe fn send_through(writer: &Handle, inode: *mut bindings::inode, range: Range<u64>) -> Result {
+unsafe fn send_through(
+    writer: &Handle,
+    inode: *mut bindings::inode,
+    range: Range<u64>,
+    unserved: Unserved,
+) -> Result {
     // SAFETY: the promises of the caller hold.
     let (mapping, (_, node_id)) = unsafe { ((*inode).i_mapping, session_and_id(inode)) };
     let length = range.end - range.start;
@@ -303,7 +327,7 @@ unsafe fn send_through(writer: &Handle, inode: *mut bindings::inode, range: Rang
             range: range.start + from..range.end,
         };
         writer
-            .write(node_id, rest.range.start, &rest)
+            .write(node_id, rest.range.start, &rest, unserved)
             .inspect_err(|&error| failure = error)
     });
     session_write.applied();

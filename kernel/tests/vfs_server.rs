@@ -1548,6 +1548,13 @@ impl<S> Opened<S> {
     pub(super) fn cut(&self) -> Result {
         self.session.cut()
     }
+
+    /// The cut of the session without the stream, which kept would hold the
+    /// connection open after the mount closed its end.
+    pub(super) fn into_cut(self) -> impl FnOnce() -> Result + Send + 'static {
+        let session = self.session;
+        move || session.cut()
+    }
 }
 
 struct Serving {

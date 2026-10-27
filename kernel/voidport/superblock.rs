@@ -158,15 +158,20 @@ unsafe extern "C" fn evict_inode(inode: *mut bindings::inode) {
     unsafe { evict_node(inode) };
 }
 
-/// A thread that drops the pages of a file has a reference to its inode, so
-/// the threads stop dropping pages before the inodes are evicted.
+/// A mount without a session fails its requests from here on, so the final
+/// sync ends with `EIO` in place of leaving dirty data to a session that no
+/// longer comes. A thread that drops the pages of a file has a reference to
+/// its inode, so the threads stop dropping pages before the inodes are
+/// evicted.
 pub(crate) unsafe extern "C" fn kill_sb(sb: *mut bindings::super_block) {
     // SAFETY: the VFS passes the superblock it takes down, whose `s_fs_info`
     // is the mount `build` stored, or null when the fill did not get that far
     // or failed and took the mount down.
     unsafe {
         if !(*sb).s_fs_info.is_null() {
-            mount_of(sb).inodes.close();
+            let mount = mount_of(sb);
+            mount.session.stop_reconnecting();
+            mount.inodes.close();
         }
         bindings::kill_anon_super(sb);
     }
