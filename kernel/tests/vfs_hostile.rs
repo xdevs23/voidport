@@ -272,6 +272,25 @@ fn join(peer: std::thread::JoinHandle<Result>) -> Result {
     peer.join().map_err(|_| "hostile peer failed")?
 }
 
+/// Observes a fault that ends the connection of `hostile`, and unmounts
+/// `/vfs-options`. The connection ends before the unmount, which ends every
+/// other one: the module ends it, or the peer did when it cut the reply. A
+/// buffered read asks again once its read-ahead failed, and that request
+/// waits for a session that the peer no longer serves. The forced unmount
+/// ends the wait, and it detaches the mount, which that reader holds until
+/// then.
+fn observe_ended(fault: Fault, hostile: &State) -> Result<std::io::Result<Option<u8>>> {
+    std::thread::scope(|scope| {
+        let observer = scope.spawn(|| observe(fault));
+        let closed = hostile.wait_closed(1);
+        let unmounted =
+            unsafe { libc::umount2(c"/vfs-options".as_ptr(), libc::MNT_FORCE | libc::MNT_DETACH) };
+        closed?;
+        assert_eq!(unmounted, 0, "{}", std::io::Error::last_os_error());
+        Ok(observer.join().map_err(|_| "the observation panicked")?)
+    })
+}
+
 pub(super) fn run() -> Result {
     fs::create_dir_all("/vfs-options")?;
     fs::create_dir_all("/vfs-control")?;
@@ -371,16 +390,17 @@ pub(super) fn run() -> Result {
         let hostile = Arc::new(State::with(Arc::new(fault)));
         let bad = mount_peer_at(c"/vfs-options", &hostile)?;
         assert_eq!(fs::read("/vfs-control/a")?, b"old");
-        let observed = observe(fault).map_err(|error| error.raw_os_error().unwrap_or(0));
+        let observed = match expected {
+            Ended(_) => observe_ended(fault, &hostile)?,
+            Local(_) | Presented(_) => {
+                let observed = observe(fault);
+                assert_eq!(unsafe { libc::umount(c"/vfs-options".as_ptr()) }, 0);
+                observed
+            }
+        };
+        let observed = observed.map_err(|error| error.raw_os_error().unwrap_or(0));
         assert_eq!(observed, expected.observed(), "{fault:?}");
-        // The connection of a rejected reply ends before the unmount, which
-        // ends every other one: the module ends it, or the peer did when it
-        // cut the reply.
-        if let Ended(_) = expected {
-            hostile.wait_closed(1)?;
-        }
         assert_eq!(fs::read("/vfs-control/b")?, b"old");
-        assert_eq!(unsafe { libc::umount(c"/vfs-options".as_ptr()) }, 0);
         join(bad)?;
         assert_eq!(unsafe { libc::umount(c"/vfs-control".as_ptr()) }, 0);
         good.join().map_err(|_| "control peer failed")??;
