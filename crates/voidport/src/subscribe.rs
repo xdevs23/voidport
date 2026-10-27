@@ -179,9 +179,6 @@ pub struct Subscription {
     /// produces a single wake reading `Connected`. The connection id is part of
     /// the key because a subscription belongs to the connection it was made on.
     subscribed: Option<(u64, u64)>,
-    /// The second half of a bracket that a single wake owes the consumer, since
-    /// [`Self::next`] hands out one event at a time.
-    pending: Option<ShareEvent>,
     building: Option<Vec<ShareEntry>>,
     /// An unsolicited snapshot is the lapse signal, because the wire has no
     /// lapse message.
@@ -244,7 +241,6 @@ impl Subscription {
             frames,
             changes,
             subscribed: Some(key),
-            pending: None,
             building: None,
             expected: true,
             finished: false,
@@ -255,9 +251,6 @@ impl Subscription {
 
     pub async fn next(&mut self) -> Option<ShareEvent> {
         loop {
-            if let Some(event) = self.pending.take() {
-                return Some(event);
-            }
             if self.finished {
                 return None;
             }
@@ -313,14 +306,14 @@ impl Subscription {
         if live.is_some() && live == self.subscribed {
             return None;
         }
-        let disconnected = self
-            .subscribed
-            .take()
-            .is_some()
-            .then_some(ShareEvent::Disconnected);
-        if self.client.connected_generation().is_none() {
-            return disconnected;
+        // The re-subscribe waits for a session, so the consumer hears of the
+        // loss first, and the wake marked here runs the re-subscribe.
+        if self.subscribed.take().is_some() {
+            self.changes.mark_changed();
+            return Some(ShareEvent::Disconnected);
         }
+        // A mount without a session re-subscribes at the wake that installs one.
+        let _connected = self.client.connected_generation()?;
         // The new session or connection holds no subscription, and `Subscribe`
         // is idempotent, so re-issuing it is the resync that the level-triggered
         // consumer needs. The snapshot it answers with is expected, not a lapse.
@@ -332,33 +325,27 @@ impl Subscription {
             // anything else would either re-subscribe a session that is already
             // subscribed, with a second snapshot the consumer never asked for,
             // or leave a live subscription looking unestablished.
-            Ok(answered) => self.subscribed = Some(answered),
+            Ok(answered) => {
+                self.subscribed = Some(answered);
+                Some(ShareEvent::Resumed)
+            }
             // The namespace was deleted while the mount was away: the session
             // serves its tombstone, which can never change again, so the
             // consumer gets the same `ended` a live subscriber would have been
             // sent.
             Err(Errno::NOENT) => {
                 self.finished = true;
-                self.pending = Some(ShareEvent::Ended {
+                Some(ShareEvent::Ended {
                     reason: EndReason::NamespaceRemoved,
-                });
-                return disconnected;
+                })
             }
             Err(errno) => {
                 tracing::warn!(?errno, "the share subscription could not be re-established");
                 // The bracket stays open, so the next phase change tries again
                 // and the consumer is never told the stream resumed when it did
                 // not.
-                return disconnected;
+                None
             }
-        }
-        match disconnected {
-            // A flap seen whole owes the consumer both halves of its bracket.
-            Some(disconnected) => {
-                self.pending = Some(ShareEvent::Resumed);
-                Some(disconnected)
-            }
-            None => Some(ShareEvent::Resumed),
         }
     }
 
