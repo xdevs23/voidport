@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, Weak};
 use rustix::io::Errno;
 use voidport_control::NamespaceName;
 use voidport_proto::attr::Attr;
+use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::NamespacePath;
 
 use crate::control::service::Published;
@@ -63,6 +64,7 @@ pub struct MountTarget {
     pub namespace: Arc<Namespace>,
     pub records: Arc<RecordStore>,
     pub subpath: NamespacePath,
+    pub removed_names: RemovedNames,
 }
 
 /// Produced together: the stat that decides whether ownership policy hides an
@@ -96,6 +98,7 @@ pub struct Session {
     /// change under a guest that caches attributes.
     synthesized_times: SynthesizedTimes,
     budget: Arc<DescriptorBudget>,
+    removed_names: RemovedNames,
     nodes: Mutex<NodeTable>,
     handles: Mutex<HandleTable>,
     connections: Mutex<connections::Connections>,
@@ -125,6 +128,7 @@ impl Session {
             namespace,
             records,
             subpath,
+            removed_names,
         } = target;
         let Registries {
             namespaces,
@@ -139,7 +143,7 @@ impl Session {
         } = identity;
         let context = namespace.rules().walk(&subpath).ok_or(Errno::NOENT)?;
         let recalls = Recalls::new();
-        let mut nodes = NodeTable::new(generations.space());
+        let mut nodes = NodeTable::new(generations.space(), removed_names);
         match context.state() {
             voidport_rules::DirState::Synthesized => {
                 let root_ino = ino.synthesized(namespace.name(), context.path());
@@ -175,13 +179,16 @@ impl Session {
                 }
                 // The mount root has no ancestor inside the namespace, so it
                 // reopens by descending from its graft.
-                let pin = budget.pin(Pinned {
-                    fd,
-                    path: context.path().clone(),
-                    backing: backing.clone(),
-                    identity: host.node_identity(),
-                    host_path: backing.clone(),
-                });
+                let pin = budget.pin(
+                    Pinned {
+                        fd,
+                        path: context.path().clone(),
+                        backing: backing.clone(),
+                        identity: host.node_identity(),
+                        host_path: backing.clone(),
+                    },
+                    removed_names,
+                );
                 nodes.install_root(
                     NodeKey::Directory(context.path().clone()),
                     root_ino,
@@ -203,6 +210,7 @@ impl Session {
             ino,
             synthesized_times,
             budget,
+            removed_names,
             nodes: Mutex::new(nodes),
             handles: Mutex::new(HandleTable::new(generations.space())),
             connections: Mutex::default(),

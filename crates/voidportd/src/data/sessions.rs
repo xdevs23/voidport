@@ -1,15 +1,53 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rustix::io::Errno;
 use voidport_control::SessionSummary;
+use voidport_proto::ops::handshake::RemovedNames;
 
+use super::node::Removal;
 use super::session::Session;
+use super::unnamed::{HandedOver, Unnamed};
 
 #[derive(Debug)]
 pub struct Sessions {
     state: Mutex<State>,
+    asking: Asking,
+}
+
+/// The sessions whose guest asked for removed names, read by every removal
+/// without the registry lock: the count first, and the list, replaced whole on
+/// every change, only where it is not zero.
+#[derive(Debug, Default)]
+struct Asking {
+    count: AtomicUsize,
+    list: Mutex<Arc<[Arc<Session>]>>,
+}
+
+impl Asking {
+    fn add(&self, session: &Arc<Session>) {
+        let mut list = self.locked();
+        *list = list.iter().cloned().chain([Arc::clone(session)]).collect();
+        self.count.store(list.len(), Ordering::Release);
+    }
+
+    /// The caller drops what comes back outside every lock.
+    fn remove(&self, id: u64) -> Arc<[Arc<Session>]> {
+        let mut list = self.locked();
+        let kept: Arc<[Arc<Session>]> = list
+            .iter()
+            .filter(|session| session.id() != id)
+            .cloned()
+            .collect();
+        self.count.store(kept.len(), Ordering::Release);
+        std::mem::replace(&mut *list, kept)
+    }
+
+    fn locked(&self) -> MutexGuard<'_, Arc<[Arc<Session>]>> {
+        self.list.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -23,6 +61,7 @@ impl Sessions {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State::default()),
+            asking: Asking::default(),
         })
     }
 
@@ -35,6 +74,10 @@ impl Sessions {
     #[must_use]
     pub fn register(self: &Arc<Self>, session: Arc<Session>) -> Registered {
         let id = session.id();
+        let removed_names = session.removed_names();
+        if removed_names == RemovedNames::Asked {
+            self.asking.add(&session);
+        }
         match self.locked().live.entry(id) {
             Entry::Vacant(vacant) => {
                 let _registered = vacant.insert(session);
@@ -44,6 +87,7 @@ impl Sessions {
         Registered {
             sessions: Arc::clone(self),
             id,
+            removed_names,
         }
     }
 
@@ -57,6 +101,27 @@ impl Sessions {
     #[must_use]
     pub fn live(&self) -> Vec<Arc<Session>> {
         self.locked().live.values().map(Arc::clone).collect()
+    }
+
+    /// `None` while no session asked, without taking a lock.
+    #[must_use]
+    pub fn asking(&self) -> Option<Arc<[Arc<Session>]>> {
+        if self.asking.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        Some(Arc::clone(&self.asking.locked()))
+    }
+
+    /// For a file whose last holder let go of its descriptor without a name
+    /// left.
+    pub fn tell_unnamed(&self, unnamed: Arc<Unnamed>) {
+        let Some(asking) = self.asking() else {
+            return;
+        };
+        let removal = Removal::Unnamed(unnamed);
+        for session in asking.iter() {
+            session.record_removal(&removal, None);
+        }
     }
 
     #[must_use]
@@ -89,6 +154,7 @@ impl Sessions {
 pub struct Registered {
     sessions: Arc<Sessions>,
     id: u64,
+    removed_names: RemovedNames,
 }
 
 impl Registered {
@@ -100,10 +166,22 @@ impl Registered {
 
 impl Drop for Registered {
     fn drop(&mut self) {
+        let asked = (self.removed_names == RemovedNames::Asked)
+            .then(|| self.sessions.asking.remove(self.id));
         let removed = self.sessions.locked().live.remove(&self.id);
-        // Dropped with the lock released: the last reference tears the whole
+        // Dropped with the locks released: the last reference tears the whole
         // session down, and every handshake and session list waits on the lock.
-        drop(removed);
+        drop((asked, removed));
+    }
+}
+
+/// Runs on the lease thread, woken by each descriptor handed over.
+pub async fn tell_handed_over(mut handed_over: HandedOver, sessions: Weak<Sessions>) {
+    while let Some(unnamed) = handed_over.recv().await {
+        let Some(sessions) = sessions.upgrade() else {
+            return;
+        };
+        sessions.tell_unnamed(unnamed);
     }
 }
 

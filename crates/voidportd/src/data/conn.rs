@@ -174,7 +174,7 @@ where
     R: AsyncRead + Unpin + Send,
     W: Socket,
 {
-    let reply = hello_reply(request_id, link.id(), session.token()).map_err(framing)?;
+    let reply = hello_reply(request_id, link.id(), session).map_err(framing)?;
     writer.write_all(&reply).await?;
     writer.flush().await?;
 
@@ -334,6 +334,7 @@ async fn mount_namespace(
             namespace,
             records,
             subpath,
+            removed_names: request.body().removed_names(),
         },
         plane.identity(),
     )?);
@@ -344,8 +345,12 @@ async fn mount_namespace(
     Ok((session, link))
 }
 
-fn hello_reply(request_id: u64, connection_id: u64, token: &str) -> Result<Vec<u8>, FramingError> {
-    let token = token.as_bytes();
+fn hello_reply(
+    request_id: u64,
+    connection_id: u64,
+    session: &Session,
+) -> Result<Vec<u8>, FramingError> {
+    let token = session.token().as_bytes();
     let mut buffer = vec![0u8; FrameWriter::response_len::<HelloReply>(token.len())];
     let mut writer = FrameWriter::response(
         &mut buffer,
@@ -354,7 +359,7 @@ fn hello_reply(request_id: u64, connection_id: u64, token: &str) -> Result<Vec<u
         &HelloReply {
             root_node_id: U64::new(ROOT_NODE_ID),
             protocol_version: U32::new(PROTOCOL_VERSION),
-            flags: U32::ZERO,
+            flags: U32::new(session.removed_names().flags()),
             connection_id: U64::new(connection_id),
             token_len: U32::new(wire_len(token.len())?),
             reserved: U32::ZERO,
@@ -1777,6 +1782,15 @@ async fn notify<W: Socket>(connection: Arc<Connection<Stream<W>>>) {
                 );
                 connection.session.refresh_subscription();
                 continue;
+            }
+            Wake::NamesOwed => {
+                let Some(bytes) = connection.session.next_removed_name(&queue) else {
+                    continue;
+                };
+                let Ok(mut sink) = connection.writer().await else {
+                    return;
+                };
+                sink.put(&bytes).await.is_ok() && sink.flush().await.is_ok()
             }
             Wake::Notice(Notice::Frame(bytes)) => {
                 let Ok(mut sink) = connection.writer().await else {

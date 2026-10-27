@@ -20,6 +20,7 @@ pub(crate) mod session;
 pub(crate) mod sessions;
 pub mod subscribe;
 pub(crate) mod token;
+pub(crate) mod unnamed;
 mod virtio;
 pub(crate) mod vsock;
 pub(crate) mod wire;

@@ -53,6 +53,7 @@ use crate::data::descriptor_budget::{AskedBack, IdleLease, LeaseHolder};
 use crate::data::leases::{LeaseFile, Leases};
 use crate::data::locks::FileLocks;
 use crate::data::recall::{Delivery, Recalls};
+use crate::data::unnamed::NodeFd;
 use crate::host::attr::NodeIdentity;
 use crate::host::lease::Kind;
 use crate::host::{Description, Transfer};
@@ -81,7 +82,7 @@ struct State {
     widening: usize,
     /// How many reads wait for [`Lease::Wanted`] to end.
     fills: usize,
-    pin: Option<Arc<OwnedFd>>,
+    pin: Option<NodeFd>,
 }
 
 const HOLDS_READ: u8 = 1;
@@ -204,7 +205,7 @@ impl FileCache {
     /// again, so that its own description does not break its lease.
     pub fn open(
         self: &Arc<Self>,
-        pinned: &Arc<OwnedFd>,
+        pinned: &NodeFd,
         flags: OFlags,
         locks: &FileLocks,
         created: Option<OwnedFd>,
@@ -237,7 +238,7 @@ impl FileCache {
     fn opened(
         self: &Arc<Self>,
         state: &mut State,
-        pinned: &Arc<OwnedFd>,
+        pinned: &NodeFd,
         flags: OFlags,
         locks: &FileLocks,
         created: Option<OwnedFd>,
@@ -255,7 +256,7 @@ impl FileCache {
             Lease::Recalling { .. } if widens => return Err(self.widening(state)),
             _ => {}
         }
-        state.pin = Some(Arc::clone(pinned));
+        state.pin = Some(pinned.clone());
         if let Some(description) = self.describe(state, pinned.as_fd(), wanted, created)? {
             locks.move_to(&description)?;
             if flags.contains(OFlags::DIRECT) {

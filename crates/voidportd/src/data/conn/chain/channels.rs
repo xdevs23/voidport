@@ -149,7 +149,7 @@ impl Channels {
             }
             Ok(Hello::Closed) | Err(_) => return self.abandon(channel, hello),
         };
-        let Ok(reply) = hello_reply(request_id, link.id(), session.token()) else {
+        let Ok(reply) = hello_reply(request_id, link.id(), &session) else {
             self.abandon(channel, hello);
             return leave(&self.plane, &session, &link);
         };

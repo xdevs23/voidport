@@ -16,12 +16,14 @@
 //! Every entry reply increments a lookup count, FORGET decrements it, and the
 //! node is dropped at zero.
 
+mod names;
+
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
-use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::{EffectiveMode, HostBacking, NamespacePath};
 
 use crate::data::cache::FileCache;
@@ -30,10 +32,13 @@ use crate::data::descriptor_budget::NodePin;
 use crate::data::ids::IdSpace;
 use crate::data::leases::{Breakable, Leases};
 use crate::data::recall::Recalls;
+use crate::data::unnamed::NodeFd;
 use crate::host::attr::NodeIdentity;
 use crate::host::{FileKind, HostIdentity};
 use crate::namespace::Namespace;
 use crate::reclaim;
+pub use names::{GivenName, GuestName, HostName, Removal};
+use names::{Gone, Names};
 
 pub const ROOT_NODE_ID: u64 = 1;
 
@@ -104,7 +109,7 @@ impl Node {
     /// The descriptor comes back owned: it outlives the table lock and an
     /// eviction that happens while the operation is running, since the budget
     /// bounds what the cache holds, never what a caller is using.
-    pub fn descriptor(&self, namespace: &Namespace) -> Result<Option<Arc<OwnedFd>>, Errno> {
+    pub fn descriptor(&self, namespace: &Namespace) -> Result<Option<NodeFd>, Errno> {
         match self.pin() {
             None => Ok(None),
             Some(pin) => pin.descriptor(namespace).map(Some),
@@ -351,6 +356,8 @@ pub struct NodeTable {
     nodes: HashMap<u64, Entry>,
     index: HashMap<NodeKey, u64>,
     ids: IdSpace,
+    /// Only for a session whose guest asked to be sent its removed names.
+    names: Option<Names>,
 }
 
 #[derive(Debug)]
@@ -363,11 +370,15 @@ struct Entry {
 
 impl NodeTable {
     #[must_use]
-    pub fn new(ids: IdSpace) -> Self {
+    pub fn new(ids: IdSpace, removed_names: RemovedNames) -> Self {
         Self {
             nodes: HashMap::new(),
             index: HashMap::new(),
             ids,
+            names: match removed_names {
+                RemovedNames::Ignored => None,
+                RemovedNames::Asked => Some(Names::default()),
+            },
         }
     }
 
@@ -483,6 +494,9 @@ impl NodeTable {
     fn remove(&mut self, id: u64) {
         if let Some(entry) = self.nodes.remove(&id) {
             self.unindex(id, entry.key.as_ref());
+            if let Some(names) = &mut self.names {
+                names.remove(id, entry.node.identity());
+            }
             reclaim::released(1);
             self.shrink_if_drained();
         }
@@ -508,6 +522,9 @@ impl NodeTable {
         if self.nodes.capacity() > FLOOR && self.nodes.len() * 4 <= self.nodes.capacity() {
             self.nodes.shrink_to_fit();
             self.index.shrink_to_fit();
+            if let Some(names) = &mut self.names {
+                names.shrink_to_fit();
+            }
         }
     }
 
@@ -515,6 +532,67 @@ impl NodeTable {
         reclaim::released(self.nodes.len());
         self.nodes.clear();
         self.index.clear();
+        if let Some(names) = &mut self.names {
+            *names = Names::default();
+        }
+    }
+
+    pub fn record_name(&mut self, id: u64, given: GivenName) {
+        if let Some(names) = &mut self.names {
+            names.record(id, given);
+        }
+    }
+
+    /// A rename through this mount moved the name of the guest.
+    pub fn move_name(&mut self, entry: HostIdentity, from: &GuestName, to: GivenName) {
+        if let Some(names) = &mut self.names {
+            names.moved((entry.device, entry.inode), from, to);
+        }
+    }
+
+    /// Records the names of the nodes here that `removal` took, except
+    /// `except`, which the guest of the removal dropped itself. A node of an
+    /// unnamed file stores its descriptor. Whether a name is owed.
+    pub fn record_removal(&mut self, removal: &Removal, except: Option<&GuestName>) -> bool {
+        let Self {
+            nodes,
+            names: Some(names),
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let mut owed = false;
+        for id in names.nodes_of(&removal.file()) {
+            let gone = match removal {
+                Removal::Named { name, .. } => Gone::One(name),
+                Removal::Unnamed(unnamed) => {
+                    let pin = nodes.get(&id).and_then(|entry| entry.node.pin());
+                    if !pin.is_some_and(|pin| pin.adopt(unnamed)) {
+                        continue;
+                    }
+                    Gone::All
+                }
+            };
+            owed |= names.remove_names(id, gone, except);
+        }
+        owed
+    }
+
+    /// The removed name to send next, in the order of the removals.
+    pub fn next_removed_name(&mut self) -> Option<GuestName> {
+        self.names.as_mut()?.next_owed()
+    }
+
+    #[must_use]
+    pub fn owes_removed_names(&self) -> bool {
+        self.names.as_ref().is_some_and(Names::owes)
+    }
+
+    /// For a new route, which may not have been sent what an earlier one was.
+    /// Whether a name is owed.
+    pub fn owe_removed_names_again(&mut self) -> bool {
+        self.names.as_mut().is_some_and(Names::owe_again)
     }
 
     #[must_use]
@@ -655,6 +733,9 @@ impl NodeTable {
             (self.index.entry(key.clone()), self.nodes.entry(id))
         {
             let _indexed = index.insert(id);
+            if let (Some(names), Some(file)) = (&mut self.names, node.identity()) {
+                names.insert(id, file);
+            }
             let _inserted = nodes.insert(Entry {
                 node,
                 key: Some(key),
@@ -695,7 +776,10 @@ mod tests {
     }
 
     fn table() -> NodeTable {
-        let mut table = NodeTable::new(crate::data::ids::Generations::seeded().space());
+        let mut table = NodeTable::new(
+            crate::data::ids::Generations::seeded().space(),
+            RemovedNames::Ignored,
+        );
         table.install_root(
             NodeKey::Directory(path("/")),
             1,
@@ -714,13 +798,16 @@ mod tests {
         )
         .expect("the working directory pins");
         let identity = HostAttr::of(fd.as_fd()).expect("stattable").node_identity();
-        let pin = DescriptorBudget::new(4096).pin(Pinned {
-            fd,
-            path: path(&format!("/{name}")),
-            backing: backing(name),
-            identity,
-            host_path: backing(name),
-        });
+        let pin = DescriptorBudget::new(4096).pin(
+            Pinned {
+                fd,
+                path: path(&format!("/{name}")),
+                backing: backing(name),
+                identity,
+                host_path: backing(name),
+            },
+            RemovedNames::Ignored,
+        );
         Node {
             id,
             ino,
@@ -744,13 +831,16 @@ mod tests {
         )
         .expect("the entry pins");
         let identity = HostAttr::of(fd.as_fd()).expect("stattable").node_identity();
-        let pin = DescriptorBudget::new(4096).pin(Pinned {
-            fd,
-            path: path("/entry"),
-            backing: backing("entry"),
-            identity,
-            host_path: backing("entry"),
-        });
+        let pin = DescriptorBudget::new(4096).pin(
+            Pinned {
+                fd,
+                path: path("/entry"),
+                backing: backing("entry"),
+                identity,
+                host_path: backing("entry"),
+            },
+            RemovedNames::Ignored,
+        );
         Node {
             id,
             ino: 7,

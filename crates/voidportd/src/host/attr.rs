@@ -97,7 +97,7 @@ impl FileKind {
 /// not part of it: they are read when the entry reply is built, so a guest that
 /// uses the attributes of an entry reply does not show a concurrently written
 /// file at an old size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HostIdentity {
     pub device: u64,
     pub inode: u64,
@@ -118,18 +118,33 @@ pub struct NodeIdentity {
     pub birth: Option<(i64, u32)>,
 }
 
+/// How far two identities show one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityMatch {
+    Different,
+    /// Both have a birth time, and the two agree.
+    ProvenByBirth,
+    /// One has no birth time, so the triple is all there is to compare.
+    ByNumbers,
+}
+
 impl NodeIdentity {
-    /// A birth time on both sides must agree. One side without one is the
-    /// best-effort case: the triple is all there is to compare.
+    #[must_use]
+    pub fn matching(&self, found: &Self) -> IdentityMatch {
+        if !self.names(found.host_identity()) {
+            return IdentityMatch::Different;
+        }
+        match (self.birth, found.birth) {
+            (Some(recorded), Some(now)) if recorded == now => IdentityMatch::ProvenByBirth,
+            (Some(_), Some(_)) => IdentityMatch::Different,
+            _ => IdentityMatch::ByNumbers,
+        }
+    }
+
+    /// Without a birth time on both sides the match is best-effort.
     #[must_use]
     pub fn matches(&self, found: &Self) -> bool {
-        self.device == found.device
-            && self.inode == found.inode
-            && self.kind == found.kind
-            && match (self.birth, found.birth) {
-                (Some(recorded), Some(now)) => recorded == now,
-                _ => true,
-            }
+        self.matching(found) != IdentityMatch::Different
     }
 
     /// The comparison for a caller that has only a [`HostIdentity`]: the

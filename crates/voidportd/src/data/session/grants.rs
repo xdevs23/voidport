@@ -3,7 +3,7 @@
 //! ([`crate::data::delegation`]), while the namespace they were presented
 //! under is still the published one and the mount table has not changed.
 
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::Arc;
 
 use rustix::fs::StatVfsMountFlags;
@@ -16,6 +16,7 @@ use super::{PrivilegedView, Resolved, Session};
 use crate::data::delegation::{Delegation, grant_under};
 use crate::data::host_paths::HostPaths;
 use crate::data::node::Node;
+use crate::data::unnamed::NodeFd;
 use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::namespace::Namespace;
 use crate::records::{HostLocator, PrivilegedBits};
@@ -144,7 +145,7 @@ impl Session {
 /// changes of the mount table seen once it was held.
 struct Held {
     delegation: Arc<Delegation>,
-    pinned: Arc<OwnedFd>,
+    pinned: NodeFd,
     mounts: u64,
 }
 

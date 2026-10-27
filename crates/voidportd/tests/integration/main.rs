@@ -16,6 +16,7 @@ mod listeners;
 mod privileged_bits;
 mod readahead;
 mod reclaim;
+mod removed_names;
 mod startup;
 mod state;
 mod subscribe;

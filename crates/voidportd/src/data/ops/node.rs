@@ -1,5 +1,4 @@
-use std::os::fd::{AsFd, OwnedFd};
-use std::sync::Arc;
+use std::os::fd::AsFd;
 
 use rustix::fs::{AtFlags, CWD, Mode, Timespec as HostTimespec, Timestamps, UTIME_NOW, UTIME_OMIT};
 use rustix::io::Errno;
@@ -21,6 +20,7 @@ use crate::data::cache::Unserved;
 use crate::data::handle::FileHandle;
 use crate::data::node::{GENERATION, Node};
 use crate::data::session::{Resolved, Session, record_locators};
+use crate::data::unnamed::NodeFd;
 use crate::host::lock::LockKind;
 use crate::host::open::proc_path;
 use crate::host::{FileOffset, Io};
@@ -262,7 +262,7 @@ fn timestamp(valid: u32, explicit: u32, now: u32, sec: i64, nsec: u32) -> HostTi
 fn truncation(
     session: &Session,
     node: &Node,
-    pinned: &Arc<OwnedFd>,
+    pinned: &NodeFd,
     handle: Option<u64>,
 ) -> Result<(Io, Option<FileHandle>), Unserved> {
     let Some(handle) = handle else {

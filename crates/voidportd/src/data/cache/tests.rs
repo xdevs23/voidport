@@ -33,11 +33,7 @@ fn cached(grant: Result<Grant, Unserved>) -> Grant {
 }
 
 /// The writer blocks the lease at the open.
-fn uncached_beside_a_host_writer(
-    cache: &Arc<FileCache>,
-    pinned: &Arc<OwnedFd>,
-    path: &Path,
-) -> Grant {
+fn uncached_beside_a_host_writer(cache: &Arc<FileCache>, pinned: &NodeFd, path: &Path) -> Grant {
     let writer =
         rustix::fs::open(path, OFlags::WRONLY, Mode::empty()).expect("the host writer opens");
     let grant = uncached(cache.open(pinned, OFlags::RDONLY, &FileLocks::default(), None));

@@ -296,7 +296,7 @@ pub fn grant_under(
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::fd::AsFd;
     use std::time::Duration;
 
     use voidport_proto::ops::recall::Recall;
@@ -308,13 +308,14 @@ mod tests {
     use crate::data::pending;
     use crate::data::rig::{pinned_file, renew_window, sent_recall};
     use crate::data::subscribe::NotificationQueue;
+    use crate::data::unnamed::NodeFd;
 
     struct Rig {
         thread: LeaseThread,
         _scratch: TempDir,
         queue: Arc<NotificationQueue>,
         recalls: Arc<Recalls>,
-        pinned: Arc<OwnedFd>,
+        pinned: NodeFd,
         identity: NodeIdentity,
         delegation: Arc<Delegation>,
     }

@@ -2,12 +2,16 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::{DirContext, EffectiveMode, HostBacking, Name, NamespacePath, Resolution};
 
 use super::{PrivilegedView, Resolved, Session};
 use crate::data::descriptor_budget::{NodePin, Pinned};
 use crate::data::handle::ListingEntry;
-use crate::data::node::{Found, Interned, Node, NodeBacking, NodeKey, Placement};
+use crate::data::node::{
+    Found, GivenName, GuestName, HostName, Interned, Node, NodeBacking, NodeKey, Placement,
+};
+use crate::data::unnamed::NodeFd;
 use crate::host::attr::HostAttr;
 use crate::host::open::{pin_child, pin_relative};
 use crate::host::{FileKind, synthesized_attr};
@@ -20,6 +24,7 @@ struct PinnedEntry {
     host_path: HostBacking,
     backing: HostBacking,
     mode: EffectiveMode,
+    given: Option<GivenName>,
 }
 
 impl Session {
@@ -57,6 +62,7 @@ impl Session {
                     host_path,
                     backing: backing.clone(),
                     mode: *mode,
+                    given: self.given_name(|| parent.given_name(namespace, name, backing)),
                 };
                 self.admit_pinned_in(namespace, privileged, entry)
             }
@@ -103,13 +109,21 @@ impl Session {
         // still this entry: a directory replaced since the session opened it has
         // the same namespace path as key.
         let listed_at = parent.host_path_of(&entry.name, backing);
-        let seen = self.nodes().revisit(
-            &key,
-            Some(Found {
-                identity: crate::host::NodeIdentity::listed(identity),
-                at: &listed_at,
-            }),
-        );
+        let given = self.given_name(|| parent.given_name(namespace, &entry.name, backing));
+        let seen = {
+            let mut nodes = self.nodes();
+            let seen = nodes.revisit(
+                &key,
+                Some(Found {
+                    identity: crate::host::NodeIdentity::listed(identity),
+                    at: &listed_at,
+                }),
+            );
+            if let (Some(node), Some(given)) = (&seen, &given) {
+                nodes.record_name(node.id, given.clone());
+            }
+            seen
+        };
         if let Some(node) = seen {
             // The listing has just found the file there, as a lookup would, and
             // the stat below may need to reopen it.
@@ -135,6 +149,7 @@ impl Session {
             host_path,
             backing: backing.clone(),
             mode: *mode,
+            given,
         };
         self.admit_pinned_in(namespace, privileged, pinned)
     }
@@ -174,8 +189,28 @@ impl Session {
             host_path: site.host_path.clone(),
             backing: site.backing.clone(),
             mode: site.mode,
+            given: self.given_name(|| site.given_name().map(Some)),
         };
         self.admit_pinned_in(&namespace, &privileged, entry)
+    }
+
+    /// The name an entry reply gives the guest, where the guest asked for
+    /// removed names. A name that cannot be read is not recorded, so its
+    /// removal is not sent.
+    pub(super) fn given_name(
+        &self,
+        read: impl FnOnce() -> Result<Option<GivenName>, Errno>,
+    ) -> Option<GivenName> {
+        if self.removed_names == RemovedNames::Ignored {
+            return None;
+        }
+        read().unwrap_or_else(|errno| {
+            tracing::warn!(
+                %errno,
+                "the host directory of a name given to the guest could not be read, so the removal of that name will not be sent"
+            );
+            None
+        })
     }
 
     /// The stat of the opened entry runs before the node table is locked, and
@@ -197,6 +232,7 @@ impl Session {
             host_path,
             backing,
             mode,
+            given,
         } = entry;
         let host = HostAttr::of(fd.as_fd())?;
         let identity = host.host_identity();
@@ -210,23 +246,39 @@ impl Session {
         let kind = identity.kind;
         let key = NodeKey::of(&path, identity, mode);
         let keyed_by_inode = matches!(key, NodeKey::Inode { .. });
-        let pin = self.budget.pin(Pinned {
-            fd,
-            path: path.clone(),
-            backing,
-            identity: found,
-            host_path: host_path.clone(),
-        });
+        let pin = self.budget.pin(
+            Pinned {
+                fd,
+                path: path.clone(),
+                backing,
+                identity: found,
+                host_path: host_path.clone(),
+            },
+            self.removed_names,
+        );
         let found = Found {
             identity: found,
             at: &host_path,
         };
-        let (node, interned) = self.nodes().intern(key, Some(found), |id| Node {
-            id,
-            ino,
-            path,
-            backing: NodeBacking::host(id, Arc::clone(&pin), mode, self.recalls(), &self.leases),
-        });
+        let (node, interned) = {
+            let mut nodes = self.nodes();
+            let interned = nodes.intern(key, Some(found), |id| Node {
+                id,
+                ino,
+                path,
+                backing: NodeBacking::host(
+                    id,
+                    Arc::clone(&pin),
+                    mode,
+                    self.recalls(),
+                    &self.leases,
+                ),
+            });
+            if let Some(given) = given {
+                nodes.record_name(interned.0.id, given);
+            }
+            interned
+        };
         // An existing node is one the table has just proved refers to this very
         // entry: a key whose node referred to something else was freed, and this
         // resolution created a fresh node in its place.
@@ -277,6 +329,10 @@ impl Session {
     pub fn site(&self, parent: &Node, name: &Name) -> Result<Site, Errno> {
         let namespace = self.namespace();
         parent.require_writable()?;
+        let guest_name = GuestName {
+            parent: parent.id,
+            name: name.clone(),
+        };
         let parent = ParentDir::of(&namespace, parent)?;
         let resolution = namespace.rules().resolve(&parent.context, name);
         let Resolution::HostBacked { backing, mode } = resolution else {
@@ -292,6 +348,7 @@ impl Session {
                 host_path: child_host_path(&directory, &backing, name),
                 directory: fd,
                 name: name.clone(),
+                guest_name,
                 backing,
                 mode,
             });
@@ -299,15 +356,15 @@ impl Session {
         // A re-targeted rule names another graft. Its own root has no parent
         // inside the namespace, so it is not created or removed through the
         // directory that merely shows it.
-        let Some((last, leading)) = backing.relative().split_last() else {
+        let Some((directory, last)) = grafted_parent(&namespace, &backing)? else {
             return Err(Errno::PERM);
         };
-        let graft = namespace.grafts().graft_of(&backing).ok_or(Errno::NOENT)?;
         Ok(Site {
             path,
-            directory: Arc::new(pin_relative(graft, leading)?),
+            directory: NodeFd::detached(directory),
             host_path: backing.clone(),
             name: last.clone(),
+            guest_name,
             backing,
             mode,
         })
@@ -318,7 +375,7 @@ impl Session {
 pub(super) enum EntrySite<'a> {
     Child {
         directory: HostBacking,
-        fd: Arc<OwnedFd>,
+        fd: NodeFd,
     },
     Grafted {
         graft: BorrowedFd<'a>,
@@ -333,12 +390,13 @@ pub struct Site {
     /// Shares the cached descriptor of the directory node. Containment belongs
     /// to the description, so a shared descriptor is contained as a duplicate
     /// is, and a `dup` would only add a `dup` and a `close` to every mutation.
-    pub directory: Arc<OwnedFd>,
+    pub directory: NodeFd,
     /// Where the guest sees the entry.
     pub path: NamespacePath,
     /// Not necessarily the name the guest used, since a re-targeted rule renames
     /// as it re-points.
     pub name: Name,
+    pub guest_name: GuestName,
     pub backing: HostBacking,
     /// The whole host path of the entry once the operation has run, from which a
     /// node created here reopens. It differs from `backing` where a mount of
@@ -356,6 +414,40 @@ impl Site {
             backing: self.backing.clone(),
         }
     }
+
+    /// # Errors
+    ///
+    /// The host errno of the stat of the directory.
+    pub fn host_name(&self) -> Result<HostName, Errno> {
+        Ok(HostName {
+            directory: HostAttr::of(self.directory.as_fd())?.host_identity(),
+            name: self.name.clone(),
+        })
+    }
+
+    /// # Errors
+    ///
+    /// As [`Self::host_name`].
+    pub fn given_name(&self) -> Result<GivenName, Errno> {
+        Ok(GivenName {
+            guest: self.guest_name.clone(),
+            host: self.host_name()?,
+        })
+    }
+}
+
+/// The directory of an entry that a re-targeted rule puts in another graft,
+/// opened from that graft, and the name of the entry in it. `None` for the
+/// root of the graft.
+fn grafted_parent<'a>(
+    namespace: &Namespace,
+    backing: &'a HostBacking,
+) -> Result<Option<(OwnedFd, &'a Name)>, Errno> {
+    let Some((last, leading)) = backing.relative().split_last() else {
+        return Ok(None);
+    };
+    let graft = namespace.grafts().graft_of(backing).ok_or(Errno::NOENT)?;
+    Ok(Some((pin_relative(graft, leading)?, last)))
 }
 
 /// One component below the recorded path of the directory, because that is where
@@ -372,7 +464,7 @@ fn child_host_path(directory: &HostBacking, backing: &HostBacking, name: &Name) 
     }
 }
 
-type PinnedDir = (HostBacking, Arc<OwnedFd>);
+type PinnedDir = (HostBacking, NodeFd);
 
 fn opened(pin: &Arc<NodePin>, namespace: &Namespace) -> Result<PinnedDir, Errno> {
     let fd = pin.descriptor(namespace)?;
@@ -387,6 +479,8 @@ fn opened(pin: &Arc<NodePin>, namespace: &Namespace) -> Result<PinnedDir, Errno>
 /// the caller opens the current backing from its graft instead.
 #[derive(Debug)]
 pub struct ParentDir {
+    /// The node of the guest.
+    pub id: u64,
     pub context: DirContext,
     pinned: Option<Arc<NodePin>>,
 }
@@ -406,9 +500,41 @@ impl ParentDir {
         // descriptor irrelevant, and reopening a directory only to discard it
         // would turn a re-pointed graft into a spurious `ESTALE`.
         Ok(Self {
+            id: node.id,
             context,
             pinned: node.pin().map(Arc::clone),
         })
+    }
+
+    /// The name of `name` in this directory, which resolved to `backing`, in
+    /// the guest and on the host. `None` for the root of a graft.
+    fn given_name(
+        &self,
+        namespace: &Namespace,
+        name: &Name,
+        backing: &HostBacking,
+    ) -> Result<Option<GivenName>, Errno> {
+        let host = if let Some(pin) = self.child_slot(name, backing) {
+            HostName {
+                directory: pin.identity().host_identity(),
+                name: name.clone(),
+            }
+        } else {
+            let Some((directory, last)) = grafted_parent(namespace, backing)? else {
+                return Ok(None);
+            };
+            HostName {
+                directory: HostAttr::of(directory.as_fd())?.host_identity(),
+                name: last.clone(),
+            }
+        };
+        Ok(Some(GivenName {
+            guest: GuestName {
+                parent: self.id,
+                name: name.clone(),
+            },
+            host,
+        }))
     }
 
     /// A child of a host-backed directory is opened from the parent descriptor

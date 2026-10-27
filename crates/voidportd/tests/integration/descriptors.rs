@@ -11,6 +11,8 @@ use rustix::fs::{Mode, OFlags};
 use support::Dial as _;
 use support::fixture::Fixture;
 use support::wire::{ROOT, WireClient, setattr_request, status};
+
+use crate::removed_names::asking;
 use voidport_control::{NamespaceName, NamespaceSpec, Reply, Request, Rule, ShareMode};
 use voidport_proto::ops::dir::rename_flags::EXCHANGE as RENAME_EXCHANGE;
 use voidport_proto::ops::node::{SetattrRequest, setattr_valid};
@@ -81,6 +83,7 @@ fn a_walk_ten_times_the_budget_in_names_completes_without_a_single_error() {
         .map(drop)
         .expect("the mount resolves");
     let directory = client.lookup(ROOT, "walk").expect("the directory resolves");
+    let before = descriptors_into(fixture.graft_root());
 
     let mut resolved = Vec::new();
     for (index, name) in names.iter().enumerate() {
@@ -113,8 +116,8 @@ fn a_walk_ten_times_the_budget_in_names_completes_without_a_single_error() {
 
     let into_tree = descriptors_into(fixture.graft_root());
     assert!(
-        into_tree <= BUDGET + 64,
-        "{into_tree} descriptors into the tree against a budget of {BUDGET}"
+        into_tree <= before + BUDGET,
+        "{into_tree} descriptors into the tree against {before} before the walk and a budget of {BUDGET}"
     );
 
     for node in &resolved {
@@ -588,6 +591,35 @@ fn forgetting_a_removed_node_closes_its_descriptor() {
         assert_eq!(descriptors_of_removed(&fixture.tree(name)), 0, "{name}");
         assert_eq!(unnamed_descriptors(&fixture), left, "{name}");
     }
+}
+
+/// A guest that lists a directory and removes every entry in it through the
+/// mount, as `rm -rf` does, has each removed file open through its node, and
+/// nothing else past the budget.
+#[test]
+fn a_listed_directory_removed_through_the_mount_stays_within_the_budget_and_the_unnamed_count() {
+    let fixture = budgeted("removed-listed-bound");
+    let names = populate(&fixture.tree("listed"), BUDGET * 3);
+    let mut asking = asking(&fixture);
+    let directory = asking
+        .mount
+        .lookup(ROOT, "listed")
+        .expect("resolves")
+        .node_id;
+    let before = descriptors_into(fixture.graft_root());
+    let listed = asking.mount.list(directory).expect("the directory lists");
+    assert_eq!(listed.len(), names.len());
+    for name in &names {
+        asking.mount.unlink(directory, name).expect("unlinks");
+    }
+
+    let unnamed = unnamed_descriptors(&fixture);
+    assert_eq!(unnamed, names.len());
+    let into_tree = descriptors_into(fixture.graft_root());
+    assert!(
+        into_tree <= before + BUDGET + unnamed,
+        "{into_tree} descriptors into the tree against {before} before the listing, a budget of {BUDGET} and {unnamed} files without a name"
+    );
 }
 
 /// A file with a second name, and both entries of an exchange, still have a

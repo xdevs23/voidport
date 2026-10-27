@@ -27,6 +27,7 @@ use crate::data::handle::{Backing, FileHandle, Handle};
 use crate::data::locks::{FileLocks, Placed};
 use crate::data::node::Node;
 use crate::data::session::{Link, Session};
+use crate::data::unnamed::NodeFd;
 use crate::host::Io;
 use crate::host::lock::{Conflict, LockKind, LockRange};
 use crate::host::open::{IfExists, Opened, create_or_pin, reopen};
@@ -108,7 +109,7 @@ pub fn open(context: &Context<'_>, request: Request<'_, OpenRequest>) -> Result<
 pub(super) fn handle(
     session: &Session,
     node: &Node,
-    pinned: &Arc<OwnedFd>,
+    pinned: &NodeFd,
     flags: OFlags,
     created: Option<OwnedFd>,
 ) -> Result<FileHandle, Unserved> {

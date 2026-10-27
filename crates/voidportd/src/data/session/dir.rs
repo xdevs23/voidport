@@ -4,12 +4,15 @@ use std::sync::Arc;
 
 use rustix::fs::{Dir, OFlags};
 use rustix::io::Errno;
+use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::{HostBacking, Name, Resolution};
 
 use super::resolve::EntrySite;
 use super::{ParentDir, Session, Site};
 use crate::data::handle::{DirListing, ListingEntry};
-use crate::data::node::{Move, Node, NodeKey};
+use crate::data::node::{GuestName, Move, Node, NodeKey, Removal};
+use crate::data::subscribe::{NotificationQueue, name_removed_frame};
+use crate::data::unnamed::NodeFd;
 use crate::host::HostIdentity;
 use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::host::open::{pin_child, pin_relative, reopen};
@@ -46,8 +49,8 @@ impl OpenedEntry {
     }
 
     #[must_use]
-    pub fn host_identity(&self) -> HostIdentity {
-        self.identity.host_identity()
+    pub fn identity(&self) -> NodeIdentity {
+        self.identity
     }
 }
 
@@ -61,7 +64,7 @@ impl Session {
     /// The path descriptor of the node comes back with the listing where the
     /// listing was read through it. A synthesized directory and a re-pointed
     /// graft have none.
-    pub fn materialize(&self, node: &Node) -> Result<(DirListing, Option<Arc<OwnedFd>>), Errno> {
+    pub fn materialize(&self, node: &Node) -> Result<(DirListing, Option<NodeFd>), Errno> {
         let namespace = self.namespace();
         let parent = ParentDir::of(&namespace, node)?;
         let keep =
@@ -76,7 +79,7 @@ impl Session {
                 .enumerate(&parent.context, std::iter::empty(), keep),
             Some(backing) => {
                 let fd = if let Some((_, fd)) = parent.pinned_at(backing, &namespace)? {
-                    let fd: &Arc<OwnedFd> = pinned.insert(fd);
+                    let fd: &NodeFd = pinned.insert(fd);
                     fd.as_fd()
                 } else {
                     // The cached descriptor of the node no longer names this
@@ -114,9 +117,15 @@ impl Session {
     /// through any path. So `entry`, the file at `site` opened before `remove`
     /// runs, goes to the node of this session for that file
     /// ([`NodePin::remove_name`](crate::data::descriptor_budget::NodePin::remove_name)).
+    /// Its guest kernel drops the removed name at once, so the descriptor is
+    /// open only while the guest uses the node.
     ///
-    /// Only the node of this session: its guest kernel drops the removed name
-    /// at once, so the descriptor is open only while the guest uses the node.
+    /// The nodes of the file in the sessions that asked for removed names store
+    /// it as well, and each of those sessions is owed the names the removal
+    /// took, except the one this guest removed. Their guest kernels drop those
+    /// names when they are sent, so the descriptor is open only while a guest
+    /// uses a node of the file. While the removal runs, a reopen of such a
+    /// node returns `entry`.
     pub fn remove_entry(
         &self,
         site: &Site,
@@ -126,14 +135,101 @@ impl Session {
         let Some(entry) = entry else {
             return remove();
         };
-        let key = NodeKey::of(&site.path, entry.host_identity(), site.mode);
+        let key = NodeKey::of(&site.path, entry.identity.host_identity(), site.mode);
         // A statement of its own, so the table lock is released before the
         // removal.
         let pin = self.nodes().pin_at(&key, &entry.identity);
-        match pin {
-            Some(pin) => pin.remove_name(entry.fd, remove),
-            None => remove(),
+        let fd = NodeFd::removing(entry.fd, &self.budget);
+        let Some(asking) = self.peers.upgrade().and_then(|peers| peers.asking()) else {
+            return if let Some(pin) = pin {
+                pin.remove_name(fd, remove).map(|_stored_by_the_node| ())
+            } else {
+                remove()
+            };
+        };
+        let name = site.host_name()?;
+        let _in_flight = self.budget.removing(entry.identity, &fd);
+        let unnamed = if let Some(pin) = pin {
+            pin.remove_name(fd, remove)
+        } else {
+            fd.remove_name(remove)
+        }?;
+        let removal = match unnamed {
+            Some(unnamed) => Removal::Unnamed(unnamed),
+            None => Removal::Named {
+                file: entry.identity,
+                name,
+            },
+        };
+        self.each_mount(&asking, |mount| {
+            let except = std::ptr::eq(mount, self).then_some(&site.guest_name);
+            mount.record_removal(&removal, except);
+        });
+        Ok(())
+    }
+
+    /// Records the names `removal` took from this session, except `except`,
+    /// and wakes the route of the session where one is owed.
+    pub fn record_removal(&self, removal: &Removal, except: Option<&GuestName>) {
+        if self.removed_names == RemovedNames::Ignored {
+            return;
         }
+        let owed = self.nodes().record_removal(removal, except);
+        if owed {
+            self.recalls().owe_names();
+        }
+    }
+
+    /// The next removed name for `queue`, the queue of the connection that
+    /// asks. A connection that is no longer the route gets none: the names are
+    /// owed again on the next route.
+    pub fn next_removed_name(&self, queue: &Arc<NotificationQueue>) -> Option<Vec<u8>> {
+        if !self.recalls().routes_to(queue) {
+            return None;
+        }
+        let (name, more) = {
+            let mut nodes = self.nodes();
+            (nodes.next_removed_name()?, nodes.owes_removed_names())
+        };
+        if more {
+            queue.owe_names();
+        }
+        Some(name_removed_frame(name.parent, &name.name))
+    }
+
+    /// Called once the session has a new route.
+    pub(super) fn owe_removed_names_again(&self) {
+        if self.removed_names == RemovedNames::Ignored {
+            return;
+        }
+        let owed = self.nodes().owe_removed_names_again();
+        if owed {
+            self.recalls().owe_names();
+        }
+    }
+
+    /// The guest moved its name of the file `entry` from `from` to `to`. The
+    /// other guests that were given `from` are owed it, as after a removal.
+    pub fn move_name(&self, entry: NodeIdentity, from: &Site, to: &Site) {
+        if let Some(given) = self.given_name(|| to.given_name().map(Some)) {
+            self.nodes()
+                .move_name(entry.host_identity(), &from.guest_name, given);
+        }
+        let Some(asking) = self.peers.upgrade().and_then(|peers| peers.asking()) else {
+            return;
+        };
+        let name = match from.host_name() {
+            Ok(name) => name,
+            Err(errno) => {
+                tracing::warn!(
+                    %errno,
+                    "the host directory of a renamed entry could not be read, so its old name will not be sent"
+                );
+                return;
+            }
+        };
+        let removal = Removal::Named { file: entry, name };
+        self.each_mount(&asking, |mount| mount.record_removal(&removal, None));
     }
 
     /// A rename or a link through the mount moves a file the server may still
@@ -153,20 +249,26 @@ impl Session {
     /// left naming the old place would drop recorded truth at the next restart.
     pub fn rebind(&self, moves: &[Move]) {
         self.records.relocate(moves);
-        let rebind_in = |mount: &Self| {
+        let peers = self
+            .peers
+            .upgrade()
+            .map(|peers| peers.live())
+            .unwrap_or_default();
+        self.each_mount(&peers, |mount| {
             let mut nodes = mount.nodes();
             nodes.rebind_moved(moves);
             if mount.name == self.name {
                 nodes.place_moved(moves);
             }
-        };
-        rebind_in(self);
-        let Some(peers) = self.peers.upgrade() else {
-            return;
-        };
-        for peer in peers.live() {
+        });
+    }
+
+    /// This mount first, then every one of `peers` but this one.
+    fn each_mount(&self, peers: &[Arc<Self>], mut act: impl FnMut(&Self)) {
+        act(self);
+        for peer in peers {
             if !std::ptr::eq(peer.as_ref(), self) {
-                rebind_in(&peer);
+                act(peer);
             }
         }
     }

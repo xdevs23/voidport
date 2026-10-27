@@ -14,13 +14,13 @@ use voidport_proto::error::FramingError;
 use voidport_proto::frame::FrameWriter;
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
-use voidport_proto::ops::recall::Recall;
+use voidport_proto::ops::recall::{NameRemoved, Recall};
 use voidport_proto::ops::share::{
     SHARE_END_NAMESPACE_REMOVED, SHARE_KIND_DIRECTORY, SHARE_KIND_FILE, SHARE_KIND_UNKNOWN,
     SHARE_MODE_RO, SHARE_MODE_RW, ShareAdded, ShareChanged, ShareEnded, ShareEntryHeader,
     ShareRemoved, ShareSnapshotBegin, ShareSnapshotEnd,
 };
-use voidport_rules::{EffectiveMode, NamespacePath};
+use voidport_rules::{EffectiveMode, Name, NamespacePath};
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 
@@ -46,6 +46,8 @@ pub enum Wake {
     /// The queue overflowed and was dropped. The task sends the consumer a fresh
     /// snapshot.
     Lapsed,
+    /// The session owes the consumer removed names.
+    NamesOwed,
 }
 
 #[derive(Debug)]
@@ -62,6 +64,7 @@ struct QueueState {
     /// The lapse has been handed to the writer, so it is not handed out again
     /// while the writer computes the resnapshot.
     announced: bool,
+    names_owed: bool,
 }
 
 impl NotificationQueue {
@@ -73,6 +76,7 @@ impl NotificationQueue {
                 frames: std::collections::VecDeque::new(),
                 lapsed: false,
                 announced: false,
+                names_owed: false,
             }),
             ready: Notify::new(),
         })
@@ -93,6 +97,13 @@ impl NotificationQueue {
         };
         let frame = encode(Ok(recall), &[]);
         self.locked().recalls.push_back(frame);
+        self.ready.notify_one();
+    }
+
+    /// The names themselves stay in the record of the session until the
+    /// writer can take them, so a slow consumer costs no memory here.
+    pub fn owe_names(&self) {
+        self.locked().names_owed = true;
         self.ready.notify_one();
     }
 
@@ -165,6 +176,9 @@ impl NotificationQueue {
                 if state.lapsed && !state.announced {
                     state.announced = true;
                     return Wake::Lapsed;
+                }
+                if std::mem::take(&mut state.names_owed) {
+                    return Wake::NamesOwed;
                 }
             }
             waiting.await;
@@ -426,6 +440,17 @@ fn removed_frame(path: &str) -> Vec<u8> {
     encode(
         wire_len(path.len()).map(|path_len| ShareRemoved { path_len }),
         path.as_bytes(),
+    )
+}
+
+#[must_use]
+pub fn name_removed_frame(parent: u64, name: &Name) -> Vec<u8> {
+    encode(
+        wire_len(name.as_bytes().len()).map(|name_len| NameRemoved {
+            parent_node_id: U64::new(parent),
+            name_len,
+        }),
+        name.as_bytes(),
     )
 }
 

@@ -248,15 +248,24 @@ impl Session {
     ///
     /// The connection has its sink from before this call until the confirm is
     /// flushed, so the snapshot queued here reaches the wire after the confirm.
+    ///
+    /// Every removed name is owed to the new route, since what an earlier
+    /// route was sent may not have reached the guest.
     pub fn subscribe(&self, link: &Link) -> bool {
-        let mut connections = self.connections();
-        link.unless_closed(|| {
-            connections.subscriber = Some(link.id);
-            self.namespaces
-                .subscribe(self.id, &self.name, &self.subpath, &link.queue);
-            self.recalls.route(Some(&link.queue));
-        })
-        .is_some()
+        let subscribed = {
+            let mut connections = self.connections();
+            link.unless_closed(|| {
+                connections.subscriber = Some(link.id);
+                self.namespaces
+                    .subscribe(self.id, &self.name, &self.subpath, &link.queue);
+                self.recalls.route(Some(&link.queue));
+            })
+            .is_some()
+        };
+        if subscribed {
+            self.owe_removed_names_again();
+        }
+        subscribed
     }
 
     pub fn unsubscribe(&self) {

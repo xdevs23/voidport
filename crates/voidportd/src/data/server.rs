@@ -7,9 +7,9 @@ use voidport_memory::Memory;
 use super::descriptor_budget::DescriptorBudget;
 use super::ids::Generations;
 use super::ino::InoAllocator;
-use super::leases::{LeaseThread, Leases};
+use super::leases::{LeaseTask, LeaseThread, Leases};
 use super::pool::Pool;
-use super::sessions::Sessions;
+use super::sessions::{Sessions, tell_handed_over};
 use super::token::Signer;
 use crate::control::service::{Published, Service};
 use crate::host::SynthesizedTimes;
@@ -41,6 +41,8 @@ pub enum PlaneError {
     Pool(#[source] io::Error),
     #[error("cannot catch the breaks of host leases")]
     Leases(#[source] io::Error),
+    #[error("another data plane already receives the descriptors of files without a name")]
+    HandedOverTaken,
 }
 
 #[derive(Debug)]
@@ -52,6 +54,7 @@ pub struct DataPlane {
     memory: Arc<Memory>,
     signer: Signer,
     leases: LeaseThread,
+    _telling: LeaseTask,
 }
 
 impl DataPlane {
@@ -59,11 +62,20 @@ impl DataPlane {
     /// presents it.
     pub fn new(service: &Service, signer: Signer) -> Result<Arc<Self>, PlaneError> {
         let budget = service.descriptor_budget();
+        let handed_over = budget
+            .take_unnamed_receiver()
+            .ok_or(PlaneError::HandedOverTaken)?;
+        let sessions = service.sessions();
+        let leases = LeaseThread::start(Arc::clone(&budget)).map_err(PlaneError::Leases)?;
+        let telling = leases
+            .leases()
+            .spawn(tell_handed_over(handed_over, Arc::downgrade(&sessions)));
         let generations = Generations::seeded();
         Ok(Arc::new(Self {
             namespaces: service.published(),
-            sessions: service.sessions(),
-            leases: LeaseThread::start(Arc::clone(&budget)).map_err(PlaneError::Leases)?,
+            sessions,
+            leases,
+            _telling: telling,
             identity: Identity {
                 ino: Arc::new(InoAllocator::new(generations)),
                 generations,

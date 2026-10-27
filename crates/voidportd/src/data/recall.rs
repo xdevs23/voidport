@@ -193,6 +193,22 @@ impl Recalls {
         self.delivery.notify_waiters();
     }
 
+    /// Wakes the connection of the route, which takes the owed names from the
+    /// node table of the session as it writes them.
+    pub fn owe_names(&self) {
+        if let Some(queue) = &self.locked().route {
+            queue.owe_names();
+        }
+    }
+
+    #[must_use]
+    pub fn routes_to(&self, queue: &Arc<NotificationQueue>) -> bool {
+        self.locked()
+            .route
+            .as_ref()
+            .is_some_and(|route| Arc::ptr_eq(route, queue))
+    }
+
     pub async fn renew(&self, window: Window) -> Option<Window> {
         loop {
             let idle = self.idle.notified();

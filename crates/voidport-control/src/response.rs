@@ -66,9 +66,11 @@ pub enum Reply {
         /// a graft.
         #[serde(default)]
         node_descriptors: usize,
-        /// Read-only. The path descriptors of nodes whose last name the guest
-        /// of their mount removed, outside the bounded cache. Each is open until
-        /// that guest forgets its node.
+        /// Read-only. The path descriptors of files with no name left, outside
+        /// the bounded cache: one opened by a removal through a mount, or one in
+        /// use when the cache evicted it. Each is open while a node of the file
+        /// stores it, and until it reaches the sessions that asked for removed
+        /// names.
         #[serde(default)]
         unnamed_node_descriptors: usize,
         /// Startup-only, from `[server] node_descriptor_budget` or derived from

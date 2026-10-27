@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
-use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::fs::OFlags;
@@ -20,6 +19,7 @@ use voidport_rules::{Name, Resolution};
 use crate::data::cache::{Grant, Unserved};
 use crate::data::ids::IdSpace;
 use crate::data::locks::{FileLocks, LockAccess, Membership};
+use crate::data::unnamed::NodeFd;
 use crate::host::lock::LockKind;
 use crate::host::{HostIdentity, Io, Transfer};
 
@@ -207,7 +207,7 @@ struct Entry {
     /// use, and a file of any other kind has no page cache, so every kind of
     /// handle needs this reference. `None` for a directory whose listing came
     /// from no descriptor of the node.
-    _node_descriptor: Option<Arc<OwnedFd>>,
+    _node_descriptor: Option<NodeFd>,
 }
 
 impl HandleTable {
@@ -221,12 +221,7 @@ impl HandleTable {
 
     /// The table has no size limit: an open handle costs a descriptor, and the
     /// host limits how many the process may have.
-    pub fn insert(
-        &mut self,
-        node_id: u64,
-        handle: Handle,
-        node_descriptor: Option<Arc<OwnedFd>>,
-    ) -> u64 {
+    pub fn insert(&mut self, node_id: u64, handle: Handle, node_descriptor: Option<NodeFd>) -> u64 {
         let id = self.ids.take();
         match self.handles.entry(id) {
             Slot::Vacant(vacant) => {
@@ -299,7 +294,7 @@ impl HandleTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsFd;
+    use std::os::fd::{AsFd, OwnedFd};
 
     use crate::data::locks::LockSets;
     use crate::host::lock::LockKind;

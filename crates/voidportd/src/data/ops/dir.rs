@@ -18,6 +18,7 @@ use super::{Context, OpResult, name_of};
 use crate::data::handle::DirListing;
 use crate::data::node::Move;
 use crate::data::session::{OpenedEntry, ParentDir, PrivilegedView, Resolved, Session, Site};
+use crate::host::attr::NodeIdentity;
 use crate::host::open::{MadeEntry, dup, pin_child, proc_path};
 use crate::host::{HostAttr, HostIdentity};
 use crate::namespace::Namespace;
@@ -153,13 +154,13 @@ pub fn rename(context: &Context<'_>, request: Request<'_, RenameRequest>) -> OpR
         (None, identity_at(&target))
     } else {
         let replaced = OpenedEntry::at(&target)?;
-        let at_target = replaced.as_ref().map(OpenedEntry::host_identity);
+        let at_target = replaced.as_ref().map(OpenedEntry::identity);
         (replaced, at_target)
     };
-    let (moved, at_target) = match (identity_at(&source), at_target) {
+    let (moved, at_target, replaced) = match (identity_at(&source), at_target) {
         // The host leaves both names of one file in place.
-        (Some(moving), Some(there)) if moving == there => (None, None),
-        identities => identities,
+        (Some(moving), Some(there)) if moving == there => (None, None, None),
+        (moving, there) => (moving, there, replaced),
     };
     let exchanged = at_target.filter(|_| exchange);
     session.remove_entry(&target, replaced, || {
@@ -176,12 +177,18 @@ pub fn rename(context: &Context<'_>, request: Request<'_, RenameRequest>) -> OpR
     // subtrees in turn would carry the first straight back over with the
     // second.
     let renames: Vec<Move> = moved
-        .map(|moved| renamed(moved, &source, &target))
+        .map(|moved| renamed(moved.host_identity(), &source, &target))
         .into_iter()
-        .chain(exchanged.map(|moved| renamed(moved, &target, &source)))
+        .chain(exchanged.map(|moved| renamed(moved.host_identity(), &target, &source)))
         .collect();
     if !renames.is_empty() {
         session.rebind(&renames);
+    }
+    if let Some(moved) = moved {
+        session.move_name(moved, &source, &target);
+    }
+    if let Some(exchanged) = exchanged {
+        session.move_name(exchanged, &target, &source);
     }
     context.reply(&RenameResponse {})
 }
@@ -199,10 +206,10 @@ fn renamed(entry: HostIdentity, from: &Site, to: &Site) -> Move {
 
 /// `None` where the entry cannot be stat'd: the rename below then fails on the
 /// same entry and returns the errno, or the target name is free.
-fn identity_at(site: &Site) -> Option<HostIdentity> {
+fn identity_at(site: &Site) -> Option<NodeIdentity> {
     HostAttr::of_child(site.directory.as_fd(), &site.name)
         .ok()
-        .map(|host| host.host_identity())
+        .map(|host| host.node_identity())
 }
 
 /// The link is made from the `/proc/self/fd` entry of the target with

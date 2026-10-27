@@ -21,30 +21,31 @@
 //! keeps its descriptor until its recall ends.
 //!
 //! A descriptor of a file whose last name is gone is not a cache entry, since
-//! no reopen could find the file again. When a removal through a mount takes
-//! that last name, the node of that mount stores the descriptor the removal
-//! opened, outside the budget, until the node is dropped. The guest kernel of
-//! that mount drops the removed name at once, so it forgets the node unless
-//! something such as a working directory still uses it.
+//! no reopen could find the file again. The nodes of that file store it outside
+//! the budget ([`crate::data::unnamed`]).
 //!
 //! The ledger lock is never held across a host syscall and never across the
 //! table lock of a session. Eviction takes descriptors out of their slots under
-//! the ledger lock and closes them after releasing it. A reopen takes only the
-//! single-flight lock of its node, so a thousand threads meeting the same
+//! the ledger lock and lets go of them after releasing it. A reopen takes only
+//! the single-flight lock of its node, so a thousand threads meeting the same
 //! evicted node perform one reopen.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::num::NonZeroUsize;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use rustix::io::Errno;
+use tokio::sync::mpsc;
+use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::{HostBacking, NamespacePath};
 
 use crate::data::host_paths::HostPaths;
 use crate::data::node::Placement;
-use crate::host::attr::{HostAttr, NodeIdentity};
+use crate::data::unnamed::{EvictedFd, HandedOver, NodeFd, Unnamed};
+use crate::host::attr::{HostAttr, IdentityMatch, NodeIdentity};
 use crate::host::open::pin_relative;
 use crate::namespace::Namespace;
 
@@ -63,8 +64,11 @@ pub struct NodePin {
     identity: NodeIdentity,
     host_paths: Mutex<HostPaths<HostBacking>>,
     state: Mutex<Slot>,
-    /// Set by [`Self::remove_name`] once the last name of the file is gone.
-    unnamed: OnceLock<Arc<OwnedFd>>,
+    /// Of the session of the node: an evicted descriptor of a session that
+    /// asked is handed over where its file has no name left.
+    removed_names: RemovedNames,
+    /// Set once the last name of the file is known to be gone.
+    unnamed: OnceLock<Arc<Unnamed>>,
     /// Single-flight: one reopen per node, however many threads wait for it.
     repin: Mutex<()>,
 }
@@ -94,38 +98,46 @@ struct Slot {
 #[derive(Debug)]
 enum Cached {
     /// Counted by the budget.
-    Resident(Arc<OwnedFd>),
+    Resident(NodeFd),
     /// The budget has evicted it. The descriptor lives on for as long as
     /// another reference to it exists.
-    Evicted(Weak<OwnedFd>),
+    Evicted(EvictedFd),
 }
 
 impl Slot {
-    fn resident(&self) -> Option<&Arc<OwnedFd>> {
+    fn resident(&self) -> Option<&NodeFd> {
         match &self.descriptor {
             Cached::Resident(fd) => Some(fd),
             Cached::Evicted(_) => None,
         }
     }
 
-    /// The caller drops the returned reference outside the ledger lock, since
-    /// closing the descriptor is a host syscall.
-    fn evict(&mut self) -> Option<Arc<OwnedFd>> {
-        let fd = Arc::clone(self.resident()?);
-        self.descriptor = Cached::Evicted(Arc::downgrade(&fd));
+    /// The caller lets go of the returned reference outside the ledger lock,
+    /// since that reads the link count and may close the descriptor, both host
+    /// syscalls.
+    fn evict(&mut self) -> Option<NodeFd> {
+        let fd = self.resident()?.clone();
+        self.descriptor = Cached::Evicted(fd.evict());
         Some(fd)
     }
 
     /// The evicted descriptor, while another reference to it exists.
-    fn take_back(&self) -> Option<Arc<OwnedFd>> {
+    fn take_back(&self) -> Option<NodeFd> {
         match &self.descriptor {
             Cached::Resident(_) => None,
-            Cached::Evicted(fd) => fd.upgrade(),
+            Cached::Evicted(fd) => fd.take_back(),
         }
     }
 
-    fn fill(&mut self, fd: Arc<OwnedFd>) {
+    fn fill(&mut self, fd: NodeFd) {
         self.descriptor = Cached::Resident(fd);
+    }
+
+    fn is_open(&self) -> bool {
+        match &self.descriptor {
+            Cached::Resident(_) => true,
+            Cached::Evicted(fd) => fd.is_open(),
+        }
     }
 }
 
@@ -137,9 +149,9 @@ impl NodePin {
     /// only once the budget has evicted the descriptor and no open handle or
     /// running operation uses it any more. Every other host errno, such as a
     /// resource or IO error, propagates unchanged.
-    pub fn descriptor(self: &Arc<Self>, namespace: &Namespace) -> Result<Arc<OwnedFd>, Errno> {
-        if let Some(fd) = self.unnamed.get() {
-            return Ok(Arc::clone(fd));
+    pub fn descriptor(self: &Arc<Self>, namespace: &Namespace) -> Result<NodeFd, Errno> {
+        if let Some(unnamed) = self.unnamed.get() {
+            return Ok(unnamed.descriptor());
         }
         if let Some(fd) = self.resident() {
             self.budget.touch(self);
@@ -149,7 +161,7 @@ impl NodePin {
     }
 
     #[must_use]
-    pub fn resident(&self) -> Option<Arc<OwnedFd>> {
+    pub fn resident(&self) -> Option<NodeFd> {
         self.state().resident().cloned()
     }
 
@@ -159,8 +171,9 @@ impl NodePin {
     }
 
     /// `entry` is the file of this node, opened before `remove` takes one of
-    /// its names. Where that was the last name, the node stores `entry` from
-    /// then on, since afterwards the file cannot be reached through any path.
+    /// its names ([`NodeFd::removing`]). Where that was the last name, the node
+    /// stores `entry` from then on, since afterwards the file cannot be reached
+    /// through any path, and it is returned for the other nodes of the file.
     ///
     /// `remove` runs under the single-flight lock, so a reopen that overlaps it
     /// waits and then returns `entry`. A reopen of its own would walk to a name
@@ -171,24 +184,36 @@ impl NodePin {
     /// The errno of `remove`.
     pub fn remove_name(
         &self,
-        entry: OwnedFd,
+        entry: NodeFd,
         remove: impl FnOnce() -> Result<(), Errno>,
-    ) -> Result<(), Errno> {
+    ) -> Result<Option<Arc<Unnamed>>, Errno> {
         let _flight = self.repin.lock().unwrap_or_else(PoisonError::into_inner);
-        remove()?;
-        match HostAttr::of(entry.as_fd()) {
-            Ok(attr) if attr.has_no_name() => {
-                if self.unnamed.set(Arc::new(entry)).is_ok() {
-                    let _before = self.budget.unnamed.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            Ok(_) => {}
-            Err(errno) => tracing::warn!(
-                %errno,
-                "the link count of a removed entry could not be read, so its node fails with ESTALE once evicted"
-            ),
+        let unnamed = entry.remove_name(remove)?;
+        if let Some(unnamed) = &unnamed {
+            self.keep(unnamed);
         }
-        Ok(())
+        Ok(unnamed)
+    }
+
+    /// Whether the node refers to the file of `unnamed`, which it then stores.
+    /// Without a birth time on both sides, only a descriptor that the node has
+    /// open shows it: the host gives the inode number of a removed file to a
+    /// new file, but not while a descriptor of the removed file is open.
+    pub fn adopt(&self, unnamed: &Arc<Unnamed>) -> bool {
+        let same = match self.identity.matching(&unnamed.file()) {
+            IdentityMatch::Different => false,
+            IdentityMatch::ProvenByBirth => true,
+            IdentityMatch::ByNumbers => self.has_no_name() || self.state().is_open(),
+        };
+        if same {
+            self.keep(unnamed);
+        }
+        same
+    }
+
+    /// A descriptor stored earlier stays.
+    fn keep(&self, unnamed: &Arc<Unnamed>) {
+        let _stored_before = self.unnamed.set(Arc::clone(unnamed));
     }
 
     /// A snapshot, as [`Self::first_host_path`] is.
@@ -228,12 +253,12 @@ impl NodePin {
         )
     }
 
-    fn repin(self: &Arc<Self>, namespace: &Namespace) -> Result<Arc<OwnedFd>, Errno> {
+    fn repin(self: &Arc<Self>, namespace: &Namespace) -> Result<NodeFd, Errno> {
         // The thread that takes this lock reopens. Every other thread waits and
         // then finds the slot filled by the check below.
         let _flight = self.repin.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(fd) = self.unnamed.get() {
-            return Ok(Arc::clone(fd));
+        if let Some(unnamed) = self.unnamed.get() {
+            return Ok(unnamed.descriptor());
         }
         if let Some(fd) = self.resident() {
             self.budget.touch(self);
@@ -245,9 +270,15 @@ impl NodePin {
         // No ledger lock and no session table lock is held here.
         let fd = match held {
             Some(fd) => fd,
-            None => Arc::new(self.pin_again(namespace)?),
+            None => match self.pin_again(namespace) {
+                Ok(fd) => NodeFd::cached(fd, &self.budget, self.removed_names),
+                // A removal through another mount took the last name and has
+                // not passed its descriptor to this node yet.
+                Err(Errno::STALE) => self.budget.in_removal(&self.identity).ok_or(Errno::STALE)?,
+                Err(error) => return Err(error),
+            },
         };
-        self.state().fill(Arc::clone(&fd));
+        self.state().fill(fd.clone());
         self.budget.admit(self);
         Ok(fd)
     }
@@ -318,9 +349,6 @@ impl Drop for NodePin {
             let tick = slot.tick;
             self.budget.retire(tick);
         }
-        if self.unnamed.get().is_some() {
-            let _before = self.budget.unnamed.fetch_sub(1, Ordering::Relaxed);
-        }
     }
 }
 
@@ -329,6 +357,33 @@ pub struct DescriptorBudget {
     budget: usize,
     ledger: Mutex<Ledger>,
     unnamed: AtomicUsize,
+    unnamed_sender: mpsc::UnboundedSender<Arc<Unnamed>>,
+    /// Taken once, by the task that passes the descriptors to the sessions.
+    unnamed_receiver: Mutex<Option<HandedOver>>,
+    /// Sharded by inode, so that removals of different files rarely share a
+    /// lock.
+    removals: Box<[Mutex<InFlight>]>,
+}
+
+/// The removals through a mount in flight, each with the entry it opened.
+type InFlight = Vec<(NodeIdentity, NodeFd)>;
+
+/// The entry a removal through a mount opened, which a reopen of another node
+/// of the file takes while the removal runs.
+#[must_use]
+#[derive(Debug)]
+pub struct RemovalInFlight<'a> {
+    budget: &'a DescriptorBudget,
+    file: NodeIdentity,
+    entry: NodeFd,
+}
+
+impl Drop for RemovalInFlight<'_> {
+    fn drop(&mut self) {
+        self.budget
+            .removals_of(&self.file)
+            .retain(|(_, entry)| !entry.same_as(&self.entry));
+    }
 }
 
 #[derive(Debug, Default)]
@@ -364,7 +419,7 @@ impl Ledger {
     /// outside the lock; the count stands above the budget by that descriptor
     /// until the lease is given up. With no idle lease, the last cached
     /// descriptor goes too.
-    fn trim(&mut self, budget: usize) -> (Vec<Arc<OwnedFd>>, AskedBack) {
+    fn trim(&mut self, budget: usize) -> (Vec<NodeFd>, AskedBack) {
         let mut evicted = Vec::new();
         while self.resident + self.leased > budget {
             if self.resident <= 1
@@ -382,7 +437,7 @@ impl Ledger {
 
     /// `Ok(None)` is a slot dropped already, whose descriptor went with its
     /// node.
-    fn evict_pin(&mut self) -> Result<Option<Arc<OwnedFd>>, NothingResident> {
+    fn evict_pin(&mut self) -> Result<Option<NodeFd>, NothingResident> {
         let (_, slot) = self.order.pop_first().ok_or(NothingResident)?;
         self.resident -= 1;
         Ok(slot.upgrade().and_then(|pin| pin.state().evict()))
@@ -510,10 +565,15 @@ impl DescriptorLimit {
 impl DescriptorBudget {
     #[must_use]
     pub fn new(budget: usize) -> Arc<Self> {
+        let (unnamed_sender, unnamed_receiver) = mpsc::unbounded_channel();
+        let shards = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         Arc::new(Self {
             budget,
             ledger: Mutex::new(Ledger::default()),
             unnamed: AtomicUsize::new(0),
+            unnamed_sender,
+            unnamed_receiver: Mutex::new(Some(unnamed_receiver)),
+            removals: (0..shards).map(|_| Mutex::default()).collect(),
         })
     }
 
@@ -544,18 +604,64 @@ impl DescriptorBudget {
         self.ledger().resident
     }
 
-    /// Published beside [`Self::resident`]: the descriptors that nodes store
-    /// outside the budget once a removal through their mount takes the last
-    /// name of their file.
+    /// Published beside [`Self::resident`]: the descriptors of files without
+    /// a name, outside the budget, also those handed over and not yet stored
+    /// by a node.
     #[must_use]
     pub fn unnamed(&self) -> usize {
         self.unnamed.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn count_unnamed_opened(&self) {
+        let _before = self.unnamed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_unnamed_closed(&self) {
+        let _before = self.unnamed.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn hand_over(&self, unnamed: Arc<Unnamed>) {
+        let _closed_at_shutdown_once_the_task_is_gone = self.unnamed_sender.send(unnamed);
+    }
+
+    /// `None` once taken.
+    pub fn take_unnamed_receiver(&self) -> Option<HandedOver> {
+        self.unnamed_receiver
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Registers `entry`, the file `file` opened before a removal through a
+    /// mount, until the returned value is dropped.
+    pub fn removing(&self, file: NodeIdentity, entry: &NodeFd) -> RemovalInFlight<'_> {
+        self.removals_of(&file).push((file, entry.clone()));
+        RemovalInFlight {
+            budget: self,
+            file,
+            entry: entry.clone(),
+        }
+    }
+
+    fn in_removal(&self, file: &NodeIdentity) -> Option<NodeFd> {
+        self.removals_of(file)
+            .iter()
+            .find(|(removed, _)| removed.matches(file))
+            .map(|(_, entry)| entry.clone())
+    }
+
+    fn removals_of(&self, file: &NodeIdentity) -> MutexGuard<'_, InFlight> {
+        let shards = u64::try_from(self.removals.len()).expect("a count of shards");
+        let shard = usize::try_from(file.inode % shards).expect("an index below the count");
+        self.removals[shard]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The caller must not hold the node table of a session: admitting one slot
     /// may evict another, and closing the evicted descriptor is a host syscall.
     #[must_use]
-    pub fn pin(self: &Arc<Self>, entry: Pinned) -> Arc<NodePin> {
+    pub fn pin(self: &Arc<Self>, entry: Pinned, removed_names: RemovedNames) -> Arc<NodePin> {
         let Pinned {
             fd,
             path,
@@ -569,9 +675,10 @@ impl DescriptorBudget {
             identity,
             host_paths: Mutex::new(HostPaths::new(host_path)),
             state: Mutex::new(Slot {
-                descriptor: Cached::Resident(Arc::new(fd)),
+                descriptor: Cached::Resident(NodeFd::cached(fd, self, removed_names)),
                 tick: 0,
             }),
+            removed_names,
             unnamed: OnceLock::new(),
             repin: Mutex::new(()),
         });
@@ -596,8 +703,9 @@ impl DescriptorBudget {
             }
             ledger.trim(self.budget)
         };
-        // Outside the ledger lock: closing a descriptor is a host syscall, and
-        // giving a lease back takes the lock of its holder.
+        // Outside the ledger lock: letting go of a descriptor reads its link
+        // count and may close it, and giving a lease back takes the lock of its
+        // holder.
         drop(evicted);
         asked.give_back();
     }
@@ -686,6 +794,7 @@ mod tests {
     use crate::host::{FileKind, Grafts};
     use std::os::fd::AsRawFd as _;
     use std::path::Path;
+    use tokio::sync::mpsc::error::TryRecvError;
     use voidport_rules::{
         HostTarget, Name, Ownership, OwnershipMode, RuleSpec, RuleTable, ServerIdentity, ShareMode,
         SquashIds,
@@ -756,7 +865,7 @@ mod tests {
         for index in 0..3 {
             let name = format!("file-{index}");
             drop(scratch.write(&name, b"x"));
-            pins.push(budget.pin(entry(&scratch, &name)));
+            pins.push(budget.pin(entry(&scratch, &name), RemovedNames::Ignored));
         }
         assert_eq!(budget.resident(), 2);
         assert!(pins[0].resident().is_none(), "the oldest slot went first");
@@ -780,7 +889,7 @@ mod tests {
             .iter()
             .map(|name| {
                 drop(scratch.write(name, b"x"));
-                budget.pin(entry(&scratch, name))
+                budget.pin(entry(&scratch, name), RemovedNames::Ignored)
             })
             .collect();
         assert!(pins[0].resident().is_none());
@@ -826,7 +935,7 @@ mod tests {
             .iter()
             .map(|name| {
                 drop(scratch.write(name, b"x"));
-                budget.pin(entry(&scratch, name))
+                budget.pin(entry(&scratch, name), RemovedNames::Ignored)
             })
             .collect();
 
@@ -839,7 +948,7 @@ mod tests {
 
         drop(slot);
         drop(scratch.write("c", b"x"));
-        let _third = budget.pin(entry(&scratch, "c"));
+        let _third = budget.pin(entry(&scratch, "c"), RemovedNames::Ignored);
         assert_eq!(budget.resident(), 2, "the lease gave its slot back");
         assert!(pins[1].resident().is_some());
     }
@@ -872,7 +981,7 @@ mod tests {
 
         let scratch = TempDir::new("pin-lease-full");
         drop(scratch.write("a", b"x"));
-        let pin = budget.pin(entry(&scratch, "a"));
+        let pin = budget.pin(entry(&scratch, "a"), RemovedNames::Ignored);
         assert_eq!(first.asked(), 1);
         assert!(
             pin.resident().is_some(),
@@ -932,11 +1041,11 @@ mod tests {
         let namespace = namespace_grafting(scratch.path());
         let budget = DescriptorBudget::new(1);
         let path = scratch.write("victim", b"original");
-        let pin = budget.pin(entry(&scratch, "victim"));
+        let pin = budget.pin(entry(&scratch, "victim"), RemovedNames::Ignored);
         assert!(pin.descriptor(&namespace).is_ok());
 
         drop(scratch.write("other", b"x"));
-        let _filler = budget.pin(entry(&scratch, "other"));
+        let _filler = budget.pin(entry(&scratch, "other"), RemovedNames::Ignored);
         assert!(pin.resident().is_none());
         std::fs::remove_file(&path).expect("removable");
         std::fs::write(&path, b"impostor").expect("writable");
@@ -958,19 +1067,19 @@ mod tests {
         let namespace = namespace_grafting(scratch.path());
         let budget = DescriptorBudget::new(1);
         let path = scratch.write("open", b"contents");
-        let pin = budget.pin(entry(&scratch, "open"));
+        let pin = budget.pin(entry(&scratch, "open"), RemovedNames::Ignored);
         let held = pin.descriptor(&namespace).expect("resident");
 
         drop(scratch.write("filler", b"x"));
-        let filler = budget.pin(entry(&scratch, "filler"));
+        let filler = budget.pin(entry(&scratch, "filler"), RemovedNames::Ignored);
         assert!(pin.resident().is_none());
         std::fs::remove_file(&path).expect("removable");
         let taken = pin.descriptor(&namespace).expect("the held descriptor");
-        assert!(Arc::ptr_eq(&taken, &held));
+        assert!(taken.same_as(&held));
         assert_eq!(budget.resident(), 1, "it is cached and counted again");
 
         drop((taken, held, filler));
-        let _filler = budget.pin(entry(&scratch, "filler"));
+        let _filler = budget.pin(entry(&scratch, "filler"), RemovedNames::Ignored);
         assert_eq!(
             pin.descriptor(&namespace)
                 .expect_err("the descriptor has no reference left"),
@@ -986,15 +1095,20 @@ mod tests {
         let first = scratch.write("first", b"contents");
         let second = scratch.join("second");
         std::fs::hard_link(&first, &second).expect("linkable");
-        let pin = budget.pin(entry(&scratch, "first"));
+        let pin = budget.pin(entry(&scratch, "first"), RemovedNames::Ignored);
         pin.with_host_paths(|paths| paths.put_first(backing(scratch.path(), "second")));
 
-        pin.remove_name(open_path(&first), || rustix::fs::unlink(&first))
+        let removing = |path: &Path| NodeFd::removing(open_path(path), &budget);
+        let unnamed = pin
+            .remove_name(removing(&first), || rustix::fs::unlink(&first))
             .expect("removes");
-        assert!(!pin.has_no_name(), "the file has a second name");
+        assert!(unnamed.is_none(), "the file has a second name");
+        assert!(!pin.has_no_name());
         assert_eq!(budget.unnamed(), 0);
-        pin.remove_name(open_path(&second), || rustix::fs::unlink(&second))
+        let unnamed = pin
+            .remove_name(removing(&second), || rustix::fs::unlink(&second))
             .expect("removes");
+        assert!(unnamed.is_some());
         assert!(pin.has_no_name());
         assert_eq!(budget.unnamed(), 1);
 
@@ -1002,12 +1116,9 @@ mod tests {
         let stored = pin
             .descriptor(&namespace)
             .expect("the descriptor the removal opened");
-        let closed = Arc::downgrade(&stored);
-        drop((stored, pin));
-        assert!(
-            closed.upgrade().is_none(),
-            "dropping the node closed the descriptor"
-        );
+        let closed = stored.watched();
+        drop((stored, pin, unnamed));
+        assert!(!closed.is_open(), "dropping the node closed the descriptor");
         assert_eq!(budget.unnamed(), 0);
     }
 
@@ -1019,23 +1130,24 @@ mod tests {
         let namespace = namespace_grafting(scratch.path());
         let budget = DescriptorBudget::new(1);
         let path = scratch.write("removed", b"contents");
-        let pin = budget.pin(entry(&scratch, "removed"));
+        let pin = budget.pin(entry(&scratch, "removed"), RemovedNames::Ignored);
         let _filler = evict(&budget, &scratch, &pin);
-        let opened = open_path(&path);
+        let opened = NodeFd::removing(open_path(&path), &budget);
         let opened_number = opened.as_raw_fd();
 
         std::thread::scope(|threads| {
             let mut overlapping = None;
-            pin.remove_name(opened, || {
-                rustix::fs::unlink(&path)?;
-                overlapping = Some(threads.spawn(|| pin.descriptor(&namespace)));
-                assert!(
-                    pin.repin.try_lock().is_err(),
-                    "the reopen waits for the removal"
-                );
-                Ok(())
-            })
-            .expect("removes");
+            let _unnamed = pin
+                .remove_name(opened, || {
+                    rustix::fs::unlink(&path)?;
+                    overlapping = Some(threads.spawn(|| pin.descriptor(&namespace)));
+                    assert!(
+                        pin.repin.try_lock().is_err(),
+                        "the reopen waits for the removal"
+                    );
+                    Ok(())
+                })
+                .expect("removes");
             let reopened = overlapping
                 .expect("spawned")
                 .join()
@@ -1057,10 +1169,10 @@ mod tests {
         // second link the guest made.
         let mut pinned = entry(&scratch, "original");
         pinned.host_path = backing(scratch.path(), "copy");
-        let pin = budget.pin(pinned);
+        let pin = budget.pin(pinned, RemovedNames::Ignored);
 
         drop(scratch.write("filler", b"x"));
-        let filler = budget.pin(entry(&scratch, "filler"));
+        let filler = budget.pin(entry(&scratch, "filler"), RemovedNames::Ignored);
         assert!(pin.resident().is_none());
         std::fs::remove_file(scratch.join("copy")).expect("removable");
 
@@ -1072,7 +1184,7 @@ mod tests {
         );
 
         drop(filler);
-        let _filler = budget.pin(entry(&scratch, "filler"));
+        let _filler = budget.pin(entry(&scratch, "filler"), RemovedNames::Ignored);
         std::fs::remove_file(&original).expect("removable");
         assert_eq!(
             pin.descriptor(&namespace).expect_err("both names are gone"),
@@ -1089,12 +1201,12 @@ mod tests {
     ) -> Arc<NodePin> {
         let mut pinned = entry(scratch, name);
         pinned.path = NamespacePath::parse("/g/gone").expect("valid namespace path");
-        budget.pin(pinned)
+        budget.pin(pinned, RemovedNames::Ignored)
     }
 
     fn evict(budget: &Arc<DescriptorBudget>, scratch: &TempDir, pin: &NodePin) -> Arc<NodePin> {
         drop(scratch.write("filler", b"x"));
-        let filler = budget.pin(entry(scratch, "filler"));
+        let filler = budget.pin(entry(scratch, "filler"), RemovedNames::Ignored);
         assert!(pin.resident().is_none());
         filler
     }
@@ -1148,6 +1260,85 @@ mod tests {
     }
 
     #[test]
+    fn a_reopen_during_a_removal_through_another_mount_returns_the_entry_it_opened() {
+        let scratch = TempDir::new("pin-removal-peer");
+        let namespace = namespace_grafting(scratch.path());
+        let budget = DescriptorBudget::new(1);
+        let path = scratch.write("removed", b"contents");
+        let pin = budget.pin(entry(&scratch, "removed"), RemovedNames::Ignored);
+        let _filler = evict(&budget, &scratch, &pin);
+        let opened = NodeFd::removing(open_path(&path), &budget);
+
+        let in_flight = budget.removing(pin.identity(), &opened);
+        std::fs::remove_file(&path).expect("removable");
+        let reopened = pin
+            .descriptor(&namespace)
+            .expect("the entry of the removal");
+        assert!(reopened.same_as(&opened));
+
+        drop(in_flight);
+        assert!(budget.in_removal(&pin.identity()).is_none());
+    }
+
+    /// Without a birth time, the numbers of a node match a new file that got
+    /// the inode of the removed one, so only a node with its own descriptor
+    /// still open is shown to be the removed file.
+    #[test]
+    fn a_node_adopts_the_descriptor_of_an_unnamed_file_only_while_it_has_its_own_open() {
+        let scratch = TempDir::new("pin-adopt");
+        let budget = DescriptorBudget::new(2);
+        let path = scratch.write("removed", b"contents");
+        let without_birth = || {
+            let mut pinned = entry(&scratch, "removed");
+            pinned.identity.birth = None;
+            budget.pin(pinned, RemovedNames::Ignored)
+        };
+        let closed = without_birth();
+        let open = without_birth();
+        drop(scratch.write("filler", b"x"));
+        let _filler = budget.pin(entry(&scratch, "filler"), RemovedNames::Ignored);
+        assert!(closed.resident().is_none());
+
+        let unnamed = NodeFd::removing(open_path(&path), &budget)
+            .remove_name(|| rustix::fs::unlink(&path))
+            .expect("removes")
+            .expect("the last name is gone");
+        assert!(!closed.adopt(&unnamed));
+        assert!(open.adopt(&unnamed));
+        assert!(open.has_no_name());
+    }
+
+    #[test]
+    fn a_holder_hands_over_an_evicted_descriptor_only_where_the_file_has_no_name() {
+        let scratch = TempDir::new("pin-hand-over");
+        let namespace = namespace_grafting(scratch.path());
+        let budget = DescriptorBudget::new(1);
+        let mut handed_over = budget.take_unnamed_receiver().expect("taken once");
+        let removed = scratch.write("removed", b"contents");
+        drop(scratch.write("named", b"contents"));
+        let held_past_eviction = |name: &str| {
+            let pin = budget.pin(entry(&scratch, name), RemovedNames::Asked);
+            let held = pin.descriptor(&namespace).expect("resident");
+            drop(evict(&budget, &scratch, &pin));
+            (pin, held)
+        };
+
+        let (named, held) = held_past_eviction("named");
+        drop(held);
+        assert_eq!(handed_over.try_recv().err(), Some(TryRecvError::Empty));
+
+        let (pin, held) = held_past_eviction("removed");
+        std::fs::remove_file(&removed).expect("removable");
+        drop(held);
+        let unnamed = handed_over.try_recv().expect("handed over");
+        assert!(pin.identity().matches(&unnamed.file()));
+        assert_eq!(budget.unnamed(), 1);
+        drop(unnamed);
+        assert_eq!(budget.unnamed(), 0, "no node stored it");
+        drop(named);
+    }
+
+    #[test]
     fn the_budget_is_derived_from_the_limit_startup_reached() {
         let budget = |configured, soft| {
             let budget =
@@ -1187,5 +1378,13 @@ mod tests {
             birth: None,
             ..base
         }));
+        assert_eq!(base.matching(&base), IdentityMatch::ProvenByBirth);
+        assert_eq!(
+            base.matching(&NodeIdentity {
+                birth: None,
+                ..base
+            }),
+            IdentityMatch::ByNumbers
+        );
     }
 }

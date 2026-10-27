@@ -1,7 +1,6 @@
 //! What the tests of leases and delegations share.
 
-use std::os::fd::{AsFd as _, OwnedFd};
-use std::sync::Arc;
+use std::os::fd::AsFd as _;
 use std::time::Duration;
 
 use rustix::fs::{Mode, OFlags};
@@ -13,16 +12,17 @@ use voidport_test_host::TempDir;
 
 use crate::data::recall::Recalls;
 use crate::data::subscribe::{Notice, NotificationQueue, Wake};
+use crate::data::unnamed::NodeFd;
 use crate::host::attr::{HostAttr, NodeIdentity};
 
 /// A file of `scratch` opened by path, as a node pins it.
-pub fn pinned_file(scratch: &TempDir, name: &str) -> (Arc<OwnedFd>, NodeIdentity) {
+pub fn pinned_file(scratch: &TempDir, name: &str) -> (NodeFd, NodeIdentity) {
     let pinned = rustix::fs::open(scratch.write(name, b"data"), OFlags::PATH, Mode::empty())
         .expect("the file opens by path");
     let identity = HostAttr::of(pinned.as_fd())
         .expect("stattable")
         .node_identity();
-    (Arc::new(pinned), identity)
+    (NodeFd::detached(pinned), identity)
 }
 
 pub async fn renew_window(recalls: &Recalls, length: Duration) {
