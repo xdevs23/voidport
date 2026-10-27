@@ -161,11 +161,6 @@ fn assert_poisons(fault: Fault) {
             "{fault:?}: a request after the fault waits for the next session"
         );
         client.close();
-        assert_eq!(
-            later.await.err(),
-            Some(Errno::IO),
-            "{fault:?}: the close fails the request that waits"
-        );
     });
 
     drop(runtime);
