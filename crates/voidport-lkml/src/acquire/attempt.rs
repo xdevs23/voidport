@@ -110,7 +110,6 @@ pub(super) async fn run_attempt(
             replay: replay_failures,
         })));
     }
-    check_cancellation(corpus, signals, Some((attempt, &mut failures)))?;
     Ok(())
 }
 

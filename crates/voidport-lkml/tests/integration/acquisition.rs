@@ -435,9 +435,8 @@ fn inter_unit_signals_preserve_completed_attempt_and_restart_only_second() {
             .stderr(Stream::Null)
             .spawn()
             .unwrap();
-        // The runtime directory of an attempt is removed when the attempt ends,
-        // after the collector checked for a signal at its completion. From then
-        // on the collector waits out the delay before the next query.
+        // The runtime directory of an attempt is removed when the attempt ends.
+        // From then on the collector waits out the delay before the next query.
         wait_until(
             &mut child,
             "the completion of the first attempt",
