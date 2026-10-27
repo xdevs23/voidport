@@ -219,6 +219,8 @@ pub enum ErrorCode {
     BindFailed,
     /// Nothing was published: neither memory nor the state file changed.
     PersistFailed,
+    /// The server shut down before it sent the reply.
+    ShuttingDown,
     Internal,
 }
 
@@ -235,6 +237,7 @@ impl ErrorCode {
             Self::InvalidConfiguration => "invalid-configuration",
             Self::BindFailed => "bind-failed",
             Self::PersistFailed => "persist-failed",
+            Self::ShuttingDown => "shutting-down",
             Self::Internal => "internal",
         }
     }
@@ -304,6 +307,7 @@ mod tests {
             ErrorCode::InvalidConfiguration,
             ErrorCode::BindFailed,
             ErrorCode::PersistFailed,
+            ErrorCode::ShuttingDown,
             ErrorCode::Internal,
         ];
         for code in codes {

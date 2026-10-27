@@ -71,6 +71,7 @@ fn start(
     stream.set_nonblocking(false)?;
     let socket = Arc::new(Mutex::new(Some(stream.try_clone()?)));
     let runtime = Handle::current();
+    let open = plane.open_connections().open();
     let channels = Arc::new(Channels::new(plane, peer));
     let let_go = Arc::clone(&socket);
     let thread = std::thread::Builder::new()
@@ -79,6 +80,7 @@ fn start(
             converse(stream, &channels, &runtime);
             drop(taken(&let_go));
             runtime.block_on(channels.close());
+            drop(open);
         })?;
     Ok(Conversation { socket, thread })
 }

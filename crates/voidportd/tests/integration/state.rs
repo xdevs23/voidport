@@ -12,7 +12,7 @@ use voidport_control::{
 };
 use voidport_rules::{GuestIds, HostIds, NamespacePath, OwnerPresentation};
 use voidport_test_support::create_directory;
-use voidportd::control::service::Service;
+use voidportd::control::service::{Handled, Service};
 use voidportd::data::descriptor_budget::DescriptorLimit;
 use voidportd::error::render;
 use voidportd::state::{
@@ -87,7 +87,10 @@ fn an_unrelated_mutation_leaves_sentinels_and_relative_targets_unresolved() {
     let response = service.handle(Request::NamespaceCreate {
         namespace: NamespaceSpec::new(name("other")),
     });
-    assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+    assert!(
+        matches!(response, Handled::Answered(Response::Ok { .. })),
+        "{response:?}"
+    );
 
     let text = fs::read_to_string(&path).expect("the state file is readable");
     assert!(
@@ -423,7 +426,10 @@ fn startup_sweeps_an_orphaned_persist_temporary() {
     let response = daemon.service().handle(Request::NamespaceCreate {
         namespace: NamespaceSpec::new(name("after-sweep")),
     });
-    assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+    assert!(
+        matches!(response, Handled::Answered(Response::Ok { .. })),
+        "{response:?}"
+    );
     assert!(
         load_document(&path)
             .expect("the post-sweep persist loads")
@@ -521,7 +527,10 @@ fn an_accepted_mutation_reaches_both_memory_and_the_file() {
         namespace: name("portable"),
         rule: Rule::new("/project/notes.txt", ShareMode::Ro),
     });
-    assert!(matches!(response, Response::Ok { .. }), "{response:?}");
+    assert!(
+        matches!(response, Handled::Answered(Response::Ok { .. })),
+        "{response:?}"
+    );
 
     let persisted = load_document(&path).expect("parses");
     assert_eq!(

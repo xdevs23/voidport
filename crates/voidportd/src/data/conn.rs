@@ -112,12 +112,21 @@ const WRITE_CALL_MAX: u32 = 0x7fff_f000;
 const WRITE_CALL_PIECES: usize = linux_raw_sys::general::UIO_MAXIOV as usize;
 
 /// Every error ends the connection, because a byte stream cannot recover from
-/// one.
-pub async fn serve<S: DataStream>(stream: S, plane: Arc<DataPlane>, peer: Peer) {
-    let transport = peer.transport;
-    let address = peer.address.clone();
-    if let Err(error) = converse(stream, plane, peer).await {
-        tracing::debug!(%error, %transport, peer = %address, "data connection ended");
+/// one. The connection counts as open from the call on, before the future first
+/// runs.
+pub fn serve<S: DataStream>(
+    stream: S,
+    plane: Arc<DataPlane>,
+    peer: Peer,
+) -> impl Future<Output = ()> + Send {
+    let open = plane.open_connections().open();
+    async move {
+        let transport = peer.transport;
+        let address = peer.address.clone();
+        if let Err(error) = converse(stream, plane, peer).await {
+            tracing::debug!(%error, %transport, peer = %address, "data connection ended");
+        }
+        drop(open);
     }
 }
 

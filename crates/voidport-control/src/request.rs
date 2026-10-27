@@ -104,6 +104,11 @@ requests! {
         mode: AuthMode,
     } => "auth-set",
     SessionList {} => "session-list",
+    /// The reply lists the sessions still registered once the server has no
+    /// data connection open and has handled the end of every one, so a session
+    /// in the reply outlived its connections. When the server shuts down
+    /// first, the reply is the error [`ErrorCode::ShuttingDown`].
+    SessionListOnceDisconnected {} => "session-list-once-disconnected",
     /// The reply shows the endpoint it actually bound, which is the name
     /// `listener-remove` takes.
     ListenerAdd {
@@ -268,6 +273,10 @@ mod tests {
             (Request::ServerInfo {}, r#"{"op":"server-info"}"#),
             (Request::SessionList {}, r#"{"op":"session-list"}"#),
             (
+                Request::SessionListOnceDisconnected {},
+                r#"{"op":"session-list-once-disconnected"}"#,
+            ),
+            (
                 Request::ListenerAdd {
                     listener: Listener::Tcp {
                         addr: "127.0.0.1:9000".parse().expect("valid address"),
@@ -357,6 +366,7 @@ mod tests {
                 mode: AuthMode::None,
             },
             Request::SessionList {},
+            Request::SessionListOnceDisconnected {},
             Request::ListenerAdd {
                 listener: Listener::vsock(1024),
             },

@@ -333,7 +333,12 @@ pub enum AuthCommand {
 #[derive(Debug, Subcommand)]
 pub enum SessionCommand {
     /// List the sessions the server is currently serving.
-    List,
+    List {
+        /// Wait until the server has no data connection open and has handled
+        /// the end of each, and list the sessions it still has then.
+        #[arg(long)]
+        once_disconnected: bool,
+    },
 }
 
 #[derive(Debug, Args)]

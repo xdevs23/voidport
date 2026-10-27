@@ -9,6 +9,7 @@ use voidport_rules::{EffectiveMode, NamespacePath, Resolution, TableError, Xattr
 
 use crate::data::descriptor_budget::{DescriptorBudget, DescriptorLimit};
 use crate::data::listener::{BoundListener, DataListeners, ListenerError};
+use crate::data::open::OpenConnections;
 use crate::data::sessions::Sessions;
 use crate::data::subscribe::{NotificationQueue, Subscribers};
 use crate::error::render;
@@ -130,6 +131,14 @@ impl Published {
     }
 }
 
+/// A request waits only where its reply depends on an event of the data
+/// plane, which the control listener waits for without delaying a shutdown.
+#[derive(Debug)]
+pub enum Handled {
+    Answered(Response),
+    OnceDisconnected,
+}
+
 #[derive(Debug)]
 pub struct Service {
     state_file: PathBuf,
@@ -140,6 +149,7 @@ pub struct Service {
     mutations: Mutex<()>,
     published: Arc<Published>,
     sessions: Arc<Sessions>,
+    open_connections: Arc<OpenConnections>,
     /// A cell because the service exists before the listeners bind. The set of
     /// listeners inside changes at runtime, so every read is a fresh read.
     listeners: OnceLock<Arc<DataListeners>>,
@@ -172,6 +182,7 @@ impl Service {
                 registry: loaded.registry,
             }),
             sessions: Sessions::new(),
+            open_connections: OpenConnections::new(),
             listeners: OnceLock::new(),
             descriptor_budget,
             log_file,
@@ -208,6 +219,11 @@ impl Service {
     }
 
     #[must_use]
+    pub fn open_connections(&self) -> Arc<OpenConnections> {
+        Arc::clone(&self.open_connections)
+    }
+
+    #[must_use]
     pub fn state_file(&self) -> &Path {
         &self.state_file
     }
@@ -228,15 +244,15 @@ impl Service {
     }
 
     #[must_use]
-    pub fn handle_line(&self, line: &[u8]) -> Response {
+    pub fn handle_line(&self, line: &[u8]) -> Handled {
         match voidport_control::parse_request(line) {
             Ok(request) => self.handle(request),
-            Err(error) => Response::error(error),
+            Err(error) => Handled::Answered(Response::error(error)),
         }
     }
 
     #[must_use]
-    pub fn handle(&self, request: Request) -> Response {
+    pub fn handle(&self, request: Request) -> Handled {
         let result = match request {
             Request::ServerInfo {} => Ok(self.server_info()),
             Request::NamespaceList {} => Ok(self.namespace_list()),
@@ -281,14 +297,20 @@ impl Service {
                 Ok(())
             }),
             Request::SessionList {} => Ok(self.session_list()),
+            Request::SessionListOnceDisconnected {} => return Handled::OnceDisconnected,
             Request::ListenerAdd { listener } => self.listener_add(listener),
             Request::ListenerRemove { endpoint } => self.listener_remove(&endpoint),
             Request::Resolve { namespace, path } => self.resolve(&namespace, &path),
         };
-        match result {
+        Handled::Answered(match result {
             Ok(reply) => Response::ok(reply),
             Err(error) => Response::error(error),
-        }
+        })
+    }
+
+    pub async fn session_list_once_disconnected(&self) -> Reply {
+        self.open_connections.none().await;
+        self.session_list()
     }
 
     fn server_info(&self) -> Reply {
@@ -708,12 +730,12 @@ fn internal(message: &str) -> ControlError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io;
     use voidport_control::NamespaceName;
 
-    fn service() -> Service {
+    pub(in crate::control) fn service() -> Service {
         let document = StateDocument::default();
         Service::new(
             "state.toml",
@@ -785,7 +807,7 @@ mod tests {
                 endpoint: "any:1024".to_owned(),
             },
         ] {
-            let Response::Error { error } = service.handle(request) else {
+            let Handled::Answered(Response::Error { error }) = service.handle(request) else {
                 panic!("a service with no data plane cannot serve a listener operation");
             };
             assert_eq!(error.code, ErrorCode::Internal);
@@ -795,7 +817,7 @@ mod tests {
     #[test]
     fn resolve_in_an_unknown_namespace_is_not_found() {
         let service = service();
-        let Response::Error { error } = service.handle(Request::Resolve {
+        let Handled::Answered(Response::Error { error }) = service.handle(Request::Resolve {
             namespace: NamespaceName::new("missing").expect("valid name"),
             path: "/a".to_owned(),
         }) else {

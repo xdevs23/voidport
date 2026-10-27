@@ -235,7 +235,12 @@ impl Command {
                 namespace: namespace_name(namespace)?,
                 mode: (*mode).into(),
             },
-            Self::Session(SessionCommand::List) => Request::SessionList {},
+            Self::Session(SessionCommand::List {
+                once_disconnected: false,
+            }) => Request::SessionList {},
+            Self::Session(SessionCommand::List {
+                once_disconnected: true,
+            }) => Request::SessionListOnceDisconnected {},
             Self::Listener(ListenerCommand::Add { endpoint }) => Request::ListenerAdd {
                 listener: endpoint.to_listener()?,
             },
@@ -313,6 +318,7 @@ mod tests {
             &["voidport-ctl", "privileged-bits", "enable", "p"],
             &["voidport-ctl", "auth", "set", "p", "--mode", "none"],
             &["voidport-ctl", "session", "list"],
+            &["voidport-ctl", "session", "list", "--once-disconnected"],
             &[
                 "voidport-ctl",
                 "listener",

@@ -8,6 +8,7 @@ use super::descriptor_budget::DescriptorBudget;
 use super::ids::Generations;
 use super::ino::InoAllocator;
 use super::leases::{LeaseTask, LeaseThread, Leases};
+use super::open::OpenConnections;
 use super::pool::Pool;
 use super::sessions::{Sessions, tell_handed_over};
 use super::token::Signer;
@@ -49,6 +50,7 @@ pub enum PlaneError {
 pub struct DataPlane {
     namespaces: Arc<Published>,
     sessions: Arc<Sessions>,
+    open_connections: Arc<OpenConnections>,
     identity: Identity,
     pool: Pool,
     memory: Arc<Memory>,
@@ -74,6 +76,7 @@ impl DataPlane {
         Ok(Arc::new(Self {
             namespaces: service.published(),
             sessions,
+            open_connections: service.open_connections(),
             leases,
             _telling: telling,
             identity: Identity {
@@ -140,6 +143,11 @@ impl DataPlane {
     #[must_use]
     pub fn sessions(&self) -> Arc<Sessions> {
         Arc::clone(&self.sessions)
+    }
+
+    #[must_use]
+    pub fn open_connections(&self) -> &Arc<OpenConnections> {
+        &self.open_connections
     }
 
     #[must_use]

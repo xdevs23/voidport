@@ -10,6 +10,7 @@ pub(crate) mod leases;
 pub(crate) mod listener;
 pub(crate) mod locks;
 pub(crate) mod node;
+pub(crate) mod open;
 pub(crate) mod ops;
 pub(crate) mod pool;
 pub(crate) mod recall;

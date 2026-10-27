@@ -10,7 +10,7 @@ use rustix::fs::OFlags;
 use support::fixture::Fixture;
 use support::wire::{ROOT, WireClient, status, whole_file_lock};
 use support::{Dial as _, TempDir, daemon_config, host_permissions};
-use voidport_control::{Reply, Request, Rule, ShareMode};
+use voidport_control::{Reply, Request, Response, Rule, ShareMode};
 use voidport_proto::frame::Frame;
 use voidport_proto::message::{ResponseBody, ResponseOutcome};
 use voidport_proto::ops::file::{SetlkRequest, SetlkResponse, lock_type};
@@ -407,6 +407,24 @@ fn the_control_plane_lists_live_sessions_with_their_counts() {
 
     other.disconnect(&fixture.server);
     assert_eq!(sessions(&mut control).len(), 1);
+}
+
+/// The request is sent while a session is live, and the server replies only
+/// once its connection has ended, so the reply lists no session.
+#[test]
+fn the_session_list_once_disconnected_is_answered_after_the_last_connection_ended() {
+    let fixture = Fixture::start("session-list-once-disconnected");
+    let mut control = fixture.server.connect();
+    let client = fixture.server.mount("plain", "/tree");
+    control.send_unread(&Request::SessionListOnceDisconnected {});
+    drop(client);
+    let answer = control.read_line().expect("the server replies");
+    assert_eq!(
+        serde_json::from_str::<Response>(&answer).expect("a control response"),
+        Response::ok(Reply::SessionList {
+            sessions: Vec::new()
+        })
+    );
 }
 
 #[test]

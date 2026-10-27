@@ -8,7 +8,7 @@ use tokio::sync::watch;
 use voidport_control::{ControlError, ErrorCode, Response};
 use voidport_tasks::Tasks;
 
-use super::service::Service;
+use super::service::{Handled, Service};
 use super::socket::ControlSocket;
 
 pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
@@ -95,12 +95,30 @@ async fn converse(
         // An empty line is malformed JSON and is answered like any other line.
         let request = request.to_vec();
         let handler = Arc::clone(&service);
-        let response = tokio::task::spawn_blocking(move || handler.handle_line(&request))
+        let answer = tokio::task::spawn_blocking(move || handler.handle_line(&request))
             .await
             .map_err(io::Error::other)?;
+        let response = match answer {
+            Handled::Answered(response) => response,
+            Handled::OnceDisconnected => session_list_once_disconnected(&service, &mut stop).await,
+        };
         if respond(&mut writer, &response, &mut stop).await? == Delivery::Abandoned {
             return Ok(());
         }
+    }
+}
+
+async fn session_list_once_disconnected(
+    service: &Service,
+    stop: &mut watch::Receiver<bool>,
+) -> Response {
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|stop| *stop) => Response::error(ControlError::new(
+            ErrorCode::ShuttingDown,
+            "the server shut down before every data connection ended",
+        )),
+        reply = service.session_list_once_disconnected() => Response::ok(reply),
     }
 }
 
@@ -271,6 +289,24 @@ mod tests {
         assert!(waiting, "the write waits for the peer");
         stop.send(true).expect("a receiver exists");
         assert_eq!(delivery.await, Delivery::Abandoned);
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_answers_the_wait_for_the_data_connections_with_an_error() {
+        let service = super::super::service::tests::service();
+        let open = service.open_connections().open();
+        let (stop, mut stopped) = watch::channel(false);
+        let mut answer = std::pin::pin!(session_list_once_disconnected(&service, &mut stopped));
+        assert!(
+            crate::data::pending(&mut answer).await,
+            "the answer waits for the open data connection"
+        );
+        stop.send(true).expect("a receiver exists");
+        let Response::Error { error } = answer.await else {
+            panic!("a server that shut down listed sessions");
+        };
+        assert_eq!(error.code, ErrorCode::ShuttingDown);
+        drop(open);
     }
 
     #[test]
