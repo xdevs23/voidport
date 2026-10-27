@@ -170,7 +170,7 @@ pub enum Death {
     Protocol(String),
     Local(String),
     /// The server is reachable but refuses to serve this mount. The
-    /// configuration may come back, so the probe keeps running.
+    /// configuration may come back, so the probe continues.
     Refused(String),
 }
 
@@ -1086,7 +1086,7 @@ mod tests {
     #[test]
     fn a_transient_refusal_keeps_the_mount_retrying() {
         // A handshake `EMFILE` is the host of the server out of descriptors. They
-        // may come back, so this is not the configuration refusal that answers
+        // may come back, so this is not the configuration refusal that fails
         // the requests waiting for a session.
         assert!(
             refusal(&ConnectError::Refused {

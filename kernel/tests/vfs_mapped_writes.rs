@@ -171,7 +171,7 @@ fn unmount_while_gone(page: u64) -> Result {
     // The close writes back what is dirty, so the store comes after it.
     drop(file);
     mapping.store(1, 0..page);
-    // The mapping of the child holds the last reference to the file.
+    // The mapping of the child has the last reference to the file.
     let supervision = Supervision::new();
     let holder = fork_child(|| {
         loop {

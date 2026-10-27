@@ -223,7 +223,7 @@ enum Peer {
     /// Ends each connection before the hello is answered, as a server that
     /// is not there fails an attempt.
     Dropping,
-    /// Holds each connection open and never answers the hello.
+    /// Accepts each connection and never answers its hello.
     Wedged,
 }
 
@@ -265,7 +265,7 @@ impl StandIn {
 
     fn wait_for_attempts(&self, count: usize) {
         for _ in 0..count {
-            self.attempts.recv().expect("the mount keeps dialing");
+            self.attempts.recv().expect("the mount dials again");
         }
     }
 
@@ -340,7 +340,7 @@ fn stopping_the_recovery_answers_a_waiting_request() {
 }
 
 /// The close of a file sends a flush that no interrupt ends, so a flush that
-/// waited for the server would hold `close(2)` for as long as it is away.
+/// waited for the server would block `close(2)` for as long as it is away.
 #[test]
 fn a_flush_while_the_server_is_away_is_answered_at_once() {
     let mut ground = Ground::start("flushed");
@@ -382,7 +382,7 @@ fn a_refusal_reaches_the_requests_waiting_for_the_server() {
     assert_eq!(
         client.state(),
         MountState::Reconnecting,
-        "the namespace may come back, so the mount keeps trying"
+        "the namespace may come back, so the mount tries again"
     );
 
     restart_with_state(&mut ground.server, &state_file(&ground.tree, &socket));
@@ -512,7 +512,7 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
     );
 }
 
-/// Nothing is left in flight on purpose: a syscall parked in the mount holds a
+/// Nothing is left in flight on purpose: a syscall parked in the mount has a
 /// reference to it, and the kernel would answer the unmount `EBUSY` for that
 /// reason.
 #[test]

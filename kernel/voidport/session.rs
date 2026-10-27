@@ -380,7 +380,7 @@ impl Session {
     /// That first attempt carries no deadline of its own. It ends when the
     /// handshake completes, when the connection fails, or when a signal
     /// interrupts the mounting task, which already holds the means to abandon
-    /// it. The background reconnect probe keeps its own bound.
+    /// it. The background reconnect probe has its own bound.
     pub(crate) fn open(
         server: Server,
         namespace: KVec<u8>,
@@ -934,8 +934,8 @@ impl Session {
     }
 
     /// The first step of a teardown that is decided: a mount without a session
-    /// answers its waiting and later requests with `EIO`, and a connected mount
-    /// keeps its connection for the final sync.
+    /// fails its waiting and later requests with `EIO`, and a connected mount
+    /// stays connected for the final sync.
     pub(crate) fn stop_reconnecting(&self) {
         let mut state = self.state.lock();
         if state.machine.stop_reconnecting() {

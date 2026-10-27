@@ -276,7 +276,7 @@ impl<C> Machine<C> {
     /// its last one runs to its end. A refused teardown leaves such a task behind
     /// ([`Machine::pause_recovery`] retires it and [`Machine::resume_recovery`]
     /// starts its replacement), and the survivor must not install a connection,
-    /// answer the waiting requests, or clear the handle of its replacement.
+    /// fail the waiting requests, or clear the handle of its replacement.
     /// Every transition of a probe checks this first.
     #[must_use]
     pub fn owns(&self, probe: u64) -> bool {

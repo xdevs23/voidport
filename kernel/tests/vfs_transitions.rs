@@ -472,7 +472,7 @@ pub(crate) fn reconnect_wait() -> Result {
 
     attempts.answer(Attempt::Dropped);
     // The probe makes one attempt at a time, so once an attempt is dropped, no
-    // refusal is left to answer the lookup below.
+    // refusal is left to fail the lookup below.
     let dropped_before = attempts.record.read(|record| record.dropped);
     attempts.wait(|record| record.dropped > dropped_before)?;
     let waiting = attempts.look_up_until_cut("/vfs-options/b")?;

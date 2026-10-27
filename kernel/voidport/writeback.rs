@@ -193,7 +193,8 @@ pub(crate) unsafe extern "C" fn writepages(
 }
 
 /// Sends the bytes `run` of the folios under writeback, and ends their
-/// writeback. A folio that [`unsent`] says was not sent is dirty again.
+/// writeback. A folio that was not sent, as [`unsent`] decides, is dirty
+/// again.
 ///
 /// # Safety
 ///
@@ -237,8 +238,8 @@ fn unsent(error: Error) -> bool {
 }
 
 /// Sends a dirty folio before an invalidation drops it from the page cache.
-/// A folio that [`unsent`] says was not sent remains, dirty, and fails the
-/// invalidation.
+/// A folio that was not sent, as [`unsent`] decides, remains, dirty, and fails
+/// the invalidation.
 ///
 /// An invalidation locks the folio before it unmaps it and unlocks it once it
 /// has dropped it, so no store marks it dirty again before then.
@@ -269,7 +270,8 @@ pub(crate) unsafe extern "C" fn launder_folio(folio: *mut bindings::folio) -> c_
 
 /// Sends the bytes `range` of the file of `inode` from its folios, through a
 /// handle of the file that writes in place, until `write::next` ends the
-/// write. An error other than one that [`unsent`] names goes to the mapping.
+/// write. An error of a send that [`unsent`] does not leave to a later one
+/// goes to the mapping.
 ///
 /// # Safety
 ///

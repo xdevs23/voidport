@@ -9,7 +9,7 @@ pub const INITIAL_DELAY: Duration = Duration::from_millis(100);
 pub const MAX_DELAY: Duration = Duration::from_secs(1);
 
 /// A peer that accepts the socket and never completes the handshake must not
-/// hold the probe forever.
+/// block the probe forever.
 pub const RECONNECT_ATTEMPT_BOUND: Duration = Duration::from_secs(5);
 
 /// A server that accepts the socket and never replies to the hello must not

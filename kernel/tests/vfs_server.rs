@@ -1549,8 +1549,9 @@ impl<S> Opened<S> {
         self.session.cut()
     }
 
-    /// The cut of the session without the stream, which kept would hold the
-    /// connection open after the mount closed its end.
+    /// The cut of the session without the stream, since a copy of the stream
+    /// left open would leave the connection open after the mount closed its
+    /// end.
     pub(super) fn into_cut(self) -> impl FnOnce() -> Result + Send + 'static {
         let session = self.session;
         move || session.cut()

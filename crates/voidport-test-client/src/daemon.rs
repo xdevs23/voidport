@@ -278,8 +278,7 @@ impl Drop for Restartable {
 
 /// A server is never started with `Command::spawn` from the test process. At
 /// `execve`, the forked child closes the descriptors it inherited on a mountpoint,
-/// and closing one on a FUSE mount whose server was just killed sends a `FLUSH`
-/// that waits for the whole reconnect window. The shell started through
+/// and that mount is busy until `execve` returns. The shell started through
 /// [`voidport_spawn`] has no descriptor of a mount of this process.
 #[derive(Debug)]
 struct Launcher {

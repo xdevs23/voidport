@@ -456,8 +456,8 @@ impl Mount {
         stopper: Stopper,
     ) -> Result<(), TeardownError> {
         // A callback that waits for the server would never settle, so the
-        // recovery is cancelled before the wait below, and a waiting callback
-        // is owed its answer now.
+        // recovery is cancelled before the wait below, which fails a waiting
+        // callback at once.
         self.client.stop_reconnecting();
         let unmounted = self.unmount_when_settled();
         task.end();

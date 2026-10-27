@@ -164,7 +164,7 @@ fn assert_poisons(fault: Fault) {
         assert_eq!(
             later.await.err(),
             Some(Errno::IO),
-            "{fault:?}: the close answers the request that waits"
+            "{fault:?}: the close fails the request that waits"
         );
     });
 
