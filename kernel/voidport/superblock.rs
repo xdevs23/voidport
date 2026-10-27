@@ -21,6 +21,7 @@ static SUPER_OPS: Table<bindings::super_operations> = Table::new(bindings::super
     destroy_inode: Some(crate::node::destroy),
     free_inode: Some(bindings::free_inode_nonrcu),
     put_super: Some(put_super),
+    umount_begin: Some(umount_begin),
     ..pin_init::zeroed()
 });
 
@@ -175,6 +176,15 @@ pub(crate) unsafe extern "C" fn kill_sb(sb: *mut bindings::super_block) {
         }
         bindings::kill_anon_super(sb);
     }
+}
+
+/// `umount -f` ends the requests that wait for a session, as the teardown
+/// does, so a mount whose server is gone can be unmounted once its callers
+/// have returned.
+unsafe extern "C" fn umount_begin(sb: *mut bindings::super_block) {
+    // SAFETY: the VFS passes a mounted superblock, whose `s_fs_info` is the
+    // mount `build` stored.
+    unsafe { mount_of(sb) }.session.stop_reconnecting();
 }
 
 /// Runs after every inode has been evicted.
