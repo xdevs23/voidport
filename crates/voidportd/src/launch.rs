@@ -7,7 +7,7 @@ use voidport_control::NamespaceName;
 use crate::data::listener::{Endpoint, Transport};
 
 /// Where the plain-transport note sends the reader.
-pub const SECURITY_SECTION: &str = "the Security section of README.md";
+pub const SECURITY_SECTION: &str = "the Security section of the voidport README";
 
 /// Mirrors the client authority set in `voidport::url`, which cannot be a
 /// dependency here. An end-to-end test parses this line with the real client

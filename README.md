@@ -39,7 +39,7 @@ Mount it from the guest:
 Reconfigure it from this machine:
     voidport-ctl --socket /home/you/.local/state/voidport/control.sock info
 
-auth is "none": anything that can connect to the tcp listener can mount this namespace. See the Security section of README.md.
+auth is "none": anything that can connect to the tcp listener can mount this namespace. See the Security section of the voidport README.
 ```
 
 Run the printed line in the guest, with an address of the host that the guest

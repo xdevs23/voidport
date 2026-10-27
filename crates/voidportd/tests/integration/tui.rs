@@ -293,7 +293,7 @@ fn a_seeded_launch_presents_its_mount_commands_in_the_overview() {
         pty.text()
     );
     assert!(
-        pty.wait_for_text("README.md"),
+        pty.wait_for_text("README"),
         "the auth-none note never appeared for a tcp listener:\n{}",
         pty.text()
     );

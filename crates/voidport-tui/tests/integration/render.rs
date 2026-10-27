@@ -161,7 +161,9 @@ fn the_overview_shows_a_seeded_launchs_mount_commands_and_auth_note() {
                 "voidport mount voidport+unix://%2Fsrv%2Fdata.sock/@share /mnt/share".to_owned(),
             ],
             control_command: "voidport-ctl --socket /srv/voidport/control.sock info".to_owned(),
-            auth_note: Some("auth is \"none\": see the Security section of README.md.".to_owned()),
+            auth_note: Some(
+                "auth is \"none\": see the Security section of the voidport README.".to_owned(),
+            ),
         }),
     );
     model.connection = Connection::Connected;
@@ -179,7 +181,7 @@ fn the_overview_shows_a_seeded_launchs_mount_commands_and_auth_note() {
         rendered.contains("voidport-ctl --socket /srv/voidport/control.sock info"),
         "{rendered}"
     );
-    assert!(rendered.contains("README.md"), "{rendered}");
+    assert!(rendered.contains("README"), "{rendered}");
     assert!(
         rendered.contains("quitting shuts this server down"),
         "{rendered}"
