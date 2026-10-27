@@ -382,7 +382,7 @@ pub async fn collect(options: Collect) -> Result<(), CollectError> {
         corpus.publish()?;
     }
     for unit in corpus.state().units() {
-        check_cancellation(&mut corpus, &signals, None)?;
+        check_cancellation(&signals)?;
         if !options.refresh && corpus.state().complete(unit) {
             continue;
         }
@@ -402,11 +402,11 @@ pub async fn collect(options: Collect) -> Result<(), CollectError> {
                 let delay =
                     Duration::from_nanos(u64::try_from(remaining).map_err(CollectError::Delay)?);
                 tokio::select! { () = tokio::time::sleep(delay) => {}, () = signals.cancelled() => {} }
-                check_cancellation(&mut corpus, &signals, None)?;
+                check_cancellation(&signals)?;
             }
         }
         run_attempt(&mut corpus, &mut signals, &tool, &options, unit).await?;
     }
-    check_cancellation(&mut corpus, &signals, None)?;
+    check_cancellation(&signals)?;
     Ok(())
 }

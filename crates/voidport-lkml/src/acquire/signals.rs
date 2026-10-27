@@ -1,9 +1,4 @@
-use super::error::AttemptFailure;
-use crate::{
-    error::error_text,
-    staging::AttemptHandle,
-    storage::{StorageError, Writer},
-};
+use crate::{error::error_text, storage::StorageError};
 use std::{
     fmt,
     sync::{
@@ -81,27 +76,9 @@ impl std::error::Error for Cancelled {}
 #[error("cancellation publication not confirmed")]
 pub struct UnconfirmedPublication(#[source] pub StorageError);
 
-pub(super) fn check_cancellation(
-    corpus: &mut Writer,
-    signals: &Signals,
-    attempt: Option<(AttemptHandle, &mut Vec<AttemptFailure>)>,
-) -> Result<(), Cancelled> {
-    if !signals.is_cancelled() {
-        return Ok(());
+pub(super) fn check_cancellation(signals: &Signals) -> Result<(), Cancelled> {
+    if signals.is_cancelled() {
+        return Err(Cancelled { publication: None });
     }
-    let mut publication = None;
-    if let Some((attempt, failures)) = attempt
-        && !failures.iter().any(AttemptFailure::is_cancellation)
-    {
-        let cancelled = AttemptFailure::Cancelled;
-        publication = match corpus.fail(attempt, cancelled.to_string()) {
-            Ok(()) => {
-                failures.push(cancelled);
-                corpus.publish().err()
-            }
-            Err(error) => Some(error),
-        }
-        .map(UnconfirmedPublication);
-    }
-    Err(Cancelled { publication })
+    Ok(())
 }

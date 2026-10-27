@@ -2,11 +2,12 @@ use super::{
     AttemptLog, Session,
     error::{AttemptFailure, CollectError, IncompleteAttempt, ReplayError},
     query_arguments,
-    signals::{Cancelled, Signals, UnconfirmedPublication, check_cancellation},
+    signals::{Cancelled, Signals, UnconfirmedPublication},
 };
 use crate::{
     cli::Collect,
     model::{self, Attempt, AttemptState, ClockError, Outcome, Tool, Unit},
+    staging::AttemptHandle,
     storage::{DataDirectory, Directory, Writer, attempt_name},
 };
 use std::{io::Write as _, time::Duration};
@@ -101,8 +102,9 @@ pub(super) async fn run_attempt(
             .into_iter()
             .filter_map(|log| replay(&session.directory, log).err())
             .collect();
-        let cancellation =
-            check_cancellation(corpus, signals, Some((attempt, &mut failures))).err();
+        let cancellation = signals.is_cancelled().then(|| Cancelled {
+            publication: record_interruption(corpus, attempt, &mut failures),
+        });
         return Err(CollectError::Incomplete(Box::new(IncompleteAttempt {
             id,
             failures,
@@ -111,6 +113,25 @@ pub(super) async fn run_attempt(
         })));
     }
     Ok(())
+}
+
+fn record_interruption(
+    corpus: &mut Writer,
+    attempt: AttemptHandle,
+    failures: &mut Vec<AttemptFailure>,
+) -> Option<UnconfirmedPublication> {
+    if failures.iter().any(AttemptFailure::is_cancellation) {
+        return None;
+    }
+    let cancelled = AttemptFailure::Cancelled;
+    match corpus.fail(attempt, cancelled.to_string()) {
+        Ok(()) => {
+            failures.push(cancelled);
+            corpus.publish().err()
+        }
+        Err(error) => Some(error),
+    }
+    .map(UnconfirmedPublication)
 }
 
 fn replay(directory: &Directory, log: AttemptLog) -> Result<(), ReplayError> {
