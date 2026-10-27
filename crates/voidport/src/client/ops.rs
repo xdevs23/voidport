@@ -1382,8 +1382,9 @@ impl Client {
         let body = SubscribeRequest {
             reserved: U32::ZERO,
         };
+        let since = self.refusals();
         loop {
-            let pool = self.connected().await?;
+            let pool = self.connected(since).await?;
             // The sink of the mount is on the connection before the request is,
             // so the snapshot the server sends after its confirm has a
             // receiver.

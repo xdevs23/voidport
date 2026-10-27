@@ -46,16 +46,14 @@ pub enum Serve<'a, C> {
         connection: &'a C,
     },
     /// Until a session serves the mount, the server refuses the session, or
-    /// the mount closes. `since` is handed to [`Machine::woke`] after each
-    /// wait.
-    Wait {
-        since: Refusals,
-    },
+    /// the mount closes.
+    Wait,
     Fail,
 }
 
-/// How many refusals the mount had when a caller started to wait, so that a
-/// refusal during its wait is told from one before it.
+/// How many refusals the mount had when a request started. A session that
+/// ends over a frame the protocol does not allow counts as one, since that
+/// server has answered as well.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refusals(u64);
 
@@ -68,11 +66,13 @@ pub enum Due {
     OnceServed,
 }
 
+/// What ended a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Woke {
-    /// The server refused the session while the caller waited.
-    Refused,
-    Retry,
+pub enum Cause {
+    /// The server sent a frame the protocol does not allow.
+    Protocol,
+    /// Any other end, after which the requests wait for the next session.
+    Connection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,12 +152,30 @@ impl<C> Machine<C> {
     }
 
     #[must_use]
-    pub fn serve(&self) -> Serve<'_, C> {
+    pub fn installed(&self) -> Option<&C> {
+        match &self.state {
+            State::Connected { connection, .. } => Some(connection),
+            State::Reconnecting | State::Closed => None,
+        }
+    }
+
+    #[must_use]
+    pub fn refusals(&self) -> Refusals {
+        Refusals(self.refusals)
+    }
+
+    /// `since` is [`Self::refusals`] when the request started. A refusal while
+    /// it was pending fails it even when a session serves the mount by the
+    /// time it asks again, so an answer of the server ends every request that
+    /// was pending then, whatever the order it runs in.
+    #[must_use]
+    pub fn serve(&self, since: Refusals) -> Serve<'_, C> {
+        if since.0 != self.refusals {
+            return Serve::Fail;
+        }
         match &self.state {
             State::Connected { connection, .. } => Serve::Now { connection },
-            State::Reconnecting => Serve::Wait {
-                since: Refusals(self.refusals),
-            },
+            State::Reconnecting => Serve::Wait,
             State::Closed => Serve::Fail,
         }
     }
@@ -174,25 +192,17 @@ impl<C> Machine<C> {
         }
     }
 
-    /// What the wait of a caller that started to wait at `since` meant: a
-    /// refusal in the meantime answers it.
-    #[must_use]
-    pub fn woke(&self, since: Refusals) -> Woke {
-        if since.0 == self.refusals {
-            Woke::Retry
-        } else {
-            Woke::Refused
-        }
-    }
-
     /// Death observations coalesce here, and only the one for the generation
     /// installed in the mount has an effect.
     ///
     /// The dead connection is not handed back, because whoever reports a death
     /// has it and buries it next.
-    pub fn lost(&mut self, generation: u64) -> Lost {
+    pub fn lost(&mut self, generation: u64, cause: Cause) -> Lost {
         if self.connected_generation() != Some(generation) {
             return Lost::Ignored;
+        }
+        if cause == Cause::Protocol {
+            self.refusals += 1;
         }
         if self.recovery == Recovery::Ended {
             self.state = State::Closed;
@@ -203,10 +213,9 @@ impl<C> Machine<C> {
     }
 
     /// A server that rejects the handshake is reachable and has answered, so
-    /// the requests waiting for a session get the refusal. The probe keeps
-    /// running.
+    /// the requests waiting for a session fail. The probe continues.
     ///
-    /// Only the current probe may answer them this way. The outcome of an old
+    /// Only the current probe may fail them this way. The outcome of an old
     /// attempt is discarded like the frames of an old connection.
     pub fn refuse(&mut self, probe: u64) -> bool {
         if !self.owns(probe) {
@@ -344,11 +353,8 @@ mod tests {
         Machine::connected(FIRST)
     }
 
-    fn waiting(machine: &Machine<&'static str>) -> Refusals {
-        let Serve::Wait { since } = machine.serve() else {
-            panic!("the mount waits for a session");
-        };
-        since
+    fn lose(machine: &mut Machine<&'static str>, generation: u64) -> Lost {
+        machine.lost(generation, Cause::Connection)
     }
 
     #[test]
@@ -357,7 +363,7 @@ mod tests {
         assert_eq!(machine.phase(), Phase::Connected);
         assert_eq!(machine.connected_generation(), Some(FIRST_GENERATION));
         assert_eq!(
-            machine.serve(),
+            machine.serve(machine.refusals()),
             Serve::Now { connection: &FIRST },
             "and the request it serves goes over the connection it was given"
         );
@@ -369,7 +375,7 @@ mod tests {
         assert_eq!(machine.serving(FIRST_GENERATION), Some(&FIRST));
         assert_eq!(machine.serving(2), None, "a session the mount never had");
 
-        assert_eq!(machine.lost(FIRST_GENERATION), Lost::Reconnecting);
+        assert_eq!(lose(&mut machine, FIRST_GENERATION), Lost::Reconnecting);
         assert_eq!(machine.serving(FIRST_GENERATION), None);
         let probe = machine.start_probe().expect("a probe");
         let next = machine.take_generation();
@@ -388,10 +394,10 @@ mod tests {
     #[test]
     fn only_the_generation_the_mount_holds_can_lose_it() {
         let mut machine = machine();
-        assert_eq!(machine.lost(7), Lost::Ignored);
+        assert_eq!(lose(&mut machine, 7), Lost::Ignored);
         assert_eq!(machine.phase(), Phase::Connected);
-        assert_eq!(machine.lost(1), Lost::Reconnecting);
-        assert_eq!(machine.lost(1), Lost::Ignored);
+        assert_eq!(lose(&mut machine, 1), Lost::Reconnecting);
+        assert_eq!(lose(&mut machine, 1), Lost::Ignored);
     }
 
     #[test]
@@ -399,7 +405,7 @@ mod tests {
         let mut machine = machine();
         assert_eq!(machine.due(Some(FIRST_GENERATION), at(3)), Due::At(at(3)));
         assert_eq!(machine.due(None, at(3)), Due::Now, "it never went out");
-        assert_eq!(machine.lost(FIRST_GENERATION), Lost::Reconnecting);
+        assert_eq!(lose(&mut machine, FIRST_GENERATION), Lost::Reconnecting);
         assert_eq!(machine.due(Some(FIRST_GENERATION), at(3)), Due::OnceServed);
         let probe = machine.start_probe().expect("a probe");
         let next = machine.take_generation();
@@ -414,15 +420,13 @@ mod tests {
     #[test]
     fn a_request_waits_until_a_session_serves_the_mount_again() {
         let mut machine = machine();
-        assert_eq!(machine.lost(FIRST_GENERATION), Lost::Reconnecting);
-        let since = waiting(&machine);
+        let since = machine.refusals();
+        assert_eq!(lose(&mut machine, FIRST_GENERATION), Lost::Reconnecting);
         let probe = machine.start_probe().expect("a probe");
-        assert_eq!(machine.woke(since), Woke::Retry);
-        assert_eq!(machine.phase(), Phase::Reconnecting);
+        assert_eq!(machine.serve(since), Serve::Wait);
         let next = machine.take_generation();
         assert!(machine.install(probe, next, NEXT).is_ok());
-        assert_eq!(machine.woke(since), Woke::Retry);
-        assert_eq!(machine.serve(), Serve::Now { connection: &NEXT });
+        assert_eq!(machine.serve(since), Serve::Now { connection: &NEXT });
     }
 
     #[test]
@@ -433,7 +437,7 @@ mod tests {
             None,
             "the end of a connection while the session goes on does not start a probe"
         );
-        assert_eq!(machine.lost(FIRST_GENERATION), Lost::Reconnecting);
+        assert_eq!(lose(&mut machine, FIRST_GENERATION), Lost::Reconnecting);
         let probe = machine
             .start_probe()
             .expect("the loss of the session starts one");
@@ -444,7 +448,7 @@ mod tests {
             None,
             "nor does it in the next session"
         );
-        assert_eq!(machine.lost(next), Lost::Reconnecting);
+        assert_eq!(lose(&mut machine, next), Lost::Reconnecting);
         assert!(
             machine.start_probe().is_some(),
             "and the loss of the next session starts one again"
@@ -460,7 +464,7 @@ mod tests {
             None,
             "a refused unmount of a connected mount has nothing to recover"
         );
-        assert_eq!(machine.lost(FIRST_GENERATION), Lost::Reconnecting);
+        assert_eq!(lose(&mut machine, FIRST_GENERATION), Lost::Reconnecting);
         assert!(
             machine.start_probe().is_some(),
             "so the loss that follows starts one"
@@ -471,7 +475,7 @@ mod tests {
     fn only_the_current_probe_owns_the_recovery() {
         let mut machine = machine();
         assert!(!machine.owns(1), "a mount with no probe running owns none");
-        assert_eq!(machine.lost(1), Lost::Reconnecting);
+        assert_eq!(lose(&mut machine, 1), Lost::Reconnecting);
         let first = machine.start_probe().expect("a probe");
         assert!(machine.owns(first));
         assert_eq!(machine.start_probe(), None, "one attempt at a time");
@@ -493,37 +497,69 @@ mod tests {
         assert_eq!(machine.install(first, 2, NEXT), Err(NEXT));
         assert!(machine.install(second, 2, NEXT).is_ok());
         assert_eq!(machine.connected_generation(), Some(2));
-        assert_eq!(machine.serve(), Serve::Now { connection: &NEXT });
+        assert_eq!(
+            machine.serve(machine.refusals()),
+            Serve::Now { connection: &NEXT }
+        );
     }
 
     #[test]
-    fn a_refusal_answers_the_requests_waiting_then_and_the_probe_runs_on() {
+    fn a_refusal_fails_the_requests_pending_then_and_the_probe_continues() {
         let mut machine = machine();
-        assert_eq!(machine.lost(1), Lost::Reconnecting);
+        let before = machine.refusals();
+        assert_eq!(lose(&mut machine, 1), Lost::Reconnecting);
         let probe = machine.start_probe().expect("a probe");
-        let before = waiting(&machine);
         assert!(machine.refuse(probe));
-        assert_eq!(machine.woke(before), Woke::Refused);
+        assert_eq!(machine.serve(before), Serve::Fail);
         assert_eq!(machine.phase(), Phase::Reconnecting);
 
-        let after = waiting(&machine);
+        let after = machine.refusals();
         assert_eq!(
-            machine.woke(after),
-            Woke::Retry,
+            machine.serve(after),
+            Serve::Wait,
             "a request made after the refusal waits for the next answer"
         );
-        assert!(machine.refuse(probe), "and the next refusal answers it");
-        assert_eq!(machine.woke(after), Woke::Refused);
+        assert!(machine.refuse(probe), "and the next refusal fails it");
+        assert_eq!(machine.serve(after), Serve::Fail);
         assert!(
             machine.install(probe, 2, NEXT).is_ok(),
-            "the configuration may come back, so the probe keeps running"
+            "the configuration may come back, so the probe continues"
+        );
+        assert_eq!(
+            machine.serve(after),
+            Serve::Fail,
+            "a request pending at a refusal fails though a session serves the mount now"
+        );
+        assert_eq!(
+            machine.serve(machine.refusals()),
+            Serve::Now { connection: &NEXT }
+        );
+    }
+
+    #[test]
+    fn a_session_that_breaks_the_protocol_fails_the_requests_pending_then() {
+        let mut machine = machine();
+        let pending = machine.refusals();
+        assert_eq!(
+            machine.lost(FIRST_GENERATION, Cause::Protocol),
+            Lost::Reconnecting
+        );
+        assert_eq!(machine.serve(pending), Serve::Fail);
+        assert_eq!(
+            machine.serve(machine.refusals()),
+            Serve::Wait,
+            "a later request waits for the next session"
+        );
+        assert!(
+            machine.start_probe().is_some(),
+            "the server may serve the mount again, so a probe starts"
         );
     }
 
     #[test]
     fn a_teardown_that_never_comes_back_stops_everything() {
         let mut machine = machine();
-        assert_eq!(machine.lost(1), Lost::Reconnecting);
+        assert_eq!(lose(&mut machine, 1), Lost::Reconnecting);
         let probe = machine.start_probe().expect("a probe");
         assert!(
             machine.stop_reconnecting(),
@@ -538,7 +574,7 @@ mod tests {
             None,
             "an ended recovery is final"
         );
-        assert_eq!(machine.serve(), Serve::Fail);
+        assert_eq!(machine.serve(machine.refusals()), Serve::Fail);
     }
 
     #[test]
@@ -550,18 +586,18 @@ mod tests {
         );
         assert_eq!(machine.phase(), Phase::Connected);
         assert_eq!(
-            machine.serve(),
+            machine.serve(machine.refusals()),
             Serve::Now { connection: &FIRST },
-            "and it keeps serving over the connection it holds"
+            "and it serves over the connection it has"
         );
-        assert_eq!(machine.lost(1), Lost::Closed);
+        assert_eq!(lose(&mut machine, 1), Lost::Closed);
         assert_eq!(machine.phase(), Phase::Closed);
     }
 
     #[test]
     fn closing_retires_the_probe_and_nothing_reconnects() {
         let mut machine = machine();
-        assert_eq!(machine.lost(1), Lost::Reconnecting);
+        assert_eq!(lose(&mut machine, 1), Lost::Reconnecting);
         let probe = machine.start_probe().expect("a probe");
         assert_eq!(
             machine.close(),
@@ -584,7 +620,7 @@ mod tests {
             None,
             "a connection is handed back once, and only to whoever closed the mount"
         );
-        assert_eq!(machine.serve(), Serve::Fail);
+        assert_eq!(machine.serve(machine.refusals()), Serve::Fail);
     }
 
     #[test]

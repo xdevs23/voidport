@@ -44,8 +44,8 @@ pub(crate) enum Death {
     Local(&'static str),
 }
 
-/// A response-side protocol fault. Every one of them is treated exactly like
-/// connection loss.
+/// A response-side protocol fault. Every one of them ends its connection, and
+/// a session that ends over one fails the requests pending then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fault {
     /// The frame itself is malformed, or is not the response it claims to be.

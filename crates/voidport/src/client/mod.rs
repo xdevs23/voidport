@@ -40,13 +40,11 @@ use voidport_proto::frame::Frame;
 use voidport_proto::limits::{LIMITS, Part};
 use voidport_proto::message::{RequestBody, ResponseBody, ResponseOutcome};
 use voidport_session::Backoff;
-use voidport_session::handshake::{HandshakeError, TooLong};
+use voidport_session::handshake::{Disposition, HandshakeError, TooLong};
 use voidport_session::owed;
 use voidport_session::probe::{Action as ProbeAction, Driver, Event};
-use voidport_session::reconnect::{FIRST_GENERATION, Lost, Machine, Phase, Serve, Woke};
+use voidport_session::reconnect::{Cause, FIRST_GENERATION, Lost, Machine, Phase, Refusals, Serve};
 use voidport_session::replay::OpenFlags;
-
-mod clock;
 
 use crate::url::Endpoint;
 use connection::{Connection, Forget, Nothing};
@@ -121,7 +119,6 @@ pub(crate) struct Target {
 #[derive(Debug)]
 pub struct Client {
     target: Target,
-    clock: clock::Clock,
     state: Mutex<State>,
     changes: watch::Sender<u64>,
     memory: Arc<Memory>,
@@ -243,7 +240,6 @@ impl Client {
             unwatched = Some(first);
             Self {
                 target,
-                clock: clock::Clock::new(),
                 state: Mutex::new(State {
                     machine: Machine::connected(pool),
                     probe: None,
@@ -384,24 +380,27 @@ impl Client {
         }
     }
 
+    /// What a request takes when it starts, and hands to [`Self::connected`]
+    /// each time it asks for a session.
+    fn refusals(&self) -> Refusals {
+        self.lock().machine.refusals()
+    }
+
     /// # Errors
     ///
-    /// `EIO` once the mount is closed, and for a refusal of the server that
-    /// arrives while the request waits.
-    async fn connected(&self) -> Result<Arc<Pool>, Errno> {
+    /// `EIO` once the mount is closed, and once the server refused the session
+    /// or broke the protocol after `since` was taken.
+    async fn connected(&self, since: Refusals) -> Result<Arc<Pool>, Errno> {
         loop {
-            let (since, mut changes) = {
+            let mut changes = {
                 let state = self.lock();
-                match state.machine.serve() {
+                match state.machine.serve(since) {
                     Serve::Now { connection } => return Ok(Arc::clone(connection)),
                     Serve::Fail => return Err(Errno::IO),
-                    Serve::Wait { since } => (since, self.changes.subscribe()),
+                    Serve::Wait => self.changes.subscribe(),
                 }
             };
             let _sender_gone_ends_the_wait_too = changes.changed().await;
-            if self.lock().machine.woke(since) == Woke::Refused {
-                return Err(Errno::IO);
-            }
         }
     }
 
@@ -409,8 +408,9 @@ impl Client {
     /// fail with, as [`Self::connected`] decides it. Pending while a session
     /// serves the mount.
     pub(crate) async fn fails_requests(&self) -> Errno {
+        let since = self.refusals();
         loop {
-            match self.connected().await {
+            match self.connected(since).await {
                 Ok(pool) => self.moved_on_from(&pool).await,
                 Err(errno) => return errno,
             }
@@ -434,11 +434,7 @@ impl Client {
 
     /// Never waits, for a request with nothing to wait for, such as a `forget`.
     fn current(&self) -> Option<Arc<Pool>> {
-        let state = self.lock();
-        match state.machine.serve() {
-            Serve::Now { connection } => Some(Arc::clone(connection)),
-            Serve::Wait { .. } | Serve::Fail => None,
-        }
+        self.lock().machine.installed().map(Arc::clone)
     }
 
     /// # Errors
@@ -593,9 +589,18 @@ impl Client {
     /// generation the mount has already replaced.
     fn session_lost(&self, generation: u64, reason: Death) {
         let mut state = self.lock();
-        let lost = state.machine.lost(generation);
-        if lost == Lost::Ignored {
-            return;
+        let cause = match reason {
+            Death::Protocol(_) => Cause::Protocol,
+            Death::Closed | Death::Transport(_) | Death::Local(_) | Death::Refused(_) => {
+                Cause::Connection
+            }
+        };
+        match state.machine.lost(generation, cause) {
+            Lost::Ignored => return,
+            Lost::Reconnecting => {
+                tracing::warn!(%reason, "the server connection ended; requests wait until it is back");
+            }
+            Lost::Closed => {}
         }
         state.reason = Some(reason);
         self.announce(&mut state);
@@ -618,9 +623,14 @@ impl Client {
             machine, backoff, ..
         } = &mut *state;
         let action = driver.advance(event, machine, backoff);
-        if action == ProbeAction::Refused {
-            if let Some(reason) = reason.filter(|reason| state.reason.as_ref() != Some(reason)) {
-                tracing::warn!(%reason, "the server refuses to serve this mount");
+        if let ProbeAction::Refused { repeated } = action {
+            if let Some(reason) = reason {
+                if !repeated {
+                    tracing::warn!(
+                        %reason,
+                        "the server refuses to serve this mount; the waiting requests fail"
+                    );
+                }
                 state.reason = Some(reason);
             }
             self.announce(&mut state);
@@ -678,9 +688,6 @@ impl Client {
     }
 
     fn spawn_probe(&self, state: &mut MutexGuard<'_, State>, me: Weak<Client>, token: u64) {
-        // A fresh attempt is a fresh outage as far as the schedule is concerned,
-        // and the jitter source keeps advancing across all of them.
-        state.backoff.restart();
         state.probe = Some(self.runtime.spawn(reconnect(me, token)).abort_handle());
     }
 
@@ -769,6 +776,7 @@ async fn reconnect(client: Weak<Client>, token: u64) {
     let mut event = Event::Continue;
     let mut established = None;
     let mut reason = None;
+    let mut failure = None;
     loop {
         let Some(client) = client.upgrade() else {
             return;
@@ -776,14 +784,8 @@ async fn reconnect(client: Weak<Client>, token: u64) {
         match client.probe_action(&mut driver, event, reason.take()) {
             ProbeAction::Dial { generation, bound } => {
                 let dial = Connection::open(&client.target, generation, &client.memory);
-                let deadline = client.clock.now() + bound;
-                let result = tokio::select! {
-                    biased;
-                    result = dial => Some(result),
-                    () = client.clock.until(deadline) => None,
-                };
-                event = match result {
-                    Some(Ok((first, token))) => {
+                event = match tokio::time::timeout(bound, dial).await {
+                    Ok(Ok((first, token))) => {
                         established = Some(Opened {
                             first: pool::First::new(first, &client.memory).await,
                             token,
@@ -791,23 +793,23 @@ async fn reconnect(client: Weak<Client>, token: u64) {
                         });
                         Event::Dialed(Ok(()))
                     }
-                    Some(Err(error)) => {
+                    Ok(Err(error)) => {
                         reason = refusal(&error);
                         let disposition = if reason.is_some() {
-                            voidport_session::handshake::Disposition::Refused
+                            Disposition::Unservable
                         } else {
-                            tracing::debug!(%error, "a reconnect attempt failed");
-                            voidport_session::handshake::Disposition::Retry
+                            Disposition::Retry
                         };
+                        failure = Some(AttemptFailure::Dial(error));
                         Event::Dialed(Err(disposition))
                     }
-                    None => {
-                        tracing::debug!("a reconnect attempt got no answer within its bound");
-                        Event::Dialed(Err(voidport_session::handshake::Disposition::Retry))
+                    Err(_elapsed) => {
+                        failure = Some(AttemptFailure::Unanswered);
+                        Event::Dialed(Err(Disposition::Retry))
                     }
                 };
             }
-            ProbeAction::Refused => event = Event::Continue,
+            ProbeAction::Refused { .. } => event = Event::Continue,
             ProbeAction::Prepare => event = Event::Prepared(established.is_some()),
             ProbeAction::Install => {
                 if let Some(opened) = established.take() {
@@ -816,14 +818,36 @@ async fn reconnect(client: Weak<Client>, token: u64) {
                 }
                 return;
             }
-            ProbeAction::Sleep(wait) => {
+            ProbeAction::Sleep { delay, failed } => {
+                match failure.take() {
+                    Some(AttemptFailure::Dial(error)) => tracing::warn!(
+                        attempts = failed,
+                        %error,
+                        "a reconnect attempt failed; requests wait until the server is back"
+                    ),
+                    Some(AttemptFailure::Unanswered) => tracing::warn!(
+                        attempts = failed,
+                        "a reconnect attempt got no answer within its bound; requests wait until the server is back"
+                    ),
+                    None => tracing::warn!(
+                        attempts = failed,
+                        "a reconnect attempt failed; requests wait until the server is back"
+                    ),
+                }
                 drop(client);
-                tokio::time::sleep(wait).await;
+                tokio::time::sleep(delay).await;
                 event = Event::Continue;
             }
             ProbeAction::Stop => return,
         }
     }
+}
+
+/// Why a reconnect attempt failed.
+enum AttemptFailure {
+    Dial(ConnectError),
+    /// The server accepted the connection and never answered the hello.
+    Unanswered,
 }
 
 #[derive(Debug)]
@@ -891,11 +915,10 @@ fn failure(error: &ConnectError) -> voidport_session::handshake::Failure {
 }
 
 fn refusal(error: &ConnectError) -> Option<Death> {
-    use voidport_session::handshake::Disposition;
     let (failure, death) = connect_failure(error);
     match failure.disposition() {
         Disposition::Retry => None,
-        Disposition::Refused => Some(death),
+        Disposition::Unservable => Some(death),
     }
 }
 
@@ -1010,7 +1033,7 @@ mod tests {
 
     #[test]
     fn refusal_errnos_are_mapped_without_changing_the_shared_disposition() {
-        use voidport_session::handshake::{Disposition, Failure, Refusal};
+        use voidport_session::handshake::{Failure, Refusal};
         for value in 1..=4095 {
             let errno = Errno::from_raw_os_error(value);
             let class = Refusal::from_linux_errno(value);
@@ -1019,7 +1042,7 @@ mod tests {
                     status: -errno.raw_os_error()
                 })
                 .is_some(),
-                Failure::Refused(class).disposition() == Disposition::Refused,
+                Failure::Refused(class).disposition() == Disposition::Unservable,
             );
             assert!(
                 refusal(&ConnectError::Transport {

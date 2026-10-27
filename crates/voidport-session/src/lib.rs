@@ -15,6 +15,9 @@
 //! request never reached the server, because its socket is shut down before
 //! anything is retried. Requests that expect no reply and releases for a dead
 //! generation are dropped, because what they refer to ended with the session.
+//! A request pending when the server refuses the session, or when a session
+//! ends over a frame the protocol does not allow, fails instead: that server
+//! has answered.
 //! Nothing retains a frame: a resend re-encodes from the arguments of the
 //! caller.
 //!
@@ -49,7 +52,7 @@ pub mod write;
 
 pub use backoff::Backoff;
 pub use handshake::{Accepted, HandshakeError, Negotiated};
-pub use reconnect::{Lost, Machine, Phase, Recovery, Serve, Woke};
+pub use reconnect::{Cause, Lost, Machine, Phase, Recovery, Refusals, Serve};
 pub use replay::{Decision, OpenFlags, Replay, Sent, Settle};
 pub use table::{Answer, Requests, Slot, Ticket};
 pub use time::Instant;

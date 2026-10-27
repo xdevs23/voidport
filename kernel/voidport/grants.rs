@@ -103,6 +103,7 @@ impl FillGate {
     /// fail the page fault that waits.
     pub(crate) fn wait_to_fill(&self, session: &Session, node_id: u64) -> Result {
         let _signals = FatalSignalsOnly::enter();
+        let since = session.refusals();
         let mut state = self.state.lock();
         let mut served_since = None;
         loop {
@@ -118,7 +119,7 @@ impl FillGate {
                 // The end of a session takes the lock of the gate under the
                 // lock of the session.
                 drop(state);
-                drop(session.connected()?);
+                drop(session.connected(since)?);
                 served_since = Some(ended);
                 state = self.state.lock();
                 continue;

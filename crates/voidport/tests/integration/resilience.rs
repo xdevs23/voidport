@@ -194,7 +194,7 @@ fn walk(root: &Path, index: usize, stop: &AtomicBool, failures: &Mutex<Vec<Strin
 
 /// Polls `request` once. A request that finds no session waits for one before
 /// anything else, so `Pending` means it waits for the server.
-async fn poll_once<F: Future>(request: Pin<&mut F>) -> Poll<F::Output> {
+pub(crate) async fn poll_once<F: Future>(request: Pin<&mut F>) -> Poll<F::Output> {
     let mut request = Some(request);
     std::future::poll_fn(|context| Poll::Ready(request.take().expect("polled once").poll(context)))
         .await

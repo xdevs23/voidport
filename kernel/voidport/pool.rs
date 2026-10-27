@@ -67,6 +67,9 @@ struct Shared {
     /// How many connections joined the session whose thread has not taken
     /// their retire yet.
     unretired: usize,
+    /// The protocol fault that ended the session. The threads of the other
+    /// connections, which that end closed, may report their losses first.
+    fault: Option<Death>,
 }
 
 impl Shared {
@@ -207,6 +210,7 @@ impl Pool {
                     core,
                     retires,
                     unretired: 1,
+                    fault: None,
                 }, "voidport::pool"),
                 changed <- new_condvar!("voidport::pool_changed"),
             }),
@@ -221,6 +225,12 @@ impl Pool {
 
     pub(crate) fn is_ended(&self) -> bool {
         self.shared.lock().core.is_ended()
+    }
+
+    /// What ended the session, as the loss of a connection with `death`
+    /// reports it.
+    pub(crate) fn ended_by(&self, death: Death) -> Death {
+        self.shared.lock().fault.unwrap_or(death)
     }
 
     /// Lends a connection to a request: the one given back last, or one
@@ -424,9 +434,12 @@ impl Pool {
     /// a request sent again on another connection would meet the same fault,
     /// and the connection of the subscription would keep the session alive.
     pub(crate) fn lost(&self, member: &Member, forgets: usize) -> Loss {
-        let faulted = matches!(member.connection.death(), Some(Death::Protocol(_)));
+        let death = member.connection.death();
         let mut shared = self.shared.lock();
-        let loss = if faulted {
+        let loss = if let Some(fault @ Death::Protocol(_)) = death {
+            if !shared.core.is_ended() {
+                shared.fault.get_or_insert(fault);
+            }
             Loss::SessionEnds
         } else {
             let loss = shared.core.lost(member.place, forgets);

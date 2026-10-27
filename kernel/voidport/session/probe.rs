@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use kernel::prelude::*;
 use kernel::sync::Arc;
 use voidport_session::probe::{Action as ProbeAction, Driver, Event};
 
@@ -14,21 +15,18 @@ impl Session {
         self.state.lock().machine.start_probe()
     }
 
-    fn probe_action(
-        &self,
-        driver: &mut Driver,
-        event: Event,
-        reason: Option<Death>,
-    ) -> ProbeAction {
+    fn probe_action(&self, driver: &mut Driver, event: Event) -> ProbeAction {
         let mut state = self.state.lock();
         let State {
             machine, backoff, ..
         } = &mut *state;
         let action = driver.advance(event, machine, backoff);
-        if action == ProbeAction::Refused {
-            if state.reason != reason {
-                warn_limited!(Transport, "the server refuses to serve this mount");
-                state.reason = reason;
+        if let ProbeAction::Refused { repeated } = action {
+            if !repeated {
+                warn_limited!(
+                    Transport,
+                    "the server refuses to serve this mount; the waiting requests fail"
+                );
             }
             state.bump();
             drop(state);
@@ -42,7 +40,6 @@ impl Session {
         let mut state = self.state.lock();
         let generation = pool.generation();
         state.machine.install(probe, generation, pool)?;
-        state.reason = None;
         state.bump();
         drop(state);
         self.changes.notify_all();
@@ -108,7 +105,7 @@ fn probe_thread(session: Arc<Session>, probe: u64) {
 fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> {
     let mut driver = Driver::new(probe);
     let mut event = Event::Continue;
-    let mut reason = None;
+    let mut failure = None;
     let mut handshake = None;
     let mut opened = None;
     let mut generation = 0;
@@ -116,7 +113,7 @@ fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> 
         if Thread::should_stop() {
             return None;
         }
-        match session.probe_action(&mut driver, event, reason.take()) {
+        match session.probe_action(&mut driver, event) {
             ProbeAction::Dial {
                 generation: next,
                 bound,
@@ -128,16 +125,19 @@ fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> 
                         Event::Dialed(Ok(()))
                     }
                     Err(error) => {
-                        reason = Some(Death::Transport(error.errno()));
+                        failure = Some(error.errno());
                         Event::Dialed(Err(error.disposition()))
                     }
                 };
             }
-            ProbeAction::Refused => event = Event::Continue,
+            ProbeAction::Refused { .. } => event = Event::Continue,
             ProbeAction::Prepare => {
                 opened = handshake
                     .take()
                     .and_then(|dialed| Pool::open(generation, dialed).ok());
+                if opened.is_none() {
+                    failure = Some(ENOMEM);
+                }
                 event = Event::Prepared(opened.is_some());
             }
             ProbeAction::Install => {
@@ -146,8 +146,18 @@ fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> 
                     .install_or_bury(probe, pool.clone())
                     .then_some((pool, member));
             }
-            ProbeAction::Sleep(wait) => {
-                session.wait_backoff(wait);
+            ProbeAction::Sleep { delay, failed } => {
+                match failure.take() {
+                    Some(error) => warn_limited!(
+                        Transport,
+                        "reconnect attempt {failed} failed ({error:?}); requests wait until the server is back"
+                    ),
+                    None => warn_limited!(
+                        Transport,
+                        "reconnect attempt {failed} failed; requests wait until the server is back"
+                    ),
+                }
+                session.wait_backoff(delay);
                 event = Event::Continue;
             }
             ProbeAction::Stop => return None,

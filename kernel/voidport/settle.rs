@@ -87,7 +87,7 @@ impl Session {
                     owed.end();
                 }
                 if pool.is_ended() {
-                    self.session_ended(pool, death);
+                    self.session_ended(pool, pool.ended_by(death));
                 }
                 return;
             }

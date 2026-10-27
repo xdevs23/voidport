@@ -67,7 +67,8 @@ pub enum HandshakeError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disposition {
     Retry,
-    Refused,
+    /// The server answered that it cannot serve the mount now.
+    Unservable,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +119,7 @@ impl Failure {
                 | Refusal::ProcessFiles
                 | Refusal::SystemFiles,
             ) => Disposition::Retry,
-            Self::InvalidHandshake | Self::Refused(Refusal::Other) => Disposition::Refused,
+            Self::InvalidHandshake | Self::Refused(Refusal::Other) => Disposition::Unservable,
         }
     }
 
@@ -354,7 +355,7 @@ mod tests {
             assert_eq!(
                 Failure::Refused(expected).disposition(),
                 if expected == Refusal::Other {
-                    Disposition::Refused
+                    Disposition::Unservable
                 } else {
                     Disposition::Retry
                 },
@@ -379,7 +380,7 @@ mod tests {
         }
         assert_eq!(
             Failure::Refused(Refusal::Other).disposition(),
-            Disposition::Refused
+            Disposition::Unservable
         );
         assert_eq!(Failure::Transport.disposition(), Disposition::Retry);
         assert_eq!(Failure::Local.disposition(), Disposition::Retry);
@@ -406,7 +407,7 @@ mod tests {
                 error
                     .failure(|_| panic!("invalid replies have no refusal errno"))
                     .disposition(),
-                Disposition::Refused,
+                Disposition::Unservable,
             );
         }
         assert_eq!(

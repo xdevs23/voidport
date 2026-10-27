@@ -254,7 +254,9 @@ impl Client {
     ///
     /// A destination that cannot be restarted while its session lives, one that
     /// already received entries, fails the request instead of being sent again
-    /// in that session.
+    /// in that session. A refusal of the server, and the end of a session over a
+    /// frame the protocol does not allow, fail a request pending then with
+    /// `EIO`.
     ///
     /// `kept` is the most bytes the kept reply of the server to this request can
     /// take.
@@ -303,6 +305,7 @@ impl Client {
             changes: _,
         } = *request;
         let mut cutoff = Cutoff::of(origin.interrupt, opcode, open);
+        let since = self.refusals();
         loop {
             if cutoff.raised() {
                 return Exchanged::Finished(destination, Err(Errno::INTR));
@@ -310,7 +313,7 @@ impl Client {
             let pool = tokio::select! {
                 biased;
                 () = cutoff.wait() => continue,
-                connected = self.connected() => match connected {
+                connected = self.connected(since) => match connected {
                     Ok(pool) => pool,
                     Err(errno) => return Exchanged::Finished(destination, Err(errno)),
                 },

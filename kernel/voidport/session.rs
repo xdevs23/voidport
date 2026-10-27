@@ -9,7 +9,7 @@ use voidport_proto::opcode::NotificationOpcode;
 use voidport_proto::ops::file::ReadRequest;
 use voidport_session::backoff::Backoff;
 use voidport_session::cleanup::Disposition;
-use voidport_session::reconnect::{Lost, Machine, Phase, Serve, Woke};
+use voidport_session::reconnect::{Cause, Lost, Machine, Phase, Refusals, Serve};
 use voidport_session::replay::{self, Decision};
 use voidport_session::settling::{conclude, settled, Concluded};
 use voidport_session::time::DeadlineVerdict;
@@ -22,7 +22,7 @@ use crate::connection::{
     reply_area, sent_of, Claim, ClosedConnection, Connection, ConnectionIdentity, Death, Interrupt,
     Landing, Notification, Outbound, Owed, PageData, Pieces, Received, Reply, Transmit, Wait,
 };
-use crate::diag::{info_limited, warn_limited};
+use crate::diag::warn_limited;
 use crate::handle::Handle;
 use crate::handshake::{Dial, Dialed, Dialer, Server, Token};
 use crate::ops::{Expect, Operation, Request};
@@ -86,7 +86,6 @@ struct Listeners {
 
 struct State {
     machine: Machine<Arc<Pool>>,
-    reason: Option<Death>,
     backoff: Backoff,
     tick: u64,
 }
@@ -399,7 +398,6 @@ impl Session {
                 dialer,
                 state <- new_mutex!(State {
                     machine: Machine::connected(pool),
-                    reason: None,
                     backoff: Backoff::seeded(crate::random::seed()),
                     tick: 0,
                 }, "voidport::session"),
@@ -559,35 +557,36 @@ impl Session {
         self.cleanup_ready.notify_one();
     }
 
+    /// What a request takes when it starts, and hands to [`Self::connected`]
+    /// each time it asks for a session.
+    pub(crate) fn refusals(&self) -> Refusals {
+        self.state.lock().machine.refusals()
+    }
+
     /// The pool of the session to serve a request in, waiting while the mount
-    /// reconnects.
-    pub(crate) fn connected(&self) -> Result<Arc<Pool>> {
+    /// reconnects. `EIO` once the mount closed, and once the server refused
+    /// the session or broke the protocol after `since` was taken.
+    pub(crate) fn connected(&self, since: Refusals) -> Result<Arc<Pool>> {
         let mut state = self.state.lock();
+        let mut signalled = false;
         loop {
-            let since = match state.machine.serve() {
+            match state.machine.serve(since) {
                 Serve::Now { connection: pool } => return Ok(pool.clone()),
                 Serve::Fail => return Err(EIO),
-                Serve::Wait { since } => since,
-            };
-            let signalled = self.changes.wait_interruptible(&mut state);
-            match state.machine.woke(since) {
-                Woke::Refused => return Err(EIO),
-                Woke::Retry if signalled => return Err(ERESTARTSYS),
-                Woke::Retry => {}
+                Serve::Wait if signalled => return Err(ERESTARTSYS),
+                Serve::Wait => {}
             }
+            signalled = self.changes.wait_interruptible(&mut state);
         }
     }
 
-    /// The pool of the installed session, or `None`. Never stalls.
+    /// The pool of the installed session, or `None`. Never waits.
     fn current(&self) -> Option<Arc<Pool>> {
-        match self.state.lock().machine.serve() {
-            Serve::Now { connection: pool } => Some(pool.clone()),
-            _ => None,
-        }
+        self.state.lock().machine.installed().cloned()
     }
 
     /// The pool of the session of `generation`, or `None` once that session
-    /// ended. Never stalls.
+    /// ended. Never waits.
     fn serving(&self, generation: u64) -> Option<Arc<Pool>> {
         self.state.lock().machine.serving(generation).cloned()
     }
@@ -596,7 +595,10 @@ impl Session {
     /// installed one.
     fn replaced(&self, pool: &Arc<Pool>) -> Result {
         let mut state = self.state.lock();
-        while matches!(state.machine.serve(), Serve::Now { connection } if Arc::ptr_eq(connection, pool))
+        while state
+            .machine
+            .installed()
+            .is_some_and(|installed| Arc::ptr_eq(installed, pool))
         {
             if self.changes.wait_interruptible(&mut state) {
                 return Err(ERESTARTSYS);
@@ -618,9 +620,10 @@ impl Session {
         generation: Option<u64>,
         request: &Request<'_, Q>,
     ) -> Result<Option<(Owned, Q)>> {
+        let since = self.refusals();
         loop {
             let pool = match generation {
-                None => self.connected()?,
+                None => self.connected(since)?,
                 Some(generation) => match self.serving(generation) {
                     Some(pool) => pool,
                     None => return Ok(None),
@@ -885,8 +888,12 @@ impl Session {
     /// reference of the session ended with it. Every connection of the session
     /// is closed by then.
     pub(crate) fn session_ended(&self, pool: &Pool, reason: Death) {
+        let cause = match reason {
+            Death::Protocol(_) => Cause::Protocol,
+            Death::Closed | Death::Transport(_) | Death::Local(_) => Cause::Connection,
+        };
         let mut state = self.state.lock();
-        let lost = state.machine.lost(pool.generation());
+        let lost = state.machine.lost(pool.generation(), cause);
         if lost == Lost::Ignored {
             return;
         }
@@ -895,18 +902,20 @@ impl Session {
         self.lease.session_ended(pool.generation());
         let ended = self.records.lock().session_ended(pool.generation());
         stats::record(stats::Event::ConnectionLost);
-        state.reason = Some(reason);
         match reason {
             Death::Protocol(_) => {
                 warn_limited!(
                     Protocol,
-                    "the server sent a frame the protocol does not allow"
+                    "the server sent a frame the protocol does not allow; the pending requests fail"
                 );
             }
             Death::Local(message) => {
                 warn_limited!(Transport, "the client failed: {message}");
             }
-            _ => info_limited!(Transport, "the server connection ended; reconnecting"),
+            _ => warn_limited!(
+                Transport,
+                "the server connection ended; requests wait until it is back"
+            ),
         }
         state.bump();
         drop(state);

@@ -182,8 +182,9 @@ impl Session {
             reserved: U32::ZERO,
         };
         let request = Request::new(Caller::default(), 0, body);
+        let since = self.refusals();
         loop {
-            let pool = self.connected()?;
+            let pool = self.connected(since)?;
             let Some(member) = pool.subscription(self)? else {
                 self.replaced(&pool)?;
                 continue;
