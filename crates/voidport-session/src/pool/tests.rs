@@ -3,7 +3,7 @@ use super::*;
 use std::boxed::Box;
 use std::vec::Vec;
 
-use crate::backoff::{Backoff, Schedule};
+use crate::backoff::Backoff;
 use crate::handshake::Refusal;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -244,7 +244,7 @@ fn a_refused_join_ends_the_session_at_once_whatever_the_pool_has() {
 }
 
 #[test]
-fn a_failed_dial_with_only_the_subscription_left_dials_again_after_each_stall_delay() {
+fn a_failed_dial_with_only_the_subscription_left_dials_again_after_each_backoff_delay() {
     let (mut pool, _, _) = only_subscribed_left();
     let mut schedule = Backoff::seeded(SEED);
     let mut taking = Taking::default();
@@ -257,7 +257,7 @@ fn a_failed_dial_with_only_the_subscription_left_dials_again_after_each_stall_de
             DialFailed::TakeAgain,
             "the subscribed connection keeps the session open"
         );
-        let at = now.saturating_add(schedule.next(Schedule::Stalling));
+        let at = now.saturating_add(schedule.next_delay());
         assert_eq!(
             next(&mut pool, &taking, now),
             Next::WaitUntil(at),

@@ -9,35 +9,28 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rustix::io::Errno;
 use rustix::process::Signal;
 use support::daemon::{
-    CONTENTS, Ground, PATIENCE, Restartable, accepts, eventually, reconnected_after, runtime,
-    state_file, state_file_hiding_children, state_file_read_only, state_file_retargeted,
+    CONTENTS, Ground, PATIENCE, Restartable, eventually, reconnected_after, runtime, state_file,
+    state_file_hiding_children, state_file_read_only, state_file_retargeted,
     state_file_without_the_namespace, state_file_without_the_tree, state_is,
 };
-use support::relay::{Cut, Latch, Relay};
 use support::{TempDir, errno, preflight, temp_dir_for_mounts};
-use voidport::client::{Caller, Client, MountState, Origin};
+use voidport::client::{Caller, Client, Death, Interrupt, MountState, Origin};
 use voidport::mount::{MountOptions, Reach, TeardownError};
-use voidport_proto::opcode::Opcode;
 use voidport_spawn::{Program, Stream};
 
-/// Shorter than the shipped default so a test that deliberately waits it out
-/// takes two seconds.
-const STALL: Duration = Duration::from_secs(2);
-
-/// It covers scheduling and one backoff step, not a second window: an assertion
-/// that passed at twice the deadline would not be testing the deadline.
-const SLACK: Duration = Duration::from_millis(1500);
-
-/// A degraded mount answers without touching the network, so this is scheduling
-/// noise.
-const IMMEDIATE: Duration = Duration::from_millis(500);
+/// How many reconnect attempts fail while a request waits for the server.
+const ATTEMPTS: usize = 5;
 
 /// Walks, opens by path, creates and statfs are carried by the `ESTALE`-retry
 /// healing of the kernel: the mount root is node id 1 in every session, so a
@@ -45,12 +38,10 @@ const IMMEDIATE: Duration = Duration::from_millis(500);
 /// descriptor opened before the restart cannot be: the server ids are
 /// generation-disjoint, so the handle names nothing and says so.
 #[test]
-fn a_restart_inside_the_window_heals_paths_and_stales_open_descriptors() {
+fn a_restart_heals_paths_and_stales_open_descriptors() {
     preflight();
     let mut ground = Ground::start("heal");
-    // The window spans as long as a server is given to come up, so the
-    // restart below completes inside it on a machine of any speed.
-    let guest = ground.mount("heal", PATIENCE);
+    let guest = ground.mount("heal");
 
     // It is opened for writing too, because a write cannot be answered from a
     // cache.
@@ -116,7 +107,7 @@ fn a_restart_inside_the_window_heals_paths_and_stales_open_descriptors() {
     let failures = failures.lock().expect("unpoisoned");
     assert!(
         failures.is_empty(),
-        "path-based work must survive a restart inside the window: {failures:?}"
+        "path-based work must survive a restart: {failures:?}"
     );
     drop(failures);
 
@@ -201,203 +192,193 @@ fn walk(root: &Path, index: usize, stop: &AtomicBool, failures: &Mutex<Vec<Strin
     }
 }
 
-/// The measurement runs from the kill, not from the request, because the
-/// deadline is the one of the mount: a request that arrives late in the window
-/// inherits what is left of it.
-#[test]
-fn a_server_absent_past_the_window_fails_at_its_edge_and_then_immediately() {
-    let mut ground = Ground::start("window");
-    let runtime = runtime();
-    let client = ground.connect(&runtime, STALL);
-    let origin = Origin::default();
-    let root = client.root_node_id();
+/// Polls `request` once. A request that finds no session waits for one before
+/// anything else, so `Pending` means it waits for the server.
+async fn poll_once<F: Future>(request: Pin<&mut F>) -> Poll<F::Output> {
+    let mut request = Some(request);
+    std::future::poll_fn(|context| Poll::Ready(request.take().expect("polled once").poll(context)))
+        .await
+}
+
+fn serves(runtime: &tokio::runtime::Runtime, client: &Client) {
     runtime
-        .block_on(client.lookup(origin, root, b"tree"))
+        .block_on(client.lookup(Origin::default(), client.root_node_id(), b"tree"))
         .map(drop)
         .expect("the mount serves");
+}
 
-    let killed = Instant::now();
+/// A client whose server was killed, once it has noticed.
+fn away(label: &str) -> (Ground, tokio::runtime::Runtime, Arc<Client>) {
+    let mut ground = Ground::start(label);
+    let runtime = runtime();
+    let client = ground.connect(&runtime);
+    serves(&runtime, &client);
     ground.server.kill();
-    let stalled = runtime
-        .block_on(client.getattr(origin, root, None))
-        .expect_err("the server is gone");
-    let waited = killed.elapsed();
-    assert_eq!(stalled, Errno::IO);
-    assert!(
-        waited >= STALL,
-        "the request gave up after {waited:?}, before the {STALL:?} window closed"
-    );
-    assert!(
-        waited <= STALL + SLACK,
-        "the request waited {waited:?}, well past the {STALL:?} window"
-    );
-    assert_eq!(client.state(), MountState::Degraded);
+    state_is(&client, |state| state == MountState::Reconnecting);
+    (ground, runtime, client)
+}
 
-    for round in 0..5 {
-        let started = Instant::now();
-        assert_eq!(
-            runtime
-                .block_on(client.getattr(origin, root, None))
-                .expect_err("still gone"),
-            Errno::IO
-        );
-        assert!(
-            started.elapsed() < IMMEDIATE,
-            "request {round} waited {:?} on a degraded mount",
-            started.elapsed()
-        );
+#[derive(Clone, Copy)]
+enum Peer {
+    /// Ends each connection before the hello is answered, as a server that
+    /// is not there fails an attempt.
+    Dropping,
+    /// Holds each connection open and never answers the hello.
+    Wedged,
+}
+
+/// Stands in on the socket of a killed server and counts the reconnect
+/// attempts that reach it.
+struct StandIn {
+    socket: PathBuf,
+    stopping: UnixListener,
+    attempts: Receiver<()>,
+    accepting: JoinHandle<()>,
+}
+
+impl StandIn {
+    fn on(socket: &Path, peer: Peer) -> Self {
+        fs::remove_file(socket).expect("the killed server left its socket file behind");
+        let listener = UnixListener::bind(socket).expect("the socket path is free");
+        let stopping = listener
+            .try_clone()
+            .expect("a second handle of the listener");
+        let (attempted, attempts) = std::sync::mpsc::channel();
+        let accepting = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept() {
+                if let Peer::Wedged = peer {
+                    held.push(stream);
+                }
+                if attempted.send(()).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            socket: socket.to_path_buf(),
+            stopping,
+            attempts,
+            accepting,
+        }
+    }
+
+    fn wait_for_attempts(&self, count: usize) {
+        for _ in 0..count {
+            self.attempts.recv().expect("the mount keeps dialing");
+        }
+    }
+
+    /// Frees the socket path for the server to come back on. A shutdown of a
+    /// listening socket wakes the accept that waits on it.
+    fn leave(self) {
+        rustix::net::shutdown(&self.stopping, rustix::net::Shutdown::Read)
+            .expect("the stand-in stops");
+        self.accepting.join().expect("the stand-in returns");
+        fs::remove_file(&self.socket).expect("the socket file of the stand-in is removed");
     }
 }
 
-/// The relay ends the one connection of the session and forwards the hello of
-/// the reconnect only once the stalled caller has its result, so that hello
-/// provably completes after the deadline of the caller: the caller is owed its
-/// `EIO` at the edge, and the mount is owed its return to Connected once the
-/// hello goes through.
-///
-/// The remaining half, a hello and the timer coming ready in the same poll,
-/// is a sub-millisecond scheduling race that cannot be constructed from
-/// outside. It is held by the two clock reads in the client: the stalled caller
-/// reads `Instant::now()` after its wait and before it looks at the phase, and
-/// the probe records the crossing before it installs.
 #[test]
-fn a_handshake_completing_past_the_deadline_does_not_serve_the_window_it_missed() {
-    let ground = Ground::start("late-hello");
-    let runtime = runtime();
-    let relay = Relay::start(&ground.socket());
-    let client = ground.connect_to(&runtime, &relay.endpoint(), STALL);
-    let origin = Origin::default();
-    let root = client.root_node_id();
-    runtime
-        .block_on(client.lookup(origin, root, b"tree"))
-        .map(drop)
-        .expect("the mount serves");
-    assert_eq!(
-        client.connections().expect("a session").pooled,
-        1,
-        "the session has only the connection that sent its hello"
-    );
-
-    let latch = Latch::default();
-    let held = relay.arm(Opcode::Hello, Cut::HoldRequest(latch.clone()));
-    reconnected_after(&client, || {
-        let lost = Instant::now();
-        relay.end_carriers(Opcode::Hello);
-        held.recv().map(drop).expect("the reconnect sends a hello");
-        let stalled = runtime
-            .block_on(client.getattr(origin, root, None))
-            .expect_err("the window closed before the held hello went through");
-        let waited = lost.elapsed();
-        assert_eq!(stalled, Errno::IO);
+fn a_request_made_while_the_server_is_away_completes_once_it_is_back() {
+    let (mut ground, runtime, client) = away("away");
+    let stand_in = StandIn::on(&ground.socket(), Peer::Dropping);
+    runtime.block_on(async {
+        let mut request = pin!(client.getattr(Origin::default(), client.root_node_id(), None));
         assert!(
-            waited >= STALL,
-            "the request gave up after {waited:?}, before the {STALL:?} window closed"
+            poll_once(request.as_mut()).await.is_pending(),
+            "the request waits for the server"
         );
-        latch.release();
+        stand_in.wait_for_attempts(ATTEMPTS);
+        stand_in.leave();
+        ground.server.start_again();
+        request
+            .await
+            .map(drop)
+            .expect("the session that comes back answers the request");
     });
-    runtime
-        .block_on(client.lookup(origin, root, b"tree"))
-        .map(drop)
-        .expect("the mount serves again");
 }
 
-/// Without a bound over the whole attempt (dial, hello write, hello read), a
-/// wedged listener keeps the stalled callers waiting for as long as it likes.
+/// The interrupt is the one the FUSE adapter raises when the kernel interrupts
+/// a request for a signal.
 #[test]
-fn a_wedged_peer_does_not_hold_the_mount_past_the_deadline() {
-    let mut ground = Ground::start("wedged");
-    let runtime = runtime();
-    let client = ground.connect(&runtime, STALL);
-    let origin = Origin::default();
-    let root = client.root_node_id();
-    runtime
-        .block_on(client.lookup(origin, root, b"tree"))
-        .map(drop)
-        .expect("the mount serves");
-
-    let killed = Instant::now();
-    ground.server.kill();
-    let socket = ground.socket();
-    fs::remove_file(&socket).expect("the killed server left its socket file behind");
-    let listener = UnixListener::bind(&socket).expect("the socket path is free");
-    let stopping = listener
-        .try_clone()
-        .expect("a second handle of the listener");
-    let wedged = Arc::new(AtomicBool::new(false));
-    let accepted = Arc::clone(&wedged);
-    let wedging = std::thread::spawn(move || {
-        let mut held = Vec::new();
-        while let Ok((stream, _)) = listener.accept() {
-            accepted.store(true, Ordering::Relaxed);
-            held.push(stream);
-        }
+fn an_interrupt_ends_a_waiting_request_and_the_mount_serves_on() {
+    let (mut ground, runtime, client) = away("interrupted");
+    let (raise, interrupt) = Interrupt::new();
+    let origin = Origin {
+        caller: Caller::default(),
+        interrupt: &interrupt,
+    };
+    runtime.block_on(async {
+        let mut request = pin!(client.getattr(origin, client.root_node_id(), None));
+        assert!(
+            poll_once(request.as_mut()).await.is_pending(),
+            "the request waits for the server"
+        );
+        raise.raise();
+        assert_eq!(request.await.err(), Some(Errno::INTR));
     });
-    assert!(
-        eventually(PATIENCE, || accepts(&socket)),
-        "the wedged listener never came up"
-    );
-
-    let stalled = runtime
-        .block_on(client.getattr(origin, root, None))
-        .expect_err("nothing is being served");
-    let waited = killed.elapsed();
-    assert_eq!(stalled, Errno::IO);
-    assert!(
-        waited <= STALL + SLACK,
-        "a wedged peer held the mount for {waited:?}, past the {STALL:?} window"
-    );
-    assert!(
-        wedged.load(Ordering::Relaxed),
-        "the probe never reached the wedged peer, so nothing was proven"
-    );
-    assert_eq!(client.state(), MountState::Degraded);
-    // A shutdown of a listening socket wakes the accept that waits on it.
-    rustix::net::shutdown(&stopping, rustix::net::Shutdown::Read)
-        .expect("the wedged listener stops");
-    wedging.join().expect("the wedged listener returns");
-}
-
-#[test]
-fn a_server_returning_after_degradation_resumes_without_a_remount() {
-    preflight();
-    let mut ground = Ground::start("returns");
-    let guest = ground.mount("returns", STALL);
-    assert_eq!(
-        fs::read(guest.path("tree/data.bin")).expect("the mount serves"),
-        CONTENTS
-    );
-
-    ground.server.kill();
-    // Wait out the window, so the mount is degraded and not merely stalling.
-    assert!(
-        fs::metadata(guest.path("tree/never-seen")).is_err(),
-        "a degraded mount answers nothing"
-    );
-    let started = Instant::now();
-    assert!(fs::metadata(guest.path("tree/never-seen-either")).is_err());
-    assert!(
-        started.elapsed() < IMMEDIATE,
-        "the mount is not degraded yet"
-    );
-
     ground.server.start_again();
-    assert!(
-        eventually(PATIENCE, || fs::read_dir(guest.root()).is_ok()),
-        "the mount never resumed"
-    );
+    state_is(&client, |state| state == MountState::Connected);
+    serves(&runtime, &client);
+}
+
+/// The signalled teardown of a mount stops its recovery first.
+#[test]
+fn stopping_the_recovery_answers_a_waiting_request() {
+    let (_ground, runtime, client) = away("stopped");
+    runtime.block_on(async {
+        let mut request = pin!(client.getattr(Origin::default(), client.root_node_id(), None));
+        assert!(
+            poll_once(request.as_mut()).await.is_pending(),
+            "the request waits for the server"
+        );
+        client.stop_reconnecting();
+        assert_eq!(request.await.err(), Some(Errno::IO));
+    });
+    assert_eq!(client.state(), MountState::Closed);
+}
+
+#[test]
+fn a_refusal_reaches_the_requests_waiting_for_the_server() {
+    let (mut ground, runtime, client) = away("refused");
+    let socket = ground.socket();
+    ground
+        .server
+        .rewrite_state(&state_file_without_the_namespace(&socket));
+    runtime.block_on(async {
+        let mut request = pin!(client.getattr(Origin::default(), client.root_node_id(), None));
+        assert!(
+            poll_once(request.as_mut()).await.is_pending(),
+            "the request waits for the server"
+        );
+        ground.server.start_again();
+        assert_eq!(
+            request.await.err(),
+            Some(Errno::IO),
+            "the server answered with its refusal"
+        );
+    });
+    assert!(matches!(client.death(), Some(Death::Refused(_))));
     assert_eq!(
-        fs::read(guest.path("tree/data.bin")).expect("reads again"),
-        CONTENTS
+        client.state(),
+        MountState::Reconnecting,
+        "the namespace may come back, so the mount keeps trying"
     );
-    let mut fresh = fs::File::open(guest.path("tree/alpha")).expect("a new open works");
-    let mut contents = Vec::new();
-    fresh.read_to_end(&mut contents).map(drop).expect("reads");
-    assert_eq!(contents, b"alpha");
-    fs::write(guest.path("tree/after"), b"after").expect("writes again");
-    assert_eq!(
-        fs::read(ground.tree.join("after")).expect("host side"),
-        b"after"
-    );
+
+    restart_with_state(&mut ground.server, &state_file(&ground.tree, &socket));
+    state_is(&client, |state| state == MountState::Connected);
+    serves(&runtime, &client);
+}
+
+/// The first attempt reaches the wedged peer, and the second one can start
+/// only once the bound of the first has passed.
+#[test]
+fn a_wedged_peer_is_left_at_the_bound_of_the_attempt_and_dialed_again() {
+    let (ground, _runtime, _client) = away("wedged");
+    let stand_in = StandIn::on(&ground.socket(), Peer::Wedged);
+    stand_in.wait_for_attempts(2);
+    stand_in.leave();
 }
 
 fn restart_with_state(server: &mut Restartable, state: &str) {
@@ -454,13 +435,10 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
     let mut ground = Ground::start("config");
     let socket = ground.socket();
     let runtime = runtime();
-    let client = ground.connect(&runtime, STALL);
+    let client = ground.connect(&runtime);
     let origin = Origin::default();
     let root = client.root_node_id();
-    runtime
-        .block_on(client.lookup(origin, root, b"tree"))
-        .map(drop)
-        .expect("the mount serves");
+    serves(&runtime, &client);
 
     reconnected_after(&client, || {
         restart_with_state(&mut ground.server, &state_file_without_the_tree(&socket));
@@ -513,115 +491,16 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
             .expect_err("the name is hidden now"),
         Errno::ACCESS
     );
-
-    // The handshake is refused for configuration reasons, so the mount stays
-    // degraded with the probe running instead of stalling for ever or giving
-    // up.
-    restart_with_state(
-        &mut ground.server,
-        &state_file_without_the_namespace(&socket),
-    );
-    assert!(
-        eventually(PATIENCE, || client.state() == MountState::Degraded),
-        "a refused handshake should degrade the mount, not hold it"
-    );
-    assert_eq!(
-        runtime
-            .block_on(client.getattr(origin, root, None))
-            .expect_err("nothing serves this mount"),
-        Errno::IO
-    );
-
-    restart_with_state(&mut ground.server, &state_file(&ground.tree, &socket));
-    state_is(&client, |state| state == MountState::Connected);
-    runtime
-        .block_on(client.lookup(origin, root, b"tree"))
-        .map(drop)
-        .expect("the namespace is served again");
 }
 
+/// Nothing is left in flight on purpose: a syscall parked in the mount holds a
+/// reference to it, and the kernel would answer the unmount `EBUSY` for that
+/// reason.
 #[test]
-fn a_zero_window_fails_outstanding_and_subsequent_operations_immediately() {
-    let mut ground = Ground::start("failfast");
-    let runtime = runtime();
-    let client = ground.connect(&runtime, Duration::ZERO);
-    let origin = Origin::default();
-    let root = client.root_node_id();
-    runtime
-        .block_on(client.lookup(origin, root, b"tree"))
-        .map(drop)
-        .expect("the mount serves");
-
-    ground.server.kill();
-    let started = Instant::now();
-    assert_eq!(
-        runtime
-            .block_on(client.getattr(origin, root, None))
-            .expect_err("the server is gone"),
-        Errno::IO
-    );
-    assert!(
-        started.elapsed() < IMMEDIATE,
-        "a zero window still waited {:?}",
-        started.elapsed()
-    );
-    assert_eq!(client.state(), MountState::Degraded);
-
-    for round in 0..5 {
-        let started = Instant::now();
-        assert_eq!(
-            runtime
-                .block_on(client.getattr(origin, root, None))
-                .expect_err("still gone"),
-            Errno::IO
-        );
-        assert!(
-            started.elapsed() < IMMEDIATE,
-            "request {round} waited {:?}",
-            started.elapsed()
-        );
-    }
-}
-
-#[test]
-fn a_degraded_mount_answers_at_once_and_unmounts_cleanly() {
-    preflight();
-    let mut ground = Ground::start("degraded");
-    let mut guest = ground.mount("degraded", STALL);
-    assert_eq!(
-        fs::read(guest.path("tree/data.bin")).expect("the mount serves"),
-        CONTENTS
-    );
-
-    ground.server.kill();
-    assert!(fs::metadata(guest.path("tree/first")).is_err());
-    let started = Instant::now();
-    for round in 0..8 {
-        assert!(
-            fs::metadata(guest.path(&format!("tree/absent-{round}"))).is_err(),
-            "a degraded mount cannot answer a lookup"
-        );
-    }
-    let waited = started.elapsed();
-    assert!(
-        waited < STALL,
-        "eight requests on a degraded mount took {waited:?}, which is a mount that is still waiting"
-    );
-
-    guest
-        .unmount()
-        .expect("a degraded mount still unmounts cleanly");
-}
-
-/// The window here is a minute, so a teardown that waited for its server would
-/// be unmistakable. Nothing is left in flight on purpose: a syscall parked in
-/// the mount holds a reference to it, and the kernel would answer the unmount
-/// `EBUSY` for that reason.
-#[test]
-fn a_reconnecting_mount_unmounts_without_waiting_out_its_window() {
+fn a_reconnecting_mount_unmounts_without_waiting_for_its_server() {
     preflight();
     let mut ground = Ground::start("reconnecting");
-    let mut guest = ground.mount("reconnecting", Duration::from_secs(60));
+    let mut guest = ground.mount("reconnecting");
     assert_eq!(
         fs::read(guest.path("tree/data.bin")).expect("the mount serves"),
         CONTENTS
@@ -631,58 +510,49 @@ fn a_reconnecting_mount_unmounts_without_waiting_out_its_window() {
     ground.server.kill();
     assert!(
         eventually(PATIENCE, || client.state() == MountState::Reconnecting),
-        "the mount never entered its stall window (it is {:?})",
+        "the mount never noticed its server had gone (it is {:?})",
         client.state()
     );
 
-    let started = Instant::now();
     guest
         .unmount()
         .expect("a reconnecting mount unmounts without waiting for its server");
-    let waited = started.elapsed();
-    assert!(
-        waited < Duration::from_secs(20),
-        "the teardown waited {waited:?}, which means it waited out the window"
-    );
     assert_eq!(client.state(), MountState::Closed);
 }
 
 /// A child started with a copy of the descriptor table of the process closes
-/// its copy of the file in its `execve`, which sends a flush that the stalled
-/// mount answers only once its window has passed: the new server and mounts
-/// would come up only then, and the stalled mount would be busy until then.
-/// The window here is a minute, so the stalled mount is still reconnecting
-/// once the new ones are up.
+/// its copy of the file in its `execve`, which sends a flush that the waiting
+/// mount answers only once its server is back: the new server and mounts would
+/// come up only then.
 #[test]
-fn a_mount_comes_up_while_another_mount_of_the_process_stalls_with_a_file_open() {
+fn a_mount_comes_up_while_another_mount_of_the_process_waits_with_a_file_open() {
     preflight();
     let mut stalled = Ground::start("stalled");
     let other = Ground::start("other");
-    let guest = stalled.mount("stalled", Duration::from_secs(60));
+    let guest = stalled.mount("stalled");
     let held = fs::File::open(guest.path("tree/data.bin")).expect("opens while the server serves");
 
     let client = guest.client();
     stalled.server.kill();
     assert!(
         eventually(PATIENCE, || client.state() == MountState::Reconnecting),
-        "the mount never entered its stall window (it is {:?})",
+        "the mount never noticed its server had gone (it is {:?})",
         client.state()
     );
 
-    let _other = other.mount("other", STALL);
+    let _other = other.mount("other");
     let late = Ground::start("late");
     let _late = late.mount_with(
         "late",
         &MountOptions {
             reach: Reach::EveryUser,
-            reconnect_stall: STALL,
             ..MountOptions::default()
         },
     );
     assert_eq!(
         client.state(),
         MountState::Reconnecting,
-        "the other server and mounts came up only once the window of the stalled mount had passed"
+        "the other server and mounts came up only once the stalled mount was served again"
     );
 
     stalled.server.start_again();
@@ -695,21 +565,20 @@ fn a_mount_comes_up_while_another_mount_of_the_process_stalls_with_a_file_open()
 /// table of the process hands the socket for good to every child started from
 /// that table until the helper runs, and the `execve` of a helper started from
 /// that table waits for the flush of the file held open on the stalled mount.
-/// The window here is a minute, and the server comes back once both children
-/// have started.
+/// The server comes back once both children have started.
 #[test]
 fn a_child_started_while_the_fusermount_helper_starts_gets_no_copy_of_its_socket() {
     preflight();
     let helper = voidport_fuse::fusermount().expect("the fusermount3 helper is installed");
     let mut stalled = Ground::start("stalled-helper");
-    let guest = stalled.mount("stalled", Duration::from_secs(60));
+    let guest = stalled.mount("stalled");
     let held = fs::File::open(guest.path("tree/data.bin")).expect("opens while the server serves");
 
     let client = guest.client();
     stalled.server.kill();
     assert!(
         eventually(PATIENCE, || client.state() == MountState::Reconnecting),
-        "the mount never entered its stall window (it is {:?})",
+        "the mount never noticed its server had gone (it is {:?})",
         client.state()
     );
 
@@ -732,7 +601,7 @@ fn a_child_started_while_the_fusermount_helper_starts_gets_no_copy_of_its_socket
     assert_eq!(
         client.state(),
         MountState::Reconnecting,
-        "the children started only once the window of the stalled mount had passed"
+        "the children started only once the stalled mount was served again"
     );
 
     stalled.server.start_again();
@@ -917,7 +786,7 @@ fn the_drop_of_a_session_leaves_a_mount_whose_connection_is_still_open() {
 fn an_unmount_the_kernel_refuses_hands_the_recovery_back() {
     preflight();
     let mut ground = Ground::start("ebusy");
-    let mut guest = ground.mount("ebusy", Duration::from_secs(60));
+    let mut guest = ground.mount("ebusy");
     // Opened while the server is still there, so that the descriptor makes the
     // mountpoint busy, and no syscall parked in a mount without a server does.
     let held = fs::File::open(guest.path("tree/data.bin")).expect("opens before the restart");
@@ -926,7 +795,7 @@ fn an_unmount_the_kernel_refuses_hands_the_recovery_back() {
     ground.server.kill();
     assert!(
         eventually(PATIENCE, || client.state() == MountState::Reconnecting),
-        "the mount never entered its stall window (it is {:?})",
+        "the mount never noticed its server had gone (it is {:?})",
         client.state()
     );
 

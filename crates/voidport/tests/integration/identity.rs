@@ -6,14 +6,11 @@ use voidport_test_client as support;
 
 use std::collections::HashSet;
 use std::fs;
-use std::time::Duration;
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use support::daemon::{Ground, reconnected_after, runtime};
 use voidport::client::{Caller, Lock, LockKind, MountState, Origin};
-
-const STALL: Duration = Duration::from_secs(30);
 
 /// Session one resolves `alpha` first, session two (after a real restart)
 /// resolves `beta` first. With per-session counters both take the same first
@@ -23,7 +20,7 @@ const STALL: Duration = Duration::from_secs(30);
 fn a_stale_node_id_never_aliases_another_file() {
     let mut ground = Ground::start("aliasing");
     let runtime = runtime();
-    let client = ground.connect(&runtime, STALL);
+    let client = ground.connect(&runtime);
     let origin = Origin::default();
     let root = client.root_node_id();
 
@@ -77,7 +74,7 @@ fn a_stale_node_id_never_aliases_another_file() {
 fn no_id_from_the_old_session_is_accepted_by_the_new_one() {
     let mut ground = Ground::start("disjoint");
     let runtime = runtime();
-    let client = ground.connect(&runtime, STALL);
+    let client = ground.connect(&runtime);
     let caller = Caller::default();
     let origin = Origin::default();
     let root = client.root_node_id();
@@ -168,7 +165,7 @@ fn no_id_from_the_old_session_is_accepted_by_the_new_one() {
 fn a_lock_lost_with_its_server_surfaces_as_ebadf_and_is_reacquirable() {
     let mut ground = Ground::start("locks");
     let runtime = runtime();
-    let client = ground.connect(&runtime, STALL);
+    let client = ground.connect(&runtime);
     let caller = Caller::default();
     let origin = Origin::default();
     let root = client.root_node_id();

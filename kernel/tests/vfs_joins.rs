@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use super::guest::{counter, endless_stall, look_up, mount_peer, require_mount, unmount_balanced};
+use super::guest::{counter, look_up, mount_peer, require_mount, unmount_balanced};
 use super::server::{
     Behaviour, Flow, Rendezvous, State, Stream, Withhold, busy, join_readers, refused_join, send,
     serve_sessions,
@@ -144,7 +144,7 @@ pub(crate) fn run(case: Case) -> Result {
     });
     let state = Arc::new(State::with(joining.clone()).refusing_subscription());
     let peer = match case {
-        Case::Silent | Case::Teardown => mount_peer(&state, "")?,
+        Case::Silent | Case::Teardown => mount_peer(&state)?,
         Case::Refused => {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
             let port = listener.local_addr()?.port();
@@ -152,7 +152,7 @@ pub(crate) fn run(case: Case) -> Result {
             let peer = std::thread::spawn(move || {
                 serve_sessions(&listener, 2, &serving, |_| Ok(()), &|_| {})
             });
-            require_mount(&format!("addr=127.0.0.1,port={port},{}", endless_stall()));
+            require_mount(&format!("addr=127.0.0.1,port={port}"));
             peer
         }
     };

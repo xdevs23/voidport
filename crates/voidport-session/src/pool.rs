@@ -263,7 +263,7 @@ where
     /// not reach the server leaves it in place while the pool has a
     /// connection, and the request then waits for one of them. While only the
     /// subscribed connection is left, the request dials again after the next
-    /// delay of the stall schedule the reconnect path uses. With no connection
+    /// delay of the schedule the reconnect path uses. With no connection
     /// left, the session ends. After a session has ended, the request takes
     /// again.
     pub fn dial_failed(

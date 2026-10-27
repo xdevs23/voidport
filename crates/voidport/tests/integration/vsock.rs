@@ -13,7 +13,6 @@ use std::fs;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::time::Duration;
 
 use rustix::io::Errno;
 use serde_json::Value;
@@ -24,8 +23,6 @@ use voidport::mount::{Mount, MountOptions};
 use voidport::url::{Endpoint, MountUrl};
 use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
 use voidport_spawn::{Program, Stream};
-
-const STALL: Duration = Duration::from_secs(5);
 
 const CONTENTS: &[u8] = b"0123456789";
 
@@ -56,7 +53,7 @@ impl Ground {
         })
     }
 
-    fn mount(&self, label: &str, stall: Duration) -> Guest {
+    fn mount(&self, label: &str) -> Guest {
         let mountpoint = self.directory.directory(&format!("mnt-{label}"));
         let url = self.server.url("work", "");
         let parsed = MountUrl::parse(&url).unwrap_or_else(|error| panic!("{url}: {error}"));
@@ -66,12 +63,13 @@ impl Ground {
             matches!(parsed.endpoint, Endpoint::Vsock { cid, .. } if cid == LOOPBACK_CID),
             "the mount URL must name the loopback cid: {url}"
         );
-        let options = MountOptions {
-            reconnect_stall: stall,
-            ..MountOptions::default()
-        };
-        let mount = Mount::new(&parsed, &mountpoint, &options, &support::guardian())
-            .unwrap_or_else(|error| panic!("mounting {url} failed: {error}"));
+        let mount = Mount::new(
+            &parsed,
+            &mountpoint,
+            &MountOptions::default(),
+            &support::guardian(),
+        )
+        .unwrap_or_else(|error| panic!("mounting {url} failed: {error}"));
         Guest::adopt(mount, mountpoint)
     }
 }
@@ -99,7 +97,7 @@ fn a_vsock_mount_lists_reads_writes_and_unmounts() {
     let Some(ground) = Ground::start("vsock-mount") else {
         return;
     };
-    let mut guest = ground.mount("mount", STALL);
+    let mut guest = ground.mount("mount");
 
     let mut listed: Vec<String> = fs::read_dir(guest.path("tree"))
         .expect("the mount lists")
@@ -183,7 +181,7 @@ fn a_vsock_mount_heals_paths_and_stales_descriptors_across_a_restart() {
     let Some(mut ground) = Ground::start("vsock-restart") else {
         return;
     };
-    let guest = ground.mount("restart", STALL);
+    let guest = ground.mount("restart");
 
     let mut held = fs::OpenOptions::new()
         .read(true)

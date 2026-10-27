@@ -85,8 +85,8 @@ unsafe extern "C" fn readahead(rac: *mut bindings::readahead_control) {
     for folio in unsafe { Readahead::new(rac) } {
         if failed {
             // No fill error promises that another wire attempt can succeed.
-            // Drain this batch without restarting the peer's stall window for
-            // each folio. A later synchronous read can retry independently.
+            // Drain this batch without waiting for the server again for each
+            // folio. A later synchronous read can retry independently.
             // Dropping the folio ends its read as failed.
             continue;
         }

@@ -13,7 +13,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
 
 use rustix::io::Errno;
 use support::LoopbackListener;
@@ -26,10 +25,6 @@ use voidport_proto::frame::{FLAG_RESPONSE, FrameHeader};
 use voidport_proto::opcode::Opcode;
 use voidport_session::reconnect::FIRST_GENERATION;
 use zerocopy::FromBytes as _;
-
-/// Never closes: the subject is which requests are re-sent, not when a mount
-/// gives up.
-const STALL: Duration = Duration::MAX;
 
 struct Relay {
     state: Arc<RelayState>,
@@ -200,7 +195,7 @@ fn a_written_mutation_that_lost_its_answer_fails_and_is_not_applied_twice() {
     let mut ground = Ground::start("double-apply");
     let relay = Relay::start(ground.server.data_socket());
     let runtime = runtime();
-    let client = ground.connect_to(&runtime, &relay.endpoint(), STALL);
+    let client = ground.connect_to(&runtime, &relay.endpoint());
     let origin = Origin::default();
     let root = client.root_node_id();
 
@@ -244,7 +239,7 @@ fn a_written_idempotent_request_that_lost_its_answer_is_resent_and_completes() {
     let mut ground = Ground::start("resend");
     let relay = Relay::start(ground.server.data_socket());
     let runtime = runtime();
-    let client = ground.connect_to(&runtime, &relay.endpoint(), STALL);
+    let client = ground.connect_to(&runtime, &relay.endpoint());
     let origin = Origin::default();
     let root = client.root_node_id();
     runtime
@@ -292,7 +287,7 @@ fn a_written_flush_that_lost_its_answer_fails_and_is_not_resent() {
     let mut ground = Ground::start("flush-once");
     let relay = Relay::start(ground.server.data_socket());
     let runtime = runtime();
-    let client = ground.connect_to(&runtime, &relay.endpoint(), STALL);
+    let client = ground.connect_to(&runtime, &relay.endpoint());
     let caller = Caller::default();
     let origin = Origin::default();
     let root = client.root_node_id();
@@ -332,14 +327,14 @@ fn a_written_flush_that_lost_its_answer_fails_and_is_not_resent() {
 }
 
 /// Every handle a guest can name was opened on a connection that is gone, so
-/// the release is dropped as moot: it must neither wait out the stall window
-/// nor fail `EIO` for a resource that no longer exists.
+/// the release is dropped as moot: it must neither wait for a session nor
+/// fail `EIO` for a resource that no longer exists.
 #[test]
 fn a_release_with_no_connection_is_moot_at_once() {
     let mut ground = Ground::start("moot-release");
     let runtime = runtime();
     let endpoint = ground.server.endpoint();
-    let client = ground.connect_to(&runtime, &endpoint, STALL);
+    let client = ground.connect_to(&runtime, &endpoint);
     let caller = Caller::default();
     let origin = Origin::default();
     let root = client.root_node_id();
@@ -378,7 +373,7 @@ fn a_queued_request_is_sent_after_the_re_handshake() {
     let mut ground = Ground::start("queued");
     let runtime = runtime();
     let endpoint = ground.server.endpoint();
-    let client = ground.connect_to(&runtime, &endpoint, STALL);
+    let client = ground.connect_to(&runtime, &endpoint);
     let origin = Origin::default();
     let root = client.root_node_id();
     runtime
@@ -459,7 +454,7 @@ fn a_listing_that_fails_after_a_reconnect_forgets_nothing_of_the_ended_connectio
     }
     let relay = Relay::start(ground.server.data_socket());
     let runtime = runtime();
-    let client = ground.connect_to(&runtime, &relay.endpoint(), STALL);
+    let client = ground.connect_to(&runtime, &relay.endpoint());
     let origin = Origin::default();
     let root = client.root_node_id();
 
@@ -521,7 +516,7 @@ fn a_forget_of_an_ended_generation_never_reaches_the_newer_connection() {
     let mut ground = Ground::start("forget-of-ended-generation");
     let relay = Relay::start(ground.server.data_socket());
     let runtime = runtime();
-    let client = ground.connect_to(&runtime, &relay.endpoint(), STALL);
+    let client = ground.connect_to(&runtime, &relay.endpoint());
     let caller = Caller::default();
     let origin = Origin::default();
     let root = client.root_node_id();

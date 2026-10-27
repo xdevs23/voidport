@@ -32,7 +32,7 @@ use std::time::Instant;
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use vhost::vhost_user::{BackendReqHandler, Error as VhostUserError};
-use voidport_session::{Backoff, Schedule};
+use voidport_session::Backoff;
 use voidport_vhost::backend::Handler;
 use voidport_vhost::eventfd;
 
@@ -136,7 +136,7 @@ fn stay_connected(
             next_attempt = if connect(device, server) {
                 None
             } else {
-                Some(Instant::now() + backoff.next(Schedule::Stalling))
+                Some(Instant::now() + backoff.next_delay())
             };
         }
     }

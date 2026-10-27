@@ -632,8 +632,6 @@ pub fn allow_other_options() -> MountOptions {
     }
 }
 
-/// The poll interval is short enough that a suite measuring a stall window
-/// measures the window itself.
 pub fn eventually(patience: Duration, mut condition: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + patience;
     loop {

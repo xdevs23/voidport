@@ -9,12 +9,11 @@ mod report;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _};
-use voidport::client::{Client, RemovedNames, Resilience};
+use voidport::client::{Client, RemovedNames};
 use voidport::defaults;
 use voidport::guardian::Launch;
 use voidport::kernel::{self, Availability, KernelError, KernelMountOptions, PendingMount};
@@ -51,7 +50,6 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
             allow_other,
             read_only,
             dispatch_threads,
-            reconnect_stall,
             no_auto_unmount,
             no_privileged_bits,
             direct_io,
@@ -69,7 +67,6 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
                     Access::ReadWrite
                 },
                 dispatch_threads,
-                reconnect_stall: seconds(reconnect_stall)?,
                 auto_unmount: if no_auto_unmount {
                     AutoUnmount::Never
                 } else {
@@ -125,22 +122,16 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
         }
         Command::Umount { mountpoint } => voidport::mount::unmount(&mountpoint)
             .with_context(|| format!("cannot unmount {}", mountpoint.display())),
-        Command::Subscribe {
-            url,
-            reconnect_stall,
-        } => {
+        Command::Subscribe { url } => {
             let parsed =
                 MountUrl::parse(&url).with_context(|| format!("cannot subscribe to {url}"))?;
-            let resilience = Resilience {
-                stall: seconds(reconnect_stall)?,
-            };
-            subscribe(&parsed, resilience).with_context(|| format!("cannot subscribe to {url}"))
+            subscribe(&parsed).with_context(|| format!("cannot subscribe to {url}"))
         }
         Command::Guardian => voidport::guardian::serve().context("the guardian of a mount failed"),
     }
 }
 
-fn subscribe(url: &MountUrl, resilience: Resilience) -> Result<()> {
+fn subscribe(url: &MountUrl) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -150,7 +141,6 @@ fn subscribe(url: &MountUrl, resilience: Resilience) -> Result<()> {
             &url.endpoint,
             url.namespace.as_str(),
             &url.subpath,
-            resilience,
             RemovedNames::Ignored,
         )
         .await?;
@@ -213,11 +203,6 @@ fn ready() -> Result<(), ReadyError> {
 #[error("cannot report readiness to the socket named by NOTIFY_SOCKET")]
 struct ReadyError {
     source: io::Error,
-}
-
-fn seconds(value: f64) -> Result<Duration> {
-    Duration::try_from_secs_f64(value)
-        .with_context(|| format!("{value} is not a number of seconds a timeout can be"))
 }
 
 #[cfg(test)]

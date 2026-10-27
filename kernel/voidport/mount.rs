@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use core::time::Duration;
-
 use kernel::bindings;
 use kernel::prelude::*;
 use kernel::sync::atomic::{Acquire, Atomic, Release};
@@ -15,8 +13,6 @@ use crate::session::Session;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Options {
     pub(crate) server: Server,
-    /// How long requests stall on a lost server before failing.
-    pub(crate) stall: Duration,
     pub(crate) mask_privileged: bool,
     /// Every read and write goes past the page cache, as with `O_DIRECT`.
     pub(crate) direct_io: bool,

@@ -122,9 +122,9 @@ It needs `/dev/fuse` and runs in the foreground until the mount ends.
 `SIGINT` and `SIGTERM` unmount once the server has replied to every request
 in flight. A second one before that ends the connection to the server, which
 fails those requests. Options: `--read-only`, `--allow-other`,
-`--dispatch-threads`, `--reconnect-stall` (seconds, default 5),
-`--no-auto-unmount`, `--no-privileged-bits` and `--direct-io`. Started with
-`NOTIFY_SOCKET` set, it sends `READY=1` once the mount is up.
+`--dispatch-threads`, `--no-auto-unmount`, `--no-privileged-bits` and
+`--direct-io`. Started with `NOTIFY_SOCKET` set, it sends `READY=1` once the
+mount is up.
 
 ### Kernel module
 
@@ -146,8 +146,8 @@ $ grep voidport /etc/fstab
 voidport://build-host:9000/@project/src /mnt/src voidport _netdev 0 0
 ```
 
-The generic mount options work, and the module accepts `reconnect_stall`,
-`no_privileged_bits` and `direct_io`.
+The generic mount options work, and the module accepts `no_privileged_bits`
+and `direct_io`.
 Busybox mount does not pass the generic options, such as `ro`, to the helper.
 
 A virtual machine can also connect to the server through a virtio device.

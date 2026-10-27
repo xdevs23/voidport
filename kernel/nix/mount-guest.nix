@@ -51,13 +51,11 @@ let
       install -Dm555 target/release/mapping-test "$out/bin/mapping-test"
     '';
   };
-  forever = "18446744073709551615";
   transportTest = stdenv.mkDerivation {
     name = "voidport-transport-test";
     # Panic source paths are diagnostics. Without remapping, one inlined
     # dependency can retain the whole vendor tree.
     RUSTFLAGS = "--remap-path-prefix=${testVendor}=vendor";
-    VOIDPORT_FOREVER = forever;
     nativeBuildInputs = [ rustc cargo ];
     dontUnpack = true;
     buildPhase = ''
@@ -342,8 +340,7 @@ let
       mapping_case virtio-handover --handover
       mapping_case virtio-absent-tag --absent-tag
 
-      # A request that finds the server gone waits until it is back.
-      virtio="tag=$VOIDPORT_TAG,reconnect_stall=${forever}"
+      virtio="tag=$VOIDPORT_TAG"
       mkdir -p /virtio
       if mount -t voidport share /virtio -o "$virtio"; then
         ok virtio-mount
@@ -459,7 +456,7 @@ let
     peer_case frame-in-parts --frame-in-parts
     peer_case close-frame --close-frame
 
-    peer_case stall-expiry --stall-expiry
+    peer_case reconnect-wait --reconnect-wait
 
     peer_case connection-flaps --flaps
 
@@ -837,12 +834,9 @@ let
     # This is last, because it drops the server every earlier mount needed.
     load
     verdict=ok
-    if mount -t voidport share /mnt -o ro,"$endpoint",reconnect_stall=0; then
-      before_loss="$(counter connections_lost)"
+    if mount -t voidport share /mnt -o ro,"$endpoint"; then
       guest-event kill-server || { no host-acknowledgement; done_now; }
-      cat /mnt/tree/note.txt >/dev/null 2>&1
-      [ "$?" = 1 ] || verdict=FAILED
-      [ "$(counter connections_lost)" -gt "$before_loss" ] || verdict=FAILED
+      transport-test --interrupted-wait || verdict=FAILED
     else
       verdict=FAILED
     fi

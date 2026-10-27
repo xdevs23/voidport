@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    FOREVER, Probe, command_create, create, errno, field, fs_context, list_past_dots, mount,
-    raw_mount, require_mount, set_binary, set_flag, set_string, stat,
+    Probe, command_create, create, errno, field, fs_context, list_past_dots, mount, raw_mount,
+    require_mount, set_binary, set_flag, set_string, stat,
 };
 use super::server::{
     Behaviour, Flow, Listed, Listing, State, Stream, check_large, send, serve_sessions, wire_node,
@@ -142,19 +142,7 @@ fn parser_contexts() -> Result {
         assert_eq!(errno(), libc::EINVAL, "{value:?}");
         println!("vfs acceptance: second endpoint {} EINVAL", key.to_str()?);
     }
-    let longest = FOREVER.to_string();
-    for text in [
-        "0",
-        "0.125",
-        "1.000000001",
-        "1e-100",
-        "4294967.296",
-        longest.as_str(),
-    ] {
-        let text = CString::new(text)?;
-        assert_eq!(set_string(&fs_context(), c"reconnect_stall", &text), 0);
-    }
-    for removed in [c"attr_timeout", c"entry_timeout"] {
+    for removed in [c"attr_timeout", c"entry_timeout", c"reconnect_stall"] {
         assert_eq!(set_string(&fs_context(), removed, c"0"), -1);
         assert_eq!(errno(), libc::EINVAL);
     }
@@ -165,7 +153,7 @@ fn parser_contexts() -> Result {
         assert_eq!(command_create(&context), -1);
         assert!([libc::EINVAL, libc::EBUSY].contains(&errno()));
     }
-    println!("vfs acceptance: typed duration domain and repeated contexts ok");
+    println!("vfs acceptance: removed options and repeated contexts ok");
     Ok(())
 }
 
@@ -317,16 +305,6 @@ impl Behaviour for Replies {
 fn exercise(port: u16, state: &State, replies: &Replies) -> Result {
     fs::create_dir_all("/vfs-options")?;
     parser_contexts()?;
-    for text in ["-1", "NaN", "1.2.3", "18446744073709551616"] {
-        assert_eq!(
-            mount(
-                &format!("addr=127.0.0.1,port={port},reconnect_stall={text}"),
-                false
-            ),
-            -1
-        );
-        assert!([libc::EINVAL, libc::EOVERFLOW].contains(&errno()));
-    }
     *replies.path.lock().unwrap() = b"/vfs-options";
     let options = format!("addr=127.0.0.1,port={port},path=/vfs-options/");
     require_mount(&options);
@@ -341,7 +319,6 @@ fn exercise(port: u16, state: &State, replies: &Replies) -> Result {
         "port=1",
         "path=/",
         "path=/vfs-options/sub",
-        "reconnect_stall=0",
         "no_privileged_bits",
         "direct_io",
     ] {

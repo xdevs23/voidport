@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    CLEANUP_TASK, ProbeHits, SIGUSR1_HANDLED, count_sigusr1, counter, endless_stall,
-    require_balanced, require_mount, require_zero, unmount_balanced, unmount_without_peer_end,
+    CLEANUP_TASK, ProbeHits, SIGUSR1_HANDLED, count_sigusr1, counter, require_balanced,
+    require_mount, require_zero, unmount_balanced, unmount_without_peer_end,
 };
 use super::server::{Behaviour, Flow, Rendezvous, State, Stream, send, serve_one};
 use super::writable::{FIRST_FILE, Held, Peer, mount, path, pattern, unmount};
@@ -236,7 +236,7 @@ fn stopped_forgets(case: Case) -> Result {
     let listener = small_listener()?;
     let port = listener.local_addr()?.port();
     let peer = serve_one(listener, &state);
-    require_mount(&format!("addr=127.0.0.1,port={port},{}", endless_stall()));
+    require_mount(&format!("addr=127.0.0.1,port={port}"));
     look_up_and_stop()?;
     reclaim_until_a_send_waits()?;
     if let Case::CloseFrame = case {

@@ -2,10 +2,6 @@
 //! the userspace client passes a mount on to it under the same names.
 
 use core::ffi::CStr;
-use core::fmt;
-use core::time::Duration;
-
-pub const DEFAULT_RECONNECT_STALL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -18,7 +14,6 @@ pub enum MountOption {
     Port,
     Unix,
     Path,
-    ReconnectStall,
     /// Shows no setuid or setgid bits, and rejects a chmod that sets one.
     NoPrivilegedBits,
     /// Reads and writes the data of every file past the page cache of the
@@ -28,14 +23,13 @@ pub enum MountOption {
 }
 
 impl MountOption {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 9] = [
         Self::Source,
         Self::Namespace,
         Self::Addr,
         Self::Port,
         Self::Unix,
         Self::Path,
-        Self::ReconnectStall,
         Self::NoPrivilegedBits,
         Self::DirectIo,
         Self::Tag,
@@ -50,7 +44,6 @@ impl MountOption {
             Self::Port => c"port",
             Self::Unix => c"unix",
             Self::Path => c"path",
-            Self::ReconnectStall => c"reconnect_stall",
             Self::NoPrivilegedBits => c"no_privileged_bits",
             Self::DirectIo => c"direct_io",
             Self::Tag => c"tag",
@@ -69,7 +62,7 @@ impl MountOption {
         match self {
             Self::Source | Self::Namespace | Self::Path => ValueKind::Bytes,
             Self::Port => ValueKind::U32,
-            Self::Addr | Self::Unix | Self::ReconnectStall | Self::Tag => ValueKind::String,
+            Self::Addr | Self::Unix | Self::Tag => ValueKind::String,
             Self::NoPrivilegedBits | Self::DirectIo => ValueKind::Flag,
         }
     }
@@ -99,21 +92,8 @@ pub enum ValueKind {
     Flag,
 }
 
-/// A duration as decimal seconds to the nanosecond, the form in which the
-/// kernel client reads a duration option.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Seconds(pub Duration);
-
-impl fmt::Display for Seconds {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{:09}", self.0.as_secs(), self.0.subsec_nanos())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::string::ToString as _;
-
     use super::*;
 
     #[test]
@@ -122,15 +102,5 @@ mod tests {
             assert_eq!(MountOption::named(option.name().to_bytes()), Some(option));
         }
         assert_eq!(MountOption::named(b"ro"), None);
-    }
-
-    #[test]
-    fn seconds_are_written_to_the_nanosecond() {
-        assert_eq!(
-            Seconds(Duration::from_millis(1500)).to_string(),
-            "1.500000000"
-        );
-        assert_eq!(Seconds(Duration::from_nanos(1)).to_string(), "0.000000001");
-        assert_eq!(Seconds(DEFAULT_RECONNECT_STALL).to_string(), "5.000000000");
     }
 }

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
-use voidport::client::{Client, MountState, RemovedNames, Resilience};
+use voidport::client::{Client, MountState};
 use voidport::mount::{Mount, MountOptions};
 use voidport::url::{Endpoint, MountUrl};
 use voidport_control::{Reply, Request};
@@ -559,8 +559,8 @@ impl Ground {
     }
 
     #[must_use]
-    pub fn connect(&self, runtime: &tokio::runtime::Runtime, stall: Duration) -> Arc<Client> {
-        self.connect_to(runtime, &self.server.endpoint(), stall)
+    pub fn connect(&self, runtime: &tokio::runtime::Runtime) -> Arc<Client> {
+        self.connect_to(runtime, &self.server.endpoint())
     }
 
     /// # Panics
@@ -571,28 +571,15 @@ impl Ground {
         &self,
         runtime: &tokio::runtime::Runtime,
         endpoint: &Endpoint,
-        stall: Duration,
     ) -> Arc<Client> {
         runtime
-            .block_on(Client::mount_with(
-                endpoint,
-                "work",
-                b"",
-                Resilience { stall },
-                RemovedNames::Ignored,
-            ))
+            .block_on(Client::mount(endpoint, "work", b""))
             .expect("the mount is established")
     }
 
     #[must_use]
-    pub fn mount(&self, label: &str, stall: Duration) -> Guest {
-        self.mount_with(
-            label,
-            &MountOptions {
-                reconnect_stall: stall,
-                ..MountOptions::default()
-            },
-        )
+    pub fn mount(&self, label: &str) -> Guest {
+        self.mount_with(label, &MountOptions::default())
     }
 
     #[must_use]

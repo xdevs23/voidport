@@ -81,10 +81,8 @@ pub struct AttemptStatus {
 
 /// Closure is judged first and discards the result, even one reported complete
 /// in the same status. Completion is judged next and needs no further wait, so
-/// only a pending attempt can exhaust its budget. The reconnect stall deadline
-/// is separate: the adapter that runs the probe expires that window before
-/// installing even a successful handshake. With no bound, instants do not
-/// affect the verdict. Subtraction uses the same saturating monotonic
+/// only a pending attempt can exhaust its budget. With no bound, instants do
+/// not affect the verdict. Subtraction uses the same saturating monotonic
 /// arithmetic as reconnect.
 #[must_use]
 pub fn attempt_verdict(

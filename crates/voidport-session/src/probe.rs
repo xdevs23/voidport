@@ -1,15 +1,11 @@
-//! Expiry is recorded before preparing a successful dial for installation and
-//! again after any failed attempt. A zero remaining bound expires the window
-//! and resets backoff before another generation is allocated. Whether a new
-//! probe starts its schedule over is set by the adapter before the probe runs.
-//! The probe itself resets it only at the edge of the window.
+//! Whether a new probe starts its schedule over is set by the adapter before
+//! the probe runs.
 
 use core::time::Duration;
 
-use crate::backoff::Backoff;
+use crate::backoff::{Backoff, RECONNECT_ATTEMPT_BOUND};
 use crate::handshake::Disposition;
 use crate::reconnect::Machine;
-use crate::time::Instant;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
@@ -19,15 +15,14 @@ pub enum Event {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Degraded {
-    Expired,
-    Refused,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    Dial { generation: u64, bound: Duration },
-    Publish(Degraded),
+    Dial {
+        generation: u64,
+        bound: Duration,
+    },
+    /// The server refused the session, and the requests waiting for one get
+    /// the refusal.
+    Refused,
     Prepare,
     Install,
     Sleep(Duration),
@@ -36,14 +31,11 @@ pub enum Action {
 
 #[derive(Clone, Copy, Debug)]
 enum Step {
-    Start,
     Attempt,
     Dialing,
-    Succeeded,
     Preparing,
     Install,
     Failed(Disposition),
-    Expire,
     Backoff,
     Done,
 }
@@ -59,7 +51,7 @@ impl Driver {
     pub fn new(token: u64) -> Self {
         Self {
             token,
-            step: Step::Start,
+            step: Step::Attempt,
         }
     }
 
@@ -71,48 +63,28 @@ impl Driver {
         event: Event,
         machine: &mut Machine<C>,
         backoff: &mut Backoff,
-        now: Instant,
     ) -> Action {
         self.step = match (self.step, event) {
-            (Step::Dialing, Event::Dialed(Ok(()))) => Step::Succeeded,
+            (Step::Dialing, Event::Dialed(Ok(()))) => Step::Preparing,
             (Step::Dialing, Event::Dialed(Err(disposition))) => Step::Failed(disposition),
             (Step::Preparing, Event::Prepared(true)) => Step::Install,
-            (Step::Preparing, Event::Prepared(false)) => Step::Expire,
+            (Step::Preparing, Event::Prepared(false)) => Step::Backoff,
             (step, Event::Continue) => step,
             _ => Step::Done,
         };
         loop {
             match self.step {
-                Step::Start => {
+                Step::Attempt => {
                     if !machine.owns(self.token) {
                         self.step = Step::Done;
                         return Action::Stop;
                     }
-                    self.step = Step::Attempt;
-                }
-                Step::Attempt => {
-                    let Some(bound) = machine.attempt_bound(self.token, now) else {
-                        self.step = Step::Done;
-                        return Action::Stop;
-                    };
-                    if bound.is_zero() {
-                        let expired = machine.expire(now);
-                        backoff.restart();
-                        if expired {
-                            return Action::Publish(Degraded::Expired);
-                        }
-                        continue;
-                    }
                     let generation = machine.take_generation();
                     self.step = Step::Dialing;
-                    return Action::Dial { generation, bound };
-                }
-                Step::Succeeded => {
-                    self.step = Step::Preparing;
-                    if machine.expire(now) {
-                        return Action::Publish(Degraded::Expired);
-                    }
-                    return Action::Prepare;
+                    return Action::Dial {
+                        generation,
+                        bound: RECONNECT_ATTEMPT_BOUND,
+                    };
                 }
                 Step::Preparing => return Action::Prepare,
                 Step::Install => {
@@ -120,20 +92,14 @@ impl Driver {
                     return Action::Install;
                 }
                 Step::Failed(disposition) => {
-                    self.step = Step::Expire;
-                    if disposition == Disposition::Degrade && machine.degrade(self.token) {
-                        return Action::Publish(Degraded::Refused);
-                    }
-                }
-                Step::Expire => {
                     self.step = Step::Backoff;
-                    if machine.expire(now) {
-                        return Action::Publish(Degraded::Expired);
+                    if disposition == Disposition::Refused && machine.refuse(self.token) {
+                        return Action::Refused;
                     }
                 }
                 Step::Backoff => {
                     self.step = Step::Attempt;
-                    return Action::Sleep(backoff.next(machine.schedule()));
+                    return Action::Sleep(backoff.next_delay());
                 }
                 Step::Dialing | Step::Done => return Action::Stop,
             }
@@ -144,119 +110,133 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reconnect::{Lost, Phase};
-
-    fn at(seconds: u64) -> Instant {
-        Instant::from_nanos(seconds * 1_000_000_000)
-    }
+    use crate::reconnect::{Lost, Serve, Woke};
 
     fn setup() -> (Machine<()>, Backoff, Driver) {
         let mut machine = Machine::connected(());
-        assert!(matches!(
-            machine.lost(1, at(0), Duration::from_secs(5)),
-            Lost::Stalling { .. }
-        ));
+        assert_eq!(machine.lost(1), Lost::Reconnecting);
         let token = machine.start_probe().unwrap();
         (machine, Backoff::seeded(1), Driver::new(token))
     }
 
     #[test]
-    fn deadline_precedes_preparation_and_installation() {
+    fn an_installed_attempt_ends_the_probe() {
         let (mut machine, mut backoff, mut driver) = setup();
-        assert!(matches!(
-            driver.advance(Event::Continue, &mut machine, &mut backoff, at(0)),
-            Action::Dial { generation: 2, .. }
-        ));
         assert_eq!(
-            driver.advance(Event::Dialed(Ok(())), &mut machine, &mut backoff, at(5)),
-            Action::Publish(Degraded::Expired)
+            driver.advance(Event::Continue, &mut machine, &mut backoff),
+            Action::Dial {
+                generation: 2,
+                bound: RECONNECT_ATTEMPT_BOUND
+            }
         );
-        assert_eq!(machine.phase(), Phase::Degraded);
         assert_eq!(
-            driver.advance(Event::Continue, &mut machine, &mut backoff, at(5)),
+            driver.advance(Event::Dialed(Ok(())), &mut machine, &mut backoff),
             Action::Prepare
         );
         assert_eq!(
-            driver.advance(Event::Prepared(true), &mut machine, &mut backoff, at(5)),
+            driver.advance(Event::Prepared(true), &mut machine, &mut backoff),
             Action::Install
         );
         assert_eq!(
-            driver.advance(Event::Continue, &mut machine, &mut backoff, at(5)),
+            driver.advance(Event::Continue, &mut machine, &mut backoff),
             Action::Stop
         );
     }
 
     #[test]
-    fn refusal_precedes_expiry_and_backoff() {
+    fn a_refusal_reaches_the_waiting_requests_before_the_backoff() {
         let (mut machine, mut backoff, mut driver) = setup();
+        let Serve::Wait { since } = machine.serve() else {
+            panic!("the mount waits for a session");
+        };
         assert!(matches!(
-            driver.advance(Event::Continue, &mut machine, &mut backoff, at(0)),
+            driver.advance(Event::Continue, &mut machine, &mut backoff),
             Action::Dial { generation: 2, .. }
         ));
         assert_eq!(
             driver.advance(
-                Event::Dialed(Err(Disposition::Degrade)),
+                Event::Dialed(Err(Disposition::Refused)),
                 &mut machine,
                 &mut backoff,
-                at(5)
             ),
-            Action::Publish(Degraded::Refused)
+            Action::Refused
         );
+        assert_eq!(machine.woke(since), Woke::Refused);
         assert!(matches!(
-            driver.advance(Event::Continue, &mut machine, &mut backoff, at(5)),
+            driver.advance(Event::Continue, &mut machine, &mut backoff),
             Action::Sleep(_)
         ));
-        assert_eq!(machine.phase(), Phase::Degraded);
+        assert!(
+            matches!(
+                driver.advance(Event::Continue, &mut machine, &mut backoff),
+                Action::Dial { generation: 3, .. }
+            ),
+            "the server may serve the mount again, so the probe goes on"
+        );
     }
 
     #[test]
-    fn allocation_failure_keeps_probe_and_retries_after_expiry() {
+    fn an_unreachable_server_is_dialed_again_and_answers_nobody() {
+        let (mut machine, mut backoff, mut driver) = setup();
+        let Serve::Wait { since } = machine.serve() else {
+            panic!("the mount waits for a session");
+        };
+        for generation in 2..6 {
+            assert!(matches!(
+                driver.advance(Event::Continue, &mut machine, &mut backoff),
+                Action::Dial { generation: dialed, .. } if dialed == generation
+            ));
+            assert!(matches!(
+                driver.advance(
+                    Event::Dialed(Err(Disposition::Retry)),
+                    &mut machine,
+                    &mut backoff,
+                ),
+                Action::Sleep(_)
+            ));
+        }
+        assert_eq!(machine.woke(since), Woke::Retry);
+    }
+
+    #[test]
+    fn a_failed_preparation_keeps_the_probe_and_dials_again() {
         let (mut machine, mut backoff, mut driver) = setup();
         assert!(matches!(
-            driver.advance(Event::Continue, &mut machine, &mut backoff, at(0)),
+            driver.advance(Event::Continue, &mut machine, &mut backoff),
             Action::Dial { generation: 2, .. }
         ));
         assert_eq!(
-            driver.advance(Event::Dialed(Ok(())), &mut machine, &mut backoff, at(1)),
+            driver.advance(Event::Dialed(Ok(())), &mut machine, &mut backoff),
             Action::Prepare
         );
-        assert_eq!(
-            driver.advance(Event::Prepared(false), &mut machine, &mut backoff, at(5)),
-            Action::Publish(Degraded::Expired)
-        );
         assert!(matches!(
-            driver.advance(Event::Continue, &mut machine, &mut backoff, at(5)),
+            driver.advance(Event::Prepared(false), &mut machine, &mut backoff),
             Action::Sleep(_)
         ));
         assert!(matches!(
-            driver.advance(Event::Continue, &mut machine, &mut backoff, at(6)),
+            driver.advance(Event::Continue, &mut machine, &mut backoff),
             Action::Dial { generation: 3, .. }
         ));
     }
 
     #[test]
-    fn zero_bound_resets_backoff_without_consuming_a_generation() {
+    fn a_retired_probe_stops_after_its_attempt() {
         let (mut machine, mut backoff, mut driver) = setup();
-        assert_eq!(
-            driver.advance(Event::Continue, &mut machine, &mut backoff, at(5)),
-            Action::Publish(Degraded::Expired)
-        );
         assert!(matches!(
-            driver.advance(Event::Continue, &mut machine, &mut backoff, at(5)),
+            driver.advance(Event::Continue, &mut machine, &mut backoff),
             Action::Dial { generation: 2, .. }
         ));
         assert_eq!(machine.close(), None);
         assert!(matches!(
             driver.advance(
-                Event::Dialed(Err(Disposition::Retry)),
+                Event::Dialed(Err(Disposition::Refused)),
                 &mut machine,
                 &mut backoff,
-                at(5),
             ),
             Action::Sleep(_)
         ));
         assert_eq!(
-            driver.advance(Event::Continue, &mut machine, &mut backoff, at(6)),
+            driver.advance(Event::Continue, &mut machine, &mut backoff),
             Action::Stop
         );
     }

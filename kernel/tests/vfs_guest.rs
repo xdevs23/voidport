@@ -81,18 +81,6 @@ pub(super) fn list_past_dots(directory: &str, start: libc::off_t) -> std::io::Re
 
 const STATS: &str = "/sys/kernel/debug/voidport";
 
-/// The longest stall window, in seconds, that the mount options accept. A stall
-/// window with it never ends while a guest runs. The guest script mounts with
-/// the same value.
-pub(super) const FOREVER: u64 = match u64::from_str_radix(env!("VOIDPORT_FOREVER"), 10) {
-    Ok(forever) => forever,
-    Err(_) => panic!("VOIDPORT_FOREVER is not a number"),
-};
-
-pub(super) fn endless_stall() -> String {
-    format!("reconnect_stall={FOREVER}")
-}
-
 pub(super) fn counter(name: &str) -> Result<u64> {
     let value = fs::read_to_string(format!("{STATS}/{name}"))
         .map_err(|error| format!("the statistic {name} cannot be read: {error}"))?;
@@ -438,27 +426,23 @@ pub(super) fn require_mount(options: &str) {
 pub(super) fn mount_peer_at(
     target: &CStr,
     state: &Arc<State>,
-    options: &str,
 ) -> Result<std::thread::JoinHandle<Result>> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     let peer = serve_one(listener, state);
-    require_mount_at(target, &format!("addr=127.0.0.1,port={port},{options}"));
+    require_mount_at(target, &format!("addr=127.0.0.1,port={port}"));
     Ok(peer)
 }
 
-pub(super) fn mount_peer(
-    state: &Arc<State>,
-    options: &str,
-) -> Result<std::thread::JoinHandle<Result>> {
-    mount_peer_at(c"/vfs-options", state, options)
+pub(super) fn mount_peer(state: &Arc<State>) -> Result<std::thread::JoinHandle<Result>> {
+    mount_peer_at(c"/vfs-options", state)
 }
 
 pub(super) fn withholding_mount()
 -> Result<(Arc<Withhold>, Arc<State>, std::thread::JoinHandle<Result>)> {
     let withhold = Arc::new(Withhold::default());
     let state = Arc::new(State::with(withhold.clone()));
-    let peer = mount_peer(&state, "")?;
+    let peer = mount_peer(&state)?;
     Ok((withhold, state, peer))
 }
 
@@ -573,9 +557,5 @@ impl Endpoint for TcpListener {
 }
 
 pub(super) fn unix_options(path: &str) -> Result<CString> {
-    Ok(CString::new(format!(
-        "{},{}",
-        unix_endpoint(path),
-        endless_stall()
-    ))?)
+    Ok(CString::new(unix_endpoint(path))?)
 }

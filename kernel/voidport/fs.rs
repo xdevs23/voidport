@@ -2,7 +2,6 @@
 
 use core::ffi::CStr;
 use core::num::NonZeroU16;
-use core::time::Duration;
 
 use kernel::bindings;
 use kernel::prelude::*;
@@ -16,7 +15,7 @@ use crate::vfs::{
     sb_readonly, Parameter, Parameters,
 };
 use crate::virtio::Tag;
-use voidport_session::options::{MountOption, ValueKind, DEFAULT_RECONNECT_STALL};
+use voidport_session::options::{MountOption, ValueKind};
 
 /// The parser returns a negative errno in place of a number when it fails.
 fn parsed_option(parsed: c_int) -> Result<MountOption> {
@@ -45,7 +44,6 @@ static PARAMETERS: Parameters<{ MountOption::ALL.len() }> = Parameters::new([
     parameter(MountOption::Port),
     parameter(MountOption::Unix),
     parameter(MountOption::Path),
-    parameter(MountOption::ReconnectStall),
     parameter(MountOption::NoPrivilegedBits),
     parameter(MountOption::DirectIo),
     parameter(MountOption::Tag),
@@ -112,7 +110,6 @@ pub(crate) struct Context {
     server: Option<ServerOption>,
     path: Option<KVec<u8>>,
     namespace: Option<KVec<u8>>,
-    stall: Option<Duration>,
     mask_privileged: bool,
     direct_io: bool,
     tree_attempted: bool,
@@ -127,7 +124,6 @@ impl Context {
             server: None,
             path: None,
             namespace: None,
-            stall: None,
             mask_privileged: false,
             direct_io: false,
             tree_attempted: false,
@@ -184,27 +180,6 @@ fn set_server(
         Err(clash) => {
             diag(fc, clash);
             EINVAL.to_errno()
-        }
-    }
-}
-
-/// Sets `slot` to the seconds in `text`. A later value of the option replaces
-/// an earlier one.
-fn set_seconds(fc: *mut bindings::fs_context, slot: &mut Option<Duration>, text: &CStr) -> c_int {
-    let duration = text.to_str().map_err(|_| EINVAL).and_then(|text| {
-        voidport_kernel_options::seconds(text).map_err(|error| match error {
-            voidport_kernel_options::Error::Invalid => EINVAL,
-            voidport_kernel_options::Error::Overflow => EOVERFLOW,
-        })
-    });
-    match duration {
-        Ok(duration) => {
-            *slot = Some(duration);
-            0
-        }
-        Err(error) => {
-            diag(fc, c"expected representable nonnegative seconds");
-            error.to_errno()
         }
     }
 }
@@ -336,7 +311,6 @@ pub(crate) unsafe extern "C" fn voidport_rs_parse_param(
             unsafe { crate::vfs::fc_take_source(fc, param) };
             0
         }
-        MountOption::ReconnectStall => set_seconds(fc, &mut context.stall, text()),
         MountOption::NoPrivilegedBits => {
             context.mask_privileged = true;
             0
@@ -391,7 +365,6 @@ pub(crate) unsafe extern "C" fn voidport_rs_get_tree(fc: *mut bindings::fs_conte
 
     let options = Options {
         server,
-        stall: context.stall.unwrap_or(DEFAULT_RECONNECT_STALL),
         mask_privileged: context.mask_privileged,
         direct_io: context.direct_io,
     };
@@ -408,7 +381,7 @@ pub(crate) unsafe extern "C" fn voidport_rs_get_tree(fc: *mut bindings::fs_conte
     // context carries, as the kernel's own network filesystems do.
     // SAFETY: `fc` is live and has a reference to its namespace.
     let network = unsafe { Network::get(fc_net(fc)) };
-    let session = match Session::open(options.server, options.stall, namespace, path, network) {
+    let session = match Session::open(options.server, namespace, path, network) {
         Ok(session) => session,
         Err(error) => {
             diag(fc, error.diagnostic());
@@ -460,7 +433,6 @@ pub(crate) unsafe extern "C" fn voidport_rs_reconfigure(fc: *mut bindings::fs_co
             .path
             .as_deref()
             .is_some_and(|path| path != mount.session.path())
-        || context.stall.is_some_and(|stall| stall != options.stall)
         || (context.mask_privileged && !options.mask_privileged)
         || (context.direct_io && !options.direct_io);
     if changed {

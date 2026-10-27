@@ -10,7 +10,7 @@ expected_tests=(
   read-file read-empty readdir name-max read-nested getattr readlink read-large special-inode
   write-refused mapping-modes exec-from-mount credentials xattr-acl read-concurrency
   revalidate-retry unix-mount unix-chroot-mount netns-mount netns-reference peer-failure
-  decoy-failure unmount-wait frame-in-parts close-frame stall-expiry connection-flaps
+  decoy-failure unmount-wait frame-in-parts close-frame reconnect-wait connection-flaps
   sessions-share-node
   connection-threads connections-parallel settle-not-started settle-applied-forget
   settle-departed-lookup settle-signalled-outcome settle-signalled-mkdir

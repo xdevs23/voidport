@@ -3,11 +3,6 @@
 //! seed enter as arguments, and every outcome leaves as a value. It depends on
 //! [`voidport_proto`] and `core` only.
 //!
-//! One monotonic deadline bounds every request stalled while the mount
-//! reconnects. It wins every tie: a handshake that completes in the same
-//! instant finds the window closed. The tie is decided on the instant that the
-//! adapter supplies after its wait ([`Machine::woke`](reconnect::Machine::woke)).
-//!
 //! One reconnect task makes every transition out of Connected, and every report
 //! of a connection loss goes to that task. A report contains the generation it
 //! observed, and a report of a generation that the mount has replaced is
@@ -52,7 +47,7 @@ pub mod time;
 pub mod window;
 pub mod write;
 
-pub use backoff::{Backoff, Schedule};
+pub use backoff::Backoff;
 pub use handshake::{Accepted, HandshakeError, Negotiated};
 pub use reconnect::{Lost, Machine, Phase, Recovery, Serve, Woke};
 pub use replay::{Decision, OpenFlags, Replay, Sent, Settle};

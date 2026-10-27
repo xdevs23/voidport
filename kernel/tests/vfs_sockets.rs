@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    UNIX_SOCKET, count_sigusr1, endless_stall, errno, look_up, mount, mount_with, read_back,
-    require_mount, require_zero, unix_options, unmount_without_peer_end,
+    UNIX_SOCKET, count_sigusr1, errno, look_up, mount, mount_with, read_back, require_mount,
+    require_zero, unix_options, unmount_without_peer_end,
 };
 use super::server::{
     Behaviour, Flow, LateRelease, Opened, State, Stream, serve, serve_one, spawn_vfs_peer,
@@ -83,7 +83,7 @@ fn unix_full_path() -> Result {
         socket_freed.recv()?;
         eof(&mut end)
     });
-    require_mount(&format!("unix={path},reconnect_stall=0"));
+    require_mount(&format!("unix={path}"));
     assert_eq!(fs::read("/vfs-options/a")?, b"old");
     late.wait_releases(1)?;
     assert_eq!(unsafe { libc::umount(c"/vfs-options".as_ptr()) }, 0);
@@ -145,7 +145,7 @@ fn release_peer(late: &LateRelease, peer: std::thread::JoinHandle<Result>) -> Re
 }
 
 fn mount_unix() {
-    require_mount(&format!("unix={UNIX_SOCKET},reconnect_stall=0"));
+    require_mount(&format!("unix={UNIX_SOCKET}"));
 }
 
 fn unmount_fatal_signal() -> Result {
@@ -206,7 +206,7 @@ fn unmount_reset() -> Result {
     };
     assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
     let (late, peer) = holding_peer(listener)?;
-    require_mount(&format!("addr=127.0.0.1,port={port},reconnect_stall=0"));
+    require_mount(&format!("addr=127.0.0.1,port={port}"));
     let child = fork_child(unmount_without_peer_end);
     late.wait_end()?;
     release_peer(&late, peer)?;
@@ -223,7 +223,7 @@ fn unmount_reset() -> Result {
 
 fn unmount_exiting_task() -> Result {
     let (late, peer) = holding_peer(unix_listener(UNIX_SOCKET)?)?;
-    let options = CString::new(format!("unix={UNIX_SOCKET},reconnect_stall=0"))?;
+    let options = CString::new(format!("unix={UNIX_SOCKET}"))?;
     let child = fork_child(|| {
         if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0
             || unsafe {
@@ -373,7 +373,7 @@ pub(crate) fn netns() -> Result {
         "the decoy in the initial network namespace",
         &supervision,
     );
-    let options = CString::new(format!("addr=127.0.0.1,port={port},{}", endless_stall()))?;
+    let options = CString::new(format!("addr=127.0.0.1,port={port}"))?;
     require_mount_in_network(&network, &options, &supervision)?;
     drop(network);
     read_across_reconnect("/vfs-options", &first, &state, &supervision)?;

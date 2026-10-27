@@ -30,7 +30,6 @@ pub(crate) use streams::{Changes, EndedForChange, EndsStreams};
 use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
-use std::time::Duration;
 
 use rustix::io::Errno;
 use tokio::sync::watch;
@@ -40,12 +39,12 @@ use voidport_proto::error::FramingError;
 use voidport_proto::frame::Frame;
 use voidport_proto::limits::{LIMITS, Part};
 use voidport_proto::message::{RequestBody, ResponseBody, ResponseOutcome};
+use voidport_session::Backoff;
 use voidport_session::handshake::{HandshakeError, TooLong};
 use voidport_session::owed;
-use voidport_session::probe::{Action as ProbeAction, Degraded, Driver, Event};
+use voidport_session::probe::{Action as ProbeAction, Driver, Event};
 use voidport_session::reconnect::{FIRST_GENERATION, Lost, Machine, Phase, Serve, Woke};
 use voidport_session::replay::OpenFlags;
-use voidport_session::{Backoff, Instant};
 
 mod clock;
 
@@ -94,26 +93,9 @@ pub struct DirEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Resilience {
-    /// `Duration::ZERO` is fail-fast: the window closes the instant the server
-    /// breaks away, so outstanding and subsequent operations fail immediately.
-    /// The probe still runs, so a server that comes back is still picked up.
-    pub stall: Duration,
-}
-
-impl Default for Resilience {
-    fn default() -> Self {
-        Self {
-            stall: crate::defaults::RECONNECT_STALL,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountState {
     Connected,
     Reconnecting,
-    Degraded,
     Closed,
 }
 
@@ -122,7 +104,6 @@ impl MountState {
         match phase {
             Phase::Connected => Self::Connected,
             Phase::Reconnecting => Self::Reconnecting,
-            Phase::Degraded => Self::Degraded,
             Phase::Closed => Self::Closed,
         }
     }
@@ -140,7 +121,6 @@ pub(crate) struct Target {
 #[derive(Debug)]
 pub struct Client {
     target: Target,
-    resilience: Resilience,
     clock: clock::Clock,
     state: Mutex<State>,
     changes: watch::Sender<u64>,
@@ -218,18 +198,11 @@ impl Client {
         namespace: &str,
         subpath: &[u8],
     ) -> Result<Arc<Self>, ConnectError> {
-        Self::mount_with(
-            endpoint,
-            namespace,
-            subpath,
-            Resilience::default(),
-            RemovedNames::Ignored,
-        )
-        .await
+        Self::mount_with(endpoint, namespace, subpath, RemovedNames::Ignored).await
     }
 
     /// The first handshake is not resilient: a mount that cannot be established
-    /// is a mount error, not a mount that silently starts out degraded.
+    /// is a mount error, not a mount that silently starts out reconnecting.
     ///
     /// # Errors
     ///
@@ -239,7 +212,6 @@ impl Client {
         endpoint: &Endpoint,
         namespace: &str,
         subpath: &[u8],
-        resilience: Resilience,
         removed_names: RemovedNames,
     ) -> Result<Arc<Self>, ConnectError> {
         let target = Target {
@@ -271,7 +243,6 @@ impl Client {
             unwatched = Some(first);
             Self {
                 target,
-                resilience,
                 clock: clock::Clock::new(),
                 state: Mutex::new(State {
                     machine: Machine::connected(pool),
@@ -337,7 +308,7 @@ impl Client {
         let state = self.lock();
         match state.machine.phase() {
             Phase::Connected => None,
-            Phase::Reconnecting | Phase::Degraded => state.reason.clone(),
+            Phase::Reconnecting => state.reason.clone(),
             Phase::Closed => Some(Death::Closed),
         }
     }
@@ -378,8 +349,8 @@ impl Client {
     }
 
     /// Recovery ends from here on in every phase, so a server breaking away after
-    /// this call neither starts a probe behind the teardown nor opens a stall
-    /// window for callbacks the teardown is about to fail anyway. A mount that is
+    /// this call neither starts a probe behind the teardown nor leaves callbacks
+    /// waiting that the teardown is about to fail anyway. A mount that is
     /// Connected keeps its connection, because the teardown order closes the
     /// connection only after the kernel unmount, or at a second signal.
     pub fn stop_reconnecting(&self) {
@@ -415,37 +386,21 @@ impl Client {
 
     /// # Errors
     ///
-    /// `EIO` once the mount is degraded or closed, without waiting again, and
-    /// for a stall that reached its deadline.
+    /// `EIO` once the mount is closed, and for a refusal of the server that
+    /// arrives while the request waits.
     async fn connected(&self) -> Result<Arc<Pool>, Errno> {
         loop {
-            let (deadline, mut changes) = {
+            let (since, mut changes) = {
                 let state = self.lock();
                 match state.machine.serve() {
                     Serve::Now { connection } => return Ok(Arc::clone(connection)),
                     Serve::Fail => return Err(Errno::IO),
-                    Serve::Stall { deadline } => (deadline, self.changes.subscribe()),
+                    Serve::Wait { since } => (since, self.changes.subscribe()),
                 }
             };
-            // Bounded by the one deadline of the mount, so that a request arriving
-            // late in the window inherits what is left of it and no more.
-            tokio::select! {
-                biased;
-                _ = changes.changed() => {},
-                () = self.clock.until(deadline.as_duration()) => {},
-            }
-            // The core decides what the wait meant on the instant read after the
-            // wait: the deadline wins every tie, and a caller whose window closed
-            // is owed `EIO` whatever else happened in that instant.
-            let mut state = self.lock();
-            match state.machine.woke(deadline, self.now()) {
-                Woke::Expired { degraded } => {
-                    if degraded {
-                        self.publish_degraded(&mut state);
-                    }
-                    return Err(Errno::IO);
-                }
-                Woke::Retry => {}
+            let _sender_gone_ends_the_wait_too = changes.changed().await;
+            if self.lock().machine.woke(since) == Woke::Refused {
+                return Err(Errno::IO);
             }
         }
     }
@@ -477,21 +432,20 @@ impl Client {
         let _sender_gone_ends_the_wait_too = changes.changed().await;
     }
 
-    /// Never stalls: a request with nothing to wait for, a `forget`, asks with
-    /// it, so a mount that is stalling out a window answers it the same way a
-    /// degraded one does.
+    /// Never waits, for a request with nothing to wait for, such as a `forget`.
     fn current(&self) -> Option<Arc<Pool>> {
         let state = self.lock();
         match state.machine.serve() {
             Serve::Now { connection } => Some(Arc::clone(connection)),
-            Serve::Stall { .. } | Serve::Fail => None,
+            Serve::Wait { .. } | Serve::Fail => None,
         }
     }
 
     /// # Errors
     ///
-    /// The errno the server answered with, `EIO` for a mount that is degraded or
-    /// whose non-idempotent request was lost in flight, the errno the kernel
+    /// The errno the server answered with, `EIO` for a mount that closed or
+    /// whose server refused the session while the request waited, and for a
+    /// non-idempotent request lost in flight, the errno the kernel
     /// returns for a name or a value longer than the kernel interface accepts,
     /// and `EINTR` for a request ended by the interrupt.
     async fn call<Q, R, T, C>(
@@ -567,7 +521,7 @@ impl Client {
 
     /// An attempt lost with its session is not an error: the handle it names is
     /// gone either way, so the guest is told the close succeeded. It never
-    /// stalls, since a mount with no session installed holds only
+    /// waits, since a mount with no session installed holds only
     /// dead-generation handles and the request is already moot.
     async fn call_moot<Q, R>(
         &self,
@@ -611,7 +565,7 @@ impl Client {
         }
     }
 
-    /// It never stalls, and a mount with no session installed drops it, since a
+    /// It never waits, and a mount with no session installed drops it, since a
     /// `forget` whose session is gone names a node that died with the session.
     async fn forget_now(&self, forget: Forget) {
         if let Some(pool) = self.current() {
@@ -639,9 +593,7 @@ impl Client {
     /// generation the mount has already replaced.
     fn session_lost(&self, generation: u64, reason: Death) {
         let mut state = self.lock();
-        let lost = state
-            .machine
-            .lost(generation, self.now(), self.resilience.stall);
+        let lost = state.machine.lost(generation);
         if lost == Lost::Ignored {
             return;
         }
@@ -665,27 +617,15 @@ impl Client {
         let State {
             machine, backoff, ..
         } = &mut *state;
-        let action = driver.advance(event, machine, backoff, self.now());
-        if let ProbeAction::Publish(cause) = action {
-            match cause {
-                Degraded::Expired => self.publish_degraded(&mut state),
-                Degraded::Refused => {
-                    if let Some(reason) = reason {
-                        tracing::warn!(%reason, "the server refuses to serve this mount");
-                        state.reason = Some(reason);
-                    }
-                    self.announce(&mut state);
-                }
+        let action = driver.advance(event, machine, backoff);
+        if action == ProbeAction::Refused {
+            if let Some(reason) = reason.filter(|reason| state.reason.as_ref() != Some(reason)) {
+                tracing::warn!(%reason, "the server refuses to serve this mount");
+                state.reason = Some(reason);
             }
+            self.announce(&mut state);
         }
         action
-    }
-
-    fn publish_degraded(&self, state: &mut MutexGuard<'_, State>) {
-        if let Some(reason) = state.reason.clone() {
-            tracing::warn!(%reason, "the server did not come back within the stall window");
-        }
-        self.announce(state);
     }
 
     /// The core says whether this attempt may install at all: a torn-down mount,
@@ -749,10 +689,6 @@ impl Client {
     fn announce(&self, state: &mut MutexGuard<'_, State>) {
         state.tick += 1;
         let _nobody_subscribed = self.changes.send(state.tick);
-    }
-
-    fn now(&self) -> Instant {
-        Instant::from_duration(self.clock.now())
     }
 
     fn weak(&self) -> Option<Weak<Client>> {
@@ -858,7 +794,7 @@ async fn reconnect(client: Weak<Client>, token: u64) {
                     Some(Err(error)) => {
                         reason = refusal(&error);
                         let disposition = if reason.is_some() {
-                            voidport_session::handshake::Disposition::Degrade
+                            voidport_session::handshake::Disposition::Refused
                         } else {
                             tracing::debug!(%error, "a reconnect attempt failed");
                             voidport_session::handshake::Disposition::Retry
@@ -866,12 +802,12 @@ async fn reconnect(client: Weak<Client>, token: u64) {
                         Event::Dialed(Err(disposition))
                     }
                     None => {
-                        tracing::debug!("a reconnect attempt ran out of its window");
+                        tracing::debug!("a reconnect attempt got no answer within its bound");
                         Event::Dialed(Err(voidport_session::handshake::Disposition::Retry))
                     }
                 };
             }
-            ProbeAction::Publish(_) => event = Event::Continue,
+            ProbeAction::Refused => event = Event::Continue,
             ProbeAction::Prepare => event = Event::Prepared(established.is_some()),
             ProbeAction::Install => {
                 if let Some(opened) = established.take() {
@@ -959,7 +895,7 @@ fn refusal(error: &ConnectError) -> Option<Death> {
     let (failure, death) = connect_failure(error);
     match failure.disposition() {
         Disposition::Retry => None,
-        Disposition::Degrade => Some(death),
+        Disposition::Refused => Some(death),
     }
 }
 
@@ -1083,7 +1019,7 @@ mod tests {
                     status: -errno.raw_os_error()
                 })
                 .is_some(),
-                Failure::Refused(class).disposition() == Disposition::Degrade,
+                Failure::Refused(class).disposition() == Disposition::Refused,
             );
             assert!(
                 refusal(&ConnectError::Transport {
@@ -1096,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reachable_server_that_says_no_degrades_and_an_unreachable_one_does_not() {
+    fn a_reachable_server_that_says_no_refuses_and_an_unreachable_one_does_not() {
         assert!(matches!(
             refusal(&ConnectError::Refused { status: -2 }),
             Some(Death::Refused(_))
@@ -1125,10 +1061,10 @@ mod tests {
     }
 
     #[test]
-    fn a_transient_refusal_keeps_the_mount_on_the_in_window_retry_path() {
+    fn a_transient_refusal_keeps_the_mount_retrying() {
         // A handshake `EMFILE` is the host of the server out of descriptors. They
-        // may come back while the stall window is still open, so this is not the
-        // configuration refusal that degrades a mount at once.
+        // may come back, so this is not the configuration refusal that answers
+        // the requests waiting for a session.
         assert!(
             refusal(&ConnectError::Refused {
                 status: -Errno::MFILE.raw_os_error(),

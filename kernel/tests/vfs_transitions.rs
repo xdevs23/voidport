@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    Endpoint, SIGUSR1_HANDLED, count_sigusr1, errno, mount_with, require_mount, require_zero,
-    tcp_endpoint,
+    Endpoint, ProbeHits, SIGUSR1_HANDLED, count_sigusr1, errno, mount_with, require_mount,
+    require_zero, tcp_endpoint,
 };
 use super::server::{
-    Behaviour, Flow, Rendezvous, State, Stream, next_request, send, serve, serve_one,
+    Behaviour, Flow, Rendezvous, State, Stream, error_reply, next_request, send, serve, serve_one,
 };
 use crate::supervision::{Connection, Listener, Supervision, fork_child};
-use crate::{Result, eof, load_module, unload_module};
+use crate::{LIMITS, Result, eof, load_module, unload_module};
 use std::ffi::{CStr, CString};
 use std::fs::{self};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use voidport_proto::opcode::Opcode;
 
 fn mount_once(options: &CStr) -> libc::c_int {
     if !count_sigusr1() {
@@ -103,7 +104,7 @@ fn held_handshake(prefix: usize, finish: Hello) -> Result {
     let held = Arc::new(HeldHello::new(prefix));
     let state = Arc::new(State::with(held.clone()));
     let peer = serve_one(listener, &state);
-    let options = CString::new(format!("{endpoint},reconnect_stall=0"))?;
+    let options = CString::new(endpoint)?;
     let child = fork_child(|| mount_once(&options));
     held.wait_sent()?;
     held.decide(finish);
@@ -133,22 +134,45 @@ fn held_handshake(prefix: usize, finish: Hello) -> Result {
 pub(super) enum Attempt {
     Dropped,
     Silent,
+    Refused,
+    /// Served as the second session of the mount.
+    Served,
 }
 
-#[derive(Default)]
 struct Attempts {
     record: Rendezvous<Record>,
+    state: Arc<State>,
 }
 
-#[derive(Default)]
 struct Record {
+    answer: Attempt,
     dropped: usize,
     unanswered: usize,
     closed: usize,
+    refused: usize,
     failed: Option<String>,
 }
 
 impl Attempts {
+    fn new(answer: Attempt, state: Arc<State>) -> Self {
+        Self {
+            record: Rendezvous::new(Record {
+                answer,
+                dropped: 0,
+                unanswered: 0,
+                closed: 0,
+                refused: 0,
+                failed: None,
+            }),
+            state,
+        }
+    }
+
+    /// Answers every attempt from here on with `answer`.
+    fn answer(&self, answer: Attempt) {
+        self.record.update(|record| record.answer = answer);
+    }
+
     fn wait(&self, reached: impl Fn(&Record) -> bool) -> Result {
         self.record
             .wait(|record| record.failed.is_some() || reached(record))?;
@@ -157,32 +181,41 @@ impl Attempts {
             .map_or(Ok(()), |failed| Err(failed.into()))
     }
 
-    fn handle(&self, attempt: Attempt, mut stream: impl Read) {
-        match attempt {
+    fn handle<S: Connection>(&self, mut stream: S) {
+        let outcome = match self.record.read(|record| record.answer) {
             Attempt::Dropped => {
                 drop(stream);
                 self.record.update(|record| record.dropped += 1);
+                Ok(())
             }
-            Attempt::Silent => {
-                let outcome = next_request(&mut stream).and_then(|hello| match hello {
-                    Some(_) => {
-                        self.record.update(|record| record.unanswered += 1);
-                        eof(&mut stream).map(|()| self.record.update(|record| record.closed += 1))
-                    }
-                    None => Ok(()),
-                });
-                if let Err(error) = outcome {
-                    self.record
-                        .update(|record| record.failed = Some(error.to_string()));
+            Attempt::Silent => next_request(&mut stream).and_then(|hello| match hello {
+                Some(_) => {
+                    self.record.update(|record| record.unanswered += 1);
+                    eof(&mut stream).map(|()| self.record.update(|record| record.closed += 1))
                 }
-            }
+                None => Ok(()),
+            }),
+            Attempt::Refused => self.refuse(&mut stream),
+            Attempt::Served => serve(stream, 2, self.state.clone()),
+        };
+        if let Err(error) = outcome {
+            self.record
+                .update(|record| record.failed = Some(error.to_string()));
         }
     }
-}
 
-/// The window ends on its own and the mount is degraded after it, so a
-/// stalled request fails with EIO and an attempt is closed at its bound.
-const WINDOW: u64 = 1;
+    /// Refuses the session as a server refuses a namespace it does not serve.
+    fn refuse(&self, stream: &mut (impl Read + Write)) -> Result {
+        let Some(hello) = next_request(stream)? else {
+            return Ok(());
+        };
+        let id = voidport_proto::frame::Frame::parse(&hello, &LIMITS)?.request_id();
+        stream.write_all(&error_reply(id, Opcode::Hello, libc::ENOENT)?)?;
+        eof(stream)?;
+        self.record.update(|record| record.refused += 1);
+        Ok(())
+    }
+}
 
 pub(super) struct Reconnecting<L> {
     listener: Arc<L>,
@@ -209,9 +242,9 @@ impl<L: Listener + Endpoint> Reconnecting<L> {
         attempt: Attempt,
         mount: impl FnOnce(&str) -> Result,
     ) -> Result<Self> {
-        let options = format!("{},reconnect_stall={WINDOW}", listener.endpoint_options()?);
+        let options = listener.endpoint_options()?;
         let state = Arc::new(State::default().refusing_subscription());
-        let attempts = Arc::new(Attempts::default());
+        let attempts = Arc::new(Attempts::new(attempt, state.clone()));
         let (first, accepted) = std::sync::mpsc::channel();
         let peer = {
             let attempts = attempts.clone();
@@ -223,7 +256,7 @@ impl<L: Listener + Endpoint> Reconnecting<L> {
                     .map_err(|_| "the case stopped waiting for the first connection")?;
                 let session = std::thread::spawn(move || serve(stream, 1, state));
                 while let Some(stream) = listener.next_unless_stopped()? {
-                    attempts.handle(attempt, stream);
+                    attempts.handle(stream);
                 }
                 session.join().map_err(|_| "the first session panicked")?
             })
@@ -243,6 +276,7 @@ impl<L: Listener + Endpoint> Reconnecting<L> {
         })
     }
 
+    /// Waits until the module closed an unanswered attempt at its bound.
     pub(super) fn wait_expired(&self) -> Result {
         self.attempts.wait(|record| record.closed > 0)
     }
@@ -268,6 +302,9 @@ fn unmount_while_reconnecting(attempt: Attempt) -> Result {
             require_zero(&["connections_live"])?;
             attempts.wait(|record| record.unanswered > record.closed)?;
         }
+        Attempt::Refused | Attempt::Served => {
+            return Err(format!("an unmount at a reconnect with {attempt:?} attempts").into());
+        }
     }
     reconnecting.unmount()?;
     unload_module()?;
@@ -277,27 +314,102 @@ fn unmount_while_reconnecting(attempt: Attempt) -> Result {
     Ok(())
 }
 
-pub(crate) fn stall_expiry() -> Result {
+const WAITING_TASK: &str = "waiting-lookup";
+
+const LOOKUP_WAIT: &str = "vfs_options/lookup_wait";
+
+/// The attempts that fail while a lookup waits for the server.
+const ATTEMPTS: usize = 3;
+
+/// Exits with 0 for a lookup of `path` that succeeds and with its errno for one
+/// that fails, and with 100 more for an `EINTR` without the handled signal or
+/// a handled signal without it.
+fn named_look_up(task: &CStr, path: &CStr) -> libc::c_int {
+    if unsafe { libc::prctl(libc::PR_SET_NAME, task.as_ptr()) } != 0 || !count_sigusr1() {
+        return 1;
+    }
+    let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+    let error = if unsafe { libc::stat(path.as_ptr(), &mut stat) } == 0 {
+        0
+    } else {
+        errno()
+    };
+    let handled = SIGUSR1_HANDLED.load(Ordering::Relaxed) == usize::from(error == libc::EINTR);
+    if handled { error } else { error + 100 }
+}
+
+/// Starts a lookup of `path` in a child, and returns the child once the lookup
+/// waits for a session. Nothing on the way to that wait sleeps in an exclusive
+/// wait.
+fn waiting_look_up(path: &str) -> Result<libc::pid_t> {
+    let task = CString::new(WAITING_TASK)?;
+    let path = CString::new(path)?;
+    let mut waits = ProbeHits::record(LOOKUP_WAIT, "prepare_to_wait_exclusive task=$comm")?;
+    let child = fork_child(|| named_look_up(&task, &path));
+    waits.next(WAITING_TASK)?;
+    Ok(child)
+}
+
+fn exit_status(child: libc::pid_t) -> Result<libc::c_int> {
+    let status = Supervision::new().reap(child)?;
+    assert!(libc::WIFEXITED(status), "{status:#x}");
+    Ok(libc::WEXITSTATUS(status))
+}
+
+fn interrupt_waiting_look_up(path: &str) -> Result {
+    let interrupted = waiting_look_up(path)?;
+    assert_eq!(unsafe { libc::kill(interrupted, libc::SIGUSR1) }, 0);
+    assert_eq!(
+        exit_status(interrupted)?,
+        libc::EINTR,
+        "the interrupted lookup"
+    );
+    Ok(())
+}
+
+/// The mount at `/mnt` has lost its server for good.
+pub(crate) fn interrupted_wait() -> Result {
+    interrupt_waiting_look_up("/mnt/tree/note.txt")?;
+    println!("vfs acceptance: a signal ended a lookup that waited for a server that is gone");
+    Ok(())
+}
+
+/// A lookup made while no server answers waits for one. A signal ends the
+/// wait with `EINTR`, a refusal of the server ends it with `EIO`, and a server
+/// that comes back after any number of attempts answers it.
+pub(crate) fn reconnect_wait() -> Result {
     fs::create_dir_all("/vfs-options")?;
     load_module()?;
     let reconnecting = Reconnecting::on_loopback(Attempt::Dropped)?;
+    let attempts = &reconnecting.attempts;
     // A request made before the module has read the end of the first
     // connection goes out on that connection, and the peer's reply to it
     // fails with EPIPE on the direction the peer ended. The first attempt
     // shows that the module has read that end.
-    reconnecting.attempts.wait(|record| record.dropped > 0)?;
-    for name in ["b", "n5"] {
-        let error = fs::metadata(format!("/vfs-options/{name}")).unwrap_err();
-        assert_eq!(error.raw_os_error(), Some(libc::EIO), "{name}");
-    }
-    let dropped = reconnecting.attempts.record.read(|record| record.dropped);
-    reconnecting
-        .attempts
-        .wait(|record| record.dropped > dropped)?;
+    attempts.wait(|record| record.dropped > 0)?;
+
+    interrupt_waiting_look_up("/vfs-options/b")?;
+
+    let refused = waiting_look_up("/vfs-options/b")?;
+    attempts.answer(Attempt::Refused);
+    assert_eq!(exit_status(refused)?, libc::EIO, "the refused lookup");
+    assert!(attempts.record.read(|record| record.refused) > 0);
+
+    attempts.answer(Attempt::Dropped);
+    // The probe makes one attempt at a time, so once an attempt is dropped, no
+    // refusal is left to answer the lookup below.
+    let dropped_before = attempts.record.read(|record| record.dropped);
+    attempts.wait(|record| record.dropped > dropped_before)?;
+    let waiting = waiting_look_up("/vfs-options/b")?;
+    let dropped = attempts.record.read(|record| record.dropped);
+    attempts.wait(|record| record.dropped >= dropped + ATTEMPTS)?;
+    attempts.answer(Attempt::Served);
+    assert_eq!(exit_status(waiting)?, 0, "the lookup that waited");
+    fs::metadata("/vfs-options/n5")?;
     reconnecting.unmount()?;
     unload_module()?;
     println!(
-        "vfs acceptance: a stalled request failed with EIO, and the degraded mount kept reconnecting"
+        "vfs acceptance: a waiting lookup ended with EINTR at a signal and with EIO at a refusal, and a lookup that waited through {ATTEMPTS} attempts was answered"
     );
     Ok(())
 }

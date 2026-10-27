@@ -24,9 +24,9 @@
 //! unmount fails with `EBUSY`. The signalled teardown therefore waits for that
 //! work first (`Mount::unmount_when_settled`).
 //!
-//! A mount that is reconnecting or degraded cancels its recovery before any of
-//! the four steps, so that nothing dials a server or sleeps out a backoff while
-//! the mountpoint comes down. The signalled teardown ends the recovery for good
+//! A mount that is reconnecting cancels its recovery before any of the four
+//! steps, so that nothing dials a server or sleeps out a backoff while the
+//! mountpoint comes down. The signalled teardown ends the recovery for good
 //! ([`Client::stop_reconnecting`]). [`Mount::unmount`] only pauses it
 //! ([`Client::pause_recovery`]), because the kernel may still fail the unmount
 //! with `EBUSY`, and the mount that is still live then resumes it
@@ -55,7 +55,7 @@ use voidport_tasks::Tasks;
 
 pub use self::connection::{AbortError, AbortHandle};
 use self::connection::{KernelConnection, report_unended};
-use crate::client::{Caller, Client, ConnectError, RemovedNames, Resilience};
+use crate::client::{Caller, Client, ConnectError, RemovedNames};
 use crate::defaults;
 use crate::fuse::cache::{
     Lapse, MountCache, answer_recalls, drop_removed_names, relinquish, renew_window,
@@ -86,7 +86,6 @@ pub struct MountOptions {
     pub reach: Reach,
     pub access: Access,
     pub dispatch_threads: NonZeroUsize,
-    pub reconnect_stall: Duration,
     pub auto_unmount: AutoUnmount,
     /// Masked, every attribute this mount presents has the bits masked and a
     /// chmod that would set one fails. A chmod through such a mount sends the
@@ -105,7 +104,6 @@ impl Default for MountOptions {
             reach: Reach::MountingUser,
             access: Access::ReadWrite,
             dispatch_threads: defaults::DISPATCH_THREADS,
-            reconnect_stall: defaults::RECONNECT_STALL,
             auto_unmount: AutoUnmount::IfPossible,
             privileged_bits: Privileged::Present,
             file_io: FileIo::AsServed,
@@ -177,12 +175,6 @@ impl MountOptions {
     pub fn auto_unmounts(&self) -> bool {
         self.auto_unmount_helper().is_some()
     }
-
-    fn resilience(&self) -> Resilience {
-        Resilience {
-            stall: self.reconnect_stall,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -222,7 +214,6 @@ impl Mount {
             &url.endpoint,
             url.namespace.as_str(),
             &url.subpath,
-            options.resilience(),
             RemovedNames::Asked,
         ))?;
 
@@ -464,9 +455,9 @@ impl Mount {
         joining: JoinHandle<Result<(), SessionError>>,
         stopper: Stopper,
     ) -> Result<(), TeardownError> {
-        // A callback parked in a stall window would never settle, so the
-        // recovery is cancelled before the wait below, and a stalled callback is
-        // owed its answer now.
+        // A callback that waits for the server would never settle, so the
+        // recovery is cancelled before the wait below, and a waiting callback
+        // is owed its answer now.
         self.client.stop_reconnecting();
         let unmounted = self.unmount_when_settled();
         task.end();
@@ -943,23 +934,5 @@ mod tests {
         };
         let helper = voidport_fuse::fusermount();
         assert_eq!(widened.auto_unmount_helper(), helper);
-    }
-
-    #[test]
-    fn the_stall_window_is_passed_to_the_client() {
-        assert_eq!(
-            MountOptions::default().resilience().stall,
-            defaults::RECONNECT_STALL
-        );
-        assert_eq!(
-            MountOptions {
-                reconnect_stall: Duration::ZERO,
-                ..MountOptions::default()
-            }
-            .resilience()
-            .stall,
-            Duration::ZERO,
-            "zero is the fail-fast the contract keeps"
-        );
     }
 }

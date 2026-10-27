@@ -1,4 +1,4 @@
-use crate::backoff::{Backoff, Schedule};
+use crate::backoff::Backoff;
 use crate::time::{DeadlineVerdict, Instant, deadline_verdict};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,7 +52,7 @@ impl Taking {
             Dials::Spaced(spacing) => spacing.backoff,
             Dials::Undialed | Dials::Failed => Backoff::seeded(seed),
         };
-        let delay = backoff.next(Schedule::Stalling);
+        let delay = backoff.next_delay();
         self.0 = Dials::Spaced(Spacing {
             backoff,
             at: now.saturating_add(delay),

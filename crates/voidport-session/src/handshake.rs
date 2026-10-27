@@ -67,7 +67,7 @@ pub enum HandshakeError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disposition {
     Retry,
-    Degrade,
+    Refused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +118,7 @@ impl Failure {
                 | Refusal::ProcessFiles
                 | Refusal::SystemFiles,
             ) => Disposition::Retry,
-            Self::InvalidHandshake | Self::Refused(Refusal::Other) => Disposition::Degrade,
+            Self::InvalidHandshake | Self::Refused(Refusal::Other) => Disposition::Refused,
         }
     }
 
@@ -354,7 +354,7 @@ mod tests {
             assert_eq!(
                 Failure::Refused(expected).disposition(),
                 if expected == Refusal::Other {
-                    Disposition::Degrade
+                    Disposition::Refused
                 } else {
                     Disposition::Retry
                 },
@@ -379,7 +379,7 @@ mod tests {
         }
         assert_eq!(
             Failure::Refused(Refusal::Other).disposition(),
-            Disposition::Degrade
+            Disposition::Refused
         );
         assert_eq!(Failure::Transport.disposition(), Disposition::Retry);
         assert_eq!(Failure::Local.disposition(), Disposition::Retry);
@@ -406,7 +406,7 @@ mod tests {
                 error
                     .failure(|_| panic!("invalid replies have no refusal errno"))
                     .disposition(),
-                Disposition::Degrade,
+                Disposition::Refused,
             );
         }
         assert_eq!(

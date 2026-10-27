@@ -33,8 +33,6 @@ use voidport_test_support::{
 };
 use voidportd::state::lock::lock_path;
 
-const STALL: Duration = Duration::from_secs(5);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mountpoint {
     /// Nothing is mounted here.
@@ -100,8 +98,6 @@ impl Foreground {
             .env("NOTIFY_SOCKET", readiness.path())
             .args(["mount", url])
             .arg(&mountpoint)
-            .arg("--reconnect-stall")
-            .arg(STALL.as_secs_f64().to_string())
             .args(extra)
             .stdout(Stream::Null)
             .stderr(Stream::Descriptor(log_file.as_fd()))
@@ -362,38 +358,12 @@ fn a_signalled_mount_unmounts_itself_while_its_server_is_gone() {
         b"alpha"
     );
     ground.server.kill();
-    let (clean, took) = guest.signal(Signal::TERM);
+    let (clean, _) = guest.signal(Signal::TERM);
     assert!(
         clean,
         "a reconnecting mount should still exit cleanly, and it said:\n{}",
         guest.said()
     );
-    assert!(
-        took < STALL,
-        "the teardown waited {took:?}, which is waiting out the window it was told to cancel"
-    );
-    assert_eq!(probe(guest.mountpoint()), Mountpoint::Unmounted);
-    drop(guest);
-
-    ground.server.start_again();
-    let Some(mut guest) = Foreground::start(&ground, "degraded", &[]) else {
-        panic!("the mount never came up");
-    };
-    assert_eq!(
-        fs::read(guest.mountpoint().join("tree/alpha")).expect("the mount serves"),
-        b"alpha"
-    );
-    ground.server.kill();
-    // Wait out the window, so the mount is degraded.
-    let _waits_out_the_window = fs::metadata(guest.mountpoint().join("tree/never-seen"));
-    std::thread::sleep(STALL);
-    let (clean, took) = guest.signal(Signal::TERM);
-    assert!(
-        clean,
-        "a degraded mount should still exit cleanly, and it said:\n{}",
-        guest.said()
-    );
-    assert!(took < Duration::from_secs(20), "the teardown took {took:?}");
     assert_eq!(probe(guest.mountpoint()), Mountpoint::Unmounted);
 }
 
@@ -531,15 +501,15 @@ fn a_signalled_mount_waits_for_a_request_sent_during_its_teardown() {
 
 /// From Connected, `stop_reconnecting` has no attempt to cancel, and what still
 /// has to hold is that no new one can start behind it. A server breaking away
-/// between that call and the kernel unmount must not open a stall window for
-/// callbacks the teardown is about to fail anyway, and must not put a dialler
+/// between that call and the kernel unmount must not leave callbacks waiting
+/// that the teardown is about to fail anyway, and must not put a dialler
 /// behind a teardown that never comes back. Run at the client level because
-/// that window is a few syscalls wide and a signal cannot be aimed inside it.
+/// that gap is a few syscalls wide and a signal cannot be aimed inside it.
 #[test]
-fn a_death_after_the_teardown_began_opens_no_window_behind_it() {
+fn a_death_after_the_teardown_began_leaves_no_request_waiting() {
     let mut ground = Ground::start("stop-connected");
     let runtime = runtime();
-    let client = ground.connect(&runtime, STALL);
+    let client = ground.connect(&runtime);
     let origin = Origin::default();
     let root = client.root_node_id();
     runtime
@@ -557,21 +527,15 @@ fn a_death_after_the_teardown_began_opens_no_window_behind_it() {
     ground.server.kill();
     assert!(
         eventually(PATIENCE, || client.state() == MountState::Closed),
-        "a death after the teardown began must end the mount instead of opening a \
-         stall window (it is {:?})",
+        "a death after the teardown began must end the mount instead of leaving \
+         requests to wait for a server (it is {:?})",
         client.state()
     );
-    let started = Instant::now();
     assert_eq!(
         runtime
             .block_on(client.getattr(origin, root, None))
             .expect_err("the mount is ending"),
         Errno::IO
-    );
-    assert!(
-        started.elapsed() < STALL,
-        "a request behind the teardown waited {:?} of a window nobody will wait out",
-        started.elapsed()
     );
 }
 
@@ -1154,7 +1118,7 @@ fn a_killed_test_process_leaves_no_server_and_no_mount_behind() {
 
 fn start_a_server_and_a_mount() {
     let ground = Ground::start("killed-test");
-    let guest = ground.mount("killed-test", STALL);
+    let guest = ground.mount("killed-test");
     let server = ground.server.pid().expect("the server runs");
     let detacher = support::detacher().expect("the directory of the server started it");
     println!("server {}", server.as_raw_nonzero());
@@ -1170,7 +1134,7 @@ fn start_a_server_and_a_mount() {
 fn an_unmount_returns_while_another_namespace_has_a_copy_of_the_mount() {
     preflight();
     let ground = Ground::start("copied");
-    let mut guest = ground.mount("copied", STALL);
+    let mut guest = ground.mount("copied");
     assert_eq!(
         fs::read(guest.path("tree/alpha")).expect("the mount serves"),
         b"alpha"

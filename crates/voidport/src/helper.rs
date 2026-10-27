@@ -182,14 +182,14 @@ mod tests {
             "-n",
             "-v",
             "-o",
-            "ro,nosuid,reconnect_stall=0",
+            "ro,nosuid,no_privileged_bits",
             "-N",
             "/proc/1/fd/3",
         ]);
         assert_eq!(helper.url, "voidport://build-host.example:9000/@ns/sub");
         assert_eq!(helper.mountpoint, Path::new("/mnt/project"));
         assert!(helper.fake && helper.verbose);
-        assert_eq!(helper.options, ["ro", "nosuid", "reconnect_stall=0"]);
+        assert_eq!(helper.options, ["ro", "nosuid", "no_privileged_bits"]);
         assert_eq!(helper.namespace.as_deref(), Some(Path::new("/proc/1/fd/3")));
     }
 
@@ -203,11 +203,11 @@ mod tests {
             "voidport://h:1/@ns",
             "/mnt",
             "-o",
-            "reconnect_stall=0",
+            "no_privileged_bits",
         ]);
         assert_eq!(helper.url, "voidport://h:1/@ns");
         assert_eq!(helper.mountpoint, Path::new("/mnt"));
-        assert_eq!(helper.options, ["reconnect_stall=0"]);
+        assert_eq!(helper.options, ["no_privileged_bits"]);
         assert!(
             parse(&[NAME, "voidport://h:1/@ns", "/mnt"])
                 .options

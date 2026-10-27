@@ -1,17 +1,16 @@
 //! The frames are hand-assembled because they must be malformed: the protocol
 //! encoder refuses to produce a frame its own parser would reject.
 //!
-//! The poisoning cases run fail-fast ([`Resilience::stall`] of zero): a mount
-//! that reconnected would reconnect to the very server whose answers it cannot
-//! read, and every assertion would measure a stall window.
+//! A poisoned mount waits for a session the faulty server never gives, so the
+//! poisoning cases close the mount once its session is lost.
 
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener};
+use std::pin::pin;
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use rustix::io::Errno;
-use voidport::client::{Client, ConnectError, Origin, RemovedNames, Resilience};
+use voidport::client::{Client, ConnectError, Origin, RemovedNames};
 use voidport::url::Endpoint;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::frame::{
@@ -141,43 +140,27 @@ fn assert_poisons(fault: Fault) {
         .expect("a runtime");
 
     runtime.block_on(async move {
-        let client = Client::mount_with(
-            &endpoint,
-            "namespace",
-            b"",
-            Resilience {
-                stall: Duration::ZERO,
-            },
-            RemovedNames::Ignored,
-        )
-        .await
-        .expect("the handshake succeeds");
-        let origin = Origin::default();
+        let client = Client::mount_with(&endpoint, "namespace", b"", RemovedNames::Ignored)
+            .await
+            .expect("the handshake succeeds");
+        let mut changes = client.changes();
 
         // The request outstanding when the fault arrives. The connection was
         // the session's only one, so its loss is the session's.
-        let lookup = client
-            .lookup(origin, client.root_node_id(), b"anything")
-            .await;
+        let mut lookup = pin!(client.lookup(Origin::default(), client.root_node_id(), b"anything"));
+        while client.death().is_none() {
+            tokio::select! {
+                _ = lookup.as_mut() => panic!("{fault:?}: a poisoned connection answered"),
+                published = changes.changed() => {
+                    published.expect("the client state publisher remains live");
+                }
+            }
+        }
+        client.close();
         assert_eq!(
-            lookup.err(),
+            lookup.await.err(),
             Some(Errno::IO),
             "{fault:?}: outstanding lookup"
-        );
-
-        for round in 0..3 {
-            assert_eq!(
-                client
-                    .getattr(origin, client.root_node_id(), None)
-                    .await
-                    .err(),
-                Some(Errno::IO),
-                "{fault:?}: request {round} after the fault"
-            );
-        }
-        assert!(
-            client.death().is_some(),
-            "{fault:?}: the connection should be marked dead"
         );
     });
 

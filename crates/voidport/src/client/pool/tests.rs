@@ -170,8 +170,8 @@ async fn a_waiting_request_whose_pool_loses_its_last_connection_dials_until_one_
         }
         failing(taking.as_mut(), accepted).await;
     };
-    // The shortest delay of the stall schedule its jitter leaves.
-    let shortest = voidport_session::backoff::STALL_INITIAL * 3 / 4;
+    // The shortest delay of the reconnect schedule its jitter leaves.
+    let shortest = voidport_session::backoff::INITIAL_DELAY * 3 / 4;
     assert!(
         dials[1] - dials[0] >= shortest,
         "the second dial waits out a delay after the first failed: {:?}",

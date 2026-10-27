@@ -244,7 +244,7 @@ pub(crate) fn run(case: Case) -> Result {
     let state = Arc::new(State::with(cutting.clone()));
     let peer = match case {
         Case::SignalledMkdir => mount_writable_peer(&state)?,
-        _ => mount_peer(&state, "")?,
+        _ => mount_peer(&state)?,
     };
     match case {
         Case::NotStarted => not_started(&cutting, &state)?,

@@ -10,7 +10,7 @@ use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::opcode::NotificationOpcode;
 use voidport_proto::ops::recall::{Grants, Recall as RecallBody, RecalledRequest, RenewRequest};
 use voidport_proto::ops::subscribe::SubscribeRequest;
-use voidport_session::backoff::{Backoff, Schedule};
+use voidport_session::backoff::Backoff;
 use voidport_session::cache::Pages;
 use voidport_session::reconnect::{Due, Phase};
 use voidport_session::time::{DeadlineVerdict, Instant};
@@ -250,7 +250,7 @@ impl Session {
                     "the window of the cached pages was not renewed: {error:?}"
                 );
                 Some(Renewal {
-                    next: boottime_now().saturating_add(backoff.next(Schedule::Stalling)),
+                    next: boottime_now().saturating_add(backoff.next_delay()),
                     renewed_in: serving,
                 })
             }
@@ -349,7 +349,7 @@ fn subscribe_again(session: &Session) {
             }
             Err(error) => {
                 warn_limited!(Cache, "the mount was not subscribed again: {error:?}");
-                let again = boottime_now().saturating_add(backoff.next(Schedule::Stalling));
+                let again = boottime_now().saturating_add(backoff.next_delay());
                 if !session.wait_until_due(serving, again) {
                     return;
                 }

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use super::guest::{counter, errno, list_past_dots, mount_peer_at};
-use super::server::{Behaviour, Flow, Listed, Listing, State, Stream, send};
+use super::guest::{counter, errno, list_past_dots, mount_peer_at, require_mount};
+use super::server::{Behaviour, Flow, Listed, Listing, State, Stream, send, serve_sessions};
 use crate::{LIMITS, Result, load_module, piece_of, response, unload_module};
 use std::ffi::CStr;
 use std::fs::{self};
-use std::io::Read;
+use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
 use voidport_proto::attr::{Attr, EntryOut};
 use voidport_proto::frame::Frame;
@@ -180,10 +180,12 @@ impl Behaviour for Fault {
         }
     }
 
+    /// Only the first session gets the faulty framing, so a read sent again in
+    /// the next one is answered.
     fn deliver(
         &self,
         _state: &State,
-        _serial: u64,
+        serial: u64,
         frame: &Frame<'_>,
         reply: Vec<u8>,
         stream: &mut dyn Stream,
@@ -191,7 +193,7 @@ impl Behaviour for Fault {
         let Self::Framing(framing) = *self else {
             return send(stream, &reply);
         };
-        if frame.opcode()? != Opcode::Read {
+        if serial > 1 || frame.opcode()? != Opcode::Read {
             return send(stream, &reply);
         }
         let size = frame.request::<ReadRequest>()?.body().size.get() as usize;
@@ -239,18 +241,7 @@ fn observe(fault: Fault) -> std::io::Result<Option<u8>> {
         }
         Fault::Listed(name, ..) => listed_type(name),
         Fault::Framing(_) => {
-            let mut file = fs::File::open("/vfs-options/a")?;
-            let mut bytes = Vec::new();
-            if let Err(error) = file.read_to_end(&mut bytes) {
-                // The session ended, so the pages wait for a window that only
-                // a later session grants, and the mount has none.
-                let again = file
-                    .read_to_end(&mut bytes)
-                    .map_err(|again| again.raw_os_error());
-                assert_eq!(again, Err(error.raw_os_error()), "{fault:?}");
-                return Err(error);
-            }
-            assert_eq!(bytes, b"old");
+            assert_eq!(fs::read("/vfs-options/a")?, b"old");
             Ok(None)
         }
         Fault::Statfs(_) => {
@@ -267,6 +258,8 @@ fn observe(fault: Fault) -> std::io::Result<Option<u8>> {
 #[derive(Clone, Copy, Debug)]
 enum Expect {
     Ended(i32),
+    /// The connection ends, and the request is answered in the next session.
+    Resent,
     Local(i32),
     Presented(Option<u8>),
 }
@@ -275,7 +268,15 @@ impl Expect {
     fn observed(self) -> std::result::Result<Option<u8>, i32> {
         match self {
             Self::Ended(errno) | Self::Local(errno) => Err(errno),
+            Self::Resent => Ok(None),
             Self::Presented(entry_type) => Ok(entry_type),
+        }
+    }
+
+    fn sessions(self) -> u64 {
+        match self {
+            Self::Resent => 2,
+            Self::Ended(_) | Self::Local(_) | Self::Presented(_) => 1,
         }
     }
 }
@@ -308,7 +309,7 @@ pub(super) fn run() -> Result {
         AccessNanoseconds, ChangeNanoseconds, Gid, Mode, ModificationNanoseconds, Uid,
     };
     use EntryType::{Character, Fifo, Regular, Unknown};
-    use Expect::{Ended, Local, Presented};
+    use Expect::{Ended, Local, Presented, Resent};
     use libc::{DT_CHR, DT_DIR, DT_FIFO, DT_REG, DT_SOCK, DT_UNKNOWN, EIO, EOVERFLOW};
     let (attribute, framing, listed) = (Fault::Attribute, Fault::Framing, Fault::Listed);
     let regular = libc::S_IFREG | 0o444;
@@ -337,15 +338,15 @@ pub(super) fn run() -> Result {
         (attribute(Uid(u32::MAX)), Local(EOVERFLOW)),
         (attribute(Gid(u32::MAX)), Local(EOVERFLOW)),
         (attribute(Mode(regular | 1 << 16)), Local(EOVERFLOW)),
-        (framing(Framing::NotificationFlags), Ended(EIO)),
-        (framing(Framing::NotificationId), Ended(EIO)),
-        (framing(Framing::NotificationResponse), Ended(EIO)),
+        (framing(Framing::NotificationFlags), Resent),
+        (framing(Framing::NotificationId), Resent),
+        (framing(Framing::NotificationResponse), Resent),
         (framing(Framing::Notification), Presented(None)),
         (framing(Framing::StreamedNotification), Presented(None)),
-        (framing(Framing::Mismatch), Ended(EIO)),
-        (framing(Framing::Unsent), Ended(EIO)),
-        (framing(Framing::CutBody), Ended(EIO)),
-        (framing(Framing::PieceTooLong), Ended(EIO)),
+        (framing(Framing::Mismatch), Resent),
+        (framing(Framing::Unsent), Resent),
+        (framing(Framing::CutBody), Resent),
+        (framing(Framing::PieceTooLong), Resent),
         (Fault::Statfs(StatfsResponse::default()), Presented(None)),
         (Fault::Statfs(sane), Presented(None)),
         (statfs(|reply| reply.reserved = U32::new(1)), Ended(EIO)),
@@ -379,20 +380,23 @@ pub(super) fn run() -> Result {
         (listed(b"special", fifo, Regular), Ended(EIO)),
     ];
     for (fault, expected) in cases {
-        let good = mount_peer_at(
-            c"/vfs-control",
-            &Arc::new(State::default()),
-            "reconnect_stall=0",
-        )?;
+        let good = mount_peer_at(c"/vfs-control", &Arc::new(State::default()))?;
         let hostile = Arc::new(State::with(Arc::new(fault)));
-        let bad = mount_peer_at(c"/vfs-options", &hostile, "reconnect_stall=0")?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        let serving = hostile.clone();
+        let sessions = expected.sessions();
+        let bad = std::thread::spawn(move || {
+            serve_sessions(&listener, sessions, &serving, |_| Ok(()), &|_| {})
+        });
+        require_mount(&format!("addr=127.0.0.1,port={port}"));
         assert_eq!(fs::read("/vfs-control/a")?, b"old");
         let observed = observe(fault).map_err(|error| error.raw_os_error().unwrap_or(0));
         assert_eq!(observed, expected.observed(), "{fault:?}");
         // The connection of a rejected reply ends before the unmount, which
         // ends every other one: the module ends it, or the peer did when it
         // cut the reply.
-        if let Ended(_) = expected {
+        if let Ended(_) | Resent = expected {
             hostile.wait_closed(1)?;
         }
         assert_eq!(fs::read("/vfs-control/b")?, b"old");

@@ -1,53 +1,28 @@
-//! Two schedules, because the two phases mean different things: inside the
-//! stall window a guest is *waiting*, so retries are quick; once degraded
-//! nothing waits on the probe, so it slows down.
-//!
 //! The seed of the jitter only needs to be uncorrelated between two mounts that
 //! lost the same server, so they do not retry in lockstep. A seed chosen by the
 //! caller makes the schedule reproducible under test.
 
 use core::time::Duration;
 
-pub const STALL_INITIAL: Duration = Duration::from_millis(100);
+pub const INITIAL_DELAY: Duration = Duration::from_millis(100);
 
-pub const STALL_MAX: Duration = Duration::from_secs(1);
-
-/// Slower than inside the window, because nothing is waiting on it any more.
-pub const DEGRADED_INITIAL: Duration = Duration::from_millis(500);
-
-pub const DEGRADED_MAX: Duration = Duration::from_secs(5);
+pub const MAX_DELAY: Duration = Duration::from_secs(1);
 
 /// A peer that accepts the socket and never completes the handshake must not
-/// hold the probe forever; inside the stall window the window's remainder is
-/// the bound, and afterwards this is.
-pub const DEGRADED_ATTEMPT_BOUND: Duration = Duration::from_secs(5);
+/// hold the probe forever.
+pub const RECONNECT_ATTEMPT_BOUND: Duration = Duration::from_secs(5);
 
 /// A server that accepts the socket and never replies to the hello must not
 /// block the request that dials. Past this bound the dial counts as one that
-/// could not reach the server. It is the bound of a degraded reconnect
-/// attempt, which is one handshake with a server that may not answer as well.
-pub const JOIN_ATTEMPT_BOUND: Duration = DEGRADED_ATTEMPT_BOUND;
+/// could not reach the server. It is the bound of a reconnect attempt, which is
+/// one handshake with a server that may not answer as well.
+pub const JOIN_ATTEMPT_BOUND: Duration = RECONNECT_ATTEMPT_BOUND;
 
 /// The delay is shortened by up to a quarter, never lengthened, so the schedule
 /// stays an upper bound.
 const JITTER_DIVISOR: u32 = 4;
 
 const JITTER_STEPS: u32 = 1000;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Schedule {
-    Stalling,
-    Degraded,
-}
-
-impl Schedule {
-    const fn bounds(self) -> (Duration, Duration) {
-        match self {
-            Self::Stalling => (STALL_INITIAL, STALL_MAX),
-            Self::Degraded => (DEGRADED_INITIAL, DEGRADED_MAX),
-        }
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct Backoff {
@@ -64,18 +39,15 @@ impl Backoff {
         }
     }
 
-    /// What the probe does when it crosses from one schedule into the other:
-    /// the delay it had reached inside the window is no guide to the one a
-    /// degraded mount should wait.
+    /// The delay a past outage had reached is no guide to the next one.
     pub fn restart(&mut self) {
         self.previous = None;
     }
 
-    pub fn next(&mut self, schedule: Schedule) -> Duration {
-        let (initial, max) = schedule.bounds();
+    pub fn next_delay(&mut self) -> Duration {
         let delay = match self.previous {
-            None => initial,
-            Some(previous) => (previous * 2).clamp(initial, max),
+            None => INITIAL_DELAY,
+            Some(previous) => (previous * 2).clamp(INITIAL_DELAY, MAX_DELAY),
         };
         // The next delay doubles the delay that was actually waited, so the
         // schedule follows the jittered wait and not a nominal figure.
@@ -119,36 +91,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_backoff_doubles_to_its_cap_under_both_schedules() {
+    fn the_backoff_doubles_to_its_cap() {
         let mut backoff = Backoff::seeded(1);
-        let stalling = backoff.next(Schedule::Stalling);
-        assert!(stalling <= STALL_INITIAL && stalling * 2 >= STALL_INITIAL);
-        assert!(backoff.next(Schedule::Stalling) <= STALL_MAX);
+        let first = backoff.next_delay();
+        assert!(first <= INITIAL_DELAY && first * 2 >= INITIAL_DELAY);
         for _ in 0..8 {
-            assert!(backoff.next(Schedule::Stalling) <= STALL_MAX);
+            assert!(backoff.next_delay() <= MAX_DELAY);
         }
-
-        let mut backoff = Backoff::seeded(2);
-        let degraded = backoff.next(Schedule::Degraded);
-        assert!(degraded <= DEGRADED_INITIAL && degraded * 2 >= DEGRADED_INITIAL);
-        for _ in 0..8 {
-            assert!(backoff.next(Schedule::Degraded) <= DEGRADED_MAX);
-        }
-
-        let mut backoff = Backoff::seeded(3);
-        let _delay = backoff.next(Schedule::Stalling);
-        assert!(backoff.next(Schedule::Degraded) * 2 >= DEGRADED_INITIAL);
     }
 
     #[test]
     fn a_restarted_schedule_starts_at_its_initial_delay() {
         let mut backoff = Backoff::seeded(4);
         for _ in 0..6 {
-            let _delay = backoff.next(Schedule::Stalling);
+            let _delay = backoff.next_delay();
         }
         backoff.restart();
-        let first = backoff.next(Schedule::Stalling);
-        assert!(first <= STALL_INITIAL && first * 2 >= STALL_INITIAL);
+        let first = backoff.next_delay();
+        assert!(first <= INITIAL_DELAY && first * 2 >= INITIAL_DELAY);
     }
 
     #[test]
@@ -157,7 +117,7 @@ mod tests {
             let mut backoff = Backoff::seeded(seed);
             let mut delays = std::vec::Vec::new();
             for _ in 0..8 {
-                delays.push(backoff.next(Schedule::Stalling));
+                delays.push(backoff.next_delay());
             }
             delays
         };
@@ -178,9 +138,9 @@ mod tests {
         for seed in 0..64u64 {
             let mut backoff = Backoff::seeded(seed.wrapping_mul(0x1234_5678));
             for _ in 0..16 {
-                let delay = backoff.next(Schedule::Degraded);
-                assert!(delay <= DEGRADED_MAX);
-                assert!(delay * 4 >= DEGRADED_INITIAL * 3, "{delay:?}");
+                let delay = backoff.next_delay();
+                assert!(delay <= MAX_DELAY);
+                assert!(delay * 4 >= INITIAL_DELAY * 3, "{delay:?}");
             }
         }
     }

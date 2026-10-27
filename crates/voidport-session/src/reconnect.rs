@@ -1,13 +1,9 @@
-//! The adapter has the sockets, tasks and clock: instants arrive as arguments,
-//! and the deadline comparisons, above all the tie-break, are made here, never
-//! by an adapter. The connection is the opaque value `C` of the adapter, so
-//! whether a connection is installed and which one it is are one fact under
-//! one lock.
+//! The adapter has the sockets and tasks, and the decisions about them are
+//! made here, never by an adapter. The connection is the opaque value `C` of
+//! the adapter, so whether a connection is installed and which one it is are
+//! one fact under one lock.
 
-use core::time::Duration;
-
-use crate::backoff::{DEGRADED_ATTEMPT_BOUND, Schedule};
-use crate::time::{DeadlineVerdict, Instant, deadline_verdict};
+use crate::time::Instant;
 
 pub const FIRST_GENERATION: u64 = 1;
 
@@ -15,7 +11,6 @@ pub const FIRST_GENERATION: u64 = 1;
 pub enum Phase {
     Connected,
     Reconnecting,
-    Degraded,
     Closed,
 }
 
@@ -27,19 +22,19 @@ pub enum Phase {
 pub enum Recovery {
     Running,
     /// A teardown is under way and may yet be refused. Nothing dials, but a
-    /// death still opens the window a refused teardown is owed when
-    /// [`Machine::resume_recovery`] hands the probe back.
+    /// death still leaves the mount reconnecting, for the probe that
+    /// [`Machine::resume_recovery`] hands back to a refused teardown.
     Paused,
     /// A teardown that never comes back. Nothing dials, and a death arriving
-    /// now ends the mount instead of opening a window nobody will wait out.
+    /// now ends the mount instead of leaving requests to wait for a probe that
+    /// never runs.
     Ended,
 }
 
 #[derive(Debug)]
 enum State<C> {
     Connected { generation: u64, connection: C },
-    Reconnecting { deadline: Instant },
-    Degraded,
+    Reconnecting,
     Closed,
 }
 
@@ -47,10 +42,22 @@ enum State<C> {
 /// its own while it holds the lock that the machine changes under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Serve<'a, C> {
-    Now { connection: &'a C },
-    Stall { deadline: Instant },
+    Now {
+        connection: &'a C,
+    },
+    /// Until a session serves the mount, the server refuses the session, or
+    /// the mount closes. `since` is handed to [`Machine::woke`] after each
+    /// wait.
+    Wait {
+        since: Refusals,
+    },
     Fail,
 }
+
+/// How many refusals the mount had when a caller started to wait, so that a
+/// refusal during its wait is told from one before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusals(u64);
 
 /// When a request that only a session answers goes out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,11 +70,8 @@ pub enum Due {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Woke {
-    /// The window of the caller closed, whatever else happened in that instant.
-    /// `degraded` is true for the call that closed the window.
-    Expired {
-        degraded: bool,
-    },
+    /// The server refused the session while the caller waited.
+    Refused,
     Retry,
 }
 
@@ -75,12 +79,7 @@ pub enum Woke {
 pub enum Lost {
     /// An older generation, or a recovery already under way.
     Ignored,
-    Stalling {
-        deadline: Instant,
-    },
-    /// The mount is failing requests at once: either it is fail-fast, or its
-    /// window is zero.
-    Degraded,
+    Reconnecting,
     /// A teardown that never comes back was already under way.
     Closed,
 }
@@ -92,11 +91,13 @@ pub struct Machine<C> {
     next_generation: u64,
     next_probe: u64,
     probe: Option<u64>,
+    refusals: u64,
 }
 
 impl<C> Machine<C> {
     /// Starts Connected over `connection` as generation 1, because a mount that
-    /// could not be established is a mount error, never one that starts degraded.
+    /// could not be established is a mount error, never one that starts
+    /// reconnecting.
     #[must_use]
     pub fn connected(connection: C) -> Self {
         Self {
@@ -108,6 +109,7 @@ impl<C> Machine<C> {
             next_generation: FIRST_GENERATION + 1,
             next_probe: 1,
             probe: None,
+            refusals: 0,
         }
     }
 
@@ -115,8 +117,7 @@ impl<C> Machine<C> {
     pub fn phase(&self) -> Phase {
         match &self.state {
             State::Connected { .. } => Phase::Connected,
-            State::Reconnecting { .. } => Phase::Reconnecting,
-            State::Degraded => Phase::Degraded,
+            State::Reconnecting => Phase::Reconnecting,
             State::Closed => Phase::Closed,
         }
     }
@@ -151,21 +152,13 @@ impl<C> Machine<C> {
     }
 
     #[must_use]
-    pub fn schedule(&self) -> Schedule {
-        match self.state {
-            State::Degraded => Schedule::Degraded,
-            _ => Schedule::Stalling,
-        }
-    }
-
-    #[must_use]
     pub fn serve(&self) -> Serve<'_, C> {
         match &self.state {
             State::Connected { connection, .. } => Serve::Now { connection },
-            State::Reconnecting { deadline } => Serve::Stall {
-                deadline: *deadline,
+            State::Reconnecting => Serve::Wait {
+                since: Refusals(self.refusals),
             },
-            State::Degraded | State::Closed => Serve::Fail,
+            State::Closed => Serve::Fail,
         }
     }
 
@@ -181,43 +174,23 @@ impl<C> Machine<C> {
         }
     }
 
-    /// The deadline wins every tie. A wakeup and the end of the window can fall
-    /// in the same instant, and a caller sent round the loop would then be
-    /// served after its window. So the instant read after the wait, never
-    /// before it, sets what the wait meant.
-    pub fn woke(&mut self, deadline: Instant, now: Instant) -> Woke {
-        if let DeadlineVerdict::Wait(_) = deadline_verdict(deadline, now) {
-            return Woke::Retry;
-        }
-        Woke::Expired {
-            degraded: self.expire(now),
-        }
-    }
-
-    /// Called by whoever notices first, a stalled caller or the probe between
-    /// attempts. It reads the instant against the window the mount is in right
-    /// now, so a late caller cannot end a window it did not wait on.
-    pub fn expire(&mut self, now: Instant) -> bool {
-        match self.state {
-            State::Reconnecting { deadline }
-                if deadline_verdict(deadline, now) == DeadlineVerdict::Proceed =>
-            {
-                self.state = State::Degraded;
-                true
-            }
-            _ => false,
+    /// What the wait of a caller that started to wait at `since` meant: a
+    /// refusal in the meantime answers it.
+    #[must_use]
+    pub fn woke(&self, since: Refusals) -> Woke {
+        if since.0 == self.refusals {
+            Woke::Retry
+        } else {
+            Woke::Refused
         }
     }
 
     /// Death observations coalesce here, and only the one for the generation
     /// installed in the mount has an effect.
     ///
-    /// A `stall` of [`Duration::ZERO`] is fail-fast: the window closes the instant
-    /// the server breaks away, and the probe still runs.
-    ///
     /// The dead connection is not handed back, because whoever reports a death
     /// has it and buries it next.
-    pub fn lost(&mut self, generation: u64, now: Instant, stall: Duration) -> Lost {
+    pub fn lost(&mut self, generation: u64) -> Lost {
         if self.connected_generation() != Some(generation) {
             return Lost::Ignored;
         }
@@ -225,26 +198,22 @@ impl<C> Machine<C> {
             self.state = State::Closed;
             return Lost::Closed;
         }
-        if stall.is_zero() {
-            self.state = State::Degraded;
-            return Lost::Degraded;
-        }
-        let deadline = now.saturating_add(stall);
-        self.state = State::Reconnecting { deadline };
-        Lost::Stalling { deadline }
+        self.state = State::Reconnecting;
+        Lost::Reconnecting
     }
 
-    /// A server that rejects the handshake is reachable, so waiting out the
-    /// window would only delay the failure. The probe keeps running.
+    /// A server that rejects the handshake is reachable and has answered, so
+    /// the requests waiting for a session get the refusal. The probe keeps
+    /// running.
     ///
-    /// Only the current probe may cut a window short this way. The outcome of an
-    /// old attempt is discarded like the frames of an old connection.
-    pub fn degrade(&mut self, probe: u64) -> bool {
-        if self.owns(probe) && matches!(self.state, State::Reconnecting { .. }) {
-            self.state = State::Degraded;
-            return true;
+    /// Only the current probe may answer them this way. The outcome of an old
+    /// attempt is discarded like the frames of an old connection.
+    pub fn refuse(&mut self, probe: u64) -> bool {
+        if !self.owns(probe) {
+            return false;
         }
-        false
+        self.refusals += 1;
+        true
     }
 
     /// Only a mount that waits for a connection, and only its current probe,
@@ -276,8 +245,8 @@ impl<C> Machine<C> {
         generation
     }
 
-    /// A probe starts only while the recovery runs and the mount is reconnecting
-    /// or degraded. A probe started for a connected mount would stop at once
+    /// A probe starts only while the recovery runs and the mount is
+    /// reconnecting. A probe started for a connected mount would stop at once
     /// without releasing the probe token, so the next loss would not start a
     /// probe. `Some(token)` is the token under which the adapter spawns the
     /// attempt.
@@ -298,25 +267,11 @@ impl<C> Machine<C> {
     /// its last one runs to its end. A refused teardown leaves such a task behind
     /// ([`Machine::pause_recovery`] retires it and [`Machine::resume_recovery`]
     /// starts its replacement), and the survivor must not install a connection,
-    /// end a window, or clear the handle of its replacement. Every transition of a
-    /// probe checks this first.
+    /// answer the waiting requests, or clear the handle of its replacement.
+    /// Every transition of a probe checks this first.
     #[must_use]
     pub fn owns(&self, probe: u64) -> bool {
         self.probe == Some(probe)
-    }
-
-    /// Inside the window the remainder of the window is the bound, so a peer that
-    /// never finishes the handshake cannot hold the mount past its deadline.
-    #[must_use]
-    pub fn attempt_bound(&self, probe: u64, now: Instant) -> Option<Duration> {
-        if !self.owns(probe) {
-            return None;
-        }
-        match self.state {
-            State::Reconnecting { deadline } => Some(deadline.saturating_duration_since(now)),
-            State::Degraded => Some(DEGRADED_ATTEMPT_BOUND),
-            State::Connected { .. } | State::Closed => None,
-        }
     }
 
     pub fn close(&mut self) -> Option<C> {
@@ -324,17 +279,17 @@ impl<C> Machine<C> {
         self.probe = None;
         match core::mem::replace(&mut self.state, State::Closed) {
             State::Connected { connection, .. } => Some(connection),
-            State::Reconnecting { .. } | State::Degraded | State::Closed => None,
+            State::Reconnecting | State::Closed => None,
         }
     }
 
-    /// Cancels the reconnect attempt and stops stalling, as the first step of a
-    /// teardown that finds the mount Reconnecting or Degraded. Recovery ends from
-    /// here on from every phase, because this teardown never comes back: a server
-    /// breaking away afterwards must neither start a probe behind it nor open a
-    /// window. A Connected mount keeps its connection, which the required teardown
-    /// order closes after the kernel unmount. Returns whether the mount closed
-    /// here.
+    /// Cancels the reconnect attempt and ends the waits of requests, as the
+    /// first step of a teardown that finds the mount Reconnecting. Recovery
+    /// ends from here on from every phase, because this teardown never comes
+    /// back: a server breaking away afterwards must neither start a probe
+    /// behind it nor leave requests waiting for one. A Connected mount keeps
+    /// its connection, which the required teardown order closes after the
+    /// kernel unmount. Returns whether the mount closed here.
     pub fn stop_reconnecting(&mut self) -> bool {
         self.recovery = Recovery::Ended;
         self.probe = None;
@@ -370,7 +325,7 @@ impl<C> Machine<C> {
     }
 
     fn waits_for_connection(&self) -> bool {
-        matches!(self.state, State::Reconnecting { .. } | State::Degraded)
+        matches!(self.state, State::Reconnecting)
     }
 }
 
@@ -378,8 +333,6 @@ impl<C> Machine<C> {
 mod tests {
     use super::*;
 
-    const STALL: Duration = Duration::from_secs(5);
-    const START: Instant = Instant::ORIGIN;
     const FIRST: &str = "the first connection";
     const NEXT: &str = "the replacement connection";
 
@@ -389,6 +342,13 @@ mod tests {
 
     fn machine() -> Machine<&'static str> {
         Machine::connected(FIRST)
+    }
+
+    fn waiting(machine: &Machine<&'static str>) -> Refusals {
+        let Serve::Wait { since } = machine.serve() else {
+            panic!("the mount waits for a session");
+        };
+        since
     }
 
     #[test]
@@ -409,10 +369,7 @@ mod tests {
         assert_eq!(machine.serving(FIRST_GENERATION), Some(&FIRST));
         assert_eq!(machine.serving(2), None, "a session the mount never had");
 
-        assert!(matches!(
-            machine.lost(FIRST_GENERATION, START, STALL),
-            Lost::Stalling { .. }
-        ));
+        assert_eq!(machine.lost(FIRST_GENERATION), Lost::Reconnecting);
         assert_eq!(machine.serving(FIRST_GENERATION), None);
         let probe = machine.start_probe().expect("a probe");
         let next = machine.take_generation();
@@ -431,13 +388,10 @@ mod tests {
     #[test]
     fn only_the_generation_the_mount_holds_can_lose_it() {
         let mut machine = machine();
-        assert_eq!(machine.lost(7, START, STALL), Lost::Ignored);
+        assert_eq!(machine.lost(7), Lost::Ignored);
         assert_eq!(machine.phase(), Phase::Connected);
-        assert_eq!(
-            machine.lost(1, START, STALL),
-            Lost::Stalling { deadline: at(5) }
-        );
-        assert_eq!(machine.lost(1, at(1), STALL), Lost::Ignored);
+        assert_eq!(machine.lost(1), Lost::Reconnecting);
+        assert_eq!(machine.lost(1), Lost::Ignored);
     }
 
     #[test]
@@ -445,10 +399,7 @@ mod tests {
         let mut machine = machine();
         assert_eq!(machine.due(Some(FIRST_GENERATION), at(3)), Due::At(at(3)));
         assert_eq!(machine.due(None, at(3)), Due::Now, "it never went out");
-        assert_eq!(
-            machine.lost(FIRST_GENERATION, START, Duration::ZERO),
-            Lost::Degraded
-        );
+        assert_eq!(machine.lost(FIRST_GENERATION), Lost::Reconnecting);
         assert_eq!(machine.due(Some(FIRST_GENERATION), at(3)), Due::OnceServed);
         let probe = machine.start_probe().expect("a probe");
         let next = machine.take_generation();
@@ -461,17 +412,17 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_window_is_fail_fast_and_still_wants_a_probe() {
+    fn a_request_waits_until_a_session_serves_the_mount_again() {
         let mut machine = machine();
-        let lost = machine.lost(1, START, Duration::ZERO);
-        assert_eq!(lost, Lost::Degraded);
-        assert_eq!(machine.phase(), Phase::Degraded);
-        assert_eq!(machine.serve(), Serve::Fail);
-        assert_eq!(
-            machine.start_probe(),
-            Some(1),
-            "what zero removes is the waiting"
-        );
+        assert_eq!(machine.lost(FIRST_GENERATION), Lost::Reconnecting);
+        let since = waiting(&machine);
+        let probe = machine.start_probe().expect("a probe");
+        assert_eq!(machine.woke(since), Woke::Retry);
+        assert_eq!(machine.phase(), Phase::Reconnecting);
+        let next = machine.take_generation();
+        assert!(machine.install(probe, next, NEXT).is_ok());
+        assert_eq!(machine.woke(since), Woke::Retry);
+        assert_eq!(machine.serve(), Serve::Now { connection: &NEXT });
     }
 
     #[test]
@@ -482,10 +433,7 @@ mod tests {
             None,
             "the end of a connection while the session goes on does not start a probe"
         );
-        assert_eq!(
-            machine.lost(FIRST_GENERATION, START, STALL),
-            Lost::Stalling { deadline: at(5) }
-        );
+        assert_eq!(machine.lost(FIRST_GENERATION), Lost::Reconnecting);
         let probe = machine
             .start_probe()
             .expect("the loss of the session starts one");
@@ -496,10 +444,7 @@ mod tests {
             None,
             "nor does it in the next session"
         );
-        assert_eq!(
-            machine.lost(next, at(1), STALL),
-            Lost::Stalling { deadline: at(6) }
-        );
+        assert_eq!(machine.lost(next), Lost::Reconnecting);
         assert!(
             machine.start_probe().is_some(),
             "and the loss of the next session starts one again"
@@ -515,10 +460,7 @@ mod tests {
             None,
             "a refused unmount of a connected mount has nothing to recover"
         );
-        assert_eq!(
-            machine.lost(FIRST_GENERATION, START, STALL),
-            Lost::Stalling { deadline: at(5) }
-        );
+        assert_eq!(machine.lost(FIRST_GENERATION), Lost::Reconnecting);
         assert!(
             machine.start_probe().is_some(),
             "so the loss that follows starts one"
@@ -526,91 +468,10 @@ mod tests {
     }
 
     #[test]
-    fn the_deadline_wins_every_tie() {
-        let mut machine = machine();
-        let Lost::Stalling { deadline } = machine.lost(1, START, STALL) else {
-            panic!("the mount stalls");
-        };
-        assert_eq!(machine.serve(), Serve::Stall { deadline });
-        assert_eq!(machine.woke(deadline, at(4)), Woke::Retry);
-        assert_eq!(machine.phase(), Phase::Reconnecting);
-
-        // A handshake completing in the very instant the window closes does not
-        // save the caller that waited it out.
-        let probe = machine.start_probe().expect("a probe");
-        assert!(machine.install(probe, 2, NEXT).is_ok());
-        assert_eq!(machine.phase(), Phase::Connected);
-        assert_eq!(
-            machine.woke(deadline, deadline),
-            Woke::Expired { degraded: false },
-            "the caller's window closed, whatever else happened in that instant"
-        );
-        assert_eq!(
-            machine.phase(),
-            Phase::Connected,
-            "and a mount that is serving again is not degraded by that caller"
-        );
-    }
-
-    #[test]
-    fn the_first_caller_past_the_deadline_degrades_the_mount() {
-        let mut machine = machine();
-        let Lost::Stalling { deadline } = machine.lost(1, START, STALL) else {
-            panic!("the mount stalls");
-        };
-        assert_eq!(
-            machine.woke(deadline, at(5)),
-            Woke::Expired { degraded: true }
-        );
-        assert_eq!(machine.phase(), Phase::Degraded);
-        assert_eq!(
-            machine.woke(deadline, at(6)),
-            Woke::Expired { degraded: false },
-            "the window closes once, and the callers behind it are simply failed"
-        );
-        assert_eq!(machine.serve(), Serve::Fail);
-    }
-
-    #[test]
-    fn the_window_bounds_an_attempt_and_the_degraded_schedule_takes_over() {
-        let mut machine = machine();
-        assert!(matches!(
-            machine.lost(1, START, STALL),
-            Lost::Stalling { .. }
-        ));
-        let probe = machine.start_probe().expect("a probe");
-        assert_eq!(machine.schedule(), Schedule::Stalling);
-        assert_eq!(
-            machine.attempt_bound(probe, at(1)),
-            Some(Duration::from_secs(4))
-        );
-        assert_eq!(
-            machine.attempt_bound(probe + 1, at(1)),
-            None,
-            "a superseded attempt has nothing left to do"
-        );
-        assert_eq!(
-            machine.attempt_bound(probe, at(9)),
-            Some(Duration::ZERO),
-            "an attempt with no window left dials for no time at all"
-        );
-        assert!(machine.expire(at(9)));
-        assert_eq!(machine.schedule(), Schedule::Degraded);
-        assert_eq!(
-            machine.attempt_bound(probe, at(9)),
-            Some(DEGRADED_ATTEMPT_BOUND)
-        );
-        assert!(!machine.expire(at(10)), "a window closes once");
-    }
-
-    #[test]
     fn only_the_current_probe_owns_the_recovery() {
         let mut machine = machine();
         assert!(!machine.owns(1), "a mount with no probe running owns none");
-        assert!(matches!(
-            machine.lost(1, START, STALL),
-            Lost::Stalling { .. }
-        ));
+        assert_eq!(machine.lost(1), Lost::Reconnecting);
         let first = machine.start_probe().expect("a probe");
         assert!(machine.owns(first));
         assert_eq!(machine.start_probe(), None, "one attempt at a time");
@@ -628,7 +489,7 @@ mod tests {
         let second = machine.resume_recovery().expect("the replacement attempt");
         assert_ne!(second, first);
         assert!(!machine.owns(first));
-        assert!(!machine.degrade(first));
+        assert!(!machine.refuse(first));
         assert_eq!(machine.install(first, 2, NEXT), Err(NEXT));
         assert!(machine.install(second, 2, NEXT).is_ok());
         assert_eq!(machine.connected_generation(), Some(2));
@@ -636,30 +497,33 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_cuts_the_window_short_and_the_probe_runs_on() {
+    fn a_refusal_answers_the_requests_waiting_then_and_the_probe_runs_on() {
         let mut machine = machine();
-        assert!(matches!(
-            machine.lost(1, START, STALL),
-            Lost::Stalling { .. }
-        ));
+        assert_eq!(machine.lost(1), Lost::Reconnecting);
         let probe = machine.start_probe().expect("a probe");
-        assert!(machine.degrade(probe));
-        assert_eq!(machine.phase(), Phase::Degraded);
-        assert!(!machine.degrade(probe), "a window is cut short once");
+        let before = waiting(&machine);
+        assert!(machine.refuse(probe));
+        assert_eq!(machine.woke(before), Woke::Refused);
+        assert_eq!(machine.phase(), Phase::Reconnecting);
+
+        let after = waiting(&machine);
+        assert_eq!(
+            machine.woke(after),
+            Woke::Retry,
+            "a request made after the refusal waits for the next answer"
+        );
+        assert!(machine.refuse(probe), "and the next refusal answers it");
+        assert_eq!(machine.woke(after), Woke::Refused);
         assert!(
-            machine.attempt_bound(probe, at(1)).is_some(),
+            machine.install(probe, 2, NEXT).is_ok(),
             "the configuration may come back, so the probe keeps running"
         );
-        assert!(machine.install(probe, 2, NEXT).is_ok());
     }
 
     #[test]
     fn a_teardown_that_never_comes_back_stops_everything() {
         let mut machine = machine();
-        assert!(matches!(
-            machine.lost(1, START, STALL),
-            Lost::Stalling { .. }
-        ));
+        assert_eq!(machine.lost(1), Lost::Reconnecting);
         let probe = machine.start_probe().expect("a probe");
         assert!(
             machine.stop_reconnecting(),
@@ -678,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn a_death_behind_a_teardown_ends_the_mount_instead_of_stalling() {
+    fn a_death_behind_a_teardown_ends_the_mount_instead_of_waiting() {
         let mut machine = machine();
         assert!(
             !machine.stop_reconnecting(),
@@ -690,17 +554,14 @@ mod tests {
             Serve::Now { connection: &FIRST },
             "and it keeps serving over the connection it holds"
         );
-        assert_eq!(machine.lost(1, START, STALL), Lost::Closed);
+        assert_eq!(machine.lost(1), Lost::Closed);
         assert_eq!(machine.phase(), Phase::Closed);
     }
 
     #[test]
     fn closing_retires_the_probe_and_nothing_reconnects() {
         let mut machine = machine();
-        assert!(matches!(
-            machine.lost(1, START, STALL),
-            Lost::Stalling { .. }
-        ));
+        assert_eq!(machine.lost(1), Lost::Reconnecting);
         let probe = machine.start_probe().expect("a probe");
         assert_eq!(
             machine.close(),

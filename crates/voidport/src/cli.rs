@@ -51,12 +51,6 @@ pub enum Command {
         /// the kernel module fails with an error when this is given.
         #[arg(long, value_name = "COUNT", default_value_t = defaults::DISPATCH_THREADS)]
         dispatch_threads: NonZeroUsize,
-        /// How long requests wait, in seconds, when the server breaks away,
-        /// before the mount starts failing them immediately. The mount keeps
-        /// trying to reconnect either way and resumes as soon as the server is
-        /// back. Zero fails requests the moment the connection dies.
-        #[arg(long, value_name = "SECONDS", default_value_t = defaults::RECONNECT_STALL.as_secs_f64())]
-        reconnect_stall: f64,
         /// Do not ask the kernel to release this mountpoint if the client is
         /// killed. Auto-unmount is opportunistic anyway: it needs the
         /// fusermount helper and --allow-other, and the mount logs which way it
@@ -103,11 +97,6 @@ pub enum Command {
         /// or `voidport+vsock://cid:port/@namespace[/subpath]` (a guest reaches
         /// its host at cid 2).
         url: String,
-        /// How long to wait, in seconds, when the server breaks away, before
-        /// reporting the outage. The stream keeps trying to reconnect either
-        /// way and resumes with a fresh snapshot as soon as the server is back.
-        #[arg(long, value_name = "SECONDS", default_value_t = defaults::RECONNECT_STALL.as_secs_f64())]
-        reconnect_stall: f64,
     },
     /// Runs the guardian of a mount, which `voidport mount` starts with its
     /// end of a socket pair as standard input.

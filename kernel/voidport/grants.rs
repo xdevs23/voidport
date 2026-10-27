@@ -16,7 +16,7 @@ use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::atomic::{Acquire, Atomic, Full, Relaxed, Release};
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::ops::recall::Grants;
-use voidport_session::backoff::{Backoff, Schedule};
+use voidport_session::backoff::Backoff;
 use voidport_session::time::{deadline_verdict, DeadlineVerdict, Instant};
 use voidport_session::window::{Granted, Validity};
 
@@ -401,7 +401,7 @@ fn drop_pages(session: &Session, inodes: &Inodes, scope: Scope) {
                 from = file.key();
                 drop(file);
                 warn_limited!(Cache, "the pages of a file were not dropped: {error:?}");
-                if !session.pause(backoff.next(Schedule::Stalling)) {
+                if !session.pause(backoff.next_delay()) {
                     break;
                 }
             }

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::sync::Arc;
-use voidport_session::probe::{Action as ProbeAction, Degraded, Driver, Event};
+use voidport_session::probe::{Action as ProbeAction, Driver, Event};
 
 use super::{serve, Session, State};
-use crate::clock::now;
 use crate::connection::Death;
 use crate::diag::{info_limited, warn_limited};
 use crate::pool::{Member, Pool};
@@ -25,19 +24,11 @@ impl Session {
         let State {
             machine, backoff, ..
         } = &mut *state;
-        let action = driver.advance(event, machine, backoff, now());
-        if let ProbeAction::Publish(cause) = action {
-            match cause {
-                Degraded::Expired => {
-                    warn_limited!(
-                        Transport,
-                        "the server did not come back within the stall window"
-                    )
-                }
-                Degraded::Refused => {
-                    warn_limited!(Transport, "the server refuses to serve this mount");
-                    state.reason = reason;
-                }
+        let action = driver.advance(event, machine, backoff);
+        if action == ProbeAction::Refused {
+            if state.reason != reason {
+                warn_limited!(Transport, "the server refuses to serve this mount");
+                state.reason = reason;
             }
             state.bump();
             drop(state);
@@ -100,8 +91,7 @@ impl Session {
                 if !state.machine.owns(probe) {
                     return;
                 }
-                let schedule = state.machine.schedule();
-                state.backoff.next(schedule)
+                state.backoff.next_delay()
             };
             self.wait_backoff(delay);
         }
@@ -143,7 +133,7 @@ fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> 
                     }
                 };
             }
-            ProbeAction::Publish(_) => event = Event::Continue,
+            ProbeAction::Refused => event = Event::Continue,
             ProbeAction::Prepare => {
                 opened = handshake
                     .take()

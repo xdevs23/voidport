@@ -4,7 +4,6 @@ use std::fs;
 use std::future::Future;
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use rustix::io::Errno;
 use support::daemon::{Ground, reconnected_after, runtime};
@@ -20,8 +19,6 @@ use voidport_proto::length::wire_len;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::ReadInto;
 use voidport_test_support::create_directory;
-
-const STALL: Duration = Duration::from_secs(30);
 
 const O_RDWR: u32 = 2;
 
@@ -42,7 +39,7 @@ fn rig_with(label: &str, prepare: impl FnOnce(&std::path::Path)) -> Rig {
     prepare(&ground.tree);
     let relay = Relay::start(ground.server.data_socket());
     let runtime = runtime();
-    let client = ground.connect_to(&runtime, &relay.endpoint(), STALL);
+    let client = ground.connect_to(&runtime, &relay.endpoint());
     let tree = runtime
         .block_on(client.lookup(Origin::default(), client.root_node_id(), b"tree"))
         .expect("the graft resolves")

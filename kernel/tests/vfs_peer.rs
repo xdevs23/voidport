@@ -81,7 +81,7 @@ pub(super) use settle::{Case as SettleCase, run as settle};
 pub(super) use signals::{Case as SignalCase, Operation as SignalOperation, run as signals};
 pub(super) use sockets::{netns, peer_failure, unix, unix_chroot, unmount_wait};
 pub(super) use stopped_peer::{Case as StoppedPeerCase, run as stopped_peer};
-pub(super) use transitions::{run as transitions, stall_expiry};
+pub(super) use transitions::{interrupted_wait, reconnect_wait, run as transitions};
 pub(super) use writable::Transport;
 pub(super) use writes::{direct, direct_mount, run as writes};
 
@@ -194,6 +194,17 @@ enum Boundary {
     Instead,
 }
 
+impl Boundary {
+    /// Every boundary but [`Self::Before`] ends the first session, and the
+    /// mount reconnects in a second one.
+    fn sessions(self) -> u64 {
+        match self {
+            Self::Before => 1,
+            Self::Inside | Self::After | Self::Instead => 2,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ReadProgress {
     entered: Option<(u64, u64)>,
@@ -236,7 +247,7 @@ impl Behaviour for ReadStop {
         reply: Vec<u8>,
         stream: &mut dyn Stream,
     ) -> Result<Flow> {
-        if frame.opcode()? != Opcode::Read {
+        if serial > 1 || frame.opcode()? != Opcode::Read {
             return send(stream, &reply);
         }
         let mut written = Ok(());
@@ -282,7 +293,19 @@ pub(super) fn lifecycle() -> Result {
         load_module()?;
         let stop = Arc::new(ReadStop::new(boundary));
         let state = Arc::new(State::with(stop.clone()));
-        let peer = mount_peer(&state, "reconnect_stall=0")?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        let (opened, sessions) = std::sync::mpsc::channel();
+        let serving = state.clone();
+        let peer = std::thread::spawn(move || {
+            let open = |session: server::Opened<_>| {
+                opened
+                    .send(session.serial())
+                    .map_err(|_| "the case stopped taking sessions".into())
+            };
+            server::serve_sessions(&listener, boundary.sessions(), &serving, open, &|_| {})
+        });
+        guest::require_mount(&format!("addr=127.0.0.1,port={port}"));
         let file = File::open("/vfs-options/n40")?;
         // Keep the final file reference on this task. Closing it after the
         // reader joins starts the lazy-detach teardown from an observed
@@ -323,10 +346,11 @@ pub(super) fn lifecycle() -> Result {
         }
         stop.go_on();
         let result = reader.join().map_err(|_| "I/O reader panicked")?;
-        if [Before, After].contains(&boundary) {
-            assert_eq!(result?, b"old");
-        } else {
-            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EIO));
+        assert_eq!(result?, b"old");
+        // The peer ends once its last session ends, so the unmount waits until
+        // the mount reconnected in it.
+        for _ in 0..boundary.sessions() {
+            sessions.recv()?;
         }
         drop(file);
         if boundary != Before {
@@ -362,7 +386,7 @@ pub(super) fn retry() -> Result {
 fn retry_case(name: &str) -> Result {
     load_module()?;
     let state = Arc::new(State::default());
-    let peer = mount_peer(&state, "")?;
+    let peer = mount_peer(&state)?;
     let path = format!("/vfs-options/{name}");
     let old = if name == "retry-absent" {
         let initial = fs::metadata(&path);

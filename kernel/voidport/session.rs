@@ -3,7 +3,7 @@
 use core::time::Duration;
 
 use kernel::prelude::*;
-use kernel::sync::{new_condvar, new_mutex, Arc, ArcBorrow, CondVar, CondVarTimeoutResult, Mutex};
+use kernel::sync::{new_condvar, new_mutex, Arc, ArcBorrow, CondVar, Mutex};
 use voidport_proto::message::ResponseOutcome;
 use voidport_proto::opcode::NotificationOpcode;
 use voidport_proto::ops::file::ReadRequest;
@@ -12,11 +12,11 @@ use voidport_session::cleanup::Disposition;
 use voidport_session::reconnect::{Lost, Machine, Phase, Serve, Woke};
 use voidport_session::replay::{self, Decision};
 use voidport_session::settling::{conclude, settled, Concluded};
-use voidport_session::time::{deadline_verdict, DeadlineVerdict};
+use voidport_session::time::DeadlineVerdict;
 
 use crate::aops::Read;
 use crate::cleanup::{Cleanup, EndedSession, Records, Retiring};
-use crate::clock::{now, timeout_of, wait_until};
+use crate::clock::{now, wait_until};
 use crate::connection::ahead::AheadStream;
 use crate::connection::{
     reply_area, sent_of, Claim, ClosedConnection, Connection, ConnectionIdentity, Death, Interrupt,
@@ -99,7 +99,6 @@ impl State {
 
 #[pin_data]
 pub(crate) struct Session {
-    stall: Duration,
     dialer: Arc<Dialer>,
     #[pin]
     state: Mutex<State>,
@@ -382,11 +381,9 @@ impl Session {
     /// That first attempt carries no deadline of its own. It ends when the
     /// handshake completes, when the connection fails, or when a signal
     /// interrupts the mounting task, which already holds the means to abandon
-    /// it. The stall window `stall` bounds requests once the mount exists,
-    /// and the background reconnect probe keeps its own bound.
+    /// it. The background reconnect probe keeps its own bound.
     pub(crate) fn open(
         server: Server,
-        stall: Duration,
         namespace: KVec<u8>,
         path: KVec<u8>,
         network: Network,
@@ -399,7 +396,6 @@ impl Session {
             .map_err(|_| OpenError::Allocation)?;
         Arc::pin_init(
             pin_init!(Session {
-                stall,
                 dialer,
                 state <- new_mutex!(State {
                     machine: Machine::connected(pool),
@@ -563,42 +559,21 @@ impl Session {
         self.cleanup_ready.notify_one();
     }
 
-    /// The pool of the session to serve a request in, stalling while
-    /// reconnecting.
+    /// The pool of the session to serve a request in, waiting while the mount
+    /// reconnects.
     pub(crate) fn connected(&self) -> Result<Arc<Pool>> {
+        let mut state = self.state.lock();
         loop {
-            let mut state = self.state.lock();
-            let deadline = match state.machine.serve() {
+            let since = match state.machine.serve() {
                 Serve::Now { connection: pool } => return Ok(pool.clone()),
                 Serve::Fail => return Err(EIO),
-                Serve::Stall { deadline } => deadline,
+                Serve::Wait { since } => since,
             };
-            let signalled = match deadline_verdict(deadline, now()) {
-                DeadlineVerdict::Proceed => false,
-                DeadlineVerdict::Wait(remaining) => matches!(
-                    self.changes
-                        .wait_interruptible_timeout(&mut state, timeout_of(remaining)),
-                    CondVarTimeoutResult::Signal { .. }
-                ),
-            };
-            match state.machine.woke(deadline, now()) {
-                Woke::Expired { degraded } => {
-                    if degraded {
-                        warn_limited!(
-                            Transport,
-                            "the server did not come back within the stall window"
-                        );
-                        state.bump();
-                        drop(state);
-                        self.changes.notify_all();
-                    }
-                    return Err(EIO);
-                }
-                Woke::Retry => {
-                    if signalled {
-                        return Err(ERESTARTSYS);
-                    }
-                }
+            let signalled = self.changes.wait_interruptible(&mut state);
+            match state.machine.woke(since) {
+                Woke::Refused => return Err(EIO),
+                Woke::Retry if signalled => return Err(ERESTARTSYS),
+                Woke::Retry => {}
             }
         }
     }
@@ -906,12 +881,12 @@ impl Session {
     }
 
     /// Reports to the mount that the session of `pool` ended over `reason`,
-    /// once: requests stall until the probe brings a session back, and every
+    /// once: requests wait until the probe brings a session back, and every
     /// reference of the session ended with it. Every connection of the session
     /// is closed by then.
     pub(crate) fn session_ended(&self, pool: &Pool, reason: Death) {
         let mut state = self.state.lock();
-        let lost = state.machine.lost(pool.generation(), now(), self.stall);
+        let lost = state.machine.lost(pool.generation());
         if lost == Lost::Ignored {
             return;
         }
@@ -960,7 +935,7 @@ impl Session {
         closed
     }
 
-    /// Moves the mount to closed, which fails every stalled caller, ends every
+    /// Moves the mount to closed, which fails every waiting caller, ends every
     /// connection of the installed session with `end`, and stops dialling.
     fn shut(&self, end: impl FnMut(Arc<Connection>)) {
         let _scope = crate::task::NoFsScope::enter();
