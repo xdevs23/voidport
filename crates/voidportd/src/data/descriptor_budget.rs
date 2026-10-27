@@ -9,7 +9,9 @@
 //! The budget bounds the descriptors in the cache only. Eviction drops the
 //! reference of the cache, and the descriptor closes with its last reference.
 //! A descriptor used past eviction by an operation or an open handle is not
-//! counted.
+//! counted. While one of them still uses it, a reopen is not needed: the slot
+//! returns that descriptor to the cache, because it refers to the same file
+//! whatever has since happened to the names of that file.
 //!
 //! The ledger lock is never held across a host syscall and never across the
 //! table lock of a session. Eviction takes descriptors out of their slots under
@@ -69,18 +71,56 @@ pub struct Pinned {
 
 #[derive(Debug)]
 struct Slot {
-    /// `None` once the budget has evicted it. The descriptor lives on for as
-    /// long as another reference to it exists.
-    fd: Option<Arc<OwnedFd>>,
+    descriptor: Cached,
     tick: u64,
+}
+
+#[derive(Debug)]
+enum Cached {
+    /// Counted by the budget.
+    Resident(Arc<OwnedFd>),
+    /// The budget has evicted it. The descriptor lives on for as long as
+    /// another reference to it exists.
+    Evicted(Weak<OwnedFd>),
+}
+
+impl Slot {
+    fn resident(&self) -> Option<&Arc<OwnedFd>> {
+        match &self.descriptor {
+            Cached::Resident(fd) => Some(fd),
+            Cached::Evicted(_) => None,
+        }
+    }
+
+    /// The caller drops the returned reference outside the ledger lock, since
+    /// closing the descriptor is a host syscall.
+    fn evict(&mut self) -> Option<Arc<OwnedFd>> {
+        let fd = Arc::clone(self.resident()?);
+        self.descriptor = Cached::Evicted(Arc::downgrade(&fd));
+        Some(fd)
+    }
+
+    /// The evicted descriptor, while another reference to it exists.
+    fn take_back(&self) -> Option<Arc<OwnedFd>> {
+        match &self.descriptor {
+            Cached::Resident(_) => None,
+            Cached::Evicted(fd) => fd.upgrade(),
+        }
+    }
+
+    fn fill(&mut self, fd: Arc<OwnedFd>) {
+        self.descriptor = Cached::Resident(fd);
+    }
 }
 
 impl NodePin {
     /// # Errors
     ///
     /// `ESTALE` for a reopen that finds the same file through none of its
-    /// recorded host paths and not through its namespace path. Every other host
-    /// errno, such as a resource or IO error, propagates unchanged.
+    /// recorded host paths and not through its namespace path. A reopen runs
+    /// only once the budget has evicted the descriptor and no open handle or
+    /// running operation uses it any more. Every other host errno, such as a
+    /// resource or IO error, propagates unchanged.
     pub fn descriptor(self: &Arc<Self>, namespace: &Namespace) -> Result<Arc<OwnedFd>, Errno> {
         if let Some(fd) = self.resident() {
             self.budget.touch(self);
@@ -91,7 +131,7 @@ impl NodePin {
 
     #[must_use]
     pub fn resident(&self) -> Option<Arc<OwnedFd>> {
-        self.state().fd.clone()
+        self.state().resident().cloned()
     }
 
     /// A snapshot, as [`Self::first_host_path`] is.
@@ -139,9 +179,15 @@ impl NodePin {
             self.budget.touch(self);
             return Ok(fd);
         }
+        // A statement of its own, so the slot lock is released before the
+        // reopen.
+        let held = self.state().take_back();
         // No ledger lock and no session table lock is held here.
-        let fd = Arc::new(self.pin_again(namespace)?);
-        self.state().fd = Some(Arc::clone(&fd));
+        let fd = match held {
+            Some(fd) => fd,
+            None => Arc::new(self.pin_again(namespace)?),
+        };
+        self.state().fill(Arc::clone(&fd));
         self.budget.admit(self);
         Ok(fd)
     }
@@ -204,12 +250,12 @@ impl Drop for NodePin {
     /// count where it found it, or an unreturned slot would eventually starve
     /// the cache.
     fn drop(&mut self) {
-        let resident = self
+        let slot = self
             .state
             .get_mut()
             .unwrap_or_else(|poison| poison.into_inner());
-        if resident.fd.is_some() {
-            let tick = resident.tick;
+        if slot.resident().is_some() {
+            let tick = slot.tick;
             self.budget.retire(tick);
         }
     }
@@ -282,7 +328,7 @@ impl Ledger {
     fn evict_pin(&mut self) -> Result<Option<Arc<OwnedFd>>, NothingResident> {
         let (_, slot) = self.order.pop_first().ok_or(NothingResident)?;
         self.resident -= 1;
-        Ok(slot.upgrade().and_then(|pin| pin.state().fd.take()))
+        Ok(slot.upgrade().and_then(|pin| pin.state().evict()))
     }
 
     /// It returns to the order once it is idle again.
@@ -458,7 +504,7 @@ impl DescriptorBudget {
             identity,
             host_paths: Mutex::new(HostPaths::new(host_path)),
             state: Mutex::new(Slot {
-                fd: Some(Arc::new(fd)),
+                descriptor: Cached::Resident(Arc::new(fd)),
                 tick: 0,
             }),
             repin: Mutex::new(()),
@@ -566,8 +612,11 @@ impl DescriptorBudget {
 }
 
 /// The graft descriptor comes from the currently published namespace
-/// snapshot, so a rule removed at the control plane leaves nothing to
-/// descend from and the node fails with `ESTALE` on its next use.
+/// snapshot, so a rule removed at the control plane leaves nothing to descend
+/// from and a reopen beneath it fails with `ESTALE`. A node reopens only once
+/// the budget has evicted its descriptor and no open handle or running
+/// operation uses it any more, so an open handle has the access it was opened
+/// with.
 fn walk_to(backing: &HostBacking, namespace: &Namespace) -> Result<OwnedFd, Errno> {
     let graft = namespace.grafts().graft_of(backing).ok_or(Errno::STALE)?;
     pin_relative(graft, backing.relative())
@@ -866,6 +915,32 @@ mod tests {
         std::fs::remove_file(&path).expect("removable");
         assert_eq!(
             pin.descriptor(&namespace).expect_err("nothing there"),
+            Errno::STALE
+        );
+    }
+
+    #[test]
+    fn an_evicted_descriptor_still_held_is_taken_back_with_every_host_path_gone() {
+        let scratch = TempDir::new("pin-held");
+        let namespace = namespace_grafting(scratch.path());
+        let budget = DescriptorBudget::new(1);
+        let path = scratch.write("open", b"contents");
+        let pin = budget.pin(entry(&scratch, "open"));
+        let held = pin.descriptor(&namespace).expect("resident");
+
+        drop(scratch.write("filler", b"x"));
+        let filler = budget.pin(entry(&scratch, "filler"));
+        assert!(pin.resident().is_none());
+        std::fs::remove_file(&path).expect("removable");
+        let taken = pin.descriptor(&namespace).expect("the held descriptor");
+        assert!(Arc::ptr_eq(&taken, &held));
+        assert_eq!(budget.resident(), 1, "it is cached and counted again");
+
+        drop((taken, held, filler));
+        let _filler = budget.pin(entry(&scratch, "filler"));
+        assert_eq!(
+            pin.descriptor(&namespace)
+                .expect_err("the descriptor has no reference left"),
             Errno::STALE
         );
     }

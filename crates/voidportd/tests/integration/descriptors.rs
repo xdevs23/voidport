@@ -3,16 +3,19 @@
 use voidport_test_server as support;
 
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
-use rustix::fs::OFlags;
+use rustix::fs::{Mode, OFlags};
 use support::Dial as _;
 use support::fixture::Fixture;
-use support::wire::{ROOT, WireClient, status};
+use support::wire::{ROOT, WireClient, setattr_request, status};
 use voidport_control::{NamespaceName, NamespaceSpec, Reply, Request, Rule, ShareMode};
 use voidport_proto::ops::dir::rename_flags::EXCHANGE as RENAME_EXCHANGE;
-use voidport_test_support::{ImageFilesystem, LoopMount, create_directory};
+use voidport_proto::ops::node::{SetattrRequest, setattr_valid};
+use voidport_test_support::{ControlClient, ImageFilesystem, LoopMount, create_directory};
+use zerocopy::byteorder::little_endian::{U32, U64};
 
 const BUDGET: usize = 32;
 
@@ -319,14 +322,133 @@ fn an_open_handle_survives_its_nodes_eviction() {
     client.release(handle).expect("releases");
 }
 
-/// The namespace is built for this test: the `plain` namespace of the fixture
+/// Opened by the test before the entry is removed, so the test reads what the
+/// host filesystem reports for the removed entry through an open descriptor:
+/// the link count of a removed directory differs between ext4 and btrfs.
+fn host_descriptor(path: &Path) -> OwnedFd {
+    rustix::fs::open(path, OFlags::PATH | OFlags::NOFOLLOW, Mode::empty())
+        .expect("the host entry opens")
+}
+
+fn host_link_count(descriptor: &OwnedFd) -> u64 {
+    rustix::fs::fstat(descriptor).expect("stattable").st_nlink
+}
+
+/// A local filesystem completes every call on an open file whose names are all
+/// gone, so each call here follows an eviction of the node.
+#[test]
+fn an_open_file_answers_after_its_last_name_is_removed() {
+    let fixture = budgeted("unlinked-open");
+    fs::write(fixture.tree("open-me"), b"0123456789").expect("writable");
+    let host = host_descriptor(&fixture.tree("open-me"));
+    let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
+    client
+        .hello("plain", "/tree")
+        .map(drop)
+        .expect("the mount resolves");
+    let node = client.lookup(ROOT, "open-me").expect("resolves").node_id;
+    let handle = client.open(node, OFlags::RDWR).expect("opens");
+    client.unlink(ROOT, "open-me").expect("unlinks");
+    let removed = (10, host_link_count(&host));
+
+    evict_everything(&fixture, &mut client, ROOT);
+    let attr = client.getattr(node).expect("an fstat succeeds");
+    assert_eq!((attr.size.get(), u64::from(attr.nlink.get())), removed);
+    evict_everything(&fixture, &mut client, ROOT);
+    let attr = client
+        .getattr_through(node, handle)
+        .expect("a getattr through the handle succeeds");
+    assert_eq!((attr.size.get(), u64::from(attr.nlink.get())), removed);
+    evict_everything(&fixture, &mut client, ROOT);
+    assert_eq!(client.read(handle, 0, 10).expect("reads"), b"0123456789");
+    evict_everything(&fixture, &mut client, ROOT);
+    assert_eq!(client.write(handle, 0, b"ABCDE").expect("writes"), 5);
+    evict_everything(&fixture, &mut client, ROOT);
+    let truncate = SetattrRequest {
+        handle: U64::new(handle),
+        size: U64::new(5),
+        ..setattr_request(setattr_valid::SIZE | setattr_valid::HANDLE)
+    };
+    let attr = client
+        .setattr(node, truncate)
+        .expect("an ftruncate succeeds");
+    assert_eq!(attr.size.get(), 5);
+    evict_everything(&fixture, &mut client, ROOT);
+    let fchmod = SetattrRequest {
+        mode: U32::new(0o600),
+        ..setattr_request(setattr_valid::MODE)
+    };
+    let attr = client.setattr(node, fchmod).expect("an fchmod succeeds");
+    assert_eq!(attr.mode.get() & 0o7777, 0o600);
+    assert_eq!(client.read(handle, 0, 10).expect("reads"), b"ABCDE");
+    client.release(handle).expect("releases");
+}
+
+/// A FIFO has no page cache, so only its open handle has a reference to the
+/// path descriptor of its node.
+#[test]
+fn an_open_fifo_has_attributes_after_its_last_name_is_removed_until_its_release() {
+    let fixture = budgeted("unlinked-fifo");
+    let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
+    client
+        .hello("plain", "/tree")
+        .map(drop)
+        .expect("the mount resolves");
+    let node = client
+        .mknod(ROOT, "pipe", 0o010_644)
+        .expect("creatable")
+        .node_id;
+    let host = host_descriptor(&fixture.tree("pipe"));
+    let handle = client.open(node, OFlags::RDWR).expect("opens");
+    client.unlink(ROOT, "pipe").expect("unlinks");
+
+    evict_everything(&fixture, &mut client, ROOT);
+    let attr = client.getattr(node).expect("an fstat succeeds");
+    assert_eq!(u64::from(attr.nlink.get()), host_link_count(&host));
+    evict_everything(&fixture, &mut client, ROOT);
+    let fchmod = SetattrRequest {
+        mode: U32::new(0o600),
+        ..setattr_request(setattr_valid::MODE)
+    };
+    let attr = client.setattr(node, fchmod).expect("an fchmod succeeds");
+    assert_eq!(attr.mode.get() & 0o7777, 0o600);
+
+    client.release(handle).expect("releases");
+    evict_everything(&fixture, &mut client, ROOT);
+    assert_eq!(
+        client
+            .getattr(node)
+            .expect_err("no handle is open any more"),
+        status::STALE
+    );
+}
+
+#[test]
+fn an_open_directory_has_attributes_after_it_is_removed() {
+    let fixture = budgeted("removed-open-directory");
+    let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
+    client
+        .hello("plain", "/tree")
+        .map(drop)
+        .expect("the mount resolves");
+    let node = client
+        .mkdir(ROOT, "open-dir", 0o755)
+        .expect("creatable")
+        .node_id;
+    let host = host_descriptor(&fixture.tree("open-dir"));
+    let handle = client.open(node, OFlags::RDONLY).expect("opens");
+    client.rmdir(ROOT, "open-dir").expect("removes");
+
+    evict_everything(&fixture, &mut client, ROOT);
+    let attr = client.getattr(node).expect("an fstat succeeds");
+    assert_eq!(u64::from(attr.nlink.get()), host_link_count(&host));
+    client.release(handle).expect("releases");
+}
+
+/// The namespace is built for these tests: the `plain` namespace of the fixture
 /// grafts one host directory under two rules, so removing one of them leaves
 /// the graft open through the other.
-#[test]
-fn a_removed_rule_stales_the_evicted_nodes_beneath_it() {
-    let fixture = budgeted("rule-removed");
-    let target = fixture.tree("solo");
-    drop(populate(&target, 1));
+fn grafted_alone(fixture: &Fixture, target: &Path) -> (ControlClient, NamespaceName) {
     let namespace = NamespaceName::new("solo").expect("valid");
     let mut control = fixture.server.connect();
     control.apply(&Request::NamespaceCreate {
@@ -337,6 +459,23 @@ fn a_removed_rule_stales_the_evicted_nodes_beneath_it() {
         rule: Rule::new("/solo", ShareMode::Rw)
             .with_target(target.to_str().expect("a utf-8 path").to_owned()),
     });
+    (control, namespace)
+}
+
+fn remove_rule(control: &mut ControlClient, namespace: NamespaceName) {
+    control.apply(&Request::RuleRemove {
+        namespace,
+        path: "/solo".to_owned(),
+        r#match: None,
+    });
+}
+
+#[test]
+fn a_removed_rule_stales_the_evicted_nodes_beneath_it() {
+    let fixture = budgeted("rule-removed");
+    let target = fixture.tree("solo");
+    drop(populate(&target, 1));
+    let (mut control, namespace) = grafted_alone(&fixture, &target);
 
     let mut client = fixture.server.mount("solo", "/solo");
     let node = client.lookup(ROOT, "entry-0000").expect("resolves");
@@ -347,15 +486,45 @@ fn a_removed_rule_stales_the_evicted_nodes_beneath_it() {
     let mut churn = fixture.server.mount("plain", "/tree");
     evict_everything(&fixture, &mut churn, ROOT);
 
-    control.apply(&Request::RuleRemove {
-        namespace,
-        path: "/solo".to_owned(),
-        r#match: None,
-    });
+    remove_rule(&mut control, namespace);
 
     assert_eq!(
         client
             .getattr(node.node_id)
+            .expect_err("the graft it lived under is gone"),
+        status::STALE
+    );
+}
+
+/// A rule change applies to new lookups and opens, and an open handle has the
+/// access it was opened with. The FIFO has no page cache, so only its handle
+/// has a reference to the path descriptor of its node.
+#[test]
+fn a_removed_rule_stales_a_node_with_an_open_handle_only_after_its_release() {
+    let fixture = budgeted("rule-removed-open");
+    let target = fixture.tree("solo");
+    create_directory(&target);
+    let (mut control, namespace) = grafted_alone(&fixture, &target);
+
+    let mut client = fixture.server.mount("solo", "/solo");
+    let node = client
+        .mknod(ROOT, "pipe", 0o010_644)
+        .expect("creatable")
+        .node_id;
+    let handle = client.open(node, OFlags::RDWR).expect("opens");
+    let mut churn = fixture.server.mount("plain", "/tree");
+    evict_everything(&fixture, &mut churn, ROOT);
+    remove_rule(&mut control, namespace);
+
+    assert!(
+        client.getattr(node).is_ok(),
+        "the open handle has the access it was opened with"
+    );
+    client.release(handle).expect("releases");
+    evict_everything(&fixture, &mut churn, ROOT);
+    assert_eq!(
+        client
+            .getattr(node)
             .expect_err("the graft it lived under is gone"),
         status::STALE
     );

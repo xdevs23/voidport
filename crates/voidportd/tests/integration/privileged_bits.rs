@@ -568,17 +568,56 @@ fn deleting_a_namespace_deletes_its_records() {
     );
 }
 
-/// The node is made stale the way a host makes one stale. A small descriptor
-/// budget lets other lookups evict the descriptor of the node, and the host
-/// then puts another file under its name, so the clear cannot reach the node.
-/// The open handle still refers to the original file, which is where an
-/// unwanted write would have gone.
+/// The guest forgot the node that the marked write refers to, so the clear
+/// cannot apply to it. The open handle still refers to the file, which is where
+/// an unwanted write would have gone.
 #[test]
 fn a_marked_write_whose_clear_cannot_be_carried_out_writes_nothing() {
+    let fixture = Fixture::start("privbits-stale-clear");
+    let mut client = fixture.server.mount("plain", "/tree");
+    let entry = client.lookup(ROOT, "data.bin").expect("resolves");
+    client
+        .setattr(entry.node_id, chmod(0o4755))
+        .map(drop)
+        .expect("the chmod records setuid");
+    let handle = client
+        .open(entry.node_id, OFlags::RDWR)
+        .expect("the file opens");
+    client.forget(entry.node_id, 1);
+
+    assert_eq!(
+        client
+            .write_marked(
+                entry.node_id,
+                handle,
+                0,
+                b"WRITTEN",
+                write_flags::PRIVILEGED_STRIP
+            )
+            .expect_err("the clear cannot apply to a forgotten node"),
+        status::STALE
+    );
+    assert_eq!(
+        client.read(handle, 0, 64).expect("the handle still reads"),
+        b"0123456789",
+        "no byte was written to the file the handle refers to"
+    );
+    assert_eq!(
+        client.write_marked(entry.node_id, handle, 0, b"WRITTEN", 0),
+        Ok(7)
+    );
+}
+
+/// A small descriptor budget lets other lookups evict the descriptor of the
+/// node, and the host then puts another file under its name. The clear and the
+/// write apply to the file the open handle refers to, as they do on a local
+/// filesystem.
+#[test]
+fn a_marked_write_clears_the_file_of_its_handle_after_the_host_replaced_its_name() {
     const BUDGET: usize = 32;
 
     let fixture = Fixture::start_with(
-        "privbits-stale-clear",
+        "privbits-replaced-clear",
         &format!("node_descriptor_budget = {BUDGET}\n"),
     );
     for index in 0..BUDGET * 4 {
@@ -604,31 +643,28 @@ fn a_marked_write_whose_clear_cannot_be_carried_out_writes_nothing() {
     fs::rename(fixture.join("replacement"), fixture.tree("data.bin")).expect("same filesystem");
 
     assert_eq!(
-        client
-            .write_marked(
-                entry.node_id,
-                handle,
-                0,
-                b"WRITTEN",
-                write_flags::PRIVILEGED_STRIP
-            )
-            .expect_err("the clear cannot reach a stale node"),
-        status::STALE
+        client.write_marked(
+            entry.node_id,
+            handle,
+            0,
+            b"WRITTEN",
+            write_flags::PRIVILEGED_STRIP
+        ),
+        Ok(7)
     );
     assert_eq!(
-        client.read(handle, 0, 64).expect("the handle still reads"),
-        b"0123456789",
-        "no byte was written to the file of the handle"
+        client.getattr(entry.node_id).expect("stattable").mode.get() & PERMISSIONS,
+        0o0755,
+        "the setuid of the file the handle refers to was cleared"
+    );
+    assert_eq!(
+        client.read(handle, 0, 64).expect("the handle reads"),
+        b"WRITTEN789"
     );
     assert_eq!(
         fs::read(fixture.tree("data.bin")).expect("readable"),
         b"replacement",
-        "and neither did the file now under its name"
-    );
-
-    assert_eq!(
-        client.write_marked(entry.node_id, handle, 0, b"WRITTEN", 0),
-        Ok(7)
+        "the file now under its name is untouched"
     );
 }
 

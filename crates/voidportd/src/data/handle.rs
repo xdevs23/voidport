@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::fs::OFlags;
@@ -199,6 +200,14 @@ pub struct HandleTable {
 struct Entry {
     node_id: u64,
     handle: Handle,
+    /// The path descriptor of the node exists for as long as the handle is
+    /// open. A node evicted by the budget then returns it to the cache, and an
+    /// open file whose names are all gone still has its attributes. The page
+    /// cache of a regular file has a reference to the descriptor for its own
+    /// use, and a file of any other kind has no page cache, so every kind of
+    /// handle needs this reference. `None` for a directory whose listing came
+    /// from no descriptor of the node.
+    _node_descriptor: Option<Arc<OwnedFd>>,
 }
 
 impl HandleTable {
@@ -212,11 +221,20 @@ impl HandleTable {
 
     /// The table has no size limit: an open handle costs a descriptor, and the
     /// host limits how many the process may have.
-    pub fn insert(&mut self, node_id: u64, handle: Handle) -> u64 {
+    pub fn insert(
+        &mut self,
+        node_id: u64,
+        handle: Handle,
+        node_descriptor: Option<Arc<OwnedFd>>,
+    ) -> u64 {
         let id = self.ids.take();
         match self.handles.entry(id) {
             Slot::Vacant(vacant) => {
-                let _inserted = vacant.insert(Entry { node_id, handle });
+                let _inserted = vacant.insert(Entry {
+                    node_id,
+                    handle,
+                    _node_descriptor: node_descriptor,
+                });
             }
             Slot::Occupied(_) => tracing::error!(id, "a handle id was handed out twice"),
         }
@@ -281,7 +299,7 @@ impl HandleTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::{AsFd, OwnedFd};
+    use std::os::fd::AsFd;
 
     use crate::data::locks::LockSets;
     use crate::host::lock::LockKind;
@@ -405,8 +423,12 @@ mod tests {
         let mut table = HandleTable::new(crate::data::ids::Generations::seeded().space());
         assert!(table.is_empty());
 
-        let file = table.insert(1, Handle::File(Arc::new(handle(&scratch))));
-        let listing = table.insert(2, Handle::Directory(Arc::new(DirListing::new(Vec::new()))));
+        let file = table.insert(1, Handle::File(Arc::new(handle(&scratch))), None);
+        let listing = table.insert(
+            2,
+            Handle::Directory(Arc::new(DirListing::new(Vec::new()))),
+            None,
+        );
         assert_eq!(table.len(), 2);
         assert_eq!(table.node_of(file), Some(1));
         assert_eq!(table.node_of(listing), Some(2));
@@ -427,11 +449,11 @@ mod tests {
 
         assert!(table.remove(file));
         assert!(!table.remove(file));
-        let _id = table.insert(3, Handle::File(Arc::new(handle(&scratch))));
+        let _id = table.insert(3, Handle::File(Arc::new(handle(&scratch))), None);
 
         table.clear();
         assert!(table.is_empty());
-        let after = table.insert(4, Handle::File(Arc::new(handle(&scratch))));
+        let after = table.insert(4, Handle::File(Arc::new(handle(&scratch))), None);
         assert!(after > listing, "handle ids are not reused");
     }
 }

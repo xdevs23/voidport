@@ -1,5 +1,6 @@
 use std::cell::Cell;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
 
 use rustix::fs::{Dir, OFlags};
 use rustix::io::Errno;
@@ -26,14 +27,18 @@ impl Session {
     /// in `stat`. Host names are consumed one at a time and only admitted
     /// entries are retained, so the memory a listing costs is the size of the
     /// listing, not of the host directory.
-    pub fn materialize(&self, node: &Node) -> Result<DirListing, Errno> {
+    ///
+    /// The path descriptor of the node comes back with the listing where the
+    /// listing was read through it. A synthesized directory and a re-pointed
+    /// graft have none.
+    pub fn materialize(&self, node: &Node) -> Result<(DirListing, Option<Arc<OwnedFd>>), Errno> {
         let namespace = self.namespace();
         let parent = ParentDir::of(&namespace, node)?;
         let keep =
             |name: &Name, resolution: &Resolution| parent.listed(&namespace, name, resolution);
 
         let failure = Cell::new(None);
-        let pinned;
+        let mut pinned = None;
         let repinned;
         let entries = match parent.context.backing() {
             None => namespace
@@ -41,8 +46,8 @@ impl Session {
                 .enumerate(&parent.context, std::iter::empty(), keep),
             Some(backing) => {
                 let fd = if let Some((_, fd)) = parent.pinned_at(backing, &namespace)? {
-                    pinned = fd;
-                    pinned.as_fd()
+                    let fd: &Arc<OwnedFd> = pinned.insert(fd);
+                    fd.as_fd()
                 } else {
                     // The cached descriptor of the node no longer names this
                     // directory: the graft was re-pointed.
@@ -71,7 +76,7 @@ impl Session {
                 },
             })
             .collect();
-        Ok(DirListing::new(entries))
+        Ok((DirListing::new(entries), pinned))
     }
 
     /// A rename or a link through the mount moves a file the server may still

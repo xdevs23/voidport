@@ -79,10 +79,9 @@ pub fn open(context: &Context<'_>, request: Request<'_, OpenRequest>) -> Result<
         node.require_writable()?;
     }
     if node.is_directory() {
-        let listing = session.materialize(&node)?;
-        let handle = session
-            .handles()
-            .insert(node.id, Handle::Directory(Arc::new(listing)));
+        let (listing, pinned) = session.materialize(&node)?;
+        let directory = Handle::Directory(Arc::new(listing));
+        let handle = session.handles().insert(node.id, directory, pinned);
         return Ok(context.reply(&OpenResponse {
             handle: U64::new(handle),
             flags: U32::ZERO,
@@ -95,7 +94,7 @@ pub fn open(context: &Context<'_>, request: Request<'_, OpenRequest>) -> Result<
     let pages = reply_flags(file.grant());
     let handle = session
         .handles()
-        .insert(node.id, Handle::File(Arc::new(file)));
+        .insert(node.id, Handle::File(Arc::new(file)), Some(pinned));
     Ok(context.reply(&OpenResponse {
         handle: U64::new(handle),
         flags: U32::new(pages),
@@ -185,9 +184,11 @@ pub fn create(
     // for the whole reply expression, and holding the handle table across the
     // node table would give the request path a lock order against
     // `Session::summary`.
-    let handle = session
-        .handles()
-        .insert(resolved.node.id, Handle::File(Arc::new(file)));
+    let handle = session.handles().insert(
+        resolved.node.id,
+        Handle::File(Arc::new(file)),
+        Some(node_pin),
+    );
     Ok(context.reply(&CreateResponse {
         entry: entry_of(&resolved),
         handle: U64::new(handle),
