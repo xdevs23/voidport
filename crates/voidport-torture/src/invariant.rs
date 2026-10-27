@@ -70,8 +70,10 @@ pub enum Violation {
         observed: u64,
         ceiling: u64,
     },
-    UnfinishedWorkers {
-        count: usize,
+    WorkerPanicked {
+        class: Class,
+        detail: String,
+        elapsed_ms: u64,
     },
     WatcherPanicked {
         detail: String,
@@ -155,9 +157,15 @@ impl fmt::Display for Violation {
                     "{device} is still backed by {backing} after the teardown"
                 )
             }
-            Self::UnfinishedWorkers { count } => {
-                write!(f, "{count} workers never finished")
-            }
+            Self::WorkerPanicked {
+                class,
+                detail,
+                elapsed_ms,
+            } => write!(
+                f,
+                "a {} worker panicked {elapsed_ms} ms into the run: {detail}",
+                class.name()
+            ),
             Self::WatcherPanicked { detail, elapsed_ms } => write!(
                 f,
                 "the watcher panicked and checked nothing after {elapsed_ms} ms into the \
@@ -297,7 +305,14 @@ impl Ending {
     }
 
     pub(crate) fn stalled(self, reference: &Reference) -> bool {
-        reference.completed().saturating_sub(self.during_the_load) >= self.during_the_load.max(1)
+        reference.completed() >= self.stalled_at()
+    }
+
+    /// The count of reference operations at which the operations still in
+    /// flight are judged stalled.
+    pub(crate) fn stalled_at(self) -> u64 {
+        self.during_the_load
+            .saturating_add(self.during_the_load.max(1))
     }
 }
 
@@ -1109,15 +1124,12 @@ mod tests {
         let findings = Findings::default();
         assert!(findings.drain().is_empty());
 
-        findings.file(Violation::UnfinishedWorkers { count: 1 });
-        findings.file(Violation::UnfinishedWorkers { count: 2 });
-        assert_eq!(
-            findings.drain(),
-            [
-                Violation::UnfinishedWorkers { count: 1 },
-                Violation::UnfinishedWorkers { count: 2 }
-            ]
-        );
+        let leaked = |path: &str| Violation::LeakedMount {
+            path: path.to_owned(),
+        };
+        findings.file(leaked("/a"));
+        findings.file(leaked("/b"));
+        assert_eq!(findings.drain(), [leaked("/a"), leaked("/b")]);
         assert!(findings.drain().is_empty());
     }
 

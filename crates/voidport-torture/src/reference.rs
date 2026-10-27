@@ -1,7 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const FILE_SIZE: usize = 4096;
 
@@ -29,9 +29,11 @@ impl Reference {
     }
 
     /// A failed operation counts as one, as it does for the workers of the run.
-    pub(crate) fn work_until(&self, stop: &AtomicBool) {
+    /// `measured` is given the count after each operation, and the work goes on
+    /// while it returns `true`.
+    pub(crate) fn work_while(&self, mut measured: impl FnMut(u64) -> bool) {
         let mut failed = false;
-        while !stop.load(Ordering::Relaxed) {
+        loop {
             if let Err(error) = self.step()
                 && !failed
             {
@@ -42,6 +44,9 @@ impl Reference {
                 );
             }
             self.record();
+            if !measured(self.completed()) {
+                return;
+            }
         }
     }
 

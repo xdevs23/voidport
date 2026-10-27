@@ -2,8 +2,8 @@ use std::any::Any;
 use std::fmt;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::ScopedJoinHandle;
 use std::time::{Duration, Instant};
 
@@ -20,10 +20,6 @@ use crate::server::{Restarts, Supervisor};
 use crate::workload::{self, Seed, Site, State};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-
-const JOIN_PATIENCE: Duration = Duration::from_secs(60);
-
-const LOOK_AGAIN: Duration = Duration::from_millis(50);
 
 const SETTLE_PATIENCE: Duration = Duration::from_secs(20);
 
@@ -66,11 +62,15 @@ struct Worker {
     finished: AtomicU64,
 }
 
-struct Operation<'a>(&'a Worker);
+struct Operation<'a> {
+    worker: &'a Worker,
+    progress: &'a Progress,
+}
 
 impl Drop for Operation<'_> {
     fn drop(&mut self) {
-        let _previous = self.0.finished.fetch_add(1, Ordering::SeqCst);
+        let _previous = self.worker.finished.fetch_add(1, Ordering::SeqCst);
+        self.progress.ring();
     }
 }
 
@@ -84,9 +84,12 @@ impl Worker {
         }
     }
 
-    fn operation(&self) -> Operation<'_> {
+    fn operation<'a>(&'a self, progress: &'a Progress) -> Operation<'a> {
         let _previous = self.begun.fetch_add(1, Ordering::SeqCst);
-        Operation(self)
+        Operation {
+            worker: self,
+            progress,
+        }
     }
 
     fn in_flight(&self) -> Option<u64> {
@@ -96,6 +99,59 @@ impl Worker {
 
     fn has_finished(&self, operation: u64) -> bool {
         self.finished.load(Ordering::SeqCst) >= operation
+    }
+}
+
+/// Wakes the end of the load when an operation of a worker ends, and when the
+/// reference has done the work after which the operations still in flight are
+/// judged stalled.
+#[derive(Debug, Default)]
+struct Progress {
+    clock: Mutex<Clock>,
+    rung: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Clock {
+    stalled_at: Option<u64>,
+    /// Set once the end of the load has its verdict, which ends the reference
+    /// work.
+    judged: bool,
+}
+
+impl Progress {
+    /// Wakes nobody before the end of the load is judged. Taking the lock orders
+    /// the wake-up after a check that is under way.
+    fn ring(&self) {
+        let judging = self.lock().stalled_at.is_some();
+        if judging {
+            self.rung.notify_all();
+        }
+    }
+
+    /// Returns whether the reference works on.
+    fn measured(&self, completed: u64) -> bool {
+        let clock = self.lock();
+        if clock.stalled_at == Some(completed) {
+            self.rung.notify_all();
+        }
+        !clock.judged
+    }
+
+    /// `done` is checked again whenever an operation ends and once the reference
+    /// has completed `stalled_at` operations.
+    fn judge(&self, stalled_at: u64, done: impl Fn() -> bool) {
+        let mut clock = self.lock();
+        clock.stalled_at = Some(stalled_at);
+        let mut clock = self
+            .rung
+            .wait_while(clock, |_| !done())
+            .unwrap_or_else(PoisonError::into_inner);
+        clock.judged = true;
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Clock> {
+        self.clock.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -380,7 +436,7 @@ struct Running<'a> {
     restart_interval: Duration,
     metrics: Metrics,
     stop: AtomicBool,
-    finished: AtomicUsize,
+    progress: Progress,
     samples: Mutex<Vec<Sample>>,
     findings: Findings,
     outage: Outage,
@@ -449,7 +505,7 @@ impl<'a> Running<'a> {
             restart_interval: restart_interval(plan.intensity, plan.duration),
             metrics: Metrics::default(),
             stop: AtomicBool::new(false),
-            finished: AtomicUsize::new(0),
+            progress: Progress::default(),
             samples: Mutex::new(Vec::new()),
             findings: Findings::default(),
             outage: Outage::default(),
@@ -462,14 +518,19 @@ impl<'a> Running<'a> {
     /// thread of it has ended.
     fn load(&self) {
         std::thread::scope(|scope| {
-            for worker in &self.crew {
-                drop(scope.spawn(move || self.work(worker)));
-            }
-            drop(scope.spawn(|| self.reference.work_until(&self.stop)));
+            let workers = self
+                .crew
+                .iter()
+                .map(|worker| (worker.class, scope.spawn(move || self.work(worker))))
+                .collect();
+            drop(scope.spawn(|| {
+                self.reference
+                    .work_while(|completed| self.progress.measured(completed));
+            }));
             let watcher = scope.spawn(|| self.watch());
 
             std::thread::sleep(self.plan.duration);
-            self.end_load(watcher);
+            self.end_load(watcher, workers);
         });
     }
 
@@ -488,9 +549,15 @@ impl<'a> Running<'a> {
             restart_interval: self.restart_interval,
         };
         let mut state = State::for_class(worker.class);
-        while !self.stop.load(Ordering::Relaxed) {
+        loop {
             let outcome = {
-                let _operation = worker.operation();
+                // Begun before the stop is read, so that the end of the load,
+                // which reads the operations in flight after it sets the stop,
+                // sees every operation that runs.
+                let _operation = worker.operation(&self.progress);
+                if self.stop.load(Ordering::SeqCst) {
+                    return;
+                }
                 let operation = Instant::now();
                 let outcome = workload::step(worker.class, &site, &mut state);
                 let errno = outcome
@@ -508,7 +575,6 @@ impl<'a> Running<'a> {
                 std::thread::sleep(FAILURE_PAUSE);
             }
         }
-        let _previous = self.finished.fetch_add(1, Ordering::Relaxed);
     }
 
     fn watch(&self) {
@@ -536,13 +602,18 @@ impl<'a> Running<'a> {
         }
     }
 
-    fn end_load(&self, watcher: ScopedJoinHandle<'_, ()>) {
-        let stalled = wait_for_the_operations_in_flight(&self.crew, &self.reference);
-        self.stop.store(true, Ordering::Relaxed);
+    fn end_load(
+        &self,
+        watcher: ScopedJoinHandle<'_, ()>,
+        workers: Vec<(Class, ScopedJoinHandle<'_, ()>)>,
+    ) {
+        self.stop.store(true, Ordering::SeqCst);
+        let stalled =
+            wait_for_the_operations_in_flight(&self.crew, &self.reference, &self.progress);
         for class in &stalled {
             self.verdicts.report(Violation::Stalled {
                 class: *class,
-                elapsed_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                elapsed_ms: self.elapsed_ms(),
             });
         }
         if !stalled.is_empty() {
@@ -552,29 +623,25 @@ impl<'a> Running<'a> {
             self.connections.end_all();
         }
         self.sampler_connections.end_all();
-        if let Err(panic) = watcher.join() {
+        if let Some(detail) = panic_of(watcher) {
             self.verdicts.report(Violation::WatcherPanicked {
-                detail: panic_message(panic.as_ref()),
-                elapsed_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                detail,
+                elapsed_ms: self.elapsed_ms(),
             });
         }
+        for (class, worker) in workers {
+            if let Some(detail) = panic_of(worker) {
+                self.verdicts.report(Violation::WorkerPanicked {
+                    class,
+                    detail,
+                    elapsed_ms: self.elapsed_ms(),
+                });
+            }
+        }
+    }
 
-        let deadline = Instant::now() + JOIN_PATIENCE;
-        while self.finished.load(Ordering::Relaxed) < self.crew.len() && Instant::now() < deadline {
-            std::thread::sleep(LOOK_AGAIN);
-        }
-        let unfinished = self
-            .crew
-            .len()
-            .saturating_sub(self.finished.load(Ordering::Relaxed));
-        if unfinished > 0 {
-            self.verdicts
-                .report(Violation::UnfinishedWorkers { count: unfinished });
-            eprintln!(
-                "    (the teardown now waits for them; a worker stuck in a filesystem call \
-                 cannot be taken back)"
-            );
-        }
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn conclude(mut self) -> Report {
@@ -629,13 +696,26 @@ impl<'a> Running<'a> {
     }
 }
 
-fn wait_for_the_operations_in_flight(crew: &[Worker], reference: &Reference) -> Vec<Class> {
+/// Joins `thread`, and returns the message of its panic.
+fn panic_of(thread: ScopedJoinHandle<'_, ()>) -> Option<String> {
+    let panic = thread.join().err()?;
+    Some(panic_message(panic.as_ref()))
+}
+
+/// Returns the classes whose operations still run once the reference has done
+/// the work that judges them stalled, and nothing once every operation in
+/// flight has ended.
+fn wait_for_the_operations_in_flight(
+    crew: &[Worker],
+    reference: &Reference,
+    progress: &Progress,
+) -> Vec<Class> {
     let ending = Ending::now(reference);
     let in_flight: Vec<(&Worker, u64)> = crew
         .iter()
         .filter_map(|worker| Some((worker, worker.in_flight()?)))
         .collect();
-    loop {
+    let waiting = || {
         let mut waiting: Vec<Class> = in_flight
             .iter()
             .filter(|(worker, operation)| !worker.has_finished(*operation))
@@ -643,11 +723,12 @@ fn wait_for_the_operations_in_flight(crew: &[Worker], reference: &Reference) -> 
             .collect();
         waiting.sort_unstable();
         waiting.dedup();
-        if waiting.is_empty() || ending.stalled(reference) {
-            return waiting;
-        }
-        std::thread::sleep(LOOK_AGAIN);
-    }
+        waiting
+    };
+    progress.judge(ending.stalled_at(), || {
+        waiting().is_empty() || ending.stalled(reference)
+    });
+    waiting()
 }
 
 /// The last sample is taken after a short settle, because the unmount of the
@@ -740,6 +821,17 @@ mod tests {
     }
 
     #[test]
+    fn a_joined_thread_tells_the_message_of_its_panic() {
+        std::thread::scope(|scope| {
+            assert_eq!(panic_of(scope.spawn(|| {})), None);
+            assert_eq!(
+                panic_of(scope.spawn(|| panic!("a worker panicked"))),
+                Some("a worker panicked".to_owned())
+            );
+        });
+    }
+
+    #[test]
     fn the_restart_cadence_scales_and_stays_inside_its_bounds() {
         let hour = Duration::from_secs(3600);
         assert_eq!(restart_interval(1, hour), RESTART_CADENCE);
@@ -773,18 +865,21 @@ mod tests {
         reference
     }
 
-    fn judged_while_the_reference_works(crew: &[Worker], reference: &Reference) -> Vec<Class> {
-        let done = AtomicBool::new(false);
+    /// The helper measures each operation of the reference as the reference
+    /// thread of a run does, and ends with the verdict.
+    fn judged_while_the_reference_works(
+        crew: &[Worker],
+        reference: &Reference,
+        progress: &Progress,
+    ) -> Vec<Class> {
         std::thread::scope(|scope| {
             let _helper = scope.spawn(|| {
-                while !done.load(Ordering::SeqCst) {
+                while {
                     reference.record();
-                    std::thread::yield_now();
-                }
+                    progress.measured(reference.completed())
+                } {}
             });
-            let judged = wait_for_the_operations_in_flight(crew, reference);
-            done.store(true, Ordering::SeqCst);
-            judged
+            wait_for_the_operations_in_flight(crew, reference, progress)
         })
     }
 
@@ -792,17 +887,20 @@ mod tests {
     fn nothing_in_flight_is_judged_at_once() {
         let crew = [Worker::new(Class::Walk, 0), Worker::new(Class::Xattr, 0)];
         let reference = Reference::new(PathBuf::new());
-        assert!(wait_for_the_operations_in_flight(&crew, &reference).is_empty());
+        assert!(
+            wait_for_the_operations_in_flight(&crew, &reference, &Progress::default()).is_empty()
+        );
     }
 
     #[test]
     fn an_operation_that_finishes_is_not_stalled() {
         let crew = [Worker::new(Class::Walk, 0)];
         let reference = working_reference(5);
-        let operation = crew[0].operation();
+        let progress = Progress::default();
+        let operation = crew[0].operation(&progress);
         let judged = std::thread::scope(|scope| {
             let _finishing = scope.spawn(move || drop(operation));
-            wait_for_the_operations_in_flight(&crew, &reference)
+            wait_for_the_operations_in_flight(&crew, &reference, &progress)
         });
         assert!(judged.is_empty(), "{judged:?}");
     }
@@ -815,10 +913,11 @@ mod tests {
             Worker::new(Class::Walk, 0),
         ];
         let reference = working_reference(5);
-        let _first = crew[0].operation();
-        let _second = crew[1].operation();
+        let progress = Progress::default();
+        let _first = crew[0].operation(&progress);
+        let _second = crew[1].operation(&progress);
         assert_eq!(
-            judged_while_the_reference_works(&crew, &reference),
+            judged_while_the_reference_works(&crew, &reference, &progress),
             [Class::Xattr]
         );
         assert!(reference.completed() >= 10, "judged before the measure");
@@ -830,10 +929,11 @@ mod tests {
     fn every_class_waiting_is_still_judged() {
         let crew = [Worker::new(Class::Walk, 0), Worker::new(Class::Xattr, 0)];
         let reference = working_reference(0);
-        let _walk = crew[0].operation();
-        let _xattr = crew[1].operation();
+        let progress = Progress::default();
+        let _walk = crew[0].operation(&progress);
+        let _xattr = crew[1].operation(&progress);
         assert_eq!(
-            judged_while_the_reference_works(&crew, &reference),
+            judged_while_the_reference_works(&crew, &reference, &progress),
             [Class::Walk, Class::Xattr]
         );
     }
@@ -842,7 +942,8 @@ mod tests {
     fn an_operation_is_in_flight_until_it_is_dropped() {
         let worker = Worker::new(Class::Walk, 0);
         assert_eq!(worker.in_flight(), None);
-        let operation = worker.operation();
+        let progress = Progress::default();
+        let operation = worker.operation(&progress);
         assert_eq!(worker.in_flight(), Some(1));
         assert!(!worker.has_finished(1));
         drop(operation);
