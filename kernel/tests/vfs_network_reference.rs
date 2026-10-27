@@ -6,7 +6,7 @@ use super::server::{State, spawn_vfs_peer};
 use super::sockets::{
     in_new_network, mount_in_network, read_across_reconnect, require_mount_in_network,
 };
-use super::transitions::{Attempt, Reconnecting};
+use super::transitions::{Reconnecting, Unreachable};
 use crate::supervision::{Supervision, clear_socket_path, unix_listener};
 use crate::{Result, load_module, unload_module};
 use std::ffi::CString;
@@ -72,10 +72,11 @@ fn released_by_failed_connect(removals: &mut LinkRemovals) -> Result {
 
 fn released_by_expired_attempt(removals: &mut LinkRemovals) -> Result {
     let (network, link) = new_network("vp-expired")?;
-    let reconnecting =
-        Reconnecting::start(unix_listener(UNIX_SOCKET)?, Attempt::Silent, |options| {
-            require_mount_in_network(&network, &CString::new(options)?, &Supervision::new())
-        })?;
+    let reconnecting = Reconnecting::start(
+        unix_listener(UNIX_SOCKET)?,
+        Unreachable::Silent,
+        |options| require_mount_in_network(&network, &CString::new(options)?, &Supervision::new()),
+    )?;
     drop(network);
     reconnecting.wait_expired()?;
     require_namespace_exists(

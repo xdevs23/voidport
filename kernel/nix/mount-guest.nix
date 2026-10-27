@@ -835,8 +835,11 @@ let
     load
     verdict=ok
     if mount -t voidport share /mnt -o ro,"$endpoint"; then
+      before_loss="$(counter connections_lost)"
       guest-event kill-server || { no host-acknowledgement; done_now; }
       transport-test --interrupted-wait || verdict=FAILED
+      # The lookup waited for a session, so the module had lost the one it had.
+      [ "$(counter connections_lost)" -gt "$before_loss" ] || verdict=FAILED
     else
       verdict=FAILED
     fi

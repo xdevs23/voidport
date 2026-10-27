@@ -15,6 +15,7 @@ use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use voidport_proto::frame::Frame;
 use voidport_proto::opcode::Opcode;
 
 fn mount_once(options: &CStr) -> libc::c_int {
@@ -130,17 +131,33 @@ fn held_handshake(prefix: usize, finish: Hello) -> Result {
     Ok(())
 }
 
+/// How the peer answers the attempts of a mount that cannot reach a server.
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Attempt {
+pub(super) enum Unreachable {
+    Dropped,
+    Silent,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Attempt {
     Dropped,
     Silent,
     Refused,
-    /// Served as the second session of the mount.
+    /// Served as a session of the mount, after which the attempts are dropped.
     Served,
 }
 
+impl From<Unreachable> for Attempt {
+    fn from(unreachable: Unreachable) -> Self {
+        match unreachable {
+            Unreachable::Dropped => Self::Dropped,
+            Unreachable::Silent => Self::Silent,
+        }
+    }
+}
+
 struct Attempts {
-    record: Rendezvous<Record>,
+    record: Arc<Rendezvous<Record>>,
     state: Arc<State>,
 }
 
@@ -150,21 +167,52 @@ struct Record {
     unanswered: usize,
     closed: usize,
     refused: usize,
+    /// The sessions served after the first one.
+    served: u64,
+    /// Whether the next lookup to arrive ends its session unanswered.
+    cut_armed: bool,
+    /// The sessions that a lookup ended.
+    cut: usize,
     failed: Option<String>,
 }
 
+/// Ends the session that a lookup arrives in when the case armed the cut, and
+/// leaves the lookup to a later session.
+struct CutAtLookup(Arc<Rendezvous<Record>>);
+
+impl Behaviour for CutAtLookup {
+    fn arrived(&self, _state: &State, _serial: u64, frame: &Frame<'_>) -> Result<Flow> {
+        if frame.opcode()? != Opcode::Lookup {
+            return Ok(Flow::Next);
+        }
+        let mut flow = Flow::Next;
+        self.0.update(|record| {
+            if std::mem::take(&mut record.cut_armed) {
+                record.cut += 1;
+                flow = Flow::Close;
+            }
+        });
+        Ok(flow)
+    }
+}
+
 impl Attempts {
-    fn new(answer: Attempt, state: Arc<State>) -> Self {
+    fn new(answer: Attempt) -> Self {
+        let record = Arc::new(Rendezvous::new(Record {
+            answer,
+            dropped: 0,
+            unanswered: 0,
+            closed: 0,
+            refused: 0,
+            served: 0,
+            cut_armed: false,
+            cut: 0,
+            failed: None,
+        }));
+        let behaviour = Arc::new(CutAtLookup(record.clone()));
         Self {
-            record: Rendezvous::new(Record {
-                answer,
-                dropped: 0,
-                unanswered: 0,
-                closed: 0,
-                refused: 0,
-                failed: None,
-            }),
-            state,
+            record,
+            state: Arc::new(State::with(behaviour).refusing_subscription()),
         }
     }
 
@@ -196,7 +244,17 @@ impl Attempts {
                 None => Ok(()),
             }),
             Attempt::Refused => self.refuse(&mut stream),
-            Attempt::Served => serve(stream, 2, self.state.clone()),
+            Attempt::Served => {
+                let mut serial = 0;
+                self.record.update(|record| {
+                    record.served += 1;
+                    serial = record.served + 1;
+                });
+                let served = serve(stream, serial, self.state.clone());
+                self.record
+                    .update(|record| record.answer = Attempt::Dropped);
+                served
+            }
         };
         if let Err(error) = outcome {
             self.record
@@ -215,6 +273,26 @@ impl Attempts {
         self.record.update(|record| record.refused += 1);
         Ok(())
     }
+
+    /// Starts a lookup of `path` in a child, which arrives in a session that it
+    /// ends, and returns the child once the peer dropped an attempt after that
+    /// session: the module lost the session, so the lookup waits for another.
+    fn look_up_until_cut(&self, path: &str) -> Result<libc::pid_t> {
+        let task = CString::new(WAITING_TASK)?;
+        let path = CString::new(path)?;
+        let mut cut = 0;
+        self.record.update(|record| {
+            record.cut_armed = true;
+            record.answer = Attempt::Served;
+            cut = record.cut;
+        });
+        let child = fork_child(|| named_look_up(&task, &path));
+        self.wait(|record| record.cut > cut)?;
+        // An attempt is dropped only once the served session has ended.
+        let dropped = self.record.read(|record| record.dropped);
+        self.wait(|record| record.dropped > dropped)?;
+        Ok(child)
+    }
 }
 
 pub(super) struct Reconnecting<L> {
@@ -224,9 +302,9 @@ pub(super) struct Reconnecting<L> {
 }
 
 impl Reconnecting<TcpListener> {
-    fn on_loopback(attempt: Attempt) -> Result<Self> {
+    fn on_loopback(unreachable: Unreachable) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        Self::start(listener, attempt, |options| {
+        Self::start(listener, unreachable, |options| {
             require_mount(options);
             Ok(())
         })
@@ -239,12 +317,12 @@ impl<L: Listener + Endpoint> Reconnecting<L> {
     /// which ends the connection the mount waits on, so the mount fails.
     pub(super) fn start(
         listener: L,
-        attempt: Attempt,
+        unreachable: Unreachable,
         mount: impl FnOnce(&str) -> Result,
     ) -> Result<Self> {
         let options = listener.endpoint_options()?;
-        let state = Arc::new(State::default().refusing_subscription());
-        let attempts = Arc::new(Attempts::new(attempt, state.clone()));
+        let attempts = Arc::new(Attempts::new(unreachable.into()));
+        let state = attempts.state.clone();
         let (first, accepted) = std::sync::mpsc::channel();
         let peer = {
             let attempts = attempts.clone();
@@ -291,25 +369,22 @@ impl<L: Listener + Endpoint> Reconnecting<L> {
     }
 }
 
-fn unmount_while_reconnecting(attempt: Attempt) -> Result {
+fn unmount_while_reconnecting(unreachable: Unreachable) -> Result {
     load_module()?;
-    let reconnecting = Reconnecting::on_loopback(attempt)?;
+    let reconnecting = Reconnecting::on_loopback(unreachable)?;
     let attempts = &reconnecting.attempts;
-    match attempt {
-        Attempt::Dropped => attempts.wait(|record| record.dropped > 0)?,
-        Attempt::Silent => {
+    match unreachable {
+        Unreachable::Dropped => attempts.wait(|record| record.dropped > 0)?,
+        Unreachable::Silent => {
             reconnecting.wait_expired()?;
             require_zero(&["connections_live"])?;
             attempts.wait(|record| record.unanswered > record.closed)?;
-        }
-        Attempt::Refused | Attempt::Served => {
-            return Err(format!("an unmount at a reconnect with {attempt:?} attempts").into());
         }
     }
     reconnecting.unmount()?;
     unload_module()?;
     println!(
-        "vfs acceptance: an unmount at a reconnect with {attempt:?} attempts returned and freed the session"
+        "vfs acceptance: an unmount at a reconnect with {unreachable:?} attempts returned and freed the session"
     );
     Ok(())
 }
@@ -356,8 +431,7 @@ fn exit_status(child: libc::pid_t) -> Result<libc::c_int> {
     Ok(libc::WEXITSTATUS(status))
 }
 
-fn interrupt_waiting_look_up(path: &str) -> Result {
-    let interrupted = waiting_look_up(path)?;
+fn interrupt_look_up(interrupted: libc::pid_t) -> Result {
     assert_eq!(unsafe { libc::kill(interrupted, libc::SIGUSR1) }, 0);
     assert_eq!(
         exit_status(interrupted)?,
@@ -367,9 +441,10 @@ fn interrupt_waiting_look_up(path: &str) -> Result {
     Ok(())
 }
 
-/// The mount at `/mnt` has lost its server for good.
+/// The mount at `/mnt` has lost its server for good. No peer of the case sees
+/// the lookup, so a probe on the wait shows that the lookup waits.
 pub(crate) fn interrupted_wait() -> Result {
-    interrupt_waiting_look_up("/mnt/tree/note.txt")?;
+    interrupt_look_up(waiting_look_up("/mnt/tree/note.txt")?)?;
     println!("vfs acceptance: a signal ended a lookup that waited for a server that is gone");
     Ok(())
 }
@@ -380,7 +455,7 @@ pub(crate) fn interrupted_wait() -> Result {
 pub(crate) fn reconnect_wait() -> Result {
     fs::create_dir_all("/vfs-options")?;
     load_module()?;
-    let reconnecting = Reconnecting::on_loopback(Attempt::Dropped)?;
+    let reconnecting = Reconnecting::on_loopback(Unreachable::Dropped)?;
     let attempts = &reconnecting.attempts;
     // A request made before the module has read the end of the first
     // connection goes out on that connection, and the peer's reply to it
@@ -388,9 +463,9 @@ pub(crate) fn reconnect_wait() -> Result {
     // shows that the module has read that end.
     attempts.wait(|record| record.dropped > 0)?;
 
-    interrupt_waiting_look_up("/vfs-options/b")?;
+    interrupt_look_up(attempts.look_up_until_cut("/vfs-options/b")?)?;
 
-    let refused = waiting_look_up("/vfs-options/b")?;
+    let refused = attempts.look_up_until_cut("/vfs-options/b")?;
     attempts.answer(Attempt::Refused);
     assert_eq!(exit_status(refused)?, libc::EIO, "the refused lookup");
     assert!(attempts.record.read(|record| record.refused) > 0);
@@ -400,7 +475,7 @@ pub(crate) fn reconnect_wait() -> Result {
     // refusal is left to answer the lookup below.
     let dropped_before = attempts.record.read(|record| record.dropped);
     attempts.wait(|record| record.dropped > dropped_before)?;
-    let waiting = waiting_look_up("/vfs-options/b")?;
+    let waiting = attempts.look_up_until_cut("/vfs-options/b")?;
     let dropped = attempts.record.read(|record| record.dropped);
     attempts.wait(|record| record.dropped >= dropped + ATTEMPTS)?;
     attempts.answer(Attempt::Served);
@@ -423,8 +498,8 @@ pub(crate) fn run() -> Result {
         }
     }
     unload_module()?;
-    for attempt in [Attempt::Dropped, Attempt::Silent] {
-        unmount_while_reconnecting(attempt)?;
+    for unreachable in [Unreachable::Dropped, Unreachable::Silent] {
+        unmount_while_reconnecting(unreachable)?;
     }
     Ok(())
 }
