@@ -11,9 +11,10 @@ change while guests have the namespace mounted.
 | `voidport` | The guest client: `voidport mount`, `voidport umount`, `voidport subscribe`, and the `mount.voidport` helper of mount(8). |
 | `voidport-ctl` | Changes the configuration of a running server through its control socket. |
 | `voidport-keeper` | Connects the `vhost-user-fs-pci` device of a virtual machine to `voidportd`, and makes the device available while `voidportd` restarts. |
+| `voidport-mount-manager` | Mounts every share of a namespace under a directory and unmounts the shares that go away, following `voidport subscribe`. |
 
-Every program has a manual page (`man voidportd`, `man voidport`, and one per
-subcommand) and `--help`.
+Every program except `voidport-mount-manager` has a manual page (`man
+voidportd`, `man voidport`, and one per subcommand) and `--help`.
 
 ## Build
 
@@ -190,11 +191,11 @@ $ voidport subscribe voidport://10.0.2.2:9000/@project
 {"event":"removed","path":"/docs","v":1}
 ```
 
-`examples/mount-manager.sh` mounts every share under a directory and unmounts
+`voidport-mount-manager URL DIR` mounts every share under `DIR` and unmounts
 the shares that go away:
 
 ```console
-$ examples/mount-manager.sh voidport://10.0.2.2:9000/@project /mnt/project
+$ voidport-mount-manager voidport://10.0.2.2:9000/@project /mnt/project
 ```
 
 ## Security

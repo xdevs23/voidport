@@ -2,7 +2,7 @@
 # Mounts every share of a namespace under a directory and unmounts it when the
 # namespace stops sharing it, following the events of `voidport subscribe`.
 #
-# Usage: mount-manager.sh <voidport-url> <mount-root>
+# Usage: voidport-mount-manager <voidport-url> <mount-root>
 # Needs voidport and jq on PATH.
 #
 # The subscription uses a connection separate from the mounts, so a manager
@@ -10,8 +10,8 @@
 
 set -uo pipefail
 
-url=${1:?usage: mount-manager.sh <voidport-url> <mount-root>}
-root=${2:?usage: mount-manager.sh <voidport-url> <mount-root>}
+url=${1:?usage: voidport-mount-manager <voidport-url> <mount-root>}
+root=${2:?usage: voidport-mount-manager <voidport-url> <mount-root>}
 
 mkdir -p "$root"
 
@@ -42,7 +42,7 @@ mount_share() {
     mkdir -p "$point"
     local options=()
     [ "$mode" = "ro" ] && options+=(--read-only)
-    echo "mount-manager: mounting $share at $point ($mode)" >&2
+    echo "voidport-mount-manager: mounting $share at $point ($mode)" >&2
     # A mount over FUSE runs in the foreground until it is unmounted. A share
     # of kind "unknown" may not be a directory, so a failed mount is only logged.
     voidport mount "$(url_for "$share")" "$point" "${options[@]}" &
@@ -53,7 +53,7 @@ unmount_share() {
     local point
     point=$(mountpoint_for "$share")
     mountpoint -q "$point" || return 0
-    echo "mount-manager: unmounting $share from $point" >&2
+    echo "voidport-mount-manager: unmounting $share from $point" >&2
     voidport umount "$point" >/dev/null 2>&1 || true
 }
 
@@ -73,13 +73,13 @@ reconcile() {
         [ -z "$name" ] && continue
         point="$root/$name"
         if ! grep -qxF "$name" <<<"$wanted"; then
-            echo "mount-manager: unmounting stale $point" >&2
+            echo "voidport-mount-manager: unmounting stale $point" >&2
             voidport umount "$point" >/dev/null 2>&1 || true
         fi
     done < <(mounted_shares)
 }
 
-echo "mount-manager: subscribing to $url" >&2
+echo "voidport-mount-manager: subscribing to $url" >&2
 
 voidport subscribe "$url" | while IFS= read -r line; do
     event=$(jq -r '.event' <<<"$line")
@@ -110,16 +110,16 @@ voidport subscribe "$url" | while IFS= read -r line; do
             unmount_share "$(jq -r '.path' <<<"$line")"
             ;;
         lapsed)
-            echo "mount-manager: the server forced a resync; a snapshot follows" >&2
+            echo "voidport-mount-manager: the server forced a resync; a snapshot follows" >&2
             ;;
         disconnected)
-            echo "mount-manager: the server broke away; mounts stay up" >&2
+            echo "voidport-mount-manager: the server broke away; mounts stay up" >&2
             ;;
         resumed)
-            echo "mount-manager: the server is back; a snapshot follows" >&2
+            echo "voidport-mount-manager: the server is back; a snapshot follows" >&2
             ;;
         ended)
-            echo "mount-manager: the stream ended ($(jq -r '.reason' <<<"$line"))" >&2
+            echo "voidport-mount-manager: the stream ended ($(jq -r '.reason' <<<"$line"))" >&2
             reconcile ""
             exit 0
             ;;

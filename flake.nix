@@ -93,6 +93,9 @@
           postInstall = ''
             # Called by this name, the binary runs as the mount helper.
             ln -s voidport "$out/bin/mount.voidport"
+            install -Dm755 examples/voidport-mount-manager "$out/bin/voidport-mount-manager"
+            wrapProgram "$out/bin/voidport-mount-manager" \
+              --prefix PATH : "$out/bin:${pkgs.lib.makeBinPath [ pkgs.jq ]}"
             wrapProgram "$out/bin/voidport-lkml" \
               --set VOIDPORT_LKML_LEI "${pkgs.public-inbox}/bin/lei" \
               --set VOIDPORT_LKML_LEI_VERSION "${pkgs.public-inbox.version}"

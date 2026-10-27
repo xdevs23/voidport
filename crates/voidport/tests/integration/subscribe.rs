@@ -664,9 +664,9 @@ fn replaying_server() -> (SocketAddr, mpsc::Receiver<usize>, JoinHandle<()>) {
 /// The example mount manager makes and removes real mounts from the stream, end
 /// to end.
 ///
-/// It is the documented consumer, run as documented: `examples/
-/// mount-manager.sh`, against a real server, with real FUSE mounts appearing
-/// and disappearing under a mount root. A mode change and an `ended` teardown
+/// It is the documented consumer, run as documented: `voidport-mount-manager`,
+/// against a real server, with real FUSE mounts appearing and disappearing
+/// under a mount root. A mode change and an `ended` teardown
 /// are both in the sequence, because both are places a consumer that merely
 /// replayed deltas would get the mount set wrong.
 #[test]
@@ -693,7 +693,7 @@ fn the_example_mount_manager_drives_real_mounts() {
         std::env::var("PATH").unwrap_or_default()
     );
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/mount-manager.sh")
+        .join("../../examples/voidport-mount-manager")
         .canonicalize()
         .expect("the documented example exists");
 
