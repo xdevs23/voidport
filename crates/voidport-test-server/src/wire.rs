@@ -6,7 +6,7 @@ use std::path::Path;
 
 use rustix::fs::OFlags;
 use voidport_proto::PROTOCOL_VERSION;
-use voidport_proto::attr::{Attr, EntryOut};
+use voidport_proto::attr::{Attr, EntryOut, Timespec};
 use voidport_proto::frame::{
     FLAG_RESPONSE, FRAME_HEADER_LEN, Frame, FrameKind, FrameWriter, Parsed,
 };
@@ -35,6 +35,7 @@ use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
 use voidport_proto::ops::node::{
     ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
+    getattr_flags,
 };
 use voidport_proto::ops::recall::{
     Grants, Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
@@ -526,12 +527,18 @@ impl WireClient {
     ///
     /// Returns the negated errno of an error reply.
     pub fn getattr(&mut self, node: u64) -> Result<Attr, i32> {
-        let body = GetattrRequest {
-            handle: U64::ZERO,
-            flags: U32::ZERO,
-            reserved: U32::ZERO,
-        };
-        self.call::<_, GetattrResponse, _>(node, &body, &[], |body, _| body.attr)
+        self.call::<_, GetattrResponse, _>(node, &getattr_request(None), &[], |body, _| body.attr)
+    }
+
+    /// The getattr of an `fstat`, flagged with the handle it is made through.
+    ///
+    /// # Errors
+    ///
+    /// Returns the negated errno of an error reply.
+    pub fn getattr_through(&mut self, node: u64, handle: u64) -> Result<Attr, i32> {
+        self.call::<_, GetattrResponse, _>(node, &getattr_request(Some(handle)), &[], |body, _| {
+            body.attr
+        })
     }
 
     /// # Errors
@@ -1090,13 +1097,8 @@ impl WireClient {
     /// Panics where the server does not answer, or the reply that follows the
     /// notifications is not a getattr reply.
     pub fn getattr_draining(&mut self, node: u64) -> usize {
-        let body = GetattrRequest {
-            handle: U64::ZERO,
-            flags: U32::ZERO,
-            reserved: U32::ZERO,
-        };
         let request_id = self.take_request_id();
-        let frame = self.encode(request_id, node, &body, &[]);
+        let frame = self.encode(request_id, node, &getattr_request(None), &[]);
         self.send_bytes(&frame);
         let mut drained = 0;
         loop {
@@ -1548,9 +1550,37 @@ pub fn open_request(flags: OFlags) -> OpenRequest {
     }
 }
 
+/// Every field outside `valid` is zero, for the caller to set the ones `valid`
+/// names.
+#[must_use]
+pub fn setattr_request(valid: u32) -> SetattrRequest {
+    SetattrRequest {
+        valid: U32::new(valid),
+        reserved: U32::ZERO,
+        handle: U64::ZERO,
+        size: U64::ZERO,
+        mode: U32::ZERO,
+        uid: U32::ZERO,
+        gid: U32::ZERO,
+        reserved2: U32::ZERO,
+        atime: Timespec::new(0, 0),
+        mtime: Timespec::new(0, 0),
+        ctime: Timespec::new(0, 0),
+    }
+}
+
 #[must_use]
 pub fn response_len<M: ResponseBody>() -> usize {
     FRAME_HEADER_LEN + RESPONSE_HEAD_LEN + size_of::<M>()
+}
+
+fn getattr_request(handle: Option<u64>) -> GetattrRequest {
+    let (handle, flags) = handle.map_or((0, 0), |handle| (handle, getattr_flags::HANDLE));
+    GetattrRequest {
+        handle: U64::new(handle),
+        flags: U32::new(flags),
+        reserved: U32::ZERO,
+    }
 }
 
 fn read_request(handle: u64, offset: u64, size: u32, flags: u32) -> ReadRequest {

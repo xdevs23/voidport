@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, symlink};
 
 use rustix::fs::OFlags;
 use support::fixture::{Fixture, supports_user_xattrs};
-use support::wire::{ROOT, status};
+use support::wire::{ROOT, setattr_request, status};
 use support::{Dial as _, host_permissions, open_descriptors};
 use voidport_control::{NamespaceName, OwnershipSpec, Request, Rule, ShareMode, UnmappedPolicy};
 use voidport_proto::PROTOCOL_VERSION;
@@ -16,24 +16,8 @@ use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::RequestHead;
 use voidport_proto::ops::file::{FileLock, lock_type};
-use voidport_proto::ops::node::{GetattrRequest, GetattrResponse, SetattrRequest, setattr_valid};
+use voidport_proto::ops::node::{GetattrRequest, GetattrResponse, setattr_valid};
 use zerocopy::byteorder::little_endian::{U32, U64};
-
-fn setattr(valid: u32) -> SetattrRequest {
-    SetattrRequest {
-        valid: U32::new(valid),
-        reserved: U32::ZERO,
-        handle: U64::ZERO,
-        size: U64::ZERO,
-        mode: U32::ZERO,
-        uid: U32::ZERO,
-        gid: U32::ZERO,
-        reserved2: U32::ZERO,
-        atime: voidport_proto::attr::Timespec::new(0, 0),
-        mtime: voidport_proto::attr::Timespec::new(0, 0),
-        ctime: voidport_proto::attr::Timespec::new(0, 0),
-    }
-}
 
 fn lock(owner: u64, kind: u32, start: u64, end: u64) -> FileLock {
     FileLock {
@@ -342,7 +326,8 @@ fn an_offset_past_the_last_file_offset_is_refused_and_leaves_the_file_alone() {
         assert_eq!(client.write(appending, offset, b"XY"), Err(status::INVAL));
         assert_eq!(client.read(handle, offset, 4), Err(status::INVAL));
         assert_eq!(client.read(handle, offset, 0), Err(status::INVAL));
-        let mut request = setattr(setattr_valid::SIZE | setattr_valid::MODE | setattr_valid::MTIME);
+        let mut request =
+            setattr_request(setattr_valid::SIZE | setattr_valid::MODE | setattr_valid::MTIME);
         request.size = U64::new(offset);
         request.mode = U32::new(0o600);
         request.mtime = voidport_proto::attr::Timespec::new(7, 0);
@@ -422,7 +407,7 @@ fn every_write_class_operation_through_a_read_only_node_is_refused() {
     );
     assert_eq!(
         client
-            .setattr(file.node_id, setattr(setattr_valid::MODE))
+            .setattr(file.node_id, setattr_request(setattr_valid::MODE))
             .expect_err("setattr"),
         status::ROFS
     );
@@ -1101,7 +1086,7 @@ fn a_request_naming_a_node_and_a_handle_must_name_one_file() {
 
     let file = client.lookup(ROOT, "data.bin").expect("resolves");
     let handle = client.open(file.node_id, OFlags::RDWR).expect("opens");
-    let mut request = setattr(setattr_valid::SIZE | setattr_valid::HANDLE);
+    let mut request = setattr_request(setattr_valid::SIZE | setattr_valid::HANDLE);
     request.handle = U64::new(handle);
     assert_eq!(
         client
@@ -2131,7 +2116,7 @@ fn setattr_truncates_chmods_and_refuses_an_unexpressible_chown() {
     let mut client = fixture.server.mount("plain", "/tree");
     let file = client.lookup(ROOT, "data.bin").expect("resolves");
 
-    let mut request = setattr(setattr_valid::SIZE);
+    let mut request = setattr_request(setattr_valid::SIZE);
     request.size = U64::new(4);
     let attr = client.setattr(file.node_id, request).expect("truncates");
     assert_eq!(attr.size.get(), 4);
@@ -2140,12 +2125,12 @@ fn setattr_truncates_chmods_and_refuses_an_unexpressible_chown() {
         b"0123"
     );
 
-    let mut request = setattr(setattr_valid::MODE);
+    let mut request = setattr_request(setattr_valid::MODE);
     request.mode = U32::new(0o640);
     let attr = client.setattr(file.node_id, request).expect("chmods");
     assert_eq!(attr.mode.get() & 0o7777, 0o640);
 
-    let mut request = setattr(setattr_valid::UID);
+    let mut request = setattr_request(setattr_valid::UID);
     request.uid = U32::new(0);
     let result = client.setattr(file.node_id, request);
     if rustix::process::getuid().is_root() {
@@ -2164,7 +2149,7 @@ fn a_setattr_truncates_before_it_sets_the_other_fields() {
     let mut client = fixture.server.mount("plain", "/tree");
     let file = client.lookup(ROOT, "data.bin").expect("resolves");
 
-    let mut request = setattr(setattr_valid::SIZE | setattr_valid::MTIME);
+    let mut request = setattr_request(setattr_valid::SIZE | setattr_valid::MTIME);
     request.size = U64::new(4);
     request.mtime = voidport_proto::attr::Timespec::new(7, 0);
     let attr = client.setattr(file.node_id, request).expect("truncates");

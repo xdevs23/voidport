@@ -8,29 +8,20 @@ use std::os::unix::fs::MetadataExt as _;
 use rustix::fs::OFlags;
 use support::Dial as _;
 use support::fixture::Fixture;
-use support::wire::{ROOT, WireClient, status};
+use support::wire::{ROOT, WireClient, setattr_request, status};
 use voidport_control::{NamespaceName, Request};
 use voidport_proto::ops::dir::rename_flags::EXCHANGE as RENAME_EXCHANGE;
 use voidport_proto::ops::file::write_flags;
 use voidport_proto::ops::node::{SetattrRequest, setattr_valid};
 use voidport_test_support::{DirectoryEvent, DirectoryWatch, RunningServer, daemon_config};
-use zerocopy::byteorder::little_endian::{U32, U64};
+use zerocopy::byteorder::little_endian::U32;
 
 const PERMISSIONS: u32 = 0o7777;
 
 fn chmod(mode: u32) -> SetattrRequest {
     SetattrRequest {
-        valid: U32::new(setattr_valid::MODE),
-        reserved: U32::ZERO,
-        handle: U64::ZERO,
-        size: U64::ZERO,
         mode: U32::new(mode),
-        uid: U32::ZERO,
-        gid: U32::ZERO,
-        reserved2: U32::ZERO,
-        atime: voidport_proto::attr::Timespec::new(0, 0),
-        mtime: voidport_proto::attr::Timespec::new(0, 0),
-        ctime: voidport_proto::attr::Timespec::new(0, 0),
+        ..setattr_request(setattr_valid::MODE)
     }
 }
 

@@ -10,7 +10,7 @@ use crate::frontend::{
     Device, EVENT_INDEX, FEATURES, INDIRECT, QUEUE_SIZE, REPLY_LEN, Wait, body, frame, frame_chain,
     guest_memory, hello, lock, open, state_with_vhost_user,
 };
-use support::wire::{ROOT, status};
+use support::wire::{ROOT, setattr_request, status};
 use support::{RunningServer, TempDir, daemon_config};
 use vm_memory::GuestMemoryMmap;
 use voidport_control::SessionSummary;
@@ -368,17 +368,8 @@ fn a_channel_refuses_an_offset_past_the_last_file_offset_and_clears_nothing() {
     let mut device = server.device(&memory, &file, 1, FEATURES);
     let (handle, node) = open(&mut device, &server, 1, "data.bin");
     let chmod = SetattrRequest {
-        valid: U32::new(setattr_valid::MODE),
-        reserved: U32::ZERO,
-        handle: U64::ZERO,
-        size: U64::ZERO,
         mode: U32::new(0o4755),
-        uid: U32::ZERO,
-        gid: U32::ZERO,
-        reserved2: U32::ZERO,
-        atime: voidport_proto::attr::Timespec::new(0, 0),
-        mtime: voidport_proto::attr::Timespec::new(0, 0),
-        ctime: voidport_proto::attr::Timespec::new(0, 0),
+        ..setattr_request(setattr_valid::MODE)
     };
     let reply = device.exchange(
         &server,
