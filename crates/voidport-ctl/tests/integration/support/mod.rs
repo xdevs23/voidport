@@ -18,7 +18,7 @@ pub fn server(directory: &TempDir, state: &str) -> RunningServer {
     // A fixed identity, so what the CLI shows does not depend on who runs the
     // suite.
     let config = daemon_config(&state_file);
-    RunningServer::start(&config).expect("the server starts")
+    RunningServer::start(&config, directory).expect("the server starts")
 }
 
 /// Running the real operator CLI against a running server.

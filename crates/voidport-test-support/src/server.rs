@@ -9,7 +9,7 @@ use voidportd::daemon::{Daemon, DaemonConfig, StartupError};
 use voidportd::data::Transport;
 use voidportd::state::Environment;
 
-use crate::{ControlClient, until};
+use crate::{ControlClient, TempDir, until};
 
 /// The server runs in the test process, so a test can read its descriptor table
 /// through `/proc/self/fd`.
@@ -21,19 +21,29 @@ pub struct RunningServer {
     service: Arc<Service>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
+    _directory: TempDir,
 }
 
 impl RunningServer {
+    /// The server shares `directory`, the directory its state file lies in.
+    /// The directory is therefore removed only once the server is dropped.
+    ///
     /// # Errors
     ///
     /// Returns why the daemon does not start.
     ///
     /// # Panics
     ///
-    /// Panics where a listener reports an endpoint that does not parse, the
-    /// runtime cannot be built or the control plane stops serving with an
-    /// error.
-    pub fn start(config: &DaemonConfig) -> Result<Self, StartupError> {
+    /// Panics where the state file does not lie in `directory`, a listener
+    /// reports an endpoint that does not parse, the runtime cannot be built or
+    /// the control plane stops serving with an error.
+    pub fn start(config: &DaemonConfig, directory: &TempDir) -> Result<Self, StartupError> {
+        assert!(
+            config.state_file.starts_with(directory.path()),
+            "the state file {} lies in {}",
+            config.state_file.display(),
+            directory.path().display()
+        );
         let daemon = Daemon::start(config)?;
         let socket = daemon.control_socket().to_path_buf();
         let service = daemon.service();
@@ -74,6 +84,7 @@ impl RunningServer {
             service,
             shutdown: Some(shutdown),
             thread: Some(thread),
+            _directory: directory.clone(),
         })
     }
 
@@ -83,7 +94,7 @@ impl RunningServer {
     }
 
     #[must_use]
-    pub fn service(&self) -> &Arc<Service> {
+    pub fn service(&self) -> &Service {
         &self.service
     }
 
@@ -132,6 +143,9 @@ impl RunningServer {
     }
 }
 
+/// Once `stop` returns, both planes have ended and the server has flushed
+/// every record store. Nothing writes into the directory any more when the
+/// fields are dropped.
 impl Drop for RunningServer {
     fn drop(&mut self) {
         self.stop();
@@ -185,4 +199,34 @@ pub fn descriptor_flags(path: &Path) -> Vec<u32> {
             u32::from_str_radix(flags.trim(), 8).ok()
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_directory_is_removed_only_once_the_server_is_dropped() {
+        let directory = TempDir::new("server-directory");
+        let state_file = directory.write("state.toml", "[server]\n");
+        let server = RunningServer::start(&daemon_config(&state_file), &directory)
+            .expect("the server starts");
+        let path = directory.path().to_path_buf();
+        drop(directory);
+        assert!(path.exists(), "the server shares the directory");
+        drop(server);
+        assert!(!path.exists(), "the dropped server released the directory");
+    }
+
+    #[test]
+    #[should_panic(expected = "lies in")]
+    fn a_state_file_outside_the_directory_is_refused() {
+        let directory = TempDir::new("server-directory");
+        let elsewhere = TempDir::new("server-elsewhere");
+        let state_file = elsewhere.write("state.toml", "[server]\n");
+        drop(RunningServer::start(
+            &daemon_config(&state_file),
+            &directory,
+        ));
+    }
 }

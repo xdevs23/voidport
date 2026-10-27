@@ -54,7 +54,7 @@ fn a_cleanly_missing_state_file_is_created_and_served() {
     let state_file = directory.join("state.toml");
     assert!(!state_file.exists());
 
-    let server = RunningServer::start(&config(&state_file)).expect("the server starts");
+    let server = RunningServer::start(&config(&state_file), &directory).expect("the server starts");
     assert_eq!(
         load_document(&state_file).expect("the created file loads"),
         StateDocument::default(),
@@ -75,8 +75,8 @@ fn a_cleanly_missing_state_file_is_created_and_served() {
 fn a_state_file_that_exists_and_does_not_parse_still_refuses_startup() {
     let directory = TempDir::new("startup-malformed");
     let state_file = directory.write("state.toml", "this is not toml");
-    let error =
-        RunningServer::start(&config(&state_file)).expect_err("a malformed file is not replaced");
+    let error = RunningServer::start(&config(&state_file), &directory)
+        .expect_err("a malformed file is not replaced");
     assert!(matches!(error, StartupError::Load(_)), "{error}");
     assert_eq!(
         fs::read_to_string(&state_file).expect("readable"),
@@ -89,7 +89,7 @@ fn a_state_file_that_exists_and_does_not_parse_still_refuses_startup() {
 fn a_server_with_no_listeners_serves_its_control_socket() {
     let directory = TempDir::new("startup-no-listeners");
     let state_file = directory.write("state.toml", "");
-    let server = RunningServer::start(&config(&state_file)).expect("the server starts");
+    let server = RunningServer::start(&config(&state_file), &directory).expect("the server starts");
     drop(server.connect().expect_ok(&Request::NamespaceList {}));
 }
 

@@ -731,7 +731,7 @@ mode = "hidden"
     );
     let state_file = directory.write("state.toml", &state);
     let config = voidport_test_support::daemon_config(&state_file);
-    let error = support::RunningServer::start(&config)
+    let error = support::RunningServer::start(&config, &directory)
         .expect_err("a state file with an oversized rule path refuses startup");
     let rendered = voidportd::error::render(&error);
     assert!(

@@ -3,6 +3,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -80,9 +81,15 @@ pub fn is_in_temp_dir(path: &Path) -> bool {
         })
 }
 
+/// Clones share the directory, which is removed once the last of them is
+/// dropped.
+#[derive(Clone, Debug)]
+pub struct TempDir(Arc<Directory>);
+
 #[derive(Debug)]
-pub struct TempDir {
+struct Directory {
     path: PathBuf,
+    removed_on_drop: bool,
 }
 
 impl TempDir {
@@ -103,22 +110,35 @@ impl TempDir {
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
         create_directory(&path);
-        Self { path }
+        Self(Arc::new(Directory {
+            path,
+            removed_on_drop: true,
+        }))
+    }
+
+    /// A handle to a directory that something else created and removes, so
+    /// dropping it removes nothing.
+    #[must_use]
+    pub fn owned_elsewhere(path: &Path) -> Self {
+        Self(Arc::new(Directory {
+            path: path.to_path_buf(),
+            removed_on_drop: false,
+        }))
     }
 
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.0.path
     }
 
     #[must_use]
     pub fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
+        self.path().join(name)
     }
 
     #[must_use]
     pub fn as_target(&self) -> String {
-        self.path.display().to_string()
+        self.path().display().to_string()
     }
 
     /// # Panics
@@ -155,9 +175,11 @@ impl TempDir {
     }
 }
 
-impl Drop for TempDir {
+impl Drop for Directory {
     fn drop(&mut self) {
-        remove_directory(&self.path);
+        if self.removed_on_drop {
+            remove_directory(&self.path);
+        }
     }
 }
 
@@ -207,5 +229,26 @@ mod tests {
         }
         fs::write(scratch.join("tree").join("sub").join("file"), b"reachable")
             .expect("a subdirectory of a scratch directory is usable");
+    }
+
+    #[test]
+    fn a_directory_is_removed_with_its_last_handle() {
+        let first = TempDir::new("handles");
+        let second = first.clone();
+        let path = first.path().to_path_buf();
+        drop(first);
+        assert!(
+            path.exists(),
+            "the second handle still shares the directory"
+        );
+        drop(second);
+        assert!(!path.exists(), "the last handle removed the directory");
+    }
+
+    #[test]
+    fn a_directory_owned_elsewhere_is_left_in_place() {
+        let owner = TempDir::new("owner");
+        drop(TempDir::owned_elsewhere(owner.path()));
+        assert!(owner.path().exists());
     }
 }

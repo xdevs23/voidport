@@ -36,8 +36,6 @@ target = "{target}"
     )
 }
 
-/// The server is declared first so that it is dropped first: it stops while the
-/// directory with its sockets and its state file is still there.
 struct Case {
     server: RunningServer,
     state_file: PathBuf,
@@ -51,7 +49,8 @@ impl Case {
         std::fs::write(target.join("data.bin"), b"0123456789").expect("writable");
         let state_file =
             directory.write("state.toml", &state(&listeners(directory.path()), &target));
-        let server = RunningServer::start(&daemon_config(&state_file)).expect("the server starts");
+        let server = RunningServer::start(&daemon_config(&state_file), &directory)
+            .expect("the server starts");
         Self {
             server,
             state_file,
@@ -73,7 +72,7 @@ impl Case {
 
     fn restart(&mut self) {
         self.server.stop();
-        self.server = RunningServer::start(&daemon_config(&self.state_file))
+        self.server = RunningServer::start(&daemon_config(&self.state_file), &self.directory)
             .expect("the server restarts from its own state file");
     }
 

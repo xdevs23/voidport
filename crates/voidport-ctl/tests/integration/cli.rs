@@ -457,7 +457,7 @@ fn per_user_server(directory: &TempDir) -> RunningServer {
     let state_file = state_directory.join("state.toml");
     std::fs::write(&state_file, STATE).expect("a writable state file");
     let config = daemon_config(&state_file);
-    RunningServer::start(&config).expect("the server starts")
+    RunningServer::start(&config, directory).expect("the server starts")
 }
 
 #[test]

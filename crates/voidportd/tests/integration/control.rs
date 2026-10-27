@@ -56,7 +56,7 @@ fn state_with_many_rules(count: usize) -> String {
 fn server(directory: &TempDir, state: &str) -> RunningServer {
     let state_file = directory.write("state.toml", state);
     let config = daemon_config(&state_file);
-    RunningServer::start(&config).expect("the server starts")
+    RunningServer::start(&config, directory).expect("the server starts")
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn a_server_reports_the_log_file_it_was_launched_with() {
     let state_file = directory.write("state.toml", STATE);
     let log = directory.join("voidportd.log");
     let config = daemon_config(&state_file).with_log_file(&log);
-    let server = RunningServer::start(&config).expect("the server starts");
+    let server = RunningServer::start(&config, &directory).expect("the server starts");
 
     let Reply::ServerInfo { log_file, .. } = server.connect().expect_ok(&Request::ServerInfo {})
     else {
@@ -721,7 +721,7 @@ fn a_persist_failure_publishes_nothing() {
     // Not the shared assembly: that one puts the socket beside the state file,
     // and this test takes the directory of the state file away.
     let config = DaemonConfig::new(&state_file).with_control_socket(directory.join("control.sock"));
-    let server = RunningServer::start(&config).expect("the server starts");
+    let server = RunningServer::start(&config, &directory).expect("the server starts");
     let mut client = server.connect();
 
     fs::remove_file(&state_file).expect("removable");
@@ -914,7 +914,7 @@ fn a_second_daemon_on_the_same_state_file_is_refused() {
 
     let config = DaemonConfig::new(directory.join("state.toml"))
         .with_control_socket(directory.join("second.sock"));
-    let error = RunningServer::start(&config).expect_err("the state file is taken");
+    let error = RunningServer::start(&config, &directory).expect_err("the state file is taken");
     assert!(matches!(error, StartupError::Lock(_)), "{error}");
     assert!(
         !directory.join("second.sock").exists(),
@@ -934,7 +934,7 @@ fn the_command_lines_control_socket_wins_over_the_state_file() {
     let flag = directory.join("flag.sock");
     let config = DaemonConfig::new(state_file).with_control_socket(&flag);
 
-    let server = RunningServer::start(&config).expect("the server starts");
+    let server = RunningServer::start(&config, &directory).expect("the server starts");
     assert_eq!(server.socket(), flag);
     assert!(!configured.exists());
     drop(server.connect().expect_ok(&Request::NamespaceList {}));
@@ -950,7 +950,7 @@ fn the_state_files_control_socket_is_used_when_the_command_line_is_silent() {
     );
     let state_file = directory.write("state.toml", &state);
     let config = DaemonConfig::new(state_file);
-    let server = RunningServer::start(&config).expect("the server starts");
+    let server = RunningServer::start(&config, &directory).expect("the server starts");
     assert_eq!(server.socket(), configured);
     let mut client = server.connect();
     drop(client.expect_ok(&Request::NamespaceList {}));

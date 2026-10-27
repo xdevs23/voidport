@@ -7,7 +7,6 @@ use std::os::unix::fs::MetadataExt as _;
 
 use rustix::fs::OFlags;
 use support::Dial as _;
-use support::TempDir;
 use support::fixture::Fixture;
 use support::wire::{ROOT, WireClient, status};
 use voidport_control::{NamespaceName, Request};
@@ -51,7 +50,7 @@ fn presented_in(client: &mut WireClient, parent: u64, name: &str) -> u32 {
 
 /// A stale locator shows after the restart, since every row is revalidated
 /// against the path it names.
-fn restarted(fixture: Fixture) -> (TempDir, RunningServer) {
+fn restarted(fixture: Fixture) -> RunningServer {
     let state_file = fixture.join("state.toml");
     let Fixture {
         directory,
@@ -61,8 +60,7 @@ fn restarted(fixture: Fixture) -> (TempDir, RunningServer) {
     server.stop();
     drop(server);
     let config = daemon_config(&state_file);
-    let server = RunningServer::start(&config).expect("the server starts again");
-    (directory, server)
+    RunningServer::start(&config, &directory).expect("the server starts again")
 }
 
 fn host_mode(fixture: &Fixture, name: &str) -> u32 {
@@ -354,14 +352,13 @@ fn a_host_backed_namespace_root_presents_its_own_record() {
         0o2755
     );
 
-    let (directory, server) = restarted(fixture);
+    let server = restarted(fixture);
     let mut client = server.mount("plain", "/tree");
     assert_eq!(
         client.getattr(ROOT).expect("the root stats").mode.get() & PERMISSIONS,
         0o2755,
         "the root's row revalidated against the directory it names"
     );
-    drop(directory);
 }
 
 #[test]
@@ -376,7 +373,7 @@ fn the_records_survive_a_restart_through_the_sidecar() {
 
     // Teardown flushes every store before the instance lock drops, which is
     // what makes the sidecar complete without waiting for the debounce.
-    let (directory, server) = restarted(fixture);
+    let server = restarted(fixture);
     let mut client = server.mount("plain", "/tree");
     assert_eq!(
         presented(&mut client, "data.bin"),
@@ -390,8 +387,6 @@ fn the_records_survive_a_restart_through_the_sidecar() {
         .find(|entry| entry.name() == "data.bin")
         .expect("the entry is listed");
     assert_eq!(listed.entry.attr.mode.get() & PERMISSIONS, 0o4755);
-    // The directory of the fixture outlives the server restarted in it.
-    drop(directory);
 }
 
 /// A rename through the server takes the locator with it, in all three forms:
@@ -445,7 +440,7 @@ fn a_rename_through_the_server_carries_the_records_across_a_restart() {
         0o2710
     );
 
-    let (directory, server) = restarted(fixture);
+    let server = restarted(fixture);
     let mut client = server.mount("plain", "/tree");
     assert_eq!(
         presented(&mut client, "renamed.bin"),
@@ -466,7 +461,6 @@ fn a_rename_through_the_server_carries_the_records_across_a_restart() {
         "the exchanged inode presents its own record at its new name"
     );
     assert_eq!(presented(&mut client, "left.bin"), 0o2710);
-    drop(directory);
 }
 
 #[test]
@@ -498,7 +492,7 @@ fn records_made_under_a_renamed_directory_name_where_the_host_has_them() {
         .map(drop)
         .expect("the chmod succeeds");
 
-    let (directory, server) = restarted(fixture);
+    let server = restarted(fixture);
     let mut client = server.mount("plain", "/tree");
     let moved = client
         .lookup(ROOT, "moved")
@@ -513,7 +507,6 @@ fn records_made_under_a_renamed_directory_name_where_the_host_has_them() {
         0o2750,
         "and so did the chmod's"
     );
-    drop(directory);
 }
 
 #[test]

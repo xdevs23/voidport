@@ -150,7 +150,6 @@ pub fn tcp_url(address: impl std::fmt::Display, namespace: &str, subpath: &str) 
     format!("voidport://{address}/@{namespace}{subpath}")
 }
 
-/// The server is dropped before the directory it writes into.
 #[derive(Debug)]
 pub struct Fixture {
     pub server: RunningServer,
@@ -185,7 +184,7 @@ impl Fixture {
         // Only the identity of the server can be applied without CAP_CHOWN.
         let config = daemon_config(&state_file);
         Self {
-            server: RunningServer::start(&config).expect("the server starts"),
+            server: RunningServer::start(&config, &directory).expect("the server starts"),
             directory,
         }
     }

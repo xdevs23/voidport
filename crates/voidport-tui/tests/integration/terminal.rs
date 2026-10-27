@@ -2,7 +2,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 
 use voidport_pty::{CTRL_Z, ENTER_ALTERNATE, LEAVE_ALTERNATE, Pty, Spawn};
-use voidport_test_support::{RunningServer, daemon_config, scratch_root, test_name};
+use voidport_test_support::{RunningServer, TempDir, daemon_config, scratch_root, test_name};
 
 use crate::support;
 use crate::support::pty::{
@@ -81,7 +81,10 @@ fn serving_failure_child() {
 fn real_serving_failure_child() {
     let state_file =
         PathBuf::from(std::env::var(STATE_FILE).expect("the parent names a state file"));
-    let mut server = RunningServer::start(&daemon_config(&state_file)).expect("the server starts");
+    let directory =
+        TempDir::owned_elsewhere(state_file.parent().expect("a state file in a directory"));
+    let mut server =
+        RunningServer::start(&daemon_config(&state_file), &directory).expect("the server starts");
     let socket = server.socket().to_path_buf();
 
     let serving = Presentation::Serving(voidport_tui::Serving {

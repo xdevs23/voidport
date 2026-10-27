@@ -44,7 +44,8 @@ fn signal(pty: &Pty, signal: Signal) {
 fn attaching_presents_a_running_server_and_leaves_it_serving() {
     let directory = TempDir::new("tui-attach");
     let state_file = directory.write("state.toml", &state(&directory));
-    let server = RunningServer::start(&daemon_config(&state_file)).expect("the server starts");
+    let server =
+        RunningServer::start(&daemon_config(&state_file), &directory).expect("the server starts");
 
     let socket = server.socket().display().to_string();
     let mut pty = voidportd(&directory, &["--tui", "--control-socket", &socket]);
@@ -99,7 +100,8 @@ fn attaching_presents_a_running_server_and_leaves_it_serving() {
 fn a_sigterm_restores_the_terminal_and_stops_cleanly() {
     let directory = TempDir::new("tui-sigterm");
     let state_file = directory.write("state.toml", &state(&directory));
-    let server = RunningServer::start(&daemon_config(&state_file)).expect("the server starts");
+    let server =
+        RunningServer::start(&daemon_config(&state_file), &directory).expect("the server starts");
 
     let socket = server.socket().display().to_string();
     let mut pty = voidportd(&directory, &["--tui", "--control-socket", &socket]);
@@ -129,7 +131,8 @@ fn attaching_with_no_flags_finds_the_per_user_socket() {
     let state_directory = directory.directory("voidport");
     let state_file = state_directory.join("state.toml");
     fs::write(&state_file, state(&directory)).expect("a writable state file");
-    let server = RunningServer::start(&daemon_config(&state_file)).expect("the server starts");
+    let server =
+        RunningServer::start(&daemon_config(&state_file), &directory).expect("the server starts");
     assert_eq!(
         server.socket(),
         state_directory.join("control.sock"),

@@ -313,7 +313,8 @@ fn a_join_after_a_restart_is_refused() {
     let token = fixture.server.mount("plain", "/tree").token().to_vec();
     fixture.server.stop();
     let config = voidport_test_support::daemon_config(&fixture.join("state.toml"));
-    fixture.server = support::RunningServer::start(&config).expect("the server starts again");
+    fixture.server = support::RunningServer::start(&config, &fixture.directory)
+        .expect("the server starts again");
     assert_eq!(
         fixture.server.dial().join(&token).err(),
         Some(status::NOENT)
@@ -328,7 +329,7 @@ fn a_key_file_that_is_missing_or_malformed_stops_the_server() {
     for path in [missing, malformed] {
         let state = directory.write("state.toml", &format!("[server]\n{}\n", signing_key(&path)));
         let config = voidport_test_support::daemon_config(&state);
-        let error = support::RunningServer::start(&config)
+        let error = support::RunningServer::start(&config, &directory)
             .expect_err("a key the server cannot use stops it")
             .to_string();
         assert!(error.contains("server.signing_key"), "{error}");

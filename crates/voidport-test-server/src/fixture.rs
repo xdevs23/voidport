@@ -45,7 +45,7 @@ impl Fixture {
 
         // Only the identity of the server can be applied without CAP_CHOWN.
         let config = daemon_config(&state_file);
-        let server = RunningServer::start(&config).expect("the server starts");
+        let server = RunningServer::start(&config, &directory).expect("the server starts");
         Self {
             directory,
             server,

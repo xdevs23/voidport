@@ -40,7 +40,8 @@ impl Server {
         let tree = directory.directory("tree");
         let socket = directory.join("vhost-user.sock");
         let state = directory.write("state.toml", &state_with_vhost_user(&socket, &tree));
-        let running = RunningServer::start(&daemon_config(&state)).expect("the server starts");
+        let running =
+            RunningServer::start(&daemon_config(&state), &directory).expect("the server starts");
         Self {
             directory,
             running,

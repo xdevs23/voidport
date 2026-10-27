@@ -66,7 +66,7 @@ target = "{graft}"
     }
     let state_file = directory.write("state.toml", &state);
     let config = daemon_config(&state_file);
-    let server = RunningServer::start(&config).expect("the server starts");
+    let server = RunningServer::start(&config, &directory).expect("the server starts");
     (directory, server)
 }
 

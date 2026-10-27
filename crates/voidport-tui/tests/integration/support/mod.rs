@@ -50,6 +50,6 @@ pub fn fixture_with(
     let state_file = directory.join("state.toml");
     fs::write(&state_file, state(&directory)).expect("a writable state file");
     let config = configure(daemon_config(&state_file));
-    let server = RunningServer::start(&config).expect("the server starts");
+    let server = RunningServer::start(&config, &directory).expect("the server starts");
     (directory, server)
 }

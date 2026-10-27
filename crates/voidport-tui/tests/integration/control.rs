@@ -25,7 +25,7 @@ fn type_text(harness: &mut Harness, text: &str) {
 
 #[test]
 fn attaching_reads_every_screen_and_quitting_leaves_the_server_serving() {
-    let (directory, server) = fixture("attach");
+    let (_directory, server) = fixture("attach");
     let mut harness = Harness::attach(server.socket()).expect("the control socket accepts");
 
     // The fixture configures port 0, so the bound endpoint can only come from
@@ -79,7 +79,6 @@ fn attaching_reads_every_screen_and_quitting_leaves_the_server_serving() {
 
     let mut client = server.connect();
     drop(client.expect_ok(&Request::ServerInfo {}));
-    drop(directory);
 }
 
 #[test]
@@ -131,7 +130,6 @@ fn the_overview_follows_a_listener_added_and_removed_while_it_watches() {
     );
 
     harness.stop();
-    drop(directory);
 }
 
 #[test]
@@ -355,7 +353,8 @@ fn a_restarted_server_is_reconnected_to_and_every_view_is_re_read() {
         harness.model.status
     );
 
-    let restarted = RunningServer::start(&daemon_config(&state_file)).expect("the server starts");
+    let restarted =
+        RunningServer::start(&daemon_config(&state_file), &directory).expect("the server starts");
     {
         let mut client = restarted.connect();
         client.apply(&Request::NamespaceCreate {
@@ -375,12 +374,11 @@ fn a_restarted_server_is_reconnected_to_and_every_view_is_re_read() {
         "the interface never caught up with the restarted server: {:?}",
         harness.model.status
     );
-    drop(directory);
 }
 
 #[test]
 fn quitting_stays_instant_while_a_reconnection_is_pending() {
-    let (directory, mut server) = fixture("quit-while-retrying");
+    let (_directory, mut server) = fixture("quit-while-retrying");
     let mut harness = Harness::attach(server.socket()).expect("the control socket accepts");
     assert!(harness.until(PATIENCE, |model| model.server.ready().is_some()));
     server.stop();
@@ -397,7 +395,6 @@ fn quitting_stays_instant_while_a_reconnection_is_pending() {
         "quitting waited {:?} for the retry",
         started.elapsed()
     );
-    drop(directory);
 }
 
 #[test]
