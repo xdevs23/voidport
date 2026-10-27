@@ -11,7 +11,7 @@ use voidport_proto::ops::dir::{
     SymlinkRequest,
 };
 use voidport_proto::ops::file::{OpenRequest, OpenResponse};
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
+use voidport_proto::ops::handshake::{HelloReply, HelloRequest, hello_flags};
 use voidport_proto::ops::node::{GetattrRequest, LookupRequest, LookupResponse, SetattrRequest};
 use voidport_proto::ops::xattr::{
     GetxattrRequest, ListxattrResponse, SetxattrRequest, XattrNameHeader,
@@ -691,22 +691,26 @@ fn encoding_rejects_reserved_fields_and_handshake_flags() {
 
     let join = HelloRequest::join(0);
     assert!(FrameWriter::request(&mut buf, &LIMITS, 1, &RequestHead::default(), &join).is_ok());
+    let unassigned = !hello_flags::ASSIGNED;
     let hello = HelloRequest {
-        flags: U32::new(2),
+        flags: U32::new(unassigned),
         ..HelloRequest::default()
     };
     assert_eq!(
         FrameWriter::request(&mut buf, &LIMITS, 1, &RequestHead::default(), &hello).err(),
-        Some(FramingError::NegotiationFlagsNonZero { flags: 2 })
+        Some(FramingError::NegotiationFlagsNonZero { flags: unassigned })
     );
 
+    let unassigned_in_reply = !hello_flags::REPLY_ASSIGNED;
     let reply = HelloReply {
-        flags: U32::new(1),
+        flags: U32::new(unassigned_in_reply),
         ..HelloReply::default()
     };
     assert_eq!(
         FrameWriter::response(&mut buf, &LIMITS, 1, &reply).err(),
-        Some(FramingError::NegotiationFlagsNonZero { flags: 1 })
+        Some(FramingError::NegotiationFlagsNonZero {
+            flags: unassigned_in_reply
+        })
     );
 }
 

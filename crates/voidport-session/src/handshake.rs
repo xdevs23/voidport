@@ -9,7 +9,7 @@ use voidport_proto::frame::{Frame, FrameWriter};
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::Limits;
 use voidport_proto::message::{RequestHead, ResponseOutcome};
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
+use voidport_proto::ops::handshake::{HelloReply, HelloRequest, RemovedNames, hello_flags};
 
 /// The first id of every connection. The data-request counter starts after
 /// it, so request ids are allocated monotonically and never reused across the
@@ -22,9 +22,6 @@ pub const HELLO_REQUEST_ID: u64 = 1;
 /// also the one node id that the generation-disjoint allocator of the server
 /// never hands out, which lets a stale mount heal by walking from the root.
 pub const ROOT_NODE_ID: u64 = 1;
-
-/// No flag bit is assigned, so every bit of the word is reserved.
-pub const ACCEPTED_REPLY_FLAGS: u32 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Negotiated {
@@ -213,8 +210,9 @@ pub fn request<'a>(
     limits: &Limits,
     namespace: &[u8],
     subpath: &[u8],
+    removed_names: RemovedNames,
 ) -> Result<&'a [u8], TooLong> {
-    let body = HelloRequest::new(len_of(namespace)?, len_of(subpath)?);
+    let body = HelloRequest::new(len_of(namespace)?, len_of(subpath)?, removed_names);
     // The handshake sends a zeroed request head, because it addresses no node
     // and no caller.
     let head = RequestHead::new(0, 0, 0, 0);
@@ -289,7 +287,7 @@ fn accept(reply: &HelloReply) -> Result<Negotiated, HandshakeError> {
         });
     }
     let flags = reply.flags.get();
-    if flags & !ACCEPTED_REPLY_FLAGS != 0 {
+    if flags & !hello_flags::REPLY_ASSIGNED != 0 {
         return Err(HandshakeError::ReservedFlags { flags });
     }
     let root_node_id = reply.root_node_id.get();
@@ -454,32 +452,51 @@ mod tests {
     #[test]
     fn the_request_is_one_frame_the_server_can_read() {
         let (namespace, subpath) = (b"namespace".as_slice(), b"/sub".as_slice());
-        let mut buffer = std::vec![0u8; request_len(namespace, subpath)];
-        let bytes = request(&mut buffer, &LIMITS, namespace, subpath).expect("it fits");
-        assert_eq!(bytes.len(), request_len(namespace, subpath));
-        let frame = Frame::parse(bytes, &LIMITS).expect("a well-framed hello");
-        assert_eq!(frame.request_id(), HELLO_REQUEST_ID);
-        let hello = frame.request::<HelloRequest>().expect("a hello");
-        assert_eq!(hello.namespace(), namespace);
-        assert_eq!(hello.subpath(), subpath);
-        assert_eq!(hello.auth(), b"");
-        assert_eq!(hello.token(), b"");
-        assert!(!hello.body().joins());
-        assert_eq!(hello.body().protocol_version.get(), PROTOCOL_VERSION);
+        for removed_names in [RemovedNames::Ignored, RemovedNames::Asked] {
+            let mut buffer = std::vec![0u8; request_len(namespace, subpath)];
+            let bytes =
+                request(&mut buffer, &LIMITS, namespace, subpath, removed_names).expect("it fits");
+            assert_eq!(bytes.len(), request_len(namespace, subpath));
+            let frame = Frame::parse(bytes, &LIMITS).expect("a well-framed hello");
+            assert_eq!(frame.request_id(), HELLO_REQUEST_ID);
+            let hello = frame.request::<HelloRequest>().expect("a hello");
+            assert_eq!(hello.namespace(), namespace);
+            assert_eq!(hello.subpath(), subpath);
+            assert_eq!(hello.auth(), b"");
+            assert_eq!(hello.token(), b"");
+            assert!(!hello.body().joins());
+            assert_eq!(hello.body().removed_names(), removed_names);
+            assert_eq!(hello.body().protocol_version.get(), PROTOCOL_VERSION);
+        }
+    }
+
+    #[test]
+    fn a_reply_that_sends_removed_names_is_accepted() {
+        let reply = HelloReply {
+            flags: U32::new(RemovedNames::Asked.flags()),
+            ..conforming()
+        };
+        assert!(session(&framed(&reply, TOKEN, HELLO_REQUEST_ID), &LIMITS).is_ok());
     }
 
     #[test]
     fn only_what_a_handshake_cannot_carry_is_refused() {
         let namespace = std::vec![b'n'; 3 * LIMITS.path_max as usize];
         let mut buffer = std::vec![0u8; request_len(&namespace, b"")];
-        assert!(request(&mut buffer, &LIMITS, &namespace, b"").is_ok());
+        assert!(request(&mut buffer, &LIMITS, &namespace, b"", RemovedNames::Ignored).is_ok());
 
         let subpath = std::vec![b's'; LIMITS.path_max as usize];
         let mut buffer = std::vec![0u8; request_len(b"ns", &subpath)];
-        assert_eq!(request(&mut buffer, &LIMITS, b"ns", &subpath), Err(TooLong));
+        assert_eq!(
+            request(&mut buffer, &LIMITS, b"ns", &subpath, RemovedNames::Ignored),
+            Err(TooLong)
+        );
 
         let mut short = [0u8; 8];
-        assert_eq!(request(&mut short, &LIMITS, b"ns", b""), Err(TooLong));
+        assert_eq!(
+            request(&mut short, &LIMITS, b"ns", b"", RemovedNames::Ignored),
+            Err(TooLong)
+        );
     }
 
     #[test]

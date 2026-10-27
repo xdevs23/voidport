@@ -5,6 +5,10 @@
 //! reply is sent again on the connection of a later subscription, and a second
 //! `Recalled` of one recall gets the same reply.
 //!
+//! A guest that asked for it in its `Hello` is sent `NameRemoved` for a name it
+//! was given that is gone. The guest drops the name from its cache and sends no
+//! reply.
+//!
 //! The pages that a guest caches are valid only within the window granted by
 //! `Renew`. `Relinquish` gives every lease of the session up at once, without a
 //! recall.
@@ -14,6 +18,7 @@ use core::ops::{BitOr, BitOrAssign};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::macros::{wire_body, wire_struct};
+use crate::message::Notification;
 use crate::opcode::{NotificationOpcode, Opcode};
 
 /// What a guest may cache until the server recalls it: a reply grants the
@@ -86,6 +91,26 @@ wire_struct! {
 }
 
 wire_body!(notification Recall => NotificationOpcode::Recall);
+
+wire_struct! {
+    /// The name in the payload, in the directory `parent_node_id`.
+    pub struct NameRemoved {
+        pub parent_node_id: U64,
+        pub name_len: U32,
+    }
+}
+
+wire_body!(
+    notification NameRemoved => NotificationOpcode::NameRemoved,
+    regions = [name_len: Name]
+);
+
+impl<'a> Notification<'a, NameRemoved> {
+    #[must_use]
+    pub fn name(&self) -> &'a [u8] {
+        self.payload()
+    }
+}
 
 wire_struct! {
     pub struct RecalledRequest {

@@ -19,7 +19,7 @@ use crate::clock::{now, timeout_of};
 use crate::thread::Thread;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{FrameWriter, FRAME_HEADER_LEN};
-use voidport_proto::ops::handshake::{HelloReply, TOKEN_LEN_MAX};
+use voidport_proto::ops::handshake::{HelloReply, RemovedNames, TOKEN_LEN_MAX};
 use voidport_session::backoff::JOIN_ATTEMPT_BOUND;
 use voidport_session::handshake::{self, HandshakeError, Negotiated};
 use voidport_session::time::{attempt_verdict, AttemptStatus, AttemptVerdict};
@@ -136,7 +136,9 @@ impl Hello<'_> {
     /// Encodes the frame into `buffer`, sized by [`Hello::len`].
     fn encode(self, buffer: &mut [u8]) -> core::result::Result<&[u8], handshake::TooLong> {
         match self {
-            Self::Open { namespace, path } => handshake::request(buffer, &LIMITS, namespace, path),
+            Self::Open { namespace, path } => {
+                handshake::request(buffer, &LIMITS, namespace, path, RemovedNames::Ignored)
+            }
             Self::Join(token) => handshake::join_request(buffer, &LIMITS, token),
         }
     }

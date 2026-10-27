@@ -30,14 +30,14 @@ use voidport_proto::ops::file::{
     ReadResponse, ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest,
     WriteResponse,
 };
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest, hello_flags};
+use voidport_proto::ops::handshake::{HelloReply, HelloRequest, RemovedNames, hello_flags};
 use voidport_proto::ops::node::{
     ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
 };
 use voidport_proto::ops::recall::{
-    Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse, RenewRequest,
-    RenewResponse,
+    NameRemoved, Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
+    RenewRequest, RenewResponse,
 };
 use voidport_proto::ops::share::{
     SHARE_KIND_DIRECTORY, SHARE_KIND_FILE, SHARE_MODE_RO, SHARE_MODE_RW, ShareAdded, ShareChanged,
@@ -901,6 +901,14 @@ fn share_notification_messages() {
         notifications::RECALL,
         &bytes![VB[0], VB[1], WB[0], [0, 0, 0, 0]],
     );
+    golden_notification(
+        &NameRemoved {
+            parent_node_id: U64::new(V[0]),
+            name_len: U32::new(W[0]),
+        },
+        notifications::NAME_REMOVED,
+        &bytes![VB[0], WB[0]],
+    );
 }
 
 #[track_caller]
@@ -1086,9 +1094,25 @@ fn hello_frame_is_pinned() {
     writer.payload(request.subpath()).unwrap();
     assert_eq!(writer.finish().unwrap(), expected.as_slice());
     assert_eq!(
-        HelloRequest::new(2, 5),
+        HelloRequest::new(2, 5, RemovedNames::Ignored),
         *request.body(),
         "the builder a client opens a session with"
+    );
+    assert_eq!(request.body().removed_names(), RemovedNames::Ignored);
+}
+
+#[test]
+fn a_hello_asking_for_removed_names_sets_the_second_flag() {
+    let hello = HelloRequest::new(2, 5, RemovedNames::Asked);
+    assert_eq!(hello_flags::REMOVED_NAMES, 2);
+    assert_eq!(hello.flags.get(), hello_flags::REMOVED_NAMES);
+    assert_eq!(hello.removed_names(), RemovedNames::Asked);
+    assert_eq!(
+        HelloRequest {
+            flags: U32::ZERO,
+            ..hello
+        },
+        HelloRequest::new(2, 5, RemovedNames::Ignored)
     );
 }
 

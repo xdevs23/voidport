@@ -37,8 +37,8 @@ use voidport_proto::ops::node::{
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
 };
 use voidport_proto::ops::recall::{
-    Grants, Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
-    RenewRequest, RenewResponse,
+    Grants, NameRemoved, Recall, RecalledRequest, RecalledResponse, RelinquishRequest,
+    RelinquishResponse, RenewRequest, RenewResponse,
 };
 use voidport_proto::ops::share::{
     SHARE_END_NAMESPACE_REMOVED, SHARE_KIND_DIRECTORY, SHARE_KIND_FILE, SHARE_MODE_RO,
@@ -593,6 +593,9 @@ fn check_notification_bodies(buf: &[u8], frame: &Frame<'_>, case: Case) {
     }
     check_notification::<ShareEnded>(buf, frame, case);
     check_notification::<Recall>(buf, frame, case);
+    if let Some(notice) = checked_notification::<NameRemoved>(buf, frame, case) {
+        check_regions(buf, notice.payload(), &[notice.name()], case);
+    }
 }
 
 fn check_follows(frame: &Frame<'_>, case: Case) {
@@ -1348,6 +1351,14 @@ fn notification_samples() -> Vec<Sample> {
                 reserved: U32::ZERO,
             },
             &[],
+        ),
+        notification_sample(
+            "name removed",
+            &NameRemoved {
+                parent_node_id: U64::new(1),
+                name_len: U32::new(8),
+            },
+            b"read.txt",
         ),
     ]
 }

@@ -375,7 +375,7 @@ impl Subscription {
                     Some(ShareEvent::Lapsed)
                 }
             }
-            NotificationOpcode::ShareSnapshotPart => None,
+            NotificationOpcode::ShareSnapshotPart | NotificationOpcode::NameRemoved => None,
             NotificationOpcode::ShareSnapshotEnd => {
                 if frame.notification::<ShareSnapshotEnd>().is_err() {
                     return None;

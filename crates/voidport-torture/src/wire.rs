@@ -18,7 +18,7 @@ use voidport_proto::message::{Follows, RequestBody, RequestHead, ResponseBody, R
 use voidport_proto::ops::file::{
     FileLock, OpenRequest, OpenResponse, SetlkRequest, SetlkResponse, lock_type, setlk_flags,
 };
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
+use voidport_proto::ops::handshake::{HelloReply, HelloRequest, RemovedNames};
 use voidport_proto::ops::node::{LookupRequest, LookupResponse};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -107,7 +107,11 @@ impl Session {
 
     fn hello(&mut self, namespace: &str, subpath: &[u8]) -> anyhow::Result<()> {
         let namespace = namespace.as_bytes();
-        let body = HelloRequest::new(wire_len(namespace.len())?, wire_len(subpath.len())?);
+        let body = HelloRequest::new(
+            wire_len(namespace.len())?,
+            wire_len(subpath.len())?,
+            RemovedNames::Ignored,
+        );
         let mut payload = Vec::with_capacity(namespace.len() + subpath.len());
         payload.extend_from_slice(namespace);
         payload.extend_from_slice(subpath);

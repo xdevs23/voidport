@@ -1942,7 +1942,7 @@ mod tests {
 
         use voidport_proto::message::{Follows, ResponseBody};
         use voidport_proto::ops::file::{OpenRequest, OpenResponse};
-        use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
+        use voidport_proto::ops::handshake::{HelloReply, HelloRequest, RemovedNames};
         use voidport_proto::ops::node::{LookupRequest, LookupResponse};
         use voidport_proto::piece::ClosingBody;
 
@@ -1988,7 +1988,11 @@ mod tests {
             pub async fn mount(&self) -> (Client, tokio::task::JoinHandle<()>) {
                 let (mut client, serving) = self.connect();
                 let namespace = b"plain";
-                let body = HelloRequest::new(wire_len(namespace.len()).expect("a short name"), 0);
+                let body = HelloRequest::new(
+                    wire_len(namespace.len()).expect("a short name"),
+                    0,
+                    RemovedNames::Ignored,
+                );
                 let reply = client.call_raw(0, &body, namespace).await;
                 assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "mounted");
                 client.token = match parsed(&reply.0)

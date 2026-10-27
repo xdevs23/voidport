@@ -24,8 +24,8 @@ use voidport_proto::ops::node::{
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
 };
 use voidport_proto::ops::recall::{
-    Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse, RenewRequest,
-    RenewResponse,
+    NameRemoved, Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
+    RenewRequest, RenewResponse,
 };
 use voidport_proto::ops::share::ShareEntryHeader;
 use voidport_proto::ops::share::{
@@ -256,6 +256,11 @@ fn exercise_notification(frame: &Frame<'_>) {
         }
         NotificationOpcode::Recall => {
             let _notification = frame.notification::<Recall>();
+        }
+        NotificationOpcode::NameRemoved => {
+            let _name = frame
+                .notification::<NameRemoved>()
+                .map(|notice| notice.name());
         }
     }
 }

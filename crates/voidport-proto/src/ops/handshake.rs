@@ -8,6 +8,12 @@
 //! Every reply has the id of the connection it belongs to, an id the session
 //! never gives to another connection.
 //!
+//! A `Hello` that opens a session with [`hello_flags::REMOVED_NAMES`] asks the
+//! server to send [`NameRemoved`](crate::ops::recall::NameRemoved) for every
+//! name the session was given once that name is gone. The reply of a server
+//! that sends them has the same flag, so a client can tell it from a server of
+//! an earlier version, which ignores the flag.
+//!
 //! The server checks the variable parts of a `Hello` by their declared lengths
 //! before it reads them, so the parser puts no bound on the namespace name, the
 //! authentication blob and the token
@@ -28,7 +34,9 @@ pub const TOKEN_LEN_MAX: usize = 1024;
 
 pub mod hello_flags {
     pub const JOIN: u32 = 1 << 0;
-    pub const ASSIGNED: u32 = JOIN;
+    pub const REMOVED_NAMES: u32 = 1 << 1;
+    pub const ASSIGNED: u32 = JOIN | REMOVED_NAMES;
+    pub const REPLY_ASSIGNED: u32 = REMOVED_NAMES;
 }
 
 wire_struct! {
@@ -53,10 +61,10 @@ impl HelloRequest {
     /// Builds the handshake that opens a session. Together with [`Self::join`],
     /// the one place a client states which protocol it speaks.
     #[must_use]
-    pub fn new(namespace_len: u32, subpath_len: u32) -> Self {
+    pub fn new(namespace_len: u32, subpath_len: u32, removed_names: RemovedNames) -> Self {
         Self {
             protocol_version: U32::new(crate::PROTOCOL_VERSION),
-            flags: U32::ZERO,
+            flags: U32::new(removed_names.flags()),
             namespace_len: U32::new(namespace_len),
             subpath_len: U32::new(subpath_len),
             auth_len: U32::ZERO,
@@ -69,13 +77,44 @@ impl HelloRequest {
         Self {
             flags: U32::new(hello_flags::JOIN),
             token_len: U32::new(token_len),
-            ..Self::new(0, 0)
+            ..Self::new(0, 0, RemovedNames::Ignored)
         }
     }
 
     #[must_use]
     pub fn joins(&self) -> bool {
         self.flags.get() & hello_flags::JOIN != 0
+    }
+
+    #[must_use]
+    pub fn removed_names(&self) -> RemovedNames {
+        RemovedNames::of(self.flags.get())
+    }
+}
+
+/// Whether the session a `Hello` opens is sent
+/// [`NameRemoved`](crate::ops::recall::NameRemoved).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemovedNames {
+    Ignored,
+    Asked,
+}
+
+impl RemovedNames {
+    #[must_use]
+    pub const fn flags(self) -> u32 {
+        match self {
+            Self::Ignored => 0,
+            Self::Asked => hello_flags::REMOVED_NAMES,
+        }
+    }
+
+    const fn of(flags: u32) -> Self {
+        if flags & hello_flags::REMOVED_NAMES == 0 {
+            Self::Ignored
+        } else {
+            Self::Asked
+        }
     }
 }
 
@@ -134,7 +173,8 @@ wire_struct! {
         /// present many roots.
         pub root_node_id: U64,
         pub protocol_version: U32,
-        /// Must be zero on send, and unknown bits are ignored on receive.
+        /// A bit that this version does not assign must be zero on send, and
+        /// is ignored on receive.
         pub flags: U32,
         pub connection_id: U64,
         pub token_len: U32,
@@ -146,7 +186,7 @@ wire_body!(
     response HelloReply => Opcode::Hello,
     encode_validate = |message: &HelloReply| {
         message.validate()?;
-        if message.flags.get() != 0 {
+        if message.flags.get() & !hello_flags::REPLY_ASSIGNED != 0 {
             return Err(crate::error::FramingError::NegotiationFlagsNonZero {
                 flags: message.flags.get(),
             });
@@ -155,6 +195,14 @@ wire_body!(
     },
     regions = [token_len: Handshake]
 );
+
+impl HelloReply {
+    /// Whether the server sends the session removed names.
+    #[must_use]
+    pub fn removed_names(&self) -> RemovedNames {
+        RemovedNames::of(self.flags.get())
+    }
+}
 
 impl<'a> Response<'a, HelloReply> {
     #[must_use]

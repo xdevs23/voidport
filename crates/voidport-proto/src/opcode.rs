@@ -58,6 +58,7 @@ pub mod notifications {
     pub const SHARE_CHANGED: u16 = 0x8006;
     pub const SHARE_ENDED: u16 = 0x8007;
     pub const RECALL: u16 = 0x8008;
+    pub const NAME_REMOVED: u16 = 0x8009;
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -278,10 +279,12 @@ pub enum NotificationOpcode {
     ShareEnded = notifications::SHARE_ENDED,
     /// Drop the pages cached for a file, then reply.
     Recall = notifications::RECALL,
+    /// Drop a cached name, without a reply.
+    NameRemoved = notifications::NAME_REMOVED,
 }
 
 impl NotificationOpcode {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ShareSnapshotBegin,
         Self::ShareSnapshotPart,
         Self::ShareSnapshotEnd,
@@ -290,6 +293,7 @@ impl NotificationOpcode {
         Self::ShareChanged,
         Self::ShareEnded,
         Self::Recall,
+        Self::NameRemoved,
     ];
 
     #[must_use]
@@ -308,6 +312,7 @@ impl NotificationOpcode {
             Self::ShareChanged => "share-changed",
             Self::ShareEnded => "share-ended",
             Self::Recall => "recall",
+            Self::NameRemoved => "name-removed",
         }
     }
 }
@@ -331,6 +336,7 @@ impl TryFrom<u16> for NotificationOpcode {
             notifications::SHARE_CHANGED => Ok(Self::ShareChanged),
             notifications::SHARE_ENDED => Ok(Self::ShareEnded),
             notifications::RECALL => Ok(Self::Recall),
+            notifications::NAME_REMOVED => Ok(Self::NameRemoved),
             other => Err(UnknownOpcode(other)),
         }
     }

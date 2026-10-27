@@ -38,8 +38,8 @@ use voidport_proto::ops::node::{
     getattr_flags,
 };
 use voidport_proto::ops::recall::{
-    Grants, Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
-    RenewRequest, RenewResponse,
+    Grants, NameRemoved, Recall, RecalledRequest, RecalledResponse, RelinquishRequest,
+    RelinquishResponse, RenewRequest, RenewResponse,
 };
 use voidport_proto::ops::share::{
     SHARE_KIND_DIRECTORY, SHARE_KIND_FILE, SHARE_KIND_UNKNOWN, SHARE_MODE_RO, SHARE_MODE_RW,
@@ -1425,6 +1425,10 @@ pub enum ShareNotification {
         recall: u64,
         covers: Grants,
     },
+    NameRemoved {
+        parent: u64,
+        name: String,
+    },
 }
 
 /// # Panics
@@ -1528,6 +1532,15 @@ pub fn decode_notification(received: &Received) -> ShareNotification {
                 covers: Grants::from_wire(recall.body().covers),
             }
         }
+        NotificationOpcode::NameRemoved => decode_removed_name(&frame),
+    }
+}
+
+fn decode_removed_name(frame: &Frame<'_>) -> ShareNotification {
+    let removed = frame.notification::<NameRemoved>().expect("a removed name");
+    ShareNotification::NameRemoved {
+        parent: removed.body().parent_node_id.get(),
+        name: String::from_utf8(removed.name().to_vec()).expect("a name of the tests"),
     }
 }
 
