@@ -597,9 +597,16 @@ impl Client {
         };
         match state.machine.lost(generation, cause) {
             Lost::Ignored => return,
-            Lost::Reconnecting => {
-                tracing::warn!(%reason, "the server connection ended; requests wait until it is back");
-            }
+            Lost::Reconnecting => match cause {
+                Cause::Protocol => tracing::warn!(
+                    %reason,
+                    "the server sent a frame the protocol does not allow; the pending requests fail"
+                ),
+                Cause::Connection => tracing::warn!(
+                    %reason,
+                    "the server connection ended; requests wait until it is back"
+                ),
+            },
             Lost::Closed => {}
         }
         state.reason = Some(reason);
