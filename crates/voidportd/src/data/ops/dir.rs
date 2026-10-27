@@ -17,7 +17,7 @@ use super::node::entry_of;
 use super::{Context, OpResult, name_of};
 use crate::data::handle::DirListing;
 use crate::data::node::Move;
-use crate::data::session::{ParentDir, PrivilegedView, Resolved, Session, Site};
+use crate::data::session::{OpenedEntry, ParentDir, PrivilegedView, Resolved, Session, Site};
 use crate::host::open::{MadeEntry, dup, pin_child, proc_path};
 use crate::host::{HostAttr, HostIdentity};
 use crate::namespace::Namespace;
@@ -104,11 +104,14 @@ pub fn unlink(context: &Context<'_>, request: Request<'_, UnlinkRequest>) -> OpR
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
     let site = session.site(&parent, &name)?;
-    rustix::fs::unlinkat(
-        site.directory.as_fd(),
-        site.name.as_bytes(),
-        AtFlags::empty(),
-    )?;
+    let entry = OpenedEntry::at(&site)?;
+    session.remove_entry(&site, entry, || {
+        rustix::fs::unlinkat(
+            site.directory.as_fd(),
+            site.name.as_bytes(),
+            AtFlags::empty(),
+        )
+    })?;
     context.reply(&UnlinkResponse {})
 }
 
@@ -117,11 +120,14 @@ pub fn rmdir(context: &Context<'_>, request: Request<'_, RmdirRequest>) -> OpRes
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
     let site = session.site(&parent, &name)?;
-    rustix::fs::unlinkat(
-        site.directory.as_fd(),
-        site.name.as_bytes(),
-        AtFlags::REMOVEDIR,
-    )?;
+    let entry = OpenedEntry::at(&site)?;
+    session.remove_entry(&site, entry, || {
+        rustix::fs::unlinkat(
+            site.directory.as_fd(),
+            site.name.as_bytes(),
+            AtFlags::REMOVEDIR,
+        )
+    })?;
     context.reply(&RmdirResponse {})
 }
 
@@ -130,7 +136,8 @@ pub fn rmdir(context: &Context<'_>, request: Request<'_, RmdirRequest>) -> OpRes
 /// beneath it, is therefore re-pointed by [`Session::rebind`], or its next
 /// reopen would fail with `ESTALE` for a move the guest asked for. The entries
 /// are identified before the syscall, because afterwards the old names are
-/// gone.
+/// gone. A target the rename may replace is opened then and identified through
+/// that descriptor, which [`Session::remove_entry`] needs.
 pub fn rename(context: &Context<'_>, request: Request<'_, RenameRequest>) -> OpResult {
     let session = context.session;
     let source_parent = session.node(request.head().node_id.get())?;
@@ -140,19 +147,30 @@ pub fn rename(context: &Context<'_>, request: Request<'_, RenameRequest>) -> OpR
     let source = session.site(&source_parent, &old)?;
     let target = session.site(&target_parent, &new)?;
     let flags = rename_flags_of(request.body().flags.get());
-    let (moved, at_target) = match (identity_at(&source), identity_at(&target)) {
+    let exchange = flags.contains(RenameFlags::EXCHANGE);
+    // An exchange leaves its target a name, so the target is only stat'd.
+    let (replaced, at_target) = if exchange {
+        (None, identity_at(&target))
+    } else {
+        let replaced = OpenedEntry::at(&target)?;
+        let at_target = replaced.as_ref().map(OpenedEntry::host_identity);
+        (replaced, at_target)
+    };
+    let (moved, at_target) = match (identity_at(&source), at_target) {
         // The host leaves both names of one file in place.
         (Some(moving), Some(there)) if moving == there => (None, None),
         identities => identities,
     };
-    let exchanged = at_target.filter(|_| flags.contains(RenameFlags::EXCHANGE));
-    rustix::fs::renameat_with(
-        source.directory.as_fd(),
-        source.name.as_bytes(),
-        target.directory.as_fd(),
-        target.name.as_bytes(),
-        flags,
-    )?;
+    let exchanged = at_target.filter(|_| exchange);
+    session.remove_entry(&target, replaced, || {
+        rustix::fs::renameat_with(
+            source.directory.as_fd(),
+            source.name.as_bytes(),
+            target.directory.as_fd(),
+            target.name.as_bytes(),
+            flags,
+        )
+    })?;
     // Both directions of an exchange are handed over together, so that one
     // table pass applies at most one of them to any node: rewriting the two
     // subtrees in turn would carry the first straight back over with the

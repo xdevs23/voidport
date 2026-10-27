@@ -7,18 +7,48 @@ use rustix::io::Errno;
 use voidport_rules::{HostBacking, Name, Resolution};
 
 use super::resolve::EntrySite;
-use super::{ParentDir, Session};
+use super::{ParentDir, Session, Site};
 use crate::data::handle::{DirListing, ListingEntry};
-use crate::data::node::{Move, Node};
+use crate::data::node::{Move, Node, NodeKey};
 use crate::host::HostIdentity;
-use crate::host::attr::HostAttr;
-use crate::host::open::{pin_relative, reopen};
+use crate::host::attr::{HostAttr, NodeIdentity};
+use crate::host::open::{pin_child, pin_relative, reopen};
 use crate::namespace::Namespace;
 
 /// A synthesized directory has no ids to judge.
 enum Listed {
     Synthesized,
     Host(HostIdentity),
+}
+
+/// The entry at a site, opened before a removal takes its name.
+#[derive(Debug)]
+pub struct OpenedEntry {
+    fd: OwnedFd,
+    identity: NodeIdentity,
+}
+
+impl OpenedEntry {
+    /// `None` for a missing entry, which the removal reports itself.
+    ///
+    /// # Errors
+    ///
+    /// The host errno of every other failed open or stat, before anything is
+    /// removed.
+    pub fn at(site: &Site) -> Result<Option<Self>, Errno> {
+        let fd = match pin_child(site.directory.as_fd(), &site.name) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let identity = HostAttr::of(fd.as_fd())?.node_identity();
+        Ok(Some(Self { fd, identity }))
+    }
+
+    #[must_use]
+    pub fn host_identity(&self) -> HostIdentity {
+        self.identity.host_identity()
+    }
 }
 
 impl Session {
@@ -77,6 +107,33 @@ impl Session {
             })
             .collect();
         Ok((DirListing::new(entries), pinned))
+    }
+
+    /// A program may go on using a file whose last name the guest removes, such
+    /// as its working directory, and afterwards the file cannot be reached
+    /// through any path. So `entry`, the file at `site` opened before `remove`
+    /// runs, goes to the node of this session for that file
+    /// ([`NodePin::remove_name`](crate::data::descriptor_budget::NodePin::remove_name)).
+    ///
+    /// Only the node of this session: its guest kernel drops the removed name
+    /// at once, so the descriptor is open only while the guest uses the node.
+    pub fn remove_entry(
+        &self,
+        site: &Site,
+        entry: Option<OpenedEntry>,
+        remove: impl FnOnce() -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        let Some(entry) = entry else {
+            return remove();
+        };
+        let key = NodeKey::of(&site.path, entry.host_identity(), site.mode);
+        // A statement of its own, so the table lock is released before the
+        // removal.
+        let pin = self.nodes().pin_at(&key, &entry.identity);
+        match pin {
+            Some(pin) => pin.remove_name(entry.fd, remove),
+            None => remove(),
+        }
     }
 
     /// A rename or a link through the mount moves a file the server may still

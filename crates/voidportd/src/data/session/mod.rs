@@ -39,6 +39,7 @@ use crate::records::RecordStore;
 
 pub use attr::{PrivilegedView, record_locators};
 pub use connections::{Kept, Left, Link, Outcome};
+pub use dir::OpenedEntry;
 pub use resolve::{ParentDir, Site};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

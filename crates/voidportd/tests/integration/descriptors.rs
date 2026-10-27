@@ -384,10 +384,10 @@ fn an_open_file_answers_after_its_last_name_is_removed() {
     client.release(handle).expect("releases");
 }
 
-/// A FIFO has no page cache, so only its open handle has a reference to the
-/// path descriptor of its node.
+/// A FIFO has no page cache, so the open handle and the node of the FIFO are
+/// the only references to the path descriptor of that node.
 #[test]
-fn an_open_fifo_has_attributes_after_its_last_name_is_removed_until_its_release() {
+fn an_open_fifo_has_attributes_after_its_last_name_is_removed_until_it_is_forgotten() {
     let fixture = budgeted("unlinked-fifo");
     let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
     client
@@ -415,10 +415,13 @@ fn an_open_fifo_has_attributes_after_its_last_name_is_removed_until_its_release(
 
     client.release(handle).expect("releases");
     evict_everything(&fixture, &mut client, ROOT);
+    assert!(
+        client.getattr(node).is_ok(),
+        "the guest still references the node"
+    );
+    client.forget(node, 1);
     assert_eq!(
-        client
-            .getattr(node)
-            .expect_err("no handle is open any more"),
+        client.getattr(node).expect_err("the guest forgot the node"),
         status::STALE
     );
 }
@@ -443,6 +446,173 @@ fn an_open_directory_has_attributes_after_it_is_removed() {
     let attr = client.getattr(node).expect("an fstat succeeds");
     assert_eq!(u64::from(attr.nlink.get()), host_link_count(&host));
     client.release(handle).expect("releases");
+}
+
+/// A file and a directory the guest still references, such as a working
+/// directory, and the descriptors the test opened before their names were
+/// removed.
+struct Referenced {
+    file: u64,
+    directory: u64,
+    hosts: [OwnedFd; 2],
+}
+
+fn referenced(fixture: &Fixture, client: &mut WireClient) -> Referenced {
+    let file = created(client, ROOT, "file");
+    let directory = client
+        .mkdir(ROOT, "directory", 0o755)
+        .expect("creatable")
+        .node_id;
+    Referenced {
+        file,
+        directory,
+        hosts: [
+            host_descriptor(&fixture.tree("file")),
+            host_descriptor(&fixture.tree("directory")),
+        ],
+    }
+}
+
+fn remove_through(client: &mut WireClient) {
+    client.unlink(ROOT, "file").expect("unlinks");
+    client.rmdir(ROOT, "directory").expect("removes");
+}
+
+/// Every call follows an eviction of the nodes, as in a local filesystem that
+/// completes every call on an inode the kernel still references.
+fn assert_usable(fixture: &Fixture, client: &mut WireClient, referenced: &Referenced) {
+    let [file_host, directory_host] = &referenced.hosts;
+    evict_everything(fixture, client, ROOT);
+    let attr = client.getattr(referenced.file).expect("an fstat succeeds");
+    assert_eq!(u64::from(attr.nlink.get()), host_link_count(file_host));
+    evict_everything(fixture, client, ROOT);
+    let fchmod = SetattrRequest {
+        mode: U32::new(0o600),
+        ..setattr_request(setattr_valid::MODE)
+    };
+    let attr = client
+        .setattr(referenced.file, fchmod)
+        .expect("an fchmod succeeds");
+    assert_eq!(attr.mode.get() & 0o7777, 0o600);
+    evict_everything(fixture, client, ROOT);
+    let attr = client
+        .getattr(referenced.directory)
+        .expect("a stat of the working directory succeeds");
+    assert_eq!(u64::from(attr.nlink.get()), host_link_count(directory_host));
+    evict_everything(fixture, client, ROOT);
+    assert!(
+        names(client, referenced.directory).is_empty(),
+        "the removed directory lists as empty"
+    );
+}
+
+#[test]
+fn a_referenced_node_is_usable_after_its_names_are_removed_through_the_mount() {
+    let fixture = budgeted("removed-referenced");
+    let mut client = mounted(&fixture);
+    let referenced = referenced(&fixture, &mut client);
+    remove_through(&mut client);
+    assert_usable(&fixture, &mut client, &referenced);
+}
+
+#[test]
+fn a_referenced_node_is_usable_after_its_names_are_removed_through_the_mount_while_evicted() {
+    let fixture = budgeted("removed-referenced-evicted");
+    let mut client = mounted(&fixture);
+    let referenced = referenced(&fixture, &mut client);
+    evict_everything(&fixture, &mut client, ROOT);
+    remove_through(&mut client);
+    assert_usable(&fixture, &mut client, &referenced);
+}
+
+#[test]
+fn a_referenced_node_is_usable_after_a_rename_through_the_mount_replaces_it_while_evicted() {
+    let fixture = budgeted("replaced-referenced-evicted");
+    let mut client = mounted(&fixture);
+    let referenced = referenced(&fixture, &mut client);
+    let _replacement = created(&mut client, ROOT, "file-new");
+    client
+        .mkdir(ROOT, "directory-new", 0o755)
+        .map(drop)
+        .expect("creatable");
+    evict_everything(&fixture, &mut client, ROOT);
+    for name in ["file", "directory"] {
+        client
+            .rename(ROOT, &format!("{name}-new"), ROOT, name)
+            .expect("renames over the referenced node");
+    }
+    assert_usable(&fixture, &mut client, &referenced);
+}
+
+/// The entries in `/proc/self/fd` that point to `path` once it is removed.
+fn descriptors_of_removed(path: &Path) -> usize {
+    let removed = format!("{} (deleted)", path.display());
+    fs::read_dir("/proc/self/fd")
+        .expect("the descriptor table lists")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            fs::read_link(entry.path()).is_ok_and(|target| target.as_os_str() == removed.as_str())
+        })
+        .count()
+}
+
+#[test]
+fn forgetting_a_removed_node_closes_its_descriptor() {
+    let fixture = budgeted("removed-forgotten");
+    let mut client = mounted(&fixture);
+    let Referenced {
+        file,
+        directory,
+        hosts,
+    } = referenced(&fixture, &mut client);
+    drop(hosts);
+    remove_through(&mut client);
+    evict_everything(&fixture, &mut client, ROOT);
+    for (node, name) in [(file, "file"), (directory, "directory")] {
+        assert!(client.getattr(node).is_ok());
+        assert_eq!(descriptors_of_removed(&fixture.tree(name)), 1, "{name}");
+        client.forget(node, 1);
+        client.fence();
+        assert_eq!(descriptors_of_removed(&fixture.tree(name)), 0, "{name}");
+    }
+}
+
+/// `rm -rf build && mkdir build` under a shell whose working directory is
+/// `build`.
+#[test]
+fn a_removed_directory_created_again_under_its_name_is_usable_until_it_is_forgotten() {
+    let fixture = budgeted("removed-recreated");
+    let mut client = mounted(&fixture);
+    let removed = client
+        .mkdir(ROOT, "directory", 0o755)
+        .expect("creatable")
+        .node_id;
+    let host = host_descriptor(&fixture.tree("directory"));
+    client.rmdir(ROOT, "directory").expect("removes");
+    let created = client
+        .mkdir(ROOT, "directory", 0o755)
+        .expect("creatable again")
+        .node_id;
+    assert_ne!(created, removed);
+
+    evict_everything(&fixture, &mut client, ROOT);
+    let attr = client
+        .getattr(removed)
+        .expect("a stat of the working directory succeeds");
+    assert_eq!(u64::from(attr.nlink.get()), host_link_count(&host));
+    evict_everything(&fixture, &mut client, ROOT);
+    assert!(
+        names(&mut client, removed).is_empty(),
+        "the removed directory lists as empty"
+    );
+    let looked_up = client.lookup(ROOT, "directory").expect("resolves").node_id;
+    assert_eq!(looked_up, created);
+
+    drop(host);
+    assert_eq!(descriptors_of_removed(&fixture.tree("directory")), 1);
+    client.forget(removed, 1);
+    client.fence();
+    assert_eq!(descriptors_of_removed(&fixture.tree("directory")), 0);
 }
 
 /// The namespace is built for these tests: the `plain` namespace of the fixture
@@ -968,7 +1138,8 @@ fn an_exchange_moves_both_subtrees_and_carries_neither_back() {
 }
 
 /// The node records both names of the inode, so it reopens by whichever name
-/// survived.
+/// survived, and it still returns the attributes of the file once its last name
+/// is gone.
 #[test]
 fn a_link_and_an_unlink_leave_the_node_re_pinnable_either_way() {
     let fixture = budgeted("link-unlink");
@@ -1006,13 +1177,18 @@ fn a_link_and_an_unlink_leave_the_node_re_pinnable_either_way() {
         "the name the guest linked it under is still there"
     );
 
+    let host = host_descriptor(&fixture.tree("second"));
     client.unlink(ROOT, "second").expect("unlinks");
     evict_everything(&fixture, &mut client, ROOT);
     assert_eq!(
-        client
-            .getattr(node.node_id)
-            .expect_err("no name is left to re-pin by"),
-        status::STALE
+        u64::from(
+            client
+                .getattr(node.node_id)
+                .expect("the node still returns the attributes of the file")
+                .nlink
+                .get()
+        ),
+        host_link_count(&host)
     );
 }
 

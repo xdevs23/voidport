@@ -20,6 +20,13 @@
 //! above the budget until that lease is given up, and a lease refused a slot
 //! keeps its descriptor until its recall ends.
 //!
+//! A descriptor of a file whose last name is gone is not a cache entry, since
+//! no reopen could find the file again. When a removal through a mount takes
+//! that last name, the node of that mount stores the descriptor the removal
+//! opened, outside the budget, until the node is dropped. The guest kernel of
+//! that mount drops the removed name at once, so it forgets the node unless
+//! something such as a working directory still uses it.
+//!
 //! The ledger lock is never held across a host syscall and never across the
 //! table lock of a session. Eviction takes descriptors out of their slots under
 //! the ledger lock and closes them after releasing it. A reopen takes only the
@@ -29,7 +36,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::os::fd::{AsFd as _, OwnedFd};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use rustix::io::Errno;
 use voidport_rules::{HostBacking, NamespacePath};
@@ -55,6 +62,8 @@ pub struct NodePin {
     identity: NodeIdentity,
     host_paths: Mutex<HostPaths<HostBacking>>,
     state: Mutex<Slot>,
+    /// Set by [`Self::remove_name`] once the last name of the file is gone.
+    unnamed: OnceLock<Arc<OwnedFd>>,
     /// Single-flight: one reopen per node, however many threads wait for it.
     repin: Mutex<()>,
 }
@@ -128,6 +137,9 @@ impl NodePin {
     /// running operation uses it any more. Every other host errno, such as a
     /// resource or IO error, propagates unchanged.
     pub fn descriptor(self: &Arc<Self>, namespace: &Namespace) -> Result<Arc<OwnedFd>, Errno> {
+        if let Some(fd) = self.unnamed.get() {
+            return Ok(Arc::clone(fd));
+        }
         if let Some(fd) = self.resident() {
             self.budget.touch(self);
             return Ok(fd);
@@ -138,6 +150,44 @@ impl NodePin {
     #[must_use]
     pub fn resident(&self) -> Option<Arc<OwnedFd>> {
         self.state().resident().cloned()
+    }
+
+    #[must_use]
+    pub fn has_no_name(&self) -> bool {
+        self.unnamed.get().is_some()
+    }
+
+    /// `entry` is the file of this node, opened before `remove` takes one of
+    /// its names. Where that was the last name, the node stores `entry` from
+    /// then on, since afterwards the file cannot be reached through any path.
+    ///
+    /// `remove` runs under the single-flight lock, so a reopen that overlaps it
+    /// waits and then returns `entry`. A reopen of its own would walk to a name
+    /// that is gone and fail with `ESTALE`.
+    ///
+    /// # Errors
+    ///
+    /// The errno of `remove`.
+    pub fn remove_name(
+        &self,
+        entry: OwnedFd,
+        remove: impl FnOnce() -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        let _flight = self.repin.lock().unwrap_or_else(PoisonError::into_inner);
+        remove()?;
+        match HostAttr::of(entry.as_fd()) {
+            Ok(attr) if attr.has_no_name() => {
+                // The host refuses to link a file whose last name is gone, so a
+                // second removal cannot find it set.
+                let _set_once = self.unnamed.set(Arc::new(entry));
+            }
+            Ok(_) => {}
+            Err(errno) => tracing::warn!(
+                %errno,
+                "the link count of a removed entry could not be read, so its node fails with ESTALE once evicted"
+            ),
+        }
+        Ok(())
     }
 
     /// A snapshot, as [`Self::first_host_path`] is.
@@ -181,6 +231,9 @@ impl NodePin {
         // The thread that takes this lock reopens. Every other thread waits and
         // then finds the slot filled by the check below.
         let _flight = self.repin.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(fd) = self.unnamed.get() {
+            return Ok(Arc::clone(fd));
+        }
         if let Some(fd) = self.resident() {
             self.budget.touch(self);
             return Ok(fd);
@@ -505,6 +558,7 @@ impl DescriptorBudget {
                 descriptor: Cached::Resident(Arc::new(fd)),
                 tick: 0,
             }),
+            unnamed: OnceLock::new(),
             repin: Mutex::new(()),
         });
         self.admit(&pin);
@@ -616,6 +670,7 @@ fn backing_at(namespace: &Namespace, path: &NamespacePath) -> Option<HostBacking
 mod tests {
     use super::*;
     use crate::host::{FileKind, Grafts};
+    use std::os::fd::AsRawFd as _;
     use std::path::Path;
     use voidport_rules::{
         HostTarget, Name, Ownership, OwnershipMode, RuleSpec, RuleTable, ServerIdentity, ShareMode,
@@ -907,6 +962,70 @@ mod tests {
                 .expect_err("the descriptor has no reference left"),
             Errno::STALE
         );
+    }
+
+    #[test]
+    fn a_node_stores_the_descriptor_of_the_removal_of_its_last_name_until_it_is_dropped() {
+        let scratch = TempDir::new("pin-removal");
+        let namespace = namespace_grafting(scratch.path());
+        let budget = DescriptorBudget::new(1);
+        let first = scratch.write("first", b"contents");
+        let second = scratch.join("second");
+        std::fs::hard_link(&first, &second).expect("linkable");
+        let pin = budget.pin(entry(&scratch, "first"));
+        pin.with_host_paths(|paths| paths.put_first(backing(scratch.path(), "second")));
+
+        pin.remove_name(open_path(&first), || rustix::fs::unlink(&first))
+            .expect("removes");
+        assert!(!pin.has_no_name(), "the file has a second name");
+        pin.remove_name(open_path(&second), || rustix::fs::unlink(&second))
+            .expect("removes");
+        assert!(pin.has_no_name());
+
+        let _filler = evict(&budget, &scratch, &pin);
+        let stored = pin
+            .descriptor(&namespace)
+            .expect("the descriptor the removal opened");
+        let closed = Arc::downgrade(&stored);
+        drop((stored, pin));
+        assert!(
+            closed.upgrade().is_none(),
+            "dropping the node closed the descriptor"
+        );
+    }
+
+    /// The reopen starts once the name is gone and before the node stores the
+    /// descriptor the removal opened.
+    #[test]
+    fn a_reopen_overlapping_the_removal_of_the_last_name_returns_the_descriptor_it_opened() {
+        let scratch = TempDir::new("pin-removal-overlap");
+        let namespace = namespace_grafting(scratch.path());
+        let budget = DescriptorBudget::new(1);
+        let path = scratch.write("removed", b"contents");
+        let pin = budget.pin(entry(&scratch, "removed"));
+        let _filler = evict(&budget, &scratch, &pin);
+        let opened = open_path(&path);
+        let opened_number = opened.as_raw_fd();
+
+        std::thread::scope(|threads| {
+            let mut overlapping = None;
+            pin.remove_name(opened, || {
+                rustix::fs::unlink(&path)?;
+                overlapping = Some(threads.spawn(|| pin.descriptor(&namespace)));
+                assert!(
+                    pin.repin.try_lock().is_err(),
+                    "the reopen waits for the removal"
+                );
+                Ok(())
+            })
+            .expect("removes");
+            let reopened = overlapping
+                .expect("spawned")
+                .join()
+                .expect("the reopen returns")
+                .expect("the descriptor the removal opened");
+            assert_eq!(reopened.as_raw_fd(), opened_number);
+        });
     }
 
     #[test]

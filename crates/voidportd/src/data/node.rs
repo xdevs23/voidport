@@ -423,25 +423,23 @@ impl NodeTable {
     /// predecessor. Where `found` shows that the entry under the key is not the
     /// file the node refers to, the caller creates a fresh node, and the old
     /// node frees the key in one of two ways:
-    /// * Where the node still records `found.at`, the host replaced the entry
-    ///   there without the server. The node is retired: its id fails with
-    ///   `ESTALE`, so the guest kernel walks the path again, and a `forget` for
-    ///   it is a no-op.
-    /// * Otherwise a rename through a mount moved the file away from there. The
-    ///   node gives the key up and remains until its `forget`, so a guest holding
-    ///   it, such as through an open directory, still uses the file where it is
-    ///   now.
+    /// * Where the node still records `found.at` and its file has a name, the
+    ///   host replaced the entry there without the server. The node is retired:
+    ///   its id fails with `ESTALE`, so the guest kernel walks the path again,
+    ///   and a `forget` for it is a no-op.
+    /// * Otherwise a rename through a mount moved the file away from there, or
+    ///   a removal through this mount took its last name. The node gives the
+    ///   key up and remains until its `forget`, so the calls of a guest that
+    ///   uses it, such as through an open directory, still apply to the file.
     pub fn revisit(&mut self, key: &NodeKey, found: Option<Found<'_>>) -> Option<Node> {
         let id = *self.index.get(key)?;
         let entry = self.nodes.get_mut(&id).expect("the index names a node");
         if let Some(found) = found
             && !still_the_same(entry.node.identity(), found.identity)
         {
-            if entry
-                .node
-                .pin()
-                .is_some_and(|pin| pin.with_host_paths(|paths| paths.contains(found.at)))
-            {
+            if entry.node.pin().is_some_and(|pin| {
+                !pin.has_no_name() && pin.with_host_paths(|paths| paths.contains(found.at))
+            }) {
                 self.remove(id);
             } else {
                 entry.key = None;
@@ -451,6 +449,18 @@ impl NodeTable {
         }
         entry.lookups += 1;
         Some(entry.node.clone())
+    }
+
+    /// The node under `key`, while it refers to the file `found`.
+    #[must_use]
+    pub fn pin_at(&self, key: &NodeKey, found: &NodeIdentity) -> Option<Arc<NodePin>> {
+        let id = self.index.get(key)?;
+        self.nodes
+            .get(id)?
+            .node
+            .pin()
+            .filter(|pin| pin.identity().matches(found))
+            .cloned()
     }
 
     #[must_use]

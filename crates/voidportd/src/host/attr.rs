@@ -265,6 +265,11 @@ impl HostAttr {
         self.stat.stx_nlink
     }
 
+    #[must_use]
+    pub fn has_no_name(&self) -> bool {
+        self.link_count() == 0
+    }
+
     /// The attributes this entry presents to a guest, or `None` when ownership
     /// policy hides it. A special file whose device number does not fit the 32
     /// bits of the protocol is hidden too, since a guest would see another
