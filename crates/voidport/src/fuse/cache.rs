@@ -30,7 +30,9 @@ pub struct MountCache {
     kept: Arc<KeptGrants>,
 }
 
-/// Nothing is cached and no read or write goes ahead until it is dropped.
+/// Nothing is cached and no request goes ahead until it is dropped, except a
+/// request made during a pass of a drop of the node named by the request: it
+/// goes ahead, and a later pass removes the pages added by it.
 #[derive(Debug)]
 pub struct Lapse {
     _pages: pages::Lapse,

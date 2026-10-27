@@ -189,7 +189,8 @@ async fn a_lapse_lets_the_renewal_go_on_while_a_drop_waits_for_a_locked_page() {
 
 #[tokio::test(start_paused = true)]
 async fn the_end_of_the_granting_session_drops_the_pages_and_holds_the_reads() {
-    let (cache, dropper, _guardian) = cache(plain(0).0);
+    let (dropper, mut endings) = plain(0);
+    let (cache, _, _guardian) = cache(dropper);
     cache.pages.fill(7, 0, 4096, Access::PageCache).await;
     let mut window = PageWindow::new();
     window.granted(&cache, granted(), window.now());
@@ -208,7 +209,18 @@ async fn the_end_of_the_granting_session_drops_the_pages_and_holds_the_reads() {
     };
     window.granted(&cache, later, window.now());
     read.await;
-    assert!(dropper.drops().iter().any(|&(node_id, ..)| node_id == 7));
+
+    // The task of the drops holds the last reference to the dropper once the
+    // cache is gone, so the drops end with that task.
+    drop(cache);
+    let mut dropped_nodes = Vec::new();
+    while let Some(node_id) = endings.recv().await {
+        dropped_nodes.push(node_id);
+    }
+    assert!(
+        dropped_nodes.contains(&7),
+        "the pages of node 7 are dropped"
+    );
 }
 
 #[tokio::test]

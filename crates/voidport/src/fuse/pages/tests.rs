@@ -254,6 +254,157 @@ async fn a_read_that_goes_ahead_during_a_drop_is_dropped_by_another() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_waiting_request_goes_ahead_once_a_drop_starts() {
+    let (dropper, mut pauses, _) = pausing(7);
+    let (pages, dropper, _guardian) = pages(dropper);
+    let page = pages.page;
+    open(&pages, 7);
+    pages.fill(7, 0, page, Access::PageCache).await;
+    let (lapse, _) = pages.hold();
+    let mut read = Box::pin(pages.fill(7, 0, page, Access::PageCache));
+    assert!(
+        pending(&mut read).await,
+        "a request waits while the lapse is in effect"
+    );
+
+    let releasing = tokio::spawn({
+        let pages = Arc::clone(&pages);
+        async move { pages.released(7).await }
+    });
+    // The drop waits for a page locked past the request by the readahead of
+    // the request.
+    pauses.started.recv().await.expect("the first pass starts");
+    assert!(
+        !pending(&mut read).await,
+        "the request goes ahead, so that the readahead sends its next request"
+    );
+    pauses.go.send(()).expect("the first pass ends");
+    pauses.started.recv().await.expect("a second pass starts");
+    pauses.go.send(()).expect("the second pass ends");
+    releasing
+        .await
+        .expect("the release ends")
+        .expect("the pages are dropped");
+
+    assert_eq!(
+        dropper.drops(),
+        [(7, 0, None), (7, 0, Some(page))],
+        "the second pass removes the page covered by the request that went ahead"
+    );
+    drop(lapse);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_request_during_a_pass_goes_ahead_and_forces_one_more_pass() {
+    let (dropper, mut pauses, _) = pausing(7);
+    let (pages, dropper, _guardian) = pages(dropper);
+    let page = pages.page;
+    pages.fill(7, 0, page, Access::PageCache).await;
+    let mut recalling = tokio::spawn({
+        let pages = Arc::clone(&pages);
+        async move {
+            drop(pages.recall(7).await);
+        }
+    });
+
+    // From the second pass on, each request lies past the spans of the pass.
+    for offset in [0, 2 * page, 4 * page] {
+        pauses.started.recv().await.expect("a pass starts");
+        let mut read = Box::pin(pages.fill(7, offset, page, Access::PageCache));
+        assert!(
+            !pending(&mut read).await,
+            "the request at {offset} goes ahead during the pass"
+        );
+        pauses.go.send(()).expect("the pass ends");
+    }
+    pauses.started.recv().await.expect("a last pass starts");
+    assert!(
+        pending(&mut recalling).await,
+        "the recall waits for the last pass"
+    );
+    pauses.go.send(()).expect("the last pass ends");
+    recalling.await.expect("the recall ends");
+
+    assert_eq!(
+        dropper.drops(),
+        [
+            (7, 0, None),
+            (7, 0, Some(page)),
+            (7, 2 * page, Some(page)),
+            (7, 4 * page, Some(page)),
+        ],
+        "each pass drops what went ahead during the pass before, and the pass \
+         during which nothing went ahead is the last"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_writeback_started_by_a_drop_goes_ahead_and_a_direct_write_forces_no_pass() {
+    let (dropper, mut pauses, _) = pausing(7);
+    let (pages, dropper, _guardian) = pages(dropper);
+    let page = pages.page;
+    pages.fill(7, 0, page, Access::PageCache).await;
+    let (lapse, dropping) = pages.lapse();
+    let dropping = tokio::spawn(dropping);
+
+    pauses.started.recv().await.expect("the first pass starts");
+    pages.fill(7, page, 10, Access::PageCache).await;
+    pages.fill(7, 2 * page, 10, Access::Direct).await;
+    pauses.go.send(()).expect("the first pass ends");
+    pauses.started.recv().await.expect("a second pass starts");
+    pauses.go.send(()).expect("the second pass ends");
+    dropping.await.expect("the drops end");
+
+    assert_eq!(
+        dropper.drops(),
+        [(7, 0, None), (7, page, Some(page))],
+        "only the page of the writeback is dropped again"
+    );
+    drop(lapse);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_waiting_on_a_node_that_is_forgotten_goes_ahead_after_the_lapse() {
+    let (pages, _, guardian) = pages(plain(0).0);
+    pages.looked_up(7);
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    let (lapse, _) = pages.hold();
+    let mut read = Box::pin(pages.fill(7, 0, 4096, Access::PageCache));
+    assert!(
+        pending(&mut read).await,
+        "the request waits while the lapse is in effect"
+    );
+
+    assert!(pages.forget(7, 1), "no lookup is left");
+    assert!(
+        pending(&mut read).await,
+        "the request tells the guardian again"
+    );
+    let told = pages
+        .shard(7)
+        .nodes
+        .get(&7)
+        .and_then(|fills| fills.told)
+        .expect("the guardian is told of the node again");
+    pages.feed.written(told).await;
+    assert!(
+        pending(&mut read).await,
+        "the request still waits while the lapse is in effect"
+    );
+    drop(lapse);
+    assert!(!pending(&mut read).await, "the request goes ahead");
+
+    pages.feed.close();
+    pages.feed.written(u64::MAX).await;
+    let told = std::iter::from_fn(|| receive(&guardian).expect("a message"));
+    assert_eq!(
+        told.collect::<Vec<_>>(),
+        [Event::Cached(7), Event::Forgot(7), Event::Cached(7)],
+        "the guardian is told of the node again before the request goes ahead"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_drop_is_tried_again_before_the_recall_ends() {
     let (pages, dropper, _guardian) = pages(plain(2).0);
     drop(pages.recall(7).await);
@@ -283,18 +434,12 @@ async fn a_recall_before_the_notifier_is_attached_waits_for_it() {
 }
 
 #[test]
-fn a_drop_leaves_the_pages_of_waiting_reads_alone() {
-    use std::slice::from_ref;
-
+fn a_drop_merges_the_spans_that_overlap_or_touch() {
     assert_eq!(
-        without(&[0..100, 50..200, 300..400], &[20..30, 150..350]),
-        [0..20, 30..150, 350..400]
+        merged(vec![300..400, 0..100, 50..200, 400..500]),
+        [0..200, 300..500]
     );
-    assert_eq!(
-        without(&[WHOLE], from_ref(&(0..10))),
-        from_ref(&(10..u64::MAX))
-    );
-    assert!(without(from_ref(&(10..20)), from_ref(&(0..30))).is_empty());
+    assert_eq!(merged(vec![10..20, WHOLE]), [WHOLE]);
 }
 
 #[tokio::test(start_paused = true)]

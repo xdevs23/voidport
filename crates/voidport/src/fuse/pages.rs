@@ -12,20 +12,31 @@
 //! of a write that leaves a page the cache did not have partly unwritten
 //! (`fuse_fill_write_pages`, `fs/fuse/file.c`). A read or a write that started
 //! before the recall therefore has its page removed by the drop, after it is
-//! done. Two kinds need more:
+//! done.
 //!
-//! * a read or a write that waits here locked its pages before it waited, so the
-//!   drop leaves the pages of every waiting one alone, which a read has not
-//!   filled yet;
-//! * a read or a write that reaches this client during the drop, the writeback
-//!   the drop starts included, may have locked a page the drop waits for, so it
-//!   goes ahead when its pages lie in what the drop removes, and another drop
-//!   then removes the pages it adds, or the dirty page whose writeback failed.
+//! Any other request of the node may have locked a page awaited by the drop:
+//! one that waits here, one that reaches this client during the drop, and the
+//! writeback started by the drop. So every request of the node goes ahead
+//! while a pass of the drop runs, and the start of a pass wakes the requests
+//! that wait. A page awaited by the drop can lie past the request: the kernel
+//! locks every page of a run of missing pages of a readahead before it sends
+//! the first request of that run, and without `ASYNC_READ` it sends the next
+//! request only once the one before is answered (`page_cache_ra_unbounded`,
+//! `mm/readahead.c`, and `fuse_readahead`, `fs/fuse/file.c`). Another pass
+//! then removes the pages added by the requests from the page cache that went
+//! ahead, or the dirty page on which the writeback failed.
 //!
-//! The drops end once one ran during which nothing went ahead. A drop the
-//! kernel fails is tried again until it succeeds, because the recall is replied
-//! to only once every page is gone. A mount that ended does not try again,
-//! because the kernel fails every drop once the connection ended.
+//! The drop ends after a pass during which no request from the page cache went
+//! ahead, so a node that the guest reads without a pause keeps the drop going
+//! for as long as the requests go on. A request made to wait during a later
+//! pass would bring the stall back, since that pass can wait for a page that
+//! only the next request of a readahead fills. The wait of a writer on the
+//! host is bounded by the recall deadline of the server: the server lets the
+//! writer go on without the reply once the window granted to the mount before
+//! the recall has lapsed. A drop the kernel fails is tried again until it
+//! succeeds, because the recall is replied to only once every page is gone. A
+//! mount that ended does not try again, because the kernel fails every drop
+//! once the connection ended.
 //!
 //! The pages are valid only within a window the server grants the mount at
 //! every renewal ([`voidport_session::window`]), because a server that cannot
@@ -99,14 +110,14 @@ enum Remaining {
 struct Fills {
     holds: usize,
     /// What may be cached that no drop has removed since: the whole file
-    /// while nothing holds the reads and writes, and the spans of those that
-    /// went ahead during a drop.
+    /// while the node is not held, and the spans of the requests from the page
+    /// cache that went ahead during a drop.
     cached: Vec<Span>,
     /// Whether a read or a write from the page cache went ahead since a drop
     /// last took `cached`.
     filled: bool,
-    dropping: Option<Vec<Span>>,
-    waiting: Vec<Span>,
+    /// Whether a pass of a drop of the pages of the node runs.
+    dropping: bool,
     /// Once the guardian was told of the node, how many messages the feed
     /// has sent when the guardian has it.
     told: Option<u64>,
@@ -170,20 +181,13 @@ enum Retry {
     Once,
 }
 
-struct Waiting<'a> {
-    pages: &'a PageCache,
-    node_id: u64,
-    span: Span,
-}
-
 impl Default for Fills {
     fn default() -> Self {
         Self {
             holds: 0,
             cached: vec![WHOLE],
             filled: false,
-            dropping: None,
-            waiting: Vec::new(),
+            dropping: false,
             told: None,
             changed: watch::Sender::new(()),
         }
@@ -232,39 +236,28 @@ impl PageCache {
         self.file_io
     }
 
-    /// Lets a read or a write of `len` bytes at `offset` of node `node_id` go
-    /// ahead, once the guardian has the node, no recall holds the reads and
-    /// writes of the node, and the window has not lapsed.
+    /// Lets a request to read or write `len` bytes at `offset` of node
+    /// `node_id` go ahead once the guardian has the node and either a pass of a
+    /// drop of the node runs or the node is not held.
     pub(super) async fn fill(&self, node_id: u64, offset: u64, len: u64, access: Access) {
-        self.tell_guardian(node_id).await;
         let span = self.span(offset, len);
-        let mut waiting = None;
         loop {
+            // Again after every wait, since a forget may have removed the
+            // node meanwhile.
+            self.tell_guardian(node_id).await;
             let mut changed = {
                 let mut shard = self.shard(node_id);
                 let lapsed = shard.lapses > 0;
                 let fills = shard.nodes.entry(node_id).or_default();
                 let held = fills.holds > 0 || lapsed;
-                // The drop may wait for a page this request locked.
-                let during_a_drop = held
-                    && fills
-                        .dropping
-                        .as_deref()
-                        .is_some_and(|dropping| overlaps(dropping, &span));
-                if !held || during_a_drop {
-                    if during_a_drop {
-                        fills.cached.push(span);
+                if !held || fills.dropping {
+                    if access == Access::PageCache {
+                        fills.filled = true;
+                        if held {
+                            fills.cached.push(span);
+                        }
                     }
-                    fills.filled |= access == Access::PageCache;
                     return;
-                }
-                if waiting.is_none() {
-                    fills.waiting.push(span.clone());
-                    waiting = Some(Waiting {
-                        pages: self,
-                        node_id,
-                        span: span.clone(),
-                    });
                 }
                 fills.changed.subscribe()
             };
@@ -327,7 +320,7 @@ impl PageCache {
         if fills.told.take().is_some() {
             let _not_awaited = self.feed.tell(Event::Forgot(node_id));
         }
-        if fills.holds == 0 && fills.dropping.is_none() && fills.waiting.is_empty() {
+        if fills.holds == 0 && !fills.dropping {
             drop(shard.nodes.remove(&node_id));
         }
         true
@@ -397,16 +390,16 @@ impl PageCache {
             let pass = {
                 let mut shard = self.shard(node_id);
                 let fills = shard.nodes.entry(node_id).or_default();
-                if fills.dropping.is_some() {
+                if fills.dropping {
                     Pass::After(fills.changed.subscribe())
                 } else {
-                    let spans = without(&std::mem::take(&mut fills.cached), &fills.waiting);
+                    let spans = merged(std::mem::take(&mut fills.cached));
                     fills.filled = false;
                     if spans.is_empty() {
                         return Ok(());
                     }
                     shard.change(Woken::Node(node_id), |shard| {
-                        shard.nodes.entry(node_id).or_default().dropping = Some(spans.clone());
+                        shard.nodes.entry(node_id).or_default().dropping = true;
                     });
                     Pass::Drops(spans)
                 }
@@ -421,7 +414,7 @@ impl PageCache {
             let dropped = self.invalidate(node_id, spans.clone()).await;
             self.shard(node_id).change(Woken::Node(node_id), |shard| {
                 let fills = shard.nodes.entry(node_id).or_default();
-                fills.dropping = None;
+                fills.dropping = false;
                 if dropped.is_err() {
                     fills.cached.extend(spans);
                     fills.filled = true;
@@ -431,10 +424,11 @@ impl PageCache {
         }
     }
 
-    /// Holds every read and write until the returned lapse is dropped, and
-    /// drops the pages of every node in the returned future. Each node remains
-    /// held until its pages are dropped, also after the lapse. A node first
-    /// read meanwhile has no pages: its reads wait.
+    /// Makes every request wait until the returned lapse is dropped, and drops
+    /// the pages of every node in the returned future. Each node remains held
+    /// until its pages are dropped, also after the lapse, except for the
+    /// requests that go ahead during a pass of the drop of the node. A node
+    /// first read meanwhile has no pages: the requests to it wait.
     pub(crate) fn lapse(self: &Arc<Self>) -> (Lapse, impl Future<Output = ()> + Send + 'static) {
         let (lapse, nodes) = self.hold();
         let nodes = nodes
@@ -539,33 +533,14 @@ fn locked(shard: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
     shard.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn overlaps(spans: &[Span], span: &Span) -> bool {
-    spans
-        .iter()
-        .any(|other| other.start < span.end && span.start < other.end)
-}
-
-fn without(spans: &[Span], holes: &[Span]) -> Vec<Span> {
-    let mut sorted = spans.to_vec();
-    sorted.sort_by_key(|span| span.start);
+fn merged(mut spans: Vec<Span>) -> Vec<Span> {
+    spans.sort_by_key(|span| span.start);
     let mut merged: Vec<Span> = Vec::new();
-    for span in sorted {
+    for span in spans {
         match merged.last_mut() {
             Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
             _ => merged.push(span),
         }
-    }
-    for hole in holes {
-        merged = merged
-            .into_iter()
-            .flat_map(|span| {
-                [
-                    span.start..hole.start.min(span.end),
-                    hole.end.max(span.start)..span.end,
-                ]
-            })
-            .filter(|span| !span.is_empty())
-            .collect();
     }
     merged
 }
@@ -631,16 +606,6 @@ impl Drop for Lapsed {
                     fills.cached = vec![WHOLE];
                 }
             });
-        }
-    }
-}
-
-impl Drop for Waiting<'_> {
-    fn drop(&mut self) {
-        if let Some(fills) = self.pages.shard(self.node_id).nodes.get_mut(&self.node_id)
-            && let Some(at) = fills.waiting.iter().position(|span| *span == self.span)
-        {
-            let _own_span = fills.waiting.swap_remove(at);
         }
     }
 }
