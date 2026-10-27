@@ -346,6 +346,9 @@ impl FileCache {
             self.retake(state);
             return;
         };
+        if state.widening_replaces(description) {
+            return;
+        }
         let file = LeaseFile::new(&self.leases, Arc::clone(description), None, self);
         if self.leases.take(file.fd(), file.kind()).is_ok() {
             state.lease_taken(file);
@@ -507,6 +510,17 @@ impl State {
         };
         self.lease = Lease::Open(description);
         Ok(())
+    }
+
+    /// An open that waits to read or write the file in a way the description
+    /// does not would recall a lease on it. Such an open replaces the
+    /// description by one opened for reading and writing.
+    fn widening_replaces(&self, description: &Description) -> bool {
+        let both = Access {
+            read: true,
+            write: true,
+        };
+        self.widening > 0 && !Access::of(description.access()).covers(both)
     }
 
     fn close_if_unused(&mut self) {

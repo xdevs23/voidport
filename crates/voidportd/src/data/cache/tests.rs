@@ -271,3 +271,43 @@ async fn a_read_into_the_page_cache_waits_for_an_open_that_widens_the_descriptio
     assert!(io.description().access().contains(OFlags::RDWR));
     drop(read_write);
 }
+
+#[tokio::test]
+async fn an_open_takes_no_lease_on_the_description_that_a_waiting_open_replaces() {
+    let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+    let scratch = TempDir::new("open-widening");
+    let (pinned, identity) = pinned_file(&scratch, "file");
+    let queue = NotificationQueue::new();
+    let recalls = Recalls::new();
+    recalls.route(Some(&queue));
+    renew_window(&recalls, Duration::from_secs(60)).await;
+    let cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let locks = FileLocks::default();
+    let grant = uncached_beside_a_host_writer(&cache, &pinned, &scratch.join("file"));
+    let reading = cached(cache.open(&pinned, OFlags::RDONLY, &locks, None));
+    let Err(Unserved::Postponed(widening)) = cache.open(&pinned, OFlags::RDWR, &locks, None) else {
+        panic!("an open for writing recalls the pages of the read lease first");
+    };
+    let recall = recall_sent(&queue).await;
+    drop(reading);
+    recalls.replied(recall);
+    assert!(!cache.leased(), "the read lease is given up");
+
+    let other = uncached(cache.open(&pinned, OFlags::RDONLY, &locks, None));
+    assert!(
+        !cache.leased(),
+        "the open for writing would recall a lease on the description opened for reading"
+    );
+    widening.ended().await.expect("the recall closed");
+    let Ok(read_write) = cache.open(&pinned, OFlags::RDWR, &locks, None) else {
+        panic!("the open for writing goes on");
+    };
+    drop(widening);
+    assert!(cache.leased());
+    assert!(
+        pending(&mut Box::pin(queue.next())).await,
+        "nothing is recalled again"
+    );
+    drop(grant.filling().expect("the read goes on"));
+    drop((other, read_write));
+}

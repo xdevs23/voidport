@@ -37,9 +37,7 @@ impl FileCache {
         if matches!(state.lease, Lease::Wanted { .. }) {
             return FillLease::Waits(self.waiting_for_lease(state));
         }
-        // The new lease would be on the description that the widening open
-        // replaces.
-        if state.widening > 0 {
+        if state.widening_replaces(description) {
             return FillLease::Waits(self.postponed(Until::Widened));
         }
         match self.recalls.delivery() {
