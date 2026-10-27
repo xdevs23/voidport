@@ -219,14 +219,21 @@ rules allow. The traffic is neither encrypted nor authenticated.
 ## Develop
 
 ```console
-$ ./check
+$ nix run .#check
 ```
 
-`./check` runs `cargo fmt --check`, `cargo clippy -D warnings` and the test
-suite of the workspace in the development shell. Run the tests of one crate
-with `nix develop -c cargo test -p voidportd`. The end-to-end tests mount over
-FUSE and need `/dev/fuse`. `kernel/ladder` builds and checks the kernel module
-and runs its tests in KVM guests.
+`nix run .#check` runs `cargo fmt --check`, `cargo clippy -D warnings` and the
+test suite of the workspace in the development shell. Run the tests of one
+crate with `nix develop -c cargo test -p voidportd`. The end-to-end tests mount
+over FUSE and need `/dev/fuse`.
+
+`nix run .#kernel-ladder` runs the kernel ladder: the tests of the kernel
+module, one step after the other, on the stable, longterm and mainline kernels
+and on a debug build of each. The steps build the module, check its format
+and lints against the configuration of the kernel tree, and mount voidport in
+KVM guests.
+
+Both commands use the checkout that contains the current directory.
 
 ## License
 

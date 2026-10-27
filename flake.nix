@@ -161,6 +161,51 @@
         };
       });
 
+      # Both scripts read and write the checkout they belong to, so the apps
+      # run the copy in the checkout around the current directory and never
+      # the copy in the store.
+      apps = forAllSystems (
+        pkgs:
+        let
+          checkoutScript =
+            {
+              name,
+              script,
+              description,
+            }:
+            {
+              type = "app";
+              meta = { inherit description; };
+              program = pkgs.lib.getExe (
+                pkgs.writeShellApplication {
+                  inherit name;
+                  runtimeInputs = [ pkgs.git ];
+                  text = ''
+                    checkout=$(git rev-parse --show-toplevel)
+                    if [ ! -x "$checkout/${script}" ]; then
+                      echo "${name}: $checkout is not a voidport checkout" >&2
+                      exit 1
+                    fi
+                    exec "$checkout/${script}" "$@"
+                  '';
+                }
+              );
+            };
+        in
+        {
+          check = checkoutScript {
+            name = "voidport-check";
+            script = "check";
+            description = "Check the format, lints and tests of the workspace";
+          };
+          kernel-ladder = checkoutScript {
+            name = "voidport-kernel-ladder";
+            script = "kernel/ladder";
+            description = "Build and check the kernel module and run its tests in KVM guests";
+          };
+        }
+      );
+
       formatter = forAllSystems (pkgs: pkgs.nixfmt-rfc-style);
     };
 }
