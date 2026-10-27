@@ -21,8 +21,6 @@ use crate::workload::{self, Seed, Site, State};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
-const SETTLE_PATIENCE: Duration = Duration::from_secs(20);
-
 /// It bounds a spin: a class whose every operation fails at once would
 /// otherwise record millions of failures a second.
 const FAILURE_PAUSE: Duration = Duration::from_millis(1);
@@ -658,7 +656,12 @@ impl<'a> Running<'a> {
             self.verdicts
                 .report(Violation::LeakedLoopDevice { device, backing });
         }
-        let after = settled(&self.plan.probe, ran, &self.connections);
+        // After a stalled run the connections are ended, so the sample returns
+        // at once without the quantities of the control socket.
+        let after = self.plan.probe.sample_once_disconnected(
+            u64::try_from(ran.as_millis()).unwrap_or(u64::MAX),
+            &self.connections,
+        );
         self.log.write(&LogLine::Sample(after));
         for violation in crate::invariant::retained(&self.baseline, &after) {
             self.verdicts.report(violation);
@@ -729,22 +732,6 @@ fn wait_for_the_operations_in_flight(
         waiting().is_empty() || ending.stalled(reference)
     });
     waiting()
-}
-
-/// The last sample is taken after a short settle, because the unmount of the
-/// client and the server noticing it are two events. It is a settle, not a
-/// retry. After a stalled run the connections are ended, so a sample then
-/// returns at once without the control quantities.
-fn settled(probe: &Probe, ran: Duration, connections: &Arc<Connections>) -> Sample {
-    let elapsed_ms = u64::try_from(ran.as_millis()).unwrap_or(u64::MAX);
-    let deadline = Instant::now() + SETTLE_PATIENCE;
-    loop {
-        let sample = probe.sample(elapsed_ms, connections);
-        if sample.sessions.is_none_or(|sessions| sessions == 0) || Instant::now() >= deadline {
-            return sample;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }
 
 fn class_report(class: Class, workers: u64, metrics: &Metrics) -> ClassReport {

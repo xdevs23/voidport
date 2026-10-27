@@ -65,12 +65,35 @@ impl Probe {
     /// ends a sample that waits for a response.
     #[must_use]
     pub fn sample(&self, elapsed_ms: u64, connections: &Arc<Connections>) -> Sample {
+        self.take(elapsed_ms, connections, &Request::SessionList {})
+    }
+
+    /// Taken once the server has no data connection open and has handled the
+    /// end of each, so a session it still lists outlived its connections.
+    #[must_use]
+    pub fn sample_once_disconnected(
+        &self,
+        elapsed_ms: u64,
+        connections: &Arc<Connections>,
+    ) -> Sample {
+        self.take(
+            elapsed_ms,
+            connections,
+            &Request::SessionListOnceDisconnected {},
+        )
+    }
+
+    /// The sessions are listed first, so the other quantities are read after
+    /// the server replied to `listing`.
+    fn take(&self, elapsed_ms: u64, connections: &Arc<Connections>, listing: &Request) -> Sample {
         let process = self
             .pid
             .as_ref()
             .and_then(ServerPid::get)
             .map(|pid| PathBuf::from(format!("/proc/{pid}")));
-        let (sessions, nodes, handles) = self.sessions(connections).unwrap_or((None, None, None));
+        let (sessions, nodes, handles) = self
+            .sessions(connections, listing)
+            .unwrap_or((None, None, None));
         let (node_descriptors, unnamed_node_descriptors, node_descriptor_budget) = self
             .descriptor_cache(connections)
             .unwrap_or((None, None, None));
@@ -113,10 +136,9 @@ impl Probe {
     fn sessions(
         &self,
         connections: &Arc<Connections>,
+        listing: &Request,
     ) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
-        let Reply::SessionList { sessions } =
-            self.request(connections, &Request::SessionList {})?
-        else {
+        let Reply::SessionList { sessions } = self.request(connections, listing)? else {
             return None;
         };
         let nodes = sessions.iter().map(|session| session.nodes as u64).sum();
