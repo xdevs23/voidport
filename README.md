@@ -121,9 +121,10 @@ work only within one mount.
 `voidport mount URL DIR` mounts over FUSE when the kernel module is not
 loaded or the process may not mount through it, and always for a vsock URL.
 It needs `/dev/fuse` and runs in the foreground until the mount ends.
-`SIGINT` and `SIGTERM` unmount once the server has replied to every request
-in flight. A second one before that ends the connection to the server, which
-fails those requests. Options: `--read-only`, `--allow-other`,
+`SIGINT` and `SIGTERM` unmount. While a program still uses the mount, new
+programs see an empty folder, and the client exits once the last program has
+let go. A second `SIGINT` or `SIGTERM` ends the mount at once, and the
+programs still using it get errors. Options: `--read-only`, `--allow-other`,
 `--dispatch-threads`, `--no-auto-unmount`, `--no-privileged-bits` and
 `--direct-io`. Started with `NOTIFY_SOCKET` set, it sends `READY=1` once the
 mount is up.

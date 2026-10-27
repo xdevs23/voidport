@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use procfs::ProcError;
 use procfs::process::{Process, Syscall};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{Mode, OFlags};
 use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open};
 use support::daemon::{Ground, PATIENCE, Restartable, eventually, runtime, state_file};
@@ -135,11 +136,40 @@ impl Foreground {
         until(|| readable(&exited), || self.said().contains(line));
     }
 
+    /// Returns once the thread that joins the FUSE session has exited, which it
+    /// does once the session has ended. Fails once the client has exited.
+    fn until_the_session_ended(&self) {
+        let child = self.child.as_ref().expect("the mount is still running");
+        let exited =
+            pidfd_open(Pid::from_child(child), PidfdFlags::empty()).expect("the client runs");
+        let client =
+            Process::new(i32::try_from(child.id()).expect("a pid")).expect("the client runs");
+        until(
+            || readable(&exited),
+            || {
+                !client
+                    .tasks()
+                    .expect("the threads of the client")
+                    .flatten()
+                    .any(|task| {
+                        // The kernel keeps the first 15 bytes of a thread name.
+                        task.stat()
+                            .is_ok_and(|stat| stat.comm == "voidport-session"[..15])
+                    })
+            },
+        );
+    }
+
     fn signal(&mut self, signal: Signal) -> (bool, Duration) {
         let started = Instant::now();
         self.raise(signal);
         let status = self.wait();
         (status.success(), started.elapsed())
+    }
+
+    fn is_running(&mut self) -> bool {
+        let child = self.child.as_mut().expect("the mount is still running");
+        child.try_wait().expect("the client can be asked").is_none()
     }
 
     fn guardian(&self) -> OwnedFd {
@@ -292,21 +322,14 @@ fn a_signalled_mount_unmounts_itself() {
             Mountpoint::Unmounted,
             "{label}: a signalled mount must unmount itself"
         );
-        // A warning on the way out would report a successful unmount as a
-        // failed one. The wait for a request still in flight at the signal is
-        // the one warning that may appear. An error is checked too: a teardown
-        // that does not wait for a callback the kernel was still owed when the
-        // signal arrived drops it unanswered and logs that, and it still
-        // unmounts cleanly and exits zero.
+        // A close on FUSE completes after the reply to its release, so the
+        // mount may still be in use at the signal and be detached with a
+        // warning.
         let said = guest.said();
-        for alarm in ["WARN", "ERROR"] {
-            assert!(
-                !said
-                    .lines()
-                    .any(|line| line.contains(alarm) && !line.contains(WAITING_FOR_THE_SERVER)),
-                "{label}: a teardown that unmounted cleanly said {alarm}:\n{said}"
-            );
-        }
+        assert!(
+            !said.contains("ERROR"),
+            "{label}: a teardown that unmounted cleanly logged an error:\n{said}"
+        );
     }
 }
 
@@ -367,39 +390,195 @@ fn a_signalled_mount_unmounts_itself_while_its_server_is_gone() {
     assert_eq!(probe(guest.mountpoint()), Mountpoint::Unmounted);
 }
 
+/// Opens a file not yet on the server, so that a write to it can go to the
+/// host only through the mount.
+fn hold_a_new_file(mountpoint: &Path) -> fs::File {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(mountpoint.join("tree/held"))
+        .expect("the file is made through the mount")
+}
+
 #[test]
-fn a_signalled_mount_with_a_busy_mountpoint_still_exits() {
+fn a_signalled_mount_with_a_file_open_still_runs_until_it_is_closed() {
     preflight();
-    let ground = Ground::start("busy");
-    let Some(mut guest) = Foreground::start(&ground, "busy", &[]) else {
+    let ground = Ground::start("detached");
+    let Some(mut guest) = Foreground::start(&ground, "detached", &[]) else {
         panic!("the mount never came up");
     };
-    // An open descriptor inside the mount makes it busy. There is no forced
-    // unmount, so the answer is the `EBUSY` of the kernel.
-    let held = fs::File::open(guest.mountpoint().join("tree/alpha")).expect("opens");
+    let held = hold_a_new_file(guest.mountpoint());
 
-    let (clean, took) = guest.signal(Signal::TERM);
-    assert!(
-        !clean,
-        "a teardown that could not unmount must say so in its exit status, and it said:\n{}",
-        guest.said()
+    guest.raise(Signal::TERM);
+    guest.until_said(DETACHED);
+    assert_eq!(
+        probe(guest.mountpoint()),
+        Mountpoint::Unmounted,
+        "new programs see the directory under the mount"
+    );
+    held.write_all_at(b"written after the signal", 0)
+        .expect("the file is still served");
+    assert_eq!(
+        fs::read(ground.tree.join("held")).expect("the host has the file"),
+        b"written after the signal"
     );
     assert!(
-        took < Duration::from_secs(20),
-        "the process must exit even when the mountpoint will not: took {took:?}"
+        guest.is_running(),
+        "the client is still running while the file is open"
     );
 
     drop(held);
+    let status = guest.wait();
     assert!(
-        eventually(PATIENCE, || umount_with_client(guest.mountpoint())
-            .is_ok_and(|status| status.success())),
-        "`voidport umount` should recover the mountpoint once it is idle"
+        status.success(),
+        "the client exits cleanly once the last file is closed, and the log was:\n{}",
+        guest.said()
     );
     assert_eq!(probe(guest.mountpoint()), Mountpoint::Unmounted);
 }
 
-/// What the client logs once its signalled teardown waits for the server.
-const WAITING_FOR_THE_SERVER: &str = "another SIGINT or SIGTERM ends the connection to the server";
+#[test]
+fn a_second_signal_ends_a_mount_with_a_file_open() {
+    preflight();
+    let ground = Ground::start("detached-ended");
+    let Some(mut guest) = Foreground::start(&ground, "detached-ended", &[]) else {
+        panic!("the mount never came up");
+    };
+    let held = hold_a_new_file(guest.mountpoint());
+
+    guest.raise(Signal::TERM);
+    guest.until_said(DETACHED);
+    let (clean, _) = guest.signal(Signal::TERM);
+    let said = guest.said();
+    assert!(
+        clean,
+        "a mount ended by a second signal exits cleanly, and the log was:\n{said}"
+    );
+    assert!(
+        said.contains(ENDS_NOW),
+        "the log does not show the notice that the mount ends now:\n{said}"
+    );
+    let error = held
+        .write_all_at(b"written after the second signal", 0)
+        .expect_err("a write to a mount that ended fails");
+    assert_eq!(
+        error.raw_os_error(),
+        Some(Errno::NOTCONN.raw_os_error()),
+        "the connection of the mount has ended, and the write failed with {error}"
+    );
+}
+
+/// The kernel destroys an aborted connection only once the held file closes,
+/// and the client waits for that until a second signal arrives.
+#[test]
+fn a_second_signal_ends_a_detached_mount_whose_connection_another_process_aborted() {
+    preflight();
+    let ground = Ground::start("detached-aborted");
+    let Some(mut guest) = Foreground::start(&ground, "detached-aborted", &[]) else {
+        panic!("the mount never came up");
+    };
+    let device = fs::metadata(guest.mountpoint())
+        .expect("the mountpoint is mounted")
+        .dev();
+    let held = hold_a_new_file(guest.mountpoint());
+
+    guest.raise(Signal::TERM);
+    guest.until_said(DETACHED);
+    let connection = (rustix::fs::major(device) << 20) | rustix::fs::minor(device);
+    fs::write(
+        Path::new(FUSECTL)
+            .join(connection.to_string())
+            .join("abort"),
+        "1",
+    )
+    .expect("the connection is aborted");
+    guest.until_the_session_ended();
+    let (clean, _) = guest.signal(Signal::TERM);
+    assert!(
+        clean,
+        "the client exits cleanly while the file is still open, and the log was:\n{}",
+        guest.said()
+    );
+    drop(held);
+}
+
+/// The server is gone at the signal, so the recovery is paused for the
+/// unmount and resumed for the detached mount. A descriptor does not outlive
+/// its session, so the program holds the root of the mount, which is the same
+/// node in every session.
+#[test]
+fn a_detached_mount_reconnects_to_a_server_that_starts_again() {
+    preflight();
+    let mut ground = Ground::start("detached-reconnects");
+    let Some(mut guest) = Foreground::start(&ground, "detached-reconnects", &[]) else {
+        panic!("the mount never came up");
+    };
+    let root = fs::File::open(guest.mountpoint()).expect("the root of the mount opens");
+
+    ground.server.kill();
+    guest.raise(Signal::TERM);
+    guest.until_said(DETACHED);
+    ground.server.start_again();
+    let written = rustix::fs::openat(
+        &root,
+        "tree/after-the-restart",
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map(fs::File::from)
+    .expect("the file is made through the detached mount");
+    written
+        .write_all_at(b"written after the restart", 0)
+        .expect("the file is written");
+    drop(written);
+    assert_eq!(
+        fs::read(ground.tree.join("after-the-restart")).expect("the host has the file"),
+        b"written after the restart"
+    );
+
+    drop(root);
+    let status = guest.wait();
+    assert!(
+        status.success(),
+        "the client exits cleanly once the root is closed, and the log was:\n{}",
+        guest.said()
+    );
+}
+
+#[test]
+fn an_unmount_once_unused_returns_once_a_file_open_is_closed() {
+    preflight();
+    let ground = Ground::start("once-unused");
+    let mountpoint = ground.directory.directory("mnt-once-unused");
+    let mut mount = mount_in_this_process(&ground.server.url("work", ""), &mountpoint, 1);
+    let held = hold_a_new_file(&mountpoint);
+
+    let (detached, detaching) = mpsc::channel();
+    let unmounting = std::thread::spawn(move || {
+        mount.unmount_once_unused(|| detached.send(()).expect("the test waits for the detach"))
+    });
+    detaching
+        .recv()
+        .expect("a mountpoint with a file open is detached");
+    assert_eq!(probe(&mountpoint), Mountpoint::Unmounted);
+    held.write_all_at(b"written after the detach", 0)
+        .expect("the file is still served");
+    assert_eq!(
+        fs::read(ground.tree.join("held")).expect("the host has the file"),
+        b"written after the detach"
+    );
+
+    drop(held);
+    unmounting
+        .join()
+        .expect("the thread that unmounts returns")
+        .expect("the mount ends cleanly once the file is closed");
+}
+
+const DETACHED: &str = "Press Ctrl-C again to end the mount now.";
+
+const ENDS_NOW: &str = "The mount ends now.";
 
 /// Starts a client on a relay with the directory `tree` looked up already, so
 /// that the next lookup the relay sees is the one of a name in `tree`.
@@ -419,8 +598,10 @@ fn until_pending<T>(request: &mpsc::Receiver<usize>, calling: &std::thread::Join
     until(|| calling.is_finished(), || request.try_recv().is_ok());
 }
 
-/// The relay never forwards the lookup to the server, so the first signal
-/// waits for it and a second one ends it.
+/// The relay never forwards the lookup to the server, so the lookup leaves the
+/// mount in use until a second signal ends it. The signal aborts the
+/// connection before it interrupts the callback of the lookup, so the lookup
+/// fails as every request to an ended connection does.
 #[test]
 fn a_second_signal_ends_a_lookup_its_server_never_answers() {
     preflight();
@@ -433,14 +614,14 @@ fn a_second_signal_ends_a_lookup_its_server_never_answers() {
     until_pending(&held, &looking_up);
 
     guest.raise(Signal::TERM);
-    guest.until_said(WAITING_FOR_THE_SERVER);
+    guest.until_said(DETACHED);
     let (clean, _) = guest.signal(Signal::TERM);
     let looked_up = looking_up
         .join()
         .expect("the thread that waited on the mount returns");
     assert!(
         clean,
-        "a signalled mount should unmount and exit cleanly, and it said:\n{}",
+        "a mount ended by a second signal exits cleanly, and the log was:\n{}",
         guest.said()
     );
     assert_eq!(
@@ -448,52 +629,44 @@ fn a_second_signal_ends_a_lookup_its_server_never_answers() {
             .as_ref()
             .err()
             .and_then(std::io::Error::raw_os_error),
-        Some(Errno::INTR.raw_os_error()),
-        "the second signal cancels the lookup: {looked_up:?}"
+        Some(Errno::NOTCONN.raw_os_error()),
+        "the second signal ends the lookup: {looked_up:?}"
     );
     assert_eq!(probe(guest.mountpoint()), Mountpoint::Unmounted);
 }
 
-/// The second lookup is sent after the teardown began to wait, and the
-/// teardown waits for its reply as for the first.
+/// The lookup was sent before the signal, and its caller leaves the mount in
+/// use until the server's reply arrives.
 #[test]
-fn a_signalled_mount_waits_for_a_request_sent_during_its_teardown() {
+fn a_signalled_mount_completes_a_request_in_flight_and_exits_once_it_returned() {
     preflight();
-    let ground = Ground::start("signal-later-request");
+    let ground = Ground::start("signal-request-in-flight");
     let relay = Relay::start(&ground.socket());
-    let mut guest = start_on_a_relay(&ground, &relay, "later");
-    let lookup = |name: &str, latch: &Latch| {
-        let held = relay.arm(Opcode::Lookup, Cut::HoldRequest(latch.clone()));
-        let unseen = guest.mountpoint().join("tree").join(name);
-        let looking_up = std::thread::spawn(move || fs::metadata(unseen));
-        until_pending(&held, &looking_up);
-        looking_up
-    };
-    let (first, second) = (Latch::default(), Latch::default());
-    let earlier = lookup("earlier", &first);
+    let mut guest = start_on_a_relay(&ground, &relay, "in-flight");
+    let latch = Latch::default();
+    let held = relay.arm(Opcode::Lookup, Cut::HoldRequest(latch.clone()));
+    let unseen = guest.mountpoint().join("tree/unseen");
+    let looking_up = std::thread::spawn(move || fs::metadata(unseen));
+    until_pending(&held, &looking_up);
 
     guest.raise(Signal::TERM);
-    guest.until_said(WAITING_FOR_THE_SERVER);
-    let later = lookup("later", &second);
-    first.release();
-    second.release();
-    for looking_up in [earlier, later] {
-        let looked_up = looking_up
-            .join()
-            .expect("the thread that waited on the mount returns");
-        assert_eq!(
-            looked_up
-                .as_ref()
-                .err()
-                .and_then(std::io::Error::raw_os_error),
-            Some(Errno::NOENT.raw_os_error()),
-            "the server replied to the lookup: {looked_up:?}"
-        );
-    }
+    guest.until_said(DETACHED);
+    latch.release();
+    let looked_up = looking_up
+        .join()
+        .expect("the thread that waited on the mount returns");
+    assert_eq!(
+        looked_up
+            .as_ref()
+            .err()
+            .and_then(std::io::Error::raw_os_error),
+        Some(Errno::NOENT.raw_os_error()),
+        "the server replied to the lookup: {looked_up:?}"
+    );
     let status = guest.wait();
     assert!(
         status.success(),
-        "a signalled mount should unmount and exit cleanly, and it said:\n{}",
+        "a signalled mount should exit cleanly, and the log was:\n{}",
         guest.said()
     );
     assert_eq!(probe(guest.mountpoint()), Mountpoint::Unmounted);

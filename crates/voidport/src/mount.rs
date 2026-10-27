@@ -1,8 +1,9 @@
 //! A mount is torn down in this order: unmount, close the connection, end the
 //! kernel connection, join the FUSE session.
 //!
-//! 1. The kernel unmount takes the mountpoint away, so nothing in this mount
-//!    namespace can send a callback any more. Every read and write is then
+//! 1. The kernel unmount takes the mountpoint away, or the last program using a
+//!    detached mountpoint has let go of it, so nothing in this mount namespace
+//!    can send a callback any more. Every read and write is then
 //!    blocked, and once the pages are shown gone the server is told that the
 //!    guest caches no page of the session, so that it gives every lease of the
 //!    session up at once (`Mount::give_up_leases`).
@@ -18,19 +19,14 @@
 //! 4. Joining completes, and only afterwards is the runtime that the callbacks
 //!    reply from released, so that the join cannot wait on cancelled tasks.
 //!
-//! A signal can arrive between a dispatch loop taking a request and the reply
-//! going back. Unmounting then returns `EIO` for work that may have completed,
-//! and the caller waiting for the reply counts against the mountpoint, so the
-//! unmount fails with `EBUSY`. The signalled teardown therefore waits for that
-//! work first (`Mount::unmount_when_settled`).
+//! A program that uses the mountpoint, also one still returning from a system
+//! call handled by the mount, prevents the kernel from unmounting it.
 //!
-//! A mount that is reconnecting cancels its recovery before any of the four
-//! steps, so that nothing dials a server or sleeps out a backoff while the
-//! mountpoint comes down. The signalled teardown ends the recovery for good
-//! ([`Client::stop_reconnecting`]). [`Mount::unmount`] only pauses it
-//! ([`Client::pause_recovery`]), because the kernel may still fail the unmount
-//! with `EBUSY`, and the mount that is still live then resumes it
-//! ([`Client::resume_recovery`]).
+//! A mount that is reconnecting or degraded pauses its recovery while the
+//! kernel unmounts ([`Client::pause_recovery`]), so that nothing dials a
+//! server or sleeps out a backoff while the mountpoint comes down. When the
+//! kernel does not unmount the mountpoint at once, the mount still handles
+//! requests and resumes the recovery ([`Client::resume_recovery`]).
 //!
 //! The FUSE layer never unmounts, so the end of the session unmounts nothing.
 //! After a `SIGKILL`, only the `auto_unmount` option of the `fusermount3`
@@ -40,12 +36,13 @@ mod connection;
 
 use std::io;
 use std::num::NonZeroUsize;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
+use rustix::event::{EventfdFlags, eventfd};
 use rustix::io::Errno;
 use rustix::mount::UnmountFlags;
 use tokio::runtime::Handle;
@@ -68,18 +65,6 @@ use crate::subscribe::{CacheNotices, Recall, RemovedName, Subscription};
 use crate::url::MountUrl;
 
 pub const FSNAME: &str = "voidport";
-
-/// The kernel counts a request as queued until its caller has resumed, and the
-/// caller still has its reference against the mountpoint until it has left the
-/// syscall, so the unmount fails with EBUSY for a moment after that. Nothing
-/// reports when the caller has left, so the unmount is tried again for this
-/// long once nothing is owed or queued. The value was chosen without a
-/// measurement.
-const SETTLE_TAIL: Duration = Duration::from_millis(100);
-
-/// How often the unmount is tried in [`SETTLE_TAIL`]. The value was chosen
-/// without a measurement.
-const SETTLE_STEP: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountOptions {
@@ -338,10 +323,18 @@ impl Mount {
         let _guard = runtime.enter();
         let mut interrupt = signal(SignalKind::interrupt()).map_err(SignalError::Handler)?;
         let mut terminate = signal(SignalKind::terminate()).map_err(SignalError::Handler)?;
+        let second = Arc::new(
+            eventfd(0, EventfdFlags::CLOEXEC)
+                .map_err(|errno| SignalError::Handler(errno.into()))?,
+        );
         let (ended, endings) = channel();
         let (task, mut ending) = tokio::sync::oneshot::channel();
-        let raised = ended.clone();
-        let (inflight, client) = (Arc::clone(&self.inflight), Arc::clone(&self.client));
+        let (raised, raised_again) = (ended.clone(), Arc::clone(&second));
+        let (inflight, client, abort) = (
+            Arc::clone(&self.inflight),
+            Arc::clone(&self.client),
+            self.connection.abort_handle(),
+        );
         // The handlers live on the runtime of the mount, the only reactor this
         // process has. The teardown they trigger runs on the thread that calls
         // `serve_until_signalled`.
@@ -353,39 +346,48 @@ impl Mount {
                 };
                 // Nothing receives this once the mount has ended.
                 let _mount_ended = raised.send(Ending::Signal(signal));
-                drop(raised);
                 let signal = tokio::select! {
                     _ = &mut ending => return,
                     signal = next_signal(&mut interrupt, &mut terminate) => signal,
                 };
                 tracing::info!(
                     signal = signal.name(),
-                    "ending the connection to the server, which fails every request still waiting for a reply"
+                    "The mount ends now. Programs with open files get errors."
                 );
+                // Sent before the abort, so that a teardown waiting for a
+                // detached mount receives it before the end of the session
+                // that the abort causes.
+                let _mount_ended = raised.send(Ending::Signal(signal));
+                // The connection ends here, on the runtime, because the
+                // teardown thread may itself wait in the kernel for it. The
+                // abort comes first, so that the kernel fails the requests
+                // still waiting before an interrupted callback replies to one.
+                // Without an abort file, the interrupts and the close still
+                // fail every request that waits for the server.
+                report_unended(abort.abort());
                 inflight.interrupt_all();
                 client.close();
+                // A counter of an eventfd that is written once cannot overflow.
+                let _counted = rustix::io::write(&*raised_again, &1_u64.to_ne_bytes());
             },
             runtime.handle(),
         );
         Ok(Signals {
             ended,
             endings,
+            second,
             task: SignalTask(task),
         })
     }
 
-    /// `SIGINT` and `SIGTERM` run the same teardown as a clean unmount, so that a
-    /// Ctrl-C leaves no mountpoint behind. They are caught by
-    /// [`Self::catch_signals`], which has to run first.
+    /// `SIGINT` and `SIGTERM` unmount the mountpoint, so that a Ctrl-C does not
+    /// leave a mountpoint behind. They are caught by [`Self::catch_signals`],
+    /// which has to run first.
     ///
-    /// The teardown first waits for a reply to every request in flight.
-    /// A second signal during that wait cancels those requests and ends the
-    /// connection to the server, which fails them. A signal after the wait
-    /// changes nothing.
-    ///
-    /// A busy mountpoint still fails to unmount. The process then exits anyway,
-    /// reporting the `EBUSY` of the kernel, and `voidport umount` recovers the
-    /// mountpoint once it is idle.
+    /// Where a program still uses the mountpoint, the first signal detaches it,
+    /// and the mount handles requests from that program until the kernel ends
+    /// the connection once the last program has let go. A second signal ends
+    /// the connection at once.
     ///
     /// A session that ended with an error leaves the mount in place, and its
     /// guardian answers the requests to it. The connection is ended then, and
@@ -401,6 +403,7 @@ impl Mount {
         let Signals {
             ended,
             endings,
+            second,
             task,
         } = signals;
         let (thread, stopper) = session.split();
@@ -409,17 +412,12 @@ impl Mount {
         let joining = std::thread::Builder::new()
             .name("voidport-session".to_owned())
             .spawn(move || {
-                let served = thread.join();
-                // Nothing receives this once the teardown has joined.
-                let _teardown_over = ended.send(Ending::Session);
-                served
+                let _reports_the_end = SessionEnded(ended);
+                thread.join()
             })
             .map_err(TeardownError::Join)?;
 
-        // The joining thread sends before it ends, so a closed channel means
-        // it panicked, which its join reports.
-        let ending = endings.recv().unwrap_or(Ending::Session);
-        match ending {
+        match next_ending(&endings) {
             // The session ended under us. Without an error, somebody unmounted
             // the mountpoint and the kernel side is over. With one, the mount is
             // still there, so its connection is ended and the mountpoint
@@ -444,7 +442,7 @@ impl Mount {
             }
             Ending::Signal(signal) => {
                 tracing::info!(signal = signal.name(), "unmounting on signal");
-                self.teardown_on_signal(task, joining, stopper)
+                self.teardown_on_signal(task, joining, stopper, &endings, second.as_fd())
             }
         }
     }
@@ -454,32 +452,57 @@ impl Mount {
         task: SignalTask,
         joining: JoinHandle<Result<(), SessionError>>,
         stopper: Stopper,
+        endings: &Receiver<Ending>,
+        second: BorrowedFd<'_>,
     ) -> Result<(), TeardownError> {
-        // A callback that waits for the server would never settle, so the
-        // recovery is cancelled before the wait below, which fails a waiting
-        // callback at once.
-        self.client.stop_reconnecting();
-        let unmounted = self.unmount_when_settled();
-        task.end();
-        if let Err(error) = unmounted {
-            self.client.close();
-            tracing::error!(
-                mountpoint = %self.mountpoint.display(),
-                %error,
-                "the mountpoint could not be unmounted; `voidport umount` recovers it once it is idle"
-            );
-            // The guardian replies to the requests to the mountpoint once this
-            // process has exited. The tasks of the runtime end with the process.
-            drop(stopper);
-            if let Err(error) = join(joining) {
-                tracing::error!(%error, "the session of the mount ended with an error");
+        let unmounted = match self.unmount_or_detach() {
+            Ok(unmounted) => unmounted,
+            Err(error) => {
+                task.end();
+                self.client.close();
+                // The guardian replies to the requests to the mountpoint once
+                // this process has exited. The tasks of the runtime end with
+                // the process.
+                drop(stopper);
+                if let Err(error) = join(joining) {
+                    tracing::error!(%error, "the session of the mount ended with an error");
+                }
+                if let Some(runtime) = self.runtime.take() {
+                    runtime.shutdown_background();
+                }
+                return Err(TeardownError::Unmount(error));
             }
-            if let Some(runtime) = self.runtime.take() {
-                runtime.shutdown_background();
+        };
+        let served = match unmounted {
+            Unmounted::AtOnce => {
+                task.end();
+                self.client.stop_reconnecting();
+                self.end_serving(stopper, || join(joining))
             }
-            return Err(TeardownError::Unmount(error));
-        }
-        let served = self.end_serving(stopper, || join(joining));
+            Unmounted::Detached => {
+                tracing::warn!(
+                    mountpoint = %self.mountpoint.display(),
+                    "New programs see an empty folder. Programs with open files can still use them. The client exits after the last program closes those files. Press Ctrl-C again to end the mount now."
+                );
+                match next_ending(endings) {
+                    // A second signal still ends the wait for the kernel to
+                    // destroy a connection that another process aborted.
+                    Ending::Session => {
+                        let served = join(joining);
+                        let ended = self.end_after_the_kernel_ended(stopper, served, Some(second));
+                        task.end();
+                        ended
+                    }
+                    // The signal task has ended the connection. Where it has
+                    // no abort file, the stopper ends the session loop.
+                    Ending::Signal(_) => {
+                        task.end();
+                        drop(stopper);
+                        join(joining)
+                    }
+                }
+            }
+        };
         self.end_runtime();
         served
     }
@@ -492,41 +515,25 @@ impl Mount {
         }
     }
 
-    /// Every callback the kernel is owed is waited for, also one for a request
-    /// read during the wait. Nothing is cancelled, so the write-back that the
-    /// unmount itself causes is sent to the server as well. The unmount is
-    /// retried while a callback is owed or the kernel reports a request queued
-    /// behind them ([`KernelConnection`]), and for [`SETTLE_TAIL`] after
-    /// neither is.
-    fn unmount_when_settled(&self) -> io::Result<()> {
-        let mut unwarned = true;
-        let mut idle_since = None;
-        loop {
-            self.inflight.settle(|unanswered| {
-                if std::mem::take(&mut unwarned) {
-                    tracing::warn!(
-                        unanswered = unanswered.get(),
-                        "waiting for the replies of the server; another SIGINT or SIGTERM ends the connection to the server"
-                    );
-                }
-            });
-            let unmounted = unmount(&self.mountpoint);
-            let busy = matches!(
-                &unmounted,
-                Err(error) if error.raw_os_error() == Some(Errno::BUSY.raw_os_error())
-            );
-            let owes = !self.inflight.is_settled() || self.connection.is_waiting();
-            let now = Instant::now();
-            let tail_over = if owes {
-                idle_since = None;
-                false
-            } else {
-                now >= *idle_since.get_or_insert(now) + SETTLE_TAIL
-            };
-            if !busy || tail_over {
-                return unmounted;
+    /// A mount that is still mounted afterwards gets its recovery back.
+    fn unmount_with_recovery_paused(&self) -> io::Result<()> {
+        self.client.pause_recovery();
+        let unmounted = unmount(&self.mountpoint);
+        if unmounted.is_err() {
+            self.client.resume_recovery();
+        }
+        unmounted
+    }
+
+    /// The kernel does not report when the last program has let go of a busy
+    /// mountpoint, but it ends the connection then, which ends the session.
+    fn unmount_or_detach(&self) -> io::Result<Unmounted> {
+        match self.unmount_with_recovery_paused() {
+            Ok(()) => Ok(Unmounted::AtOnce),
+            Err(error) if error.raw_os_error() == Some(Errno::BUSY.raw_os_error()) => {
+                detach(&self.mountpoint).map(|()| Unmounted::Detached)
             }
-            std::thread::sleep(SETTLE_STEP);
+            Err(error) => Err(error),
         }
     }
 
@@ -568,20 +575,71 @@ impl Mount {
         let Some(session) = self.session.take() else {
             return Ok(());
         };
-        self.client.pause_recovery();
-        if let Err(error) = unmount(&self.mountpoint) {
-            // The mount is still live, so the recovery it was in the middle of
-            // is handed back, not lost.
-            self.client.resume_recovery();
+        if let Err(error) = self.unmount_with_recovery_paused() {
             self.session = Some(session);
             return Err(TeardownError::Unmount(error));
         }
+        self.take_down(session, Unmounted::AtOnce)
+    }
+
+    /// Where a program still uses the mountpoint, it is detached, `detached`
+    /// runs, and this returns once the last program has let go.
+    ///
+    /// # Errors
+    ///
+    /// [`TeardownError::Unmount`] for a mountpoint the kernel neither unmounts
+    /// nor detaches, which leaves the mount in place, and
+    /// [`TeardownError::Session`] for a session that ended with an error.
+    pub fn unmount_once_unused(&mut self, detached: impl FnOnce()) -> Result<(), TeardownError> {
+        let Some(session) = self.session.take() else {
+            return Ok(());
+        };
+        match self.unmount_or_detach() {
+            Ok(unmounted) => {
+                if matches!(unmounted, Unmounted::Detached) {
+                    detached();
+                }
+                self.take_down(session, unmounted)
+            }
+            Err(error) => {
+                self.session = Some(session);
+                Err(TeardownError::Unmount(error))
+            }
+        }
+    }
+
+    fn take_down(&mut self, session: Serving, unmounted: Unmounted) -> Result<(), TeardownError> {
         // Ending the session waits for the replies of `stop_serving` to arrive at
         // the kernel, so the runtime that the replying tasks run on is released
         // last.
-        let ended = self.end_session(session);
+        let ended = match unmounted {
+            Unmounted::AtOnce => self.end_session(session),
+            Unmounted::Detached => {
+                let (thread, stopper) = session.split();
+                let served = thread.join();
+                self.end_after_the_kernel_ended(stopper, served, None)
+            }
+        };
         self.end_runtime();
         ended.map_err(TeardownError::Session)
+    }
+
+    /// Without an error, the session ended because the kernel ended the
+    /// connection, and the removal of the connection, which follows, is waited
+    /// for until `stop` is readable, so that the pages can be shown gone.
+    fn end_after_the_kernel_ended<E>(
+        &mut self,
+        stopper: Stopper,
+        served: Result<(), E>,
+        stop: Option<BorrowedFd<'_>>,
+    ) -> Result<(), E> {
+        if served.is_ok() {
+            self.connection.wait_until_destroyed(stop);
+        }
+        self.client.stop_reconnecting();
+        report_unended(self.stop_serving());
+        drop(stopper);
+        served
     }
 
     fn end_session(&mut self, session: Serving) -> Result<(), SessionError> {
@@ -723,6 +781,13 @@ async fn next_signal(
     }
 }
 
+/// The thread that joins the session keeps a sender until it has sent the end
+/// of the session ([`SessionEnded`]), so a closed channel means that the
+/// session has ended as well.
+fn next_ending(endings: &Receiver<Ending>) -> Ending {
+    endings.recv().unwrap_or(Ending::Session)
+}
+
 fn join(joining: JoinHandle<Result<(), SessionError>>) -> Result<(), TeardownError> {
     joining
         .join()
@@ -746,6 +811,8 @@ fn discard(mountpoint: &Path) {
 pub struct Signals {
     ended: Sender<Ending>,
     endings: Receiver<Ending>,
+    /// Readable once the second signal has ended the connection.
+    second: Arc<OwnedFd>,
     task: SignalTask,
 }
 
@@ -753,6 +820,17 @@ pub struct Signals {
 enum Ending {
     Session,
     Signal(StopSignal),
+}
+
+/// Sends [`Ending::Session`] when dropped, also while its thread unwinds from
+/// a panic, so that the teardown always learns that the session has ended.
+struct SessionEnded(Sender<Ending>);
+
+impl Drop for SessionEnded {
+    fn drop(&mut self) {
+        // Nothing receives this once the teardown has joined.
+        let _teardown_over = self.0.send(Ending::Session);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -832,6 +910,20 @@ impl Drop for Mount {
 /// The error of the kernel, such as `EBUSY` for a busy mountpoint.
 pub fn unmount(mountpoint: &Path) -> io::Result<()> {
     rustix::mount::unmount(mountpoint, UnmountFlags::empty()).map_err(io::Error::from)
+}
+
+/// How the kernel took the mountpoint out of the directory tree.
+#[derive(Clone, Copy, Debug)]
+enum Unmounted {
+    /// Nothing used the mountpoint.
+    AtOnce,
+    /// Programs still use the mountpoint, and the kernel ends the connection
+    /// once the last of them has let go.
+    Detached,
+}
+
+fn detach(mountpoint: &Path) -> io::Result<()> {
+    rustix::mount::unmount(mountpoint, UnmountFlags::DETACH).map_err(io::Error::from)
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -2,6 +2,7 @@ use std::error::Error;
 use std::iter;
 
 use voidport::kernel::KernelError;
+use voidport::mount::TeardownError;
 
 use crate::{KernelMountError, ReadyError};
 
@@ -30,6 +31,11 @@ fn next_step(error: &(dyn Error + 'static)) -> Option<&'static str> {
             KernelMountError::Kernel(error) => kernel_step(error),
         });
     }
+    if let Some(TeardownError::Unmount(_)) = error.downcast_ref::<TeardownError>() {
+        return Some(
+            "once the cause above is fixed, run voidport umount <mountpoint> to unmount the mountpoint",
+        );
+    }
     error
         .is::<ReadyError>()
         .then_some("mount with NOTIFY_SOCKET unset, or naming a socket that receives datagrams")
@@ -56,5 +62,18 @@ fn kernel_step(error: &KernelError) -> &'static str {
         KernelError::Refused { .. } => {
             "check that voidportd runs at that address and shares the namespace and the path of the URL"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    #[test]
+    fn a_mountpoint_left_mounted_names_the_unmount_as_the_next_step() {
+        let failed = TeardownError::Unmount(io::Error::from_raw_os_error(libc::EPERM));
+        assert!(next_step(&failed).is_some_and(|step| step.contains("voidport umount")));
     }
 }

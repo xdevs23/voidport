@@ -1,15 +1,16 @@
 use std::fs::File;
 use std::io::{self, Write as _};
+use std::mem::MaybeUninit;
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+use rustix::io::{Errno, retry_on_intr};
 
-/// `waiting` counts the replies the kernel is still owed. The callbacks that
-/// the adapter counts do not include a request that the kernel has queued and no
-/// dispatch loop has picked up yet.
-///
 /// `abort` ends the connection while the mountpoint is still mounted, because a
 /// successful unmount alone may not end it: a process that copied the mount
 /// namespace with private propagation, as a sandboxed build does, has a mount of
@@ -19,18 +20,24 @@ use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 /// connection is gone. A write through the descriptor affects this connection
 /// or none.
 ///
-/// Where `fusectl` is not mounted, neither file exists.
+/// Where `fusectl` is not mounted, the file does not exist.
 #[derive(Debug)]
 pub(super) struct KernelConnection {
-    waiting: Option<PathBuf>,
     abort: Option<Abort>,
 }
 
 #[derive(Debug)]
 struct Abort {
-    path: PathBuf,
+    /// The directory of the connection in `fusectl`.
+    directory: PathBuf,
     file: Arc<File>,
 }
+
+/// Room for one inotify event with the longest name Linux allows (`NAME_MAX`,
+/// 255, `include/uapi/linux/limits.h`, checked 2026-10-28), after the bytes
+/// that [`inotify::Reader`] skips to align it.
+const EVENT_ROOM: usize =
+    size_of::<libc::inotify_event>() + 255 + 1 + align_of::<libc::inotify_event>();
 
 #[derive(Clone, Debug)]
 pub struct AbortHandle {
@@ -93,18 +100,14 @@ impl KernelConnection {
                      the kernel connection, and a teardown on a signal waits for every \
                      copy of the mount in another mount namespace"
                 );
-                return Self {
-                    waiting: None,
-                    abort: None,
-                };
+                return Self { abort: None };
             }
         };
         let abort = directory.join("abort");
         Self {
-            waiting: Some(directory.join("waiting")).filter(|waiting| waiting.exists()),
             abort: match File::options().write(true).open(&abort) {
                 Ok(file) => Some(Abort {
-                    path: abort,
+                    directory,
                     file: Arc::new(file),
                 }),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -143,20 +146,6 @@ impl KernelConnection {
         }
     }
 
-    /// A kernel that does not publish the number gives `false`, because an
-    /// unknown is not a reason to go on waiting.
-    pub(super) fn is_waiting(&self) -> bool {
-        self.waiting().is_some_and(|waiting| waiting > 0)
-    }
-
-    /// The file is opened again on every call, because `fusectl` opens it
-    /// without a file position (`nonseekable_open`), and only the first read of
-    /// an open file returns the number.
-    fn waiting(&self) -> Option<usize> {
-        let waiting = self.waiting.as_ref()?;
-        std::fs::read_to_string(waiting).ok()?.trim().parse().ok()
-    }
-
     /// The kernel removes the directory of the connection from `fusectl` when
     /// it destroys the connection (`fuse_conn_destroy`). The path of the `abort`
     /// file then names no file, or the file of a later connection with the same
@@ -166,11 +155,68 @@ impl KernelConnection {
         let Some(abort) = &self.abort else {
             return false;
         };
-        match (std::fs::metadata(&abort.path), abort.file.metadata()) {
+        match (
+            std::fs::metadata(abort.directory.join("abort")),
+            abort.file.metadata(),
+        ) {
             (Err(error), _) => error.kind() == io::ErrorKind::NotFound,
             (Ok(named), Ok(opened)) => (named.dev(), named.ino()) != (opened.dev(), opened.ino()),
             (Ok(_), Err(_)) => false,
         }
+    }
+
+    /// The kernel removes the directory of the connection only after a read of
+    /// the FUSE device has already failed (`fuse_conn_destroy`), so a session
+    /// that ended there waits here for the removal. The watch is set before
+    /// [`Self::destroyed`] is first asked, so a removal in between still wakes
+    /// the wait. A readable `stop` ends the wait as well. Without `fusectl` this
+    /// returns at once.
+    pub(super) fn wait_until_destroyed(&self, stop: Option<BorrowedFd<'_>>) {
+        let Some(abort) = &self.abort else {
+            return;
+        };
+        if let Err(errno) = self.wait_for_removal(&abort.directory, stop) {
+            tracing::warn!(
+                %errno,
+                directory = %abort.directory.display(),
+                "could not set up the inotify watch on the FUSE connection directory, so the client \
+                 exits without notifying the server. The leases for this mount remain active on \
+                 the server until the lease window expires. No data on this machine is lost"
+            );
+        }
+    }
+
+    fn wait_for_removal(
+        &self,
+        directory: &Path,
+        stop: Option<BorrowedFd<'_>>,
+    ) -> Result<(), Errno> {
+        let removals = inotify::init(CreateFlags::CLOEXEC)?;
+        match inotify::add_watch(
+            &removals,
+            directory,
+            WatchFlags::DELETE | WatchFlags::ONLYDIR,
+        ) {
+            Ok(_) | Err(Errno::NOENT) => {}
+            Err(errno) => return Err(errno),
+        }
+        let mut buffer = [MaybeUninit::uninit(); EVENT_ROOM];
+        let mut removed = inotify::Reader::new(&removals, &mut buffer);
+        while !self.destroyed() {
+            let mut ready: Vec<PollFd<'_>> = std::iter::once(PollFd::new(&removals, PollFlags::IN))
+                .chain(stop.as_ref().map(|stop| PollFd::new(stop, PollFlags::IN)))
+                .collect();
+            // The events of each descriptor are read below.
+            let _ready = retry_on_intr(|| poll(&mut ready, None))?;
+            if ready[1..].iter().any(|stop| !stop.revents().is_empty()) {
+                return Ok(());
+            }
+            match removed.next() {
+                Ok(_) | Err(Errno::INTR) => {}
+                Err(errno) => return Err(errno),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -181,13 +227,7 @@ mod tests {
     #[test]
     fn a_path_that_is_not_a_mount_has_no_connection_to_ask() {
         let connection = KernelConnection::of(Path::new("/proc/self"));
-        assert!(connection.waiting.is_none());
         assert!(connection.abort.is_none());
-        assert_eq!(connection.waiting(), None);
-        assert!(
-            !connection.is_waiting(),
-            "an unknown is not something to wait on"
-        );
         assert!(
             !connection.destroyed(),
             "a connection that cannot be seen is not shown destroyed"
@@ -203,5 +243,26 @@ mod tests {
             ),
             "nor through a handle"
         );
+        connection.wait_until_destroyed(None);
+    }
+
+    #[test]
+    fn the_removal_of_the_connection_directory_ends_the_wait() {
+        let connections = voidport_test_support::TempDir::new("fusectl");
+        let directory = connections.directory("7");
+        let abort = directory.join("abort");
+        let connection = KernelConnection {
+            abort: Some(Abort {
+                directory: directory.clone(),
+                file: Arc::new(File::create(&abort).expect("an abort file")),
+            }),
+        };
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| connection.wait_until_destroyed(None));
+            std::fs::remove_file(&abort).expect("the abort file is removed");
+            std::fs::remove_dir(&directory).expect("the directory is removed");
+            waiting.join().expect("the wait returns");
+        });
+        assert!(connection.destroyed());
     }
 }
