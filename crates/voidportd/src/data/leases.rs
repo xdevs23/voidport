@@ -27,7 +27,7 @@ use voidport_tasks::Tasks;
 
 use crate::data::cache::FileCache;
 use crate::data::delegation::Delegation;
-use crate::data::descriptor_budget::{DescriptorBudget, IdleLease, LeaseHolder, LeaseSlot};
+use crate::data::descriptor_budget::{AskedBack, DescriptorBudget, IdleLease, LeaseSlot};
 use crate::host::Description;
 use crate::host::attr::NodeIdentity;
 use crate::host::closes::{Closed, Closes, WatchId};
@@ -221,20 +221,15 @@ impl Drop for LeaseThread {
 }
 
 impl Leases {
-    /// A full budget returns the lease it asks back, which the caller gives
-    /// back outside every lock of its own
-    /// ([`give_back`](crate::data::descriptor_budget::give_back)), or `None`
-    /// when every lease is relied on.
-    pub fn slot(&self, cache: &Arc<FileCache>) -> Result<LeaseSlot, Option<Arc<dyn LeaseHolder>>> {
+    /// A full budget returns the lease it asks back
+    /// ([`DescriptorBudget::lease_slot`]).
+    pub fn slot(&self, cache: &Arc<FileCache>) -> Result<LeaseSlot, AskedBack> {
         let holder: Weak<FileCache> = Arc::downgrade(cache);
         self.budget.lease_slot(holder, IdleLease::Pages)
     }
 
     /// As [`Self::slot`], asking back only delegations.
-    pub fn delegation_slot(
-        &self,
-        delegation: &Arc<Delegation>,
-    ) -> Result<LeaseSlot, Option<Arc<dyn LeaseHolder>>> {
+    pub fn delegation_slot(&self, delegation: &Arc<Delegation>) -> Result<LeaseSlot, AskedBack> {
         let holder: Weak<Delegation> = Arc::downgrade(delegation);
         self.budget.lease_slot(holder, IdleLease::Granted)
     }

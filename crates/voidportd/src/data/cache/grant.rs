@@ -6,7 +6,6 @@ use tokio::sync::Notify;
 use super::fill::FillLease;
 use super::lease::{Lease, Pages, Then};
 use super::{FileCache, Locked, State};
-use crate::data::descriptor_budget::give_back;
 use crate::data::recall::Delivery;
 use crate::host::{Description, Io, Transfer};
 
@@ -206,7 +205,7 @@ impl Drop for Grant {
         }
         let asked = cache.count_lease_without_handles(&mut state);
         drop(state);
-        give_back(asked);
+        asked.give_back();
     }
 }
 

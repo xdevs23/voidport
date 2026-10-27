@@ -306,20 +306,20 @@ impl Ledger {
     /// outside the lock; the count stands above the budget by that descriptor
     /// until the lease is given up. With no idle lease, the last cached
     /// descriptor goes too.
-    fn trim(&mut self, budget: usize) -> (Vec<Arc<OwnedFd>>, Option<Arc<dyn LeaseHolder>>) {
+    fn trim(&mut self, budget: usize) -> (Vec<Arc<OwnedFd>>, AskedBack) {
         let mut evicted = Vec::new();
         while self.resident + self.leased > budget {
             if self.resident <= 1
                 && let Some(holder) = self.oldest_idle(IdleLease::Pages)
             {
-                return (evicted, Some(holder));
+                return (evicted, AskedBack(Some(holder)));
             }
             match self.evict_pin() {
                 Ok(fd) => evicted.extend(fd),
                 Err(NothingResident) => break,
             }
         }
-        (evicted, None)
+        (evicted, AskedBack::NOTHING)
     }
 
     /// `Ok(None)` is a slot dropped already, whose descriptor went with its
@@ -355,11 +355,20 @@ pub trait LeaseHolder: Send + Sync + std::fmt::Debug {
     fn give_back(self: Arc<Self>);
 }
 
-/// Gives back the lease that a full budget asked for. The caller holds no lock
-/// of its own here, since giving a lease back locks the cache of that lease.
-pub fn give_back(asked: Option<Arc<dyn LeaseHolder>>) {
-    if let Some(holder) = asked {
-        holder.give_back();
+/// The lease that a full budget asks back, if any.
+#[must_use]
+#[derive(Debug)]
+pub struct AskedBack(Option<Arc<dyn LeaseHolder>>);
+
+impl AskedBack {
+    pub const NOTHING: Self = Self(None);
+
+    /// The caller holds no lock of its own here, since giving a lease back
+    /// locks the cache of that lease.
+    pub fn give_back(self) {
+        if let Some(holder) = self.0 {
+            holder.give_back();
+        }
     }
 }
 
@@ -522,25 +531,24 @@ impl DescriptorBudget {
         // Outside the ledger lock: closing a descriptor is a host syscall, and
         // giving a lease back takes the lock of its holder.
         drop(evicted);
-        give_back(asked);
+        asked.give_back();
     }
 
     /// A full budget makes room by evicting its least recently used node slot.
     /// Once it contains only leases, the file gets no slot: the error is the
-    /// first idle lease up to `up_to`, least recently used first, which the
-    /// caller asks back ([`LeaseHolder::give_back`]) outside every lock of its
-    /// own, or `None` when every such lease is relied on.
+    /// first idle lease up to `up_to`, least recently used first, or nothing
+    /// when every such lease is relied on.
     pub(crate) fn lease_slot(
         self: &Arc<Self>,
         holder: Weak<dyn LeaseHolder>,
         up_to: IdleLease,
-    ) -> Result<LeaseSlot, Option<Arc<dyn LeaseHolder>>> {
+    ) -> Result<LeaseSlot, AskedBack> {
         let evicted = {
             let mut ledger = self.ledger();
             let evicted = if ledger.full(self.budget) {
                 ledger
                     .evict_pin()
-                    .map_err(|NothingResident| ledger.oldest_idle(up_to))?
+                    .map_err(|NothingResident| AskedBack(ledger.oldest_idle(up_to)))?
             } else {
                 None
             };
@@ -780,13 +788,14 @@ mod tests {
 
         let refused = budget.lease_slot(weak(&holder()), IdleLease::Pages);
         assert!(
-            matches!(refused, Err(None)),
+            matches!(refused, Err(AskedBack(None))),
             "busy leases are never asked back"
         );
 
         second_slot.idle(IdleLease::Pages);
         first_slot.idle(IdleLease::Pages);
-        let Err(Some(asked)) = budget.lease_slot(weak(&holder()), IdleLease::Pages) else {
+        let Err(AskedBack(Some(asked))) = budget.lease_slot(weak(&holder()), IdleLease::Pages)
+        else {
             panic!("a full budget has no slot");
         };
         asked.give_back();
@@ -823,7 +832,9 @@ mod tests {
         });
 
         for asked in [&ungranted, &granted] {
-            let Err(Some(given)) = budget.lease_slot(weak(&holder()), IdleLease::Granted) else {
+            let Err(AskedBack(Some(given))) =
+                budget.lease_slot(weak(&holder()), IdleLease::Granted)
+            else {
                 panic!("a full budget has no slot");
             };
             given.give_back();
@@ -832,11 +843,12 @@ mod tests {
         assert!(
             matches!(
                 budget.lease_slot(weak(&holder()), IdleLease::Granted),
-                Err(None)
+                Err(AskedBack(None))
             ),
             "a delegation never asks a page lease back"
         );
-        let Err(Some(given)) = budget.lease_slot(weak(&holder()), IdleLease::Pages) else {
+        let Err(AskedBack(Some(given))) = budget.lease_slot(weak(&holder()), IdleLease::Pages)
+        else {
             panic!("a full budget has no slot");
         };
         given.give_back();

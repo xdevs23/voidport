@@ -16,7 +16,7 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 use voidport_proto::ops::recall::Grants;
 
-use crate::data::descriptor_budget::{IdleLease, LeaseHolder, give_back};
+use crate::data::descriptor_budget::{AskedBack, IdleLease, LeaseHolder};
 use crate::data::leases::{Breakable, LeaseFile, Leases, MountChange, Watched, Watcher};
 use crate::data::recall::{Delivery, OpenRecall, RecallHolder, Recalls};
 use crate::host::Description;
@@ -93,23 +93,19 @@ impl Delegation {
             let asked = self.delegate(&mut state, pinned);
             (matches!(*state, State::Held { .. }), asked)
         };
-        give_back(asked);
+        asked.give_back();
         held
     }
 
     /// Returns the lease that a full budget reclaims for the slot. The caller
-    /// gives it back outside the lock ([`give_back`]).
-    fn delegate(
-        self: &Arc<Self>,
-        state: &mut State,
-        pinned: BorrowedFd<'_>,
-    ) -> Option<Arc<dyn LeaseHolder>> {
+    /// gives it back outside the lock.
+    fn delegate(self: &Arc<Self>, state: &mut State, pinned: BorrowedFd<'_>) -> AskedBack {
         let slot = match self.leases.delegation_slot(self) {
             Ok(slot) => slot,
             Err(asked) => return asked,
         };
         let Ok(description) = Description::open(pinned, OFlags::RDONLY | OFlags::NONBLOCK) else {
-            return None;
+            return AskedBack::NOTHING;
         };
         // Nothing waits for a delegation, so the budget may reclaim it at any
         // time.
@@ -143,7 +139,7 @@ impl Delegation {
             }
             (Err(_), _) => State::Free,
         };
-        None
+        AskedBack::NOTHING
     }
 
     /// Records that the guest is granted `grants` under the delegation where

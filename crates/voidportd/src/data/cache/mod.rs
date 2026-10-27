@@ -49,7 +49,7 @@ pub use grant::{Grant, Postponed, Unserved};
 pub use lease::Pages;
 use lease::{Kept, Lease, Then};
 
-use crate::data::descriptor_budget::{IdleLease, LeaseHolder, give_back};
+use crate::data::descriptor_budget::{AskedBack, IdleLease, LeaseHolder};
 use crate::data::leases::{LeaseFile, Leases};
 use crate::data::locks::FileLocks;
 use crate::data::recall::{Delivery, Recalls};
@@ -213,7 +213,7 @@ impl FileCache {
         let wanted = Access::wanted(flags);
         let reopened = self.locked().reopens();
         self.make_way(reopened.map_or(wanted, |access| access.and(wanted)).kind())?;
-        let mut asked = None;
+        let mut asked = AskedBack::NOTHING;
         let opened = {
             let mut state = self.locked();
             let opened = self
@@ -230,7 +230,7 @@ impl FileCache {
             }
             opened.map(|()| self.grant(&mut state, transfer))
         };
-        give_back(asked);
+        asked.give_back();
         opened
     }
 
@@ -359,13 +359,10 @@ impl FileCache {
     /// lease stays open for the lease alone, so the lease needs a slot of the
     /// budget. Where the budget refuses it, the lease is given up. A lease that
     /// a recall gives up anyway needs none. Returns the lease that a full budget
-    /// asks back, which the caller gives back outside the lock ([`give_back`]).
-    fn count_lease_without_handles(
-        self: &Arc<Self>,
-        state: &mut State,
-    ) -> Option<Arc<dyn LeaseHolder>> {
+    /// asks back, which the caller gives back outside the lock.
+    fn count_lease_without_handles(self: &Arc<Self>, state: &mut State) -> AskedBack {
         if state.handles > 0 {
-            return None;
+            return AskedBack::NOTHING;
         }
         let file = match &mut state.lease {
             Lease::Held { file, .. }
@@ -374,13 +371,13 @@ impl FileCache {
                 then: Then::Settle,
                 ..
             } if file.slot().is_none() => file,
-            _ => return None,
+            _ => return AskedBack::NOTHING,
         };
         match self.leases.slot(self) {
             Ok(slot) => {
                 slot.idle(IdleLease::Pages);
                 file.set_slot(Some(slot));
-                None
+                AskedBack::NOTHING
             }
             Err(asked) => {
                 self.give_up_lease(state);
