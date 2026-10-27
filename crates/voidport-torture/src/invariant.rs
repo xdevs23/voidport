@@ -494,10 +494,18 @@ impl Watch {
     /// and a guest without memory pressure holds unused dentries indefinitely, so
     /// one node per name ever named is the honest ceiling. It is not added to the
     /// descriptor bounds: a bound that grew with the names could never notice
-    /// descriptors following names again.
+    /// descriptors following names again. The descriptors of nodes whose last
+    /// name a guest removed are added to the descriptor bound of the same sample,
+    /// since each one belongs to a node the guest still uses.
     fn resources(&self, elapsed_ms: u64, sample: &Sample, created: u64) -> Vec<Violation> {
+        let unnamed = sample.unnamed_node_descriptors.unwrap_or(0);
         [
-            ("fds", sample.fds, self.ceilings.fds),
+            ("fds", sample.fds, self.ceilings.fds + unnamed),
+            (
+                "unnamed_node_descriptors",
+                sample.unnamed_node_descriptors,
+                self.ceilings.nodes + created,
+            ),
             (
                 "node_descriptors",
                 sample.node_descriptors,
@@ -593,6 +601,11 @@ pub fn retained(baseline: &Sample, after: &Sample) -> Vec<Violation> {
         ("sessions", after.sessions, 0),
         ("nodes", after.nodes, 0),
         ("handles", after.handles, 0),
+        (
+            "unnamed_node_descriptors",
+            after.unnamed_node_descriptors,
+            0,
+        ),
         ("fds", after.fds, baseline.fds.unwrap_or(0) + 64),
     ]
     .into_iter()
@@ -725,6 +738,7 @@ mod tests {
             handles: Some(1_000),
             sessions: Some(1),
             node_descriptors: Some(1_000),
+            unnamed_node_descriptors: None,
             node_descriptor_budget: Some(100),
         };
         let found = watch.observe(
@@ -798,6 +812,55 @@ mod tests {
                     quantity: "node_descriptors",
                     observed: 65,
                     ceiling: 64,
+                    ..
+                }
+            )),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn the_descriptors_of_unnamed_nodes_widen_the_descriptor_bound_of_their_sample() {
+        let metrics = Metrics::default();
+        let mut watch = Watch::new(ceilings(), &[Class::Walk], &metrics);
+        metrics
+            .class(Class::Walk)
+            .record(Duration::from_millis(1), None, Duration::from_secs(20));
+        let unnamed = Sample {
+            elapsed_ms: 20_000,
+            fds: Some(150),
+            unnamed_node_descriptors: Some(50),
+            ..Sample::default()
+        };
+        assert!(
+            watch
+                .observe(
+                    Duration::from_secs(20),
+                    &metrics,
+                    &unnamed,
+                    &Outage::default()
+                )
+                .is_empty(),
+            "a descriptor of a node the guest still uses is within the bound"
+        );
+
+        let leaking = Sample {
+            fds: Some(151),
+            ..unnamed
+        };
+        let found = watch.observe(
+            Duration::from_secs(21),
+            &metrics,
+            &leaking,
+            &Outage::default(),
+        );
+        assert!(
+            found.iter().any(|violation| matches!(
+                violation,
+                Violation::Resource {
+                    quantity: "fds",
+                    observed: 151,
+                    ceiling: 150,
                     ..
                 }
             )),

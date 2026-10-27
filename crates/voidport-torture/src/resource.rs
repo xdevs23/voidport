@@ -50,6 +50,7 @@ pub struct Sample {
     pub nodes: Option<u64>,
     pub handles: Option<u64>,
     pub node_descriptors: Option<u64>,
+    pub unnamed_node_descriptors: Option<u64>,
     pub node_descriptor_budget: Option<u64>,
 }
 
@@ -70,8 +71,9 @@ impl Probe {
             .and_then(ServerPid::get)
             .map(|pid| PathBuf::from(format!("/proc/{pid}")));
         let (sessions, nodes, handles) = self.sessions(connections).unwrap_or((None, None, None));
-        let (node_descriptors, node_descriptor_budget) =
-            self.descriptor_cache(connections).unwrap_or((None, None));
+        let (node_descriptors, unnamed_node_descriptors, node_descriptor_budget) = self
+            .descriptor_cache(connections)
+            .unwrap_or((None, None, None));
         Sample {
             elapsed_ms,
             fds: process.as_deref().and_then(descriptors),
@@ -81,6 +83,7 @@ impl Probe {
             nodes,
             handles,
             node_descriptors,
+            unnamed_node_descriptors,
             node_descriptor_budget,
         }
     }
@@ -90,9 +93,10 @@ impl Probe {
     fn descriptor_cache(
         &self,
         connections: &Arc<Connections>,
-    ) -> Option<(Option<u64>, Option<u64>)> {
+    ) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
         let Reply::ServerInfo {
             node_descriptors,
+            unnamed_node_descriptors,
             node_descriptor_budget,
             ..
         } = self.request(connections, &Request::ServerInfo {})?
@@ -101,6 +105,7 @@ impl Probe {
         };
         Some((
             Some(node_descriptors as u64),
+            Some(unnamed_node_descriptors as u64),
             Some(node_descriptor_budget as u64),
         ))
     }
@@ -195,8 +200,12 @@ mod tests {
         assert!(sample.rss_kib.is_some_and(|rss| rss > 0));
         assert_eq!(sample.nodes, None, "no control socket, no session view");
         assert_eq!(
-            (sample.node_descriptors, sample.node_descriptor_budget),
-            (None, None),
+            (
+                sample.node_descriptors,
+                sample.unnamed_node_descriptors,
+                sample.node_descriptor_budget
+            ),
+            (None, None, None),
             "no control socket, no view of the descriptor cache"
         );
     }

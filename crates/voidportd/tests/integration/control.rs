@@ -90,6 +90,7 @@ fn every_operation_works_over_the_socket() {
         namespaces,
         listeners,
         node_descriptors,
+        unnamed_node_descriptors,
         node_descriptor_budget,
         log_file,
     } = client.expect_ok(&Request::ServerInfo {})
@@ -102,6 +103,7 @@ fn every_operation_works_over_the_socket() {
     assert_eq!(namespaces, 1);
     assert!(listeners.is_empty(), "{listeners:?}");
     assert_eq!(node_descriptors, 0);
+    assert_eq!(unnamed_node_descriptors, 0);
     assert!(node_descriptor_budget >= 4096, "{node_descriptor_budget}");
     assert_eq!(log_file, None);
 

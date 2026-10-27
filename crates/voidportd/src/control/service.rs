@@ -299,6 +299,7 @@ impl Service {
             namespaces: self.snapshot().registry.len(),
             listeners: self.listeners(),
             node_descriptors: self.descriptor_budget.resident(),
+            unnamed_node_descriptors: self.descriptor_budget.unnamed(),
             node_descriptor_budget: self.descriptor_budget.budget(),
             log_file: self
                 .log_file

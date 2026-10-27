@@ -36,6 +36,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::os::fd::{AsFd as _, OwnedFd};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use rustix::io::Errno;
@@ -177,9 +178,9 @@ impl NodePin {
         remove()?;
         match HostAttr::of(entry.as_fd()) {
             Ok(attr) if attr.has_no_name() => {
-                // The host refuses to link a file whose last name is gone, so a
-                // second removal cannot find it set.
-                let _set_once = self.unnamed.set(Arc::new(entry));
+                if self.unnamed.set(Arc::new(entry)).is_ok() {
+                    let _before = self.budget.unnamed.fetch_add(1, Ordering::Relaxed);
+                }
             }
             Ok(_) => {}
             Err(errno) => tracing::warn!(
@@ -317,6 +318,9 @@ impl Drop for NodePin {
             let tick = slot.tick;
             self.budget.retire(tick);
         }
+        if self.unnamed.get().is_some() {
+            let _before = self.budget.unnamed.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -324,6 +328,7 @@ impl Drop for NodePin {
 pub struct DescriptorBudget {
     budget: usize,
     ledger: Mutex<Ledger>,
+    unnamed: AtomicUsize,
 }
 
 #[derive(Debug, Default)]
@@ -508,6 +513,7 @@ impl DescriptorBudget {
         Arc::new(Self {
             budget,
             ledger: Mutex::new(Ledger::default()),
+            unnamed: AtomicUsize::new(0),
         })
     }
 
@@ -536,6 +542,14 @@ impl DescriptorBudget {
     #[must_use]
     pub fn resident(&self) -> usize {
         self.ledger().resident
+    }
+
+    /// Published beside [`Self::resident`]: the descriptors that nodes store
+    /// outside the budget once a removal through their mount takes the last
+    /// name of their file.
+    #[must_use]
+    pub fn unnamed(&self) -> usize {
+        self.unnamed.load(Ordering::Relaxed)
     }
 
     /// The caller must not hold the node table of a session: admitting one slot
@@ -978,9 +992,11 @@ mod tests {
         pin.remove_name(open_path(&first), || rustix::fs::unlink(&first))
             .expect("removes");
         assert!(!pin.has_no_name(), "the file has a second name");
+        assert_eq!(budget.unnamed(), 0);
         pin.remove_name(open_path(&second), || rustix::fs::unlink(&second))
             .expect("removes");
         assert!(pin.has_no_name());
+        assert_eq!(budget.unnamed(), 1);
 
         let _filler = evict(&budget, &scratch, &pin);
         let stored = pin
@@ -992,6 +1008,7 @@ mod tests {
             closed.upgrade().is_none(),
             "dropping the node closed the descriptor"
         );
+        assert_eq!(budget.unnamed(), 0);
     }
 
     /// The reopen starts once the name is gone and before the node stores the

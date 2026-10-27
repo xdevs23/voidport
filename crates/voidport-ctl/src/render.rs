@@ -21,6 +21,7 @@ fn render_reply(reply: &Reply) -> String {
             namespaces,
             listeners,
             node_descriptors,
+            unnamed_node_descriptors,
             node_descriptor_budget,
             log_file,
         } => [
@@ -30,6 +31,7 @@ fn render_reply(reply: &Reply) -> String {
             format!("namespaces:     {namespaces}"),
             format!("listeners:      {}", render_listeners(listeners)),
             format!("node fd cache:  {node_descriptors} / {node_descriptor_budget}"),
+            format!("removed nodes:  {unnamed_node_descriptors} fds outside the cache"),
             // A server logging to its own stderr names no file, which is a
             // fact about that server, not a blank.
             format!(
@@ -271,6 +273,7 @@ mod tests {
             namespaces: 2,
             listeners: vec![ListenerInfo::new("tcp", "127.0.0.1:9000")],
             node_descriptors: 12,
+            unnamed_node_descriptors: 3,
             node_descriptor_budget: 4096,
             log_file: Some("/srv/voidportd.log".to_owned()),
         }));
@@ -284,6 +287,10 @@ mod tests {
         );
         assert!(rendered.contains("node fd cache:  12 / 4096"), "{rendered}");
         assert!(
+            rendered.contains("removed nodes:  3 fds outside the cache"),
+            "{rendered}"
+        );
+        assert!(
             rendered.contains("log file:       /srv/voidportd.log"),
             "{rendered}"
         );
@@ -295,6 +302,7 @@ mod tests {
             namespaces: 0,
             listeners: Vec::new(),
             node_descriptors: 0,
+            unnamed_node_descriptors: 0,
             node_descriptor_budget: 4096,
             log_file: None,
         }));

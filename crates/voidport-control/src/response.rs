@@ -66,6 +66,11 @@ pub enum Reply {
         /// a graft.
         #[serde(default)]
         node_descriptors: usize,
+        /// Read-only. The path descriptors of nodes whose last name the guest
+        /// of their mount removed, outside the bounded cache. Each is open until
+        /// that guest forgets its node.
+        #[serde(default)]
+        unnamed_node_descriptors: usize,
         /// Startup-only, from `[server] node_descriptor_budget` or derived from
         /// the descriptor limit the server reached.
         #[serde(default)]
@@ -321,6 +326,7 @@ mod tests {
                 ListenerInfo::new("unix", "/srv/data.sock"),
             ],
             node_descriptors: 17,
+            unnamed_node_descriptors: 2,
             node_descriptor_budget: 4096,
             log_file: Some("/srv/voidportd.log".to_owned()),
         };
@@ -330,7 +336,9 @@ mod tests {
             "{encoded}"
         );
         assert!(
-            encoded.contains(r#""node_descriptors":17,"node_descriptor_budget":4096"#),
+            encoded.contains(
+                r#""node_descriptors":17,"unnamed_node_descriptors":2,"node_descriptor_budget":4096"#
+            ),
             "{encoded}"
         );
         assert!(
@@ -357,6 +365,7 @@ mod tests {
                 namespaces: 0,
                 listeners: Vec::new(),
                 node_descriptors: 0,
+                unnamed_node_descriptors: 0,
                 node_descriptor_budget: 0,
                 log_file: None,
             }

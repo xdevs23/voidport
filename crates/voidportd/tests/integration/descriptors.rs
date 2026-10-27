@@ -37,6 +37,17 @@ fn cache(fixture: &Fixture) -> (usize, usize) {
     (node_descriptors, node_descriptor_budget)
 }
 
+fn unnamed_descriptors(fixture: &Fixture) -> usize {
+    let Reply::ServerInfo {
+        unnamed_node_descriptors,
+        ..
+    } = fixture.server.connect().expect_ok(&Request::ServerInfo {})
+    else {
+        panic!("expected server info");
+    };
+    unnamed_node_descriptors
+}
+
 /// The server runs in the process of the test, so `/proc/self/fd` is the
 /// descriptor table of the server.
 fn descriptors_into(root: &Path) -> usize {
@@ -568,12 +579,43 @@ fn forgetting_a_removed_node_closes_its_descriptor() {
     drop(hosts);
     remove_through(&mut client);
     evict_everything(&fixture, &mut client, ROOT);
-    for (node, name) in [(file, "file"), (directory, "directory")] {
+    assert_eq!(unnamed_descriptors(&fixture), 2);
+    for (node, name, left) in [(file, "file", 1), (directory, "directory", 0)] {
         assert!(client.getattr(node).is_ok());
         assert_eq!(descriptors_of_removed(&fixture.tree(name)), 1, "{name}");
         client.forget(node, 1);
         client.fence();
         assert_eq!(descriptors_of_removed(&fixture.tree(name)), 0, "{name}");
+        assert_eq!(unnamed_descriptors(&fixture), left, "{name}");
+    }
+}
+
+/// A file with a second name, and both entries of an exchange, still have a
+/// name afterwards.
+#[test]
+fn a_removal_that_leaves_the_file_a_name_stores_no_descriptor_outside_the_budget() {
+    let fixture = budgeted("removed-named");
+    let mut client = mounted(&fixture);
+    let linked = created(&mut client, ROOT, "linked");
+    client
+        .link(ROOT, linked, "second")
+        .map(drop)
+        .expect("links");
+    let left = created(&mut client, ROOT, "left");
+    let right = client
+        .mkdir(ROOT, "right", 0o755)
+        .expect("creatable")
+        .node_id;
+    evict_everything(&fixture, &mut client, ROOT);
+    client.unlink(ROOT, "linked").expect("unlinks");
+    client
+        .rename_with(ROOT, "left", ROOT, "right", RENAME_EXCHANGE)
+        .expect("the entries exchange");
+
+    assert_eq!(unnamed_descriptors(&fixture), 0);
+    for node in [linked, left, right] {
+        evict_everything(&fixture, &mut client, ROOT);
+        assert!(client.getattr(node).is_ok(), "node {node}");
     }
 }
 
