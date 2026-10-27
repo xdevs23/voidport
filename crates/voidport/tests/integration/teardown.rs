@@ -15,11 +15,11 @@ use procfs::process::{Process, Syscall};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open};
-use support::daemon::{Ground, PATIENCE, eventually, runtime};
+use support::daemon::{Ground, PATIENCE, Restartable, eventually, runtime, state_file};
 use support::mapping::SharedMapping;
 use support::namespace::{NamespaceCopy, spawn_in_copy};
 use support::relay::{Cut, Latch, Relay};
-use support::{KilledOnDrop, cleanup_failed, fuse_client, kill_and_reap, preflight};
+use support::{KilledOnDrop, TempDir, cleanup_failed, fuse_client, kill_and_reap, preflight};
 use voidport::client::{MountState, Origin};
 use voidport::guardian::Launch;
 use voidport::mount::{AutoUnmount, Mount, MountError, MountOptions, Reach};
@@ -27,7 +27,10 @@ use voidport::url::MountUrl;
 use voidport_proto::opcode::Opcode;
 use voidport_session::Window;
 use voidport_spawn::{Program, SpawnError, Stream};
-use voidport_test_support::{ReadinessSocket, Startup, test_name, until};
+use voidport_test_support::{
+    DirectoryEvent, DirectoryWatch, ReadinessSocket, Startup, test_name, until,
+};
+use voidportd::state::lock::lock_path;
 
 const STALL: Duration = Duration::from_secs(5);
 
@@ -1141,5 +1144,35 @@ fn assert_unmount_ends_the_mount_beside(mut copy: NamespaceCopy, mut guest: Fore
     assert!(
         copy_exists,
         "the copy ended before the connection of the mount did"
+    );
+}
+
+/// The test releases its own handle to the directory first. Only the handle
+/// of the server then delays the removal until the lock of the killed server
+/// is closed.
+#[test]
+fn a_dropped_server_ends_before_its_directory_is_removed() {
+    let directory = TempDir::new("server-before-directory");
+    let tree = directory.directory("tree");
+    let server = Restartable::start(&directory, &state_file(&tree, &directory.join("data.sock")));
+    let lock = lock_path(server.state_file())
+        .file_name()
+        .expect("the lock file has a name")
+        .to_string_lossy()
+        .into_owned();
+    let watch = DirectoryWatch::new(directory.path());
+    drop(directory);
+    drop(server);
+
+    let events = watch.events();
+    let closed = events
+        .iter()
+        .position(|event| *event == DirectoryEvent::Closed(lock.clone()));
+    let removed = events
+        .iter()
+        .position(|event| *event == DirectoryEvent::Removed);
+    assert!(
+        matches!((closed, removed), (Some(closed), Some(removed)) if closed < removed),
+        "the lock of the server is closed before its directory is removed: {events:?}"
     );
 }

@@ -29,7 +29,6 @@ const STALL: Duration = Duration::from_secs(5);
 
 const CONTENTS: &[u8] = b"0123456789";
 
-/// The server is dropped before the directory it writes into.
 struct Ground {
     server: Restartable,
     directory: TempDir,

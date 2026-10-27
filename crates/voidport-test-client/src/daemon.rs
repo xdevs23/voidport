@@ -109,7 +109,7 @@ pub struct Restartable {
     control: PathBuf,
     data: DataAddress,
     launcher: Launcher,
-    running: Option<Pid>,
+    _directory: TempDir,
 }
 
 impl Restartable {
@@ -155,14 +155,14 @@ impl Restartable {
         std::fs::write(&state_file, state).expect("a writable state file");
         let readiness = ReadinessSocket::bind(directory.join("notify.sock"));
         let mut launcher = Launcher::start(&daemon_binary(), &state_file, &control, readiness);
-        let running = launcher.launch();
+        launcher.launch();
         let data = address(&control);
         let server = Self {
             state: state_file,
             control,
             data,
             launcher,
-            running: Some(running),
+            _directory: directory.clone(),
         };
         assert!(
             server.data.accepts(),
@@ -224,43 +224,28 @@ impl Restartable {
 
     #[must_use]
     pub fn is_up(&self) -> bool {
-        self.running.is_some()
+        self.launcher.running.is_some()
     }
 
     #[must_use]
     pub fn pid(&self) -> Option<Pid> {
-        self.running
+        self.launcher.running
     }
 
     pub fn until(&self, condition: impl FnMut() -> bool) {
         until(
-            || self.running.is_none() || self.launcher.server_exited(),
+            || self.launcher.running.is_none() || self.launcher.server_exited(),
             condition,
         );
     }
 
     /// The socket file is left behind.
     pub fn kill(&mut self) {
-        self.signal(Signal::KILL);
+        self.launcher.signal(Signal::KILL);
     }
 
     pub fn terminate(&mut self) {
-        self.signal(Signal::TERM);
-    }
-
-    fn signal(&mut self, signal: Signal) {
-        let Some(pid) = self.running.take() else {
-            return;
-        };
-        match rustix::process::kill_process(pid, signal) {
-            // The launcher has reaped a server that exited by itself, and
-            // reports that exit.
-            Ok(()) | Err(Errno::SRCH) => {}
-            Err(error) => {
-                crate::cleanup_failed(format_args!("the server {pid} is not signalled: {error}"));
-            }
-        }
-        self.launcher.exited();
+        self.launcher.signal(Signal::TERM);
     }
 
     /// # Panics
@@ -268,8 +253,11 @@ impl Restartable {
     /// Panics where a server is already running, or the started server does not
     /// report readiness or accept connections.
     pub fn start_again(&mut self) {
-        assert!(self.running.is_none(), "a server is already running");
-        self.running = Some(self.launcher.launch());
+        assert!(
+            self.launcher.running.is_none(),
+            "a server is already running"
+        );
+        self.launcher.launch();
         assert!(
             self.data.accepts(),
             "the acknowledged listener accepts connections"
@@ -301,6 +289,7 @@ struct Launcher {
     /// One line read back is the pid it started, and the next one its exit.
     started: BufReader<ChildStdout>,
     readiness: ReadinessSocket,
+    running: Option<Pid>,
 }
 
 /// The input ends once this process has ended, however it ends. The shell then
@@ -337,10 +326,11 @@ impl Launcher {
             commands,
             started,
             readiness,
+            running: None,
         }
     }
 
-    fn launch(&mut self) -> Pid {
+    fn launch(&mut self) {
         writeln!(self.commands, "start").expect("the launcher takes commands");
         self.commands.flush().expect("the launcher takes commands");
         let event = self.event();
@@ -349,16 +339,32 @@ impl Launcher {
             .and_then(serde_json::Value::as_i64)
             .unwrap_or_else(|| panic!("expected a started process, received {event}"));
         let pid = Pid::from_raw(i32::try_from(raw).expect("a process id")).expect("a valid pid");
+        self.running = Some(pid);
         // The launcher writes nothing more until the server exits, so a line
         // already read into the buffer, or a pipe that becomes readable, is the
         // exit.
         if !self.started.buffer().is_empty()
             || self.readiness.wait(self.started.get_ref()) == Startup::Exited
         {
+            self.running = None;
             let event = self.event();
             panic!("the server exited before it reported readiness: {event}");
         }
-        pid
+    }
+
+    fn signal(&mut self, signal: Signal) {
+        let Some(pid) = self.running.take() else {
+            return;
+        };
+        match rustix::process::kill_process(pid, signal) {
+            // The launcher has reaped a server that exited by itself, and
+            // reports that exit.
+            Ok(()) | Err(Errno::SRCH) => {}
+            Err(error) => {
+                crate::cleanup_failed(format_args!("the server {pid} is not signalled: {error}"));
+            }
+        }
+        self.exited();
     }
 
     /// The launcher writes nothing after it reports the exit of the server.
@@ -389,8 +395,10 @@ impl Launcher {
 }
 
 impl Drop for Launcher {
-    /// [`Restartable`] has already killed the server, so nothing is orphaned here.
+    /// Killing the shell skips the `kill -s KILL 0` at the end of its script.
+    /// A server it started is therefore killed and its exit read first.
     fn drop(&mut self) {
+        self.signal(Signal::KILL);
         crate::kill_and_reap(&mut self.shell);
     }
 }
@@ -518,8 +526,7 @@ target = "{elsewhere}"
 pub const CONTENTS: &[u8] = b"0123456789";
 
 /// `alpha` and `beta` differ in length, so an id that points at the wrong one of
-/// the two shows up in the data read. The server is dropped before the
-/// directory it writes into.
+/// the two shows up in the data read.
 pub struct Ground {
     pub server: Restartable,
     pub directory: TempDir,
