@@ -103,7 +103,7 @@ fn the_sessions_view_shows_a_mount_and_drops_it_after_the_unmount() {
         "the list selects the mount it just learned about"
     );
 
-    guest.unmount_patiently().expect("the mount unmounts");
+    guest.unmount_once_unused().expect("the mount unmounts");
     drop(guest);
     assert!(
         interface.settle(|model| model.sessions.ready().is_some_and(Vec::is_empty)),

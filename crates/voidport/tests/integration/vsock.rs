@@ -130,7 +130,7 @@ fn a_vsock_mount_lists_reads_writes_and_unmounts() {
     assert_eq!(sessions.len(), 1, "{sessions:?}");
     assert_eq!(sessions[0].transport, "vsock", "{sessions:?}");
 
-    guest.unmount_patiently().expect("the mount comes down");
+    guest.unmount_once_unused().expect("the mount comes down");
     assert!(
         fs::read_dir(guest.root())
             .expect("the mountpoint is a directory again")

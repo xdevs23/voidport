@@ -838,7 +838,7 @@ fn an_unmount_the_kernel_refuses_hands_the_recovery_back() {
     drop(held);
     let started = Instant::now();
     guest
-        .unmount_patiently()
+        .unmount_once_unused()
         .expect("the mountpoint comes down once it is idle");
     assert_eq!(client.state(), MountState::Closed);
     assert!(

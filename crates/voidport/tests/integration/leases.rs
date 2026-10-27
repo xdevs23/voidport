@@ -97,7 +97,7 @@ fn an_unmount_gives_the_lease_of_a_cached_file_up_before_it_returns() {
     drop(cached_under_a_lease(&relay, &guest.path("unmounted.bin")));
 
     guest
-        .unmount_patiently()
+        .unmount_once_unused()
         .expect("a quiet mountpoint unmounts");
     drop(
         OpenOptions::new()

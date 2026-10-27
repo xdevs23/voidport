@@ -1086,7 +1086,7 @@ fn unmounting_is_clean_and_the_mountpoint_remounts() {
     assert_eq!(fixture.sessions().len(), 1);
 
     guest
-        .unmount_patiently()
+        .unmount_once_unused()
         .expect("a quiet mountpoint unmounts");
     assert!(
         eventually(PATIENCE, || fixture.sessions().is_empty()),
@@ -1157,7 +1157,7 @@ fn a_busy_mountpoint_reports_ebusy_and_an_unmount_never_hangs() {
     drop(blocker);
     drop(held);
     guest
-        .unmount_patiently()
+        .unmount_once_unused()
         .expect("a quiet mountpoint unmounts");
 }
 

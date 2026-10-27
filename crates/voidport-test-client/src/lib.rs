@@ -311,28 +311,17 @@ impl Guest {
         self.mount.unmount()
     }
 
-    /// Closing a descriptor on a FUSE mount completes asynchronously, because the
-    /// kernel does not wait for the RELEASE reply, so an unmount issued the instant a
-    /// test drops its last file can transiently report `EBUSY`. Only `EBUSY` is waited
-    /// out, because retrying another error would only bury it.
-    ///
     /// # Errors
     ///
-    /// Returns the error of the last unmount, which is `EBUSY` only once the wait
-    /// has ended.
-    pub fn unmount_patiently(&mut self) -> Result<(), TeardownError> {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            match self.mount.unmount() {
-                Err(TeardownError::Unmount(error))
-                    if errno(&error) == rustix::io::Errno::BUSY.raw_os_error()
-                        && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                unmounted => return unmounted,
-            }
-        }
+    /// Returns why the mount cannot be taken down.
+    pub fn unmount_once_unused(&mut self) -> Result<(), TeardownError> {
+        let mountpoint = &self.mountpoint;
+        self.mount.unmount_once_unused(|| {
+            eprintln!(
+                "{}: lazily unmounted; waiting for programs to close every file and directory still open on this mount",
+                mountpoint.display()
+            );
+        })
     }
 }
 
@@ -340,7 +329,7 @@ impl Drop for Guest {
     /// A stale FUSE mount would break every later run, so a failure is reported
     /// loudly.
     fn drop(&mut self) {
-        if let Err(error) = self.unmount_patiently() {
+        if let Err(error) = self.unmount_once_unused() {
             eprintln!(
                 "!!! {} is still mounted: {error}",
                 self.mountpoint.display()

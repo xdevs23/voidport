@@ -1314,7 +1314,7 @@ fn an_unmount_returns_while_another_namespace_has_a_copy_of_the_mount() {
     );
 
     let mut copy = NamespaceCopy::start(&[ground.directory.path()]);
-    let unmounted = guest.unmount_patiently();
+    let unmounted = guest.unmount_once_unused();
     let copy_exists = copy.exists();
     copy.release();
     unmounted.expect("the mountpoint comes down");
