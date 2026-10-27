@@ -39,7 +39,7 @@ use std::future::Future;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
 use voidport_fuse::{Access, Errno, FopenFlags};
 
@@ -59,8 +59,6 @@ pub struct PageCache {
     /// The nodes, spread over one lock per processor, so that the reads of
     /// different nodes rarely take the same lock.
     shards: Box<[Mutex<Shard>]>,
-    /// Woken when the fills of a node stop being held, and when a drop ends.
-    changed: Notify,
     page: u64,
 }
 
@@ -77,6 +75,13 @@ struct Shard {
     /// opened each until the release of that handle.
     handles: Counts,
     lapses: usize,
+}
+
+/// The nodes whose waiting requests and drops a change of a [`Shard`] wakes.
+#[derive(Clone, Copy, Debug)]
+enum Woken {
+    Node(u64),
+    Every,
 }
 
 /// A count for every node, removed once it is given back to zero.
@@ -105,6 +110,9 @@ struct Fills {
     /// Once the guardian was told of the node, how many messages the feed
     /// has sent when the guardian has it.
     told: Option<u64>,
+    /// Sends at every change of the holds, the lapses or the drop of the
+    /// node. A forgotten node drops it, which wakes its receivers too.
+    changed: watch::Sender<()>,
 }
 
 #[derive(Debug)]
@@ -147,6 +155,13 @@ impl Drops {
     }
 }
 
+/// What a drop of the pages of a node does next.
+enum Pass {
+    /// Waits for the end of another drop of the node.
+    After(watch::Receiver<()>),
+    Drops(Vec<Span>),
+}
+
 #[derive(Debug)]
 enum Retry {
     /// Holds the node until the drop succeeded.
@@ -170,6 +185,7 @@ impl Default for Fills {
             dropping: None,
             waiting: Vec::new(),
             told: None,
+            changed: watch::Sender::new(()),
         }
     }
 }
@@ -208,7 +224,6 @@ impl PageCache {
             streams,
             file_io,
             shards: (0..shards).map(|_| Mutex::default()).collect(),
-            changed: Notify::new(),
             page: rustix::param::page_size() as u64,
         }
     }
@@ -225,8 +240,7 @@ impl PageCache {
         let span = self.span(offset, len);
         let mut waiting = None;
         loop {
-            let changed = self.changed.notified();
-            {
+            let mut changed = {
                 let mut shard = self.shard(node_id);
                 let lapsed = shard.lapses > 0;
                 let fills = shard.nodes.entry(node_id).or_default();
@@ -252,8 +266,9 @@ impl PageCache {
                         span: span.clone(),
                     });
                 }
-            }
-            changed.await;
+                fills.changed.subscribe()
+            };
+            let _changed_or_forgotten = changed.changed().await;
         }
     }
 
@@ -300,6 +315,7 @@ impl PageCache {
     /// replies to, before the client receives the forget of the old inode. The
     /// guardian is told in the order of the messages of the node. Returns
     /// whether the node is forgotten.
+    #[must_use]
     pub fn forget(&self, node_id: u64, nlookup: u64) -> bool {
         let mut shard = self.shard(node_id);
         if shard.lookups.give_back(node_id, nlookup) != Remaining::Zero {
@@ -326,11 +342,7 @@ impl PageCache {
     }
 
     fn held(self: &Arc<Self>, node_id: u64) -> Held {
-        Held::new(
-            self,
-            node_id,
-            self.shard(node_id).nodes.entry(node_id).or_default(),
-        )
+        Held::new(self, node_id, &mut self.shard(node_id))
     }
 
     /// Counts a handle of node `node_id` that the kernel receives in a reply,
@@ -363,12 +375,12 @@ impl PageCache {
                 ),
                 Remaining::Zero => {}
             }
-            let Some(fills) = shard.nodes.get_mut(&node_id).filter(|fills| fills.filled) else {
+            if !shard.nodes.get(&node_id).is_some_and(|fills| fills.filled) {
                 return Ok(());
-            };
+            }
             // A drop takes `cached`, and only the end of a hold sets it to
             // the whole file again, so that a later recall drops every page.
-            Held::new(self, node_id, fills)
+            Held::new(self, node_id, &mut shard)
         };
         let dropped = self.try_drop_pages(node_id).await;
         drop(held);
@@ -382,39 +394,39 @@ impl PageCache {
     async fn try_drop_pages(&self, node_id: u64) -> Result<(), DropError> {
         self.streams.end(Changes::Node(node_id));
         loop {
-            let changed = self.changed.notified();
-            let spans = {
+            let pass = {
                 let mut shard = self.shard(node_id);
                 let fills = shard.nodes.entry(node_id).or_default();
                 if fills.dropping.is_some() {
-                    None
+                    Pass::After(fills.changed.subscribe())
                 } else {
                     let spans = without(&std::mem::take(&mut fills.cached), &fills.waiting);
                     fills.filled = false;
                     if spans.is_empty() {
                         return Ok(());
                     }
-                    fills.dropping = Some(spans.clone());
-                    Some(spans)
+                    shard.change(Woken::Node(node_id), |shard| {
+                        shard.nodes.entry(node_id).or_default().dropping = Some(spans.clone());
+                    });
+                    Pass::Drops(spans)
                 }
             };
-            // Another drop of the node's pages runs: this one goes on once
-            // that drop ended.
-            let Some(spans) = spans else {
-                changed.await;
-                continue;
+            let spans = match pass {
+                Pass::After(mut changed) => {
+                    let _changed_or_forgotten = changed.changed().await;
+                    continue;
+                }
+                Pass::Drops(spans) => spans,
             };
             let dropped = self.invalidate(node_id, spans.clone()).await;
-            {
-                let mut shard = self.shard(node_id);
+            self.shard(node_id).change(Woken::Node(node_id), |shard| {
                 let fills = shard.nodes.entry(node_id).or_default();
                 fills.dropping = None;
                 if dropped.is_err() {
                     fills.cached.extend(spans);
                     fills.filled = true;
                 }
-            }
-            self.changed.notify_waiters();
+            });
             dropped?;
         }
     }
@@ -482,12 +494,14 @@ impl PageCache {
         ended
     }
 
+    #[must_use]
     pub fn hold(self: &Arc<Self>) -> (Lapse, Vec<u64>) {
         let mut nodes = Vec::new();
         for shard in &self.shards {
-            let mut shard = locked(shard);
-            shard.lapses += 1;
-            nodes.extend(shard.nodes.keys().copied());
+            locked(shard).change(Woken::Every, |shard| {
+                shard.lapses += 1;
+                nodes.extend(shard.nodes.keys().copied());
+            });
         }
         let lapse = Lapse {
             _ended: EndedForChange::new(Arc::clone(&self.streams), Changes::Everything),
@@ -556,11 +570,27 @@ fn without(spans: &[Span], holes: &[Span]) -> Vec<Span> {
     merged
 }
 
+impl Shard {
+    /// Applies `change` to the holds, the lapses or the drops of the shard,
+    /// and wakes the requests and the drops that wait on the `woken` nodes.
+    /// Every such change goes through here, so that no waiter misses one.
+    fn change(&mut self, woken: Woken, change: impl FnOnce(&mut Self)) {
+        change(self);
+        let wake = |fills: &Fills| fills.changed.send_replace(());
+        match woken {
+            Woken::Node(node_id) => self.nodes.get(&node_id).into_iter().for_each(wake),
+            Woken::Every => self.nodes.values().for_each(wake),
+        }
+    }
+}
+
 impl Held {
     /// Makes the reads and writes of node `node_id` wait until the returned
-    /// value is dropped. The caller has the `fills` of the node locked.
-    fn new(pages: &Arc<PageCache>, node_id: u64, fills: &mut Fills) -> Self {
-        fills.holds += 1;
+    /// value is dropped. The caller has the `shard` of the node locked.
+    fn new(pages: &Arc<PageCache>, node_id: u64, shard: &mut Shard) -> Self {
+        shard.change(Woken::Node(node_id), |shard| {
+            shard.nodes.entry(node_id).or_default().holds += 1;
+        });
         Self {
             pages: Arc::clone(pages),
             node_id,
@@ -572,16 +602,18 @@ impl Drop for Held {
     /// The reads and writes go ahead once no recall holds them, and may cache any
     /// page then.
     fn drop(&mut self) {
-        let mut shard = self.pages.shard(self.node_id);
-        let lapsed = shard.lapses > 0;
-        if let Some(fills) = shard.nodes.get_mut(&self.node_id) {
-            fills.holds -= 1;
-            if fills.holds == 0 && !lapsed {
-                fills.cached = vec![WHOLE];
-            }
-        }
-        drop(shard);
-        self.pages.changed.notify_waiters();
+        let node_id = self.node_id;
+        self.pages
+            .shard(node_id)
+            .change(Woken::Node(node_id), |shard| {
+                let lapsed = shard.lapses > 0;
+                if let Some(fills) = shard.nodes.get_mut(&node_id) {
+                    fills.holds -= 1;
+                    if fills.holds == 0 && !lapsed {
+                        fills.cached = vec![WHOLE];
+                    }
+                }
+            });
     }
 }
 
@@ -590,18 +622,16 @@ impl Drop for Lapsed {
     /// recall covers go ahead, and may cache any page then.
     fn drop(&mut self) {
         for shard in &self.pages.shards {
-            let mut shard = locked(shard);
-            shard.lapses -= 1;
-            if shard.lapses > 0 {
-                continue;
-            }
-            for fills in shard.nodes.values_mut() {
-                if fills.holds == 0 {
+            locked(shard).change(Woken::Every, |shard| {
+                shard.lapses -= 1;
+                if shard.lapses > 0 {
+                    return;
+                }
+                for fills in shard.nodes.values_mut().filter(|fills| fills.holds == 0) {
                     fills.cached = vec![WHOLE];
                 }
-            }
+            });
         }
-        self.pages.changed.notify_waiters();
     }
 }
 
