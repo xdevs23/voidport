@@ -1122,7 +1122,12 @@ fn restart(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     *performed += 1;
     let attempt = *performed;
 
-    site.outage.open(site.elapsed_ms());
+    let opened_ms = site.elapsed_ms();
+    eprintln!(
+        "voidport-torture: a {} restart starts at {opened_ms} ms into the run",
+        stop.name()
+    );
+    site.outage.open(opened_ms);
     let outcome = one_restart(site, server, stop, attempt);
     site.outage.close(site.elapsed_ms());
     *due = Some(Instant::now() + site.restart_interval);
