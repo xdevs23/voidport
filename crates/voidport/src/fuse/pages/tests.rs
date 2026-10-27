@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ops::Deref;
 use std::os::fd::OwnedFd;
 use std::sync::Mutex;
@@ -17,6 +18,9 @@ use crate::guardian::{Unstarted, receive};
 pub(crate) struct Dropper {
     drops: Mutex<Vec<(u64, u64, Option<u64>)>>,
     grants: Mutex<Vec<Grant>>,
+    names: Mutex<Vec<(u64, Vec<u8>)>>,
+    /// The results of the next drops of names, success once they run out.
+    name_results: Mutex<VecDeque<Result<(), Errno>>>,
     /// How many of the next drops fail, of pages and of grants alike.
     failing: Mutex<usize>,
     pausing: Option<Pausing>,
@@ -57,6 +61,15 @@ impl Invalidate for Dropper {
         self.fail()
     }
 
+    fn invalidate_entry(&self, parent_id: u64, name: &[u8]) -> Result<(), Errno> {
+        self.names.lock().unwrap().push((parent_id, name.to_vec()));
+        self.name_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Ok(()))
+    }
+
     fn expire_names(&self) -> Result<(), Errno> {
         self.grants.lock().unwrap().push(Grant::Names);
         self.fail()
@@ -74,6 +87,21 @@ impl Dropper {
 
     pub(crate) fn grants(&self) -> Vec<Grant> {
         self.grants.lock().unwrap().clone()
+    }
+
+    /// The names dropped from the kernel cache, each in its directory.
+    pub(crate) fn names(&self) -> Vec<(u64, Vec<u8>)> {
+        self.names.lock().unwrap().clone()
+    }
+
+    pub(crate) fn dropping_names_with(
+        self,
+        results: impl IntoIterator<Item = Result<(), Errno>>,
+    ) -> Self {
+        Self {
+            name_results: Mutex::new(results.into_iter().collect()),
+            ..self
+        }
     }
 
     pub(crate) fn without_name_expiry(self) -> Self {
@@ -169,6 +197,8 @@ pub(crate) fn plain(failing: usize) -> (Dropper, mpsc::UnboundedReceiver<u64>) {
     let dropper = Dropper {
         drops: Mutex::default(),
         grants: Mutex::default(),
+        names: Mutex::default(),
+        name_results: Mutex::default(),
         failing: Mutex::new(failing),
         pausing: None,
         ended,

@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _};
-use voidport::client::{Client, Resilience};
+use voidport::client::{Client, RemovedNames, Resilience};
 use voidport::defaults;
 use voidport::guardian::Launch;
 use voidport::kernel::{self, Availability, KernelError, KernelMountOptions, PendingMount};
@@ -151,6 +151,7 @@ fn subscribe(url: &MountUrl, resilience: Resilience) -> Result<()> {
             url.namespace.as_str(),
             &url.subpath,
             resilience,
+            RemovedNames::Ignored,
         )
         .await?;
         let mut shares = Subscription::open(client)

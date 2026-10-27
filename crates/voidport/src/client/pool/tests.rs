@@ -9,6 +9,7 @@ use voidport_proto::ops::share::ShareSnapshotPart;
 use voidport_proto::piece::Closing;
 use zerocopy::byteorder::little_endian::U64;
 
+use crate::client::RemovedNames;
 use crate::client::connection::Notice;
 use crate::client::connection::tests::over_pair;
 use crate::url::Endpoint;
@@ -51,6 +52,7 @@ pub(crate) async fn pool_at(path: &std::path::Path, first: Established) -> Arc<P
         },
         namespace: String::new(),
         subpath: Vec::new(),
+        removed_names: RemovedNames::Ignored,
     };
     let token = memory.buffer(1, 1).await;
     let (pool, first) = Pool::open(
@@ -388,6 +390,7 @@ async fn a_connection_lost_while_taken_for_the_subscription_is_never_installed()
         },
         namespace: String::new(),
         subpath: Vec::new(),
+        removed_names: RemovedNames::Ignored,
     };
     let token = memory.buffer(1, 1).await;
     let (pool, spare) = Pool::open(

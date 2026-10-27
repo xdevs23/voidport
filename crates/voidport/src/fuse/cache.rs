@@ -14,12 +14,12 @@ use voidport_session::window::{Granted, Validity};
 use voidport_tasks::Tasks;
 
 use crate::client::{Caller, Client, EndsStreams, MountState};
-use crate::fuse::invalidate::{Notifications, until_dropped};
+use crate::fuse::invalidate::{Notifications, until_dropped, until_name_dropped_or_refused};
 use crate::fuse::kept::{Epoch, Kept, KeptGrants, KeptLapse};
 use crate::fuse::pages::{self, Held, PageCache};
 use crate::guardian::Feed;
 use crate::mount::FileIo;
-use crate::subscribe::Recall;
+use crate::subscribe::{Recall, RemovedName};
 
 /// What the guest kernel caches of the mount under the server: the pages of
 /// leased files, and the attributes and names the server granted.
@@ -100,6 +100,22 @@ impl MountCache {
         Some(self.pages.recall(node_id).await)
     }
 
+    /// A name the kernel refuses to drop is cached until its lookup times
+    /// out.
+    pub(crate) async fn drop_removed_name(&self, removed: RemovedName) {
+        let RemovedName { parent, name } = removed;
+        let name: Arc<[u8]> = name.into();
+        let dropped = until_name_dropped_or_refused(Some(parent), || {
+            let name = Arc::clone(&name);
+            self.notifications
+                .notify(move |kernel| kernel.invalidate_entry(parent, &name))
+        })
+        .await;
+        if let Err(error) = dropped {
+            tracing::warn!(parent, %error, "the kernel refused to drop a removed name it caches");
+        }
+    }
+
     /// Holds every read and write until the returned lapse is dropped, and
     /// drops the pages of every node, the attributes the kernel caches and
     /// every name in the returned task.
@@ -167,6 +183,17 @@ pub async fn answer_recalls(
             }
             drop(held);
         });
+    }
+}
+
+/// One at a time, in the order the server sent them: a drop waits only for the
+/// lock of its directory in the kernel.
+pub(crate) async fn drop_removed_names(
+    cache: Arc<MountCache>,
+    mut removed: mpsc::UnboundedReceiver<RemovedName>,
+) {
+    while let Some(name) = removed.recv().await {
+        cache.drop_removed_name(name).await;
     }
 }
 

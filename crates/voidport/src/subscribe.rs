@@ -26,8 +26,9 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 use voidport_proto::frame::{Frame, FrameKind};
 use voidport_proto::limits::{LIMITS, Part};
+use voidport_proto::message::Notification;
 use voidport_proto::opcode::NotificationOpcode;
-use voidport_proto::ops::recall::{Grants, Recall as RecallBody};
+use voidport_proto::ops::recall::{Grants, NameRemoved, Recall as RecallBody};
 use voidport_proto::ops::share::{
     SHARE_END_NAMESPACE_REMOVED, SHARE_KIND_DIRECTORY, SHARE_KIND_FILE, SHARE_MODE_RW, ShareAdded,
     ShareChanged, ShareEnded, ShareEntryHeader, ShareRemoved, ShareSnapshotBegin, ShareSnapshotEnd,
@@ -143,6 +144,29 @@ pub struct Recall {
     pub covers: Grants,
 }
 
+/// `name` in the directory `parent` is gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RemovedName {
+    pub parent: u64,
+    pub name: Vec<u8>,
+}
+
+impl From<&Notification<'_, NameRemoved>> for RemovedName {
+    fn from(notice: &Notification<'_, NameRemoved>) -> Self {
+        Self {
+            parent: notice.body().parent_node_id.get(),
+            name: notice.name().to_vec(),
+        }
+    }
+}
+
+/// Where a subscription hands what the kernel of the mount drops.
+#[derive(Debug)]
+pub(crate) struct CacheNotices {
+    pub recalls: mpsc::UnboundedSender<Recall>,
+    pub removed_names: mpsc::UnboundedSender<RemovedName>,
+}
+
 #[derive(Debug)]
 pub struct Subscription {
     client: Arc<Client>,
@@ -167,8 +191,8 @@ pub struct Subscription {
     /// subscription opened after this one closed is never released by this one's
     /// drop.
     routing: bool,
-    /// Without it the recalls are dropped.
-    recalls: Option<mpsc::UnboundedSender<Recall>>,
+    /// Without it the recalls and the removed names are dropped.
+    cache: Option<CacheNotices>,
 }
 
 impl Subscription {
@@ -186,17 +210,14 @@ impl Subscription {
         Self::open_with(client, None).await
     }
 
-    pub(crate) async fn open_recalling(
+    pub(crate) async fn open_for_cache(
         client: Arc<Client>,
-        recalls: mpsc::UnboundedSender<Recall>,
+        cache: CacheNotices,
     ) -> Result<Self, Errno> {
-        Self::open_with(client, Some(recalls)).await
+        Self::open_with(client, Some(cache)).await
     }
 
-    async fn open_with(
-        client: Arc<Client>,
-        recalls: Option<mpsc::UnboundedSender<Recall>>,
-    ) -> Result<Self, Errno> {
+    async fn open_with(client: Arc<Client>, cache: Option<CacheNotices>) -> Result<Self, Errno> {
         let (sink, frames) = mpsc::unbounded_channel();
         let changes = client.changes();
         if !client.route_notifications(sink) {
@@ -228,7 +249,7 @@ impl Subscription {
             expected: true,
             finished: false,
             routing: true,
-            recalls,
+            cache,
         })
     }
 
@@ -375,7 +396,7 @@ impl Subscription {
                     Some(ShareEvent::Lapsed)
                 }
             }
-            NotificationOpcode::ShareSnapshotPart | NotificationOpcode::NameRemoved => None,
+            NotificationOpcode::ShareSnapshotPart => None,
             NotificationOpcode::ShareSnapshotEnd => {
                 if frame.notification::<ShareSnapshotEnd>().is_err() {
                     return None;
@@ -407,12 +428,20 @@ impl Subscription {
             }
             NotificationOpcode::Recall => {
                 let recall = frame.notification::<RecallBody>().ok()?;
-                if let Some(recalls) = &self.recalls {
-                    let _receiver_ends_with_the_mount = recalls.send(Recall {
+                if let Some(cache) = &self.cache {
+                    let _receiver_ends_with_the_mount = cache.recalls.send(Recall {
                         node_id: recall.body().node_id.get(),
                         recall: recall.body().recall.get(),
                         covers: Grants::from_wire(recall.body().covers),
                     });
+                }
+                None
+            }
+            NotificationOpcode::NameRemoved => {
+                let removed = frame.notification::<NameRemoved>().ok()?;
+                if let Some(cache) = &self.cache {
+                    let _receiver_ends_with_the_mount =
+                        cache.removed_names.send(RemovedName::from(&removed));
                 }
                 None
             }
@@ -461,7 +490,34 @@ impl Drop for Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use voidport_proto::frame::FrameWriter;
     use voidport_proto::ops::share::SHARE_MODE_RO;
+    use zerocopy::byteorder::little_endian::{U32, U64};
+
+    #[test]
+    fn a_removed_name_is_read_from_its_notice() {
+        let body = NameRemoved {
+            parent_node_id: U64::new(4),
+            name_len: U32::new(4),
+        };
+        let mut buffer = [0u8; 64];
+        let mut writer = FrameWriter::notification(&mut buffer, &LIMITS, &body).expect("room");
+        writer.payload(b"gone").expect("room");
+        let bytes = writer.finish().expect("a frame");
+        let frame = Frame::parse(bytes, &LIMITS).expect("a frame");
+        assert_eq!(
+            frame.notification_opcode(),
+            Ok(NotificationOpcode::NameRemoved)
+        );
+        let notice = frame.notification::<NameRemoved>().expect("a removed name");
+        assert_eq!(
+            RemovedName::from(&notice),
+            RemovedName {
+                parent: 4,
+                name: b"gone".to_vec(),
+            }
+        );
+    }
 
     #[test]
     fn wire_values_map_to_the_documented_vocabulary() {

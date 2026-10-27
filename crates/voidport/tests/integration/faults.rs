@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rustix::io::Errno;
-use voidport::client::{Client, ConnectError, Origin, Resilience};
+use voidport::client::{Client, ConnectError, Origin, RemovedNames, Resilience};
 use voidport::url::Endpoint;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::frame::{
@@ -148,6 +148,7 @@ fn assert_poisons(fault: Fault) {
             Resilience {
                 stall: Duration::ZERO,
             },
+            RemovedNames::Ignored,
         )
         .await
         .expect("the handshake succeeds");

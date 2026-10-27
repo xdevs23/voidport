@@ -27,7 +27,6 @@ use voidport_proto::message::{Follows, RequestBody, RequestHead};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::CancelRequest;
 use voidport_proto::ops::dir::DirEntryHeader;
-use voidport_proto::ops::handshake::RemovedNames;
 use voidport_proto::piece::{self, CLOSING_LEN, Closing, ClosingBody, PIECE_LEN_LEN, Stream};
 use voidport_session::handshake;
 use voidport_session::pool::Pooled;
@@ -549,7 +548,7 @@ impl Connection {
             &LIMITS,
             namespace,
             &target.subpath,
-            RemovedNames::Ignored,
+            target.removed_names,
         )?;
         Self::handshake(target, hello, generation, async |token: &[u8]| {
             let mut copy = memory.buffer(token.len(), 1).await;

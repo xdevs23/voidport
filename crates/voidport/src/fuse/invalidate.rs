@@ -1,5 +1,6 @@
 //! The notifications that drop what the guest kernel caches of the mount.
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,10 @@ pub trait Invalidate: Send + Sync + std::fmt::Debug + 'static {
     /// done so.
     fn invalidate_attributes(&self, node_id: u64) -> Result<(), Errno>;
 
+    /// Drops the name `name` in the directory `parent_id` from the names the
+    /// kernel caches.
+    fn invalidate_entry(&self, parent_id: u64, name: &[u8]) -> Result<(), Errno>;
+
     /// Makes every name the kernel caches of the mount stale.
     fn expire_names(&self) -> Result<(), Errno>;
 
@@ -32,6 +37,10 @@ impl Invalidate for Notifier {
 
     fn invalidate_attributes(&self, node_id: u64) -> Result<(), Errno> {
         Notifier::invalidate_attributes(self, node_id)
+    }
+
+    fn invalidate_entry(&self, parent_id: u64, name: &[u8]) -> Result<(), Errno> {
+        Notifier::invalidate_entry(self, parent_id, name)
     }
 
     fn expire_names(&self) -> Result<(), Errno> {
@@ -92,16 +101,52 @@ impl Notifications {
 
 /// A drop the kernel fails is tried again until it succeeds, because a recall
 /// is replied to only once what it covers is gone.
-pub async fn until_dropped<F>(node_id: Option<u64>, mut drop: impl FnMut() -> F)
+pub async fn until_dropped<F>(node_id: Option<u64>, drop: impl FnMut() -> F)
+where
+    F: Future<Output = Result<(), DropError>>,
+{
+    let Ok(()) = retried(node_id, drop, Ok::<_, Infallible>).await;
+}
+
+/// Of the failures of the drop of a name, only the lack of memory for the
+/// name is temporary (`fuse_notify_inval_entry` in `fs/fuse/notify.c` and
+/// `fuse_reverse_inval_entry` in `fs/fuse/dir.c` of Linux 7.3-rc7, checked
+/// 2026-10-27), so only that failure is tried again.
+///
+/// # Errors
+///
+/// Every other failure of `drop`.
+pub async fn until_name_dropped_or_refused<F>(
+    node_id: Option<u64>,
+    drop: impl FnMut() -> F,
+) -> Result<(), DropError>
+where
+    F: Future<Output = Result<(), DropError>>,
+{
+    retried(node_id, drop, |error| match error {
+        DropError::Kernel(Errno::NOMEM) => Ok(error),
+        refused => Err(refused),
+    })
+    .await
+}
+
+/// `temporary` returns a failure to try again, or the error to end with.
+async fn retried<F, E>(
+    node_id: Option<u64>,
+    mut drop: impl FnMut() -> F,
+    temporary: impl Fn(DropError) -> Result<DropError, E>,
+) -> Result<(), E>
 where
     F: Future<Output = Result<(), DropError>>,
 {
     let mut failures = 0;
     while let Err(error) = drop().await {
+        let error = temporary(error)?;
         failures += 1;
         tracing::warn!(node_id, %error, "the kernel did not drop what it caches, so the drop is tried again");
         tokio::time::sleep(pause(failures)).await;
     }
+    Ok(())
 }
 
 fn pause(failures: u32) -> Duration {

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use rustix::io::Errno;
 use voidport_fuse::Access;
 use voidport_session::Window;
 
@@ -55,6 +56,40 @@ async fn a_recall_drops_only_what_it_covers_and_holds_reads_only_for_pages() {
         [Grant::Attributes(7), Grant::Names],
         "a recall of pages drops no grant"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_name_is_dropped_again_only_after_the_kernel_lacked_memory_for_it() {
+    let dropper = plain(0).0.dropping_names_with([
+        Err(Errno::NOMEM),
+        Err(Errno::NOMEM),
+        Ok(()),
+        Err(Errno::NOTDIR),
+    ]);
+    let (cache, dropper, _guardian) = cache(dropper);
+    let (removals, removed) = mpsc::unbounded_channel();
+    for (parent, name) in [(4, b"gone".as_slice()), (9, b"refused"), (5, b"also gone")] {
+        removals
+            .send(RemovedName {
+                parent,
+                name: name.to_vec(),
+            })
+            .expect("the drops are running");
+    }
+    drop(removals);
+    drop_removed_names(Arc::clone(&cache), removed).await;
+    assert_eq!(
+        dropper.names(),
+        [
+            (4, b"gone".to_vec()),
+            (4, b"gone".to_vec()),
+            (4, b"gone".to_vec()),
+            (9, b"refused".to_vec()),
+            (5, b"also gone".to_vec()),
+        ],
+        "a name refused for another reason is sent once"
+    );
+    assert!(dropper.grants().is_empty(), "no grant is dropped");
 }
 
 #[tokio::test(start_paused = true)]

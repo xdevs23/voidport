@@ -57,6 +57,7 @@ pub use pool::Connections;
 #[cfg(test)]
 pub(crate) use pool::tests::{endpoint_path, join_reply};
 use pool::{Counted, Pool};
+pub use voidport_proto::ops::handshake::RemovedNames;
 pub use voidport_session::cache::Pages;
 pub use voidport_session::handshake::ROOT_NODE_ID;
 
@@ -132,6 +133,8 @@ pub(crate) struct Target {
     pub endpoint: Endpoint,
     pub namespace: String,
     pub subpath: Vec<u8>,
+    /// Asked again by every session that a reconnect opens.
+    pub removed_names: RemovedNames,
 }
 
 #[derive(Debug)]
@@ -215,7 +218,14 @@ impl Client {
         namespace: &str,
         subpath: &[u8],
     ) -> Result<Arc<Self>, ConnectError> {
-        Self::mount_with(endpoint, namespace, subpath, Resilience::default()).await
+        Self::mount_with(
+            endpoint,
+            namespace,
+            subpath,
+            Resilience::default(),
+            RemovedNames::Ignored,
+        )
+        .await
     }
 
     /// The first handshake is not resilient: a mount that cannot be established
@@ -230,11 +240,13 @@ impl Client {
         namespace: &str,
         subpath: &[u8],
         resilience: Resilience,
+        removed_names: RemovedNames,
     ) -> Result<Arc<Self>, ConnectError> {
         let target = Target {
             endpoint: endpoint.clone(),
             namespace: namespace.to_owned(),
             subpath: subpath.to_vec(),
+            removed_names,
         };
         let memory = Memory::host();
         let (first, token) = Connection::open(&target, FIRST_GENERATION, &memory).await?;

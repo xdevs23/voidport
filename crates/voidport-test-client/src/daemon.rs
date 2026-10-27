@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
-use voidport::client::{Client, MountState, Resilience};
+use voidport::client::{Client, MountState, RemovedNames, Resilience};
 use voidport::mount::{Mount, MountOptions};
 use voidport::url::{Endpoint, MountUrl};
 use voidport_control::{Reply, Request};
@@ -579,6 +579,7 @@ impl Ground {
                 "work",
                 b"",
                 Resilience { stall },
+                RemovedNames::Ignored,
             ))
             .expect("the mount is established")
     }

@@ -55,14 +55,16 @@ use voidport_tasks::Tasks;
 
 pub use self::connection::{AbortError, AbortHandle};
 use self::connection::{KernelConnection, report_unended};
-use crate::client::{Caller, Client, ConnectError, Resilience};
+use crate::client::{Caller, Client, ConnectError, RemovedNames, Resilience};
 use crate::defaults;
-use crate::fuse::cache::{Lapse, MountCache, answer_recalls, relinquish, renew_window};
+use crate::fuse::cache::{
+    Lapse, MountCache, answer_recalls, drop_removed_names, relinquish, renew_window,
+};
 use crate::fuse::{InFlight, Presentation, VoidportFs};
 use crate::guardian::{
     Guardian, GuardianError, Launch, Serving, SessionError, Unserved, Unstarted,
 };
-use crate::subscribe::{Recall, Subscription};
+use crate::subscribe::{CacheNotices, Recall, RemovedName, Subscription};
 use crate::url::MountUrl;
 
 pub const FSNAME: &str = "voidport";
@@ -227,14 +229,10 @@ impl Mount {
             url.namespace.as_str(),
             &url.subpath,
             options.resilience(),
+            RemovedNames::Asked,
         ))?;
 
-        // The server lets a session without a subscription cache no pages, and
-        // recalls them on the subscription.
-        let (recalls, recalled) = tokio::sync::mpsc::unbounded_channel();
-        let shares = recalls_offered(
-            runtime.block_on(Subscription::open_recalling(Arc::clone(&client), recalls)),
-        )?;
+        let (shares, notified) = runtime.block_on(subscribe_for_cache(&client))?;
 
         let inflight = Arc::<InFlight>::default();
         let tasks = Arc::new(Tasks::new("a mount"));
@@ -294,7 +292,7 @@ impl Mount {
         };
 
         if let Some(shares) = shares {
-            serve_subscription(runtime.handle(), &tasks, shares, recalled, &cache, &client);
+            serve_subscription(runtime.handle(), &tasks, shares, notified, &cache, &client);
         }
 
         if options.auto_unmount == AutoUnmount::IfPossible {
@@ -615,16 +613,38 @@ impl Mount {
     }
 }
 
-/// The shares are read to their end, which keeps the subscription open, and
-/// each recall sent on it is answered.
+/// The server lets a session without a subscription cache no pages. It sends
+/// recalls and removed names on the subscription.
+async fn subscribe_for_cache(
+    client: &Arc<Client>,
+) -> Result<(Option<Subscription>, Notified), MountError> {
+    let (recalls, recalled) = tokio::sync::mpsc::unbounded_channel();
+    let (removed_names, removed) = tokio::sync::mpsc::unbounded_channel();
+    let cache = CacheNotices {
+        recalls,
+        removed_names,
+    };
+    let shares = recalls_offered(Subscription::open_for_cache(Arc::clone(client), cache).await)?;
+    Ok((shares, Notified { recalled, removed }))
+}
+
+/// What a subscription for the cache hands over.
+struct Notified {
+    recalled: UnboundedReceiver<Recall>,
+    removed: UnboundedReceiver<RemovedName>,
+}
+
+/// The shares are read to their end, so the subscription remains open, each
+/// recall sent on it gets a reply, and each removed name is dropped.
 fn serve_subscription(
     runtime: &Handle,
     tasks: &Arc<Tasks>,
     mut shares: Subscription,
-    recalled: UnboundedReceiver<Recall>,
+    notified: Notified,
     cache: &Arc<MountCache>,
     client: &Arc<Client>,
 ) {
+    let Notified { recalled, removed } = notified;
     tasks.spawn_on(
         async move { while shares.next().await.is_some() {} },
         runtime,
@@ -636,6 +656,7 @@ fn serve_subscription(
         Arc::clone(tasks),
     );
     tasks.spawn_on(answering, runtime);
+    tasks.spawn_on(drop_removed_names(Arc::clone(cache), removed), runtime);
 }
 
 /// The server leases a file only within the window the mount renews, so the
