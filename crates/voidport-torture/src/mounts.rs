@@ -5,7 +5,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 use voidport::guardian::Launch;
 use voidport::mount::{Mount, MountOptions, TeardownError};
@@ -14,12 +13,6 @@ use voidport::url::MountUrl;
 use crate::connections::{Connection, Connections, Registration};
 
 pub const GUARDIAN: &str = "guardian";
-
-/// Closing a descriptor on a FUSE mount completes asynchronously, because the
-/// kernel does not wait for the RELEASE reply, so an unmount issued the
-/// instant a worker stops can report `EBUSY`. Waiting it out makes "still
-/// mounted at the end" mean a leak, not a race.
-const UNMOUNT_PATIENCE: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct TortureMount {
@@ -53,37 +46,31 @@ impl TortureMount {
         }
     }
 
+    /// A worker that still uses the mount when this runs is waited for.
+    ///
     /// # Errors
     ///
-    /// Returns why the mount cannot be taken down, once a busy mount has been
-    /// waited for.
+    /// Returns why the mount cannot be taken down.
     pub fn unmount(&mut self) -> Result<(), TeardownError> {
         let Some(mount) = self.mount.as_mut() else {
             return Ok(());
         };
-        let deadline = Instant::now() + UNMOUNT_PATIENCE;
-        loop {
-            match mount.unmount() {
-                Ok(()) => {
-                    self.mount = None;
-                    self.listed = None;
-                    // An unmounted mountpoint is litter, not state.
-                    if let Err(error) = std::fs::remove_dir(&self.mountpoint)
-                        && error.kind() != std::io::ErrorKind::NotFound
-                    {
-                        eprintln!("{} is not removed: {error}", self.mountpoint.display());
-                    }
-                    return Ok(());
-                }
-                Err(TeardownError::Unmount(busy))
-                    if busy.raw_os_error() == Some(rustix::io::Errno::BUSY.raw_os_error())
-                        && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(error) => return Err(error),
-            }
+        let mountpoint = &self.mountpoint;
+        mount.unmount_once_unused(|| {
+            eprintln!(
+                "{}: lazily unmounted; waiting for programs to close every file and directory still open on this mount",
+                mountpoint.display()
+            );
+        })?;
+        self.mount = None;
+        self.listed = None;
+        // An unmounted mountpoint is litter, not state.
+        if let Err(error) = std::fs::remove_dir(&self.mountpoint)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("{} is not removed: {error}", self.mountpoint.display());
         }
+        Ok(())
     }
 }
 
