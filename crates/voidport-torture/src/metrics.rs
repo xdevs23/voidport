@@ -170,6 +170,8 @@ pub struct ClassMetrics {
     last_completion_ms: AtomicU64,
     /// Index 0 is "some errno past the table", which nothing on Linux reaches.
     errnos: [AtomicU64; 256],
+    /// Apart from `errnos`, which the transport check reads.
+    excused_eio: AtomicU64,
 }
 
 impl Default for ClassMetrics {
@@ -181,19 +183,32 @@ impl Default for ClassMetrics {
             histogram: Histogram::default(),
             last_completion_ms: AtomicU64::new(0),
             errnos: std::array::from_fn(|_| AtomicU64::new(0)),
+            excused_eio: AtomicU64::new(0),
         }
     }
 }
 
 impl ClassMetrics {
     pub fn record(&self, latency: Duration, errno: Option<i32>, elapsed: Duration) {
-        let _previous_completed = self.completed.fetch_add(1, Ordering::Relaxed);
-        self.histogram.record(latency);
         if let Some(errno) = errno {
-            let _previous_failed = self.failed.fetch_add(1, Ordering::Relaxed);
             let slot = usize::try_from(errno).unwrap_or(0);
             let _previous_errnos =
                 self.errnos[if slot < 256 { slot } else { 0 }].fetch_add(1, Ordering::Relaxed);
+        }
+        self.complete(latency, errno.is_some(), elapsed);
+    }
+
+    /// An `EIO` that the transport check excuses (see `invariant`).
+    pub fn record_excused_eio(&self, latency: Duration, elapsed: Duration) {
+        let _previous_excused = self.excused_eio.fetch_add(1, Ordering::Relaxed);
+        self.complete(latency, true, elapsed);
+    }
+
+    fn complete(&self, latency: Duration, failed: bool, elapsed: Duration) {
+        let _previous_completed = self.completed.fetch_add(1, Ordering::Relaxed);
+        self.histogram.record(latency);
+        if failed {
+            let _previous_failed = self.failed.fetch_add(1, Ordering::Relaxed);
         }
         self.last_completion_ms.store(
             u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
@@ -213,6 +228,11 @@ impl ClassMetrics {
     #[must_use]
     pub fn last_completion_ms(&self) -> u64 {
         self.last_completion_ms.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn excused_eio(&self) -> u64 {
+        self.excused_eio.load(Ordering::Relaxed)
     }
 
     #[must_use]

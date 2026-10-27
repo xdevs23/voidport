@@ -1234,7 +1234,7 @@ fn hard_stop(site: &Site<'_>, server: &Supervisor, attempt: u64) -> io::Result<(
         let mutation = scope.spawn(|| one_call_from(site, socket, &publish, &sent));
         let on_the_wire = armed(&sent, MUTATION_PATIENCE);
         std::thread::sleep(kill_offset(attempt));
-        let stopped = server.stop(Stop::Hard);
+        let stopped = site.outage.record_hard_kill(|| server.stop(Stop::Hard));
         let answered = mutation
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("the mutation could not be carried out")));

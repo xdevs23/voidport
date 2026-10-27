@@ -6,8 +6,12 @@
 //! outage touched it would switch the check off for the whole run at any
 //! restart cadence shorter than the window. A request waits for the server
 //! instead of failing, so a transport errno met in an outage counts as one met
-//! anywhere else. The watchdog of each class, the resource bounds and the
-//! findings filed by workers stay armed throughout.
+//! anywhere else, with one exception: `EIO` for an operation in flight at a
+//! hard kill, one that started before the kill and ended after it. The kill
+//! lasts from the `SIGKILL` until the process is gone. Whether the killed
+//! server applied a request the mount sends only once is unknown, and `EIO` is
+//! the answer of the mount for such a request. The watchdog of each class, the
+//! resource bounds and the findings filed by workers stay armed throughout.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -15,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use rustix::io::Errno;
 use serde::Serialize;
 
 use crate::metrics::{Class, ClassSnapshot, Metrics};
@@ -215,6 +220,24 @@ pub struct Outage {
     /// reads this to know whether both answers are about the same server
     /// lifetime.
     generation: AtomicU64,
+    hard_kills_begun: AtomicU64,
+    hard_kills_ended: AtomicU64,
+}
+
+/// What an operation knows of the hard kills when it starts.
+#[derive(Clone, Copy, Debug)]
+pub struct OperationStart {
+    hard_kills_ended: u64,
+}
+
+impl OperationStart {
+    /// Asked when the operation ends: whether `errno` is `EIO` and a hard kill
+    /// that had not ended when the operation started has begun since.
+    #[must_use]
+    pub fn excuses(self, outage: &Outage, errno: Option<i32>) -> bool {
+        errno == Some(Errno::IO.raw_os_error())
+            && outage.hard_kills_begun.load(Ordering::SeqCst) > self.hard_kills_ended
+    }
 }
 
 /// The checks only ask about the last few seconds of a run. The bound keeps
@@ -247,6 +270,21 @@ impl Outage {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    /// `kill` sends the `SIGKILL` and returns once the process is gone.
+    pub fn record_hard_kill<T>(&self, kill: impl FnOnce() -> T) -> T {
+        let _previous_begun = self.hard_kills_begun.fetch_add(1, Ordering::SeqCst);
+        let killed = kill();
+        let _previous_ended = self.hard_kills_ended.fetch_add(1, Ordering::SeqCst);
+        killed
+    }
+
+    #[must_use]
+    pub fn operation_start(&self) -> OperationStart {
+        OperationStart {
+            hard_kills_ended: self.hard_kills_ended.load(Ordering::SeqCst),
+        }
     }
 
     #[must_use]
@@ -1037,6 +1075,69 @@ mod tests {
             )),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn an_eio_is_excused_only_in_flight_at_a_hard_kill() {
+        let eio = Some(Errno::IO.raw_os_error());
+        let outage = Outage::default();
+        let graceful = outage.operation_start();
+        outage.open(1_000);
+        outage.close(2_000);
+        assert!(
+            !graceful.excuses(&outage, eio),
+            "a graceful restart answers what it received"
+        );
+
+        let across = outage.operation_start();
+        let during = outage.record_hard_kill(|| outage.operation_start());
+        let after = outage.operation_start();
+        assert!(across.excuses(&outage, eio));
+        assert!(
+            during.excuses(&outage, eio),
+            "the kill lasts until the process is gone"
+        );
+        assert!(!across.excuses(&outage, Some(Errno::NOTCONN.raw_os_error())));
+        assert!(!across.excuses(&outage, None));
+        assert!(!after.excuses(&outage, eio), "it started after the kill");
+    }
+
+    #[test]
+    fn an_excused_eio_is_not_judged() {
+        let metrics = Metrics::default();
+        let mut watch = Watch::new(ceilings(), &[Class::Churn], &metrics);
+        let churn = metrics.class(Class::Churn);
+        for second in 0..16 {
+            churn.record(Duration::from_millis(1), None, Duration::from_secs(second));
+            drop(watch.observe(
+                Duration::from_secs(second),
+                &metrics,
+                &sample(),
+                &Outage::default(),
+            ));
+        }
+        churn.record_excused_eio(Duration::from_millis(1), Duration::from_secs(16));
+        churn.record(
+            Duration::from_millis(1),
+            Some(Errno::NOTCONN.raw_os_error()),
+            Duration::from_secs(16),
+        );
+        let judged: Vec<&str> = watch
+            .observe(
+                Duration::from_secs(30),
+                &metrics,
+                &sample(),
+                &Outage::default(),
+            )
+            .iter()
+            .filter_map(|violation| match violation {
+                Violation::Transport { errno, .. } => Some(*errno),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(judged, ["ENOTCONN"]);
+        assert_eq!(churn.snapshot().failed, 2);
+        assert_eq!(churn.excused_eio(), 1);
     }
 
     /// At a heavy intensity every ten-second stretch of the run has an outage in

@@ -171,6 +171,7 @@ pub struct ClassReport {
     pub p99_ms: u64,
     pub max_ms: u64,
     pub errnos: Vec<(i32, String, u64)>,
+    pub excused_eio: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -230,6 +231,13 @@ impl fmt::Display for Report {
             )?;
             for (errno, meaning, count) in &class.errnos {
                 writeln!(out, "{:<12}   {count} x errno {errno} ({meaning})", "")?;
+            }
+            if class.excused_eio > 0 {
+                writeln!(
+                    out,
+                    "{:<12}   {} x EIO in flight at a hard kill, excused",
+                    "", class.excused_eio
+                )?;
             }
         }
         writeln!(
@@ -557,16 +565,18 @@ impl<'a> Running<'a> {
                     return;
                 }
                 let operation = Instant::now();
+                let start = self.outage.operation_start();
                 let outcome = workload::step(worker.class, &site, &mut state);
                 let errno = outcome
                     .as_ref()
                     .err()
                     .map(|error| error.raw_os_error().unwrap_or(0));
-                self.metrics.class(worker.class).record(
-                    operation.elapsed(),
-                    errno,
-                    self.started.elapsed(),
-                );
+                let metrics = self.metrics.class(worker.class);
+                if start.excuses(&self.outage, errno) {
+                    metrics.record_excused_eio(operation.elapsed(), self.started.elapsed());
+                } else {
+                    metrics.record(operation.elapsed(), errno, self.started.elapsed());
+                }
                 outcome
             };
             if outcome.is_err() {
@@ -762,6 +772,7 @@ fn class_report(class: Class, workers: u64, metrics: &Metrics) -> ClassReport {
                 )
             })
             .collect(),
+        excused_eio: metrics.class(class).excused_eio(),
     }
 }
 
