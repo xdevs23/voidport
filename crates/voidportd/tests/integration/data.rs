@@ -16,6 +16,7 @@ use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::RequestHead;
 use voidport_proto::ops::file::{FileLock, lock_type};
+use voidport_proto::ops::handshake::RemovedNames;
 use voidport_proto::ops::node::{GetattrRequest, GetattrResponse, setattr_valid};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -56,7 +57,13 @@ fn a_handshake_reports_why_it_was_refused() {
     let mut wrong_version = fixture.server.dial();
     assert_eq!(
         wrong_version
-            .hello_versioned("plain", "/tree", PROTOCOL_VERSION + 1, &[])
+            .hello_versioned(
+                "plain",
+                "/tree",
+                PROTOCOL_VERSION + 1,
+                &[],
+                RemovedNames::Ignored,
+            )
             .expect_err("v1 accepts exactly one version"),
         status::PROTO
     );
@@ -64,7 +71,13 @@ fn a_handshake_reports_why_it_was_refused() {
     let mut authenticated = fixture.server.dial();
     assert_eq!(
         authenticated
-            .hello_versioned("plain", "/tree", PROTOCOL_VERSION, b"credentials")
+            .hello_versioned(
+                "plain",
+                "/tree",
+                PROTOCOL_VERSION,
+                b"credentials",
+                RemovedNames::Ignored,
+            )
             .expect_err("auth.mode none takes no blob"),
         status::INVAL
     );

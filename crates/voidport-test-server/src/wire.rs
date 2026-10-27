@@ -31,7 +31,7 @@ use voidport_proto::ops::file::{
     ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest, WriteResponse,
     read_flags,
 };
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
+use voidport_proto::ops::handshake::{HelloReply, HelloRequest, RemovedNames};
 use voidport_proto::ops::node::{
     ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
@@ -451,7 +451,13 @@ impl WireClient {
     ///
     /// Returns the negated errno of an error reply.
     pub fn hello(&mut self, namespace: &str, subpath: &str) -> Result<HelloReply, i32> {
-        self.hello_versioned(namespace, subpath, PROTOCOL_VERSION, &[])
+        self.hello_versioned(
+            namespace,
+            subpath,
+            PROTOCOL_VERSION,
+            &[],
+            RemovedNames::Ignored,
+        )
     }
 
     /// # Errors
@@ -463,16 +469,18 @@ impl WireClient {
         subpath: &str,
         version: u32,
         auth: &[u8],
+        removed_names: RemovedNames,
     ) -> Result<HelloReply, i32> {
         let namespace = namespace.as_bytes();
         let subpath = subpath.as_bytes();
         let body = HelloRequest {
             protocol_version: U32::new(version),
-            flags: U32::ZERO,
-            namespace_len: wire_len(namespace.len()),
-            subpath_len: wire_len(subpath.len()),
             auth_len: wire_len(auth.len()),
-            token_len: U32::ZERO,
+            ..HelloRequest::new(
+                wire_len(namespace.len()),
+                wire_len(subpath.len()),
+                removed_names,
+            )
         };
         let mut payload = Vec::new();
         payload.extend_from_slice(namespace);
