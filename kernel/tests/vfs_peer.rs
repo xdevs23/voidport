@@ -2,7 +2,7 @@
 
 use crate::{LIMITS, Result, hello_reply, load_module, read_frame, unload_module};
 use guest::{create, errno, fs_context, logged, mount_peer, require_zero, set_string};
-use server::{Behaviour, Flow, Rendezvous, State, Stream, send};
+use server::{Behaviour, Flow, Rendezvous, Session, State, Stream, error_reply, send};
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::Write;
@@ -242,6 +242,24 @@ impl ReadStop {
 }
 
 impl Behaviour for ReadStop {
+    /// The read sent again in the next session carries the handle of the
+    /// first one, which the server answers as a handle it does not have.
+    fn reply(
+        &self,
+        session: &Session,
+        frame: &Frame<'_>,
+        _stream: &mut dyn Stream,
+    ) -> Result<Option<Vec<u8>>> {
+        if session.serial() > 1 && frame.opcode()? == Opcode::Read {
+            return Ok(Some(error_reply(
+                frame.request_id(),
+                Opcode::Read,
+                libc::EBADF,
+            )?));
+        }
+        session.own_reply(frame)
+    }
+
     fn deliver(
         &self,
         _state: &State,
@@ -279,6 +297,22 @@ impl Behaviour for ReadStop {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Finished {
+    Reader,
+    Peer,
+}
+
+/// Reports, as it drops, that the thread that holds it finished, also when
+/// that thread panics.
+struct Finishing(std::sync::mpsc::Sender<Finished>, Finished);
+
+impl Drop for Finishing {
+    fn drop(&mut self) {
+        let _case_already_ended = self.0.send(self.1);
+    }
+}
+
 struct Reading<'a>(&'a ReadStop);
 
 impl Drop for Reading<'_> {
@@ -290,6 +324,7 @@ impl Drop for Reading<'_> {
 }
 
 pub(super) fn lifecycle() -> Result {
+    const OLD: &[u8] = b"old";
     fs::create_dir_all("/vfs-options")?;
     use Boundary::{After, Before, Inside, Instead};
     for boundary in [Before, Inside, After, Instead] {
@@ -299,8 +334,11 @@ pub(super) fn lifecycle() -> Result {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = listener.local_addr()?.port();
         let (opened, sessions) = std::sync::mpsc::channel();
+        let (finishing, finished) = std::sync::mpsc::channel();
         let serving = state.clone();
+        let peer_finishing = finishing.clone();
         let peer = std::thread::spawn(move || {
+            let _finishing = Finishing(peer_finishing, Finished::Peer);
             let open = |session: server::Opened<_>| {
                 opened
                     .send(session.serial())
@@ -317,8 +355,11 @@ pub(super) fn lifecycle() -> Result {
         let completion = stop.clone();
         let reader = std::thread::spawn(move || {
             let _completion = Reading(&completion);
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut reading, &mut bytes).map(|_| bytes)
+            let _finishing = Finishing(finishing, Finished::Reader);
+            // A single read, since a later one would ask the next session
+            // about the file of the first.
+            let mut bytes = vec![0; OLD.len() + 1];
+            std::io::Read::read(&mut reading, &mut bytes).map(|read| bytes[..read].to_vec())
         });
         let identity = stop.wait_entered()?;
         assert_eq!(identity.0, 1);
@@ -348,8 +389,24 @@ pub(super) fn lifecycle() -> Result {
             assert!(!reader.is_finished(), "read was not live during unmount");
         }
         stop.go_on();
+        if finished.recv()? == Finished::Peer {
+            // Nothing serves the mount any more, so only a forced unmount ends
+            // the wait of the read, which holds the mount until then.
+            let unmounted = unsafe {
+                libc::umount2(c"/vfs-options".as_ptr(), libc::MNT_FORCE | libc::MNT_DETACH)
+            };
+            assert_eq!(unmounted, 0, "{}", std::io::Error::last_os_error());
+            let read = reader.join().map_err(|_| "I/O reader panicked")?;
+            peer.join().map_err(|_| "lifecycle peer failed")??;
+            return Err(format!("the peer ended while the read waited for it: {read:?}").into());
+        }
         let result = reader.join().map_err(|_| "I/O reader panicked")?;
-        assert_eq!(result?, b"old");
+        match boundary {
+            Before | After => assert_eq!(result?, OLD),
+            Inside | Instead => {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EBADF));
+            }
+        }
         // The peer ends once its last session ends, so the unmount waits until
         // the mount reconnected in it.
         for _ in 0..boundary.sessions() {
