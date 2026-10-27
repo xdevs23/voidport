@@ -8,6 +8,7 @@ mod reported;
 mod server;
 pub mod tui;
 mod wait;
+mod watch;
 
 pub use control::ControlClient;
 pub use leases::grants_leases;
@@ -23,3 +24,4 @@ pub use voidport_test_host::{
 };
 pub use voidportd::daemon::DaemonConfig;
 pub use wait::{readable, until};
+pub use watch::{DirectoryEvent, DirectoryWatch};
