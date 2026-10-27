@@ -26,7 +26,6 @@ use crate::resilience::poll_once;
 enum Fault {
     WrongOpcode,
     InvalidStatus,
-    MidFrameEof,
 }
 
 impl Fault {
@@ -47,18 +46,8 @@ impl Fault {
                 // errno the caller could be handed.
                 bytes.extend_from_slice(ResponseHead::new(7).as_bytes());
             }
-            Self::MidFrameEof => {
-                let header = FrameHeader::new(opcode, FLAG_RESPONSE, request_id);
-                bytes.extend_from_slice(header.as_bytes());
-                bytes.extend_from_slice(ResponseHead::new(0).as_bytes());
-                bytes.extend_from_slice(&[0u8; 4]);
-            }
         }
         bytes
-    }
-
-    fn closes(self) -> bool {
-        matches!(self, Self::MidFrameEof)
     }
 }
 
@@ -70,37 +59,11 @@ fn fault_server(fault: Fault) -> (SocketAddr, JoinHandle<usize>) {
     let address = listener.local_addr().expect("a bound address");
     let peer = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("the client connects");
-
-        let hello = read_frame(&mut stream).expect("a hello");
-        let request_id = Frame::parse(&hello, &LIMITS)
-            .expect("a well-framed hello")
-            .request_id();
-        let token = b"token";
-        let mut buffer = [0u8; 64];
-        let reply = hello_reply(1);
-        let mut writer = FrameWriter::response(
-            &mut buffer,
-            &LIMITS,
-            request_id,
-            &HelloReply {
-                token_len: wire_len(token.len()).expect("a token the frame carries"),
-                ..reply
-            },
-        )
-        .expect("encodable");
-        writer.payload(token).expect("fits");
-        let reply = writer.finish().expect("whole").to_vec();
-        stream.write_all(&reply).expect("the client is listening");
-
+        greet(&mut stream);
         let first = read_frame(&mut stream).expect("a request");
         let (header, _) = FrameHeader::ref_from_prefix(&first).expect("a header");
         let bytes = fault.frame(header.opcode.get(), header.request_id.get());
         stream.write_all(&bytes).expect("the client is listening");
-        if fault.closes() {
-            stream
-                .shutdown(Shutdown::Write)
-                .expect("the write half closes");
-        }
 
         // EOF fences the complete send stream. Silence for any duration
         // cannot establish that the connection has stopped transmitting.
@@ -110,6 +73,71 @@ fn fault_server(fault: Fault) -> (SocketAddr, JoinHandle<usize>) {
     });
 
     (address, peer)
+}
+
+/// Its first connection ends half way through the frame that answers the
+/// first request, and the next session gets that request again and answers it
+/// with `ENOENT`. The joined peer reports every byte the client sent on the
+/// first connection after the cut, which must be none.
+fn cutting_server() -> (SocketAddr, JoinHandle<usize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let address = listener.local_addr().expect("a bound address");
+    let peer = std::thread::spawn(move || {
+        let (mut cut, _) = listener.accept().expect("the client connects");
+        greet(&mut cut);
+        let first = read_frame(&mut cut).expect("a request");
+        let (header, _) = FrameHeader::ref_from_prefix(&first).expect("a header");
+        let header = FrameHeader::new(header.opcode.get(), FLAG_RESPONSE, header.request_id.get());
+        cut.write_all(header.as_bytes())
+            .and_then(|()| cut.write_all(ResponseHead::new(0).as_bytes()))
+            .and_then(|()| cut.write_all(&[0u8; 4]))
+            .expect("the client is listening");
+        cut.shutdown(Shutdown::Write)
+            .expect("the write half closes");
+        let after = cut
+            .read_to_end(&mut Vec::new())
+            .expect("the cut connection closes");
+
+        let (mut next, _) = listener.accept().expect("the client connects again");
+        greet(&mut next);
+        let again = read_frame(&mut next).expect("the request sent again");
+        let again = Frame::parse(&again, &LIMITS).expect("a well-framed request");
+        let opcode = again.opcode().expect("a known opcode");
+        let mut buffer = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
+        let answer =
+            FrameWriter::error_response(&mut buffer, again.request_id(), opcode, -libc::ENOENT)
+                .expect("encodable");
+        next.write_all(answer).expect("the client is listening");
+        let _until_the_close = next
+            .read_to_end(&mut Vec::new())
+            .expect("the client closes the connection");
+        after
+    });
+    (address, peer)
+}
+
+/// Answers the hello on `stream`, which the client opened.
+fn greet(stream: &mut std::net::TcpStream) {
+    let hello = read_frame(stream).expect("a hello");
+    let request_id = Frame::parse(&hello, &LIMITS)
+        .expect("a well-framed hello")
+        .request_id();
+    let token = b"token";
+    let mut buffer = [0u8; 64];
+    let reply = hello_reply(1);
+    let mut writer = FrameWriter::response(
+        &mut buffer,
+        &LIMITS,
+        request_id,
+        &HelloReply {
+            token_len: wire_len(token.len()).expect("a token the frame carries"),
+            ..reply
+        },
+    )
+    .expect("encodable");
+    writer.payload(token).expect("fits");
+    let reply = writer.finish().expect("whole").to_vec();
+    stream.write_all(&reply).expect("the client is listening");
 }
 
 fn read_frame(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
@@ -181,9 +209,39 @@ fn a_response_with_an_impossible_status_poisons_the_connection() {
     assert_poisons(Fault::InvalidStatus);
 }
 
+/// A connection that ends inside a frame ended as a stopped server ends it,
+/// so the request is sent again in the next session.
 #[test]
-fn a_frame_that_stops_half_way_poisons_the_connection() {
-    assert_poisons(Fault::MidFrameEof);
+fn a_reply_cut_off_half_way_is_answered_by_the_next_session() {
+    let (address, observed) = cutting_server();
+    let endpoint = Endpoint::Tcp {
+        host: address.ip().to_string(),
+        port: address.port(),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async move {
+        let client = Client::mount(&endpoint, "namespace", b"")
+            .await
+            .expect("the handshake succeeds");
+        let lookup = client
+            .lookup(Origin::default(), client.root_node_id(), b"anything")
+            .await;
+        assert_eq!(
+            lookup.err(),
+            Some(Errno::NOENT),
+            "the answer of the next session"
+        );
+        client.close();
+    });
+    drop(runtime);
+    let after = observed.join().expect("the cutting server completed");
+    assert_eq!(
+        after, 0,
+        "the client sent {after} bytes on a dead connection"
+    );
 }
 
 fn hello_reply(root_node_id: u64) -> HelloReply {

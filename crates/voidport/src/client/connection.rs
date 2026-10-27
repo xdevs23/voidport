@@ -1131,7 +1131,7 @@ async fn read_piece<R: ReadVectored>(
             .await
             .map_err(ReadError::Transport)?
         {
-            0 => return Err(Fault::Truncated.into()),
+            0 => return Err(ended_inside_a_message()),
             read => filled += read,
         }
     }
@@ -1213,7 +1213,6 @@ impl From<Fault> for ReadError {
 enum Fault {
     Framing(FramingError),
     Routing(RoutingFault),
-    Truncated,
     /// Only responses and notifications may travel in that direction.
     RequestFromServer,
     Unrequested,
@@ -1225,20 +1224,27 @@ impl fmt::Display for Fault {
         match self {
             Self::Framing(error) => write!(f, "{error}"),
             Self::Routing(error) => write!(f, "{error}"),
-            Self::Truncated => f.write_str("the stream ended in the middle of a message"),
             Self::RequestFromServer => f.write_str("a request, which only a client may send"),
             Self::Unrequested => f.write_str("pieces the request made no room for"),
         }
     }
 }
 
-/// End of stream inside a message is a fault.
+/// A stream that ends inside a message is a connection that ended, as it ends
+/// when the server stops, and no frame that the protocol forbids.
+fn ended_inside_a_message() -> ReadError {
+    ReadError::Transport(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "the stream ended in the middle of a message",
+    ))
+}
+
 async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u8>>, ReadError> {
     let mut bytes = vec![0u8; FRAME_HEADER_LEN];
     match fill(reader, &mut bytes).await? {
         Filled::Complete => {}
         Filled::Empty => return Ok(None),
-        Filled::Partial => return Err(Fault::Truncated.into()),
+        Filled::Partial => return Err(ended_inside_a_message()),
     }
     loop {
         let needed = match Frame::parse_prefix(&bytes, &LIMITS).map_err(Fault::Framing)? {
@@ -1257,7 +1263,7 @@ async fn fill_whole<R: AsyncRead + Unpin>(
 ) -> Result<(), ReadError> {
     match fill(reader, buffer).await? {
         Filled::Complete => Ok(()),
-        Filled::Empty | Filled::Partial => Err(Fault::Truncated.into()),
+        Filled::Empty | Filled::Partial => Err(ended_inside_a_message()),
     }
 }
 
@@ -1851,7 +1857,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_message_is_read_whole_and_a_clean_close_is_not_a_fault() {
+    async fn a_message_is_read_whole_and_no_end_of_the_stream_is_a_fault() {
         let mut error = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
         let bytes = FrameWriter::error_response(&mut error, 7, Opcode::Getattr, -2)
             .expect("encodable")
@@ -1873,7 +1879,7 @@ pub(crate) mod tests {
             let mut stream = std::io::Cursor::new(bytes[..cut].to_vec());
             assert!(matches!(
                 read_message(&mut stream).await,
-                Err(ReadError::Fault(Fault::Truncated)),
+                Err(ReadError::Transport(error)) if error.kind() == io::ErrorKind::UnexpectedEof,
             ));
         }
     }
