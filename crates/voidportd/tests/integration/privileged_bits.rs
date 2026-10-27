@@ -13,7 +13,7 @@ use voidport_control::{NamespaceName, Request};
 use voidport_proto::ops::dir::rename_flags::EXCHANGE as RENAME_EXCHANGE;
 use voidport_proto::ops::file::write_flags;
 use voidport_proto::ops::node::{SetattrRequest, setattr_valid};
-use voidport_test_support::{RunningServer, daemon_config};
+use voidport_test_support::{DirectoryEvent, DirectoryWatch, RunningServer, daemon_config};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 const PERMISSIONS: u32 = 0o7777;
@@ -689,5 +689,36 @@ fn a_marked_write_past_the_last_file_offset_is_refused_and_clears_nothing() {
         fs::read(fixture.tree("data.bin")).expect("readable"),
         b"0123456789",
         "and no byte was written to the file"
+    );
+}
+
+/// The chmod is owed to the sidecar until the debounce of the record writes
+/// fires. The write that lands it is then the one the server makes as it
+/// stops. Where the test stalls for longer than the debounce between the
+/// chmod and the drop, the sidecar lands before the drop, and the test passes
+/// whatever the order of the drop.
+#[test]
+fn the_records_written_as_the_server_stops_land_before_its_directory_goes() {
+    let fixture = Fixture::start("privbits-teardown");
+    let watch = DirectoryWatch::new(fixture.directory.path());
+    let mut client = fixture.server.mount("plain", "/tree");
+    let entry = client.lookup(ROOT, "data.bin").expect("resolves");
+    client
+        .setattr(entry.node_id, chmod(0o4755))
+        .map(drop)
+        .expect("the chmod succeeds");
+    drop(client);
+    drop(fixture);
+
+    let events = watch.events();
+    let sidecar = events.iter().position(
+        |event| matches!(event, DirectoryEvent::MovedIn(name) if name.ends_with(".records.toml")),
+    );
+    let removed = events
+        .iter()
+        .position(|event| *event == DirectoryEvent::Removed);
+    assert!(
+        matches!((sidecar, removed), (Some(sidecar), Some(removed)) if sidecar < removed),
+        "the sidecar lands before the directory is removed: {events:?}"
     );
 }
