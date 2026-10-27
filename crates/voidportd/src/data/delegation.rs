@@ -114,7 +114,7 @@ impl Delegation {
         // Nothing waits for a delegation, so the budget may reclaim it at any
         // time.
         slot.idle(IdleLease::Ungranted);
-        let file = LeaseFile::new(&self.leases, description, slot, self);
+        let file = LeaseFile::new(&self.leases, description, Some(slot), self);
         let mut placed = self.leases.delegate(file.fd());
         let mut watch = None;
         // A directory is busy while a lookup in it runs, and nothing reports
@@ -158,7 +158,9 @@ impl Delegation {
             return false;
         }
         *granted |= grants;
-        file.slot().idle(IdleLease::Granted);
+        if let Some(slot) = file.slot() {
+            slot.idle(IdleLease::Granted);
+        }
         true
     }
 
@@ -353,7 +355,7 @@ mod tests {
                 .expect("a slot");
             let description =
                 Description::open(self.pinned.as_fd(), OFlags::RDONLY).expect("readable");
-            let file = LeaseFile::new(&delegation.leases, description, slot, delegation);
+            let file = LeaseFile::new(&delegation.leases, description, Some(slot), delegation);
             *delegation.locked() = State::Held {
                 file,
                 granted: Grants::NONE,

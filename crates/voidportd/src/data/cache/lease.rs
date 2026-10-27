@@ -3,7 +3,6 @@ use std::sync::{Arc, Weak};
 
 use rustix::fs::OFlags;
 
-use crate::data::descriptor_budget::LeaseSlot;
 use crate::data::leases::{LeaseFile, LeaseTask, Watched};
 use crate::data::recall::OpenRecall;
 use crate::host::Description;
@@ -33,7 +32,6 @@ pub(super) enum Lease {
     Waiting {
         access: OFlags,
         kept: Kept,
-        slot: LeaseSlot,
         watch: Option<Watched>,
         retrying: Option<LeaseTask>,
     },
@@ -43,7 +41,6 @@ pub(super) enum Lease {
     /// the lease again since the last change.
     Wanted {
         description: Arc<Description>,
-        slot: LeaseSlot,
         watch: Watched,
         retrying: Option<LeaseTask>,
     },
@@ -56,9 +53,9 @@ pub(super) enum Then {
     /// fail.
     Break(Option<Watched>),
     /// An open of the session reads or writes the file in a way its description
-    /// does not, the budget needs the slot, or the handles of the session are
-    /// closed while another cache of the file waits. Cached handles wait
-    /// meanwhile.
+    /// does not, the budget needs the slot or has none for the lease once the
+    /// handles of the session are closed, or those handles are closed while
+    /// another cache of the file waits. Cached handles wait meanwhile.
     Release,
     Settle,
 }
@@ -142,7 +139,7 @@ impl Lease {
         }
     }
 
-    /// Ends the wait for the lease, with its slot and its watch.
+    /// Ends the wait for the lease, with its watch.
     pub(super) fn unwant(&mut self) {
         if let Self::Wanted { description, .. } = self {
             *self = Self::Open(Arc::clone(description));
@@ -170,7 +167,7 @@ impl Lease {
         };
         lease::give_up(file.fd());
         if cached == 0 {
-            let (description, _slot) = file.into_parts();
+            let description = file.into_description();
             return if handles > 0 {
                 Self::Open(description)
             } else {
@@ -178,11 +175,10 @@ impl Lease {
             };
         }
         let watch = watched.unwrap_or_else(|| watch(file.fd(), file.kind()));
-        let (description, slot) = file.into_parts();
+        let description = file.into_description();
         Self::Waiting {
             access: description.access(),
             kept: Kept::Open(description),
-            slot,
             watch,
             retrying: None,
         }

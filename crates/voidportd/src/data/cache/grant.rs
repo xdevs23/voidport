@@ -6,7 +6,7 @@ use tokio::sync::Notify;
 use super::fill::FillLease;
 use super::lease::{Lease, Pages, Then};
 use super::{FileCache, Locked, State};
-use crate::data::descriptor_budget::{IdleLease, give_back};
+use crate::data::descriptor_budget::give_back;
 use crate::data::recall::Delivery;
 use crate::host::{Description, Io, Transfer};
 
@@ -38,8 +38,6 @@ pub(super) enum Until {
     Leased,
     /// The guest renews its window, or can no longer be recalled.
     Renewed,
-    /// The descriptor budget has room for the lease.
-    Freed,
 }
 
 /// What a waiting request counts in the state of the cache.
@@ -69,11 +67,13 @@ impl FileCache {
     pub(super) fn grant(self: &Arc<Self>, state: &mut State, transfer: Transfer) -> Grant {
         let pages = state.lease.pages(state.cached, state.widening > 0);
         state.handles += 1;
+        // The description of the lease stays open for the handle, so the lease
+        // needs no slot of the budget meanwhile.
+        if let Lease::Held { file, .. } | Lease::Recalling { file, .. } = &mut state.lease {
+            file.set_slot(None);
+        }
         if pages != Pages::Uncached {
             state.cached += 1;
-            if let Lease::Held { file, .. } = &state.lease {
-                file.slot().busy();
-            }
         }
         Grant {
             cache: Arc::clone(self),
@@ -153,11 +153,7 @@ impl Grant {
         if self.pages == Pages::Uncached {
             match self.cache.lease_for_fill(&mut state, &description) {
                 FillLease::Go => {}
-                FillLease::Waits(postponed, asked) => {
-                    drop(state);
-                    give_back(asked);
-                    return Err(postponed);
-                }
+                FillLease::Waits(postponed) => return Err(postponed),
                 FillLease::Never => return Err(Errno::IO.into()),
             }
         }
@@ -187,7 +183,8 @@ impl Drop for Grant {
     /// When the last handle caching the pages is released, the waiting requests
     /// of uncached handles go on. When the last handle of the node is released,
     /// the description is closed unless a lease needs it, and that lease is
-    /// recalled when another cache of the file waits.
+    /// recalled when another cache of the file waits, and otherwise counted in
+    /// the budget ([`FileCache::count_lease_without_handles`]).
     fn drop(&mut self) {
         let cache = &self.cache;
         let mut state = cache.locked();
@@ -195,24 +192,21 @@ impl Drop for Grant {
         if self.pages != Pages::Uncached {
             state.cached -= 1;
         }
-        if state.cached == 0 {
-            match &state.lease {
-                Lease::Held { file, .. } | Lease::Recalling { file, .. } => {
-                    file.slot().idle(IdleLease::Pages);
-                }
-                Lease::Waiting { kept, .. } => {
-                    if let Some(description) = kept.description() {
-                        state.lease = Lease::Open(description);
-                    }
-                    cache.changed.notify_waiters();
-                }
-                Lease::Open(_) | Lease::Wanted { .. } | Lease::Closed => {}
+        if state.cached == 0
+            && let Lease::Waiting { kept, .. } = &state.lease
+        {
+            if let Some(description) = kept.description() {
+                state.lease = Lease::Open(description);
             }
+            cache.changed.notify_waiters();
         }
         state.close_if_unused();
         if state.handles == 0 && cache.others_wait() {
             cache.recall(&mut state, Then::Release);
         }
+        let asked = cache.count_lease_without_handles(&mut state);
+        drop(state);
+        give_back(asked);
     }
 }
 
@@ -238,7 +232,6 @@ impl Postponed {
                 &self.cache.changed
             }
             Until::Renewed => self.cache.recalls.delivery_changes(),
-            Until::Freed => self.cache.leases.room(),
         }
     }
 
@@ -257,7 +250,6 @@ impl Postponed {
             (Until::Widened, _) => state.widening > 0,
             (Until::Leased, lease) => matches!(lease, Lease::Wanted { .. }),
             (Until::Renewed, _) => self.cache.recalls.delivery() == Delivery::Pending,
-            (Until::Freed, _) => !self.cache.leases.has_room(),
         };
         (!waits).then_some(Ok(()))
     }

@@ -1,17 +1,18 @@
 //! A read that fills the page cache of the guest through an uncached handle
 //! goes on only under the lease, so a recall drops the page filled by the read.
 //! The read waits while the lease can still come: while an open widens the
-//! description, until the guest renews its window, while the budget is full of
-//! leases, and while another opener blocks the lease ([`Lease::Wanted`]). It
-//! fails with `EIO` where the host fails the lease for good, the changes of the
-//! file cannot be watched, or the guest can no longer be recalled.
+//! description, until the guest renews its window, and while another opener
+//! blocks the lease ([`Lease::Wanted`]). It fails with `EIO` where the host
+//! fails the lease for good, the changes to the file cannot be watched, or the
+//! guest can no longer be recalled. The lease is placed on the description of
+//! the handle, so it needs no slot of the descriptor budget while the handle is
+//! open.
 
 use std::sync::Arc;
 
 use super::grant::{Unserved, Until};
 use super::lease::Lease;
 use super::{FileCache, State};
-use crate::data::descriptor_budget::{IdleLease, LeaseHolder};
 use crate::data::leases::LeaseFile;
 use crate::data::recall::Delivery;
 use crate::host::Description;
@@ -19,9 +20,7 @@ use crate::host::lease::{Kind, LeaseError};
 
 pub(super) enum FillLease {
     Go,
-    /// The read waits. A full budget asked back the lease, which the caller
-    /// gives back outside the lock.
-    Waits(Unserved, Option<Arc<dyn LeaseHolder>>),
+    Waits(Unserved),
     Never,
 }
 
@@ -36,43 +35,36 @@ impl FileCache {
             return FillLease::Go;
         }
         if matches!(state.lease, Lease::Wanted { .. }) {
-            return FillLease::Waits(self.waiting_for_lease(state), None);
+            return FillLease::Waits(self.waiting_for_lease(state));
         }
         // The new lease would be on the description that the widening open
         // replaces.
         if state.widening > 0 {
-            return FillLease::Waits(self.postponed(Until::Widened), None);
+            return FillLease::Waits(self.postponed(Until::Widened));
         }
         match self.recalls.delivery() {
             Delivery::Possible => {}
-            Delivery::Pending => return FillLease::Waits(self.postponed(Until::Renewed), None),
+            Delivery::Pending => return FillLease::Waits(self.postponed(Until::Renewed)),
             Delivery::Impossible => return FillLease::Never,
         }
-        let slot = match self.leases.slot(self) {
-            Ok(slot) => slot,
-            Err(asked) => return FillLease::Waits(self.postponed(Until::Freed), asked),
-        };
         let kind = Kind::of(description.access());
         // Watched first, so that no close after the failed lease goes unseen.
         let Some(watch) = self.leases.watch(description.fd(), self, kind) else {
             return FillLease::Never;
         };
-        let file = LeaseFile::new(&self.leases, Arc::clone(description), slot, self);
+        let file = LeaseFile::new(&self.leases, Arc::clone(description), None, self);
         match self.leases.take(file.fd(), kind) {
             Ok(()) => {
-                file.slot().idle(IdleLease::Pages);
                 state.lease_taken(file);
                 FillLease::Go
             }
             Err(LeaseError::Blocked) => {
-                let (description, slot) = file.into_parts();
                 state.lease = Lease::Wanted {
-                    description,
-                    slot,
+                    description: file.into_description(),
                     watch,
                     retrying: None,
                 };
-                FillLease::Waits(self.waiting_for_lease(state), None)
+                FillLease::Waits(self.waiting_for_lease(state))
             }
             Err(LeaseError::Unavailable(_)) => FillLease::Never,
         }
@@ -89,30 +81,24 @@ impl FileCache {
         }
         let Lease::Wanted {
             description,
-            slot,
             watch,
             retrying,
         } = std::mem::take(&mut state.lease)
         else {
             return;
         };
-        let file = LeaseFile::new(&self.leases, description, slot, self);
+        let file = LeaseFile::new(&self.leases, description, None, self);
         match self.leases.take(file.fd(), file.kind()) {
-            Ok(()) => {
-                file.slot().idle(IdleLease::Pages);
-                state.lease_taken(file);
-            }
+            Ok(()) => state.lease_taken(file),
             Err(LeaseError::Blocked) => {
-                let (description, slot) = file.into_parts();
                 state.lease = Lease::Wanted {
-                    description,
-                    slot,
+                    description: file.into_description(),
                     watch,
                     retrying,
                 };
                 return;
             }
-            Err(LeaseError::Unavailable(_)) => state.lease = Lease::Open(file.into_parts().0),
+            Err(LeaseError::Unavailable(_)) => state.lease = Lease::Open(file.into_description()),
         }
         self.changed.notify_waiters();
     }

@@ -122,7 +122,6 @@ impl FileCache {
         };
         let Lease::Waiting {
             access,
-            slot,
             watch,
             retrying,
             ..
@@ -130,13 +129,11 @@ impl FileCache {
         else {
             return;
         };
-        let file = LeaseFile::new(&self.leases, description, slot, self);
+        let file = LeaseFile::new(&self.leases, description, None, self);
         if self.leases.take(file.fd(), kind).is_err() {
-            let (description, slot) = file.into_parts();
             state.lease = Lease::Waiting {
                 access,
-                kept: Kept::Open(description),
-                slot,
+                kept: Kept::Open(file.into_description()),
                 watch,
                 retrying,
             };

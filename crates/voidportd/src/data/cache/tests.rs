@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 use std::time::Duration;
 
 use rustix::fs::Mode;
@@ -20,6 +21,27 @@ fn uncached(grant: Result<Grant, Unserved>) -> Grant {
         panic!("the file opens");
     };
     assert_eq!(grant.pages(), Pages::Uncached);
+    grant
+}
+
+fn cached(grant: Result<Grant, Unserved>) -> Grant {
+    let Ok(grant) = grant else {
+        panic!("the file opens");
+    };
+    assert_ne!(grant.pages(), Pages::Uncached);
+    grant
+}
+
+/// The writer blocks the lease at the open.
+fn uncached_beside_a_host_writer(
+    cache: &Arc<FileCache>,
+    pinned: &Arc<OwnedFd>,
+    path: &Path,
+) -> Grant {
+    let writer =
+        rustix::fs::open(path, OFlags::WRONLY, Mode::empty()).expect("the host writer opens");
+    let grant = uncached(cache.open(pinned, OFlags::RDONLY, &FileLocks::default(), None));
+    drop(writer);
     grant
 }
 
@@ -52,9 +74,26 @@ async fn a_recall_without_a_reply_closes_once_the_window_has_surely_passed() {
 }
 
 #[tokio::test]
-async fn a_read_into_the_page_cache_waits_until_a_lease_gives_its_slot_back() {
+async fn a_read_into_the_page_cache_goes_on_while_the_budget_is_full() {
     let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
-    let scratch = TempDir::new("fill-budget");
+    let scratch = TempDir::new("fill-full-budget");
+    let recalls = Recalls::new();
+    recalls.route(Some(&NotificationQueue::new()));
+    renew_window(&recalls, Duration::from_secs(60)).await;
+    let (pinned, identity) = pinned_file(&scratch, "file");
+    let cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let busy = thread.leases().slot(&cache).expect("the budget has room");
+
+    let grant = uncached_beside_a_host_writer(&cache, &pinned, &scratch.join("file"));
+    drop(grant.filling().expect("the read goes on"));
+    assert!(cache.leased());
+    drop(busy);
+}
+
+#[tokio::test]
+async fn a_read_into_the_page_cache_asks_no_lease_back() {
+    let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+    let scratch = TempDir::new("fill-asks-nothing");
     let queue = NotificationQueue::new();
     let recalls = Recalls::new();
     recalls.route(Some(&queue));
@@ -63,23 +102,89 @@ async fn a_read_into_the_page_cache_waits_until_a_lease_gives_its_slot_back() {
     let (first, identity) = pinned_file(&scratch, "first");
     let idle = FileCache::new(1, identity, &recalls, thread.leases());
     drop(idle.open(&first, OFlags::RDONLY, &locks, None));
-    assert!(idle.leased(), "the only slot of the budget is idle");
+    assert!(idle.leased(), "the closed file has the only slot");
 
     let (second, identity) = pinned_file(&scratch, "second");
     let cache = FileCache::new(2, identity, &recalls, thread.leases());
-    let grant = uncached(cache.open(&second, OFlags::RDONLY, &locks, None));
-    let recall = recall_sent(&queue).await;
-    let waiting = postponed(grant.filling());
-    let mut ended = Box::pin(waiting.ended());
-    assert!(
-        pending(&mut ended).await,
-        "the idle lease has its slot until the guest replies to its recall"
-    );
-
-    recalls.replied(recall);
-    ended.await.expect("the slot is given back");
+    let grant = uncached_beside_a_host_writer(&cache, &second, &scratch.join("second"));
     drop(grant.filling().expect("the read goes on"));
     assert!(cache.leased());
+    assert!(
+        pending(&mut Box::pin(queue.next())).await,
+        "no lease is asked back"
+    );
+    assert!(idle.leased());
+}
+
+#[tokio::test]
+async fn a_lease_takes_a_slot_once_its_last_handle_is_closed_or_is_given_up() {
+    let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+    let scratch = TempDir::new("lease-slot-on-close");
+    let queue = NotificationQueue::new();
+    let recalls = Recalls::new();
+    recalls.route(Some(&queue));
+    renew_window(&recalls, Duration::from_secs(60)).await;
+    let locks = FileLocks::default();
+    let (first, identity) = pinned_file(&scratch, "first");
+    let first_cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let (second, identity) = pinned_file(&scratch, "second");
+    let second_cache = FileCache::new(2, identity, &recalls, thread.leases());
+    let first_grant = cached(first_cache.open(&first, OFlags::RDONLY, &locks, None));
+    let second_grant = cached(second_cache.open(&second, OFlags::RDONLY, &locks, None));
+
+    drop(first_grant);
+    assert!(first_cache.leased(), "the closed file takes the only slot");
+    assert!(
+        pending(&mut Box::pin(queue.next())).await,
+        "nothing is recalled"
+    );
+
+    drop(second_grant);
+    let refused = sent_recall(&queue).await;
+    let asked = sent_recall(&queue).await;
+    assert_eq!(
+        (refused.node_id.get(), asked.node_id.get()),
+        (2, 1),
+        "the budget refuses the second file a slot and asks the first back"
+    );
+    recalls.replied(refused.recall.get());
+    recalls.replied(asked.recall.get());
+    assert!(!second_cache.leased());
+    assert!(!first_cache.leased());
+}
+
+#[tokio::test]
+async fn a_lease_settled_by_a_recall_is_given_up_once_its_last_handle_finds_no_slot() {
+    let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+    let scratch = TempDir::new("settle-without-slot");
+    let queue = NotificationQueue::new();
+    let recalls = Recalls::new();
+    recalls.route(Some(&queue));
+    renew_window(&recalls, Duration::from_secs(60)).await;
+    let (pinned, identity) = pinned_file(&scratch, "file");
+    let cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let busy = thread.leases().slot(&cache).expect("the budget has room");
+    let grant = cached(cache.open(&pinned, OFlags::RDONLY, &FileLocks::default(), None));
+
+    let path = scratch.join("file");
+    let breaking = rustix::fs::open(&path, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty());
+    assert_eq!(
+        breaking.err(),
+        Some(Errno::WOULDBLOCK),
+        "the writer breaks the lease"
+    );
+    recalls.replied(recall_sent(&queue).await);
+    drop(rustix::fs::open(&path, OFlags::WRONLY, Mode::empty()).expect("the writer opens"));
+    let settling = recall_sent(&queue).await;
+    assert!(
+        cache.leased(),
+        "the lease is gained again once the writer is gone"
+    );
+
+    drop(grant);
+    recalls.replied(settling);
+    assert!(!cache.leased());
+    drop(busy);
 }
 
 #[tokio::test]

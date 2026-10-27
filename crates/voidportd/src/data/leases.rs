@@ -1,9 +1,12 @@
 //! A lease is placed on the one description a session reads and writes the
 //! file through ([`LeaseFile`]): a read lease on one opened for reading only,
 //! and a write lease on one opened for writing. A delegation is placed on a
-//! description of its own. Every lease and every delegation is one slot of the
-//! descriptor budget, so a guest that reads many files cannot make the server
-//! open more descriptors than the budget allows.
+//! description of its own, and takes a slot of the descriptor budget. A lease
+//! takes one only once no handle of its session has the file open: before, its
+//! description stays open for those handles anyway. Where the budget has no slot
+//! for it then, the lease is recalled and given up. So the descriptors that the
+//! server keeps open for a guest that reads many files stay within the budget,
+//! beside those of its open handles and those of the leases in recall.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -18,7 +21,7 @@ use rustix::io::Errno;
 use rustix::process::Pid;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 use voidport_tasks::Tasks;
 
@@ -112,7 +115,8 @@ pub struct LeaseFile {
     /// First, so that the descriptor is unregistered before it can close.
     _registered: Registered,
     description: Arc<Description>,
-    slot: LeaseSlot,
+    /// `None` while the description stays open for an open handle anyway.
+    slot: Option<LeaseSlot>,
 }
 
 #[derive(Debug)]
@@ -233,19 +237,6 @@ impl Leases {
     ) -> Result<LeaseSlot, Option<Arc<dyn LeaseHolder>>> {
         let holder: Weak<Delegation> = Arc::downgrade(delegation);
         self.budget.lease_slot(holder, IdleLease::Granted)
-    }
-
-    /// Whether [`Self::slot`] makes a slot, or finds an idle lease to ask back
-    /// for one.
-    #[must_use]
-    pub fn has_room(&self) -> bool {
-        self.budget.has_room()
-    }
-
-    /// Signalled when a lease gives its slot back or becomes idle.
-    #[must_use]
-    pub fn room(&self) -> &Notify {
-        self.budget.room()
     }
 
     pub fn join(&self, identity: NodeIdentity, cache: &Arc<FileCache>) {
@@ -627,7 +618,7 @@ impl LeaseFile {
     pub fn new<H: Breakable + 'static>(
         leases: &Arc<Leases>,
         description: Arc<Description>,
-        slot: LeaseSlot,
+        slot: Option<LeaseSlot>,
         holder: &Arc<H>,
     ) -> Self {
         let fd = description.fd().as_raw_fd();
@@ -666,13 +657,17 @@ impl LeaseFile {
     }
 
     #[must_use]
-    pub fn slot(&self) -> &LeaseSlot {
-        &self.slot
+    pub fn slot(&self) -> Option<&LeaseSlot> {
+        self.slot.as_ref()
+    }
+
+    pub fn set_slot(&mut self, slot: Option<LeaseSlot>) {
+        self.slot = slot;
     }
 
     #[must_use]
-    pub fn into_parts(self) -> (Arc<Description>, LeaseSlot) {
-        (self.description, self.slot)
+    pub fn into_description(self) -> Arc<Description> {
+        self.description
     }
 }
 

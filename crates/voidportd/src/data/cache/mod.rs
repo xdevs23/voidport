@@ -49,7 +49,7 @@ pub use grant::{Grant, Postponed, Unserved};
 pub use lease::Pages;
 use lease::{Kept, Lease, Then};
 
-use crate::data::descriptor_budget::{LeaseHolder, give_back};
+use crate::data::descriptor_budget::{IdleLease, LeaseHolder, give_back};
 use crate::data::leases::{LeaseFile, Leases};
 use crate::data::locks::FileLocks;
 use crate::data::recall::{Delivery, Recalls};
@@ -220,12 +220,13 @@ impl FileCache {
                 .opened(&mut state, pinned, flags, locks, created)
                 .and_then(|()| {
                     if self.recalls.delivery() == Delivery::Possible {
-                        asked = self.lease(&mut state);
+                        self.lease(&mut state);
                     }
                     self.truncate(&state, flags)
                 });
             if opened.is_err() {
                 state.close_if_unused();
+                asked = self.count_lease_without_handles(&mut state);
             }
             opened.map(|()| self.grant(&mut state, transfer))
         };
@@ -337,23 +338,63 @@ impl FileCache {
         }
     }
 
-    /// Returns the lease that a full budget asks back for the slot. The caller
-    /// gives it back outside the lock ([`give_back`]).
-    fn lease(self: &Arc<Self>, state: &mut State) -> Option<Arc<dyn LeaseHolder>> {
+    /// The lease is placed on the description of the handle being opened, so
+    /// it needs no slot of the budget until the last handle is closed
+    /// ([`Self::count_lease_without_handles`]).
+    fn lease(self: &Arc<Self>, state: &mut State) {
         let Lease::Open(description) = &state.lease else {
             self.retake(state);
-            return None;
+            return;
         };
-        let description = Arc::clone(description);
-        let slot = match self.leases.slot(self) {
-            Ok(slot) => slot,
-            Err(asked) => return asked,
-        };
-        let file = LeaseFile::new(&self.leases, description, slot, self);
+        let file = LeaseFile::new(&self.leases, Arc::clone(description), None, self);
         if self.leases.take(file.fd(), file.kind()).is_ok() {
             state.lease_taken(file);
         }
-        None
+    }
+
+    /// Once no handle of the session has the file open, the description of the
+    /// lease stays open for the lease alone, so the lease needs a slot of the
+    /// budget. Where the budget refuses it, the lease is given up. A lease that
+    /// a recall gives up anyway needs none. Returns the lease that a full budget
+    /// asks back, which the caller gives back outside the lock ([`give_back`]).
+    fn count_lease_without_handles(
+        self: &Arc<Self>,
+        state: &mut State,
+    ) -> Option<Arc<dyn LeaseHolder>> {
+        if state.handles > 0 {
+            return None;
+        }
+        let file = match &mut state.lease {
+            Lease::Held { file, .. }
+            | Lease::Recalling {
+                file,
+                then: Then::Settle,
+                ..
+            } if file.slot().is_none() => file,
+            _ => return None,
+        };
+        match self.leases.slot(self) {
+            Ok(slot) => {
+                slot.idle(IdleLease::Pages);
+                file.set_slot(Some(slot));
+                None
+            }
+            Err(asked) => {
+                self.give_up_lease(state);
+                asked
+            }
+        }
+    }
+
+    /// A lease in a recall that settles it is given up once the recall ends.
+    fn give_up_lease(self: &Arc<Self>, state: &mut State) {
+        if let Lease::Recalling { then, .. } = &mut state.lease
+            && matches!(then, Then::Settle)
+        {
+            *then = Then::Release;
+        } else {
+            self.recall(state, Then::Release);
+        }
     }
 
     fn make_way(&self, kind: Kind) -> Result<(), Unserved> {
@@ -427,8 +468,8 @@ impl FileCache {
 impl LeaseHolder for FileCache {
     fn give_back(self: Arc<Self>) {
         let mut state = self.locked();
-        if state.cached == 0 {
-            self.recall(&mut state, Then::Release);
+        if state.handles == 0 {
+            self.give_up_lease(&mut state);
         }
     }
 }

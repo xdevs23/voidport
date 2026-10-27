@@ -13,6 +13,13 @@
 //! returns that descriptor to the cache, because it refers to the same file
 //! whatever has since happened to the names of that file.
 //!
+//! A lease or a delegation takes a slot while nothing else has its description
+//! open ([`crate::data::leases`]). The descriptors kept open for the cache, the
+//! leases and the delegations exceed the budget only by leases in recall: a pin
+//! admitted while only leases remain asks the oldest idle one back and stays
+//! above the budget until that lease is given up, and a lease refused a slot
+//! keeps its descriptor until its recall ends.
+//!
 //! The ledger lock is never held across a host syscall and never across the
 //! table lock of a session. Eviction takes descriptors out of their slots under
 //! the ledger lock and closes them after releasing it. A reopen takes only the
@@ -25,7 +32,6 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rustix::io::Errno;
-use tokio::sync::Notify;
 use voidport_rules::{HostBacking, NamespacePath};
 
 use crate::data::host_paths::HostPaths;
@@ -265,7 +271,6 @@ impl Drop for NodePin {
 pub struct DescriptorBudget {
     budget: usize,
     ledger: Mutex<Ledger>,
-    room: Notify,
 }
 
 #[derive(Debug, Default)]
@@ -294,12 +299,6 @@ impl Ledger {
 
     fn full(&self, budget: usize) -> bool {
         self.resident + self.leased >= budget
-    }
-
-    /// Whether [`DescriptorBudget::lease_slot`] makes a slot, or finds an idle
-    /// lease to ask back for one.
-    fn has_room(&self, budget: usize) -> bool {
-        !self.full(budget) || !self.order.is_empty() || !self.idle.is_empty()
     }
 
     /// Where leases fill the budget, the last cached descriptor remains and the
@@ -388,14 +387,6 @@ impl LeaseSlot {
             }
         }
         *idle = Some(filed);
-        self.budget.room.notify_waiters();
-    }
-
-    pub fn busy(&self) {
-        let mut ledger = self.budget.ledger();
-        if let Some(filed) = self.filed().take() {
-            drop(ledger.idle.remove(&filed));
-        }
     }
 
     fn filed(&self) -> MutexGuard<'_, Option<(IdleLease, u64)>> {
@@ -415,7 +406,6 @@ impl Drop for LeaseSlot {
             drop(ledger.idle.remove(&filed));
         }
         ledger.leased -= 1;
-        self.budget.room.notify_waiters();
     }
 }
 
@@ -456,7 +446,6 @@ impl DescriptorBudget {
         Arc::new(Self {
             budget,
             ledger: Mutex::new(Ledger::default()),
-            room: Notify::new(),
         })
     }
 
@@ -566,19 +555,6 @@ impl DescriptorBudget {
         })
     }
 
-    /// Whether [`Self::lease_slot`] makes a slot, or finds an idle lease to ask
-    /// back for one.
-    #[must_use]
-    pub fn has_room(&self) -> bool {
-        self.ledger().has_room(self.budget)
-    }
-
-    /// Signalled when a lease gives its slot back or becomes idle.
-    #[must_use]
-    pub fn room(&self) -> &Notify {
-        &self.room
-    }
-
     fn touch(&self, pin: &Arc<NodePin>) {
         let mut ledger = self.ledger();
         let mut slot = pin.state();
@@ -631,7 +607,6 @@ fn backing_at(namespace: &Namespace, path: &NamespacePath) -> Option<HostBacking
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::pending;
     use crate::host::{FileKind, Grafts};
     use std::path::Path;
     use voidport_rules::{
@@ -866,29 +841,6 @@ mod tests {
         };
         given.give_back();
         assert_eq!(pages.asked(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_full_budget_has_room_once_a_lease_goes_idle_or_gives_its_slot_back() {
-        let budget = DescriptorBudget::new(1);
-        let leased = holder();
-        let slot = budget
-            .lease_slot(weak(&leased), IdleLease::Pages)
-            .expect("room");
-        assert!(!budget.has_room(), "the only lease is busy");
-
-        let mut room = Box::pin(budget.room().notified());
-        slot.idle(IdleLease::Pages);
-        room.as_mut().await;
-        assert!(budget.has_room(), "the idle lease can be asked back");
-
-        slot.busy();
-        assert!(!budget.has_room(), "the lease is busy again");
-        let mut room = Box::pin(budget.room().notified());
-        assert!(pending(&mut room).await);
-        drop(slot);
-        room.await;
-        assert!(budget.has_room(), "the slot was given back");
     }
 
     /// After eviction, a file replaced at the same path must not be served
