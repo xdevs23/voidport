@@ -549,7 +549,206 @@ fn a_rename_moves_every_namespace_alias_of_the_entry() {
     );
 }
 
-/// The two swaps are one rewrite: a node records its whole host path, so
+fn names(client: &mut WireClient, directory: u64) -> Vec<String> {
+    let mut names: Vec<String> = client
+        .list(directory)
+        .expect("the directory lists")
+        .iter()
+        .map(support::wire::DirEntry::name)
+        .collect();
+    names.sort();
+    names
+}
+
+fn mounted(fixture: &Fixture) -> WireClient {
+    let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
+    client
+        .hello("plain", "/tree")
+        .map(drop)
+        .expect("the mount resolves");
+    client
+}
+
+fn created(client: &mut WireClient, parent: u64, name: &str) -> u64 {
+    let (entry, handle) = client
+        .create(parent, name, OFlags::RDWR, 0o644)
+        .expect("creates");
+    client.release(handle).expect("releases");
+    entry.node_id
+}
+
+/// The order in which a compiler writes its incremental state: a file of the
+/// last session is linked into the next one, the copy there is removed and
+/// written anew, and the next session is renamed into place. The old session
+/// still has the file, and listing it to delete it must work.
+#[test]
+fn a_file_reopens_through_its_name_left_after_the_other_name_is_removed() {
+    let fixture = budgeted("names-left");
+    let mut client = mounted(&fixture);
+    let old_session = client.mkdir(ROOT, "old", 0o755).expect("creates").node_id;
+    let state = created(&mut client, old_session, "state.bin");
+
+    let new_session = client
+        .mkdir(ROOT, "working", 0o755)
+        .expect("creates")
+        .node_id;
+    let linked = client.link(new_session, state, "state.bin").expect("links");
+    assert_eq!(linked.node_id, state);
+    client
+        .unlink(new_session, "state.bin")
+        .expect("the copy is removed");
+    let _rewritten = created(&mut client, new_session, "state.bin");
+    client
+        .rename(ROOT, "working", ROOT, "new")
+        .expect("the session is renamed into place");
+
+    evict_everything(&fixture, &mut client, ROOT);
+    assert!(
+        client.getattr(state).is_ok(),
+        "the file failed with ESTALE although its first name still exists"
+    );
+    assert_eq!(names(&mut client, old_session), ["state.bin"]);
+}
+
+/// The order in which a build tool copies an artifact out: the artifact is
+/// linked to a second name, looked up again under the first, and a new build
+/// is renamed over the first name. The old artifact still exists under the
+/// second name.
+#[test]
+fn a_file_replaced_under_one_name_reopens_through_its_other_name() {
+    let fixture = budgeted("names-replaced");
+    let mut client = mounted(&fixture);
+    let deps = client.mkdir(ROOT, "deps", 0o755).expect("creates").node_id;
+    let artifact = created(&mut client, deps, "tool");
+    let copied = client.link(ROOT, artifact, "tool").expect("links");
+    assert_eq!(copied.node_id, artifact);
+    let again = client.lookup(deps, "tool").expect("resolves");
+    assert_eq!(again.node_id, artifact);
+
+    let rebuilt = created(&mut client, deps, "tool.tmp");
+    client
+        .rename(deps, "tool.tmp", deps, "tool")
+        .expect("the new build replaces the first name");
+
+    evict_everything(&fixture, &mut client, ROOT);
+    assert!(
+        client.getattr(artifact).is_ok(),
+        "the old artifact failed with ESTALE although its second name still exists"
+    );
+    assert!(client.getattr(rebuilt).is_ok());
+    assert!(names(&mut client, ROOT).contains(&"tool".to_owned()));
+    assert_eq!(names(&mut client, deps), ["tool"]);
+}
+
+/// The host leaves both names in place when one name of a file is renamed over
+/// another name of it, so the node records both still. The file is created
+/// under a third name that is removed, so its namespace path leads nowhere.
+#[test]
+fn a_rename_between_two_names_of_one_file_keeps_both_recorded() {
+    let fixture = budgeted("names-same-file");
+    let mut client = mounted(&fixture);
+    let directory = client.mkdir(ROOT, "same", 0o755).expect("creates").node_id;
+    let file = created(&mut client, directory, "original");
+    for name in ["first", "second"] {
+        client.link(directory, file, name).map(drop).expect("links");
+    }
+    client.unlink(directory, "original").expect("unlinks");
+    client
+        .rename(directory, "first", directory, "second")
+        .expect("the rename succeeds and changes nothing");
+    assert_eq!(names(&mut client, directory), ["first", "second"]);
+    client.unlink(directory, "second").expect("unlinks");
+
+    evict_everything(&fixture, &mut client, ROOT);
+    assert!(
+        client.getattr(file).is_ok(),
+        "the file failed with ESTALE although its first name still exists"
+    );
+}
+
+/// A file has a name in two directories, and the name in the renamed directory
+/// is not the one the session saw last. The rename rewrites that name, and the
+/// file reopens through it once its other name is removed.
+#[test]
+fn a_directory_rename_rewrites_the_second_name_of_a_file_within_it() {
+    let fixture = budgeted("names-directory");
+    let mut client = mounted(&fixture);
+    let moving = client
+        .mkdir(ROOT, "moving", 0o755)
+        .expect("creates")
+        .node_id;
+    let staying = client
+        .mkdir(ROOT, "staying", 0o755)
+        .expect("creates")
+        .node_id;
+    let file = created(&mut client, staying, "file");
+    client
+        .link(moving, file, "linked")
+        .map(drop)
+        .expect("links");
+    let again = client.lookup(staying, "file").expect("resolves");
+    assert_eq!(again.node_id, file);
+    client
+        .rename(ROOT, "moving", ROOT, "moved")
+        .expect("renames");
+    client.unlink(staying, "file").expect("unlinks");
+
+    evict_everything(&fixture, &mut client, ROOT);
+    assert!(
+        client.getattr(file).is_ok(),
+        "the file failed with ESTALE although its name in the renamed directory exists"
+    );
+    assert_eq!(names(&mut client, moving), ["linked"]);
+}
+
+/// A file has a name in one of two exchanged directories, and the session saw
+/// its other name last. The exchange rewrites that name once, so it leads into
+/// the other directory and not back into the first.
+#[test]
+fn an_exchange_rewrites_the_second_name_of_a_file_once() {
+    let fixture = budgeted("names-exchange");
+    let mut client = mounted(&fixture);
+    let left = client.mkdir(ROOT, "left", 0o755).expect("creates").node_id;
+    let _right = client.mkdir(ROOT, "right", 0o755).expect("creates").node_id;
+    let file = created(&mut client, ROOT, "file");
+    client.link(left, file, "linked").map(drop).expect("links");
+    let again = client.lookup(ROOT, "file").expect("resolves");
+    assert_eq!(again.node_id, file);
+    client
+        .rename_with(ROOT, "left", ROOT, "right", RENAME_EXCHANGE)
+        .expect("exchanges");
+    client.unlink(ROOT, "file").expect("unlinks");
+
+    evict_everything(&fixture, &mut client, ROOT);
+    assert!(
+        client.getattr(file).is_ok(),
+        "the file failed with ESTALE although it exists in the exchanged directory"
+    );
+    assert_eq!(names(&mut client, left), ["linked"]);
+}
+
+/// A listing finds the file of a node it already knows under the name it
+/// lists, and records it, as a lookup does. Here the host has replaced every
+/// name of the file the session recorded.
+#[test]
+fn a_listing_records_the_name_at_which_it_found_a_known_file() {
+    let fixture = budgeted("names-listed");
+    let mut client = mounted(&fixture);
+    let directory = client
+        .mkdir(ROOT, "listed", 0o755)
+        .expect("creates")
+        .node_id;
+    let file = created(&mut client, directory, "before");
+    let listed = fixture.tree("listed");
+    fs::hard_link(listed.join("before"), listed.join("after")).expect("linkable");
+    fs::remove_file(listed.join("before")).expect("removable");
+
+    evict_everything(&fixture, &mut client, ROOT);
+    assert_eq!(names(&mut client, directory), ["after"]);
+    assert!(client.getattr(file).is_ok());
+}
+
+/// The two swaps are one rewrite: a node records whole host paths, so
 /// applying the prefix of the first swap and then that of the second would put
 /// the entries that just moved straight back.
 #[test]
@@ -599,9 +798,8 @@ fn an_exchange_moves_both_subtrees_and_carries_neither_back() {
     );
 }
 
-/// One recipe cannot represent two live names of an inode, and the namespace
-/// path is the name used by the guest, so the fallback reopens by whichever
-/// name survived.
+/// The node records both names of the inode, so it reopens by whichever name
+/// survived.
 #[test]
 fn a_link_and_an_unlink_leave_the_node_re_pinnable_either_way() {
     let fixture = budgeted("link-unlink");

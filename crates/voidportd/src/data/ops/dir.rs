@@ -125,9 +125,9 @@ pub fn rmdir(context: &Context<'_>, request: Request<'_, RmdirRequest>) -> OpRes
     context.reply(&RmdirResponse {})
 }
 
-/// An evicted node slot is reopened by walking the whole recorded host path.
-/// Every node of an entry that moved, in every mount and for a directory every
-/// node beneath it, is therefore re-pointed by [`Session::rebind`], or its next
+/// An evicted node slot is reopened by walking a host path it recorded. Every
+/// node of an entry that moved, in every mount and for a directory every node
+/// beneath it, is therefore re-pointed by [`Session::rebind`], or its next
 /// reopen would fail with `ESTALE` for a move the guest asked for. The entries
 /// are identified before the syscall, because afterwards the old names are
 /// gone.
@@ -140,11 +140,12 @@ pub fn rename(context: &Context<'_>, request: Request<'_, RenameRequest>) -> OpR
     let source = session.site(&source_parent, &old)?;
     let target = session.site(&target_parent, &new)?;
     let flags = rename_flags_of(request.body().flags.get());
-    let moved = moving(&source);
-    let exchanged = flags
-        .contains(RenameFlags::EXCHANGE)
-        .then(|| moving(&target))
-        .flatten();
+    let (moved, at_target) = match (identity_at(&source), identity_at(&target)) {
+        // The host leaves both names of one file in place.
+        (Some(moving), Some(there)) if moving == there => (None, None),
+        identities => identities,
+    };
+    let exchanged = at_target.filter(|_| flags.contains(RenameFlags::EXCHANGE));
     rustix::fs::renameat_with(
         source.directory.as_fd(),
         source.name.as_bytes(),
@@ -170,7 +171,7 @@ pub fn rename(context: &Context<'_>, request: Request<'_, RenameRequest>) -> OpR
 /// A renamed directory also moves the namespace paths by which its nodes are
 /// keyed.
 fn renamed(entry: HostIdentity, from: &Site, to: &Site) -> Move {
-    let moved = Move::renamed(entry, from.recipe.clone(), to.recipe.clone());
+    let moved = Move::renamed(entry, from.host_path.clone(), to.host_path.clone());
     if entry.kind.is_directory() {
         moved.with_placements(from.placement(), to.placement())
     } else {
@@ -179,8 +180,8 @@ fn renamed(entry: HostIdentity, from: &Site, to: &Site) -> Move {
 }
 
 /// `None` where the entry cannot be stat'd: the rename below then fails on the
-/// same entry and returns the errno.
-fn moving(site: &Site) -> Option<HostIdentity> {
+/// same entry and returns the errno, or the target name is free.
+fn identity_at(site: &Site) -> Option<HostIdentity> {
     HostAttr::of_child(site.directory.as_fd(), &site.name)
         .ok()
         .map(|host| host.host_identity())
@@ -221,12 +222,14 @@ pub fn link(context: &Context<'_>, request: Request<'_, LinkRequest>) -> OpResul
         AtFlags::SYMLINK_FOLLOW,
     )?;
     let resolved = session.admit_created(&site, &parent, &name, linked)?;
-    // The inode has a second name now, and a node records one path: whichever
-    // of the two is unlinked later must not stale a file the guest can still
-    // reach. Every node naming the inode, in this mount and in the others, is
-    // re-pointed at the name this operation just made.
+    // Every node for the inode, in this mount and in the others, records the
+    // new name, so the file can still be reopened once its other names are
+    // removed.
     if let Some(identity) = resolved.node.identity() {
-        session.rebind(&[Move::linked(identity.host_identity(), site.recipe.clone())]);
+        session.rebind(&[Move::linked(
+            identity.host_identity(),
+            site.host_path.clone(),
+        )]);
     }
     context.reply(&LinkResponse {
         entry: entry_of(&resolved),
@@ -415,7 +418,7 @@ fn adopt(
             super::file::apply_mode(fd.as_fd(), mode)?;
             // Before the entry reply is built, because that reply presents the
             // recorded bits.
-            super::file::record_created_mode(session, fd.as_fd(), &site.recipe, mode)?;
+            super::file::record_created_mode(session, fd.as_fd(), &site.host_path, mode)?;
         }
     } else {
         tracing::debug!(

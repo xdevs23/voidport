@@ -132,13 +132,12 @@ impl Node {
         self.pin().map(|pin| pin.identity())
     }
 
-    /// The recipe, not the location the namespace described when the node was
-    /// opened: the two part company wherever the server has since moved the
-    /// entry, or a parent it was reached through. A snapshot, because the recipe
-    /// is behind the lock of the slot.
+    /// Not the location the namespace described when the node was opened: the
+    /// two part company wherever the server has since moved the entry, or a
+    /// parent it was reached through.
     #[must_use]
-    pub fn host_recipe(&self) -> Option<HostBacking> {
-        self.pin().map(|pin| pin.recipe())
+    pub fn first_host_path(&self) -> Option<HostBacking> {
+        self.pin().and_then(|pin| pin.first_host_path())
     }
 
     #[must_use]
@@ -321,16 +320,9 @@ impl Move {
         self.entry.kind.is_directory() && self.from.is_some()
     }
 
-    /// A node is concerned if it is the entry that moved, whatever name it
-    /// recorded reaching it (the other name of a hard link, an alias under a
-    /// differently spelled graft), or if it recorded a path underneath the one
-    /// that moved.
-    fn rebound(&self, pin: &NodePin) -> Option<HostBacking> {
-        if pin.identity().names(self.entry) {
-            return Some(self.to.clone());
-        }
-        let recipe = pin.recipe();
-        let below = recipe.strip_prefix(self.from.as_ref()?)?;
+    /// The new path of a host path at or beneath the old one.
+    fn rewritten(&self, path: &HostBacking) -> Option<HostBacking> {
+        let below = path.strip_prefix(self.from.as_ref()?)?;
         Some(self.to.extend(below))
     }
 
@@ -338,6 +330,21 @@ impl Move {
         let (from, to) = self.placements.as_ref()?;
         held.moved(from, to)
     }
+}
+
+/// Each host path of the node follows the first move it lies at or beneath. The
+/// file of an entry that moved is at the new path whatever path the node
+/// recorded for it (an alias under a differently spelled graft), and the other
+/// names of a hard link remain recorded.
+fn follow_moves(pin: &NodePin, moves: &[Move]) {
+    pin.with_host_paths(|paths| {
+        paths.rewrite(|path| moves.iter().find_map(|moved| moved.rewritten(path)));
+        for moved in moves {
+            if pin.identity().names(moved.entry) {
+                paths.put_first(moved.to.clone());
+            }
+        }
+    });
 }
 
 /// What a resolution found under a key, and the host path it found it at.
@@ -441,7 +448,7 @@ impl NodeTable {
             if entry
                 .node
                 .pin()
-                .is_some_and(|pin| pin.recipe() == *found.at)
+                .is_some_and(|pin| pin.with_host_paths(|paths| paths.contains(found.at)))
             {
                 self.remove(id);
             } else {
@@ -548,56 +555,46 @@ impl NodeTable {
         self.nodes.is_empty()
     }
 
-    /// A node records its whole host path, so a directory move is a subtree
-    /// rewrite: the old path is a prefix of the path of every descendant, and
+    /// A node records whole host paths, so a directory move is a subtree
+    /// rewrite: the old path is a prefix of every path recorded beneath it, and
     /// swapping that prefix re-points them all. A move without a subtree, a
     /// file rename or a link, is keyed by host identity, so its nodes are two
     /// hash lookups. A directory move scans, because a subtree is not a key:
     /// only directory renames pay for it, never the file renames a build system
     /// runs on.
     ///
-    /// All moves go in one pass and at most one applies per node:
+    /// All moves go in one pass and at most one applies per host path:
     /// `RENAME_EXCHANGE` swaps two subtrees, and rewriting one prefix and then
-    /// the other in turn would carry the nodes of the first subtree straight
-    /// back over with the second.
+    /// the other in turn would move the paths of the first subtree straight
+    /// back over the second.
     ///
     /// Nothing here calls the host, so it is safe under the table lock.
     pub fn rebind_moved(&mut self, moves: &[Move]) {
-        if !moves.iter().any(Move::carries_a_subtree) {
-            for moved in moves {
-                for mode in [EffectiveMode::Ro, EffectiveMode::Rw] {
-                    self.rebind_key(
-                        &NodeKey::Inode {
-                            device: moved.entry.device,
-                            inode: moved.entry.inode,
-                            mode,
-                        },
-                        moved.to.clone(),
-                    );
-                }
+        if moves.iter().any(Move::carries_a_subtree) {
+            for pin in self.nodes.values().filter_map(|entry| entry.node.pin()) {
+                follow_moves(pin, moves);
             }
             return;
         }
-        for entry in self.nodes.values() {
-            let Some(pin) = entry.node.pin() else {
-                continue;
-            };
-            if let Some(recipe) = moves.iter().find_map(|moved| moved.rebound(pin)) {
-                pin.rebind(recipe);
+        for moved in moves {
+            for pin in self.pins_of(moved.entry) {
+                follow_moves(pin, moves);
             }
         }
     }
 
-    fn rebind_key(&mut self, key: &NodeKey, recipe: HostBacking) {
-        let Some(id) = self.index.get(key) else {
-            return;
-        };
-        let Some(entry) = self.nodes.get(id) else {
-            return;
-        };
-        if let Some(pin) = entry.node.pin() {
-            pin.rebind(recipe);
-        }
+    /// One node per share mode, through the index: a file is keyed by inode.
+    fn pins_of(&self, entry: HostIdentity) -> impl Iterator<Item = &Arc<NodePin>> {
+        [EffectiveMode::Ro, EffectiveMode::Rw]
+            .into_iter()
+            .filter_map(move |mode| {
+                let id = self.index.get(&NodeKey::Inode {
+                    device: entry.device,
+                    inode: entry.inode,
+                    mode,
+                })?;
+                self.nodes.get(id)?.node.pin()
+            })
     }
 
     /// A directory renamed through a mount of this namespace is where the guest
@@ -720,7 +717,7 @@ mod tests {
             path: path(&format!("/{name}")),
             backing: backing(name),
             identity,
-            recipe: backing(name),
+            host_path: backing(name),
         });
         Node {
             id,
@@ -750,7 +747,7 @@ mod tests {
             path: path("/entry"),
             backing: backing("entry"),
             identity,
-            recipe: backing("entry"),
+            host_path: backing("entry"),
         });
         Node {
             id,

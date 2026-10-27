@@ -104,6 +104,7 @@ serde = { version = "1.0", features = ["derive"] }
 sha2 = "0.10"
 signal-hook = "0.3"
 hex = "0.4"
+indexmap = "=2.14.2"
 serde_json = "1.0"
 # Without default features, so that a crate without std can inherit it. Every
 # crate with std asks for `features = ["std"]`.

@@ -150,8 +150,8 @@ pub fn setattr(
         // The host accepted the change, so the record takes the delivered bits as
         // its new value: present record, absent delete. A masked presentation
         // does neither.
-        if let (Some(identity), Some(recipe)) = (node.identity(), node.host_recipe()) {
-            session.record_delivered_mode(&privileged, identity, &recipe, delivered);
+        if let (Some(identity), Some(host_path)) = (node.identity(), node.first_host_path()) {
+            session.record_delivered_mode(&privileged, identity, &host_path, delivered);
         }
     }
     if let Some((uid, gid)) = owner {

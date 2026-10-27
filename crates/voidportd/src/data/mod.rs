@@ -3,6 +3,7 @@ pub(crate) mod conn;
 pub(crate) mod delegation;
 pub mod descriptor_budget;
 pub(crate) mod handle;
+pub(crate) mod host_paths;
 pub(crate) mod ids;
 pub(crate) mod ino;
 pub(crate) mod leases;

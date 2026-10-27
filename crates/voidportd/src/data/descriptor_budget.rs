@@ -26,6 +26,7 @@ use rustix::io::Errno;
 use tokio::sync::Notify;
 use voidport_rules::{HostBacking, NamespacePath};
 
+use crate::data::host_paths::HostPaths;
 use crate::data::node::Placement;
 use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::host::open::pin_relative;
@@ -40,12 +41,11 @@ pub struct NodePin {
     /// Where the guest sees the node, and the backing the rules gave that
     /// namespace path, never where the entry is now: the re-target check
     /// compares the backing against where the namespace puts the directory now.
-    /// The namespace path is the fallback when the recorded recipe fails with
-    /// `ENOENT`, because one recipe cannot represent two live names of an inode.
-    /// A rename through a mount of the namespace moves both.
+    /// The namespace path is the fallback once every recorded host path has been
+    /// dropped. A rename through a mount of the namespace moves both.
     placement: Mutex<Placement>,
     identity: NodeIdentity,
-    recipe: Mutex<HostBacking>,
+    host_paths: Mutex<HostPaths>,
     state: Mutex<Slot>,
     /// Single-flight: one reopen per node, however many threads wait for it.
     repin: Mutex<()>,
@@ -56,14 +56,15 @@ pub struct NodePin {
 #[derive(Debug)]
 pub struct Pinned {
     pub fd: OwnedFd,
-    /// The fallback when the name recorded in the recipe is gone.
+    /// The fallback once every recorded host path has been dropped.
     pub path: NamespacePath,
     pub backing: HostBacking,
     pub identity: NodeIdentity,
-    /// Equal to `backing` for everything a fresh resolution opened; they part
-    /// company where the server has since moved the entry, or where the entry
-    /// was reached through a parent the server had moved.
-    pub recipe: HostBacking,
+    /// Where the entry was opened. Equal to `backing` for everything a fresh
+    /// resolution opened; they part company where the server has since moved the
+    /// entry, or where the entry was reached through a parent the server had
+    /// moved.
+    pub host_path: HostBacking,
 }
 
 #[derive(Debug)]
@@ -77,10 +78,9 @@ struct Slot {
 impl NodePin {
     /// # Errors
     ///
-    /// `ESTALE` for a reopen that cannot find the same file: a missing entry, an
-    /// identity mismatch, a containment refusal (`EXDEV`, `ELOOP`: a symlink
-    /// planted since the node was first opened), or a namespace that no longer
-    /// grafts the path. Every other host errno propagates unchanged.
+    /// `ESTALE` for a reopen that finds the same file through none of its
+    /// recorded host paths and not through its namespace path. Every other host
+    /// errno, such as a resource or IO error, propagates unchanged.
     pub fn descriptor(self: &Arc<Self>, namespace: &Namespace) -> Result<Arc<OwnedFd>, Errno> {
         if let Some(fd) = self.resident() {
             self.budget.touch(self);
@@ -94,7 +94,7 @@ impl NodePin {
         self.state().fd.clone()
     }
 
-    /// A snapshot, as [`Self::recipe`] is.
+    /// A snapshot, as [`Self::first_host_path`] is.
     #[must_use]
     pub fn placement(&self) -> Placement {
         self.placed().clone()
@@ -111,16 +111,21 @@ impl NodePin {
     }
 
     /// A snapshot, because a caller opening a child from it must not hold the
-    /// lock across the syscall it is about to make.
+    /// lock across the syscall it is about to make. `None` once a reopen has
+    /// dropped every recorded host path.
     #[must_use]
-    pub fn recipe(&self) -> HostBacking {
-        self.recorded().clone()
+    pub fn first_host_path(&self) -> Option<HostBacking> {
+        self.with_host_paths(|paths| paths.first().cloned())
     }
 
-    /// A rename, a `RENAME_EXCHANGE` or a link through the mount moves the host
-    /// entry of a node, and the recorded path follows it here.
-    pub fn rebind(&self, recipe: HostBacking) {
-        *self.recorded() = recipe;
+    /// The closure runs under the lock of the paths, so it makes no host call.
+    pub(crate) fn with_host_paths<T>(&self, use_paths: impl FnOnce(&mut HostPaths) -> T) -> T {
+        use_paths(
+            &mut self
+                .host_paths
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     fn repin(self: &Arc<Self>, namespace: &Namespace) -> Result<Arc<OwnedFd>, Errno> {
@@ -138,34 +143,44 @@ impl NodePin {
         Ok(fd)
     }
 
-    /// A recipe that fails with `ENOENT` has lost the name it recorded, but an
-    /// inode linked under a second name and then unlinked under the first is
-    /// still the file of this node. So the namespace path of the node is
-    /// resolved again under the current rules before the node is given up, and
-    /// a match rebinds the recipe there.
+    /// A recorded host path that no longer leads to the file is dropped. Where
+    /// none is left, the namespace path of the node is resolved again under the
+    /// current rules before the node is given up.
     fn pin_again(&self, namespace: &Namespace) -> Result<OwnedFd, Errno> {
-        let recipe = self.recipe();
-        match walk_to(&recipe, namespace) {
-            Ok(fd) => self.verified(fd),
-            Err(Errno::NOENT) => {
-                let path = self.placement().path;
-                let backing = backing_at(namespace, &path).ok_or(Errno::STALE)?;
-                let fd = walk_to(&backing, namespace).map_err(gone_is_stale)?;
-                let fd = self.verified(fd)?;
-                *self.recorded() = backing;
-                Ok(fd)
+        let recorded: Vec<HostBacking> =
+            self.with_host_paths(|paths| paths.iter().cloned().collect());
+        for path in recorded {
+            if let Some(fd) = self.reopen_through(&path, namespace)? {
+                self.with_host_paths(|paths| paths.promote(&path));
+                return Ok(fd);
             }
-            Err(error) => Err(gone_is_stale(error)),
+            self.with_host_paths(|paths| paths.remove(&path));
         }
+        let path = backing_at(namespace, &self.placement().path).ok_or(Errno::STALE)?;
+        let fd = self.reopen_through(&path, namespace)?.ok_or(Errno::STALE)?;
+        self.with_host_paths(|paths| paths.put_first(path));
+        Ok(fd)
     }
 
-    /// Applies to every way back, so an old node id never serves another file.
-    fn verified(&self, fd: OwnedFd) -> Result<OwnedFd, Errno> {
+    /// `None` where `path` no longer leads to the file: an entry along it is
+    /// gone or no longer a directory, the containment flags refuse an escape
+    /// that was not there when the node was first opened (`EXDEV`, `ELOOP`), the
+    /// namespace no longer grafts it, or another file is there. The identity
+    /// check keeps an old node id from ever serving another file.
+    fn reopen_through(
+        &self,
+        path: &HostBacking,
+        namespace: &Namespace,
+    ) -> Result<Option<OwnedFd>, Errno> {
+        let fd = match walk_to(path, namespace) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::XDEV | Errno::LOOP | Errno::STALE) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let found = HostAttr::of(fd.as_fd())?.node_identity();
-        if !self.identity.matches(&found) {
-            return Err(Errno::STALE);
-        }
-        Ok(fd)
+        Ok(self.identity.matches(&found).then_some(fd))
     }
 
     /// Ignores poisoning: a panicking holder can leave a descriptor filed, which
@@ -178,10 +193,6 @@ impl NodePin {
         self.placement
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn recorded(&self) -> MutexGuard<'_, HostBacking> {
-        self.recipe.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -436,13 +447,13 @@ impl DescriptorBudget {
             path,
             backing,
             identity,
-            recipe,
+            host_path,
         } = entry;
         let pin = Arc::new(NodePin {
             budget: Arc::clone(self),
             placement: Mutex::new(Placement { path, backing }),
             identity,
-            recipe: Mutex::new(recipe),
+            host_paths: Mutex::new(HostPaths::new(host_path)),
             state: Mutex::new(Slot {
                 fd: Some(Arc::new(fd)),
                 tick: 0,
@@ -551,15 +562,6 @@ impl DescriptorBudget {
     }
 }
 
-/// `ENOENT` is the entry gone; `EXDEV` and `ELOOP` are the containment flags
-/// refusing an escape that was not there when the node was first opened.
-fn gone_is_stale(error: Errno) -> Errno {
-    match error {
-        Errno::NOENT | Errno::XDEV | Errno::LOOP => Errno::STALE,
-        other => other,
-    }
-}
-
 /// The graft descriptor comes from the currently published namespace
 /// snapshot, so a rule removed at the control plane leaves nothing to
 /// descend from and the node fails with `ESTALE` on its next use.
@@ -635,7 +637,7 @@ mod tests {
             path: NamespacePath::parse(&format!("/g/{name}")).expect("valid namespace path"),
             backing: backing(scratch.path(), name),
             identity: identity(&path),
-            recipe: backing(scratch.path(), name),
+            host_path: backing(scratch.path(), name),
         }
     }
 
@@ -866,17 +868,17 @@ mod tests {
     }
 
     #[test]
-    fn a_recipe_that_lost_its_name_falls_back_to_the_namespace_path() {
+    fn a_node_whose_host_paths_are_gone_falls_back_to_the_namespace_path() {
         let scratch = TempDir::new("pin-fallback");
         let namespace = namespace_grafting(scratch.path());
         let budget = DescriptorBudget::new(1);
         let original = scratch.write("original", b"contents");
         std::fs::hard_link(&original, scratch.join("copy")).expect("linkable");
 
-        // The node was reached at `/g/original`; its recipe names the second
-        // link the guest made, as adopting a `link` leaves it.
+        // The node was reached at `/g/original`, and its only host path is the
+        // second link the guest made.
         let mut pinned = entry(&scratch, "original");
-        pinned.recipe = backing(scratch.path(), "copy");
+        pinned.host_path = backing(scratch.path(), "copy");
         let pin = budget.pin(pinned);
 
         drop(scratch.write("filler", b"x"));
@@ -884,14 +886,12 @@ mod tests {
         assert!(pin.resident().is_none());
         std::fs::remove_file(scratch.join("copy")).expect("removable");
 
-        // One live name is enough, and the reopen adopted the name that
-        // answered, proven by evicting it again, since a recipe still naming
-        // `copy` could not survive a second round.
+        // One live name is enough, and the reopen records the path that led back.
         assert!(pin.descriptor(&namespace).is_ok());
-        drop(filler);
-        let filler = budget.pin(entry(&scratch, "filler"));
-        assert!(pin.resident().is_none());
-        assert!(pin.descriptor(&namespace).is_ok(), "the recipe was rebound");
+        assert_eq!(
+            pin.first_host_path(),
+            Some(backing(scratch.path(), "original"))
+        );
 
         drop(filler);
         let _filler = budget.pin(entry(&scratch, "filler"));
@@ -899,6 +899,73 @@ mod tests {
         assert_eq!(
             pin.descriptor(&namespace).expect_err("both names are gone"),
             Errno::STALE
+        );
+    }
+
+    /// A node whose namespace path leads nowhere, so only its recorded host
+    /// paths can lead back to the file.
+    fn pinned_without_fallback(
+        budget: &Arc<DescriptorBudget>,
+        scratch: &TempDir,
+        name: &str,
+    ) -> Arc<NodePin> {
+        let mut pinned = entry(scratch, name);
+        pinned.path = NamespacePath::parse("/g/gone").expect("valid namespace path");
+        budget.pin(pinned)
+    }
+
+    fn evict(budget: &Arc<DescriptorBudget>, scratch: &TempDir, pin: &NodePin) -> Arc<NodePin> {
+        drop(scratch.write("filler", b"x"));
+        let filler = budget.pin(entry(scratch, "filler"));
+        assert!(pin.resident().is_none());
+        filler
+    }
+
+    #[test]
+    fn a_reopen_drops_the_host_paths_that_no_longer_lead_to_the_file() {
+        let scratch = TempDir::new("pin-paths-reopen");
+        let namespace = namespace_grafting(scratch.path());
+        let budget = DescriptorBudget::new(1);
+        let first = scratch.write("first", b"contents");
+        std::fs::hard_link(&first, scratch.join("second")).expect("linkable");
+        let pin = pinned_without_fallback(&budget, &scratch, "first");
+        pin.with_host_paths(|paths| paths.put_first(backing(scratch.path(), "second")));
+
+        let _filler = evict(&budget, &scratch, &pin);
+        std::fs::remove_file(scratch.join("second")).expect("removable");
+        assert!(
+            pin.descriptor(&namespace).is_ok(),
+            "the first host path still leads to the file"
+        );
+        assert_eq!(
+            pin.first_host_path(),
+            Some(backing(scratch.path(), "first"))
+        );
+    }
+
+    #[test]
+    fn a_host_path_through_a_directory_replaced_by_a_file_is_tried_past() {
+        let scratch = TempDir::new("pin-paths-notdir");
+        let namespace = namespace_grafting(scratch.path());
+        let budget = DescriptorBudget::new(1);
+        let first = scratch.write("first", b"contents");
+        drop(scratch.directory("parent"));
+        std::fs::hard_link(&first, scratch.join("parent/linked")).expect("linkable");
+        let pin = pinned_without_fallback(&budget, &scratch, "first");
+        let through_parent =
+            backing(scratch.path(), "parent").child(&Name::new("linked").expect("valid name"));
+        pin.with_host_paths(|paths| paths.put_first(through_parent));
+
+        let _filler = evict(&budget, &scratch, &pin);
+        std::fs::remove_dir_all(scratch.join("parent")).expect("removable");
+        drop(scratch.write("parent", b"not a directory"));
+        assert!(
+            pin.descriptor(&namespace).is_ok(),
+            "the second host path still leads to the file"
+        );
+        assert_eq!(
+            pin.first_host_path(),
+            Some(backing(scratch.path(), "first"))
         );
     }
 

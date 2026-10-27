@@ -17,7 +17,7 @@ use crate::namespace::Namespace;
 struct PinnedEntry {
     path: NamespacePath,
     fd: OwnedFd,
-    recipe: HostBacking,
+    host_path: HostBacking,
     backing: HostBacking,
     mode: EffectiveMode,
 }
@@ -50,11 +50,11 @@ impl Session {
             Resolution::Nonexistent => Err(Errno::NOENT),
             Resolution::SynthesizedDir => Ok(self.admit_synthesized(namespace, path)),
             Resolution::HostBacked { backing, mode } => {
-                let (fd, recipe) = parent.pin_entry(namespace, name, backing)?;
+                let (fd, host_path) = parent.pin_entry(namespace, name, backing)?;
                 let entry = PinnedEntry {
                     path,
                     fd,
-                    recipe,
+                    host_path,
                     backing: backing.clone(),
                     mode: *mode,
                 };
@@ -102,7 +102,7 @@ impl Session {
         // The stat taken by the listing shows whether the node under that key is
         // still this entry: a directory replaced since the session opened it has
         // the same namespace path as key.
-        let listed_at = parent.recipe_of(&entry.name, backing);
+        let listed_at = parent.host_path_of(&entry.name, backing);
         let seen = self.nodes().revisit(
             &key,
             Some(Found {
@@ -111,6 +111,11 @@ impl Session {
             }),
         );
         if let Some(node) = seen {
+            // The listing has just found the file there, as a lookup would, and
+            // the stat below may need to reopen it.
+            if let Some(pin) = node.pin() {
+                pin.with_host_paths(|paths| paths.put_first(listed_at));
+            }
             // The stat runs on the cached descriptor of the node, so the reply
             // describes the inode the session listed even if the host has since
             // put something else under that name. The lookup counted by
@@ -123,11 +128,11 @@ impl Session {
                 attr,
             });
         }
-        let (fd, recipe) = parent.pin_entry(namespace, &entry.name, backing)?;
+        let (fd, host_path) = parent.pin_entry(namespace, &entry.name, backing)?;
         let pinned = PinnedEntry {
             path: parent.context.path().child(&entry.name),
             fd,
-            recipe,
+            host_path,
             backing: backing.clone(),
             mode: *mode,
         };
@@ -151,7 +156,7 @@ impl Session {
         }
     }
 
-    /// The recipe comes from the site, so the node reopens by the name this
+    /// The host path comes from the site, so the node reopens by the name this
     /// operation created it under, and it can still be reopened after a `link`
     /// followed by an unlink of the original name.
     pub fn admit_created(
@@ -166,7 +171,7 @@ impl Session {
         let entry = PinnedEntry {
             path: parent.path.child(name),
             fd,
-            recipe: site.recipe.clone(),
+            host_path: site.host_path.clone(),
             backing: site.backing.clone(),
             mode: site.mode,
         };
@@ -189,7 +194,7 @@ impl Session {
         let PinnedEntry {
             path,
             fd,
-            recipe,
+            host_path,
             backing,
             mode,
         } = entry;
@@ -210,11 +215,11 @@ impl Session {
             path: path.clone(),
             backing,
             identity: found,
-            recipe: recipe.clone(),
+            host_path: host_path.clone(),
         });
         let found = Found {
             identity: found,
-            at: &recipe,
+            at: &host_path,
         };
         let (node, interned) = self.nodes().intern(key, Some(found), |id| Node {
             id,
@@ -229,12 +234,10 @@ impl Session {
             Interned::Created => (fresh, kind),
             Interned::Existing => {
                 // The session already had this entry under another name, above
-                // all the other name of a hard link. The recipe just opened is a
-                // fresher way back to that inode than the recipe of the node, and
-                // adopting it stops a link plus an unlink of the original name
-                // from making a node the server itself moved stale.
+                // all the other name of a hard link, so the host path just opened
+                // is the most recent one of that file.
                 if let Some(held) = node.pin() {
-                    held.rebind(recipe);
+                    held.with_host_paths(|paths| paths.put_first(host_path));
                 }
                 if keyed_by_inode {
                     // An `NodeKey::Inode` key contains the host identity and the
@@ -286,7 +289,7 @@ impl Session {
         if let Some((directory, fd)) = parent.child_site(name, &backing, &namespace)? {
             return Ok(Site {
                 path,
-                recipe: child_recipe(&directory, &backing, name),
+                host_path: child_host_path(&directory, &backing, name),
                 directory: fd,
                 name: name.clone(),
                 backing,
@@ -303,7 +306,7 @@ impl Session {
         Ok(Site {
             path,
             directory: Arc::new(pin_relative(graft, leading)?),
-            recipe: backing.clone(),
+            host_path: backing.clone(),
             name: last.clone(),
             backing,
             mode,
@@ -341,7 +344,7 @@ pub struct Site {
     /// node created here reopens. It differs from `backing` where a mount of
     /// another namespace has renamed the parent directory since the guest of
     /// this mount resolved it.
-    pub recipe: HostBacking,
+    pub host_path: HostBacking,
     pub mode: EffectiveMode,
 }
 
@@ -362,7 +365,7 @@ impl Site {
 /// Where the two agree, which is almost everywhere, the backing of the
 /// resolution already spells that path and is shared, not rebuilt: rebuilding
 /// allocates a new list of components for every path the walk resolves.
-fn child_recipe(directory: &HostBacking, backing: &HostBacking, name: &Name) -> HostBacking {
+fn child_host_path(directory: &HostBacking, backing: &HostBacking, name: &Name) -> HostBacking {
     match backing.strip_prefix(directory) {
         Some([below]) if below == name => backing.clone(),
         _ => directory.child(name),
@@ -373,7 +376,7 @@ type PinnedDir = (HostBacking, Arc<OwnedFd>);
 
 fn opened(pin: &Arc<NodePin>, namespace: &Namespace) -> Result<PinnedDir, Errno> {
     let fd = pin.descriptor(namespace)?;
-    Ok((pin.recipe(), fd))
+    Ok((pin.first_host_path().ok_or(Errno::STALE)?, fd))
 }
 
 /// The context is derived again per operation by [`Self::of`]. The
@@ -426,7 +429,7 @@ impl ParentDir {
         match self.entry_site(namespace, name, backing)? {
             EntrySite::Child { directory, fd } => Ok((
                 pin_child(fd.as_fd(), name)?,
-                child_recipe(&directory, backing, name),
+                child_host_path(&directory, backing, name),
             )),
             EntrySite::Grafted { graft, relative } => {
                 Ok((pin_relative(graft, relative)?, backing.clone()))
@@ -467,11 +470,13 @@ impl ParentDir {
 
     /// The host path at which [`Self::pin_entry`] opens the entry, without
     /// opening it.
-    pub(super) fn recipe_of(&self, name: &Name, backing: &HostBacking) -> HostBacking {
-        self.child_slot(name, backing).map_or_else(
-            || backing.clone(),
-            |pin| child_recipe(&pin.recipe(), backing, name),
-        )
+    pub(super) fn host_path_of(&self, name: &Name, backing: &HostBacking) -> HostBacking {
+        self.child_slot(name, backing)
+            .and_then(|pin| pin.first_host_path())
+            .map_or_else(
+                || backing.clone(),
+                |directory| child_host_path(&directory, backing, name),
+            )
     }
 
     /// A host child of the directory named by the guest, or an entry put in

@@ -179,7 +179,7 @@ impl Session {
                     path: context.path().clone(),
                     backing: backing.clone(),
                     identity: host.node_identity(),
-                    recipe: backing.clone(),
+                    host_path: backing.clone(),
                 });
                 nodes.install_root(
                     NodeKey::Directory(context.path().clone()),

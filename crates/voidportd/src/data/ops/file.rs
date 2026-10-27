@@ -164,7 +164,7 @@ pub fn create(
         apply_mode(fd.as_fd(), mode)?;
         // Before the entry reply is built, because that reply presents the
         // recorded bits.
-        record_created_mode(session, fd.as_fd(), &site.recipe, mode)?;
+        record_created_mode(session, fd.as_fd(), &site.host_path, mode)?;
     }
 
     // The node is built from the `O_PATH` descriptor returned by
@@ -509,14 +509,14 @@ pub(super) fn apply_mode(fd: std::os::fd::BorrowedFd<'_>, mode: u32) -> Result<(
 /// asked for. A create that delivered no privileged bits records nothing: the
 /// entry is a fresh inode, so there is no record for an absent bit to delete.
 ///
-/// `recipe` comes from the site, never its backing: a create under a directory
-/// the server itself renamed ends up where the host has that directory now, and
-/// a locator spelled from the older description of the namespace would name
-/// nothing for the revalidating stat of a restart to find.
+/// `host_path` comes from the site, never its backing: a create under a
+/// directory the server itself renamed ends up where the host has that
+/// directory now, and a locator spelled from the older description of the
+/// namespace would name nothing for the revalidating stat of a restart to find.
 pub(super) fn record_created_mode(
     session: &crate::data::session::Session,
     fd: std::os::fd::BorrowedFd<'_>,
-    recipe: &voidport_rules::HostBacking,
+    host_path: &voidport_rules::HostBacking,
     delivered: u32,
 ) -> Result<(), Errno> {
     if crate::records::PrivilegedBits::of(delivered).is_empty() {
@@ -525,7 +525,7 @@ pub(super) fn record_created_mode(
     let namespace = session.namespace();
     let privileged = session.privileged(&namespace);
     let identity = crate::host::attr::HostAttr::of(fd)?.node_identity();
-    session.record_delivered_mode(&privileged, identity, recipe, delivered);
+    session.record_delivered_mode(&privileged, identity, host_path, delivered);
     Ok(())
 }
 

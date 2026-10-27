@@ -81,15 +81,15 @@ impl Session {
     /// read-modify-write chmod from it must not destroy recorded truth other
     /// mounts still present.
     ///
-    /// The locator is built from `recipe`, the whole host path of the entry as
-    /// the host has it now, because that is what the revalidating stat of a
+    /// The locator is built from `host_path`, the whole host path of the entry
+    /// as the host has it now, because that is what the revalidating stat of a
     /// restart can find, and it is the space a rename through the server
     /// re-points.
     pub fn record_delivered_mode(
         &self,
         privileged: &PrivilegedView,
         identity: NodeIdentity,
-        recipe: &HostBacking,
+        host_path: &HostBacking,
         delivered: u32,
     ) {
         if privileged.is_masked() {
@@ -97,7 +97,7 @@ impl Session {
         }
         self.assign_record(
             identity,
-            HostLocator::of(recipe),
+            HostLocator::of(host_path),
             PrivilegedBits::of(delivered),
         );
     }
@@ -114,7 +114,7 @@ impl Session {
         privileged: &PrivilegedView,
         node: &Node,
     ) -> Result<(), Errno> {
-        let (Some(identity), Some(recipe)) = (node.identity(), node.host_recipe()) else {
+        let (Some(identity), Some(host_path)) = (node.identity(), node.first_host_path()) else {
             return Ok(());
         };
         let recorded = privileged.of(&identity);
@@ -128,7 +128,7 @@ impl Session {
         // attributes does not change that bit, so the host mode has it exactly.
         let fd = node.descriptor(namespace)?.ok_or(Errno::STALE)?;
         let mode = HostAttr::of(fd.as_fd())?.host_mode();
-        self.assign_record(identity, HostLocator::of(&recipe), bits.stripped(mode));
+        self.assign_record(identity, HostLocator::of(&host_path), bits.stripped(mode));
         Ok(())
     }
 
