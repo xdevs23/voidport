@@ -616,6 +616,7 @@ impl DataListeners {
         }
         self.plane.drain();
         self.connections.end().await;
+        self.plane.drained();
         self.plane.pool().close().await;
     }
 

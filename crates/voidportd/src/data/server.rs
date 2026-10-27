@@ -1,5 +1,5 @@
 use std::io;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::watch;
 use voidport_control::NamespaceName;
@@ -11,7 +11,8 @@ use super::ino::InoAllocator;
 use super::leases::{LeaseTask, LeaseThread, Leases};
 use super::open::OpenConnections;
 use super::pool::Pool;
-use super::sessions::{Sessions, tell_handed_over};
+use super::session::Session;
+use super::sessions::{Registered, Sessions, tell_handed_over};
 use super::token::Signer;
 use crate::control::service::{Published, Service};
 use crate::host::SynthesizedTimes;
@@ -59,6 +60,8 @@ pub struct DataPlane {
     leases: LeaseThread,
     _telling: LeaseTask,
     draining: watch::Sender<bool>,
+    /// `Some` from the drain until every stream connection has ended.
+    ended_in_drain: Mutex<Option<Vec<Ended>>>,
 }
 
 impl DataPlane {
@@ -91,6 +94,7 @@ impl DataPlane {
             memory: Memory::host(),
             signer,
             draining: watch::channel(false).0,
+            ended_in_drain: Mutex::default(),
         }))
     }
 
@@ -161,7 +165,31 @@ impl DataPlane {
     /// A graceful stop: every stream connection stops receiving, and ends once
     /// it has answered what it received.
     pub fn drain(&self) {
+        let _holding = self.ended_in_drain().get_or_insert_with(Vec::new);
         self.draining.send_modify(|draining| *draining = true);
+    }
+
+    /// A session that ends while the plane drains keeps its locks and leases
+    /// until [`Self::drained`], so a request still being answered is never
+    /// granted what the stop took from another client.
+    pub fn end_session(&self, session: Arc<Session>, registration: Option<Registered>) {
+        let ended = Ended {
+            session,
+            registration,
+        };
+        if let Some(held) = self.ended_in_drain().as_mut() {
+            held.push(ended);
+            return;
+        }
+        ended.tear_down();
+    }
+
+    /// Every stream connection has ended.
+    pub fn drained(&self) {
+        let held = self.ended_in_drain().take().unwrap_or_default();
+        for ended in held {
+            ended.tear_down();
+        }
     }
 
     #[must_use]
@@ -172,5 +200,29 @@ impl DataPlane {
     #[must_use]
     pub fn drains(&self) -> bool {
         *self.draining.borrow()
+    }
+
+    /// Ignores poisoning: a panicking holder leaves the list well-formed.
+    fn ended_in_drain(&self) -> MutexGuard<'_, Option<Vec<Ended>>> {
+        self.ended_in_drain
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[derive(Debug)]
+struct Ended {
+    session: Arc<Session>,
+    registration: Option<Registered>,
+}
+
+impl Ended {
+    /// A request still on a pool thread has a reference to the session too, so
+    /// the teardown is explicit. The session leaves the registry only after it,
+    /// and outside the session lock: the registry takes its lock and then the
+    /// session lock.
+    fn tear_down(self) {
+        self.session.teardown();
+        drop(self.registration);
     }
 }

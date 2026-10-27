@@ -160,18 +160,13 @@ async fn converse<S: DataStream>(stream: S, plane: Arc<DataPlane>, peer: Peer) -
     result
 }
 
-fn leave(plane: &DataPlane, session: &Session, link: &Link) {
+fn leave(plane: &DataPlane, session: &Arc<Session>, link: &Link) {
     // It leaves the session before its end is recorded, so a request waiting for
     // this connection to end finds the session in its final state.
     let left = session.detach(link);
     link.end();
     if let Left::Ended(registration) = left {
-        // A request still on a pool thread has a reference to the session too,
-        // so the teardown is explicit. The session leaves the registry only after
-        // it, and outside the session lock: the registry takes its lock and then
-        // the session lock.
-        session.teardown();
-        drop(registration);
+        plane.end_session(Arc::clone(session), registration);
     }
     // A connection ending is when this process frees memory, so a request
     // another connection has parked on the allocator is tried again.
