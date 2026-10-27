@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    CLEANUP_TASK, counter, list_past_dots, mount, mount_peer, require_zero, task_named,
-    unmount_balanced, withholding_mount,
+    counter, list_past_dots, mount, mount_peer, require_zero, unmount_balanced, withholding_mount,
 };
 use super::server::{
     Behaviour, DISTINCT, Readers, State, flush_readers, serve_sessions, spawn_readers,
     transport_ended,
 };
+use super::tasks::{CLEANUP_TASK, task_named};
 use crate::{Result, load_module, unload_module};
 use std::ffi::CString;
 use std::fs::{self, File};

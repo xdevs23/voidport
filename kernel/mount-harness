@@ -4,7 +4,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 # shellcheck source=nix/run-harness.sh
 source "$root/kernel/nix/run-harness.sh"
 expected_tests=(
-  transport-transitions vfs-options mount-diagnostics active-io-lifecycle benign-child-exit
+  exiting-task-unlisted transport-transitions vfs-options mount-diagnostics active-io-lifecycle benign-child-exit
   invalid-port duplicate-addr unknown-option relative-path url-helper url-type url-client
   mount remount
   read-file read-empty readdir name-max read-nested getattr readlink read-large special-inode
@@ -29,7 +29,7 @@ expected_tests=(
 case "${VOIDPORT_FOCUS:-full}" in
   full) ;;
   lifetime)
-    expected_tests=(transport-transitions read-concurrency active-io-lifecycle
+    expected_tests=(exiting-task-unlisted transport-transitions read-concurrency active-io-lifecycle
       benign-child-exit ownership-signal-node ownership-signal-open ownership-signal-dir
       signal-queued signal-partial kill-partial signal-transmitted signal-answered)
     ;;

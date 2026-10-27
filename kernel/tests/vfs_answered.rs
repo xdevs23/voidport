@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use super::guest::{
-    CONNECTION_TASK, UNIX_SOCKET, require_mount, task_named, unix_options, unmount_balanced,
-};
+use super::guest::{UNIX_SOCKET, require_mount, unix_options, unmount_balanced};
 use super::occupation::{Occupation, processors, run_only_on};
 use super::server::{Handle, State, Withhold, serve_one};
 use super::signals::{Counters, Outcome, signalled_open};
+use super::tasks::{CONNECTION_TASK, task_named};
 use crate::supervision::{Supervision, fork_child, unix_listener};
 use crate::{LIMITS, Result, load_module, piece_of, unload_module};
 use std::fs;

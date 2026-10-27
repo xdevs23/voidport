@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use super::guest::{CONNECTION_TASK, ProbeHits, SIGUSR1_HANDLED, count_sigusr1, errno};
+use super::guest::{ProbeHits, SIGUSR1_HANDLED, count_sigusr1, errno};
 use super::server::{SHORT_WINDOW_NS, WINDOW_NS, page};
 use super::signals::{signal_at_entry, stop_for_trace};
+use super::tasks::CONNECTION_TASK;
 use super::writable::{
     FIRST_FILE, Held, PIECE, Peer, Read, Received, Transport, mount_over, path, pattern, read_at,
     reads_of, unmount,

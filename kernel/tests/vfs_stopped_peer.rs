@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    CLEANUP_TASK, ProbeHits, SIGUSR1_HANDLED, count_sigusr1, counter, require_balanced,
-    require_mount, require_zero, unmount_balanced, unmount_without_peer_end,
+    ProbeHits, SIGUSR1_HANDLED, count_sigusr1, counter, require_balanced, require_mount,
+    require_zero, unmount_balanced, unmount_without_peer_end,
 };
 use super::server::{Behaviour, Flow, Rendezvous, State, Stream, send, serve_one};
+use super::tasks::CLEANUP_TASK;
 use super::writable::{FIRST_FILE, Held, Peer, mount, path, pattern, unmount};
 use crate::supervision::{Supervision, fork_child};
 use crate::{Result, load_module, unload_module};

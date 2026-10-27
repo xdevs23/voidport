@@ -57,6 +57,8 @@ mod signals;
 mod sockets;
 #[path = "vfs_stopped_peer.rs"]
 mod stopped_peer;
+#[path = "vfs_tasks.rs"]
+mod tasks;
 #[path = "vfs_transitions.rs"]
 mod transitions;
 #[path = "vfs_writable.rs"]
@@ -81,6 +83,7 @@ pub(super) use settle::{Case as SettleCase, run as settle};
 pub(super) use signals::{Case as SignalCase, Operation as SignalOperation, run as signals};
 pub(super) use sockets::{netns, peer_failure, unix, unix_chroot, unmount_wait};
 pub(super) use stopped_peer::{Case as StoppedPeerCase, run as stopped_peer};
+pub(super) use tasks::exiting_task_unlisted;
 pub(super) use transitions::{interrupted_wait, reconnect_wait, run as transitions};
 pub(super) use writable::Transport;
 pub(super) use writes::{direct, direct_mount, run as writes};

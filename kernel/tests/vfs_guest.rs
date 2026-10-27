@@ -15,40 +15,6 @@ pub(super) fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap()
 }
 
-pub(super) const CLEANUP_TASK: &str = "voidport-clean";
-
-pub(super) const CONNECTION_TASK: &str = "voidport-conn";
-
-pub(super) fn task_named(prefix: &str) -> Result<libc::pid_t> {
-    match tasks_named(prefix)?[..] {
-        [task] => Ok(task),
-        [] => Err(format!("task not found: {prefix}").into()),
-        _ => Err(format!("several tasks match {prefix}").into()),
-    }
-}
-
-fn tasks_named(prefix: &str) -> Result<Vec<libc::pid_t>> {
-    let mut found = Vec::new();
-    for entry in fs::read_dir("/proc")? {
-        let entry = entry?;
-        let Some(task) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<libc::pid_t>().ok())
-        else {
-            continue;
-        };
-        // A task that exited since the listing cannot be read.
-        let Ok(name) = fs::read_to_string(entry.path().join("comm")) else {
-            continue;
-        };
-        if name.starts_with(prefix) {
-            found.push(task);
-        }
-    }
-    Ok(found)
-}
-
 /// Lists `directory` from `start`, a position past the dots the module
 /// generates locally, so an error cannot hide behind a successful call that
 /// returns only those. A listing that fails must have published no entry.

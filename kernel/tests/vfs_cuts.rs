@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    CONNECTION_TASK, UNIX_SOCKET, counter, look_up, require_mount, require_zero, task_named,
-    unix_options, unmount_balanced,
+    UNIX_SOCKET, counter, look_up, require_mount, require_zero, unix_options, unmount_balanced,
 };
 use super::server::{Behaviour, State, spawn_vfs_peer, wire_node};
+use super::tasks::{CONNECTION_TASK, task_named};
 use crate::supervision::{Supervision, fork_child, unix_listener};
 use crate::{Result, load_module, unload_module};
 use std::ffi::CString;

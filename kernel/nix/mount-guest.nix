@@ -75,6 +75,7 @@ let
       netlink-packet-core = "=0.9.0"
       netlink-packet-route = "=0.33.0"
       netlink-sys = "=0.9.0"
+      procfs = { version = "=0.18.0", default-features = false }
       voidport-proto = { path = "proto" }
       voidport-session = { path = "session" }
       EOF
@@ -359,6 +360,8 @@ let
       fi
       done_now
     fi
+
+    peer_case exiting-task-unlisted --exiting-task
 
     peer_case transport-transitions --transitions
 
