@@ -1,12 +1,13 @@
 //! The [`Outage`] windows, in which the harness took the server away, are
-//! exempt from the throughput and transport errno checks, because under the
-//! reconnect contract a mount may stall and then fail with `EIO`. The
-//! exemption covers only the stretch an outage covered: a judged window is ten
-//! seconds of clean time, stitched from the stretches no outage overlapped.
-//! Standing a whole window down because an outage touched it would switch both
-//! checks off for the whole run at any restart cadence shorter than the
-//! window. The watchdog of each class, the resource bounds and the findings
-//! filed by workers stay armed throughout.
+//! exempt from the throughput check, because a mount completes nothing while
+//! its server is away. The exemption covers only the stretch an outage
+//! covered: a judged window is ten seconds of clean time, stitched from the
+//! stretches no outage overlapped. Standing a whole window down because an
+//! outage touched it would switch the check off for the whole run at any
+//! restart cadence shorter than the window. A request waits for the server
+//! instead of failing, so a transport errno met in an outage counts as one met
+//! anywhere else. The watchdog of each class, the resource bounds and the
+//! findings filed by workers stay armed throughout.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -427,9 +428,9 @@ impl Watch {
     }
 
     /// The window-based checks fire only when a window has elapsed. The stretch
-    /// between two observations that an outage overlapped contributes neither its
-    /// transport errnos nor its time, so a window is ten seconds of clean time
-    /// stitched across as many outages as it takes.
+    /// between two observations that an outage overlapped contributes its
+    /// transport errnos and not its time, so a window is ten seconds of clean
+    /// time stitched across as many outages as it takes.
     #[must_use]
     pub fn observe(
         &mut self,
@@ -445,13 +446,14 @@ impl Watch {
         let created = created_names(&snapshot);
         let total: u64 = snapshot.iter().map(|(_, class)| class.completed).sum();
 
-        let clean = !outage.overlaps(self.last_observed_ms, elapsed_ms);
-        let stretch_ms = elapsed_ms.saturating_sub(self.last_observed_ms);
-        if clean {
-            self.clean_ms = self.clean_ms.saturating_add(stretch_ms);
-            self.window
-                .add(&errno_deltas(&errnos, &self.last_errnos), stretch_ms);
-        }
+        let clean_ms = if outage.overlaps(self.last_observed_ms, elapsed_ms) {
+            0
+        } else {
+            elapsed_ms.saturating_sub(self.last_observed_ms)
+        };
+        self.clean_ms = self.clean_ms.saturating_add(clean_ms);
+        self.window
+            .add(&errno_deltas(&errnos, &self.last_errnos), clean_ms);
         if total > self.completed {
             self.completed = total;
             self.progress_ms = self.clean_ms;
@@ -995,8 +997,10 @@ mod tests {
         assert!(outage.overlaps(50_000, 60_000));
     }
 
+    /// The window fills at the 26th second and not at the 25th, since the
+    /// second that the outage overlapped is not clean time.
     #[test]
-    fn only_the_stretch_an_outage_covered_is_exempt() {
+    fn an_errno_met_in_an_outage_counts_and_its_time_does_not() {
         let metrics = Metrics::default();
         let outage = Outage::default();
         let mut watch = Watch::new(ceilings(), &[Class::Churn], &metrics);
@@ -1020,7 +1024,6 @@ mod tests {
             assert!(found.is_empty(), "second {second}: {found:?}");
         }
 
-        churn.record(Duration::from_secs(30), Some(5), Duration::from_secs(26));
         let found = watch.observe(Duration::from_secs(26), &metrics, &sample(), &outage);
         assert!(
             found.iter().any(|violation| matches!(
