@@ -78,7 +78,9 @@ impl Session {
     /// be asked about by node id. Another mount of the same namespace, or
     /// another namespace grafting the same host directory, has nodes for the
     /// entry that moved, so the nodes of every mount are re-pointed, to a whole
-    /// host path from a graft root.
+    /// host path from a graft root. The mounts of this namespace also move the
+    /// namespace paths of a renamed directory: the paths of another namespace
+    /// are its own.
     ///
     /// One table at a time: the peers are taken as a snapshot and each table is
     /// locked and released in turn, so no session locks two node tables and no
@@ -89,15 +91,21 @@ impl Session {
     /// left naming the old place would drop recorded truth at the next restart.
     pub fn rebind(&self, moves: &[Move]) {
         self.records.relocate(moves);
-        self.nodes().rebind_moved(moves);
+        let rebind_in = |mount: &Self| {
+            let mut nodes = mount.nodes();
+            nodes.rebind_moved(moves);
+            if mount.name == self.name {
+                nodes.place_moved(moves);
+            }
+        };
+        rebind_in(self);
         let Some(peers) = self.peers.upgrade() else {
             return;
         };
         for peer in peers.live() {
-            if std::ptr::eq(peer.as_ref(), self) {
-                continue;
+            if !std::ptr::eq(peer.as_ref(), self) {
+                rebind_in(&peer);
             }
-            peer.nodes().rebind_moved(moves);
         }
     }
 }

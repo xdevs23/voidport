@@ -923,15 +923,113 @@ fn a_mkdir_modes_the_directory_it_created_and_no_other() {
         moved,
         "and on nothing else — least of all a directory the guest never named"
     );
-    // A key whose entry was replaced retires its node and the resolution mints a
-    // fresh one. The old id still fails with `ESTALE`.
+    // A key whose entry was replaced on the host retires its node and the
+    // resolution creates a fresh one. The old id fails with `ESTALE`.
     assert_ne!(created.node_id, sub.node_id);
     assert_eq!(
         client
             .getattr(sub.node_id)
-            .expect_err("the retired node names nothing"),
+            .expect_err("the retired node refers to nothing"),
         status::STALE
     );
+}
+
+/// The old node of a directory replaced on the host still has its descriptor.
+/// Once a lookup has found the replacement, the old id fails with `ESTALE`, so
+/// the guest kernel walks the path again instead of resolving names in the
+/// directory that was moved away.
+#[test]
+fn a_directory_replaced_on_the_host_answers_stale_to_its_resident_old_node() {
+    let fixture = Fixture::start("host-replaced-directory");
+    let mut client = fixture.server.mount("plain", "/tree");
+    let old = client.lookup(ROOT, "sub").expect("resolves");
+    fs::rename(fixture.tree("sub"), fixture.tree("moved")).expect("writable");
+    fs::create_dir(fixture.tree("sub")).expect("writable");
+    fs::write(fixture.tree("sub").join("fresh"), b"x").expect("writable");
+
+    let replacement = client.lookup(ROOT, "sub").expect("resolves");
+    assert_ne!(replacement.node_id, old.node_id);
+    assert_eq!(
+        client
+            .lookup(old.node_id, "fresh")
+            .expect_err("the old id is stale"),
+        status::STALE
+    );
+    assert_eq!(
+        client
+            .getattr(old.node_id)
+            .expect_err("the old id is stale"),
+        status::STALE
+    );
+    assert!(client.lookup(replacement.node_id, "fresh").is_ok());
+}
+
+/// A directory node is keyed by the namespace path it was reached at. A new
+/// entry at the old name of a directory renamed through the mount is another
+/// node, and the moved directory must still work under the id the guest holds
+/// for it, such as through an open directory.
+#[test]
+fn a_new_entry_at_the_old_name_of_a_renamed_directory_leaves_it_working() {
+    let fixture = Fixture::start("rename-reused-name");
+    let mut client = fixture.server.mount("plain", "/tree");
+    let moved = client.mkdir(ROOT, "working", 0o755).expect("creates");
+    client
+        .rename(ROOT, "working", ROOT, "finished")
+        .expect("renames");
+    let reused = client
+        .mkdir(ROOT, "working", 0o755)
+        .expect("the old name is free");
+    assert_ne!(reused.node_id, moved.node_id);
+
+    assert!(
+        client.getattr(moved.node_id).is_ok(),
+        "the renamed directory failed with ESTALE"
+    );
+    let (_, handle) = client
+        .create(moved.node_id, "written", OFlags::RDWR, 0o644)
+        .expect("creates in the renamed directory");
+    client.release(handle).expect("releases");
+    assert!(fixture.tree("finished").join("written").is_file());
+}
+
+/// A rename through the mount moves the namespace paths at which the nodes of
+/// the renamed directory are keyed. A directory reached through the renamed one
+/// and a directory reached through a new entry at the old name are two nodes,
+/// and each keeps its id.
+#[test]
+fn directories_beneath_a_renamed_directory_and_beneath_its_old_name_keep_their_ids() {
+    let fixture = Fixture::start("rename-rekeys");
+    let mut client = fixture.server.mount("plain", "/tree");
+    let finished = client
+        .mkdir(ROOT, "working", 0o755)
+        .expect("creates")
+        .node_id;
+    client
+        .rename(ROOT, "working", ROOT, "finished")
+        .expect("renames");
+    let working = client
+        .mkdir(ROOT, "working", 0o755)
+        .expect("creates")
+        .node_id;
+    let moved_sub = client
+        .mkdir(finished, "sub", 0o755)
+        .expect("creates")
+        .node_id;
+    let new_sub = client
+        .mkdir(working, "sub", 0o755)
+        .expect("creates")
+        .node_id;
+    assert_ne!(moved_sub, new_sub);
+    for _ in 0..2 {
+        assert_eq!(
+            client.lookup(finished, "sub").expect("resolves").node_id,
+            moved_sub
+        );
+        assert_eq!(
+            client.lookup(working, "sub").expect("resolves").node_id,
+            new_sub
+        );
+    }
 }
 
 #[test]

@@ -26,6 +26,7 @@ use rustix::io::Errno;
 use tokio::sync::Notify;
 use voidport_rules::{HostBacking, NamespacePath};
 
+use crate::data::node::Placement;
 use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::host::open::pin_relative;
 use crate::namespace::Namespace;
@@ -36,14 +37,13 @@ use crate::namespace::Namespace;
 #[derive(Debug)]
 pub struct NodePin {
     budget: Arc<DescriptorBudget>,
-    /// The name used by the guest, which is why it is the fallback when the
-    /// recorded recipe fails with `ENOENT`: one recipe cannot represent two live
-    /// names of an inode.
-    path: NamespacePath,
-    /// The backing chosen by the rules when the node was first opened, never
-    /// where the entry is now: the re-target check compares it against where the
-    /// namespace puts the directory now.
-    backing: HostBacking,
+    /// Where the guest sees the node, and the backing the rules gave that
+    /// namespace path, never where the entry is now: the re-target check
+    /// compares the backing against where the namespace puts the directory now.
+    /// The namespace path is the fallback when the recorded recipe fails with
+    /// `ENOENT`, because one recipe cannot represent two live names of an inode.
+    /// A rename through a mount of the namespace moves both.
+    placement: Mutex<Placement>,
     identity: NodeIdentity,
     recipe: Mutex<HostBacking>,
     state: Mutex<Slot>,
@@ -94,9 +94,15 @@ impl NodePin {
         self.state().fd.clone()
     }
 
+    /// A snapshot, as [`Self::recipe`] is.
     #[must_use]
-    pub fn backing(&self) -> &HostBacking {
-        &self.backing
+    pub fn placement(&self) -> Placement {
+        self.placed().clone()
+    }
+
+    /// A rename through a mount of the namespace moved the node.
+    pub fn place(&self, placement: Placement) {
+        *self.placed() = placement;
     }
 
     #[must_use]
@@ -142,7 +148,8 @@ impl NodePin {
         match walk_to(&recipe, namespace) {
             Ok(fd) => self.verified(fd),
             Err(Errno::NOENT) => {
-                let backing = backing_at(namespace, &self.path).ok_or(Errno::STALE)?;
+                let path = self.placement().path;
+                let backing = backing_at(namespace, &path).ok_or(Errno::STALE)?;
                 let fd = walk_to(&backing, namespace).map_err(gone_is_stale)?;
                 let fd = self.verified(fd)?;
                 *self.recorded() = backing;
@@ -165,6 +172,12 @@ impl NodePin {
     /// the ledger closes on its next eviction.
     fn state(&self) -> MutexGuard<'_, Slot> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn placed(&self) -> MutexGuard<'_, Placement> {
+        self.placement
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn recorded(&self) -> MutexGuard<'_, HostBacking> {
@@ -427,8 +440,7 @@ impl DescriptorBudget {
         } = entry;
         let pin = Arc::new(NodePin {
             budget: Arc::clone(self),
-            path,
-            backing,
+            placement: Mutex::new(Placement { path, backing }),
             identity,
             recipe: Mutex::new(recipe),
             state: Mutex::new(Slot {

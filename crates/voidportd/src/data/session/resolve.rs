@@ -7,7 +7,7 @@ use voidport_rules::{DirContext, EffectiveMode, HostBacking, Name, NamespacePath
 use super::{PrivilegedView, Resolved, Session};
 use crate::data::descriptor_budget::{NodePin, Pinned};
 use crate::data::handle::ListingEntry;
-use crate::data::node::{Interned, Node, NodeBacking, NodeKey};
+use crate::data::node::{Found, Interned, Node, NodeBacking, NodeKey, Placement};
 use crate::host::attr::HostAttr;
 use crate::host::open::{pin_child, pin_relative};
 use crate::host::{FileKind, synthesized_attr};
@@ -100,11 +100,16 @@ impl Session {
         // to give the lookup back.
         //
         // The stat taken by the listing shows whether the node under that key is
-        // still this entry: a directory replaced on the host since the session
-        // opened it has the same namespace path as key, and its node is retired.
-        let seen = self
-            .nodes()
-            .revisit(&key, Some(crate::host::NodeIdentity::listed(identity)));
+        // still this entry: a directory replaced since the session opened it has
+        // the same namespace path as key.
+        let listed_at = parent.recipe_of(&entry.name, backing);
+        let seen = self.nodes().revisit(
+            &key,
+            Some(Found {
+                identity: crate::host::NodeIdentity::listed(identity),
+                at: &listed_at,
+            }),
+        );
         if let Some(node) = seen {
             // The stat runs on the cached descriptor of the node, so the reply
             // describes the inode the session listed even if the host has since
@@ -207,15 +212,19 @@ impl Session {
             identity: found,
             recipe: recipe.clone(),
         });
+        let found = Found {
+            identity: found,
+            at: &recipe,
+        };
         let (node, interned) = self.nodes().intern(key, Some(found), |id| Node {
             id,
             ino,
             path,
             backing: NodeBacking::host(id, Arc::clone(&pin), mode, self.recalls(), &self.leases),
         });
-        // An existing node is one the table has just proved names this very
-        // entry: a key whose node named something else was retired, and this
-        // resolution minted a fresh node in its place.
+        // An existing node is one the table has just proved refers to this very
+        // entry: a key whose node referred to something else was freed, and this
+        // resolution created a fresh node in its place.
         let (attr, kind) = match interned {
             Interned::Created => (fresh, kind),
             Interned::Existing => {
@@ -273,8 +282,10 @@ impl Session {
         if !mode.is_writable() {
             return Err(Errno::ROFS);
         }
+        let path = parent.context.path().child(name);
         if let Some((directory, fd)) = parent.child_site(name, &backing, &namespace)? {
             return Ok(Site {
+                path,
                 recipe: child_recipe(&directory, &backing, name),
                 directory: fd,
                 name: name.clone(),
@@ -290,6 +301,7 @@ impl Session {
         };
         let graft = namespace.grafts().graft_of(&backing).ok_or(Errno::NOENT)?;
         Ok(Site {
+            path,
             directory: Arc::new(pin_relative(graft, leading)?),
             recipe: backing.clone(),
             name: last.clone(),
@@ -319,20 +331,33 @@ pub struct Site {
     /// to the description, so a shared descriptor is contained as a duplicate
     /// is, and a `dup` would only add a `dup` and a `close` to every mutation.
     pub directory: Arc<OwnedFd>,
+    /// Where the guest sees the entry.
+    pub path: NamespacePath,
     /// Not necessarily the name the guest used, since a re-targeted rule renames
     /// as it re-points.
     pub name: Name,
     pub backing: HostBacking,
     /// The whole host path of the entry once the operation has run, from which a
-    /// node created here reopens. It differs from `backing` where the parent
-    /// directory has been renamed through the mount since the guest resolved it.
+    /// node created here reopens. It differs from `backing` where a mount of
+    /// another namespace has renamed the parent directory since the guest of
+    /// this mount resolved it.
     pub recipe: HostBacking,
     pub mode: EffectiveMode,
 }
 
+impl Site {
+    #[must_use]
+    pub fn placement(&self) -> Placement {
+        Placement {
+            path: self.path.clone(),
+            backing: self.backing.clone(),
+        }
+    }
+}
+
 /// One component below the recorded path of the directory, because that is where
-/// the host really has it: the namespace still describes a directory the server
-/// renamed under its old name.
+/// the host really has it: the namespace still describes a directory that a
+/// mount of another namespace renamed under its old name.
 ///
 /// Where the two agree, which is almost everywhere, the backing of the
 /// resolution already spells that path and is shared, not rebuilt: rebuilding
@@ -345,6 +370,11 @@ fn child_recipe(directory: &HostBacking, backing: &HostBacking, name: &Name) -> 
 }
 
 type PinnedDir = (HostBacking, Arc<OwnedFd>);
+
+fn opened(pin: &Arc<NodePin>, namespace: &Namespace) -> Result<PinnedDir, Errno> {
+    let fd = pin.descriptor(namespace)?;
+    Ok((pin.recipe(), fd))
+}
 
 /// The context is derived again per operation by [`Self::of`]. The
 /// slot belongs to the node and records the host location it was opened at. A
@@ -380,9 +410,10 @@ impl ParentDir {
 
     /// A child of a host-backed directory is opened from the parent descriptor
     /// and records the recorded path of the parent plus the component. That
-    /// path, not the one in the namespace, is right after a rename through the
-    /// mount: the namespace still describes the entry where the guest first
-    /// found it, and the record of the parent has followed the move.
+    /// path, not the one in the namespace, is right after a rename through a
+    /// mount of another namespace: this namespace still describes the entry
+    /// where its guest first found it, and the record of the parent has followed
+    /// the move.
     ///
     /// A child admitted through a re-targeted literal rule belongs to another
     /// graft, so it is opened, and reopened, from the descriptor of that graft.
@@ -413,14 +444,34 @@ impl ParentDir {
         backing: &HostBacking,
         namespace: &Namespace,
     ) -> Result<Option<PinnedDir>, Errno> {
-        let Some(pin) = &self.pinned else {
-            return Ok(None);
-        };
-        if pin.backing() != backing {
-            return Ok(None);
+        self.slot_at(backing)
+            .map(|pin| opened(pin, namespace))
+            .transpose()
+    }
+
+    fn slot_at(&self, backing: &HostBacking) -> Option<&Arc<NodePin>> {
+        self.pinned
+            .as_ref()
+            .filter(|pin| pin.placement().backing == *backing)
+    }
+
+    /// The slot from which a host child of the directory named by the guest is
+    /// opened, or `None` for an entry another graft has.
+    fn child_slot(&self, name: &Name, backing: &HostBacking) -> Option<&Arc<NodePin>> {
+        let parent_backing = self.context.backing()?;
+        if backing != &parent_backing.child(name) {
+            return None;
         }
-        let fd = pin.descriptor(namespace)?;
-        Ok(Some((pin.recipe(), fd)))
+        self.slot_at(parent_backing)
+    }
+
+    /// The host path at which [`Self::pin_entry`] opens the entry, without
+    /// opening it.
+    pub(super) fn recipe_of(&self, name: &Name, backing: &HostBacking) -> HostBacking {
+        self.child_slot(name, backing).map_or_else(
+            || backing.clone(),
+            |pin| child_recipe(&pin.recipe(), backing, name),
+        )
     }
 
     /// A host child of the directory named by the guest, or an entry put in
@@ -449,12 +500,8 @@ impl ParentDir {
         backing: &HostBacking,
         namespace: &Namespace,
     ) -> Result<Option<PinnedDir>, Errno> {
-        let Some(parent_backing) = self.context.backing() else {
-            return Ok(None);
-        };
-        if backing != &parent_backing.child(name) {
-            return Ok(None);
-        }
-        self.pinned_at(parent_backing, namespace)
+        self.child_slot(name, backing)
+            .map(|pin| opened(pin, namespace))
+            .transpose()
     }
 }

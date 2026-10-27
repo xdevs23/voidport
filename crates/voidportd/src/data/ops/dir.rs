@@ -157,17 +157,25 @@ pub fn rename(context: &Context<'_>, request: Request<'_, RenameRequest>) -> OpR
     // subtrees in turn would carry the first straight back over with the
     // second.
     let renames: Vec<Move> = moved
-        .map(|moved| Move::renamed(moved, source.recipe.clone(), target.recipe.clone()))
+        .map(|moved| renamed(moved, &source, &target))
         .into_iter()
-        .chain(
-            exchanged
-                .map(|moved| Move::renamed(moved, target.recipe.clone(), source.recipe.clone())),
-        )
+        .chain(exchanged.map(|moved| renamed(moved, &target, &source)))
         .collect();
     if !renames.is_empty() {
         session.rebind(&renames);
     }
     context.reply(&RenameResponse {})
+}
+
+/// A renamed directory also moves the namespace paths by which its nodes are
+/// keyed.
+fn renamed(entry: HostIdentity, from: &Site, to: &Site) -> Move {
+    let moved = Move::renamed(entry, from.recipe.clone(), to.recipe.clone());
+    if entry.kind.is_directory() {
+        moved.with_placements(from.placement(), to.placement())
+    } else {
+        moved
+    }
 }
 
 /// `None` where the entry cannot be stat'd: the rename below then fails on the

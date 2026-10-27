@@ -224,6 +224,33 @@ pub enum Interned {
     Existing,
 }
 
+/// Where the guest sees an entry, and the backing the rules give that
+/// namespace path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub path: NamespacePath,
+    pub backing: HostBacking,
+}
+
+impl Placement {
+    /// `None` unless this is `from` or lies beneath it. A backing outside
+    /// `from`, such as the one a re-targeted rule gives, is left as it is.
+    fn moved(&self, from: &Self, to: &Self) -> Option<Self> {
+        let below = self
+            .path
+            .components()
+            .strip_prefix(from.path.components())?;
+        let backing = self
+            .backing
+            .strip_prefix(&from.backing)
+            .map_or_else(|| self.backing.clone(), |under| to.backing.extend(under));
+        Some(Self {
+            path: NamespacePath::from_components(to.path.components().iter().chain(below).cloned()),
+            backing,
+        })
+    }
+}
+
 /// A link gives an inode a second name and moves nothing. A rename also records
 /// the old path, because the recorded paths of the descendants of a directory
 /// run through it.
@@ -235,6 +262,9 @@ pub struct Move {
     /// no subtree: the host refuses to hard-link a directory.
     from: Option<HostBacking>,
     to: HostBacking,
+    /// Where the guest saw a renamed directory and where it sees it now. `None`
+    /// for a link and for a file, whose node is keyed by inode.
+    placements: Option<(Placement, Placement)>,
 }
 
 impl Move {
@@ -244,6 +274,7 @@ impl Move {
             entry,
             from: Some(from),
             to,
+            placements: None,
         }
     }
 
@@ -253,6 +284,17 @@ impl Move {
             entry,
             from: None,
             to,
+            placements: None,
+        }
+    }
+
+    /// For a directory renamed through the mount, whose nodes are keyed by
+    /// namespace path.
+    #[must_use]
+    pub fn with_placements(self, from: Placement, to: Placement) -> Self {
+        Self {
+            placements: Some((from, to)),
+            ..self
         }
     }
 
@@ -291,6 +333,18 @@ impl Move {
         let below = recipe.strip_prefix(self.from.as_ref()?)?;
         Some(self.to.extend(below))
     }
+
+    fn placement_of(&self, held: &Placement) -> Option<Placement> {
+        let (from, to) = self.placements.as_ref()?;
+        held.moved(from, to)
+    }
+}
+
+/// What a resolution found under a key, and the host path it found it at.
+#[derive(Clone, Copy, Debug)]
+pub struct Found<'a> {
+    pub identity: NodeIdentity,
+    pub at: &'a HostBacking,
 }
 
 #[derive(Debug)]
@@ -303,7 +357,8 @@ pub struct NodeTable {
 #[derive(Debug)]
 struct Entry {
     node: Node,
-    key: NodeKey,
+    /// `None` once the node gave its key up to a fresh node.
+    key: Option<NodeKey>,
     lookups: u64,
 }
 
@@ -349,7 +404,7 @@ impl NodeTable {
     pub fn intern(
         &mut self,
         key: NodeKey,
-        found: Option<NodeIdentity>,
+        found: Option<Found<'_>>,
         build: impl FnOnce(u64) -> Node,
     ) -> (Node, Interned) {
         if let Some(node) = self.revisit(&key, found) {
@@ -364,36 +419,39 @@ impl NodeTable {
     /// A caller that can name the key of an entry without opening it needs no
     /// descriptor for an entry the session has seen before.
     ///
-    /// A key is not a file: a directory is keyed by its namespace path, which an
-    /// external replacement leaves pointing at the old directory, and on a
+    /// A key is not a file: a directory is keyed by its namespace path, and on a
     /// filesystem that reuses inode numbers a recreated file gets the key of its
-    /// predecessor. Where `found` shows the entry there is not the one of the
-    /// node, the node is retired: taken out of the table, so its id fails with
-    /// `ESTALE` and its key is free, and the caller mints a fresh node. Otherwise
-    /// the dead node would block the key and the path would never heal. A
-    /// `forget` for a retired id is a no-op, so the accounting is balanced.
-    pub fn revisit(&mut self, key: &NodeKey, found: Option<NodeIdentity>) -> Option<Node> {
+    /// predecessor. Where `found` shows that the entry under the key is not the
+    /// file the node refers to, the caller creates a fresh node, and the old
+    /// node frees the key in one of two ways:
+    /// * Where the node still records `found.at`, the host replaced the entry
+    ///   there without the server. The node is retired: its id fails with
+    ///   `ESTALE`, so the guest kernel walks the path again, and a `forget` for
+    ///   it is a no-op.
+    /// * Otherwise a rename through a mount moved the file away from there. The
+    ///   node gives the key up and remains until its `forget`, so a guest holding
+    ///   it, such as through an open directory, still uses the file where it is
+    ///   now.
+    pub fn revisit(&mut self, key: &NodeKey, found: Option<Found<'_>>) -> Option<Node> {
         let id = *self.index.get(key)?;
         let entry = self.nodes.get_mut(&id).expect("the index names a node");
-        if !still_the_same(entry.node.identity(), found) {
-            self.retire(id);
+        if let Some(found) = found
+            && !still_the_same(entry.node.identity(), found.identity)
+        {
+            if entry
+                .node
+                .pin()
+                .is_some_and(|pin| pin.recipe() == *found.at)
+            {
+                self.remove(id);
+            } else {
+                entry.key = None;
+                let _given_up = self.index.remove(key);
+            }
             return None;
         }
         entry.lookups += 1;
         Some(entry.node.clone())
-    }
-
-    /// The id is not reused, so nothing the client still holds against it can
-    /// name another file.
-    fn retire(&mut self, id: u64) {
-        if let Some(entry) = self.nodes.remove(&id) {
-            let indexed = self.index.remove(&entry.key);
-            if indexed != Some(id) {
-                tracing::error!(id, ?indexed, "the index did not name the node it keys");
-            }
-            reclaim::released(1);
-            self.shrink_if_drained();
-        }
     }
 
     #[must_use]
@@ -407,13 +465,27 @@ impl NodeTable {
         };
         entry.lookups = entry.lookups.saturating_sub(count);
         if entry.lookups == 0 {
-            let entry = self.nodes.remove(&id).expect("just looked it up");
-            let indexed = self.index.remove(&entry.key);
-            if indexed != Some(id) {
-                tracing::error!(id, ?indexed, "the index did not name the node it keys");
-            }
+            self.remove(id);
+        }
+    }
+
+    /// The id is not reused, so nothing the client still holds against it can
+    /// refer to another file.
+    fn remove(&mut self, id: u64) {
+        if let Some(entry) = self.nodes.remove(&id) {
+            self.unindex(id, entry.key.as_ref());
             reclaim::released(1);
             self.shrink_if_drained();
+        }
+    }
+
+    fn unindex(&mut self, id: u64, key: Option<&NodeKey>) {
+        let Some(key) = key else {
+            return;
+        };
+        let indexed = self.index.remove(key);
+        if indexed != Some(id) {
+            tracing::error!(id, ?indexed, "the index did not name the node it keys");
         }
     }
 
@@ -528,6 +600,57 @@ impl NodeTable {
         }
     }
 
+    /// A directory renamed through a mount of this namespace is where the guest
+    /// sees it from now on, so the nodes at and beneath it are keyed, resolved
+    /// and reopened at the new namespace path. Otherwise a directory reached
+    /// through the renamed one and a directory reached through a new entry at
+    /// the old name would share a key.
+    ///
+    /// All moves go in one pass and at most one applies per node, as in
+    /// [`Self::rebind_moved`]. A node keyed at a new path, a directory the
+    /// rename replaced, gives the key up.
+    pub fn place_moved(&mut self, moves: &[Move]) {
+        if moves.iter().all(|moved| moved.placements.is_none()) {
+            return;
+        }
+        let placed: Vec<(u64, Placement)> = self
+            .nodes
+            .iter()
+            .filter_map(|(id, entry)| {
+                let held = entry.node.pin()?.placement();
+                let placement = moves.iter().find_map(|moved| moved.placement_of(&held))?;
+                Some((*id, placement))
+            })
+            .collect();
+        let mut rekeyed = Vec::new();
+        for (id, placement) in placed {
+            let entry = self.nodes.get_mut(&id).expect("listed above");
+            if let Some(pin) = entry.node.pin() {
+                pin.place(placement.clone());
+            }
+            if matches!(entry.key, Some(NodeKey::Directory(_))) {
+                let old = entry
+                    .key
+                    .replace(NodeKey::Directory(placement.path.clone()));
+                rekeyed.push((id, old));
+            }
+            entry.node.path = placement.path;
+        }
+        // Every old key goes before any new one is taken: an exchange swaps two
+        // paths.
+        for (id, old) in &rekeyed {
+            self.unindex(*id, old.as_ref());
+        }
+        for (id, _) in rekeyed {
+            let key = self.nodes[&id].key.clone().expect("rekeyed above");
+            if let Some(replaced) = self.index.insert(key, id)
+                && let Some(entry) = self.nodes.get_mut(&replaced)
+            {
+                entry.key = None;
+            }
+        }
+    }
+
     fn insert(&mut self, id: u64, key: NodeKey, node: Node) {
         if let (Slot::Vacant(index), Slot::Vacant(nodes)) =
             (self.index.entry(key.clone()), self.nodes.entry(id))
@@ -535,7 +658,7 @@ impl NodeTable {
             let _indexed = index.insert(id);
             let _inserted = nodes.insert(Entry {
                 node,
-                key,
+                key: Some(key),
                 lookups: 1,
             });
             reclaim::admitted(1);
@@ -551,13 +674,9 @@ impl Drop for NodeTable {
     }
 }
 
-/// Only two recorded identities can disagree: a synthesized directory has no
-/// host entry, and silence is never evidence of a replacement.
-fn still_the_same(held: Option<NodeIdentity>, found: Option<NodeIdentity>) -> bool {
-    match (held, found) {
-        (Some(held), Some(found)) => held.matches(&found),
-        _ => true,
-    }
+/// A synthesized directory has no host entry to disagree with.
+fn still_the_same(held: Option<NodeIdentity>, found: NodeIdentity) -> bool {
+    held.is_none_or(|held| held.matches(&found))
 }
 
 #[cfg(test)]
@@ -748,37 +867,145 @@ mod tests {
         assert!(fresh.id > node.id, "ids are not reused");
     }
 
+    fn found<'a>(entry: &std::path::Path, at: &'a HostBacking) -> Found<'a> {
+        Found {
+            identity: identity_of(entry).expect("host-backed"),
+            at,
+        }
+    }
+
     #[test]
-    fn a_replaced_entry_retires_the_node_holding_its_key() {
+    fn a_replaced_entry_retires_the_node_that_records_its_path() {
         let scratch = voidport_test_host::TempDir::new("node-retire");
         let first = scratch.write("first", b"1");
         let second = scratch.write("second", b"2");
         let mut table = table();
         let key = NodeKey::Directory(path("/entry"));
+        let at = backing("entry");
 
-        let (old, interned) = table.intern(key.clone(), identity_of(&first), |id| {
+        let (old, interned) = table.intern(key.clone(), Some(found(&first, &at)), |id| {
             node_of(id, &first, EffectiveMode::Rw)
         });
         assert_eq!(interned, Interned::Created);
 
-        let (again, interned) = table.intern(key.clone(), identity_of(&first), |_| {
+        let (again, interned) = table.intern(key.clone(), Some(found(&first, &at)), |_| {
             unreachable!("the node already exists")
         });
         assert_eq!((again.id, interned), (old.id, Interned::Existing));
         assert_eq!(table.nodes[&old.id].lookups, 2);
 
-        let (fresh, interned) = table.intern(key, identity_of(&second), |id| {
+        let (fresh, interned) = table.intern(key, Some(found(&second, &at)), |id| {
             node_of(id, &second, EffectiveMode::Rw)
         });
         assert_eq!(interned, Interned::Created);
         assert_ne!(fresh.id, old.id, "ids are never reused");
         assert!(
             table.get(old.id).is_none(),
-            "a retired id names nothing, which is what `ESTALE` means"
+            "a retired id refers to nothing, which is what `ESTALE` means"
         );
 
         table.forget(old.id, 2);
         assert!(table.get(fresh.id).is_some(), "the fresh node is untouched");
+    }
+
+    #[test]
+    fn a_node_moved_away_from_its_key_gives_it_up_and_remains() {
+        let scratch = voidport_test_host::TempDir::new("node-moved-away");
+        let first = scratch.write("first", b"1");
+        let second = scratch.write("second", b"2");
+        let mut table = table();
+        let key = NodeKey::Directory(path("/entry"));
+        let (recorded, moved_in) = (backing("entry"), backing("new"));
+
+        let (old, _) = table.intern(key.clone(), Some(found(&first, &recorded)), |id| {
+            node_of(id, &first, EffectiveMode::Rw)
+        });
+        // The node records another host path than the one the entry was found at.
+        let (fresh, interned) = table.intern(key.clone(), Some(found(&second, &moved_in)), |id| {
+            node_of(id, &second, EffectiveMode::Rw)
+        });
+        assert_eq!(interned, Interned::Created);
+        assert!(table.get(old.id).is_some());
+
+        table.forget(old.id, 1);
+        assert!(table.get(old.id).is_none());
+        let (again, interned) = table.intern(key, Some(found(&second, &moved_in)), |_| {
+            unreachable!("the key still belongs to the fresh node")
+        });
+        assert_eq!((again.id, interned), (fresh.id, Interned::Existing));
+    }
+
+    fn placement(at: &str) -> Placement {
+        let path = path(at);
+        Placement {
+            backing: HostBacking::graft_root(HostTarget::new("/srv")).extend(path.components()),
+            path,
+        }
+    }
+
+    /// A directory node at `at`, keyed by that namespace path.
+    fn directory_at(table: &mut NodeTable, scratch: &voidport_test_host::TempDir, at: &str) -> u64 {
+        let entry = scratch.directory(&at.replace('/', "-"));
+        let (node, _) = table.intern(NodeKey::Directory(path(at)), None, |id| {
+            let mut node = node_of(id, &entry, EffectiveMode::Rw);
+            node.path = path(at);
+            node.pin().expect("host-backed").place(placement(at));
+            node
+        });
+        node.id
+    }
+
+    fn renamed(from: &str, to: &str) -> Move {
+        let directory = HostIdentity {
+            device: 0,
+            inode: 0,
+            kind: FileKind::Directory,
+        };
+        Move::renamed(directory, placement(from).backing, placement(to).backing)
+            .with_placements(placement(from), placement(to))
+    }
+
+    fn keyed(table: &NodeTable, at: &str) -> Option<u64> {
+        table.index.get(&NodeKey::Directory(path(at))).copied()
+    }
+
+    #[test]
+    fn a_renamed_directory_moves_the_keys_beneath_it_and_an_exchange_swaps_them() {
+        let scratch = voidport_test_host::TempDir::new("node-placed");
+        let mut table = table();
+        let working = directory_at(&mut table, &scratch, "/working");
+        let sub = directory_at(&mut table, &scratch, "/working/sub");
+        let other = directory_at(&mut table, &scratch, "/other");
+
+        table.place_moved(&[renamed("/working", "/finished")]);
+        assert_eq!(keyed(&table, "/finished"), Some(working));
+        assert_eq!(keyed(&table, "/finished/sub"), Some(sub));
+        assert_eq!(keyed(&table, "/working"), None);
+        assert_eq!(table.nodes[&sub].node.path, path("/finished/sub"));
+        let pin = table.nodes[&sub].node.pin().expect("host-backed").clone();
+        assert_eq!(pin.placement(), placement("/finished/sub"));
+
+        table.place_moved(&[
+            renamed("/finished", "/other"),
+            renamed("/other", "/finished"),
+        ]);
+        assert_eq!(keyed(&table, "/other"), Some(working));
+        assert_eq!(keyed(&table, "/other/sub"), Some(sub));
+        assert_eq!(keyed(&table, "/finished"), Some(other));
+    }
+
+    #[test]
+    fn a_directory_renamed_over_another_takes_its_key() {
+        let scratch = voidport_test_host::TempDir::new("node-placed-over");
+        let mut table = table();
+        let moved = directory_at(&mut table, &scratch, "/moved");
+        let replaced = directory_at(&mut table, &scratch, "/replaced");
+
+        table.place_moved(&[renamed("/moved", "/replaced")]);
+        assert_eq!(keyed(&table, "/replaced"), Some(moved));
+        assert_eq!(table.nodes[&replaced].key, None);
+        table.forget(replaced, 1);
+        assert_eq!(keyed(&table, "/replaced"), Some(moved), "the key stays");
     }
 
     #[test]
