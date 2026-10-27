@@ -1,6 +1,7 @@
 use std::io;
 use std::sync::{Arc, Weak};
 
+use tokio::sync::watch;
 use voidport_control::NamespaceName;
 use voidport_memory::Memory;
 
@@ -57,6 +58,7 @@ pub struct DataPlane {
     signer: Signer,
     leases: LeaseThread,
     _telling: LeaseTask,
+    draining: watch::Sender<bool>,
 }
 
 impl DataPlane {
@@ -88,6 +90,7 @@ impl DataPlane {
             pool: Pool::new().map_err(PlaneError::Pool)?,
             memory: Memory::host(),
             signer,
+            draining: watch::channel(false).0,
         }))
     }
 
@@ -153,5 +156,21 @@ impl DataPlane {
     #[must_use]
     pub fn identity(&self) -> Identity {
         self.identity.clone()
+    }
+
+    /// A graceful stop: every stream connection stops receiving, and ends once
+    /// it has answered what it received.
+    pub fn drain(&self) {
+        self.draining.send_modify(|draining| *draining = true);
+    }
+
+    #[must_use]
+    pub fn draining(&self) -> watch::Receiver<bool> {
+        self.draining.subscribe()
+    }
+
+    #[must_use]
+    pub fn drains(&self) -> bool {
+        *self.draining.borrow()
     }
 }

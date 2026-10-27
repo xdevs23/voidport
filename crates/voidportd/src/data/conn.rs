@@ -132,7 +132,14 @@ pub fn serve<S: DataStream>(
 
 async fn converse<S: DataStream>(stream: S, plane: Arc<DataPlane>, peer: Peer) -> io::Result<()> {
     let (mut reader, mut writer) = stream.split();
-    let (request_id, session, link) = match handshake(&mut reader, &plane, &peer).await? {
+    let mut draining = plane.draining();
+    let hello = tokio::select! {
+        biased;
+        // Without a session the connection has no request to answer.
+        _ = draining.wait_for(|draining| *draining) => return Ok(()),
+        hello = handshake(&mut reader, &plane, &peer) => hello?,
+    };
+    let (request_id, session, link) = match hello {
         Hello::Accepted {
             request_id,
             session,
@@ -197,6 +204,7 @@ where
     );
     let _aborted_with_the_serving = connection.tasks.aborted_on_drop();
     connection.spawn(notify(Arc::clone(&connection)));
+    connection.spawn(stop_receiving_at_drain(Arc::clone(&connection)));
     let result = read_requests(&connection, reader).await;
 
     connection.close().await;
@@ -539,8 +547,11 @@ impl<P: Replies> Connection<P> {
 
     /// Stopping first makes the close prompt: a reply in flight abandons its
     /// write, and every task waiting for a thread or for the place of its reply
-    /// stops waiting.
+    /// stops waiting. While the plane drains, the requests are answered first.
     async fn close(&self) {
+        if self.plane.drains() {
+            self.tasks.join().await;
+        }
         self.stop();
         self.tasks.join().await;
     }
@@ -659,10 +670,11 @@ impl<P: Replies> Connection<P> {
     }
 
     /// A read goes on past its size while the client has not cancelled it,
-    /// the lease of the session on the file is held, and the allocations of
-    /// the process do not wait for memory.
+    /// the plane does not drain, the lease of the session on the file is held,
+    /// and the allocations of the process do not wait for memory.
     fn reads_ahead(&self, request_id: u64, file: &FileHandle) -> bool {
         self.outstanding().get(&request_id) == Some(&false)
+            && !self.plane.drains()
             && file.reads_ahead()
             && self.plane.memory().parked() == 0
     }
@@ -676,13 +688,19 @@ impl<P: Replies> Connection<P> {
         }
     }
 
+    /// A drain of the plane cancels every request: a stop must not wait for
+    /// a lock holder, a recall or a reader that may never come.
     async fn cancelled(&self, request_id: u64) {
+        let mut draining = self.plane.draining();
         loop {
             let named = self.cancels.notified();
             if self.outstanding().get(&request_id) == Some(&true) {
                 return;
             }
-            named.await;
+            tokio::select! {
+                _ = draining.wait_for(|draining| *draining) => return,
+                () = named => {}
+            }
         }
     }
 
@@ -1775,10 +1793,12 @@ impl<W: Socket> Connection<Stream<W>> {
 async fn notify<W: Socket>(connection: Arc<Connection<Stream<W>>>) {
     let queue = Arc::clone(connection.link.queue());
     let mut stopped = connection.stopped();
+    let mut draining = connection.plane.draining();
     loop {
         let wake = tokio::select! {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => return,
+            _ = draining.wait_for(|draining| *draining) => return,
             wake = queue.next() => wake,
         };
         let written = match wake {
@@ -1825,6 +1845,23 @@ async fn notify<W: Socket>(connection: Arc<Connection<Stream<W>>>) {
             return connection.stop();
         }
     }
+}
+
+/// A client of a unix or vsock socket then fails to send its next request and
+/// sends it again after the restart, while the reader reads every request sent
+/// before and then the end of the stream. A tcp peer is not told, so a request
+/// it sends after this is never read.
+async fn stop_receiving_at_drain<W: Socket>(connection: Arc<Connection<Stream<W>>>) {
+    let mut stopped = connection.stopped();
+    let mut draining = connection.plane.draining();
+    tokio::select! {
+        biased;
+        _ = stopped.wait_for(|stopped| *stopped) => return,
+        _ = draining.wait_for(|draining| *draining) => {}
+    }
+    let writer = connection.replies.lock().await;
+    // ENOTCONN is the answer for a peer that has already gone.
+    let _peer_already_gone = rustix::net::shutdown(writer.0.socket(), rustix::net::Shutdown::Read);
 }
 
 async fn stream_part<O: Out>(

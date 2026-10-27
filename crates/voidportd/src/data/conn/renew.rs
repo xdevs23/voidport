@@ -41,6 +41,9 @@ pub(super) async fn renew<P: Replies>(connection: Arc<Connection<P>>, bytes: Vec
         tokio::select! {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => return,
+            // A drain leaves it unanswered, and the client sends it again after the
+            // restart.
+            () = connection.cancelled(request_id) => return,
             granted = connection.session.recalls().renew(window) => granted,
         }
     } else {

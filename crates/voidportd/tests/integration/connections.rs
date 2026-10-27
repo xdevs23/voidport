@@ -10,9 +10,9 @@ use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey as _;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use rustix::fs::OFlags;
+use rustix::fs::{Mode, OFlags};
 use support::fixture::Fixture;
-use support::wire::{DirEntry, ROOT, Settled, WireClient, status};
+use support::wire::{DirEntry, ROOT, Settled, WireClient, open_request, status};
 use support::{Dial as _, TempDir};
 use voidport_control::{
     NamespaceName, OwnershipSpec, Request, Rule, SessionSummary, ShareMode, UnmappedPolicy,
@@ -24,11 +24,12 @@ use voidport_proto::message::{REQUEST_HEAD_LEN, ResponseOutcome};
 use voidport_proto::ops::connection::{OutcomeRequest, RetireRequest};
 use voidport_proto::ops::dir::{DirEntryHeader, ReaddirplusRequest, ReaddirplusResponse};
 use voidport_proto::ops::file::{
-    FileLock, SetlkRequest, SetlkResponse, WriteResponse, lock_type, setlk_flags,
+    FileLock, OpenResponse, SetlkRequest, SetlkResponse, WriteResponse, lock_type, setlk_flags,
 };
 use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
 use voidport_proto::ops::node::{ForgetRequest, LookupResponse};
 use voidport_proto::piece::PIECE_LEN_LEN;
+use voidport_test_support::until;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 fn sessions(fixture: &Fixture) -> Vec<SessionSummary> {
@@ -788,6 +789,65 @@ fn a_cancelled_lock_wait_ends_with_eintr_and_takes_nothing() {
             .get(),
         lock_type::UNLOCK,
         "the cancelled request placed no lock"
+    );
+}
+
+/// The host opens a FIFO for reading only once a writer opens it, and the
+/// test opens one only after the stop has begun.
+#[test]
+fn a_request_received_before_a_graceful_stop_is_answered() {
+    let mut fixture = Fixture::start("graceful-stop");
+    let mut client = fixture.server.mount("plain", "/tree");
+    let node = client
+        .mknod(ROOT, "pipe", 0o010_644)
+        .expect("creatable")
+        .node_id;
+    let opening = client.send(node, &open_request(OFlags::RDONLY), &[]);
+    let socket = fixture.server.data_unix().to_path_buf();
+    let pipe = fixture.tree("pipe");
+
+    std::thread::scope(|scope| {
+        let stopping = scope.spawn(|| fixture.server.stop());
+        until(|| stopping.is_finished(), || !socket.exists());
+        let mut writer = None;
+        // A writer that does not wait opens only while a reader waits.
+        until(
+            || stopping.is_finished(),
+            || {
+                writer =
+                    rustix::fs::open(&pipe, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()).ok();
+                writer.is_some()
+            },
+        );
+        stopping.join().expect("the server stops");
+    });
+    assert_eq!(client.receive_status::<OpenResponse>(), (opening, 0));
+}
+
+#[test]
+fn a_lock_wait_at_a_graceful_stop_ends_with_eintr() {
+    let mut fixture = Fixture::start("graceful-stop-lock");
+    let mut first = fixture.server.mount("plain", "/tree");
+    let node = first.lookup(ROOT, "data.bin").expect("a file").node_id;
+    let handle = first.open(node, OFlags::RDWR).expect("opens");
+    let _holder = lock_holder(&fixture);
+    let waiting = first.send(
+        0,
+        &SetlkRequest {
+            handle: U64::new(handle),
+            lock: whole(2, lock_type::WRITE),
+            flags: U32::new(setlk_flags::WAIT),
+            reserved: U32::ZERO,
+        },
+        &[],
+    );
+    // A reply to a later request shows the server has read the lock request.
+    first.fence();
+
+    fixture.server.stop();
+    assert_eq!(
+        first.receive_status::<SetlkResponse>(),
+        (waiting, status::INTR)
     );
 }
 

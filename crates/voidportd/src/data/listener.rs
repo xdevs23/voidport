@@ -341,6 +341,8 @@ impl Connections {
         conversations.push(conversation);
     }
 
+    /// A stream connection is waited for, not aborted: once the plane drains it
+    /// ends by itself, after the replies to every request it received.
     async fn end(&self) {
         let conversations = std::mem::take(&mut *self.conversations());
         let ending = tokio::task::spawn_blocking(move || {
@@ -351,7 +353,7 @@ impl Connections {
         if let Err(error) = ending.await {
             tracing::error!(%error, "the vhost-user connections did not end");
         }
-        self.tasks.abort_and_join().await;
+        self.tasks.join().await;
     }
 
     /// Ignores poisoning: a panicking holder leaves the list well-formed.
@@ -612,6 +614,7 @@ impl DataListeners {
                 tracing::error!(%error, "the accept loop of a data listener failed");
             }
         }
+        self.plane.drain();
         self.connections.end().await;
         self.plane.pool().close().await;
     }
