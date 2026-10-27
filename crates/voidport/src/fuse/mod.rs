@@ -280,8 +280,9 @@ impl voidport_fuse::Filesystem for VoidportFs {
             Operation::Write(write, reply) => self.write(request, write, reply),
             Operation::Flush(flush, reply) => self.flush(request, flush, reply),
             Operation::Release(release, reply) => self.release(request, release, reply),
-            Operation::Fsync(fsync, reply) => self.fsync(request, fsync, reply),
-            Operation::Fsyncdir(fsync, reply) => self.fsyncdir(request, fsync, reply),
+            Operation::Fsync(fsync, reply) | Operation::Fsyncdir(fsync, reply) => {
+                self.fsync(request, fsync, reply);
+            }
             Operation::Opendir(open, reply) => self.opendir(request, open, reply),
             Operation::Readdir(read, reply) => self.readdir(request, read, reply),
             Operation::Readdirplus(read, reply) => self.readdirplus(request, read, reply),
@@ -672,37 +673,13 @@ impl VoidportFs {
             if let Err(error) = pages.released(release.node).await {
                 tracing::warn!(node_id = release.node, %error, "the kernel did not drop the pages of a file whose last handle was released");
             }
-            answer(
-                reply,
-                client
-                    .release(
-                        caller,
-                        release.node,
-                        release.handle,
-                        release.flags,
-                        release.lock_owner,
-                        release.flush,
-                    )
-                    .await,
-            );
+            answer(reply, release_handle(&client, caller, release).await);
         });
     }
 
+    /// Also called for fsyncdir. The wire has one sync request, and the server
+    /// syncs a file or a directory by the kind of the handle.
     fn fsync(&self, request: Request, fsync: Fsync, reply: ReplyEmpty) {
-        let (client, caller) = (self.client(), caller_of(request));
-        self.spawn(request, |interrupt| async move {
-            let origin = Origin {
-                caller,
-                interrupt: &interrupt,
-            };
-            let synced = client
-                .fsync(origin, fsync.node, fsync.handle, fsync.datasync)
-                .await;
-            answer(reply, synced);
-        });
-    }
-
-    fn fsyncdir(&self, request: Request, fsync: Fsync, reply: ReplyEmpty) {
         let (client, caller) = (self.client(), caller_of(request));
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
@@ -794,23 +771,12 @@ impl VoidportFs {
         });
     }
 
-    /// No interrupt ends it, as no interrupt ends a release.
+    /// No interrupt ends it, as no interrupt ends a release. A directory does
+    /// not have pages to drop.
     fn releasedir(&self, request: Request, release: Release, reply: ReplyEmpty) {
         let (client, caller) = (self.client(), caller_of(request));
         self.spawn(request, |_| async move {
-            answer(
-                reply,
-                client
-                    .release(
-                        caller,
-                        release.node,
-                        release.handle,
-                        release.flags,
-                        None,
-                        false,
-                    )
-                    .await,
-            );
+            answer(reply, release_handle(&client, caller, release).await);
         });
     }
 
@@ -1053,6 +1019,22 @@ const TERMINAL_IOCTL: u32 = b'T' as u32;
 /// size, type, number.
 const fn ioctl_type(cmd: u32) -> u32 {
     (cmd >> 8) & 0xff
+}
+
+/// Sends the release with the fields set by the kernel. A directory release
+/// never has a lock holder, since FUSE passes `flock(2)` locks to the server
+/// only for files.
+async fn release_handle(client: &Client, caller: Caller, release: Release) -> Result<(), Errno> {
+    client
+        .release(
+            caller,
+            release.node,
+            release.handle,
+            release.flags,
+            release.lock_owner,
+            release.flush,
+        )
+        .await
 }
 
 /// A read that received bytes before an errno or an interrupt answers with

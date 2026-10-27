@@ -13,11 +13,13 @@ use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::fs::{FlockOperation, XattrFlags};
 use rustix::process::Pid;
 use support::mapping::SharedMapping;
+use support::relay::{Cut, Latch, Relay};
 use support::{
     Fixture, KilledOnDrop, MAPPED_GUEST_ID, MAPPED_HOST_ID, NOBODY_ID, allow_other_options,
     as_unprivileged, errno, eventually, presented_mode, refuses_writes,
 };
 use voidport::mount::{Access, FileIo, MountOptions, TeardownError};
+use voidport_proto::opcode::Opcode;
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::test_name;
 
@@ -125,6 +127,49 @@ fn file_io_round_trips_through_the_mount() {
     let big_path = guest.path("big.bin");
     fs::write(&big_path, &big).expect("writable");
     assert_eq!(fs::read(&big_path).expect("readable"), big);
+}
+
+#[test]
+fn the_syncs_and_releases_of_a_file_and_a_directory_reach_the_server() {
+    support::preflight();
+    let fixture = Fixture::start("handle-requests");
+    let relay = Relay::start(fixture.server.data_unix());
+    let guest = fixture.mount_url("handles", &relay.url("plain", "/tree"));
+
+    let file = fs::File::create(guest.path("synced")).expect("creatable");
+    let syncs = relay.carried(Opcode::Fsync);
+    file.sync_all().expect("the file syncs");
+    file.sync_data().expect("the data of the file syncs");
+    assert_eq!(
+        relay.carried(Opcode::Fsync),
+        syncs + 2,
+        "both syncs of the file reach the server"
+    );
+    // The kernel sends a release after the close returns, so each release is
+    // awaited before the next handle closes.
+    let released = relay.arm(Opcode::Release, Cut::HoldReply(Latch::released()));
+    drop(file);
+    released
+        .recv()
+        .map(drop)
+        .expect("the release of the file reaches the server");
+
+    let directory = fs::File::open(guest.root()).expect("the directory opens");
+    directory.sync_all().expect("the directory syncs");
+    directory
+        .sync_data()
+        .expect("the entries of the directory sync");
+    assert_eq!(
+        relay.carried(Opcode::Fsync),
+        syncs + 4,
+        "both syncs of the directory reach the server"
+    );
+    let released = relay.arm(Opcode::Release, Cut::HoldReply(Latch::released()));
+    drop(directory);
+    released
+        .recv()
+        .map(drop)
+        .expect("the release of the directory reaches the server");
 }
 
 #[test]
