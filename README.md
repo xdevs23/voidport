@@ -61,8 +61,9 @@ free port at every start.
 
 ## Configure
 
-The state file contains the whole configuration. `examples/state.toml` shows
-every key with a comment. Start the server on a state file:
+The state file contains the whole configuration. The example state file
+installed with the programs, `share/doc/voidport/state.toml` in the output of
+`nix build`, shows every key with a comment. Start the server on a state file:
 
 ```console
 $ voidportd --state state.toml

@@ -96,6 +96,7 @@
             install -Dm755 examples/voidport-mount-manager "$out/bin/voidport-mount-manager"
             wrapProgram "$out/bin/voidport-mount-manager" \
               --prefix PATH : "$out/bin:${pkgs.lib.makeBinPath [ pkgs.jq ]}"
+            install -Dm644 examples/state.toml "$out/share/doc/voidport/state.toml"
             wrapProgram "$out/bin/voidport-lkml" \
               --set VOIDPORT_LKML_LEI "${pkgs.public-inbox}/bin/lei" \
               --set VOIDPORT_LKML_LEI_VERSION "${pkgs.public-inbox.version}"
