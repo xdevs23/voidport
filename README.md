@@ -131,11 +131,12 @@ mount is up.
 ### Kernel module
 
 `nix build .#kernel-module` builds `voidport.ko` for the kernel of
-`linuxPackages_latest` in the nixpkgs revision locked by the flake. Load it
-only on that kernel:
+`linuxPackages_latest` in the nixpkgs revision locked by the flake. Its output
+contains the module as `voidport/voidport.ko`. Copy that file into any
+directory of the guest and load it from there, only on that kernel:
 
 ```console
-# insmod result/voidport/voidport.ko
+# insmod voidport.ko
 ```
 
 With the module loaded, `voidport mount` of a tcp or unix URL mounts through
@@ -166,9 +167,10 @@ $ qemu-system-x86_64 ... -m 4G \
     -device vhost-user-fs-pci,chardev=voidport,tag=voidport-0
 ```
 
-Install `result/lib/udev/rules.d/60-voidport.rules` from the module build in
-the guest. The rule hands the device to the module. Then mount the namespace
-by the tag, without the helper:
+The output of `nix build .#kernel-module` also contains the udev rule as
+`lib/udev/rules.d/60-voidport.rules`. Copy it into the udev rules directory of
+the guest, such as `/etc/udev/rules.d`. The rule binds the device to the
+module. Then mount the namespace by the tag, without the helper:
 
 ```console
 # mount -i -t voidport project /mnt/project -o tag=voidport-0
