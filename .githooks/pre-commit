@@ -33,5 +33,6 @@ if [ "$bad" -ne 0 ]; then
 fi
 
 "$(dirname "$0")/check-test-targets"
+"$(dirname "$0")/check-markdown-paths"
 
 exec "$(dirname "$0")/check-vocab" "$@"

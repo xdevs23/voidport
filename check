@@ -7,6 +7,7 @@ if [ "$#" -eq 1 ] && [ "$1" = --hygiene ]; then
   exit 0
 fi
 python3 slots/test_slots.py
+python3 .githooks/test_check_markdown_paths.py
 exec slots/slots.py nix develop path:. -c bash -c '
   set -euo pipefail
   cargo fmt --all --check

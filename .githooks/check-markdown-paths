@@ -1,0 +1,66 @@
+#!/usr/bin/env -S python3 -I
+"""Fails on a Markdown file that names a path of the repository.
+
+Markdown names components, such as a program, a package or a command, and
+never a file or a folder of the repository, also not in a command the reader
+types. A word with a slash counts when it is a tracked file or a folder of
+one, and a word that starts with `./` or `../` always counts. The files come
+from the index, so the check covers the commit as staged.
+"""
+import re
+import subprocess
+import sys
+from pathlib import PurePosixPath
+
+WORD_WITH_SLASH = re.compile(r"[\w.@+-]*/[\w./@+-]*")
+
+
+def tracked_paths(files):
+    paths = set()
+    for file in files:
+        path = PurePosixPath(file)
+        paths.add(str(path))
+        paths.update(
+            str(folder) for folder in path.parents if folder != PurePosixPath(".")
+        )
+    return paths
+
+
+def repository_paths_in(text, tracked):
+    return [
+        word
+        for word in WORD_WITH_SLASH.findall(text)
+        if word.startswith(("./", "../")) or word.rstrip("/.") in tracked
+    ]
+
+
+def git(*arguments):
+    return subprocess.run(
+        ["git", *arguments], check=True, capture_output=True, text=True
+    ).stdout
+
+
+def main():
+    files = [file for file in git("ls-files", "-z").split("\0") if file]
+    tracked = tracked_paths(files)
+    named = False
+    for document in (file for file in files if file.endswith(".md")):
+        lines = git("show", f":{document}").splitlines()
+        for number, line in enumerate(lines, start=1):
+            for word in repository_paths_in(line, tracked):
+                print(
+                    f"markdown: {document}:{number}: '{word}' is a path of the repository",
+                    file=sys.stderr,
+                )
+                named = True
+    if named:
+        print(
+            "markdown: the commit stops here. Name the component, such as the"
+            " program, the package output or the command, in place of its path.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
