@@ -2972,6 +2972,7 @@ version = "2.0.0"
 dependencies = [
  "rustix",
  "voidport-spawn",
+ "voidport-test-host",
  "vt100",
 ]
 

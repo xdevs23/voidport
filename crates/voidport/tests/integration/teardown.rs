@@ -572,7 +572,7 @@ fn a_killed_client_leaves_no_page_of_a_leased_file_behind() {
         .expect("the host file reads");
     assert_eq!(read, written);
     let _mapping = SharedMapping::open_read_only(&path, page.len()).expect("a leased file maps");
-    let mut running = KilledOnDrop(
+    let mut running = KilledOnDrop::new(
         Program::new(&path)
             .stdin(Stream::Piped)
             .stdout(Stream::Piped)
@@ -580,8 +580,8 @@ fn a_killed_client_leaves_no_page_of_a_leased_file_behind() {
             .spawn()
             .expect("the program runs from the mount"),
     );
-    let mut input = running.0.stdin.take().expect("a piped stdin");
-    let mut output = BufReader::new(running.0.stdout.take().expect("a piped stdout"));
+    let mut input = running.child.stdin.take().expect("a piped stdin");
+    let mut output = BufReader::new(running.child.stdout.take().expect("a piped stdout"));
     let mut echoed = String::new();
     writeln!(input, "mapped").expect("the program reads");
     output
@@ -589,7 +589,7 @@ fn a_killed_client_leaves_no_page_of_a_leased_file_behind() {
         .map(drop)
         .expect("the program writes");
     assert_eq!(echoed, "mapped\n", "the program runs, its pages mapped");
-    wait_for_input(&running.0);
+    wait_for_input(&running.child);
 
     let guardian = guest.guardian();
     guest.kill();
@@ -604,7 +604,7 @@ fn a_killed_client_leaves_no_page_of_a_leased_file_behind() {
     );
     writeln!(input, "faulted").expect("the program reads");
     drop(input);
-    let status = running.0.wait().expect("the program exits");
+    let status = running.child.wait().expect("the program exits");
     assert_eq!(
         status.signal(),
         Some(Signal::BUS.as_raw()),
@@ -639,7 +639,7 @@ fn wait_for_input(program: &Child) {
 
 #[test]
 fn the_wait_for_input_ends_once_a_program_waits_for_its_input() {
-    let mut cat = KilledOnDrop(
+    let mut cat = KilledOnDrop::new(
         Program::new(program("cat"))
             .stdin(Stream::Piped)
             .stdout(Stream::Piped)
@@ -647,19 +647,19 @@ fn the_wait_for_input_ends_once_a_program_waits_for_its_input() {
             .spawn()
             .expect("cat runs"),
     );
-    let mut input = cat.0.stdin.take().expect("a piped stdin");
-    let mut output = BufReader::new(cat.0.stdout.take().expect("a piped stdout"));
+    let mut input = cat.child.stdin.take().expect("a piped stdin");
+    let mut output = BufReader::new(cat.child.stdout.take().expect("a piped stdout"));
     let mut echoed = String::new();
     writeln!(input, "line").expect("cat reads");
     output.read_line(&mut echoed).map(drop).expect("cat writes");
     assert_eq!(echoed, "line\n", "cat writes the line back");
-    wait_for_input(&cat.0);
+    wait_for_input(&cat.child);
 }
 
 #[test]
 #[should_panic(expected = "ended before")]
 fn the_wait_for_input_fails_once_the_program_has_exited() {
-    let finished = KilledOnDrop(
+    let finished = KilledOnDrop::new(
         Program::new(program("true"))
             .stdin(Stream::Null)
             .stdout(Stream::Null)
@@ -667,7 +667,7 @@ fn the_wait_for_input_fails_once_the_program_has_exited() {
             .spawn()
             .expect("true runs"),
     );
-    wait_for_input(&finished.0);
+    wait_for_input(&finished.child);
 }
 
 #[test]
@@ -774,7 +774,7 @@ fn run_client_of_its_own_mount(
         .stdout(Stream::Piped)
         .stderr(Stream::Inherit);
     match namespace {
-        ClientNamespace::OfTheTest => KilledOnDrop(client.spawn().expect("the client runs")),
+        ClientNamespace::OfTheTest => KilledOnDrop::new(client.spawn().expect("the client runs")),
         ClientNamespace::Copy(kept) => spawn_in_copy(client, &[kept]),
     }
 }
@@ -795,9 +795,9 @@ fn kill_and_see_no_page_behind(mut client: KilledOnDrop, mountpoint: &Path) {
     held.read_exact_at(&mut read, 0).expect("the file reads");
     assert_eq!(&read, b"alpha");
 
-    let guardian = guardian_of(&client.0);
-    client.0.kill().expect("the client is killed");
-    let status = client.0.wait().expect("the client exits");
+    let guardian = guardian_of(&client.child);
+    client.child.kill().expect("the client is killed");
+    let status = client.child.wait().expect("the client exits");
     assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
     wait_for_exit(&guardian);
     assert!(
@@ -832,7 +832,7 @@ fn a_killed_client_with_a_file_open_on_its_own_mount_exits_and_leaves_no_page_be
         &mountpoint,
         ClientNamespace::OfTheTest,
     );
-    let mut output = BufReader::new(client.0.stdout.take().expect("a piped stdout"));
+    let mut output = BufReader::new(client.child.stdout.take().expect("a piped stdout"));
     assert!(
         (&mut output)
             .lines()
@@ -930,8 +930,8 @@ fn a_mount_dropped_without_fusectl_while_a_thread_waits_on_it_ends_and_its_proce
         .map(drop)
         .expect("the client read the truncate and sent it to the server");
 
-    drop(client.0.stdin.take());
-    let status = client.0.wait().expect("the client exits");
+    drop(client.child.stdin.take());
+    let status = client.child.wait().expect("the client exits");
     assert!(
         status.success(),
         "the client drops its mount and exits successfully, and it exited with {status}"
@@ -988,7 +988,7 @@ fn a_killed_test_process_leaves_no_server_and_no_mount_behind() {
         return;
     }
     preflight();
-    let mut test = KilledOnDrop(
+    let mut test = KilledOnDrop::new(
         support::this_test_binary()
             .args([
                 "--exact",
@@ -1002,7 +1002,7 @@ fn a_killed_test_process_leaves_no_server_and_no_mount_behind() {
             .spawn()
             .expect("the test process runs"),
     );
-    let mut output = BufReader::new(test.0.stdout.take().expect("a piped stdout")).lines();
+    let mut output = BufReader::new(test.child.stdout.take().expect("a piped stdout")).lines();
     let mut reported = |prefix: &str| {
         (&mut output)
             .map_while(Result::ok)
@@ -1021,8 +1021,8 @@ fn a_killed_test_process_leaves_no_server_and_no_mount_behind() {
     let detacher = process("detacher ");
     let mountpoint = PathBuf::from(reported("mountpoint "));
 
-    test.0.kill().expect("the test process is killed");
-    test.0.wait().map(drop).expect("the test process exits");
+    test.child.kill().expect("the test process is killed");
+    test.child.wait().map(drop).expect("the test process exits");
     for exited in [server, detacher] {
         retry_on_intr(|| poll(&mut [PollFd::new(&exited, PollFlags::IN)], None))
             .map(drop)

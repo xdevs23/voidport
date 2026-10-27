@@ -2,7 +2,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 
 use voidport_pty::{CTRL_Z, ENTER_ALTERNATE, LEAVE_ALTERNATE, Pty, Spawn};
-use voidport_test_support::{RunningServer, TempDir, daemon_config, scratch_root, test_name};
+use voidport_test_support::{RunningServer, TempDir, daemon_config, test_name};
 
 use crate::support;
 use crate::support::pty::{
@@ -146,11 +146,11 @@ fn missing_socket_child() {
     std::process::exit(4);
 }
 
-fn spawn(scenario: &str, environment: &[(&str, &str)]) -> Pty {
+fn spawn(directory: &TempDir, scenario: &str, environment: &[(&str, &str)]) -> Pty {
     let program = std::env::current_exe().expect("the test binary");
     let child_test = test_name!(pty_child);
     let arguments = ["--exact", child_test.as_str(), "--nocapture"];
-    let mut spawn = Spawn::new(&program, scratch_root())
+    let mut spawn = Spawn::new(&program, directory)
         .args(&arguments)
         .env(SCENARIO, scenario);
     for (key, value) in environment {
@@ -159,10 +159,10 @@ fn spawn(scenario: &str, environment: &[(&str, &str)]) -> Pty {
     Pty::spawn(&spawn)
 }
 
-fn attached(scenario: &str, label: &str) -> (support::TempDir, RunningServer, Pty) {
+fn attached(scenario: &str, label: &str) -> (TempDir, RunningServer, Pty) {
     let (directory, server) = support::fixture(label);
     let socket = server.socket().display().to_string();
-    let pty = spawn(scenario, &[(SOCKET, socket.as_str())]);
+    let pty = spawn(&directory, scenario, &[(SOCKET, socket.as_str())]);
     (directory, server, pty)
 }
 
@@ -197,10 +197,14 @@ fn quitting_gives_the_terminal_back() {
 
 #[test]
 fn a_panic_gives_the_terminal_back_before_it_prints() {
-    let directory = support::TempDir::new("panic-ack");
+    let directory = TempDir::new("panic-ack");
     let path = directory.join("ack.sock");
     let listener = UnixListener::bind(&path).expect("an acknowledgement listener");
-    let mut pty = spawn("panic", &[(ACKNOWLEDGEMENT, path.to_str().unwrap())]);
+    let mut pty = spawn(
+        &directory,
+        "panic",
+        &[(ACKNOWLEDGEMENT, path.to_str().unwrap())],
+    );
     assert!(
         pty.wait_until(Pty::is_raw),
         "the terminal was never put into raw mode:\n{}",
@@ -275,6 +279,7 @@ fn a_daemon_failure_after_takeover_restores_prints_and_exits_nonzero() {
     let path = directory.join("ack.sock");
     let listener = UnixListener::bind(&path).expect("an acknowledgement listener");
     let mut pty = spawn(
+        &directory,
         "serving-failure",
         &[
             (SOCKET, server.socket().to_str().unwrap()),
@@ -316,6 +321,7 @@ fn a_real_daemon_stopping_under_the_interface_restores_and_exits_nonzero() {
     let path = directory.join("ack.sock");
     let listener = UnixListener::bind(&path).expect("an acknowledgement listener");
     let mut pty = spawn(
+        &directory,
         "real-serving-failure",
         &[
             (STATE_FILE, state_file.as_str()),
@@ -355,7 +361,8 @@ fn a_real_daemon_stopping_under_the_interface_restores_and_exits_nonzero() {
 
 #[test]
 fn a_pre_takeover_failure_prints_plainly_and_exits_nonzero() {
-    let mut pty = spawn("missing-socket", &[]);
+    let directory = TempDir::new("pty-missing-socket");
+    let mut pty = spawn(&directory, "missing-socket", &[]);
     let status = pty.wait();
     assert!(!status.success(), "a refused launch must exit nonzero");
     assert!(pty.wait_for(REFUSED), "{}", pty.output());
@@ -373,7 +380,8 @@ fn a_pre_takeover_failure_prints_plainly_and_exits_nonzero() {
 
 #[test]
 fn a_takeover_that_fails_after_raw_mode_gives_the_terminal_back() {
-    let mut pty = spawn("takeover-failure", &[]);
+    let directory = TempDir::new("pty-takeover-failure");
+    let mut pty = spawn(&directory, "takeover-failure", &[]);
     let status = pty.wait();
     assert!(!status.success(), "a refused takeover must exit nonzero");
     assert!(pty.wait_for(REFUSED), "{}", pty.output());

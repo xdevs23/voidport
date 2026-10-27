@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 voidport-spawn = { workspace = true }
+voidport-test-host = { workspace = true }
 
 rustix = { workspace = true, features = ["pty", "termios"] }
 vt100 = { workspace = true }

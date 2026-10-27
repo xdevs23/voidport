@@ -10,10 +10,10 @@ use rustix::process::{Pid, Signal};
 use support::{ControlClient, TempDir};
 use voidport_control::{NamespaceName, NamespaceSpec, Reply, Request};
 use voidport_spawn::{Program, Stream};
-use voidport_test_support::{ReadinessSocket, Startup};
+use voidport_test_support::{KilledOnDrop, ReadinessSocket, Startup};
 
-fn ready(child: &Child, readiness: &ReadinessSocket) -> bool {
-    readiness.wait_for(child) == Startup::Ready
+fn ready(daemon: &KilledOnDrop, readiness: &ReadinessSocket) -> bool {
+    readiness.wait_for(&daemon.child) == Startup::Ready
 }
 
 /// Graft targets are opened when a namespace is built, so the target is created
@@ -34,11 +34,12 @@ target = "{target}"
 }
 
 fn spawn(
+    directory: &TempDir,
     state_file: &std::path::Path,
     socket: &std::path::Path,
     readiness: &ReadinessSocket,
-) -> Child {
-    Program::new(env!("CARGO_BIN_EXE_voidportd"))
+) -> KilledOnDrop {
+    let child = Program::new(env!("CARGO_BIN_EXE_voidportd"))
         .arg("--state")
         .arg(state_file)
         .arg("--control-socket")
@@ -46,7 +47,8 @@ fn spawn(
         .env("NOTIFY_SOCKET", readiness.path())
         .stderr(Stream::Piped)
         .spawn()
-        .expect("the daemon binary runs")
+        .expect("the daemon binary runs");
+    KilledOnDrop::writing_into(child, directory)
 }
 
 fn stderr_of(child: &mut Child) -> String {
@@ -59,14 +61,13 @@ fn stderr_of(child: &mut Child) -> String {
     stderr
 }
 
-fn refused(mut child: Child, readiness: &ReadinessSocket) -> String {
-    if ready(&child, readiness) {
-        child.kill().expect("the serving daemon is killed");
-        let _status = child.wait().expect("the killed daemon exits");
-        panic!("the daemon must refuse to start, but it is serving");
-    }
-    let status = child.wait().expect("the daemon exits");
-    let stderr = stderr_of(&mut child);
+fn refused(mut daemon: KilledOnDrop, readiness: &ReadinessSocket) -> String {
+    assert!(
+        !ready(&daemon, readiness),
+        "the daemon must refuse to start, but it is serving"
+    );
+    let status = daemon.child.wait().expect("the daemon exits");
+    let stderr = stderr_of(&mut daemon.child);
     assert!(
         !status.success(),
         "the daemon must refuse to start: {stderr}"
@@ -82,9 +83,9 @@ fn the_daemon_serves_a_state_file_and_stops_cleanly_on_each_signal() {
         let socket = directory.join("control.sock");
         let readiness = ReadinessSocket::bind(directory.join("notify.sock"));
 
-        let mut child = spawn(&state_file, &socket, &readiness);
+        let mut daemon = spawn(&directory, &state_file, &socket, &readiness);
         assert!(
-            ready(&child, &readiness),
+            ready(&daemon, &readiness),
             "the daemon must serve the control socket"
         );
 
@@ -95,15 +96,15 @@ fn the_daemon_serves_a_state_file_and_stops_cleanly_on_each_signal() {
         assert_eq!(namespaces, 1);
         drop(client);
 
-        let pid =
-            Pid::from_raw(i32::try_from(child.id()).expect("a plausible pid")).expect("a live pid");
+        let pid = Pid::from_raw(i32::try_from(daemon.child.id()).expect("a plausible pid"))
+            .expect("a live pid");
         rustix::process::kill_process(pid, signal).expect("the signal is delivered");
 
-        let status = child.wait().expect("the daemon exits");
+        let status = daemon.child.wait().expect("the daemon exits");
         assert!(
             status.success(),
             "{signal:?} must be a clean shutdown, got {status:?}: {}",
-            stderr_of(&mut child)
+            stderr_of(&mut daemon.child)
         );
         assert!(
             !socket.exists(),
@@ -118,7 +119,7 @@ fn a_daemon_that_cannot_report_readiness_exits_with_an_error_and_unlinks_its_soc
     let state_file = directory.write("state.toml", &state(&directory));
     let socket = directory.join("control.sock");
 
-    let mut child = Program::new(env!("CARGO_BIN_EXE_voidportd"))
+    let child = Program::new(env!("CARGO_BIN_EXE_voidportd"))
         .arg("--state")
         .arg(&state_file)
         .arg("--control-socket")
@@ -127,12 +128,13 @@ fn a_daemon_that_cannot_report_readiness_exits_with_an_error_and_unlinks_its_soc
         .stderr(Stream::Piped)
         .spawn()
         .expect("the daemon binary runs");
-    let status = child.wait().expect("the daemon exits");
+    let mut daemon = KilledOnDrop::writing_into(child, &directory);
+    let status = daemon.child.wait().expect("the daemon exits");
 
     assert!(
         !status.success(),
         "the daemon must exit with an error: {}",
-        stderr_of(&mut child)
+        stderr_of(&mut daemon.child)
     );
     assert!(!socket.exists(), "the exit must unlink the control socket");
 }
@@ -147,23 +149,24 @@ fn a_control_socket_from_the_state_file_uses_its_configured_spelling() {
             state(&directory)
         ),
     );
-    let elsewhere = TempDir::new("daemon-relative-cwd");
+    let elsewhere = directory.directory("cwd");
     let readiness = ReadinessSocket::bind(directory.join("notify.sock"));
 
     // The control socket is not a host target, so the process interprets its
     // relative spelling where the daemon was started.
-    let mut child = Program::new(env!("CARGO_BIN_EXE_voidportd"))
+    let child = Program::new(env!("CARGO_BIN_EXE_voidportd"))
         .arg("--state")
         .arg(&state_file)
-        .current_dir(elsewhere.path())
+        .current_dir(&elsewhere)
         .env("NOTIFY_SOCKET", readiness.path())
         .stderr(Stream::Piped)
         .spawn()
         .expect("the daemon binary runs");
+    let mut daemon = KilledOnDrop::writing_into(child, &directory);
 
     let socket = elsewhere.join("control.sock");
     assert!(
-        ready(&child, &readiness),
+        ready(&daemon, &readiness),
         "the socket must use its process-relative configured spelling"
     );
     assert!(
@@ -178,11 +181,11 @@ fn a_control_socket_from_the_state_file_uses_its_configured_spelling() {
     assert_eq!(control_socket, "control.sock");
     drop(client);
 
-    let pid =
-        Pid::from_raw(i32::try_from(child.id()).expect("a plausible pid")).expect("a live pid");
+    let pid = Pid::from_raw(i32::try_from(daemon.child.id()).expect("a plausible pid"))
+        .expect("a live pid");
     rustix::process::kill_process(pid, Signal::TERM).expect("the signal is delivered");
-    let status = child.wait().expect("the daemon exits");
-    assert!(status.success(), "{}", stderr_of(&mut child));
+    let status = daemon.child.wait().expect("the daemon exits");
+    assert!(status.success(), "{}", stderr_of(&mut daemon.child));
 }
 
 #[test]
@@ -194,11 +197,16 @@ fn a_second_daemon_process_on_the_same_state_file_is_refused() {
     // and the refused ones exit without a report.
     let readiness = ReadinessSocket::bind(directory.join("notify.sock"));
 
-    let mut first = spawn(&state_file, &socket, &readiness);
+    let mut first = spawn(&directory, &state_file, &socket, &readiness);
     assert!(ready(&first, &readiness), "the first daemon starts");
 
     let stderr = refused(
-        spawn(&state_file, &directory.join("second.sock"), &readiness),
+        spawn(
+            &directory,
+            &state_file,
+            &directory.join("second.sock"),
+            &readiness,
+        ),
         &readiness,
     );
     assert!(stderr.contains("already owns"), "{stderr}");
@@ -218,7 +226,12 @@ fn a_second_daemon_process_on_the_same_state_file_is_refused() {
     let alias = directory.join("alias.toml");
     std::os::unix::fs::symlink(&state_file, &alias).expect("a link to the state file");
     let stderr = refused(
-        spawn(&alias, &directory.join("third.sock"), &readiness),
+        spawn(
+            &directory,
+            &alias,
+            &directory.join("third.sock"),
+            &readiness,
+        ),
         &readiness,
     );
     assert!(
@@ -230,10 +243,10 @@ fn a_second_daemon_process_on_the_same_state_file_is_refused() {
         "a refused startup must not leave a socket behind"
     );
 
-    let pid =
-        Pid::from_raw(i32::try_from(first.id()).expect("a plausible pid")).expect("a live pid");
+    let pid = Pid::from_raw(i32::try_from(first.child.id()).expect("a plausible pid"))
+        .expect("a live pid");
     rustix::process::kill_process(pid, Signal::TERM).expect("the signal is delivered");
-    assert!(first.wait().expect("the daemon exits").success());
+    assert!(first.child.wait().expect("the daemon exits").success());
 }
 
 #[test]
@@ -282,11 +295,11 @@ fn a_missing_state_file_is_created_and_served() {
     let socket = directory.join("control.sock");
     let readiness = ReadinessSocket::bind(directory.join("notify.sock"));
 
-    let mut child = spawn(&state_file, &socket, &readiness);
+    let mut daemon = spawn(&directory, &state_file, &socket, &readiness);
     assert!(
-        ready(&child, &readiness),
+        ready(&daemon, &readiness),
         "the daemon must serve the control socket: {}",
-        stderr_of(&mut child)
+        stderr_of(&mut daemon.child)
     );
     assert_eq!(
         fs::read_to_string(&state_file).expect("the state file was created"),
@@ -300,9 +313,9 @@ fn a_missing_state_file_is_created_and_served() {
     assert_eq!(namespaces, 0);
     drop(client);
 
-    let pid =
-        Pid::from_raw(i32::try_from(child.id()).expect("a plausible pid")).expect("a live pid");
+    let pid = Pid::from_raw(i32::try_from(daemon.child.id()).expect("a plausible pid"))
+        .expect("a live pid");
     rustix::process::kill_process(pid, Signal::TERM).expect("the signal is delivered");
-    let status = child.wait().expect("the daemon exits");
-    assert!(status.success(), "{}", stderr_of(&mut child));
+    let status = daemon.child.wait().expect("the daemon exits");
+    assert!(status.success(), "{}", stderr_of(&mut daemon.child));
 }

@@ -12,7 +12,7 @@ use voidport_pty::{ENTER_ALTERNATE, LEAVE_ALTERNATE, Pty, Spawn};
 /// The working directory is the temporary directory of the case, so nothing
 /// resolved relatively ends up in the source tree.
 fn voidportd(directory: &TempDir, arguments: &[&str]) -> Pty {
-    Pty::spawn(&Spawn::new(env!("CARGO_BIN_EXE_voidportd"), directory.path()).args(arguments))
+    Pty::spawn(&Spawn::new(env!("CARGO_BIN_EXE_voidportd"), directory).args(arguments))
 }
 
 fn state(directory: &TempDir) -> String {
@@ -143,7 +143,7 @@ fn attaching_with_no_flags_finds_the_per_user_socket() {
     // of the user running the suite through the `~/.local/state` fallback.
     let state_home = directory.path().display().to_string();
     let mut pty = Pty::spawn(
-        &Spawn::new(env!("CARGO_BIN_EXE_voidportd"), directory.path())
+        &Spawn::new(env!("CARGO_BIN_EXE_voidportd"), &directory)
             .args(&["--tui"])
             .env("XDG_STATE_HOME", &state_home)
             .env("HOME", &state_home),
@@ -165,7 +165,7 @@ fn attaching_with_no_flags_and_no_server_names_every_path_tried() {
     let directory = TempDir::new("tui-lookup-none");
     let state_home = directory.path().display().to_string();
     let mut pty = Pty::spawn(
-        &Spawn::new(env!("CARGO_BIN_EXE_voidportd"), directory.path())
+        &Spawn::new(env!("CARGO_BIN_EXE_voidportd"), &directory)
             .args(&["--tui"])
             .env("XDG_STATE_HOME", &state_home)
             .env("HOME", &state_home),
@@ -355,7 +355,7 @@ fn an_empty_rust_log_does_not_silence_the_daemon() {
     let log = directory.join("elsewhere.log");
 
     let mut pty = Pty::spawn(
-        &Spawn::new(env!("CARGO_BIN_EXE_voidportd"), directory.path())
+        &Spawn::new(env!("CARGO_BIN_EXE_voidportd"), &directory)
             .args(&[
                 "--tui",
                 "--state",

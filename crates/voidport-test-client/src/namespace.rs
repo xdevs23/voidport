@@ -56,8 +56,8 @@ fn spawn_in_copy_of(
         entered.push(namespace);
         program = program.run_through("nsenter", [entered]);
     }
-    let copy = KilledOnDrop(program.spawn().expect("the copy starts"));
-    let pid = Pid::from_child(&copy.0);
+    let copy = KilledOnDrop::new(program.spawn().expect("the copy starts"));
+    let pid = Pid::from_child(&copy.child);
     let options = WaitIdOptions::STOPPED | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
     let status = retry_on_intr(|| waitid(WaitId::Pid(pid), options))
         .expect("the copy can be waited for")
@@ -146,7 +146,7 @@ fn mounts_to_detach<'table>(table: &'table [MountInfo], kept: &[&Path]) -> Vec<&
 /// has no mount of the test.
 #[derive(Debug)]
 pub struct NamespaceCopy {
-    child: KilledOnDrop,
+    process: KilledOnDrop,
 }
 
 impl NamespaceCopy {
@@ -176,7 +176,7 @@ impl NamespaceCopy {
             "copying the mount namespace with `unshare --mount` needs CAP_SYS_ADMIN"
         );
         Self {
-            child: spawn(
+            process: spawn(
                 Program::new("cat")
                     .stdin(Stream::Piped)
                     .stdout(Stream::Null)
@@ -191,7 +191,7 @@ impl NamespaceCopy {
     #[must_use]
     pub fn has_mount_of(&self, mountpoint: &Path) -> bool {
         let mounted = fs::metadata(mountpoint).expect("the mount serves").dev();
-        mounts_of(Pid::from_child(&self.child.0))
+        mounts_of(Pid::from_child(&self.process.child))
             .iter()
             .any(|copied| device(copied) == mounted)
     }
@@ -200,8 +200,8 @@ impl NamespaceCopy {
     ///
     /// Panics where the copy cannot be asked for its state.
     pub fn exists(&mut self) -> bool {
-        self.child
-            .0
+        self.process
+            .child
             .try_wait()
             .expect("the copy can be asked")
             .is_none()
@@ -211,8 +211,8 @@ impl NamespaceCopy {
     ///
     /// Panics where the copy does not exit or exits unsuccessfully.
     pub fn release(mut self) {
-        drop(self.child.0.stdin.take());
-        let status = self.child.0.wait().expect("the copy exits");
+        drop(self.process.child.stdin.take());
+        let status = self.process.child.wait().expect("the copy exits");
         assert!(status.success(), "the copy ended with {status}");
     }
 }

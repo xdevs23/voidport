@@ -19,8 +19,8 @@ pub use server::{
     RunningServer, daemon_config, descriptor_flags, invoking_environment, open_descriptors,
 };
 pub use voidport_test_host::{
-    TempDir, cleanup_failed, create_directory, is_in_temp_dir, remove_directory, scratch_root,
-    test_name, vsock,
+    KilledOnDrop, TempDir, cleanup_failed, create_directory, is_in_temp_dir, kill_and_reap,
+    remove_directory, scratch_root, test_name, vsock,
 };
 pub use voidportd::daemon::DaemonConfig;
 pub use wait::{readable, until};

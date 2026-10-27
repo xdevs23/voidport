@@ -6,7 +6,6 @@ use std::fs::{self, File};
 use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::process::Child;
 use std::thread::JoinHandle;
 
 use crate::frontend::{
@@ -21,13 +20,13 @@ use voidport_proto::limits::LIMITS;
 use voidport_proto::ops::file::SetlkResponse;
 use voidport_proto::ops::node::GetattrRequest;
 use voidport_spawn::{Program, Stream};
-use voidport_test_support::{ReadinessSocket, Startup, until};
+use voidport_test_support::{KilledOnDrop, ReadinessSocket, Startup, until};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 struct Fixture {
     directory: TempDir,
     readiness: ReadinessSocket,
-    voidportd: Option<Child>,
+    voidportd: Option<KilledOnDrop>,
     keeper: Option<JoinHandle<Result<(), voidport_keeper::Error>>>,
 }
 
@@ -58,7 +57,7 @@ impl Fixture {
             .append(true)
             .open(self.directory.join("voidportd.log"))
             .expect("a log file");
-        let voidportd = Program::new(env!("CARGO_BIN_EXE_voidportd"))
+        let child = Program::new(env!("CARGO_BIN_EXE_voidportd"))
             .arg("--state")
             .arg(self.directory.join("state.toml"))
             .arg("--control-socket")
@@ -67,8 +66,9 @@ impl Fixture {
             .stderr(Stream::Descriptor(log.as_fd()))
             .spawn()
             .expect("the daemon binary runs");
+        let voidportd = KilledOnDrop::writing_into(child, &self.directory);
         assert_eq!(
-            self.readiness.wait_for(&voidportd),
+            self.readiness.wait_for(&voidportd.child),
             Startup::Ready,
             "{}",
             fs::read_to_string(self.directory.join("voidportd.log")).unwrap_or_default()
@@ -77,10 +77,7 @@ impl Fixture {
     }
 
     fn kill_voidportd(&mut self) {
-        if let Some(mut voidportd) = self.voidportd.take() {
-            voidportd.kill().expect("voidportd is killed");
-            let _status = voidportd.wait().expect("voidportd is reaped");
-        }
+        drop(self.voidportd.take());
     }
 
     fn host_file(&self, name: &str) -> PathBuf {
@@ -102,12 +99,6 @@ impl Wait for Fixture {
             || self.keeper.as_ref().is_none_or(JoinHandle::is_finished),
             condition,
         );
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.kill_voidportd();
     }
 }
 

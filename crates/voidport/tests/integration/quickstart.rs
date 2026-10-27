@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal};
 use support::daemon::LOOPBACK_CID;
-use support::{Lines, daemon_binary, fuse_client, preflight, temp_dir_for_mounts, vsock_preflight};
+use support::{
+    KilledOnDrop, Lines, TempDir, daemon_binary, fuse_client, preflight, temp_dir_for_mounts,
+    vsock_preflight,
+};
 use voidport::url::{Endpoint, MountUrl};
 use voidport_spawn::{Program, Stream};
 use voidportd::launch::SECURITY_SECTION;
@@ -21,17 +24,24 @@ use voidportd::launch::SECURITY_SECTION;
 const PATIENCE: Duration = Duration::from_secs(20);
 
 struct Shared {
-    child: Child,
+    /// Declared before `printed`, whose drop waits for the end of the stdout
+    /// of the server.
+    daemon: KilledOnDrop,
+    printed: Lines,
     mounts: Vec<String>,
-    /// Kept so the server's stdout is drained to its end.
-    _printed: Lines,
 }
 
 impl Shared {
-    fn start(directory: &Path, state_file: &Path, socket: &Path, listener: &[&str]) -> Self {
-        let mut child = Program::new(daemon_binary())
+    fn start(
+        directory: &TempDir,
+        shared: &Path,
+        state_file: &Path,
+        socket: &Path,
+        listener: &[&str],
+    ) -> Self {
+        let child = Program::new(daemon_binary())
             .arg("share")
-            .arg(directory)
+            .arg(shared)
             .args(listener)
             .arg("--state")
             .arg(state_file)
@@ -41,23 +51,28 @@ impl Shared {
             .stderr(Stream::Inherit)
             .spawn()
             .expect("the daemon binary runs");
+        let mut daemon = KilledOnDrop::writing_into(child, directory);
 
         // A launch that fails must fail this test by timing out, not by
         // blocking it forever.
-        let printed = Lines::read(child.stdout.take().expect("stdout is piped"));
-
-        let mut mounts = Vec::new();
+        let printed = Lines::read(daemon.child.stdout.take().expect("stdout is piped"));
+        let mut server = Self {
+            daemon,
+            printed,
+            mounts: Vec::new(),
+        };
         let deadline = Instant::now() + PATIENCE;
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .expect("the server must print its mount commands");
-            let line = printed
+            let line = server
+                .printed
                 .next_within(remaining)
                 .expect("the server must print its mount commands");
             let trimmed = line.trim();
             if let Some(command) = trimmed.strip_prefix("voidport mount ") {
-                mounts.push(command.to_owned());
+                server.mounts.push(command.to_owned());
             }
             // The plain-transport note closes the block for a tcp launch.
             if trimmed.contains(SECURITY_SECTION) {
@@ -70,17 +85,21 @@ impl Shared {
             // A launch with no tcp listener is not reachable off the machine
             // and prints no such note, so its block ends with the control line.
             if trimmed.starts_with("voidport-ctl --socket")
-                && !mounts.iter().any(|mount| mount.starts_with("voidport://"))
+                && !server
+                    .mounts
+                    .iter()
+                    .any(|mount| mount.starts_with("voidport://"))
             {
                 break;
             }
         }
-        assert_eq!(mounts.len(), 1, "one line per listener: {mounts:?}");
-        Self {
-            child,
-            mounts,
-            _printed: printed,
-        }
+        assert_eq!(
+            server.mounts.len(),
+            1,
+            "one line per listener: {:?}",
+            server.mounts
+        );
+        server
     }
 
     fn url(&self) -> &str {
@@ -98,19 +117,14 @@ impl Shared {
     }
 
     fn stop(mut self) -> bool {
-        let pid = Pid::from_raw(i32::try_from(self.child.id()).expect("a plausible pid"))
+        let pid = Pid::from_raw(i32::try_from(self.daemon.child.id()).expect("a plausible pid"))
             .expect("a live pid");
         rustix::process::kill_process(pid, Signal::TERM).expect("the signal is delivered");
-        self.child.wait().expect("the daemon exits").success()
-    }
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        let ended = self.child.kill().and_then(|()| self.child.wait());
-        if let Err(error) = ended {
-            eprintln!("the shared server is not ended: {error}");
-        }
+        self.daemon
+            .child
+            .wait()
+            .expect("the daemon exits")
+            .success()
     }
 }
 
@@ -227,7 +241,13 @@ fn the_quickstart_shares_a_directory_and_mounts_it() {
         "the quickstart writes no file by hand"
     );
 
-    let server = Shared::start(&shared, &state_file, &socket, &["--addr", "127.0.0.1:0"]);
+    let server = Shared::start(
+        &directory,
+        &shared,
+        &state_file,
+        &socket,
+        &["--addr", "127.0.0.1:0"],
+    );
     assert!(
         state_file.exists(),
         "a missing state file is created by the launch"
@@ -301,7 +321,7 @@ fn the_quickstart_shares_a_directory_over_vsock() {
     let state_file = directory.join("state.toml");
     let socket = directory.join("control.sock");
 
-    let server = Shared::start(&shared, &state_file, &socket, &["--vsock", "0"]);
+    let server = Shared::start(&directory, &shared, &state_file, &socket, &["--vsock", "0"]);
     let printed = MountUrl::parse(server.url()).expect("the printed line is a mount URL");
     let Endpoint::Vsock { cid, port } = printed.endpoint else {
         panic!("the printed line is a vsock URL: {}", server.url());

@@ -101,7 +101,7 @@ impl Filler {
                 .stderr(Stream::Inherit),
             &[kept],
         );
-        let output = BufReader::new(process.0.stdout.take().expect("a piped stdout")).lines();
+        let output = BufReader::new(process.child.stdout.take().expect("a piped stdout")).lines();
         let mut filler = Self { process, output };
         assert!(
             filler
@@ -115,13 +115,13 @@ impl Filler {
     }
 
     fn unmount(mut self) {
-        drop(self.process.0.stdin.take());
+        drop(self.process.child.stdin.take());
         // The rest of the output of the filler, read to its end so that the
         // filler never writes into a closed pipe.
         for line in self.output.by_ref().map_while(Result::ok) {
             println!("{line}");
         }
-        let status = self.process.0.wait().expect("the filler is waited for");
+        let status = self.process.child.wait().expect("the filler is waited for");
         assert!(
             status.success(),
             "the filler of the image failed ({status})"

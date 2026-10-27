@@ -54,7 +54,7 @@ pub use lines::Lines;
 pub use loopback::LoopbackListener;
 pub use own_namespace::this_test_binary;
 pub use voidport_test_support::vsock::preflight as vsock_preflight;
-pub use voidport_test_support::{TempDir, cleanup_failed};
+pub use voidport_test_support::{KilledOnDrop, TempDir, cleanup_failed, kill_and_reap};
 
 /// The kernel sends a forget for every node of a mount whose dentry it drops.
 /// The write evicts the unused inodes of every mount on the machine, also those
@@ -123,26 +123,6 @@ pub fn temp_dir_for_mounts(label: &str) -> TempDir {
     let directory = TempDir::new(label);
     detach_mounts_below(directory.path());
     directory
-}
-
-pub fn kill_and_reap(child: &mut Child) {
-    if let Err(error) = child.kill().and_then(|()| child.wait()) {
-        cleanup_failed(format_args!(
-            "the process {} is not ended: {error}",
-            child.id()
-        ));
-    }
-}
-
-/// A program the test started, killed if the test ends before it exits, so
-/// that no mount a test leaves behind remains busy.
-#[derive(Debug)]
-pub struct KilledOnDrop(pub Child);
-
-impl Drop for KilledOnDrop {
-    fn drop(&mut self) {
-        kill_and_reap(&mut self.0);
-    }
 }
 
 #[must_use]

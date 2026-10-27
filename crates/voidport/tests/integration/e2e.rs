@@ -1104,7 +1104,7 @@ fn a_busy_mountpoint_reports_ebusy_and_an_unmount_never_hangs() {
     );
 
     rustix::fs::fcntl_lock(&blocker, FlockOperation::Unlock).expect("releasable");
-    let status = waiter.0.wait().expect("the waiter's exit is readable");
+    let status = waiter.child.wait().expect("the waiter's exit is readable");
     assert!(
         status.success(),
         "the parked lock is granted once the range frees, got {status}"
@@ -1174,7 +1174,7 @@ fn a_parked_blocking_lock_does_not_stall_the_mount() {
     );
 
     rustix::fs::fcntl_lock(&held, FlockOperation::Unlock).expect("releasable");
-    let status = waiter.0.wait().expect("the waiter's exit is readable");
+    let status = waiter.child.wait().expect("the waiter's exit is readable");
     assert!(
         status.success(),
         "the parked lock is granted once the range frees, got {status}"
@@ -1188,7 +1188,7 @@ const LOCK_WAITER: &str = "VOIDPORT_TEST_LOCK_WAITER";
 /// again as [`a_blocking_lock_waiter_in_its_own_process`]. Returns once the
 /// server has parked the lock request sent by that process.
 fn parked_lock_waiter(fixture: &Fixture, path: &Path) -> KilledOnDrop {
-    let waiter = KilledOnDrop(
+    let waiter = KilledOnDrop::new(
         support::this_test_binary()
             .args([
                 "--exact",
@@ -1200,7 +1200,7 @@ fn parked_lock_waiter(fixture: &Fixture, path: &Path) -> KilledOnDrop {
             .spawn()
             .expect("the waiter starts"),
     );
-    let process = Process::new(Pid::from_child(&waiter.0).as_raw_nonzero().get())
+    let process = Process::new(Pid::from_child(&waiter.child).as_raw_nonzero().get())
         .expect("the waiter is listed in /proc");
     fixture.server.until(|| {
         assert!(

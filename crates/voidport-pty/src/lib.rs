@@ -4,13 +4,13 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::os::fd::{AsFd as _, OwnedFd};
-use std::path::Path;
-use std::process::{Child, ExitStatus};
+use std::process::ExitStatus;
 use std::sync::{Arc, Condvar, Mutex};
 
 use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
 use rustix::termios::{LocalModes, Winsize, tcgetattr, tcsetwinsize};
 use voidport_spawn::{Program, Stream};
+use voidport_test_host::{KilledOnDrop, TempDir};
 
 pub const ENTER_ALTERNATE: &str = "\u{1b}[?1049h";
 pub const LEAVE_ALTERNATE: &str = "\u{1b}[?1049l";
@@ -23,13 +23,14 @@ const ROWS: u16 = 40;
 pub struct Spawn<'a> {
     pub program: &'a OsStr,
     pub arguments: Vec<&'a OsStr>,
-    pub directory: &'a Path,
+    /// The working directory of the program, which outlives it.
+    pub directory: &'a TempDir,
     pub environment: Vec<(&'a str, &'a str)>,
 }
 
 impl<'a> Spawn<'a> {
     #[must_use]
-    pub fn new(program: &'a (impl AsRef<OsStr> + ?Sized), directory: &'a Path) -> Self {
+    pub fn new(program: &'a (impl AsRef<OsStr> + ?Sized), directory: &'a TempDir) -> Self {
         Self {
             program: program.as_ref(),
             arguments: Vec::new(),
@@ -58,7 +59,7 @@ impl<'a> Spawn<'a> {
 
 pub struct Pty {
     master: OwnedFd,
-    child: Child,
+    process: KilledOnDrop,
     writer: File,
     state: Arc<(Mutex<Screen>, Condvar)>,
     reader: Option<std::thread::JoinHandle<()>>,
@@ -95,7 +96,7 @@ impl Pty {
 
         let child = Program::new(spawn.program)
             .args(&spawn.arguments)
-            .current_dir(spawn.directory)
+            .current_dir(spawn.directory.path())
             .stdin(Stream::Descriptor(slave.as_fd()))
             .stdout(Stream::Descriptor(slave.as_fd()))
             .stderr(Stream::Descriptor(slave.as_fd()))
@@ -106,7 +107,7 @@ impl Pty {
                 panic!(
                     "the child {} starts in {}: {error:?}",
                     spawn.program.display(),
-                    spawn.directory.display()
+                    spawn.directory.path().display()
                 )
             });
         // While a slave is open, the pty is alive after the child exits, and its
@@ -146,7 +147,7 @@ impl Pty {
         let writer = File::from(master.try_clone().expect("a pty writer"));
         Self {
             master,
-            child,
+            process: KilledOnDrop::writing_into(child, spawn.directory),
             writer,
             state,
             reader: Some(reader),
@@ -250,7 +251,7 @@ impl Pty {
 
     #[must_use]
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        self.process.child.id()
     }
 
     /// # Panics
@@ -258,7 +259,7 @@ impl Pty {
     /// When the child cannot be waited for, or the thread that drains its
     /// output panicked.
     pub fn wait(&mut self) -> ExitStatus {
-        let status = self.child.wait().expect("the child exits");
+        let status = self.process.child.wait().expect("the child exits");
         if let Some(reader) = self.reader.take() {
             reader.join().expect("the terminal output is drained");
         }
@@ -269,19 +270,6 @@ impl Pty {
 impl std::fmt::Debug for Pty {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pty").finish_non_exhaustive()
-    }
-}
-
-impl Drop for Pty {
-    /// A failed assertion unwinds the test thread, and the child would outlive
-    /// the test run.
-    fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let ended = self.child.kill().and_then(|()| self.child.wait());
-            if let Err(error) = ended {
-                eprintln!("the pty child {} is not ended: {error}", self.child.id());
-            }
-        }
     }
 }
 
