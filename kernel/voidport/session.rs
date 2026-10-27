@@ -105,9 +105,10 @@ pub(crate) struct Session {
     changes: CondVar,
     /// The threads of the connections, of the dials and of the probes,
     /// joined at teardown. A thread that has exited is joined when the next
-    /// one starts.
+    /// one starts. `None` once teardown joined the last one: a thread started
+    /// after that would never be joined.
     #[pin]
-    threads: Mutex<KVec<Thread>>,
+    threads: Mutex<Option<KVec<Thread>>>,
     /// The first connection of the session the mount opened, until its
     /// thread starts.
     #[pin]
@@ -402,7 +403,7 @@ impl Session {
                     tick: 0,
                 }, "voidport::session"),
                 changes <- new_condvar!("voidport::changes"),
-                threads <- new_mutex!(KVec::new(), "voidport::threads"),
+                threads <- new_mutex!(Some(KVec::new()), "voidport::threads"),
                 first <- new_mutex!(Some(first), "voidport::first"),
                 cleanup <- new_mutex!(None, "voidport::cleanup"),
                 records <- new_mutex!(Records::default(), "voidport::records"),
@@ -444,6 +445,7 @@ impl Session {
 
     /// Runs `f` on a new thread of this session, which teardown cancels with
     /// `cancel` and joins. The threads that have exited are joined first.
+    /// Fails with `EIO` once teardown joined every thread.
     pub(crate) fn spawn(
         &self,
         name: &'static core::ffi::CStr,
@@ -451,6 +453,9 @@ impl Session {
         cancel: impl Fn() + Send + 'static,
     ) -> Result {
         let mut threads = self.threads.lock();
+        let Some(threads) = &mut *threads else {
+            return Err(EIO);
+        };
         threads.retain(|thread| !thread.exited());
         // The room for the handle is reserved before the thread starts, so a
         // failed allocation leaves nothing running, and the push below does
@@ -996,7 +1001,11 @@ impl Session {
         self.lease.close();
         // Once the session has started a thread, every connection it installs
         // is read by a thread of its own.
-        let threaded = !self.threads.lock().is_empty();
+        let threaded = self
+            .threads
+            .lock()
+            .as_ref()
+            .is_some_and(|threads| !threads.is_empty());
         match crate::task::current_killable() {
             Some(killable) if threaded => {
                 let closed = self.close_cleanly();
@@ -1006,6 +1015,7 @@ impl Session {
                 for closed in self.close_cleanly() {
                     closed.drain();
                 }
+                self.join_threads(None);
             }
             None => {
                 self.begin_close();
@@ -1021,13 +1031,19 @@ impl Session {
     /// the closed phase the probe. With `draining`, it first waits until each
     /// thread has exited, so that the thread of each connection a clean close
     /// ended drains it. A fatal signal ends that wait and shuts both
-    /// directions of those connections.
+    /// directions of those connections. Once none is left, no thread starts.
     fn join_threads(&self, draining: Option<(&KVec<ClosedConnection>, &Killable)>) {
         loop {
-            let threads = core::mem::take(&mut *self.threads.lock());
-            if threads.is_empty() {
-                return;
-            }
+            let threads = {
+                let mut threads = self.threads.lock();
+                match &mut *threads {
+                    Some(started) if !started.is_empty() => core::mem::take(started),
+                    _ => {
+                        *threads = None;
+                        return;
+                    }
+                }
+            };
             for thread in &threads {
                 thread.cancel();
             }
