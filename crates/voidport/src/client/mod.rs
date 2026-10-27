@@ -381,7 +381,7 @@ impl Client {
     /// this call neither starts a probe behind the teardown nor opens a stall
     /// window for callbacks the teardown is about to fail anyway. A mount that is
     /// Connected keeps its connection, because the teardown order closes the
-    /// connection only after the kernel unmount.
+    /// connection only after the kernel unmount, or at a second signal.
     pub fn stop_reconnecting(&self) {
         let mut state = self.lock();
         let closed = state.machine.stop_reconnecting();

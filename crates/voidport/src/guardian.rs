@@ -570,16 +570,27 @@ impl Drop for Guardian {
 
 impl Serving {
     pub(crate) fn join(self) -> Result<(), SessionError> {
-        let Self { thread, stopper } = self;
-        let ended = join_session(thread);
+        let (thread, stopper) = self.split();
+        let ended = thread.join();
         drop(stopper);
         ended
     }
 
-    pub(crate) fn stop(self) -> Result<(), SessionError> {
+    /// The session goes on until the [`Stopper`] is dropped or the kernel ends
+    /// the connection, so one thread can wait for its end while another stops
+    /// it.
+    pub(crate) fn split(self) -> (SessionThread, Stopper) {
         let Self { thread, stopper } = self;
-        drop(stopper);
-        join_session(thread)
+        (SessionThread(thread), stopper)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionThread(std::thread::JoinHandle<Result<(), ServeError<Infallible>>>);
+
+impl SessionThread {
+    pub(crate) fn join(self) -> Result<(), SessionError> {
+        join_session(self.0)
     }
 }
 

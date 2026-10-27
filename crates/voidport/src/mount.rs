@@ -50,7 +50,7 @@ use rustix::io::Errno;
 use rustix::mount::UnmountFlags;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedReceiver;
-use voidport_fuse::{Fusermount, Session, StartError};
+use voidport_fuse::{Fusermount, Session, StartError, Stopper};
 use voidport_tasks::Tasks;
 
 pub use self::connection::{AbortError, AbortHandle};
@@ -69,23 +69,17 @@ use crate::url::MountUrl;
 
 pub const FSNAME: &str = "voidport";
 
-/// A server that never answers may not keep this process alive, so the teardown
-/// waits this long for the callbacks the kernel is owed and then goes on with
-/// one unmount attempt.
-const SETTLE_PATIENCE: Duration = Duration::from_secs(2);
-
-/// The count of what is outstanding falls when a reply is sent, and the guest
-/// side unwinds a moment later. Until the caller has left the syscall, its
-/// reference against the mountpoint is still there and the unmount is still
-/// refused.
+/// The kernel counts a request as queued until its caller has resumed, and the
+/// caller still has its reference against the mountpoint until it has left the
+/// syscall, so the unmount fails with EBUSY for a moment after that. Nothing
+/// reports when the caller has left, so the unmount is tried again for this
+/// long once nothing is owed or queued. The value was chosen without a
+/// measurement.
 const SETTLE_TAIL: Duration = Duration::from_millis(100);
 
+/// How often the unmount is tried in [`SETTLE_TAIL`]. The value was chosen
+/// without a measurement.
 const SETTLE_STEP: Duration = Duration::from_millis(5);
-
-const SETTLE_POLL: Duration = Duration::from_micros(500);
-
-/// A kernel that never finishes the session may not keep the process alive.
-const JOIN_PATIENCE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountOptions {
@@ -354,33 +348,49 @@ impl Mount {
         let mut interrupt = signal(SignalKind::interrupt()).map_err(SignalError::Handler)?;
         let mut terminate = signal(SignalKind::terminate()).map_err(SignalError::Handler)?;
         let (ended, endings) = channel();
-        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let (task, mut ending) = tokio::sync::oneshot::channel();
         let raised = ended.clone();
+        let (inflight, client) = (Arc::clone(&self.inflight), Arc::clone(&self.client));
         // The handlers live on the runtime of the mount, the only reactor this
         // process has. The teardown they trigger runs on the thread that calls
         // `serve_until_signalled`.
         self.tasks.spawn_on(
             async move {
                 let signal = tokio::select! {
-                    _ = cancelled => return,
-                    _ = interrupt.recv() => "SIGINT",
-                    _ = terminate.recv() => "SIGTERM",
+                    _ = &mut ending => return,
+                    signal = next_signal(&mut interrupt, &mut terminate) => signal,
                 };
                 // Nothing receives this once the mount has ended.
                 let _mount_ended = raised.send(Ending::Signal(signal));
+                drop(raised);
+                let signal = tokio::select! {
+                    _ = &mut ending => return,
+                    signal = next_signal(&mut interrupt, &mut terminate) => signal,
+                };
+                tracing::info!(
+                    signal = signal.name(),
+                    "ending the connection to the server, which fails every request still waiting for a reply"
+                );
+                inflight.interrupt_all();
+                client.close();
             },
             runtime.handle(),
         );
         Ok(Signals {
             ended,
             endings,
-            cancel,
+            task: SignalTask(task),
         })
     }
 
     /// `SIGINT` and `SIGTERM` run the same teardown as a clean unmount, so that a
     /// Ctrl-C leaves no mountpoint behind. They are caught by
     /// [`Self::catch_signals`], which has to run first.
+    ///
+    /// The teardown first waits for a reply to every request in flight.
+    /// A second signal during that wait cancels those requests and ends the
+    /// connection to the server, which fails them. A signal after the wait
+    /// changes nothing.
     ///
     /// A busy mountpoint still fails to unmount. The process then exits anyway,
     /// reporting the `EBUSY` of the kernel, and `voidport umount` recovers the
@@ -400,21 +410,24 @@ impl Mount {
         let Signals {
             ended,
             endings,
-            cancel,
+            task,
         } = signals;
+        let (thread, stopper) = session.split();
         // The join runs off this thread so a signal can be noticed while it is
         // still waiting.
         let joining = std::thread::Builder::new()
             .name("voidport-session".to_owned())
             .spawn(move || {
-                // Nothing receives this once a signalled teardown gave up on
-                // the session.
-                let _teardown_over = ended.send(Ending::Session(session.join()));
+                let served = thread.join();
+                // Nothing receives this once the teardown has joined.
+                let _teardown_over = ended.send(Ending::Session);
+                served
             })
             .map_err(TeardownError::Join)?;
 
-        let ending = endings.recv().unwrap_or(Ending::Session(Ok(())));
-        drop(cancel);
+        // The joining thread sends before it ends, so a closed channel means
+        // it panicked, which its join reports.
+        let ending = endings.recv().unwrap_or(Ending::Session);
         match ending {
             // The session ended under us. Without an error, somebody unmounted
             // the mountpoint and the kernel side is over. With one, the mount is
@@ -423,8 +436,10 @@ impl Mount {
             // is dropped. Nothing shows that the pages are gone, so the guardian
             // gets no end, and drops them, since the dispatch threads have
             // ended.
-            Ending::Session(served) => {
-                join(joining);
+            Ending::Session => {
+                drop(task);
+                drop(stopper);
+                let served = join(joining);
                 if served.is_err() {
                     report_unended(self.connection.abort());
                     if !self.unmounts_itself {
@@ -434,49 +449,48 @@ impl Mount {
                 drop(self.guardian.take());
                 self.client.close();
                 self.end_runtime();
-                served.map_err(TeardownError::Session)
+                served
             }
             Ending::Signal(signal) => {
-                tracing::info!(signal, "unmounting on signal");
-                self.teardown_on_signal(&endings, joining)
+                tracing::info!(signal = signal.name(), "unmounting on signal");
+                self.teardown_on_signal(task, joining, stopper)
             }
         }
     }
 
     fn teardown_on_signal(
         &mut self,
-        endings: &Receiver<Ending>,
-        joining: JoinHandle<()>,
+        task: SignalTask,
+        joining: JoinHandle<Result<(), SessionError>>,
+        stopper: Stopper,
     ) -> Result<(), TeardownError> {
         // A callback parked in a stall window would never settle, so the
         // recovery is cancelled before the wait below, and a stalled callback is
         // owed its answer now.
         self.client.stop_reconnecting();
-        if let Err(error) = self.unmount_when_settled() {
+        let unmounted = self.unmount_when_settled();
+        task.end();
+        if let Err(error) = unmounted {
             self.client.close();
             tracing::error!(
                 mountpoint = %self.mountpoint.display(),
                 %error,
                 "the mountpoint could not be unmounted; `voidport umount` recovers it once it is idle"
             );
-            // The session loop still serves a mountpoint that is still there, so
-            // there is nothing to join. The tasks of the runtime and the thread
-            // that waits for the session end with the process.
+            // The guardian replies to the requests to the mountpoint once this
+            // process has exited. The tasks of the runtime end with the process.
+            drop(stopper);
+            if let Err(error) = join(joining) {
+                tracing::error!(%error, "the session of the mount ended with an error");
+            }
             if let Some(runtime) = self.runtime.take() {
                 runtime.shutdown_background();
             }
             return Err(TeardownError::Unmount(error));
         }
-        report_unended(self.stop_serving());
-        let joined = match endings.recv_timeout(JOIN_PATIENCE) {
-            Ok(Ending::Session(served)) => {
-                join(joining);
-                served.map_err(TeardownError::Session)
-            }
-            Ok(Ending::Signal(_)) | Err(_) => Ok(()),
-        };
+        let served = self.end_serving(stopper, || join(joining));
         self.end_runtime();
-        joined
+        served
     }
 
     /// A task of the mount that panicked is reported here, before the runtime
@@ -487,21 +501,24 @@ impl Mount {
         }
     }
 
-    /// Both halves of what the kernel is owed are waited for: the callbacks
-    /// that the adapter holds ([`InFlight`]) and what the kernel has queued
-    /// behind them ([`KernelConnection`]). The unmount is retried while either is
-    /// settling, because the caller a reply has just reached takes a moment to
-    /// leave the mount behind it.
-    ///
-    /// [`SETTLE_PATIENCE`] bounds the wait for outstanding work, so that a server
-    /// that never answers cannot keep this process alive. [`SETTLE_TAIL`] bounds
-    /// the retry once nothing is outstanding.
+    /// Every callback the kernel is owed is waited for, also one for a request
+    /// read during the wait. Nothing is cancelled, so the write-back that the
+    /// unmount itself causes is sent to the server as well. The unmount is
+    /// retried while a callback is owed or the kernel reports a request queued
+    /// behind them ([`KernelConnection`]), and for [`SETTLE_TAIL`] after
+    /// neither is.
     fn unmount_when_settled(&self) -> io::Result<()> {
-        let started = Instant::now();
-        let (deadline, tail) = (started + SETTLE_PATIENCE, started + SETTLE_TAIL);
+        let mut unwarned = true;
+        let mut idle_since = None;
         loop {
-            self.inflight.settle(deadline);
-            self.connection.settle(deadline);
+            self.inflight.settle(|unanswered| {
+                if std::mem::take(&mut unwarned) {
+                    tracing::warn!(
+                        unanswered = unanswered.get(),
+                        "waiting for the replies of the server; another SIGINT or SIGTERM ends the connection to the server"
+                    );
+                }
+            });
             let unmounted = unmount(&self.mountpoint);
             let busy = matches!(
                 &unmounted,
@@ -509,7 +526,13 @@ impl Mount {
             );
             let owes = !self.inflight.is_settled() || self.connection.is_waiting();
             let now = Instant::now();
-            if !busy || now >= deadline || (!owes && now >= tail) {
+            let tail_over = if owes {
+                idle_since = None;
+                false
+            } else {
+                now >= *idle_since.get_or_insert(now) + SETTLE_TAIL
+            };
+            if !busy || tail_over {
                 return unmounted;
             }
             std::thread::sleep(SETTLE_STEP);
@@ -570,19 +593,26 @@ impl Mount {
         ended.map_err(TeardownError::Session)
     }
 
-    /// The session loop ends by itself once the abort of the kernel connection
-    /// has ended the connection. Where the connection could not be aborted, the
-    /// session loop is stopped instead, so that it does not wait for a copy of
-    /// the mount in another mount namespace, and the kernel ends the connection
-    /// once the guardian and this process have closed every descriptor of it.
     fn end_session(&mut self, session: Serving) -> Result<(), SessionError> {
-        match self.stop_serving() {
-            Ok(()) => session.join(),
-            unended => {
-                report_unended(unended);
-                session.stop()
-            }
+        let (thread, stopper) = session.split();
+        self.end_serving(stopper, || thread.join())
+    }
+
+    /// The session loop ends by itself once the abort of the kernel connection
+    /// has ended the connection, so `wait_for_the_end` runs before the stopper
+    /// is dropped. Where the connection could not be aborted, the session loop
+    /// is stopped first instead, so that it does not wait for a copy of the
+    /// mount in another mount namespace, and the kernel ends the connection
+    /// once the guardian and this process have closed every descriptor of it.
+    fn end_serving<T>(&mut self, stopper: Stopper, wait_for_the_end: impl FnOnce() -> T) -> T {
+        if let Err(unended) = self.stop_serving() {
+            report_unended(Err(unended));
+            drop(stopper);
+            return wait_for_the_end();
         }
+        let ended = wait_for_the_end();
+        drop(stopper);
+        ended
     }
 
     /// The leases are given up over the connection before it closes. The
@@ -691,10 +721,22 @@ fn report_auto_unmount(unmounts_itself: bool) {
     }
 }
 
-fn join(joining: JoinHandle<()>) {
-    if joining.join().is_err() {
-        tracing::error!("the thread that waited for the session panicked");
+async fn next_signal(
+    interrupt: &mut tokio::signal::unix::Signal,
+    terminate: &mut tokio::signal::unix::Signal,
+) -> StopSignal {
+    tokio::select! {
+        Some(()) = interrupt.recv() => StopSignal::Interrupt,
+        Some(()) = terminate.recv() => StopSignal::Terminate,
+        else => std::future::pending().await,
     }
+}
+
+fn join(joining: JoinHandle<Result<(), SessionError>>) -> Result<(), TeardownError> {
+    joining
+        .join()
+        .map_err(|_| TeardownError::SessionWaitPanicked)?
+        .map_err(TeardownError::Session)
 }
 
 fn discard(mountpoint: &Path) {
@@ -713,13 +755,44 @@ fn discard(mountpoint: &Path) {
 pub struct Signals {
     ended: Sender<Ending>,
     endings: Receiver<Ending>,
-    cancel: tokio::sync::oneshot::Sender<()>,
+    task: SignalTask,
 }
 
 #[derive(Debug)]
 enum Ending {
-    Session(Result<(), SessionError>),
-    Signal(&'static str),
+    Session,
+    Signal(StopSignal),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StopSignal {
+    Interrupt,
+    Terminate,
+}
+
+impl StopSignal {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Interrupt => "SIGINT",
+            Self::Terminate => "SIGTERM",
+        }
+    }
+}
+
+/// Dropped, it ends the task that catches the signals.
+#[derive(Debug)]
+struct SignalTask(tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>);
+
+impl SignalTask {
+    /// Returns once the task has ended, so that no signal acts after this. The
+    /// task drops the sender handed to it as it ends, also where a second
+    /// signal ended it first.
+    fn end(self) {
+        let (ended, task_ended) = tokio::sync::oneshot::channel();
+        if self.0.send(ended).is_ok() {
+            let _sender_dropped = task_ended.blocking_recv();
+        }
+    }
 }
 
 impl Drop for Mount {
@@ -822,6 +895,8 @@ pub enum TeardownError {
     Join(#[source] io::Error),
     #[error("the session of the mount ended with an error")]
     Session(#[source] SessionError),
+    #[error("the thread that waits for the session panicked")]
+    SessionWaitPanicked,
 }
 
 #[derive(Debug, thiserror::Error)]

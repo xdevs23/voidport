@@ -3,11 +3,8 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
-
-use super::SETTLE_POLL;
 
 /// `waiting` counts the replies the kernel is still owed. The callbacks that
 /// the adapter counts do not include a request that the kernel has queued and no
@@ -175,21 +172,10 @@ impl KernelConnection {
             (Ok(_), Err(_)) => false,
         }
     }
-
-    pub(super) fn settle(&self, deadline: Instant) {
-        while self.is_waiting() {
-            if Instant::now() >= deadline {
-                return;
-            }
-            std::thread::sleep(SETTLE_POLL);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[test]
@@ -206,7 +192,6 @@ mod tests {
             !connection.destroyed(),
             "a connection that cannot be seen is not shown destroyed"
         );
-        connection.settle(Instant::now() + Duration::from_secs(30));
         assert!(
             matches!(connection.abort(), Err(AbortError::Unavailable)),
             "a connection that cannot be seen cannot be ended"

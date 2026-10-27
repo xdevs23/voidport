@@ -8,6 +8,7 @@ use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use procfs::ProcError;
@@ -28,7 +29,7 @@ use voidport_proto::opcode::Opcode;
 use voidport_session::Window;
 use voidport_spawn::{Program, SpawnError, Stream};
 use voidport_test_support::{
-    DirectoryEvent, DirectoryWatch, ReadinessSocket, Startup, test_name, until,
+    DirectoryEvent, DirectoryWatch, ReadinessSocket, Startup, readable, test_name, until,
 };
 use voidportd::state::lock::lock_path;
 
@@ -123,13 +124,25 @@ impl Foreground {
         fs::read_to_string(&self.log).unwrap_or_else(|error| format!("(no log: {error})"))
     }
 
-    fn signal(&mut self, signal: Signal) -> (bool, Duration) {
-        let child = self.child.as_mut().expect("the mount is still running");
-        let started = Instant::now();
+    fn raise(&self, signal: Signal) {
+        let child = self.child.as_ref().expect("the mount is still running");
         rustix::process::kill_process(Pid::from_child(child), signal)
             .expect("the signal is delivered");
-        let status = child.wait().expect("the mount process is waitable");
-        self.child = None;
+    }
+
+    /// Returns once the client has logged `line`. Fails once the client has
+    /// exited without it.
+    fn until_said(&self, line: &str) {
+        let child = self.child.as_ref().expect("the mount is still running");
+        let exited =
+            pidfd_open(Pid::from_child(child), PidfdFlags::empty()).expect("the client runs");
+        until(|| readable(&exited), || self.said().contains(line));
+    }
+
+    fn signal(&mut self, signal: Signal) -> (bool, Duration) {
+        let started = Instant::now();
+        self.raise(signal);
+        let status = self.wait();
         (status.success(), started.elapsed())
     }
 
@@ -284,14 +297,17 @@ fn a_signalled_mount_unmounts_itself() {
             "{label}: a signalled mount must unmount itself"
         );
         // A warning on the way out would report a successful unmount as a
-        // failed one. An error is checked too: a teardown that does not wait
-        // for a callback the kernel was still owed when the signal arrived
-        // drops it unanswered and logs that, and it still unmounts cleanly and
-        // exits zero.
+        // failed one. The wait for a request still in flight at the signal is
+        // the one warning that may appear. An error is checked too: a teardown
+        // that does not wait for a callback the kernel was still owed when the
+        // signal arrived drops it unanswered and logs that, and it still
+        // unmounts cleanly and exits zero.
         let said = guest.said();
         for alarm in ["WARN", "ERROR"] {
             assert!(
-                !said.contains(alarm),
+                !said
+                    .lines()
+                    .any(|line| line.contains(alarm) && !line.contains(WAITING_FOR_THE_SERVER)),
                 "{label}: a teardown that unmounted cleanly said {alarm}:\n{said}"
             );
         }
@@ -408,6 +424,107 @@ fn a_signalled_mount_with_a_busy_mountpoint_still_exits() {
         eventually(PATIENCE, || umount_with_client(guest.mountpoint())
             .is_ok_and(|status| status.success())),
         "`voidport umount` should recover the mountpoint once it is idle"
+    );
+    assert_eq!(probe(guest.mountpoint()), Mountpoint::Unmounted);
+}
+
+/// What the client logs once its signalled teardown waits for the server.
+const WAITING_FOR_THE_SERVER: &str = "another SIGINT or SIGTERM ends the connection to the server";
+
+/// Starts a client on a relay with the directory `tree` looked up already, so
+/// that the next lookup the relay sees is the one of a name in `tree`.
+fn start_on_a_relay(ground: &Ground, relay: &Relay, label: &str) -> Foreground {
+    let Some(guest) = Foreground::start_at(ground, &relay.url("work", ""), label, &[]) else {
+        panic!("the mount never came up");
+    };
+    fs::metadata(guest.mountpoint().join("tree"))
+        .map(drop)
+        .expect("the mount serves");
+    guest
+}
+
+/// Waits until the relay has `request` pending. Fails once the thread whose
+/// call sends it has returned, because nothing can send it any more.
+fn until_pending<T>(request: &mpsc::Receiver<usize>, calling: &std::thread::JoinHandle<T>) {
+    until(|| calling.is_finished(), || request.try_recv().is_ok());
+}
+
+/// The relay never forwards the lookup to the server, so the first signal
+/// waits for it and a second one ends it.
+#[test]
+fn a_second_signal_ends_a_lookup_its_server_never_answers() {
+    preflight();
+    let ground = Ground::start("signal-unanswered-lookup");
+    let relay = Relay::start(&ground.socket());
+    let mut guest = start_on_a_relay(&ground, &relay, "lookup");
+    let held = relay.arm(Opcode::Lookup, Cut::HoldRequest(Latch::default()));
+    let unseen = guest.mountpoint().join("tree/never-seen");
+    let looking_up = std::thread::spawn(move || fs::metadata(unseen));
+    until_pending(&held, &looking_up);
+
+    guest.raise(Signal::TERM);
+    guest.until_said(WAITING_FOR_THE_SERVER);
+    let (clean, _) = guest.signal(Signal::TERM);
+    let looked_up = looking_up
+        .join()
+        .expect("the thread that waited on the mount returns");
+    assert!(
+        clean,
+        "a signalled mount should unmount and exit cleanly, and it said:\n{}",
+        guest.said()
+    );
+    assert_eq!(
+        looked_up
+            .as_ref()
+            .err()
+            .and_then(std::io::Error::raw_os_error),
+        Some(Errno::INTR.raw_os_error()),
+        "the second signal cancels the lookup: {looked_up:?}"
+    );
+    assert_eq!(probe(guest.mountpoint()), Mountpoint::Unmounted);
+}
+
+/// The second lookup is sent after the teardown began to wait, and the
+/// teardown waits for its reply as for the first.
+#[test]
+fn a_signalled_mount_waits_for_a_request_sent_during_its_teardown() {
+    preflight();
+    let ground = Ground::start("signal-later-request");
+    let relay = Relay::start(&ground.socket());
+    let mut guest = start_on_a_relay(&ground, &relay, "later");
+    let lookup = |name: &str, latch: &Latch| {
+        let held = relay.arm(Opcode::Lookup, Cut::HoldRequest(latch.clone()));
+        let unseen = guest.mountpoint().join("tree").join(name);
+        let looking_up = std::thread::spawn(move || fs::metadata(unseen));
+        until_pending(&held, &looking_up);
+        looking_up
+    };
+    let (first, second) = (Latch::default(), Latch::default());
+    let earlier = lookup("earlier", &first);
+
+    guest.raise(Signal::TERM);
+    guest.until_said(WAITING_FOR_THE_SERVER);
+    let later = lookup("later", &second);
+    first.release();
+    second.release();
+    for looking_up in [earlier, later] {
+        let looked_up = looking_up
+            .join()
+            .expect("the thread that waited on the mount returns");
+        assert_eq!(
+            looked_up
+                .as_ref()
+                .err()
+                .and_then(std::io::Error::raw_os_error),
+            Some(Errno::NOENT.raw_os_error()),
+            "the server replied to the lookup: {looked_up:?}"
+        );
+    }
+    let status = guest.wait();
+    assert!(
+        status.success(),
+        "a signalled mount should unmount and exit cleanly, and it said:\n{}",
+        guest.said()
     );
     assert_eq!(probe(guest.mountpoint()), Mountpoint::Unmounted);
 }

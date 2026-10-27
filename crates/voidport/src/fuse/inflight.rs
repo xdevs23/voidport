@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rustix::process::Pid;
 
@@ -14,11 +15,19 @@ use crate::signal::Wait;
 /// completed.
 #[derive(Debug, Default)]
 pub struct InFlight {
-    owed: Mutex<HashMap<u64, OwedCallback>>,
+    owed: Mutex<Owed>,
     settled: Condvar,
     /// Tells the callbacks owed for one `unique` apart, so the ticket of a
     /// replaced callback leaves the callback that replaced it.
     generations: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct Owed {
+    callbacks: HashMap<u64, OwedCallback>,
+    /// The threads in [`InFlight::settle`]. While there are none, a reply
+    /// wakes nobody.
+    settling: usize,
 }
 
 #[derive(Debug)]
@@ -42,22 +51,26 @@ pub(super) enum Delivery {
 }
 
 impl InFlight {
-    /// The deadline stops a callback whose server never answers from holding up
-    /// a process that was asked to stop.
-    pub fn settle(&self, deadline: Instant) {
+    /// Returns once no callback is owed, including one owed while it waits.
+    /// Where callbacks are owed, `waiting` is first given their count, outside
+    /// the lock.
+    pub fn settle(&self, waiting: impl FnOnce(NonZeroUsize)) {
+        let Some(owed) = NonZeroUsize::new(self.lock().callbacks.len()) else {
+            return;
+        };
+        waiting(owed);
         let mut owed = self.lock();
-        while let Some(remaining) = wait_left(owed.len(), deadline, Instant::now()) {
-            owed = self
-                .settled
-                .wait_timeout(owed, remaining)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
+        owed.settling += 1;
+        let mut owed = self
+            .settled
+            .wait_while(owed, |owed| !owed.callbacks.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
+        owed.settling -= 1;
     }
 
     #[must_use]
     pub fn is_settled(&self) -> bool {
-        self.lock().is_empty()
+        self.lock().callbacks.is_empty()
     }
 
     pub(super) fn owe(
@@ -74,7 +87,7 @@ impl InFlight {
             caller_thread,
             wait,
         };
-        if self.lock().insert(unique, owed).is_some() {
+        if self.lock().callbacks.insert(unique, owed).is_some() {
             tracing::warn!(
                 unique,
                 "the kernel sent a request whose callback is still owed"
@@ -96,7 +109,7 @@ impl InFlight {
         unique: u64,
         ends_the_call: impl FnOnce(Option<Pid>, Wait) -> bool,
     ) -> Delivery {
-        match self.lock().get(&unique) {
+        match self.lock().callbacks.get(&unique) {
             None => Delivery::Unregistered,
             Some(owed) if ends_the_call(owed.caller_thread, owed.wait) => {
                 owed.raise.raise();
@@ -107,11 +120,14 @@ impl InFlight {
     }
 
     pub fn interrupt_all(&self) {
-        self.lock().values().for_each(|owed| owed.raise.raise());
+        self.lock()
+            .callbacks
+            .values()
+            .for_each(|owed| owed.raise.raise());
     }
 
     fn is_owed(&self, unique: u64) -> bool {
-        self.lock().contains_key(&unique)
+        self.lock().callbacks.contains_key(&unique)
     }
 
     /// Runs `ask_again` after [`ASK_AGAIN_AFTER`] if request `unique` still
@@ -123,7 +139,7 @@ impl InFlight {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<u64, OwedCallback>> {
+    fn lock(&self) -> MutexGuard<'_, Owed> {
         self.owed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -131,11 +147,6 @@ impl InFlight {
 /// A signal that arrives after the declined interrupt of a request ends the
 /// request within this time, short to a person who presses Ctrl-C.
 const ASK_AGAIN_AFTER: Duration = Duration::from_millis(100);
-
-fn wait_left(owed: usize, deadline: Instant, now: Instant) -> Option<Duration> {
-    let remaining = deadline.saturating_duration_since(now);
-    (owed > 0 && !remaining.is_zero()).then_some(remaining)
-}
 
 /// Dropping a ticket is how a callback whose task is dropped instead of
 /// finished, as a released runtime does, stops being counted.
@@ -150,12 +161,13 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         let mut owed = self.owed.lock();
         if owed
+            .callbacks
             .get(&self.unique)
             .is_some_and(|callback| callback.generation == self.generation)
         {
-            drop(owed.remove(&self.unique));
+            drop(owed.callbacks.remove(&self.unique));
         }
-        if owed.is_empty() {
+        if owed.callbacks.is_empty() && owed.settling > 0 {
             self.owed.settled.notify_all();
         }
     }
@@ -163,55 +175,58 @@ impl Drop for Ticket {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::{self, Receiver};
+    use std::thread::JoinHandle;
+
     use super::*;
 
     #[test]
     fn a_teardown_that_is_owed_nothing_does_not_wait() {
         let inflight = Arc::<InFlight>::default();
-        assert!(inflight.is_settled());
-        let now = Instant::now();
-        assert_eq!(wait_left(0, now + Duration::from_secs(30), now), None);
-        inflight.settle(now + Duration::from_secs(30));
+        inflight.settle(|owed| panic!("{owed} callbacks were waited for"));
+    }
+
+    /// The settling thread reports the count it waits for, and returns whether
+    /// anything was still owed when it returned.
+    fn settle_on_a_thread(inflight: &Arc<InFlight>) -> (Receiver<usize>, JoinHandle<bool>) {
+        let (waiting, counted) = mpsc::channel();
+        let settling = std::thread::spawn({
+            let inflight = Arc::clone(inflight);
+            move || {
+                inflight.settle(|owed| waiting.send(owed.get()).expect("the test counts"));
+                inflight.is_settled()
+            }
+        });
+        (counted, settling)
     }
 
     #[test]
-    fn a_callback_still_owed_is_waited_for_until_the_deadline() {
-        let now = Instant::now();
-        let deadline = now + Duration::from_millis(100);
-        assert_eq!(
-            wait_left(1, deadline, now),
-            Some(Duration::from_millis(100))
-        );
-        assert_eq!(
-            wait_left(1, deadline, now + Duration::from_millis(50)),
-            Some(Duration::from_millis(50))
-        );
-        assert_eq!(wait_left(1, deadline, deadline), None);
-        assert_eq!(
-            wait_left(1, deadline, deadline + Duration::from_secs(1)),
-            None
-        );
-    }
-
-    #[test]
-    fn an_outstanding_callback_is_waited_out() {
+    fn a_settle_returns_once_the_last_owed_callback_is_answered() {
         let inflight = Arc::<InFlight>::default();
-        let (owed, _) = inflight.owe(1, None, Wait::Killable);
-        assert!(!inflight.is_settled());
-        let answering = std::thread::spawn(move || drop(owed));
-        inflight.settle(Instant::now() + Duration::from_secs(30));
-        answering.join().expect("the answering thread finishes");
-        assert!(inflight.is_settled());
-    }
-
-    #[test]
-    fn a_callback_that_never_answers_is_waited_out_only_to_the_deadline() {
-        let inflight = Arc::<InFlight>::default();
-        let _owed = inflight.owe(1, None, Wait::Killable);
-        inflight.settle(Instant::now());
+        let (first, _) = inflight.owe(1, None, Wait::Killable);
+        let (second, _) = inflight.owe(2, None, Wait::Killable);
+        let (counted, settling) = settle_on_a_thread(&inflight);
+        assert_eq!(counted.recv(), Ok(2));
+        drop(first);
+        drop(second);
         assert!(
-            !inflight.is_settled(),
-            "nothing answered, so it is still owed"
+            settling.join().expect("the settling thread returns"),
+            "`settle` returned while a callback was owed"
+        );
+    }
+
+    #[test]
+    fn a_settle_waits_for_a_callback_owed_after_it_began() {
+        let inflight = Arc::<InFlight>::default();
+        let (earlier, _) = inflight.owe(1, None, Wait::Killable);
+        let (counted, settling) = settle_on_a_thread(&inflight);
+        assert_eq!(counted.recv(), Ok(1));
+        let (later, _) = inflight.owe(2, None, Wait::Killable);
+        drop(earlier);
+        drop(later);
+        assert!(
+            settling.join().expect("the settling thread returns"),
+            "`settle` returned while the later callback was owed"
         );
     }
 
