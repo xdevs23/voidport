@@ -3080,6 +3080,7 @@ dependencies = [
  "voidport-control",
  "voidport-proto",
  "voidport-spawn",
+ "voidport-test-host",
  "voidport-test-support",
  "vsock",
  "zerocopy",

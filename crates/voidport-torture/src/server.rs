@@ -22,6 +22,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 use voidport::url::MountUrl;
 use voidport_spawn::{Program, Stream};
+use voidport_test_host::TempDir;
 
 use crate::resource::ServerPid;
 use crate::wire;
@@ -76,6 +77,7 @@ pub struct Supervisor {
     /// control mutation, the interval of the persist of the server. A
     /// crash-consistency assertion that never met a persist asserts nothing.
     inside_mutation: AtomicU64,
+    _directory: TempDir,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -91,12 +93,16 @@ impl Supervisor {
     /// open closes its copies of the descriptors on that mount, and each close
     /// issues a `FLUSH` (see `voidport_spawn::start_launcher`).
     ///
+    /// The supervisor shares `directory`, the directory the server writes
+    /// into, so the directory is removed only once the server has stopped.
+    ///
     /// # Errors
     ///
     /// Returns why the launcher or the server cannot be started, or the server
     /// completes no handshake in time.
     pub fn start(
         binary: &Path,
+        directory: &TempDir,
         state: &Path,
         control: &Path,
         ready: &MountUrl,
@@ -112,6 +118,7 @@ impl Supervisor {
             quiet: RwLock::new(()),
             stops: [AtomicU64::new(0), AtomicU64::new(0)],
             inside_mutation: AtomicU64::new(0),
+            _directory: directory.clone(),
         };
         supervisor.start_again()?;
         Ok(supervisor)
@@ -375,6 +382,7 @@ mod tests {
         let url = MountUrl::parse("voidport://127.0.0.1:1/@ns").expect("a url");
         let error = Supervisor::start(
             Path::new("/nonexistent/voidportd"),
+            &TempDir::owned_elsewhere(Path::new("/nonexistent")),
             Path::new("/nonexistent/state.toml"),
             Path::new("/nonexistent/control.sock"),
             &url,

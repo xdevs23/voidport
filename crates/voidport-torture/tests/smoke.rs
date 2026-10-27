@@ -102,6 +102,7 @@ fn every_class_runs_briefly_with_the_invariants_on() {
     let server = Arc::new(
         Supervisor::start(
             &daemon,
+            &directory,
             &state,
             &directory.path().join("control.sock"),
             &parsed,

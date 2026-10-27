@@ -21,6 +21,9 @@ voidport-proto = { workspace = true, features = ["userspace"] }
 # The shell that starts the servers comes from a thread whose descriptor table
 # contains no file of a mount of the run; see `server`.
 voidport-spawn = { workspace = true }
+# The supervisor shares the directory the server writes into. A test
+# therefore removes it only once the server has stopped.
+voidport-test-host = { workspace = true }
 
 anyhow = { workspace = true }
 clap = { workspace = true }

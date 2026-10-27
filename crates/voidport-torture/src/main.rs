@@ -9,6 +9,7 @@ use std::sync::Arc;
 use clap::Parser as _;
 use voidport::guardian::Launch;
 use voidport::url::MountUrl;
+use voidport_test_host::TempDir;
 
 use voidport_torture::mounts::GUARDIAN;
 use voidport_torture::{Plan, Probe, Seed, ServerPid, Supervisor};
@@ -51,8 +52,11 @@ fn torture(arguments: &cli::Run) -> anyhow::Result<bool> {
                     .first()
                     .ok_or_else(|| anyhow::anyhow!("a run needs a URL"))?,
             )?;
+            // The directory is the operator's, so the run removes nothing.
+            let directory = TempDir::owned_elsewhere(state.parent().unwrap_or(state));
             Some(Arc::new(Supervisor::start(
                 binary,
+                &directory,
                 state,
                 &control,
                 &ready,
