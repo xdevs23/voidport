@@ -130,10 +130,10 @@ impl Device {
         self.write(unique, -reply_errno(error), [&[], &[]])
     }
 
-    pub(crate) fn notify(&self, code: NotifyCode, payload: &[u8]) -> Result<(), Errno> {
+    pub(crate) fn notify(&self, code: NotifyCode, payload: [&[u8]; 2]) -> Result<(), Errno> {
         // A notification is a message for request 0, with its code in place of
         // the error.
-        self.write(0, code.wire(), [payload, &[]])
+        self.write(0, code.wire(), payload)
     }
 
     fn write(&self, unique: u64, error: i32, payload: [&[u8]; 2]) -> Result<(), Errno> {
@@ -279,7 +279,9 @@ pub(crate) mod tests {
     #[test]
     fn a_notification_is_a_message_for_request_zero_with_its_code() {
         let (device, kernel) = kernel(&[]);
-        device.notify(NotifyCode::Resend, &[]).expect("written");
+        device
+            .notify(NotifyCode::Resend, [&[], &[]])
+            .expect("written");
         let (header, payload) = answer(&kernel);
         assert_eq!(
             (header.unique.get(), header.error.get()),

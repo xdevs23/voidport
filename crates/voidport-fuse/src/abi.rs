@@ -90,6 +90,7 @@ pub(crate) mod opcode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NotifyCode {
     InvalInode,
+    InvalEntry,
     Resend,
     IncEpoch,
 }
@@ -98,6 +99,7 @@ impl NotifyCode {
     pub(crate) fn wire(self) -> i32 {
         match self {
             Self::InvalInode => 2,
+            Self::InvalEntry => 3,
             Self::Resend => 7,
             Self::IncEpoch => 8,
         }
@@ -438,6 +440,14 @@ layouts! {
         off: I64,
         len: I64,
     }
+
+    /// `struct fuse_notify_inval_entry_out`, without the name and the zero
+    /// byte that follow it.
+    pub(crate) struct NotifyInvalEntryOut {
+        parent: U64,
+        namelen: U32,
+        flags: U32,
+    }
 }
 
 #[cfg(test)]
@@ -467,6 +477,7 @@ mod tests {
         assert_eq!(size_of::<Dirent>(), 24);
         assert_eq!(size_of::<Direntplus>(), 152);
         assert_eq!(size_of::<NotifyInvalInodeOut>(), 24);
+        assert_eq!(size_of::<NotifyInvalEntryOut>(), 16);
         assert_eq!(size_of::<SetxattrIn>(), 8);
     }
 }

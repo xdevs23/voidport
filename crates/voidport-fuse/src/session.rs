@@ -7,7 +7,7 @@ use std::thread;
 
 use rustix::io::Errno;
 use zerocopy::IntoBytes as _;
-use zerocopy::byteorder::native_endian::{I64, U64};
+use zerocopy::byteorder::native_endian::{I64, U32, U64};
 
 use crate::abi::{self, NotifyCode, opcode};
 use crate::device::Device;
@@ -433,8 +433,40 @@ impl Notifier {
         };
         match self
             .device
-            .notify(NotifyCode::InvalInode, notification.as_bytes())
+            .notify(NotifyCode::InvalInode, [notification.as_bytes(), &[]])
         {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Drops `name` in the directory `parent` from the names the kernel
+    /// caches, and with it the attributes and the listing of `parent`. A name
+    /// in use stays until nothing uses it, and the kernel then drops an inode
+    /// that no other name refers to (`fuse_reverse_inval_entry` in
+    /// `fs/fuse/dir.c`).
+    ///
+    /// This is `FUSE_NOTIFY_INVAL_ENTRY` and not `FUSE_NOTIFY_DELETE`: the
+    /// latter clears the link count of the inode, which is wrong for a name of
+    /// a file that has another name, and it fails for a directory in use.
+    ///
+    /// # Errors
+    ///
+    /// `ENAMETOOLONG` for a name longer than the kernel takes, and otherwise
+    /// the error of the kernel. A name the kernel does not cache counts as
+    /// success.
+    pub fn invalidate_entry(&self, parent: u64, name: &[u8]) -> Result<(), Errno> {
+        let notification = abi::NotifyInvalEntryOut {
+            parent: U64::new(parent),
+            namelen: U32::new(u32::try_from(name.len()).map_err(|_| Errno::NAMETOOLONG)?),
+            flags: U32::ZERO,
+        };
+        // The kernel reads the name up to a zero byte it requires.
+        let terminated = [name, &[0]].concat();
+        match self.device.notify(
+            NotifyCode::InvalEntry,
+            [notification.as_bytes(), &terminated],
+        ) {
             Ok(()) | Err(Errno::NOENT) => Ok(()),
             Err(error) => Err(error),
         }
@@ -445,7 +477,7 @@ impl Notifier {
     /// The error of the kernel: `EINVAL` from a kernel without
     /// `FUSE_NOTIFY_RESEND`, and before `FUSE_INIT` is answered.
     pub fn resend(&self) -> Result<(), Errno> {
-        self.device.notify(NotifyCode::Resend, &[])
+        self.device.notify(NotifyCode::Resend, [&[], &[]])
     }
 
     /// Makes every name the kernel caches of the mount stale, so that the next
@@ -459,7 +491,7 @@ impl Notifier {
     /// The kernel returns `EINVAL` when it lacks `FUSE_NOTIFY_INC_EPOCH`
     /// ([`Notifier::expires_names`]).
     pub fn expire_names(&self) -> Result<(), Errno> {
-        self.device.notify(NotifyCode::IncEpoch, &[])
+        self.device.notify(NotifyCode::IncEpoch, [&[], &[]])
     }
 
     /// Whether the kernel takes [`Notifier::expire_names`].
@@ -530,7 +562,6 @@ mod tests {
     use std::sync::Mutex;
 
     use zerocopy::FromBytes as _;
-    use zerocopy::byteorder::native_endian::U32;
 
     use super::*;
     use crate::device::tests::{answer, kernel};
@@ -811,6 +842,29 @@ mod tests {
             assert_eq!((header.unique.get(), header.error.get()), (0, code.wire()));
             assert!(payload.is_empty());
         }
+    }
+
+    #[test]
+    fn an_entry_invalidation_is_a_notification_with_its_parent_and_terminated_name() {
+        let (device, kernel) = kernel(&[]);
+        let notifier = Notifier {
+            device: Arc::new(device),
+            expires_names: true,
+        };
+        notifier.invalidate_entry(4, b"removed").expect("sent");
+
+        let (header, payload) = answer(&kernel);
+        assert_eq!(
+            (header.unique.get(), header.error.get()),
+            (0, NotifyCode::InvalEntry.wire())
+        );
+        let (entry, name) = abi::NotifyInvalEntryOut::read_from_prefix(&payload)
+            .expect("the parent, the length and the flags");
+        assert_eq!(
+            (entry.parent.get(), entry.namelen.get(), entry.flags.get()),
+            (4, 7, 0)
+        );
+        assert_eq!(name, b"removed\0");
     }
 
     struct Threads(Arc<Mutex<Vec<thread::ThreadId>>>);
