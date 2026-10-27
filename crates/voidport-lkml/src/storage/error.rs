@@ -11,10 +11,8 @@ use voidport_spawn::SpawnError;
 pub enum StorageError {
     #[error(transparent)]
     Directory(#[from] DirectoryError),
-    #[error(transparent)]
-    CreateCorpus(std::io::Error),
-    #[error(transparent)]
-    SyncCorpusParent(std::io::Error),
+    #[error("create the corpus directory")]
+    CreateCorpus(#[source] DirectoryError),
     #[error("open corpus directory without following a symlink")]
     OpenCorpus(#[source] DirectoryError),
     #[error("corpus must be owned by caller")]

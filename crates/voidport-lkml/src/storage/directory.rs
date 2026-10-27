@@ -9,8 +9,31 @@ use std::{
     path::Path,
 };
 
+/// Every directory and file the collector creates is for the account that
+/// runs the collector only.
+const ACCOUNT_ONLY_DIRECTORY: Mode = Mode::RWXU;
+const ACCOUNT_ONLY_FILE: Mode = Mode::RUSR.union(Mode::WUSR);
+
 pub struct Directory(pub File);
 impl Directory {
+    /// Creates the directory at `path` and syncs the directory that contains
+    /// it, following a symlink in the path to that directory.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the directory cannot be created or its parent cannot be
+    /// synced. A directory that already exists fails with
+    /// [`DirectoryError::Create`] of [`Errno::EXIST`].
+    pub(crate) fn create_at(path: &Path) -> Result<(), DirectoryError> {
+        fs::mkdir(path, ACCOUNT_ONLY_DIRECTORY).map_err(DirectoryError::Create)?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)
+            .and_then(|parent| parent.sync_all())
+            .map_err(DirectoryError::Sync)
+    }
     /// # Errors
     ///
     /// Fails when `path` cannot be opened as a directory without following a
@@ -41,8 +64,7 @@ impl Directory {
     /// cannot be created or synced.
     pub fn create(&self, name: &str) -> Result<(), DirectoryError> {
         component(OsStr::new(name))?;
-        fs::mkdirat(&self.0, name, Mode::RUSR | Mode::WUSR | Mode::XUSR)
-            .map_err(DirectoryError::Create)?;
+        fs::mkdirat(&self.0, name, ACCOUNT_ONLY_DIRECTORY).map_err(DirectoryError::Create)?;
         self.sync()
     }
     pub(crate) fn mkdir(&self, name: &str) -> Result<Self, DirectoryError> {
@@ -60,7 +82,7 @@ impl Directory {
                 &self.0,
                 name.as_ref(),
                 flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-                Mode::RUSR | Mode::WUSR,
+                ACCOUNT_ONLY_FILE,
             )
             .map_err(DirectoryError::Open)?,
         );

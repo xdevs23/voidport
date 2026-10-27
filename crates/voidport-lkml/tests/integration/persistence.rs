@@ -1,12 +1,15 @@
 use crate::corpus::*;
 use crate::faulty_filesystem::{FaultyFilesystem, wait_for_held_sync};
-use rustix::process::{
-    DumpableBehavior, Resource, Rlimit, getrlimit, set_dumpable_behavior, setrlimit,
+use rustix::{
+    fs::Mode,
+    process::{
+        DumpableBehavior, Resource, Rlimit, getrlimit, set_dumpable_behavior, setrlimit, umask,
+    },
 };
 use std::{
     fs,
     os::unix::{
-        fs::{MetadataExt, symlink},
+        fs::{MetadataExt, PermissionsExt, symlink},
         process::ExitStatusExt,
     },
     path::{Path, PathBuf},
@@ -369,6 +372,39 @@ fn concurrent_initializers_and_shared_readers_keep_one_lock_inode() {
     assert_eq!(fs::metadata(path.join(".lock")).unwrap().ino(), inode);
     drop(writer);
     assert!(Corpus::open(&path).is_ok());
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().mode() & 0o777
+}
+
+#[test]
+fn a_created_corpus_is_for_its_account_only() {
+    // The child creates the corpus under an empty umask, which takes no bit
+    // away, so the mode is the one the collector asks for.
+    if let Some(path) = std::env::var_os("LKML_UNMASKED_CORPUS") {
+        let _previous_umask_ends_with_this_child = umask(Mode::empty());
+        drop(Writer::open(Path::new(&path), configuration(&["q"])).unwrap());
+        return;
+    }
+    let temp = temporary();
+    let created = temp.path().join("created");
+    let output = rerun(&test_name!(a_created_corpus_is_for_its_account_only))
+        .env("LKML_UNMASKED_CORPUS", &created)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(mode(&created), 0o700, "{:o}", mode(&created));
+}
+
+#[test]
+fn an_existing_corpus_folder_keeps_its_mode() {
+    let temp = temporary();
+    let existing = temp.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+    drop(Writer::open(&existing, configuration(&["q"])).unwrap());
+    assert_eq!(mode(&existing), 0o755, "{:o}", mode(&existing));
 }
 
 #[test]

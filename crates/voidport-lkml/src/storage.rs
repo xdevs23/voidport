@@ -76,17 +76,8 @@ fn lock(path: &Path, access: Access) -> Result<(Directory, File), StorageError> 
     voidport_spawn::start_launcher().map_err(StorageError::Launcher)?;
     let writable = access == Access::Write;
     if writable {
-        match std::fs::create_dir(path) {
-            Ok(()) => {
-                let parent = path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or(Path::new("."));
-                File::open(parent)
-                    .and_then(|parent| parent.sync_all())
-                    .map_err(StorageError::SyncCorpusParent)?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        match Directory::create_at(path) {
+            Ok(()) | Err(DirectoryError::Create(Errno::EXIST)) => {}
             Err(error) => return Err(StorageError::CreateCorpus(error)),
         }
     }
