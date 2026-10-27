@@ -18,7 +18,7 @@ use std::time::Duration;
 use rustix::io::Errno;
 use serde_json::Value;
 use support::daemon::{LOOPBACK_CID, PATIENCE, Restartable, eventually, state_is};
-use support::{Guest, Lines, TempDir, errno, preflight, vsock_preflight};
+use support::{Guest, Lines, TempDir, errno, preflight, temp_dir_for_mounts, vsock_preflight};
 use voidport::client::MountState;
 use voidport::mount::{Mount, MountOptions};
 use voidport::url::{Endpoint, MountUrl};
@@ -43,7 +43,7 @@ impl Ground {
         if !vsock_preflight() {
             return None;
         }
-        let directory = TempDir::new(label);
+        let directory = temp_dir_for_mounts(label);
         let tree = directory.directory("tree");
         fs::write(tree.join("data.bin"), CONTENTS).expect("a writable tree");
         fs::write(tree.join("note.txt"), b"note").expect("a writable tree");
@@ -239,7 +239,7 @@ fn a_subscription_streams_a_delta_and_ends_cleanly_over_vsock() {
     if !vsock_preflight() {
         return;
     }
-    let directory = TempDir::new("vsock-subscribe");
+    let directory = temp_dir_for_mounts("vsock-subscribe");
     let tree = directory.directory("tree");
     let server =
         Restartable::start_on_any_vsock_port(&directory, |listener| state_file(&tree, listener));

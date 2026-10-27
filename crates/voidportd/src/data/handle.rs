@@ -286,7 +286,7 @@ mod tests {
     use crate::data::locks::LockSets;
     use crate::host::lock::LockKind;
     use voidport_rules::{EffectiveMode, HostBacking, HostTarget};
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     fn name(raw: &str) -> Name {
         Name::new(raw).expect("valid name")
@@ -306,8 +306,8 @@ mod tests {
         Arc::new(LockSets::default()).join(identity)
     }
 
-    fn handle(scratch: &Scratch) -> FileHandle {
-        let path = scratch.file("file", &[0u8; 64]);
+    fn handle(scratch: &TempDir) -> FileHandle {
+        let path = scratch.write("file", &[0u8; 64]);
         let pinned = Arc::new(
             rustix::fs::openat(
                 rustix::fs::CWD,
@@ -342,9 +342,9 @@ mod tests {
 
     #[test]
     fn a_handle_permits_the_lock_kinds_its_access_covers() {
-        let scratch = Scratch::new("handle");
+        let scratch = TempDir::new("handle");
         let opened = |flags: OFlags| {
-            let path = scratch.file("file", &[0u8; 64]);
+            let path = scratch.write("file", &[0u8; 64]);
             let pinned = Arc::new(
                 rustix::fs::openat(
                     rustix::fs::CWD,
@@ -376,8 +376,8 @@ mod tests {
 
     #[test]
     fn a_handle_records_that_it_appends_and_its_preferred_block() {
-        let scratch = Scratch::new("handle");
-        let path = scratch.file("log", b"x");
+        let scratch = TempDir::new("handle");
+        let path = scratch.write("log", b"x");
         let pinned = Arc::new(
             rustix::fs::openat(
                 rustix::fs::CWD,
@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn handles_are_typed_and_named_once() {
-        let scratch = Scratch::new("handle");
+        let scratch = TempDir::new("handle");
         let mut table = HandleTable::new(crate::data::ids::Generations::seeded().space());
         assert!(table.is_empty());
 

@@ -291,14 +291,14 @@ pub fn parallel_rw(
 
 #[cfg(test)]
 mod tests {
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     use super::*;
     use crate::scenario::tests::common;
 
     #[test]
     fn every_reader_sees_every_record_the_writer_appends() {
-        let scratch = Scratch::new("bench-one-writer");
+        let scratch = TempDir::new("bench-one-writer");
         let run = one_writer_many_readers(
             &common(&scratch),
             3,
@@ -318,7 +318,7 @@ mod tests {
 
     #[test]
     fn parallel_rw_reports_the_operations_of_every_worker() {
-        let scratch = Scratch::new("bench-parallel-rw");
+        let scratch = TempDir::new("bench-parallel-rw");
         let run = parallel_rw(&common(&scratch), 3, 4, 4, 1).expect("the scenario runs");
         for rep in &run.per_rep {
             assert_eq!((rep.ops, rep.bytes), (12, 12 * 2 * 4096));

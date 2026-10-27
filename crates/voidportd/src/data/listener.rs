@@ -646,7 +646,7 @@ pub enum ListenerError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     #[test]
     fn a_transport_is_spelled_the_way_the_configured_listener_tags_itself() {
@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn one_failing_listener_leaves_nothing_bound() {
-        let scratch = Scratch::new("listeners");
+        let scratch = TempDir::new("listeners");
         let path = scratch.join("data.sock");
         let error = BoundListener::bind_all(&[
             Listener::Unix { path: path.clone() },
@@ -732,7 +732,7 @@ mod tests {
 
     #[test]
     fn tcp_and_unix_bind_and_report_their_endpoints() {
-        let scratch = Scratch::new("listeners");
+        let scratch = TempDir::new("listeners");
         let path = scratch.join("data.sock");
         let bound = BoundListener::bind_all(&[
             Listener::Tcp {

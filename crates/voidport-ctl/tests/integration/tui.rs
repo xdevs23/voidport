@@ -19,8 +19,8 @@ target = "project"
 #[test]
 fn a_mutation_made_through_the_cli_reaches_a_watching_interface() {
     let directory = TempDir::new("tui-and-ctl");
-    directory.directory("project");
-    directory.directory("extra");
+    drop(directory.directory("project"));
+    drop(directory.directory("extra"));
     let server = server(&directory, STATE);
     let mut interface = Harness::attach(server.socket()).expect("the control socket accepts");
 

@@ -2,7 +2,7 @@ use super::*;
 use std::time::Duration;
 
 use rustix::fs::Mode;
-use voidport_test_host::Scratch;
+use voidport_test_host::TempDir;
 
 use crate::data::descriptor_budget::DescriptorBudget;
 use crate::data::leases::LeaseThread;
@@ -33,7 +33,7 @@ fn postponed(served: Result<Io, Unserved>) -> Postponed {
 #[tokio::test]
 async fn a_recall_without_a_reply_closes_once_the_window_has_surely_passed() {
     let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
-    let scratch = Scratch::new("recall-deadline");
+    let scratch = TempDir::new("recall-deadline");
     let (pinned, identity) = pinned_file(&scratch, "file");
     let recalls = Recalls::new();
     recalls.route(Some(&NotificationQueue::new()));
@@ -54,7 +54,7 @@ async fn a_recall_without_a_reply_closes_once_the_window_has_surely_passed() {
 #[tokio::test]
 async fn a_read_into_the_page_cache_waits_until_a_lease_gives_its_slot_back() {
     let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
-    let scratch = Scratch::new("fill-budget");
+    let scratch = TempDir::new("fill-budget");
     let queue = NotificationQueue::new();
     let recalls = Recalls::new();
     recalls.route(Some(&queue));
@@ -85,7 +85,7 @@ async fn a_read_into_the_page_cache_waits_until_a_lease_gives_its_slot_back() {
 #[tokio::test]
 async fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
     let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
-    let scratch = Scratch::new("fill-renewal");
+    let scratch = TempDir::new("fill-renewal");
     let (pinned, identity) = pinned_file(&scratch, "file");
     let recalls = Recalls::new();
     recalls.route(Some(&NotificationQueue::new()));
@@ -104,7 +104,7 @@ async fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
 #[tokio::test]
 async fn a_read_into_the_page_cache_fails_with_eio_once_the_lease_thread_has_ended() {
     let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
-    let scratch = Scratch::new("fill-unleased");
+    let scratch = TempDir::new("fill-unleased");
     let (pinned, identity) = pinned_file(&scratch, "file");
     let recalls = Recalls::new();
     recalls.route(Some(&NotificationQueue::new()));
@@ -122,7 +122,7 @@ async fn a_read_into_the_page_cache_fails_with_eio_once_the_lease_thread_has_end
 #[tokio::test]
 async fn a_read_into_the_page_cache_waits_for_an_open_that_widens_the_description() {
     let thread = LeaseThread::start(DescriptorBudget::new(2)).expect("the lease thread starts");
-    let scratch = Scratch::new("fill-widening");
+    let scratch = TempDir::new("fill-widening");
     let (pinned, identity) = pinned_file(&scratch, "file");
     let queue = NotificationQueue::new();
     let recalls = Recalls::new();

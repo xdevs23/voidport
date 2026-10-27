@@ -5,7 +5,7 @@ use std::process::Output;
 
 use voidport_spawn::{Program, SpawnError, Stream};
 
-use crate::{Scratch, cleanup_failed};
+use crate::{TempDir, cleanup_failed};
 
 #[derive(Clone, Copy, Debug)]
 pub enum ImageFilesystem {
@@ -36,7 +36,7 @@ impl ImageFilesystem {
 pub struct LoopMount {
     /// `None` after a failed unmount, where removing it would recurse into the
     /// filesystem that is still mounted.
-    directory: Option<Scratch>,
+    directory: Option<TempDir>,
     mountpoint: PathBuf,
 }
 
@@ -57,7 +57,7 @@ impl LoopMount {
                 .write(true)
                 .open("/dev/loop-control")?,
         );
-        let directory = Scratch::new(label);
+        let directory = TempDir::new(label);
         let image = directory.join("image.bin");
         fs::File::create(&image)
             .and_then(|file| file.set_len(mib * 1024 * 1024))
@@ -70,11 +70,18 @@ impl LoopMount {
         // before.
         run(
             "mount",
-            &["-t", filesystem.name(), "-o", "loop", &image, &mountpoint],
+            &[
+                "-t",
+                filesystem.name(),
+                "-o",
+                "loop",
+                &image,
+                &mountpoint.display().to_string(),
+            ],
         );
         Ok(Self {
             directory: Some(directory),
-            mountpoint: mountpoint.into(),
+            mountpoint,
         })
     }
 

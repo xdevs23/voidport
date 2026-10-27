@@ -211,10 +211,10 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::fd::AsFd;
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
-    fn descriptions(scratch: &Scratch) -> (fs::File, fs::File) {
-        let path = scratch.file("file", &[0u8; 1024]);
+    fn descriptions(scratch: &TempDir) -> (fs::File, fs::File) {
+        let path = scratch.write("file", &[0u8; 1024]);
         let open = || {
             fs::OpenOptions::new()
                 .read(true)
@@ -237,7 +237,7 @@ mod tests {
 
     #[test]
     fn two_descriptions_of_one_process_genuinely_conflict() {
-        let scratch = Scratch::new("lock");
+        let scratch = TempDir::new("lock");
         let (first, second) = descriptions(&scratch);
 
         set(first.as_fd(), LockKind::Write, LockRange::new(0, 9)).expect("the range is free");
@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn closing_a_description_drops_its_locks() {
-        let scratch = Scratch::new("lock");
+        let scratch = TempDir::new("lock");
         let (first, second) = descriptions(&scratch);
         set(first.as_fd(), LockKind::Write, LockRange::whole_file()).expect("free");
         assert!(
@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn read_locks_share_and_write_locks_do_not() {
-        let scratch = Scratch::new("lock");
+        let scratch = TempDir::new("lock");
         let (first, second) = descriptions(&scratch);
         set(first.as_fd(), LockKind::Read, LockRange::new(0, 9)).expect("free");
         set(second.as_fd(), LockKind::Read, LockRange::new(0, 9)).expect("read locks share");

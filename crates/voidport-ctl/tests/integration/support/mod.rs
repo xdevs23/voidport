@@ -5,76 +5,11 @@
 //! suites share; the CLI is the real compiled binary, run as a separate
 //! process. Only the process boundary between them is simulated.
 
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 
-use voidport_test_support::{create_directory, daemon_config, remove_directory, scratch_root};
+use voidport_test_support::daemon_config;
 
-pub use voidport_test_support::RunningServer;
-
-/// Distinguishes temporary directories created within one process.
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-/// A temporary directory that removes itself.
-#[derive(Debug)]
-pub struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    /// Creates a uniquely named directory under
-    /// [`scratch_root`](voidport_test_support::scratch_root): the server's
-    /// control socket is bound inside it, so its depth is bounded by
-    /// `sun_path`, not by `$TMPDIR`.
-    #[must_use]
-    pub fn new(label: &str) -> Self {
-        let nanos = SystemTime::UNIX_EPOCH
-            .elapsed()
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = scratch_root().join(format!(
-            "voidport-ctl-{label}-{}-{sequence}-{nanos}",
-            std::process::id()
-        ));
-        create_directory(&path);
-        Self { path }
-    }
-
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// A path inside the directory.
-    #[must_use]
-    pub fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-
-    /// Creates a subdirectory.
-    ///
-    /// Graft targets are resolved when a namespace is built, so a rule naming
-    /// one needs it to exist before the server starts or the change is applied.
-    pub fn directory(&self, name: &str) {
-        create_directory(&self.join(name));
-    }
-
-    /// Writes a file inside the directory and returns its path.
-    pub fn write(&self, name: &str, contents: &str) -> PathBuf {
-        let path = self.join(name);
-        fs::write(&path, contents).expect("a writable temporary file");
-        path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        remove_directory(&self.path);
-    }
-}
+pub use voidport_test_support::{RunningServer, TempDir};
 
 /// Starts the server the CLI runs against.
 #[must_use]

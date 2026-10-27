@@ -120,7 +120,7 @@ mod tests {
     fn the_first_socket_that_connects_wins_and_a_dead_one_is_skipped() {
         use std::os::unix::net::UnixListener;
 
-        let directory = voidport_test_host::Scratch::new("control-lookup");
+        let directory = voidport_test_host::TempDir::new("control-lookup");
         let missing = directory.join("missing.sock");
         let stale = directory.join("stale.sock");
         let live = directory.join("live.sock");

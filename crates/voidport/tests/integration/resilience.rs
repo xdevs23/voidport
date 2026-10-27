@@ -21,7 +21,7 @@ use support::daemon::{
     state_file_without_the_namespace, state_file_without_the_tree, state_is,
 };
 use support::relay::{Cut, Latch, Relay};
-use support::{TempDir, errno, preflight};
+use support::{TempDir, errno, preflight, temp_dir_for_mounts};
 use voidport::client::{Caller, Client, MountState, Origin};
 use voidport::mount::{MountOptions, Reach, TeardownError};
 use voidport_proto::opcode::Opcode;
@@ -809,7 +809,7 @@ kill -s PIPE "$$"
 #[test]
 fn a_mount_left_by_a_helper_that_is_killed_is_unmounted() {
     preflight();
-    let directory = TempDir::new("killed-helper");
+    let directory = temp_dir_for_mounts("killed-helper");
     let helper = directory.executable("helper", HELPER_KILLED_AFTER_IT_MOUNTED);
     let mountpoint = directory.directory("mnt");
     let options = helper_mount_options(voidport_fuse::Fusermount::new(&helper));
@@ -857,7 +857,7 @@ fn helper_that_leaves_the_mount(directory: &TempDir, real: &voidport_fuse::Fuser
 fn the_drop_of_a_session_unmounts_the_mount_the_helper_left() {
     preflight();
     let real = voidport_fuse::fusermount().expect("the fusermount3 helper is installed");
-    let directory = TempDir::new("left-by-helper");
+    let directory = temp_dir_for_mounts("left-by-helper");
     let helper = helper_that_leaves_the_mount(&directory, &real);
     let mountpoint = directory.directory("mnt");
     let options = helper_mount_options(voidport_fuse::Fusermount::new(&helper));
@@ -873,7 +873,7 @@ fn the_drop_of_a_session_unmounts_the_mount_the_helper_left() {
 fn the_drop_of_a_session_leaves_a_mount_whose_connection_is_still_open() {
     preflight();
     let real = voidport_fuse::fusermount().expect("the fusermount3 helper is installed");
-    let directory = TempDir::new("open-after-helper");
+    let directory = temp_dir_for_mounts("open-after-helper");
     let helper = helper_that_leaves_the_mount(&directory, &real);
     let mountpoint = directory.directory("mnt");
     let options = helper_mount_options(voidport_fuse::Fusermount::new(&helper));

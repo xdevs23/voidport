@@ -162,16 +162,17 @@ fn updates_no_access_times(pinned: BorrowedFd<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use rustix::fs::{Mode, OFlags};
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     use super::*;
 
     #[test]
     fn a_name_is_granted_only_for_the_entry_the_directory_has_under_it() {
-        let scratch = Scratch::new("grant-names");
+        let scratch = TempDir::new("grant-names");
         let identity = |name: &str| {
-            let pinned = rustix::fs::open(scratch.file(name, b"data"), OFlags::PATH, Mode::empty())
-                .expect("the file opens by path");
+            let pinned =
+                rustix::fs::open(scratch.write(name, b"data"), OFlags::PATH, Mode::empty())
+                    .expect("the file opens by path");
             HostAttr::of(pinned.as_fd())
                 .expect("stattable")
                 .node_identity()

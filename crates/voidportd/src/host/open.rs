@@ -286,14 +286,14 @@ mod tests {
     use rustix::fs::{CWD, openat};
     use rustix::process::geteuid;
 
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     fn pin(path: &Path) -> OwnedFd {
         openat(CWD, path, PIN_FLAGS, Mode::empty()).expect("the entry pins")
     }
 
-    fn scratch() -> Scratch {
-        Scratch::new("open")
+    fn scratch() -> TempDir {
+        TempDir::new("open")
     }
 
     fn name(raw: &str) -> Name {
@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn a_child_pins_and_a_missing_one_does_not() {
         let scratch = scratch();
-        drop(scratch.file("file", b"contents"));
+        drop(scratch.write("file", b"contents"));
         let graft = pin(scratch.path());
 
         let pinned = pin_child(graft.as_fd(), &name("file")).expect("the child pins");
@@ -348,7 +348,7 @@ mod tests {
     fn the_graft_root_pins_without_re_resolution() {
         let scratch = scratch();
         // A graft may be a single file, which has no `.` to re-resolve through.
-        let graft = pin(&scratch.file("solo", b"x"));
+        let graft = pin(&scratch.write("solo", b"x"));
         let pinned = pin_relative(graft.as_fd(), &[]).expect("the graft root pins");
         assert!(reopen(pinned.as_fd(), OFlags::RDONLY).is_ok());
     }
@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn the_handshake_walk_refuses_symlink_components() {
         let scratch = scratch();
-        drop(scratch.file("real/file", b"x"));
+        drop(scratch.write("real/file", b"x"));
         symlink("real", scratch.join("link")).expect("writable");
         let graft = pin(scratch.path());
 
@@ -372,9 +372,9 @@ mod tests {
     #[test]
     fn pin_opened_ignores_a_rename_over_the_name() {
         let scratch = scratch();
-        let path = scratch.file("file", b"opened");
+        let path = scratch.write("file", b"opened");
         let opened = openat(CWD, &path, OFlags::RDONLY, Mode::empty()).expect("the file opens");
-        std::fs::rename(scratch.file("other", b"other"), &path).expect("the rename succeeds");
+        std::fs::rename(scratch.write("other", b"other"), &path).expect("the rename succeeds");
 
         let pinned = pin_opened(opened.as_fd()).expect("the open file gets a descriptor");
         assert_eq!(contents(pinned.as_fd()), b"opened");
@@ -390,7 +390,7 @@ mod tests {
             .expect("a free name is created");
         assert!(fresh.created.is_some());
 
-        drop(scratch.file("old", b"old"));
+        drop(scratch.write("old", b"old"));
         let found = create_or_pin(directory.as_fd(), &name("old"), mode, IfExists::Open)
             .expect("an existing file is opened");
         assert!(found.created.is_none());
@@ -405,7 +405,7 @@ mod tests {
     #[test]
     fn a_create_makes_a_file_when_the_existing_one_vanishes() {
         let scratch = scratch();
-        let path = scratch.file("file", b"vanished");
+        let path = scratch.write("file", b"vanished");
         let directory = pin(scratch.path());
         let mut removals = 0;
 

@@ -199,7 +199,7 @@ mod tests {
 
     use ed25519_dalek::pkcs8::EncodePublicKey as _;
     use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     fn pem(key: &SigningKey) -> String {
         key.to_pkcs8_pem(LineEnding::LF)
@@ -301,9 +301,9 @@ mod tests {
 
     #[test]
     fn a_shared_key_verifies_across_processes_and_names_only_its_own() {
-        let scratch = Scratch::new("token-shared");
+        let scratch = TempDir::new("token-shared");
         let key = SigningKey::from_bytes(&random::<32>().expect("random bytes"));
-        let path = scratch.file("key.pem", pem(&key).as_bytes());
+        let path = scratch.write("key.pem", pem(&key).as_bytes());
         let first = Signer::load(Some(&path)).expect("the key loads");
         let second = Signer::from_file(&path).expect("the key loads");
         assert_ne!(first.instance(), second.instance());
@@ -321,14 +321,14 @@ mod tests {
 
     #[test]
     fn a_missing_or_malformed_key_file_is_refused() {
-        let scratch = Scratch::new("token-refused");
+        let scratch = TempDir::new("token-refused");
         let missing = scratch.join("absent.pem");
         let error = Signer::load(Some(&missing)).expect_err("missing");
         assert!(matches!(error, KeyError::Read { .. }), "{error}");
         assert!(error.to_string().contains("server.signing_key"), "{error}");
         assert!(error.to_string().contains("absent.pem"), "{error}");
 
-        let garbage = scratch.file("garbage.pem", b"not a key at all\n");
+        let garbage = scratch.write("garbage.pem", b"not a key at all\n");
         let error = Signer::load(Some(&garbage)).expect_err("malformed");
         assert!(matches!(error, KeyError::Kind { .. }), "{error}");
         assert!(error.to_string().contains("garbage.pem"), "{error}");
@@ -338,7 +338,7 @@ mod tests {
             .verifying_key()
             .to_public_key_pem(LineEnding::LF)
             .expect("an encodable key");
-        let public = scratch.file("public.pem", public.as_bytes());
+        let public = scratch.write("public.pem", public.as_bytes());
         let error = Signer::load(Some(&public)).expect_err("the wrong kind");
         assert!(matches!(error, KeyError::Kind { .. }), "{error}");
     }

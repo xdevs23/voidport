@@ -170,7 +170,7 @@ fn head(file: &File) -> std::io::Result<Vec<u8>> {
 mod tests {
     use std::io::Write as _;
 
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     use super::*;
 
@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn a_tail_reads_only_what_appeared_since_the_last_read() {
-        let scratch = Scratch::new("incremental");
+        let scratch = TempDir::new("incremental");
         let path = scratch.join("voidportd.log");
         append(&path, "first\nsecond\n");
 
@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn a_half_written_line_is_held_back_until_it_is_whole() {
-        let scratch = Scratch::new("partial");
+        let scratch = TempDir::new("partial");
         let path = scratch.join("voidportd.log");
         append(&path, "whole\npart");
 
@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn truncation_and_rotation_reopen_instead_of_going_quiet() {
-        let scratch = Scratch::new("rotation");
+        let scratch = TempDir::new("rotation");
         let path = scratch.join("voidportd.log");
         append(&path, "before\n");
         let mut tail = Tail::new();
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn a_file_that_cannot_be_read_is_reported_not_raised() {
-        let scratch = Scratch::new("missing");
+        let scratch = TempDir::new("missing");
         let path = scratch.join("elsewhere.log");
 
         let mut tail = Tail::new();
@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn a_large_file_is_entered_near_its_end() {
-        let scratch = Scratch::new("large");
+        let scratch = TempDir::new("large");
         let path = scratch.join("voidportd.log");
         let filler = "x".repeat(99);
         for _ in 0..(CHUNK / 100 + 200) {

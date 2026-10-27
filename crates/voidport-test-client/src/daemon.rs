@@ -18,7 +18,7 @@ use voidport_test_support::{
 };
 
 pub use crate::eventually;
-use crate::{Guest, TempDir, daemon_binary};
+use crate::{Guest, TempDir, daemon_binary, temp_dir_for_mounts};
 
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -532,7 +532,7 @@ impl Ground {
     /// Panics where the tree cannot be written or the server does not start.
     #[must_use]
     pub fn start(label: &str) -> Self {
-        let directory = TempDir::new(label);
+        let directory = temp_dir_for_mounts(label);
         let tree = directory.directory("tree");
         std::fs::write(tree.join("data.bin"), CONTENTS).expect("a writable tree");
         std::fs::write(tree.join("alpha"), b"alpha").expect("a writable tree");

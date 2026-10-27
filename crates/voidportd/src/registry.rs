@@ -120,13 +120,13 @@ mod tests {
     use crate::state::{Environment, build_namespace};
     use voidport_control::{NamespaceSpec, OwnershipSpec, Rule, ShareMode};
     use voidport_rules::NamespacePath;
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     fn name(raw: &str) -> NamespaceName {
         NamespaceName::new(raw).expect("valid namespace name")
     }
 
-    fn home(scratch: &Scratch) -> RecordHome {
+    fn home(scratch: &TempDir) -> RecordHome {
         RecordHome::for_state_file(&scratch.join("state.toml"))
     }
 
@@ -142,7 +142,7 @@ mod tests {
 
     #[test]
     fn namespaces_are_keyed_by_name_in_order() {
-        let scratch = Scratch::new("registry-order");
+        let scratch = TempDir::new("registry-order");
         let home = home(&scratch);
         let mut registry = Registry::new();
         assert!(registry.is_empty());
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn a_replaced_namespace_leaves_its_snapshot_intact() {
         let mut registry = Registry::new();
-        let scratch = Scratch::new("registry");
+        let scratch = TempDir::new("registry");
         let home = home(&scratch);
         let replaced = registry
             .insert(
@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn deleting_a_namespace_removes_only_the_entry() {
-        let scratch = Scratch::new("registry-delete");
+        let scratch = TempDir::new("registry-delete");
         let home = home(&scratch);
         let mut registry = Registry::new();
         let replaced = registry

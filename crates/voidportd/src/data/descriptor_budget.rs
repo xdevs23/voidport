@@ -572,7 +572,7 @@ mod tests {
         HostTarget, Name, Ownership, OwnershipMode, RuleSpec, RuleTable, ServerIdentity, ShareMode,
         SquashIds,
     };
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     fn namespace_grafting(root: &Path) -> Namespace {
         let table = RuleTable::build([
@@ -616,7 +616,7 @@ mod tests {
             .child(&Name::new(name).expect("valid name"))
     }
 
-    fn entry(scratch: &Scratch, name: &str) -> Pinned {
+    fn entry(scratch: &TempDir, name: &str) -> Pinned {
         let path = scratch.join(name);
         Pinned {
             fd: open_path(&path),
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn a_pin_is_resident_until_the_budget_needs_its_slot() {
-        let scratch = Scratch::new("pin");
+        let scratch = TempDir::new("pin");
         let budget = DescriptorBudget::new(2);
         assert_eq!(budget.budget(), 2);
         assert_eq!(budget.resident(), 0);
@@ -637,7 +637,7 @@ mod tests {
         let mut pins = Vec::new();
         for index in 0..3 {
             let name = format!("file-{index}");
-            drop(scratch.file(&name, b"x"));
+            drop(scratch.write(&name, b"x"));
             pins.push(budget.pin(entry(&scratch, &name)));
         }
         assert_eq!(budget.resident(), 2);
@@ -654,14 +654,14 @@ mod tests {
     /// The least recently used slot is evicted, not the oldest one.
     #[test]
     fn touching_a_slot_moves_it_out_of_the_way_of_eviction() {
-        let scratch = Scratch::new("pin-lru");
+        let scratch = TempDir::new("pin-lru");
         let namespace = namespace_grafting(scratch.path());
         let budget = DescriptorBudget::new(2);
         let names = ["a", "b", "c"];
         let pins: Vec<Arc<NodePin>> = names
             .iter()
             .map(|name| {
-                drop(scratch.file(name, b"x"));
+                drop(scratch.write(name, b"x"));
                 budget.pin(entry(&scratch, name))
             })
             .collect();
@@ -702,12 +702,12 @@ mod tests {
 
     #[test]
     fn a_lease_slot_counts_against_the_budget_and_evicts_a_pin() {
-        let scratch = Scratch::new("pin-lease");
+        let scratch = TempDir::new("pin-lease");
         let budget = DescriptorBudget::new(2);
         let pins: Vec<Arc<NodePin>> = ["a", "b"]
             .iter()
             .map(|name| {
-                drop(scratch.file(name, b"x"));
+                drop(scratch.write(name, b"x"));
                 budget.pin(entry(&scratch, name))
             })
             .collect();
@@ -720,7 +720,7 @@ mod tests {
         assert!(pins[0].resident().is_none());
 
         drop(slot);
-        drop(scratch.file("c", b"x"));
+        drop(scratch.write("c", b"x"));
         let _third = budget.pin(entry(&scratch, "c"));
         assert_eq!(budget.resident(), 2, "the lease gave its slot back");
         assert!(pins[1].resident().is_some());
@@ -751,8 +751,8 @@ mod tests {
         asked.give_back();
         assert_eq!((first.asked(), second.asked()), (0, 1));
 
-        let scratch = Scratch::new("pin-lease-full");
-        drop(scratch.file("a", b"x"));
+        let scratch = TempDir::new("pin-lease-full");
+        drop(scratch.write("a", b"x"));
         let pin = budget.pin(entry(&scratch, "a"));
         assert_eq!(first.asked(), 1);
         assert!(
@@ -829,14 +829,14 @@ mod tests {
     /// through the old node.
     #[test]
     fn a_replaced_entry_answers_stale_instead_of_serving_the_impostor() {
-        let scratch = Scratch::new("pin-identity");
+        let scratch = TempDir::new("pin-identity");
         let namespace = namespace_grafting(scratch.path());
         let budget = DescriptorBudget::new(1);
-        let path = scratch.file("victim", b"original");
+        let path = scratch.write("victim", b"original");
         let pin = budget.pin(entry(&scratch, "victim"));
         assert!(pin.descriptor(&namespace).is_ok());
 
-        drop(scratch.file("other", b"x"));
+        drop(scratch.write("other", b"x"));
         let _filler = budget.pin(entry(&scratch, "other"));
         assert!(pin.resident().is_none());
         std::fs::remove_file(&path).expect("removable");
@@ -855,10 +855,10 @@ mod tests {
 
     #[test]
     fn a_recipe_that_lost_its_name_falls_back_to_the_namespace_path() {
-        let scratch = Scratch::new("pin-fallback");
+        let scratch = TempDir::new("pin-fallback");
         let namespace = namespace_grafting(scratch.path());
         let budget = DescriptorBudget::new(1);
-        let original = scratch.file("original", b"contents");
+        let original = scratch.write("original", b"contents");
         std::fs::hard_link(&original, scratch.join("copy")).expect("linkable");
 
         // The node was reached at `/g/original`; its recipe names the second
@@ -867,7 +867,7 @@ mod tests {
         pinned.recipe = backing(scratch.path(), "copy");
         let pin = budget.pin(pinned);
 
-        drop(scratch.file("filler", b"x"));
+        drop(scratch.write("filler", b"x"));
         let filler = budget.pin(entry(&scratch, "filler"));
         assert!(pin.resident().is_none());
         std::fs::remove_file(scratch.join("copy")).expect("removable");

@@ -336,7 +336,7 @@ mod tests {
 
     use voidport_memory::Memory;
 
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     const PAGE: usize = 4096;
 
@@ -380,8 +380,8 @@ mod tests {
 
     #[test]
     fn a_cached_description_takes_its_preferred_block_and_no_alignment() {
-        let scratch = Scratch::new("direct");
-        let path = scratch.file("cached.bin", b"0123456789");
+        let scratch = TempDir::new("direct");
+        let path = scratch.write("cached.bin", b"0123456789");
         let io = Io::reopen(pinned(&path).as_fd(), OFlags::RDWR).expect("opens");
         let transfer = io.transfer();
         assert!(!transfer.is_direct());
@@ -409,8 +409,8 @@ mod tests {
     /// filesystem rejects.
     #[tokio::test]
     async fn an_aligned_buffer_serves_what_an_unaligned_one_cannot() {
-        let scratch = Scratch::new("direct");
-        let path = scratch.file("data.bin", &[0u8; PAGE]);
+        let scratch = TempDir::new("direct");
+        let path = scratch.write("data.bin", &[0u8; PAGE]);
         let io = Io::reopen(pinned(&path).as_fd(), OFlags::RDWR | OFlags::DIRECT)
             .expect("the scratch filesystem serves direct I/O");
         let transfer = io.transfer();
@@ -443,8 +443,8 @@ mod tests {
 
     #[tokio::test]
     async fn handles_of_both_kinds_transfer_through_one_description() {
-        let scratch = Scratch::new("direct");
-        let path = scratch.file("shared.bin", &[0u8; 2 * PAGE]);
+        let scratch = TempDir::new("direct");
+        let path = scratch.write("shared.bin", &[0u8; 2 * PAGE]);
         let buffered = Io::reopen(pinned(&path).as_fd(), OFlags::RDWR).expect("opens");
         let flags = OFlags::RDWR | OFlags::DIRECT;
         let transfer = Transfer::of(buffered.fd(), flags).expect("statx succeeds");

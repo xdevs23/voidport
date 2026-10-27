@@ -253,14 +253,14 @@ pub fn open_close_loop(common: &Common, files: usize, ops: usize) -> Result<Run>
 
 #[cfg(test)]
 mod tests {
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     use super::*;
     use crate::scenario::tests::common;
 
     #[test]
     fn a_build_tree_counts_every_file_and_leaves_nothing_behind() {
-        let scratch = Scratch::new("bench-build-tree");
+        let scratch = TempDir::new("bench-build-tree");
         let run = build_tree(&common(&scratch), 3, 4, 100).expect("the scenario runs");
         assert_eq!(run.per_rep.len(), 2);
         for rep in &run.per_rep {

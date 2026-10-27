@@ -346,7 +346,7 @@ mod tests {
     use voidport_rules::{
         IdMap, IdMapping, OwnershipMode, ServerIdentity, SquashIds, UnmappedPolicy,
     };
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     fn passthrough() -> Ownership {
         Ownership::new(
@@ -369,8 +369,8 @@ mod tests {
 
     #[test]
     fn a_file_presents_its_host_metadata() {
-        let scratch = Scratch::new("attr");
-        let pinned = pin(&scratch.file("file", b"1234567890"));
+        let scratch = TempDir::new("attr");
+        let pinned = pin(&scratch.write("file", b"1234567890"));
         let host = HostAttr::of(pinned.as_fd()).expect("stattable");
 
         assert_eq!(host.kind(), FileKind::Regular);
@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn a_symlink_stats_as_itself() {
-        let scratch = Scratch::new("attr");
+        let scratch = TempDir::new("attr");
         symlink("/etc/hostname", scratch.join("link")).expect("writable");
         let pinned = pin(&scratch.join("link"));
         let host = HostAttr::of(pinned.as_fd()).expect("stattable");
@@ -402,8 +402,8 @@ mod tests {
 
     #[test]
     fn a_device_number_wider_than_the_protocol_hides_the_file() {
-        let scratch = Scratch::new("attr");
-        let pinned = pin(&scratch.file("file", b"x"));
+        let scratch = TempDir::new("attr");
+        let pinned = pin(&scratch.write("file", b"x"));
         let mut host = HostAttr::of(pinned.as_fd()).expect("stattable");
         host.stat.stx_rdev_major = 1 << 12;
         assert!(
@@ -414,8 +414,8 @@ mod tests {
 
     #[test]
     fn hidden_ownership_hides_the_attributes_too() {
-        let scratch = Scratch::new("attr");
-        let pinned = pin(&scratch.file("file", b"x"));
+        let scratch = TempDir::new("attr");
+        let pinned = pin(&scratch.write("file", b"x"));
         let host = HostAttr::of(pinned.as_fd()).expect("stattable");
 
         let ownership = Ownership::new(

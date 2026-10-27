@@ -62,7 +62,7 @@ fn start(label: &str) -> (Fixture, String) {
 
 #[test]
 fn verdictless_cli_add_is_refused_without_a_reachable_server() {
-    let directory = support::TempDir::new("xattr-no-server");
+    let directory = support::temp_dir_for_mounts("xattr-no-server");
     let socket = directory.path().join("missing.sock");
     let output = Program::new(support::ctl_binary())
         .arg("--socket")
@@ -412,7 +412,7 @@ fn ordinary_xattr_removal_relays_the_probed_host_outcome() {
 #[test]
 fn acl_blob_stores_both_names_with_the_effective_identity() {
     support::preflight();
-    let directory = support::TempDir::new("acl-identity");
+    let directory = support::temp_dir_for_mounts("acl-identity");
     let file = directory.write("file", "contents");
     let acl = acl_blob();
     for (path, name) in [

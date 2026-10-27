@@ -9,15 +9,15 @@ use voidport_proto::frame::Frame;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::ops::recall::Recall;
 use voidport_session::Window;
-use voidport_test_host::Scratch;
+use voidport_test_host::TempDir;
 
 use crate::data::recall::Recalls;
 use crate::data::subscribe::{Notice, NotificationQueue, Wake};
 use crate::host::attr::{HostAttr, NodeIdentity};
 
 /// A file of `scratch` opened by path, as a node pins it.
-pub fn pinned_file(scratch: &Scratch, name: &str) -> (Arc<OwnedFd>, NodeIdentity) {
-    let pinned = rustix::fs::open(scratch.file(name, b"data"), OFlags::PATH, Mode::empty())
+pub fn pinned_file(scratch: &TempDir, name: &str) -> (Arc<OwnedFd>, NodeIdentity) {
+    let pinned = rustix::fs::open(scratch.write(name, b"data"), OFlags::PATH, Mode::empty())
         .expect("the file opens by path");
     let identity = HostAttr::of(pinned.as_fd())
         .expect("stattable")

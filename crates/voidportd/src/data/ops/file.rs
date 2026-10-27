@@ -630,8 +630,8 @@ mod tests {
     /// appending handle, so it is asserted against a real file.
     #[test]
     fn a_pwrite_through_an_appending_description_appends() {
-        let scratch = voidport_test_host::Scratch::new("append");
-        let path = scratch.file("log", b"0123456789");
+        let scratch = voidport_test_host::TempDir::new("append");
+        let path = scratch.write("log", b"0123456789");
         let fd = rustix::fs::open(
             &path,
             cached_flags((OFlags::WRONLY | OFlags::APPEND).bits()),

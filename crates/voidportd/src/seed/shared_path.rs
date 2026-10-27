@@ -108,12 +108,12 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
-    fn working_directory() -> (Scratch, PathBuf) {
-        let scratch = Scratch::new("shared-path");
+    fn working_directory() -> (TempDir, PathBuf) {
+        let scratch = TempDir::new("shared-path");
         drop(scratch.directory("work/real/sub"));
-        drop(scratch.file("work/file", b"x"));
+        drop(scratch.write("work/file", b"x"));
         symlink("real", scratch.join("work/link")).expect("writable");
         symlink("nowhere", scratch.join("work/dangling")).expect("writable");
         symlink("file", scratch.join("work/to-file")).expect("writable");

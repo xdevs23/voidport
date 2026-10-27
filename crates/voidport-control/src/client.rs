@@ -218,16 +218,16 @@ mod tests {
     use super::*;
     use std::io::BufRead as _;
     use std::os::unix::net::UnixListener;
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     /// The socket lives in a scratch directory, which removes it after a
     /// failing assertion unwinds past the cleanup of a case.
     #[derive(Debug)]
-    struct Socket(Scratch);
+    struct Socket(TempDir);
 
     impl Socket {
         fn new(label: &str) -> Self {
-            Self(Scratch::new(label))
+            Self(TempDir::new(label))
         }
 
         fn path(&self) -> PathBuf {

@@ -1950,22 +1950,22 @@ mod tests {
         use crate::data::descriptor_budget::DescriptorLimit;
         use crate::data::{SocketTransport, Transport};
         use crate::state::{Environment, load};
-        use voidport_test_host::Scratch;
+        use voidport_test_host::TempDir;
         use voidport_test_server::wire::WireClient;
 
         pub struct Plane {
-            pub scratch: Scratch,
+            pub scratch: TempDir,
             pub plane: Arc<DataPlane>,
         }
 
         impl Plane {
             pub fn start(label: &str) -> Self {
-                let scratch = Scratch::new(label);
-                let tree = scratch.directory("tree");
+                let scratch = TempDir::new(label);
+                let tree = scratch.directory("tree").display().to_string();
                 let state = format!(
                     "[[namespaces]]\nname = \"plain\"\n\n[[namespaces.rules]]\npath = \"/tree\"\nmode = \"rw\"\ntarget = \"{tree}\"\n"
                 );
-                let state_file = scratch.file("state.toml", state.as_bytes());
+                let state_file = scratch.write("state.toml", state.as_bytes());
                 let environment = Environment::for_state_file(&state_file);
                 let loaded = load(&state_file, &environment).expect("the state loads");
                 let service = Arc::new(Service::new(
@@ -1982,7 +1982,7 @@ mod tests {
             }
 
             pub fn file(&self, name: &str, contents: &[u8]) -> PathBuf {
-                self.scratch.file(&format!("tree/{name}"), contents)
+                self.scratch.write(&format!("tree/{name}"), contents)
             }
 
             pub async fn mount(&self) -> (Client, tokio::task::JoinHandle<()>) {

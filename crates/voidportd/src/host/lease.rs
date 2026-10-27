@@ -405,15 +405,15 @@ mod tests {
     use rustix::event::{PollFd, PollFlags};
     use rustix::net::RecvFlags;
     use rustix::process::{Signal, getpid, kill_process};
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     use super::{Breaks, Kind, give_up, take};
 
     #[test]
     fn a_break_signals_the_thread_named_at_take_after_the_taking_thread_ended() {
         let breaks = Breaks::install().expect("the actions install");
-        let scratch = Scratch::new("lease-signalled-thread");
-        let path = scratch.file("leased", b"data");
+        let scratch = TempDir::new("lease-signalled-thread");
+        let path = scratch.write("leased", b"data");
         let leased = File::open(&path).expect("readable");
         let signalled = rustix::thread::gettid();
         std::thread::scope(|scope| {

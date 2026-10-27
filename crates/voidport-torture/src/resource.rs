@@ -151,13 +151,13 @@ mod tests {
     use std::io::{BufRead as _, BufReader};
     use std::os::unix::net::UnixListener;
 
-    use voidport_test_support::Scratch;
+    use voidport_test_support::TempDir;
 
     use super::*;
 
     #[test]
     fn ending_the_connections_ends_a_sample_that_gets_no_response() {
-        let scratch = Scratch::new("frozen-sample");
+        let scratch = TempDir::new("frozen-sample");
         let socket = scratch.join("control.sock");
         let listener = UnixListener::bind(&socket).expect("a bindable socket path");
         let connections = Arc::new(Connections::default());

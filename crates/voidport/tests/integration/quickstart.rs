@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal};
 use support::daemon::LOOPBACK_CID;
-use support::{Lines, TempDir, daemon_binary, fuse_client, preflight, vsock_preflight};
+use support::{Lines, daemon_binary, fuse_client, preflight, temp_dir_for_mounts, vsock_preflight};
 use voidport::url::{Endpoint, MountUrl};
 use voidport_spawn::{Program, Stream};
 use voidportd::launch::SECURITY_SECTION;
@@ -217,7 +217,7 @@ fn listing(directory: &Path) -> Vec<String> {
 #[test]
 fn the_quickstart_shares_a_directory_and_mounts_it() {
     preflight();
-    let directory = TempDir::new("quickstart");
+    let directory = temp_dir_for_mounts("quickstart");
     let shared = directory.directory("shared");
     fs::write(shared.join("hello.txt"), "hello from the host").expect("writable");
     let state_file = directory.join("state.toml");
@@ -295,7 +295,7 @@ fn the_quickstart_shares_a_directory_over_vsock() {
     if !vsock_preflight() {
         return;
     }
-    let directory = TempDir::new("quickstart-vsock");
+    let directory = temp_dir_for_mounts("quickstart-vsock");
     let shared = directory.directory("shared");
     fs::write(shared.join("hello.txt"), "hello from the host").expect("writable");
     let state_file = directory.join("state.toml");
@@ -336,7 +336,7 @@ fn the_quickstart_shares_a_directory_over_vsock() {
 #[test]
 fn a_share_with_no_listener_is_refused() {
     // There is no default bind: the refusal says which flags would have fixed it.
-    let directory = TempDir::new("quickstart-no-listener");
+    let directory = temp_dir_for_mounts("quickstart-no-listener");
     let shared = directory.directory("shared");
     let output = Program::new(daemon_binary())
         .arg("share")

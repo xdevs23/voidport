@@ -131,7 +131,7 @@ mod tests {
     use voidport_rules::{
         Ownership, OwnershipMode, RuleSpec, RuleTable, ServerIdentity, ShareMode, SquashIds,
     };
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     fn namespace(rules: Vec<RuleSpec>) -> Namespace {
         let table = RuleTable::build(rules).expect("valid table");
@@ -164,10 +164,10 @@ mod tests {
 
     #[test]
     fn literal_rules_are_entries_and_wildcards_and_hidden_are_not() {
-        let scratch = Scratch::new("share-set");
-        let root = scratch.directory("tree");
+        let scratch = TempDir::new("share-set");
+        let root = scratch.directory("tree").display().to_string();
         drop(scratch.directory("tree/docs"));
-        let file = scratch.file("tree/read.txt", b"x").display().to_string();
+        let file = scratch.write("tree/read.txt", b"x").display().to_string();
         let namespace = namespace(vec![
             RuleSpec::new("/project", ShareMode::Rw).with_target(root.as_str()),
             RuleSpec::new("/project/*", ShareMode::Hidden),
@@ -200,8 +200,8 @@ mod tests {
 
     #[test]
     fn a_session_inside_a_share_sees_the_innermost_enclosing_rule_as_the_root() {
-        let scratch = Scratch::new("share-scope");
-        let root = scratch.directory("tree");
+        let scratch = TempDir::new("share-scope");
+        let root = scratch.directory("tree").display().to_string();
         drop(scratch.directory("tree/inner"));
         drop(scratch.directory("tree/inner/deep"));
         let namespace = namespace(vec![
@@ -227,8 +227,8 @@ mod tests {
 
     #[test]
     fn a_wildcard_over_the_mount_roots_component_decides_the_root_entry() {
-        let scratch = Scratch::new("share-wildcard-root");
-        let root = scratch.directory("tree");
+        let scratch = TempDir::new("share-wildcard-root");
+        let root = scratch.directory("tree").display().to_string();
         drop(scratch.directory("tree/sub"));
         drop(scratch.directory("tree/sub/deeper"));
         let namespace = namespace(vec![
@@ -254,8 +254,8 @@ mod tests {
 
     #[test]
     fn a_hidden_mount_root_has_no_root_entry() {
-        let scratch = Scratch::new("share-hidden-root");
-        let root = scratch.directory("tree");
+        let scratch = TempDir::new("share-hidden-root");
+        let root = scratch.directory("tree").display().to_string();
         drop(scratch.directory("tree/sub"));
         let namespace = namespace(vec![
             RuleSpec::new("/tree", ShareMode::Rw).with_target(root.as_str()),
@@ -266,8 +266,8 @@ mod tests {
 
     #[test]
     fn a_namespace_root_mount_has_no_root_entry_of_its_own() {
-        let scratch = Scratch::new("share-root");
-        let root = scratch.directory("tree");
+        let scratch = TempDir::new("share-root");
+        let root = scratch.directory("tree").display().to_string();
         let namespace = namespace(vec![
             RuleSpec::new("/a/b", ShareMode::Rw).with_target(root.as_str()),
         ]);

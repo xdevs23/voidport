@@ -206,7 +206,7 @@ fn a_btrfs_image_on_the_mount_formats_mounts_and_checks_clean() {
         &["-f", "--nodiscard", "-L", "voidport", loopback.device()],
     );
 
-    let inside = support::TempDir::new("image-mnt");
+    let inside = support::temp_dir_for_mounts("image-mnt");
     let filler = Filler::start(fixture.directory.path(), loopback.device(), inside.path());
     // A copy of the mount namespace of this test, made while the image is
     // mounted in the namespace of the filler.

@@ -160,7 +160,7 @@ fn a_url_the_grammar_refuses_is_reported_and_exits_nonzero() {
 
 #[test]
 fn unmounting_something_that_is_not_a_mountpoint_is_reported_and_exits_nonzero() {
-    let directory = support::TempDir::new("cli-umount");
+    let directory = support::temp_dir_for_mounts("cli-umount");
     let output = fuse_client()
         .arg("umount")
         .arg(directory.path())

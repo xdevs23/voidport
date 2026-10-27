@@ -17,9 +17,8 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use rustix::process::Pid;
 use voidport::guardian::Launch;
@@ -27,10 +26,7 @@ use voidport::mount::{Mount, MountOptions, Reach, TeardownError};
 use voidport::url::MountUrl;
 use voidport_control::{Reply, Request, Response, SessionSummary};
 use voidport_spawn::{Program, Stream};
-use voidport_test_support::{
-    RunningServer, create_directory, daemon_config, open_descriptors, remove_directory,
-    scratch_root,
-};
+use voidport_test_support::{RunningServer, create_directory, daemon_config, open_descriptors};
 
 /// Translates to guest uid 1000, so the forward direction of the map is visible
 /// in a `stat`.
@@ -39,10 +35,6 @@ pub const MAPPED_HOST_ID: u32 = 1234;
 pub const MAPPED_GUEST_ID: u32 = 1000;
 
 pub const NOBODY_ID: u32 = 65534;
-
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-const TEMP_DIR_PREFIX: &str = "voidport-e2e-";
 
 /// # Panics
 ///
@@ -61,8 +53,8 @@ pub fn preflight() {
 pub use lines::Lines;
 pub use loopback::LoopbackListener;
 pub use own_namespace::this_test_binary;
-pub use voidport_test_support::cleanup_failed;
 pub use voidport_test_support::vsock::preflight as vsock_preflight;
+pub use voidport_test_support::{TempDir, cleanup_failed};
 
 /// The kernel sends a forget for every node of a mount whose dentry it drops.
 /// The write evicts the unused inodes of every mount on the machine, also those
@@ -74,11 +66,6 @@ pub use voidport_test_support::vsock::preflight as vsock_preflight;
 /// Panics where the dentry cache cannot be dropped, which needs root.
 pub fn drop_dentry_cache() {
     fs::write("/proc/sys/vm/drop_caches", b"2\n").expect("a prunable dentry cache (needs root)");
-}
-
-#[derive(Debug)]
-pub struct TempDir {
-    path: PathBuf,
 }
 
 /// Reads one directory per line until its input ends, which happens once this
@@ -125,98 +112,17 @@ fn detach_mounts_below(directory: &Path) {
         .expect("the detacher takes a directory");
 }
 
-impl TempDir {
-    /// Not under `$TMPDIR`: a socket path must fit `sun_path`, and a mountpoint must
-    /// be traversable, because one case mounts with `allow_other` and opens it as
-    /// another user. The mode is set explicitly, so the suite does not depend on the
-    /// inherited umask.
-    ///
-    /// # Panics
-    ///
-    /// Panics where the directory cannot be created or given its mode.
-    #[must_use]
-    pub fn new(label: &str) -> Self {
-        let path = Self::unique_path(label);
-        create_directory(&path);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("a settable mode");
-        detach_mounts_below(&path);
-        Self { path }
-    }
-
-    fn unique_path(label: &str) -> PathBuf {
-        let nanos = SystemTime::UNIX_EPOCH
-            .elapsed()
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        scratch_root().join(format!(
-            "{TEMP_DIR_PREFIX}{label}-{}-{sequence}-{nanos}",
-            std::process::id()
-        ))
-    }
-
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    #[must_use]
-    pub fn join(&self, name: &str) -> PathBuf {
-        self.path.join(name)
-    }
-
-    /// # Panics
-    ///
-    /// Panics where the directory cannot be created or given its mode.
-    #[must_use]
-    pub fn directory(&self, name: &str) -> PathBuf {
-        let path = self.join(name);
-        create_directory(&path);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("a settable mode");
-        path
-    }
-
-    /// # Panics
-    ///
-    /// Panics where a directory cannot be created or the file cannot be
-    /// written.
-    #[must_use]
-    pub fn write(&self, name: &str, contents: &str) -> PathBuf {
-        let path = self.join(name);
-        if let Some(parent) = path.parent() {
-            create_directory(parent);
-        }
-        fs::write(&path, contents).expect("a writable temporary file");
-        path
-    }
-
-    /// # Panics
-    ///
-    /// Panics where the file cannot be written or given its mode.
-    #[must_use]
-    pub fn executable(&self, name: &str, contents: &str) -> PathBuf {
-        let path = self.write(name, contents);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("a settable mode");
-        path
-    }
-}
-
-/// Whether `path` is a directory made by [`TempDir::new`] or lies below one.
-fn is_in_temp_dir(path: &Path) -> bool {
-    path.strip_prefix(scratch_root())
-        .ok()
-        .and_then(|inside| inside.components().next())
-        .is_some_and(|directory| {
-            directory
-                .as_os_str()
-                .as_bytes()
-                .starts_with(TEMP_DIR_PREFIX.as_bytes())
-        })
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        remove_directory(&self.path);
-    }
+/// A temporary directory every mount below which is detached once this process
+/// has ended, so that a server of such a mount is not kept busy by it.
+///
+/// # Panics
+///
+/// Panics where the directory cannot be created.
+#[must_use]
+pub fn temp_dir_for_mounts(label: &str) -> TempDir {
+    let directory = TempDir::new(label);
+    detach_mounts_below(directory.path());
+    directory
 }
 
 pub fn kill_and_reap(child: &mut Child) {
@@ -271,7 +177,7 @@ impl Fixture {
     /// Panics where the server does not start.
     #[must_use]
     pub fn start_over(label: &str, extra: &str, graft: Option<&Path>) -> Self {
-        let directory = TempDir::new(label);
+        let directory = temp_dir_for_mounts(label);
         build_tree(directory.path());
         let state = state_file(directory.path(), extra, graft);
         let state_file = directory.write("state.toml", &state);

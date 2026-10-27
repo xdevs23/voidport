@@ -750,9 +750,9 @@ mod tests {
 
     #[test]
     fn a_replaced_entry_retires_the_node_holding_its_key() {
-        let scratch = voidport_test_host::Scratch::new("node-retire");
-        let first = scratch.file("first", b"1");
-        let second = scratch.file("second", b"2");
+        let scratch = voidport_test_host::TempDir::new("node-retire");
+        let first = scratch.write("first", b"1");
+        let second = scratch.write("second", b"2");
         let mut table = table();
         let key = NodeKey::Directory(path("/entry"));
 

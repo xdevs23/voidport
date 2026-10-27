@@ -3,11 +3,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use voidport::guardian::Launch;
 use voidport::url::{Endpoint, MountUrl};
-use voidport_test_support::{create_directory, remove_directory, scratch_root};
+use voidport_test_support::{TempDir, create_directory};
 use voidport_torture::metrics::Class;
 use voidport_torture::mounts::GUARDIAN;
 use voidport_torture::{Plan, Probe, Seed, Supervisor};
@@ -27,33 +27,6 @@ fn preflight() -> bool {
             eprintln!("skipping: /dev/fuse is unusable ({error})");
             false
         }
-    }
-}
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    /// Short, because a unix socket lives inside it and `sun_path` is 108 bytes.
-    fn new(label: &str) -> Self {
-        let nanos = SystemTime::UNIX_EPOCH
-            .elapsed()
-            .map_or(0, |elapsed| elapsed.as_nanos() % 1_000_000);
-        let path =
-            scratch_root().join(format!("vp-torture-{label}-{}-{nanos}", std::process::id()));
-        create_directory(&path);
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        remove_directory(&self.path);
     }
 }
 

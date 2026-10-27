@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use support::daemon::Restartable;
-use support::{Lines, TempDir};
+use support::{Lines, temp_dir_for_mounts};
 use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, FrameWriter, Parsed};
@@ -125,7 +125,7 @@ fn namespace(name: &str) -> NamespaceName {
 
 #[test]
 fn the_command_emits_the_documented_json_lines() {
-    let directory = TempDir::new("cli-subscribe-schema");
+    let directory = temp_dir_for_mounts("cli-subscribe-schema");
     let tree = directory.directory("tree");
     let socket = directory.join("data.sock");
     let server = Restartable::start(&directory, &state_file(&tree, &socket));
@@ -186,7 +186,7 @@ fn the_command_emits_the_documented_json_lines() {
 /// the resubscription gets it right.
 #[test]
 fn a_restart_brackets_the_outage_and_resumes_with_the_correct_set() {
-    let directory = TempDir::new("cli-subscribe-restart");
+    let directory = temp_dir_for_mounts("cli-subscribe-restart");
     let tree = directory.directory("tree");
     let other = directory.directory("other");
     let socket = directory.join("data.sock");
@@ -267,7 +267,7 @@ fn subscribe_and_unsubscribe_replay_idempotently() {
     use voidport::client::{Caller, Client};
     use voidport::url::MountUrl;
 
-    let directory = TempDir::new("cli-subscribe-replay");
+    let directory = temp_dir_for_mounts("cli-subscribe-replay");
     let tree = directory.directory("tree");
     let socket = directory.join("data.sock");
     let mut server = Restartable::start(&directory, &state_file(&tree, &socket));
@@ -341,7 +341,7 @@ fn one_subscription_per_mount_and_the_second_is_refused() {
     use voidport::subscribe::{ShareEvent, Subscription};
     use voidport::url::MountUrl;
 
-    let directory = TempDir::new("cli-subscribe-single");
+    let directory = temp_dir_for_mounts("cli-subscribe-single");
     let tree = directory.directory("tree");
     let socket = directory.join("data.sock");
     let server = Restartable::start(&directory, &state_file(&tree, &socket));
@@ -672,7 +672,7 @@ fn replaying_server() -> (SocketAddr, mpsc::Receiver<usize>, JoinHandle<()>) {
 #[test]
 fn the_example_mount_manager_drives_real_mounts() {
     support::preflight();
-    let directory = TempDir::new("cli-subscribe-manager");
+    let directory = temp_dir_for_mounts("cli-subscribe-manager");
     let tree = directory.directory("tree");
     let docs = directory.directory("docs");
     std::fs::write(tree.join("data.bin"), b"tree").expect("a writable tree");

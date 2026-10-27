@@ -102,12 +102,12 @@ fn read_sized(mut read: impl FnMut(&mut [u8]) -> Result<usize, Errno>) -> Result
 mod tests {
     use super::*;
     use std::os::fd::AsFd;
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     #[test]
     fn values_round_trip_through_a_pinned_descriptor() {
-        let scratch = Scratch::new("xattr");
-        let file = scratch.file("file", b"x");
+        let scratch = TempDir::new("xattr");
+        let file = scratch.write("file", b"x");
         let pinned = rustix::fs::openat(
             rustix::fs::CWD,
             &file,

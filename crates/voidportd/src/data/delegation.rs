@@ -302,7 +302,7 @@ mod tests {
     use std::time::Duration;
 
     use voidport_proto::ops::recall::Recall;
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     use super::*;
     use crate::data::descriptor_budget::DescriptorBudget;
@@ -313,7 +313,7 @@ mod tests {
 
     struct Rig {
         thread: LeaseThread,
-        _scratch: Scratch,
+        _scratch: TempDir,
         queue: Arc<NotificationQueue>,
         recalls: Arc<Recalls>,
         pinned: Arc<OwnedFd>,
@@ -323,7 +323,7 @@ mod tests {
 
     async fn rig(name: &str, renewed: bool) -> Rig {
         let thread = LeaseThread::start(DescriptorBudget::new(4)).expect("the lease thread starts");
-        let scratch = Scratch::new(name);
+        let scratch = TempDir::new(name);
         let (pinned, identity) = pinned_file(&scratch, "file");
         let queue = NotificationQueue::new();
         let recalls = Recalls::new();

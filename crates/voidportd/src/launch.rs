@@ -176,7 +176,7 @@ mod tests {
     use crate::data::listener::BoundListener;
     use crate::state::Listener;
     use voidport_control::VsockPort;
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     fn name(raw: &str) -> NamespaceName {
         NamespaceName::new(raw).expect("valid namespace name")
@@ -230,7 +230,7 @@ mod tests {
 
     #[test]
     fn a_unix_listener_percent_encodes_its_socket_into_the_authority() {
-        let scratch = Scratch::new("launch-unix");
+        let scratch = TempDir::new("launch-unix");
         let path = scratch.join("data.sock");
         let (_bound, endpoints) = bind(&[Listener::Unix { path: path.clone() }]);
 
@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn every_listener_gets_its_own_line_in_configuration_order() {
-        let scratch = Scratch::new("launch-both");
+        let scratch = TempDir::new("launch-both");
         let (_bound, endpoints) = bind(&[
             Listener::Tcp {
                 addr: "127.0.0.1:0".parse().expect("valid address"),
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn a_vhost_user_listener_gets_no_mount_line() {
-        let scratch = Scratch::new("launch-vhost-user");
+        let scratch = TempDir::new("launch-vhost-user");
         let (_bound, endpoints) = bind(&[
             Listener::VhostUser {
                 path: scratch.join("vhost-user.sock"),

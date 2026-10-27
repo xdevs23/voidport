@@ -138,13 +138,13 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     use voidport_control::{ClientError, Request};
-    use voidport_test_support::Scratch;
+    use voidport_test_support::TempDir;
 
     use super::*;
 
     #[test]
     fn ending_the_connections_frees_a_call_and_every_later_one() {
-        let scratch = Scratch::new("connections");
+        let scratch = TempDir::new("connections");
         let socket = scratch.join("control.sock");
         let listener = UnixListener::bind(&socket).expect("a bindable socket path");
         let connections = Arc::new(Connections::default());

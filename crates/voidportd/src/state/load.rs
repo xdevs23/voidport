@@ -125,7 +125,7 @@ pub enum LoadError {
 mod tests {
     use super::*;
     use crate::error::render;
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     fn environment() -> Environment {
         Environment::new(1000, 100, "/srv/state")
@@ -143,7 +143,7 @@ mod tests {
 
     #[test]
     fn a_valid_document_builds_every_namespace() {
-        let scratch = Scratch::new("load");
+        let scratch = TempDir::new("load");
         drop(scratch.directory("project"));
         let document = document(
             r#"

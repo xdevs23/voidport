@@ -102,13 +102,13 @@ pub struct GraftError {
 mod tests {
     use super::*;
     use voidport_rules::{RuleSpec, ShareMode};
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     #[test]
     fn every_target_is_pinned_once() {
-        let scratch = Scratch::new("grafts");
-        let first = scratch.directory("first");
-        let second = scratch.directory("second");
+        let scratch = TempDir::new("grafts");
+        let first = scratch.directory("first").display().to_string();
+        let second = scratch.directory("second").display().to_string();
         let table = RuleTable::build([
             RuleSpec::new("/a", ShareMode::Rw).with_target(first.as_str()),
             RuleSpec::new("/a/inside", ShareMode::Ro),
@@ -131,9 +131,9 @@ mod tests {
 
     #[test]
     fn a_target_that_is_a_link_pins_the_link() {
-        let scratch = Scratch::new("grafts-link");
-        let directory = scratch.directory("real");
-        let file = scratch.file("real/file", b"contents");
+        let scratch = TempDir::new("grafts-link");
+        let directory = scratch.directory("real").display().to_string();
+        let file = scratch.write("real/file", b"contents");
         let links = [
             ("to-directory", directory.as_str().to_owned()),
             ("to-file", file.display().to_string()),

@@ -221,7 +221,7 @@ impl SidecarDocument {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     fn name(raw: &str) -> NamespaceName {
         NamespaceName::new(raw).expect("valid namespace name")
@@ -273,9 +273,9 @@ mod tests {
 
     #[test]
     fn a_row_survives_only_where_the_locator_still_names_its_file() {
-        let scratch = Scratch::new("sidecar-revalidate");
-        let kept = scratch.file("kept", b"x");
-        let other = scratch.file("other", b"y");
+        let scratch = TempDir::new("sidecar-revalidate");
+        let kept = scratch.write("kept", b"x");
+        let other = scratch.write("other", b"y");
         let found = HostAttr::of_host_path(&kept).expect("stattable");
         let identity = found.node_identity();
         let Some((sec, nsec)) = identity.birth else {

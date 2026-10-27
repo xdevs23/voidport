@@ -24,8 +24,8 @@ target = "project"
 
 fn directory(label: &str) -> TempDir {
     let directory = TempDir::new(label);
-    directory.directory("project");
-    directory.directory("data");
+    drop(directory.directory("project"));
+    drop(directory.directory("data"));
     directory
 }
 

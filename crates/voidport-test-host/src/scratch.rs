@@ -1,14 +1,18 @@
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use crate::cleanup_failed;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 const SCRATCH_MODE: u32 = 0o755;
+
+const TEMP_DIR_PREFIX: &str = "voidport-test-";
 
 /// Not `std::env::temp_dir()`: a unix socket path must fit `sun_path` (108 bytes),
 /// and nested nix shells make `$TMPDIR` too long for it.
@@ -62,15 +66,39 @@ pub fn remove_directory(path: &Path) {
     }
 }
 
+/// Whether `path` is a directory made by [`TempDir::new`] or lies below one.
+#[must_use]
+pub fn is_in_temp_dir(path: &Path) -> bool {
+    path.strip_prefix(scratch_root())
+        .ok()
+        .and_then(|inside| inside.components().next())
+        .is_some_and(|directory| {
+            directory
+                .as_os_str()
+                .as_bytes()
+                .starts_with(TEMP_DIR_PREFIX.as_bytes())
+        })
+}
+
 #[derive(Debug)]
-pub struct Scratch {
+pub struct TempDir {
     path: PathBuf,
 }
 
-impl Scratch {
+impl TempDir {
+    /// The time is part of the name, so a directory that an earlier process
+    /// of the same id left behind is never reused.
+    ///
+    /// # Panics
+    ///
+    /// Panics where the directory cannot be created or given its mode.
+    #[must_use]
     pub fn new(label: &str) -> Self {
+        let nanos = SystemTime::UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |elapsed| elapsed.as_nanos());
         let path = scratch_root().join(format!(
-            "voidportd-{label}-{}-{}",
+            "{TEMP_DIR_PREFIX}{label}-{}-{}-{nanos}",
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
@@ -93,28 +121,41 @@ impl Scratch {
         self.path.display().to_string()
     }
 
+    /// # Panics
+    ///
+    /// Panics where the directory cannot be created or given its mode.
     #[must_use]
-    pub fn directory(&self, name: &str) -> String {
+    pub fn directory(&self, name: &str) -> PathBuf {
         let path = self.join(name);
         create_directory(&path);
-        path.display().to_string()
+        path
     }
 
     /// # Panics
     ///
     /// Panics where a directory cannot be created or the file cannot be written.
     #[must_use]
-    pub fn file(&self, name: &str, contents: &[u8]) -> PathBuf {
+    pub fn write(&self, name: &str, contents: &(impl AsRef<[u8]> + ?Sized)) -> PathBuf {
         let path = self.join(name);
         if let Some(parent) = path.parent() {
             create_directory(parent);
         }
-        fs::write(&path, contents).expect("a writable temporary file");
+        fs::write(&path, contents.as_ref()).expect("a writable temporary file");
+        path
+    }
+
+    /// # Panics
+    ///
+    /// Panics where the file cannot be written or given its mode.
+    #[must_use]
+    pub fn executable(&self, name: &str, contents: &str) -> PathBuf {
+        let path = self.write(name, contents);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("a settable mode");
         path
     }
 }
 
-impl Drop for Scratch {
+impl Drop for TempDir {
     fn drop(&mut self) {
         remove_directory(&self.path);
     }
@@ -123,12 +164,11 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::net::UnixListener;
 
     #[test]
     fn a_socket_inside_a_scratch_directory_binds_whatever_tmpdir_says() {
-        let scratch = Scratch::new("a-label-as-long-as-any-suite-would-choose");
+        let scratch = TempDir::new("a-label-as-long-as-any-suite-would-choose");
         let path = scratch.join("control.sock");
         assert!(
             path.as_os_str().as_bytes().len() < 108,
@@ -144,7 +184,7 @@ mod tests {
 
         let tight = rustix::fs::Mode::from_bits_truncate(0o177);
         let tightened = rustix::process::umask(tight);
-        let scratch = Scratch::new("umask-window");
+        let scratch = TempDir::new("umask-window");
         // Two levels: the intermediate directory needs the mode too.
         create_directory(&scratch.join("tree").join("sub"));
         assert_eq!(

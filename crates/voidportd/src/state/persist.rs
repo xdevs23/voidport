@@ -246,7 +246,7 @@ mod tests {
 
     #[test]
     fn a_cleanly_missing_state_file_is_created_as_the_empty_document() {
-        let scratch = voidport_test_host::Scratch::new("create-missing");
+        let scratch = voidport_test_host::TempDir::new("create-missing");
         let path = scratch.join("state.toml");
         assert!(create_if_missing(&path).expect("creatable"), "created");
         assert_eq!(
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn only_a_cleanly_missing_file_is_created() {
-        let scratch = voidport_test_host::Scratch::new("create-refuses");
+        let scratch = voidport_test_host::TempDir::new("create-refuses");
 
         let malformed = scratch.join("malformed.toml");
         fs::write(&malformed, "this is not toml").expect("writable");

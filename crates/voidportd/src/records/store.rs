@@ -490,7 +490,7 @@ pub enum RecordError {
 mod tests {
     use super::*;
     use crate::host::attr::HostAttr;
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     fn name(raw: &str) -> NamespaceName {
         NamespaceName::new(raw).expect("valid namespace name")
@@ -524,8 +524,8 @@ mod tests {
 
     #[test]
     fn an_assignment_is_a_new_value_and_an_empty_one_deletes() {
-        let scratch = Scratch::new("records-assign");
-        let file = scratch.file("tool", b"x");
+        let scratch = TempDir::new("records-assign");
+        let file = scratch.write("tool", b"x");
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let held = identity(&file);
@@ -542,8 +542,8 @@ mod tests {
 
     #[test]
     fn a_write_that_changes_nothing_does_not_swap_the_table() {
-        let scratch = Scratch::new("records-noop");
-        let file = scratch.file("tool", b"x");
+        let scratch = TempDir::new("records-noop");
+        let file = scratch.write("tool", b"x");
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let held = identity(&file);
@@ -553,7 +553,7 @@ mod tests {
         let _changed = store.assign(held, locator(&file), PrivilegedBits::of(0o4755));
         assert!(Arc::ptr_eq(&published, &store.records()));
         let _changed = store.assign(
-            identity(&scratch.file("other", b"y")),
+            identity(&scratch.write("other", b"y")),
             locator(&file),
             PrivilegedBits::NONE,
         );
@@ -562,8 +562,8 @@ mod tests {
 
     #[test]
     fn an_assignment_reports_whether_the_bits_changed() {
-        let scratch = Scratch::new("records-changed");
-        let file = scratch.file("tool", b"x");
+        let scratch = TempDir::new("records-changed");
+        let file = scratch.write("tool", b"x");
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let held = identity(&file);
@@ -573,7 +573,7 @@ mod tests {
         assert!(
             !store.assign(
                 held,
-                locator(&scratch.file("moved", b"x")),
+                locator(&scratch.write("moved", b"x")),
                 PrivilegedBits::of(0o4755)
             ),
             "a new locator alone changes no bits"
@@ -583,8 +583,8 @@ mod tests {
 
     #[test]
     fn the_sidecar_is_written_debounced_and_flushed_on_demand() {
-        let scratch = Scratch::new("records-flush");
-        let file = scratch.file("tool", b"x");
+        let scratch = TempDir::new("records-flush");
+        let file = scratch.write("tool", b"x");
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let sidecar = store.sidecar().to_path_buf();
@@ -611,8 +611,8 @@ mod tests {
 
     #[test]
     fn a_flushed_store_reopens_with_the_rows_that_still_name_their_file() {
-        let scratch = Scratch::new("records-reopen");
-        let file = scratch.file("tool", b"x");
+        let scratch = TempDir::new("records-reopen");
+        let file = scratch.write("tool", b"x");
         if !records_birth(&file) {
             return;
         }
@@ -632,8 +632,8 @@ mod tests {
 
     #[test]
     fn a_flush_behind_a_write_in_flight_ends_with_the_later_table() {
-        let scratch = Scratch::new("records-order");
-        let file = scratch.file("tool", b"x");
+        let scratch = TempDir::new("records-order");
+        let file = scratch.write("tool", b"x");
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         let sidecar = Sidecar::new(&name("project"), &home);
 
@@ -658,8 +658,8 @@ mod tests {
 
     #[test]
     fn a_flush_with_nothing_owed_returns_after_the_write_in_flight() {
-        let scratch = Scratch::new("records-settle");
-        let file = scratch.file("tool", b"x");
+        let scratch = TempDir::new("records-settle");
+        let file = scratch.write("tool", b"x");
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         let sidecar = Sidecar::new(&name("project"), &home);
 
@@ -680,8 +680,8 @@ mod tests {
 
     #[test]
     fn the_flusher_writes_a_due_table_and_ends_once_stopped() {
-        let scratch = Scratch::new("records-flusher");
-        let file = scratch.file("tool", b"x");
+        let scratch = TempDir::new("records-flusher");
+        let file = scratch.write("tool", b"x");
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         let sidecar = Sidecar::new(&name("project"), &home);
 
@@ -706,8 +706,8 @@ mod tests {
 
     #[test]
     fn retiring_deletes_the_sidecar_and_takes_no_further_writes() {
-        let scratch = Scratch::new("records-retire");
-        let file = scratch.file("tool", b"x");
+        let scratch = TempDir::new("records-retire");
+        let file = scratch.write("tool", b"x");
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let held = identity(&file);
@@ -730,7 +730,7 @@ mod tests {
 
     #[test]
     fn a_sidecar_that_does_not_parse_refuses_the_store() {
-        let scratch = Scratch::new("records-refuse");
+        let scratch = TempDir::new("records-refuse");
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         std::fs::write(home.sidecar(&name("project")), "this is not toml").expect("writable");
         let error = RecordStore::open(&name("project"), &home).expect_err("not a record document");
@@ -741,9 +741,9 @@ mod tests {
     fn a_rename_through_the_server_moves_the_locator_with_the_entry() {
         use voidport_rules::{HostTarget, Name};
 
-        let scratch = Scratch::new("records-relocate");
-        let directory = std::path::PathBuf::from(scratch.directory("tree"));
-        let file = scratch.file("tree/tool", b"x");
+        let scratch = TempDir::new("records-relocate");
+        let directory = scratch.directory("tree");
+        let file = scratch.write("tree/tool", b"x");
         let home = RecordHome::for_state_file(&scratch.join("state.toml"));
         let store = RecordStore::open(&name("project"), &home).expect("a fresh store");
         let held = identity(&file);

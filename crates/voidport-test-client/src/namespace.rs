@@ -10,10 +10,11 @@ use rustix::io::retry_on_intr;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
 use rustix::thread::CapabilitySet;
 use voidport_spawn::{Program, Stream};
+use voidport_test_support::is_in_temp_dir;
 
+use crate::KilledOnDrop;
 use crate::mount_table::ReachableMounts;
 use crate::own_namespace::started_in_namespace;
-use crate::{KilledOnDrop, is_in_temp_dir};
 
 const STOP_BEFORE_PROGRAM: &str = r#"kill -STOP "$$"; exec "$@""#;
 
@@ -233,8 +234,10 @@ mod tests {
 
     #[test]
     fn the_mounts_of_other_tests_are_detached() {
-        let kept = TempDir::unique_path("kept");
-        let other = TempDir::unique_path("other");
+        let kept_directory = TempDir::new("kept");
+        let other_directory = TempDir::new("other");
+        let kept = kept_directory.path().to_path_buf();
+        let other = other_directory.path().to_path_buf();
         let scratch = kept.parent().expect("the scratch root");
         let slash = Path::new("/");
         let mut table = Table::default();
@@ -288,8 +291,10 @@ mod tests {
 
     #[test]
     fn a_mount_hidden_beneath_a_later_mount_is_not_detached() {
-        let hidden = TempDir::unique_path("hidden");
-        let other = TempDir::unique_path("other");
+        let hidden_directory = TempDir::new("hidden");
+        let other_directory = TempDir::new("other");
+        let hidden = hidden_directory.path().to_path_buf();
+        let other = other_directory.path().to_path_buf();
         let scratch = other.parent().expect("the scratch root");
         let slash = Path::new("/");
         let mut table = Table::default();

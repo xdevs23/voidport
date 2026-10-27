@@ -210,13 +210,13 @@ mod tests {
     use super::*;
     use voidport_control::{IdMapping as SpecMapping, NamespaceName};
     use voidport_rules::{EffectiveMode, GuestIds, HostIds, NamespacePath, OwnerPresentation};
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     fn environment() -> Environment {
         Environment::new(1000, 100, "/srv/state")
     }
 
-    fn rooted(scratch: &Scratch) -> Environment {
+    fn rooted(scratch: &TempDir) -> Environment {
         Environment::new(1000, 100, scratch.path())
     }
 
@@ -286,9 +286,9 @@ mod tests {
 
     #[test]
     fn relative_targets_resolve_against_the_state_directory() {
-        let scratch = Scratch::new("build");
-        let relative = scratch.directory("project");
-        let absolute_target = scratch.directory("elsewhere");
+        let scratch = TempDir::new("build");
+        let relative = scratch.directory("project").display().to_string();
+        let absolute_target = scratch.directory("elsewhere").display().to_string();
         let namespace = build_namespace(
             &spec(
                 vec![
@@ -414,8 +414,8 @@ mod tests {
 
     #[test]
     fn share_modes_survive_the_translation() {
-        let scratch = Scratch::new("build");
-        let target = scratch.directory("a");
+        let scratch = TempDir::new("build");
+        let target = scratch.directory("a").display().to_string();
         let namespace = build_namespace(
             &spec(
                 vec![

@@ -67,12 +67,12 @@ pub fn run(scenario: &Scenario, common: &Common) -> Result<Run> {
 
 #[cfg(test)]
 mod tests {
-    use voidport_test_host::Scratch;
+    use voidport_test_host::TempDir;
 
     use super::*;
     use crate::fsutil;
 
-    pub(super) fn common(scratch: &Scratch) -> Common {
+    pub(super) fn common(scratch: &TempDir) -> Common {
         Common {
             dir: scratch.path().to_path_buf(),
             label: "test".to_owned(),
@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn a_size_too_large_to_count_fails_before_the_scenario_creates_anything() {
-        let scratch = Scratch::new("bench-overflow");
+        let scratch = TempDir::new("bench-overflow");
         let common = common(&scratch);
         let stream = |readers, records| Scenario::OneWriterManyReaders {
             readers,

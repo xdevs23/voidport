@@ -3,7 +3,7 @@ use crate::host::attr::HostAttr;
 use crate::host::open::reopen;
 use std::fs;
 use std::os::fd::{AsFd, OwnedFd};
-use voidport_test_host::Scratch;
+use voidport_test_host::TempDir;
 
 const READ_ONLY: LockAccess = LockAccess {
     read: true,
@@ -45,8 +45,8 @@ fn described(pinned: &OwnedFd, flags: OFlags) -> Arc<Description> {
     Description::open(pinned.as_fd(), flags).expect("reopens")
 }
 
-fn file(scratch: &Scratch, name: &str) -> (FileLocks, Arc<Description>, OwnedFd) {
-    let path = scratch.file(name, &[0u8; 64]);
+fn file(scratch: &TempDir, name: &str) -> (FileLocks, Arc<Description>, OwnedFd) {
+    let path = scratch.write(name, &[0u8; 64]);
     let pinned = pin(&path);
     let probe = reopen(pinned.as_fd(), OFlags::RDWR).expect("reopens");
     (
@@ -68,7 +68,7 @@ fn taken(probe: &OwnedFd, span: LockRange) -> bool {
 
 #[test]
 fn a_holder_locks_through_any_handle_and_never_conflicts_with_itself() {
-    let scratch = Scratch::new("locks");
+    let scratch = TempDir::new("locks");
     let (locks, description, probe) = file(&scratch, "file");
     for _ in 0..2 {
         placed(
@@ -98,7 +98,7 @@ fn a_holder_locks_through_any_handle_and_never_conflicts_with_itself() {
 
 #[test]
 fn a_record_is_kept_only_while_its_holder_has_a_lock_or_a_wait() {
-    let scratch = Scratch::new("locks");
+    let scratch = TempDir::new("locks");
     let (locks, description, probe) = file(&scratch, "file");
     placed(
         locks.place(1, LockKind::Unlock, range(0, 9), false, &description),
@@ -156,8 +156,8 @@ fn a_record_is_kept_only_while_its_holder_has_a_lock_or_a_wait() {
 
 #[test]
 fn read_locks_move_to_the_description_the_session_opens_again() {
-    let scratch = Scratch::new("locks");
-    let path = scratch.file("file", &[0u8; 64]);
+    let scratch = TempDir::new("locks");
+    let path = scratch.write("file", &[0u8; 64]);
     let pinned = pin(&path);
     let probe = reopen(pinned.as_fd(), OFlags::RDWR).expect("reopens");
     let locks = FileLocks::default();
@@ -214,7 +214,7 @@ fn waiting(locks: &FileLocks, description: &Arc<Description>, holder: u64, span:
 
 #[test]
 fn a_waiting_request_keeps_its_record_until_it_ends() {
-    let scratch = Scratch::new("locks");
+    let scratch = TempDir::new("locks");
     let (locks, description, probe) = file(&scratch, "file");
     placed(
         locks.place(1, LockKind::Write, range(0, 9), false, &description),
@@ -248,7 +248,7 @@ fn a_waiting_request_keeps_its_record_until_it_ends() {
 
 #[test]
 fn a_failed_request_leaves_the_wait_of_its_holder_alone() {
-    let scratch = Scratch::new("locks");
+    let scratch = TempDir::new("locks");
     let (locks, description, _probe) = file(&scratch, "file");
     placed(
         locks.place(1, LockKind::Write, range(0, 9), false, &description),
@@ -271,7 +271,7 @@ fn a_failed_request_leaves_the_wait_of_its_holder_alone() {
 
 #[test]
 fn a_lock_to_the_end_of_the_file_ends_at_the_kernels_last_offset() {
-    let scratch = Scratch::new("locks");
+    let scratch = TempDir::new("locks");
     let (locks, description, _probe) = file(&scratch, "file");
     let last = u64::try_from(i64::MAX).expect("positive");
     placed(
@@ -301,7 +301,7 @@ fn a_lock_to_the_end_of_the_file_ends_at_the_kernels_last_offset() {
 
 #[test]
 fn ranges_are_kept_as_the_kernel_holds_them() {
-    let scratch = Scratch::new("locks");
+    let scratch = TempDir::new("locks");
     let (locks, description, _probe) = file(&scratch, "file");
     let last = u64::try_from(i64::MAX).expect("positive");
     // The kernel holds a lock past its offset range at the last offset.
@@ -328,7 +328,7 @@ fn ranges_are_kept_as_the_kernel_holds_them() {
 
 #[test]
 fn the_last_handle_closing_releases_every_lock_a_wait_still_has() {
-    let scratch = Scratch::new("locks");
+    let scratch = TempDir::new("locks");
     let (locks, description, probe) = file(&scratch, "file");
     let other = FileLocks::default();
     let theirs = Description::of(
@@ -358,7 +358,7 @@ fn the_last_handle_closing_releases_every_lock_a_wait_still_has() {
 
 #[test]
 fn the_union_of_the_lock_holders_locks_remains_on_the_description() {
-    let scratch = Scratch::new("locks");
+    let scratch = TempDir::new("locks");
     let (locks, description, probe) = file(&scratch, "file");
     placed(
         locks.place(1, LockKind::Read, range(0, 9), false, &description),
@@ -389,7 +389,7 @@ fn the_union_of_the_lock_holders_locks_remains_on_the_description() {
 
 #[test]
 fn the_set_drops_the_description_once_it_has_no_lock() {
-    let scratch = Scratch::new("locks");
+    let scratch = TempDir::new("locks");
     let (locks, description, probe) = file(&scratch, "file");
     placed(
         locks.place(1, LockKind::Read, range(0, 9), false, &description),
@@ -411,7 +411,7 @@ fn the_set_drops_the_description_once_it_has_no_lock() {
 
 #[test]
 fn write_locks_remain_on_the_description_they_are_on() {
-    let scratch = Scratch::new("locks");
+    let scratch = TempDir::new("locks");
     let (locks, description, probe) = file(&scratch, "file");
     placed(
         locks.place(1, LockKind::Write, range(0, 9), false, &description),
@@ -504,8 +504,8 @@ fn a_handle_permits_the_lock_kinds_its_access_covers() {
 
 #[test]
 fn every_handle_on_a_file_shares_its_lock_set() {
-    let scratch = Scratch::new("locks");
-    let path = scratch.file("file", &[0u8; 64]);
+    let scratch = TempDir::new("locks");
+    let path = scratch.write("file", &[0u8; 64]);
     let sets = Arc::new(LockSets::default());
     let (one, two) = (pin(&path), pin(&path));
     let first = sets.join(identity(&one));
@@ -515,7 +515,7 @@ fn every_handle_on_a_file_shares_its_lock_set() {
         "one set per file"
     );
 
-    let other = pin(&scratch.file("other", &[0u8; 64]));
+    let other = pin(&scratch.write("other", &[0u8; 64]));
     assert!(!Arc::ptr_eq(
         first.locks(),
         sets.join(identity(&other)).locks()
@@ -524,8 +524,8 @@ fn every_handle_on_a_file_shares_its_lock_set() {
 
 #[test]
 fn the_last_handle_to_leave_releases_the_set_before_another_starts() {
-    let scratch = Scratch::new("locks");
-    let path = scratch.file("file", &[0u8; 64]);
+    let scratch = TempDir::new("locks");
+    let path = scratch.write("file", &[0u8; 64]);
     let pinned = pin(&path);
     let probe = reopen(pinned.as_fd(), OFlags::RDWR).expect("reopens");
     let description = described(&pinned, OFlags::RDWR);
@@ -563,10 +563,10 @@ fn the_last_handle_to_leave_releases_the_set_before_another_starts() {
 
 #[test]
 fn a_waiting_request_is_counted_until_it_ends() {
-    let scratch = Scratch::new("locks");
+    let scratch = TempDir::new("locks");
     let sets = Arc::new(LockSets::default());
     let locked = |name| {
-        let pinned = pin(&scratch.file(name, &[0u8; 64]));
+        let pinned = pin(&scratch.write(name, &[0u8; 64]));
         let joined = sets.join(identity(&pinned));
         let description = described(&pinned, OFlags::RDWR);
         placed(
@@ -596,8 +596,8 @@ fn a_waiting_request_is_counted_until_it_ends() {
 
 #[test]
 fn two_names_of_one_file_share_its_lock_set() {
-    let scratch = Scratch::new("locks");
-    let path = scratch.file("file", &[0u8; 64]);
+    let scratch = TempDir::new("locks");
+    let path = scratch.write("file", &[0u8; 64]);
     let link = path.with_file_name("link");
     fs::hard_link(&path, &link).expect("linkable");
     let sets = Arc::new(LockSets::default());
