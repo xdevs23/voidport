@@ -21,7 +21,7 @@ expect_failure() {
   printf 'PASS: rejected %s\n' "$label"
 }
 
-for name in voidport-proto voidport-session lockfile kernel-options; do
+for name in voidport-proto voidport-session lockfile; do
   jq --arg name "$name" --arg replacement "$inputs" \
     '.[$name] = $replacement' "$inputs" >"$scratch/inputs.json"
   expect_failure "changed $name"

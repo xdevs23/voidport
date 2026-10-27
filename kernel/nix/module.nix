@@ -27,46 +27,7 @@ let
       package: package.name == name
     ) (throw "${name} is not in the workspace lockfile") lock.package).version;
 
-  optionsLockFile = ../options/Cargo.lock;
-  optionsLock = builtins.fromTOML (builtins.readFile optionsLockFile);
-  optionsVendor = rustPlatform.importCargoLock { lockFile = optionsLockFile; };
-  optionVersion = name: (lib.findFirst (package: package.name == name)
-    (throw "${name} is not in the kernel options lockfile") optionsLock.package).version;
-  optionSource = name: "${optionsVendor}/${name}-${optionVersion name}";
-
-  # The fixed-point parser references the types of half but executes none of its
-  # operations. Under no_fp_fmt_parse half omits FromStr and all formatting
-  # trait implementations, so its object is not linked.
-  halfMetadataSource = stdenv.mkDerivation {
-    name = "voidport-half-metadata-source";
-    src = optionSource "half";
-    unpackPhase = ''cp -rL "$src" source; chmod -R u+w source; sourceRoot=source'';
-    dontBuild = true;
-    postPatch = ''
-      substituteInPlace src/binary16.rs src/bfloat.rs \
-        --replace-fail '#[cfg(not(target_arch = "spirv"))]' \
-        '#[cfg(all(not(target_arch = "spirv"), not(no_fp_fmt_parse)))]'
-    '';
-    installPhase = ''cp -r . "$out"'';
-  };
-
-  # The overflow diagnostics of unused float conversions still type-check under
-  # no_fp_fmt_parse. Keep the assertion without formatting a float value.
-  fixedSource = stdenv.mkDerivation {
-    name = "voidport-fixed-source";
-    src = optionSource "fixed";
-    unpackPhase = ''cp -rL "$src" source; chmod -R u+w source; sourceRoot=source'';
-    dontBuild = true;
-    postPatch = ''
-      substituteInPlace src/prim_traits.rs \
-        --replace-fail 'debug_assert!(!overflow, $overflows_fmt, $overflows_filt(self));' \
-        'debug_assert!(!overflow, "floating-point value overflows");'
-    '';
-    installPhase = ''cp -r . "$out"'';
-  };
-
-  zerocopySrc = assert optionVersion "zerocopy" == versionOf "zerocopy";
-    "${vendor}/zerocopy-${versionOf "zerocopy"}";
+  zerocopySrc = "${vendor}/zerocopy-${versionOf "zerocopy"}";
   zerocopyDeriveSrc = "${vendor}/zerocopy-derive-${versionOf "zerocopy-derive"}";
 
   # `zerocopy-derive` is a proc macro for the build machine, compiled with the
@@ -113,25 +74,15 @@ let
   # host into the test of the same name, which includes it by path.
   hostTested = [
     "voidport/device_number"
-    "voidport/division"
     "voidport/parts"
     "voidport/readahead"
     "transport/compound_head"
   ];
   hostTests = stdenv.mkDerivation {
     name = "voidport-kernel-host-tests";
-    src = ../options;
-    nativeBuildInputs = [ rustc cargo ];
+    nativeBuildInputs = [ rustc ];
+    dontUnpack = true;
     buildPhase = ''
-      mkdir -p .cargo
-      cat > .cargo/config.toml <<EOF
-      [source.crates-io]
-      replace-with = "vendored"
-      [source.vendored]
-      directory = "${optionsVendor}"
-      EOF
-      CARGO_HOME=$PWD/.cargo-home CARGO_TARGET_DIR=$PWD/target \
-        cargo test --locked --offline
       mkdir -p host/tests host/voidport host/transport
       ${lib.concatMapStrings (path: let name = baseNameOf path; in ''
         cp ${../tests + "/${name}.rs"} host/tests/${name}.rs
@@ -178,13 +129,6 @@ let
       VOIDPORT_SESSION_SRC = sessionSrc;
       VOIDPORT_ZEROCOPY_SRC = zerocopySrc;
       VOIDPORT_PROCMACRO_DIR = procMacro;
-      VOIDPORT_OPTIONS_SRC = ../options;
-      VOIDPORT_FIXED_SRC = fixedSource;
-      VOIDPORT_HALF_SRC = halfMetadataSource;
-      VOIDPORT_AZ_SRC = optionSource "az";
-      VOIDPORT_BYTEMUCK_SRC = optionSource "bytemuck";
-      VOIDPORT_TYPENUM_SRC = optionSource "typenum";
-      VOIDPORT_CFG_IF_SRC = optionSource "cfg-if";
 
       dontFixup = true;
 
@@ -230,7 +174,6 @@ let
       voidport-proto = "${protoSrc}";
       voidport-session = "${sessionSrc}";
       lockfile = "${lockFile}";
-      kernel-options = "${../options}";
       zerocopy = versionOf "zerocopy";
       zerocopy-derive = versionOf "zerocopy-derive";
     }

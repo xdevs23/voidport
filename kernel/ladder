@@ -60,7 +60,7 @@ PATH="$tools/bin:$PATH" "$root/kernel/tests/crate-inputs" "$inputs"
 printf 'crate inputs: the module builds the workspace files, not a copy\n'
 
 host_tests=$(build module.hostTests) ||
-  die "the host tests of the mount option parser and the host-tested module files failed"
+  die "the host tests of the host-tested module files failed"
 printf 'kernel host tests: %s\n' "$host_tests"
 "$root/kernel/tests/hygiene"
 harness_checks=$(build closureChecks) ||
@@ -84,8 +84,7 @@ style=$(build style) || die "the kernel's style configuration is unavailable"
 "$tools/bin/rustfmt" --check \
   --config-path "$style/.rustfmt.toml" \
   "$root/kernel/voidport/voidport_main.rs" \
-  "$root/kernel/transport/voidport_transport.rs" \
-  "$root/kernel/options/src/lib.rs" ||
+  "$root/kernel/transport/voidport_transport.rs" ||
   die "the Rust does not match the kernel tree's rustfmt configuration"
 printf 'rustfmt: the module Rust matches the kernel tree configuration\n'
 

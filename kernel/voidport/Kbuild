@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0
 
 include $(src)/../crates.mk
-include $(src)/../options.mk
 include $(src)/../bindings.mk
 
 obj-m += voidport.o
-voidport-y := voidport_main.o $(voidport-crate-objs) voidport_vfs_bindings.o $(options-objs)
+voidport-y := voidport_main.o $(voidport-crate-objs) voidport_vfs_bindings.o
 
 RUSTFLAGS_voidport_main.o += $(voidport-crate-externs) \
-	--extern voidport_vfs_bindings=$(obj)/libvoidport_vfs_bindings.rlib \
-	--extern voidport_kernel_options=$(obj)/libvoidport_kernel_options.rlib
-$(obj)/voidport_main.o: $(obj)/voidport_transport.o $(obj)/voidport_session.o $(obj)/voidport_proto.o $(obj)/voidport_vfs_bindings.o $(obj)/voidport_kernel_options.o
+	--extern voidport_vfs_bindings=$(obj)/libvoidport_vfs_bindings.rlib
+$(obj)/voidport_main.o: $(obj)/voidport_transport.o $(obj)/voidport_session.o $(obj)/voidport_proto.o $(obj)/voidport_vfs_bindings.o
