@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    UNIX_SOCKET, counter, look_up, require_mount, require_zero, task_named, unix_options,
-    unmount_balanced,
+    CONNECTION_TASK, UNIX_SOCKET, counter, look_up, require_mount, require_zero, task_named,
+    unix_options, unmount_balanced,
 };
 use super::server::{Behaviour, State, spawn_vfs_peer, wire_node};
 use crate::supervision::{Supervision, fork_child, unix_listener};
@@ -131,8 +131,6 @@ pub(crate) fn shared_node() -> Result {
     );
     Ok(())
 }
-
-const CONNECTION_TASK: &str = "voidport-conn";
 
 const PROBE_TASK: &str = "voidport-probe";
 
