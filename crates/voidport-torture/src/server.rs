@@ -2,11 +2,8 @@
 //! and a clean stop proves nothing about crash consistency.
 //!
 //! The servers come from a launcher started through `voidport_spawn`, whose
-//! descriptor table contains no descriptor on a mount. A plain spawn from the
-//! harness process would sit inside `execve`: closing a close-on-exec
-//! descriptor on a voidport mount issues a synchronous `FLUSH`, which stalls
-//! for the whole reconnect window when the server of that mount was just
-//! killed.
+//! descriptor table contains no descriptor on a mount, so starting a server
+//! keeps no mount of the harness busy.
 //!
 //! The data address survives a restart: it is a unix path or a vsock port,
 //! because a tcp listener on port 0 comes back on a different port.

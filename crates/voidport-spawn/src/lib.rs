@@ -3,10 +3,8 @@
 //! of a file of a FUSE mount waits for the reply of the mount. The kernel lets
 //! go of a closed copy only once `execve` has returned (`do_close_on_exec` in
 //! `fs/file.c`, `__fput_deferred` in `fs/file_table.c`), so the mount is busy
-//! until then, and a mount whose server is gone replies to the flush only once
-//! its stall window has passed. A descriptor whose close-on-exec flag is
-//! cleared in a shared table would be inherited for good by every other child
-//! started meanwhile.
+//! until then. A descriptor whose close-on-exec flag is cleared in a shared
+//! table would be inherited for good by every other child started meanwhile.
 //!
 //! [`Program::spawn`] therefore starts every child from one launcher thread
 //! whose descriptor table is emptied. It copies the descriptors given to a

@@ -1027,6 +1027,9 @@ impl Client {
         .map(|(window, generation)| Granted { window, generation })
     }
 
+    /// A flush whose connection died is moot, as a release is: the record
+    /// locks of the owner ended with the session of the handle.
+    ///
     /// # Errors
     ///
     /// `EBADF` for a handle that did not survive a reconnect.
@@ -1041,17 +1044,8 @@ impl Client {
             handle: U64::new(handle),
             lock_owner: U64::new(lock_owner),
         };
-        // A mutation, and not on the idempotent list: the server drops the
-        // record-lock owner of the caller here, so a written attempt that lost
-        // its answer is taken as applied and is not sent again.
-        self.call::<_, FlushResponse, _, counts::Nothing>(
-            Origin::detached(caller),
-            node_id,
-            &body,
-            &[],
-            |_, _| Ok(()),
-        )
-        .await
+        self.call_moot::<_, FlushResponse>(caller, node_id, &body, &[])
+            .await
     }
 
     /// The interrupt of `origin` ends a sync that waits in the server for

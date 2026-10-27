@@ -517,8 +517,8 @@ impl Client {
 
     /// An attempt lost with its session is not an error: the handle it names is
     /// gone either way, so the guest is told the close succeeded. It never
-    /// waits, since a mount with no session installed holds only
-    /// dead-generation handles and the request is already moot.
+    /// waits: with no session installed, every handle of the mount belongs to
+    /// a session that ended, and the request is moot.
     async fn call_moot<Q, R>(
         &self,
         caller: Caller,

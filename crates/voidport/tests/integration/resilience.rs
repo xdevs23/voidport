@@ -97,7 +97,7 @@ fn a_restart_heals_paths_and_stales_open_descriptors() {
 
     let created = created.join().expect("the create thread finishes");
     for outcome in created {
-        outcome.expect("a create stalled across the gap must complete");
+        outcome.expect("a create that waited across the gap completes");
     }
     std::thread::sleep(Duration::from_millis(500));
     stop.store(true, Ordering::Relaxed);
@@ -339,6 +339,25 @@ fn stopping_the_recovery_answers_a_waiting_request() {
     assert_eq!(client.state(), MountState::Closed);
 }
 
+/// The close of a file sends a flush that no interrupt ends, so a flush that
+/// waited for the server would hold `close(2)` for as long as it is away.
+#[test]
+fn a_flush_while_the_server_is_away_is_answered_at_once() {
+    let mut ground = Ground::start("flushed");
+    let runtime = runtime();
+    let client = ground.connect(&runtime);
+    let root = client.root_node_id();
+    let handle = runtime
+        .block_on(client.open(Origin::default(), root, 0))
+        .expect("the root opens while the server serves");
+    ground.server.kill();
+    state_is(&client, |state| state == MountState::Reconnecting);
+    runtime.block_on(async {
+        let mut flush = pin!(client.flush(Caller::default(), root, handle, 0));
+        assert_eq!(poll_once(flush.as_mut()).await, Poll::Ready(Ok(())));
+    });
+}
+
 #[test]
 fn a_refusal_reaches_the_requests_waiting_for_the_server() {
     let (mut ground, runtime, client) = away("refused");
@@ -520,20 +539,18 @@ fn a_reconnecting_mount_unmounts_without_waiting_for_its_server() {
     assert_eq!(client.state(), MountState::Closed);
 }
 
-/// A child started with a copy of the descriptor table of the process closes
-/// its copy of the file in its `execve`, which sends a flush that the waiting
-/// mount answers only once its server is back: the new server and mounts would
-/// come up only then.
+/// Starting a server and mounting start children, and none of them waits for
+/// the mount whose server is away.
 #[test]
 fn a_mount_comes_up_while_another_mount_of_the_process_waits_with_a_file_open() {
     preflight();
-    let mut stalled = Ground::start("stalled");
+    let mut waiting = Ground::start("waiting");
     let other = Ground::start("other");
-    let guest = stalled.mount("stalled");
+    let guest = waiting.mount("waiting");
     let held = fs::File::open(guest.path("tree/data.bin")).expect("opens while the server serves");
 
     let client = guest.client();
-    stalled.server.kill();
+    waiting.server.kill();
     assert!(
         eventually(PATIENCE, || client.state() == MountState::Reconnecting),
         "the mount never noticed its server had gone (it is {:?})",
@@ -552,10 +569,10 @@ fn a_mount_comes_up_while_another_mount_of_the_process_waits_with_a_file_open() 
     assert_eq!(
         client.state(),
         MountState::Reconnecting,
-        "the other server and mounts came up only once the stalled mount was served again"
+        "the other server and mounts came up while the first mount waited for its server"
     );
 
-    stalled.server.start_again();
+    waiting.server.start_again();
     state_is(&client, |state| state == MountState::Connected);
     drop(held);
 }
@@ -563,26 +580,25 @@ fn a_mount_comes_up_while_another_mount_of_the_process_waits_with_a_file_open() 
 /// The helper finds its end of the socket by number, so the end has to be open
 /// in the helper without close-on-exec. Clearing that flag in the descriptor
 /// table of the process hands the socket for good to every child started from
-/// that table until the helper runs, and the `execve` of a helper started from
-/// that table waits for the flush of the file held open on the stalled mount.
-/// The server comes back once both children have started.
+/// that table until the helper runs. The server comes back once both children
+/// have started.
 #[test]
 fn a_child_started_while_the_fusermount_helper_starts_gets_no_copy_of_its_socket() {
     preflight();
     let helper = voidport_fuse::fusermount().expect("the fusermount3 helper is installed");
-    let mut stalled = Ground::start("stalled-helper");
-    let guest = stalled.mount("stalled");
+    let mut waiting = Ground::start("waiting-helper");
+    let guest = waiting.mount("waiting");
     let held = fs::File::open(guest.path("tree/data.bin")).expect("opens while the server serves");
 
     let client = guest.client();
-    stalled.server.kill();
+    waiting.server.kill();
     assert!(
         eventually(PATIENCE, || client.state() == MountState::Reconnecting),
         "the mount never noticed its server had gone (it is {:?})",
         client.state()
     );
 
-    let mountpoint = stalled.directory.directory("mnt-helper");
+    let mountpoint = waiting.directory.directory("mnt-helper");
     let options = helper_mount_options(helper);
     let mounting = std::thread::spawn(move || {
         voidport_fuse::Session::mount(&mountpoint, &options, |_| Ok(()))
@@ -601,10 +617,10 @@ fn a_child_started_while_the_fusermount_helper_starts_gets_no_copy_of_its_socket
     assert_eq!(
         client.state(),
         MountState::Reconnecting,
-        "the children started only once the stalled mount was served again"
+        "the children started while the mount waited for its server"
     );
 
-    stalled.server.start_again();
+    waiting.server.start_again();
     state_is(&client, |state| state == MountState::Connected);
     let sockets = sockets_of(bystander.id());
     drop(bystander.stdin.take());
