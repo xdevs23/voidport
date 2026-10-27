@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _};
-use voidport::client::{Client, RemovedNames};
+use voidport::client::Client;
 use voidport::defaults;
 use voidport::guardian::Launch;
 use voidport::kernel::{self, Availability, KernelError, KernelMountOptions, PendingMount};
@@ -137,13 +137,7 @@ fn subscribe(url: &MountUrl) -> Result<()> {
         .build()
         .context("the subscription needs a runtime")?;
     runtime.block_on(async move {
-        let client = Client::mount_with(
-            &url.endpoint,
-            url.namespace.as_str(),
-            &url.subpath,
-            RemovedNames::Ignored,
-        )
-        .await?;
+        let client = Client::mount(&url.endpoint, url.namespace.as_str(), &url.subpath).await?;
         let mut shares = Subscription::open(client)
             .await
             .map_err(|errno| anyhow::anyhow!("the server refused the subscription: {errno}"))?;
