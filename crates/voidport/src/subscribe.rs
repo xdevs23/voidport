@@ -514,7 +514,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_path_copy_parks_the_event_until_a_wake() {
         const PATH: &[u8] = b"/parked/share";
-        let mut refusals = RefusingMemory::of(PATH.len());
+        let mut refusals = RefusingMemory::bytes(PATH.len());
         let (client, _server) = mounted_with("parked-share", Arc::clone(&refusals.memory)).await;
         let (sink, frames) = mpsc::unbounded_channel();
         let mut subscription = Subscription {

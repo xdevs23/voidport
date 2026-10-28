@@ -1404,7 +1404,7 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use tokio::sync::watch;
-    use voidport_memory::Memory;
+    use voidport_memory::{Ask, Memory};
     use voidport_proto::attr::EntryOut;
     use voidport_proto::length::wire_len;
     use voidport_proto::ops::dir::{DirEntryWriter, EntryType, ReaddirplusResponse};
@@ -1589,7 +1589,7 @@ pub(crate) mod tests {
         (Arc::new(connection), reader, server)
     }
 
-    /// A memory that refuses every allocation of one length until it is lifted.
+    /// A memory that refuses every allocation of one kind until it is lifted.
     pub(crate) struct RefusingMemory {
         pub(crate) memory: Arc<Memory>,
         refusing: Arc<AtomicBool>,
@@ -1597,13 +1597,17 @@ pub(crate) mod tests {
     }
 
     impl RefusingMemory {
-        pub(crate) fn of(len: usize) -> Self {
+        pub(crate) fn bytes(len: usize) -> Self {
+            Self::of(Ask::of::<u8>(len).expect("a length within the address space"))
+        }
+
+        pub(crate) fn of(refused: Ask) -> Self {
             let refusing = Arc::new(AtomicBool::new(true));
             let (counted, count) = watch::channel(0);
             let memory = Memory::refusing({
                 let refusing = Arc::clone(&refusing);
                 move |asked| {
-                    let refused = asked == len && refusing.load(Ordering::SeqCst);
+                    let refused = asked == refused && refusing.load(Ordering::SeqCst);
                     if refused {
                         counted.send_modify(|count| *count += 1);
                     }
@@ -1983,7 +1987,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_refused_name_copy_parks_the_listing_until_a_wake() {
         const NAME: &[u8] = b"parked-name";
-        let mut refusals = RefusingMemory::of(NAME.len());
+        let mut refusals = RefusingMemory::bytes(NAME.len());
         let (connection, reader, mut server) = pair_with(Arc::clone(&refusals.memory));
         let piece_buffer = Memory::host().buffer(Entries::piece_len(), 1).await;
         let destination = Entries::new(piece_buffer);
@@ -2098,7 +2102,7 @@ pub(crate) mod tests {
         let bytes = FrameWriter::error_response(&mut error, 7, Opcode::Getattr, -2)
             .expect("encodable")
             .to_vec();
-        let mut refusals = RefusingMemory::of(bytes.len());
+        let mut refusals = RefusingMemory::bytes(bytes.len());
         let reading = tokio::spawn({
             let memory = Arc::clone(&refusals.memory);
             let mut stream = std::io::Cursor::new(bytes.clone());
@@ -2117,7 +2121,7 @@ pub(crate) mod tests {
     async fn a_refused_request_frame_parks_until_a_wake() {
         use voidport_proto::ops::node::GetattrRequest;
 
-        let mut refusals = RefusingMemory::of(FrameWriter::request_len::<GetattrRequest>(0));
+        let mut refusals = RefusingMemory::bytes(FrameWriter::request_len::<GetattrRequest>(0));
         let (connection, _reader, _server) = pair_with(Arc::clone(&refusals.memory));
         let composing = tokio::spawn({
             let connection = Arc::clone(&connection);
@@ -2150,7 +2154,7 @@ pub(crate) mod tests {
         use voidport_proto::ops::share::ShareSnapshotPart;
 
         let entry = share_entry(b"parked/notice");
-        let mut refusals = RefusingMemory::of(entry.len());
+        let mut refusals = RefusingMemory::bytes(entry.len());
         let (connection, reader, mut server) = pair_with(Arc::clone(&refusals.memory));
         let (sink, mut notices) = tokio::sync::mpsc::unbounded_channel();
         connection.route_notifications(sink);

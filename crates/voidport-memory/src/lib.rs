@@ -7,6 +7,8 @@
 
 pub mod cgroup;
 
+use std::alloc::Layout;
+use std::any::TypeId;
 use std::collections::{HashMap, TryReserveError, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
@@ -50,9 +52,33 @@ impl Failure for Refused {
     }
 }
 
+/// What an attempt asks the allocator of the process for: room for elements
+/// of one type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ask {
+    pub layout: Layout,
+    pub element: TypeId,
+}
+
+impl Ask {
+    /// `None` when `len` elements of `T` pass the address space.
+    #[must_use]
+    pub fn of<T: 'static>(len: usize) -> Option<Self> {
+        Some(Self {
+            layout: Layout::array::<T>(len).ok()?,
+            element: TypeId::of::<T>(),
+        })
+    }
+
+    #[must_use]
+    pub fn is<T: 'static>(&self) -> bool {
+        self.element == TypeId::of::<T>()
+    }
+}
+
 trait Host: Send + Sync {
-    /// Asked before the allocator of the process is asked for `len` bytes.
-    fn refuses(&self, len: usize) -> bool;
+    /// Asked before the allocator of the process is asked for `ask`.
+    fn refuses(&self, ask: Ask) -> bool;
 }
 
 /// Leaves every refusal to the allocator of the process.
@@ -60,14 +86,17 @@ trait Host: Send + Sync {
 struct HostMemory;
 
 impl Host for HostMemory {
-    fn refuses(&self, _len: usize) -> bool {
+    fn refuses(&self, _ask: Ask) -> bool {
         false
     }
 }
 
+/// Room is memory a collection has reserved for elements it does not contain
+/// yet: its capacity beyond its length, which a push or an insert fills without
+/// allocating.
 pub trait Room {
-    /// The size the host is asked for per element.
-    const ELEMENT: usize;
+    /// The type the host is asked for room of.
+    type Element: 'static;
 
     fn spare(&self) -> usize;
 
@@ -77,8 +106,8 @@ pub trait Room {
     fn try_grow(&mut self, additional: usize) -> Result<(), TryReserveError>;
 }
 
-impl<T> Room for Vec<T> {
-    const ELEMENT: usize = size_of::<T>();
+impl<T: 'static> Room for Vec<T> {
+    type Element = T;
 
     fn spare(&self) -> usize {
         self.capacity() - self.len()
@@ -89,8 +118,8 @@ impl<T> Room for Vec<T> {
     }
 }
 
-impl<T> Room for VecDeque<T> {
-    const ELEMENT: usize = size_of::<T>();
+impl<T: 'static> Room for VecDeque<T> {
+    type Element = T;
 
     fn spare(&self) -> usize {
         self.capacity() - self.len()
@@ -101,8 +130,8 @@ impl<T> Room for VecDeque<T> {
     }
 }
 
-impl<K: Eq + Hash, V, S: BuildHasher> Room for HashMap<K, V, S> {
-    const ELEMENT: usize = size_of::<(K, V)>();
+impl<K: Eq + Hash + 'static, V: 'static, S: BuildHasher> Room for HashMap<K, V, S> {
+    type Element = (K, V);
 
     fn spare(&self) -> usize {
         self.capacity() - self.len()
@@ -129,7 +158,7 @@ impl Attempt<'_> {
     pub fn buffer(&self, len: usize, alignment: usize) -> Result<Buffer, Refused> {
         let alignment = alignment.max(1);
         let total = len.checked_add(alignment - 1).ok_or(Refused)?;
-        let mut bytes = self.room(total)?;
+        let mut bytes = self.room::<u8>(total)?;
         // Within the reservation just made, so this cannot allocate again.
         bytes.resize(total, 0);
         let start = bytes.as_ptr() as usize;
@@ -148,7 +177,7 @@ impl Attempt<'_> {
     ///
     /// [`Refused`] when the host fails to allocate the room, or its bytes
     /// pass the address space.
-    pub fn reserved<T>(&self, len: usize) -> Result<Reserved<T>, Refused> {
+    pub fn reserved<T: 'static>(&self, len: usize) -> Result<Reserved<T>, Refused> {
         Ok(Reserved {
             vec: self.room(len)?,
             _release: Some(Release(Arc::clone(self.memory))),
@@ -166,7 +195,7 @@ impl Attempt<'_> {
             .iter()
             .try_fold(0usize, |len, part| len.checked_add(part.len()))
             .ok_or(Refused)?;
-        let mut bytes = self.room(len)?;
+        let mut bytes = self.room::<u8>(len)?;
         for part in parts {
             // Within the reservation just made, so this cannot allocate again.
             bytes.extend_from_slice(part);
@@ -196,20 +225,20 @@ impl Attempt<'_> {
         if room.spare() >= additional {
             return Ok(());
         }
-        self.admit(additional.checked_mul(R::ELEMENT).ok_or(Refused)?)?;
+        self.admit::<R::Element>(additional)?;
         room.try_grow(additional).map_err(|_| Refused)
     }
 
     /// An empty vector with room for `len` elements.
-    fn room<T>(&self, len: usize) -> Result<Vec<T>, Refused> {
-        self.admit(len.checked_mul(size_of::<T>()).ok_or(Refused)?)?;
+    fn room<T: 'static>(&self, len: usize) -> Result<Vec<T>, Refused> {
+        self.admit::<T>(len)?;
         let mut vec = Vec::new();
         vec.try_reserve_exact(len).map_err(|_| Refused)?;
         Ok(vec)
     }
 
-    fn admit(&self, len: usize) -> Result<(), Refused> {
-        if self.memory.host.refuses(len) {
+    fn admit<T: 'static>(&self, len: usize) -> Result<(), Refused> {
+        if self.memory.host.refuses(Ask::of::<T>(len).ok_or(Refused)?) {
             Err(Refused)
         } else {
             Ok(())
@@ -221,9 +250,9 @@ impl Attempt<'_> {
 struct Refusing<F>(F);
 
 #[cfg(feature = "test-host")]
-impl<F: Fn(usize) -> bool + Send + Sync> Host for Refusing<F> {
-    fn refuses(&self, len: usize) -> bool {
-        (self.0)(len)
+impl<F: Fn(Ask) -> bool + Send + Sync> Host for Refusing<F> {
+    fn refuses(&self, ask: Ask) -> bool {
+        (self.0)(ask)
     }
 }
 
@@ -259,13 +288,12 @@ impl Memory {
         Self::new(Box::new(HostMemory))
     }
 
-    /// The memory of the host, except that every allocation of a length for
-    /// which `refuses` returns `true` fails. The length is the one asked of
-    /// the host, so a buffer aligned beyond one byte asks for its slack too,
-    /// and a reservation asks for its elements in bytes.
+    /// The memory of the host, except that every allocation for which
+    /// `refuses` returns `true` fails. A buffer asks for bytes, and one
+    /// aligned beyond one byte asks for its slack too.
     #[cfg(feature = "test-host")]
     #[must_use]
-    pub fn refusing(refuses: impl Fn(usize) -> bool + Send + Sync + 'static) -> Arc<Self> {
+    pub fn refusing(refuses: impl Fn(Ask) -> bool + Send + Sync + 'static) -> Arc<Self> {
         Self::new(Box::new(Refusing(refuses)))
     }
 
@@ -273,7 +301,7 @@ impl Memory {
         self.obtain(|attempt| attempt.buffer(len, alignment)).await
     }
 
-    pub async fn reserved<T>(self: &Arc<Self>, len: usize) -> Reserved<T> {
+    pub async fn reserved<T: 'static>(self: &Arc<Self>, len: usize) -> Reserved<T> {
         self.obtain(|attempt| attempt.reserved(len)).await
     }
 
@@ -517,8 +545,8 @@ mod tests {
     struct Allowing(Arc<AtomicUsize>);
 
     impl Host for Allowing {
-        fn refuses(&self, len: usize) -> bool {
-            len > self.0.load(Ordering::SeqCst)
+        fn refuses(&self, ask: Ask) -> bool {
+            ask.layout.size() > self.0.load(Ordering::SeqCst)
         }
     }
 
@@ -615,7 +643,7 @@ mod tests {
     struct ReleasingOnRetry(Arc<Releasing>);
 
     impl Host for ReleasingOnRetry {
-        fn refuses(&self, _len: usize) -> bool {
+        fn refuses(&self, _ask: Ask) -> bool {
             let shared = &self.0;
             if !shared.refusing.load(Ordering::SeqCst) {
                 return false;
@@ -706,6 +734,28 @@ mod tests {
         let mut pressure = std::pin::pin!(memory.pressure());
         memory.press();
         assert!(!pending(pressure.as_mut()).await);
+    }
+
+    #[test]
+    fn a_refusal_of_one_element_type_leaves_another_of_the_same_bytes() {
+        struct RefusingWords;
+        impl Host for RefusingWords {
+            fn refuses(&self, ask: Ask) -> bool {
+                ask.is::<u64>()
+            }
+        }
+        let memory = Memory::new(Box::new(RefusingWords));
+        assert!(
+            memory
+                .optional(|attempt| attempt.reserved::<u64>(2))
+                .is_none()
+        );
+        assert!(
+            memory
+                .optional(|attempt| attempt.reserved::<u32>(4))
+                .is_some()
+        );
+        assert!(memory.spare(16, 1).is_some(), "a buffer asks for bytes");
     }
 
     #[test]

@@ -577,6 +577,7 @@ mod tests {
     use crate::device::tests::{answer, kernel};
     use crate::reply::ErrorReply as _;
     use crate::request::tests::{UNKNOWN_OPCODE, request};
+    use voidport_memory::Ask;
 
     #[derive(Default)]
     struct Recorder(Mutex<Vec<String>>);
@@ -668,8 +669,9 @@ mod tests {
         let (failed, failures) = mpsc::channel();
         let memory = Memory::refusing({
             let lifted = Arc::clone(&lifted);
-            move |len| {
-                let refused = len == refused_size && !lifted.load(Ordering::SeqCst);
+            move |ask| {
+                let refused =
+                    Ask::of::<u8>(refused_size) == Some(ask) && !lifted.load(Ordering::SeqCst);
                 if refused {
                     failed.send(()).expect("the test counts the failures");
                 }

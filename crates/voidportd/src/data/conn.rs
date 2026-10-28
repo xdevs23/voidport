@@ -2889,8 +2889,9 @@ pub(crate) mod tests {
         use crate::host::lock::{LockKind, LockRange};
         use rustix::fs::OFlags;
         use std::os::fd::AsFd;
+        use std::sync::Mutex;
         use std::sync::atomic::AtomicBool;
-        use voidport_memory::{Memory, Room};
+        use voidport_memory::{Ask, Memory};
         use voidport_proto::ops::file::{
             FileLock, OpenResponse, SetlkRequest, WriteRequest, lock_type, setlk_flags,
         };
@@ -2899,49 +2900,63 @@ pub(crate) mod tests {
             GetattrRequest, GetattrResponse, LookupRequest, LookupResponse,
         };
 
-        /// The plane fails every allocation of the length given by the
-        /// returned count, and none of the longest length.
-        fn refusing(label: &str) -> (Plane, Arc<AtomicUsize>) {
-            let refused = Arc::new(AtomicUsize::new(usize::MAX));
+        /// The plane fails every allocation of the kind in the returned
+        /// slot, and none while it is empty.
+        fn refusing(label: &str) -> (Plane, Arc<Mutex<Option<Ask>>>) {
+            let refused = Arc::new(Mutex::new(None));
             let refusing = Arc::clone(&refused);
-            let memory = Memory::refusing(move |len| len == refusing.load(Ordering::SeqCst));
+            let memory = Memory::refusing(move |ask| {
+                *refusing.lock().expect("the test does not panic") == Some(ask)
+            });
             (Plane::start_with(label, memory), refused)
         }
 
+        fn refuse(refused: &Mutex<Option<Ask>>, ask: Option<Ask>) {
+            *refused.lock().expect("the test does not panic") = ask;
+        }
+
+        fn bytes(len: usize) -> Ask {
+            Ask::of::<u8>(len).expect("a length within the address space")
+        }
+
+        fn one<T: 'static>() -> Ask {
+            Ask::of::<T>(1).expect("one element")
+        }
+
         /// Sends the request `bytes` on `parked` while the plane fails
-        /// allocations of `len`, waits until the plane parks it, and checks
+        /// allocations of `ask`, waits until the plane parks it, and checks
         /// that `other` is served meanwhile. Returns the reply of the parked
         /// request, read after the refusal ends and the memory wakes.
         async fn parked_while_another_is_served(
             plane: &Plane,
-            refused: &AtomicUsize,
-            len: usize,
+            refused: &Mutex<Option<Ask>>,
+            ask: Ask,
             (parked, bytes): (&mut Client, &[u8]),
             other: &mut Client,
         ) -> super::harness::Reply {
             let memory = Arc::clone(plane.plane.memory());
             let pressure = memory.pressure();
-            refused.store(len, Ordering::SeqCst);
+            refuse(refused, Some(ask));
             parked.send(bytes).await;
             pressure.await;
             assert_eq!(memory.parked(), 1, "the refused allocation parks");
-            served_meanwhile(other, &memory, len).await;
+            served_meanwhile(other, &memory, ask).await;
 
-            refused.store(usize::MAX, Ordering::SeqCst);
+            refuse(refused, None);
             memory.wake();
             parked.reply().await
         }
 
         /// Checks that `other` is served while an allocation of `memory` is
-        /// parked and the plane fails allocations of `len`.
-        async fn served_meanwhile(other: &mut Client, memory: &Memory, len: usize) {
+        /// parked and the plane fails allocations of `ask`.
+        async fn served_meanwhile(other: &mut Client, memory: &Memory, ask: Ask) {
             let getattr = GetattrRequest {
                 handle: U64::ZERO,
                 flags: U32::ZERO,
                 reserved: U32::ZERO,
             };
             let (_, served) = other.request(ROOT_NODE_ID, &getattr, &[]);
-            assert_ne!(served.len(), len, "the other request is not refused");
+            assert_ne!(bytes(served.len()), ask, "the other request is not refused");
             let reply = other.call_raw(ROOT_NODE_ID, &getattr, &[]).await;
             let _attr = Client::body::<GetattrResponse>(&reply);
             assert_eq!(memory.parked(), 1, "still parked");
@@ -2975,16 +2990,16 @@ pub(crate) mod tests {
         }
 
         /// Mounts a session on a fresh connection while the plane fails
-        /// allocations of `len`, and checks the mount once it is served.
-        async fn mounted_after_a_park(label: &str, len: impl FnOnce(&Client) -> usize) {
+        /// allocations of `ask`, and checks the mount once it is served.
+        async fn mounted_after_a_park(label: &str, ask: impl FnOnce(&Client) -> Ask) {
             let (plane, refused) = refusing(label);
             let (mut other, other_serving) = plane.mount().await;
             let (mut parked, parked_serving, hello) = mounting(&plane);
-            let len = len(&other);
+            let ask = ask(&other);
             let reply = parked_while_another_is_served(
                 &plane,
                 &refused,
-                len,
+                ask,
                 (&mut parked, &hello),
                 &mut other,
             )
@@ -2998,23 +3013,20 @@ pub(crate) mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_refused_handshake_buffer_parks_while_another_connection_is_served() {
             mounted_after_a_park("conn-refused-handshake", |_| {
-                FrameWriter::request_len::<HelloRequest>(b"plain".len())
+                bytes(FrameWriter::request_len::<HelloRequest>(b"plain".len()))
             })
             .await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_refused_connection_room_parks_while_another_connection_is_served() {
-            mounted_after_a_park("conn-refused-room", |_| {
-                <HashMap<u64, Arc<Link>> as Room>::ELEMENT
-            })
-            .await;
+            mounted_after_a_park("conn-refused-room", |_| one::<(u64, Arc<Link>)>()).await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_refused_hello_reply_parks_while_another_connection_is_served() {
             mounted_after_a_park("conn-refused-hello", |other| {
-                FrameWriter::response_len::<HelloReply>(other.token.len())
+                bytes(FrameWriter::response_len::<HelloReply>(other.token.len()))
             })
             .await;
         }
@@ -3040,7 +3052,7 @@ pub(crate) mod tests {
             let reply = parked_while_another_is_served(
                 &plane,
                 &refused,
-                size_of::<Buffer>(),
+                one::<Buffer>(),
                 (&mut first, &bytes),
                 &mut second,
             )
@@ -3054,7 +3066,9 @@ pub(crate) mod tests {
         }
 
         /// The record of the first lock of a holder has room for two ranges.
-        const FIRST_RECORD: usize = 2 * size_of::<(LockKind, LockRange)>();
+        fn first_record() -> Ask {
+            Ask::of::<(LockKind, LockRange)>(2).expect("two ranges")
+        }
 
         /// The plane fails every allocation of a first record from the `first`
         /// one on, until the returned flag is set, and counts the failures.
@@ -3066,8 +3080,8 @@ pub(crate) mod tests {
             let lifting = Arc::clone(&lifted);
             let asked = AtomicUsize::new(0);
             let (failed, failures) = watch::channel(0);
-            let memory = Memory::refusing(move |len| {
-                let refused = len == FIRST_RECORD
+            let memory = Memory::refusing(move |ask| {
+                let refused = ask == first_record()
                     && asked.fetch_add(1, Ordering::SeqCst) + 1 >= first
                     && !lifting.load(Ordering::SeqCst);
                 if refused {
@@ -3114,14 +3128,14 @@ pub(crate) mod tests {
             let (node, handle) = opened(&mut first, OFlags::RDWR).await;
             let (id, bytes) = first.request(node, &write_lock(handle, 0), &[]);
             assert_ne!(
-                bytes.len(),
-                FIRST_RECORD,
+                self::bytes(bytes.len()),
+                first_record(),
                 "the request frame is not refused"
             );
 
             first.send(&bytes).await;
             parked_on_its_record(&memory, &mut failures).await;
-            served_meanwhile(&mut second, &memory, FIRST_RECORD).await;
+            served_meanwhile(&mut second, &memory, first_record()).await;
             lifted.store(true, Ordering::SeqCst);
             memory.wake();
             let reply = first.reply().await;
@@ -3168,8 +3182,7 @@ pub(crate) mod tests {
             let memory = Arc::clone(plane.plane.memory());
             let (mut parked, serving, hello) = mounting(&plane);
             let pressure = memory.pressure();
-            let registry_room = <HashMap<u64, Arc<Session>> as Room>::ELEMENT;
-            refused.store(registry_room, Ordering::SeqCst);
+            refuse(&refused, Some(one::<(u64, Arc<Session>)>()));
             parked.send(&hello).await;
             pressure.await;
             assert_eq!(memory.parked(), 1, "the place in the registry parks");
@@ -3178,7 +3191,7 @@ pub(crate) mod tests {
                 "not registered yet"
             );
 
-            refused.store(usize::MAX, Ordering::SeqCst);
+            refuse(&refused, None);
             memory.wake();
             let reply = parked.reply().await;
             assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "mounted");
@@ -3193,7 +3206,7 @@ pub(crate) mod tests {
             let memory = Arc::clone(plane.plane.memory());
             let (mut parked, serving, hello) = mounting(&plane);
             let pressure = memory.pressure();
-            refused.store(hello.len(), Ordering::SeqCst);
+            refuse(&refused, Some(bytes(hello.len())));
             parked.send(&hello).await;
             pressure.await;
             assert_eq!(memory.parked(), 1, "the handshake buffer parks");
@@ -3215,7 +3228,7 @@ pub(crate) mod tests {
             let reply = parked_while_another_is_served(
                 &plane,
                 &refused,
-                bytes.len(),
+                self::bytes(bytes.len()),
                 (&mut first, &bytes),
                 &mut second,
             )
@@ -3242,7 +3255,7 @@ pub(crate) mod tests {
             let reply = parked_while_another_is_served(
                 &plane,
                 &refused,
-                FrameWriter::response_len::<GetxattrResponse>(64),
+                self::bytes(FrameWriter::response_len::<GetxattrResponse>(64)),
                 (&mut first, &bytes),
                 &mut second,
             )

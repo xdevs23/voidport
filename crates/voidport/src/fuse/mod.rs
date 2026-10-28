@@ -1324,6 +1324,7 @@ pub(crate) mod tests {
 
     use crate::client::{Memory, RefusingMemory, endpoint_path, join_reply};
     use crate::url::Endpoint;
+    use voidport_memory::Ask;
 
     async fn next_request(server: &mut tokio::net::UnixStream) -> u64 {
         let mut bytes = vec![0u8; FRAME_HEADER_LEN];
@@ -1385,7 +1386,7 @@ pub(crate) mod tests {
         let refusing = Arc::new(AtomicBool::new(false));
         let memory = Memory::refusing({
             let refusing = Arc::clone(&refusing);
-            move |len| len == NAME.len() && refusing.load(Ordering::SeqCst)
+            move |ask| Ask::of::<u8>(NAME.len()) == Some(ask) && refusing.load(Ordering::SeqCst)
         });
         let (client, mut server) = mounted_with("parked-name", Arc::clone(&memory)).await;
         refusing.store(true, Ordering::SeqCst);
@@ -1436,7 +1437,7 @@ pub(crate) mod tests {
         use voidport_proto::ops::node::ReadlinkResponse;
 
         const TARGET: &[u8] = b"parked/link/target";
-        let mut refusals = RefusingMemory::of(TARGET.len());
+        let mut refusals = RefusingMemory::bytes(TARGET.len());
         let (client, mut server) = mounted_with("parked-link", Arc::clone(&refusals.memory)).await;
         let reading = tokio::spawn({
             let client = Arc::clone(&client);
