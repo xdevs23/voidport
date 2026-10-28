@@ -16,7 +16,9 @@ use voidport_session::settling::{
 use zerocopy::byteorder::little_endian::U64;
 
 use crate::cleanup::{Callerless, Connections};
-use crate::connection::{Connection, Death, Forgotten, Landing, Owed, Pending, Pieces, Reply};
+use crate::connection::{
+    record_owed, Connection, Death, Forgotten, Landing, Owed, Pending, Pieces, Reply,
+};
 use crate::ops::{Expect, Operation, Request};
 use crate::pool::{Member, Pool};
 use crate::session::{Attempt, ExtractError, Owned, Session};
@@ -79,9 +81,11 @@ impl Session {
             Loss::Left { .. } | Loss::SubscriptionEnded { .. } => {}
             Loss::Handled | Loss::SessionEnds => {
                 for forgotten in forgets.iter() {
-                    forgotten
-                        .count
-                        .record_owed(forgotten.nlookup, Discharge::Teardown);
+                    record_owed(
+                        forgotten.count(),
+                        forgotten.forget.nlookup,
+                        Discharge::Teardown,
+                    );
                 }
                 if let Some(owed) = owed {
                     owed.end();
@@ -146,15 +150,15 @@ impl Session {
             .fate_after_loss(pool, lost, Opcode::Forget, forgotten.request_id, 0)
             .unwrap_or(Fate::Unsettled(Unsettled::Unanswerable));
         match forget_settled(&fate).discharge() {
-            Some(by) => forgotten.count.record_owed(forgotten.nlookup, by),
+            Some(by) => record_owed(forgotten.count(), forgotten.forget.nlookup, by),
             None => {
                 self.write_until_settled(&mut || {
                     self.write_forget(
                         pool.generation(),
-                        forgotten.caller,
-                        forgotten.node_id,
-                        forgotten.nlookup,
-                        forgotten.count,
+                        forgotten.forget.caller,
+                        forgotten.forget.node_id,
+                        forgotten.forget.nlookup,
+                        forgotten.count(),
                     )
                 });
             }

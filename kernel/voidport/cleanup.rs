@@ -6,7 +6,7 @@ use kernel::sync::{new_mutex, Arc, Mutex};
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::Frame;
 
-use crate::connection::{Connection, Count, Landing, Pieces, Reply};
+use crate::connection::{record_owed, Connection, Landing, Pieces, Reply};
 use crate::handle::Handle;
 use crate::stats::{self, Event, Reference};
 use crate::wire::Caller;
@@ -19,6 +19,7 @@ use voidport_session::cleanup::{
     forget_discharge, AfterPass, Backlog, Charge, Discharge, Disposition, Forgot, List, Listing,
     ReferenceCount, Retirement, SessionState, WorkerStep, Written,
 };
+use voidport_session::forgets::Count;
 use voidport_session::time::Instant;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -914,7 +915,7 @@ pub(crate) trait Connections {
             Ok(false)
         });
         if let Some(by) = forget_discharge(written, forgot) {
-            count.record_owed(nlookup, by);
+            record_owed(count, nlookup, by);
         }
         written
     }

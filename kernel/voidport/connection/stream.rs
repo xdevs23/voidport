@@ -4,6 +4,7 @@ use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::frame::{FrameHeader, FrameKind, FRAME_HEADER_LEN};
 use voidport_proto::ops::connection::CancelRequest;
+use voidport_session::sending::{Sending, Shutdown, Start};
 use voidport_session::table::Ticket;
 use zerocopy::byteorder::little_endian::U64;
 
@@ -17,17 +18,6 @@ use crate::socket::{Stream, SCRATCH_LEN};
 use crate::wire::{encode, read_header, read_message, request_len, Caller, Message};
 
 const CANCEL_LEN: usize = request_len::<CancelRequest>(0);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Sending {
-    Idle,
-    Frame,
-    /// A clean close found a frame being written. The sending direction is
-    /// shut once that frame ends.
-    EndsAfterFrame,
-    /// Sending has ended, and the socket is shut as the ending required.
-    Ended,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SendMode {
@@ -53,14 +43,7 @@ struct Sender<'a>(&'a StreamLink);
 impl Drop for Sender<'_> {
     fn drop(&mut self) {
         let mut send = self.0.send.lock();
-        *send = match *send {
-            Sending::Frame => Sending::Idle,
-            Sending::EndsAfterFrame => {
-                self.0.stream.shutdown_send();
-                Sending::Ended
-            }
-            ended => ended,
-        };
+        self.0.shut_down(send.end_frame());
         drop(send);
         self.0.send_ready.notify_all();
     }
@@ -70,9 +53,16 @@ impl StreamLink {
     pub(super) fn new(stream: Stream) -> impl PinInit<Self> {
         pin_init!(Self {
             stream,
-            send <- new_mutex!(Sending::Idle, "voidport::send"),
+            send <- new_mutex!(Sending::default(), "voidport::send"),
             send_ready <- new_condvar!("voidport::send_ready"),
         })
+    }
+
+    fn shut_down(&self, shutdown: Shutdown) {
+        match shutdown {
+            Shutdown::SendingDirection => self.stream.shutdown_send(),
+            Shutdown::Nothing => {}
+        }
     }
 
     /// Reserves the writing of one complete frame without holding a mutex
@@ -80,18 +70,18 @@ impl StreamLink {
     /// leaves on source shutdown. Releasing the sender wakes both classes.
     fn sender(&self, mode: SendMode) -> Result<Sender<'_>> {
         let mut send = self.send.lock();
-        while *send == Sending::Frame {
-            if mode == SendMode::Cleanup {
-                self.send_ready.wait(&mut send);
-            } else if self.send_ready.wait_interruptible(&mut send) {
-                return Err(ERESTARTSYS);
+        loop {
+            match send.start() {
+                Start::Started => return Ok(Sender(self)),
+                Start::Ended => return Err(EIO),
+                Start::Busy if mode == SendMode::Cleanup => self.send_ready.wait(&mut send),
+                Start::Busy => {
+                    if self.send_ready.wait_interruptible(&mut send) {
+                        return Err(ERESTARTSYS);
+                    }
+                }
             }
         }
-        if *send != Sending::Idle {
-            return Err(EIO);
-        }
-        *send = Sending::Frame;
-        Ok(Sender(self))
     }
 
     fn send_cleanup_frame(&self, frame: &[u8]) -> Result {
@@ -356,30 +346,27 @@ impl Link for StreamLink {
     /// send lock is acquired before the state lock.
     fn end(&self, connection: &Connection, ending: Ending, death: Death) -> bool {
         let mut send = self.send.lock();
-        *send = match (*send, ending) {
-            (Sending::EndsAfterFrame | Sending::Ended, _) => return false,
-            (_, Ending::Abrupt) => {
+        if send.ended() {
+            return false;
+        }
+        match ending {
+            Ending::Abrupt => {
                 self.stream.shutdown();
                 connection.record(death);
-                Sending::Ended
+                send.shut();
             }
-            (sending, Ending::Clean) => {
+            Ending::Clean => {
                 let streaming = connection.record(death);
-                match sending {
-                    // The server streams to the end of the file until its
-                    // connection ends, and a drain would read all of it.
-                    _ if streaming => {
-                        self.stream.shutdown();
-                        Sending::Ended
-                    }
-                    Sending::Frame => Sending::EndsAfterFrame,
-                    _ => {
-                        self.stream.shutdown_send();
-                        Sending::Ended
-                    }
+                // The server streams to the end of the file until its
+                // connection ends, and a drain would read all of it.
+                if streaming {
+                    self.stream.shutdown();
+                    send.shut();
+                } else {
+                    self.shut_down(send.close());
                 }
             }
-        };
+        }
         drop(send);
         self.send_ready.notify_all();
         true

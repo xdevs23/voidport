@@ -13,6 +13,7 @@ use voidport_proto::ops::file::SetlkRequest;
 use voidport_proto::ops::node::ForgetRequest;
 use voidport_proto::piece::{self, Closing, Stream as PieceKind};
 use voidport_session::cleanup::{Discharge, Forgot};
+use voidport_session::forgets::{self, Count, Recorded};
 use voidport_session::replay::{OpenFlags, Replay, Sent};
 use voidport_session::settling::{forget_sent, ForgetSent};
 use voidport_session::table::{
@@ -534,39 +535,23 @@ impl Landing {
 
 /// A forget written on a connection since its last reply, which a loss of the
 /// connection settles.
+pub(crate) type Forgotten = Recorded<Forget>;
+
 #[derive(Clone, Copy)]
-pub(crate) struct Forgotten {
-    pub(crate) request_id: u64,
+pub(crate) struct Forget {
     pub(crate) caller: Caller,
     pub(crate) node_id: u64,
     pub(crate) nlookup: u64,
-    /// `Owed` while a loss that takes the forget counts its lookups. The
-    /// sender takes that count when it confirms the write.
-    pub(crate) count: Count,
-    /// Whether the sender confirmed the write. Only then does a reply show
-    /// that the server read the forget: a reply that arrives during the write
-    /// answers an earlier request.
-    written: bool,
 }
 
-/// Whether the statistics still owe the count of the lookups that a forget
-/// gives back.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Count {
-    Owed,
-    Recorded,
-}
-
-impl Count {
-    /// Counts `nlookup` lookups as given back `by`, when they are owed.
-    pub(crate) fn record_owed(self, nlookup: u64, by: Discharge) {
-        if self == Count::Owed {
-            stats::record(Event::Discharged {
-                reference: Reference::Node,
-                count: nlookup,
-                by,
-            });
-        }
+/// Counts `nlookup` lookups as given back `by`, when `count` still owes them.
+pub(crate) fn record_owed(count: Count, nlookup: u64, by: Discharge) {
+    if let Some(by) = count.discharge(by) {
+        stats::record(Event::Discharged {
+            reference: Reference::Node,
+            count: nlookup,
+            by,
+        });
     }
 }
 
@@ -576,20 +561,12 @@ const FORGET_LEN: usize = request_len::<ForgetRequest>(0);
 /// handle, a Flush, or the unlock of a record lock, which is the longest.
 const CALLERLESS_LEN: usize = request_len::<SetlkRequest>(0);
 
-impl Forgotten {
-    fn frame<'a>(&self, frame: &'a mut [u8; FORGET_LEN]) -> Result<&'a [u8]> {
+impl Forget {
+    fn frame<'a>(&self, request_id: u64, frame: &'a mut [u8; FORGET_LEN]) -> Result<&'a [u8]> {
         let body = ForgetRequest {
             nlookup: U64::new(self.nlookup),
         };
-        encode(
-            frame,
-            self.request_id,
-            self.caller,
-            self.node_id,
-            &body,
-            &[],
-        )
-        .map_err(|_| EOVERFLOW)
+        encode(frame, request_id, self.caller, self.node_id, &body, &[]).map_err(|_| EOVERFLOW)
     }
 }
 
@@ -1506,15 +1483,13 @@ impl Connection {
             self.bury(Death::Local("inconsistent request table"));
             return Err(EIO);
         };
-        let forgotten = Forgotten {
-            request_id,
+        let forget = Forget {
             caller,
             node_id,
             nlookup,
-            count,
-            written: false,
         };
-        let frame = forgotten.frame(frame)?;
+        let frame = forget.frame(request_id, frame)?;
+        let forgotten = Forgotten::new(forget, request_id, count);
         // The room was reserved above, so the push does not allocate.
         state.forgets.push(forgotten, GFP_KERNEL)?;
         state.carried = true;
@@ -1545,17 +1520,7 @@ impl Connection {
     /// lookups from the record to its sender, unless a loss of the connection
     /// took the forget first.
     fn confirm_forget(&self, request_id: u64) -> Forgot {
-        let mut state = self.state.lock();
-        let Some(forgotten) = state
-            .forgets
-            .iter_mut()
-            .find(|forgotten| forgotten.request_id == request_id)
-        else {
-            return Forgot::Settling;
-        };
-        forgotten.written = true;
-        forgotten.count = Count::Recorded;
-        Forgot::Written
+        forgets::confirm(&mut self.state.lock().forgets, request_id)
     }
 
     fn withdraw_forget(&self, request_id: u64) -> bool {
@@ -1698,7 +1663,7 @@ impl Connection {
             }
             // The server reads the frames of a connection in order, so a
             // reply shows that it read every forget written before it.
-            state.forgets.retain(|forgotten| !forgotten.written);
+            state.forgets.retain(|forgotten| !forgotten.written());
             state.requests.answer(request_id, raw_opcode)
         };
         answer
