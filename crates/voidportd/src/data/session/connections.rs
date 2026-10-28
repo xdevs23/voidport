@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::io::Errno;
 use tokio::sync::watch;
-use voidport_memory::{Buffer, Memory, Refused};
+use voidport_memory::{Attempt, Buffer, Memory, Refused};
 
 use super::Session;
 use crate::data::sessions::{Registered, id_after};
@@ -155,7 +155,7 @@ pub(super) struct Connections {
 }
 
 impl Connections {
-    fn add_link(&mut self) -> Result<Result<Arc<Link>, Errno>, Refused> {
+    fn add_link(&mut self, attempt: &Attempt<'_>) -> Result<Result<Arc<Link>, Errno>, Refused> {
         if self.ended {
             return Ok(Err(Errno::NOENT));
         }
@@ -163,7 +163,7 @@ impl Connections {
             Ok(id) => id,
             Err(overflow) => return Ok(Err(overflow)),
         };
-        self.links.try_reserve(1).map_err(|_| Refused)?;
+        attempt.reserve(&mut self.links, 1)?;
         // Arc::new aborts the process when memory is refused. Arc::try_new is
         // nightly-only, and Tokio makes its watch channel with Arc::new too, so
         // the record, its watch channels and the allocation of its notification
@@ -194,8 +194,10 @@ impl Session {
     /// lock with a reservation that fails instead of aborting, through
     /// `memory`, which parks a refused attempt outside the lock and tries again
     /// whenever this process releases memory.
-    pub async fn attach(&self, memory: &Memory) -> Result<Arc<Link>, Errno> {
-        memory.obtain(|| self.connections().add_link()).await
+    pub async fn attach(&self, memory: &Arc<Memory>) -> Result<Arc<Link>, Errno> {
+        memory
+            .obtain(|attempt| self.connections().add_link(attempt))
+            .await
     }
 
     pub fn end(&self) {
@@ -311,6 +313,12 @@ mod tests {
         Link::new(1)
     }
 
+    fn added(connections: &mut Connections) -> Result<Arc<Link>, Errno> {
+        Memory::host()
+            .optional(|attempt| connections.add_link(attempt))
+            .expect("the host gives the room")
+    }
+
     async fn reply(bytes: &[u8]) -> Arc<Buffer> {
         let mut buffer = voidport_memory::Memory::host().buffer(bytes.len(), 1).await;
         buffer.copy_from_slice(bytes);
@@ -337,10 +345,10 @@ mod tests {
     #[test]
     fn a_connection_gets_the_next_id_and_is_counted_open() {
         let mut connections = Connections::default();
-        let Ok(Ok(first)) = connections.add_link() else {
+        let Ok(first) = added(&mut connections) else {
             panic!("the first connection is added");
         };
-        let Ok(Ok(second)) = connections.add_link() else {
+        let Ok(second) = added(&mut connections) else {
             panic!("the second connection is added");
         };
         assert_eq!((first.id(), second.id()), (1, 2));
@@ -354,7 +362,7 @@ mod tests {
             ended: true,
             ..Connections::default()
         };
-        assert!(matches!(connections.add_link(), Ok(Err(Errno::NOENT))));
+        assert!(matches!(added(&mut connections), Err(Errno::NOENT)));
         assert!(connections.links.is_empty());
     }
 
@@ -364,7 +372,7 @@ mod tests {
             last_id: u64::MAX,
             ..Connections::default()
         };
-        assert!(matches!(connections.add_link(), Ok(Err(Errno::OVERFLOW))));
+        assert!(matches!(added(&mut connections), Err(Errno::OVERFLOW)));
         assert_eq!(connections.last_id, u64::MAX);
         assert_eq!(connections.open, 0);
         assert!(connections.links.is_empty());

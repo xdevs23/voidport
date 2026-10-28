@@ -676,10 +676,15 @@ impl<P: Replies> Connection<P> {
 
     /// Returns once [`Self::reads_ahead`] may have turned `false`.
     async fn stops_reading_ahead(&self, request_id: u64, file: &FileHandle) {
+        let memory = self.plane.memory();
+        let pressure = memory.pressure();
+        if memory.parked() > 0 {
+            return;
+        }
         tokio::select! {
             () = self.cancelled(request_id) => {}
             () = file.stops_reading_ahead() => {}
-            () = self.plane.memory().parks() => {}
+            () = pressure => {}
         }
     }
 
@@ -2660,7 +2665,7 @@ mod tests {
             .expect("the client ran");
 
             let memory = Arc::clone(plane.plane.memory());
-            let mut parked = std::pin::pin!(memory.obtain(|| Err::<(), _>(Refused)));
+            let mut parked = std::pin::pin!(memory.obtain(|_| Err::<(), _>(Refused)));
             let waits =
                 std::future::poll_fn(|cx| Poll::Ready(parked.as_mut().poll(cx).is_pending())).await;
             assert!(waits, "the allocation is refused and parks");

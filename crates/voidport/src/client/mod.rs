@@ -315,10 +315,7 @@ impl Client {
     /// a buffer of this mount is released.
     #[must_use]
     pub fn copy_of(&self, data: &[u8]) -> Buffer {
-        let mut copy = match self.memory.make(data.len(), 1) {
-            Ok(copy) => copy,
-            Err(_) => self.runtime.block_on(self.memory.buffer(data.len(), 1)),
-        };
+        let mut copy = self.runtime.block_on(self.memory.buffer(data.len(), 1));
         copy.copy_from_slice(data);
         copy
     }

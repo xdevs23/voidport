@@ -123,10 +123,10 @@ impl<P: Replies> ReadAhead<'_, P> {
             if !connection.reads_ahead(request_id, handle) {
                 return Ending::Stopped;
             }
-            let Ok(buffer) = connection
+            let Some(buffer) = connection
                 .plane
                 .memory()
-                .make(piece, transfer.memory_alignment())
+                .spare(piece, transfer.memory_alignment())
             else {
                 return Ending::Stopped;
             };

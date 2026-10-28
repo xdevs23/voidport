@@ -167,11 +167,11 @@ pub(crate) struct First {
 }
 
 impl First {
-    pub(crate) async fn new(established: Established, memory: &Memory) -> Self {
+    pub(crate) async fn new(established: Established, memory: &Arc<Memory>) -> Self {
         let Established { connection, reader } = established;
         let connection = Arc::new(connection);
         let (core, place) = memory
-            .obtain(|| {
+            .obtain(|_| {
                 Core::first(Storage::default(), connection.id(), Arc::clone(&connection))
                     .map_err(|AllocationRefused| Refused)
             })
@@ -313,7 +313,7 @@ impl Pool {
         // and reads the state again on every try.
         let added = self
             .memory
-            .obtain(|| {
+            .obtain(|_| {
                 let joined = self.lock().join(joining.id(), Arc::clone(joining));
                 match joined {
                     Ok(Joined::Added(place)) => Ok(Some(place)),

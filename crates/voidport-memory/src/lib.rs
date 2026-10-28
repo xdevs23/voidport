@@ -3,7 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, TryReserveError};
 use std::fmt;
+use std::future::Future;
+use std::hash::{BuildHasher, Hash};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,26 +25,114 @@ impl fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 trait Host: Send + Sync {
-    fn allocate(&self, len: usize) -> Result<Vec<u8>, Refused>;
+    /// Asked before the allocator of the process is asked for `len` bytes.
+    fn refuses(&self, len: usize) -> bool;
 }
 
+/// Leaves every refusal to the allocator of the process.
 #[derive(Clone, Copy, Debug, Default)]
 struct HostMemory;
 
 impl Host for HostMemory {
-    fn allocate(&self, len: usize) -> Result<Vec<u8>, Refused> {
+    fn refuses(&self, _len: usize) -> bool {
+        false
+    }
+}
+
+pub trait Room {
+    /// The size the host is asked for per element.
+    const ELEMENT: usize;
+
+    fn spare(&self) -> usize;
+
+    /// # Errors
+    ///
+    /// The error of the reservation of the collection itself.
+    fn try_grow(&mut self, additional: usize) -> Result<(), TryReserveError>;
+}
+
+impl<T> Room for Vec<T> {
+    const ELEMENT: usize = size_of::<T>();
+
+    fn spare(&self) -> usize {
+        self.capacity() - self.len()
+    }
+
+    fn try_grow(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.try_reserve(additional)
+    }
+}
+
+impl<K: Eq + Hash, V, S: BuildHasher> Room for HashMap<K, V, S> {
+    const ELEMENT: usize = size_of::<(K, V)>();
+
+    fn spare(&self) -> usize {
+        self.capacity() - self.len()
+    }
+
+    fn try_grow(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.try_reserve(additional)
+    }
+}
+
+/// Every allocation of an attempt goes through the host of its [`Memory`].
+/// Only [`Memory::obtain`] and [`Memory::optional`] make one, so each refusal
+/// it reports raises the pressure signal there.
+#[derive(Debug)]
+pub struct Attempt<'a> {
+    memory: &'a Arc<Memory>,
+}
+
+impl Attempt<'_> {
+    /// # Errors
+    ///
+    /// [`Refused`] when the host fails to allocate the memory, or `len` and
+    /// the room for the alignment pass the address space.
+    pub fn buffer(&self, len: usize, alignment: usize) -> Result<Buffer, Refused> {
+        let alignment = alignment.max(1);
+        let total = len.checked_add(alignment - 1).ok_or(Refused)?;
+        self.admit(total)?;
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).map_err(|_| Refused)?;
+        bytes.try_reserve_exact(total).map_err(|_| Refused)?;
         // Within the reservation just made, so this cannot allocate again.
-        bytes.resize(len, 0);
-        Ok(bytes)
+        bytes.resize(total, 0);
+        let start = bytes.as_ptr() as usize;
+        let offset = start.next_multiple_of(alignment) - start;
+        Ok(Buffer {
+            bytes,
+            offset,
+            len,
+            memory: Arc::clone(self.memory),
+        })
+    }
+
+    /// The host is asked only when `room` has fewer than `additional` spare.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the host fails to allocate the growth, or its bytes
+    /// pass the address space.
+    pub fn reserve<R: Room>(&self, room: &mut R, additional: usize) -> Result<(), Refused> {
+        if room.spare() >= additional {
+            return Ok(());
+        }
+        self.admit(additional.checked_mul(R::ELEMENT).ok_or(Refused)?)?;
+        room.try_grow(additional).map_err(|_| Refused)
+    }
+
+    fn admit(&self, len: usize) -> Result<(), Refused> {
+        if self.memory.host.refuses(len) {
+            Err(Refused)
+        } else {
+            Ok(())
+        }
     }
 }
 
 pub struct Memory {
     host: Box<dyn Host>,
     released: Notify,
-    parking: Notify,
+    pressed: Notify,
     parked: AtomicUsize,
 }
 
@@ -60,7 +151,7 @@ impl Memory {
         Arc::new(Self {
             host,
             released: Notify::new(),
-            parking: Notify::new(),
+            pressed: Notify::new(),
             parked: AtomicUsize::new(0),
         })
     }
@@ -71,64 +162,63 @@ impl Memory {
     }
 
     pub async fn buffer(self: &Arc<Self>, len: usize, alignment: usize) -> Buffer {
-        self.obtain(|| self.make(len, alignment)).await
+        self.obtain(|attempt| attempt.buffer(len, alignment)).await
     }
 
     /// `attempt` is called again on every wake, so a refused attempt must hold
     /// no lock while the call is parked.
-    pub async fn obtain<T>(&self, mut attempt: impl FnMut() -> Result<T, Refused>) -> T {
-        if let Ok(obtained) = attempt() {
+    pub async fn obtain<T>(
+        self: &Arc<Self>,
+        mut attempt: impl FnMut(&Attempt<'_>) -> Result<T, Refused>,
+    ) -> T {
+        let host = Attempt { memory: self };
+        if let Ok(obtained) = attempt(&host) {
             return obtained;
         }
         let _parked = Parked::new(&self.parked);
-        self.parking.notify_waiters();
+        self.press();
         loop {
             // Registered before the retry: a wake raised between a refusal
             // and the wait below is kept by this future and ends the wait.
             let released = self.released.notified();
-            if let Ok(obtained) = attempt() {
+            if let Ok(obtained) = attempt(&host) {
                 return obtained;
             }
             released.await;
         }
     }
 
-    /// # Errors
-    ///
-    /// [`Refused`] when the host refuses the memory, or `len` and the room
-    /// for the alignment pass the address space.
-    pub fn make(self: &Arc<Self>, len: usize, alignment: usize) -> Result<Buffer, Refused> {
-        let alignment = alignment.max(1);
-        let slack = alignment - 1;
-        let bytes = self.host.allocate(len.checked_add(slack).ok_or(Refused)?)?;
-        let start = bytes.as_ptr() as usize;
-        let offset = start.next_multiple_of(alignment) - start;
-        Ok(Buffer {
-            bytes,
-            offset,
-            len,
-            memory: Arc::clone(self),
-        })
+    #[must_use]
+    pub fn spare(self: &Arc<Self>, len: usize, alignment: usize) -> Option<Buffer> {
+        self.optional(|attempt| attempt.buffer(len, alignment))
+    }
+
+    pub fn optional<T>(
+        self: &Arc<Self>,
+        attempt: impl FnOnce(&Attempt<'_>) -> Result<T, Refused>,
+    ) -> Option<T> {
+        attempt(&Attempt { memory: self })
+            .inspect_err(|Refused| self.press())
+            .ok()
     }
 
     pub fn wake(&self) {
         self.released.notify_waiters();
     }
 
+    pub fn press(&self) {
+        self.pressed.notify_waiters();
+    }
+
+    /// Completes at the first [`Self::press`] after this call, also when that
+    /// comes before the first poll.
+    pub fn pressure(&self) -> impl Future<Output = ()> + '_ {
+        self.pressed.notified()
+    }
+
     #[must_use]
     pub fn parked(&self) -> usize {
         self.parked.load(Ordering::SeqCst)
-    }
-
-    /// Returns once an allocation is parked.
-    pub async fn parks(&self) {
-        loop {
-            let parking = self.parking.notified();
-            if self.parked() > 0 {
-                return;
-            }
-            parking.await;
-        }
     }
 }
 
@@ -199,11 +289,8 @@ mod tests {
     struct Allowing(Arc<AtomicUsize>);
 
     impl Host for Allowing {
-        fn allocate(&self, len: usize) -> Result<Vec<u8>, Refused> {
-            if len > self.0.load(Ordering::SeqCst) {
-                return Err(Refused);
-            }
-            Ok(vec![0; len])
+        fn refuses(&self, len: usize) -> bool {
+            len > self.0.load(Ordering::SeqCst)
         }
     }
 
@@ -234,6 +321,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_reservation_asks_the_host_only_beyond_the_spare_room() {
+        let (memory, _allowing) = memory(0);
+        let mut room: Vec<u64> = Vec::with_capacity(4);
+        assert!(
+            memory
+                .optional(|attempt| attempt.reserve(&mut room, 4))
+                .is_some(),
+            "the spare room is enough"
+        );
+        assert!(
+            memory
+                .optional(|attempt| attempt.reserve(&mut room, 5))
+                .is_none(),
+            "the host refuses the growth"
+        );
+    }
+
     #[tokio::test]
     async fn a_refused_request_parks_and_is_served_when_the_refusal_ends() {
         let (memory, allowing) = memory(0);
@@ -249,7 +354,7 @@ mod tests {
     #[tokio::test]
     async fn a_released_buffer_serves_the_small_asker_and_keeps_the_large_one_parked() {
         let (memory, allowing) = memory(8);
-        let held = memory.make(8, 1).expect("the host gives the first");
+        let held = memory.spare(8, 1).expect("the host gives the first");
         allowing.store(0, Ordering::SeqCst);
         let mut large = std::pin::pin!(memory.buffer(1024, 1));
         let mut small = std::pin::pin!(memory.buffer(16, 1));
@@ -276,17 +381,17 @@ mod tests {
     struct ReleasingOnRetry(Arc<Releasing>);
 
     impl Host for ReleasingOnRetry {
-        fn allocate(&self, len: usize) -> Result<Vec<u8>, Refused> {
+        fn refuses(&self, _len: usize) -> bool {
             let shared = &self.0;
             if !shared.refusing.load(Ordering::SeqCst) {
-                return Ok(vec![0; len]);
+                return false;
             }
             if shared.refusals.fetch_add(1, Ordering::SeqCst) == 1 {
                 shared.refusing.store(false, Ordering::SeqCst);
                 let released = shared.held.lock().expect("the held buffer").take();
                 drop(released);
             }
-            Err(Refused)
+            true
         }
     }
 
@@ -294,7 +399,7 @@ mod tests {
     async fn a_release_between_a_refused_retry_and_the_wait_serves_the_asker() {
         let shared = Arc::new(Releasing::default());
         let memory = Memory::new(Box::new(ReleasingOnRetry(Arc::clone(&shared))));
-        *shared.held.lock().expect("the held buffer") = Some(memory.make(8, 1).expect("given"));
+        *shared.held.lock().expect("the held buffer") = Some(memory.spare(8, 1).expect("given"));
         shared.refusing.store(true, Ordering::SeqCst);
 
         let mut asked = std::pin::pin!(memory.buffer(64, 1));
@@ -312,7 +417,7 @@ mod tests {
         let memory = Memory::host();
         let giving = AtomicBool::new(false);
         let tries = AtomicUsize::new(0);
-        let mut asked = std::pin::pin!(memory.obtain(|| {
+        let mut asked = std::pin::pin!(memory.obtain(|_| {
             let _earlier = tries.fetch_add(1, Ordering::SeqCst);
             if giving.load(Ordering::SeqCst) {
                 Ok(7)
@@ -330,13 +435,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wait_for_a_parked_allocation_ends_once_one_parks() {
+    async fn a_refused_optional_allocation_raises_pressure_and_is_skipped() {
         let (memory, _allowing) = memory(0);
-        let mut parks = std::pin::pin!(memory.parks());
-        assert!(pending(parks.as_mut()).await, "nothing is parked");
+        let mut pressure = std::pin::pin!(memory.pressure());
+        assert!(pending(pressure.as_mut()).await, "nothing was refused");
+        assert!(memory.spare(64, 1).is_none());
+        assert_eq!(memory.parked(), 0, "a skipped allocation does not park");
+        assert!(
+            !pending(pressure.as_mut()).await,
+            "the refusal raised pressure"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_required_allocation_raises_pressure_once_and_remains_parked() {
+        let (memory, _allowing) = memory(0);
+        let mut pressure = std::pin::pin!(memory.pressure());
         let mut asked = std::pin::pin!(memory.buffer(64, 1));
         assert!(pending(asked.as_mut()).await, "the host refuses");
-        assert!(!pending(parks.as_mut()).await, "the refused request parked");
+        assert!(!pending(pressure.as_mut()).await, "parking raised pressure");
+
+        let mut again = std::pin::pin!(memory.pressure());
+        assert!(pending(again.as_mut()).await);
+        memory.wake();
+        assert!(pending(asked.as_mut()).await, "the retry is refused");
+        assert_eq!(memory.parked(), 1);
+        assert!(
+            pending(again.as_mut()).await,
+            "a refused retry raises nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_press_before_the_first_poll_of_a_pressure_is_seen() {
+        let memory = Memory::host();
+        let mut pressure = std::pin::pin!(memory.pressure());
+        memory.press();
+        assert!(!pending(pressure.as_mut()).await);
     }
 
     #[tokio::test]
