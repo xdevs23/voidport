@@ -9,14 +9,14 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use rustix::fs::OFlags;
 use support::fixture::Fixture;
 use support::wire::{ROOT, WireClient, status, whole_file_lock};
-use support::{Dial as _, TempDir, daemon_config, host_permissions};
+use support::{Dial as _, RunningServer, TempDir, daemon_config, host_permissions};
 use voidport_control::{Reply, Request, Response, Rule, ShareMode};
 use voidport_proto::frame::Frame;
 use voidport_proto::message::{ResponseBody, ResponseOutcome};
 use voidport_proto::ops::file::{SetlkRequest, SetlkResponse, lock_type};
 use voidport_proto::ops::node::{GetattrRequest, GetattrResponse};
 use voidport_test_support::create_directory;
-use voidportd::daemon::{Daemon, StartupError};
+use voidportd::daemon::StartupError;
 use voidportd::data::Endpoint;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -38,11 +38,11 @@ target = "{target}"
     )
 }
 
-fn start(directory: &TempDir, listeners: &str) -> Result<Daemon, StartupError> {
+fn start(directory: &TempDir, listeners: &str) -> Result<RunningServer, StartupError> {
     let target = directory.directory("tree");
     let state_file = directory.write("state.toml", &state(listeners, &target));
     let config = daemon_config(&state_file);
-    Daemon::start(&config)
+    RunningServer::start(&config, directory)
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn a_unix_data_socket_follows_the_bind_contract() {
     drop(UnixListener::bind(&socket).expect("a stale socket binds"));
     assert!(socket.exists());
     {
-        let daemon = start(&directory, &listeners).expect("a stale socket is reclaimed");
+        let server = start(&directory, &listeners).expect("a stale socket is reclaimed");
         assert!(
             UnixStream::connect(&socket).is_ok(),
             "and the new one answers"
@@ -96,7 +96,7 @@ fn a_unix_data_socket_follows_the_bind_contract() {
         let second = TempDir::new("data-socket-second");
         let refused = start(&second, &listeners).expect_err("the path is in use");
         assert!(matches!(refused, StartupError::Listener(_)), "{refused}");
-        drop(daemon);
+        drop(server);
     }
     assert!(!socket.exists(), "a clean shutdown unlinks the data socket");
 
@@ -112,12 +112,12 @@ fn a_vsock_listener_binds_from_the_state_file() {
         return;
     }
     let directory = TempDir::new("vsock");
-    let daemon = start(
+    let server = start(
         &directory,
         "[[server.listeners]]\ntransport = \"vsock\"\nport = 0\n",
     )
     .expect("the vsock listener binds");
-    let listeners = daemon.service().listeners();
+    let listeners = server.service().listeners();
     let port = voidport_test_support::bound_vsock_port(&listeners);
     assert_eq!(
         listeners,

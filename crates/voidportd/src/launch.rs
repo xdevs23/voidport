@@ -173,7 +173,7 @@ impl fmt::Display for LaunchSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::listener::BoundListener;
+    use crate::data::listener::BoundSocket;
     use crate::state::Listener;
     use voidport_control::VsockPort;
     use voidport_test_host::TempDir;
@@ -182,9 +182,9 @@ mod tests {
         NamespaceName::new(raw).expect("valid namespace name")
     }
 
-    fn bind(listeners: &[Listener]) -> (Vec<BoundListener>, Vec<Endpoint>) {
-        let bound = BoundListener::bind_all(listeners).expect("binds");
-        let endpoints = bound.iter().map(BoundListener::endpoint).collect();
+    fn bind(listeners: &[Listener]) -> (Vec<BoundSocket>, Vec<Endpoint>) {
+        let bound = BoundSocket::bind_all(listeners).expect("binds");
+        let endpoints = bound.iter().map(BoundSocket::endpoint).collect();
         (bound, endpoints)
     }
 

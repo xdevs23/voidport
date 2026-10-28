@@ -3,22 +3,28 @@
 mod cli;
 mod tui;
 
+use std::ffi::OsString;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
 use clap::Parser as _;
-use std::path::PathBuf;
+use tokio::sync::Notify;
 use voidport_control::{NamespaceName, ShareMode, find_control_socket};
-use voidportd::daemon::{Daemon, DaemonConfig};
+use voidport_spawn::{Program, Stream, channel};
+use voidportd::daemon::{self, Daemon, DaemonConfig};
 use voidportd::error::render;
+use voidportd::holder::{self, Ended, HolderError, Launch, PairError, Serving};
+use voidportd::launch::LaunchSummary;
 use voidportd::reclaim;
 use voidportd::seed::Seed;
 use voidportd::seed::shared_path::SharedPath;
 use voidportd::state::Listener;
 
-use crate::cli::{Args, Command, ShareArgs};
-use crate::tui::Logging;
+use crate::cli::{Args, Command, SERVING_COMMAND, ServingArgs, ShareArgs};
+use crate::tui::{Logging, Presenting, ServingLog};
 
 fn main() -> ExitCode {
     // Installed before the command line is parsed: working out the launch
@@ -70,74 +76,214 @@ async fn run(plan: Plan) -> ExitCode {
                 }
             }
         }
-        Plan::Serve { config, present } => serve(config, present, terminated).await,
+        Plan::Hold { config, present } => hold(config, present, terminated).await,
+        Plan::Serve {
+            config,
+            control_socket,
+        } => {
+            // The holder gets SIGINT and SIGTERM too and stops this process
+            // over the pair, so here they are caught and do nothing.
+            let _left_to_the_holder = terminated;
+            match serve(&config, &control_socket).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("voidportd: {error:#}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 
-async fn serve(
+async fn hold(
     config: DaemonConfig,
     present: Option<Logging>,
-    terminated: impl Future<Output = ()> + Send + 'static,
+    terminated: impl Future<Output = ()>,
 ) -> ExitCode {
     // A plain launch logs to stderr, so stdout contains only the mount
-    // commands. A presented launch moves the log off the terminal.
-    if let Some(logging) = &present
-        && let Err(error) = logging.redirect()
-    {
-        eprintln!("voidportd: {error:#}");
-        return ExitCode::FAILURE;
-    }
-
-    let daemon = match Daemon::start(&config) {
-        Ok(daemon) => daemon,
+    // commands. A presented launch moves the log of both processes off the
+    // terminal.
+    let serving_log = match present.as_ref().map(Logging::redirect_serving).transpose() {
+        Ok(serving_log) => serving_log,
+        Err(error) => {
+            eprintln!("voidportd: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (mut held, document) = match daemon::acquire(&config) {
+        Ok(acquired) => acquired,
         Err(error) => {
             eprintln!("voidportd: {}", render(&error));
             return ExitCode::FAILURE;
         }
     };
-    tracing::info!(
-        state_file = %config.state_file.display(),
-        control_socket = %daemon.control_socket().display(),
-        namespaces = daemon.service().snapshot().registry.len(),
-        "voidportd started"
-    );
-
-    if let Err(error) = sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
-        eprintln!(
-            "voidportd: cannot report readiness to the socket named by NOTIFY_SOCKET: {error}; \
-             start the server with NOTIFY_SOCKET unset, or naming a socket that receives \
-             datagrams"
-        );
-        return ExitCode::FAILURE;
-    }
-
-    if present.is_some() {
-        return match tui::serve_and_present(daemon, terminated).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("voidportd: {}", render(&error));
-                ExitCode::FAILURE
+    let control_socket = held.control_socket().to_path_buf();
+    let launch = Launch {
+        program: Program::current_executable().to_path_buf(),
+        arguments: serving_arguments(&config, &control_socket),
+        stderr: serving_log
+            .as_ref()
+            .map_or(Stream::Inherit, ServingLog::stream),
+    };
+    let summary = config.seed.as_ref().map(|seed| held.launch_summary(seed));
+    let stop = Arc::new(Notify::new());
+    let mut announced = None;
+    let ended = holder::hold(
+        &mut held,
+        &launch,
+        async {
+            tokio::select! {
+                () = terminated => {}
+                () = stop.notified() => {}
             }
-        };
-    }
-
-    if let Some(summary) = daemon.launch_summary() {
-        println!("{summary}");
-    }
-
-    if let Err(error) = daemon.serve(terminated).await {
-        eprintln!("voidportd: {}", render(&error));
+        },
+        || {
+            tracing::info!(
+                state_file = %config.state_file.display(),
+                control_socket = %control_socket.display(),
+                namespaces = document.namespaces.len(),
+                "voidportd started"
+            );
+            announced = Some(announce(
+                present.is_some(),
+                summary.as_ref(),
+                &control_socket,
+                &stop,
+            ));
+        },
+    )
+    .await;
+    // Before an interface is told, so that it cannot connect to a socket
+    // whose serving process has ended.
+    drop(held);
+    if !stopped_as_asked(ended, announced, present.as_ref()).await {
         return ExitCode::FAILURE;
     }
     tracing::info!("voidportd stopped");
     ExitCode::SUCCESS
 }
 
+/// What the holder did once the first serving process was ready.
+enum Announced {
+    /// Readiness could not be reported, so voidportd stops.
+    Unreported,
+    Printed,
+    Presenting(Presenting),
+}
+
+fn announce(
+    presented: bool,
+    summary: Option<&LaunchSummary>,
+    control_socket: &Path,
+    stop: &Arc<Notify>,
+) -> Announced {
+    if let Err(error) = sd_notify::notify(&[sd_notify::NotifyState::Ready]) {
+        eprintln!(
+            "voidportd: cannot report readiness to the socket named by NOTIFY_SOCKET: {error}; \
+             start the server with NOTIFY_SOCKET unset, or naming a socket that receives \
+             datagrams"
+        );
+        stop.notify_one();
+        return Announced::Unreported;
+    }
+    if presented {
+        return Announced::Presenting(tui::present_serving(
+            control_socket.to_path_buf(),
+            summary.map(tui::notes),
+            Arc::clone(stop),
+        ));
+    }
+    if let Some(summary) = summary {
+        println!("{summary}");
+    }
+    Announced::Printed
+}
+
+/// A presented launch logs into a file, so a start that fails before
+/// anything was presented is reported on the terminal too.
+async fn stopped_as_asked(
+    ended: Ended,
+    announced: Option<Announced>,
+    present: Option<&Logging>,
+) -> bool {
+    match announced {
+        Some(Announced::Unreported) => false,
+        Some(Announced::Presenting(presenting)) => match presenting.finish(ended).await {
+            Ok(()) => ended == Ended::Stopped,
+            Err(error) => {
+                eprintln!("voidportd: {}", render(&error));
+                false
+            }
+        },
+        Some(Announced::Printed) => ended == Ended::Stopped,
+        None => {
+            if ended == Ended::Failed
+                && let Some(logging) = present
+            {
+                eprintln!("voidportd: {}", holder::END_BEFORE_READY);
+                if let Some(log_file) = logging.file() {
+                    eprintln!(
+                        "voidportd: The cause is in the log file {}. Fix it, then start voidportd again.",
+                        log_file.display()
+                    );
+                }
+            }
+            ended == Ended::Stopped
+        }
+    }
+}
+
+/// Read back by [`plan`] through [`ServingArgs`].
+fn serving_arguments(config: &DaemonConfig, control_socket: &Path) -> Vec<OsString> {
+    let mut arguments = vec![
+        SERVING_COMMAND.into(),
+        "--".into(),
+        config.state_file.clone().into(),
+        control_socket.into(),
+    ];
+    arguments.extend(config.log_file.clone().map(OsString::from));
+    arguments
+}
+
+async fn serve(config: &DaemonConfig, control_socket: &Path) -> Result<()> {
+    let pair = channel::from_stdin()
+        .map_err(PairError::Prepare)
+        .map_err(HolderError::Exchange)?;
+    holder::serve(
+        pair,
+        &config.state_file,
+        control_socket,
+        async |Serving {
+                   handed,
+                   holder,
+                   ready,
+                   stopped,
+               }| {
+            let daemon = Daemon::start_on(config, handed, holder).await?;
+            ready.report().await?;
+            let mut asked = Ok(());
+            daemon
+                .serve(async {
+                    asked = stopped.asked().await;
+                })
+                .await?;
+            Ok(asked?)
+        },
+    )
+    .await
+}
+
 #[derive(Debug)]
 enum Plan {
-    Serve {
+    /// The process the operator starts, which has the sockets open and starts
+    /// the process that serves them.
+    Hold {
         config: DaemonConfig,
         present: Option<Logging>,
+    },
+    Serve {
+        config: DaemonConfig,
+        control_socket: PathBuf,
     },
     Attach {
         /// `None` is resolved in [`attach_socket`], because the lookup connects.
@@ -175,6 +321,20 @@ fn plan(args: Args) -> Result<Plan> {
             };
             DaemonConfig::new(state).with_seed(seed(share)?)
         }
+        Some(Command::Serving(ServingArgs {
+            state_file,
+            control_socket_path,
+            log_file_path,
+        })) => {
+            let config = DaemonConfig::new(state_file);
+            return Ok(Plan::Serve {
+                config: match log_file_path {
+                    Some(path) => config.with_log_file(path),
+                    None => config,
+                },
+                control_socket: control_socket_path,
+            });
+        }
     };
     if let Some(path) = control_socket {
         config = config.with_control_socket(path);
@@ -184,7 +344,7 @@ fn plan(args: Args) -> Result<Plan> {
     if let Some(Logging::File(path)) = &present {
         config = config.with_log_file(path.clone());
     }
-    Ok(Plan::Serve { config, present })
+    Ok(Plan::Hold { config, present })
 }
 
 /// Runs after [`plan`], because the lookup connects.
@@ -283,6 +443,33 @@ mod tests {
             "cannot listen for SIGTERM: permission denied"
         );
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn the_serving_process_reads_the_paths_the_holder_passes() {
+        let config = DaemonConfig::new("-state.toml").with_log_file("voidportd.log");
+        let control_socket = Path::new("--control.sock");
+        let arguments = std::iter::once(OsString::from("voidportd"))
+            .chain(serving_arguments(&config, control_socket));
+        let Plan::Serve {
+            config: read,
+            control_socket: read_socket,
+        } = plan(Args::parse_from(arguments)).expect("a serving plan")
+        else {
+            panic!("the arguments start the serving process");
+        };
+        assert_eq!(read, config);
+        assert_eq!(read_socket, control_socket);
+
+        let config = DaemonConfig::new("state.toml");
+        let arguments = std::iter::once(OsString::from("voidportd"))
+            .chain(serving_arguments(&config, control_socket));
+        let Plan::Serve { config: read, .. } =
+            plan(Args::parse_from(arguments)).expect("a serving plan")
+        else {
+            panic!("the arguments start the serving process");
+        };
+        assert_eq!(read, config);
     }
 
     #[test]

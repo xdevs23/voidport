@@ -1,25 +1,30 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
+use tokio::sync::oneshot;
+use voidport_spawn::channel;
 use voidportd::control::service::Service;
-use voidportd::daemon::{Daemon, DaemonConfig, StartupError};
+use voidportd::daemon::{self, Daemon, DaemonConfig, StartupError};
 use voidportd::data::Transport;
+use voidportd::holder::{self, Held, Serving};
+use voidportd::launch::LaunchSummary;
 use voidportd::state::Environment;
 
 use crate::{ControlClient, TempDir, until};
 
-/// The server runs in the test process, so a test can read its descriptor table
-/// through `/proc/self/fd`.
+/// The holder side and the serving side of the server both run in the test
+/// process, so a test can read their descriptor table through `/proc/self/fd`.
 #[derive(Debug)]
 pub struct RunningServer {
     socket: PathBuf,
     data_tcp: Option<SocketAddr>,
     data_unix: Option<PathBuf>,
     service: Arc<Service>,
-    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    launch_summary: Option<LaunchSummary>,
+    shutdown: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     _directory: TempDir,
 }
@@ -35,8 +40,9 @@ impl RunningServer {
     /// # Panics
     ///
     /// Panics where the state file does not lie in `directory`, a listener
-    /// reports an endpoint that does not parse, the runtime cannot be built or
-    /// the control plane stops serving with an error.
+    /// reports an endpoint that does not parse, the runtime or the socket pair
+    /// cannot be made, the exchange between the holder side and the serving
+    /// side fails or the control plane stops serving with an error.
     pub fn start(config: &DaemonConfig, directory: &TempDir) -> Result<Self, StartupError> {
         assert!(
             config.state_file.starts_with(directory.path()),
@@ -44,9 +50,28 @@ impl RunningServer {
             config.state_file.display(),
             directory.path().display()
         );
-        let daemon = Daemon::start(config)?;
-        let socket = daemon.control_socket().to_path_buf();
-        let service = daemon.service();
+        let (held, _document) = daemon::acquire(config)?;
+        let launch_summary = config.seed.as_ref().map(|seed| held.launch_summary(seed));
+        let socket = held.control_socket().to_path_buf();
+        let (shutdown, shutdown_signal) = oneshot::channel();
+        let (started, starting) = mpsc::channel();
+        let thread = std::thread::spawn({
+            let config = config.clone();
+            let socket = socket.clone();
+            move || hold_and_serve(held, &config, &socket, &started, shutdown_signal)
+        });
+        let service = match starting.recv() {
+            Ok(Ok(service)) => service,
+            Ok(Err(error)) => {
+                thread.join().expect("the server thread exits cleanly");
+                return Err(error);
+            }
+            Err(_thread_ended) => std::panic::resume_unwind(
+                thread
+                    .join()
+                    .expect_err("the server thread reports its start before it returns"),
+            ),
+        };
         // The endpoints as reported by the control plane, where a configured
         // port 0 is resolved.
         let listeners = service.listeners();
@@ -62,30 +87,22 @@ impl RunningServer {
                 .expect("a tcp listener reports a socket address")
         });
         let data_unix = bound(Transport::Unix).map(PathBuf::from);
-        let (shutdown, shutdown_signal) = tokio::sync::oneshot::channel();
-        let thread = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("a tokio runtime");
-            runtime.block_on(async move {
-                daemon
-                    .serve(async {
-                        drop(shutdown_signal.await);
-                    })
-                    .await
-                    .expect("the control plane serves");
-            });
-        });
         Ok(Self {
             socket,
             data_tcp,
             data_unix,
             service,
+            launch_summary,
             shutdown: Some(shutdown),
             thread: Some(thread),
             _directory: directory.clone(),
         })
+    }
+
+    /// What a launch with a seed prints.
+    #[must_use]
+    pub fn launch_summary(&self) -> Option<&LaunchSummary> {
+        self.launch_summary.as_ref()
     }
 
     #[must_use]
@@ -150,6 +167,72 @@ impl Drop for RunningServer {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Runs the holder side and the serving side over a socket pair, as the two
+/// processes of voidportd do, until `shutdown` resolves. `started` gets the
+/// service once it serves, or why it does not start.
+fn hold_and_serve(
+    mut held: Held,
+    config: &DaemonConfig,
+    control_socket: &Path,
+    started: &mpsc::Sender<Result<Arc<Service>, StartupError>>,
+    shutdown: oneshot::Receiver<()>,
+) {
+    let (holder_end, serving_end) = channel::pair().expect("a socket pair");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    runtime.block_on(async {
+        let (ended, serving_ended) = oneshot::channel::<()>();
+        let serving = async {
+            let served = holder::serve(
+                serving_end,
+                &config.state_file,
+                control_socket,
+                async |Serving {
+                           handed,
+                           holder,
+                           ready,
+                           stopped,
+                       }| {
+                    let daemon = match Daemon::start_on(config, handed, holder).await {
+                        Ok(daemon) => daemon,
+                        Err(error) => {
+                            drop(started.send(Err(error)));
+                            return Ok(());
+                        }
+                    };
+                    ready.report().await?;
+                    drop(started.send(Ok(daemon.service())));
+                    let mut asked = Ok(());
+                    daemon
+                        .serve(async {
+                            asked = stopped.asked().await;
+                        })
+                        .await
+                        .expect("the control plane serves");
+                    asked
+                },
+            )
+            .await;
+            drop(ended);
+            served.expect("the serving side exchanges with the holder side");
+        };
+        let holding = holder::hold_in_process(
+            &mut held,
+            holder_end,
+            async {
+                drop(serving_ended.await);
+            },
+            async {
+                drop(shutdown.await);
+            },
+        );
+        let ((), held) = tokio::join!(serving, holding);
+        held.expect("the holder side watches its end of the pair");
+    });
 }
 
 #[must_use]

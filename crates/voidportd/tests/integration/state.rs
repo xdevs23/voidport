@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use support::{TempDir, daemon_config, environment};
+use support::{RunningServer, TempDir, daemon_config, environment};
 use voidport_control::{
     HostDirectIo, NamespaceName, NamespaceSpec, Request, Response, Rule, ShareMode,
 };
@@ -421,10 +421,10 @@ fn startup_sweeps_an_orphaned_persist_temporary() {
         "interrupted persist",
     );
     let config = daemon_config(&path);
-    let daemon = voidportd::daemon::Daemon::start(&config).expect("startup sweeps the orphan");
+    let server = RunningServer::start(&config, &directory).expect("startup sweeps the orphan");
     assert!(!orphan.exists());
 
-    let response = daemon.service().handle(Request::NamespaceCreate {
+    let response = server.service().handle(Request::NamespaceCreate {
         namespace: NamespaceSpec::new(name("after-sweep")),
     });
     assert!(

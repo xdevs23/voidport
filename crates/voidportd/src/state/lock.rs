@@ -16,6 +16,7 @@
 
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use crate::lockfile;
@@ -23,9 +24,9 @@ use crate::lockfile;
 #[derive(Debug)]
 pub struct InstanceLock {
     path: PathBuf,
-    _sidecar: File,
+    sidecar: File,
     /// `None` if the file cannot be opened, which the loader reports.
-    _state_inode: Option<File>,
+    state_inode: Option<File>,
 }
 
 impl InstanceLock {
@@ -45,9 +46,25 @@ impl InstanceLock {
             .ok_or_else(|| LockError::Held { path: path.clone() })?;
         Ok(Self {
             path,
-            _sidecar: sidecar,
-            _state_inode: claim_state_inode(&claimed)?,
+            sidecar,
+            state_inode: claim_state_inode(&claimed)?,
         })
+    }
+
+    /// A lock belongs to the open file, so the lock is held until the last
+    /// copy of these closes.
+    pub(crate) fn descriptors(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
+        std::iter::once(self.sidecar.as_fd()).chain(self.state_inode.as_ref().map(File::as_fd))
+    }
+
+    /// The lock another process took on `state_file`, from copies of its
+    /// [`Self::descriptors`].
+    pub(crate) fn adopt(state_file: &Path, sidecar: OwnedFd, state_inode: Option<OwnedFd>) -> Self {
+        Self {
+            path: lock_path(state_file),
+            sidecar: sidecar.into(),
+            state_inode: state_inode.map(File::from),
+        }
     }
 
     #[must_use]

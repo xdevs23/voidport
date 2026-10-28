@@ -12,7 +12,7 @@ use support::wire::{DirEntry, ROOT, WireClient, status};
 use support::{ControlClient, TempDir};
 use voidport_control::{NamespaceName, NamespaceSpec, Reply, Request};
 use voidport_spawn::{Program, Stream};
-use voidport_test_support::{KilledOnDrop, ReadinessSocket, Startup};
+use voidport_test_support::{KilledOnDrop, ReadinessSocket, Startup, only_child};
 
 fn ready(daemon: &KilledOnDrop, readiness: &ReadinessSocket) -> bool {
     readiness.wait_for(&daemon.child) == Startup::Ready
@@ -352,10 +352,10 @@ fn nodes_held(control: &mut ControlClient) -> usize {
 }
 
 /// The descriptor limit belongs to a process, so the server runs in a process
-/// of its own. The children that exist only through a rule come last in a
-/// listing, so the entry of another graft follows the host entries. The server
-/// opens it, while a host entry it already has a node for costs a stat and no
-/// descriptor.
+/// of its own, and the limit is lowered for the serving process. The children
+/// that exist only through a rule come last in a listing, so the entry of
+/// another graft follows the host entries. The server opens it, while a host
+/// entry it already has a node for costs a stat and no descriptor.
 #[test]
 fn a_listing_reply_that_fails_after_earlier_entries_leaves_no_node() {
     let directory = TempDir::new("daemon-listing-fails");
@@ -399,8 +399,12 @@ target = "{elsewhere}"
         "the daemon must serve: {}",
         stderr_of(&mut daemon.child)
     );
-    let pid = Pid::from_raw(i32::try_from(daemon.child.id()).expect("a plausible pid"))
-        .expect("a live pid");
+    // The serving process is the only child of voidportd.
+    let pid = only_child(Pid::from_child(&daemon.child))
+        .unwrap_or_else(|found| {
+            panic!("voidportd runs {found} serving processes, and it must run one")
+        })
+        .pid();
 
     let mut control = ControlClient::connect(&socket).expect("connects");
     let mut client = WireClient::unix(&data).expect("unix accepts");

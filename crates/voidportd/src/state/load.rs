@@ -21,9 +21,53 @@ pub struct LoadedState {
 /// Returns a [`LoadError`] naming the file and, where it applies, the
 /// namespace and rule at fault.
 pub fn load(path: &Path, environment: &Environment) -> Result<LoadedState, LoadError> {
-    let document = load_document(path)?;
+    let document = load_server(path)?;
     let registry = validate(&document, environment, &RecordHome::for_state_file(path))?;
-    Ok(LoadedState { document, registry })
+    Ok(LoadedState {
+        document: document.into_document(),
+        registry,
+    })
+}
+
+/// The document with only its server settings validated, for a process that
+/// binds the addresses that the server settings contain and skips building
+/// namespaces.
+///
+/// # Errors
+///
+/// Returns the errors of [`load_document`], and [`LoadError::ServerSettings`]
+/// for a server setting that is not usable.
+pub fn load_server(path: &Path) -> Result<ServerChecked, LoadError> {
+    ServerChecked::check(load_document(path)?)
+}
+
+/// A state document whose server settings are usable. It exists only after
+/// the check, so the settings are checked once per document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerChecked(StateDocument);
+
+impl ServerChecked {
+    /// # Errors
+    ///
+    /// Returns [`LoadError::ServerSettings`] for a server setting that is not
+    /// usable.
+    pub fn check(document: StateDocument) -> Result<Self, LoadError> {
+        document
+            .server
+            .validate()
+            .map_err(|source| LoadError::ServerSettings { source })?;
+        Ok(Self(document))
+    }
+
+    #[must_use]
+    pub fn document(&self) -> &StateDocument {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_document(self) -> StateDocument {
+        self.0
+    }
 }
 
 /// # Errors
@@ -44,22 +88,18 @@ pub fn load_document(path: &Path) -> Result<StateDocument, LoadError> {
 
 /// # Errors
 ///
-/// Returns [`LoadError::ServerSettings`] for a server setting that is not usable,
-/// [`LoadError::DuplicateNamespace`] if a name repeats,
+/// Returns [`LoadError::DuplicateNamespace`] if a name repeats,
 /// [`LoadError::Namespace`] for the first namespace the engine rejects, and
 /// [`LoadError::Records`] for a record sidecar that cannot be read.
 ///
 /// `home` is where the record sidecar of each namespace lives. A store is opened
 /// once per name here, and the mutation path reuses the stores it already has.
 pub fn validate(
-    document: &StateDocument,
+    document: &ServerChecked,
     environment: &Environment,
     home: &RecordHome,
 ) -> Result<Registry, LoadError> {
-    document
-        .server
-        .validate()
-        .map_err(|source| LoadError::ServerSettings { source })?;
+    let document = document.document();
     if let Some(name) = document.duplicate_namespace() {
         return Err(LoadError::DuplicateNamespace { name: name.clone() });
     }
@@ -137,8 +177,9 @@ mod tests {
         )
     }
 
-    fn document(text: &str) -> StateDocument {
-        StateDocument::from_toml(text).expect("parses")
+    fn document(text: &str) -> ServerChecked {
+        ServerChecked::check(StateDocument::from_toml(text).expect("parses"))
+            .expect("the server settings are usable")
     }
 
     #[test]

@@ -9,7 +9,7 @@ use voidport_memory::Memory;
 use voidport_rules::{EffectiveMode, NamespacePath, Resolution, TableError, XattrRulesError};
 
 use crate::data::descriptor_budget::{DescriptorBudget, DescriptorLimit};
-use crate::data::listener::{BoundListener, DataListeners, ListenerError};
+use crate::data::listener::{AddError, DataListeners, SocketsError};
 use crate::data::open::OpenConnections;
 use crate::data::sessions::Sessions;
 use crate::data::subscribe::{NotificationQueue, Subscribers};
@@ -303,7 +303,7 @@ impl Service {
             }),
             Request::SessionList {} => Ok(self.session_list()),
             Request::SessionListOnceDisconnected {} => return Handled::OnceDisconnected,
-            Request::ListenerAdd { listener } => self.listener_add(listener),
+            Request::ListenerAdd { listener } => self.listener_add(&listener),
             Request::ListenerRemove { endpoint } => self.listener_remove(&endpoint),
             Request::Resolve { namespace, path } => self.resolve(&namespace, &path),
         };
@@ -473,13 +473,13 @@ impl Service {
 
     /// The order is bind unserved, persist, then serve. A listener cannot be
     /// persisted before it is bound, because only a bind shows whether the
-    /// endpoint is available and which port `:0` got. A failed persist drops the
-    /// bound socket, so nothing is rolled back. Serving starts last, so a
+    /// endpoint is available and which port `:0` got. A failed persist closes
+    /// the bound socket, so nothing is rolled back. Serving starts last, so a
     /// listener the state file lacks never serves a connection.
     ///
     /// Validation and the duplicate refusal run before the bind, so a duplicate
     /// is not reported as `EADDRINUSE` against the socket of this server.
-    fn listener_add(&self, listener: Listener) -> Result<Reply, ControlError> {
+    fn listener_add(&self, listener: &Listener) -> Result<Reply, ControlError> {
         let _guard = self.mutation_lock();
         let live = self.data_listeners()?;
         let runtime = live
@@ -492,23 +492,26 @@ impl Service {
         document.server.validate().map_err(|source| {
             ControlError::new(ErrorCode::InvalidConfiguration, render(&source))
         })?;
-        if let Some(held) = live.duplicate(&listener) {
+        if let Some(held) = live.duplicate(listener) {
             return Err(ControlError::new(
                 ErrorCode::AlreadyExists,
                 format!(
                     "this server already serves {} (bound at {})",
-                    describe(&listener),
+                    describe(listener),
                     held.endpoint
                 ),
             ));
         }
 
-        let bound = BoundListener::bind(&listener).map_err(|source| bind_error(&source))?;
-        let result = persist(&document, &self.state_file);
-        self.commit(document, current.registry.clone(), result)?;
-        Ok(Reply::Listener {
-            listener: live.publish(&runtime, listener, bound),
-        })
+        let added = live.add(&runtime, listener, || {
+            let result = persist(&document, &self.state_file);
+            self.commit(document, current.registry.clone(), result)
+        });
+        match added {
+            Ok(listener) => Ok(Reply::Listener { listener }),
+            Err(AddError::Bind(source)) => Err(sockets_error(&source)),
+            Err(AddError::Persist(error)) => Err(error),
+        }
     }
 
     /// Closing the listener is the swap. Sessions already accepted on it keep
@@ -541,7 +544,10 @@ impl Service {
 
         let result = persist(&document, &self.state_file);
         self.commit(document, current.registry.clone(), result)?;
-        if !live.close_blocking(endpoint) {
+        if !live
+            .close_blocking(endpoint)
+            .map_err(|source| sockets_error(&source))?
+        {
             tracing::warn!(endpoint, "the removed data listener was no longer live");
         }
         Ok(Reply::Done {})
@@ -691,8 +697,12 @@ fn persist_error(code: ErrorCode, source: &PersistError) -> ControlError {
     ControlError::new(code, render(source))
 }
 
-fn bind_error(source: &ListenerError) -> ControlError {
-    ControlError::new(ErrorCode::BindFailed, render(source))
+fn sockets_error(source: &SocketsError) -> ControlError {
+    let code = match source {
+        SocketsError::Bind(_) => ErrorCode::BindFailed,
+        SocketsError::Unanswered(_) => ErrorCode::Internal,
+    };
+    ControlError::new(code, render(source))
 }
 
 fn describe(listener: &Listener) -> String {

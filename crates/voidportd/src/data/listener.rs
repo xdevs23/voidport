@@ -4,21 +4,19 @@
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
 
-use tokio::runtime::Handle;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
 use voidport_control::{ANY_CID, Listener, ListenerInfo, VsockPort};
-use voidport_tasks::Tasks;
 
-use super::conn;
-use super::server::DataPlane;
-use super::session::Peer;
-use super::virtio::{self, Conversation};
 use super::vsock;
-use crate::socket::{BindError, UnixSocket, listen_at_system_maximum};
+use crate::socket::{BindError, HandedUnixSocket, UnixSocket, listen_at_system_maximum};
+
+mod held;
+mod serve;
+
+pub use held::{HeldId, HeldListener, ListenerSockets, SocketsError, reconcile};
+pub use serve::{AddError, DataListeners};
 
 /// The same set [`Listener`] tags itself with, so a session, a bound endpoint
 /// and a configured listener cannot name a transport that does not exist.
@@ -116,18 +114,18 @@ impl Endpoint {
     }
 }
 
-/// Binding is synchronous, which makes all-or-nothing startup possible and lets
-/// `listener-add` bind before it persists and drop the never-served socket if
-/// the persist fails.
+/// A listening socket and where it bound. The holder process binds a
+/// [`BoundSocket`] and has it open for its whole life, and the serving process
+/// accepts on the [`BoundListener`] it is handed. Binding is synchronous, which
+/// makes all-or-nothing startup possible and lets `listener-add` bind before it
+/// persists.
 #[derive(Debug)]
-pub enum BoundListener {
+pub enum Socket<U> {
     Tcp {
         listener: std::net::TcpListener,
         address: SocketAddr,
     },
-    Unix {
-        socket: UnixSocket,
-    },
+    Unix(U),
     Vsock {
         /// In its blocking form. It becomes asynchronous at serve time, when
         /// there is a runtime to register it with.
@@ -135,12 +133,54 @@ pub enum BoundListener {
         cid: u32,
         port: u32,
     },
-    VhostUser {
-        socket: UnixSocket,
-    },
+    VhostUser(U),
 }
 
-impl BoundListener {
+pub type BoundSocket = Socket<UnixSocket>;
+
+pub type BoundListener = Socket<HandedUnixSocket>;
+
+impl<U: AsRef<Path>> Socket<U> {
+    fn tcp(listener: std::net::TcpListener, configured: SocketAddr) -> Result<Self, ListenerError> {
+        let address = listener.local_addr().map_err(|source| ListenerError::Tcp {
+            address: configured,
+            source,
+        })?;
+        Ok(Self::Tcp { listener, address })
+    }
+
+    /// The port asked for and the port bound differ for `VsockPort::Any`, so
+    /// the bound address is reported, as the tcp arm does for `:0`.
+    fn vsock(
+        listener: ::vsock::VsockListener,
+        cid: u32,
+        port: VsockPort,
+    ) -> Result<Self, ListenerError> {
+        let bound = listener
+            .local_addr()
+            .map_err(|source| ListenerError::Vsock { cid, port, source })?;
+        Ok(Self::Vsock {
+            listener,
+            cid: bound.cid(),
+            port: bound.port(),
+        })
+    }
+
+    #[must_use]
+    pub fn endpoint(&self) -> Endpoint {
+        match self {
+            Self::Tcp { address, .. } => Endpoint::Tcp(*address),
+            Self::Unix(socket) => Endpoint::Unix(socket.as_ref().to_path_buf()),
+            Self::VhostUser(socket) => Endpoint::VhostUser(socket.as_ref().to_path_buf()),
+            Self::Vsock { cid, port, .. } => Endpoint::Vsock {
+                cid: *cid,
+                port: *port,
+            },
+        }
+    }
+}
+
+impl BoundSocket {
     pub fn bind_all(listeners: &[Listener]) -> Result<Vec<Self>, ListenerError> {
         listeners.iter().map(Self::bind).collect()
     }
@@ -160,470 +200,49 @@ impl BoundListener {
                         address: *addr,
                         source,
                     })?;
-                let address = listener.local_addr().unwrap_or(*addr);
-                Ok(Self::Tcp { listener, address })
+                Self::tcp(listener, *addr)
             }
-            Listener::Unix { path } => Ok(Self::Unix {
-                socket: UnixSocket::bind(path)?,
-            }),
-            Listener::VhostUser { path } => Ok(Self::VhostUser {
-                socket: UnixSocket::bind(path)?,
-            }),
+            Listener::Unix { path } => Ok(Self::Unix(UnixSocket::bind(path)?)),
+            Listener::VhostUser { path } => Ok(Self::VhostUser(UnixSocket::bind(path)?)),
             Listener::Vsock { cid, port } => {
                 let listener = vsock::bind(*cid, *port).map_err(|source| ListenerError::Vsock {
                     cid: *cid,
                     port: *port,
                     source,
                 })?;
-                // The port asked for and the port bound differ for
-                // `VsockPort::Any`, so the bound address is reported, as the tcp
-                // arm does for `:0`.
-                let bound = listener
-                    .local_addr()
-                    .map_err(|source| ListenerError::Vsock {
-                        cid: *cid,
-                        port: *port,
-                        source,
-                    })?;
-                Ok(Self::Vsock {
-                    listener,
-                    cid: bound.cid(),
-                    port: bound.port(),
-                })
+                Self::vsock(listener, *cid, *port)
             }
         }
     }
+}
 
-    #[must_use]
-    pub fn endpoint(&self) -> Endpoint {
+/// The listening socket, which the holder process hands to the serving
+/// process.
+impl<U: AsFd> AsFd for Socket<U> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
         match self {
-            Self::Tcp { address, .. } => Endpoint::Tcp(*address),
-            Self::Unix { socket } => Endpoint::Unix(socket.path().to_path_buf()),
-            Self::VhostUser { socket } => Endpoint::VhostUser(socket.path().to_path_buf()),
-            Self::Vsock { cid, port, .. } => Endpoint::Vsock {
-                cid: *cid,
-                port: *port,
-            },
-        }
-    }
-
-    /// A connection belongs to `connections`, not to this listener, since it
-    /// goes on serving after the listener is closed.
-    async fn accept(
-        self,
-        plane: Arc<DataPlane>,
-        connections: Arc<Connections>,
-        mut stopped: watch::Receiver<bool>,
-    ) {
-        match self {
-            Self::Tcp { listener, .. } => {
-                let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
-                    tracing::error!("a tcp data listener could not be served");
-                    return;
-                };
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = stopped.wait_for(|stopped| *stopped) => return,
-                        accepted = listener.accept() => match accepted {
-                            Ok((stream, address)) => {
-                                // Nagle would hold back a small reply until the
-                                // peer acknowledges earlier data, so a delayed
-                                // acknowledgement would add a wait to every
-                                // request.
-                                if let Err(error) = stream.set_nodelay(true) {
-                                    tracing::warn!(%error, "a data connection could not disable Nagle");
-                                }
-                                let peer = Peer::new(Transport::Tcp, address.to_string());
-                                connections.tasks.spawn(conn::serve(stream, Arc::clone(&plane), peer));
-                            }
-                            Err(error) => tracing::warn!(%error, "a data connection was not accepted"),
-                        },
-                    }
-                }
-            }
-            Self::Unix { socket } => {
-                accept_unix(socket, Transport::Unix, stopped, |stream, peer| {
-                    connections
-                        .tasks
-                        .spawn(conn::serve(stream, Arc::clone(&plane), peer));
-                })
-                .await;
-            }
-            Self::VhostUser { socket } => {
-                accept_unix(socket, Transport::VhostUser, stopped, |stream, peer| {
-                    if let Some(conversation) = virtio::serve(stream, Arc::clone(&plane), peer) {
-                        connections.converse(conversation);
-                    }
-                })
-                .await;
-            }
-            Self::Vsock {
-                listener,
-                cid,
-                port,
-            } => {
-                let acceptor = match vsock::Acceptor::new(listener) {
-                    Ok(acceptor) => acceptor,
-                    Err(error) => {
-                        tracing::error!(%error, "a vsock data listener could not be served");
-                        return;
-                    }
-                };
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = stopped.wait_for(|stopped| *stopped) => return,
-                        accepted = acceptor.accept() => match accepted {
-                            Ok((connection, address)) => {
-                                let peer = Peer::new(
-                                    Transport::Vsock,
-                                    format!("{}:{}", address.cid(), address.port()),
-                                );
-                                connections.tasks.spawn(conn::serve(connection, Arc::clone(&plane), peer));
-                            }
-                            Err(error) => tracing::warn!(
-                                %error,
-                                cid,
-                                port,
-                                "a data connection was not accepted",
-                            ),
-                        },
-                    }
-                }
-            }
+            Self::Tcp { listener, .. } => listener.as_fd(),
+            Self::Unix(socket) | Self::VhostUser(socket) => socket.as_fd(),
+            Self::Vsock { listener, .. } => listener.as_fd(),
         }
     }
 }
 
-async fn accept_unix(
-    mut socket: UnixSocket,
-    transport: Transport,
-    mut stopped: watch::Receiver<bool>,
-    serve: impl Fn(tokio::net::UnixStream, Peer),
-) {
-    let Some(bound) = socket.take() else {
-        return;
-    };
-    let Ok(listener) = tokio::net::UnixListener::from_std(bound) else {
-        tracing::error!(%transport, "a data listener could not be served");
-        return;
-    };
-    loop {
-        tokio::select! {
-            biased;
-            _ = stopped.wait_for(|stopped| *stopped) => break,
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
-                    serve(stream, Peer::new(transport, socket.path().display().to_string()));
-                }
-                Err(error) => tracing::warn!(%error, "a data connection was not accepted"),
-            },
+impl BoundListener {
+    /// The socket the holder process bound for `config`.
+    pub(crate) fn adopt(config: &Listener, socket: OwnedFd) -> Result<Self, ListenerError> {
+        match config {
+            Listener::Tcp { addr } => Self::tcp(socket.into(), *addr),
+            Listener::Unix { path } => Ok(Self::Unix(HandedUnixSocket::new(
+                path.clone(),
+                socket.into(),
+            ))),
+            Listener::VhostUser { path } => Ok(Self::VhostUser(HandedUnixSocket::new(
+                path.clone(),
+                socket.into(),
+            ))),
+            Listener::Vsock { cid, port } => Self::vsock(socket.into(), *cid, *port),
         }
-    }
-    // Dropping the socket here unlinks the path on a clean shutdown and on a
-    // `listener-remove`.
-    drop(socket);
-}
-
-/// The connections accepted by every listener, which end with the server.
-#[derive(Debug)]
-struct Connections {
-    tasks: Tasks,
-    conversations: Mutex<Vec<Conversation>>,
-}
-
-impl Connections {
-    fn converse(&self, conversation: Conversation) {
-        let mut conversations = self.conversations();
-        for ended in conversations.extract_if(.., |conversation| conversation.is_finished()) {
-            ended.end();
-        }
-        conversations.push(conversation);
-    }
-
-    /// A stream connection is waited for, not aborted: once the plane drains it
-    /// ends by itself, after the replies to every request it received.
-    async fn end(&self) {
-        let conversations = std::mem::take(&mut *self.conversations());
-        let ending = tokio::task::spawn_blocking(move || {
-            for conversation in conversations {
-                conversation.end();
-            }
-        });
-        if let Err(error) = ending.await {
-            tracing::error!(%error, "the vhost-user connections did not end");
-        }
-        self.tasks.join().await;
-    }
-
-    /// Ignores poisoning: a panicking holder leaves the list well-formed.
-    fn conversations(&self) -> MutexGuard<'_, Vec<Conversation>> {
-        self.conversations
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// Behind a lock held only for list manipulation, never across an accept and
-/// never across an await.
-#[derive(Debug)]
-pub struct DataListeners {
-    plane: Arc<DataPlane>,
-    connections: Arc<Connections>,
-    /// A listener added at runtime joins the runtime of the server, not
-    /// whichever runtime the control-plane handler is reachable from.
-    runtime: OnceLock<Handle>,
-    live: Mutex<Vec<Live>>,
-}
-
-#[derive(Debug)]
-struct Live {
-    config: Listener,
-    endpoint: Endpoint,
-    state: State,
-}
-
-#[derive(Debug)]
-enum State {
-    Bound(BoundListener),
-    Serving(Serving),
-}
-
-#[derive(Debug)]
-struct Serving {
-    stop: watch::Sender<bool>,
-    /// Ends after `accept` has returned and with it dropped the socket, so
-    /// `listener-remove` means closed by the time it returns.
-    task: JoinHandle<()>,
-    runtime: Handle,
-}
-
-impl Serving {
-    /// Blocks the calling thread until its socket is closed. Only safe off the
-    /// threads of the runtime: the control-plane handlers run on the blocking
-    /// pool ([`crate::control::listener`]).
-    fn close_blocking(self) {
-        self.stop.send_modify(|stopped| *stopped = true);
-        if let Err(error) = self.runtime.block_on(self.task) {
-            tracing::error!(%error, "the accept loop of a data listener failed");
-        }
-    }
-}
-
-impl Live {
-    fn serve(
-        self,
-        plane: &Arc<DataPlane>,
-        connections: &Arc<Connections>,
-        runtime: &Handle,
-    ) -> Self {
-        let Self {
-            config,
-            endpoint,
-            state,
-        } = self;
-        let bound = match state {
-            State::Bound(bound) => bound,
-            serving @ State::Serving(_) => {
-                return Self {
-                    config,
-                    endpoint,
-                    state: serving,
-                };
-            }
-        };
-        tracing::info!(
-            transport = %endpoint.transport(),
-            endpoint = endpoint.render(),
-            "serving a data listener"
-        );
-        let (stop, stopped) = watch::channel(false);
-        let task = runtime.spawn(bound.accept(Arc::clone(plane), Arc::clone(connections), stopped));
-        Self {
-            config,
-            endpoint,
-            state: State::Serving(Serving {
-                stop,
-                task,
-                runtime: runtime.clone(),
-            }),
-        }
-    }
-}
-
-impl DataListeners {
-    pub fn bind(plane: Arc<DataPlane>, listeners: &[Listener]) -> Result<Arc<Self>, ListenerError> {
-        let bound = BoundListener::bind_all(listeners)?;
-        let live = listeners
-            .iter()
-            .cloned()
-            .zip(bound)
-            .map(|(config, bound)| Live {
-                endpoint: bound.endpoint(),
-                config,
-                state: State::Bound(bound),
-            })
-            .collect();
-        Ok(Arc::new(Self {
-            plane,
-            connections: Arc::new(Connections {
-                tasks: Tasks::new("the data listeners"),
-                conversations: Mutex::default(),
-            }),
-            runtime: OnceLock::new(),
-            live: Mutex::new(live),
-        }))
-    }
-
-    #[must_use]
-    pub fn endpoints(&self) -> Vec<Endpoint> {
-        self.lock()
-            .iter()
-            .map(|listener| listener.endpoint.clone())
-            .collect()
-    }
-
-    #[must_use]
-    pub fn info(&self) -> Vec<ListenerInfo> {
-        self.lock()
-            .iter()
-            .map(|listener| listener.endpoint.info())
-            .collect()
-    }
-
-    /// Zero listeners is a legal state: such a server serves only its control
-    /// socket.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
-    }
-
-    /// Compares source forms, because what the operator asked for identifies the
-    /// request before anything is bound, and a duplicate is answered as a
-    /// duplicate instead of as an `EADDRINUSE` against the socket of the server
-    /// itself. It returns where the existing one bound, which is the endpoint the
-    /// operator can act on.
-    #[must_use]
-    pub fn duplicate(&self, config: &Listener) -> Option<ListenerInfo> {
-        self.lock()
-            .iter()
-            .find(|listener| &listener.config == config)
-            .map(|listener| listener.endpoint.info())
-    }
-
-    /// An operator names a listener by where it bound, and the state file
-    /// contains where it was asked to bind.
-    #[must_use]
-    pub fn configured(&self, endpoint: &str) -> Option<Listener> {
-        self.lock()
-            .iter()
-            .find(|listener| listener.endpoint.render() == endpoint)
-            .map(|listener| listener.config.clone())
-    }
-
-    /// `None` before serving starts, which `listener-add` reports as nothing to
-    /// add a listener to yet.
-    #[must_use]
-    pub fn runtime(&self) -> Option<Handle> {
-        self.runtime.get().cloned()
-    }
-
-    /// The socket was bound before the persist and starts accepting only after
-    /// it, so a listener a restart would not serve never served.
-    pub fn publish(
-        &self,
-        runtime: &Handle,
-        config: Listener,
-        bound: BoundListener,
-    ) -> ListenerInfo {
-        let listener = Live {
-            endpoint: bound.endpoint(),
-            config,
-            state: State::Bound(bound),
-        }
-        .serve(&self.plane, &self.connections, runtime);
-        let info = listener.endpoint.info();
-        self.lock().push(listener);
-        info
-    }
-
-    /// When it returns, no further connection can arrive at that endpoint, while
-    /// every session already accepted on it goes on serving. It blocks the
-    /// calling thread, so it belongs on the blocking pool.
-    pub fn close_blocking(&self, endpoint: &str) -> bool {
-        let listener = {
-            let mut live = self.lock();
-            let index = live
-                .iter()
-                .position(|listener| listener.endpoint.render() == endpoint);
-            match index {
-                Some(index) => live.remove(index),
-                None => return false,
-            }
-        };
-        tracing::info!(
-            transport = %listener.endpoint.transport(),
-            endpoint = listener.endpoint.render(),
-            "closing a data listener"
-        );
-        match listener.state {
-            // Never served: closing it is dropping it, which also unlinks a unix
-            // path this server created.
-            State::Bound(bound) => drop(bound),
-            State::Serving(serving) => serving.close_blocking(),
-        }
-        true
-    }
-
-    /// Joining instead of detaching makes clean shutdown structural: when this
-    /// returns, every connection it accepted has ended, every socket the server
-    /// bound is closed and every unix path it created is unlinked.
-    pub async fn serve(self: Arc<Self>, shutdown: impl Future<Output = ()> + Send) {
-        let runtime = Handle::current();
-        // Ignored if serving somehow started twice: the first runtime wins.
-        drop(self.runtime.set(runtime.clone()));
-        {
-            let mut live = self.lock();
-            let listeners = std::mem::take(&mut *live);
-            *live = listeners
-                .into_iter()
-                .map(|listener| listener.serve(&self.plane, &self.connections, &runtime))
-                .collect();
-        }
-        shutdown.await;
-        self.stop_all().await;
-    }
-
-    async fn stop_all(&self) {
-        let listeners = std::mem::take(&mut *self.lock());
-        let mut accepting = Vec::new();
-        for listener in listeners {
-            match listener.state {
-                State::Bound(bound) => drop(bound),
-                State::Serving(serving) => {
-                    serving.stop.send_modify(|stopped| *stopped = true);
-                    // The task is awaited, not blocked on: this path runs on
-                    // the runtime, where blocking would stop the very loops it
-                    // waits for.
-                    accepting.push(serving.task);
-                }
-            }
-        }
-        for task in accepting {
-            if let Err(error) = task.await {
-                tracing::error!(%error, "the accept loop of a data listener failed");
-            }
-        }
-        self.plane.drain();
-        self.connections.end().await;
-        self.plane.drained();
-        self.plane.pool().close().await;
-    }
-
-    /// Ignores poisoning: a panicking holder leaves the list well-formed.
-    fn lock(&self) -> MutexGuard<'_, Vec<Live>> {
-        self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -651,6 +270,7 @@ pub enum ListenerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::session::Peer;
     use voidport_test_host::TempDir;
 
     #[test]
@@ -692,7 +312,7 @@ mod tests {
         if !voidport_test_host::vsock::preflight() {
             return;
         }
-        let bound = BoundListener::bind_all(&[Listener::vsock(0)]).expect("the wildcard cid binds");
+        let bound = BoundSocket::bind_all(&[Listener::vsock(0)]).expect("the wildcard cid binds");
 
         let endpoint = bound[0].endpoint();
         let Endpoint::Vsock { cid, port } = endpoint else {
@@ -707,7 +327,7 @@ mod tests {
         assert_eq!(endpoint.transport(), Transport::Vsock);
         assert_eq!(endpoint.render(), format!("any:{port}"));
 
-        let taken = BoundListener::bind(&Listener::vsock(port)).expect_err("the port is in use");
+        let taken = BoundSocket::bind(&Listener::vsock(port)).expect_err("the port is in use");
         assert!(matches!(taken, ListenerError::Vsock { .. }), "{taken}");
         assert!(
             taken.to_string().contains(&format!("port {port}")),
@@ -719,7 +339,7 @@ mod tests {
     fn one_failing_listener_leaves_nothing_bound() {
         let scratch = TempDir::new("listeners");
         let path = scratch.join("data.sock");
-        let error = BoundListener::bind_all(&[
+        let error = BoundSocket::bind_all(&[
             Listener::Unix { path: path.clone() },
             // A socket in a directory that does not exist: the second bind fails,
             // and the first must not survive it.
@@ -735,8 +355,8 @@ mod tests {
         );
     }
 
-    /// The connects complete without an accept, so each one sits in the queue
-    /// of the listener.
+    /// The connects complete without an accept, so each one is queued on the
+    /// listener.
     #[test]
     fn a_listener_queues_more_connections_than_the_library_default_of_128() {
         const CONNECTS: usize = 200;
@@ -746,7 +366,7 @@ mod tests {
             .parse()
             .expect("a number");
         assert!(maximum >= CONNECTS, "net.core.somaxconn is {maximum}");
-        let bound = BoundListener::bind(&Listener::Tcp {
+        let bound = BoundSocket::bind(&Listener::Tcp {
             addr: "127.0.0.1:0".parse().expect("valid address"),
         })
         .expect("binds");
@@ -763,7 +383,7 @@ mod tests {
     fn tcp_and_unix_bind_and_report_their_endpoints() {
         let scratch = TempDir::new("listeners");
         let path = scratch.join("data.sock");
-        let bound = BoundListener::bind_all(&[
+        let bound = BoundSocket::bind_all(&[
             Listener::Tcp {
                 addr: "127.0.0.1:0".parse().expect("valid address"),
             },

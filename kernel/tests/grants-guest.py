@@ -118,6 +118,18 @@ def identity(path):
     return f"{os.major(status.st_dev)}:{os.minor(status.st_dev)}", status.st_ino
 
 
+def serving_process(pid):
+    """The pid of the process that handles the requests of the server whose
+    pid is `pid`: its only child. The kernel lists a child under the thread
+    that started it, so every thread of the server is read."""
+    [child] = [
+        child
+        for children in Path(f"/proc/{pid}/task").glob("*/children")
+        for child in children.read_text().split()
+    ]
+    return int(child)
+
+
 def locks(lslocks, pid):
     listed = subprocess.run(
         [lslocks, "--json", "--output", "TYPE,MAJ:MIN,INODE", "--pid", str(pid)],
@@ -193,7 +205,8 @@ def served(*, program, unshare, run):
     change the mount table watched by the server. The server then recalls
     every grant and gives up the delegations while the cases stat through the
     mount. `unshare` runs the server in its own process, so the pid of the
-    process started here is the pid of the server."""
+    process started here is the pid of the server. The server takes its
+    delegations in the process that handles requests, its only child."""
     run.state.mkdir(parents=True)
     server = subprocess.Popen(
         [unshare, "--mount", "--propagation", "private",
@@ -240,7 +253,7 @@ def delegated(mount):
     server with a delegation of each."""
     mount.stat("names/renamed")
     mount.stat("file")
-    listed = locks(mount.lslocks, mount.server.pid)
+    listed = locks(mount.lslocks, serving_process(mount.server.pid))
     missing = [name for name in ("file", "names")
                if not any(lock.type == "DELEG" and lock.covers(mount.host / name)
                           for lock in listed)]

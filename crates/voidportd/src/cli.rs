@@ -11,6 +11,8 @@ mod default_namespace;
 
 use default_namespace::DEFAULT_NAMESPACE;
 
+pub const SERVING_COMMAND: &str = "serving";
+
 /// The voidport server: serves policy-composed namespaces of the host
 /// filesystem.
 #[derive(Debug, Parser)]
@@ -76,6 +78,19 @@ pub enum Command {
     /// sharing a second directory adds it at its own path instead of colliding
     /// on a name.
     Share(ShareArgs),
+    /// Runs as the process that handles requests. voidportd starts it with one
+    /// end of a socket pair as standard input.
+    #[command(name = SERVING_COMMAND, hide = true)]
+    Serving(ServingArgs),
+}
+
+/// The paths as the holder resolved them. They are positional, behind `--`, so
+/// a path that starts with `-` is not read as a flag.
+#[derive(Debug, ClapArgs)]
+pub struct ServingArgs {
+    pub state_file: PathBuf,
+    pub control_socket_path: PathBuf,
+    pub log_file_path: Option<PathBuf>,
 }
 
 /// `voidportd share <DIR> …`

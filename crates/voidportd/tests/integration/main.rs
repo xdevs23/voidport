@@ -9,6 +9,7 @@ mod data_limits;
 mod descriptors;
 mod direct_io;
 mod frontend;
+mod holder;
 mod inline;
 mod keeper;
 mod leases;

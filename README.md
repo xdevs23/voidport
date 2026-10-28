@@ -74,6 +74,23 @@ start. The server writes every change made through `voidport-ctl` back to
 the file. Started with `NOTIFY_SOCKET` set, the server sends `READY=1` once
 the control socket and every listener accept connections.
 
+The server runs as two `voidportd` processes. The process you started locks
+the state file and has the control socket and every listening socket open
+for its whole life. It starts the process that handles requests and hands
+it copies of those sockets over a socket pair. It also opens listeners
+added with `voidport-ctl listener add`.
+
+Send SIGTERM or SIGINT to the process you started. It stops the process
+that handles requests and then exits.
+
+If the process that handles requests was ready and ends unexpectedly, the
+process you started immediately starts a replacement. The listening
+addresses remain open. Clients connecting in the meantime will wait until
+request processing resumes. If the process that handles requests ends
+before it is ready, `voidportd` stops and closes its listening addresses.
+Clients will continue to wait and retry. Fix the cause shown in the log,
+then start `voidportd` again.
+
 Change a running server with `voidport-ctl`:
 
 ```console

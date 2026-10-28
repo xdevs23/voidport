@@ -11,7 +11,7 @@ pub use build::{NamespaceError, build_namespace};
 pub use document::{
     MIN_NODE_DESCRIPTOR_BUDGET, ServerSettings, ServerSettingsError, StateDocument,
 };
-pub use load::{LoadError, LoadedState, load, load_document, validate};
+pub use load::{LoadError, LoadedState, ServerChecked, load, load_document, load_server, validate};
 pub use lock::{InstanceLock, LockError};
 pub use persist::{PersistError, create_if_missing, persist, sweep_orphans};
 pub use voidport_control::Listener;

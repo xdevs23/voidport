@@ -19,7 +19,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 use voidport::url::MountUrl;
 use voidport_spawn::{Program, Stream};
-use voidport_test_host::{TempDir, kill_with_children};
+use voidport_test_host::{TempDir, kill_with_children, only_child};
 
 use crate::resource::ServerPid;
 use crate::wire;
@@ -215,12 +215,18 @@ impl Supervisor {
             .unwrap_or_else(PoisonError::into_inner)
             .launch()?;
         *running = Some(pid);
-        self.pid.set(pid.as_raw_nonzero().get().unsigned_abs());
 
         let deadline = Instant::now() + PATIENCE;
         loop {
             if let Ok(session) = wire::Session::mount(&self.ready, HANDSHAKE_PATIENCE) {
                 drop(session);
+                // The probe samples the serving process, the only child of
+                // voidportd.
+                let serving = only_child(pid).map_err(|found| {
+                    anyhow::anyhow!("voidportd runs {found} serving processes, and it must run one")
+                })?;
+                self.pid
+                    .set(serving.pid().as_raw_nonzero().get().unsigned_abs());
                 return Ok(());
             }
             anyhow::ensure!(

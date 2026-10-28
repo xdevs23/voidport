@@ -1984,7 +1984,7 @@ fn framing(error: FramingError) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use voidport_proto::ops::node::{ForgetRequest, GetattrRequest};
 
@@ -2085,7 +2085,7 @@ mod tests {
         assert_eq!(parse_subpath(b"/a/..").expect_err("escape"), Errno::INVAL);
     }
 
-    pub(super) mod harness {
+    pub(crate) mod harness {
         use super::super::*;
         use std::os::fd::BorrowedFd;
         use std::path::PathBuf;

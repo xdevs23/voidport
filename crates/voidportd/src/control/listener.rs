@@ -9,7 +9,7 @@ use voidport_control::{ControlError, ErrorCode, Response};
 use voidport_tasks::Tasks;
 
 use super::service::{Handled, Service};
-use super::socket::ControlSocket;
+use crate::socket::HandedUnixSocket;
 
 pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
 
@@ -17,14 +17,11 @@ pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
 /// still runs when its join handle is dropped, and could persist after the
 /// socket is unlinked and the state file lock is released.
 pub async fn serve(
-    mut socket: ControlSocket,
+    socket: HandedUnixSocket,
     service: Arc<Service>,
     shutdown: impl Future<Output = ()> + Send,
 ) -> io::Result<()> {
-    let listener = socket
-        .take()
-        .ok_or_else(|| io::Error::other("the control socket was already served"))?;
-    let listener = tokio::net::UnixListener::from_std(listener)?;
+    let listener = tokio::net::UnixListener::from_std(socket.into_listener())?;
     let connections = Tasks::new("the control listener");
     let mut shutdown = std::pin::pin!(shutdown);
     let (stop, stop_signal) = watch::channel(false);
@@ -49,7 +46,6 @@ pub async fn serve(
 
     stop.send_modify(|stopped| *stopped = true);
     connections.join().await;
-    drop(socket);
     Ok(())
 }
 

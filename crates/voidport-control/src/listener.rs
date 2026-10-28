@@ -23,7 +23,7 @@ pub const VSOCK_PORTS: RangeInclusive<u32> = 1..=u16::MAX as u32;
 
 /// The state file and the wire spell it as a number, and 0 asks the server for
 /// a free port as it does for a tcp listener.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "u32", into = "u32")]
 pub enum VsockPort {
     /// A free port, chosen by the server when it binds.
@@ -64,7 +64,7 @@ impl fmt::Display for VsockPort {
 
 /// The byte-stream transports differ only in how they are addressed. On a
 /// vhost-user listener the same protocol goes on the queues of a virtio device.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "transport", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Listener {
     Tcp {

@@ -2,6 +2,7 @@ pub mod control;
 pub mod daemon;
 pub mod data;
 pub mod error;
+pub mod holder;
 pub mod host;
 pub mod launch;
 pub mod lockfile;

@@ -1,10 +1,15 @@
+use std::fs::File;
 use std::io::{self, Write};
+use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context as _, Result};
-use voidport_tui::{LaunchNotes, Options, Presentation, Serving};
-use voidportd::daemon::Daemon;
+use tokio::sync::{Notify, oneshot};
+use tokio::task::JoinHandle;
+use voidport_spawn::Stream;
+use voidport_tui::{LaunchNotes, Options, Presentation, Serving, Stopper};
+use voidportd::holder::Ended;
 use voidportd::launch::LaunchSummary;
 
 pub const LOG_FILE: &str = "voidportd.log";
@@ -104,20 +109,56 @@ impl Logging {
     /// Fails if the log file cannot be opened, leaving the destination as it
     /// was.
     pub fn redirect(&self) -> Result<()> {
-        let next = match self {
-            Self::Discard => Destination::Discard,
-            Self::File(path) => Destination::File(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .with_context(|| format!("cannot open the log file {}", path.display()))?,
-            ),
-        };
+        let next = self.open()?.map_or(Destination::Discard, Destination::File);
         *destination()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
         Ok(())
+    }
+
+    /// `None` where the log is discarded.
+    #[must_use]
+    pub fn file(&self) -> Option<&Path> {
+        match self {
+            Self::Discard => None,
+            Self::File(path) => Some(path),
+        }
+    }
+
+    /// Like [`Self::redirect`], and opens the file once more for the serving
+    /// process.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the log file cannot be opened.
+    pub fn redirect_serving(&self) -> Result<ServingLog> {
+        self.redirect()?;
+        self.open().map(ServingLog)
+    }
+
+    fn open(&self) -> Result<Option<File>> {
+        match self {
+            Self::Discard => Ok(None),
+            Self::File(path) => std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map(Some)
+                .with_context(|| format!("cannot open the log file {}", path.display())),
+        }
+    }
+}
+
+/// `None` discards the log of the serving process.
+#[derive(Debug)]
+pub struct ServingLog(Option<File>);
+
+impl ServingLog {
+    #[must_use]
+    pub fn stream(&self) -> Stream<'_> {
+        self.0
+            .as_ref()
+            .map_or(Stream::Null, |file| Stream::Descriptor(file.as_fd()))
     }
 }
 
@@ -135,6 +176,9 @@ pub fn notes(summary: &LaunchSummary) -> LaunchNotes {
     }
 }
 
+/// In raw mode Ctrl-C is a key press. A SIGTERM or SIGINT from another
+/// terminal is passed to the interface as a stop.
+///
 /// # Errors
 ///
 /// Returns the failure of the interface: an unreachable socket or an unusable
@@ -144,85 +188,15 @@ pub async fn attach(
     terminated: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), voidport_tui::Error> {
     let options = Options::new(socket);
-    present(
-        options,
-        Presentation::Attach,
-        terminated,
-        std::future::pending(),
-    )
-    .await
-}
-
-/// # Errors
-///
-/// Returns the failure of the interface, or of the daemon if it stopped on its
-/// own.
-pub async fn serve_and_present(
-    daemon: Daemon,
-    terminated: impl Future<Output = ()> + Send + 'static,
-) -> Result<(), voidport_tui::Error> {
-    let socket = daemon.control_socket().to_path_buf();
-    let launch = daemon.launch_summary().map(|summary| notes(&summary));
-
-    // The daemon runs on the runtime, the interface on a blocking thread.
-    let (shutdown, shutdown_signal) = tokio::sync::oneshot::channel::<()>();
-    let (report, stopped) = tokio::sync::oneshot::channel();
-    let serving = tokio::spawn(async move {
-        let result = daemon
-            .serve(async {
-                drop(shutdown_signal.await);
-            })
-            .await;
-        let _interface_ended = report.send(result.map_err(|error| error.to_string()));
-    });
-
-    let options = Options::new(socket);
-    let presented = present(
-        options,
-        Presentation::Serving(Serving {
-            notes: launch,
-            shutdown: Box::new(move || {
-                let _delivered = shutdown.send(());
-            }),
-        }),
-        terminated,
-        async move {
-            stopped
-                .await
-                .unwrap_or_else(|_| Err("the server task ended unexpectedly".to_owned()))
-        },
-    )
-    .await;
-    // The interface has seen the daemon stop or stopped waiting for it, and
-    // the result of the daemon went to the interface.
-    serving.abort();
-    presented
-}
-
-/// In raw mode Ctrl-C is a key, not a signal, so a SIGTERM or a SIGINT from
-/// another terminal arrives here and is handed to the interface as a stop.
-/// The end of a presented server goes to the interface the same way.
-async fn present(
-    options: Options,
-    presentation: Presentation,
-    terminated: impl Future<Output = ()> + Send + 'static,
-    server_stopped: impl Future<Output = Result<(), String>> + Send + 'static,
-) -> Result<(), voidport_tui::Error> {
-    let (ready, stopper) = tokio::sync::oneshot::channel::<voidport_tui::Stopper>();
+    let (ready, stopper) = oneshot::channel::<Stopper>();
     let forwarding = tokio::spawn(async move {
         if let Ok(stopper) = stopper.await {
-            let stopper = &stopper;
-            tokio::join!(
-                async move {
-                    terminated.await;
-                    stopper.stop();
-                },
-                async move { stopper.server_stopped(server_stopped.await) },
-            );
+            terminated.await;
+            stopper.stop();
         }
     });
     let presented = tokio::task::spawn_blocking(move || {
-        voidport_tui::run(&options, presentation, move |stopper| {
+        voidport_tui::run(&options, Presentation::Attach, move |stopper| {
             ready
                 .send(stopper)
                 .expect("the forwarding task waits until the interface returns");
@@ -232,4 +206,66 @@ async fn present(
     .expect("the interface thread does not panic unobserved");
     forwarding.abort();
     presented
+}
+
+/// The interface presenting the server the holder process runs. The quit and
+/// the interface's end both call `stop`.
+#[must_use]
+pub fn present_serving(
+    socket: PathBuf,
+    notes: Option<LaunchNotes>,
+    stop: Arc<Notify>,
+) -> Presenting {
+    let (ready, stopper) = oneshot::channel();
+    let interface = tokio::task::spawn_blocking(move || {
+        let quit = Arc::clone(&stop);
+        let presented = voidport_tui::run(
+            &Options::new(socket),
+            Presentation::Serving(Serving {
+                notes,
+                shutdown: Box::new(move || quit.notify_one()),
+            }),
+            move |stopper| {
+                let _finished_without_it = ready.send(stopper);
+            },
+        );
+        stop.notify_one();
+        presented
+    });
+    Presenting { stopper, interface }
+}
+
+#[derive(Debug)]
+pub struct Presenting {
+    stopper: oneshot::Receiver<Stopper>,
+    interface: JoinHandle<Result<(), voidport_tui::Error>>,
+}
+
+/// Shown by the interface as the reason the server stopped, after a serving
+/// process ended before it was ready.
+const SERVING_FAILED: &str = "the process that handles requests ended before it was ready; fix the cause shown in the log file, then start voidportd again";
+
+impl Presenting {
+    /// Called once the server has stopped. A stop that was asked for ends the
+    /// interface as a SIGTERM would, and a failure is shown by it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of the interface.
+    pub async fn finish(self, ended: Ended) -> Result<(), voidport_tui::Error> {
+        // An interface that ended before it was ready dropped the sender.
+        if let Ok(stopper) = self.stopper.await {
+            let outcome = match ended {
+                Ended::Stopped => {
+                    stopper.stop();
+                    Ok(())
+                }
+                Ended::Failed => Err(SERVING_FAILED.to_owned()),
+            };
+            stopper.server_stopped(outcome);
+        }
+        self.interface
+            .await
+            .expect("the interface thread does not panic unobserved")
+    }
 }

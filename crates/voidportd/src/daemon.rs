@@ -8,15 +8,19 @@ use voidport_memory::Memory;
 use crate::control::service::Service;
 use crate::control::socket::{BindError, ControlSocket};
 use crate::data::descriptor_budget::DescriptorLimit;
-use crate::data::listener::{DataListeners, ListenerError};
+use crate::data::listener::{
+    DataListeners, ListenerError, ListenerSockets, SocketsError, reconcile,
+};
 use crate::data::server::{DataPlane, PlaneError};
 use crate::data::token::{KeyError, Signer};
-use crate::launch::LaunchSummary;
+use crate::holder::{Handed, Held, Holder};
 use crate::records::RecordHome;
 use crate::seed::{Seed, SeedError};
+use crate::socket::HandedUnixSocket;
 use crate::state::{
-    Environment, InstanceLock, LoadError, LoadedState, LockError, PersistError, StateDocument,
-    containing_directory, create_if_missing, load, persist, sweep_orphans, validate,
+    Environment, InstanceLock, LoadError, LoadedState, LockError, PersistError, ServerChecked,
+    StateDocument, containing_directory, create_if_missing, load_server, persist, sweep_orphans,
+    validate,
 };
 
 pub const SEEDED_CONTROL_SOCKET: &str = "control.sock";
@@ -60,62 +64,95 @@ impl DaemonConfig {
     }
 }
 
+/// Takes the lock of the state file, applies the seed and binds the control
+/// socket and every listener, which the holder process then has open. Returns
+/// the document with the seed applied and its server settings validated. Its
+/// namespaces are left to the serving process.
+///
+/// # Errors
+///
+/// Returns a [`StartupError`] naming the step that failed.
+pub fn acquire(config: &DaemonConfig) -> Result<(Held, StateDocument), StartupError> {
+    // The lock comes before anything reads or creates the state file, so
+    // two daemons on one state file cannot both parse or both create it.
+    // `create_if_missing` and `sweep_orphans` are safe only under it.
+    let lock = InstanceLock::acquire(&config.state_file)?;
+    if create_if_missing(&config.state_file)? {
+        tracing::info!(
+            state_file = %config.state_file.display(),
+            "created the state file: a server with nothing configured"
+        );
+    }
+    sweep_orphans(&config.state_file)?;
+    let mut document = load_server(&config.state_file)?;
+    if let Some(seed) = &config.seed {
+        let socket = seeded_control_socket(config)?;
+        document = apply_seed(seed, socket.as_deref(), document, &config.state_file)?;
+    }
+    let document = document.into_document();
+    let control = ControlSocket::bind(&control_socket(config, &document))?;
+    let held = Held::bind(lock, control, &document.server.listeners)?;
+    Ok((held, document))
+}
+
 #[derive(Debug)]
 pub struct Daemon {
     service: Arc<Service>,
-    socket: ControlSocket,
+    socket: HandedUnixSocket,
     data: Arc<DataListeners>,
-    seed: Option<Seed>,
     /// Held for the lifetime of the daemon; dropping it releases the state file.
     _lock: InstanceLock,
 }
 
 impl Daemon {
+    /// Serves what the holder process hands over, with the listeners the state
+    /// file lists. The holder process already applied the seed.
+    ///
     /// # Errors
     ///
     /// Returns a [`StartupError`] naming the step that failed.
-    pub fn start(config: &DaemonConfig) -> Result<Self, StartupError> {
-        // The lock comes before anything reads or creates the state file, so
-        // two daemons on one state file cannot both parse or both create it.
-        // `create_if_missing` and `sweep_orphans` are safe only under it.
-        let lock = InstanceLock::acquire(&config.state_file)?;
-        if create_if_missing(&config.state_file)? {
-            tracing::info!(
-                state_file = %config.state_file.display(),
-                "created the state file: a server with nothing configured"
-            );
-        }
-        sweep_orphans(&config.state_file)?;
+    pub async fn start_on(
+        config: &DaemonConfig,
+        handed: Handed,
+        holder: Holder,
+    ) -> Result<Self, StartupError> {
+        let Handed {
+            lock,
+            control,
+            listeners,
+        } = handed;
+        let document = load_server(&config.state_file)?;
+        let sockets: Arc<dyn ListenerSockets> = Arc::new(holder);
+        let entries = document.document().server.listeners.clone();
+        let reconciling = Arc::clone(&sockets);
+        let listeners = tokio::task::spawn_blocking(move || {
+            reconcile(reconciling.as_ref(), listeners, &entries)
+        })
+        .await
+        .unwrap_or_else(|failed| std::panic::resume_unwind(failed.into_panic()))?;
         let environment = Environment::for_state_file(&config.state_file);
-        let mut loaded = load(&config.state_file, &environment)?;
-        if let Some(seed) = &config.seed {
-            let socket = seeded_control_socket(config)?;
-            loaded = apply_seed(
-                seed,
-                socket.as_deref(),
-                loaded,
-                &config.state_file,
-                &environment,
-            )?;
-        }
+        let registry = validate(
+            &document,
+            &environment,
+            &RecordHome::for_state_file(&config.state_file),
+        )?;
+        let loaded = LoadedState {
+            document: document.into_document(),
+            registry,
+        };
 
         // The raise comes first: an unconfigured node descriptor budget is
         // derived from the soft limit it reaches.
         let soft = raise_descriptor_limit();
 
-        let control_socket = control_socket(config, &loaded.document);
-        let socket = ControlSocket::bind(&control_socket)?;
-
-        let listeners = loaded.document.server.listeners.clone();
-        // Read once: a key the server cannot use stops it before any listener
-        // is bound.
+        // Read once: a key the server cannot use stops it before it runs.
         let signer = Signer::load(loaded.document.server.signing_key.as_deref())?;
         // One memory for the published shares and the data plane, so a refusal
         // on either raises the pressure that both answer.
         let memory = Memory::host();
         let service = Arc::new(Service::new(
             &config.state_file,
-            &control_socket,
+            control.path(),
             environment,
             loaded,
             DescriptorLimit::reached(soft),
@@ -124,28 +161,17 @@ impl Daemon {
         ));
         log_descriptor_budget(&service.descriptor_budget(), soft);
         let plane = DataPlane::new(&service, signer, memory)?;
-        let data = DataListeners::bind(plane, &listeners)?;
+        let data = DataListeners::new(plane, listeners, sockets);
         // The registry, not a snapshot: `server info` reports runtime additions
         // and resolved ephemeral ports.
         service.attach_listeners(Arc::clone(&data));
 
         Ok(Self {
             service,
-            socket,
+            socket: control,
             data,
-            seed: config.seed.clone(),
             _lock: lock,
         })
-    }
-
-    #[must_use]
-    pub fn launch_summary(&self) -> Option<LaunchSummary> {
-        let seed = self.seed.as_ref()?;
-        Some(LaunchSummary::new(
-            seed.namespace(),
-            &self.data.endpoints(),
-            self.socket.path(),
-        ))
     }
 
     #[must_use]
@@ -167,7 +193,6 @@ impl Daemon {
             service,
             socket,
             data,
-            seed: _,
             _lock,
         } = self;
         let (stop, _) = watch::channel(false);
@@ -210,25 +235,25 @@ fn flush_records(service: &Service) {
 fn apply_seed(
     seed: &Seed,
     control_socket: Option<&Path>,
-    loaded: LoadedState,
+    document: ServerChecked,
     state_file: &Path,
-    environment: &Environment,
-) -> Result<LoadedState, StartupError> {
-    let mut document = loaded.document.clone();
-    if !seed.apply(&mut document, control_socket)? {
+) -> Result<ServerChecked, StartupError> {
+    let mut seeded = document.document().clone();
+    if !seed.apply(&mut seeded, control_socket)? {
         tracing::info!(
             namespace = seed.namespace().as_str(),
             directory = %seed.directory().display(),
             "the state file already holds this share",
         );
-        return Ok(loaded);
+        return Ok(document);
     }
-    let registry = validate(
-        &document,
-        environment,
+    let seeded = ServerChecked::check(seeded)?;
+    let _proves_the_seeded_document_valid = validate(
+        &seeded,
+        &Environment::for_state_file(state_file),
         &RecordHome::for_state_file(state_file),
     )?;
-    match persist(&document, state_file) {
+    match persist(seeded.document(), state_file) {
         Ok(()) => {}
         // The rename is the commit point: the file already contains the seed,
         // so serving it makes memory match the disk.
@@ -244,7 +269,7 @@ fn apply_seed(
         directory = %seed.directory().display(),
         "seeded the state file",
     );
-    Ok(LoadedState { document, registry })
+    Ok(seeded)
 }
 
 const NR_OPEN: &str = "/proc/sys/fs/nr_open";
@@ -372,6 +397,8 @@ pub enum StartupError {
     Bind(#[from] BindError),
     #[error(transparent)]
     Listener(#[from] ListenerError),
+    #[error(transparent)]
+    Sockets(#[from] SocketsError),
 }
 
 async fn stopped(mut stop: watch::Receiver<bool>) {

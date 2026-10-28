@@ -14,7 +14,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -32,11 +32,12 @@ const BIND_UMASK: u32 = 0o177;
 /// change of the umask until its restore.
 static UMASK: Mutex<()> = Mutex::new(());
 
-/// The listener is in its blocking `std` form, so binding happens without a
+/// A socket this process bound, which it hands over and never serves. The
+/// listener is in its blocking `std` form, so binding happens without a
 /// running async runtime.
 #[derive(Debug)]
 pub struct UnixSocket {
-    listener: Option<UnixListener>,
+    listener: UnixListener,
     path: PathBuf,
     /// `Drop` unlinks the socket before this file closes, so the path is free
     /// before the next daemon claims it.
@@ -74,16 +75,11 @@ impl UnixSocket {
         // The socket exists before the fallible setup runs, so a failed setup
         // still unlinks the path in `Drop`.
         let socket = Self {
-            listener: Some(listener),
+            listener,
             path: path.to_path_buf(),
             _claim: claim,
         };
-        setup(
-            socket
-                .listener
-                .as_ref()
-                .expect("newly constructed socket owns its listener"),
-        )?;
+        setup(&socket.listener)?;
         Ok(socket)
     }
 
@@ -91,9 +87,18 @@ impl UnixSocket {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
 
-    pub fn take(&mut self) -> Option<UnixListener> {
-        self.listener.take()
+/// The listening socket, which is handed to the serving process.
+impl AsFd for UnixSocket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.listener.as_fd()
+    }
+}
+
+impl AsRef<Path> for UnixSocket {
+    fn as_ref(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -104,6 +109,42 @@ impl Drop for UnixSocket {
         {
             tracing::warn!(%error, path = %self.path.display(), "a socket path could not be unlinked");
         }
+    }
+}
+
+/// The copy of a [`UnixSocket`] that the serving process is handed. The process
+/// that bound it has the claim and unlinks the path.
+#[derive(Debug)]
+pub struct HandedUnixSocket {
+    path: PathBuf,
+    listener: UnixListener,
+}
+
+impl HandedUnixSocket {
+    #[must_use]
+    pub(crate) fn new(path: PathBuf, listener: UnixListener) -> Self {
+        Self { path, listener }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn into_listener(self) -> UnixListener {
+        self.listener
+    }
+}
+
+impl AsFd for HandedUnixSocket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.listener.as_fd()
+    }
+}
+
+impl AsRef<Path> for HandedUnixSocket {
+    fn as_ref(&self) -> &Path {
+        &self.path
     }
 }
 
