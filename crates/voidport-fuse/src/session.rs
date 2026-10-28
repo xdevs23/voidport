@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use rustix::io::Errno;
-use voidport_memory::Memory;
+use voidport_memory::{Attempt, Memory, Refused, Reserved};
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::native_endian::{I64, U32, U64};
 
@@ -539,10 +539,26 @@ impl Connection {
     /// The error of moving a descriptor numbered like a standard stream to a
     /// higher number, or of making its reads return at once.
     pub fn new(descriptor: OwnedFd, negotiated: Negotiated) -> io::Result<Self> {
-        Ok(Self {
-            device: Arc::new(Device::new(descriptor)?),
+        Ok(Self::over(Device::new(descriptor)?, negotiated))
+    }
+
+    fn over(device: Device, negotiated: Negotiated) -> Self {
+        Self {
+            // `Arc::new` cannot return an error, so a refusal of the device
+            // aborts the process.
+            device: Arc::new(device),
             negotiated,
-        })
+        }
+    }
+
+    /// Room for the buffer [`Self::refuse_requests`] reads into, which is not
+    /// filled until then.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the host fails to allocate the room.
+    pub fn read_room(&self, attempt: &Attempt<'_>) -> Result<Reserved<u8>, Refused> {
+        attempt.reserved(init::read_size(self.negotiated.max_write))
     }
 
     #[must_use]
@@ -558,13 +574,22 @@ impl Connection {
     /// the kernel does not expect a reply to. It returns once the connection
     /// ends, or once `stop` is requested.
     ///
+    /// The requests are read into `room`, which [`Self::read_room`] made.
+    ///
     /// # Errors
     ///
     /// A read error other than the end of the connection, or a request
     /// whose header does not describe the bytes read.
-    pub fn refuse_requests(&self, error: Errno, stop: &Stop) -> Result<(), ReadError> {
-        let mut buffer = vec![0; init::read_size(self.negotiated.max_write)];
-        while let Some(message) = read_request(&self.device, &mut buffer, stop)? {
+    pub fn refuse_requests(
+        &self,
+        error: Errno,
+        stop: &Stop,
+        mut room: Reserved<u8>,
+    ) -> Result<(), ReadError> {
+        // Within the capacity reserved, so this cannot allocate.
+        let len = room.capacity();
+        room.resize(len, 0);
+        while let Some(message) = read_request(&self.device, &mut room, stop)? {
             if message.expects_reply() {
                 Reply::new(Arc::clone(&self.device), message.unique()).error(error);
             }
@@ -853,14 +878,14 @@ mod tests {
             request(opcode::READ, 5, 6, &[abi::ReadIn::default().as_bytes()]),
             request(opcode::DESTROY, 0, 8, &[]),
         ]);
-        let connection = Connection {
-            device: Arc::new(device),
-            negotiated: NEGOTIATED,
-        };
+        let connection = Connection::over(device, NEGOTIATED);
+        let room = Memory::host()
+            .optional(|attempt| connection.read_room(attempt))
+            .expect("room for the reads");
         let (stop, _running) = crate::stop().expect("a stop");
         // The end of the input reads as a request of no bytes.
         assert!(matches!(
-            connection.refuse_requests(Errno::IO, &stop),
+            connection.refuse_requests(Errno::IO, &stop, room),
             Err(ReadError::Malformed)
         ));
         for unique in [6, 8] {
@@ -880,13 +905,13 @@ mod tests {
             6,
             &[abi::ReadIn::default().as_bytes()],
         )]);
-        let connection = Connection {
-            device: Arc::new(device),
-            negotiated: NEGOTIATED,
-        };
+        let connection = Connection::over(device, NEGOTIATED);
+        let room = Memory::host()
+            .optional(|attempt| connection.read_room(attempt))
+            .expect("room for the reads");
         let (stop, stopper) = crate::stop().expect("a stop");
         drop(stopper);
-        assert!(connection.refuse_requests(Errno::IO, &stop).is_ok());
+        assert!(connection.refuse_requests(Errno::IO, &stop, room).is_ok());
         kernel.set_nonblocking(true).expect("non-blocking");
         assert!(kernel.recv(&mut [0; 64]).is_err(), "nothing is answered");
     }

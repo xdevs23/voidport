@@ -66,6 +66,7 @@ use voidport_fuse::{
     AutoUnmountCopy, ClonedConnection, Connection, Filesystem, Fusermount, Negotiated, ServeError,
     Session, Stopper, UnmountError,
 };
+use voidport_memory::{Memory, Reserved};
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::{LIMITS, Part};
 use voidport_spawn::channel::{self, ChannelError, Datagram};
@@ -241,6 +242,8 @@ pub enum GuardianError {
     Thread(#[source] io::Error),
     #[error("the thread that answers the requests of the mount panicked")]
     ThreadPanicked,
+    #[error("the guardian could not allocate the buffer used to read the requests of the mount")]
+    ReadBuffer,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -797,7 +800,13 @@ fn serve_over(socket: &OwnedFd) -> Result<(), GuardianError> {
     // The copy of the socket of the helper in `auto_unmount` is closed when this
     // returns, after the descriptor of the connection and the release.
     let device = Connection::new(device, negotiated).map_err(GuardianError::Connection)?;
-    let outcome = serve_connection(socket, &device, lifeline, threads);
+    // Made before the guardian reports ready, since a guardian that only
+    // returns an error for requests frees nothing that could wake a parked
+    // allocation.
+    let room = Memory::host()
+        .optional(|attempt| device.read_room(attempt))
+        .ok_or(GuardianError::ReadBuffer)?;
+    let outcome = serve_connection(socket, &device, room, lifeline, threads);
     drop(device);
     if let (Outcome::ClientDied(_), Some(auto_unmount)) = (outcome?, &auto_unmount) {
         release::release(auto_unmount)?;
@@ -808,6 +817,7 @@ fn serve_over(socket: &OwnedFd) -> Result<(), GuardianError> {
 fn serve_connection(
     socket: &OwnedFd,
     device: &Connection,
+    room: Reserved<u8>,
     lifeline: OwnedFd,
     threads: Vec<OwnedFd>,
 ) -> Result<Outcome, GuardianError> {
@@ -842,7 +852,7 @@ fn serve_connection(
             }
             let refusing = std::thread::Builder::new()
                 .name("voidport-guardian".to_owned())
-                .spawn_scoped(scope, || device.refuse_requests(Errno::IO, &stop))
+                .spawn_scoped(scope, || device.refuse_requests(Errno::IO, &stop, room))
                 .map_err(GuardianError::Thread)?;
             answering = Some(refusing);
             Ok(())

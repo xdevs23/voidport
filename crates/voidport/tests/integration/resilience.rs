@@ -790,9 +790,12 @@ fn the_drop_of_a_session_leaves_a_mount_whose_connection_is_still_open() {
     drop(clone.auto_unmount);
     let connection = voidport_fuse::Connection::new(clone.connection, session.negotiated())
         .expect("the clone reads requests");
+    let room = voidport_memory::Memory::host()
+        .optional(|attempt| connection.read_room(attempt))
+        .expect("room for the reads");
     let (stop, stopper) = voidport_fuse::stop().expect("a stop");
     let removed = std::thread::scope(|scope| {
-        let refusing = scope.spawn(|| connection.refuse_requests(Errno::IO, &stop));
+        let refusing = scope.spawn(|| connection.refuse_requests(Errno::IO, &stop, room));
         drop(session);
         let removed = fs::remove_dir(&mountpoint);
         drop(stopper);
