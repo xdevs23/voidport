@@ -36,7 +36,7 @@ use crate::data::unnamed::NodeFd;
 use crate::host::attr::NodeIdentity;
 use crate::host::{FileKind, HostIdentity};
 use crate::namespace::Namespace;
-use crate::reclaim;
+use crate::reclaim::Releases;
 pub use names::{GivenName, GuestName, HostName, Removal};
 use names::{Gone, Names};
 
@@ -358,6 +358,7 @@ pub struct NodeTable {
     ids: IdSpace,
     /// Only for a session whose guest asked to be sent its removed names.
     names: Option<Names>,
+    releases: Arc<Releases>,
 }
 
 #[derive(Debug)]
@@ -370,7 +371,7 @@ struct Entry {
 
 impl NodeTable {
     #[must_use]
-    pub fn new(ids: IdSpace, removed_names: RemovedNames) -> Self {
+    pub fn new(ids: IdSpace, removed_names: RemovedNames, releases: Arc<Releases>) -> Self {
         Self {
             nodes: HashMap::new(),
             index: HashMap::new(),
@@ -379,6 +380,7 @@ impl NodeTable {
                 RemovedNames::Ignored => None,
                 RemovedNames::Asked => Some(Names::default()),
             },
+            releases,
         }
     }
 
@@ -497,8 +499,9 @@ impl NodeTable {
             if let Some(names) = &mut self.names {
                 names.remove(id, entry.node.identity());
             }
-            reclaim::released(1);
+            drop(entry);
             self.shrink_if_drained();
+            self.releases.released();
         }
     }
 
@@ -516,10 +519,9 @@ impl NodeTable {
     /// a walk over a very large tree is tens of megabytes of spine that a drained session
     /// would otherwise hold until it disconnects. Shrinking at a quarter full
     /// keeps it amortized, since the table must then double twice before another
-    /// shrink, and the floor keeps ordinary sessions out of it.
+    /// shrink.
     fn shrink_if_drained(&mut self) {
-        const FLOOR: usize = 1024;
-        if self.nodes.capacity() > FLOOR && self.nodes.len() * 4 <= self.nodes.capacity() {
+        if self.nodes.len() * 4 <= self.nodes.capacity() {
             self.nodes.shrink_to_fit();
             self.index.shrink_to_fit();
             if let Some(names) = &mut self.names {
@@ -529,11 +531,14 @@ impl NodeTable {
     }
 
     pub fn clear(&mut self) {
-        reclaim::released(self.nodes.len());
+        let released = !self.nodes.is_empty();
         self.nodes.clear();
         self.index.clear();
         if let Some(names) = &mut self.names {
             *names = Names::default();
+        }
+        if released {
+            self.releases.released();
         }
     }
 
@@ -741,7 +746,6 @@ impl NodeTable {
                 key: Some(key),
                 lookups: 1,
             });
-            reclaim::admitted(1);
         } else {
             tracing::error!(id, "a node key or id was already in the table");
         }
@@ -750,7 +754,7 @@ impl NodeTable {
 
 impl Drop for NodeTable {
     fn drop(&mut self) {
-        reclaim::released(self.nodes.len());
+        self.clear();
     }
 }
 
@@ -779,6 +783,7 @@ mod tests {
         let mut table = NodeTable::new(
             crate::data::ids::Generations::seeded().space(),
             RemovedNames::Ignored,
+            Arc::new(Releases::new()),
         );
         table.install_root(
             NodeKey::Directory(path("/")),

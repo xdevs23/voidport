@@ -140,10 +140,11 @@ impl Session {
             generations,
             budget,
             synthesized_times,
+            releases,
         } = identity;
         let context = namespace.rules().walk(&subpath).ok_or(Errno::NOENT)?;
         let recalls = Recalls::new();
-        let mut nodes = NodeTable::new(generations.space(), removed_names);
+        let mut nodes = NodeTable::new(generations.space(), removed_names, releases);
         match context.state() {
             voidport_rules::DirState::Synthesized => {
                 let root_ino = ino.synthesized(namespace.name(), context.path());

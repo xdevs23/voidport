@@ -17,6 +17,7 @@ use super::token::Signer;
 use crate::control::service::{Published, Service};
 use crate::host::SynthesizedTimes;
 use crate::namespace::Namespace;
+use crate::reclaim::{self, Releases};
 
 /// Everything here is server-global: ids must be disjoint across sessions and
 /// restarts, and a value kept in a namespace snapshot would change under a
@@ -27,6 +28,7 @@ pub struct Identity {
     pub generations: &'static Generations,
     pub budget: Arc<DescriptorBudget>,
     pub synthesized_times: SynthesizedTimes,
+    pub releases: Arc<Releases>,
 }
 
 /// The peers are weak because the registry has the strong references to the
@@ -59,6 +61,7 @@ pub struct DataPlane {
     signer: Signer,
     leases: LeaseThread,
     _telling: LeaseTask,
+    _reclaiming: LeaseTask,
     draining: watch::Sender<bool>,
     /// `Some` from the drain until every stream connection has ended.
     ended_in_drain: Mutex<Option<Vec<Ended>>>,
@@ -78,20 +81,30 @@ impl DataPlane {
             .leases()
             .spawn(tell_handed_over(handed_over, Arc::downgrade(&sessions)));
         let generations = Generations::seeded();
+        let pool = Pool::new().map_err(PlaneError::Pool)?;
+        let memory = Memory::host();
+        let releases = Arc::new(Releases::new());
+        let reclaiming = leases.leases().spawn(reclaim::reclaim(
+            pool.idle(),
+            Arc::clone(&memory),
+            Arc::clone(&releases),
+        ));
         Ok(Arc::new(Self {
             namespaces: service.published(),
             sessions,
             open_connections: service.open_connections(),
             leases,
             _telling: telling,
+            _reclaiming: reclaiming,
             identity: Identity {
                 ino: Arc::new(InoAllocator::new(generations)),
                 generations,
                 budget,
                 synthesized_times: SynthesizedTimes::at_startup(),
+                releases,
             },
-            pool: Pool::new().map_err(PlaneError::Pool)?,
-            memory: Memory::host(),
+            pool,
+            memory,
             signer,
             draining: watch::channel(false).0,
             ended_in_drain: Mutex::default(),

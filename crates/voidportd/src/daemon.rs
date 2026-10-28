@@ -101,7 +101,6 @@ impl Daemon {
         // The raise comes first: an unconfigured node descriptor budget is
         // derived from the soft limit it reaches.
         let soft = raise_descriptor_limit();
-        crate::reclaim::start();
 
         let control_socket = control_socket(config, &loaded.document);
         let socket = ControlSocket::bind(&control_socket)?;

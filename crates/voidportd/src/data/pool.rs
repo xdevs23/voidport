@@ -12,7 +12,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -75,6 +75,7 @@ struct State {
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
+    all_idle: Notify,
 }
 
 impl Shared {
@@ -106,6 +107,11 @@ impl Shared {
             return;
         }
         state.idle.push(worker);
+        let all_idle = state.busy == 0;
+        drop(state);
+        if all_idle {
+            self.all_idle.notify_waiters();
+        }
     }
 
     fn serve(self: &Arc<Self>, worker: &Arc<Worker>) {
@@ -187,6 +193,21 @@ impl Drop for Thread {
         }
         drop(slot);
         self.shared.give_back(worker);
+    }
+}
+
+/// Watches a pool, but does not count as an open handle of it.
+pub struct Idle(Arc<Shared>);
+
+impl Idle {
+    /// Completes at once while no thread is held, and otherwise when the last
+    /// held thread is given back with no asker waiting.
+    pub async fn reached(&self) {
+        let all_idle = self.0.all_idle.notified();
+        if self.0.lock().busy == 0 {
+            return;
+        }
+        all_idle.await;
     }
 }
 
@@ -300,6 +321,11 @@ impl Pool {
             worker.lock().leave = true;
             worker.changed.notify_all();
         }
+    }
+
+    #[must_use]
+    pub fn idle(&self) -> Idle {
+        Idle(Arc::clone(&self.shared))
     }
 
     fn thread(&self, worker: Arc<Worker>) -> Thread {
@@ -427,6 +453,43 @@ mod tests {
         let early = early.await.expect("the earlier asker is served");
         drop(early);
         drop(late.await.expect("then the later one"));
+    }
+
+    #[tokio::test]
+    async fn the_pool_is_idle_once_its_last_held_thread_comes_back() {
+        let (pool, _first) = pool();
+        let idle = pool.idle();
+        assert!(
+            !pending(std::pin::pin!(idle.reached())).await,
+            "nothing is held"
+        );
+        let first = pool.acquire().await.expect("open");
+        let second = pool.acquire().await.expect("a second thread");
+        let mut reached = std::pin::pin!(idle.reached());
+        assert!(pending(reached.as_mut()).await, "two threads are held");
+        drop(first);
+        assert!(pending(reached.as_mut()).await, "one thread is still held");
+        drop(second);
+        assert!(
+            !pending(reached.as_mut()).await,
+            "the last thread came back"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_thread_handed_to_a_waiting_asker_leaves_the_pool_busy() {
+        let (pool, _first) = pool();
+        let idle = pool.idle();
+        let held = pool.acquire().await.expect("open");
+        let mut asker = std::pin::pin!(pool.wait_for_a_thread());
+        assert!(pending(asker.as_mut()).await, "the only thread is held");
+        let mut reached = std::pin::pin!(idle.reached());
+        assert!(pending(reached.as_mut()).await);
+        drop(held);
+        let handed = asker.await.expect("the thread given back");
+        assert!(pending(reached.as_mut()).await, "the asker has the thread");
+        drop(handed);
+        assert!(!pending(reached.as_mut()).await, "then it came back");
     }
 
     #[tokio::test]
