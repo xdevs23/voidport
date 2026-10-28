@@ -9,7 +9,7 @@ use voidport_proto::frame::{Frame, FrameWriter};
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::Limits;
 use voidport_proto::message::{RequestHead, ResponseOutcome};
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest, RemovedNames, hello_flags};
+use voidport_proto::ops::handshake::{HelloReply, HelloRequest, Pings, RemovedNames, hello_flags};
 
 /// The first id of every connection. The data-request counter starts after
 /// it, so request ids are allocated monotonically and never reused across the
@@ -512,6 +512,7 @@ mod tests {
         assert_eq!(frame.request_id(), HELLO_REQUEST_ID);
         let hello = frame.request::<HelloRequest>().expect("a hello");
         assert!(hello.body().joins());
+        assert_eq!(hello.body().pings(), Pings::Answered);
         assert_eq!(hello.token(), TOKEN);
         assert_eq!(hello.namespace(), b"");
         assert_eq!(hello.subpath(), b"");
@@ -537,6 +538,7 @@ mod tests {
             assert_eq!(hello.auth(), b"");
             assert_eq!(hello.token(), b"");
             assert!(!hello.body().joins());
+            assert_eq!(hello.body().pings(), Pings::Answered);
             assert_eq!(hello.body().removed_names(), removed_names);
             assert_eq!(hello.body().protocol_version.get(), PROTOCOL_VERSION);
         }
@@ -555,18 +557,19 @@ mod tests {
     fn only_what_a_handshake_cannot_carry_is_refused() {
         let namespace = std::vec![b'n'; 3 * LIMITS.path_max as usize];
         let mut buffer = std::vec![0u8; request_len(&namespace, b"")];
-        assert!(request(&mut buffer, &LIMITS, &namespace, b"", RemovedNames::Ignored).is_ok());
+        let removed_names = RemovedNames::Ignored;
+        assert!(request(&mut buffer, &LIMITS, &namespace, b"", removed_names).is_ok());
 
         let subpath = std::vec![b's'; LIMITS.path_max as usize];
         let mut buffer = std::vec![0u8; request_len(b"ns", &subpath)];
         assert_eq!(
-            request(&mut buffer, &LIMITS, b"ns", &subpath, RemovedNames::Ignored),
+            request(&mut buffer, &LIMITS, b"ns", &subpath, removed_names),
             Err(TooLong)
         );
 
         let mut short = [0u8; 8];
         assert_eq!(
-            request(&mut short, &LIMITS, b"ns", b"", RemovedNames::Ignored),
+            request(&mut short, &LIMITS, b"ns", b"", removed_names),
             Err(TooLong)
         );
     }

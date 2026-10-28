@@ -140,10 +140,12 @@ fn a_frame_of_the_old_layout_ends_the_connection() {
     old.extend_from_slice(RequestHead::default().as_bytes());
     old.extend_from_slice(body.as_bytes());
     old.extend_from_slice(namespace);
-    assert!(
-        len > usize::from(values::RELINQUISH),
-        "longer than any opcode"
-    );
+    let highest = Opcode::ALL
+        .iter()
+        .map(|opcode| usize::from(u16::from(*opcode)))
+        .max()
+        .expect("the opcode table is not empty");
+    assert!(len > highest, "longer than any opcode");
     assert_eq!(
         parse(&old),
         Err(FramingError::UnknownOpcode {

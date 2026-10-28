@@ -14,6 +14,11 @@
 //! that sends them has the same flag, so a client can tell it from a server of
 //! an earlier version, which ignores the flag.
 //!
+//! A `Hello` with [`hello_flags::PING`] sets the flag. The reply of a server
+//! that handles [`PingRequest`](crate::ops::connection::PingRequest) sets the
+//! same flag. A server that runs an earlier version ignores the flag. A client
+//! that runs an earlier version never sets it.
+//!
 //! The server checks the variable parts of a `Hello` by their declared lengths
 //! before it reads them, so the parser puts no bound on the namespace name, the
 //! authentication blob and the token
@@ -35,8 +40,9 @@ pub const TOKEN_LEN_MAX: usize = 1024;
 pub mod hello_flags {
     pub const JOIN: u32 = 1 << 0;
     pub const REMOVED_NAMES: u32 = 1 << 1;
-    pub const ASSIGNED: u32 = JOIN | REMOVED_NAMES;
-    pub const REPLY_ASSIGNED: u32 = REMOVED_NAMES;
+    pub const PING: u32 = 1 << 2;
+    pub const ASSIGNED: u32 = JOIN | REMOVED_NAMES | PING;
+    pub const REPLY_ASSIGNED: u32 = REMOVED_NAMES | PING;
 }
 
 wire_struct! {
@@ -64,7 +70,7 @@ impl HelloRequest {
     pub fn new(namespace_len: u32, subpath_len: u32, removed_names: RemovedNames) -> Self {
         Self {
             protocol_version: U32::new(crate::PROTOCOL_VERSION),
-            flags: U32::new(removed_names.flags()),
+            flags: U32::new(removed_names.flags() | hello_flags::PING),
             namespace_len: U32::new(namespace_len),
             subpath_len: U32::new(subpath_len),
             auth_len: U32::ZERO,
@@ -75,7 +81,7 @@ impl HelloRequest {
     #[must_use]
     pub fn join(token_len: u32) -> Self {
         Self {
-            flags: U32::new(hello_flags::JOIN),
+            flags: U32::new(hello_flags::JOIN | hello_flags::PING),
             token_len: U32::new(token_len),
             ..Self::new(0, 0, RemovedNames::Ignored)
         }
@@ -89,6 +95,12 @@ impl HelloRequest {
     #[must_use]
     pub fn removed_names(&self) -> RemovedNames {
         RemovedNames::of(self.flags.get())
+    }
+
+    /// Whether the client sets the ping flag in the hello.
+    #[must_use]
+    pub fn pings(&self) -> Pings {
+        Pings::of(self.flags.get())
     }
 }
 
@@ -114,6 +126,33 @@ impl RemovedNames {
             Self::Ignored
         } else {
             Self::Asked
+        }
+    }
+}
+
+/// Whether the server handles [`PingRequest`](crate::ops::connection::PingRequest).
+/// Every `Hello` sets the flag. The reply to that `Hello` sets it when the
+/// server handles the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pings {
+    Unanswered,
+    Answered,
+}
+
+impl Pings {
+    #[must_use]
+    pub const fn flags(self) -> u32 {
+        match self {
+            Self::Unanswered => 0,
+            Self::Answered => hello_flags::PING,
+        }
+    }
+
+    const fn of(flags: u32) -> Self {
+        if flags & hello_flags::PING == 0 {
+            Self::Unanswered
+        } else {
+            Self::Answered
         }
     }
 }
@@ -201,6 +240,12 @@ impl HelloReply {
     #[must_use]
     pub fn removed_names(&self) -> RemovedNames {
         RemovedNames::of(self.flags.get())
+    }
+
+    /// Whether the server returns a reply to a ping.
+    #[must_use]
+    pub fn pings(&self) -> Pings {
+        Pings::of(self.flags.get())
     }
 }
 

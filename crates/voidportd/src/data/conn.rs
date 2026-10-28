@@ -36,7 +36,7 @@ use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{REQUEST_HEAD_LEN, Request, RequestHead};
 use voidport_proto::opcode::{Opcode, values};
-use voidport_proto::ops::connection::CancelRequest;
+use voidport_proto::ops::connection::{CancelRequest, PingRequest, PingResponse};
 use voidport_proto::ops::dir::ReaddirplusRequest;
 use voidport_proto::ops::file::{ReadInto, ReadRequest, ReadResponse, WriteRequest, WriteResponse};
 use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
@@ -1112,6 +1112,11 @@ where
         Opcode::Cancel => {
             let cancel = frame.request::<CancelRequest>().map_err(framing)?;
             connection.cancel(cancel.body().request_id.get());
+        }
+        Opcode::Ping => {
+            let _validated = frame.request::<PingRequest>().map_err(framing)?;
+            let reply = FixedFrame::response(request_id, &PingResponse::new()).map_err(framing)?;
+            connection.answer(request_id, &reply).await;
         }
         // They wait for another connection of the session to end, which has no
         // thread, so they wait as tasks.
@@ -2661,6 +2666,25 @@ pub(crate) mod tests {
             assert_eq!(hello_status(&reply), -Errno::NOENT.raw_os_error());
             drop((first, joined, late));
             late_serving.await.expect("the late connection ended");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_ping_is_answered() {
+            use super::harness::Client;
+            use voidport_proto::ops::connection::{PingRequest, PingResponse};
+
+            let plane = Plane::start("conn-ping");
+            let (mut client, _serving) = plane.mount().await;
+            let ping = PingRequest {
+                reserved: U32::ZERO,
+            };
+            let reply = client.call_raw(0, &ping, &[]).await;
+            assert_eq!(
+                Client::body::<PingResponse>(&reply),
+                PingResponse {
+                    reserved: U32::ZERO,
+                }
+            );
         }
 
         async fn drain(queue: &crate::data::subscribe::NotificationQueue) -> usize {

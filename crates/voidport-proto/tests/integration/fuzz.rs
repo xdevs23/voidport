@@ -5,7 +5,8 @@ use voidport_proto::limits::Limits;
 use voidport_proto::message::{Follows, RequestHead, ResponseOutcome};
 use voidport_proto::opcode::{NotificationOpcode, Opcode};
 use voidport_proto::ops::connection::{
-    CancelRequest, OutcomeRequest, OutcomeResponse, RetireRequest, RetireResponse,
+    CancelRequest, OutcomeRequest, OutcomeResponse, PingRequest, PingResponse, RetireRequest,
+    RetireResponse,
 };
 use voidport_proto::ops::dir::DirEntryHeader;
 use voidport_proto::ops::dir::{
@@ -170,6 +171,7 @@ fn exercise_operation(frame: &Frame<'_>, opcode: Opcode) {
             let _request = frame.request::<CancelRequest>();
         }
         Opcode::Relinquish => exercise_bodies!(frame, RelinquishRequest, RelinquishResponse),
+        Opcode::Ping => exercise_bodies!(frame, PingRequest, PingResponse),
     }
 }
 

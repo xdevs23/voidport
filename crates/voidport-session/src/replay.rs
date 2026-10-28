@@ -117,12 +117,14 @@ pub fn of(opcode: Opcode, open: OpenFlags) -> Replay {
         }
         // A recall refers to a lease of the session that sent it, a cancel to
         // a request of that session, and a relinquish to all of its leases,
-        // which ended with it.
+        // which ended with it. A ping is tied to the connection it was written
+        // to.
         Opcode::Release
         | Opcode::Forget
         | Opcode::Recalled
         | Opcode::Cancel
-        | Opcode::Relinquish => Replay::Moot,
+        | Opcode::Relinquish
+        | Opcode::Ping => Replay::Moot,
         Opcode::Hello
         | Opcode::Setattr
         | Opcode::Symlink
@@ -178,11 +180,12 @@ pub fn settle(opcode: Opcode) -> Settle {
         | Opcode::Outcome
         | Opcode::Retire
         // A recall received twice receives the same reply, a cancel of a
-        // request that no longer waits does nothing, and leases given up
-        // remain given up.
+        // request that no longer waits does nothing, leases given up remain
+        // given up, and a ping changes nothing.
         | Opcode::Recalled
         | Opcode::Cancel
         | Opcode::Relinquish
+        | Opcode::Ping
         | Opcode::Renew => Settle::Resend,
         Opcode::Hello
         | Opcode::Lookup
@@ -239,7 +242,12 @@ mod tests {
             assert_eq!(settle(asked), Settle::Ask, "{asked}");
             assert_eq!(of(asked, OpenFlags::NONE), Replay::Moot, "{asked}");
         }
-        for resent in [Opcode::Recalled, Opcode::Cancel, Opcode::Relinquish] {
+        for resent in [
+            Opcode::Recalled,
+            Opcode::Cancel,
+            Opcode::Relinquish,
+            Opcode::Ping,
+        ] {
             assert_eq!(settle(resent), Settle::Resend, "{resent}");
             assert_eq!(of(resent, OpenFlags::NONE), Replay::Moot, "{resent}");
         }

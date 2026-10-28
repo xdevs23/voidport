@@ -16,7 +16,8 @@ use voidport_proto::message::{
 };
 use voidport_proto::opcode::{NotificationOpcode, Opcode, notifications, values};
 use voidport_proto::ops::connection::{
-    CancelRequest, OutcomeRequest, OutcomeResponse, RetireRequest, RetireResponse, outcome_state,
+    CancelRequest, OutcomeRequest, OutcomeResponse, PingRequest, PingResponse, RetireRequest,
+    RetireResponse, outcome_state,
 };
 use voidport_proto::ops::dir::{
     DirEntryHeader, DirEntryWriter, LinkRequest, LinkResponse, MkdirRequest, MkdirResponse,
@@ -30,7 +31,7 @@ use voidport_proto::ops::file::{
     ReadResponse, ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest,
     WriteResponse,
 };
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest, RemovedNames, hello_flags};
+use voidport_proto::ops::handshake::{HelloReply, HelloRequest, Pings, RemovedNames, hello_flags};
 use voidport_proto::ops::node::{
     ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
@@ -326,6 +327,8 @@ fn connection_messages() {
         values::CANCEL,
         &VB[0],
     );
+    golden_message(&PingRequest::new(), values::PING, &[0, 0, 0, 0]);
+    golden_message(&PingResponse::new(), values::PING, &[0, 0, 0, 0]);
     golden_message(
         &RecalledRequest {
             recall: U64::new(V[0]),
@@ -1060,9 +1063,9 @@ fn hello_frame_is_pinned() {
         [1, 0, 0, 0, 0, 0, 0, 0],
         // request head: all zero, the handshake targets no node
         [0u8; 24],
-        // body: the version, flags 0, lengths 2 / 5 / 0 / 0
+        // body: the version, the ping flag, lengths 2 / 5 / 0 / 0
         PROTOCOL_VERSION.to_le_bytes(),
-        [0, 0, 0, 0],
+        [4, 0, 0, 0],
         [2, 0, 0, 0],
         [5, 0, 0, 0],
         [0, 0, 0, 0],
@@ -1105,14 +1108,43 @@ fn hello_frame_is_pinned() {
 fn a_hello_asking_for_removed_names_sets_the_second_flag() {
     let hello = HelloRequest::new(2, 5, RemovedNames::Asked);
     assert_eq!(hello_flags::REMOVED_NAMES, 2);
-    assert_eq!(hello.flags.get(), hello_flags::REMOVED_NAMES);
+    assert_eq!(
+        hello.flags.get(),
+        hello_flags::REMOVED_NAMES | hello_flags::PING
+    );
     assert_eq!(hello.removed_names(), RemovedNames::Asked);
+    assert_eq!(
+        HelloRequest {
+            flags: U32::new(hello_flags::PING),
+            ..hello
+        },
+        HelloRequest::new(2, 5, RemovedNames::Ignored)
+    );
+}
+
+#[test]
+fn a_hello_sets_the_ping_flag_in_its_encoded_bytes() {
+    let hello = HelloRequest::new(2, 5, RemovedNames::Ignored);
+    golden_message(
+        &hello,
+        values::HELLO,
+        &bytes![
+            PROTOCOL_VERSION.to_le_bytes(),
+            [4, 0, 0, 0],
+            [2, 0, 0, 0],
+            [5, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ],
+    );
+    assert_eq!(hello.pings(), Pings::Answered);
     assert_eq!(
         HelloRequest {
             flags: U32::ZERO,
             ..hello
-        },
-        HelloRequest::new(2, 5, RemovedNames::Ignored)
+        }
+        .pings(),
+        Pings::Unanswered
     );
 }
 
@@ -1126,9 +1158,9 @@ fn a_joining_hello_frame_is_exact() {
         [1, 0, 0, 0, 0, 0, 0, 0],
         // request head: all zero
         [0u8; 24],
-        // body: the version, the join flag, lengths 0 / 0 / 0 / 5
+        // body: the version, the join and ping flags, lengths 0 / 0 / 0 / 5
         PROTOCOL_VERSION.to_le_bytes(),
-        [1, 0, 0, 0],
+        [5, 0, 0, 0],
         [0, 0, 0, 0],
         [0, 0, 0, 0],
         [0, 0, 0, 0],

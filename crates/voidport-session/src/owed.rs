@@ -78,7 +78,8 @@ pub const fn of(opcode: Opcode) -> Owed {
         | Opcode::Recalled
         | Opcode::Renew
         | Opcode::Cancel
-        | Opcode::Relinquish => Owed::NOTHING,
+        | Opcode::Relinquish
+        | Opcode::Ping => Owed::NOTHING,
     }
 }
 

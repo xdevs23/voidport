@@ -28,6 +28,7 @@ use voidport_proto::message::{Follows, RequestBody};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::CancelRequest;
 use voidport_proto::ops::dir::DirEntryHeader;
+use voidport_proto::ops::handshake::Pings;
 use voidport_proto::piece::{self, CLOSING_LEN, Closing, ClosingBody, PIECE_LEN_LEN, Stream};
 use voidport_session::handshake;
 use voidport_session::pool::Pooled;

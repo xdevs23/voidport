@@ -10,6 +10,10 @@
 //! `Cancel` ends a request of the same connection that waits in the server.
 //! That request gets `-EINTR` and was not applied. A request that does not wait
 //! gets its normal reply.
+//!
+//! `Ping` changes nothing on the server, which only returns a reply to it.
+//! A client sends it only when the handshake reply sets
+//! [`hello_flags::PING`](crate::ops::handshake::hello_flags::PING).
 
 use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -71,3 +75,37 @@ wire_struct! {
 }
 
 wire_body!(request CancelRequest => Opcode::Cancel);
+
+wire_struct! {
+    pub struct PingRequest {
+        pub reserved: U32,
+    }
+}
+
+wire_body!(request PingRequest => Opcode::Ping);
+
+wire_struct! {
+    pub struct PingResponse {
+        pub reserved: U32,
+    }
+}
+
+wire_body!(response PingResponse => Opcode::Ping);
+
+impl PingRequest {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            reserved: U32::ZERO,
+        }
+    }
+}
+
+impl PingResponse {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            reserved: U32::ZERO,
+        }
+    }
+}

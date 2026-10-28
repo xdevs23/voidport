@@ -9,7 +9,8 @@ use crate::limits::Limits;
 use crate::message::{Follows, WirePayload};
 use crate::opcode::{NotificationOpcode, Opcode};
 use crate::ops::connection::{
-    CancelRequest, OutcomeRequest, OutcomeResponse, RetireRequest, RetireResponse,
+    CancelRequest, OutcomeRequest, OutcomeResponse, PingRequest, PingResponse, RetireRequest,
+    RetireResponse,
 };
 use crate::ops::dir::{
     LinkRequest, LinkResponse, MkdirRequest, MkdirResponse, MknodRequest, MknodResponse,
@@ -135,6 +136,7 @@ pub const fn request(op: Opcode) -> Layout {
         Opcode::Renew => layout!(RenewRequest),
         Opcode::Cancel => layout!(CancelRequest),
         Opcode::Relinquish => layout!(RelinquishRequest),
+        Opcode::Ping => layout!(PingRequest),
     }
 }
 
@@ -176,6 +178,7 @@ pub const fn response(op: Opcode) -> Option<Layout> {
         Opcode::Recalled => layout!(RecalledResponse),
         Opcode::Renew => layout!(RenewResponse),
         Opcode::Relinquish => layout!(RelinquishResponse),
+        Opcode::Ping => layout!(PingResponse),
     })
 }
 

@@ -77,7 +77,8 @@ pub fn of(opcode: Opcode, open: OpenFlags) -> InterruptClass {
         | Opcode::Recalled
         | Opcode::Renew
         | Opcode::Cancel
-        | Opcode::Relinquish => InterruptClass::NeverCutShort,
+        | Opcode::Relinquish
+        | Opcode::Ping => InterruptClass::NeverCutShort,
     }
 }
 

@@ -270,7 +270,7 @@ fn dispatch(
         // They name another connection of the session, wait for the recalls of
         // the session, or end a request of the connection, which only the
         // connection layer can do.
-        Opcode::Outcome | Opcode::Retire | Opcode::Renew | Opcode::Cancel => {
+        Opcode::Outcome | Opcode::Retire | Opcode::Renew | Opcode::Cancel | Opcode::Ping => {
             unreachable!("served by the connection")
         }
         Opcode::Lookup => node::lookup(context, frame.request()?, buffers.node_room()),

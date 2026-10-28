@@ -47,6 +47,7 @@ pub mod values {
     pub const RENEW: u16 = 0x0022;
     pub const CANCEL: u16 = 0x0023;
     pub const RELINQUISH: u16 = 0x0024;
+    pub const PING: u16 = 0x0025;
 }
 
 pub mod notifications {
@@ -117,10 +118,15 @@ pub enum Opcode {
     /// Give every lease of the session up: the guest caches no page of the
     /// session any more, and fills none.
     Relinquish = values::RELINQUISH,
+    /// Returns a reply and changes nothing else, so that a connection with
+    /// nothing else to write shows whether the peer is alive. Sent only when
+    /// the handshake reply sets
+    /// [`hello_flags::PING`](crate::ops::handshake::hello_flags::PING).
+    Ping = values::PING,
 }
 
 impl Opcode {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 37] = [
         Self::Hello,
         Self::Lookup,
         Self::Forget,
@@ -157,6 +163,7 @@ impl Opcode {
         Self::Renew,
         Self::Cancel,
         Self::Relinquish,
+        Self::Ping,
     ];
 
     #[must_use]
@@ -208,6 +215,7 @@ impl Opcode {
             Self::Renew => "renew",
             Self::Cancel => "cancel",
             Self::Relinquish => "relinquish",
+            Self::Ping => "ping",
         }
     }
 }
@@ -259,6 +267,7 @@ impl TryFrom<u16> for Opcode {
             values::RENEW => Ok(Self::Renew),
             values::CANCEL => Ok(Self::Cancel),
             values::RELINQUISH => Ok(Self::Relinquish),
+            values::PING => Ok(Self::Ping),
             other => Err(UnknownOpcode(other)),
         }
     }
