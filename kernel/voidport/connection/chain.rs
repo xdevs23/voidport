@@ -5,6 +5,7 @@ use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::chain::ChainId;
 use voidport_proto::frame::{FrameHeader, FrameKind, FRAME_HEADER_LEN};
 use voidport_proto::opcode::Opcode;
+use voidport_session::forgets::SenderAtLoss;
 use voidport_session::table::Ticket;
 
 use super::{
@@ -39,11 +40,33 @@ struct Flights {
     /// The request whose chain the device has. The pool lends a connection to
     /// one request at a time.
     request: Option<Carrying>,
-    /// The number of the chain of the forget that waits until the device
-    /// returns it.
-    forget: Option<ChainId>,
+    /// The chain of the forget being sent, until the device returned it and
+    /// its sender confirmed the forget.
+    forget: Option<ForgetChain>,
     /// Why the connection ended, once [`Link::end`] recorded it.
     ended: Option<Death>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForgetChain {
+    /// The device has the chain, and the sender waits until it returns.
+    Awaited(ChainId),
+    /// The device read the forget, and its sender has yet to confirm it.
+    Returned,
+    /// The connection ended first, and the sender recorded the forget
+    /// without waiting for the chain.
+    Abandoned(ChainId),
+}
+
+impl Flights {
+    /// What became of a chain the device has not returned is unknown, so the
+    /// loss settles its forget by asking.
+    fn sender_at_loss(&self) -> SenderAtLoss {
+        match self.forget {
+            Some(ForgetChain::Returned) => SenderAtLoss::Recording,
+            Some(ForgetChain::Awaited(_) | ForgetChain::Abandoned(_)) | None => SenderAtLoss::Clear,
+        }
+    }
 }
 
 /// A channel of a virtio device, and the chains of the connection on it.
@@ -57,8 +80,8 @@ pub(super) struct ChannelLink {
     channel: Channel,
     #[pin]
     flights: Mutex<Flights>,
-    /// Notified when the chain of a forget returns, and when the connection
-    /// ends.
+    /// Notified when the chain of a forget returns, when its sender
+    /// confirmed the forget, and when the connection ends.
     #[pin]
     returned: CondVar,
 }
@@ -157,17 +180,24 @@ impl ChannelLink {
         Carried::Available
     }
 
-    /// Removes the request or the forget that `returned` was made available
-    /// for from the flights, and reads the reply in it. `None` when it contains no
-    /// message for the reader to report: the chain of a forget, or one of a
-    /// connection that ended.
+    /// Marks the chain of the forget returned, or removes the request that
+    /// `returned` was made available for from the flights and reads the reply
+    /// in it. `None` when it contains no message for the reader to report:
+    /// the chain of a forget, or one of a connection that ended.
     fn take_returned(&self, connection: &Connection, returned: Returned) -> Option<Received> {
         let mut flights = self.flights.lock();
-        if flights.forget == Some(returned.id()) {
-            flights.forget = None;
-            drop(flights);
-            self.returned.notify_all();
-            return None;
+        match flights.forget {
+            Some(ForgetChain::Awaited(id)) if id == returned.id() => {
+                flights.forget = Some(ForgetChain::Returned);
+                drop(flights);
+                self.returned.notify_all();
+                return None;
+            }
+            Some(ForgetChain::Abandoned(id)) if id == returned.id() => {
+                flights.forget = None;
+                return None;
+            }
+            _ => {}
         }
         let ours = flights
             .request
@@ -388,13 +418,21 @@ impl Link for ChannelLink {
             drop(flights);
             return connection.withdraw_forget_and_bury(request_id, Death::Transport(error));
         }
-        flights.forget = Some(id);
+        flights.forget = Some(ForgetChain::Awaited(id));
         // A death leaves the forget to the settling of the loss.
-        while flights.forget == Some(id) && flights.ended.is_none() {
+        while flights.forget == Some(ForgetChain::Awaited(id)) && flights.ended.is_none() {
             self.returned.wait(&mut flights);
         }
         drop(flights);
-        Ok(connection.confirm_forget(request_id))
+        let forgot = connection.confirm_forget(request_id);
+        let mut flights = self.flights.lock();
+        flights.forget = match flights.forget {
+            Some(ForgetChain::Awaited(id)) => Some(ForgetChain::Abandoned(id)),
+            Some(ForgetChain::Returned | ForgetChain::Abandoned(_)) | None => None,
+        };
+        drop(flights);
+        self.returned.notify_all();
+        Ok(forgot)
     }
 
     /// No signal ends the wait: until the device returned a chain, it may
@@ -441,6 +479,13 @@ impl Link for ChannelLink {
         drop(flights);
         self.returned.notify_all();
         true
+    }
+
+    fn wait_for_senders(&self) {
+        let mut flights = self.flights.lock();
+        while !flights.sender_at_loss().lets_loss_take_forgets() {
+            self.returned.wait(&mut flights);
+        }
     }
 
     fn abort(&self) {

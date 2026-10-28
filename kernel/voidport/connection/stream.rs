@@ -372,6 +372,14 @@ impl Link for StreamLink {
         true
     }
 
+    /// The write of a cut frame returns on the shut socket.
+    fn wait_for_senders(&self) {
+        let mut send = self.send.lock();
+        while !send.sender_at_loss().lets_loss_take_forgets() {
+            self.send_ready.wait(&mut send);
+        }
+    }
+
     fn abort(&self) {
         self.stream.shutdown();
     }

@@ -74,6 +74,7 @@ impl Session {
     /// The retire request of the connection comes last. A loss that ends the
     /// session is reported to the mount with `death`.
     pub(crate) fn settle_loss(&self, pool: &Arc<Pool>, lost: &Member, death: Death) {
+        lost.connection.wait_for_senders();
         let forgets = lost.connection.take_forgets();
         let owed = lost.connection.take_owed();
         let streamed = lost.connection.take_stream();

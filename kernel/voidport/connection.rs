@@ -1241,6 +1241,9 @@ trait Link: Send + Sync {
     /// ends the connection again finds the link ended already.
     fn end(&self, connection: &Connection, ending: Ending, death: Death) -> bool;
 
+    /// Waits as [`Connection::wait_for_senders`] describes.
+    fn wait_for_senders(&self);
+
     /// Shuts both directions of a link that ended cleanly, which ends a
     /// drain and cuts a request still in progress.
     fn abort(&self);
@@ -1349,6 +1352,13 @@ impl Connection {
 
     pub(crate) fn carried(&self) -> bool {
         self.state.lock().carried
+    }
+
+    /// Waits until each sender whose frame has a decided fate recorded that
+    /// fate, so that sender counts its forget. Called after the connection
+    /// has ended, before [`Connection::take_forgets`].
+    pub(crate) fn wait_for_senders(&self) {
+        self.link.wait_for_senders();
     }
 
     /// The forgets written since its last reply, which a loss of the

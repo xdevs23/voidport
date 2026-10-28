@@ -12,6 +12,29 @@ pub enum Count {
     Recorded,
 }
 
+/// What a loss of a connection finds of the sender of the frame being
+/// written on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SenderAtLoss {
+    /// No frame is being written, or the fate of the frame being written
+    /// waits on the server.
+    Clear,
+    /// The fate of the frame being written is decided, and the sender that
+    /// writes it has yet to record that fate.
+    Recording,
+}
+
+impl SenderAtLoss {
+    /// A sender that records the decided fate of its forget counts the
+    /// lookups of that forget, so the loss takes the record after it. A loss
+    /// never waits on the server: it takes a forget whose fate the server
+    /// holds, and settles that forget by asking.
+    #[must_use]
+    pub fn lets_loss_take_forgets(self) -> bool {
+        self == SenderAtLoss::Clear
+    }
+}
+
 /// `F` is what the adapter needs to send the forget again.
 #[derive(Clone, Copy, Debug)]
 pub struct Recorded<F> {
@@ -74,4 +97,49 @@ pub fn confirm<F>(record: &mut [Recorded<F>], request_id: u64) -> Forgot {
     forgotten.written = true;
     forgotten.count = Count::Recorded;
     Forgot::Written
+}
+
+#[cfg(test)]
+mod tests {
+    use std::vec;
+    use std::vec::Vec;
+
+    use super::*;
+    use crate::cleanup::{Written, forget_discharge};
+    use crate::sending::{Sending, Shutdown, Start};
+
+    /// What a loss takes of `record` while the sender is at `sender`, as the
+    /// adapter takes it once the rule lets it.
+    fn take_on_loss(
+        record: &mut Vec<Recorded<()>>,
+        sender: SenderAtLoss,
+    ) -> Option<Vec<Recorded<()>>> {
+        sender
+            .lets_loss_take_forgets()
+            .then(|| core::mem::take(record))
+    }
+
+    #[test]
+    fn a_forget_whose_write_finished_before_a_cut_counts_as_sent() {
+        let mut record = vec![Recorded::new((), 7, Count::Owed)];
+        let mut sending = Sending::default();
+        assert_eq!(sending.start(), Start::Started);
+        // The write of the forget finished, then the stream was shut before
+        // its sender confirmed it.
+        sending.shut();
+        let taken_first = take_on_loss(&mut record, sending.sender_at_loss());
+        let by_sender = forget_discharge(Written::Sent, confirm(&mut record, 7));
+        assert_eq!(sending.end_frame(), Shutdown::Nothing);
+        let taken = taken_first
+            .or_else(|| take_on_loss(&mut record, sending.sender_at_loss()))
+            .expect("the loss takes the record once the sender ended its frame");
+        let by_loss: Vec<Discharge> = taken
+            .iter()
+            .filter_map(|forgotten| forgotten.count().discharge(Discharge::Teardown))
+            .collect();
+
+        assert_eq!(by_sender, Some(Discharge::Sent));
+        assert_eq!(by_loss, [], "the session ended with the loss");
+        assert_eq!(taken.len(), 1, "the loss still settles the forget");
+    }
 }
