@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    Probe, command_create, create, errno, field, fs_context, list_past_dots, mount, raw_mount,
-    require_mount, set_binary, set_flag, set_string, stat,
+    command_create, create, errno, fs_context, list_past_dots, mount, raw_mount, require_mount,
+    set_binary, set_flag, set_string, stat,
 };
 use super::server::{
     Behaviour, Flow, Listed, Listing, State, Stream, check_large, send, serve_sessions, wire_node,
 };
+use super::trace::Probe;
 use crate::{Result, load_module, unload_module};
 use std::collections::BTreeSet;
 use std::ffi::CString;
@@ -34,8 +35,8 @@ fn module_hashes(recording: Probe) -> Result<Vec<u64>> {
     recording
         .finish()?
         .iter()
-        .filter(|line| line.ends_with("[voidport]"))
-        .map(|line| Ok(field(line, "hash")?.parse()?))
+        .filter(|record| record.line().ends_with("[voidport]"))
+        .map(|record| Ok(record.field("hash")?.parse()?))
         .collect()
 }
 

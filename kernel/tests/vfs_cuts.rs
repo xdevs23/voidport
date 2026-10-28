@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    UNIX_SOCKET, counter, look_up, require_mount, require_zero, unix_options, unmount_balanced,
+    UNIX_SOCKET, counter, exit_of, look_up, require_mount, require_zero, unix_options,
+    unmount_balanced,
 };
 use super::server::{Behaviour, State, spawn_vfs_peer, wire_node};
-use super::tasks::{CONNECTION_TASK, task_named};
+use super::tasks::{CONNECTION_TASK, find_task_named};
 use crate::supervision::{Supervision, fork_child, unix_listener};
 use crate::{Result, load_module, unload_module};
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use voidport_proto::attr::EntryOut;
@@ -134,14 +135,6 @@ pub(crate) fn shared_node() -> Result {
 
 const PROBE_TASK: &str = "voidport-probe";
 
-fn exit_of(task: libc::pid_t) -> Result<OwnedFd> {
-    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, task, 0) };
-    if descriptor < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(descriptor as i32) })
-}
-
 fn await_exit(exit: &OwnedFd) -> Result {
     let mut polled = libc::pollfd {
         fd: exit.as_raw_fd(),
@@ -162,7 +155,7 @@ pub(crate) fn connection_threads() -> Result {
     let supervision = Supervision::new();
     let (peer, connections) = spawn_vfs_peer(unix_listener(UNIX_SOCKET)?, &state, 2, &supervision);
     require_mount(unix_options(UNIX_SOCKET)?.to_str()?);
-    let first = task_named(CONNECTION_TASK)?;
+    let first = find_task_named(CONNECTION_TASK)?;
     let first_exit = exit_of(first)?;
     connections.recv()?.cut()?;
     await_exit(&first_exit)?;
@@ -174,7 +167,7 @@ pub(crate) fn connection_threads() -> Result {
         1,
         "the second connection looked a up"
     );
-    task_named(PROBE_TASK)?;
+    find_task_named(PROBE_TASK)?;
     unmount_balanced(peer)?;
     require_zero(&["connections_live"])?;
     unload_module()?;

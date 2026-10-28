@@ -4,7 +4,7 @@ use super::guest::{UNIX_SOCKET, require_mount, unix_options, unmount_balanced};
 use super::occupation::{Occupation, processors, run_only_on};
 use super::server::{Handle, State, Withhold, serve_one};
 use super::signals::{Counters, Outcome, signalled_open};
-use super::tasks::{CONNECTION_TASK, task_named};
+use super::tasks::{CONNECTION_TASK, find_task_named};
 use crate::supervision::{Supervision, fork_child, unix_listener};
 use crate::{LIMITS, Result, load_module, piece_of, unload_module};
 use std::fs;
@@ -51,7 +51,7 @@ pub(crate) fn run() -> Result {
     let state = Arc::new(State::with(withhold.clone()).refusing_subscription());
     let peer = serve_one(unix_listener(UNIX_SOCKET)?, &state);
     require_mount(unix_options(UNIX_SOCKET)?.to_str()?);
-    run_only_on(task_named(CONNECTION_TASK)?, processors.shared).map_err(|error| {
+    run_only_on(find_task_named(CONNECTION_TASK)?, processors.shared).map_err(|error| {
         format!("the connection thread could not move to the shared processor: {error}")
     })?;
     // The requests of the walk before the open run on the one connection,

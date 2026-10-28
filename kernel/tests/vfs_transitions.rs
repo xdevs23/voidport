@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    Endpoint, ProbeHits, SIGUSR1_HANDLED, count_sigusr1, errno, mount_with, require_mount,
-    require_zero, tcp_endpoint,
+    Endpoint, SIGUSR1_HANDLED, count_sigusr1, errno, mount_with, require_mount, require_zero,
+    tcp_endpoint,
 };
 use super::server::{
     Behaviour, Flow, Rendezvous, State, Stream, error_reply, next_request, send, serve, serve_one,
 };
+use super::trace::ProbeHits;
 use crate::supervision::{Connection, Listener, Supervision, fork_child};
 use crate::{LIMITS, Result, eof, load_module, unload_module};
 use std::ffi::{CStr, CString};

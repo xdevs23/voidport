@@ -1,20 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use super::trace_record::only_task;
 use crate::Result;
 use crate::supervision::fork_child;
 use procfs::ProcError;
 use procfs::process::{self, StatFlags};
+use std::fs;
 use std::io::{Read, Write};
 
 pub(super) const CLEANUP_TASK: &str = "voidport-clean";
 
 pub(super) const CONNECTION_TASK: &str = "voidport-conn";
 
-pub(super) fn task_named(prefix: &str) -> Result<libc::pid_t> {
-    match live_tasks_named(prefix)?[..] {
-        [task] => Ok(task),
-        [] => Err(format!("task not found: {prefix}").into()),
-        ref tasks => Err(format!("several tasks match {prefix}: {tasks:?}").into()),
+pub(super) fn find_task_named(prefix: &str) -> Result<libc::pid_t> {
+    Ok(only_task(prefix, live_tasks_named(prefix)?)?)
+}
+
+/// The name of the task `task`, and `None` once it has exited.
+pub(super) fn task_name(task: libc::pid_t) -> std::io::Result<Option<String>> {
+    match fs::read_to_string(format!("/proc/{task}/comm")) {
+        Ok(name) => Ok(Some(name.trim_end_matches('\n').to_owned())),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -60,7 +67,7 @@ pub(crate) fn exiting_task_unlisted() -> Result {
     }
     drop(ready);
     named.read_exact(&mut [0])?;
-    let running = task_named(prefix);
+    let running = find_task_named(prefix);
     if unsafe { libc::kill(child, libc::SIGKILL) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }

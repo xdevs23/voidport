@@ -7,7 +7,7 @@ use super::server::{
     Behaviour, DISTINCT, Readers, State, flush_readers, serve_sessions, spawn_readers,
     transport_ended,
 };
-use super::tasks::{CLEANUP_TASK, task_named};
+use super::tasks::{CLEANUP_TASK, find_task_named};
 use crate::{Result, load_module, unload_module};
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -288,7 +288,7 @@ fn cleanup_growth() -> Result {
         "the release of a handle that opens a connection",
         || {
             let table = BusySession::mount(Some("/vfs-options/a"))?;
-            let worker = task_named(CLEANUP_TASK)?;
+            let worker = find_task_named(CLEANUP_TASK)?;
             Ok((table, FailNth::at(&format!("/proc/{worker}/fail-nth"))?))
         },
         |table, _| {

@@ -59,6 +59,10 @@ mod sockets;
 mod stopped_peer;
 #[path = "vfs_tasks.rs"]
 mod tasks;
+#[path = "vfs_trace.rs"]
+mod trace;
+#[path = "vfs_trace_record.rs"]
+mod trace_record;
 #[path = "vfs_transitions.rs"]
 mod transitions;
 #[path = "vfs_writable.rs"]

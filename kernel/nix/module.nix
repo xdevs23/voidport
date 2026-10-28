@@ -70,26 +70,27 @@ let
       cp target/release/deps/*.so "$out/deps/"
     '';
   };
-  # Module files whose logic reads no kernel object. Each is compiled on the
-  # host into the test of the same name, which includes it by path.
-  hostTested = [
-    "voidport/device_number"
-    "voidport/parts"
-    "voidport/readahead"
-    "transport/compound_head"
-  ];
+  # Files whose logic reads no kernel object, each under the name of the test
+  # that includes it by path. The tests are compiled and run on the host.
+  hostTested = {
+    device_number = "voidport/device_number";
+    parts = "voidport/parts";
+    readahead = "voidport/readahead";
+    compound_head = "transport/compound_head";
+    trace_record = "tests/vfs_trace_record";
+  };
   hostTests = stdenv.mkDerivation {
     name = "voidport-kernel-host-tests";
     nativeBuildInputs = [ rustc ];
     dontUnpack = true;
     buildPhase = ''
       mkdir -p host/tests host/voidport host/transport
-      ${lib.concatMapStrings (path: let name = baseNameOf path; in ''
+      ${lib.concatStrings (lib.mapAttrsToList (name: path: ''
         cp ${../tests + "/${name}.rs"} host/tests/${name}.rs
         cp ${../. + "/${path}.rs"} host/${path}.rs
         rustc --edition=2021 --test host/tests/${name}.rs -o ${name}-tests
         ./${name}-tests
-      '') hostTested}
+      '') hostTested)}
     '';
     installPhase = ''mkdir -p "$out"; touch "$out/passed"'';
   };

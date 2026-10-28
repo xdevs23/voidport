@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use super::guest::{ProbeHits, SIGUSR1_HANDLED, count_sigusr1, errno};
+use super::guest::{SIGUSR1_HANDLED, count_sigusr1, errno};
 use super::server::{SHORT_WINDOW_NS, WINDOW_NS, page};
 use super::signals::{signal_at_entry, stop_for_trace};
-use super::tasks::CONNECTION_TASK;
+use super::tasks::{CONNECTION_TASK, task_name};
+use super::trace::{Probe, ProbeHits};
+use super::trace_record::find_task_named_in;
 use super::writable::{
     FIRST_FILE, Held, PIECE, Peer, Read, Received, Transport, mount_over, path, pattern, read_at,
     reads_of, unmount,
@@ -292,7 +294,7 @@ fn signal_during_the_fill_ends_the_stream(peer: &Peer) -> Result {
     let mut socket_reads =
         ProbeHits::record_of("vfs_options/stream_fill", "kernel_recvmsg", stream_thread)?;
     let child = signalled_read(&file, 3, Signal::DuringTheFill)?;
-    socket_reads.next_task(CONNECTION_TASK)?;
+    socket_reads.next_hit_while_running(child)?;
     // The read sees the signal only once it runs again, and the thread of
     // the stream could fill the page before that once the reply goes on. A
     // read that the signal ends leaves its page to that thread and waits for
@@ -300,7 +302,7 @@ fn signal_during_the_fill_ends_the_stream(peer: &Peer) -> Result {
     // only after that sleep.
     let mut sleeps = socket_reads.then_uninterruptible_sleeps_of(child)?;
     assert_eq!(unsafe { libc::kill(child, libc::SIGUSR1) }, 0);
-    sleeps.next_hit()?;
+    sleeps.next_hit_while_running(child)?;
     drop(sleeps);
     peer.resume_stream();
     assert_eq!(Supervision::new().reap(child)?, 0, "the signalled read");
@@ -327,9 +329,13 @@ fn thread_handing_back(read: impl FnOnce() -> Result) -> Result<libc::pid_t> {
     // so the thread of the stream sees the range only after that, and its
     // handing back wakes the read. Other tasks that wake it are no
     // connection threads.
-    let mut wakeups = ProbeHits::record_wakeups_of(reader)?;
+    let wakeups = Probe::wakeups_of(reader)?;
     read()?;
-    wakeups.next_task(CONNECTION_TASK)
+    Ok(find_task_named_in(
+        wakeups.finish()?,
+        CONNECTION_TASK,
+        task_name,
+    )?)
 }
 
 fn open_writer(name: &str, options: &mut OpenOptions) -> Result<File> {
