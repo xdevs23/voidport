@@ -1,6 +1,7 @@
 use std::sync::{Arc, MutexGuard, PoisonError};
 
 use rustix::io::Errno;
+use voidport_memory::Promise;
 
 use super::Session;
 use crate::data::handle::HandleTable;
@@ -29,6 +30,22 @@ impl Session {
             .optional(1, |attempt| self.nodes().promise(attempt, 1))
             .map(|more| room.widen(more))
             .is_some()
+    }
+
+    /// A place in the handle table for a request that opens a handle, which
+    /// parks while the host refuses its room.
+    pub async fn handle_place(&self) -> Promise {
+        self.handle_places
+            .promise(1, |attempt| self.handles().promise(attempt))
+            .await
+    }
+
+    /// A place in the lock sets for a request that joins one, which parks
+    /// while the host refuses its room.
+    pub async fn lock_set_place(&self) -> Promise {
+        self.lock_set_places
+            .promise(1, |attempt| self.locks.promise(attempt))
+            .await
     }
 
     pub fn handles(&self) -> MutexGuard<'_, HandleTable> {

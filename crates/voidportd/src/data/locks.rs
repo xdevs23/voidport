@@ -13,11 +13,12 @@
 //! which closes it.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::collections::hash_map::Entry as Slot;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
-use voidport_memory::{Memory, Reserved};
+use voidport_memory::{Attempt, Memory, Places, Promise, Refused, Reserved, Room as _, Spare};
 
 use crate::host::Description;
 use crate::host::attr::NodeIdentity;
@@ -67,15 +68,33 @@ impl LockAccess {
 }
 
 /// The lock ranges of one holder.
-pub type Records = Reserved<(LockKind, LockRange)>;
+type Records = Reserved<(LockKind, LockRange)>;
 
-/// Where the record of a lock change gets its room: from `reserved`, an empty
-/// reservation, when it has enough, else from `memory` without waiting, since
-/// a change runs on a pool thread or in the order of its link.
-#[derive(Debug)]
-pub struct RecordRoom<'a> {
-    pub memory: &'a Arc<Memory>,
-    pub reserved: Option<Records>,
+/// The room a lock change was given while it parked: a place for its holder
+/// in the set, and an empty reservation for its ranges. A change runs on a
+/// pool thread or in the order of its link, so what it was not given it asks
+/// the host for without waiting.
+#[derive(Debug, Default)]
+pub struct LockRoom {
+    place: Option<Promise>,
+    ranges: Option<Records>,
+}
+
+impl LockRoom {
+    /// An empty reservation for `len` ranges.
+    fn ranges(&mut self, memory: &Arc<Memory>, len: usize) -> Option<Records> {
+        self.ranges
+            .take()
+            .filter(|reserved| reserved.capacity() >= len)
+            .or_else(|| memory.optional(|attempt| attempt.reserved(len)))
+    }
+}
+
+/// The ranges of a holder with `held` ranges once one range changes. A held
+/// span has at most two parts outside the change, and only the one span that
+/// contains the change has two. The change adds one span.
+fn ranges_after_change(held: usize) -> usize {
+    held + 2
 }
 
 /// In the coordinates of the kernel (see [`LockRange::as_held`]): sorted,
@@ -86,20 +105,8 @@ struct Held {
 }
 
 impl Held {
-    /// Room for the ranges once one range changes. A held span keeps at most
-    /// its parts outside the change: one piece, or two for the one span that
-    /// contains the change. The change adds one span. `Err` is the number of
-    /// ranges the host failed to allocate room for.
-    fn room(&self, room: RecordRoom<'_>) -> Result<Records, usize> {
-        let len = self.ranges.len() + 2;
-        room.reserved
-            .filter(|reserved| reserved.capacity() >= len)
-            .or_else(|| room.memory.optional(|attempt| attempt.reserved(len)))
-            .ok_or(len)
-    }
-
-    /// The ranges once `range` is set to `kind`, built in `ranges`, which is
-    /// the empty reservation [`Self::room`] gave.
+    /// The ranges once `range` is set to `kind`, built in `ranges`, an empty
+    /// reservation for [`SetState::ranges_after_change`] ranges.
     fn applied(&self, kind: LockKind, range: LockRange, mut ranges: Records) -> Records {
         for &(held, span) in self.ranges.iter() {
             if span.end < range.start || span.start > range.end {
@@ -181,24 +188,96 @@ impl Holder {
 pub enum Placed {
     Done,
     Waiting,
-    /// Nothing changed: the host failed to allocate room for this many ranges
-    /// to record the change.
-    NeedsRoom(usize),
+    /// Nothing changed: the host failed to allocate a place for the holder in
+    /// the set, or room to record the change.
+    NeedsRoom(Wanted),
 }
 
-#[derive(Debug, Default)]
+/// Why a change of the set left it as it was.
+#[derive(Clone, Copy, Debug)]
+enum Unchanged {
+    Host(Errno),
+    NeedsRoom,
+}
+
+impl From<Errno> for Unchanged {
+    fn from(errno: Errno) -> Self {
+        Self::Host(errno)
+    }
+}
+
+/// The room a lock change that could not wait for memory needs. Weak, because
+/// the set lives as long as the handles of the session on the file: a wait for
+/// memory does not preserve its locks.
+#[derive(Debug)]
+pub struct Wanted {
+    locks: Weak<FileLocks>,
+    holder: u64,
+    memory: Arc<Memory>,
+}
+
+impl Wanted {
+    /// Parks until the host gives the room, for the next run of the change.
+    /// The place is obtained before the ranges, since a place given back when
+    /// the ranges are refused would wake this park again at once. `None` when
+    /// the set is gone, which the next run of the change finds too.
+    pub async fn obtain(&self) -> Option<LockRoom> {
+        let place = self
+            .memory
+            .obtain(|attempt| {
+                self.locks.upgrade().map_or(Ok(None), |locks| {
+                    let mut state = locks.state();
+                    if state.holders.contains_key(&self.holder) {
+                        return Ok(Some(None));
+                    }
+                    state.promise(attempt).map(|place| Some(Some(place)))
+                })
+            })
+            .await?;
+        let ranges = self
+            .memory
+            .obtain(|attempt| {
+                self.locks.upgrade().map_or(Ok(None), |locks| {
+                    let len = locks.state().ranges_after_change(self.holder);
+                    attempt.reserved(len).map(Some)
+                })
+            })
+            .await?;
+        Some(LockRoom {
+            place,
+            ranges: Some(ranges),
+        })
+    }
+}
+
+#[derive(Debug)]
 pub struct FileLocks {
     state: Mutex<SetState>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct SetState {
     description: Option<Arc<Description>>,
     holders: HashMap<u64, Holder>,
+    /// The room the map has for holders not entered yet, which a [`LockRoom`]
+    /// is promised.
+    spare: Spare,
     released: bool,
 }
 
 impl FileLocks {
+    #[must_use]
+    pub fn new(memory: &Arc<Memory>) -> Self {
+        Self {
+            state: Mutex::new(SetState {
+                description: None,
+                holders: HashMap::new(),
+                spare: Spare::new(memory),
+                released: false,
+            }),
+        }
+    }
+
     pub fn test(
         &self,
         holder: u64,
@@ -219,63 +298,84 @@ impl FileLocks {
     }
 
     pub fn place(
-        &self,
+        self: &Arc<Self>,
         holder: u64,
         kind: LockKind,
         range: LockRange,
         wait: bool,
         description: &Arc<Description>,
-        room: RecordRoom<'_>,
+        mut room: LockRoom,
     ) -> Result<Placed, Errno> {
         if kind == LockKind::Unlock {
             return self.unlock(holder, range, room);
         }
         let mut state = self.state();
         state.carry(kind, description)?;
-        let placed = match state.lock(holder, kind, range, room) {
-            Err(error) if is_conflict(error) && wait => {
-                state.holders.entry(holder).or_default().waiters += 1;
-                return Ok(Placed::Waiting);
+        let placed = match state.lock(holder, kind, range, &mut room) {
+            Err(Unchanged::Host(error)) if is_conflict(error) && wait => {
+                if state.has_place(holder, &mut room) {
+                    state.holder(holder, &mut room).waiters += 1;
+                    return Ok(Placed::Waiting);
+                }
+                Err(Unchanged::NeedsRoom)
             }
             placed => placed,
         };
         state.forget_if_idle(holder);
-        placed
+        self.placed(&state, holder, placed)
     }
 
     /// Returns [`Placed::Done`] or [`Placed::NeedsRoom`].
     pub fn unlock(
-        &self,
+        self: &Arc<Self>,
         holder: u64,
         range: LockRange,
-        room: RecordRoom<'_>,
+        mut room: LockRoom,
     ) -> Result<Placed, Errno> {
         let mut state = self.state();
-        let unlocked = state.unlock(holder, range.as_held()?, room);
+        let unlocked = state.unlock(holder, range.as_held()?, &mut room);
         state.forget_if_idle(holder);
-        Ok(unlocked)
+        self.placed(&state, holder, unlocked)
     }
 
     /// Returns [`Placed::Waiting`] while another holder has the range.
     pub fn retry(
-        &self,
+        self: &Arc<Self>,
         holder: u64,
         kind: LockKind,
         range: LockRange,
-        room: RecordRoom<'_>,
+        mut room: LockRoom,
     ) -> Result<Placed, Errno> {
         let mut state = self.state();
         if state.released {
             return Err(Errno::BADF);
         }
-        match state.lock(holder, kind, range, room) {
-            Ok(Placed::Done) => {
-                let waiting = state.holders.entry(holder).or_default();
-                waiting.waiters = waiting.waiters.saturating_sub(1);
+        match state.lock(holder, kind, range, &mut room) {
+            Ok(()) => {
+                if let Some(waiting) = state.holders.get_mut(&holder) {
+                    waiting.waiters = waiting.waiters.saturating_sub(1);
+                }
                 Ok(Placed::Done)
             }
-            Err(error) if is_conflict(error) => Ok(Placed::Waiting),
-            retried => retried,
+            Err(Unchanged::Host(error)) if is_conflict(error) => Ok(Placed::Waiting),
+            retried => self.placed(&state, holder, retried),
+        }
+    }
+
+    fn placed(
+        self: &Arc<Self>,
+        state: &SetState,
+        holder: u64,
+        changed: Result<(), Unchanged>,
+    ) -> Result<Placed, Errno> {
+        match changed {
+            Ok(()) => Ok(Placed::Done),
+            Err(Unchanged::NeedsRoom) => Ok(Placed::NeedsRoom(Wanted {
+                locks: Arc::downgrade(self),
+                holder,
+                memory: Arc::clone(state.spare.memory()),
+            })),
+            Err(Unchanged::Host(errno)) => Err(errno),
         }
     }
 
@@ -328,6 +428,8 @@ impl FileLocks {
         let mut state = self.state();
         state.released = true;
         state.holders.clear();
+        let spare = state.holders.spare();
+        state.spare.credit(spare);
         if let Some(description) = state.description.take() {
             unlock_all(&description);
         }
@@ -386,48 +488,66 @@ impl SetState {
     }
 
     /// The change is recorded before it is sent to the host, so a change
-    /// whose record has no room leaves the host and the set as they were.
+    /// whose record the host refuses room for leaves the host and the set as
+    /// they were.
     fn lock(
         &mut self,
         holder: u64,
         kind: LockKind,
         range: LockRange,
-        room: RecordRoom<'_>,
-    ) -> Result<Placed, Errno> {
+        room: &mut LockRoom,
+    ) -> Result<(), Unchanged> {
         let held = range.as_held()?;
         if self.conflict(holder, kind, held).is_some() {
-            return Err(Errno::AGAIN);
+            return Err(Errno::AGAIN.into());
+        }
+        if !self.has_place(holder, room) {
+            return Err(Unchanged::NeedsRoom);
         }
         let description = self.description.as_ref().ok_or(Errno::BADF)?;
+        let ranges = room
+            .ranges(self.spare.memory(), self.ranges_after_change(holder))
+            .ok_or(Unchanged::NeedsRoom)?;
         let none = Held::default();
         let current = self
             .holders
             .get(&holder)
             .map_or(&none, |holder| &holder.held);
-        let applied = match current.room(room) {
-            Ok(room) => current.applied(kind, held, room),
-            Err(len) => return Ok(Placed::NeedsRoom(len)),
-        };
+        let applied = current.applied(kind, held, ranges);
         set(description.fd(), kind, range)?;
-        self.holders.entry(holder).or_default().held.ranges = applied;
-        Ok(Placed::Done)
+        self.holder(holder, room).held.ranges = applied;
+        Ok(())
     }
 
-    /// Returns [`Placed::Done`] or [`Placed::NeedsRoom`]. A change whose
-    /// record has no room is not sent to the host.
-    fn unlock(&mut self, holder: u64, range: LockRange, room: RecordRoom<'_>) -> Placed {
+    /// A change whose record the host refuses room for is not sent to the
+    /// host.
+    fn unlock(
+        &mut self,
+        holder: u64,
+        range: LockRange,
+        room: &mut LockRoom,
+    ) -> Result<(), Unchanged> {
         let Some(released) = self.holders.get(&holder) else {
-            return Placed::Done;
+            return Ok(());
         };
-        let remaining = match released.held.room(room) {
-            Ok(room) => released.held.applied(LockKind::Unlock, range, room),
-            Err(len) => return Placed::NeedsRoom(len),
-        };
+        let ranges = room
+            .ranges(self.spare.memory(), self.ranges_after_change(holder))
+            .ok_or(Unchanged::NeedsRoom)?;
+        let remaining = released.held.applied(LockKind::Unlock, range, ranges);
         self.release_on_host(holder, range);
         if let Some(released) = self.holders.get_mut(&holder) {
             released.held.ranges = remaining;
         }
-        Placed::Done
+        Ok(())
+    }
+
+    /// The ranges of `holder` once one range changes.
+    fn ranges_after_change(&self, holder: u64) -> usize {
+        ranges_after_change(
+            self.holders
+                .get(&holder)
+                .map_or(0, |holder| holder.held.ranges.len()),
+        )
     }
 
     /// Releases on the host the part of `range` that `holder` has locked and
@@ -454,9 +574,49 @@ impl SetState {
         }
     }
 
+    /// Whether `holder` is in the map, or `room` has a place for it: the one
+    /// it was given, or one the host gives without waiting.
+    fn has_place(&mut self, holder: u64, room: &mut LockRoom) -> bool {
+        if self.holders.contains_key(&holder) || room.place.is_some() {
+            return true;
+        }
+        let memory = Arc::clone(self.spare.memory());
+        room.place = memory.optional(|attempt| self.promise(attempt));
+        room.place.is_some()
+    }
+
+    /// A free place in the map, or one with room reserved for it now.
+    fn promise(&mut self, attempt: &Attempt<'_>) -> Result<Promise, Refused> {
+        if let Some(free) = self.spare.places().take(1) {
+            return Ok(free);
+        }
+        let Self { holders, spare, .. } = self;
+        spare.promise(attempt, 1, |attempt, places| {
+            attempt.reserve(holders, places)?;
+            Ok(holders.spare())
+        })
+    }
+
+    /// `holder` in the map. A new holder spends the place [`Self::has_place`]
+    /// gave `room`.
+    fn holder(&mut self, holder: u64, room: &mut LockRoom) -> &mut Holder {
+        let Self { holders, spare, .. } = self;
+        holders.entry(holder).or_insert_with(|| {
+            let place = room
+                .place
+                .as_mut()
+                .expect("a new holder has a place in its room");
+            spare
+                .spend(place)
+                .expect("the place of a room is spent by one holder");
+            Holder::default()
+        })
+    }
+
     fn forget_if_idle(&mut self, holder: u64) {
         if self.holders.get(&holder).is_some_and(Holder::idle) {
             drop(self.holders.remove(&holder));
+            self.spare.credit(self.holders.spare());
         }
         if self.holders.is_empty()
             && let Some(description) = self.description.take()
@@ -506,9 +666,17 @@ fn uncovered<I: Iterator<Item = LockRange>>(
 /// When the last handle leaves, every lock in the set is released while the
 /// registry is still locked, so a process that locks the file again never meets
 /// its own released locks.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LockSets {
-    files: Mutex<HashMap<NodeIdentity, Joined>>,
+    files: Mutex<Files>,
+}
+
+#[derive(Debug)]
+struct Files {
+    joined: HashMap<NodeIdentity, Joined>,
+    /// The room the map has for files not joined yet, which a handle room is
+    /// promised.
+    spare: Spare,
 }
 
 #[derive(Debug)]
@@ -518,14 +686,61 @@ struct Joined {
 }
 
 impl LockSets {
-    /// Keyed by the host file and not by the node, so two names of one file
-    /// share one set, as they do on a local filesystem.
-    pub fn join(self: &Arc<Self>, identity: NodeIdentity) -> Membership {
+    #[must_use]
+    pub fn new(memory: &Arc<Memory>) -> Self {
+        Self {
+            files: Mutex::new(Files {
+                joined: HashMap::new(),
+                spare: Spare::new(memory),
+            }),
+        }
+    }
+
+    /// Hands out the free places of the sets without their lock.
+    #[must_use]
+    pub fn places(&self) -> Places {
+        self.files().spare.places()
+    }
+
+    /// A place for a file not joined yet, with room in the map.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the host fails to allocate the room.
+    pub fn promise(&self, attempt: &Attempt<'_>) -> Result<Promise, Refused> {
         let mut files = self.files();
-        let joined = files.entry(identity).or_insert_with(|| Joined {
-            locks: Arc::default(),
-            handles: 0,
-        });
+        let Files { joined, spare } = &mut *files;
+        spare.promise(attempt, 1, |attempt, places| {
+            attempt.reserve(joined, places)?;
+            Ok(joined.spare())
+        })
+    }
+
+    /// Keyed by the host file and not by the node, so two names of one file
+    /// share one set, as they do on a local filesystem. A file not joined yet
+    /// spends a place of `room`.
+    ///
+    /// # Panics
+    ///
+    /// When a file not joined yet finds every place of `room` spent, or `room`
+    /// was promised by other sets.
+    pub fn join(self: &Arc<Self>, identity: NodeIdentity, room: &mut Promise) -> Membership {
+        let mut files = self.files();
+        let Files { joined, spare } = &mut *files;
+        let joined = match joined.entry(identity) {
+            Slot::Occupied(occupied) => occupied.into_mut(),
+            Slot::Vacant(vacant) => {
+                spare
+                    .spend(room)
+                    .expect("an open reserves the place of its lock set");
+                // `Arc::new` cannot return an error, so a refusal of the set
+                // aborts the process.
+                vacant.insert(Joined {
+                    locks: Arc::new(FileLocks::new(spare.memory())),
+                    handles: 0,
+                })
+            }
+        };
         joined.handles += 1;
         Membership {
             sets: Arc::clone(self),
@@ -537,6 +752,7 @@ impl LockSets {
     #[must_use]
     pub fn waiting_requests(&self) -> usize {
         self.files()
+            .joined
             .values()
             .map(|joined| joined.locks.waiting_requests())
             .sum()
@@ -544,18 +760,20 @@ impl LockSets {
 
     fn leave(&self, identity: NodeIdentity) {
         let mut files = self.files();
-        let Some(joined) = files.get_mut(&identity) else {
+        let Some(joined) = files.joined.get_mut(&identity) else {
             return;
         };
         joined.handles = joined.handles.saturating_sub(1);
         if joined.handles == 0
-            && let Some(joined) = files.remove(&identity)
+            && let Some(joined) = files.joined.remove(&identity)
         {
             joined.locks.release_all();
+            let spare = files.joined.spare();
+            files.spare.credit(spare);
         }
     }
 
-    fn files(&self) -> MutexGuard<'_, HashMap<NodeIdentity, Joined>> {
+    fn files(&self) -> MutexGuard<'_, Files> {
         self.files.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

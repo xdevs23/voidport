@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use rustix::fs::Mode;
+use voidport_memory::Memory;
 use voidport_test_host::TempDir;
 
 use crate::data::descriptor_budget::DescriptorBudget;
@@ -36,7 +37,12 @@ fn cached(grant: Result<Grant, Unserved>) -> Grant {
 fn uncached_beside_a_host_writer(cache: &Arc<FileCache>, pinned: &NodeFd, path: &Path) -> Grant {
     let writer =
         rustix::fs::open(path, OFlags::WRONLY, Mode::empty()).expect("the host writer opens");
-    let grant = uncached(cache.open(pinned, OFlags::RDONLY, &FileLocks::default(), None));
+    let grant = uncached(cache.open(
+        pinned,
+        OFlags::RDONLY,
+        &FileLocks::new(&Memory::host()),
+        None,
+    ));
     drop(writer);
     grant
 }
@@ -56,7 +62,7 @@ async fn a_recall_without_a_reply_closes_once_the_window_has_surely_passed() {
     let recalls = Recalls::new();
     recalls.route(Some(&NotificationQueue::new()));
     let cache = FileCache::new(1, identity, &recalls, thread.leases());
-    let locks = FileLocks::default();
+    let locks = FileLocks::new(&Memory::host());
     renew_window(&recalls, Duration::from_millis(500)).await;
     drop(cache.open(&pinned, OFlags::RDONLY, &locks, None));
     assert!(cache.leased(), "the file is leased");
@@ -94,7 +100,7 @@ async fn a_read_into_the_page_cache_asks_no_lease_back() {
     let recalls = Recalls::new();
     recalls.route(Some(&queue));
     renew_window(&recalls, Duration::from_secs(60)).await;
-    let locks = FileLocks::default();
+    let locks = FileLocks::new(&Memory::host());
     let (first, identity) = pinned_file(&scratch, "first");
     let idle = FileCache::new(1, identity, &recalls, thread.leases());
     drop(idle.open(&first, OFlags::RDONLY, &locks, None));
@@ -120,7 +126,7 @@ async fn a_lease_takes_a_slot_once_its_last_handle_is_closed_or_is_given_up() {
     let recalls = Recalls::new();
     recalls.route(Some(&queue));
     renew_window(&recalls, Duration::from_secs(60)).await;
-    let locks = FileLocks::default();
+    let locks = FileLocks::new(&Memory::host());
     let (first, identity) = pinned_file(&scratch, "first");
     let first_cache = FileCache::new(1, identity, &recalls, thread.leases());
     let (second, identity) = pinned_file(&scratch, "second");
@@ -160,7 +166,12 @@ async fn a_lease_settled_by_a_recall_is_given_up_once_its_last_handle_finds_no_s
     let (pinned, identity) = pinned_file(&scratch, "file");
     let cache = FileCache::new(1, identity, &recalls, thread.leases());
     let busy = thread.leases().slot(&cache).expect("the budget has room");
-    let grant = cached(cache.open(&pinned, OFlags::RDONLY, &FileLocks::default(), None));
+    let grant = cached(cache.open(
+        &pinned,
+        OFlags::RDONLY,
+        &FileLocks::new(&Memory::host()),
+        None,
+    ));
 
     let path = scratch.join("file");
     let breaking = rustix::fs::open(&path, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty());
@@ -191,7 +202,12 @@ async fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
     let recalls = Recalls::new();
     recalls.route(Some(&NotificationQueue::new()));
     let cache = FileCache::new(1, identity, &recalls, thread.leases());
-    let grant = uncached(cache.open(&pinned, OFlags::RDONLY, &FileLocks::default(), None));
+    let grant = uncached(cache.open(
+        &pinned,
+        OFlags::RDONLY,
+        &FileLocks::new(&Memory::host()),
+        None,
+    ));
 
     let waiting = postponed(grant.filling());
     let mut ended = Box::pin(waiting.ended());
@@ -212,7 +228,12 @@ async fn a_read_into_the_page_cache_fails_with_eio_once_the_lease_thread_has_end
     renew_window(&recalls, Duration::from_secs(60)).await;
     let cache = FileCache::new(1, identity, &recalls, thread.leases());
     drop(thread);
-    let grant = uncached(cache.open(&pinned, OFlags::RDONLY, &FileLocks::default(), None));
+    let grant = uncached(cache.open(
+        &pinned,
+        OFlags::RDONLY,
+        &FileLocks::new(&Memory::host()),
+        None,
+    ));
 
     assert!(
         matches!(grant.filling(), Err(Unserved::Failed(Errno::IO))),
@@ -230,7 +251,7 @@ async fn a_read_into_the_page_cache_waits_for_an_open_that_widens_the_descriptio
     recalls.route(Some(&queue));
     renew_window(&recalls, Duration::from_secs(60)).await;
     let cache = FileCache::new(1, identity, &recalls, thread.leases());
-    let locks = FileLocks::default();
+    let locks = FileLocks::new(&Memory::host());
     let writer = rustix::fs::open(scratch.join("file"), OFlags::WRONLY, Mode::empty())
         .expect("the host writer opens");
     let grant = uncached(cache.open(&pinned, OFlags::RDONLY, &locks, None));
@@ -278,7 +299,7 @@ async fn an_open_takes_no_lease_on_the_description_that_a_waiting_open_replaces(
     recalls.route(Some(&queue));
     renew_window(&recalls, Duration::from_secs(60)).await;
     let cache = FileCache::new(1, identity, &recalls, thread.leases());
-    let locks = FileLocks::default();
+    let locks = FileLocks::new(&Memory::host());
     let grant = uncached_beside_a_host_writer(&cache, &pinned, &scratch.join("file"));
     let reading = cached(cache.open(&pinned, OFlags::RDONLY, &locks, None));
     let Err(Unserved::Postponed(widening)) = cache.open(&pinned, OFlags::RDWR, &locks, None) else {

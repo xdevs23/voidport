@@ -2,7 +2,7 @@ use std::os::fd::AsFd;
 
 use rustix::fs::{AtFlags, CWD, Mode, Timespec as HostTimespec, Timestamps, UTIME_NOW, UTIME_OMIT};
 use rustix::io::Errno;
-use voidport_memory::Buffer;
+use voidport_memory::{Buffer, Promise};
 use voidport_proto::attr::EntryOut;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{Frame, FrameWriter};
@@ -84,6 +84,7 @@ pub fn getattr(context: &Context<'_>, request: Request<'_, GetattrRequest>) -> O
 pub fn setattr(
     context: &Context<'_>,
     request: Request<'_, SetattrRequest>,
+    mut lock_set: Promise,
 ) -> Result<Reply, Unserved> {
     let session = context.session;
     let node = session.node(request.head().node_id.get())?;
@@ -139,7 +140,7 @@ pub fn setattr(
     let _open_until_reply = match size {
         Some(size) => {
             let handle = (valid & setattr_valid::HANDLE != 0).then(|| body.handle.get());
-            let (io, opened) = truncation(session, &node, &fd, handle)?;
+            let (io, opened) = truncation(session, &node, &fd, handle, &mut lock_set)?;
             rustix::fs::ftruncate(io.fd(), size.get())?;
             Some(opened)
         }
@@ -268,9 +269,17 @@ fn truncation(
     node: &Node,
     pinned: &NodeFd,
     handle: Option<u64>,
+    lock_set: &mut Promise,
 ) -> Result<(Io, Option<FileHandle>), Unserved> {
     let Some(handle) = handle else {
-        let file = super::file::handle(session, node, pinned, rustix::fs::OFlags::WRONLY, None)?;
+        let file = super::file::handle(
+            session,
+            node,
+            pinned,
+            rustix::fs::OFlags::WRONLY,
+            None,
+            lock_set,
+        )?;
         return Ok((file.io()?, Some(file)));
     };
     let file = {

@@ -5,7 +5,7 @@ use std::time::Duration;
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use voidport_control::HostDirectIo;
-use voidport_memory::Memory;
+use voidport_memory::Promise;
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::message::Request;
@@ -26,7 +26,7 @@ use super::node::entry_of;
 use super::{Context, OpResult, Reply, name_of};
 use crate::data::cache::{Grant, Pages, Unserved};
 use crate::data::handle::{Backing, FileHandle, Handle};
-use crate::data::locks::{FileLocks, Placed, RecordRoom, Records};
+use crate::data::locks::{FileLocks, LockRoom, Placed, Wanted};
 use crate::data::node::{Node, NodeRoom};
 use crate::data::session::{Link, Session};
 use crate::data::unnamed::NodeFd;
@@ -71,7 +71,12 @@ fn writes(flags: OFlags) -> bool {
 /// break, including a lease of its own session. Only a session that a recall
 /// can contact is leased a file: one with a share subscription and an open
 /// window.
-pub fn open(context: &Context<'_>, request: Request<'_, OpenRequest>) -> Result<Reply, Unserved> {
+pub fn open(
+    context: &Context<'_>,
+    request: Request<'_, OpenRequest>,
+    mut place: Promise,
+    mut lock_set: Promise,
+) -> Result<Reply, Unserved> {
     let session = context.session;
     let node = session.node(request.head().node_id.get())?;
     let namespace = session.namespace();
@@ -84,7 +89,9 @@ pub fn open(context: &Context<'_>, request: Request<'_, OpenRequest>) -> Result<
     if node.is_directory() {
         let (listing, pinned) = session.materialize(&node)?;
         let directory = Handle::Directory(Arc::new(listing));
-        let handle = session.handles().insert(node.id, directory, pinned);
+        let handle = session
+            .handles()
+            .insert(&mut place, node.id, directory, pinned);
         return Ok(context.reply(&OpenResponse {
             handle: U64::new(handle),
             flags: U32::ZERO,
@@ -93,11 +100,14 @@ pub fn open(context: &Context<'_>, request: Request<'_, OpenRequest>) -> Result<
     }
 
     let pinned = node.descriptor(&namespace)?.ok_or(Errno::STALE)?;
-    let file = handle(session, &node, &pinned, flags, None)?;
+    let file = handle(session, &node, &pinned, flags, None, &mut lock_set)?;
     let pages = reply_flags(file.grant());
-    let handle = session
-        .handles()
-        .insert(node.id, Handle::File(Arc::new(file)), Some(pinned));
+    let handle = session.handles().insert(
+        &mut place,
+        node.id,
+        Handle::File(Arc::new(file)),
+        Some(pinned),
+    );
     Ok(context.reply(&OpenResponse {
         handle: U64::new(handle),
         flags: U32::new(pages),
@@ -114,8 +124,11 @@ pub(super) fn handle(
     pinned: &NodeFd,
     flags: OFlags,
     created: Option<OwnedFd>,
+    lock_set: &mut Promise,
 ) -> Result<FileHandle, Unserved> {
-    let locks = session.locks().join(node.identity().ok_or(Errno::STALE)?);
+    let locks = session
+        .locks()
+        .join(node.identity().ok_or(Errno::STALE)?, lock_set);
     let backing = match node.cache() {
         Some(cache) => Backing::Session(cache.open(pinned, flags, locks.locks(), created)?),
         None => Backing::Own(Io::reopen(pinned.as_fd(), flags)?),
@@ -138,6 +151,8 @@ pub fn create(
     context: &Context<'_>,
     request: Request<'_, CreateRequest>,
     mut room: NodeRoom,
+    mut place: Promise,
+    mut lock_set: Promise,
 ) -> Result<Reply, Unserved> {
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
@@ -181,7 +196,14 @@ pub fn create(
     if created.is_none() && writes(flags) {
         resolved.node.require_writable()?;
     }
-    let file = handle(session, &resolved.node, &node_pin, flags, created)?;
+    let file = handle(
+        session,
+        &resolved.node,
+        &node_pin,
+        flags,
+        created,
+        &mut lock_set,
+    )?;
     let pages = reply_flags(file.grant());
     // The insert is a separate statement so the lock of the handle table is
     // released with it. Written inside the reply below, the lock would be held
@@ -189,6 +211,7 @@ pub fn create(
     // node table would give the request path a lock order against
     // `Session::summary`.
     let handle = session.handles().insert(
+        &mut place,
         resolved.node.id,
         Handle::File(Arc::new(file)),
         Some(node_pin),
@@ -327,9 +350,8 @@ pub fn getlk(context: &Context<'_>, request: Request<'_, GetlkRequest>) -> Resul
 pub enum Locked {
     Answered(Reply),
     Waiting(LockWait),
-    /// Nothing changed: the host failed to allocate room for this many ranges
-    /// to record the lock.
-    NeedsRoom(usize),
+    /// Nothing changed: the host failed to allocate what the lock needs.
+    NeedsRoom(Wanted),
 }
 
 /// The locks of the wire lock holders of the session are on one open file
@@ -347,12 +369,12 @@ pub enum Locked {
 /// non-blocking one, and a conflict on a request that asked to wait becomes a
 /// [`LockWait`] the connection polls asynchronously.
 ///
-/// `records` is the room that an earlier run of the request asked for in
+/// `room` is the room that an earlier run of the request asked for in
 /// [`Locked::NeedsRoom`].
 pub fn setlk(
     context: &Context<'_>,
     request: Request<'_, SetlkRequest>,
-    records: Option<Records>,
+    room: Option<LockRoom>,
 ) -> Result<Locked, Unserved> {
     let body = request.body();
     let file = context.session.handles().file(body.handle.get())?;
@@ -360,10 +382,7 @@ pub fn setlk(
     file.permits(kind)?;
     let holder = body.lock.owner.get();
     let wait = body.flags.get() & setlk_flags::WAIT != 0;
-    let room = RecordRoom {
-        memory: context.memory,
-        reserved: records,
-    };
+    let room = room.unwrap_or_default();
     let placed = match kind {
         LockKind::Unlock => file.locks().unlock(holder, range, room)?,
         LockKind::Read | LockKind::Write => {
@@ -373,14 +392,13 @@ pub fn setlk(
     };
     match placed {
         Placed::Done => Ok(Locked::Answered(context.reply(&SetlkResponse {})?)),
-        Placed::NeedsRoom(len) => Ok(Locked::NeedsRoom(len)),
+        Placed::NeedsRoom(wanted) => Ok(Locked::NeedsRoom(wanted)),
         Placed::Waiting => Ok(Locked::Waiting(LockWait {
             locks: Arc::downgrade(file.locks()),
             holder,
             kind,
             range,
             request_id: context.request_id,
-            memory: Arc::clone(context.memory),
             attempts: 0,
             settled: false,
         })),
@@ -412,8 +430,6 @@ pub struct LockWait {
     kind: LockKind,
     range: LockRange,
     request_id: u64,
-    /// The memory that an attempt waits on for the room of its record.
-    memory: Arc<Memory>,
     attempts: u32,
     /// Tells the drop glue a cancelled wait from a finished one.
     settled: bool,
@@ -440,8 +456,9 @@ impl LockWait {
                     return Some(self.encode(Ok(())));
                 }
                 Ok(Placed::Waiting) => tokio::time::sleep(self.backoff()).await,
-                // The attempt is made again at once with the room.
-                Ok(Placed::NeedsRoom(len)) => room = Some(self.memory.reserved(len).await),
+                // The attempt is made again at once with the room. A set that
+                // is gone ends the wait in that attempt.
+                Ok(Placed::NeedsRoom(wanted)) => room = wanted.obtain().await,
                 Err(error) => {
                     self.settled = true;
                     self.abandon();
@@ -491,15 +508,13 @@ impl LockWait {
 impl LockWait {
     /// A set gone with the last handle of the session on the file returns
     /// `EBADF`, as a waiting lock whose descriptor was closed does.
-    fn retry(&self, reserved: Option<Records>) -> Result<Placed, Errno> {
-        let room = RecordRoom {
-            memory: &self.memory,
-            reserved,
-        };
-        self.locks
-            .upgrade()
-            .ok_or(Errno::BADF)?
-            .retry(self.holder, self.kind, self.range, room)
+    fn retry(&self, room: Option<LockRoom>) -> Result<Placed, Errno> {
+        self.locks.upgrade().ok_or(Errno::BADF)?.retry(
+            self.holder,
+            self.kind,
+            self.range,
+            room.unwrap_or_default(),
+        )
     }
 
     fn abandon(&self) {

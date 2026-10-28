@@ -24,7 +24,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use rustix::io::Errno;
-use voidport_memory::{Attempt, Places, Promise, Refused, Room as _, Spare};
+use voidport_memory::{Attempt, Memory, Places, Promise, Refused, Room as _, Spare};
 use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::{EffectiveMode, HostBacking, NamespacePath};
 
@@ -395,6 +395,12 @@ impl TableRoom {
             names.reserve(attempt, 1)?;
         }
         Ok(room)
+    }
+
+    /// The memory the room was reserved through.
+    #[must_use]
+    pub fn memory(&self) -> &Arc<Memory> {
+        self.spare.memory()
     }
 }
 
@@ -949,7 +955,6 @@ mod tests {
     use std::os::fd::AsFd as _;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use voidport_memory::Memory;
     use voidport_rules::{HostTarget, Name};
 
     fn path(raw: &str) -> NamespacePath {

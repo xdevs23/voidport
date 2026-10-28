@@ -27,7 +27,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, In
 use tokio::net::{TcpStream, UnixStream, tcp, unix};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
-use voidport_memory::{Buffer, Memory, Reserved};
+use voidport_memory::{Buffer, Memory, Promise, Reserved};
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
@@ -52,6 +52,7 @@ use zerocopy::FromBytes as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::handle::FileHandle;
+use super::locks::Wanted;
 use super::ops::{self, Buffers, Reply, Served};
 use super::pool::Thread;
 use super::server::DataPlane;
@@ -678,6 +679,14 @@ impl<P: Replies> Connection<P> {
         self.unless_stopped(self.session.node_room()).await
     }
 
+    async fn handle_place(&self) -> Result<Promise, End> {
+        self.unless_stopped(self.session.handle_place()).await
+    }
+
+    async fn lock_set_place(&self) -> Result<Promise, End> {
+        self.unless_stopped(self.session.lock_set_place()).await
+    }
+
     async fn buffer(&self, len: usize, alignment: usize) -> Result<Buffer, End> {
         self.unless_stopped(self.plane.memory().buffer(len, alignment))
             .await
@@ -1154,12 +1163,11 @@ async fn forget<P: Replies>(
         return Ok(false);
     };
     let session = Arc::clone(&connection.session);
-    let memory = Arc::clone(connection.plane.memory());
     let runtime = connection.runtime.clone();
     let served = thread
         .run(move || {
             let _runtime = runtime.enter();
-            ops::serve(&session, &memory, &bytes, Buffers::default())
+            ops::serve(&session, &bytes, Buffers::default())
         })
         .await;
     drop(thread);
@@ -1226,8 +1234,9 @@ async fn read_whole<R: AsyncRead + Unpin>(reader: &mut R, buffer: &mut [u8]) -> 
 }
 
 /// The reply buffers of a link target, an attribute value and an attribute name
-/// list, the buffer for the name list read from the host, and the place of a
-/// node a request may admit.
+/// list, the buffer for the name list read from the host, the place of a node
+/// a request may admit, and the places of a handle and a lock set it may
+/// add.
 async fn buffers_for<P: Replies>(
     connection: &Connection<P>,
     frame: &Frame<'_>,
@@ -1240,8 +1249,10 @@ async fn buffers_for<P: Replies>(
             ))
             .await?,
             list: None,
-            records: None,
+            lock_room: None,
             nodes: None,
+            handle: None,
+            lock_set: None,
         },
         Ok(Opcode::Getxattr) => {
             let size = frame
@@ -1257,8 +1268,10 @@ async fn buffers_for<P: Replies>(
                     .await?
                 },
                 list: None,
-                records: None,
+                lock_room: None,
                 nodes: None,
+                handle: None,
+                lock_set: None,
             }
         }
         Ok(Opcode::Listxattr) => {
@@ -1273,15 +1286,31 @@ async fn buffers_for<P: Replies>(
             Buffers {
                 reply: reply(FrameWriter::response_len::<ListxattrResponse>(stream)).await?,
                 list: Some(connection.buffer(LIMITS.xattr_list_max as usize, 1).await?),
-                records: None,
+                lock_room: None,
                 nodes: None,
+                handle: None,
+                lock_set: None,
             }
         }
-        Ok(opcode) if ops::admits_a_node(opcode) => Buffers {
-            nodes: Some(connection.node_room().await?),
+        Ok(opcode) => Buffers {
+            nodes: if ops::admits_a_node(opcode) {
+                Some(connection.node_room().await?)
+            } else {
+                None
+            },
+            handle: if ops::opens_a_handle(opcode) {
+                Some(connection.handle_place().await?)
+            } else {
+                None
+            },
+            lock_set: if ops::joins_a_lock_set(opcode) {
+                Some(connection.lock_set_place().await?)
+            } else {
+                None
+            },
             ..Buffers::default()
         },
-        _ => Buffers::default(),
+        Err(_) => Buffers::default(),
     })
 }
 
@@ -1300,13 +1329,12 @@ async fn serve_plain<P: Replies>(
     let mut waited = None;
     let served = loop {
         let session = Arc::clone(&connection.session);
-        let memory = Arc::clone(connection.plane.memory());
         let runtime = connection.runtime.clone();
         let handed = std::mem::take(&mut buffers);
         let served = thread
             .run(move || {
                 let _runtime = runtime.enter();
-                let served = ops::serve(&session, &memory, &bytes, handed);
+                let served = ops::serve(&session, &bytes, handed);
                 (served, bytes)
             })
             .await;
@@ -1336,7 +1364,7 @@ async fn serve_plain<P: Replies>(
                 let ended = until_again(&connection, &bytes, &postponed, &mut buffers);
                 (ended.await, Some(postponed))
             }
-            Served::NeedsRoom(len) => (until_room(&connection, len, &mut buffers).await, None),
+            Served::NeedsRoom(room) => (until_room(&connection, &room, &mut buffers).await, None),
             served => break served,
         };
         if let Some(Err(errno)) = ended {
@@ -1434,16 +1462,15 @@ async fn until_again<P: Replies>(
     Some(ended)
 }
 
-/// Puts room for `len` lock ranges into `buffers` for the next run of the
+/// Puts what a lock change asked for into `buffers` for the next run of the
 /// request. `None` once the connection stops first, and the request never
 /// started.
 async fn until_room<P: Replies>(
     connection: &Connection<P>,
-    len: usize,
+    wanted: &Wanted,
     buffers: &mut Buffers,
 ) -> Option<Result<(), Errno>> {
-    let room = connection.plane.memory().reserved(len);
-    buffers.records = Some(connection.unless_stopped(room).await.ok()?);
+    buffers.lock_room = connection.unless_stopped(wanted.obtain()).await.ok()?;
     Some(Ok(()))
 }
 
@@ -3196,8 +3223,8 @@ pub(crate) mod tests {
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_waiting_lock_whose_record_is_refused_parks_until_a_wake() {
-            // The first run of the request gets its record, and meets the lock
-            // of another open file description of the log on the host.
+            // The first run of the request receives its record, and then finds
+            // the lock of another open file description of the log on the host.
             let (plane, lifted, mut failures) = refusing_records("conn-refused-lock-wait", 2);
             let memory = Arc::clone(plane.plane.memory());
             let log = plane.file("log", b"");

@@ -105,8 +105,12 @@ pub struct Session {
     /// The free places of the node table.
     node_places: Places,
     handles: Mutex<HandleTable>,
+    /// The free places of the handle table.
+    handle_places: Places,
     connections: Mutex<connections::Connections>,
     locks: Arc<LockSets>,
+    /// The free places of the lock sets.
+    lock_set_places: Places,
     leases: Arc<Leases>,
     recalls: Arc<Recalls>,
 }
@@ -149,6 +153,8 @@ impl Session {
         } = identity;
         let context = namespace.rules().walk(&subpath).ok_or(Errno::NOENT)?;
         let recalls = Recalls::new();
+        let handles = HandleTable::new(generations.space(), room.memory());
+        let locks = Arc::new(LockSets::new(room.memory()));
         let mut nodes = NodeTable::new(room, generations.space(), releases);
         match context.state() {
             voidport_rules::DirState::Synthesized => {
@@ -219,9 +225,11 @@ impl Session {
             removed_names,
             node_places: nodes.places(),
             nodes: Mutex::new(nodes),
-            handles: Mutex::new(HandleTable::new(generations.space())),
+            handle_places: handles.places(),
+            handles: Mutex::new(handles),
             connections: Mutex::default(),
-            locks: Arc::new(LockSets::default()),
+            lock_set_places: locks.places(),
+            locks,
             leases,
             recalls,
         })

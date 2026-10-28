@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use rustix::fs::OFlags;
 use rustix::io::{Errno, ReadWriteFlags};
+use voidport_memory::{Attempt, Memory, Places, Promise, Refused, Room as _, Spare};
 use voidport_proto::ops::file::ReadInto;
 use voidport_rules::Name;
 
@@ -183,6 +184,9 @@ pub enum Handle {
 pub struct HandleTable {
     handles: HashMap<u64, Entry>,
     ids: IdSpace,
+    /// The room the map has for handles not opened yet, which a
+    /// [`HandleRoom`] is promised.
+    spare: Spare,
 }
 
 #[derive(Clone, Debug)]
@@ -201,16 +205,54 @@ struct Entry {
 
 impl HandleTable {
     #[must_use]
-    pub fn new(ids: IdSpace) -> Self {
+    pub fn new(ids: IdSpace, memory: &Arc<Memory>) -> Self {
         Self {
             handles: HashMap::new(),
             ids,
+            spare: Spare::new(memory),
         }
+    }
+
+    /// Hands out the free places of the table without its lock.
+    #[must_use]
+    pub fn places(&self) -> Places {
+        self.spare.places()
+    }
+
+    /// A place for a handle not opened yet, with room in the map.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the host fails to allocate the room.
+    pub fn promise(&mut self, attempt: &Attempt<'_>) -> Result<Promise, Refused> {
+        let Self { handles, spare, .. } = self;
+        spare.promise(attempt, 1, |attempt, places| {
+            attempt.reserve(handles, places)?;
+            Ok(handles.spare())
+        })
     }
 
     /// The table has no size limit: an open handle costs a descriptor, and the
     /// host limits how many the process may have.
-    pub fn insert(&mut self, node_id: u64, handle: Handle, node_descriptor: Option<NodeFd>) -> u64 {
+    ///
+    /// The handle spends a place of `room`. An open runs on a pool thread under
+    /// the table lock, where it cannot wait for memory, and after host calls it
+    /// cannot undo, so its place is reserved before.
+    ///
+    /// # Panics
+    ///
+    /// When every place of `room` is spent, or `room` was promised by another
+    /// table.
+    pub fn insert(
+        &mut self,
+        room: &mut Promise,
+        node_id: u64,
+        handle: Handle,
+        node_descriptor: Option<NodeFd>,
+    ) -> u64 {
+        self.spare
+            .spend(room)
+            .expect("an open reserves the place of its handle");
         let id = self.ids.take();
         match self.handles.entry(id) {
             Slot::Vacant(vacant) => {
@@ -262,11 +304,15 @@ impl HandleTable {
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
-        self.handles.remove(&id).is_some()
+        let removed = self.handles.remove(&id).is_some();
+        self.spare.credit(self.handles.spare());
+        removed
     }
 
+    /// Clearing does not shrink the map, whose room promised places may need.
     pub fn clear(&mut self) {
         self.handles.clear();
+        self.spare.credit(self.handles.spare());
     }
 
     #[must_use]
@@ -297,7 +343,12 @@ mod tests {
         let identity = crate::host::attr::HostAttr::of(pinned.as_fd())
             .expect("stattable")
             .node_identity();
-        Arc::new(LockSets::default()).join(identity)
+        let memory = Memory::host();
+        let sets = Arc::new(LockSets::new(&memory));
+        let mut place = memory
+            .optional(|attempt| sets.promise(attempt))
+            .expect("a place");
+        sets.join(identity, &mut place)
     }
 
     fn handle(scratch: &TempDir) -> FileHandle {
@@ -389,11 +440,24 @@ mod tests {
     #[test]
     fn handles_are_typed_and_named_once() {
         let scratch = TempDir::new("handle");
-        let mut table = HandleTable::new(crate::data::ids::Generations::seeded().space());
+        let memory = Memory::host();
+        let mut table = HandleTable::new(crate::data::ids::Generations::seeded().space(), &memory);
         assert!(table.is_empty());
+        let place = |table: &mut HandleTable| {
+            memory
+                .optional(|attempt| table.promise(attempt))
+                .expect("a place")
+        };
+        let (mut first, mut second) = (place(&mut table), place(&mut table));
 
-        let file = table.insert(1, Handle::File(Arc::new(handle(&scratch))), None);
+        let file = table.insert(
+            &mut first,
+            1,
+            Handle::File(Arc::new(handle(&scratch))),
+            None,
+        );
         let listing = table.insert(
+            &mut second,
             2,
             Handle::Directory(Arc::new(DirListing::new(Vec::new()))),
             None,
@@ -418,11 +482,23 @@ mod tests {
 
         assert!(table.remove(file));
         assert!(!table.remove(file));
-        let _id = table.insert(3, Handle::File(Arc::new(handle(&scratch))), None);
+        let mut third = place(&mut table);
+        let _id = table.insert(
+            &mut third,
+            3,
+            Handle::File(Arc::new(handle(&scratch))),
+            None,
+        );
 
         table.clear();
         assert!(table.is_empty());
-        let after = table.insert(4, Handle::File(Arc::new(handle(&scratch))), None);
+        let mut fourth = place(&mut table);
+        let after = table.insert(
+            &mut fourth,
+            4,
+            Handle::File(Arc::new(handle(&scratch))),
+            None,
+        );
         assert!(after > listing, "handle ids are not reused");
     }
 }

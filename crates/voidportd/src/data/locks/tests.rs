@@ -3,6 +3,7 @@ use crate::host::attr::HostAttr;
 use crate::host::open::reopen;
 use std::fs;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use voidport_memory::Memory;
 use voidport_test_host::TempDir;
 
@@ -24,41 +25,26 @@ fn placed(placed: Result<Placed, Errno>, expected: &str) {
     );
 }
 
-/// Room from the host for each record.
-fn room(memory: &Arc<Memory>) -> RecordRoom<'_> {
-    RecordRoom {
-        memory,
-        reserved: None,
-    }
-}
-
 /// The calls of the set with room from the host for the record.
 impl FileLocks {
     fn place_with_room(
-        &self,
+        self: &Arc<Self>,
         holder: u64,
         kind: LockKind,
         range: LockRange,
         wait: bool,
         description: &Arc<Description>,
     ) -> Result<Placed, Errno> {
-        self.place(
-            holder,
-            kind,
-            range,
-            wait,
-            description,
-            room(&Memory::host()),
-        )
+        self.place(holder, kind, range, wait, description, LockRoom::default())
     }
 
     fn retry_with_room(
-        &self,
+        self: &Arc<Self>,
         holder: u64,
         kind: LockKind,
         range: LockRange,
     ) -> Result<Placed, Errno> {
-        self.retry(holder, kind, range, room(&Memory::host()))
+        self.retry(holder, kind, range, LockRoom::default())
     }
 }
 
@@ -80,16 +66,52 @@ fn identity(pinned: &Arc<OwnedFd>) -> NodeIdentity {
         .node_identity()
 }
 
+/// The lock sets of a session, with the memory their places are promised
+/// through.
+struct Sets {
+    sets: Arc<LockSets>,
+    memory: Arc<Memory>,
+}
+
+impl Sets {
+    fn new() -> Self {
+        let memory = Memory::host();
+        Self {
+            sets: Arc::new(LockSets::new(&memory)),
+            memory,
+        }
+    }
+
+    fn place(&self) -> Promise {
+        self.memory
+            .optional(|attempt| self.sets.promise(attempt))
+            .expect("a place")
+    }
+
+    fn join(&self, pinned: &Arc<OwnedFd>) -> Membership {
+        self.sets.join(identity(pinned), &mut self.place())
+    }
+}
+
 fn described(pinned: &OwnedFd, flags: OFlags) -> Arc<Description> {
     Description::open(pinned.as_fd(), flags).expect("reopens")
 }
 
-fn file(scratch: &TempDir, name: &str) -> (FileLocks, Arc<Description>, OwnedFd) {
+fn file(scratch: &TempDir, name: &str) -> (Arc<FileLocks>, Arc<Description>, OwnedFd) {
+    file_in(&Memory::host(), scratch, name)
+}
+
+/// [`file`] with the places of its holders in `memory`.
+fn file_in(
+    memory: &Arc<Memory>,
+    scratch: &TempDir,
+    name: &str,
+) -> (Arc<FileLocks>, Arc<Description>, OwnedFd) {
     let path = scratch.write(name, &[0u8; 64]);
     let pinned = pin(&path);
     let probe = reopen(pinned.as_fd(), OFlags::RDWR).expect("reopens");
     (
-        FileLocks::default(),
+        Arc::new(FileLocks::new(memory)),
         described(&pinned, OFlags::RDWR),
         probe,
     )
@@ -199,7 +221,7 @@ fn read_locks_move_to_the_description_the_session_opens_again() {
     let path = scratch.write("file", &[0u8; 64]);
     let pinned = pin(&path);
     let probe = reopen(pinned.as_fd(), OFlags::RDWR).expect("reopens");
-    let locks = FileLocks::default();
+    let locks = Arc::new(FileLocks::new(&Memory::host()));
     let read_only = described(&pinned, OFlags::RDONLY);
     for span in [range(0, 9), range(20, 29)] {
         placed(
@@ -241,7 +263,7 @@ fn read_locks_move_to_the_description_the_session_opens_again() {
     );
 }
 
-fn waiting(locks: &FileLocks, description: &Arc<Description>, holder: u64, span: LockRange) {
+fn waiting(locks: &Arc<FileLocks>, description: &Arc<Description>, holder: u64, span: LockRange) {
     assert!(
         matches!(
             locks.place_with_room(holder, LockKind::Write, span, true, description),
@@ -283,6 +305,86 @@ fn a_waiting_request_keeps_its_record_until_it_ends() {
 
     locks.release_holder(2);
     placed(retry(3), "placed");
+}
+
+fn refusing() -> (Arc<Memory>, Arc<AtomicBool>) {
+    let refusing = Arc::new(AtomicBool::new(true));
+    let memory = Memory::refusing({
+        let refusing = Arc::clone(&refusing);
+        move |_| refusing.load(Ordering::SeqCst)
+    });
+    (memory, refusing)
+}
+
+#[tokio::test]
+async fn a_refused_place_for_a_holder_changes_nothing_and_parks_until_a_wake() {
+    let scratch = TempDir::new("locks");
+    let (memory, refusing) = refusing();
+    let (locks, description, probe) = file_in(&memory, &scratch, "file");
+    let place = |room| locks.place(1, LockKind::Write, range(0, 9), false, &description, room);
+    let Ok(Placed::NeedsRoom(wanted)) = place(LockRoom::default()) else {
+        panic!("the host refuses a place for the holder");
+    };
+    assert!(!taken(&probe, range(0, 9)), "nothing was locked");
+    assert_eq!(locks.state().holders.len(), 0);
+
+    let mut obtained = std::pin::pin!(wanted.obtain());
+    assert!(crate::data::pending(&mut obtained).await, "the room parks");
+    assert_eq!(memory.parked(), 1);
+    refusing.store(false, Ordering::SeqCst);
+    memory.wake();
+    let room = obtained.await.expect("the set is still there");
+    refusing.store(true, Ordering::SeqCst);
+    placed(place(room), "placed with the room it waited for");
+    assert!(taken(&probe, range(0, 9)));
+}
+
+#[tokio::test]
+async fn a_conflict_whose_waiting_holder_is_refused_a_place_parks_and_then_waits() {
+    let scratch = TempDir::new("locks");
+    let (memory, refusing) = refusing();
+    let (locks, description, _probe) = file_in(&memory, &scratch, "file");
+    refusing.store(false, Ordering::SeqCst);
+    placed(
+        locks.place_with_room(1, LockKind::Write, range(0, 9), false, &description),
+        "free",
+    );
+    let places: Vec<Promise> =
+        std::iter::from_fn(|| locks.state().spare.places().take(1)).collect();
+    refusing.store(true, Ordering::SeqCst);
+    let wait = |room| locks.place(2, LockKind::Write, range(0, 9), true, &description, room);
+    let Ok(Placed::NeedsRoom(wanted)) = wait(LockRoom::default()) else {
+        panic!("the host refuses a place for the waiting holder");
+    };
+    assert_eq!(locks.waiting_requests(), 0, "nothing waits yet");
+
+    let mut obtained = std::pin::pin!(wanted.obtain());
+    assert!(crate::data::pending(&mut obtained).await, "the room parks");
+    drop(places);
+    refusing.store(false, Ordering::SeqCst);
+    memory.wake();
+    let room = obtained.await.expect("the set is still there");
+    refusing.store(true, Ordering::SeqCst);
+    assert!(matches!(wait(room), Ok(Placed::Waiting)));
+    assert_eq!(locks.waiting_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_wait_for_room_ends_when_the_set_is_gone() {
+    let scratch = TempDir::new("locks");
+    let (memory, _refusing) = refusing();
+    let (locks, description, probe) = file_in(&memory, &scratch, "file");
+    let Ok(Placed::NeedsRoom(wanted)) =
+        locks.place_with_room(1, LockKind::Write, range(0, 9), false, &description)
+    else {
+        panic!("the host refuses a place for the holder");
+    };
+    let mut obtained = std::pin::pin!(wanted.obtain());
+    assert!(crate::data::pending(&mut obtained).await, "the room parks");
+    drop(locks);
+    memory.wake();
+    assert!(obtained.await.is_none(), "the set is gone");
+    assert!(!taken(&probe, range(0, 9)));
 }
 
 #[test]
@@ -368,7 +470,7 @@ fn ranges_are_kept_as_the_kernel_holds_them() {
 fn the_last_handle_closing_releases_every_lock_a_wait_still_has() {
     let scratch = TempDir::new("locks");
     let (locks, description, probe) = file(&scratch, "file");
-    let other = FileLocks::default();
+    let other = Arc::new(FileLocks::new(&Memory::host()));
     let theirs = Description::of(
         reopen(probe.as_fd(), OFlags::RDWR).expect("reopens"),
         OFlags::RDWR,
@@ -478,8 +580,8 @@ fn write_locks_remain_on_the_description_they_are_on() {
 }
 
 fn apply(held: &mut Held, kind: LockKind, range: LockRange) {
-    let room = held
-        .room(room(&Memory::host()))
+    let room = Memory::host()
+        .optional(|attempt| attempt.reserved(ranges_after_change(held.ranges.len())))
         .expect("room for the ranges");
     held.ranges = held.applied(kind, range, room);
 }
@@ -566,20 +668,17 @@ fn a_handle_permits_the_lock_kinds_its_access_covers() {
 fn every_handle_on_a_file_shares_its_lock_set() {
     let scratch = TempDir::new("locks");
     let path = scratch.write("file", &[0u8; 64]);
-    let sets = Arc::new(LockSets::default());
+    let sets = Sets::new();
     let (one, two) = (pin(&path), pin(&path));
-    let first = sets.join(identity(&one));
-    let second = sets.join(identity(&two));
+    let first = sets.join(&one);
+    let second = sets.join(&two);
     assert!(
         Arc::ptr_eq(first.locks(), second.locks()),
         "one set per file"
     );
 
     let other = pin(&scratch.write("other", &[0u8; 64]));
-    assert!(!Arc::ptr_eq(
-        first.locks(),
-        sets.join(identity(&other)).locks()
-    ));
+    assert!(!Arc::ptr_eq(first.locks(), sets.join(&other).locks()));
 }
 
 #[test]
@@ -589,9 +688,9 @@ fn the_last_handle_to_leave_releases_the_set_before_another_starts() {
     let pinned = pin(&path);
     let probe = reopen(pinned.as_fd(), OFlags::RDWR).expect("reopens");
     let description = described(&pinned, OFlags::RDWR);
-    let sets = Arc::new(LockSets::default());
-    let first = sets.join(identity(&pinned));
-    let second = sets.join(identity(&pinned));
+    let sets = Sets::new();
+    let first = sets.join(&pinned);
+    let second = sets.join(&pinned);
     placed(
         first
             .locks()
@@ -608,7 +707,7 @@ fn the_last_handle_to_leave_releases_the_set_before_another_starts() {
         "the last handle released the set's locks"
     );
 
-    let again = sets.join(identity(&pinned));
+    let again = sets.join(&pinned);
     assert!(
         !Arc::ptr_eq(&old, again.locks()),
         "a new set, not the old one"
@@ -624,10 +723,10 @@ fn the_last_handle_to_leave_releases_the_set_before_another_starts() {
 #[test]
 fn a_waiting_request_is_counted_until_it_ends() {
     let scratch = TempDir::new("locks");
-    let sets = Arc::new(LockSets::default());
+    let sets = Sets::new();
     let locked = |name| {
         let pinned = pin(&scratch.write(name, &[0u8; 64]));
-        let joined = sets.join(identity(&pinned));
+        let joined = sets.join(&pinned);
         let description = described(&pinned, OFlags::RDWR);
         placed(
             joined
@@ -642,7 +741,7 @@ fn a_waiting_request_is_counted_until_it_ends() {
     waiting(one.locks(), &one_description, 2, range(0, 9));
     waiting(one.locks(), &one_description, 3, range(0, 9));
     waiting(two.locks(), &two_description, 2, range(0, 9));
-    assert_eq!(sets.waiting_requests(), 3);
+    assert_eq!(sets.sets.waiting_requests(), 3);
 
     one.locks().release_holder(1);
     placed(
@@ -650,7 +749,11 @@ fn a_waiting_request_is_counted_until_it_ends() {
         "placed",
     );
     two.locks().abandon(2);
-    assert_eq!(sets.waiting_requests(), 1, "only lock holder 3 still waits");
+    assert_eq!(
+        sets.sets.waiting_requests(),
+        1,
+        "only lock holder 3 still waits"
+    );
 }
 
 #[test]
@@ -659,10 +762,22 @@ fn two_names_of_one_file_share_its_lock_set() {
     let path = scratch.write("file", &[0u8; 64]);
     let link = path.with_file_name("link");
     fs::hard_link(&path, &link).expect("linkable");
-    let sets = Arc::new(LockSets::default());
+    let sets = Sets::new();
     let (one, two) = (pin(&path), pin(&link));
     assert!(Arc::ptr_eq(
-        sets.join(identity(&one)).locks(),
-        sets.join(identity(&two)).locks()
+        sets.join(&one).locks(),
+        sets.join(&two).locks()
     ));
+}
+
+#[test]
+fn a_file_joined_again_spends_no_place() {
+    let scratch = TempDir::new("locks");
+    let pinned = pin(&scratch.write("file", &[0u8; 64]));
+    let sets = Sets::new();
+    let mut place = sets.place();
+    let first = sets.sets.join(identity(&pinned), &mut place);
+    assert!(place.is_spent());
+    let second = sets.sets.join(identity(&pinned), &mut place);
+    assert!(Arc::ptr_eq(first.locks(), second.locks()));
 }
