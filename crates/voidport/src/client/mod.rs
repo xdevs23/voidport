@@ -39,8 +39,8 @@ use voidport_proto::error::FramingError;
 use voidport_proto::frame::Frame;
 use voidport_proto::limits::{LIMITS, Part};
 use voidport_proto::message::{RequestBody, RequestHead, ResponseBody, ResponseOutcome};
-use voidport_session::Backoff;
-use voidport_session::handshake::{Disposition, HandshakeError, TooLong};
+use voidport_session::backoff::Pauses;
+use voidport_session::handshake::{Failure, HandshakeError, TooLong};
 use voidport_session::owed;
 use voidport_session::probe::{Action as ProbeAction, Driver, Event};
 use voidport_session::reconnect::{Cause, FIRST_GENERATION, Lost, Machine, Phase, Refusals, Serve};
@@ -158,7 +158,7 @@ struct State {
     machine: Machine<Arc<Pool>>,
     probe: Option<tokio::task::AbortHandle>,
     reason: Option<Death>,
-    backoff: Backoff,
+    pauses: Pauses,
     tick: u64,
 }
 
@@ -260,7 +260,7 @@ impl Client {
                     machine: Machine::connected(pool),
                     probe: None,
                     reason: None,
-                    backoff: Backoff::seeded(seed()),
+                    pauses: Pauses::seeded(seed()),
                     tick: 0,
                 }),
                 changes,
@@ -663,9 +663,9 @@ impl Client {
     ) -> ProbeAction {
         let mut state = self.lock();
         let State {
-            machine, backoff, ..
+            machine, pauses, ..
         } = &mut *state;
-        let action = driver.advance(event, machine, backoff);
+        let action = driver.advance(event, machine, pauses);
         if let ProbeAction::Refused { repeated } = action {
             if let Some(reason) = reason {
                 if !repeated {
@@ -810,7 +810,7 @@ impl Drop for Client {
 }
 
 /// One per mount at a time, owned by the state machine and cancelled by
-/// teardown, so that a dial or a backoff in flight never delays an unmount.
+/// teardown, so that a dial or a pause in flight never delays an unmount.
 /// `token` identifies this task to the mount. Every transition of the task
 /// first checks that `token` is still the current one, because an abort takes
 /// effect only at the next await and this task may already be past its last.
@@ -837,18 +837,14 @@ async fn reconnect(client: Weak<Client>, token: u64) {
                         Event::Dialed(Ok(()))
                     }
                     Ok(Err(error)) => {
-                        reason = refusal(&error);
-                        let disposition = if reason.is_some() {
-                            Disposition::Unservable
-                        } else {
-                            Disposition::Retry
-                        };
+                        let (class, death) = connect_failure(&error);
+                        reason = Some(death);
                         failure = Some(AttemptFailure::Dial(error));
-                        Event::Dialed(Err(disposition))
+                        Event::Dialed(Err(class))
                     }
                     Err(_elapsed) => {
                         failure = Some(AttemptFailure::Unanswered);
-                        Event::Dialed(Err(Disposition::Retry))
+                        Event::Dialed(Err(Failure::Transport))
                     }
                 };
             }
@@ -861,24 +857,24 @@ async fn reconnect(client: Weak<Client>, token: u64) {
                 }
                 return;
             }
-            ProbeAction::Sleep { delay, failed } => {
+            ProbeAction::Pause { pause, attempt, .. } => {
                 match failure.take() {
                     Some(AttemptFailure::Dial(error)) => tracing::warn!(
-                        attempts = failed,
+                        attempts = attempt,
                         %error,
                         "a reconnect attempt failed; requests wait until the server is back"
                     ),
                     Some(AttemptFailure::Unanswered) => tracing::warn!(
-                        attempts = failed,
+                        attempts = attempt,
                         "a reconnect attempt got no answer within its bound; requests wait until the server is back"
                     ),
                     None => tracing::warn!(
-                        attempts = failed,
+                        attempts = attempt,
                         "a reconnect attempt failed; requests wait until the server is back"
                     ),
                 }
                 drop(client);
-                tokio::time::sleep(delay).await;
+                tokio::time::sleep(pause.duration()).await;
                 event = Event::Continue;
             }
             ProbeAction::Stop => return,
@@ -929,20 +925,18 @@ fn seed() -> u64 {
     RandomState::new().build_hasher().finish()
 }
 
-fn connect_failure(error: &ConnectError) -> (voidport_session::handshake::Failure, Death) {
-    use voidport_session::handshake::Failure;
+fn connect_failure(error: &ConnectError) -> (Failure, Death) {
     let failure = failure(error);
     let reason = error.to_string();
     let death = match (failure, error) {
-        (Failure::Transport, _) => Death::Transport(reason),
+        (Failure::NothingListens | Failure::Transport, _) => Death::Transport(reason),
         (_, ConnectError::Protocol { .. }) => Death::Protocol(reason),
         _ => Death::Refused(reason),
     };
     (failure, death)
 }
 
-fn failure(error: &ConnectError) -> voidport_session::handshake::Failure {
-    use voidport_session::handshake::Failure;
+fn failure(error: &ConnectError) -> Failure {
     match error {
         ConnectError::Refused { status } => {
             Failure::Refused(voidport_session::handshake::Refusal::from_linux_errno(
@@ -952,16 +946,11 @@ fn failure(error: &ConnectError) -> voidport_session::handshake::Failure {
         ConnectError::RootNodeId { .. } | ConnectError::Protocol { .. } => {
             Failure::InvalidHandshake
         }
-        ConnectError::Connect { .. } | ConnectError::Transport { .. } => Failure::Transport,
+        ConnectError::Connect { source, .. } => source
+            .raw_os_error()
+            .map_or(Failure::Transport, Failure::of_connect_errno),
+        ConnectError::Transport { .. } => Failure::Transport,
         ConnectError::TooLong => Failure::Local,
-    }
-}
-
-fn refusal(error: &ConnectError) -> Option<Death> {
-    let (failure, death) = connect_failure(error);
-    match failure.disposition() {
-        Disposition::Retry => None,
-        Disposition::Unservable => Some(death),
     }
 }
 
@@ -1076,75 +1065,84 @@ mod tests {
 
     #[test]
     fn refusal_errnos_are_mapped_without_changing_the_shared_disposition() {
-        use voidport_session::handshake::{Failure, Refusal};
+        use voidport_session::handshake::Refusal;
         for value in 1..=4095 {
             let errno = Errno::from_raw_os_error(value);
-            let class = Refusal::from_linux_errno(value);
             assert_eq!(
-                refusal(&ConnectError::Refused {
+                failure(&ConnectError::Refused {
                     status: -errno.raw_os_error()
-                })
-                .is_some(),
-                Failure::Refused(class).disposition() == Disposition::Unservable,
+                }),
+                Failure::Refused(Refusal::from_linux_errno(value)),
             );
-            assert!(
-                refusal(&ConnectError::Transport {
+            assert_eq!(
+                failure(&ConnectError::Transport {
                     endpoint: "test".to_owned(),
                     source: io::Error::from_raw_os_error(errno.raw_os_error()),
-                })
-                .is_none()
+                }),
+                Failure::Transport
             );
         }
     }
 
     #[test]
     fn a_reachable_server_that_says_no_refuses_and_an_unreachable_one_does_not() {
+        use voidport_session::handshake::Refusal;
         assert!(matches!(
-            refusal(&ConnectError::Refused { status: -2 }),
-            Some(Death::Refused(_))
+            connect_failure(&ConnectError::Refused { status: -2 }),
+            (Failure::Refused(Refusal::Other), Death::Refused(_))
         ));
         assert!(matches!(
-            refusal(&ConnectError::RootNodeId {
+            connect_failure(&ConnectError::RootNodeId {
                 announced: 7,
                 expected: 1
             }),
-            Some(Death::Refused(_))
+            (Failure::InvalidHandshake, Death::Refused(_))
         ));
         assert!(matches!(
-            refusal(&ConnectError::Protocol {
+            connect_failure(&ConnectError::Protocol {
                 reason: "nonsense".to_owned()
             }),
-            Some(Death::Protocol(_))
+            (Failure::InvalidHandshake, Death::Protocol(_))
         ));
-        assert!(
-            refusal(&ConnectError::Connect {
-                endpoint: "127.0.0.1:1".to_owned(),
-                source: io::Error::from(io::ErrorKind::ConnectionRefused),
-            })
-            .is_none(),
-            "a server that is not there yet is exactly what the probe waits for"
-        );
+        let connect = |errno: Errno| ConnectError::Connect {
+            endpoint: "127.0.0.1:1".to_owned(),
+            source: io::Error::from_raw_os_error(errno.raw_os_error()),
+        };
+        for errno in [Errno::CONNREFUSED, Errno::CONNRESET, Errno::NOENT] {
+            assert!(
+                matches!(
+                    connect_failure(&connect(errno)),
+                    (Failure::NothingListens, Death::Transport(_))
+                ),
+                "a server that is not there yet is exactly what the probe waits for: {errno}"
+            );
+        }
+        assert!(matches!(
+            connect_failure(&connect(Errno::HOSTUNREACH)),
+            (Failure::Transport, Death::Transport(_))
+        ));
     }
 
     #[test]
     fn a_transient_refusal_keeps_the_mount_retrying() {
+        use voidport_session::handshake::Disposition;
         // A handshake `EMFILE` is the host of the server out of descriptors. They
         // may come back, so this is not the configuration refusal that fails
         // the requests waiting for a session.
-        assert!(
-            refusal(&ConnectError::Refused {
+        assert_eq!(
+            failure(&ConnectError::Refused {
                 status: -Errno::MFILE.raw_os_error(),
             })
-            .is_none(),
+            .disposition(),
+            Disposition::Retry,
             "a host out of descriptors is a resource, not a configuration"
         );
-        assert!(
-            matches!(
-                refusal(&ConnectError::Refused {
-                    status: -Errno::NOENT.raw_os_error(),
-                }),
-                Some(Death::Refused(_))
-            ),
+        assert_eq!(
+            failure(&ConnectError::Refused {
+                status: -Errno::NOENT.raw_os_error(),
+            })
+            .disposition(),
+            Disposition::Unservable,
             "an unknown namespace only comes back through the configuration"
         );
     }

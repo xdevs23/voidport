@@ -18,9 +18,9 @@ impl Session {
     fn probe_action(&self, driver: &mut Driver, event: Event) -> ProbeAction {
         let mut state = self.state.lock();
         let State {
-            machine, backoff, ..
+            machine, pauses, ..
         } = &mut *state;
-        let action = driver.advance(event, machine, backoff);
+        let action = driver.advance(event, machine, pauses);
         if let ProbeAction::Refused { repeated } = action {
             if !repeated {
                 warn_limited!(
@@ -63,8 +63,8 @@ impl Session {
         }
     }
 
-    /// A thread that cannot be started is tried again after the backoff of the
-    /// core, until the probe is no longer wanted.
+    /// A thread that cannot be started is tried again after the next pause of
+    /// the mount, until the probe is no longer wanted.
     pub(super) fn start_probe_thread(self: &Arc<Self>) {
         let Some(probe) = self.start_probe() else {
             return;
@@ -83,14 +83,14 @@ impl Session {
                     )
                 }
             }
-            let delay = {
+            let pause = {
                 let mut state = self.state.lock();
                 if !state.machine.owns(probe) {
                     return;
                 }
-                state.backoff.next_delay()
+                state.pauses.draw().pause
             };
-            self.wait_backoff(delay);
+            self.wait_backoff(pause.duration());
         }
     }
 }
@@ -126,7 +126,7 @@ fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> 
                     }
                     Err(error) => {
                         failure = Some(error.errno());
-                        Event::Dialed(Err(error.disposition()))
+                        Event::Dialed(Err(error.failure()))
                     }
                 };
             }
@@ -146,18 +146,18 @@ fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> 
                     .install_or_bury(probe, pool.clone())
                     .then_some((pool, member));
             }
-            ProbeAction::Sleep { delay, failed } => {
+            ProbeAction::Pause { pause, attempt, .. } => {
                 match failure.take() {
                     Some(error) => warn_limited!(
                         Transport,
-                        "reconnect attempt {failed} failed ({error:?}); requests wait until the server is back"
+                        "reconnect attempt {attempt} failed ({error:?}); requests wait until the server is back"
                     ),
                     None => warn_limited!(
                         Transport,
-                        "reconnect attempt {failed} failed; requests wait until the server is back"
+                        "reconnect attempt {attempt} failed; requests wait until the server is back"
                     ),
                 }
-                session.wait_backoff(delay);
+                session.wait_backoff(pause.duration());
                 event = Event::Continue;
             }
             ProbeAction::Stop => return None,

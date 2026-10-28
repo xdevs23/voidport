@@ -52,7 +52,6 @@ pub mod time;
 pub mod window;
 pub mod write;
 
-pub use backoff::Backoff;
 pub use handshake::{Accepted, HandshakeError, Negotiated};
 pub use reconnect::{Cause, Lost, Machine, Phase, Recovery, Refusals, Serve};
 pub use replay::{Decision, OpenFlags, Replay, Sent, Settle};

@@ -84,15 +84,11 @@ impl Dial {
         match self {
             Self::Refused(error) => Failure::Refused(refusal(error)),
             Self::Handshake(error) => error.failure(|status| refusal(Error::from_errno(status))),
+            Self::Connect(error) => Failure::of_connect_errno(-error.to_errno()),
             // A device may come back, as a server behind an endpoint may.
-            Self::Connect(_) | Self::Transport(_) | Self::NoDevice => Failure::Transport,
+            Self::Transport(_) | Self::NoDevice => Failure::Transport,
             Self::FamilyUnavailable | Self::TooLong => Failure::Local,
         }
-    }
-
-    /// Translate I/O outcomes into the shared reconnect policy.
-    pub fn disposition(self) -> handshake::Disposition {
-        self.failure().disposition()
     }
 }
 

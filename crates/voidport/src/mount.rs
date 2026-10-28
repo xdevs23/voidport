@@ -24,7 +24,7 @@
 //!
 //! A mount that is reconnecting or degraded pauses its recovery while the
 //! kernel unmounts ([`Client::pause_recovery`]), so that nothing dials a
-//! server or sleeps out a backoff while the mountpoint comes down. When the
+//! server or waits out a pause while the mountpoint comes down. When the
 //! kernel does not unmount the mountpoint at once, the mount still handles
 //! requests and resumes the recovery ([`Client::resume_recovery`]).
 //!

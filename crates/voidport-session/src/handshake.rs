@@ -99,6 +99,8 @@ impl Refusal {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
+    /// The connect found no socket listening at the endpoint.
+    NothingListens,
     Transport,
     Local,
     InvalidHandshake,
@@ -106,10 +108,25 @@ pub enum Failure {
 }
 
 impl Failure {
+    /// The class of a connect that failed with the Linux `errno`. A TCP
+    /// connect and one to a stale unix socket file are refused where nothing
+    /// listens, a vsock connect is reset, and nothing listens at a unix socket
+    /// path that does not exist either. The numbers are those of
+    /// `include/uapi/asm-generic/errno.h` and `errno-base.h` (checked
+    /// 2026-10-28), as in [`Refusal::from_linux_errno`].
+    #[must_use]
+    pub const fn of_connect_errno(errno: i32) -> Self {
+        match errno {
+            111 | 104 | 2 => Self::NothingListens,
+            _ => Self::Transport,
+        }
+    }
+
     #[must_use]
     pub fn disposition(self) -> Disposition {
         match self {
-            Self::Transport
+            Self::NothingListens
+            | Self::Transport
             | Self::Local
             | Self::Refused(
                 Refusal::Interrupted
@@ -128,7 +145,7 @@ impl Failure {
     #[must_use]
     pub fn join(self) -> Join {
         match self {
-            Self::Transport => Join::Unreachable,
+            Self::NothingListens | Self::Transport => Join::Unreachable,
             Self::Local | Self::InvalidHandshake | Self::Refused(_) => Join::Refused,
         }
     }
@@ -367,6 +384,25 @@ mod tests {
     }
 
     #[test]
+    fn a_connect_finds_nothing_listening_only_when_refused_reset_or_missing() {
+        let nothing_listens = [111, 104, 2];
+        for errno in 1..=4095 {
+            assert_eq!(
+                Failure::of_connect_errno(errno),
+                if nothing_listens.contains(&errno) {
+                    Failure::NothingListens
+                } else {
+                    Failure::Transport
+                },
+                "errno {errno}"
+            );
+        }
+        for invalid in [i32::MIN, -111, 0, 4096, i32::MAX] {
+            assert_eq!(Failure::of_connect_errno(invalid), Failure::Transport);
+        }
+    }
+
+    #[test]
     fn reconnect_disposition_covers_every_failure_class() {
         for refusal in [
             Refusal::Interrupted,
@@ -382,6 +418,7 @@ mod tests {
             Failure::Refused(Refusal::Other).disposition(),
             Disposition::Unservable
         );
+        assert_eq!(Failure::NothingListens.disposition(), Disposition::Retry);
         assert_eq!(Failure::Transport.disposition(), Disposition::Retry);
         assert_eq!(Failure::Local.disposition(), Disposition::Retry);
         for error in [
@@ -419,6 +456,20 @@ mod tests {
                 .disposition(),
             Disposition::Retry,
         );
+    }
+
+    #[test]
+    fn only_a_join_that_reaches_no_server_leaves_the_session_in_place() {
+        for failure in [Failure::NothingListens, Failure::Transport] {
+            assert_eq!(failure.join(), Join::Unreachable, "{failure:?}");
+        }
+        for failure in [
+            Failure::Local,
+            Failure::InvalidHandshake,
+            Failure::Refused(Refusal::Unavailable),
+        ] {
+            assert_eq!(failure.join(), Join::Refused, "{failure:?}");
+        }
     }
 
     #[test]

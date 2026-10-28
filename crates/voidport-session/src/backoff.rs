@@ -65,6 +65,62 @@ impl Backoff {
     }
 }
 
+/// Milliseconds before the next reconnect attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pause(u16);
+
+impl Pause {
+    #[must_use]
+    pub fn duration(self) -> Duration {
+        Duration::from_millis(u64::from(self.0))
+    }
+}
+
+/// The pause after the n-th failed attempt of an outage is random in
+/// `2^(n-1) ..= 2^n - 1` ms until n reaches the width of `u16`, and random in
+/// `2^15 ..= 2^16 - 1` ms after that. The type sets the first pause, the growth
+/// of one random bit per attempt and the cap.
+#[derive(Clone, Debug)]
+pub struct Pauses {
+    width: u32,
+    random: Jitter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawnPause {
+    pub pause: Pause,
+    /// Whether the pause is wider than the one before it.
+    pub grew: bool,
+}
+
+impl Pauses {
+    #[must_use]
+    pub const fn seeded(seed: u64) -> Self {
+        Self {
+            width: 0,
+            random: Jitter::seeded(seed),
+        }
+    }
+
+    pub fn restart(&mut self) {
+        self.width = 0;
+    }
+
+    pub fn draw(&mut self) -> DrawnPause {
+        let grew = self.width < u16::BITS;
+        if grew {
+            self.width += 1;
+        }
+        let top = 1u16 << (self.width - 1);
+        let [low, high, ..] = self.random.next().to_le_bytes();
+        let bits = u16::from_le_bytes([low, high]);
+        DrawnPause {
+            pause: Pause(top | (bits & (top - 1))),
+            grew,
+        }
+    }
+}
+
 /// `SplitMix64`, because it is four arithmetic operations of state and needs no
 /// dependency, which matters in the kernel build where every dependency needs
 /// a hand-written build rule, and a jitter spread is not a cryptographic
@@ -131,6 +187,48 @@ mod tests {
             run(0x5EEE),
             "two mounts that lost the same server do not retry in lockstep"
         );
+    }
+
+    #[test]
+    fn each_pause_has_one_random_bit_more_up_to_the_width_of_u16() {
+        for seed in 0..64u64 {
+            let mut pauses = Pauses::seeded(seed.wrapping_mul(0x1234_5678));
+            for attempt in 1..=40u32 {
+                let DrawnPause { pause, grew } = pauses.draw();
+                let top = 1u32 << (attempt.min(u16::BITS) - 1);
+                assert!(
+                    (top..2 * top).contains(&u32::from(pause.0)),
+                    "pause {attempt} is {pause:?}"
+                );
+                assert_eq!(grew, attempt <= u16::BITS, "pause {attempt}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_restarted_pause_is_one_millisecond_again() {
+        let mut pauses = Pauses::seeded(4);
+        for _ in 0..20 {
+            let _drawn = pauses.draw();
+        }
+        pauses.restart();
+        assert_eq!(
+            pauses.draw(),
+            DrawnPause {
+                pause: Pause(1),
+                grew: true
+            }
+        );
+    }
+
+    #[test]
+    fn one_seed_is_one_sequence_of_pauses_and_two_seeds_differ() {
+        let run = |seed| {
+            let mut pauses = Pauses::seeded(seed);
+            (0..20).map(|_| pauses.draw()).collect::<std::vec::Vec<_>>()
+        };
+        assert_eq!(run(0x5EED), run(0x5EED));
+        assert_ne!(run(0x5EED), run(0x5EEE));
     }
 
     #[test]

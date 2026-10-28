@@ -7,7 +7,7 @@ use kernel::sync::{new_condvar, new_mutex, Arc, ArcBorrow, CondVar, Mutex};
 use voidport_proto::message::ResponseOutcome;
 use voidport_proto::opcode::NotificationOpcode;
 use voidport_proto::ops::file::ReadRequest;
-use voidport_session::backoff::Backoff;
+use voidport_session::backoff::Pauses;
 use voidport_session::cleanup::Disposition;
 use voidport_session::reconnect::{Cause, Lost, Machine, Phase, Refusals, Serve};
 use voidport_session::replay::{self, Decision};
@@ -86,7 +86,7 @@ struct Listeners {
 
 struct State {
     machine: Machine<Arc<Pool>>,
-    backoff: Backoff,
+    pauses: Pauses,
     tick: u64,
 }
 
@@ -399,7 +399,7 @@ impl Session {
                 dialer,
                 state <- new_mutex!(State {
                     machine: Machine::connected(pool),
-                    backoff: Backoff::seeded(crate::random::seed()),
+                    pauses: Pauses::seeded(crate::random::seed()),
                     tick: 0,
                 }, "voidport::session"),
                 changes <- new_condvar!("voidport::changes"),

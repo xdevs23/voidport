@@ -32,7 +32,7 @@ use std::time::Instant;
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use vhost::vhost_user::{BackendReqHandler, Error as VhostUserError};
-use voidport_session::Backoff;
+use voidport_session::backoff::Pauses;
 use voidport_vhost::backend::Handler;
 use voidport_vhost::eventfd;
 
@@ -93,7 +93,7 @@ fn stay_connected(
     wake: &OwnedFd,
     ended: &AtomicBool,
 ) {
-    let mut backoff = Backoff::seeded(seed());
+    let mut pauses = Pauses::seeded(seed());
     let mut next_attempt = Some(Instant::now());
     while !ended.load(Ordering::Acquire) {
         let watched = lock(device).backend().watched();
@@ -128,7 +128,7 @@ fn stay_connected(
             }
             device.serve();
             if !device.connected() && next_attempt.is_none() {
-                backoff.restart();
+                pauses.restart();
                 next_attempt = Some(Instant::now());
             }
         }
@@ -136,7 +136,7 @@ fn stay_connected(
             next_attempt = if connect(device, server) {
                 None
             } else {
-                Some(Instant::now() + backoff.next_delay())
+                Some(Instant::now() + pauses.draw().pause.duration())
             };
         }
     }
