@@ -14,6 +14,7 @@
 
 use std::fs::File;
 use std::io;
+use std::os::fd::AsFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -56,6 +57,7 @@ impl UnixSocket {
             verify_mode(path)?;
             listener
                 .set_nonblocking(true)
+                .and_then(|()| listen_at_system_maximum(listener))
                 .map_err(|source| BindError::Io {
                     path: path.to_path_buf(),
                     source,
@@ -231,6 +233,13 @@ fn set_socket_permissions(path: &Path) -> Result<(), BindError> {
             source,
         }
     })
+}
+
+/// Linux caps a backlog at `net.core.somaxconn`, so asking for the largest one
+/// queues as many connections as the system allows, where std and the vsock
+/// crate ask for 128.
+pub(crate) fn listen_at_system_maximum(listener: impl AsFd) -> io::Result<()> {
+    rustix::net::listen(listener, i32::MAX).map_err(io::Error::from)
 }
 
 /// Takes the umask window lock, continuing after a panicking caller restored

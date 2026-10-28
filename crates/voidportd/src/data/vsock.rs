@@ -60,6 +60,7 @@ pub fn bind(cid: u32, port: VsockPort) -> io::Result<vsock::VsockListener> {
         VsockPort::Number(port) => vsock::VsockListener::bind_with_cid_port(cid, port.get())?,
     };
     listener.set_nonblocking(true)?;
+    crate::socket::listen_at_system_maximum(&listener)?;
     Ok(listener)
 }
 

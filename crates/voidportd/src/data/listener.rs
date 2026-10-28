@@ -18,7 +18,7 @@ use super::server::DataPlane;
 use super::session::Peer;
 use super::virtio::{self, Conversation};
 use super::vsock;
-use crate::socket::{BindError, UnixSocket};
+use crate::socket::{BindError, UnixSocket, listen_at_system_maximum};
 
 /// The same set [`Listener`] tags itself with, so a session, a bound endpoint
 /// and a configured listener cannot name a transport that does not exist.
@@ -155,6 +155,7 @@ impl BoundListener {
                     })?;
                 listener
                     .set_nonblocking(true)
+                    .and_then(|()| listen_at_system_maximum(&listener))
                     .map_err(|source| ListenerError::Tcp {
                         address: *addr,
                         source,
@@ -732,6 +733,30 @@ mod tests {
             !path.exists(),
             "a listener bound before the failure must not survive it"
         );
+    }
+
+    /// The connects complete without an accept, so each one sits in the queue
+    /// of the listener.
+    #[test]
+    fn a_listener_queues_more_connections_than_the_library_default_of_128() {
+        const CONNECTS: usize = 200;
+        let maximum: usize = std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .expect("Linux publishes net.core.somaxconn")
+            .trim()
+            .parse()
+            .expect("a number");
+        assert!(maximum >= CONNECTS, "net.core.somaxconn is {maximum}");
+        let bound = BoundListener::bind(&Listener::Tcp {
+            addr: "127.0.0.1:0".parse().expect("valid address"),
+        })
+        .expect("binds");
+        let Endpoint::Tcp(address) = bound.endpoint() else {
+            panic!("a tcp listener reports a tcp endpoint");
+        };
+        let queued: Vec<_> = (0..CONNECTS)
+            .map(|_| std::net::TcpStream::connect(address).expect("the connect is queued"))
+            .collect();
+        assert_eq!(queued.len(), CONNECTS);
     }
 
     #[test]
