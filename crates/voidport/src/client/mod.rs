@@ -8,6 +8,7 @@
 
 mod ahead;
 mod connection;
+mod connection_log;
 mod counts;
 mod exchange;
 mod forgets;
@@ -17,8 +18,10 @@ mod pool;
 mod storage;
 mod streams;
 mod transport;
+mod waiter;
 
 pub use connection::{Data, EntrySink, Notice};
+pub(crate) use connection_log::ConnectionLog;
 pub use exchange::Interrupted;
 pub use interrupt::{Interrupt, Origin, Raise};
 pub use ops::{
@@ -26,6 +29,7 @@ pub use ops::{
     XattrValue,
 };
 pub(crate) use streams::{Changes, EndedForChange, EndsStreams};
+pub(crate) use waiter::Waiter;
 
 use std::fmt;
 use std::io;
@@ -128,6 +132,8 @@ pub(crate) struct Target {
 #[derive(Debug)]
 pub struct Client {
     target: Arc<Target>,
+    log: ConnectionLog,
+    waiter: Waiter,
     state: Mutex<State>,
     changes: watch::Sender<u64>,
     memory: Arc<Memory>,
@@ -206,7 +212,16 @@ impl Client {
         subpath: &[u8],
         memory: Arc<Memory>,
     ) -> Result<Arc<Self>, ConnectError> {
-        Self::mount_with(endpoint, namespace, subpath, RemovedNames::Ignored, memory).await
+        Self::mount_with(
+            endpoint,
+            namespace,
+            subpath,
+            RemovedNames::Ignored,
+            memory,
+            ConnectionLog::Plain,
+            Waiter::timer(),
+        )
+        .await
     }
 
     /// The first handshake is not resilient: a mount that cannot be established
@@ -218,12 +233,14 @@ impl Client {
     ///
     /// A [`ConnectError`] for a server that cannot be reached, refuses the
     /// mount, or answers the handshake wrongly.
-    pub async fn mount_with(
+    pub(crate) async fn mount_with(
         endpoint: &Endpoint,
         namespace: &str,
         subpath: &[u8],
         removed_names: RemovedNames,
         memory: Arc<Memory>,
+        log: ConnectionLog,
+        waiter: Waiter,
     ) -> Result<Arc<Self>, ConnectError> {
         let target = Arc::new(Target {
             endpoint: endpoint.clone(),
@@ -256,6 +273,8 @@ impl Client {
             unwatched = Some(first);
             Self {
                 target,
+                log,
+                waiter,
                 state: Mutex::new(State {
                     machine: Machine::connected(pool),
                     probe: None,
@@ -638,10 +657,7 @@ impl Client {
                     %reason,
                     "the server sent a frame the protocol does not allow; the pending requests fail"
                 ),
-                Cause::Connection => tracing::warn!(
-                    %reason,
-                    "the server connection ended; requests wait until it is back"
-                ),
+                Cause::Connection => self.log.interrupted(&self.target.endpoint, &reason),
             },
             Lost::Closed => {}
         }
@@ -714,6 +730,7 @@ impl Client {
         // The task that installed a session is done, so its handle is let go with
         // the token the core just retired.
         state.probe = None;
+        self.log.reconnected(&self.target.endpoint);
         self.announce(&mut state);
     }
 
@@ -852,29 +869,24 @@ async fn reconnect(client: Weak<Client>, token: u64) {
             ProbeAction::Prepare => event = Event::Prepared(established.is_some()),
             ProbeAction::Install => {
                 if let Some(opened) = established.take() {
-                    tracing::info!("the data connection is back");
                     client.install(opened, token);
                 }
                 return;
             }
-            ProbeAction::Pause { pause, attempt, .. } => {
-                match failure.take() {
-                    Some(AttemptFailure::Dial(error)) => tracing::warn!(
-                        attempts = attempt,
-                        %error,
-                        "a reconnect attempt failed; requests wait until the server is back"
-                    ),
-                    Some(AttemptFailure::Unanswered) => tracing::warn!(
-                        attempts = attempt,
-                        "a reconnect attempt got no answer within its bound; requests wait until the server is back"
-                    ),
-                    None => tracing::warn!(
-                        attempts = attempt,
-                        "a reconnect attempt failed; requests wait until the server is back"
-                    ),
-                }
+            ProbeAction::Pause {
+                pause,
+                attempt,
+                report,
+            } => {
+                client.log.attempt_failed(
+                    &client.target.endpoint,
+                    attempt,
+                    report,
+                    failure.take().as_ref(),
+                );
+                let waiting = client.waiter.wait(pause);
                 drop(client);
-                tokio::time::sleep(pause.duration()).await;
+                waiting.await;
                 event = Event::Continue;
             }
             ProbeAction::Stop => return,
@@ -1062,6 +1074,7 @@ impl From<TooLong> for ConnectError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn refusal_errnos_are_mapped_without_changing_the_shared_disposition() {
@@ -1145,6 +1158,206 @@ mod tests {
             Disposition::Unservable,
             "an unknown namespace only comes back through the configuration"
         );
+    }
+
+    /// The waiter of the test ends each pause when the test lets it, so the
+    /// lines are counted by attempt and no timer runs.
+    #[tokio::test]
+    async fn nothing_listening_is_reported_while_the_pause_grows_and_then_as_a_wait() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (output, _logging) = capture_log();
+        let path = endpoint_path("nothing-listens");
+        let endpoint = Endpoint::Unix { path: path.clone() };
+        let listener = tokio::net::UnixListener::bind(&path).expect("a listener");
+        let serving = async {
+            let (mut accepted, _) = listener.accept().await.expect("the mount dials");
+            let reply = join_reply(voidport_session::handshake::HELLO_REQUEST_ID, 1, b"t");
+            accepted.write_all(&reply).await.expect("the reply");
+            accepted
+        };
+        let (sender, mut probe_waits) = tokio::sync::mpsc::unbounded_channel();
+        let waiter = Waiter::new(move |_pause| {
+            let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+            sender.send(resume).expect("the test takes every pause");
+            async move {
+                let _resumed_or_ended = resumed.await;
+            }
+        });
+        let mounted = Client::mount_with(
+            &endpoint,
+            "",
+            b"",
+            RemovedNames::Ignored,
+            Memory::host(),
+            ConnectionLog::Mount(PathBuf::from("/mnt/project")),
+            waiter,
+        );
+        let (client, accepted) = tokio::join!(mounted, serving);
+        let client = client.expect("the mount");
+        drop(listener);
+        std::fs::remove_file(&path).expect("the socket file goes");
+        drop(accepted);
+
+        let widest = u16::BITS;
+        for _ in 1..widest + 2 {
+            let resume = probe_waits.recv().await.expect("the probe pauses");
+            resume.send(()).expect("the probe waits for its pause");
+        }
+        let _last = probe_waits.recv().await.expect("the probe pauses");
+
+        let output = output.text();
+        for attempt in 1..=widest {
+            let refused = format!(
+                "WARN Reconnect attempt {attempt} was refused because voidportd is not running at {endpoint}. File operations under /mnt/project are waiting. No operation has failed and no data has been lost. The client will try again after a longer pause. Start voidportd on the host to restore the share."
+            );
+            let with_fields =
+                format!("{refused} attempts={attempt} error=cannot connect to {endpoint}");
+            assert_eq!(
+                output.count(&with_fields),
+                1,
+                "attempt {attempt}:\n{output}"
+            );
+        }
+        let still_waiting = format!(
+            "INFO The client is still waiting for voidportd at {endpoint} and retries automatically. File operations under /mnt/project continue to wait without data loss. Start voidportd on the host to end the wait."
+        );
+        assert_eq!(output.count(&still_waiting), 2, "{output}");
+        for attempt in [widest + 1, widest + 2] {
+            let with_fields =
+                format!("{still_waiting} attempts={attempt} error=cannot connect to {endpoint}");
+            assert_eq!(
+                output.count(&with_fields),
+                1,
+                "attempt {attempt}:\n{output}"
+            );
+        }
+        client.close();
+    }
+
+    /// The stand-in server replies to the hello of the first session, ends it,
+    /// and replies to the hello of the next.
+    #[tokio::test]
+    async fn a_lost_connection_and_the_reconnect_name_the_endpoint_and_the_mountpoint() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (output, _logging) = capture_log();
+        let path = endpoint_path("interrupted");
+        let endpoint = Endpoint::Unix { path: path.clone() };
+        let listener = tokio::net::UnixListener::bind(&path).expect("a listener");
+        let hello_reply = || join_reply(voidport_session::handshake::HELLO_REQUEST_ID, 1, b"t");
+        let serving = async {
+            let (mut accepted, _) = listener.accept().await.expect("the mount dials");
+            accepted.write_all(&hello_reply()).await.expect("the reply");
+            accepted
+        };
+        let mounted = Client::mount_with(
+            &endpoint,
+            "",
+            b"",
+            RemovedNames::Ignored,
+            Memory::host(),
+            ConnectionLog::Mount(PathBuf::from("/mnt/project")),
+            Waiter::new(|_pause| std::future::ready(())),
+        );
+        let (client, first) = tokio::join!(mounted, serving);
+        let client = client.expect("the mount");
+        drop(first);
+
+        let (mut next, _) = listener.accept().await.expect("the probe dials");
+        let mut hello = vec![0u8; voidport_session::handshake::request_len(b"", b"")];
+        let _hello_len = next.read_exact(&mut hello).await.expect("the hello");
+        let mut changes = client.changes();
+        next.write_all(&hello_reply()).await.expect("the reply");
+        while client.state() != MountState::Connected {
+            changes
+                .changed()
+                .await
+                .expect("the mount announces its state");
+        }
+
+        let output = output.text();
+        let interrupted = format!(
+            "WARN Connection to voidportd at {endpoint} was interrupted. File operations under /mnt/project will wait while the client reconnects automatically."
+        );
+        assert_eq!(output.count(&interrupted), 1, "{output}");
+        assert!(
+            output
+                .to_string()
+                .contains(&format!("{interrupted} reason=")),
+            "the line names the reason:\n{output}"
+        );
+        let reconnected = format!(
+            "INFO Reconnected to voidportd at {endpoint}. Paused file operations under /mnt/project have resumed."
+        );
+        assert_eq!(output.count(&reconnected), 1, "{output}");
+        client.close();
+        drop(listener);
+        std::fs::remove_file(&path).expect("the socket file goes");
+    }
+
+    /// Records every line logged on this thread until the guard is dropped.
+    fn capture_log() -> (Output, tracing::subscriber::DefaultGuard) {
+        let output = Output(Arc::new(Mutex::new(Vec::new())));
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer({
+                    let output = output.clone();
+                    move || output.clone()
+                })
+                .with_ansi(false)
+                .with_target(false)
+                .without_time()
+                .finish(),
+        );
+        (output, guard)
+    }
+
+    #[derive(Clone)]
+    struct Output(Arc<Mutex<Vec<u8>>>);
+
+    impl Output {
+        fn text(&self) -> Logged {
+            let bytes = self
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            Logged(String::from_utf8(bytes).expect("text"))
+        }
+    }
+
+    struct Logged(String);
+
+    impl Logged {
+        /// Counts the lines whose text is `line`, with or without fields.
+        fn count(&self, line: &str) -> usize {
+            self.0
+                .lines()
+                .filter_map(|logged| logged.trim_start().strip_prefix(line))
+                .filter(|fields| fields.is_empty() || fields.starts_with(' '))
+                .count()
+        }
+    }
+
+    impl fmt::Display for Logged {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(&self.0)
+        }
+    }
+
+    impl io::Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
