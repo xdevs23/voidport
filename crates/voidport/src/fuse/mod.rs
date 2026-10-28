@@ -1326,7 +1326,7 @@ pub(crate) mod tests {
     use crate::url::Endpoint;
     use voidport_memory::Ask;
 
-    async fn next_request(server: &mut tokio::net::UnixStream) -> u64 {
+    pub(super) async fn next_request(server: &mut tokio::net::UnixStream) -> u64 {
         let mut bytes = vec![0u8; FRAME_HEADER_LEN];
         let _filled = server.read_exact(&mut bytes).await.expect("a request");
         loop {

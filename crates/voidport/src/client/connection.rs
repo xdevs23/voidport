@@ -1676,7 +1676,7 @@ pub(crate) mod tests {
         (request_id, call)
     }
 
-    pub(super) fn head<R: voidport_proto::message::ResponseBody>(
+    pub(crate) fn head<R: voidport_proto::message::ResponseBody>(
         request_id: u64,
         body: &R,
     ) -> Vec<u8> {
@@ -1687,17 +1687,17 @@ pub(crate) mod tests {
             .to_vec()
     }
 
-    pub(super) fn piece(bytes: &[u8]) -> Vec<u8> {
+    pub(crate) fn piece(bytes: &[u8]) -> Vec<u8> {
         let mut out = piece::length(bytes.len()).expect("a length").to_vec();
         out.extend_from_slice(bytes);
         out
     }
 
-    pub(super) fn closing(status: i32, exhausted: bool) -> Vec<u8> {
+    pub(crate) fn closing(status: i32, exhausted: bool) -> Vec<u8> {
         Closing { status, exhausted }.encode().to_vec()
     }
 
-    fn entry(node_id: u64, name: &[u8]) -> Vec<u8> {
+    pub(crate) fn entry(node_id: u64, name: &[u8]) -> Vec<u8> {
         let mut out = EntryOut::new_zeroed();
         out.node_id = zerocopy::byteorder::little_endian::U64::new(node_id);
         let name_len = wire_len(name.len()).expect("a short name");

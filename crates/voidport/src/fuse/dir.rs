@@ -114,6 +114,10 @@ pub async fn read_directory<S: DirectorySink>(
                 // sends one, since a first entry too large is refused.
                 let progressed = !listing.accepted.is_empty();
                 if let Some(generation) = listing.generation {
+                    client
+                        .memory()
+                        .obtain(|attempt| attempt.reserve(&mut taken, 1))
+                        .await;
                     taken.push(Taken {
                         generation,
                         node_ids: listing.accepted,
@@ -149,5 +153,67 @@ async fn forget_all(client: &Client, caller: Caller, taken: Vec<Taken>) {
         client
             .forget_each_on(caller, batch.generation, &batch.node_ids)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::io::AsyncWriteExt as _;
+    use voidport_memory::Ask;
+    use voidport_proto::ops::dir::ReaddirplusResponse;
+
+    use super::*;
+    use crate::client::{RefusingMemory, closing, entry, head, piece};
+    use crate::fuse::tests::{mounted_with, next_request};
+
+    /// Takes every entry and counts them.
+    struct Counting(usize);
+
+    impl DirectorySink for Counting {
+        fn offer(&mut self, _entry: &DirectoryEntry<'_>) -> bool {
+            self.0 += 1;
+            false
+        }
+
+        fn counts_lookups(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_record_of_a_taken_batch_parks_until_a_wake() {
+        let mut refusals = RefusingMemory::of(Ask::of::<Taken>(1).expect("one batch"));
+        let (client, mut server) =
+            mounted_with("parked-listing", Arc::clone(&refusals.memory)).await;
+        let listing = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move {
+                let read = DirectoryRead {
+                    node_id: 1,
+                    handle: 2,
+                    cookie: 0,
+                };
+                let (sink, outcome) = read_directory(
+                    &client,
+                    Origin::default(),
+                    read,
+                    Privileged::Present,
+                    Counting(0),
+                )
+                .await;
+                (sink.map(|sink| sink.0), outcome)
+            }
+        });
+        let request_id = next_request(&mut server).await;
+        let mut answer = head(request_id, &ReaddirplusResponse);
+        answer.extend(piece(&entry(5, b"name")));
+        answer.extend(closing(0, true));
+        server.write_all(&answer).await.expect("the answer");
+
+        refusals.parked().await;
+        refusals.lift();
+        assert_eq!(listing.await.expect("joined"), (Some(1), Ok(())));
     }
 }

@@ -48,7 +48,7 @@ use voidport_session::replay::OpenFlags;
 
 use crate::url::Endpoint;
 #[cfg(test)]
-pub(crate) use connection::tests::RefusingMemory;
+pub(crate) use connection::tests::{RefusingMemory, closing, entry, head, piece};
 use connection::{Connection, Forget, Nothing, Unread};
 use counts::Counts;
 use exchange::Reply;
