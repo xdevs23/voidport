@@ -15,12 +15,14 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{fs, os::unix::fs::PermissionsExt};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, StatxFlags};
+use rustix::io::Errno;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with};
 
 use crate::lockfile;
 
@@ -175,26 +177,38 @@ fn reclaim(path: &Path) -> Result<(), BindError> {
             path: path.to_path_buf(),
         });
     }
-    match UnixStream::connect(path) {
-        Ok(_) => Err(BindError::InUse {
+    match probe(path) {
+        // A full backlog fails a connect that does not wait with `EAGAIN`, and
+        // only a live listener has a backlog.
+        Ok(()) | Err(Errno::AGAIN) => Err(BindError::InUse {
             path: path.to_path_buf(),
         }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-            match fs::remove_file(path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(source) => Err(BindError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                }),
-            }
-        }
-        Err(source) => Err(BindError::Io {
+        Err(Errno::NOENT) => Ok(()),
+        Err(Errno::CONNREFUSED) => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(BindError::Io {
+                path: path.to_path_buf(),
+                source,
+            }),
+        },
+        Err(errno) => Err(BindError::Io {
             path: path.to_path_buf(),
-            source,
+            source: errno.into(),
         }),
     }
+}
+
+/// Connects to `path` without waiting, so a listener whose backlog is full
+/// cannot hold up the bind.
+fn probe(path: &Path) -> Result<(), Errno> {
+    let socket = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    connect(&socket, &SocketAddrUnix::new(path)?)
 }
 
 fn is_socket(metadata: &fs::Metadata) -> bool {
@@ -292,6 +306,7 @@ fn umask_lock() -> MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use voidport_test_host::scratch_root;
@@ -320,6 +335,32 @@ mod tests {
         .expect_err("setup fails");
         assert!(matches!(error, BindError::Io { .. }));
         assert!(!path.exists(), "the guard must unlink on every error path");
+    }
+
+    #[test]
+    fn a_listener_with_a_full_backlog_is_in_use_without_waiting() {
+        let path = path("full-backlog.sock");
+        let listener = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("a socket");
+        rustix::net::bind(
+            &listener,
+            &SocketAddrUnix::new(&path).expect("a short path"),
+        )
+        .expect("the socket binds");
+        // The queue of a unix listener holds one connection more than its
+        // backlog.
+        rustix::net::listen(&listener, 0).expect("the socket listens");
+        let _queued = UnixStream::connect(&path).expect("the one queued connection");
+
+        let error = reclaim(&path).expect_err("the listener is live");
+        assert!(matches!(error, BindError::InUse { .. }), "{error}");
+        drop(listener);
+        fs::remove_file(&path).expect("the test unlinks its socket");
     }
 
     #[test]
