@@ -6,7 +6,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
 use voidport_control::{ControlError, ErrorCode, Response};
-use voidport_memory::Memory;
+use voidport_memory::{Attempt, Failure, Memory, Refused};
 use voidport_tasks::Tasks;
 
 use super::service::{Handled, Service};
@@ -206,35 +206,70 @@ async fn respond(
     Ok(Delivery::Sent)
 }
 
-/// `response` as one line, in room reserved through `memory` for its exact
-/// length, which parks while the host refuses it. The answer is serialized
-/// once to count its bytes and once into the room, since the write that
-/// follows interleaves with the stop signal and a serializer cannot wait.
+/// `response` as one line, which grows through `memory` as the serializer
+/// writes it. A refusal parks, and the answer is serialized again from its
+/// start once memory is released. The line is complete before the write,
+/// since the write interleaves with the stop signal and a serializer cannot
+/// wait.
 async fn answer_line(response: &Response, memory: &Arc<Memory>) -> io::Result<Vec<u8>> {
-    let mut counted = Counted(0);
-    serde_json::to_writer(&mut counted, response).map_err(io::Error::other)?;
-    let len = counted.0 + 1;
-    let mut line = Vec::new();
     memory
-        .obtain(|attempt| attempt.reserve(&mut line, len))
-        .await;
-    // Within the room reserved above, so neither of these grows the line.
-    serde_json::to_writer(&mut line, response).map_err(io::Error::other)?;
-    line.push(b'\n');
-    Ok(line)
+        .try_obtain(|attempt| {
+            let mut line = Line {
+                bytes: Vec::new(),
+                attempt,
+                refused: false,
+            };
+            let written = serde_json::to_writer(&mut line, response).and_then(|()| {
+                io::Write::write_all(&mut line, b"\n").map_err(serde_json::Error::io)
+            });
+            match written {
+                Ok(()) => Ok(line.bytes),
+                Err(_) if line.refused => Err(Unwritten::Refused),
+                Err(error) => Err(Unwritten::Serializer(error)),
+            }
+        })
+        .await
+        .map_err(io::Error::other)
 }
 
-/// Counts the bytes written to it and keeps none.
-struct Counted(usize);
+/// An answer line that grows through an attempt of the memory.
+struct Line<'a, 'm> {
+    bytes: Vec<u8>,
+    attempt: &'a Attempt<'m>,
+    /// Whether the host failed a growth, which the serializer reports as an
+    /// error of the writer.
+    refused: bool,
+}
 
-impl io::Write for Counted {
+impl io::Write for Line<'_, '_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 += bytes.len();
+        if let Err(refused) = self.attempt.reserve(&mut self.bytes, bytes.len()) {
+            self.refused = true;
+            return Err(io::Error::other(refused));
+        }
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// Why an answer line was not written.
+enum Unwritten {
+    Refused,
+    Serializer(serde_json::Error),
+}
+
+impl Failure for Unwritten {
+    type Cause = serde_json::Error;
+
+    fn cause(self) -> Result<serde_json::Error, Refused> {
+        match self {
+            Self::Refused => Err(Refused),
+            Self::Serializer(error) => Ok(error),
+        }
     }
 }
 
@@ -260,6 +295,7 @@ fn write_without_waiting(writer: &OwnedWriteHalf, mut rest: &[u8]) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::AsyncReadExt as _;
 
     #[test]
@@ -276,6 +312,28 @@ mod tests {
             ErrorCode::RequestTooLarge,
             "x".repeat(size),
         ))
+    }
+
+    #[tokio::test]
+    async fn an_answer_whose_line_allocation_fails_is_written_whole_after_a_wake() {
+        let refusing = Arc::new(AtomicBool::new(true));
+        let refuses = Arc::clone(&refusing);
+        let memory = Memory::refusing(move |ask| ask.is::<u8>() && refuses.load(Ordering::SeqCst));
+        let response = response_of(64);
+        let pressure = memory.pressure();
+        let mut answering = std::pin::pin!(answer_line(&response, &memory));
+        tokio::select! {
+            biased;
+            _ = answering.as_mut() => panic!("the line waits for its room"),
+            () = pressure => {}
+        }
+        assert_eq!(memory.parked(), 1, "the refused line parks");
+
+        refusing.store(false, Ordering::SeqCst);
+        memory.wake();
+        let mut expected = serde_json::to_vec(&response).expect("encodes");
+        expected.push(b'\n');
+        assert_eq!(answering.await.expect("the answer encodes"), expected);
     }
 
     async fn deliver(
