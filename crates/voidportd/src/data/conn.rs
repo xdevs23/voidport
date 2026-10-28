@@ -676,15 +676,9 @@ impl<P: Replies> Connection<P> {
 
     /// Returns once [`Self::reads_ahead`] may have turned `false`.
     async fn stops_reading_ahead(&self, request_id: u64, file: &FileHandle) {
-        let memory = self.plane.memory();
-        let pressure = memory.pressure();
-        if memory.parked() > 0 {
-            return;
-        }
         tokio::select! {
             () = self.cancelled(request_id) => {}
             () = file.stops_reading_ahead() => {}
-            () = pressure => {}
         }
     }
 
@@ -2621,43 +2615,79 @@ mod tests {
 
         use crate::data::Transport;
 
-        /// The unread bytes of a unix connection count against the send
-        /// buffer of the server end, so a file larger than that buffer and two
-        /// pieces cannot be read to its end while the client reads nothing.
+        /// The test opens a file larger than the send buffer of a unix
+        /// connection and two pieces, under a lease, on a connection that the
+        /// plane handles. The unread bytes of a unix connection count against
+        /// the send buffer of the server end, so the file cannot be read to its
+        /// end while the client reads nothing.
+        struct Leased {
+            plane: Plane,
+            guest: WireClient,
+            handle: u64,
+            size: u32,
+            contents: Vec<u8>,
+            serving: tokio::task::JoinHandle<()>,
+        }
+
+        impl Leased {
+            async fn open(label: &str) -> Self {
+                let plane = Plane::start(label);
+                let block = plane.file("block", b"");
+                assert!(
+                    grants_leases(block.parent().expect("the scratch directory")),
+                    "the filesystem of the scratch grants a lease"
+                );
+
+                let (near, far) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+                let buffered = rustix::net::sockopt::socket_send_buffer_size(far.as_fd())
+                    .expect("the send buffer size");
+                let piece = std::fs::metadata(&block).expect("a file").blksize();
+                let piece = usize::try_from(piece).expect("a block size");
+                let contents: Vec<u8> = (0..=250u8).cycle().take(2 * (buffered + piece)).collect();
+                let _file = plane.file("data.bin", &contents);
+                far.set_nonblocking(true).expect("nonblocking");
+                let far = UnixStream::from_std(far).expect("a tokio socket");
+                let serving = tokio::spawn(serve(
+                    far,
+                    Arc::clone(&plane.plane),
+                    Peer::new(Transport::Unix, "harness"),
+                ));
+
+                let (guest, handle) = tokio::task::spawn_blocking(move || {
+                    let mut guest = WireClient::from(near);
+                    let _hello = guest.hello("plain", "/tree").expect("the session opens");
+                    guest.lease_files();
+                    let file = guest.lookup(ROOT, "data.bin").expect("the file").node_id;
+                    let (handle, flags) = guest
+                        .open_replying(file, OFlags::RDONLY)
+                        .expect("the file opens");
+                    assert_eq!(flags & UNCACHED, 0, "the session leases the file");
+                    (guest, handle)
+                })
+                .await
+                .expect("the client ran");
+                Self {
+                    plane,
+                    guest,
+                    handle,
+                    size: u32::try_from(piece).expect("a block size"),
+                    contents,
+                    serving,
+                }
+            }
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_parked_allocation_stops_a_read_ahead_that_waits_for_the_socket() {
-            let plane = Plane::start("conn-ahead-parked");
-            let block = plane.file("block", b"");
-            assert!(
-                grants_leases(block.parent().expect("the scratch directory")),
-                "the filesystem of the scratch grants a lease"
-            );
-
-            let (near, far) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
-            let buffered = rustix::net::sockopt::socket_send_buffer_size(far.as_fd())
-                .expect("the send buffer size");
-            let piece = std::fs::metadata(&block).expect("a file").blksize();
-            let piece = usize::try_from(piece).expect("a block size");
-            let contents: Vec<u8> = (0..=250u8).cycle().take(2 * (buffered + piece)).collect();
-            let _file = plane.file("data.bin", &contents);
-            far.set_nonblocking(true).expect("nonblocking");
-            let far = UnixStream::from_std(far).expect("a tokio socket");
-            let serving = tokio::spawn(serve(
-                far,
-                Arc::clone(&plane.plane),
-                Peer::new(Transport::Unix, "harness"),
-            ));
-
-            let size = u32::try_from(piece).expect("a block size");
+            let Leased {
+                plane,
+                mut guest,
+                handle,
+                size,
+                contents,
+                serving,
+            } = Leased::open("conn-ahead-parked").await;
             let (mut guest, read) = tokio::task::spawn_blocking(move || {
-                let mut guest = WireClient::from(near);
-                let _hello = guest.hello("plain", "/tree").expect("the session opens");
-                guest.lease_files();
-                let file = guest.lookup(ROOT, "data.bin").expect("the file").node_id;
-                let (handle, flags) = guest
-                    .open_replying(file, OFlags::RDONLY)
-                    .expect("the file opens");
-                assert_eq!(flags & UNCACHED, 0, "the session leases the file");
                 let read = guest.read_ahead(handle, 0, size);
                 (guest, read)
             })
@@ -2681,6 +2711,70 @@ mod tests {
             assert_eq!(closing, Closing::done(false));
             assert!(data.len() < contents.len(), "the stream stopped");
             assert_eq!(data, contents[..data.len()]);
+            serving.await.expect("the connection ended");
+        }
+
+        /// The client stops reading at the first piece past the size, so the
+        /// stream fills the socket, and reads on once pressure was raised.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_pressure_stops_a_read_ahead_waiting_for_the_socket_then_the_next_streams() {
+            let Leased {
+                plane,
+                mut guest,
+                handle,
+                size,
+                contents,
+                serving,
+            } = Leased::open("conn-ahead-pressed").await;
+            let asked = usize::try_from(size).expect("a block size");
+            let (streams, streaming) = tokio::sync::oneshot::channel();
+            let (pressed, waits_for_pressure) = tokio::sync::oneshot::channel();
+            let reading = tokio::task::spawn_blocking(move || {
+                let read = guest.read_ahead(handle, 0, size);
+                let mut moved = 0;
+                let mut handshake = Some((streams, waits_for_pressure));
+                let received = guest
+                    .receive_message_observed(|piece| {
+                        moved += piece.len();
+                        if moved <= asked {
+                            return;
+                        }
+                        if let Some((streams, waits_for_pressure)) = handshake.take() {
+                            streams.send(()).expect("the test waits for the stream");
+                            waits_for_pressure
+                                .blocking_recv()
+                                .expect("pressure is raised");
+                        }
+                    })
+                    .expect("the server replies");
+                (guest, read, received)
+            });
+
+            streaming.await.expect("the server streams past the size");
+            let memory = plane.plane.memory();
+            assert_eq!(memory.parked(), 0, "nothing is parked");
+            memory.press();
+            pressed.send(()).expect("the client waits");
+            let (mut guest, read, received) = reading.await.expect("the client ran");
+            assert_eq!(received.parsed().request_id(), read);
+            let data = received.pieces.concat();
+            assert_eq!(received.closing, Some(Closing::done(false)));
+            assert!(data.len() < contents.len(), "the stream stopped");
+            assert_eq!(data, contents[..data.len()]);
+
+            let (read, received) = tokio::task::spawn_blocking(move || {
+                let read = guest.read_ahead(handle, 0, size);
+                (read, guest.receive_message().expect("the server replies"))
+            })
+            .await
+            .expect("the client ran");
+            assert_eq!(received.parsed().request_id(), read);
+            assert_eq!(
+                received.closing,
+                Some(Closing::done(true)),
+                "streamed to the end"
+            );
+            assert_eq!(received.pieces.concat(), contents);
             serving.await.expect("the connection ended");
         }
     }

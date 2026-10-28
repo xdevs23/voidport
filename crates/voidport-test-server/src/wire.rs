@@ -1283,6 +1283,19 @@ impl WireClient {
     /// test asserting that the connection closes cannot pass on a server that sends
     /// nothing, and where a message is malformed.
     pub fn receive_message(&mut self) -> Option<Received> {
+        self.receive_message_observed(|_| {})
+    }
+
+    /// [`Self::receive_message`] that hands each piece to `on_piece` before it
+    /// reads the next one.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::receive_message`].
+    pub fn receive_message_observed(
+        &mut self,
+        mut on_piece: impl FnMut(&[u8]),
+    ) -> Option<Received> {
         let mut frame = Vec::new();
         let follows = loop {
             let needed = match Frame::parse_prefix(&frame, &LIMITS).expect("a well-framed message")
@@ -1312,6 +1325,7 @@ impl WireClient {
                     }
                     let mut bytes = vec![0u8; len as usize];
                     self.fill(&mut bytes)?;
+                    on_piece(&bytes);
                     pieces.push(bytes);
                 }
             }

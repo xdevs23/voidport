@@ -89,10 +89,10 @@ pub(super) struct ReadAhead<'a, P> {
 }
 
 impl<P: Replies> ReadAhead<'_, P> {
-    /// Carries pieces until the file ends, the source stops, or
-    /// [`Connection::reads_ahead`] turns `false`. A buffer that the host cannot
-    /// allocate ends the reply as well, because the bytes past the size are
-    /// optional.
+    /// Sends pieces until the file ends, the source stops, memory comes
+    /// under pressure, or [`Connection::reads_ahead`] turns `false`. A buffer
+    /// that the host cannot allocate ends the reply as well, because the bytes
+    /// past the size are optional.
     pub(super) async fn read<S: Source, K: Sink>(self, source: &mut S, sink: &mut K) -> Ending {
         let Self {
             connection,
@@ -106,6 +106,10 @@ impl<P: Replies> ReadAhead<'_, P> {
             return Ending::Stopped;
         };
         let mut stopped = connection.stopped();
+        let memory = connection.plane.memory();
+        // Made once for the whole stream, so a pressure raised while a piece is
+        // written still ends the stream before the next one.
+        let mut pressure = std::pin::pin!(memory.pressure());
         loop {
             if !connection.reads_ahead(request_id, handle) {
                 return Ending::Stopped;
@@ -113,6 +117,7 @@ impl<P: Replies> ReadAhead<'_, P> {
             tokio::select! {
                 biased;
                 _ = stopped.wait_for(|stopped| *stopped) => return Ending::Failed(End::stopping()),
+                () = &mut pressure => return Ending::Stopped,
                 () = connection.stops_reading_ahead(request_id, handle) => continue,
                 ready = room.ready() => {
                     if ready.is_err() {
@@ -123,11 +128,7 @@ impl<P: Replies> ReadAhead<'_, P> {
             if !connection.reads_ahead(request_id, handle) {
                 return Ending::Stopped;
             }
-            let Some(buffer) = connection
-                .plane
-                .memory()
-                .spare(piece, transfer.memory_alignment())
-            else {
+            let Some(buffer) = memory.spare(piece, transfer.memory_alignment()) else {
                 return Ending::Stopped;
             };
             let carried = wire::carry(source, &mut [], sink, buffer, want, |_, rest| {
