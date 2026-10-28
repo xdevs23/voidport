@@ -1081,9 +1081,8 @@ fn a_request_naming_a_node_and_a_handle_must_name_one_file() {
         .open(sub.node_id, OFlags::RDONLY)
         .expect("the subdirectory opens");
 
-    // A listing was materialized under the policy of its directory, so walking it
-    // under another node would hand out its entries with their share modes under a
-    // namespace path they never belonged to.
+    // A listing contains the names of its directory, so walking it under another
+    // node would resolve them in a directory they do not belong to.
     assert_eq!(
         client
             .readdirplus(sub.node_id, root_listing, 0, 64 * 1024)
@@ -1198,6 +1197,134 @@ fn a_listing_entry_hidden_before_its_reply_gives_its_lookup_back() {
         open_descriptors(&path),
         0,
         "a skipped listing entry kept the lookup readdirplus counted for it"
+    );
+}
+
+/// The guest kernel binds each name of a listing to the node in the entry. The
+/// second name makes the old file a node of the session, as a guest does that
+/// still caches it.
+#[test]
+fn a_listing_entry_names_the_file_its_name_has_when_the_listing_is_read() {
+    let fixture = Fixture::start("listing-rename-over");
+    let mut client = fixture.server.mount("plain", "/tree");
+    let (old, old_handle) = client
+        .create(ROOT, "a", OFlags::RDWR, 0o644)
+        .expect("creates");
+    client.release(old_handle).expect("releases");
+    let kept = client.link(ROOT, old.node_id, "kept").expect("links");
+    assert_eq!(kept.node_id, old.node_id);
+
+    let listing = client.open(ROOT, OFlags::RDONLY).expect("the root opens");
+    client.unlink(ROOT, "a").expect("unlinks");
+    let (_, new_handle) = client
+        .create(ROOT, "new", OFlags::RDWR, 0o644)
+        .expect("creates");
+    client.release(new_handle).expect("releases");
+    fs::write(fixture.tree("new"), b"longer than the old file").expect("writable");
+    client.rename(ROOT, "new", ROOT, "a").expect("renames over");
+
+    let entries = client
+        .readdirplus(ROOT, listing, 0, 64 * 1024)
+        .expect("the listing walks");
+    let listed = entries
+        .iter()
+        .find(|entry| entry.name() == "a")
+        .expect("the listing has a");
+    let looked_up = client.lookup(ROOT, "a").expect("resolves");
+    assert_ne!(looked_up.node_id, old.node_id);
+    assert_eq!(listed.entry.node_id, looked_up.node_id);
+    assert_eq!(listed.entry.attr.ino.get(), looked_up.attr.ino.get());
+    assert_eq!(listed.entry.attr.size.get(), looked_up.attr.size.get());
+    assert_eq!(listed.entry.attr.nlink.get(), looked_up.attr.nlink.get());
+}
+
+/// A file the session has no node for, and a directory it has one for.
+#[test]
+fn a_listing_entry_replaced_on_the_host_after_the_listing_was_opened_is_the_new_entry() {
+    let fixture = Fixture::start("listing-host-replaced");
+    let mut client = fixture.server.mount("plain", "/tree");
+    fs::write(fixture.tree("unseen"), b"old").expect("writable");
+    let sub = client.lookup(ROOT, "sub").expect("resolves");
+
+    let listing = client.open(ROOT, OFlags::RDONLY).expect("the root opens");
+    fs::write(fixture.tree("replacement"), b"longer than the old file").expect("writable");
+    fs::rename(fixture.tree("replacement"), fixture.tree("unseen")).expect("renamable");
+    fs::remove_dir_all(fixture.tree("sub")).expect("removable");
+    fs::create_dir(fixture.tree("sub")).expect("creatable");
+
+    let entries = client
+        .readdirplus(ROOT, listing, 0, 64 * 1024)
+        .expect("the listing walks");
+    for name in ["unseen", "sub"] {
+        let listed = entries
+            .iter()
+            .find(|entry| entry.name() == name)
+            .unwrap_or_else(|| panic!("the listing has {name}"));
+        let looked_up = client.lookup(ROOT, name).expect("resolves");
+        assert_eq!(listed.entry.node_id, looked_up.node_id, "{name}");
+        assert_eq!(
+            listed.entry.attr.size.get(),
+            looked_up.attr.size.get(),
+            "{name}"
+        );
+    }
+    let replaced = client.lookup(ROOT, "sub").expect("resolves");
+    assert_ne!(replaced.node_id, sub.node_id);
+}
+
+/// A rule removed and a rule turned read-only after the listing was opened.
+#[test]
+fn a_listing_entry_is_resolved_under_the_rules_the_namespace_has_when_the_listing_is_read() {
+    let fixture = Fixture::start("listing-rules-replaced");
+    let mut control = fixture.server.connect();
+    let mut client = fixture.server.mount("project", "/project");
+    let writable = client.lookup(ROOT, "file.txt").expect("resolves");
+    let listing = client.open(ROOT, OFlags::RDONLY).expect("the root opens");
+    let held = crate::descriptors::nodes_held(&fixture);
+
+    let namespace = NamespaceName::new("project").expect("a valid namespace name");
+    for path in ["/project/foo", "/project/file.txt"] {
+        control.apply(&Request::RuleRemove {
+            namespace: namespace.clone(),
+            path: path.to_owned(),
+            r#match: None,
+        });
+    }
+    control.apply(&Request::RuleAdd {
+        namespace,
+        rule: Rule::new("/project/file.txt", ShareMode::Ro),
+    });
+
+    let entries = client
+        .readdirplus(ROOT, listing, 0, 64 * 1024)
+        .expect("the listing walks");
+    assert!(
+        entries.iter().all(|entry| entry.name() != "foo"),
+        "a name no rule admits any more is listed: {entries:?}"
+    );
+    let listed = entries
+        .iter()
+        .find(|entry| entry.name() == "file.txt")
+        .expect("the listing has file.txt");
+    let looked_up = client.lookup(ROOT, "file.txt").expect("resolves");
+    assert_ne!(looked_up.node_id, writable.node_id);
+    assert_eq!(listed.entry.node_id, looked_up.node_id);
+    assert_eq!(
+        client
+            .open(listed.entry.node_id, OFlags::RDWR)
+            .expect_err("a read-only entry"),
+        status::ROFS
+    );
+
+    for entry in &entries {
+        client.forget(entry.entry.node_id, 1);
+    }
+    client.forget(looked_up.node_id, 1);
+    client.fence();
+    assert_eq!(
+        crate::descriptors::nodes_held(&fixture),
+        held,
+        "the session has a node for a name the listing skipped"
     );
 }
 

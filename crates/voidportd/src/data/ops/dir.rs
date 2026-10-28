@@ -303,8 +303,8 @@ pub struct Listing {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Admit {
     Entry(Admitted),
-    /// The entry went away, or ownership policy now hides it; nothing was
-    /// counted.
+    /// The name is gone, or the rules or the ownership policy now hide it;
+    /// nothing was counted.
     Gone,
     /// The entry is still there and does not fit in the room the reply has
     /// left; nothing was counted.
@@ -323,10 +323,9 @@ pub fn listing(
 ) -> Result<Listing, Errno> {
     let node = session.directory(request.head().node_id.get())?;
     let handle = request.body().handle.get();
-    // The listing must belong to this node. It was materialized under the
-    // policy of the directory it was opened through, so walking it under another
-    // node would admit the entries of that directory, with their share modes,
-    // beneath a namespace path they never belonged to.
+    // The listing must belong to this node: its names are those of the
+    // directory it was opened on, and walking it under another node would
+    // resolve them in a directory they do not belong to.
     session.handles().owned_by(handle, node.id)?;
     let listing = session.handles().listing(handle)?;
     let namespace = session.namespace();
@@ -350,10 +349,7 @@ impl Listing {
     #[must_use]
     pub fn reply_bound(&self, size: u32) -> usize {
         let entries = self.entries.starting_at(self.cookie);
-        listing_reply_bound_for(
-            entries.iter().map(|entry| entry.name.as_bytes().len()),
-            size,
-        )
+        listing_reply_bound_for(entries.iter().map(|name| name.as_bytes().len()), size)
     }
 
     /// Each entry is an entry reply like any other: it counts a lookup, and the
@@ -371,22 +367,21 @@ impl Listing {
         piece: &mut [u8],
         room: usize,
     ) -> Result<Admit, Errno> {
-        let Some(entry) = self.entries.starting_at(self.cookie).get(index) else {
+        let Some(name) = self.entries.starting_at(self.cookie).get(index) else {
             return Ok(Admit::Gone);
         };
-        let name = entry.name.as_bytes();
-        let resolved =
-            match session.admit_listed(&self.namespace, &self.privileged, &self.parent, entry) {
-                Ok(resolved) => resolved,
-                Err(Errno::NOENT) => return Ok(Admit::Gone),
-                Err(error) => return Err(error),
-            };
-        if size_of::<DirEntryHeader>() + name.len() > room {
+        let resolved = match session.admit(&self.namespace, &self.privileged, &self.parent, name) {
+            Ok(resolved) => resolved,
+            Err(Errno::NOENT) => return Ok(Admit::Gone),
+            Err(error) => return Err(error),
+        };
+        let name_bytes = name.as_bytes();
+        if size_of::<DirEntryHeader>() + name_bytes.len() > room {
             session.nodes().forget(resolved.node.id, 1);
             return Ok(Admit::Unfit);
         }
         let encoded = (|| {
-            let name_len = wire_len(name.len()).map_err(|_| Errno::NAMETOOLONG)?;
+            let name_len = wire_len(name_bytes.len()).map_err(|_| Errno::NAMETOOLONG)?;
             let header = DirEntryHeader::new(
                 entry_of(&resolved),
                 self.cookie + index as u64 + 1,
@@ -398,7 +393,9 @@ impl Listing {
                 name_len,
             );
             let mut stream = DirEntryWriter::new(piece);
-            stream.push(&header, name).map_err(|_| Errno::NAMETOOLONG)?;
+            stream
+                .push(&header, name_bytes)
+                .map_err(|_| Errno::NAMETOOLONG)?;
             Ok(stream.written())
         })();
         match encoded {

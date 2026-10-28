@@ -5,24 +5,15 @@ use std::sync::Arc;
 use rustix::fs::{Dir, OFlags};
 use rustix::io::Errno;
 use voidport_proto::ops::handshake::RemovedNames;
-use voidport_rules::{HostBacking, Name, Resolution};
+use voidport_rules::Name;
 
-use super::resolve::EntrySite;
 use super::{ParentDir, Session, Site};
-use crate::data::handle::{DirListing, ListingEntry};
+use crate::data::handle::DirListing;
 use crate::data::node::{GuestName, Move, Node, NodeKey, Removal};
 use crate::data::subscribe::{NotificationQueue, name_removed_frame};
 use crate::data::unnamed::NodeFd;
-use crate::host::HostIdentity;
 use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::host::open::{pin_child, pin_relative, reopen};
-use crate::namespace::Namespace;
-
-/// A synthesized directory has no ids to judge.
-enum Listed {
-    Synthesized,
-    Host(HostIdentity),
-}
 
 /// The entry at a site, opened before a removal takes its name.
 #[derive(Debug)]
@@ -67,8 +58,6 @@ impl Session {
     pub fn materialize(&self, node: &Node) -> Result<(DirListing, Option<NodeFd>), Errno> {
         let namespace = self.namespace();
         let parent = ParentDir::of(&namespace, node)?;
-        let keep =
-            |name: &Name, resolution: &Resolution| parent.listed(&namespace, name, resolution);
 
         let failure = Cell::new(None);
         let mut pinned = None;
@@ -76,7 +65,7 @@ impl Session {
         let entries = match parent.context.backing() {
             None => namespace
                 .rules()
-                .enumerate(&parent.context, std::iter::empty(), keep),
+                .enumerate(&parent.context, std::iter::empty()),
             Some(backing) => {
                 let fd = if let Some((_, fd)) = parent.pinned_at(backing, &namespace)? {
                     let fd: &NodeFd = pinned.insert(fd);
@@ -90,7 +79,7 @@ impl Session {
                 };
                 namespace
                     .rules()
-                    .enumerate(&parent.context, host_names(fd, &failure)?, keep)
+                    .enumerate(&parent.context, host_names(fd, &failure)?)
             }
         };
         // A directory the server could not finish reading has not been listed,
@@ -98,17 +87,7 @@ impl Session {
         if let Some(error) = failure.get() {
             return Err(error);
         }
-        let entries = entries
-            .into_iter()
-            .map(|entry| ListingEntry {
-                name: entry.name,
-                resolution: entry.resolution,
-                identity: match entry.kept {
-                    Listed::Synthesized => None,
-                    Listed::Host(identity) => Some(identity),
-                },
-            })
-            .collect();
+        let entries = entries.into_iter().map(|entry| entry.name).collect();
         Ok((DirListing::new(entries), pinned))
     }
 
@@ -305,54 +284,4 @@ fn host_names(
             }
         }
     }))
-}
-
-impl ParentDir {
-    /// `unmapped: hide` is decided per file, so it needs the host uid and gid. An
-    /// entry that has vanished since the directory was read is dropped, because
-    /// a listing that names entries a lookup cannot find is worse than a
-    /// listing that is one entry short.
-    ///
-    /// A kept host entry carries the identity reported by the stat that judged
-    /// it, which names its node when the entry is emitted.
-    fn listed(
-        &self,
-        namespace: &Namespace,
-        name: &Name,
-        resolution: &Resolution,
-    ) -> Option<Listed> {
-        let Resolution::HostBacked { backing, .. } = resolution else {
-            return Some(Listed::Synthesized);
-        };
-        let host = self.stat_entry(namespace, name, backing).ok()?;
-        // The visibility question only: privileged bits are a presentation merge
-        // and can hide nothing, so this asks with the neutral value.
-        host.present(
-            0,
-            namespace.ownership(),
-            crate::records::Privileged::Recorded(crate::records::PrivilegedBits::NONE),
-        )
-        .map(|_| Listed::Host(host.host_identity()))
-    }
-
-    /// A child of a host-backed directory is stat'd by name against the cached
-    /// descriptor of the parent: one component, `AT_SYMLINK_NOFOLLOW`. That
-    /// saves the descriptor a visibility decision would open only to close.
-    ///
-    /// A child admitted through a re-targeted literal rule belongs to another
-    /// graft on the host, so it is stat'd by a contained walk from the
-    /// descriptor of that graft.
-    fn stat_entry(
-        &self,
-        namespace: &Namespace,
-        name: &Name,
-        backing: &HostBacking,
-    ) -> Result<HostAttr, Errno> {
-        match self.entry_site(namespace, name, backing)? {
-            EntrySite::Child { fd, .. } => HostAttr::of_child(fd.as_fd(), name),
-            EntrySite::Grafted { graft, relative } => {
-                HostAttr::of(pin_relative(graft, relative)?.as_fd())
-            }
-        }
-    }
 }

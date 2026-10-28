@@ -869,6 +869,33 @@ fn a_listing_describes_its_entries_as_of_the_reply() {
     );
 }
 
+/// The second name, `kept`, makes the old file known to the guest kernel. This
+/// client gives a listing entry no validity, so the guest looks the name up
+/// again before it uses it, and the inode number in the listing is where an
+/// entry bound to the old file shows.
+#[test]
+fn a_listing_read_after_a_rename_over_gives_the_inode_number_of_the_new_file() {
+    support::preflight();
+    let fixture = Fixture::start("listing-rename-over");
+    let guest = fixture.mount("listing-rename-over", "plain", "/tree");
+    let out = guest.path("out");
+    fs::write(&out, b"old").expect("writable");
+    fs::hard_link(&out, guest.path("kept")).expect("linkable");
+
+    let listing = fs::read_dir(guest.root()).expect("listable");
+    let new = guest.path("new");
+    fs::write(&new, b"new").expect("writable");
+    let new_ino = fs::symlink_metadata(&new).expect("stat").ino();
+    fs::remove_file(&out).expect("removable");
+    fs::rename(&new, &out).expect("renamable");
+    let listed = listing
+        .map(|entry| entry.expect("a readable entry"))
+        .find(|entry| entry.file_name() == "out")
+        .expect("the listing has out");
+
+    assert_eq!(listed.ino(), new_ino);
+}
+
 /// The compensating-FORGET accounting against the reply buffer of the kernel,
 /// not a test sink. Every entry the server sent counted a lookup: the walk must
 /// resume exactly where the kernel stopped (every name appears), only there (no

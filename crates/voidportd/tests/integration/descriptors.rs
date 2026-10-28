@@ -1266,14 +1266,14 @@ fn a_link_and_an_unlink_leave_the_node_re_pinnable_either_way() {
     );
 }
 
-/// Every entry a listing streams counts a lookup, and a reply that ends in an
-/// errno gives back every entry it carried. The failure comes from the host:
-/// between two reads of one handle, every descriptor opened by the first is
-/// evicted and one listed file is removed, so the second read fails with
-/// `ESTALE` after it counted the entries in front of that node again.
+/// Every entry a listing streams counts a lookup, and an entry whose name is
+/// gone is not counted. Between two requests on one handle, every descriptor
+/// opened by the first is evicted and one listed file is removed on the host,
+/// so the second request skips that file and returns the others without
+/// reopening them.
 #[test]
-fn a_listing_that_fails_midway_keeps_no_node() {
-    let fixture = budgeted("listing-fails");
+fn a_listed_file_removed_before_the_listing_is_read_again_leaves_no_node() {
+    let fixture = budgeted("listing-loses-a-file");
     let names = populate(&fixture.tree("listed"), 8);
     // A `forget` gets no reply, so the client waits until the server has read the
     // earlier requests of the connection before it reads what the server stored.
@@ -1290,30 +1290,34 @@ fn a_listing_that_fails_midway_keeps_no_node() {
     evict_everything(&fixture, &mut client, ROOT);
     let held = nodes_held(&fixture);
 
-    let removed = &listed[listed.len() / 2];
-    fs::remove_file(fixture.tree("listed").join(removed.name())).expect("removable");
+    let removed = listed[listed.len() / 2].name();
+    fs::remove_file(fixture.tree("listed").join(&removed)).expect("removable");
+    let again = client
+        .readdirplus(directory.node_id, handle, 0, 64 * 1024)
+        .expect("the second request lists what is left");
+    let mut expected: Vec<String> = listed.iter().map(support::wire::DirEntry::name).collect();
+    expected.retain(|name| *name != removed);
     assert_eq!(
-        client
-            .readdirplus(directory.node_id, handle, 0, 64 * 1024)
-            .expect_err("the removed file's node cannot be re-pinned"),
-        status::STALE,
-        "a short listing with no error would look like a directory that lost a file"
+        again
+            .iter()
+            .map(support::wire::DirEntry::name)
+            .collect::<Vec<_>>(),
+        expected
     );
 
-    // Each listed node has the one lookup that the first read reported, so one
-    // `forget` per entry reply empties them out of the table.
-    for entry in &listed {
+    // One `forget` per entry reply of both requests empties them out of the table.
+    for entry in listed.iter().chain(&again) {
         client.forget(entry.entry.node_id, 1);
     }
     client.fence();
     assert_eq!(
         nodes_held(&fixture),
         held - listed.len(),
-        "a failed listing keeps no node"
+        "the node table does not have a node for a file that is gone"
     );
 }
 
-fn nodes_held(fixture: &Fixture) -> usize {
+pub(crate) fn nodes_held(fixture: &Fixture) -> usize {
     let Reply::SessionList { sessions } =
         fixture.server.connect().expect_ok(&Request::SessionList {})
     else {

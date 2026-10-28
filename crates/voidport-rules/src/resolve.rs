@@ -129,14 +129,10 @@ impl Resolution {
     }
 }
 
-/// `V` is whatever the filter of the caller attached when it kept the entry.
-/// The engine never looks at it, so host-side facts travel out of an
-/// enumeration without the engine performing I/O.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DirEntry<V = ()> {
+pub struct DirEntry {
     pub name: Name,
     pub resolution: Resolution,
-    pub kept: V,
 }
 
 impl RuleTable {
@@ -208,22 +204,17 @@ impl RuleTable {
     /// followed by the children that exist only through a rule, in key order of
     /// the table.
     ///
-    /// `keep` is the filter of the caller and is called for every entry the rules
-    /// admit, because the engine performs no I/O. `None` drops the entry like a
-    /// hidden one. The value in `Some` goes into the `kept` field of the entry.
-    ///
-    /// `host_names` is consumed lazily, and only the entries that pass `keep` are
+    /// `host_names` is consumed lazily, and only the entries the rules admit are
     /// stored.
-    pub fn enumerate<V>(
+    #[must_use]
+    pub fn enumerate(
         &self,
         directory: &DirContext,
         host_names: impl IntoIterator<Item = Name>,
-        keep: impl FnMut(&Name, &Resolution) -> Option<V>,
-    ) -> Vec<DirEntry<V>> {
+    ) -> Vec<DirEntry> {
         let mut listing = Listing {
             entries: Vec::new(),
             kept: BTreeSet::new(),
-            keep,
         };
         match directory.state() {
             DirState::Synthesized => {
@@ -271,34 +262,26 @@ impl RuleTable {
     }
 }
 
-struct Listing<V, K> {
-    entries: Vec<DirEntry<V>>,
+struct Listing {
+    entries: Vec<DirEntry>,
     kept: BTreeSet<Name>,
-    keep: K,
 }
 
-impl<V, K: FnMut(&Name, &Resolution) -> Option<V>> Listing<V, K> {
+impl Listing {
     fn offer(&mut self, table: &RuleTable, directory: &DirContext, name: Name) {
         let resolution = table.resolve(directory, &name);
         if !resolution.is_admitted() {
             return;
         }
-        let Some(kept) = (self.keep)(&name, &resolution) else {
-            return;
-        };
         let _new = self.kept.insert(name.clone());
-        self.entries.push(DirEntry {
-            name,
-            resolution,
-            kept,
-        });
+        self.entries.push(DirEntry { name, resolution });
     }
 
     fn holds(&self, name: &Name) -> bool {
         self.kept.contains(name)
     }
 
-    fn finish(self) -> Vec<DirEntry<V>> {
+    fn finish(self) -> Vec<DirEntry> {
         self.entries
     }
 }
@@ -312,9 +295,7 @@ mod tests {
     use super::*;
     use crate::mode::ShareMode;
     use crate::table::RuleSpec;
-    use crate::test_support::{
-        describe, describe_backing, dir, enumerate, listing, name, path, table,
-    };
+    use crate::test_support::{describe, describe_backing, dir, listing, name, path, table};
 
     fn resolve(table: &RuleTable, directory: &str, entry: &str) -> String {
         describe(&table.resolve(&dir(table, directory), &name(entry)))
@@ -415,11 +396,7 @@ mod tests {
         assert_eq!(table.walk(&path("/a/.git")), None);
         assert_eq!(table.walk(&path("/a/.git/config")), None);
         assert_eq!(
-            listing(&enumerate(
-                &table,
-                &dir(&table, "/a"),
-                [name(".git"), name("src")]
-            )),
+            listing(&table.enumerate(&dir(&table, "/a"), [name(".git"), name("src")])),
             [r#"src Rw graft="/srv/a" relative="src""#.to_owned()]
         );
     }
@@ -624,14 +601,14 @@ mod tests {
         ]);
         let root = DirContext::root();
         assert_eq!(
-            listing(&enumerate(&table, &root, [])),
+            listing(&table.enumerate(&root, [])),
             [
                 "deep SynthesizedDir".to_owned(),
                 r#"other Ro graft="/srv/other" relative="""#.to_owned(),
             ]
         );
         assert_eq!(
-            listing(&enumerate(&table, &dir(&table, "/deep"), [])),
+            listing(&table.enumerate(&dir(&table, "/deep"), [])),
             [r#"graft Rw graft="/srv/graft" relative="""#.to_owned()]
         );
     }
@@ -642,7 +619,7 @@ mod tests {
         let project = dir(&table, "/project");
         let names = [name("notes.txt"), name("secret"), name("build")];
         assert_eq!(
-            listing(&enumerate(&table, &project, names)),
+            listing(&table.enumerate(&project, names)),
             [r#"notes.txt Ro graft="/srv/project" relative="notes.txt""#.to_owned()]
         );
     }
@@ -657,13 +634,13 @@ mod tests {
         let project = dir(&table, "/project");
 
         assert_eq!(
-            listing(&enumerate(&table, &project, [name("unlisted-host-child")])),
+            listing(&table.enumerate(&project, [name("unlisted-host-child")])),
             [r#"external Ro graft="/srv/external" relative="""#.to_owned()]
         );
     }
 
     #[test]
-    fn entries_the_rules_or_the_caller_drop_are_not_listed() {
+    fn entries_the_rules_drop_are_not_listed() {
         let table = project_table();
         let directory = dir(&table, "/project");
         let mut names: Vec<Name> = (0..1000)
@@ -671,16 +648,11 @@ mod tests {
             .collect();
         names.push(name("notes.txt"));
 
-        let listed = table.enumerate(&directory, names.clone(), |_, _| Some(()));
+        let listed = table.enumerate(&directory, names);
         assert_eq!(
             listing(&listed),
             [r#"notes.txt Ro graft="/srv/project" relative="notes.txt""#.to_owned()]
         );
-
-        let empty = table.enumerate(&directory, names, |name, _| {
-            (name != &self::name("notes.txt")).then_some(())
-        });
-        assert!(empty.is_empty());
     }
 
     #[test]
@@ -698,12 +670,12 @@ mod tests {
             listed.iter().map(|entry| entry.name.to_string()).collect()
         };
         for host in [["alpha", "ro", "zulu"], ["zulu", "ro", "alpha"]] {
-            let listed = enumerate(&table, &directory, host.map(name));
+            let listed = table.enumerate(&directory, host.map(name));
             let mut expected = host.map(str::to_owned).to_vec();
             expected.extend(["beta".to_owned(), "zeta".to_owned()]);
             assert_eq!(names(&listed), expected);
         }
-        let listed = enumerate(&table, &directory, ["zeta", "alpha"].map(name));
+        let listed = table.enumerate(&directory, ["zeta", "alpha"].map(name));
         assert_eq!(names(&listed), ["zeta", "alpha", "beta", "ro"]);
     }
 
@@ -714,7 +686,7 @@ mod tests {
             RuleSpec::new("/mid/inner", ShareMode::Rw).with_target("/srv/inner"),
             RuleSpec::new("/alpha", ShareMode::Rw).with_target("/srv/alpha"),
         ]);
-        let listed = enumerate(&table, &dir(&table, "/"), [name("ignored")]);
+        let listed = table.enumerate(&dir(&table, "/"), [name("ignored")]);
         let expected: Vec<Name> = table
             .structural_children(&crate::path::NamespacePath::root())
             .into_iter()

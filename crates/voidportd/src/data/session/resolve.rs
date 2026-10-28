@@ -2,12 +2,12 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use voidport_proto::attr::Attr;
 use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::{DirContext, EffectiveMode, HostBacking, Name, NamespacePath, Resolution};
 
 use super::{PrivilegedView, Resolved, Session};
 use crate::data::descriptor_budget::{NodePin, Pinned};
-use crate::data::handle::ListingEntry;
 use crate::data::node::{
     Found, GivenName, GuestName, HostName, Interned, Node, NodeBacking, NodeKey, Placement,
 };
@@ -36,10 +36,13 @@ impl Session {
         name: &Name,
     ) -> Result<Resolved, Errno> {
         let parent = ParentDir::of(namespace, parent)?;
-        let resolution = namespace.rules().resolve(&parent.context, name);
-        self.admit(namespace, privileged, &parent, name, &resolution)
+        self.admit(namespace, privileged, &parent, name)
     }
 
+    /// A lookup and every entry of a `readdirplus` reply bind the name to the
+    /// node in the reply, so both resolve the name here, as the rules and the
+    /// host have it now.
+    ///
     /// The caller passes the snapshot, so one operation cannot resolve a rule
     /// against one snapshot and a graft against the next.
     pub fn admit(
@@ -48,75 +51,57 @@ impl Session {
         privileged: &PrivilegedView,
         parent: &ParentDir,
         name: &Name,
-        resolution: &Resolution,
     ) -> Result<Resolved, Errno> {
-        let path = parent.context.path().child(name);
-        match resolution {
+        match namespace.rules().resolve(&parent.context, name) {
             Resolution::Nonexistent => Err(Errno::NOENT),
-            Resolution::SynthesizedDir => Ok(self.admit_synthesized(namespace, path)),
+            Resolution::SynthesizedDir => {
+                Ok(self.admit_synthesized(namespace, parent.context.path().child(name)))
+            }
             Resolution::HostBacked { backing, mode } => {
-                let (fd, host_path) = parent.pin_entry(namespace, name, backing)?;
-                let entry = PinnedEntry {
-                    path,
-                    fd,
-                    host_path,
-                    backing: backing.clone(),
-                    mode: *mode,
-                    given: self.given_name(|| parent.given_name(namespace, name, backing)),
-                };
-                self.admit_pinned_in(namespace, privileged, entry)
+                self.admit_host(namespace, privileged, parent, name, &backing, mode)
             }
         }
     }
 
-    /// For the one caller that already knows which inode the entry is:
-    /// `readdirplus` over a listing stat'd once at `opendir`. A node is keyed by
-    /// that identity, so an entry the session has already seen is named, and its
-    /// lookup counted, without opening it again.
-    ///
-    /// Its attributes are read here, not carried from `opendir`: a size that
-    /// was already old when the reply was built makes a following read of a
-    /// file another writer is extending return a stale length.
+    /// The name is stat'd before anything is opened. An entry hidden by the
+    /// ownership policy does not exist, and a node the session already has for
+    /// the file found is used, and its lookup counted, without opening the
+    /// file.
     ///
     /// No host syscall runs under the node table. Every other operation of the
-    /// session needs it, so the lock is taken for the table work of one entry
-    /// and released before the open or the stat around it.
-    pub fn admit_listed(
+    /// session needs it, so the lock is taken only for the table work and
+    /// released before the open.
+    fn admit_host(
         &self,
         namespace: &Namespace,
         privileged: &PrivilegedView,
         parent: &ParentDir,
-        entry: &ListingEntry,
+        name: &Name,
+        backing: &HostBacking,
+        mode: EffectiveMode,
     ) -> Result<Resolved, Errno> {
-        let (Resolution::HostBacked { backing, mode }, Some(identity)) =
-            (&entry.resolution, entry.identity)
-        else {
-            return match entry.resolution {
-                Resolution::SynthesizedDir => {
-                    let path = parent.context.path().child(&entry.name);
-                    Ok(self.admit_synthesized(namespace, path))
-                }
-                _ => Err(Errno::NOENT),
-            };
-        };
-
-        let key = NodeKey::listed(parent.context.path(), &entry.name, identity, *mode);
-        // Bound to a `let` so the lock is released here instead of at the end
-        // of the block below, which stats the host and may need the table again
-        // to give the lookup back.
-        //
-        // The stat taken by the listing shows whether the node under that key is
-        // still this entry: a directory replaced since the session opened it has
-        // the same namespace path as key.
-        let listed_at = parent.host_path_of(&entry.name, backing);
-        let given = self.given_name(|| parent.given_name(namespace, &entry.name, backing));
+        let site = parent.entry_site(namespace, name, backing)?;
+        let host = site.stat(name)?;
+        let identity = host.host_identity();
+        let found = host.node_identity();
+        let fresh = host
+            .present(
+                self.ino.host(identity),
+                namespace.ownership(),
+                privileged.of(&found),
+            )
+            .ok_or(Errno::NOENT)?;
+        let path = parent.context.path().child(name);
+        let key = NodeKey::of(&path, identity, mode);
+        let host_path = site.host_path(name, backing);
+        let given = self.given_name(|| parent.given_name(namespace, name, backing));
         let seen = {
             let mut nodes = self.nodes();
             let seen = nodes.revisit(
                 &key,
                 Some(Found {
-                    identity: crate::host::NodeIdentity::listed(identity),
-                    at: &listed_at,
+                    identity: found,
+                    at: &host_path,
                 }),
             );
             if let (Some(node), Some(given)) = (&seen, &given) {
@@ -125,33 +110,17 @@ impl Session {
             seen
         };
         if let Some(node) = seen {
-            // The listing has just found the file there, as a lookup would, and
-            // the stat below may need to reopen it.
-            if let Some(pin) = node.pin() {
-                pin.with_host_paths(|paths| paths.put_first(listed_at));
-            }
-            // The stat runs on the cached descriptor of the node, so the reply
-            // describes the inode the session listed even if the host has since
-            // put something else under that name. The lookup counted by
-            // `revisit` prevents the node from being freed while the stat runs
-            // unlocked.
-            let attr = self.counted_attr(namespace, privileged, &node)?;
-            return Ok(Resolved {
-                kind: node.kind(),
-                node,
-                attr,
-            });
+            return self.admit_existing(namespace, privileged, node, fresh, host_path);
         }
-        let (fd, host_path) = parent.pin_entry(namespace, &entry.name, backing)?;
-        let pinned = PinnedEntry {
-            path: parent.context.path().child(&entry.name),
-            fd,
+        let entry = PinnedEntry {
+            path,
+            fd: site.open(name)?,
             host_path,
             backing: backing.clone(),
-            mode: *mode,
+            mode,
             given,
         };
-        self.admit_pinned_in(namespace, privileged, pinned)
+        self.admit_pinned_in(namespace, privileged, entry)
     }
 
     fn admit_synthesized(&self, namespace: &Namespace, path: NamespacePath) -> Resolved {
@@ -245,7 +214,6 @@ impl Session {
             .ok_or(Errno::NOENT)?;
         let kind = identity.kind;
         let key = NodeKey::of(&path, identity, mode);
-        let keyed_by_inode = matches!(key, NodeKey::Inode { .. });
         let pin = self.budget.pin(
             Pinned {
                 fd,
@@ -282,35 +250,50 @@ impl Session {
         // An existing node is one the table has just proved refers to this very
         // entry: a key whose node referred to something else was freed, and this
         // resolution created a fresh node in its place.
-        let (attr, kind) = match interned {
-            Interned::Created => (fresh, kind),
+        match interned {
+            Interned::Created => Ok(Resolved {
+                node,
+                attr: fresh,
+                kind,
+            }),
             Interned::Existing => {
-                // The session already had this entry under another name, above
-                // all the other name of a hard link, so the host path just opened
-                // is the most recent one of that file.
-                if let Some(held) = node.pin() {
-                    held.with_host_paths(|paths| paths.put_first(host_path));
-                }
-                if keyed_by_inode {
-                    // An `NodeKey::Inode` key contains the host identity and the
-                    // effective mode, and the table proved both against the node
-                    // it handed back, so the stat taken above is what the node
-                    // would return, one syscall earlier.
-                    //
-                    // This is true only for that key shape. A directory is
-                    // keyed by namespace path alone: the node behind it may be
-                    // a synthesized directory, or one admitted under a
-                    // different mode, so the reply re-stats.
-                    (fresh, kind)
-                } else {
-                    (
-                        self.counted_attr(namespace, privileged, &node)?,
-                        node.kind(),
-                    )
-                }
+                self.admit_existing(namespace, privileged, node, fresh, host_path)
             }
+        }
+    }
+
+    /// `node` is the one the table has just proved refers to the file found at
+    /// `host_path`, whose attributes are `fresh`, and its lookup is counted.
+    fn admit_existing(
+        &self,
+        namespace: &Namespace,
+        privileged: &PrivilegedView,
+        node: Node,
+        fresh: Attr,
+        host_path: HostBacking,
+    ) -> Result<Resolved, Errno> {
+        // The session may have had this file under another name, above all the
+        // other name of a hard link, so the host path just found is the most
+        // recent one of that file.
+        if let Some(held) = node.pin() {
+            held.with_host_paths(|paths| paths.put_first(host_path));
+        }
+        let attr = if node.is_directory() {
+            // A directory is keyed by namespace path alone: the node behind it
+            // may be a synthesized directory, or one admitted under a different
+            // mode, so the reply re-stats.
+            self.counted_attr(namespace, privileged, &node)?
+        } else {
+            // Any other node is keyed by the host identity and the effective
+            // mode, and the table proved both, so the stat already taken is
+            // what the node would return.
+            fresh
         };
-        Ok(Resolved { node, attr, kind })
+        Ok(Resolved {
+            kind: node.kind(),
+            node,
+            attr,
+        })
     }
 
     /// Directory-modifying enforcement lives here, so create, mkdir, symlink,
@@ -372,7 +355,7 @@ impl Session {
 }
 
 #[derive(Debug)]
-pub(super) enum EntrySite<'a> {
+enum EntrySite<'a> {
     Child {
         directory: HostBacking,
         fd: NodeFd,
@@ -381,6 +364,52 @@ pub(super) enum EntrySite<'a> {
         graft: BorrowedFd<'a>,
         relative: &'a [Name],
     },
+}
+
+impl EntrySite<'_> {
+    /// A child is stat'd by name, `AT_SYMLINK_NOFOLLOW`, so a name that turns
+    /// out to be hidden or already known costs no descriptor. An entry in
+    /// another graft can only be reached by a contained walk, which opens it.
+    fn stat(&self, name: &Name) -> Result<HostAttr, Errno> {
+        match self {
+            Self::Child { fd, .. } => HostAttr::of_child(fd.as_fd(), name),
+            Self::Grafted { graft, relative } => {
+                pin_relative(*graft, relative).and_then(|fd| HostAttr::of(fd.as_fd()))
+            }
+        }
+        .map_err(missing_when_unreachable)
+    }
+
+    fn open(&self, name: &Name) -> Result<OwnedFd, Errno> {
+        match self {
+            Self::Child { fd, .. } => pin_child(fd.as_fd(), name),
+            Self::Grafted { graft, relative } => pin_relative(*graft, relative),
+        }
+        .map_err(missing_when_unreachable)
+    }
+
+    /// A child records the recorded path of the parent plus the component.
+    /// That path, not the one in the namespace, is right after a rename
+    /// through a mount of another namespace: this namespace still describes
+    /// the entry where its guest first found it, and the record of the parent
+    /// has followed the move.
+    fn host_path(&self, name: &Name, backing: &HostBacking) -> HostBacking {
+        match self {
+            Self::Child { directory, .. } => child_host_path(directory, backing, name),
+            Self::Grafted { .. } => backing.clone(),
+        }
+    }
+}
+
+/// A contained walk that meets a file where a directory was (`ENOTDIR`) or a
+/// symlink that leaves the graft (`EXDEV`) does not lead to an entry, the same
+/// as a missing name. Any other errno, such as running out of descriptors, is
+/// a failure of the server and is passed on.
+fn missing_when_unreachable(errno: Errno) -> Errno {
+    match errno {
+        Errno::NOTDIR | Errno::XDEV => Errno::NOENT,
+        other => other,
+    }
 }
 
 /// Every entry-modifying syscall takes exactly this shape, which limits them to
@@ -537,32 +566,6 @@ impl ParentDir {
         }))
     }
 
-    /// A child of a host-backed directory is opened from the parent descriptor
-    /// and records the recorded path of the parent plus the component. That
-    /// path, not the one in the namespace, is right after a rename through a
-    /// mount of another namespace: this namespace still describes the entry
-    /// where its guest first found it, and the record of the parent has followed
-    /// the move.
-    ///
-    /// A child admitted through a re-targeted literal rule belongs to another
-    /// graft, so it is opened, and reopened, from the descriptor of that graft.
-    fn pin_entry(
-        &self,
-        namespace: &Namespace,
-        name: &Name,
-        backing: &HostBacking,
-    ) -> Result<(OwnedFd, HostBacking), Errno> {
-        match self.entry_site(namespace, name, backing)? {
-            EntrySite::Child { directory, fd } => Ok((
-                pin_child(fd.as_fd(), name)?,
-                child_host_path(&directory, backing, name),
-            )),
-            EntrySite::Grafted { graft, relative } => {
-                Ok((pin_relative(graft, relative)?, backing.clone()))
-            }
-        }
-    }
-
     /// The comparison is the whole staleness check: the slot records an inode
     /// the session opened, `backing` is where the namespace puts this directory
     /// now, and a re-target makes them different directories. It runs before
@@ -594,23 +597,12 @@ impl ParentDir {
         self.slot_at(parent_backing)
     }
 
-    /// The host path at which [`Self::pin_entry`] opens the entry, without
-    /// opening it.
-    pub(super) fn host_path_of(&self, name: &Name, backing: &HostBacking) -> HostBacking {
-        self.child_slot(name, backing)
-            .and_then(|pin| pin.first_host_path())
-            .map_or_else(
-                || backing.clone(),
-                |directory| child_host_path(&directory, backing, name),
-            )
-    }
-
     /// A host child of the directory named by the guest, or an entry put in
     /// another graft by a re-targeted literal rule. The two need different
     /// containment: one component off the parent descriptor, or a contained walk
     /// from the graft descriptor. Deciding it in one place stops the operations
     /// from drifting apart.
-    pub(super) fn entry_site<'a>(
+    fn entry_site<'a>(
         &self,
         namespace: &'a Namespace,
         name: &Name,

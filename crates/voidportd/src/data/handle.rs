@@ -14,44 +14,33 @@ use std::sync::Arc;
 use rustix::fs::OFlags;
 use rustix::io::{Errno, ReadWriteFlags};
 use voidport_proto::ops::file::ReadInto;
-use voidport_rules::{Name, Resolution};
+use voidport_rules::Name;
 
 use crate::data::cache::{Grant, Unserved};
 use crate::data::ids::IdSpace;
 use crate::data::locks::{FileLocks, LockAccess, Membership};
 use crate::data::unnamed::NodeFd;
 use crate::host::lock::LockKind;
-use crate::host::{HostIdentity, Io, Transfer};
+use crate::host::{Io, Transfer};
 
-#[derive(Clone, Debug)]
-pub struct ListingEntry {
-    pub name: Name,
-    pub resolution: Resolution,
-    /// Makes `readdirplus` cost no `openat2` per entry: a node is keyed by this
-    /// identity, so an entry the session has already seen can be named, and its
-    /// lookup counted, without opening it again.
-    ///
-    /// Deliberately not the attributes: attributes as of `opendir` are too old
-    /// to hand out, since a listing taken while another writer is working made a
-    /// following read of that file return its stale length.
-    pub identity: Option<HostIdentity>,
-}
-
+/// The listing contains only names. The file referred to by each name, and its
+/// attributes, are resolved when the entry is sent, because the guest kernel
+/// binds the name to the node in the entry.
 #[derive(Debug)]
 pub struct DirListing {
-    entries: Vec<ListingEntry>,
+    entries: Vec<Name>,
 }
 
 impl DirListing {
     #[must_use]
-    pub fn new(entries: Vec<ListingEntry>) -> Self {
+    pub fn new(entries: Vec<Name>) -> Self {
         Self { entries }
     }
 
     /// Cookie 0 is the start of the listing, and entry `i` hands out cookie
     /// `i + 1`.
     #[must_use]
-    pub fn starting_at(&self, cookie: u64) -> &[ListingEntry] {
+    pub fn starting_at(&self, cookie: u64) -> &[Name] {
         let start = usize::try_from(cookie).unwrap_or(usize::MAX);
         self.entries.get(start..).unwrap_or_default()
     }
@@ -298,18 +287,10 @@ mod tests {
 
     use crate::data::locks::LockSets;
     use crate::host::lock::LockKind;
-    use voidport_rules::{EffectiveMode, HostBacking, HostTarget};
     use voidport_test_host::TempDir;
 
     fn name(raw: &str) -> Name {
         Name::new(raw).expect("valid name")
-    }
-
-    fn admitted(target: &str) -> Resolution {
-        Resolution::HostBacked {
-            backing: HostBacking::graft_root(HostTarget::new(target)),
-            mode: EffectiveMode::Rw,
-        }
     }
 
     fn membership(pinned: &OwnedFd) -> Membership {
@@ -336,21 +317,14 @@ mod tests {
 
     #[test]
     fn a_listing_hands_out_cookies_that_resume_and_rewind() {
-        let entries = ["a", "b", "c"]
-            .map(|raw| ListingEntry {
-                name: name(raw),
-                resolution: admitted("/srv"),
-                identity: None,
-            })
-            .to_vec();
-        let listing = DirListing::new(entries);
+        let listing = DirListing::new(["a", "b", "c"].map(name).to_vec());
         assert_eq!(listing.len(), 3);
         assert!(!listing.is_empty());
         assert_eq!(listing.starting_at(0).len(), 3);
         assert_eq!(listing.starting_at(2).len(), 1);
         assert_eq!(listing.starting_at(3).len(), 0);
         assert_eq!(listing.starting_at(u64::MAX).len(), 0);
-        assert_eq!(listing.starting_at(1)[0].name, name("b"));
+        assert_eq!(listing.starting_at(1)[0], name("b"));
     }
 
     #[test]

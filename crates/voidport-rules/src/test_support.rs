@@ -46,14 +46,6 @@ pub(crate) fn describe(resolution: &Resolution) -> String {
     }
 }
 
-pub(crate) fn enumerate(
-    table: &RuleTable,
-    directory: &DirContext,
-    host_names: impl IntoIterator<Item = Name>,
-) -> Vec<DirEntry> {
-    table.enumerate(directory, host_names, |_, _| Some(()))
-}
-
 pub(crate) fn listing(entries: &[DirEntry]) -> Vec<String> {
     entries
         .iter()

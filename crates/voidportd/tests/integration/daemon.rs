@@ -6,7 +6,9 @@ use std::fs;
 use std::io::Read;
 use std::process::Child;
 
-use rustix::process::{Pid, Signal};
+use rustix::fs::OFlags;
+use rustix::process::{Pid, Resource, Rlimit, Signal, prlimit};
+use support::wire::{DirEntry, ROOT, WireClient, status};
 use support::{ControlClient, TempDir};
 use voidport_control::{NamespaceName, NamespaceSpec, Reply, Request};
 use voidport_spawn::{Program, Stream};
@@ -318,4 +320,130 @@ fn a_missing_state_file_is_created_and_served() {
     rustix::process::kill_process(pid, Signal::TERM).expect("the signal is delivered");
     let status = daemon.child.wait().expect("the daemon exits");
     assert!(status.success(), "{}", stderr_of(&mut daemon.child));
+}
+
+/// The lowest descriptor number free in the process `pid`. A soft limit of
+/// that number makes the next descriptor the process asks for fail with
+/// `EMFILE`.
+fn lowest_free_descriptor(pid: Pid) -> u64 {
+    let open: std::collections::BTreeSet<u64> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("the descriptors of the daemon are readable")
+        .map(|entry| {
+            let entry = entry.expect("a descriptor entry");
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|number| number.parse().ok())
+                .expect("a descriptor number")
+        })
+        .collect();
+    // `count` numbers cannot fill all of `0..=count`.
+    let count = u64::try_from(open.len()).expect("a plausible descriptor count");
+    (0..=count)
+        .find(|number| !open.contains(number))
+        .expect("a free descriptor number")
+}
+
+fn nodes_held(control: &mut ControlClient) -> usize {
+    let Reply::SessionList { sessions } = control.expect_ok(&Request::SessionList {}) else {
+        panic!("expected a session list");
+    };
+    sessions.iter().map(|session| session.nodes).sum()
+}
+
+/// The descriptor limit belongs to a process, so the server runs in a process
+/// of its own. The children that exist only through a rule come last in a
+/// listing, so the entry of another graft follows the host entries. The server
+/// opens it, while a host entry it already has a node for costs a stat and no
+/// descriptor.
+#[test]
+fn a_listing_reply_that_fails_after_earlier_entries_leaves_no_node() {
+    let directory = TempDir::new("daemon-listing-fails");
+    let tree = directory.directory("tree");
+    let elsewhere = directory.directory("elsewhere");
+    for name in ["a", "b"] {
+        fs::write(tree.join(name), name).expect("writable");
+    }
+    let data = directory.join("data.sock");
+    let state_file = directory.write(
+        "state.toml",
+        &format!(
+            r#"
+[[server.listeners]]
+transport = "unix"
+path = "{data}"
+
+[[namespaces]]
+name = "listed"
+
+[[namespaces.rules]]
+path = "/tree"
+mode = "rw"
+target = "{tree}"
+
+[[namespaces.rules]]
+path = "/tree/elsewhere"
+mode = "rw"
+target = "{elsewhere}"
+"#,
+            data = data.display(),
+            tree = tree.display(),
+            elsewhere = elsewhere.display(),
+        ),
+    );
+    let socket = directory.join("control.sock");
+    let readiness = ReadinessSocket::bind(directory.join("notify.sock"));
+    let mut daemon = spawn(&directory, &state_file, &socket, &readiness);
+    assert!(
+        ready(&daemon, &readiness),
+        "the daemon must serve: {}",
+        stderr_of(&mut daemon.child)
+    );
+    let pid = Pid::from_raw(i32::try_from(daemon.child.id()).expect("a plausible pid"))
+        .expect("a live pid");
+
+    let mut control = ControlClient::connect(&socket).expect("connects");
+    let mut client = WireClient::unix(&data).expect("unix accepts");
+    client
+        .hello("listed", "/tree")
+        .map(drop)
+        .expect("the mount resolves");
+    let before = nodes_held(&mut control);
+    let handle = client.open(ROOT, OFlags::RDONLY).expect("the root opens");
+    let listed = client
+        .readdirplus(ROOT, handle, 0, 64 * 1024)
+        .expect("the first request lists everything");
+    assert_eq!(
+        listed.last().map(DirEntry::name).as_deref(),
+        Some("elsewhere")
+    );
+    assert_eq!(listed.len(), 3);
+
+    // Lowered for the rest of the life of the daemon, because raising the
+    // limit again can need a privilege the test does not have. Everything
+    // below uses connections the daemon already has.
+    let limit = lowest_free_descriptor(pid);
+    let _not_restored = prlimit(
+        Some(pid),
+        Resource::Nofile,
+        Rlimit {
+            current: Some(limit),
+            maximum: Some(limit),
+        },
+    )
+    .expect("the limit of the daemon can be lowered");
+    assert_eq!(
+        client
+            .readdirplus(ROOT, handle, 0, 64 * 1024)
+            .expect_err("the entry of another graft cannot be opened"),
+        status::MFILE
+    );
+
+    // The client gave back each host entry the failed reply carried, so one
+    // `forget` per entry of the first reply empties the table.
+    for entry in &listed {
+        client.forget(entry.entry.node_id, 1);
+    }
+    client.fence();
+    assert_eq!(nodes_held(&mut control), before);
 }

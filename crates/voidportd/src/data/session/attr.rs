@@ -59,10 +59,7 @@ impl PrivilegedView {
 impl Session {
     /// Naming a node counted the lookup, so every failing path gives the count
     /// back: no entry reply is sent, so the client could never `forget` it.
-    /// `readdirplus` skips an entry whose ownership policy has come to hide it
-    /// since the listing was materialized, which would otherwise leave its node
-    /// in the table for the life of the session. The stat is taken with no lock
-    /// held.
+    /// The stat is taken with no lock held.
     pub(super) fn counted_attr(
         &self,
         namespace: &Namespace,

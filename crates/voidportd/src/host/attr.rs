@@ -93,10 +93,6 @@ impl FileKind {
     }
 }
 
-/// What a listing remembers about the host inode of an entry. The attributes are
-/// not part of it: they are read when the entry reply is built, so a guest that
-/// uses the attributes of an entry reply does not show a concurrently written
-/// file at an old size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HostIdentity {
     pub device: u64,
@@ -162,19 +158,6 @@ impl NodeIdentity {
             device: self.device,
             inode: self.inode,
             kind: self.kind,
-        }
-    }
-
-    /// For a comparison, never for the record: [`Self::matches`] treats a
-    /// missing birth time as best-effort, so this never reaches a
-    /// [`NodePin`](crate::data::NodePin).
-    #[must_use]
-    pub fn listed(entry: HostIdentity) -> Self {
-        Self {
-            device: entry.device,
-            inode: entry.inode,
-            kind: entry.kind,
-            birth: None,
         }
     }
 }
