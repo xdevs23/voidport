@@ -14,7 +14,7 @@ use voidport::url::{Endpoint, MountUrl};
 use voidport_control::{Reply, Request};
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::{
-    ControlClient, ReadinessSocket, Startup, bound_vsock_port, readable, until,
+    ControlClient, ReadinessSocket, Startup, bound_vsock_port, kill_with_children, readable, until,
 };
 
 pub use crate::eventually;
@@ -241,7 +241,7 @@ impl Restartable {
 
     /// The socket file is left behind.
     pub fn kill(&mut self) {
-        self.launcher.signal(Signal::KILL);
+        self.launcher.kill();
     }
 
     pub fn terminate(&mut self) {
@@ -355,7 +355,22 @@ impl Launcher {
         let Some(pid) = self.running.take() else {
             return;
         };
-        match rustix::process::kill_process(pid, signal) {
+        Self::signalled(pid, rustix::process::kill_process(pid, signal));
+        self.exited();
+    }
+
+    /// A voidportd whose first process is killed leaves the serving process to
+    /// finish its requests on its own, so that one is killed too.
+    fn kill(&mut self) {
+        let Some(pid) = self.running.take() else {
+            return;
+        };
+        Self::signalled(pid, kill_with_children(pid));
+        self.exited();
+    }
+
+    fn signalled(pid: Pid, signalled: rustix::io::Result<()>) {
+        match signalled {
             // The launcher has reaped a server that exited by itself, and
             // reports that exit.
             Ok(()) | Err(Errno::SRCH) => {}
@@ -363,7 +378,6 @@ impl Launcher {
                 crate::cleanup_failed(format_args!("the server {pid} is not signalled: {error}"));
             }
         }
-        self.exited();
     }
 
     /// The launcher writes nothing after it reports the exit of the server.
@@ -397,7 +411,7 @@ impl Drop for Launcher {
     /// Killing the shell skips the `kill -s KILL 0` at the end of its script.
     /// A server it started is therefore killed and its exit read first.
     fn drop(&mut self) {
-        self.signal(Signal::KILL);
+        self.kill();
         crate::kill_and_reap(&mut self.shell);
     }
 }

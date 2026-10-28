@@ -8,10 +8,8 @@ publish = false
 
 [dependencies]
 libc = { workspace = true }
-vsock = { workspace = true }
-
-[dev-dependencies]
 rustix = { workspace = true }
+vsock = { workspace = true }
 
 [lints]
 workspace = true

@@ -8,7 +8,9 @@ mod test_name;
 pub mod vsock;
 
 pub use cleanup::cleanup_failed;
-pub use process::{KilledOnDrop, kill_and_reap};
+pub use process::{
+    KilledOnDrop, Pidfd, children_of, kill_and_reap, kill_with_children, only_child,
+};
 pub use scratch::{TempDir, create_directory, is_in_temp_dir, remove_directory, scratch_root};
 #[doc(hidden)]
 pub use test_name::test_name_in;

@@ -19,7 +19,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 use voidport::url::MountUrl;
 use voidport_spawn::{Program, Stream};
-use voidport_test_host::TempDir;
+use voidport_test_host::{TempDir, kill_with_children};
 
 use crate::resource::ServerPid;
 use crate::wire;
@@ -173,7 +173,13 @@ impl Supervisor {
         };
         let _previous = self.stops[usize::from(stop == Stop::Hard)].fetch_add(1, Ordering::Relaxed);
         self.pid.clear();
-        rustix::process::kill_process(pid, stop.signal())?;
+        match stop {
+            Stop::Graceful => rustix::process::kill_process(pid, stop.signal())?,
+            // A voidportd whose first process is killed leaves the serving
+            // process to finish its requests on its own, which a hard stop
+            // must not let it do.
+            Stop::Hard => kill_with_children(pid)?,
+        }
         let deadline = Instant::now() + PATIENCE;
         while alive(pid) {
             anyhow::ensure!(

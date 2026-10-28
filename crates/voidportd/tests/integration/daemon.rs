@@ -50,7 +50,7 @@ fn spawn(
         .stderr(Stream::Piped)
         .spawn()
         .expect("the daemon binary runs");
-    KilledOnDrop::writing_into(child, directory)
+    KilledOnDrop::with_children(child, directory)
 }
 
 fn stderr_of(child: &mut Child) -> String {
@@ -130,7 +130,7 @@ fn a_daemon_that_cannot_report_readiness_exits_with_an_error_and_unlinks_its_soc
         .stderr(Stream::Piped)
         .spawn()
         .expect("the daemon binary runs");
-    let mut daemon = KilledOnDrop::writing_into(child, &directory);
+    let mut daemon = KilledOnDrop::with_children(child, &directory);
     let status = daemon.child.wait().expect("the daemon exits");
 
     assert!(
@@ -164,7 +164,7 @@ fn a_control_socket_from_the_state_file_uses_its_configured_spelling() {
         .stderr(Stream::Piped)
         .spawn()
         .expect("the daemon binary runs");
-    let mut daemon = KilledOnDrop::writing_into(child, &directory);
+    let mut daemon = KilledOnDrop::with_children(child, &directory);
 
     let socket = elsewhere.join("control.sock");
     assert!(

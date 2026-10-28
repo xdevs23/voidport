@@ -3,7 +3,7 @@ use voidport_test_client as support;
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::num::NonZeroUsize;
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -30,7 +30,8 @@ use voidport_proto::opcode::Opcode;
 use voidport_session::Window;
 use voidport_spawn::{Program, SpawnError, Stream};
 use voidport_test_support::{
-    DirectoryEvent, DirectoryWatch, ReadinessSocket, Startup, readable, test_name, until,
+    DirectoryEvent, DirectoryWatch, Pidfd, ReadinessSocket, Startup, children_of, only_child,
+    readable, test_name, until,
 };
 use voidportd::state::lock::lock_path;
 
@@ -172,12 +173,16 @@ impl Foreground {
         child.try_wait().expect("the client can be asked").is_none()
     }
 
-    fn guardian(&self) -> OwnedFd {
+    fn guardian(&self) -> Pidfd {
         guardian_of(self.child.as_ref().expect("the mount is still running"))
     }
 
-    fn children(&self) -> Vec<OwnedFd> {
-        children_of(self.child.as_ref().expect("the mount is still running"))
+    /// The guardian of the mount, and the `fusermount3` helper of a mount with
+    /// auto-unmount, which lives as long as the mount.
+    fn children(&self) -> Vec<Pidfd> {
+        children_of(Pid::from_child(
+            self.child.as_ref().expect("the mount is still running"),
+        ))
     }
 
     /// The process exits once the kernel has ended the connection of the
@@ -215,47 +220,12 @@ impl Drop for Foreground {
     }
 }
 
-fn guardian_of(client: &Child) -> OwnedFd {
-    let children = children_of(client);
-    let count = children.len();
-    let Ok([guardian]) = <[OwnedFd; 1]>::try_from(children) else {
-        panic!("the client runs one child, its guardian, and runs {count}");
-    };
-    guardian
+fn guardian_of(client: &Child) -> Pidfd {
+    only_child(Pid::from_child(client))
+        .unwrap_or_else(|found| panic!("the client runs one child, its guardian, and runs {found}"))
 }
 
-/// A pidfd of each child of `client`, which the thread that starts the
-/// children of the client started: the guardian of its mount, and the
-/// `fusermount3` helper of a mount with auto-unmount, which lives as long as
-/// the mount.
-fn children_of(client: &Child) -> Vec<OwnedFd> {
-    let tasks = fs::read_dir(format!("/proc/{}/task", client.id()))
-        .expect("the threads of the client are listed");
-    let mut children = Vec::new();
-    for task in tasks {
-        // A thread that ended meanwhile has no children left.
-        let Ok(listed) = fs::read_to_string(task.expect("a thread").path().join("children")) else {
-            continue;
-        };
-        children.extend(listed.split_whitespace().map(|child| {
-            let child = child
-                .parse()
-                .ok()
-                .and_then(Pid::from_raw)
-                .expect("a process id");
-            pidfd_open(child, PidfdFlags::empty()).expect("the child runs")
-        }));
-    }
-    children
-}
-
-fn wait_for_exit(pidfd: &OwnedFd) {
-    retry_on_intr(|| poll(&mut [PollFd::new(pidfd, PollFlags::IN)], None))
-        .map(drop)
-        .expect("the process can be waited for");
-}
-
-fn exits(pidfd: &OwnedFd, patience: Duration) -> bool {
+fn exits(pidfd: &Pidfd, patience: Duration) -> bool {
     let patience = Timespec::try_from(patience).expect("a timeout");
     let mut exited = [PollFd::new(pidfd, PollFlags::IN)];
     poll(&mut exited, Some(&patience)).expect("the process can be waited for") > 0
@@ -729,7 +699,7 @@ fn a_killed_client_leaves_no_mountpoint_or_a_recoverable_one() {
     );
     let guardian = guest.guardian();
     guest.kill();
-    wait_for_exit(&guardian);
+    guardian.wait_for_exit();
     assert!(
         disconnected(guest.mountpoint()),
         "a killed client without auto-unmount leaves the documented dead endpoint once \
@@ -773,7 +743,7 @@ fn a_killed_client_leaves_no_mountpoint_or_a_recoverable_one() {
     // client has exited.
     let children = released.children();
     released.kill();
-    children.iter().for_each(wait_for_exit);
+    children.iter().for_each(Pidfd::wait_for_exit);
     let mountpoint = released.mountpoint().to_path_buf();
     if carries {
         assert_eq!(
@@ -1053,7 +1023,7 @@ fn kill_and_see_no_page_behind(mut client: KilledOnDrop, mountpoint: &Path) {
     client.child.kill().expect("the client is killed");
     let status = client.child.wait().expect("the client exits");
     assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
-    wait_for_exit(&guardian);
+    guardian.wait_for_exit();
     assert!(
         held.read_exact_at(&mut read, 0).is_err(),
         "a read fails instead of returning the pages"

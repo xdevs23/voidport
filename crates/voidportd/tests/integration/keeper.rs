@@ -66,7 +66,7 @@ impl Fixture {
             .stderr(Stream::Descriptor(log.as_fd()))
             .spawn()
             .expect("the daemon binary runs");
-        let voidportd = KilledOnDrop::writing_into(child, &self.directory);
+        let voidportd = KilledOnDrop::with_children(child, &self.directory);
         assert_eq!(
             self.readiness.wait_for(&voidportd.child),
             Startup::Ready,

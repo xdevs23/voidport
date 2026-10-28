@@ -51,7 +51,7 @@ impl Shared {
             .stderr(Stream::Inherit)
             .spawn()
             .expect("the daemon binary runs");
-        let mut daemon = KilledOnDrop::writing_into(child, directory);
+        let mut daemon = KilledOnDrop::with_children(child, directory);
 
         // A launch that fails must fail this test by timing out, not by
         // blocking it forever.

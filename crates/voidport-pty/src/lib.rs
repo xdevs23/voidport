@@ -147,7 +147,7 @@ impl Pty {
         let writer = File::from(master.try_clone().expect("a pty writer"));
         Self {
             master,
-            process: KilledOnDrop::writing_into(child, spawn.directory),
+            process: KilledOnDrop::with_children(child, spawn.directory),
             writer,
             state,
             reader: Some(reader),
