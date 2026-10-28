@@ -47,6 +47,8 @@ pub struct ShareEntry {
 /// ordered maps is a merge.
 pub type ShareSet = BTreeMap<String, ShareEntry>;
 
+/// A `BTreeMap` insert and the `String` of each path cannot return an error,
+/// so a refusal of an entry aborts the process.
 #[must_use]
 pub fn share_set(namespace: &Namespace, subpath: &NamespacePath) -> ShareSet {
     let mut entries = ShareSet::new();

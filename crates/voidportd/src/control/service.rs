@@ -156,6 +156,9 @@ pub struct Service {
     listeners: OnceLock<Arc<DataListeners>>,
     descriptor_budget: Arc<DescriptorBudget>,
     log_file: Option<PathBuf>,
+    /// The memory the request lines and answers of the control connections
+    /// are reserved through.
+    memory: Arc<Memory>,
 }
 
 impl Service {
@@ -184,13 +187,14 @@ impl Service {
                     document: loaded.document,
                     registry: loaded.registry,
                 },
-                memory,
+                Arc::clone(&memory),
             ),
             sessions: Sessions::new(),
             open_connections: OpenConnections::new(),
             listeners: OnceLock::new(),
             descriptor_budget,
             log_file,
+            memory,
         }
     }
 
@@ -241,6 +245,11 @@ impl Service {
     #[must_use]
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.published.snapshot()
+    }
+
+    #[must_use]
+    pub fn memory(&self) -> &Arc<Memory> {
+        &self.memory
     }
 
     #[must_use]

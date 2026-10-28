@@ -1,11 +1,12 @@
 use std::io;
 use std::sync::Arc;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::watch;
 use voidport_control::{ControlError, ErrorCode, Response};
+use voidport_memory::Memory;
 use voidport_tasks::Tasks;
 
 use super::service::{Handled, Service};
@@ -65,7 +66,6 @@ async fn converse(
     let mut line = Vec::new();
     loop {
         line.clear();
-        let mut bounded = (&mut reader).take(bound());
         let read = tokio::select! {
             // Shutdown outranks a ready line, so a client that sends without
             // pause cannot hold the server open.
@@ -73,7 +73,7 @@ async fn converse(
             // A handler on the blocking pool cannot be cancelled, so shutdown is
             // observed between requests and when writing an answer would wait.
             _ = stop.wait_for(|stop| *stop) => return Ok(()),
-            read = bounded.read_until(b'\n', &mut line) => read?,
+            read = read_line(&mut reader, &mut line, service.memory()) => read?,
         };
         if read == 0 {
             return Ok(());
@@ -84,21 +84,28 @@ async fn converse(
                 ErrorCode::RequestTooLarge,
                 format!("a request line must be at most {MAX_REQUEST_LINE} bytes"),
             );
-            let _delivery = respond(&mut writer, &Response::error(error), &mut stop).await?;
+            let response = Response::error(error);
+            let _delivery = respond(&mut writer, &response, &mut stop, service.memory()).await?;
             return Ok(());
         }
 
         // An empty line is malformed JSON and is answered like any other line.
-        let request = request.to_vec();
+        // The line goes to the handler and comes back, so it is never copied.
         let handler = Arc::clone(&service);
-        let answer = tokio::task::spawn_blocking(move || handler.handle_line(&request))
-            .await
-            .map_err(io::Error::other)?;
+        let (answer, given_back) = tokio::task::spawn_blocking(move || {
+            let answer = handler.handle_line(trim_line_ending(&line));
+            (answer, line)
+        })
+        .await
+        .map_err(io::Error::other)?;
+        line = given_back;
         let response = match answer {
             Handled::Answered(response) => response,
             Handled::OnceDisconnected => session_list_once_disconnected(&service, &mut stop).await,
         };
-        if respond(&mut writer, &response, &mut stop).await? == Delivery::Abandoned {
+        if respond(&mut writer, &response, &mut stop, service.memory()).await?
+            == Delivery::Abandoned
+        {
             return Ok(());
         }
     }
@@ -119,8 +126,36 @@ async fn session_list_once_disconnected(
 }
 
 /// How many bytes one line may consume: content, CRLF, and one proof byte.
-fn bound() -> u64 {
-    MAX_REQUEST_LINE as u64 + 3
+fn bound() -> usize {
+    MAX_REQUEST_LINE + 3
+}
+
+/// Reads up to the next newline, and at most [`bound`] bytes, into `line`,
+/// which grows through `memory` as the bytes arrive and parks while the host
+/// refuses its room. Returns the number of bytes read, 0 at the end of the
+/// stream.
+async fn read_line(
+    reader: &mut BufReader<OwnedReadHalf>,
+    line: &mut Vec<u8>,
+    memory: &Arc<Memory>,
+) -> io::Result<usize> {
+    let mut read = 0;
+    loop {
+        let available = reader.fill_buf().await?;
+        let room = bound() - read;
+        let newline = available.iter().take(room).position(|&byte| byte == b'\n');
+        let (len, ended) = match newline {
+            Some(newline) => (newline + 1, true),
+            None => (available.len().min(room), available.is_empty()),
+        };
+        memory.obtain(|attempt| attempt.reserve(line, len)).await;
+        line.extend_from_slice(&available[..len]);
+        reader.consume(len);
+        read += len;
+        if ended || read == bound() {
+            return Ok(read);
+        }
+    }
 }
 
 fn trim_line_ending(line: &[u8]) -> &[u8] {
@@ -145,14 +180,14 @@ async fn respond(
     writer: &mut OwnedWriteHalf,
     response: &Response,
     stop: &mut watch::Receiver<bool>,
+    memory: &Arc<Memory>,
 ) -> io::Result<Delivery> {
     enum Step {
         Wrote(usize),
         Stopped,
     }
 
-    let mut line = serde_json::to_vec(response).map_err(io::Error::other)?;
-    line.push(b'\n');
+    let line = answer_line(response, memory).await?;
     let mut rest = line.as_slice();
     while !rest.is_empty() {
         let progress = tokio::select! {
@@ -169,6 +204,38 @@ async fn respond(
     }
     // A unix stream buffers nothing, so there is nothing to flush.
     Ok(Delivery::Sent)
+}
+
+/// `response` as one line, in room reserved through `memory` for its exact
+/// length, which parks while the host refuses it. The answer is serialized
+/// once to count its bytes and once into the room, since the write that
+/// follows interleaves with the stop signal and a serializer cannot wait.
+async fn answer_line(response: &Response, memory: &Arc<Memory>) -> io::Result<Vec<u8>> {
+    let mut counted = Counted(0);
+    serde_json::to_writer(&mut counted, response).map_err(io::Error::other)?;
+    let len = counted.0 + 1;
+    let mut line = Vec::new();
+    memory
+        .obtain(|attempt| attempt.reserve(&mut line, len))
+        .await;
+    // Within the room reserved above, so neither of these grows the line.
+    serde_json::to_writer(&mut line, response).map_err(io::Error::other)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+/// Counts the bytes written to it and keeps none.
+struct Counted(usize);
+
+impl io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Asks the socket itself with a send that never waits: the reactor reports a
@@ -193,6 +260,7 @@ fn write_without_waiting(writer: &OwnedWriteHalf, mut rest: &[u8]) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt as _;
 
     #[test]
     fn line_endings_are_trimmed_but_content_is_not() {
@@ -215,7 +283,7 @@ mod tests {
         response: &Response,
         stop: &mut watch::Receiver<bool>,
     ) -> Delivery {
-        respond(writer, response, stop)
+        respond(writer, response, stop, &voidport_memory::Memory::host())
             .await
             .expect("the socket is open")
     }
@@ -305,8 +373,37 @@ mod tests {
         drop(open);
     }
 
+    #[tokio::test]
+    async fn a_line_is_read_up_to_its_newline_and_at_most_the_bound() {
+        let (server, mut client) = UnixStream::pair().expect("a socket pair");
+        let (reader, _writer) = server.into_split();
+        let mut reader = BufReader::new(reader);
+        let memory = voidport_memory::Memory::host();
+        let sending = tokio::spawn(async move {
+            client.write_all(b"{}\n").await.expect("sent");
+            client
+                .write_all(&vec![b'x'; bound() + 5])
+                .await
+                .expect("sent");
+            client.write_all(b"\n{\"a\":1}").await.expect("sent");
+        });
+        let mut line = Vec::new();
+        let mut next = async |line: &mut Vec<u8>| {
+            line.clear();
+            read_line(&mut reader, line, &memory).await.expect("read")
+        };
+        assert_eq!(next(&mut line).await, 3);
+        assert_eq!(line, b"{}\n");
+        assert_eq!(next(&mut line).await, bound(), "cut at the bound");
+        assert_eq!(next(&mut line).await, 6, "the rest of the long line");
+        sending.await.expect("joined");
+        assert_eq!(next(&mut line).await, 7, "a last line without a newline");
+        assert_eq!(line, b"{\"a\":1}");
+        assert_eq!(next(&mut line).await, 0, "the end of the stream");
+    }
+
     #[test]
     fn the_read_bound_admits_maximal_content_crlf_and_one_proof_byte() {
-        assert_eq!(bound(), MAX_REQUEST_LINE as u64 + 3);
+        assert_eq!(bound(), MAX_REQUEST_LINE + 3);
     }
 }
