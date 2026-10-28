@@ -52,7 +52,7 @@ use voidport_tasks::Tasks;
 
 pub use self::connection::{AbortError, AbortHandle};
 use self::connection::{KernelConnection, report_unended};
-use crate::client::{Caller, Client, ConnectError, RemovedNames};
+use crate::client::{Caller, Client, ConnectError, Memory, RemovedNames};
 use crate::defaults;
 use crate::fuse::cache::{
     Lapse, MountCache, answer_recalls, drop_removed_names, relinquish, renew_window,
@@ -200,6 +200,7 @@ impl Mount {
             url.namespace.as_str(),
             &url.subpath,
             RemovedNames::Asked,
+            Memory::host(),
         ))?;
 
         let (shares, notified) = runtime.block_on(subscribe_for_cache(&client))?;

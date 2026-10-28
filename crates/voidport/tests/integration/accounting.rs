@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use support::Fixture;
 use support::relay::{Cut, Latch, Relay};
-use voidport::client::{Caller, Client, Origin};
+use voidport::client::{Caller, Client, Memory, Origin};
 use voidport::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
 use voidport::mount::Privileged;
 use voidport::url::MountUrl;
@@ -77,6 +77,7 @@ fn session(fixture: &Fixture, runtime: &tokio::runtime::Runtime) -> Arc<Client> 
             &url.endpoint,
             url.namespace.as_str(),
             &url.subpath,
+            Memory::host(),
         ))
         .expect("the mount is accepted")
 }
@@ -233,7 +234,12 @@ fn two_reads_of_one_handle_at_once_leave_nothing_behind() {
     // arrived at the server, so both reads are in flight at once.
     let relay = Arc::new(Relay::start(fixture.server.data_unix()));
     let client = runtime
-        .block_on(Client::mount(&relay.endpoint(), "plain", b"/tree"))
+        .block_on(Client::mount(
+            &relay.endpoint(),
+            "plain",
+            b"/tree",
+            Memory::host(),
+        ))
         .expect("the mount is accepted");
     let caller = Caller::default();
     let origin = Origin::default();

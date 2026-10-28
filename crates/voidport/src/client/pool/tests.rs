@@ -535,7 +535,8 @@ async fn a_request_that_finds_its_session_ended_waits_for_the_mount() {
         accepted
     };
     let endpoint = Endpoint::Unix { path: path.clone() };
-    let (client, _accepted) = tokio::join!(Client::mount(&endpoint, "", b""), serving);
+    let (client, _accepted) =
+        tokio::join!(Client::mount(&endpoint, "", b"", Memory::host()), serving);
     let client = client.expect("the mount");
 
     client.current().expect("the session").close(&Death::Closed);

@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use rustix::io::Errno;
 use tokio::sync::watch;
-use voidport_memory::{Buffer, Memory};
+use voidport_memory::Buffer;
 use voidport_proto::attr::Attr;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::Frame;
@@ -54,6 +54,7 @@ pub use pool::Connections;
 #[cfg(test)]
 pub(crate) use pool::tests::{endpoint_path, join_reply};
 use pool::{Counted, Pool};
+pub use voidport_memory::Memory;
 pub use voidport_proto::ops::handshake::RemovedNames;
 pub use voidport_session::cache::Pages;
 pub use voidport_session::handshake::ROOT_NODE_ID;
@@ -194,8 +195,9 @@ impl Client {
         endpoint: &Endpoint,
         namespace: &str,
         subpath: &[u8],
+        memory: Arc<Memory>,
     ) -> Result<Arc<Self>, ConnectError> {
-        Self::mount_with(endpoint, namespace, subpath, RemovedNames::Ignored).await
+        Self::mount_with(endpoint, namespace, subpath, RemovedNames::Ignored, memory).await
     }
 
     /// The first handshake is not resilient: a mount that cannot be established
@@ -210,6 +212,7 @@ impl Client {
         namespace: &str,
         subpath: &[u8],
         removed_names: RemovedNames,
+        memory: Arc<Memory>,
     ) -> Result<Arc<Self>, ConnectError> {
         let target = Target {
             endpoint: endpoint.clone(),
@@ -217,7 +220,6 @@ impl Client {
             subpath: subpath.to_vec(),
             removed_names,
         };
-        let memory = Memory::host();
         let (first, token) = Connection::open(&target, FIRST_GENERATION, &memory).await?;
         let first = pool::First::new(first, &memory).await;
         let (changes, _) = watch::channel(0);

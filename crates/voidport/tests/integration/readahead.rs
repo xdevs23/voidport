@@ -16,7 +16,9 @@ use std::task::Poll;
 use rustix::fs::OFlags;
 use support::Fixture;
 use support::relay::{Cut, Latch, Relay};
-use voidport::client::{Caller, Client, Data, Interrupt, Interrupted, Origin, Pages, Placement};
+use voidport::client::{
+    Caller, Client, Data, Interrupt, Interrupted, Memory, Origin, Pages, Placement,
+};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::ReadInto;
 
@@ -234,7 +236,7 @@ impl Rig {
         let relay = Relay::start(fixture.server.data_unix());
         let runtime = support::daemon::runtime();
         let (client, node) = runtime.block_on(async {
-            let client = Client::mount(&relay.endpoint(), "plain", b"/tree")
+            let client = Client::mount(&relay.endpoint(), "plain", b"/tree", Memory::host())
                 .await
                 .expect("the mount is accepted");
             client

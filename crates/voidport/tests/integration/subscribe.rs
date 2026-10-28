@@ -264,7 +264,7 @@ target = "{other}"
 /// already-subscribed session answers a fresh snapshot.
 #[test]
 fn subscribe_and_unsubscribe_replay_idempotently() {
-    use voidport::client::{Caller, Client};
+    use voidport::client::{Caller, Client, Memory};
     use voidport::url::MountUrl;
 
     let directory = temp_dir_for_mounts("cli-subscribe-replay");
@@ -282,6 +282,7 @@ fn subscribe_and_unsubscribe_replay_idempotently() {
             &url.endpoint,
             url.namespace.as_str(),
             &url.subpath,
+            Memory::host(),
         ))
         .expect("the mount is established");
 
@@ -337,7 +338,7 @@ fn one_subscription_per_mount_and_the_second_is_refused() {
     use std::sync::Arc;
 
     use rustix::io::Errno;
-    use voidport::client::Client;
+    use voidport::client::{Client, Memory};
     use voidport::subscribe::{ShareEvent, Subscription};
     use voidport::url::MountUrl;
 
@@ -356,6 +357,7 @@ fn one_subscription_per_mount_and_the_second_is_refused() {
             &url.endpoint,
             url.namespace.as_str(),
             &url.subpath,
+            Memory::host(),
         ))
         .expect("the mount is established");
 
@@ -410,7 +412,7 @@ fn one_subscription_per_mount_and_the_second_is_refused() {
 fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
     use std::sync::Arc;
 
-    use voidport::client::Client;
+    use voidport::client::{Client, Memory};
     use voidport::subscribe::{ShareEvent, Subscription};
     use voidport::url::Endpoint;
 
@@ -425,7 +427,7 @@ fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
         .expect("a runtime");
 
     runtime.block_on(async move {
-        let client = Client::mount(&endpoint, "work", b"")
+        let client = Client::mount(&endpoint, "work", b"", Memory::host())
             .await
             .expect("the handshake succeeds");
         let mut shares = Subscription::open(Arc::clone(&client))
@@ -459,7 +461,7 @@ fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
 fn a_snapshot_is_built_from_its_entries_not_from_the_count_it_announces() {
     use std::sync::Arc;
 
-    use voidport::client::Client;
+    use voidport::client::{Client, Memory};
     use voidport::subscribe::{ShareEvent, Subscription};
     use voidport::url::Endpoint;
 
@@ -474,7 +476,7 @@ fn a_snapshot_is_built_from_its_entries_not_from_the_count_it_announces() {
         .expect("a runtime");
 
     let paths = runtime.block_on(async move {
-        let client = Client::mount(&endpoint, "work", b"")
+        let client = Client::mount(&endpoint, "work", b"", Memory::host())
             .await
             .expect("the handshake succeeds");
         let mut shares = Subscription::open(Arc::clone(&client))

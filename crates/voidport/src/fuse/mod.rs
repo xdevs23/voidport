@@ -1314,7 +1314,7 @@ mod tests {
     use voidport_proto::ops::file::ReadResponse;
     use voidport_proto::piece::{self, Closing};
 
-    use crate::client::{endpoint_path, join_reply};
+    use crate::client::{Memory, endpoint_path, join_reply};
     use crate::url::Endpoint;
 
     async fn next_request(server: &mut tokio::net::UnixStream) -> u64 {
@@ -1359,7 +1359,8 @@ mod tests {
             accepted
         };
         let endpoint = Endpoint::Unix { path: path.clone() };
-        let (client, server) = tokio::join!(Client::mount(&endpoint, "", b""), serving);
+        let (client, server) =
+            tokio::join!(Client::mount(&endpoint, "", b"", Memory::host()), serving);
         std::fs::remove_file(&path).expect("the socket file is removed");
         (client.expect("the mount"), server)
     }

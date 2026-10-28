@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
-use voidport::client::{Client, MountState};
+use voidport::client::{Client, Memory, MountState};
 use voidport::mount::{Mount, MountOptions};
 use voidport::url::{Endpoint, MountUrl};
 use voidport_control::{Reply, Request};
@@ -572,7 +572,7 @@ impl Ground {
         endpoint: &Endpoint,
     ) -> Arc<Client> {
         runtime
-            .block_on(Client::mount(endpoint, "work", b""))
+            .block_on(Client::mount(endpoint, "work", b"", Memory::host()))
             .expect("the mount is established")
     }
 

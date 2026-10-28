@@ -7,7 +7,7 @@ use std::pin::pin;
 use std::thread::JoinHandle;
 
 use rustix::io::Errno;
-use voidport::client::{Client, ConnectError, Origin};
+use voidport::client::{Client, ConnectError, Memory, Origin};
 use voidport::url::Endpoint;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::frame::{
@@ -167,7 +167,7 @@ fn assert_poisons(fault: Fault) {
         .expect("a runtime");
 
     runtime.block_on(async move {
-        let client = Client::mount(&endpoint, "namespace", b"")
+        let client = Client::mount(&endpoint, "namespace", b"", Memory::host())
             .await
             .expect("the handshake succeeds");
 
@@ -223,7 +223,7 @@ fn a_reply_cut_off_half_way_is_answered_by_the_next_session() {
         .build()
         .expect("a runtime");
     runtime.block_on(async move {
-        let client = Client::mount(&endpoint, "namespace", b"")
+        let client = Client::mount(&endpoint, "namespace", b"", Memory::host())
             .await
             .expect("the handshake succeeds");
         let lookup = client
@@ -297,7 +297,7 @@ fn refusal(reply: HelloReply, answered_id: Option<u64>) -> ConnectError {
         .build()
         .expect("a runtime")
         .block_on(async move {
-            Client::mount(&endpoint, "namespace", b"")
+            Client::mount(&endpoint, "namespace", b"", Memory::host())
                 .await
                 .expect_err("the mount is refused")
         });

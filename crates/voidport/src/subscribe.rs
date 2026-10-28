@@ -1,11 +1,17 @@
 //! ```no_run
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! use voidport::client::Client;
+//! use voidport::client::{Client, Memory};
 //! use voidport::subscribe::{ShareEvent, Subscription};
 //! use voidport::url::MountUrl;
 //!
 //! let url = MountUrl::parse("voidport://127.0.0.1:9000/@project")?;
-//! let client = Client::mount(&url.endpoint, url.namespace.as_str(), &url.subpath).await?;
+//! let client = Client::mount(
+//!     &url.endpoint,
+//!     url.namespace.as_str(),
+//!     &url.subpath,
+//!     Memory::host(),
+//! )
+//! .await?;
 //! let mut shares = Subscription::open(client).await?;
 //! while let Some(event) = shares.next().await {
 //!     match event {
