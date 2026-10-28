@@ -83,12 +83,38 @@ pub(super) struct Names {
 
 #[derive(Debug, Default)]
 struct NodeNames {
-    /// Ordered, so that the names one removal takes are owed in one order.
-    given: BTreeMap<GuestName, HostName>,
-    /// Each with the order of its removal.
-    removed: HashMap<GuestName, u64>,
+    /// Ordered, so that the names one removal covers are owed in one order. A
+    /// removal marks a name where it is, so it allocates nothing.
+    given: BTreeMap<GuestName, Given>,
     /// The node of the same file added after this one.
     next_of_file: Option<u64>,
+}
+
+#[derive(Debug)]
+enum Given {
+    /// Where the host has the entry the guest was given.
+    Present(HostName),
+    /// Removed, with the order of that removal.
+    Removed(u64),
+}
+
+impl NodeNames {
+    /// A name given again is no longer owed.
+    fn give(&mut self, owed: &mut BTreeMap<u64, GuestName>, name: GivenName) {
+        // A BTreeMap insert cannot return an error, so a refusal of its node
+        // aborts the process.
+        let earlier = self.given.insert(name.guest, Given::Present(name.host));
+        if let Some(Given::Removed(removal)) = earlier {
+            let _sent_or_owed = owed.remove(&removal);
+        }
+    }
+
+    fn removals(&self) -> impl Iterator<Item = (u64, &GuestName)> {
+        self.given.iter().filter_map(|(guest, given)| match given {
+            Given::Removed(removal) => Some((*removal, guest)),
+            Given::Present(_) => None,
+        })
+    }
 }
 
 /// The ends of the list of the nodes of one file, in the order they were
@@ -138,8 +164,8 @@ impl Names {
         let Some(names) = self.of_node.remove(&id) else {
             return;
         };
-        for removal in names.removed.values() {
-            let _sent_or_owed = self.owed.remove(removal);
+        for (removal, _guest) in names.removals() {
+            let _sent_or_owed = self.owed.remove(&removal);
         }
         let Some(file) = file else {
             return;
@@ -181,28 +207,22 @@ impl Names {
 
     /// A name given again is no longer owed.
     pub(super) fn record(&mut self, id: u64, given: GivenName) {
-        let Some(names) = self.of_node.get_mut(&id) else {
-            return;
-        };
-        if let Some(removal) = names.removed.remove(&given.guest) {
-            let _sent_or_owed = self.owed.remove(&removal);
+        if let Some(names) = self.of_node.get_mut(&id) {
+            names.give(&mut self.owed, given);
         }
-        // A BTreeMap insert cannot return an error, so a refusal of its node
-        // aborts the process.
-        let _given_before = names.given.insert(given.guest, given.host);
     }
 
-    /// The node of `file` that the guest had at `from` it now has at `to`.
+    /// The name of `file` given to the guest at `from` moves to `to`, so the
+    /// moved name is no longer owed.
     pub(super) fn moved(&mut self, file: (u64, u64), from: &GuestName, to: GivenName) {
         let mut at = self.of_file.get(&file).map(|nodes| nodes.first);
         while let Some(id) = at {
             let Some(names) = self.of_node.get_mut(&id) else {
                 return;
             };
-            if names.given.remove(from).is_some() {
-                // A BTreeMap insert cannot return an error, so a refusal of
-                // its node aborts the process.
-                let _given_before = names.given.insert(to.guest, to.host);
+            if let Some(Given::Present(_)) = names.given.get(from) {
+                let _moved = names.given.remove(from);
+                names.give(&mut self.owed, to);
                 return;
             }
             at = names.next_of_file;
@@ -232,16 +252,22 @@ impl Names {
         let Some(names) = self.of_node.get_mut(&id) else {
             return false;
         };
+        let taken = |given: &Given| matches!(given, Given::Present(host) if gone.covers(host));
+        if let Some(except) = except
+            && names.given.get(except).is_some_and(taken)
+        {
+            let _dropped_by_its_guest = names.given.remove(except);
+        }
         let mut owed = false;
-        for (guest, _host) in names.given.extract_if(.., |_, host| gone.covers(host)) {
-            if Some(&guest) == except {
+        for (guest, given) in &mut names.given {
+            if !taken(given) {
                 continue;
             }
             self.removals += 1;
-            let _removed_before = names.removed.insert(guest.clone(), self.removals);
+            *given = Given::Removed(self.removals);
             // A BTreeMap insert cannot return an error, so a refusal of its
             // node aborts the process.
-            let _new = self.owed.insert(self.removals, guest);
+            let _new = self.owed.insert(self.removals, guest.clone());
             owed = true;
         }
         owed
@@ -264,9 +290,8 @@ impl Names {
             .values()
             .flat_map(|names| {
                 names
-                    .removed
-                    .iter()
-                    .map(|(guest, removal)| (*removal, guest.clone()))
+                    .removals()
+                    .map(|(removal, guest)| (removal, guest.clone()))
             })
             .collect();
         self.owes()
@@ -397,5 +422,18 @@ mod tests {
         let removed = given(1, "new");
         assert!(names.remove_names(7, Gone::One(&removed.host), None));
         assert_eq!(owed(&mut names), [removed.guest]);
+    }
+
+    #[test]
+    fn a_name_moved_over_a_removed_one_is_no_longer_owed() {
+        let mut names = Names::default();
+        names.insert(7, FILE);
+        names.record(7, given(1, "old"));
+        names.record(7, given(1, "new"));
+        let removed = given(1, "new");
+        assert!(names.remove_names(7, Gone::One(&removed.host), None));
+        names.moved((FILE.device, FILE.inode), &given(1, "old").guest, removed);
+        assert!(!names.owes(), "the guest has the name again");
+        assert!(!names.owe_again());
     }
 }
