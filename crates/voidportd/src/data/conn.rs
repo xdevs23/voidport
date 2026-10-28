@@ -39,7 +39,7 @@ use voidport_proto::opcode::{Opcode, values};
 use voidport_proto::ops::connection::{CancelRequest, PingRequest, PingResponse};
 use voidport_proto::ops::dir::ReaddirplusRequest;
 use voidport_proto::ops::file::{ReadInto, ReadRequest, ReadResponse, WriteRequest, WriteResponse};
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
+use voidport_proto::ops::handshake::{HelloReply, HelloRequest, Pings};
 use voidport_proto::ops::node::ReadlinkResponse;
 use voidport_proto::ops::share::{ShareEntryHeader, ShareSnapshotPart};
 use voidport_proto::ops::xattr::{
@@ -144,12 +144,13 @@ async fn converse<S: DataStream>(stream: S, plane: Arc<DataPlane>, peer: Peer) -
         _ = draining.wait_for(|draining| *draining) => return Ok(()),
         hello = handshake(&mut reader, &plane, &peer, Some(writer.socket())) => hello?,
     };
-    let (request_id, session, link) = match hello {
+    let (request_id, session, link, pings) = match hello {
         Hello::Accepted {
             request_id,
             session,
             link,
-        } => (request_id, session, link),
+            pings,
+        } => (request_id, session, link, pings),
         Hello::Refused { request_id, errno } => {
             if let Ok(reply) = ops::error_reply(request_id, Opcode::Hello, errno) {
                 writer.write_all(&reply).await?;
@@ -160,7 +161,16 @@ async fn converse<S: DataStream>(stream: S, plane: Arc<DataPlane>, peer: Peer) -
         Hello::Closed => return Ok(()),
     };
 
-    let result = serve_connection(&plane, &session, &link, request_id, &mut reader, writer).await;
+    let result = serve_connection(
+        &plane,
+        &session,
+        &link,
+        request_id,
+        pings,
+        &mut reader,
+        writer,
+    )
+    .await;
     leave(&plane, &session, &link);
     result
 }
@@ -183,6 +193,7 @@ async fn serve_connection<R, W>(
     session: &Arc<Session>,
     link: &Arc<Link>,
     request_id: u64,
+    pings: Pings,
     reader: &mut R,
     mut writer: W,
 ) -> io::Result<()>
@@ -190,7 +201,7 @@ where
     R: AsyncRead + Unpin + Send,
     W: Socket,
 {
-    let reply = hello_reply(plane.memory(), request_id, link.id(), session);
+    let reply = hello_reply(plane.memory(), request_id, link.id(), session, pings);
     let Some(reply) = unless_closed(Some(writer.socket()), reply).await? else {
         return Ok(());
     };
@@ -220,6 +231,7 @@ enum Hello {
         request_id: u64,
         session: Arc<Session>,
         link: Arc<Link>,
+        pings: Pings,
     },
     Refused {
         request_id: u64,
@@ -295,6 +307,7 @@ async fn handshake<R: AsyncRead + Unpin>(
             request_id,
             session,
             link,
+            pings: body.pings(),
         },
         Err(errno) => Hello::Refused { request_id, errno },
     })
@@ -420,6 +433,7 @@ async fn hello_reply(
     request_id: u64,
     connection_id: u64,
     session: &Session,
+    pings: Pings,
 ) -> Result<Buffer, FramingError> {
     let token = session.token().as_bytes();
     let mut buffer = memory
@@ -432,7 +446,7 @@ async fn hello_reply(
         &HelloReply {
             root_node_id: U64::new(ROOT_NODE_ID),
             protocol_version: U32::new(PROTOCOL_VERSION),
-            flags: U32::new(session.removed_names().flags()),
+            flags: U32::new(session.removed_names().flags() | pings.flags()),
             connection_id: U64::new(connection_id),
             token_len: U32::new(wire_len(token.len())?),
             reserved: U32::ZERO,
@@ -2675,16 +2689,72 @@ pub(crate) mod tests {
 
             let plane = Plane::start("conn-ping");
             let (mut client, _serving) = plane.mount().await;
-            let ping = PingRequest {
-                reserved: U32::ZERO,
-            };
+            let ping = PingRequest::new();
             let reply = client.call_raw(0, &ping, &[]).await;
-            assert_eq!(
-                Client::body::<PingResponse>(&reply),
-                PingResponse {
-                    reserved: U32::ZERO,
+            assert_eq!(Client::body::<PingResponse>(&reply), PingResponse::new());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_ping_is_answered_on_a_subscribed_connection() {
+            use super::harness::Client;
+            use voidport_proto::ops::connection::{PingRequest, PingResponse};
+            use voidport_proto::ops::subscribe::{SubscribeRequest, SubscribeResponse};
+
+            let plane = Plane::start("conn-subscribed-ping");
+            let (mut client, _serving) = plane.mount().await;
+            let confirmation = client
+                .call_raw(
+                    0,
+                    &SubscribeRequest {
+                        reserved: U32::ZERO,
+                    },
+                    &[],
+                )
+                .await;
+            let _confirmed = Client::body::<SubscribeResponse>(&confirmation);
+            let (ping_id, ping) = client.request(0, &PingRequest::new(), &[]);
+            client.send(&ping).await;
+            loop {
+                let reply = client.reply().await;
+                let frame = super::harness::parsed(&reply.0);
+                if frame.kind() == FrameKind::Response && frame.request_id() == ping_id {
+                    assert_eq!(Client::body::<PingResponse>(&reply), PingResponse::new());
+                    break;
                 }
-            );
+                assert_eq!(frame.kind(), FrameKind::Notification);
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn every_hello_reply_sets_the_ping_flag_of_its_request() {
+            use super::harness::Client;
+            use voidport_proto::ops::handshake::{
+                HelloReply, HelloRequest, Pings, RemovedNames, hello_flags,
+            };
+
+            let plane = Plane::start("conn-pings");
+            for pings in [Pings::Unanswered, Pings::Answered] {
+                let (mut opening, _opened) = plane.connect();
+                let mut hello = HelloRequest::new(5, 0, RemovedNames::Ignored);
+                hello.flags = U32::new(pings.flags());
+                let reply = opening.call_raw(0, &hello, b"plain").await;
+                assert_eq!(Client::body::<HelloReply>(&reply).pings(), pings);
+                let token = match super::harness::parsed(&reply.0).response::<HelloReply>() {
+                    Ok(voidport_proto::message::ResponseOutcome::Success(opened)) => {
+                        opened.token().to_vec()
+                    }
+                    _ => panic!("the session opens"),
+                };
+                let mut join = HelloRequest::join(wire_len(token.len()).expect("a short token"));
+                join.flags = U32::new(hello_flags::JOIN | pings.flags());
+                let (mut joining, _joined) = plane.connect();
+                let reply = joining.call_raw(0, &join, &token).await;
+                assert_eq!(
+                    Client::body::<HelloReply>(&reply).pings(),
+                    pings,
+                    "a join that does not set the flag"
+                );
+            }
         }
 
         async fn drain(queue: &crate::data::subscribe::NotificationQueue) -> usize {

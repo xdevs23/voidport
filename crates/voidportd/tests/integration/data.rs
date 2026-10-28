@@ -16,7 +16,7 @@ use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::RequestHead;
 use voidport_proto::ops::file::{FileLock, lock_type};
-use voidport_proto::ops::handshake::RemovedNames;
+use voidport_proto::ops::handshake::{RemovedNames, hello_flags};
 use voidport_proto::ops::node::{GetattrRequest, GetattrResponse, setattr_valid};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -42,7 +42,7 @@ fn a_handshake_mounts_a_namespace_subpath() {
         "the mount root is node id 1"
     );
     assert_eq!(reply.protocol_version.get(), PROTOCOL_VERSION);
-    assert_eq!(reply.flags.get(), 0);
+    assert_eq!(reply.flags.get(), hello_flags::PING);
 
     let entry = client
         .lookup(ROOT, "data.bin")

@@ -131,12 +131,13 @@ impl Channels {
         let mut reader = Reader::new(&framed.chain);
         let judged = handshake(&mut reader, &self.plane, &self.peer, None).await;
         let whole = reader.is_done();
-        let (request_id, session, link) = match judged {
+        let (request_id, session, link, pings) = match judged {
             Ok(Hello::Accepted {
                 request_id,
                 session,
                 link,
-            }) if whole => (request_id, session, link),
+                pings,
+            }) if whole => (request_id, session, link, pings),
             Ok(Hello::Accepted { session, link, .. }) => {
                 self.abandon(channel, hello);
                 return leave(&self.plane, &session, &link);
@@ -150,7 +151,8 @@ impl Channels {
             }
             Ok(Hello::Closed) | Err(_) => return self.abandon(channel, hello),
         };
-        let Ok(reply) = hello_reply(self.plane.memory(), request_id, link.id(), &session).await
+        let Ok(reply) =
+            hello_reply(self.plane.memory(), request_id, link.id(), &session, pings).await
         else {
             self.abandon(channel, hello);
             return leave(&self.plane, &session, &link);
