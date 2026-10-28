@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "voidport-inotify"
+description = "Reads inotify events, and reports when a unix socket file may have appeared at its path, for the clients that dial voidportd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc = { workspace = true }
+rustix = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+voidport-test-host = { workspace = true }
+
+[lints]
+workspace = true

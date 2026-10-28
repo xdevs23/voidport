@@ -25,6 +25,7 @@ members = [
     "crates/voidport-lkml-cli",
     "crates/voidport-vhost",
     "crates/voidport-vsock",
+    "crates/voidport-inotify",
     "crates/voidport-keeper",
 ]
 
@@ -54,6 +55,7 @@ voidport-test-server = { path = "crates/voidport-test-server" }
 voidport-tui = { path = "crates/voidport-tui" }
 voidport-vhost = { path = "crates/voidport-vhost" }
 voidport-vsock = { path = "crates/voidport-vsock" }
+voidport-inotify = { path = "crates/voidport-inotify" }
 
 mail-parser = { version = "=0.10.0", features = ["serde_support"] }
 email_address = "0.2"

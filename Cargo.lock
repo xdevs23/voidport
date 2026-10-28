@@ -2900,6 +2900,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "voidport-inotify"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "thiserror 2.0.20",
+ "voidport-test-host",
+]
+
+[[package]]
 name = "voidport-keeper"
 version = "2.0.0"
 dependencies = [
