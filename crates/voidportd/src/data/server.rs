@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::watch;
 use voidport_control::NamespaceName;
-use voidport_memory::Memory;
+use voidport_memory::{Memory, cgroup};
 
 use super::descriptor_budget::DescriptorBudget;
 use super::ids::Generations;
@@ -62,6 +62,7 @@ pub struct DataPlane {
     leases: LeaseThread,
     _telling: LeaseTask,
     _reclaiming: LeaseTask,
+    _pressing: LeaseTask,
     draining: watch::Sender<bool>,
     /// `Some` from the drain until every stream connection has ended.
     ended_in_drain: Mutex<Option<Vec<Ended>>>,
@@ -89,6 +90,9 @@ impl DataPlane {
             Arc::clone(&memory),
             Arc::clone(&releases),
         ));
+        let pressing = leases
+            .leases()
+            .spawn(cgroup::press_on_memory_events(Arc::clone(&memory)));
         Ok(Arc::new(Self {
             namespaces: service.published(),
             sessions,
@@ -96,6 +100,7 @@ impl DataPlane {
             leases,
             _telling: telling,
             _reclaiming: reclaiming,
+            _pressing: pressing,
             identity: Identity {
                 ino: Arc::new(InoAllocator::new(generations)),
                 generations,

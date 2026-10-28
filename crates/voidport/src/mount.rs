@@ -48,6 +48,7 @@ use rustix::mount::UnmountFlags;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedReceiver;
 use voidport_fuse::{Fusermount, Session, StartError, Stopper};
+use voidport_memory::cgroup;
 use voidport_tasks::Tasks;
 
 pub use self::connection::{AbortError, AbortHandle};
@@ -195,18 +196,20 @@ impl Mount {
             .thread_name("voidport-client")
             .build()
             .map_err(MountError::Runtime)?;
+        let memory = Memory::host();
         let client = runtime.block_on(Client::mount_with(
             &url.endpoint,
             url.namespace.as_str(),
             &url.subpath,
             RemovedNames::Asked,
-            Memory::host(),
+            Arc::clone(&memory),
         ))?;
 
         let (shares, notified) = runtime.block_on(subscribe_for_cache(&client))?;
 
         let inflight = Arc::<InFlight>::default();
         let tasks = Arc::new(Tasks::new("a mount"));
+        tasks.spawn_on(cgroup::press_on_memory_events(memory), runtime.handle());
         let feed = Unstarted::new().map_err(MountError::Guardian)?;
         let filesystem = VoidportFs::new(
             Arc::clone(&client),
