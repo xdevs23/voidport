@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::Notify;
@@ -77,6 +78,7 @@ pub struct Pool {
     /// and retiring of a lost connection, and the receiving of the answers of
     /// requests whose callers left.
     tasks: Tasks,
+    replied: AtomicBool,
 }
 
 #[derive(Clone, Debug)]
@@ -238,6 +240,7 @@ impl Pool {
             state: Mutex::new(core),
             changed: Notify::new(),
             tasks: Tasks::new("a session"),
+            replied: AtomicBool::new(false),
         });
         let unwatched = Unwatched {
             pool: Arc::clone(&pool),
@@ -525,12 +528,27 @@ impl Pool {
 
     fn watch(self: &Arc<Self>, placed: Placed, reader: Replies) {
         let pool = Arc::downgrade(self);
+        let session = Weak::clone(&pool);
         self.spawn(async move {
-            drop(read_replies(Arc::clone(&placed.connection), reader).await);
+            let first_reply = move || {
+                if let Some(pool) = session.upgrade() {
+                    pool.record_reply();
+                }
+            };
+            drop(read_replies(Arc::clone(&placed.connection), reader, first_reply).await);
             if let Some(pool) = pool.upgrade() {
                 pool.lost(&placed);
             }
         });
+    }
+
+    /// The mount hears of the first reply of the session only.
+    fn record_reply(&self) {
+        if !self.replied.swap(true, Ordering::Relaxed)
+            && let Some(client) = self.client.upgrade()
+        {
+            client.session_replied(self.generation);
+        }
     }
 
     fn now(&self) -> Instant {

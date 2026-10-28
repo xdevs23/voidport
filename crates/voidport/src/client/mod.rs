@@ -43,7 +43,7 @@ use voidport_proto::error::FramingError;
 use voidport_proto::frame::Frame;
 use voidport_proto::limits::{LIMITS, Part};
 use voidport_proto::message::{RequestBody, RequestHead, ResponseBody, ResponseOutcome};
-use voidport_session::backoff::Pauses;
+use voidport_session::backoff::{Pause, Pauses};
 use voidport_session::handshake::{Failure, HandshakeError, TooLong};
 use voidport_session::owed;
 use voidport_session::probe::{Action as ProbeAction, Driver, Event};
@@ -666,6 +666,10 @@ impl Client {
         self.start_probe(&mut state);
     }
 
+    fn session_replied(&self, generation: u64) {
+        self.lock().machine.record_reply(generation);
+    }
+
     fn touch(&self) {
         let mut state = self.lock();
         self.announce(&mut state);
@@ -884,14 +888,20 @@ async fn reconnect(client: Weak<Client>, token: u64) {
                     report,
                     failure.take().as_ref(),
                 );
-                let waiting = client.waiter.wait(pause);
-                drop(client);
-                waiting.await;
-                event = Event::Continue;
+                event = wait_out(client, pause).await;
             }
+            ProbeAction::RepliedToNothing { pause } => event = wait_out(client, pause).await,
             ProbeAction::Stop => return,
         }
     }
+}
+
+/// Lets go of the client first, so a pause never keeps a dropped mount alive.
+async fn wait_out(client: Arc<Client>, pause: Pause) -> Event {
+    let waiting = client.waiter.wait(pause);
+    drop(client);
+    waiting.await;
+    Event::Continue
 }
 
 /// Why a reconnect attempt failed.
@@ -1193,8 +1203,35 @@ mod tests {
             ConnectionLog::Mount(PathBuf::from("/mnt/project")),
             waiter,
         );
-        let (client, accepted) = tokio::join!(mounted, serving);
+        let (client, mut accepted) = tokio::join!(mounted, serving);
         let client = client.expect("the mount");
+        // A session that replied ends the outage before it, so the pauses of the
+        // next one start over.
+        let asking = client.statfs(Origin::detached(Caller::default()), ROOT_NODE_ID);
+        let answering = async {
+            use tokio::io::AsyncReadExt as _;
+            use voidport_proto::frame::{FRAME_HEADER_LEN, FrameHeader, FrameWriter};
+
+            let mut hello = vec![0u8; voidport_session::handshake::request_len(b"", b"")];
+            let _hello_len = accepted.read_exact(&mut hello).await.expect("the hello");
+            let mut header = [0u8; FRAME_HEADER_LEN];
+            let _header_len = accepted.read_exact(&mut header).await.expect("the request");
+            let request_id = FrameHeader::parse(&header)
+                .expect("a request")
+                .request_id
+                .get();
+            let mut reply = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
+            let refused = FrameWriter::error_response(
+                &mut reply,
+                request_id,
+                voidport_proto::opcode::Opcode::Statfs,
+                -Errno::NOENT.raw_os_error(),
+            )
+            .expect("encodable");
+            accepted.write_all(refused).await.expect("the reply");
+        };
+        let (answered, ()) = tokio::join!(asking, answering);
+        assert_eq!(answered.map(|_| ()), Err(Errno::NOENT));
         drop(listener);
         std::fs::remove_file(&path).expect("the socket file goes");
         drop(accepted);
@@ -1233,6 +1270,67 @@ mod tests {
             );
         }
         client.close();
+    }
+
+    /// The stand-in server completes each handshake and ends the session at the
+    /// first request, which every next session is sent again. The waiter ends
+    /// each pause at once, so the test counts turns and no timer runs.
+    #[tokio::test]
+    async fn a_session_that_replied_to_nothing_widens_the_pause_on_each_turn() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let path = endpoint_path("replied-to-nothing");
+        let endpoint = Endpoint::Unix { path: path.clone() };
+        let listener = tokio::net::UnixListener::bind(&path).expect("a listener");
+        let serving = tokio::spawn(async move {
+            loop {
+                let (mut accepted, _) = listener.accept().await.expect("the mount dials");
+                let reply = join_reply(voidport_session::handshake::HELLO_REQUEST_ID, 1, b"t");
+                accepted.write_all(&reply).await.expect("the reply");
+                let _request_arrived_or_the_mount_ended = accepted.read(&mut [0; 1]).await;
+            }
+        });
+        let (sender, mut pauses) = tokio::sync::mpsc::unbounded_channel();
+        let waiter = Waiter::new(move |pause| {
+            let _test_done_counting = sender.send(pause);
+            std::future::ready(())
+        });
+        let client = Client::mount_with(
+            &endpoint,
+            "",
+            b"",
+            RemovedNames::Ignored,
+            Memory::host(),
+            ConnectionLog::Mount(PathBuf::from("/mnt/project")),
+            waiter,
+        )
+        .await
+        .expect("the mount");
+        let asking = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move {
+                client
+                    .statfs(Origin::detached(Caller::default()), ROOT_NODE_ID)
+                    .await
+            }
+        });
+
+        for width in 1..=u16::BITS + 2 {
+            let pause = pauses.recv().await.expect("the probe pauses");
+            let low = 1u128 << (width.min(u16::BITS) - 1);
+            assert!(
+                (low..low * 2).contains(&pause.duration().as_millis()),
+                "turn {width}: {pause:?}"
+            );
+        }
+        client.close();
+        assert_eq!(
+            asking.await.expect("joined").map(|_| ()),
+            Err(Errno::IO),
+            "the request waited until the mount closed"
+        );
+        serving.abort();
+        std::fs::remove_file(&path).expect("the socket file goes");
     }
 
     /// The stand-in server replies to the hello of the first session, ends it,

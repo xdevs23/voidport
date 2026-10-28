@@ -5,8 +5,8 @@ use voidport_session::backoff::Pause;
 
 type Waiting = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Waits out the pause after a failed reconnect attempt, so a test can end a
-/// pause without a timer.
+/// Waits out a pause of the reconnect probe, so a test can end a pause
+/// without a timer.
 pub(crate) struct Waiter(Box<dyn Fn(Pause) -> Waiting + Send + Sync>);
 
 impl Waiter {

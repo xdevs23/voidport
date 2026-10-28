@@ -92,6 +92,9 @@ pub struct Machine<C> {
     next_probe: u64,
     probe: Option<u64>,
     refusals: u64,
+    /// Whether the session installed last replied to a request after its
+    /// handshake.
+    replied: bool,
 }
 
 impl<C> Machine<C> {
@@ -110,6 +113,7 @@ impl<C> Machine<C> {
             next_probe: 1,
             probe: None,
             refusals: 0,
+            replied: false,
         }
     }
 
@@ -245,7 +249,20 @@ impl<C> Machine<C> {
             connection,
         };
         self.probe = None;
+        self.replied = false;
         Ok(())
+    }
+
+    /// A report of a session that is no longer installed is dropped.
+    pub fn record_reply(&mut self, generation: u64) {
+        if self.connected_generation() == Some(generation) {
+            self.replied = true;
+        }
+    }
+
+    #[must_use]
+    pub fn last_session_replied(&self) -> bool {
+        self.replied
     }
 
     pub fn take_generation(&mut self) -> u64 {
@@ -621,6 +638,30 @@ mod tests {
             "a connection is handed back once, and only to whoever closed the mount"
         );
         assert_eq!(machine.serve(machine.refusals()), Serve::Fail);
+    }
+
+    #[test]
+    fn a_reply_counts_for_the_installed_session_until_the_next_is_installed() {
+        let mut machine = machine();
+        assert!(!machine.last_session_replied());
+        machine.record_reply(FIRST_GENERATION);
+        assert!(machine.last_session_replied());
+        assert_eq!(lose(&mut machine, FIRST_GENERATION), Lost::Reconnecting);
+        assert!(
+            machine.last_session_replied(),
+            "the loss keeps what the session did for the next probe"
+        );
+        let probe = machine.start_probe().expect("a probe");
+        let next = machine.take_generation();
+        assert!(machine.install(probe, next, NEXT).is_ok());
+        assert!(!machine.last_session_replied(), "the next session has not");
+        machine.record_reply(FIRST_GENERATION);
+        assert!(
+            !machine.last_session_replied(),
+            "a late report of the ended session counts for nothing"
+        );
+        machine.record_reply(next);
+        assert!(machine.last_session_replied());
     }
 
     #[test]

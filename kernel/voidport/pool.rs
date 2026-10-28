@@ -78,6 +78,7 @@ struct Shared {
     /// The protocol fault that ended the session. The threads of the other
     /// connections, which that end closed, may report their losses first.
     fault: Option<Death>,
+    replied: bool,
 }
 
 impl Shared {
@@ -227,6 +228,7 @@ impl Pool {
                     retires,
                     unretired: 1,
                     fault: None,
+                    replied: false,
                 }, "voidport::pool"),
                 changed <- new_condvar!("voidport::pool_changed"),
             }),
@@ -237,6 +239,11 @@ impl Pool {
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Whether the reply recorded is the first of the session.
+    pub(crate) fn record_reply(&self) -> bool {
+        !core::mem::replace(&mut self.shared.lock().replied, true)
     }
 
     pub(crate) fn is_ended(&self) -> bool {

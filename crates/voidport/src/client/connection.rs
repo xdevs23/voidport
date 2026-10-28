@@ -1001,15 +1001,30 @@ impl Connection {
     }
 }
 
+/// `first_reply` runs when the connection delivers its first reply.
 pub async fn read_replies<R: ReadVectored>(
     connection: std::sync::Arc<Connection>,
     mut reader: R,
+    first_reply: impl FnOnce(),
 ) -> Death {
     let memory = &connection.memory;
     let mut entry = held_entry(memory).await;
     let mut discarded = memory.buffer(rustix::param::page_size(), 1).await;
+    let mut first_reply = Some(first_reply);
+    let mut replied = || {
+        if let Some(first_reply) = first_reply.take() {
+            first_reply();
+        }
+    };
     let death = loop {
-        match read_one(&connection, &mut reader, &mut entry, &mut discarded).await {
+        let read = read_one(
+            &connection,
+            &mut reader,
+            &mut entry,
+            &mut discarded,
+            &mut replied,
+        );
+        match read.await {
             Ok(true) => {}
             Ok(false) => break Death::Transport("the server closed the connection".to_owned()),
             Err(ReadError::Fault(fault)) => break Death::Protocol(fault.to_string()),
@@ -1036,12 +1051,13 @@ fn share_entry_bound() -> u32 {
 }
 
 /// `discarded` receives the bytes of a stream that ended before they were
-/// read.
+/// read. `replied` runs when the frame read is the reply to a request.
 async fn read_one<R: ReadVectored>(
     connection: &Connection,
     reader: &mut R,
     entry: &mut [u8],
     discarded: &mut [u8],
+    replied: &mut impl FnMut(),
 ) -> Result<bool, ReadError> {
     let memory = &connection.memory;
     let Some(bytes) = read_message(memory, reader).await? else {
@@ -1077,6 +1093,7 @@ async fn read_one<R: ReadVectored>(
     // The waiter wakes its request before the caller gives the connection back
     // for the next request and its forgets.
     connection.delivered();
+    replied();
     let tail = match follows {
         Follows::Pieces(stream) => {
             let overflow = waiter.overflow;
@@ -1500,7 +1517,8 @@ pub(crate) mod tests {
                 &connection,
                 &mut reader,
                 &mut held_entry(&connection.memory).await,
-                &mut [0; 64]
+                &mut [0; 64],
+                &mut || {}
             )
             .await
             .expect("in frame")
@@ -1726,7 +1744,8 @@ pub(crate) mod tests {
                 &connection,
                 &mut reader,
                 &mut held_entry(&connection.memory).await,
-                &mut [0; 64]
+                &mut [0; 64],
+                &mut || {}
             )
             .await
             .expect("in frame")
@@ -1782,7 +1801,7 @@ pub(crate) mod tests {
         let mut reply = head(id, &ReadResponse);
         reply.extend(piece(b"abc"));
         far.write_all(&reply).await.expect("sent");
-        let mut reading = Box::pin(read_replies(Arc::clone(&connection), near));
+        let mut reading = Box::pin(read_replies(Arc::clone(&connection), near, || {}));
         let polled =
             std::future::poll_fn(|cx| std::task::Poll::Ready(reading.as_mut().poll(cx))).await;
         assert!(polled.is_pending(), "the reply is not whole");
@@ -1806,7 +1825,7 @@ pub(crate) mod tests {
         let mut reply = head(id, &ReadResponse);
         reply.extend(piece(b"too long"));
         server.write_all(&reply).await.expect("sent");
-        let death = read_replies(Arc::clone(&connection), reader).await;
+        let death = read_replies(Arc::clone(&connection), reader, || {}).await;
         assert!(matches!(death, Death::Protocol(_)), "{death:?}");
         let (data, outcome) = call.await.expect("joined");
         assert!(outcome.is_err(), "the connection died");
@@ -1838,7 +1857,8 @@ pub(crate) mod tests {
                 &connection,
                 &mut reader,
                 &mut held_entry(&connection.memory).await,
-                &mut [0; 64]
+                &mut [0; 64],
+                &mut || {}
             )
             .await
             .expect("in frame")
@@ -1848,7 +1868,8 @@ pub(crate) mod tests {
                 &connection,
                 &mut reader,
                 &mut held_entry(&connection.memory).await,
-                &mut [0; 64]
+                &mut [0; 64],
+                &mut || {}
             )
             .await
             .expect("in frame")
@@ -1910,7 +1931,8 @@ pub(crate) mod tests {
                 &connection,
                 &mut reader,
                 &mut held_entry(&connection.memory).await,
-                &mut [0; 64]
+                &mut [0; 64],
+                &mut || {}
             )
             .await
             .expect("in frame")
@@ -1985,26 +2007,32 @@ pub(crate) mod tests {
             .to_vec();
         stream.extend_from_slice(&refused);
         server.write_all(&stream).await.expect("sent");
+        let delivered = std::cell::Cell::new(0);
+        let mut replied = || delivered.set(delivered.get() + 1);
         assert!(
             read_one(
                 &connection,
                 &mut reader,
                 &mut held_entry(&connection.memory).await,
-                &mut [0; 64]
+                &mut [0; 64],
+                &mut replied
             )
             .await
             .expect("in frame")
         );
+        assert_eq!(delivered.get(), 0, "a notification answers no request");
         assert!(
             read_one(
                 &connection,
                 &mut reader,
                 &mut held_entry(&connection.memory).await,
-                &mut [0; 64]
+                &mut [0; 64],
+                &mut replied
             )
             .await
             .expect("in frame")
         );
+        assert_eq!(delivered.get(), 1);
         let (Nothing, answered) = call.await.expect("joined");
         assert_eq!(answered.expect("answered").frame[..], refused);
     }
@@ -2021,7 +2049,7 @@ pub(crate) mod tests {
         stream.extend(piece(&entry(7, NAME)));
         stream.extend(closing(0, true));
         server.write_all(&stream).await.expect("sent");
-        let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader));
+        let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader, || {}));
 
         refusals.parked().await;
         refusals.lift();
@@ -2053,7 +2081,7 @@ pub(crate) mod tests {
         let (connection, reader, mut server) = pair();
         let (sink, mut notices) = tokio::sync::mpsc::unbounded_channel();
         connection.route_notifications(sink);
-        let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader));
+        let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader, || {}));
 
         let mut buffer = [0u8; 32];
         let part = FrameWriter::notification(&mut buffer, &LIMITS, &ShareSnapshotPart)
@@ -2236,7 +2264,7 @@ pub(crate) mod tests {
         let (connection, reader, mut server) = pair_with(Arc::clone(&refusals.memory));
         let (sink, mut notices) = tokio::sync::mpsc::unbounded_channel();
         connection.route_notifications(sink);
-        let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader));
+        let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader, || {}));
         let mut buffer = [0u8; 32];
         let mut sent = FrameWriter::notification(&mut buffer, &LIMITS, &ShareSnapshotPart)
             .and_then(FrameWriter::finish)

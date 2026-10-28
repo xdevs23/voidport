@@ -160,6 +160,10 @@ fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> 
                 session.wait_backoff(pause.duration());
                 event = Event::Continue;
             }
+            ProbeAction::RepliedToNothing { pause } => {
+                session.wait_backoff(pause.duration());
+                event = Event::Continue;
+            }
             ProbeAction::Stop => return None,
         }
     }

@@ -898,6 +898,13 @@ impl Session {
         EIO
     }
 
+    /// The mount hears of the first reply of the session only.
+    fn record_reply(&self, pool: &Pool) {
+        if pool.record_reply() {
+            self.state.lock().machine.record_reply(pool.generation());
+        }
+    }
+
     /// Reports to the mount that the session of `pool` ended over `reason`,
     /// once: requests wait until the probe brings a session back, and every
     /// reference of the session ended with it. Every connection of the session
@@ -1087,8 +1094,14 @@ impl Session {
 /// the probe thread when the session ended.
 pub(crate) fn serve(session: Arc<Session>, pool: Arc<Pool>, member: Member) {
     let _scope = crate::task::NoFsScope::enter();
+    let mut replied = false;
     let death = loop {
-        match member.connection.receive() {
+        let received = member.connection.receive();
+        if !replied && matches!(received, Ok(Received::Taken | Received::Callerless(_))) {
+            replied = true;
+            session.record_reply(&pool);
+        }
+        match received {
             Ok(Received::Taken | Received::Dropped) => {}
             Ok(Received::Notification(notification)) => {
                 if session.notified(&notification).is_err() {

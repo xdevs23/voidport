@@ -30,6 +30,11 @@ pub enum Action {
         attempt: u32,
         report: Report,
     },
+    /// The session installed last ended before it replied to a request, so
+    /// the probe waits the next pause of the outage before its first dial.
+    RepliedToNothing {
+        pause: Pause,
+    },
     Stop,
 }
 
@@ -106,11 +111,17 @@ impl Driver {
         };
         loop {
             match self.step {
-                // Each probe is an outage of its own, and the pause a past one
-                // reached is no guide to it.
+                // A session that served the mount ended the outage before it. One
+                // that replied to nothing did not, and a request that ends the
+                // server each time is then sent at most once per growing pause.
                 Step::Start => {
-                    pauses.restart();
                     self.step = Step::Attempt;
+                    if !machine.last_session_replied() {
+                        return Action::RepliedToNothing {
+                            pause: pauses.draw().pause,
+                        };
+                    }
+                    pauses.restart();
                 }
                 Step::Attempt => {
                     if !machine.owns(self.token) {
@@ -158,12 +169,14 @@ impl Driver {
 mod tests {
     use super::*;
     use crate::handshake::Refusal;
-    use crate::reconnect::{Cause, Lost, Serve};
+    use crate::reconnect::{Cause, FIRST_GENERATION, Lost, Serve};
 
     const UNSERVABLE: Failure = Failure::Refused(Refusal::Other);
 
+    /// A probe after the loss of a session that replied.
     fn setup() -> (Machine<()>, Pauses, Driver) {
         let mut machine = Machine::connected(());
+        machine.record_reply(FIRST_GENERATION);
         assert_eq!(machine.lost(1, Cause::Connection), Lost::Reconnecting);
         let token = machine.start_probe().unwrap();
         (machine, Pauses::seeded(1), Driver::new(token))
@@ -324,6 +337,77 @@ mod tests {
             panic!("the failed attempt pauses");
         };
         assert_eq!(attempt, 1);
+        assert_eq!(pause.duration(), Duration::from_millis(1));
+    }
+
+    /// Fails `failed` attempts, installs the session of the next one and
+    /// returns its generation.
+    fn install_after(
+        failed: u32,
+        driver: &mut Driver,
+        machine: &mut Machine<()>,
+        pauses: &mut Pauses,
+    ) -> u64 {
+        for _ in 0..failed {
+            let _generation = dial(driver, machine, pauses);
+            let _pause = fail(driver, machine, pauses, Failure::NothingListens);
+        }
+        let generation = dial(driver, machine, pauses);
+        assert_eq!(
+            driver.advance(Event::Dialed(Ok(())), machine, pauses),
+            Action::Prepare
+        );
+        assert_eq!(
+            driver.advance(Event::Prepared(true), machine, pauses),
+            Action::Install
+        );
+        assert_eq!(machine.install(driver.token, generation, ()), Ok(()));
+        generation
+    }
+
+    #[test]
+    fn a_session_that_replied_to_nothing_widens_the_pause_before_the_next_dial() {
+        let (mut machine, mut pauses, mut driver) = setup();
+        let installed = install_after(3, &mut driver, &mut machine, &mut pauses);
+        assert_eq!(
+            machine.lost(installed, Cause::Connection),
+            Lost::Reconnecting
+        );
+        let mut next = Driver::new(machine.start_probe().expect("the next probe"));
+        let Action::RepliedToNothing { pause } =
+            next.advance(Event::Continue, &mut machine, &mut pauses)
+        else {
+            panic!("the probe pauses before it dials");
+        };
+        assert!(
+            (8..=15).contains(&pause.duration().as_millis()),
+            "one bit wider than the third pause: {pause:?}"
+        );
+        assert!(matches!(
+            next.advance(Event::Continue, &mut machine, &mut pauses),
+            Action::Dial { .. }
+        ));
+    }
+
+    #[test]
+    fn a_session_that_replied_lets_the_next_probe_dial_at_once_and_pause_from_the_start() {
+        let (mut machine, mut pauses, mut driver) = setup();
+        let installed = install_after(3, &mut driver, &mut machine, &mut pauses);
+        machine.record_reply(installed);
+        assert_eq!(
+            machine.lost(installed, Cause::Connection),
+            Lost::Reconnecting
+        );
+        let mut next = Driver::new(machine.start_probe().expect("the next probe"));
+        let _generation = dial(&mut next, &mut machine, &mut pauses);
+        let Action::Pause { pause, .. } = fail(
+            &mut next,
+            &mut machine,
+            &mut pauses,
+            Failure::NothingListens,
+        ) else {
+            panic!("the failed attempt pauses");
+        };
         assert_eq!(pause.duration(), Duration::from_millis(1));
     }
 
