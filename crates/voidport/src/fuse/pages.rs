@@ -53,6 +53,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
 use voidport_fuse::{Access, Errno, FopenFlags};
+use voidport_memory::Memory;
 
 use crate::client::{Changes, Client, EndedForChange, EndsStreams, Pages};
 use crate::fuse::invalidate::{DropError, Notifications, until_dropped};
@@ -71,6 +72,7 @@ pub struct PageCache {
     /// different nodes rarely take the same lock.
     shards: Box<[Mutex<Shard>]>,
     page: u64,
+    memory: Arc<Memory>,
 }
 
 type Span = Range<u64>;
@@ -189,6 +191,8 @@ impl Default for Fills {
             filled: false,
             dropping: false,
             told: None,
+            // `watch::Sender::new` cannot return an error, so a refusal of its
+            // channel aborts the process.
             changed: watch::Sender::new(()),
         }
     }
@@ -196,6 +200,8 @@ impl Default for Fills {
 
 const WHOLE: Span = 0..u64::MAX;
 
+/// The spans only spare a drop the pages outside them, so a span whose room
+/// the host refuses is skipped and the whole file is dropped instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Cached {
     /// Allocates nothing, so a hold can end whatever memory is left.
@@ -204,17 +210,32 @@ enum Cached {
 }
 
 impl Cached {
-    fn add(&mut self, span: Span) {
-        if let Self::Spans(spans) = self {
-            spans.push(span);
+    fn add(&mut self, memory: &Arc<Memory>, span: Span) {
+        self.take_in(memory, [span]);
+    }
+
+    fn extend(&mut self, memory: &Arc<Memory>, other: Self) {
+        match other {
+            Self::Whole => *self = Self::Whole,
+            Self::Spans(more) => self.take_in(memory, more),
         }
     }
 
-    fn extend(&mut self, other: Self) {
-        match (&mut *self, other) {
-            (Self::Spans(spans), Self::Spans(more)) => spans.extend(more),
-            (Self::Spans(_), Self::Whole) => *self = Self::Whole,
-            (Self::Whole, _) => {}
+    fn take_in<I>(&mut self, memory: &Arc<Memory>, more: I)
+    where
+        I: IntoIterator<Item = Span, IntoIter: ExactSizeIterator>,
+    {
+        let Self::Spans(spans) = self else {
+            return;
+        };
+        let more = more.into_iter();
+        if memory
+            .optional(|attempt| attempt.reserve(spans, more.len()))
+            .is_some()
+        {
+            spans.extend(more);
+        } else {
+            *self = Self::Whole;
         }
     }
 
@@ -263,6 +284,7 @@ impl PageCache {
         feed: Arc<Feed>,
         streams: Arc<dyn EndsStreams>,
         file_io: FileIo,
+        memory: Arc<Memory>,
     ) -> Self {
         let shards = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         Self {
@@ -272,6 +294,7 @@ impl PageCache {
             file_io,
             shards: (0..shards).map(|_| Mutex::default()).collect(),
             page: rustix::param::page_size() as u64,
+            memory,
         }
     }
 
@@ -289,7 +312,7 @@ impl PageCache {
             // node meanwhile.
             self.tell_guardian(node_id).await;
             let mut changed = {
-                let mut shard = self.shard(node_id);
+                let mut shard = self.recorded(node_id).await;
                 let lapsed = shard.lapses > 0;
                 let fills = shard.nodes.entry(node_id).or_default();
                 let held = fills.holds > 0 || lapsed;
@@ -297,7 +320,7 @@ impl PageCache {
                     if access == Access::PageCache {
                         fills.filled = true;
                         if held {
-                            fills.cached.add(span);
+                            fills.cached.add(&self.memory, span);
                         }
                     }
                     return;
@@ -313,7 +336,8 @@ impl PageCache {
     /// if this client dies.
     pub(crate) async fn tell_guardian(&self, node_id: u64) {
         let told = *self
-            .shard(node_id)
+            .recorded(node_id)
+            .await
             .nodes
             .entry(node_id)
             .or_default()
@@ -372,7 +396,7 @@ impl PageCache {
     /// The reads and writes are held until the server has received the reply,
     /// which is when the returned value is dropped.
     pub async fn recall(self: &Arc<Self>, node_id: u64) -> Held {
-        let held = self.held(node_id);
+        let held = Held::new(self, node_id, &mut *self.recorded(node_id).await);
         self.drop_pages(node_id).await;
         held
     }
@@ -431,7 +455,7 @@ impl PageCache {
         self.streams.end(Changes::Node(node_id));
         loop {
             let pass = {
-                let mut shard = self.shard(node_id);
+                let mut shard = self.recorded(node_id).await;
                 let fills = shard.nodes.entry(node_id).or_default();
                 if fills.dropping {
                     Pass::After(fills.changed.subscribe())
@@ -455,14 +479,16 @@ impl PageCache {
                 Pass::Drops(spans) => spans,
             };
             let dropped = self.invalidate(node_id, spans.clone()).await;
-            self.shard(node_id).change(Woken::Node(node_id), |shard| {
-                let fills = shard.nodes.entry(node_id).or_default();
-                fills.dropping = false;
-                if dropped.is_err() {
-                    fills.cached.extend(spans);
-                    fills.filled = true;
-                }
-            });
+            self.recorded(node_id)
+                .await
+                .change(Woken::Node(node_id), |shard| {
+                    let fills = shard.nodes.entry(node_id).or_default();
+                    fills.dropping = false;
+                    if dropped.is_err() {
+                        fills.cached.extend(&self.memory, spans);
+                        fills.filled = true;
+                    }
+                });
             dropped?;
         }
     }
@@ -566,6 +592,20 @@ impl PageCache {
         start..end.saturating_mul(self.page)
     }
 
+    /// The shard of node `node_id`, with room for the record of the node
+    /// where it has none, which parks while the host refuses the room.
+    async fn recorded(&self, node_id: u64) -> MutexGuard<'_, Shard> {
+        self.memory
+            .obtain(|attempt| {
+                let mut shard = self.shard(node_id);
+                if !shard.nodes.contains_key(&node_id) {
+                    attempt.reserve(&mut shard.nodes, 1)?;
+                }
+                Ok(shard)
+            })
+            .await
+    }
+
     fn shard(&self, node_id: u64) -> MutexGuard<'_, Shard> {
         let shard = usize::try_from(node_id).unwrap_or(usize::MAX) % self.shards.len();
         locked(&self.shards[shard])
@@ -576,16 +616,18 @@ fn locked(shard: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
     shard.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Allocates nothing, since a drop takes the spans under the lock of their
+/// shard.
 fn merged(mut spans: Vec<Span>) -> Vec<Span> {
-    spans.sort_by_key(|span| span.start);
-    let mut merged: Vec<Span> = Vec::new();
-    for span in spans {
-        match merged.last_mut() {
-            Some(last) if span.start <= last.end => last.end = last.end.max(span.end),
-            _ => merged.push(span),
+    spans.sort_unstable_by_key(|span| span.start);
+    spans.dedup_by(|span, last| {
+        let touches = span.start <= last.end;
+        if touches {
+            last.end = last.end.max(span.end);
         }
-    }
-    merged
+        touches
+    });
+    spans
 }
 
 impl Shard {

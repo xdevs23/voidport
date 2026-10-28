@@ -19,7 +19,12 @@ fn cache(dropper: Dropper) -> (Arc<MountCache>, Arc<Dropper>, GuardianEnd) {
 }
 
 fn cache_with(feed: Arc<Feed>, dropper: Dropper) -> (Arc<MountCache>, Arc<Dropper>) {
-    let cache = Arc::new(MountCache::new(feed, Arc::new(NoStreams), FileIo::Direct));
+    let cache = Arc::new(MountCache::new(
+        feed,
+        Arc::new(NoStreams),
+        FileIo::Direct,
+        Memory::host(),
+    ));
     let dropper = Arc::new(dropper);
     cache
         .notifications

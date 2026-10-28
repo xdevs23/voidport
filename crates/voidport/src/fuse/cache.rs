@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use voidport_fuse::Notifier;
+use voidport_memory::Memory;
 use voidport_proto::ops::recall::Grants;
 use voidport_session::time::Instant;
 use voidport_session::window::{Granted, Validity};
@@ -40,7 +41,12 @@ pub struct Lapse {
 }
 
 impl MountCache {
-    pub(crate) fn new(feed: Arc<Feed>, streams: Arc<dyn EndsStreams>, file_io: FileIo) -> Self {
+    pub(crate) fn new(
+        feed: Arc<Feed>,
+        streams: Arc<dyn EndsStreams>,
+        file_io: FileIo,
+        memory: Arc<Memory>,
+    ) -> Self {
         let notifications = Arc::<Notifications>::default();
         Self {
             pages: Arc::new(PageCache::new(
@@ -48,6 +54,7 @@ impl MountCache {
                 feed,
                 streams,
                 file_io,
+                memory,
             )),
             kept: Arc::new(KeptGrants::new(Arc::clone(&notifications))),
             notifications,

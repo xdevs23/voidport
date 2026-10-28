@@ -7,9 +7,11 @@ use std::time::Duration;
 use rustix::io::Errno;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use voidport_memory::Ask;
 use voidport_tasks::Tasks;
 
 use super::*;
+use crate::client::RefusingMemory;
 use crate::fuse::invalidate::Invalidate;
 use crate::fuse::tests::mounted;
 use crate::guardian::{Unstarted, receive};
@@ -177,8 +179,16 @@ pub(crate) fn feed() -> (Arc<Feed>, GuardianEnd) {
 }
 
 fn page_cache(notifications: Arc<Notifications>, file_io: FileIo) -> (Arc<PageCache>, GuardianEnd) {
+    page_cache_in(notifications, file_io, Memory::host())
+}
+
+fn page_cache_in(
+    notifications: Arc<Notifications>,
+    file_io: FileIo,
+    memory: Arc<Memory>,
+) -> (Arc<PageCache>, GuardianEnd) {
     let (feed, guardian) = feed();
-    let pages = PageCache::new(notifications, feed, Arc::new(NoStreams), file_io);
+    let pages = PageCache::new(notifications, feed, Arc::new(NoStreams), file_io, memory);
     (Arc::new(pages), guardian)
 }
 
@@ -474,15 +484,46 @@ fn a_drop_merges_the_spans_that_overlap_or_touch() {
 
 #[test]
 fn the_whole_file_takes_in_every_span_and_a_take_leaves_nothing() {
+    let memory = Memory::host();
     let mut cached = Cached::Whole;
-    cached.add(0..10);
+    cached.add(&memory, 0..10);
     assert_eq!(cached.take(), Cached::Whole);
     assert!(cached.is_empty());
-    cached.add(10..20);
-    cached.extend(Cached::Spans(vec![30..40, 0..10]));
+    cached.add(&memory, 10..20);
+    cached.extend(&memory, Cached::Spans(vec![30..40, 0..10]));
     assert_eq!(cached.take(), Cached::Spans(vec![0..20, 30..40]));
-    cached.extend(Cached::Whole);
+    cached.extend(&memory, Cached::Whole);
     assert_eq!(cached.spans().collect::<Vec<_>>(), [WHOLE]);
+}
+
+#[test]
+fn a_span_without_room_makes_the_whole_file_cached() {
+    let memory = Memory::refusing(|_| true);
+    let mut cached = Cached::Spans(Vec::new());
+    cached.add(&memory, 0..10);
+    assert_eq!(cached, Cached::Whole);
+
+    let mut cached = Cached::Spans(Vec::new());
+    cached.extend(&memory, Cached::Spans(vec![0..10, 20..30]));
+    assert_eq!(cached, Cached::Whole);
+}
+
+#[tokio::test]
+async fn a_fill_whose_node_record_is_refused_parks_until_a_wake() {
+    let mut refusals = RefusingMemory::of(Ask::of::<(u64, Fills)>(1).expect("one record"));
+    let (notifications, _dropper) = plain(0).0.attached();
+    let (pages, _guardian) =
+        page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
+    let filling = tokio::spawn({
+        let pages = Arc::clone(&pages);
+        async move { pages.fill(7, 0, 4096, Access::PageCache).await }
+    });
+
+    refusals.parked().await;
+    assert!(!pages.shard(7).nodes.contains_key(&7));
+    refusals.lift();
+    filling.await.expect("joined");
+    assert!(pages.shard(7).nodes.contains_key(&7));
 }
 
 #[tokio::test(start_paused = true)]

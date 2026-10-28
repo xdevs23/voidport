@@ -178,13 +178,14 @@ impl VoidportFs {
         feed: Arc<Feed>,
     ) -> Self {
         let streams: Arc<dyn EndsStreams> = Arc::<Client>::clone(&client);
+        let memory = Arc::clone(client.memory());
         Self {
             client,
             runtime,
             tasks,
             present,
             inflight,
-            cache: Arc::new(MountCache::new(feed, streams, file_io)),
+            cache: Arc::new(MountCache::new(feed, streams, file_io, memory)),
         }
     }
 
