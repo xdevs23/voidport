@@ -1,6 +1,5 @@
 use super::*;
 use std::path::PathBuf;
-use voidport_memory::Ask;
 
 use tokio::io::AsyncWriteExt as _;
 use voidport_proto::frame::FrameWriter;
@@ -483,8 +482,9 @@ async fn connections_announced_with_the_same_id_are_told_apart() {
 async fn a_join_that_finds_the_pool_full_parks_until_a_wake() {
     let (first, _first_server) = over_pair(1);
     let (second, _second_server) = over_pair(2);
-    let mut refusals = RefusingMemory::of(Ask::of::<Cell<Arc<Connection>>>(2).expect("two cells"));
+    let mut refusals = RefusingMemory::idle_kind::<Cell<Arc<Connection>>>();
     let pool = pool_with(&endpoint_path("full"), first, Arc::clone(&refusals.memory)).await;
+    refusals.refuse();
     let joining = tokio::spawn({
         let pool = Arc::clone(&pool);
         async move { join(&pool, &Arc::new(second.connection)).await }

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::Notify;
-use voidport_memory::{Buffer, Memory, Refused, Reserved};
+use voidport_memory::{Attempt, Buffer, Memory, Refused};
 use voidport_session::Instant;
 use voidport_session::handshake::Failure;
 use voidport_session::pool::{
@@ -34,22 +34,18 @@ type Core = voidport_session::pool::Pool<Arc<Connection>, Storage>;
 struct Storage(Grown<Cell<Arc<Connection>>>);
 
 impl Cells<Arc<Connection>> for Storage {
-    type Room = Reserved<Cell<Arc<Connection>>>;
-
     fn cells(&self) -> &[Cell<Arc<Connection>>] {
         self.0.cells()
-    }
-
-    fn give_room(&mut self, room: Self::Room) {
-        self.0.give_room(room);
     }
 
     fn cells_mut(&mut self) -> &mut [Cell<Arc<Connection>>] {
         self.0.cells_mut()
     }
+}
 
-    fn grow(&mut self, len: usize) -> Result<(), AllocationRefused> {
-        self.0.grow(len, Cell::vacant)
+impl Storage {
+    fn grow(&mut self, attempt: &Attempt<'_>, len: usize) -> Result<(), AllocationRefused> {
+        self.0.grow(attempt, len, Cell::vacant)
     }
 }
 
@@ -183,9 +179,14 @@ impl First {
         let (core, place) = memory
             .obtain(|attempt| {
                 // One cell for the first connection.
-                let storage = Storage(Grown::new(attempt.reserved(1)?));
-                Core::first(storage, connection.id(), Arc::clone(&connection))
-                    .map_err(|AllocationRefused| Refused)
+                let storage = Storage(Grown::new(attempt.reserved(1)?, attempt.memory()));
+                Core::first_with(
+                    storage,
+                    connection.id(),
+                    Arc::clone(&connection),
+                    |storage, len| storage.grow(attempt, len),
+                )
+                .map_err(|AllocationRefused| Refused)
             })
             .await;
         Self {
@@ -327,19 +328,18 @@ impl Pool {
         }
     }
 
-    /// Room for the pool to grow into is reserved with the lock let go, and
-    /// handed in under the lock by the join that needs it. `None` once the
-    /// session ended.
+    /// The pool reserves its growth under its lock without waiting. A failed
+    /// reservation parks with the lock released and then joins again.
+    /// `None` once the session ended.
     async fn join(&self, connection: &Arc<Connection>) -> Option<Place> {
-        let joined = retry_with_room(&self.memory, |room| {
+        let joined = retry_with_room(&self.memory, |attempt| {
             let mut state = self.lock();
-            if let Some(room) = room {
-                state.give_room(room);
-            }
-            match state.join(connection.id(), Arc::clone(connection)) {
+            match state.join_with(connection.id(), Arc::clone(connection), |storage, len| {
+                storage.grow(attempt, len)
+            }) {
                 Ok(Joined::Added(place)) => Ok(Ok(Some(place))),
                 Ok(Joined::Ended) => Ok(Ok(None)),
-                Ok(Joined::NoRoom { wanted }) => Err(wanted),
+                Ok(Joined::NoRoom { .. }) => Err(AllocationRefused),
                 Err(error) => Ok(Err(error)),
             }
         })

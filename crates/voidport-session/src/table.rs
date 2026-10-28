@@ -105,15 +105,12 @@ pub enum StorageError {
 /// Both accessors must expose the same slots. Their length must remain unchanged
 /// except through successful growth. Initial slots must be vacant.
 pub trait Slots<W> {
-    /// Room for a later growth, which an adapter that cannot allocate under
-    /// the lock of its table reserves outside it.
-    type Room;
-
     fn slots(&self) -> &[Slot<W>];
     fn slots_mut(&mut self) -> &mut [Slot<W>];
-    /// Puts `room` aside for a later [`Self::grow`]. The slots must remain
-    /// unchanged.
-    fn give_room(&mut self, room: Self::Room);
+}
+
+/// Storage whose slots can grow without a reservation capability from the caller.
+pub trait GrowSlots<W>: Slots<W> {
     /// Enlarge to exactly `len`, preserving existing slots and appending vacant ones.
     /// A length no larger than the current length succeeds without changing slots.
     /// On refusal, the length and every existing slot must remain unchanged.
@@ -284,12 +281,6 @@ impl<W, S: Slots<W>> Requests<W, S> {
         self.storage.slots().len()
     }
 
-    /// Gives the storage room for the growth that a
-    /// [`ClaimError::Allocation`] wanted.
-    pub fn give_room(&mut self, room: S::Room) {
-        self.storage.give_room(room);
-    }
-
     #[must_use]
     pub fn outstanding(&self) -> usize {
         self.outstanding
@@ -311,17 +302,24 @@ impl<W, S: Slots<W>> Requests<W, S> {
         }
     }
 
+    /// Claims with `grow`, which enlarges the storage through the caller's
+    /// reservation capability.
+    ///
     /// # Errors
     ///
     /// [`ClaimError::Allocation`] when the storage is full and cannot grow, and
     /// [`ClaimError::Invariant`] when the index is damaged.
-    pub fn claim(&mut self, opcode: Opcode, replay: Replay) -> Result<Ticket, ClaimError> {
+    pub fn claim_with(
+        &mut self,
+        opcode: Opcode,
+        replay: Replay,
+        mut grow: impl FnMut(&mut S, usize) -> Result<(), AllocationRefused>,
+    ) -> Result<Ticket, ClaimError> {
         let request_id = self.take_request_id()?;
         if self.free_leaf.is_none() {
             let len = self.storage.slots().len();
             let grown = len.checked_mul(2).ok_or(InvariantError)?;
-            self.storage
-                .grow(grown)
+            grow(&mut self.storage, grown)
                 .map_err(|AllocationRefused| ClaimError::Allocation { wanted: grown })?;
             if self.storage.slots().len() != grown {
                 return Err(InvariantError.into());
@@ -736,6 +734,16 @@ impl<W, S: Slots<W>> Requests<W, S> {
     }
 }
 
+impl<W, S: GrowSlots<W>> Requests<W, S> {
+    /// # Errors
+    ///
+    /// [`ClaimError::Allocation`] when the storage is full and cannot grow, and
+    /// [`ClaimError::Invariant`] when the index is damaged.
+    pub fn claim(&mut self, opcode: Opcode, replay: Replay) -> Result<Ticket, ClaimError> {
+        self.claim_with(opcode, replay, S::grow)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,17 +751,15 @@ mod tests {
     use std::vec::Vec;
 
     impl<W> Slots<W> for Vec<Slot<W>> {
-        type Room = core::convert::Infallible;
-
         fn slots(&self) -> &[Slot<W>] {
             self
         }
         fn slots_mut(&mut self) -> &mut [Slot<W>] {
             self
         }
-        fn give_room(&mut self, room: Self::Room) {
-            match room {}
-        }
+    }
+
+    impl<W> GrowSlots<W> for Vec<Slot<W>> {
         fn grow(&mut self, len: usize) -> Result<(), AllocationRefused> {
             if len <= self.len() {
                 return Ok(());
@@ -766,17 +772,15 @@ mod tests {
     }
 
     impl<W, const N: usize> Slots<W> for [Slot<W>; N] {
-        type Room = core::convert::Infallible;
-
         fn slots(&self) -> &[Slot<W>] {
             self
         }
         fn slots_mut(&mut self) -> &mut [Slot<W>] {
             self
         }
-        fn give_room(&mut self, room: Self::Room) {
-            match room {}
-        }
+    }
+
+    impl<W, const N: usize> GrowSlots<W> for [Slot<W>; N] {
         fn grow(&mut self, len: usize) -> Result<(), AllocationRefused> {
             if len <= N {
                 Ok(())
@@ -1083,17 +1087,14 @@ mod tests {
     fn refusal_after_growth_keeps_relocated_requests_answerable() {
         struct Storage(Vec<Slot<&'static str>>);
         impl Slots<&'static str> for Storage {
-            type Room = core::convert::Infallible;
-
             fn slots(&self) -> &[Slot<&'static str>] {
                 &self.0
             }
             fn slots_mut(&mut self) -> &mut [Slot<&'static str>] {
                 &mut self.0
             }
-            fn give_room(&mut self, room: Self::Room) {
-                match room {}
-            }
+        }
+        impl GrowSlots<&'static str> for Storage {
             fn grow(&mut self, len: usize) -> Result<(), AllocationRefused> {
                 if len > 4 {
                     return Err(AllocationRefused);

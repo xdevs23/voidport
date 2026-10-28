@@ -19,7 +19,8 @@ use voidport_session::handshake::Negotiated;
 use voidport_session::replay::{OpenFlags, Replay, Sent};
 use voidport_session::settling::{forget_sent, ForgetSent};
 use voidport_session::table::{
-    AllocationRefused, InvariantError, LifecycleError, Requests, RoutingFault, Slot, Slots, Ticket,
+    AllocationRefused, GrowSlots, InvariantError, LifecycleError, Requests, RoutingFault, Slot,
+    Slots, Ticket,
 };
 
 use zerocopy::byteorder::little_endian::U64;
@@ -112,22 +113,16 @@ struct Storage {
 }
 
 impl Slots<Armed> for Storage {
-    /// The slots grow with `GFP_KERNEL` under the lock of the table, so they
-    /// are never given room.
-    type Room = core::convert::Infallible;
-
     fn slots(&self) -> &[Slot<Armed>] {
         &self.slots
-    }
-
-    fn give_room(&mut self, room: Self::Room) {
-        match room {}
     }
 
     fn slots_mut(&mut self) -> &mut [Slot<Armed>] {
         &mut self.slots
     }
+}
 
+impl GrowSlots<Armed> for Storage {
     fn grow(&mut self, len: usize) -> core::result::Result<(), AllocationRefused> {
         if len <= self.slots.len() {
             return Ok(());

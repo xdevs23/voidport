@@ -8,8 +8,8 @@ use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::handshake::Pings;
 use voidport_session::handshake::Failure;
 use voidport_session::pool::{
-    self, Cell, DialFailed, Install, Joined, Loss, Next, Open, Place, Pooled, Remaining, Retire,
-    Subscription, Take, Taking, Unsubscribed,
+    self, Cell, DialFailed, GrowCells, Install, Joined, Loss, Next, Open, Place, Pooled, Remaining,
+    Retire, Subscription, Take, Taking, Unsubscribed,
 };
 use voidport_session::settling::AfterLoss;
 use voidport_session::table::{AllocationRefused, InvariantError};
@@ -23,22 +23,16 @@ use crate::thread::Thread;
 struct Cells(KVec<Cell<Arc<Connection>>>);
 
 impl pool::Cells<Arc<Connection>> for Cells {
-    /// The cells grow with `GFP_KERNEL` under the lock of the pool, so they are
-    /// never given room.
-    type Room = core::convert::Infallible;
-
     fn cells(&self) -> &[Cell<Arc<Connection>>] {
         &self.0
-    }
-
-    fn give_room(&mut self, room: Self::Room) {
-        match room {}
     }
 
     fn cells_mut(&mut self) -> &mut [Cell<Arc<Connection>>] {
         &mut self.0
     }
+}
 
+impl GrowCells<Arc<Connection>> for Cells {
     fn grow(&mut self, len: usize) -> core::result::Result<(), AllocationRefused> {
         let more = len.saturating_sub(self.0.len());
         self.0

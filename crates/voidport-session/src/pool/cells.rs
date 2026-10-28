@@ -27,17 +27,14 @@ impl<C> Default for Cell<C> {
 }
 
 /// Both accessors expose the same cells. Their number changes only through a
-/// successful [`Cells::grow`], and the cells a pool starts with are vacant.
+/// successful [`GrowCells::grow`], and the cells a pool starts with are vacant.
 pub trait Cells<C> {
-    /// Room for a later growth, which an adapter that cannot allocate under
-    /// the lock of its pool reserves outside it.
-    type Room;
-
     fn cells(&self) -> &[Cell<C>];
     fn cells_mut(&mut self) -> &mut [Cell<C>];
-    /// Puts `room` aside for a later [`Self::grow`]. The cells must remain
-    /// unchanged.
-    fn give_room(&mut self, room: Self::Room);
+}
+
+/// Storage whose cells can grow without a reservation capability from the caller.
+pub trait GrowCells<C>: Cells<C> {
     /// # Errors
     ///
     /// [`AllocationRefused`] when the storage cannot be enlarged to `len`.
@@ -155,7 +152,13 @@ impl<C, S: Cells<C>> Storage<C, S> {
         }
     }
 
-    pub(super) fn put(&mut self, id: u64, connection: C, role: Role) -> Result<Place, Unplaced> {
+    pub(super) fn put_with(
+        &mut self,
+        id: u64,
+        connection: C,
+        role: Role,
+        mut grow: impl FnMut(&mut S, usize) -> Result<(), AllocationRefused>,
+    ) -> Result<Place, Unplaced> {
         let index = if let Some(vacated) = self.vacated {
             vacated
         } else {
@@ -164,8 +167,7 @@ impl<C, S: Cells<C>> Storage<C, S> {
                 // Doubled, so that growing to n connections moves each cell
                 // a constant number of times on average.
                 let grown = len.checked_mul(2).ok_or(Unplaced::Broken)?.max(1);
-                self.cells
-                    .grow(grown)
+                grow(&mut self.cells, grown)
                     .map_err(|AllocationRefused| Unplaced::Refused { wanted: grown })?;
             }
             self.fresh
@@ -196,10 +198,6 @@ impl<C, S: Cells<C>> Storage<C, S> {
         *self.content_mut(index).ok_or(InvariantError)? = Content::Vacant { next };
         self.vacated = Some(index);
         Ok(())
-    }
-
-    pub(super) fn give_room(&mut self, room: S::Room) {
-        self.cells.give_room(room);
     }
 
     pub(super) fn content(&self, index: usize) -> Option<&Content<C>> {

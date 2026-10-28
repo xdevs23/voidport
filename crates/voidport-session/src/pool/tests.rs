@@ -44,20 +44,16 @@ struct Limited {
 }
 
 impl Cells<&'static Link> for Limited {
-    type Room = core::convert::Infallible;
-
     fn cells(&self) -> &[Cell<&'static Link>] {
         &self.cells
-    }
-
-    fn give_room(&mut self, room: Self::Room) {
-        match room {}
     }
 
     fn cells_mut(&mut self) -> &mut [Cell<&'static Link>] {
         &mut self.cells
     }
+}
 
+impl GrowCells<&'static Link> for Limited {
     fn grow(&mut self, len: usize) -> Result<(), AllocationRefused> {
         if len > self.limit {
             return Err(AllocationRefused);

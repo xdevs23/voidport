@@ -37,7 +37,7 @@ mod cells;
 mod dials;
 mod pings;
 
-pub use cells::{Cell, Cells, Open, Place};
+pub use cells::{Cell, Cells, GrowCells, Open, Place};
 pub use dials::{Next, Taking};
 
 use cells::{Content, Idle, Outstanding, Role, Storage, Unplaced};
@@ -205,17 +205,25 @@ where
     C::Target: Pooled,
     S: Cells<C>,
 {
+    /// Starts a pool with `grow`, which enlarges the storage through the
+    /// caller's reservation capability.
+    ///
     /// # Errors
     ///
     /// [`AllocationRefused`] when the storage cannot place the connection.
-    pub fn first(storage: S, id: u64, connection: C) -> Result<(Self, Place), AllocationRefused> {
+    pub fn first_with(
+        storage: S,
+        id: u64,
+        connection: C,
+        grow: impl FnMut(&mut S, usize) -> Result<(), AllocationRefused>,
+    ) -> Result<(Self, Place), AllocationRefused> {
         let mut storage = Storage::new(storage);
         let idle = Role::Idle {
             above: None,
             below: None,
         };
         let place = storage
-            .put(id, connection, idle)
+            .put_with(id, connection, idle, grow)
             .map_err(|_| AllocationRefused)?;
         let live = Live {
             idle: Idle::only(place.index),
@@ -227,11 +235,6 @@ where
             state: State::Live(live),
         };
         Ok((pool, place))
-    }
-
-    /// Gives the cells room for the growth that a [`Joined::NoRoom`] wanted.
-    pub fn give_room(&mut self, room: S::Room) {
-        self.storage.give_room(room);
     }
 
     #[must_use]
@@ -325,14 +328,22 @@ where
         Ok(DialFailed::SessionEnds)
     }
 
+    /// Joins with `grow`, which enlarges the storage through the caller's
+    /// reservation capability.
+    ///
     /// # Errors
     ///
     /// [`InvariantError`] when the record of the pool is damaged.
-    pub fn join(&mut self, id: u64, connection: C) -> Result<Joined, InvariantError> {
+    pub fn join_with(
+        &mut self,
+        id: u64,
+        connection: C,
+        grow: impl FnMut(&mut S, usize) -> Result<(), AllocationRefused>,
+    ) -> Result<Joined, InvariantError> {
         let State::Live(live) = &mut self.state else {
             return Ok(Joined::Ended);
         };
-        match self.storage.put(id, connection, Role::Busy) {
+        match self.storage.put_with(id, connection, Role::Busy, grow) {
             Ok(place) => {
                 live.pooled += 1;
                 Ok(Joined::Added(place))
@@ -605,6 +616,27 @@ where
             self.storage.vacate(index)?;
             Ok(Some(Retire { connection_id: id }))
         }
+    }
+}
+
+impl<C, S> Pool<C, S>
+where
+    C: Deref,
+    C::Target: Pooled,
+    S: GrowCells<C>,
+{
+    /// # Errors
+    ///
+    /// [`AllocationRefused`] when the storage cannot place the connection.
+    pub fn first(storage: S, id: u64, connection: C) -> Result<(Self, Place), AllocationRefused> {
+        Self::first_with(storage, id, connection, S::grow)
+    }
+
+    /// # Errors
+    ///
+    /// [`InvariantError`] when the record of the pool is damaged.
+    pub fn join(&mut self, id: u64, connection: C) -> Result<Joined, InvariantError> {
+        self.join_with(id, connection, S::grow)
     }
 }
 

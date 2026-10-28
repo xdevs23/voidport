@@ -148,15 +148,30 @@ impl Spare {
     ///
     /// When `promise` is of other places.
     pub fn spend(&mut self, promise: &mut Promise) -> Result<(), Spent> {
+        self.spend_many(promise, 1)
+    }
+
+    /// `count` places of `promise`, for elements the caller puts into the
+    /// collections now. Either all of them are spent or none is.
+    ///
+    /// # Errors
+    ///
+    /// [`Spent`] when fewer than `count` places are left.
+    ///
+    /// # Panics
+    ///
+    /// When `promise` is of other places.
+    pub fn spend_many(&mut self, promise: &mut Promise, count: usize) -> Result<(), Spent> {
         assert!(
             Arc::ptr_eq(&self.ledger, &promise.ledger),
             "a promise is spent in the collections that promised it"
         );
-        promise.places = promise.places.checked_sub(1).ok_or(Spent)?;
+        let left = promise.places.checked_sub(count).ok_or(Spent)?;
         self.accounted = self
             .accounted
-            .checked_sub(1)
-            .expect("a promised place is accounted");
+            .checked_sub(count)
+            .expect("every promised place is accounted");
+        promise.places = left;
         Ok(())
     }
 
@@ -286,6 +301,27 @@ mod tests {
         assert_eq!(guarded.put(&mut promise, 1), Ok(()));
         assert!(promise.is_spent());
         assert_eq!(guarded.put(&mut promise, 2), Err(Spent));
+    }
+
+    #[test]
+    fn a_group_of_places_is_spent_whole_or_not_at_all() {
+        let memory = Memory::host();
+        let mut guarded = guarded(&memory);
+        let mut promise = memory
+            .optional(|attempt| {
+                let Guarded { items, spare } = &mut guarded;
+                spare.promise(attempt, 2, |attempt, places| {
+                    attempt.reserve(items, places)?;
+                    Ok(items.spare())
+                })
+            })
+            .expect("two places");
+        assert_eq!(guarded.spare.spend_many(&mut promise, 3), Err(Spent));
+        assert!(!promise.is_spent());
+        assert_eq!(guarded.spare.spend_many(&mut promise, 2), Ok(()));
+        assert!(promise.is_spent());
+        guarded.items.extend([1, 2]);
+        assert_eq!(guarded.items, [1, 2]);
     }
 
     #[test]

@@ -533,19 +533,17 @@ type Table = Requests<Waiter, Storage>;
 struct Storage(Grown<Slot<Waiter>>);
 
 impl voidport_session::table::Slots<Waiter> for Storage {
-    type Room = Reserved<Slot<Waiter>>;
-
     fn slots(&self) -> &[Slot<Waiter>] {
         self.0.cells()
     }
     fn slots_mut(&mut self) -> &mut [Slot<Waiter>] {
         self.0.cells_mut()
     }
-    fn give_room(&mut self, room: Self::Room) {
-        self.0.give_room(room);
-    }
-    fn grow(&mut self, len: usize) -> Result<(), AllocationRefused> {
-        self.0.grow(len, Slot::vacant)
+}
+
+impl Storage {
+    fn grow(&mut self, attempt: &Attempt<'_>, len: usize) -> Result<(), AllocationRefused> {
+        self.0.grow(attempt, len, Slot::vacant)
     }
 }
 
@@ -693,7 +691,7 @@ impl Connection {
         memory: Arc<Memory>,
         slots: Reserved<Slot<Waiter>>,
     ) -> io::Result<Self> {
-        let requests = Requests::new(Storage(Grown::new(slots))).map_err(|_| {
+        let requests = Requests::new(Storage(Grown::new(slots, &memory))).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid request storage length",
@@ -765,17 +763,18 @@ impl Connection {
         self.lock().death.clone()
     }
 
-    /// A full table grows into room reserved outside its lock, so a refusal
-    /// parks with the lock let go.
+    /// A full table reserves its growth under its lock without waiting. A
+    /// failed reservation parks with the lock released and then claims again.
     async fn claim(&self, opcode: Opcode, open: OpenFlags) -> Result<Ticket, InvariantError> {
-        let claimed = retry_with_room(&self.memory, |room| {
+        let claimed = retry_with_room(&self.memory, |attempt| {
             let mut state = self.lock();
-            if let Some(room) = room {
-                state.requests.give_room(room);
-            }
-            match state.requests.claim(opcode, replay::of(opcode, open)) {
+            match state
+                .requests
+                .claim_with(opcode, replay::of(opcode, open), |storage, len| {
+                    storage.grow(attempt, len)
+                }) {
                 Ok(ticket) => Ok(Ok(ticket)),
-                Err(ClaimError::Allocation { wanted }) => Err(wanted),
+                Err(ClaimError::Allocation { .. }) => Err(AllocationRefused),
                 Err(ClaimError::Invariant(error)) => Ok(Err(error)),
             }
         })
@@ -1458,7 +1457,7 @@ fn write_request<Q: RequestBody>(
 pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use tokio::sync::watch;
     use voidport_memory::{Ask, Memory};
@@ -1705,12 +1704,30 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn of(refused: Ask) -> Self {
-            let refusing = Arc::new(AtomicBool::new(true));
+            Self::selecting(true, move |asked| asked == refused)
+        }
+
+        /// Fails every allocation of `T`, but only after [`Self::refuse`].
+        pub(crate) fn idle_kind<T: 'static>() -> Self {
+            Self::selecting(false, |asked| asked.is::<T>())
+        }
+
+        /// Lets the first allocation of `T` through after [`Self::refuse`],
+        /// then fails every later one of that kind.
+        pub(crate) fn after_first_of_kind<T: 'static>() -> Self {
+            let seen = Arc::new(AtomicUsize::new(0));
+            Self::selecting(false, move |asked| {
+                asked.is::<T>() && seen.fetch_add(1, Ordering::SeqCst) > 0
+            })
+        }
+
+        fn selecting(refusing: bool, select: impl Fn(Ask) -> bool + Send + Sync + 'static) -> Self {
+            let refusing = Arc::new(AtomicBool::new(refusing));
             let (counted, count) = watch::channel(0);
             let memory = Memory::refusing({
                 let refusing = Arc::clone(&refusing);
                 move |asked| {
-                    let refused = asked == refused && refusing.load(Ordering::SeqCst);
+                    let refused = refusing.load(Ordering::SeqCst) && select(asked);
                     if refused {
                         counted.send_modify(|count| *count += 1);
                     }
@@ -1733,6 +1750,10 @@ pub(crate) mod tests {
                 .await
                 .expect("the memory lives");
             assert_eq!(self.memory.parked(), 1);
+        }
+
+        pub(crate) fn refuse(&self) {
+            self.refusing.store(true, Ordering::SeqCst);
         }
 
         pub(crate) fn lift(&self) {
@@ -2297,14 +2318,14 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_claim_that_finds_the_table_full_parks_until_a_wake() {
-        let mut refusals =
-            RefusingMemory::of(Ask::of::<Slot<Waiter>>(2 * INITIAL_SLOTS).expect("a short table"));
+        let mut refusals = RefusingMemory::idle_kind::<Slot<Waiter>>();
         let (connection, _reader, _server) = pair_with(Arc::clone(&refusals.memory));
         let mut held = Vec::new();
         for _ in 0..INITIAL_SLOTS {
             let claimed = connection.claim(Opcode::Getattr, OpenFlags::NONE).await;
             held.push(claimed.expect("a slot"));
         }
+        refusals.refuse();
         let claiming = tokio::spawn({
             let connection = Arc::clone(&connection);
             async move { connection.claim(Opcode::Getattr, OpenFlags::NONE).await }
