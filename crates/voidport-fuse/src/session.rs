@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use rustix::io::Errno;
-use voidport_memory::{Attempt, Memory, Refused, Reserved};
+use voidport_memory::{Attempt, Memory, Refused, Reserved, Room};
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::native_endian::{I64, U32, U64};
 
@@ -194,7 +194,7 @@ impl<F: Filesystem> Session<F> {
     ) -> Result<(), ServeError<E>>
     where
         P: Fn(usize) -> Result<(), E> + Sync,
-        E: Send,
+        E: Send + 'static,
     {
         let count = threads.get();
         let mut cloned = self
@@ -214,46 +214,70 @@ impl<F: Filesystem> Session<F> {
         // ends those already started when one could not be.
         let start = OnceLock::<bool>::new();
         thread::scope(|scope| {
-            // The handles borrow the scope, and the memory reserves only types
-            // that live as long as the process, so this collect grows a `Vec`
-            // without it and a refusal aborts the process.
-            let spawned: io::Result<Vec<_>> = devices
-                .iter()
-                .enumerate()
-                .map(|(index, device)| {
-                    let dispatcher = Dispatcher {
-                        filesystem: &self.filesystem,
-                        device: Arc::clone(device),
-                        devices: Arc::clone(&devices),
-                        stop,
-                        read_size: init::read_size(self.negotiated.max_write),
-                        memory: &self.memory,
-                    };
-                    let (start, prepare) = (&start, &prepare);
-                    // `format!` cannot return an error, so a refusal of the
-                    // name aborts the process.
-                    let name = format!("fuse-dispatch-{index}");
-                    thread::Builder::new()
-                        .name(name)
-                        .spawn_scoped(scope, move || {
-                            if !*start.wait() {
-                                return Ok(());
-                            }
-                            prepare(index).map_err(|source| ServeError::Prepare {
-                                thread: index,
-                                source,
-                            })?;
-                            dispatcher.run().map_err(|source| ServeError::Read {
-                                thread: index,
-                                source,
-                            })
-                        })
-                })
-                .collect();
-            let _decided = start.get_or_init(|| spawned.is_ok());
-            join(spawned.map_err(ServeError::Spawn)?)
+            let mut spawned = Spawned(Vec::new());
+            self.memory
+                .obtain_blocking(|attempt| attempt.reserve(&mut spawned, count));
+            let spawning = devices.iter().enumerate().try_for_each(|(index, device)| {
+                let dispatcher = Dispatcher {
+                    filesystem: &self.filesystem,
+                    device: Arc::clone(device),
+                    devices: Arc::clone(&devices),
+                    stop,
+                    read_size: init::read_size(self.negotiated.max_write),
+                    memory: &self.memory,
+                };
+                let (start, prepare) = (&start, &prepare);
+                // `format!` cannot return an error, so a refusal of the
+                // name aborts the process.
+                let name = format!("fuse-dispatch-{index}");
+                let handle = thread::Builder::new()
+                    .name(name)
+                    .spawn_scoped(scope, move || dispatch(index, start, prepare, &dispatcher))?;
+                // Within the room reserved above, so this cannot allocate again.
+                spawned.0.push(handle);
+                Ok(())
+            });
+            let _decided = start.get_or_init(|| spawning.is_ok());
+            spawning.map_err(ServeError::Spawn)?;
+            join(std::mem::take(&mut spawned.0))
         })
     }
+}
+
+struct Spawned<'scope, E>(Vec<thread::ScopedJoinHandle<'scope, Result<(), ServeError<E>>>>);
+
+impl<E: 'static> Room for Spawned<'_, E> {
+    // The element has the same layout as the scoped handle. Its longer lifetime
+    // exists only for the allocation kind the memory host selects.
+    type Element = thread::ScopedJoinHandle<'static, Result<(), ServeError<E>>>;
+
+    fn spare(&self) -> usize {
+        self.0.capacity() - self.0.len()
+    }
+
+    fn try_grow(&mut self, additional: usize) -> Result<(), Refused> {
+        self.0.try_reserve(additional).map_err(|_| Refused)
+    }
+}
+
+/// The work of dispatch thread `index` once it is started.
+fn dispatch<F: Filesystem, E>(
+    index: usize,
+    start: &OnceLock<bool>,
+    prepare: &impl Fn(usize) -> Result<(), E>,
+    dispatcher: &Dispatcher<'_, F>,
+) -> Result<(), ServeError<E>> {
+    if !*start.wait() {
+        return Ok(());
+    }
+    prepare(index).map_err(|source| ServeError::Prepare {
+        thread: index,
+        source,
+    })?;
+    dispatcher.run().map_err(|source| ServeError::Read {
+        thread: index,
+        source,
+    })
 }
 
 fn join<E>(
@@ -607,8 +631,9 @@ impl AsFd for Connection {
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixDatagram;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::mpsc;
 
     use zerocopy::FromBytes as _;
 
@@ -1084,5 +1109,16 @@ mod tests {
                 Err(ServeError::Panicked { thread: 1 })
             ));
         });
+    }
+
+    #[test]
+    fn a_thread_that_panics_ends_the_session_with_its_index() {
+        let (session, handled, _kernel) = session(&[request(opcode::LOOKUP, 1, 2, &[b"a\0"])]);
+        let (stop, _running) = crate::stop().expect("a stop");
+        let served = session.serve(NonZeroUsize::MIN, &stop, |_| -> Result<(), io::Error> {
+            panic!("the code before the first read panics")
+        });
+        assert!(matches!(served, Err(ServeError::Panicked { thread: 0 })));
+        assert!(handled.lock().expect("not poisoned").is_empty());
     }
 }

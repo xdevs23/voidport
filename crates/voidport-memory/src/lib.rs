@@ -10,7 +10,7 @@ mod places;
 
 use std::alloc::Layout;
 use std::any::TypeId;
-use std::collections::{HashMap, TryReserveError, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
@@ -105,8 +105,8 @@ pub trait Room {
 
     /// # Errors
     ///
-    /// The error of the reservation of the collection itself.
-    fn try_grow(&mut self, additional: usize) -> Result<(), TryReserveError>;
+    /// [`Refused`] when the collection cannot grow.
+    fn try_grow(&mut self, additional: usize) -> Result<(), Refused>;
 }
 
 impl<T: 'static> Room for Vec<T> {
@@ -116,8 +116,8 @@ impl<T: 'static> Room for Vec<T> {
         self.capacity() - self.len()
     }
 
-    fn try_grow(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        self.try_reserve(additional)
+    fn try_grow(&mut self, additional: usize) -> Result<(), Refused> {
+        self.try_reserve(additional).map_err(|_| Refused)
     }
 }
 
@@ -128,8 +128,8 @@ impl<T: 'static> Room for VecDeque<T> {
         self.capacity() - self.len()
     }
 
-    fn try_grow(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        self.try_reserve(additional)
+    fn try_grow(&mut self, additional: usize) -> Result<(), Refused> {
+        self.try_reserve(additional).map_err(|_| Refused)
     }
 }
 
@@ -140,8 +140,8 @@ impl<K: Eq + Hash + 'static, V: 'static, S: BuildHasher> Room for HashMap<K, V, 
         self.capacity() - self.len()
     }
 
-    fn try_grow(&mut self, additional: usize) -> Result<(), TryReserveError> {
-        self.try_reserve(additional)
+    fn try_grow(&mut self, additional: usize) -> Result<(), Refused> {
+        self.try_reserve(additional).map_err(|_| Refused)
     }
 }
 
@@ -235,7 +235,7 @@ impl Attempt<'_> {
             return Ok(());
         }
         self.admit::<R::Element>(additional)?;
-        room.try_grow(additional).map_err(|_| Refused)
+        room.try_grow(additional)
     }
 
     /// An empty vector with room for `len` elements.
