@@ -196,16 +196,27 @@ impl<F: Filesystem> Session<F> {
         P: Fn(usize) -> Result<(), E> + Sync,
         E: Send,
     {
-        let mut devices = vec![Arc::clone(&self.device)];
-        for _ in 1..threads.get() {
+        let count = threads.get();
+        let mut cloned = self
+            .memory
+            .obtain_blocking(|attempt| attempt.reserved::<Arc<Device>>(count));
+        cloned.push(Arc::clone(&self.device));
+        for _ in 1..count {
             let clone = self.device.clone_connection().map_err(ServeError::Clone)?;
-            devices.push(Arc::new(clone));
+            // `Arc::new` cannot return an error, so a refusal of a device
+            // aborts the process.
+            cloned.push(Arc::new(clone));
         }
-        let devices: Arc<[Arc<Device>]> = devices.into();
+        // `Arc::from` cannot return an error, so a refusal of the shared
+        // slice aborts the process.
+        let devices: Arc<[_]> = Arc::from(std::mem::take(&mut *cloned));
         // Set once every thread is started: `true` lets them read, and `false`
         // ends those already started when one could not be.
         let start = OnceLock::<bool>::new();
         thread::scope(|scope| {
+            // The handles borrow the scope, and the memory reserves only types
+            // that live as long as the process, so this collect grows a `Vec`
+            // without it and a refusal aborts the process.
             let spawned: io::Result<Vec<_>> = devices
                 .iter()
                 .enumerate()
@@ -219,8 +230,11 @@ impl<F: Filesystem> Session<F> {
                         memory: &self.memory,
                     };
                     let (start, prepare) = (&start, &prepare);
+                    // `format!` cannot return an error, so a refusal of the
+                    // name aborts the process.
+                    let name = format!("fuse-dispatch-{index}");
                     thread::Builder::new()
-                        .name(format!("fuse-dispatch-{index}"))
+                        .name(name)
                         .spawn_scoped(scope, move || {
                             if !*start.wait() {
                                 return Ok(());
