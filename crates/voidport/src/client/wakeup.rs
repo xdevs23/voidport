@@ -1,4 +1,5 @@
 use tokio::io::unix::AsyncFd;
+use voidport_session::handshake::Failure;
 
 use super::transport::{Stream, Watch, WatchError};
 use crate::url::Endpoint;
@@ -19,6 +20,15 @@ impl Wakeup {
                 .transpose()
                 .map_err(WatchError::Runtime)?,
         ))
+    }
+
+    /// Keeps the watch only where its report can let the next dial succeed
+    /// after `failure`.
+    pub(super) fn after(self, failure: Failure) -> Self {
+        Self(
+            self.0
+                .filter(|watch| watch.get_ref().may_help_after(failure)),
+        )
     }
 
     /// Returns once the watch reported, or with the error that ended it.

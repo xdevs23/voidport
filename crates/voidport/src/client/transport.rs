@@ -12,7 +12,9 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UnixStream, tcp, unix};
 use tokio_vsock::{VsockAddr, VsockStream};
 use voidport_inotify::{SocketWatch, SocketWatchError};
+use voidport_session::handshake::Failure;
 
+use super::network_watch::{NetworkWatch, NetworkWatchError};
 use crate::url::Endpoint;
 
 #[derive(Debug)]
@@ -45,11 +47,13 @@ impl Stream {
 
     /// Watches for what can let a failed connect to `endpoint` succeed. Made
     /// before the connect, so an event after the connect started is not
-    /// missed. `None` for an endpoint that is not a unix socket.
+    /// missed. `None` where Linux reports nothing: it does not report a new
+    /// vsock listener, and the transport reset ends only connected sockets.
     pub fn watch(endpoint: &Endpoint) -> Result<Option<Watch>, WatchError> {
         Ok(match endpoint {
             Endpoint::Unix { path } => Some(Watch::SocketFile(SocketWatch::new(path)?)),
-            Endpoint::Tcp { .. } | Endpoint::Vsock { .. } => None,
+            Endpoint::Tcp { .. } => Some(Watch::Network(NetworkWatch::new()?)),
+            Endpoint::Vsock { .. } => None,
         })
     }
 
@@ -84,20 +88,35 @@ impl Stream {
 pub enum Watch {
     /// The socket file of a unix endpoint appeared.
     SocketFile(SocketWatch),
+    /// A link, an address or a route of the network changed.
+    Network(NetworkWatch),
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum WatchError {
     #[error(transparent)]
     SocketFile(#[from] SocketWatchError),
+    #[error(transparent)]
+    Network(#[from] NetworkWatchError),
     #[error("cannot register the watch with the runtime")]
     Runtime(#[source] io::Error),
 }
 
 impl Watch {
+    /// Whether a report of the watch can let the next connect succeed after
+    /// `failure`. A connect that nothing listened to has reached the host, so
+    /// a change of the network does not make a listener appear there.
+    pub fn may_help_after(&self, failure: Failure) -> bool {
+        match self {
+            Self::SocketFile(_) => true,
+            Self::Network(_) => failure.network_change_may_help(),
+        }
+    }
+
     pub fn reported(&self) -> Result<bool, WatchError> {
         Ok(match self {
             Self::SocketFile(watch) => watch.may_have_appeared()?,
+            Self::Network(watch) => watch.may_have_changed()?,
         })
     }
 }
@@ -106,6 +125,7 @@ impl AsRawFd for Watch {
     fn as_raw_fd(&self) -> RawFd {
         match self {
             Self::SocketFile(watch) => watch.as_raw_fd(),
+            Self::Network(watch) => watch.as_raw_fd(),
         }
     }
 }

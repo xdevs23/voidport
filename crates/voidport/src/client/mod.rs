@@ -13,6 +13,7 @@ mod counts;
 mod exchange;
 mod forgets;
 mod interrupt;
+mod network_watch;
 mod ops;
 mod pool;
 mod storage;
@@ -866,6 +867,7 @@ async fn reconnect(client: Weak<Client>, token: u64) {
                     }
                     Err(error) => {
                         let (class, death) = connect_failure(&error);
+                        wakeup = std::mem::take(&mut wakeup).after(class);
                         reason = Some(death);
                         failure = Some(error);
                         Event::Dialed(Err(class))
@@ -1444,6 +1446,109 @@ mod tests {
                 .expect("the mount announces its state");
         }
         assert!(paused.try_recv().is_err(), "the probe paused only once");
+        client.close();
+    }
+
+    const OWN_NETWORK: &str = "VOIDPORT_TEST_OWN_NETWORK";
+
+    const CONNECTED: &str = "the mount connected once the route was back";
+
+    /// Runs in a network namespace of its own, so the test can take away the
+    /// address and the route of the server and add them again. The waiter of
+    /// the test never ends a pause, so only a network change can start the
+    /// attempt that connects.
+    #[test]
+    fn a_network_change_ends_the_pause_of_a_tcp_endpoint() {
+        if std::env::var_os(OWN_NETWORK).is_some() {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime")
+                .block_on(connect_once_the_route_comes_back());
+            println!("{CONNECTED}");
+            return;
+        }
+        let output = voidport_spawn::Program::new(std::env::current_exe().expect("a test binary"))
+            .args([
+                "--exact",
+                &voidport_test_support::test_name!(
+                    a_network_change_ends_the_pause_of_a_tcp_endpoint
+                ),
+                "--nocapture",
+            ])
+            .env(OWN_NETWORK, "1")
+            .run_through("unshare", ["--net"])
+            .output()
+            .expect("unshare starts");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.lines().any(|line| line == CONNECTED),
+            "the test in a network namespace of its own failed ({}):\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    async fn connect_once_the_route_comes_back() {
+        use std::net::Ipv4Addr;
+        use tokio::io::AsyncWriteExt as _;
+        use voidport_test_support::run;
+
+        run("ip", &["link", "set", "lo", "up"]);
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a listener");
+        let port = listener.local_addr().expect("a bound port").port();
+        let endpoint = Endpoint::Tcp {
+            host: Ipv4Addr::LOCALHOST.to_string(),
+            port,
+        };
+        let hello_reply = || join_reply(voidport_session::handshake::HELLO_REQUEST_ID, 1, b"t");
+        let serving = async {
+            let (mut accepted, _) = listener.accept().await.expect("the mount dials");
+            accepted.write_all(&hello_reply()).await.expect("the reply");
+            accepted
+        };
+        let (waiter, mut paused) = waiter_that_never_ends();
+        let mounted = Client::mount_with(
+            &endpoint,
+            "",
+            b"",
+            RemovedNames::Ignored,
+            Memory::host(),
+            ConnectionLog::Mount(PathBuf::from("/mnt/project")),
+            waiter,
+        );
+        let (client, mut accepted) = tokio::join!(mounted, serving);
+        let client = client.expect("the mount");
+        // Only a session that replied lets the next probe dial at once.
+        refuse_a_statfs(&client, &mut accepted).await;
+        drop(accepted);
+        // A connection ended before its reply is a failure the network can
+        // end. A refused one is left to the pause.
+        let (dropped, _) = listener.accept().await.expect("the probe dials");
+        drop(dropped);
+        drop(listener);
+        let _dropped = paused.recv().await.expect("the probe pauses");
+
+        // Nothing else runs on this thread until `ip` has ended, so the probe
+        // dials once after the whole change.
+        run("ip", &["address", "del", "127.0.0.1/8", "dev", "lo"]);
+        let _unreachable = paused.recv().await.expect("the probe pauses");
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+            .await
+            .expect("a listener on the port of the mount");
+        let mut changes = client.changes();
+        run("ip", &["address", "add", "127.0.0.1/8", "dev", "lo"]);
+        let (mut next, _) = listener.accept().await.expect("the probe dials");
+        next.write_all(&hello_reply()).await.expect("the reply");
+        while client.state() != MountState::Connected {
+            changes
+                .changed()
+                .await
+                .expect("the mount announces its state");
+        }
+        assert!(paused.try_recv().is_err(), "the probe paused only twice");
         client.close();
     }
 

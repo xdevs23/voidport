@@ -134,6 +134,7 @@
             fuse3
             btrfs-progs
             util-linux
+            iproute2
             e2fsprogs
             mold
           ];

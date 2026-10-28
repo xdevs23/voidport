@@ -140,6 +140,17 @@ impl Failure {
         }
     }
 
+    /// Whether a change of the network may let the next attempt succeed. A
+    /// connect that nothing listened to has reached the host, and a server
+    /// that answered was reached as well.
+    #[must_use]
+    pub fn network_change_may_help(self) -> bool {
+        match self {
+            Self::Transport => true,
+            Self::NothingListens | Self::Local | Self::InvalidHandshake | Self::Refused(_) => false,
+        }
+    }
+
     /// What a failed join of one more connection into a session means for
     /// that session. Only a transport failure leaves the session in place.
     #[must_use]
@@ -418,6 +429,15 @@ mod tests {
             Failure::Refused(Refusal::Other).disposition(),
             Disposition::Unservable
         );
+        assert!(Failure::Transport.network_change_may_help());
+        for reached in [
+            Failure::NothingListens,
+            Failure::Local,
+            Failure::InvalidHandshake,
+            Failure::Refused(Refusal::Busy),
+        ] {
+            assert!(!reached.network_change_may_help(), "{reached:?}");
+        }
         assert_eq!(Failure::NothingListens.disposition(), Disposition::Retry);
         assert_eq!(Failure::Transport.disposition(), Disposition::Retry);
         assert_eq!(Failure::Local.disposition(), Disposition::Retry);
