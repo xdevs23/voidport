@@ -339,8 +339,11 @@ async fn fill_from<R: ReadVectored>(
 mod tests {
     use super::*;
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::UnixStream;
+    use voidport_memory::Refused;
     use voidport_proto::frame::{Frame, FrameWriter};
     use voidport_proto::limits::LIMITS;
     use voidport_proto::opcode::Opcode;
@@ -494,6 +497,33 @@ mod tests {
             refused,
             "the next reply on the connection is read whole"
         );
+        drop(checkout.give_back());
+    }
+
+    #[tokio::test]
+    async fn an_ended_stream_wakes_a_parked_allocation_once_its_reply_closed() {
+        let (pool, mut server) = pool("ahead-wake").await;
+        let (_, tail, request_id) = started(&pool, &mut server, 4, &[piece(b"abcdef")]).await;
+        let giving = AtomicBool::new(false);
+        let mut parked = std::pin::pin!(pool.memory().obtain(|_| {
+            if giving.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(Refused)
+            }
+        }));
+        assert!(poll_once(parked.as_mut()).await.is_pending());
+        giving.store(true, Ordering::SeqCst);
+
+        drop(tail);
+        assert_eq!(cancelled(&mut server).await, request_id);
+        assert!(
+            poll_once(parked.as_mut()).await.is_pending(),
+            "the reply has not ended"
+        );
+        server.write_all(&closing(0, false)).await.expect("sent");
+        let checkout = pool.take().await.expect("the connection goes back");
+        assert!(poll_once(parked.as_mut()).await.is_ready());
         drop(checkout.give_back());
     }
 

@@ -704,7 +704,7 @@ impl Client {
         flags: u32,
     ) -> Result<(u64, Pages), Errno> {
         let (handle, pages) = self.open_request(origin, node_id, flags).await?;
-        self.streams.opened(node_id, handle, pages);
+        self.streams.opened(&self.memory, node_id, handle, pages);
         Ok((handle, pages))
     }
 
@@ -784,7 +784,8 @@ impl Client {
                 },
             )
             .await?;
-        self.streams.opened(entry.node_id, handle, pages);
+        self.streams
+            .opened(&self.memory, entry.node_id, handle, pages);
         Ok((entry, handle, pages))
     }
 
@@ -795,9 +796,10 @@ impl Client {
     /// errno reports the errno in [`Streamed::failed`], and the bytes stand.
     ///
     /// A read of a leased handle that starts where the last read of the handle
-    /// ended asks the server to go on past it, and the reads after it at the
-    /// position of that stream get their bytes from it. A read that the stream
-    /// closes on before any byte arrives goes out as a request of its own.
+    /// ended asks the server to go on past it, unless an allocation of the
+    /// mount waits for memory, and the reads after it at the position of that
+    /// stream get their bytes from it. A read that the stream closes on before
+    /// any byte arrives goes out as a request of its own.
     ///
     /// # Errors
     ///
@@ -822,6 +824,10 @@ impl Client {
         match self.streams.read(at, len) {
             Read::Plain { ended } => {
                 drop(ended);
+                self.read_plain(origin, at, into, data).await
+            }
+            Read::Start if self.memory.parked() > 0 => {
+                self.streams.give_back(at, None);
                 self.read_plain(origin, at, into, data).await
             }
             Read::Start => {

@@ -131,12 +131,14 @@ impl Checkout {
     }
 }
 
-/// The connection of a stream goes back once the reply of the stream ended.
+/// The connection of a stream goes back once the reply of the stream ended,
+/// and the bytes read ahead have then left the socket buffers.
 impl Release for Checkout {
     fn release(self: Box<Self>, ended: StreamEnd) {
         if ended == StreamEnd::Lost {
             self.lost();
         }
+        self.pool.memory.wake();
         drop(self.give_back());
     }
 }

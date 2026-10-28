@@ -5,8 +5,9 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use voidport_memory::Memory;
 use voidport_session::ahead::{Positioned, Read, Reads};
 
 use super::connection::ahead::AheadStream;
@@ -57,16 +58,22 @@ impl Default for Streams {
 impl Streams {
     /// An allocation that fails leaves the handle without a record, and the
     /// reads of that handle are sent as requests of their own.
-    pub(crate) fn opened(&self, node_id: u64, handle: u64, pages: Pages) {
+    pub(crate) fn opened(&self, memory: &Arc<Memory>, node_id: u64, handle: u64, pages: Pages) {
         if pages == Pages::Uncached {
             return;
         }
         let mut nodes = self.shard(node_id);
-        if nodes.try_reserve(1).is_err() {
+        if memory
+            .optional(|attempt| attempt.reserve(&mut *nodes, 1))
+            .is_none()
+        {
             return;
         }
         let handles = nodes.entry(node_id).or_default();
-        if handles.try_reserve(1).is_ok() {
+        if memory
+            .optional(|attempt| attempt.reserve(handles, 1))
+            .is_some()
+        {
             if handles.insert(handle, Reads::default()).is_some() {
                 tracing::warn!(
                     node_id,
@@ -110,7 +117,7 @@ impl Streams {
     }
 
     /// A stream given back to a handle whose record is gone ends.
-    fn give_back(&self, at: Placement, open: Option<Positioned<AheadStream>>) {
+    pub(crate) fn give_back(&self, at: Placement, open: Option<Positioned<AheadStream>>) {
         let mut nodes = self.shard(at.node_id);
         match nodes
             .get_mut(&at.node_id)
@@ -164,6 +171,21 @@ impl EndsStreams for Streams {
 impl EndsStreams for Client {
     fn end(&self, changes: Changes) {
         self.streams.end(changes);
+    }
+}
+
+/// The bytes of a stream wait in the socket buffers of the two kernels, and
+/// an ended stream gives them back once its reply is drained.
+pub(super) async fn end_on_pressure(client: Weak<Client>, memory: Arc<Memory>) {
+    let mut pressure = memory.pressure();
+    loop {
+        pressure.await;
+        // Made before the streams end, so that a press meanwhile is not lost.
+        pressure = memory.pressure();
+        let Some(client) = client.upgrade() else {
+            return;
+        };
+        client.streams.end(Changes::Everything);
     }
 }
 
@@ -232,8 +254,9 @@ mod tests {
     #[test]
     fn only_a_handle_the_server_leases_starts_a_stream() {
         let streams = Streams::default();
-        streams.opened(1, 10, Pages::Uncached);
-        streams.opened(1, 11, Pages::Kept);
+        let memory = Memory::host();
+        streams.opened(&memory, 1, 10, Pages::Uncached);
+        streams.opened(&memory, 1, 11, Pages::Kept);
         for handle in [10, 11] {
             assert!(matches!(
                 streams.read(at(handle, 0), 8),

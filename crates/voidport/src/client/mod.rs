@@ -141,6 +141,7 @@ pub struct Client {
     /// task empties it.
     forgets: tokio::sync::mpsc::UnboundedSender<forgets::QueuedForget>,
     sending_forgets: tokio::task::AbortHandle,
+    ending_streams: tokio::task::AbortHandle,
     streams: streams::Streams,
 }
 
@@ -230,6 +231,9 @@ impl Client {
             let sending_forgets = runtime
                 .spawn(forgets::send_queued(me.clone(), queued))
                 .abort_handle();
+            let ending_streams = runtime
+                .spawn(streams::end_on_pressure(me.clone(), Arc::clone(&memory)))
+                .abort_handle();
             let (pool, first) = Pool::open(
                 me.clone(),
                 target.clone(),
@@ -256,6 +260,7 @@ impl Client {
                 notifications: Mutex::new(None),
                 forgets,
                 sending_forgets,
+                ending_streams,
                 streams: streams::Streams::default(),
             }
         });
@@ -337,6 +342,7 @@ impl Client {
         state.cancel_probe();
         // The forgets still queued name nodes of the session that ends here.
         self.sending_forgets.abort();
+        self.ending_streams.abort();
         if let Some(pool) = installed {
             pool.close(&Death::Closed);
         }

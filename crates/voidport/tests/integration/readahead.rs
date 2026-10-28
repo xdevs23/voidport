@@ -15,12 +15,13 @@ use std::task::Poll;
 
 use rustix::fs::OFlags;
 use support::Fixture;
-use support::relay::{Cut, Latch, Relay};
+use support::relay::{Carried, Cut, Latch, Relay};
 use voidport::client::{
     Caller, Client, Data, Interrupt, Interrupted, Memory, Origin, Pages, Placement,
 };
 use voidport_proto::opcode::Opcode;
-use voidport_proto::ops::file::ReadInto;
+use voidport_proto::ops::connection::CancelRequest;
+use voidport_proto::ops::file::{ReadInto, ReadRequest, read_flags};
 
 use crate::direct_io::direct_io;
 use crate::leases::kill_the_guardian_of;
@@ -222,6 +223,7 @@ fn a_lapse_ends_the_stream_before_a_host_writer_goes_ahead() {
 struct Rig {
     runtime: tokio::runtime::Runtime,
     client: Arc<Client>,
+    memory: Arc<Memory>,
     node: u64,
     host: Host,
     relay: Relay,
@@ -235,8 +237,9 @@ impl Rig {
         require_leases(&fixture);
         let relay = Relay::start(fixture.server.data_unix());
         let runtime = support::daemon::runtime();
+        let memory = Memory::host();
         let (client, node) = runtime.block_on(async {
-            let client = Client::mount(&relay.endpoint(), "plain", b"/tree", Memory::host())
+            let client = Client::mount(&relay.endpoint(), "plain", b"/tree", Arc::clone(&memory))
                 .await
                 .expect("the mount is accepted");
             client
@@ -258,6 +261,7 @@ impl Rig {
         Self {
             runtime,
             client,
+            memory,
             node,
             host,
             relay,
@@ -367,6 +371,77 @@ fn a_read_elsewhere_and_a_release_give_the_connection_of_the_stream_back() {
         Ok(stream),
         "the release went out on the connection of the stream"
     );
+}
+
+/// Once the stream has started, the relay rejects new connections, so the read
+/// after the pressure can go out only on the connection that the stream gave
+/// back.
+#[test]
+fn pressure_ends_the_stream_and_gives_its_connection_back() {
+    let rig = Rig::start("readahead-pressed");
+    let handle = rig.open(OFlags::RDONLY);
+    assert_eq!(rig.read(handle, 0), rig.host.part(0));
+    let starting = rig
+        .relay
+        .arm(Opcode::Read, Cut::HoldRequest(Latch::released()));
+    assert_eq!(rig.read(handle, 1), rig.host.part(1));
+    let stream = starting.recv().expect("the read that starts the stream");
+    rig.relay.refuse_new(true);
+
+    let cancelled = rig
+        .relay
+        .arm(Opcode::Cancel, Cut::HoldRequest(Latch::released()));
+    rig.memory.press();
+    assert_eq!(
+        cancelled.recv(),
+        Ok(stream),
+        "the stream is cancelled on its connection"
+    );
+    assert_eq!(rig.read(handle, 2), rig.host.part(2));
+
+    let reads = rig.relay.carried_requests::<ReadRequest>();
+    let [_, ahead, after] = reads.as_slice() else {
+        panic!("three reads went out, not {reads:?}");
+    };
+    assert!(asks_ahead(ahead), "the second read started the stream");
+    let cancels = rig.relay.carried_requests::<CancelRequest>();
+    let [cancel] = cancels.as_slice() else {
+        panic!("one cancel went out, not {cancels:?}");
+    };
+    assert_eq!(cancel.body.request_id.get(), ahead.request_id);
+    assert!(!asks_ahead(after), "the read after the pressure is plain");
+    assert_eq!(
+        after.connection, stream,
+        "the connection of the stream is idle"
+    );
+}
+
+/// Parking raises pressure, so the test can see that the allocation parked.
+#[test]
+fn a_sequential_read_does_not_start_a_stream_while_an_allocation_is_parked() {
+    let rig = Rig::start("readahead-parked");
+    let handle = rig.open(OFlags::RDONLY);
+    let parking = rig.memory.pressure();
+    let client = Arc::clone(&rig.client);
+    let parked = rig
+        .runtime
+        .spawn(async move { drop(client.buffer(usize::MAX).await) });
+    rig.runtime.block_on(parking);
+
+    for index in 0..3 {
+        assert_eq!(rig.read(handle, index), rig.host.part(index));
+    }
+    let reads = rig.relay.carried_requests::<ReadRequest>();
+    assert_eq!(reads.len(), 3, "every read went out as a request");
+    assert!(
+        !reads.iter().any(asks_ahead),
+        "no read asked to read ahead: {reads:?}"
+    );
+    parked.abort();
+}
+
+fn asks_ahead(read: &Carried<ReadRequest>) -> bool {
+    read.body.flags.get() & read_flags::AHEAD != 0
 }
 
 /// The relay delays the reply of the request that starts the stream after one

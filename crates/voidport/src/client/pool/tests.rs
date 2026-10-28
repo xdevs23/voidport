@@ -18,6 +18,10 @@ impl Pool {
     fn is_ended(&self) -> bool {
         self.lock().is_ended()
     }
+
+    pub(crate) fn memory(&self) -> &Arc<Memory> {
+        &self.memory
+    }
 }
 
 fn join(pool: &Pool, connection: &Arc<Connection>) -> Placed {
