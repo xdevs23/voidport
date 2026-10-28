@@ -13,7 +13,7 @@ use voidport_proto::frame::{
     FLAG_RESPONSE, FRAME_HEADER_LEN, Frame, FrameHeader, FrameWriter, Parsed,
 };
 use voidport_proto::limits::LIMITS;
-use voidport_proto::message::Follows;
+use voidport_proto::message::{Follows, RequestBody};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::piece::{self, CLOSING_LEN, Closing, PIECE_LEN_LEN};
 use zerocopy::FromBytes as _;
@@ -143,6 +143,28 @@ impl Latch {
     }
 }
 
+/// A request that the relay passed on whole.
+#[derive(Clone, Copy, Debug)]
+pub struct Carried<M> {
+    /// Connections are numbered from one in the order they were accepted.
+    pub connection: usize,
+    pub request_id: u64,
+    pub body: M,
+}
+
+/// The message of a request passed on whole, without the data after it.
+#[derive(Debug)]
+struct Logged {
+    connection: usize,
+    message: Vec<u8>,
+}
+
+impl Logged {
+    fn opcode(&self) -> u16 {
+        header_opcode(&self.message)
+    }
+}
+
 #[derive(Debug)]
 struct Trap {
     opcode: u16,
@@ -170,9 +192,8 @@ struct State {
     refused: AtomicUsize,
     /// The data bytes of the READ replies passed to the client.
     read_bytes: AtomicUsize,
-    /// Every request passed on whole, with the number of its connection.
-    /// Connections are numbered from one in the order they were accepted.
-    log: Mutex<Vec<(usize, u16)>>,
+    /// Every request passed on whole.
+    log: Mutex<Vec<Logged>>,
     ends: Mutex<Vec<(usize, Ends)>>,
     latches: Mutex<Vec<Latch>>,
 }
@@ -320,6 +341,31 @@ impl Relay {
             .count()
     }
 
+    /// # Panics
+    ///
+    /// Panics where a thread panicked while it held a lock of the relay.
+    #[must_use]
+    pub fn carried_requests<M: RequestBody + Copy>(&self) -> Vec<Carried<M>> {
+        self.state
+            .log
+            .lock()
+            .expect("unpoisoned")
+            .iter()
+            .filter(|logged| logged.opcode() == M::OPCODE.as_u16())
+            .map(|logged| {
+                let frame = Frame::parse(&logged.message, &LIMITS).expect("a whole message");
+                Carried {
+                    connection: logged.connection,
+                    request_id: frame.request_id(),
+                    body: *frame
+                        .request::<M>()
+                        .expect("a request of its opcode")
+                        .body(),
+                }
+            })
+            .collect()
+    }
+
     #[must_use]
     pub fn connections(&self) -> usize {
         self.state.connections.load(Ordering::SeqCst)
@@ -347,12 +393,12 @@ impl Relay {
         let log = self.state.log.lock().expect("unpoisoned");
         let carriers: Vec<usize> = log
             .iter()
-            .filter(|(_, carried)| *carried == opcode.as_u16())
-            .map(|(number, _)| *number)
+            .filter(|logged| logged.opcode() == opcode.as_u16())
+            .map(|logged| logged.connection)
             .collect();
         log.iter()
-            .filter(|(number, _)| carriers.contains(number))
-            .filter_map(|(_, carried)| Opcode::try_from(*carried).ok())
+            .filter(|logged| carriers.contains(&logged.connection))
+            .filter_map(|logged| Opcode::try_from(logged.opcode()).ok())
             .collect()
     }
 
@@ -366,8 +412,8 @@ impl Relay {
             .lock()
             .expect("unpoisoned")
             .iter()
-            .filter(|(_, carried)| *carried == opcode.as_u16())
-            .map(|(number, _)| *number)
+            .filter(|logged| logged.opcode() == opcode.as_u16())
+            .map(|logged| logged.connection)
             .collect();
         for (number, ends) in self.state.ends.lock().expect("unpoisoned").iter() {
             if carriers.contains(number) {
@@ -449,18 +495,26 @@ impl State {
     fn carry(
         &self,
         number: usize,
-        opcode: u16,
+        message: &[u8],
         write: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
+        let opcode = header_opcode(message);
+        let logged = Logged {
+            connection: number,
+            message: message.to_vec(),
+        };
         self.carried.lock().expect("unpoisoned").push(opcode);
-        self.log.lock().expect("unpoisoned").push((number, opcode));
+        self.log.lock().expect("unpoisoned").push(logged);
         write().inspect_err(|_| {
             let mut carried = self.carried.lock().expect("unpoisoned");
             if let Some(at) = carried.iter().rposition(|carried| *carried == opcode) {
                 let _opcode = carried.remove(at);
             }
             let mut log = self.log.lock().expect("unpoisoned");
-            if let Some(at) = log.iter().rposition(|entry| *entry == (number, opcode)) {
+            if let Some(at) = log
+                .iter()
+                .rposition(|entry| entry.connection == number && entry.message == message)
+            {
                 let _entry = log.remove(at);
             }
         })
@@ -481,14 +535,14 @@ impl State {
                 _ => 0,
             };
             match self.take(opcode, false) {
-                None => self.carry(number, opcode, || {
+                None => self.carry(number, &message, || {
                     to.write_all(&message)?;
                     copy(&mut from, &mut to, data)
                 })?,
                 Some((Cut::HoldRequest(latch), sprung)) => {
                     let _unwatched_trap = sprung.send(number);
                     latch.wait();
-                    self.carry(number, opcode, || {
+                    self.carry(number, &message, || {
                         to.write_all(&message)?;
                         copy(&mut from, &mut to, data)
                     })?;
@@ -506,7 +560,7 @@ impl State {
                             copy(&mut from, &mut to, (*through).min(data))?;
                         }
                         Cut::AfterRequest | Cut::AfterRequestUntil(_) => {
-                            self.carry(number, opcode, || {
+                            self.carry(number, &message, || {
                                 to.write_all(&message)?;
                                 copy(&mut from, &mut to, data)
                             })?;
