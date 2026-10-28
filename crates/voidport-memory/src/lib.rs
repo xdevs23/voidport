@@ -8,12 +8,15 @@
 pub mod cgroup;
 
 use std::collections::{HashMap, TryReserveError, VecDeque};
+use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::hash::{BuildHasher, Hash};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
 
 use tokio::sync::Notify;
 
@@ -27,6 +30,25 @@ impl fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// The error of an attempt that can fail for another cause than a refusal.
+pub trait Failure {
+    /// Every cause but a refusal.
+    type Cause;
+
+    /// # Errors
+    ///
+    /// [`Refused`] when the failure is a refusal.
+    fn cause(self) -> Result<Self::Cause, Refused>;
+}
+
+impl Failure for Refused {
+    type Cause = Infallible;
+
+    fn cause(self) -> Result<Infallible, Refused> {
+        Err(self)
+    }
+}
 
 trait Host: Send + Sync {
     /// Asked before the allocator of the process is asked for `len` bytes.
@@ -107,9 +129,7 @@ impl Attempt<'_> {
     pub fn buffer(&self, len: usize, alignment: usize) -> Result<Buffer, Refused> {
         let alignment = alignment.max(1);
         let total = len.checked_add(alignment - 1).ok_or(Refused)?;
-        self.admit(total)?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(total).map_err(|_| Refused)?;
+        let mut bytes = self.room(total)?;
         // Within the reservation just made, so this cannot allocate again.
         bytes.resize(total, 0);
         let start = bytes.as_ptr() as usize;
@@ -129,13 +149,41 @@ impl Attempt<'_> {
     /// [`Refused`] when the host fails to allocate the room, or its bytes
     /// pass the address space.
     pub fn reserved<T>(&self, len: usize) -> Result<Reserved<T>, Refused> {
-        self.admit(len.checked_mul(size_of::<T>()).ok_or(Refused)?)?;
-        let mut vec = Vec::new();
-        vec.try_reserve_exact(len).map_err(|_| Refused)?;
         Ok(Reserved {
-            vec,
+            vec: self.room(len)?,
             _release: Some(Release(Arc::clone(self.memory))),
         })
+    }
+
+    /// `parts` one after the other, in one allocation.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the host fails to allocate the memory, or the parts
+    /// together pass the address space.
+    pub fn concatenated(&self, parts: &[&[u8]]) -> Result<Buffer, Refused> {
+        let len = parts
+            .iter()
+            .try_fold(0usize, |len, part| len.checked_add(part.len()))
+            .ok_or(Refused)?;
+        let mut bytes = self.room(len)?;
+        for part in parts {
+            // Within the reservation just made, so this cannot allocate again.
+            bytes.extend_from_slice(part);
+        }
+        Ok(Buffer {
+            bytes,
+            offset: 0,
+            len,
+            _release: Release(Arc::clone(self.memory)),
+        })
+    }
+
+    /// # Errors
+    ///
+    /// [`Refused`] when the host fails to allocate the memory.
+    pub fn copied(&self, bytes: &[u8]) -> Result<Buffer, Refused> {
+        self.concatenated(&[bytes])
     }
 
     /// The host is asked only when `room` has fewer than `additional` spare.
@@ -150,6 +198,14 @@ impl Attempt<'_> {
         }
         self.admit(additional.checked_mul(R::ELEMENT).ok_or(Refused)?)?;
         room.try_grow(additional).map_err(|_| Refused)
+    }
+
+    /// An empty vector with room for `len` elements.
+    fn room<T>(&self, len: usize) -> Result<Vec<T>, Refused> {
+        self.admit(len.checked_mul(size_of::<T>()).ok_or(Refused)?)?;
+        let mut vec = Vec::new();
+        vec.try_reserve_exact(len).map_err(|_| Refused)?;
+        Ok(vec)
     }
 
     fn admit(&self, len: usize) -> Result<(), Refused> {
@@ -221,6 +277,14 @@ impl Memory {
         self.obtain(|attempt| attempt.reserved(len)).await
     }
 
+    pub async fn copied(self: &Arc<Self>, bytes: &[u8]) -> Buffer {
+        self.obtain(|attempt| attempt.copied(bytes)).await
+    }
+
+    pub async fn concatenated(self: &Arc<Self>, parts: &[&[u8]]) -> Buffer {
+        self.obtain(|attempt| attempt.concatenated(parts)).await
+    }
+
     /// `len` bytes that start with `prefix`.
     ///
     /// # Panics
@@ -241,11 +305,30 @@ impl Memory {
     /// no lock while the call is parked.
     pub async fn obtain<T>(
         self: &Arc<Self>,
-        mut attempt: impl FnMut(&Attempt<'_>) -> Result<T, Refused>,
+        attempt: impl FnMut(&Attempt<'_>) -> Result<T, Refused>,
     ) -> T {
+        let obtained = self.try_obtain(attempt).await;
+        obtained.unwrap_or_else(|never| match never {})
+    }
+
+    /// [`Self::obtain`] for an attempt that can also fail for another cause,
+    /// which ends the call.
+    ///
+    /// # Errors
+    ///
+    /// The cause of the first failure that is not a refusal.
+    pub async fn try_obtain<T, F: Failure>(
+        self: &Arc<Self>,
+        mut attempt: impl FnMut(&Attempt<'_>) -> Result<T, F>,
+    ) -> Result<T, F::Cause> {
         let host = Attempt { memory: self };
-        if let Ok(obtained) = attempt(&host) {
-            return obtained;
+        // `Err` is a refusal, after which the call tries again.
+        let mut ended = || match attempt(&host) {
+            Ok(obtained) => Ok(Ok(obtained)),
+            Err(failure) => failure.cause().map(Err),
+        };
+        if let Ok(ended) = ended() {
+            return ended;
         }
         let _parked = Parked::new(&self.parked);
         self.press();
@@ -253,10 +336,29 @@ impl Memory {
             // Registered before the retry: a wake raised between a refusal
             // and the wait below is kept by this future and ends the wait.
             let released = self.released.notified();
-            if let Ok(obtained) = attempt(&host) {
-                return obtained;
+            if let Ok(ended) = ended() {
+                return ended;
             }
             released.await;
+        }
+    }
+
+    /// [`Self::obtain`] for a thread that no runtime drives: a refusal parks
+    /// the calling thread, and only that one.
+    pub fn obtain_blocking<T>(
+        self: &Arc<Self>,
+        attempt: impl FnMut(&Attempt<'_>) -> Result<T, Refused>,
+    ) -> T {
+        let waker = Waker::from(Arc::new(Unpark(thread::current())));
+        let mut context = Context::from_waker(&waker);
+        let mut obtaining = std::pin::pin!(self.obtain(attempt));
+        loop {
+            if let Poll::Ready(obtained) = obtaining.as_mut().poll(&mut context) {
+                return obtained;
+            }
+            // A wake before this park makes it return at once, and a spurious
+            // return polls again.
+            thread::park();
         }
     }
 
@@ -296,6 +398,14 @@ impl Memory {
     #[must_use]
     pub fn parked(&self) -> usize {
         self.parked.load(Ordering::SeqCst)
+    }
+}
+
+struct Unpark(Thread);
+
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
     }
 }
 
@@ -630,6 +740,78 @@ mod tests {
             assert!(pending(asked.as_mut()).await);
             assert_eq!(memory.parked(), 1);
         }
+        assert_eq!(memory.parked(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_refused_blocking_attempt_parks_its_thread_until_a_wake() {
+        let memory = Memory::host();
+        let giving = Arc::new(AtomicBool::new(false));
+        let parked = memory.pressure();
+        let asked = std::thread::spawn({
+            let (memory, giving) = (Arc::clone(&memory), Arc::clone(&giving));
+            move || {
+                memory.obtain_blocking(|_| {
+                    if giving.load(Ordering::SeqCst) {
+                        Ok(7)
+                    } else {
+                        Err(Refused)
+                    }
+                })
+            }
+        });
+        parked.await;
+        assert_eq!(memory.parked(), 1, "the thread is parked");
+        giving.store(true, Ordering::SeqCst);
+        memory.wake();
+        assert_eq!(asked.join().expect("the thread does not panic"), 7);
+        assert_eq!(memory.parked(), 0);
+    }
+
+    #[test]
+    fn a_concatenation_has_every_part_in_order() {
+        let memory = Memory::host();
+        let joined = memory.optional(|attempt| attempt.concatenated(&[b"ab", b"", b"c"]));
+        assert_eq!(joined.as_deref(), Some(&b"abc"[..]));
+        let copy = memory.optional(|attempt| attempt.copied(b"xyz"));
+        assert_eq!(copy.as_deref(), Some(&b"xyz"[..]));
+    }
+
+    enum Failed {
+        Refusal,
+        Other,
+    }
+
+    impl Failure for Failed {
+        type Cause = ();
+
+        fn cause(self) -> Result<(), Refused> {
+            match self {
+                Self::Refusal => Err(Refused),
+                Self::Other => Ok(()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_attempt_is_tried_again_and_another_failure_ends_it() {
+        let memory = Memory::host();
+        let mut attempts = 0;
+        let ended = memory
+            .try_obtain(|_| {
+                attempts += 1;
+                Err::<(), _>(if attempts == 1 {
+                    Failed::Refusal
+                } else {
+                    Failed::Other
+                })
+            })
+            .await;
+        assert_eq!(ended, Err(()));
+        assert_eq!(
+            attempts, 2,
+            "the refusal is tried again, the other cause is not"
+        );
         assert_eq!(memory.parked(), 0);
     }
 }
