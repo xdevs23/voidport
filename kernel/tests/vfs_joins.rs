@@ -6,7 +6,7 @@ use super::server::{
     serve_sessions,
 };
 use crate::supervision::{Supervision, fork_child};
-use crate::{Result, eof, load_module, unload_module};
+use crate::{Result, load_module, unload_module};
 use std::fs::{self, File};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::AsRawFd;
@@ -54,9 +54,8 @@ impl Behaviour for Joining {
         if self.refuses {
             return send(stream, &refused_join(id)?);
         }
-        eof(stream)?;
         self.joins.update(|joins| joins.closed += 1);
-        Ok(Flow::Next)
+        Ok(Flow::Sever)
     }
 
     fn deliver(

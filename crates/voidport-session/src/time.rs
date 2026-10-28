@@ -63,48 +63,6 @@ pub fn deadline_verdict(deadline: Instant, now: Instant) -> DeadlineVerdict {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AttemptVerdict {
-    Expired,
-    Closed,
-    Complete,
-    Wait(Option<Duration>),
-}
-
-/// The two observations are independent and both may hold. The adapter reports
-/// each as it stands, and [`attempt_verdict`] returns which one wins.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttemptStatus {
-    pub closed: bool,
-    pub complete: bool,
-}
-
-/// Closure is judged first and discards the result, even one reported complete
-/// in the same status. Completion is judged next and needs no further wait, so
-/// only a pending attempt can exhaust its budget. With no bound, instants do
-/// not affect the verdict. Subtraction uses the same saturating monotonic
-/// arithmetic as reconnect.
-#[must_use]
-pub fn attempt_verdict(
-    started: Instant,
-    now: Instant,
-    bound: Option<Duration>,
-    status: AttemptStatus,
-) -> AttemptVerdict {
-    if status.closed {
-        return AttemptVerdict::Closed;
-    }
-    if status.complete {
-        return AttemptVerdict::Complete;
-    }
-    let remaining = bound.map(|bound| bound.saturating_sub(now.saturating_duration_since(started)));
-    if remaining.is_some_and(|remaining| remaining.is_zero()) {
-        AttemptVerdict::Expired
-    } else {
-        AttemptVerdict::Wait(remaining)
-    }
-}
-
 fn nanos_of(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
@@ -112,11 +70,6 @@ fn nanos_of(duration: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const PENDING: AttemptStatus = AttemptStatus {
-        closed: false,
-        complete: false,
-    };
 
     #[test]
     fn a_deadline_waits_until_its_own_instant_and_proceeds_on_it() {
@@ -178,128 +131,6 @@ mod tests {
             deadline_verdict(never, Instant::from_nanos(u64::MAX - 1)),
             DeadlineVerdict::Wait(Duration::from_nanos(1))
         );
-    }
-
-    #[test]
-    fn whole_attempt_budget_and_completion_ties() {
-        let start = Instant::from_nanos(100);
-        let bound = Duration::from_nanos(100);
-        for closed in [false, true] {
-            for complete in [false, true] {
-                for elapsed in [100, 101, u64::MAX - 100] {
-                    assert_eq!(
-                        attempt_verdict(
-                            start,
-                            Instant::from_nanos(100 + elapsed),
-                            Some(bound),
-                            AttemptStatus { closed, complete }
-                        ),
-                        if closed {
-                            AttemptVerdict::Closed
-                        } else if complete {
-                            AttemptVerdict::Complete
-                        } else {
-                            AttemptVerdict::Expired
-                        },
-                    );
-                }
-            }
-        }
-        for elapsed in [0, 40, 80, 99] {
-            let now = Instant::from_nanos(100 + elapsed);
-            assert_eq!(
-                attempt_verdict(start, now, Some(bound), PENDING),
-                AttemptVerdict::Wait(Some(Duration::from_nanos(100 - elapsed)))
-            );
-            assert_eq!(
-                attempt_verdict(
-                    start,
-                    now,
-                    Some(bound),
-                    AttemptStatus {
-                        closed: false,
-                        complete: true
-                    }
-                ),
-                AttemptVerdict::Complete
-            );
-            assert_eq!(
-                attempt_verdict(
-                    start,
-                    now,
-                    Some(bound),
-                    AttemptStatus {
-                        closed: true,
-                        complete: true
-                    }
-                ),
-                AttemptVerdict::Closed,
-                "closure outranks a completion reported with it"
-            );
-        }
-        for complete in [false, true] {
-            assert_eq!(
-                attempt_verdict(
-                    start,
-                    start,
-                    Some(Duration::ZERO),
-                    AttemptStatus {
-                        closed: false,
-                        complete
-                    }
-                ),
-                if complete {
-                    AttemptVerdict::Complete
-                } else {
-                    AttemptVerdict::Expired
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn attempt_instants_saturate_and_large_bounds_do_not_truncate() {
-        let start = Instant::from_nanos(u64::MAX - 50);
-        let bound = Duration::from_nanos(100);
-        assert_eq!(
-            attempt_verdict(start, Instant::from_nanos(u64::MAX), Some(bound), PENDING),
-            AttemptVerdict::Wait(Some(Duration::from_nanos(50)))
-        );
-        assert_eq!(
-            attempt_verdict(start, Instant::ORIGIN, Some(bound), PENDING),
-            AttemptVerdict::Wait(Some(bound))
-        );
-        assert_eq!(
-            attempt_verdict(
-                Instant::ORIGIN,
-                Instant::from_nanos(u64::MAX),
-                Some(Duration::MAX),
-                PENDING
-            ),
-            AttemptVerdict::Wait(Duration::MAX.checked_sub(Duration::from_nanos(u64::MAX)))
-        );
-    }
-
-    #[test]
-    fn unbounded_attempt_waits_only_for_completion_or_closure() {
-        for start in [Instant::ORIGIN, Instant::from_nanos(u64::MAX)] {
-            for now in [Instant::ORIGIN, Instant::from_nanos(u64::MAX)] {
-                for closed in [false, true] {
-                    for complete in [false, true] {
-                        assert_eq!(
-                            attempt_verdict(start, now, None, AttemptStatus { closed, complete }),
-                            if closed {
-                                AttemptVerdict::Closed
-                            } else if complete {
-                                AttemptVerdict::Complete
-                            } else {
-                                AttemptVerdict::Wait(None)
-                            }
-                        );
-                    }
-                }
-            }
-        }
     }
 
     #[test]

@@ -355,9 +355,9 @@ impl<L: Listener + Endpoint> Reconnecting<L> {
         })
     }
 
-    /// Waits until the module closed an unanswered attempt at its bound.
-    pub(super) fn wait_expired(&self) -> Result {
-        self.attempts.wait(|record| record.closed > 0)
+    /// Waits until an attempt of the module waits for the reply to its hello.
+    pub(super) fn wait_unanswered(&self) -> Result {
+        self.attempts.wait(|record| record.unanswered > 0)
     }
 
     pub(super) fn unmount(self) -> Result {
@@ -376,11 +376,7 @@ fn unmount_while_reconnecting(unreachable: Unreachable) -> Result {
     let attempts = &reconnecting.attempts;
     match unreachable {
         Unreachable::Dropped => attempts.wait(|record| record.dropped > 0)?,
-        Unreachable::Silent => {
-            reconnecting.wait_expired()?;
-            require_zero(&["connections_live"])?;
-            attempts.wait(|record| record.unanswered > record.closed)?;
-        }
+        Unreachable::Silent => reconnecting.wait_unanswered()?,
     }
     reconnecting.unmount()?;
     unload_module()?;

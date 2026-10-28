@@ -1,28 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0
-//! Dialling the server: one connection, one handshake, with an optional
-//! whole-attempt bound supplied by the core for background probes and joins.
-//! The handshake opens a session, or joins one with the token from the reply
-//! that opened it. A connection is a stream socket to an endpoint, or a
-//! channel of the virtio filesystem device with the tag given by the mount.
+//! Dialling the server: one connection, one handshake. The handshake opens a
+//! session, or joins one with the token from the reply that opened it. A
+//! connection is a stream socket to an endpoint, or a channel of the virtio
+//! filesystem device with the tag given by the mount.
 //!
 //! A completed handshake is the probe of the reconnection contract, so a caller
 //! may install the connection the moment this returns.
 
-use core::time::Duration;
-
 use kernel::prelude::*;
 use kernel::sync::aref::ARef;
-use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, CondVarTimeoutResult, Mutex};
+use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use kernel::task::Task;
 
-use crate::clock::{now, timeout_of};
 use crate::thread::Thread;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{FrameWriter, FRAME_HEADER_LEN};
 use voidport_proto::ops::handshake::{HelloReply, RemovedNames, TOKEN_LEN_MAX};
-use voidport_session::backoff::JOIN_ATTEMPT_BOUND;
 use voidport_session::handshake::{self, HandshakeError, Negotiated};
-use voidport_session::time::{attempt_verdict, AttemptStatus, AttemptVerdict};
 
 use crate::socket::{Endpoint, Network, Stream, Unconnected};
 use crate::virtio::{Channel, Device, Tag, Wait};
@@ -233,8 +227,8 @@ impl<Kept> Progress<Kept> {
 }
 
 /// Dials one at a time, each on a worker thread of its own that the waiting
-/// task interrupts: when the bound of the dial passes, when a signal reaches
-/// the waiting task, and when the attempt is closed.
+/// task interrupts: when a signal reaches the waiting task, and when the
+/// attempt is closed.
 #[pin_data]
 struct Attempt<Kept> {
     #[pin]
@@ -278,16 +272,13 @@ impl<Kept: Send + Unpin + 'static> Attempt<Kept> {
         self.changed.notify_all();
     }
 
-    /// Runs `dial` on a new worker and waits for it. The optional `bound`
-    /// covers the whole dial. Cancellation interrupts the dedicated task as
-    /// well as closing its stream on return: shutdown alone does not end a
-    /// pending connect.
+    /// Runs `dial` on a new worker and waits for it. Cancellation interrupts
+    /// the dedicated task as well as closing its stream on return: shutdown
+    /// alone does not end a pending connect.
     fn run(
         self: &Arc<Self>,
-        bound: Option<Duration>,
         dial: impl FnOnce() -> Outcome<Kept> + Send + 'static,
     ) -> Outcome<Kept> {
-        let started = now();
         self.progress.lock().begin().map_err(Dial::Transport)?;
         let (worker, cancellation) = (self.clone(), self.clone());
         let thread = match Thread::spawn(
@@ -304,29 +295,14 @@ impl<Kept: Send + Unpin + 'static> Attempt<Kept> {
         };
         let mut progress = self.progress.lock();
         let failure = loop {
-            let remaining = match attempt_verdict(
-                started,
-                now(),
-                bound,
-                AttemptStatus {
-                    closed: progress.availability == Availability::Closed,
-                    complete: progress.state.complete(),
-                },
-            ) {
-                AttemptVerdict::Expired => break Some(ETIMEDOUT),
-                AttemptVerdict::Closed => break Some(EIO),
-                AttemptVerdict::Complete => break None,
-                AttemptVerdict::Wait(remaining) => remaining,
-            };
-            let signalled = match remaining {
-                Some(remaining) => matches!(
-                    self.changed
-                        .wait_interruptible_timeout(&mut progress, timeout_of(remaining)),
-                    CondVarTimeoutResult::Signal { .. }
-                ),
-                None => self.changed.wait_interruptible(&mut progress),
-            };
-            if signalled {
+            // A closed attempt discards a result that completed meanwhile.
+            if progress.availability == Availability::Closed {
+                break Some(EIO);
+            }
+            if progress.state.complete() {
+                break None;
+            }
+            if self.changed.wait_interruptible(&mut progress) {
                 break Some(ERESTARTSYS);
             }
         };
@@ -374,8 +350,8 @@ impl<Kept: Send + Unpin + 'static> Attempt<Kept> {
 /// time: the mounting task, then one probe at a time. Each is joined before
 /// the next can begin, so there is at most one such worker per mount, and
 /// close cancels it. A join runs on an attempt of its own, so several can
-/// run at once. A join ends when its bound passes or a signal reaches the
-/// task that waits for it, and close does not end it.
+/// run at once. A join ends when a signal reaches the task that waits for
+/// it, and close does not end it.
 ///
 /// The dialer has the network namespace the mount was made in, and every
 /// dial creates its socket there.
@@ -425,12 +401,10 @@ impl Dialer {
         self.attempt.close();
     }
 
-    /// Opens a session. The optional bound covers connect and both hello
-    /// directions. Mount setup supplies no bound, and background probes supply
-    /// the bound of the core.
-    pub fn dial(self: &Arc<Self>, bound: Option<Duration>) -> Outcome {
+    /// Opens a session.
+    pub fn dial(self: &Arc<Self>) -> Outcome {
         let owner = self.clone();
-        self.attempt.run(bound, move || {
+        self.attempt.run(move || {
             dial(
                 &owner.network,
                 &owner.server,
@@ -447,18 +421,15 @@ impl Dialer {
         })
     }
 
-    /// Dials one more connection into the session with `token`, within the
-    /// bound the session core gives a join. A signal to the calling task
-    /// ends the join as well.
+    /// Dials one more connection into the session with `token`. A signal to
+    /// the calling task ends the join.
     pub fn join(self: &Arc<Self>, token: &Token) -> Outcome<()> {
         let (owner, token) = (self.clone(), token.clone());
-        Attempt::new()
-            .map_err(Dial::Transport)?
-            .run(Some(JOIN_ATTEMPT_BOUND), move || {
-                dial(&owner.network, &owner.server, Hello::Join(&token), |_| {
-                    Ok(())
-                })
+        Attempt::new().map_err(Dial::Transport)?.run(move || {
+            dial(&owner.network, &owner.server, Hello::Join(&token), |_| {
+                Ok(())
             })
+        })
     }
 }
 
@@ -467,7 +438,7 @@ impl Dialer {
 /// `network`.
 ///
 /// Runs on the worker thread of an attempt, which the waiting task can
-/// interrupt. A bound covers the whole attempt, never an individual transfer.
+/// interrupt.
 fn dial<Kept>(
     network: &Network,
     server: &Server,

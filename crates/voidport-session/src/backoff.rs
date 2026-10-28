@@ -8,16 +8,6 @@ pub const INITIAL_DELAY: Duration = Duration::from_millis(100);
 
 pub const MAX_DELAY: Duration = Duration::from_secs(1);
 
-/// A peer that accepts the socket and never completes the handshake must not
-/// block the probe forever.
-pub const RECONNECT_ATTEMPT_BOUND: Duration = Duration::from_secs(5);
-
-/// A server that accepts the socket and never replies to the hello must not
-/// block the request that dials. Past this bound the dial counts as one that
-/// could not reach the server. It is the bound of a reconnect attempt, which is
-/// one handshake with a server that may not answer as well.
-pub const JOIN_ATTEMPT_BOUND: Duration = RECONNECT_ATTEMPT_BOUND;
-
 /// The delay is shortened by up to a quarter, never lengthened, so the schedule
 /// stays an upper bound.
 const JITTER_DIVISOR: u32 = 4;

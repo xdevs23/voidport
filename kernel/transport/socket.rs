@@ -5,8 +5,7 @@
 //! Calls run in task context. Established I/O has no transfer or idle timer:
 //! blocking calls end through task interruption, peer failure or shutdown. A
 //! send that continues a frame on its way is the exception: no signal ends it,
-//! so the peer receives the frame whole. The handshake's `Dialer` bounds each
-//! whole connection attempt separately.
+//! so the peer receives the frame whole.
 //!
 //! Sockets live in the network namespace a mount was made in, which the mount
 //! has a reference to for as long as it can dial, and every socket has a
@@ -323,9 +322,9 @@ impl<'a> Unconnected<'a> {
         Ok(Self { stream, endpoint })
     }
 
-    /// Connect in interruptible task context. A bounded attempt needs another
-    /// task that can interrupt this one: shutdown alone does not terminate a
-    /// connect that is still waiting for the peer.
+    /// Connect in interruptible task context. An attempt that can be cancelled
+    /// needs another task that can interrupt this one: shutdown alone does not
+    /// terminate a connect that is still waiting for the peer.
     pub fn connect(self) -> Result<Stream> {
         let mut address = EndpointAddress::of(self.endpoint);
         let len = c_int::try_from(address.len).map_err(|_| EINVAL)?;

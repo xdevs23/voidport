@@ -846,10 +846,9 @@ async fn reconnect(client: Weak<Client>, token: u64) {
             return;
         };
         match client.probe_action(&mut driver, event, reason.take()) {
-            ProbeAction::Dial { generation, bound } => {
-                let dial = Connection::open(&client.target, generation, &client.memory);
-                event = match tokio::time::timeout(bound, dial).await {
-                    Ok(Ok((first, token))) => {
+            ProbeAction::Dial { generation } => {
+                event = match Connection::open(&client.target, generation, &client.memory).await {
+                    Ok((first, token)) => {
                         established = Some(Opened {
                             first: pool::First::new(first, &client.memory).await,
                             token,
@@ -857,15 +856,11 @@ async fn reconnect(client: Weak<Client>, token: u64) {
                         });
                         Event::Dialed(Ok(()))
                     }
-                    Ok(Err(error)) => {
+                    Err(error) => {
                         let (class, death) = connect_failure(&error);
                         reason = Some(death);
-                        failure = Some(AttemptFailure::Dial(error));
+                        failure = Some(error);
                         Event::Dialed(Err(class))
-                    }
-                    Err(_elapsed) => {
-                        failure = Some(AttemptFailure::Unanswered);
-                        Event::Dialed(Err(Failure::Transport))
                     }
                 };
             }
@@ -902,13 +897,6 @@ async fn wait_out(client: Arc<Client>, pause: Pause) -> Event {
     drop(client);
     waiting.await;
     Event::Continue
-}
-
-/// Why a reconnect attempt failed.
-enum AttemptFailure {
-    Dial(ConnectError),
-    /// The server accepted the connection and never answered the hello.
-    Unanswered,
 }
 
 #[derive(Debug)]
@@ -1333,10 +1321,11 @@ mod tests {
         std::fs::remove_file(&path).expect("the socket file goes");
     }
 
-    /// The stand-in server replies to the hello of the first session, ends it,
-    /// and replies to the hello of the next.
+    /// The stand-in server replies to the hello of the first session and ends
+    /// it. It holds the reply to the hello of the next until the test has seen
+    /// the mount wait for it, as a listener held while voidportd restarts.
     #[tokio::test]
-    async fn a_lost_connection_and_the_reconnect_name_the_endpoint_and_the_mountpoint() {
+    async fn a_dial_waits_for_its_reply_and_the_lines_name_the_endpoint_and_the_mountpoint() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let (output, _logging) = capture_log();
@@ -1365,6 +1354,7 @@ mod tests {
         let (mut next, _) = listener.accept().await.expect("the probe dials");
         let mut hello = vec![0u8; voidport_session::handshake::request_len(b"", b"")];
         let _hello_len = next.read_exact(&mut hello).await.expect("the hello");
+        assert_eq!(client.state(), MountState::Reconnecting);
         let mut changes = client.changes();
         next.write_all(&hello_reply()).await.expect("the reply");
         while client.state() != MountState::Connected {
@@ -1389,6 +1379,10 @@ mod tests {
             "INFO Reconnected to voidportd at {endpoint}. Paused file operations under /mnt/project have resumed."
         );
         assert_eq!(output.count(&reconnected), 1, "{output}");
+        assert!(
+            !output.to_string().contains("attempt"),
+            "no attempt failed:\n{output}"
+        );
         client.close();
         drop(listener);
         std::fs::remove_file(&path).expect("the socket file goes");

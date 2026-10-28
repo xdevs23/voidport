@@ -218,17 +218,9 @@ fn away(label: &str) -> (Ground, tokio::runtime::Runtime, Arc<Client>) {
     (ground, runtime, client)
 }
 
-#[derive(Clone, Copy)]
-enum Peer {
-    /// Ends each connection before the hello is answered, as a server that
-    /// is not there fails an attempt.
-    Dropping,
-    /// Accepts each connection and never answers its hello.
-    Wedged,
-}
-
 /// Stands in on the socket of a killed server and counts the reconnect
-/// attempts that reach it.
+/// attempts that reach it. It ends each connection before the hello is
+/// answered, as a server that is not there fails an attempt.
 struct StandIn {
     socket: PathBuf,
     stopping: UnixListener,
@@ -237,7 +229,7 @@ struct StandIn {
 }
 
 impl StandIn {
-    fn on(socket: &Path, peer: Peer) -> Self {
+    fn on(socket: &Path) -> Self {
         fs::remove_file(socket).expect("the killed server left its socket file behind");
         let listener = UnixListener::bind(socket).expect("the socket path is free");
         let stopping = listener
@@ -245,11 +237,8 @@ impl StandIn {
             .expect("a second handle of the listener");
         let (attempted, attempts) = std::sync::mpsc::channel();
         let accepting = std::thread::spawn(move || {
-            let mut held = Vec::new();
             while let Ok((stream, _)) = listener.accept() {
-                if let Peer::Wedged = peer {
-                    held.push(stream);
-                }
+                drop(stream);
                 if attempted.send(()).is_err() {
                     return;
                 }
@@ -282,7 +271,7 @@ impl StandIn {
 #[test]
 fn a_request_made_while_the_server_is_away_completes_once_it_is_back() {
     let (mut ground, runtime, client) = away("away");
-    let stand_in = StandIn::on(&ground.socket(), Peer::Dropping);
+    let stand_in = StandIn::on(&ground.socket());
     runtime.block_on(async {
         let mut request = pin!(client.getattr(Origin::default(), client.root_node_id(), None));
         assert!(
@@ -388,16 +377,6 @@ fn a_refusal_reaches_the_requests_waiting_for_the_server() {
     restart_with_state(&mut ground.server, &state_file(&ground.tree, &socket));
     state_is(&client, |state| state == MountState::Connected);
     serves(&runtime, &client);
-}
-
-/// The first attempt reaches the wedged peer, and the second one can start
-/// only once the bound of the first has passed.
-#[test]
-fn a_wedged_peer_is_left_at_the_bound_of_the_attempt_and_dialed_again() {
-    let (ground, _runtime, _client) = away("wedged");
-    let stand_in = StandIn::on(&ground.socket(), Peer::Wedged);
-    stand_in.wait_for_attempts(2);
-    stand_in.leave();
 }
 
 fn restart_with_state(server: &mut Restartable, state: &str) {

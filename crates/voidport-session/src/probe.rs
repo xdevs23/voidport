@@ -1,6 +1,4 @@
-use core::time::Duration;
-
-use crate::backoff::{DrawnPause, Pause, Pauses, RECONNECT_ATTEMPT_BOUND};
+use crate::backoff::{DrawnPause, Pause, Pauses};
 use crate::handshake::{Disposition, Failure};
 use crate::reconnect::Machine;
 
@@ -15,7 +13,6 @@ pub enum Event {
 pub enum Action {
     Dial {
         generation: u64,
-        bound: Duration,
     },
     /// The server refused the session, and the requests that wait for one
     /// fail. `repeated` when the attempt before was refused as well.
@@ -130,10 +127,7 @@ impl Driver {
                     }
                     let generation = machine.take_generation();
                     self.step = Step::Dialing;
-                    return Action::Dial {
-                        generation,
-                        bound: RECONNECT_ATTEMPT_BOUND,
-                    };
+                    return Action::Dial { generation };
                 }
                 Step::Preparing => return Action::Prepare,
                 Step::Install => {
@@ -168,6 +162,8 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::time::Duration;
+
     use crate::handshake::Refusal;
     use crate::reconnect::{Cause, FIRST_GENERATION, Lost, Serve};
 
@@ -204,10 +200,7 @@ mod tests {
         let (mut machine, mut pauses, mut driver) = setup();
         assert_eq!(
             driver.advance(Event::Continue, &mut machine, &mut pauses),
-            Action::Dial {
-                generation: 2,
-                bound: RECONNECT_ATTEMPT_BOUND
-            }
+            Action::Dial { generation: 2 }
         );
         assert_eq!(
             driver.advance(Event::Dialed(Ok(())), &mut machine, &mut pauses),

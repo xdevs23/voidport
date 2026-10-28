@@ -70,19 +70,19 @@ fn released_by_failed_connect(removals: &mut LinkRemovals) -> Result {
     removals.wait_removed(link)
 }
 
-fn released_by_expired_attempt(removals: &mut LinkRemovals) -> Result {
-    let (network, link) = new_network("vp-expired")?;
+fn held_while_an_attempt_waits(removals: &mut LinkRemovals) -> Result {
+    let (network, link) = new_network("vp-waiting")?;
     let reconnecting = Reconnecting::start(
         unix_listener(UNIX_SOCKET)?,
         Unreachable::Silent,
         |options| require_mount_in_network(&network, &CString::new(options)?, &Supervision::new()),
     )?;
     drop(network);
-    reconnecting.wait_expired()?;
+    reconnecting.wait_unanswered()?;
     require_namespace_exists(
         removals,
         link,
-        "the namespace was destroyed after an attempt expired",
+        "the namespace was destroyed while an attempt waited for its reply",
     )?;
     reconnecting.unmount()?;
     removals.wait_removed(link)
@@ -94,10 +94,10 @@ pub(crate) fn run() -> Result {
     let mut removals = LinkRemovals::subscribe()?;
     held_by_mount(&mut removals)?;
     released_by_failed_connect(&mut removals)?;
-    released_by_expired_attempt(&mut removals)?;
+    held_while_an_attempt_waits(&mut removals)?;
     unload_module()?;
     println!(
-        "vfs acceptance: the network namespace a mount was made in existed until the unmount, also after a reconnect attempt expired, and was destroyed after a mount failed to connect"
+        "vfs acceptance: the network namespace a mount was made in existed until the unmount, also while a reconnect attempt waited for its reply, and was destroyed after a mount failed to connect"
     );
     Ok(())
 }

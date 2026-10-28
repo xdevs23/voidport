@@ -378,10 +378,9 @@ impl Session {
     /// network namespace `network`, which the session has until it is
     /// dropped.
     ///
-    /// That first attempt carries no deadline of its own. It ends when the
-    /// handshake completes, when the connection fails, or when a signal
-    /// interrupts the mounting task, which already holds the means to abandon
-    /// it. The background reconnect probe has its own bound.
+    /// That first attempt ends when the handshake completes, when the
+    /// connection fails, or when a signal interrupts the mounting task, which
+    /// already has the means to abandon it.
     pub(crate) fn open(
         server: Server,
         namespace: KVec<u8>,
@@ -391,7 +390,7 @@ impl Session {
         let _scope = crate::task::NoFsScope::enter();
         let dialer =
             Dialer::new(network, server, namespace, path).map_err(|_| OpenError::Allocation)?;
-        let dialed = dialer.dial(None).map_err(OpenError::Dial)?;
+        let dialed = dialer.dial().map_err(OpenError::Dial)?;
         let (pool, first) = Pool::open(voidport_session::reconnect::FIRST_GENERATION, dialed)
             .map_err(|_| OpenError::Allocation)?;
         Arc::pin_init(

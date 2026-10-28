@@ -114,12 +114,9 @@ fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> 
             return None;
         }
         match session.probe_action(&mut driver, event) {
-            ProbeAction::Dial {
-                generation: next,
-                bound,
-            } => {
+            ProbeAction::Dial { generation: next } => {
                 generation = next;
-                event = match session.dialer.dial(Some(bound)) {
+                event = match session.dialer.dial() {
                     Ok(result) => {
                         handshake = Some(result);
                         Event::Dialed(Ok(()))
