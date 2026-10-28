@@ -522,6 +522,21 @@ impl<T> Default for Reserved<T> {
     }
 }
 
+impl<T> Reserved<T> {
+    /// Pushes `value` into the room reserved, without growing it.
+    ///
+    /// # Errors
+    ///
+    /// `value` when the room is full.
+    pub fn push_within(&mut self, value: T) -> Result<(), T> {
+        if self.vec.len() == self.vec.capacity() {
+            return Err(value);
+        }
+        self.vec.push(value);
+        Ok(())
+    }
+}
+
 impl<T> fmt::Debug for Reserved<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -743,6 +758,22 @@ mod tests {
         let mut pressure = std::pin::pin!(memory.pressure());
         memory.press();
         assert!(!pending(pressure.as_mut()).await);
+    }
+
+    #[test]
+    fn a_push_within_a_full_room_gives_the_value_back() {
+        let mut room = Memory::host()
+            .optional(|attempt| attempt.reserved::<u8>(1))
+            .expect("room");
+        let capacity = room.capacity();
+        for byte in 0..capacity {
+            assert_eq!(
+                room.push_within(u8::try_from(byte % 256).expect("a byte")),
+                Ok(())
+            );
+        }
+        assert_eq!(room.push_within(7), Err(7));
+        assert_eq!(room.capacity(), capacity, "the room did not grow");
     }
 
     #[test]
