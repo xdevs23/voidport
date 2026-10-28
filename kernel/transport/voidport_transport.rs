@@ -12,6 +12,7 @@ pub mod clock;
 mod compound_head;
 pub mod errno;
 pub mod handshake;
+pub mod network;
 pub mod pages;
 pub mod part;
 pub mod socket;

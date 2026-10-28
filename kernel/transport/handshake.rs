@@ -18,6 +18,7 @@ use voidport_proto::frame::{FrameWriter, FRAME_HEADER_LEN};
 use voidport_proto::ops::handshake::{HelloReply, RemovedNames, TOKEN_LEN_MAX};
 use voidport_session::handshake::{self, HandshakeError, Negotiated};
 
+use crate::network::{NetworkWatch, WatchError};
 use crate::socket::{Endpoint, Network, Stream, Unconnected};
 use crate::virtio::{Channel, Device, Tag, Wait};
 use crate::wire::{read_header, read_rest, ReadError, ReadFrame, Source, LIMITS};
@@ -383,6 +384,22 @@ impl Dialer {
             },
             GFP_KERNEL,
         )?)
+    }
+
+    /// Watches for the events that can let a dial succeed that failed on its
+    /// way to the server, and calls `changed` on each, until the watch is
+    /// dropped. `None` where nothing in the module reports such an event: a
+    /// new unix listener or a device.
+    pub fn watch_network<F: Fn() + Sync + 'static>(
+        &self,
+        changed: F,
+    ) -> core::result::Result<Option<Pin<KBox<NetworkWatch<'_, F>>>>, WatchError> {
+        match self.server {
+            Server::Socket(Endpoint::Tcp { .. }) => {
+                KBox::try_pin_init(NetworkWatch::new(&self.network, changed), GFP_KERNEL).map(Some)
+            }
+            Server::Socket(Endpoint::Unix(_)) | Server::Device(_) => Ok(None),
+        }
     }
 
     /// The namespace that every session it opens mounts.

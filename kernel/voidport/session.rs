@@ -88,6 +88,7 @@ struct State {
     machine: Machine<Arc<Pool>>,
     pauses: Pauses,
     tick: u64,
+    network_changes: u64,
 }
 
 impl State {
@@ -103,6 +104,10 @@ pub(crate) struct Session {
     state: Mutex<State>,
     #[pin]
     changes: CondVar,
+    /// The probe waits on it in a pause that a change of the network can end,
+    /// so the change wakes no waiting request.
+    #[pin]
+    pause_ends: CondVar,
     /// The threads of the connections, of the dials and of the probes,
     /// joined at teardown. A thread that has exited is joined when the next
     /// one starts. `None` once teardown joined the last one: a thread started
@@ -400,8 +405,10 @@ impl Session {
                     machine: Machine::connected(pool),
                     pauses: Pauses::seeded(crate::random::seed()),
                     tick: 0,
+                    network_changes: 0,
                 }, "voidport::session"),
                 changes <- new_condvar!("voidport::changes"),
+                pause_ends <- new_condvar!("voidport::pause_ends"),
                 threads <- new_mutex!(Some(KVec::new()), "voidport::threads"),
                 first <- new_mutex!(Some(first), "voidport::first"),
                 cleanup <- new_mutex!(None, "voidport::cleanup"),
@@ -986,6 +993,7 @@ impl Session {
         state.bump();
         drop(state);
         self.changes.notify_all();
+        self.pause_ends.notify_all();
         if let Some(pool) = installed {
             pool.end(end);
             let ended = self.records.lock().session_ended(pool.generation());
@@ -1069,11 +1077,25 @@ impl Session {
     /// Wait for the core's delay or teardown. Teardown closes the machine and
     /// notifies changes under the same mutex as this wait.
     pub(crate) fn wait_backoff(&self, duration: Duration) {
+        self.wait_backoff_unless(duration, |_| false);
+    }
+
+    /// Waits as [`Self::wait_backoff`] does, and ends early once `ended`
+    /// returns true for the state. Only teardown and a notification of
+    /// `pause_ends` wake it. Returns whether `ended` ended the wait.
+    fn wait_backoff_unless(&self, duration: Duration, ended: impl Fn(&State) -> bool) -> bool {
         let deadline = now().saturating_add(duration);
         let mut state = self.state.lock();
-        while !matches!(state.machine.phase(), Phase::Closed) && !Thread::should_stop() {
-            if wait_until(&self.changes, &mut state, deadline, now()) == DeadlineVerdict::Proceed {
-                break;
+        loop {
+            if ended(&state) {
+                return true;
+            }
+            if matches!(state.machine.phase(), Phase::Closed)
+                || Thread::should_stop()
+                || wait_until(&self.pause_ends, &mut state, deadline, now())
+                    == DeadlineVerdict::Proceed
+            {
+                return false;
             }
         }
     }

@@ -63,6 +63,11 @@ impl Network {
             net: unsafe { NonNull::new_unchecked(net) },
         }
     }
+
+    /// The namespace, live while this value is.
+    pub fn as_ptr(&self) -> *mut bindings::net {
+        self.net.as_ptr()
+    }
 }
 
 impl Drop for Network {

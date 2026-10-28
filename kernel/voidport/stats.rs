@@ -100,6 +100,8 @@ counters! {
     cleanup_sent,
     /// References given back because the connection that granted them ended.
     cleanup_teardown,
+    /// Reconnect pauses that a change of the network ended before their end.
+    pauses_ended_by_network,
 }
 
 #[derive(Clone, Copy)]
@@ -160,6 +162,7 @@ pub(crate) enum Event {
     Interrupted,
     Orphaned,
     ConnectionLost,
+    PauseEndedByNetwork,
     Admitted {
         reference: Reference,
         count: u64,
@@ -177,6 +180,7 @@ pub(crate) fn record(event: Event) {
         Event::Interrupted => STATS.interrupted.add(1),
         Event::Orphaned => STATS.orphans.add(1),
         Event::ConnectionLost => STATS.connections_lost.add(1),
+        Event::PauseEndedByNetwork => STATS.pauses_ended_by_network.add(1),
         Event::Admitted { reference, count } => match reference {
             Reference::Node => STATS.nodes_admitted.add(count),
             Reference::Handle => STATS.handles_opened.add(count),

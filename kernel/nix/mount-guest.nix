@@ -450,6 +450,8 @@ let
 
     peer_case netns-reference --netns-reference
 
+    peer_case network-change --network-change
+
     peer_case peer-failure --peer-failure
 
     peer_case decoy-failure --decoy-failure

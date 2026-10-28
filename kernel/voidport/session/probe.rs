@@ -8,11 +8,23 @@ use super::{serve, Session, State};
 use crate::connection::Death;
 use crate::diag::{info_limited, warn_limited};
 use crate::pool::{Member, Pool};
+use crate::stats;
 use crate::thread::Thread;
 
 impl Session {
     fn start_probe(&self) -> Option<u64> {
         self.state.lock().machine.start_probe()
+    }
+
+    fn network_changes(&self) -> u64 {
+        self.state.lock().network_changes
+    }
+
+    fn network_changed(&self) {
+        let mut state = self.state.lock();
+        state.network_changes = state.network_changes.wrapping_add(1);
+        drop(state);
+        self.pause_ends.notify_all();
     }
 
     fn probe_action(&self, driver: &mut Driver, event: Event) -> ProbeAction {
@@ -102,7 +114,23 @@ fn probe_thread(session: Arc<Session>, probe: u64) {
     }
 }
 
+/// A change of the network can end the pause after a dial that failed on its
+/// way to the server. Where nothing is watched, or the watch fails, the pause
+/// alone ends the wait.
 fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> {
+    let watching = session.clone();
+    let _network = session
+        .dialer
+        .watch_network(move || watching.network_changed())
+        .unwrap_or_else(|error| {
+            warn_limited!(
+                Transport,
+                "the reconnect probe cannot watch the network for the server to come back ({error:?}); each pause runs to its end before the next attempt"
+            );
+            None
+        });
+    let mut changes_at_dial = session.network_changes();
+    let mut network_may_help = false;
     let mut driver = Driver::new(probe);
     let mut event = Event::Continue;
     let mut failure = None;
@@ -116,14 +144,18 @@ fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> 
         match session.probe_action(&mut driver, event) {
             ProbeAction::Dial { generation: next } => {
                 generation = next;
+                changes_at_dial = session.network_changes();
                 event = match session.dialer.dial() {
                     Ok(result) => {
                         handshake = Some(result);
+                        network_may_help = false;
                         Event::Dialed(Ok(()))
                     }
                     Err(error) => {
                         failure = Some(error.errno());
-                        Event::Dialed(Err(error.failure()))
+                        let class = error.failure();
+                        network_may_help = class.network_change_may_help();
+                        Event::Dialed(Err(class))
                     }
                 };
             }
@@ -154,7 +186,13 @@ fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> 
                         "reconnect attempt {attempt} failed; requests wait until the server is back"
                     ),
                 }
-                session.wait_backoff(pause.duration());
+                if !network_may_help {
+                    session.wait_backoff(pause.duration());
+                } else if session.wait_backoff_unless(pause.duration(), |state| {
+                    state.network_changes != changes_at_dial
+                }) {
+                    stats::record(stats::Event::PauseEndedByNetwork);
+                }
                 event = Event::Continue;
             }
             ProbeAction::RepliedToNothing { pause } => {

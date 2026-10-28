@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::guest::{
-    Endpoint, SIGUSR1_HANDLED, count_sigusr1, errno, mount_with, require_mount, require_zero,
-    tcp_endpoint,
+    Endpoint, SIGUSR1_HANDLED, count_sigusr1, counter, errno, mount_with, require_mount,
+    require_zero, tcp_endpoint,
 };
 use super::server::{
     Behaviour, Flow, Rendezvous, State, Stream, error_reply, next_request, send, serve, serve_one,
 };
+use super::sockets::{in_new_network, ip_in, listen_on_loopback, require_mount_in_network};
 use super::trace::ProbeHits;
 use crate::supervision::{Connection, Listener, Supervision, fork_child};
 use crate::{LIMITS, Result, eof, load_module, unload_module};
@@ -355,7 +356,8 @@ impl<L: Listener + Endpoint> Reconnecting<L> {
         })
     }
 
-    /// Waits until an attempt of the module waits for the reply to its hello.
+    /// Waits until an attempt of the module is waiting for the reply to its
+    /// hello.
     pub(super) fn wait_unanswered(&self) -> Result {
         self.attempts.wait(|record| record.unanswered > 0)
     }
@@ -482,6 +484,42 @@ pub(crate) fn reconnect_wait() -> Result {
     unload_module()?;
     println!(
         "vfs acceptance: a waiting lookup ended with EINTR at a signal and with EIO at a refusal, and a lookup that waited through {ATTEMPTS} attempts was answered"
+    );
+    Ok(())
+}
+
+const PAUSES_ENDED_BY_NETWORK: &str = "pauses_ended_by_network";
+
+/// A mount made from a network namespace of its own reaches its server on the
+/// loopback of that namespace. While the server drops every attempt, the
+/// address of the loopback is removed and added again: each change ends the
+/// pause it falls into, and the attempt after the address is back connects.
+pub(crate) fn network_change() -> Result {
+    fs::create_dir_all("/vfs-options")?;
+    load_module()?;
+    let (listener, network) = in_new_network(|| listen_on_loopback(0))?;
+    let supervision = Supervision::new();
+    let reconnecting = Reconnecting::start(listener, Unreachable::Dropped, |options| {
+        require_mount_in_network(&network, &CString::new(options)?, &supervision)
+    })?;
+    let attempts = &reconnecting.attempts;
+    // Once every bit of the pause width is in use, the next pause is at least
+    // 32 seconds. The address changes below cannot land in a dial that an
+    // early millisecond pause has already started.
+    attempts.wait(|record| record.dropped >= u16::BITS as usize)?;
+    let ended_before = counter(PAUSES_ENDED_BY_NETWORK)?;
+    ip_in(&network, &["address", "del", "127.0.0.1/8", "dev", "lo"])?;
+    attempts.answer(Attempt::Served);
+    ip_in(&network, &["address", "add", "127.0.0.1/8", "dev", "lo"])?;
+    attempts.wait(|record| record.served > 0)?;
+    assert!(
+        counter(PAUSES_ENDED_BY_NETWORK)? > ended_before,
+        "no change of the address ended a pause"
+    );
+    reconnecting.unmount()?;
+    unload_module()?;
+    println!(
+        "vfs acceptance: a change of the address of the server ended the reconnect pause of a mount in its own network namespace, and the mount reconnected"
     );
     Ok(())
 }

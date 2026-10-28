@@ -322,7 +322,7 @@ pub(super) fn in_new_network<T: Send + 'static>(
     .map_err(|_| "the thread that made the namespace failed")?
 }
 
-fn listen_on_loopback(port: u16) -> Result<TcpListener> {
+pub(super) fn listen_on_loopback(port: u16) -> Result<TcpListener> {
     if !Command::new("/bin/ip")
         .args(["link", "set", "lo", "up"])
         .status()?
@@ -331,6 +331,26 @@ fn listen_on_loopback(port: u16) -> Result<TcpListener> {
         return Err("the new namespace's loopback did not come up".into());
     }
     Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, port))?)
+}
+
+/// Runs `/bin/ip` with `arguments` in the network namespace `network`.
+pub(super) fn ip_in(network: &File, arguments: &[&str]) -> Result {
+    let namespace = network.as_raw_fd();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result {
+                if unsafe { libc::setns(namespace, libc::CLONE_NEWNET) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                if Command::new("/bin/ip").args(arguments).status()?.success() {
+                    Ok(())
+                } else {
+                    Err(format!("ip {} failed in the namespace", arguments.join(" ")).into())
+                }
+            })
+            .join()
+            .map_err(|_| "the thread in the namespace panicked")?
+    })
 }
 
 pub(super) fn mount_in_network(
