@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cgroup;
+mod places;
 
 use std::alloc::Layout;
 use std::any::TypeId;
@@ -21,6 +22,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 
 use tokio::sync::Notify;
+
+pub use places::{Places, Promise, Spare, Spent};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Refused;
@@ -151,6 +154,12 @@ pub struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
+    /// The memory the allocations of this attempt are made through.
+    #[must_use]
+    pub fn memory(&self) -> &Arc<Memory> {
+        self.memory
+    }
+
     /// # Errors
     ///
     /// [`Refused`] when the host fails to allocate the memory, or `len` and
