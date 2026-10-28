@@ -1,12 +1,13 @@
-//! Memory given back outside this process raises a wake only through a change
-//! of a watched `memory.events` ([`cgroup`]). Any other memory freed outside
-//! raises none, and a parked request then waits until [`Memory::wake`] is
-//! called.
+//! Memory given back outside this process raises a wake through a change of a
+//! watched `memory.events` ([`cgroup`]) or a memory stall reported by Linux
+//! pressure stall information ([`psi`]). Any other memory freed outside raises
+//! none, and a parked request then waits until [`Memory::wake`] is called.
 
 #![forbid(unsafe_code)]
 
 pub mod cgroup;
 mod places;
+pub mod psi;
 
 use std::alloc::Layout;
 use std::any::TypeId;
