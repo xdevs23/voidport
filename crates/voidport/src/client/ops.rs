@@ -47,7 +47,7 @@ use super::connection::ahead::AheadStream;
 use super::connection::{Answer, Connection, Entries, Forget, Nothing, Overflow, Tail, Unread};
 use super::counts;
 use super::exchange::Reply;
-use super::pool::Counted;
+use super::pool::{Acknowledged, Counted};
 use super::streams::Changes;
 use super::{
     Caller, Client, Data, Entry, EntrySink, Interrupted, Origin, Outgoing, Pages, errno_of,
@@ -1403,24 +1403,26 @@ impl Client {
             if let Some(sink) = self.notification_route() {
                 connection.route_notifications(sink);
             }
-            let (ticket, frame) = connection
-                .compose(Opcode::Subscribe, OpenFlags::NONE, caller, 0, &body, &[])
+            match pool
+                .acknowledged::<SubscribeRequest, SubscribeResponse>(
+                    &connection,
+                    Opcode::Subscribe,
+                    caller,
+                    &body,
+                )
                 .await
-                .map_err(|_| Errno::IO)?;
-            let (Nothing, outcome) = connection.call(ticket, &frame, &[], Nothing).await;
-            match outcome {
-                Ok(answer) => {
-                    let answered =
-                        interpret::<SubscribeResponse, ()>(&connection, &answer.frame, |_, _| {
-                            Ok(())
-                        });
+            {
+                Acknowledged::Replied(answered) => {
                     if answered.is_err() {
                         pool.unsubscribed(&connection);
                     }
                     answered?;
                     return Ok((pool.generation(), connection.id()));
                 }
-                Err(_) => pool.lost(&connection),
+                Acknowledged::Unsent(_request_was_not_written) => {
+                    return Err(Errno::IO);
+                }
+                Acknowledged::Lost => {}
             }
         }
     }
@@ -1441,16 +1443,20 @@ impl Client {
         let Some(connection) = pool.subscribed() else {
             return Ok(());
         };
-        let (ticket, frame) = connection
-            .compose(Opcode::Unsubscribe, OpenFlags::NONE, caller, 0, &body, &[])
+        let answered = match pool
+            .acknowledged::<UnsubscribeRequest, UnsubscribeResponse>(
+                &connection,
+                Opcode::Unsubscribe,
+                caller,
+                &body,
+            )
             .await
-            .map_err(|_| Errno::IO)?;
-        let (Nothing, outcome) = connection.call(ticket, &frame, &[], Nothing).await;
-        let answered = if let Ok(answer) = outcome {
-            interpret::<UnsubscribeResponse, ()>(&connection, &answer.frame, |_, _| Ok(()))
-        } else {
-            pool.lost(&connection);
-            Ok(())
+        {
+            Acknowledged::Replied(answered) => answered,
+            Acknowledged::Unsent(_request_was_not_written) => {
+                return Err(Errno::IO);
+            }
+            Acknowledged::Lost => Ok(()),
         };
         pool.unsubscribed(&connection);
         answered

@@ -6,6 +6,7 @@ use kernel::prelude::*;
 use kernel::sync::Arc;
 use voidport_proto::attr::{Attr, EntryOut};
 use voidport_proto::message::{RequestBody, ResponseBody};
+use voidport_proto::ops::connection::{PingRequest, PingResponse};
 use voidport_proto::ops::dir::{DirEntryIter, EntryType, ReaddirplusRequest, ReaddirplusResponse};
 use voidport_proto::ops::file::{OpenRequest, OpenResponse, ReadInto, ReadRequest, ReadResponse};
 use voidport_proto::ops::node::{
@@ -333,6 +334,8 @@ macro_rules! acknowledged_operations {
 }
 
 pub(crate) use acknowledged_operations;
+
+acknowledged_operations!(PingRequest => PingResponse);
 
 impl Operation for GetattrRequest {
     type Response = GetattrResponse;

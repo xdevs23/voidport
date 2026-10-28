@@ -11,6 +11,12 @@
 //! after its death was recorded, and in the pool no more). The session lives
 //! while it has a connection of the pool or a subscribed one.
 //!
+//! A subscribed connection only reads, so nothing on it fails when the peer is
+//! gone until it writes. Every dial that fails to connect to the server writes
+//! a ping on the subscribed connection, also while connections of the pool are
+//! busy, one at a time ([`DialFailed::Ping`]). The loss of that connection ends
+//! the session, including every request waiting on a busy connection.
+//!
 //! A [`Place`] leads to the cell of a connection without a search. The id that
 //! the session gave a connection is only sent in the retire request. A record
 //! that no sequence of reports produces is returned as [`InvariantError`], and
@@ -19,6 +25,7 @@
 use core::ops::Deref;
 
 use voidport_proto::opcode::Opcode;
+use voidport_proto::ops::handshake::Pings;
 
 use crate::handshake::{Failure, Join};
 use crate::replay::{self, Settle};
@@ -28,11 +35,13 @@ use crate::time::Instant;
 
 mod cells;
 mod dials;
+mod pings;
 
 pub use cells::{Cell, Cells, Open, Place};
 pub use dials::{Next, Taking};
 
 use cells::{Content, Idle, Outstanding, Role, Storage, Unplaced};
+use pings::Subscribed;
 
 pub trait Pooled {
     /// Whether its death is still unrecorded. Handling its loss records one
@@ -42,6 +51,10 @@ pub trait Pooled {
     /// Whether a request was ever written to it, in whole or in part. The
     /// server stores nothing of a connection that no request was written to.
     fn carried(&self) -> bool;
+
+    /// Whether the server of the connection returns a reply to a ping, as the
+    /// handshake negotiated.
+    fn pings(&self) -> Pings;
 }
 
 #[derive(Debug)]
@@ -60,7 +73,7 @@ enum State {
 struct Live {
     idle: Idle,
     pooled: usize,
-    subscribed: Option<usize>,
+    subscribed: Option<Subscribed>,
 }
 
 impl Live {
@@ -92,12 +105,17 @@ pub enum Take<'a, C> {
     Next(Next),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[must_use]
-pub enum DialFailed {
+pub enum DialFailed<'a, C> {
     /// The session lives on, or it had already ended, which the next take
     /// returns.
     TakeAgain,
+    /// As [`DialFailed::TakeAgain`], and the adapter writes a ping on the
+    /// subscribed connection and reports its end ([`Pool::pinged`]). A peer
+    /// that is gone ends the connection, whose loss ends the session. A live
+    /// one returns a reply. The session is still open.
+    Ping(Open<'a, C>),
     /// The adapter closes the connections left in the storage
     /// ([`Pool::next_to_close`]) and reports the end, and the request takes the
     /// reconnect path.
@@ -237,7 +255,7 @@ where
         let State::Live(live) = &self.state else {
             return None;
         };
-        self.storage.open(live.subscribed?)
+        self.storage.open(live.subscribed.as_ref()?.index)
     }
 
     /// A subscription is used only while its connection lives. One whose
@@ -268,35 +286,43 @@ where
     }
 
     /// A refused join ends the session ([`Failure::join`]). A dial that could
-    /// not reach the server leaves it in place while the pool has a
-    /// connection, and the request then waits for one of them. While only the
-    /// subscribed connection is left, the request dials again after the next
-    /// delay of a [`Backoff`](crate::backoff::Backoff). With no connection
+    /// not reach the server writes a ping on the subscribed connection when
+    /// that connection handles pings and the earlier ping on it has ended.
+    /// The request waits while the pool has another connection. While only
+    /// the subscribed connection is left, the request dials again after the
+    /// next delay of a [`Backoff`](crate::backoff::Backoff). With no connection
     /// left, the session ends. After a session has ended, the request takes
     /// again.
+    ///
+    /// # Errors
+    ///
+    /// [`InvariantError`] when the record of the pool is damaged.
     pub fn dial_failed(
         &mut self,
         taking: &mut Taking,
         failure: Failure,
         now: Instant,
         seed: u64,
-    ) -> DialFailed {
-        let State::Live(live) = &self.state else {
-            return DialFailed::TakeAgain;
+    ) -> Result<DialFailed<'_, C>, InvariantError> {
+        let State::Live(live) = &mut self.state else {
+            return Ok(DialFailed::TakeAgain);
         };
-        match failure.join() {
-            Join::Unreachable if live.pooled != 0 => {
+        match (failure.join(), &live.subscribed) {
+            (Join::Unreachable, _) if live.pooled != 0 => {
                 taking.wait_for_the_pool();
-                return DialFailed::TakeAgain;
+                return match &live.subscribed {
+                    Some(subscribed) => pings::after_failed_dial(&mut self.storage, subscribed),
+                    None => Ok(DialFailed::TakeAgain),
+                };
             }
-            Join::Unreachable if live.has_connection() => {
+            (Join::Unreachable, Some(subscribed)) => {
                 taking.space(now, seed);
-                return DialFailed::TakeAgain;
+                return pings::after_failed_dial(&mut self.storage, subscribed);
             }
-            Join::Unreachable | Join::Refused => {}
+            (Join::Unreachable, None) | (Join::Refused, _) => {}
         }
         self.stop();
-        DialFailed::SessionEnds
+        Ok(DialFailed::SessionEnds)
     }
 
     /// # Errors
@@ -469,7 +495,7 @@ where
         }
         *role = Role::Subscribed;
         live.leave()?;
-        live.subscribed = Some(index);
+        live.subscribed = Some(Subscribed { index });
         Ok(Install::Installed)
     }
 
@@ -483,12 +509,15 @@ where
         let Some(index) = self.storage.index(place) else {
             return Ok(Unsubscribed::Unchanged);
         };
-        if live.subscribed != Some(index) {
+        if live.subscribed.as_ref().map(|subscribed| subscribed.index) != Some(index) {
             return Ok(Unsubscribed::Unchanged);
         }
         live.subscribed = None;
         let Some(Content::Open {
-            role, connection, ..
+            role,
+            connection,
+            pinging,
+            ..
         }) = self.storage.content_mut(index)
         else {
             return Err(InvariantError);
@@ -498,7 +527,13 @@ where
             return Ok(Unsubscribed::Leaving);
         }
         live.pooled += 1;
-        live.idle.push(&mut self.storage, index)?;
+        if *pinging {
+            // The ping still owes a reply, so the connection is not lent to
+            // another request until `pinged` gives it back.
+            *role = Role::Busy;
+        } else {
+            live.idle.push(&mut self.storage, index)?;
+        }
         Ok(Unsubscribed::Returned)
     }
 

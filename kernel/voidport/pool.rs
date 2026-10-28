@@ -5,9 +5,10 @@ use kernel::sync::aref::ARef;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, CondVarTimeoutResult, Mutex, MutexGuard};
 use kernel::task::Task;
 use voidport_proto::opcode::Opcode;
+use voidport_proto::ops::handshake::Pings;
 use voidport_session::handshake::Failure;
 use voidport_session::pool::{
-    self, Cell, DialFailed, Install, Joined, Loss, Next, Place, Pooled, Remaining, Retire,
+    self, Cell, DialFailed, Install, Joined, Loss, Next, Open, Place, Pooled, Remaining, Retire,
     Subscription, Take, Taking, Unsubscribed,
 };
 use voidport_session::settling::AfterLoss;
@@ -61,6 +62,10 @@ impl Pooled for Connection {
     fn carried(&self) -> bool {
         Connection::carried(self)
     }
+
+    fn pings(&self) -> Pings {
+        Connection::pings(self)
+    }
 }
 
 type Core = pool::Pool<Arc<Connection>, Cells>;
@@ -112,6 +117,10 @@ pub(crate) trait Joiner: Send + Sync + Sized + 'static {
 
     fn serve(this: Arc<Self>, pool: Arc<Pool>, member: Member);
 
+    /// Writes a ping on `member`, and returns once it is answered or the
+    /// connection ended.
+    fn ping(&self, member: &Member);
+
     /// Ends every stream of the session, whose connections come back once
     /// their streams ended.
     fn end_streams(&self);
@@ -121,6 +130,15 @@ pub(crate) trait Joiner: Send + Sync + Sized + 'static {
 pub(crate) struct Member {
     pub(crate) connection: Arc<Connection>,
     pub(crate) place: Place,
+}
+
+impl From<Open<'_, Arc<Connection>>> for Member {
+    fn from(open: Open<'_, Arc<Connection>>) -> Self {
+        Self {
+            connection: open.connection.clone(),
+            place: open.place,
+        }
+    }
 }
 
 pub(crate) struct Lent<'a> {
@@ -182,6 +200,12 @@ enum Outcome {
     NoRoom,
 }
 
+enum Afterwards {
+    Serve(Member),
+    Ping(Member),
+    Done,
+}
+
 /// One dial, shared by the request that waits for it and the thread that
 /// makes it.
 #[pin_data]
@@ -215,7 +239,7 @@ impl Dialing {
 
 impl Pool {
     pub(crate) fn open(generation: u64, dialed: Dialed) -> Result<(Arc<Self>, Member)> {
-        let connection = Connection::new(dialed.link, dialed.negotiated.connection_id, generation)?;
+        let connection = Connection::new(dialed.link, dialed.negotiated, generation)?;
         let (core, place) = Core::first(Cells(KVec::new()), connection.id(), connection.clone())
             .map_err(|_| ENOMEM)?;
         let retires = KVec::with_capacity(1, GFP_KERNEL)?;
@@ -265,10 +289,7 @@ impl Pool {
         loop {
             let mut shared = self.shared.lock();
             let taken = shared.core.take(&taking, now()).map(|take| match take {
-                Take::Idle(open) => Ok(Member {
-                    connection: open.connection.clone(),
-                    place: open.place,
-                }),
+                Take::Idle(open) => Ok(open.into()),
                 Take::Next(next) => Err(next),
             });
             let next = match self.sound(&mut shared, taken) {
@@ -379,16 +400,35 @@ impl Pool {
     }
 
     /// A dial of the request `taking` did not join, for `failure`. A failed
-    /// join ends the session when the core returns that it does.
-    fn dial_failed(&self, taking: &mut Taking, failure: Failure) {
+    /// join ends the session when the core returns that it does. Returns the
+    /// subscribed connection to ping when the core returns one.
+    fn dial_failed(&self, taking: &mut Taking, failure: Failure) -> Option<Member> {
         let mut shared = self.shared.lock();
-        if shared
+        let failed = shared
             .core
-            .dial_failed(taking, failure, now(), crate::random::seed())
-            == DialFailed::SessionEnds
-        {
-            self.close(&mut shared, |connection| connection.bury(Death::Closed));
+            .dial_failed(taking, failure, now(), crate::random::seed());
+        let failed = match failed {
+            Ok(DialFailed::TakeAgain) => Ok(None),
+            Ok(DialFailed::Ping(open)) => Ok(Some(Member::from(open))),
+            Ok(DialFailed::SessionEnds) => {
+                self.close(&mut shared, |connection| connection.bury(Death::Closed));
+                Ok(None)
+            }
+            Err(broken) => Err(broken),
+        };
+        self.sound(&mut shared, failed).flatten()
+    }
+
+    /// The ping written on `member` ended, with an answer or without one.
+    fn pinged(&self, member: &Member) {
+        let mut shared = self.shared.lock();
+        let pinged = shared.core.pinged(member.place);
+        if let Some(retire) = self.sound(&mut shared, pinged).flatten() {
+            let stored = shared.store(retire);
+            self.sound(&mut shared, stored);
         }
+        drop(shared);
+        self.changed.notify_all();
     }
 
     /// The connection of the subscription, which the pool does not lend to a
@@ -401,12 +441,7 @@ impl Pool {
             let mut shared = self.shared.lock();
             loop {
                 match shared.core.subscription() {
-                    Subscription::Held(open) => {
-                        return Ok(Some(Member {
-                            connection: open.connection.clone(),
-                            place: open.place,
-                        }));
-                    }
+                    Subscription::Held(open) => return Ok(Some(open.into())),
                     Subscription::Dead(_) => {
                         if self.changed.wait_interruptible(&mut shared) {
                             return Err(ERESTARTSYS);
@@ -563,7 +598,8 @@ impl Pool {
 
 /// The thread that dials a connection for one request: joins it to the
 /// session, lends it to the request or leaves it idle, and is then the
-/// thread of that connection.
+/// thread of that connection. A dial that fails to connect to the server may
+/// ping the subscribed connection, when the core returns one.
 fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
     let _scope = crate::task::NoFsScope::enter();
     Thread::allow_cancel();
@@ -575,38 +611,45 @@ fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
         state.task = Some(ARef::from(&**kernel::current!()));
     }
     let joined = joiner.dial_joining(&pool.token).and_then(|dialed| {
-        Connection::new(
-            dialed.link,
-            dialed.negotiated.connection_id,
-            pool.generation,
-        )
-        .map_err(Dial::Transport)
+        Connection::new(dialed.link, dialed.negotiated, pool.generation).map_err(Dial::Transport)
     });
     let mut state = dialing.state.lock();
     state.task = None;
-    let outcome = match joined {
+    let (outcome, afterwards) = match joined {
         Ok(connection) => match pool.add(&connection) {
-            Added::Lent(place) => Outcome::Joined(Member { connection, place }),
-            Added::NoRoom => Outcome::NoRoom,
-            Added::Ended => Outcome::Again(core::mem::take(&mut state.taking)),
+            Added::Lent(place) => {
+                let member = Member { connection, place };
+                (Outcome::Joined(member.clone()), Afterwards::Serve(member))
+            }
+            Added::NoRoom => (Outcome::NoRoom, Afterwards::Done),
+            Added::Ended => (
+                Outcome::Again(core::mem::take(&mut state.taking)),
+                Afterwards::Done,
+            ),
         },
         Err(dial) => {
-            pool.dial_failed(&mut state.taking, dial.failure());
-            Outcome::Again(core::mem::take(&mut state.taking))
+            let afterwards = pool
+                .dial_failed(&mut state.taking, dial.failure())
+                .map_or(Afterwards::Done, Afterwards::Ping);
+            (
+                Outcome::Again(core::mem::take(&mut state.taking)),
+                afterwards,
+            )
         }
-    };
-    let serving = match &outcome {
-        Outcome::Joined(member) => Some(member.clone()),
-        Outcome::Again(_) | Outcome::NoRoom => None,
     };
     if !state.left {
         state.outcome = Some(outcome);
-    } else if let Some(member) = &serving {
+    } else if let Afterwards::Serve(member) = &afterwards {
         pool.give_back(member);
     }
     drop(state);
     dialing.done.notify_all();
-    if let Some(member) = serving {
-        J::serve(joiner, pool, member);
+    match afterwards {
+        Afterwards::Serve(member) => J::serve(joiner, pool, member),
+        Afterwards::Ping(subscribed) => {
+            joiner.ping(&subscribed);
+            pool.pinged(&subscribed);
+        }
+        Afterwards::Done => {}
     }
 }

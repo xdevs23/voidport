@@ -21,7 +21,7 @@ use super::storage::{Grown, retry_with_room};
 use super::{Client, Death, Target};
 
 mod requests;
-pub(crate) use requests::Counted;
+pub(crate) use requests::{Acknowledged, Counted};
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -75,8 +75,8 @@ pub struct Pool {
     /// connection given back, lost or added, and the end of the session.
     changed: Notify,
     /// The tasks of the session: the readers of its connections, the settling
-    /// and retiring of a lost connection, and the receiving of the answers of
-    /// requests whose callers left.
+    /// and retiring of a lost connection, the receiving of the answers of
+    /// requests whose callers left, and the ping of the subscribed connection.
     tasks: Tasks,
     replied: AtomicBool,
 }
@@ -289,10 +289,24 @@ impl Pool {
                     Err(Dialed::Ended) => return Err(Ended),
                     Err(Dialed::Failed(failure, reason)) => {
                         let (now, seed) = (self.now(), super::seed());
-                        let failed = self.lock().dial_failed(&mut taking, failure, now, seed);
-                        if failed == DialFailed::SessionEnds {
-                            self.end(reason);
-                            return Err(Ended);
+                        let mut core = self.lock();
+                        let ping = match core.dial_failed(&mut taking, failure, now, seed) {
+                            Ok(DialFailed::TakeAgain) => None,
+                            Ok(DialFailed::Ping(subscribed)) => Some(Placed::from(subscribed)),
+                            Ok(DialFailed::SessionEnds) => {
+                                drop(core);
+                                self.end(reason);
+                                return Err(Ended);
+                            }
+                            Err(InvariantError) => {
+                                drop(core);
+                                self.inconsistent();
+                                return Err(Ended);
+                            }
+                        };
+                        drop(core);
+                        if let Some(subscribed) = ping {
+                            self.spawn_ping(subscribed);
                         }
                     }
                 },

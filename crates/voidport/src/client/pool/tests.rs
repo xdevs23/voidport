@@ -6,13 +6,16 @@ use tokio::io::AsyncWriteExt as _;
 use voidport_proto::frame::FrameWriter;
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
+use voidport_proto::opcode::Opcode;
+use voidport_proto::ops::connection::{PingRequest, PingResponse};
+use voidport_proto::ops::handshake::Pings;
 use voidport_proto::ops::share::ShareSnapshotPart;
 use voidport_proto::piece::Closing;
 use zerocopy::byteorder::little_endian::U64;
 
 use crate::client::RemovedNames;
 use crate::client::connection::Notice;
-use crate::client::connection::tests::{RefusingMemory, over_pair};
+use crate::client::connection::tests::{RefusingMemory, over_pair, over_pair_where};
 use crate::url::Endpoint;
 
 impl Pool {
@@ -568,4 +571,66 @@ async fn a_request_that_finds_its_session_ended_waits_for_the_mount() {
     client.close();
     assert_eq!(request.await.err(), Some(rustix::io::Errno::IO));
     let _absent_on_a_fresh_run = std::fs::remove_file(&path);
+}
+
+/// The endpoint is closed, so every dial fails at once. The clock is paused,
+/// so each delay before the next dial passes as soon as the test waits on the
+/// server end of the subscribed connection.
+#[tokio::test(start_paused = true)]
+async fn a_dial_that_cannot_reach_the_server_pings_the_last_subscribed_connection() {
+    let path = endpoint_path("ping");
+    let (only, _only_server) = over_pair(1);
+    let (subscribed, mut peer) = over_pair_where(2, Pings::Answered);
+    let pool = pool_at(&path, only).await;
+    let subscribed = add(&pool, subscribed).await;
+    let taken = pool.take().await.expect("the connection given back last");
+    assert!(Arc::ptr_eq(&taken.connection, &subscribed.connection));
+    assert_eq!(pool.lock().install(taken.place), Ok(Install::Installed));
+    drop(taken.into_subscribed());
+    pool.take().await.expect("the first connection").lost();
+
+    let taking = tokio::spawn({
+        let pool = Arc::clone(&pool);
+        async move { pool.take().await.map(drop) }
+    });
+    let first = read_ping(&mut peer).await;
+    let mut reply = vec![0u8; FrameWriter::response_len::<PingResponse>(0)];
+    let reply = FrameWriter::response(&mut reply, &LIMITS, first, &PingResponse::new())
+        .and_then(FrameWriter::finish)
+        .expect("encodable");
+    peer.write_all(reply).await.expect("answered");
+    let second = read_ping(&mut peer).await;
+    assert!(
+        second > first,
+        "after an answered ping, the session pings again"
+    );
+    assert!(!pool.is_ended());
+    pool.close(&Death::Closed);
+    taking.abort();
+}
+
+#[tokio::test]
+async fn a_ping_that_cannot_be_written_reports_the_loss_of_the_subscribed_connection() {
+    let path = endpoint_path("ping-write-loss");
+    let (only, _only_server) = over_pair(1);
+    let (subscribed, peer) = over_pair_where(2, Pings::Answered);
+    let pool = pool_at(&path, only).await;
+    let subscribed = Arc::new(subscribed.connection);
+    install_subscribed(&pool, &subscribed).await;
+    pool.take().await.expect("the first connection").lost();
+    drop(peer);
+
+    assert_eq!(pool.take().await.map(drop), Err(Ended));
+    assert!(pool.is_ended());
+}
+
+async fn read_ping(peer: &mut tokio::net::UnixStream) -> u64 {
+    use tokio::io::AsyncReadExt as _;
+    use voidport_proto::frame::Frame;
+
+    let mut frame = vec![0u8; FrameWriter::request_len::<PingRequest>(0)];
+    let _read = peer.read_exact(&mut frame).await.expect("a ping");
+    let frame = Frame::parse(&frame, &LIMITS).expect("a frame");
+    assert_eq!(frame.opcode(), Ok(Opcode::Ping));
+    frame.request_id()
 }

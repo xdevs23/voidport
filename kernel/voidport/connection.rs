@@ -10,10 +10,12 @@ use voidport_proto::message::{Follows, NotificationBody, RequestBody};
 use voidport_proto::opcode::{NotificationOpcode, Opcode};
 use voidport_proto::ops::dir::{listing_reply_bound, DirEntryHeader};
 use voidport_proto::ops::file::SetlkRequest;
+use voidport_proto::ops::handshake::Pings;
 use voidport_proto::ops::node::ForgetRequest;
 use voidport_proto::piece::{self, Closing, Stream as PieceKind};
 use voidport_session::cleanup::{Discharge, Forgot};
 use voidport_session::forgets::{self, Count, Recorded};
+use voidport_session::handshake::Negotiated;
 use voidport_session::replay::{OpenFlags, Replay, Sent};
 use voidport_session::settling::{forget_sent, ForgetSent};
 use voidport_session::table::{
@@ -1290,6 +1292,7 @@ pub(crate) struct Connection {
     /// outcome or a retire request identifies it.
     id: u64,
     generation: u64,
+    pings: Pings,
     /// What the connection travels on, the only reference to it. The locks of
     /// a link need a place that never moves, and of the kernel pointers to
     /// such places only an `Arc` converts to a trait object.
@@ -1300,7 +1303,11 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    pub(crate) fn new(link: handshake::Link, id: u64, generation: u64) -> Result<Arc<Self>> {
+    pub(crate) fn new(
+        link: handshake::Link,
+        negotiated: Negotiated,
+        generation: u64,
+    ) -> Result<Arc<Self>> {
         let link: Arc<dyn Link> = match link {
             handshake::Link::Stream(stream) => Arc::pin_init(StreamLink::new(stream), GFP_KERNEL)?,
             handshake::Link::Channel(channel) => {
@@ -1314,8 +1321,9 @@ impl Connection {
         let requests = Requests::new(Storage { slots }).map_err(|_| EINVAL)?;
         let connection = Arc::pin_init(
             pin_init!(Connection {
-                id,
+                id: negotiated.connection_id,
                 generation,
+                pings: negotiated.pings,
                 link,
                 state <- new_mutex!(State {
                     requests,
@@ -1362,6 +1370,12 @@ impl Connection {
 
     pub(crate) fn carried(&self) -> bool {
         self.state.lock().carried
+    }
+
+    /// Whether the server of the connection returns a reply to a ping, as the
+    /// handshake negotiated.
+    pub(crate) fn pings(&self) -> Pings {
+        self.pings
     }
 
     /// Waits until each sender whose frame has a decided fate recorded that

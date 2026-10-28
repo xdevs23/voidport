@@ -5,9 +5,11 @@ use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::Frame;
 use voidport_proto::limits::LIMITS;
-use voidport_proto::message::{RequestBody, ResponseOutcome};
+use voidport_proto::message::{RequestBody, ResponseBody, ResponseOutcome};
 use voidport_proto::opcode::Opcode;
-use voidport_proto::ops::connection::{OutcomeRequest, OutcomeResponse, RetireRequest};
+use voidport_proto::ops::connection::{
+    OutcomeRequest, OutcomeResponse, PingRequest, PingResponse, RetireRequest,
+};
 use voidport_proto::ops::file::ReleaseResponse;
 use voidport_proto::ops::node::ForgetRequest;
 use voidport_proto::piece::Closing;
@@ -19,10 +21,10 @@ use voidport_session::settling::{
 };
 use zerocopy::byteorder::little_endian::U64;
 
-use super::{Checkout, Pool};
+use super::{Checkout, Placed, Pool};
 use crate::client::connection::{Answer, Data, Destination, Forget, Forgotten, Nothing, Unsent};
 use crate::client::ops::release_request;
-use crate::client::{Caller, reply_value};
+use crate::client::{Caller, interpret, reply_value};
 
 /// A forget has no reply.
 const NO_REPLY: usize = 0;
@@ -30,6 +32,12 @@ const NO_REPLY: usize = 0;
 enum Uncarried {
     Unsent(Unsent),
     Ended,
+}
+
+pub(crate) enum Acknowledged {
+    Replied(Result<(), rustix::io::Errno>),
+    Unsent(Unsent),
+    Lost,
 }
 
 impl Pool {
@@ -126,6 +134,67 @@ impl Pool {
             }
             Err(Uncarried::Ended) => Ok(None),
             Err(Uncarried::Unsent(unsent)) => Err(unsent),
+        }
+    }
+
+    /// Sends a bodyless request on one named connection and reports a loss of
+    /// that connection itself.
+    pub(crate) async fn acknowledged<Q: RequestBody, R: ResponseBody>(
+        self: &Arc<Self>,
+        on: &Placed,
+        opcode: Opcode,
+        caller: Caller,
+        body: &Q,
+    ) -> Acknowledged {
+        let composed = on
+            .compose(opcode, OpenFlags::NONE, caller, 0, body, &[])
+            .await;
+        let (ticket, frame) = match composed {
+            Ok(composed) => composed,
+            Err(unsent) => return Acknowledged::Unsent(unsent),
+        };
+        let (Nothing, outcome) = on.call(ticket, &frame, &[], Nothing).await;
+        match outcome {
+            Ok(answer) => {
+                Acknowledged::Replied(interpret::<R, ()>(on, &answer.frame, |_, _| Ok(())))
+            }
+            Err(_unanswered) => {
+                self.lost(on);
+                Acknowledged::Lost
+            }
+        }
+    }
+
+    /// Writes a ping on `subscribed` and reports its end to the core. The wait
+    /// for the answer runs until the connection ends. The kernel ends the
+    /// connection when it gives up retransmitting the ping.
+    pub(super) fn spawn_ping(self: &Arc<Self>, subscribed: Placed) {
+        let pool = Arc::clone(self);
+        self.spawn(async move {
+            pool.ping(&subscribed).await;
+            let ended = pool.lock().pinged(subscribed.place);
+            pool.retire_if(ended);
+            pool.changed.notify_waiters();
+        });
+    }
+
+    async fn ping(self: &Arc<Self>, subscribed: &Placed) {
+        match self
+            .acknowledged::<PingRequest, PingResponse>(
+                subscribed,
+                Opcode::Ping,
+                Caller::default(),
+                &PingRequest::new(),
+            )
+            .await
+        {
+            Acknowledged::Replied(Ok(())) | Acknowledged::Lost => {}
+            Acknowledged::Replied(Err(errno)) => {
+                tracing::warn!(%errno, "a ping returned an error");
+            }
+            Acknowledged::Unsent(unsent) => {
+                tracing::error!(?unsent, "a ping could not be sent");
+            }
         }
     }
 

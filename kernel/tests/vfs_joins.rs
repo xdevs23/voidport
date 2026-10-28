@@ -6,19 +6,23 @@ use super::server::{
     serve_sessions,
 };
 use crate::supervision::{Supervision, fork_child};
-use crate::{Result, load_module, unload_module};
+use crate::{LIMITS, Result, load_module, response, unload_module};
 use std::fs::{self, File};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use voidport_proto::frame::Frame;
+use voidport_proto::message::ResponseOutcome;
 use voidport_proto::opcode::Opcode;
+use voidport_proto::ops::handshake::{HelloReply, hello_flags};
+use zerocopy::byteorder::little_endian::U32;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Case {
     Silent,
     Teardown,
     Refused,
+    Ping,
 }
 
 #[derive(Default)]
@@ -31,14 +35,40 @@ struct Joins {
 struct Joining {
     withhold: Withhold,
     refuses: bool,
+    ping_capable: bool,
+    fail_joins: Rendezvous<bool>,
     joins: Rendezvous<Joins>,
+    pings: Rendezvous<usize>,
+    release_second_ping: Rendezvous<bool>,
 }
 
 impl Behaviour for Joining {
-    fn join(
+    fn hello(
         &self,
         _state: &State,
         _serial: u64,
+        reply: &[u8],
+        stream: &mut dyn Stream,
+    ) -> Result<Flow> {
+        if !self.ping_capable {
+            return send(stream, reply);
+        }
+        let frame = Frame::parse(reply, &LIMITS)?;
+        let ResponseOutcome::Success(opened) = frame.response::<HelloReply>()? else {
+            return Err("the opening hello was refused".into());
+        };
+        let body = HelloReply {
+            flags: U32::new(opened.body().flags.get() | hello_flags::PING),
+            ..*opened.body()
+        };
+        let reply = response(frame.request_id(), &body, opened.token())?;
+        send(stream, &reply)
+    }
+
+    fn join(
+        &self,
+        _state: &State,
+        serial: u64,
         id: u64,
         reply: &[u8],
         stream: &mut dyn Stream,
@@ -48,6 +78,10 @@ impl Behaviour for Joining {
             first = joins.arrived == 0;
             joins.arrived += 1;
         });
+        if serial == 1 && self.ping_capable && self.fail_joins.read(|fail| *fail) {
+            self.joins.update(|joins| joins.closed += 1);
+            return Ok(Flow::Sever);
+        }
         if !first {
             return send(stream, reply);
         }
@@ -66,6 +100,19 @@ impl Behaviour for Joining {
         reply: Vec<u8>,
         stream: &mut dyn Stream,
     ) -> Result<Flow> {
+        if serial == 1 && frame.opcode()? == Opcode::Ping {
+            let mut first = false;
+            self.pings.update(|pings| {
+                *pings += 1;
+                first = *pings == 1;
+            });
+            return if first {
+                send(stream, &reply)
+            } else {
+                self.release_second_ping.wait(|release| *release)?;
+                Ok(Flow::Close)
+            };
+        }
         if serial == 1 {
             self.withhold.deliver(state, serial, frame, reply, stream)
         } else {
@@ -76,6 +123,8 @@ impl Behaviour for Joining {
     fn ended(&self) {
         self.withhold.ended();
         self.joins.end();
+        self.pings.end();
+        self.release_second_ping.end();
     }
 }
 
@@ -134,17 +183,49 @@ fn refused(joining: &Joining, state: &State) -> Result {
     Ok(())
 }
 
+fn ping(joining: &Joining, state: &State) -> Result {
+    joining.withhold.set(&[Opcode::Lookup]);
+    let busy = fork_child(|| look_up(c"/vfs-options/n8"));
+    joining.withhold.wait(Opcode::Lookup, 1)?;
+    let lost = counter("connections_lost")?;
+    joining.fail_joins.update(|fail| *fail = true);
+    let child = fork_child(|| look_up(c"/vfs-options/n9"));
+    joining.pings.wait(|pings| *pings >= 1)?;
+    assert_eq!(counter("connections_lost")?, lost);
+    assert_eq!(state.lookups(1, "n9"), 0, "the join has not run");
+    joining.withhold.set(&[]);
+    joining
+        .release_second_ping
+        .update(|release| *release = true);
+    joining.pings.wait(|pings| *pings >= 2)?;
+    let supervision = Supervision::new();
+    assert_eq!(supervision.reap(child)?, 0, "the lookup of n9");
+    assert_eq!(supervision.reap(busy)?, 0, "the lookup of n8");
+    assert_eq!(state.lookups(1, "n9"), 0);
+    assert_eq!(state.lookups(2, "n8"), 1);
+    assert_eq!(state.lookups(2, "n9"), 1, "the lookup reconnects");
+    assert_eq!(counter("connections_lost")?, lost + 1);
+    Ok(())
+}
+
 pub(crate) fn run(case: Case) -> Result {
     fs::create_dir_all("/vfs-options")?;
     load_module()?;
     let joining = Arc::new(Joining {
         refuses: matches!(case, Case::Refused),
+        ping_capable: matches!(case, Case::Ping),
         ..Joining::default()
     });
-    let state = Arc::new(State::with(joining.clone()).refusing_subscription());
+    let state = State::with(joining.clone());
+    let state = if matches!(case, Case::Ping) {
+        state
+    } else {
+        state.refusing_subscription()
+    };
+    let state = Arc::new(state);
     let peer = match case {
         Case::Silent | Case::Teardown => mount_peer(&state)?,
-        Case::Refused => {
+        Case::Refused | Case::Ping => {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
             let port = listener.local_addr()?.port();
             let serving = state.clone();
@@ -159,6 +240,7 @@ pub(crate) fn run(case: Case) -> Result {
         Case::Silent => silent(&joining, &state)?,
         Case::Teardown => teardown(&joining)?,
         Case::Refused => refused(&joining, &state)?,
+        Case::Ping => ping(&joining, &state)?,
     }
     unmount_balanced(peer)?;
     if let Case::Teardown = case {

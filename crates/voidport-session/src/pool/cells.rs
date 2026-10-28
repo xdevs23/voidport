@@ -54,6 +54,8 @@ pub(super) enum Content<C> {
         stamp: Stamp,
         connection: C,
         role: Role,
+        /// A ping written on this connection is not answered yet.
+        pinging: bool,
     },
     Settling {
         id: u64,
@@ -178,6 +180,7 @@ impl<C, S: Cells<C>> Storage<C, S> {
             stamp,
             connection,
             role,
+            pinging: false,
         };
         self.stamp = self.stamp.wrapping_add(1);
         if self.vacated.is_some() {

@@ -489,6 +489,7 @@ pub struct Connection {
     /// the mount currently holds or one already replaced.
     generation: u64,
     id: u64,
+    pings: Pings,
     /// The single serialization point: every request is written while it is
     /// held, a write's data included.
     send: tokio::sync::Mutex<WriteHalf>,
@@ -577,6 +578,10 @@ impl Pooled for Connection {
 
     fn carried(&self) -> bool {
         self.carried.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn pings(&self) -> Pings {
+        self.pings
     }
 }
 
@@ -670,7 +675,7 @@ impl Connection {
 
         let connection = Self::over(
             generation,
-            accepted.negotiated.connection_id,
+            accepted.negotiated,
             socket,
             writer,
             Arc::clone(memory),
@@ -682,7 +687,7 @@ impl Connection {
 
     fn over(
         generation: u64,
-        id: u64,
+        negotiated: handshake::Negotiated,
         socket: OwnedFd,
         writer: WriteHalf,
         memory: Arc<Memory>,
@@ -696,7 +701,8 @@ impl Connection {
         })?;
         Ok(Self {
             generation,
-            id,
+            id: negotiated.connection_id,
+            pings: negotiated.pings,
             send: tokio::sync::Mutex::new(writer),
             socket,
             state: Mutex::new(State {
@@ -1503,7 +1509,8 @@ pub(crate) mod tests {
         pieces: &[Vec<u8>],
     ) -> usize {
         let (client, mut server) = socket_pair(transport);
-        let Established { connection, reader } = established(client, 1, Memory::host());
+        let Established { connection, reader } =
+            established(client, 1, Pings::Unanswered, Memory::host());
         let connection = Arc::new(connection);
         let (id, call) = request(&connection, &mut server, opcode, destination).await;
         let mut stream = head(id, response);
@@ -1575,20 +1582,75 @@ pub(crate) mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn opening_a_connection_negotiates_pings() {
+        use voidport_proto::ops::handshake::{HelloReply, HelloRequest, hello_flags};
+        use zerocopy::byteorder::little_endian::U32;
+
+        let path = crate::client::pool::tests::endpoint_path("open-pings");
+        let listener = tokio::net::UnixListener::bind(&path).expect("a listener");
+        let memory = Memory::host();
+        let target = Target {
+            endpoint: crate::url::Endpoint::Unix { path: path.clone() },
+            namespace: "plain".to_owned(),
+            subpath: memory.buffer(0, 1).await,
+            removed_names: crate::client::RemovedNames::Ignored,
+        };
+        let serving = async {
+            let (mut stream, _) = listener.accept().await.expect("the mount connects");
+            let mut bytes = vec![0u8; FrameWriter::request_len::<HelloRequest>(5)];
+            let _read = stream.read_exact(&mut bytes).await.expect("a hello");
+            let frame = Frame::parse(&bytes, &LIMITS).expect("a frame");
+            let request = frame.request::<HelloRequest>().expect("a hello request");
+            assert_eq!(request.body().pings(), Pings::Answered);
+
+            let token = b"t";
+            let reply = HelloReply {
+                root_node_id: U64::new(handshake::ROOT_NODE_ID),
+                protocol_version: U32::new(voidport_proto::PROTOCOL_VERSION),
+                flags: U32::new(hello_flags::PING),
+                connection_id: U64::new(7),
+                token_len: U32::new(1),
+                reserved: U32::ZERO,
+            };
+            let mut bytes = vec![0u8; FrameWriter::response_len::<HelloReply>(token.len())];
+            let mut writer = FrameWriter::response(&mut bytes, &LIMITS, frame.request_id(), &reply)
+                .expect("encodable");
+            writer.payload(token).expect("fits");
+            let len = writer.finish().expect("whole").len();
+            bytes.truncate(len);
+            stream.write_all(&bytes).await.expect("the reply");
+        };
+        let (opened, ()) = tokio::join!(Connection::open(&target, 1, &memory), serving);
+        let (established, _session_token) = opened.expect("the session opens");
+        assert_eq!(established.connection.pings(), Pings::Answered);
+        let _absent_on_a_fresh_run = std::fs::remove_file(&path);
+    }
+
     pub(crate) fn over_pair(id: u64) -> (Established, tokio::net::UnixStream) {
+        over_pair_where(id, Pings::Unanswered)
+    }
+
+    /// As [`over_pair`], with `pings` as the negotiated ping answer.
+    pub(crate) fn over_pair_where(id: u64, pings: Pings) -> (Established, tokio::net::UnixStream) {
         let (client, server) = tokio::net::UnixStream::pair().expect("a socket pair");
         (
-            established(Transport::Unix(client), id, Memory::host()),
+            established(Transport::Unix(client), id, pings, Memory::host()),
             server,
         )
     }
 
-    fn established(stream: Transport, id: u64, memory: Arc<Memory>) -> Established {
+    fn established(stream: Transport, id: u64, pings: Pings, memory: Arc<Memory>) -> Established {
         let socket = stream.duplicate().expect("a duplicate");
         let (reader, writer) = stream.split().expect("two halves");
         let slots = memory.optional(vacant_slots).expect("room for the slots");
+        let negotiated = handshake::Negotiated {
+            root_node_id: handshake::ROOT_NODE_ID,
+            connection_id: id,
+            pings,
+        };
         let connection =
-            Connection::over(1, id, socket, writer, memory, slots).expect("a connection");
+            Connection::over(1, negotiated, socket, writer, memory, slots).expect("a connection");
         Established { connection, reader }
     }
 
@@ -1625,7 +1687,8 @@ pub(crate) mod tests {
 
     fn pair_with(memory: Arc<Memory>) -> (Arc<Connection>, ReadHalf, tokio::net::UnixStream) {
         let (client, server) = tokio::net::UnixStream::pair().expect("a socket pair");
-        let Established { connection, reader } = established(Transport::Unix(client), 1, memory);
+        let Established { connection, reader } =
+            established(Transport::Unix(client), 1, Pings::Unanswered, memory);
         (Arc::new(connection), reader, server)
     }
 

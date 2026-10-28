@@ -6,6 +6,7 @@ use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, ArcBorrow, CondVar, Mutex};
 use voidport_proto::message::ResponseOutcome;
 use voidport_proto::opcode::NotificationOpcode;
+use voidport_proto::ops::connection::PingRequest;
 use voidport_proto::ops::file::ReadRequest;
 use voidport_session::backoff::Pauses;
 use voidport_session::cleanup::Disposition;
@@ -1169,6 +1170,29 @@ impl Joiner for Session {
 
     fn serve(this: Arc<Self>, pool: Arc<Pool>, member: Member) {
         serve(this, pool, member);
+    }
+
+    /// The thread of the connection reports the end of a connection that was
+    /// not answered, which ends the session when it is the last one.
+    fn ping(&self, member: &Member) {
+        let request = Request::new(Caller::default(), 0, PingRequest::new());
+        match self.attempt(&member.connection, &request) {
+            Attempt::Answered(owned, body) => {
+                // Any answer shows that the peer is alive. One that breaks the
+                // protocol poisons the connection.
+                if let Err(error) = self.interpret(&owned, &body) {
+                    warn_limited!(Transport, "a ping returned an error: {error:?}");
+                }
+            }
+            Attempt::Failed(error) => {
+                warn_limited!(Transport, "a ping could not be sent: {error:?}");
+            }
+            Attempt::Left(error) => {
+                warn_limited!(Transport, "a ping was interrupted: {error:?}");
+            }
+            Attempt::Dead => {}
+            Attempt::Lost(_loss_is_reported_by_the_connection_thread) => {}
+        }
     }
 
     fn end_streams(&self) {

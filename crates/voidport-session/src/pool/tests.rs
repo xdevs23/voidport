@@ -11,6 +11,7 @@ struct Link {
     name: &'static str,
     died: core::cell::Cell<bool>,
     carried: core::cell::Cell<bool>,
+    pings: core::cell::Cell<Pings>,
 }
 
 impl Pooled for Link {
@@ -21,6 +22,10 @@ impl Pooled for Link {
     fn carried(&self) -> bool {
         self.carried.get()
     }
+
+    fn pings(&self) -> Pings {
+        self.pings.get()
+    }
 }
 
 fn link(name: &'static str) -> &'static Link {
@@ -28,6 +33,7 @@ fn link(name: &'static str) -> &'static Link {
         name,
         died: core::cell::Cell::new(false),
         carried: core::cell::Cell::new(true),
+        pings: core::cell::Cell::new(Pings::Unanswered),
     }))
 }
 
@@ -89,11 +95,35 @@ fn only_subscribed_left() -> (TestPool, Place, &'static Link) {
     (pool, two, subscription)
 }
 
+fn failed_dial<'a>(
+    pool: &'a mut TestPool,
+    taking: &mut Taking,
+    failure: Failure,
+    now: Instant,
+    seed: u64,
+) -> DialFailed<'a, &'static Link> {
+    pool.dial_failed(taking, failure, now, seed)
+        .expect("a consistent pool")
+}
+
+fn pinged(pool: &mut TestPool, place: Place) -> Option<Retire> {
+    pool.pinged(place).expect("a consistent pool")
+}
+
+fn first_pinged(pool: &mut TestPool, place: Place, subscription: &'static Link) -> Taking {
+    let mut taking = Taking::default();
+    assert_eq!(
+        failed_dial(pool, &mut taking, Failure::Transport, NOW, SEED),
+        DialFailed::Ping(open(place, &subscription))
+    );
+    taking
+}
+
 fn first_dial_failed(pool: &mut TestPool, now: Instant) -> Taking {
     let mut taking = Taking::default();
     assert_eq!(next(pool, &taking, now), Next::Dial);
     assert_eq!(
-        pool.dial_failed(&mut taking, Failure::Transport, now, SEED),
+        failed_dial(pool, &mut taking, Failure::Transport, now, SEED),
         DialFailed::TakeAgain
     );
     taking
@@ -227,12 +257,13 @@ fn a_refused_join_ends_the_session_at_once_whatever_the_pool_has() {
         Failure::Local,
     ] {
         let (mut pool, one, _) = opened(8);
-        let _subscription = subscribed(&mut pool, 2, "subscribed");
+        let (_, subscription) = subscribed(&mut pool, 2, "subscribed");
+        subscription.pings.set(Pings::Answered);
         assert_eq!(take_idle(&mut pool), (one, "one"));
         let mut taking = Taking::default();
         assert_eq!(next(&mut pool, &taking, NOW), Next::Dial);
         assert_eq!(
-            pool.dial_failed(&mut taking, failure, NOW, SEED),
+            failed_dial(&mut pool, &mut taking, failure, NOW, SEED),
             DialFailed::SessionEnds,
             "{failure:?}"
         );
@@ -250,18 +281,45 @@ fn a_refused_join_ends_the_session_at_once_whatever_the_pool_has() {
 }
 
 #[test]
-fn a_failed_dial_with_only_the_subscription_left_dials_again_after_each_backoff_delay() {
-    let (mut pool, _, _) = only_subscribed_left();
+fn a_failed_dial_pings_the_subscription_beside_a_busy_pooled_connection() {
+    let (mut pool, one, _) = opened(8);
+    let (two, subscription) = subscribed(&mut pool, 2, "subscribed");
+    subscription.pings.set(Pings::Answered);
+    assert_eq!(take_idle(&mut pool), (one, "one"), "the pooled one is busy");
+    let mut taking = Taking::default();
+    assert_eq!(next(&mut pool, &taking, NOW), Next::Dial);
+    assert_eq!(
+        failed_dial(&mut pool, &mut taking, Failure::Transport, NOW, SEED),
+        DialFailed::Ping(open(two, &subscription))
+    );
+    assert_eq!(pool.connections(), 1);
+    assert_eq!(next(&mut pool, &taking, NOW), Next::Wait);
+    assert_eq!(pinged(&mut pool, two), None);
+    assert_eq!(
+        failed_dial(&mut pool, &mut taking, Failure::Transport, NOW, SEED),
+        DialFailed::Ping(open(two, &subscription)),
+        "the subscription is pinged again after the earlier ping ended"
+    );
+}
+
+#[test]
+fn a_failed_dial_with_only_the_subscription_left_pings_it_and_dials_again_after_each_delay() {
+    let (mut pool, two, subscription) = only_subscribed_left();
+    subscription.pings.set(Pings::Answered);
     let mut schedule = Backoff::seeded(SEED);
     let mut taking = Taking::default();
     let mut now = NOW;
     assert_eq!(next(&mut pool, &taking, now), Next::Dial);
     for failed in 1..=3 {
         let seed = SEED + failed - 1;
+        let pinged = match failed {
+            1 => DialFailed::Ping(open(two, &subscription)),
+            _ => DialFailed::TakeAgain,
+        };
         assert_eq!(
-            pool.dial_failed(&mut taking, Failure::Transport, now, seed),
-            DialFailed::TakeAgain,
-            "the subscribed connection keeps the session open"
+            failed_dial(&mut pool, &mut taking, Failure::Transport, now, seed),
+            pinged,
+            "the session is open while the subscribed connection is pinged once"
         );
         let at = now.saturating_add(schedule.next_delay());
         assert_eq!(
@@ -273,6 +331,71 @@ fn a_failed_dial_with_only_the_subscription_left_dials_again_after_each_backoff_
         assert_eq!(next(&mut pool, &taking, before), Next::WaitUntil(at));
         assert_eq!(next(&mut pool, &taking, at), Next::Dial, "dial {failed}");
         now = at;
+    }
+}
+
+#[test]
+fn a_ping_that_ended_lets_the_next_failed_dial_ping_again() {
+    let (mut pool, two, subscription) = only_subscribed_left();
+    subscription.pings.set(Pings::Answered);
+    let mut taking = first_pinged(&mut pool, two, subscription);
+    assert_eq!(
+        pinged(
+            &mut pool,
+            Place {
+                index: 9,
+                stamp: cells::Stamp(0),
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        failed_dial(&mut pool, &mut taking, Failure::Transport, NOW, SEED),
+        DialFailed::TakeAgain,
+        "the ping on it is still unanswered"
+    );
+    assert_eq!(pinged(&mut pool, two), None);
+    assert_eq!(
+        failed_dial(&mut pool, &mut taking, Failure::Transport, NOW, SEED),
+        DialFailed::Ping(open(two, &subscription))
+    );
+}
+
+#[test]
+fn a_new_subscription_is_pinged_whatever_the_one_before_it_was() {
+    let (mut pool, two, subscription) = only_subscribed_left();
+    subscription.pings.set(Pings::Answered);
+    let _taking = first_pinged(&mut pool, two, subscription);
+    let (three, again) = joined(&mut pool, 3, "three");
+    again.pings.set(Pings::Answered);
+    assert_eq!(
+        lost(&mut pool, two, 0),
+        Loss::SubscriptionEnded {
+            remaining: Remaining::Retire(Retire { connection_id: 2 }),
+        }
+    );
+    assert_eq!(installed(&mut pool, three), Install::Installed);
+    assert_eq!(
+        failed_dial(
+            &mut pool,
+            &mut Taking::default(),
+            Failure::Transport,
+            NOW,
+            SEED
+        ),
+        DialFailed::Ping(open(three, &again))
+    );
+}
+
+#[test]
+fn a_subscription_whose_server_answers_no_ping_is_never_pinged() {
+    let (mut pool, _, _) = only_subscribed_left();
+    let mut taking = Taking::default();
+    for _ in 1..=2 {
+        assert_eq!(
+            failed_dial(&mut pool, &mut taking, Failure::Transport, NOW, SEED),
+            DialFailed::TakeAgain
+        );
     }
 }
 
@@ -322,7 +445,7 @@ fn a_dial_that_fails_while_a_connection_joined_meanwhile_ends_the_schedule() {
     assert_eq!(next(&mut pool, &Taking::default(), at), Next::Dial);
     let (three, _) = joined(&mut pool, 3, "three");
     assert_eq!(
-        pool.dial_failed(&mut taking, Failure::Transport, at, SEED),
+        failed_dial(&mut pool, &mut taking, Failure::Transport, at, SEED),
         DialFailed::TakeAgain
     );
     assert_eq!(next(&mut pool, &taking, at), Next::Wait);
@@ -342,7 +465,7 @@ fn a_failed_dial_with_no_connection_left_ends_the_session() {
     subscription.died.set(true);
     assert_eq!(unsubscribed(&mut pool, two), Unsubscribed::Leaving);
     assert_eq!(
-        pool.dial_failed(&mut taking, Failure::Transport, NOW, SEED),
+        failed_dial(&mut pool, &mut taking, Failure::Transport, NOW, SEED),
         DialFailed::SessionEnds
     );
     assert!(pool.is_ended());
@@ -359,7 +482,7 @@ fn a_dial_that_fails_after_the_session_ended_leaves_the_session_ended() {
     assert_eq!(lost(&mut pool, one, 0), Loss::SessionEnds);
     for failure in [Failure::Transport, Failure::InvalidHandshake] {
         assert_eq!(
-            pool.dial_failed(&mut taking, failure, NOW, SEED),
+            failed_dial(&mut pool, &mut taking, failure, NOW, SEED),
             DialFailed::TakeAgain,
             "the loss ended it already: {failure:?}"
         );
@@ -820,6 +943,17 @@ fn a_broken_record_of_the_pool_is_reported() {
     };
     live.pooled = 0;
     assert_eq!(pool.lost(one, 0), Err(InvariantError));
+
+    let (mut pool, _, _) = only_subscribed_left();
+    let State::Live(live) = &mut pool.state else {
+        panic!("a live session");
+    };
+    live.subscribed = Some(Subscribed { index: 9 });
+    assert_eq!(
+        pool.dial_failed(&mut Taking::default(), Failure::Transport, NOW, SEED),
+        Err(InvariantError),
+        "a subscribed record whose cell is not open"
+    );
 }
 
 #[test]
@@ -917,6 +1051,21 @@ fn a_connection_that_is_not_busy_is_never_installed() {
         "an unknown one"
     );
     assert_eq!(take_idle(&mut pool), (one, "one"));
+}
+
+#[test]
+fn an_unsubscribed_connection_is_not_lent_until_its_ping_ended() {
+    let (mut pool, two, subscription) = only_subscribed_left();
+    subscription.pings.set(Pings::Answered);
+    let _taking = first_pinged(&mut pool, two, subscription);
+    assert_eq!(unsubscribed(&mut pool, two), Unsubscribed::Returned);
+    assert_eq!(pool.connections(), 1);
+    assert!(
+        matches!(pool.take(&Taking::default(), NOW), Ok(Take::Next(_))),
+        "the unanswered ping keeps the connection out of the idle list"
+    );
+    assert_eq!(pinged(&mut pool, two), None);
+    assert_eq!(take_idle(&mut pool), (two, "subscribed"));
 }
 
 #[test]

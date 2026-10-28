@@ -14,7 +14,8 @@ use voidport_proto::frame::{Frame, FrameWriter};
 use voidport_proto::message::Request;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::{
-    CancelRequest, OutcomeRequest, OutcomeResponse, RetireRequest, RetireResponse, outcome_state,
+    CancelRequest, OutcomeRequest, OutcomeResponse, PingRequest, PingResponse, RetireRequest,
+    RetireResponse, outcome_state,
 };
 use voidport_proto::ops::dir::{
     DirEntryHeader, EntryType, MkdirRequest, MkdirResponse, ReaddirplusRequest, ReaddirplusResponse,
@@ -1097,6 +1098,10 @@ impl Replying<'_> {
             }
             Opcode::Subscribe if self.state.subscribes => subscribed(id, frame)?,
             Opcode::Subscribe => error_reply(id, Opcode::Subscribe, libc::EOPNOTSUPP)?,
+            Opcode::Ping => {
+                frame.request::<PingRequest>()?;
+                response(id, &PingResponse::new(), &[])?
+            }
             Opcode::Renew => renewed(id, frame, WINDOW_NS)?,
             // This peer writes every reply whole, so a cancel ends nothing.
             Opcode::Cancel => {

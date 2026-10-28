@@ -191,6 +191,7 @@ impl std::str::FromStr for Mode {
             "--join-silent" => Self::Join(JoinCase::Silent),
             "--join-teardown" => Self::Join(JoinCase::Teardown),
             "--join-refused" => Self::Join(JoinCase::Refused),
+            "--join-ping" => Self::Join(JoinCase::Ping),
             "--ownership-cleanup-forget" => Self::CleanupSendFailure(Cleanup::Forget),
             "--ownership-cleanup-release" => Self::CleanupSendFailure(Cleanup::Release),
             "--signal-queued" => Self::Signal(SignalCase::Queued),

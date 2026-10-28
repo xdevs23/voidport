@@ -27,6 +27,7 @@ pub const ROOT_NODE_ID: u64 = 1;
 pub struct Negotiated {
     pub root_node_id: u64,
     pub connection_id: u64,
+    pub pings: Pings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,6 +330,7 @@ fn accept(reply: &HelloReply) -> Result<Negotiated, HandshakeError> {
     Ok(Negotiated {
         root_node_id,
         connection_id: reply.connection_id.get(),
+        pings: reply.pings(),
     })
 }
 
@@ -501,6 +503,7 @@ mod tests {
                 negotiated: Negotiated {
                     root_node_id: ROOT_NODE_ID,
                     connection_id: 3,
+                    pings: Pings::Unanswered,
                 },
                 token: TOKEN,
             })
@@ -551,6 +554,17 @@ mod tests {
             ..conforming()
         };
         assert!(session(&framed(&reply, TOKEN, HELLO_REQUEST_ID), &LIMITS).is_ok());
+    }
+
+    #[test]
+    fn a_reply_that_answers_pings_is_accepted_and_negotiates_them() {
+        let reply = HelloReply {
+            flags: U32::new(Pings::Answered.flags()),
+            ..conforming()
+        };
+        let bytes = framed(&reply, TOKEN, HELLO_REQUEST_ID);
+        let accepted = session(&bytes, &LIMITS).expect("an accepted reply");
+        assert_eq!(accepted.negotiated.pings, Pings::Answered);
     }
 
     #[test]

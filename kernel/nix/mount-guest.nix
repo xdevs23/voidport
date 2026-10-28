@@ -476,7 +476,7 @@ let
       peer_case "$case" "--$case"
     done
 
-    for case in join-silent join-teardown join-refused; do
+    for case in join-silent join-teardown join-refused join-ping; do
       peer_case "$case" "--$case"
     done
 
