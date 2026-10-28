@@ -2894,6 +2894,7 @@ dependencies = [
  "rustix",
  "thiserror 2.0.20",
  "tracing",
+ "voidport-memory",
  "voidport-spawn",
  "zerocopy",
 ]
@@ -2940,6 +2941,7 @@ dependencies = [
  "url",
  "voidport-fuse",
  "voidport-lkml-cli",
+ "voidport-memory",
  "voidport-spawn",
  "voidport-test-host",
 ]

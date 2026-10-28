@@ -4,8 +4,10 @@
 
 use std::io;
 use std::mem::offset_of;
+use std::sync::Arc;
 
 use rustix::io::Errno;
+use voidport_memory::Memory;
 use zerocopy::byteorder::native_endian::{U16, U32};
 use zerocopy::{FromZeros as _, IntoBytes as _};
 
@@ -145,9 +147,10 @@ pub(crate) fn read_size(max_write: u32) -> usize {
 pub(crate) fn exchange<F>(
     device: &Device,
     limits: Limits,
+    memory: &Arc<Memory>,
     negotiate: impl FnOnce(&mut Init) -> Result<F, MissingCapabilities>,
 ) -> Result<(F, Negotiated), InitError> {
-    let mut buffer = vec![0; abi::MIN_READ_BUFFER];
+    let mut buffer = memory.obtain_blocking(|attempt| attempt.buffer(abi::MIN_READ_BUFFER, 1));
     let message = loop {
         let length = device.read(&mut buffer).map_err(InitError::Read)?;
         let message = Message::parse(&buffer[..length]).ok_or(InitError::Malformed)?;
@@ -291,7 +294,7 @@ mod tests {
     #[test]
     fn the_answer_asks_for_what_the_filesystem_wants_and_announces_the_limits() {
         let (device, kernel) = kernel(&[init_request(7, 46, KERNEL_OFFERS)]);
-        let ((), negotiated) = exchange(&device, LIMITS, |init| {
+        let ((), negotiated) = exchange(&device, LIMITS, &Memory::host(), |init| {
             init.require(InitFlags::POSIX_LOCKS | InitFlags::DO_READDIRPLUS)?;
             init.require(InitFlags::HAS_RESEND)
         })
@@ -319,7 +322,7 @@ mod tests {
     #[test]
     fn a_capability_the_kernel_does_not_offer_fails_the_exchange() {
         let (device, kernel) = kernel(&[init_request(7, 46, KERNEL_OFFERS)]);
-        let refused = exchange(&device, LIMITS, |init| {
+        let refused = exchange(&device, LIMITS, &Memory::host(), |init| {
             init.require(InitFlags::AUTO_INVAL_DATA | InitFlags::POSIX_LOCKS)
         });
         let Err(InitError::Refused(MissingCapabilities(missing))) = refused else {
@@ -336,7 +339,7 @@ mod tests {
     #[test]
     fn a_first_request_that_is_not_init_fails_the_exchange() {
         let (device, kernel) = kernel(&[request(opcode::LOOKUP, 1, 4, &[b"name\0"])]);
-        let refused = exchange(&device, LIMITS, |_| Ok(()));
+        let refused = exchange(&device, LIMITS, &Memory::host(), |_| Ok(()));
         assert!(matches!(refused, Err(InitError::NotInit(opcode::LOOKUP))));
         let (header, _) = reply_of(&kernel);
         assert_eq!(
@@ -351,8 +354,8 @@ mod tests {
             init_request(8, 0, KERNEL_OFFERS),
             init_request(7, 46, KERNEL_OFFERS),
         ]);
-        let ((), negotiated) =
-            exchange(&device, LIMITS, |_| Ok(())).expect("the second exchange succeeds");
+        let ((), negotiated) = exchange(&device, LIMITS, &Memory::host(), |_| Ok(()))
+            .expect("the second exchange succeeds");
         assert!(negotiated.expires_names, "settled by the second request");
         let (_, version) = reply_of(&kernel);
         assert_eq!(version.len(), abi::COMPAT_INIT_OUT_SIZE);
@@ -364,7 +367,7 @@ mod tests {
     #[test]
     fn a_kernel_older_than_the_layouts_of_this_crate_is_refused() {
         let (device, kernel) = kernel(&[init_request(7, 22, KERNEL_OFFERS)]);
-        let refused = exchange(&device, LIMITS, |_| Ok(()));
+        let refused = exchange(&device, LIMITS, &Memory::host(), |_| Ok(()));
         assert!(matches!(
             refused,
             Err(InitError::Version {
@@ -387,7 +390,7 @@ mod tests {
         header.len = U32::new(u32::try_from(length).expect("small"));
 
         let (device, _kernel) = kernel(&[short]);
-        let (missing, _) = exchange(&device, LIMITS, |init| {
+        let (missing, _) = exchange(&device, LIMITS, &Memory::host(), |init| {
             let missing = init
                 .require(InitFlags::HAS_RESEND)
                 .expect_err("the second word is not offered");
@@ -402,8 +405,8 @@ mod tests {
     fn names_expire_from_the_minor_version_that_added_the_notification_on() {
         for (minor, expires) in [(43, false), (44, true), (46, true)] {
             let (device, _kernel) = kernel(&[init_request(7, minor, KERNEL_OFFERS)]);
-            let ((), negotiated) =
-                exchange(&device, LIMITS, |_| Ok(())).expect("the exchange succeeds");
+            let ((), negotiated) = exchange(&device, LIMITS, &Memory::host(), |_| Ok(()))
+                .expect("the exchange succeeds");
             assert_eq!(negotiated.expires_names, expires, "minor version {minor}");
         }
     }

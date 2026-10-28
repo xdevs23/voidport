@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+voidport-memory = { workspace = true }
 # The fusermount3 helper is started from a thread whose descriptor table
 # contains no file of a FUSE mount.
 voidport-spawn = { workspace = true }
@@ -16,6 +17,9 @@ rustix = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
 tracing = { workspace = true }
 zerocopy = { workspace = true }
+
+[dev-dependencies]
+voidport-memory = { workspace = true, features = ["test-host"] }
 
 [lints]
 workspace = true

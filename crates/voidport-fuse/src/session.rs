@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 
 use rustix::io::Errno;
+use voidport_memory::Memory;
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::native_endian::{I64, U32, U64};
 
@@ -93,6 +94,8 @@ pub struct Session<F> {
     device: Arc<Device>,
     negotiated: Negotiated,
     filesystem: F,
+    /// Where the buffers of the dispatch threads come from.
+    memory: Arc<Memory>,
 }
 
 impl<F> Session<F> {
@@ -110,15 +113,17 @@ impl<F> Session<F> {
     pub fn mount(
         mountpoint: &Path,
         options: &MountOptions,
+        memory: Arc<Memory>,
         negotiate: impl FnOnce(&mut Init) -> Result<F, MissingCapabilities>,
     ) -> Result<Self, StartError> {
         let limits = Limits::of_host()?;
         let mounted = mount::mount(mountpoint, options)?;
-        match init::exchange(&mounted.device, limits, negotiate) {
+        match init::exchange(&mounted.device, limits, &memory, negotiate) {
             Ok((filesystem, negotiated)) => Ok(Self {
                 device: Arc::new(mounted.device),
                 negotiated,
                 filesystem,
+                memory,
             }),
             Err(init) => match mounted.unmount(mountpoint) {
                 Ok(()) => Err(StartError::Init(init)),
@@ -211,6 +216,7 @@ impl<F: Filesystem> Session<F> {
                         devices: Arc::clone(&devices),
                         stop,
                         read_size: init::read_size(self.negotiated.max_write),
+                        memory: &self.memory,
                     };
                     let (start, prepare) = (&start, &prepare);
                     thread::Builder::new()
@@ -258,13 +264,16 @@ struct Dispatcher<'a, F> {
     devices: Arc<[Arc<Device>]>,
     stop: &'a Stop,
     read_size: usize,
+    memory: &'a Arc<Memory>,
 }
 
 impl<F: Filesystem> Dispatcher<'_, F> {
     /// Dispatches until the connection ends, the kernel sends `FUSE_DESTROY`,
     /// or the session stops.
     fn run(&self) -> Result<(), ReadError> {
-        let mut buffer = vec![0; self.read_size];
+        let mut buffer = self
+            .memory
+            .obtain_blocking(|attempt| attempt.buffer(self.read_size, 1));
         while let Some(message) = read_request(&self.device, &mut buffer, self.stop)? {
             if message.opcode() == opcode::DESTROY {
                 ReplyEmpty(self.reply(&message)).ok();
@@ -300,7 +309,7 @@ impl<F: Filesystem> Dispatcher<'_, F> {
                 self.reply(message).error(Errno::IO);
                 Ok(())
             }
-            _ => request::decode(message, || self.reply(message)).map(hand_over),
+            _ => request::decode(message, || self.reply(message), self.memory).map(hand_over),
         };
         if let Err(refusal) = handed {
             if message.expects_reply() {
@@ -559,7 +568,8 @@ impl AsFd for Connection {
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixDatagram;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, mpsc};
 
     use zerocopy::FromBytes as _;
 
@@ -603,6 +613,16 @@ mod tests {
     };
 
     fn dispatch(requests: &[Vec<u8>]) -> (Vec<String>, Result<(), ReadError>, UnixDatagram) {
+        dispatch_with(requests, &Memory::host(), init::read_size(4096))
+    }
+
+    /// Dispatches on one thread that makes its request buffer of
+    /// `read_size` bytes through `memory`.
+    fn dispatch_with(
+        requests: &[Vec<u8>],
+        memory: &Arc<Memory>,
+        read_size: usize,
+    ) -> (Vec<String>, Result<(), ReadError>, UnixDatagram) {
         let mut requests = requests.to_vec();
         requests.push(request(opcode::DESTROY, 0, DESTROY_UNIQUE, &[]));
         let (device, kernel) = kernel(&requests);
@@ -614,7 +634,8 @@ mod tests {
             device: Arc::clone(&device),
             devices: Arc::from([device]),
             stop: &stop,
-            read_size: init::read_size(4096),
+            read_size,
+            memory,
         };
         let ended = dispatcher.run();
         (
@@ -638,6 +659,54 @@ mod tests {
             (reply.unique.get(), reply.error.get()),
             (6, -Errno::NOENT.raw_os_error())
         );
+    }
+
+    #[test]
+    fn a_refused_request_buffer_parks_its_dispatch_thread_alone_until_a_wake() {
+        let refused_size = init::read_size(4096);
+        let lifted = Arc::new(AtomicBool::new(false));
+        let (failed, failures) = mpsc::channel();
+        let memory = Memory::refusing({
+            let lifted = Arc::clone(&lifted);
+            move |len| {
+                let refused = len == refused_size && !lifted.load(Ordering::SeqCst);
+                if refused {
+                    failed.send(()).expect("the test counts the failures");
+                }
+                refused
+            }
+        });
+        thread::scope(|scope| {
+            let parked = scope.spawn(|| {
+                dispatch_with(
+                    &[request(opcode::LOOKUP, 1, 6, &[b"a\0"])],
+                    &memory,
+                    refused_size,
+                )
+            });
+            // The buffer fails once, and once more after the park counts
+            // itself.
+            for _ in 0..2 {
+                failures.recv().expect("the dispatch thread asks");
+            }
+            assert_eq!(memory.parked(), 1, "the dispatch thread parks");
+
+            let (recorded, ended, _kernel) = dispatch_with(
+                &[request(opcode::LOOKUP, 1, 8, &[b"b\0"])],
+                &memory,
+                init::read_size(8192),
+            );
+            assert!(ended.is_ok());
+            assert_eq!(recorded, ["lookup 1 \"b\" by 1000"], "another thread reads");
+            assert_eq!(memory.parked(), 1, "still parked");
+
+            lifted.store(true, Ordering::SeqCst);
+            memory.wake();
+            let (recorded, ended, kernel) = parked.join().expect("the thread does not panic");
+            assert!(ended.is_ok());
+            assert_eq!(recorded, ["lookup 1 \"a\" by 1000"]);
+            assert_eq!(header(&kernel).unique.get(), 6, "answered after the wake");
+        });
     }
 
     #[test]
@@ -894,6 +963,7 @@ mod tests {
             device: Arc::new(device),
             negotiated: NEGOTIATED,
             filesystem: Threads(Arc::clone(&handled)),
+            memory: Memory::host(),
         };
         (session, handled, kernel)
     }
@@ -940,6 +1010,7 @@ mod tests {
             device: Arc::new(Device::new(OwnedFd::from(ours)).expect("a device")),
             negotiated: NEGOTIATED,
             filesystem: Threads(Arc::clone(&handled)),
+            memory: Memory::host(),
         };
         let (stop, stopper) = crate::stop().expect("a stop");
         thread::scope(|scope| {

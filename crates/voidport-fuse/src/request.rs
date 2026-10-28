@@ -5,10 +5,12 @@
 use std::ffi::{CStr, OsStr};
 use std::fmt;
 use std::os::unix::ffi::OsStrExt as _;
+use std::sync::Arc;
 
 use rustix::fs::{OFlags, RenameFlags, XattrFlags};
 use rustix::io::Errno;
 use rustix::process::Pid;
+use voidport_memory::Memory;
 use zerocopy::byteorder::native_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
@@ -815,6 +817,7 @@ impl Poll {
 pub(crate) fn decode<'a>(
     message: &Message<'a>,
     reply: impl FnOnce() -> Reply,
+    memory: &Arc<Memory>,
 ) -> Result<Operation<'a>, Refusal> {
     let node = message.header.nodeid.get();
     let arguments = &mut Arguments(message.arguments);
@@ -869,11 +872,11 @@ pub(crate) fn decode<'a>(
         opcode::FLUSH => Operation::Flush(Flush::decode(node, arguments)?, ReplyEmpty(reply())),
         opcode::READDIR => {
             let read = Readdir::decode(node, arguments)?;
-            Operation::Readdir(read, ReplyDirectory::new(reply(), read.size))
+            Operation::Readdir(read, ReplyDirectory::new(reply(), read.size, memory))
         }
         opcode::READDIRPLUS => {
             let read = Readdir::decode(node, arguments)?;
-            Operation::Readdirplus(read, ReplyDirectoryPlus::new(reply(), read.size))
+            Operation::Readdirplus(read, ReplyDirectoryPlus::new(reply(), read.size, memory))
         }
         opcode::GETLK => Operation::Getlk(Getlk::decode(node, arguments)?, ReplyLock(reply())),
         opcode::SETLK => {
@@ -957,7 +960,11 @@ pub(crate) mod tests {
     fn decoded(bytes: &[u8]) -> Result<Operation<'_>, Refusal> {
         let message = Message::parse(bytes).expect("a whole request");
         let device = Arc::new(discarding());
-        decode(&message, || Reply::new(device, message.unique()))
+        decode(
+            &message,
+            || Reply::new(device, message.unique()),
+            &Memory::host(),
+        )
     }
 
     #[test]

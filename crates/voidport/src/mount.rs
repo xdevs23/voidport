@@ -209,7 +209,10 @@ impl Mount {
 
         let inflight = Arc::<InFlight>::default();
         let tasks = Arc::new(Tasks::new("a mount"));
-        tasks.spawn_on(cgroup::press_on_memory_events(memory), runtime.handle());
+        tasks.spawn_on(
+            cgroup::press_on_memory_events(Arc::clone(&memory)),
+            runtime.handle(),
+        );
         let feed = Unstarted::new().map_err(MountError::Guardian)?;
         let filesystem = VoidportFs::new(
             Arc::clone(&client),
@@ -228,9 +231,12 @@ impl Mount {
         }
         let auto_unmount = options.auto_unmount_helper();
         let unmounts_itself = auto_unmount.is_some();
-        let started = Session::mount(mountpoint, &options.fuse_options(auto_unmount), |init| {
-            filesystem.negotiate(init)
-        });
+        let started = Session::mount(
+            mountpoint,
+            &options.fuse_options(auto_unmount),
+            memory,
+            |init| filesystem.negotiate(init),
+        );
         let session = started.map_err(|source| MountError::Mount {
             mountpoint: mountpoint.display().to_string(),
             source,

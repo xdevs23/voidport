@@ -203,6 +203,8 @@ impl Client {
 
     /// The first handshake is not resilient: a mount that cannot be established
     /// is a mount error, not a mount that silently starts out reconnecting.
+    /// Every buffer of the mount comes from `memory`, and a refusal parks the
+    /// request that asked for it until a buffer of `memory` is released.
     ///
     /// # Errors
     ///

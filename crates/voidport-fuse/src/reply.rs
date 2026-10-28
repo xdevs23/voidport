@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use rustix::fs::FileType;
 use rustix::io::Errno;
+use voidport_memory::{Memory, Reserved};
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::native_endian::{I32, U32, U64};
 
@@ -257,12 +258,12 @@ pub enum Plain {}
 #[derive(Debug)]
 pub enum Plus {}
 
-/// Entries are added up to the size the kernel asked for, and the buffer grows
-/// with them.
+/// Entries are added up to the size the kernel asked for, into a buffer made
+/// with room for that size when the request arrived.
 #[derive(Debug)]
 pub struct ReplyListing<Kind> {
     reply: Reply,
-    buffer: Vec<u8>,
+    buffer: Reserved<u8>,
     limit: usize,
     kind: PhantomData<Kind>,
 }
@@ -272,11 +273,13 @@ pub type ReplyDirectory = ReplyListing<Plain>;
 pub type ReplyDirectoryPlus = ReplyListing<Plus>;
 
 impl<Kind> ReplyListing<Kind> {
-    pub(crate) fn new(reply: Reply, size: u32) -> Self {
+    /// A refusal of the room parks the calling thread.
+    pub(crate) fn new(reply: Reply, size: u32, memory: &Arc<Memory>) -> Self {
+        let limit = size as usize;
         Self {
             reply,
-            buffer: Vec::new(),
-            limit: size as usize,
+            buffer: memory.obtain_blocking(|attempt| attempt.reserved(limit)),
+            limit,
             kind: PhantomData,
         }
     }
@@ -288,6 +291,7 @@ impl<Kind> ReplyListing<Kind> {
         if end > self.limit {
             return true;
         }
+        // Within the room made for the limit, so none of this allocates.
         self.buffer.extend_from_slice(head);
         self.buffer.extend_from_slice(name);
         self.buffer.resize(end, 0);
@@ -448,7 +452,7 @@ mod tests {
     #[test]
     fn a_listing_stops_at_the_size_the_kernel_asked_for() {
         let (reply, kernel) = reply();
-        let mut listing = ReplyDirectory::new(reply, 72);
+        let mut listing = ReplyDirectory::new(reply, 72, &Memory::host());
         assert!(!listing.add(3, 1, FileType::Directory, OsStr::new("a")));
         assert!(!listing.add(4, 2, FileType::RegularFile, OsStr::new("abcdefghij")));
         assert!(listing.add(5, 3, FileType::RegularFile, OsStr::new("b")));
@@ -475,7 +479,7 @@ mod tests {
     #[test]
     fn an_entry_with_attributes_shows_its_ino_in_the_listing() {
         let (reply, kernel) = reply();
-        let mut listing = ReplyDirectoryPlus::new(reply, 4096);
+        let mut listing = ReplyDirectoryPlus::new(reply, 4096, &Memory::host());
         assert!(!listing.add(OsStr::new("file"), 7, &entry()));
         listing.ok();
 

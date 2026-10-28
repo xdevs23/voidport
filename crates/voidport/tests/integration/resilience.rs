@@ -601,7 +601,12 @@ fn a_child_started_while_the_fusermount_helper_starts_gets_no_copy_of_its_socket
     let mountpoint = waiting.directory.directory("mnt-helper");
     let options = helper_mount_options(helper);
     let mounting = std::thread::spawn(move || {
-        voidport_fuse::Session::mount(&mountpoint, &options, |_| Ok(()))
+        voidport_fuse::Session::mount(
+            &mountpoint,
+            &options,
+            voidport_memory::Memory::host(),
+            |_| Ok(()),
+        )
     });
     let bystander = std::thread::spawn(|| {
         Program::new("cat")
@@ -698,8 +703,13 @@ fn a_mount_left_by_a_helper_that_is_killed_is_unmounted() {
     let helper = directory.executable("helper", HELPER_KILLED_AFTER_IT_MOUNTED);
     let mountpoint = directory.directory("mnt");
     let options = helper_mount_options(voidport_fuse::Fusermount::new(&helper));
-    let refused = voidport_fuse::Session::mount(&mountpoint, &options, |_| Ok(()))
-        .expect_err("the helper is killed");
+    let refused = voidport_fuse::Session::mount(
+        &mountpoint,
+        &options,
+        voidport_memory::Memory::host(),
+        |_| Ok(()),
+    )
+    .expect_err("the helper is killed");
     let voidport_fuse::StartError::Mount(voidport_fuse::MountError::Refused { status, .. }) =
         &refused
     else {
@@ -746,8 +756,13 @@ fn the_drop_of_a_session_unmounts_the_mount_the_helper_left() {
     let helper = helper_that_leaves_the_mount(&directory, &real);
     let mountpoint = directory.directory("mnt");
     let options = helper_mount_options(voidport_fuse::Fusermount::new(&helper));
-    let session = voidport_fuse::Session::mount(&mountpoint, &options, |_| Ok(()))
-        .expect("mounts through the stand-in");
+    let session = voidport_fuse::Session::mount(
+        &mountpoint,
+        &options,
+        voidport_memory::Memory::host(),
+        |_| Ok(()),
+    )
+    .expect("mounts through the stand-in");
     drop(session);
     fs::remove_dir(&mountpoint).unwrap_or_else(|error| panic!("the mount is left: {error}"));
 }
@@ -762,8 +777,13 @@ fn the_drop_of_a_session_leaves_a_mount_whose_connection_is_still_open() {
     let helper = helper_that_leaves_the_mount(&directory, &real);
     let mountpoint = directory.directory("mnt");
     let options = helper_mount_options(voidport_fuse::Fusermount::new(&helper));
-    let session = voidport_fuse::Session::mount(&mountpoint, &options, |_| Ok(()))
-        .expect("mounts through the stand-in");
+    let session = voidport_fuse::Session::mount(
+        &mountpoint,
+        &options,
+        voidport_memory::Memory::host(),
+        |_| Ok(()),
+    )
+    .expect("mounts through the stand-in");
     let clone = session
         .clone_connection()
         .expect("the connection is cloned");

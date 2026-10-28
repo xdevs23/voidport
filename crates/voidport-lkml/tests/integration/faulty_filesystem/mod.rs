@@ -342,8 +342,13 @@ impl FaultyFilesystem {
             read_only: false,
             auto_unmount: None,
         };
-        let session = Session::mount(mountpoint, &options, |_| Ok(filesystem))
-            .expect("mount the faulty filesystem, which needs /dev/fuse");
+        let session = Session::mount(
+            mountpoint,
+            &options,
+            voidport_memory::Memory::host(),
+            |_| Ok(filesystem),
+        )
+        .expect("mount the faulty filesystem, which needs /dev/fuse");
         let session = std::thread::spawn(move || {
             // The stopper is dropped only once the session has returned, so
             // that only the end of the connection ends the session.
