@@ -58,7 +58,7 @@ use super::pool::Thread;
 use super::server::DataPlane;
 use super::session::{Kept, Left, Link, MountTarget, Peer, Session};
 use super::subscribe::{
-    NAME_REMOVED_LONGEST, Notice, Wake, encode_entry, name_removed_frame, recall_frame,
+    NAME_REMOVED_LONGEST, Notice, Snapshot, Wake, encode_entry, name_removed_frame, recall_frame,
 };
 use super::token::Refused;
 use super::wire::{self, End, Ending, FileSink, FileSource, Out, ReplySink, SocketSource, Threads};
@@ -2010,7 +2010,7 @@ async fn notify<W: Socket>(connection: Arc<Connection<Stream<W>>>) {
                 };
                 sink.put(&bytes).await.is_ok() && sink.flush().await.is_ok()
             }
-            Wake::Notice(Notice::Part(entries)) => {
+            Wake::Notice(Notice::Part(snapshot)) => {
                 let Ok(mut piece) = connection
                     .buffer(size_of::<ShareEntryHeader>() + LIMITS.path_max as usize, 1)
                     .await
@@ -2020,7 +2020,7 @@ async fn notify<W: Socket>(connection: Arc<Connection<Stream<W>>>) {
                 let Ok(mut sink) = connection.writer().await else {
                     return;
                 };
-                stream_part(&mut sink, &entries, &mut piece).await.is_ok()
+                stream_part(&mut sink, &snapshot, &mut piece).await.is_ok()
                     && sink.flush().await.is_ok()
             }
         };
@@ -2049,7 +2049,7 @@ async fn stop_receiving_at_drain<W: Socket>(connection: Arc<Connection<Stream<W>
 
 async fn stream_part<O: Out>(
     sink: &mut O,
-    entries: &[(String, crate::share::ShareEntry)],
+    snapshot: &Snapshot,
     piece: &mut Buffer,
 ) -> io::Result<()> {
     let mut head = [0u8; FrameWriter::notification_len::<ShareSnapshotPart>(0)];
@@ -2057,7 +2057,7 @@ async fn stream_part<O: Out>(
         .and_then(FrameWriter::finish)
         .map_err(framing)?;
     sink.put(head).await?;
-    for (path, entry) in entries {
+    for (path, entry) in snapshot.entries() {
         let Some(len) = encode_entry(path, entry, piece) else {
             tracing::error!(path, "a share entry could not be encoded");
             continue;

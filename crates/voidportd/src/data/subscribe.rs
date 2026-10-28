@@ -29,6 +29,7 @@ use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 
 use crate::data::recall::RecallNotice;
+use crate::namespace::Namespace;
 use crate::registry::Registry;
 use crate::share::{ShareEntry, ShareKind, ShareSet, share_set};
 
@@ -41,7 +42,25 @@ pub enum Notice {
     /// A notification frame, whole. It bypasses request-id retirement: a
     /// notification replies to no request.
     Frame(NoticeFrame),
-    Part(Vec<(String, ShareEntry)>),
+    Part(Snapshot),
+}
+
+/// The set the subscriber was registered with, read only through the entries
+/// a receiver accepts.
+#[derive(Debug)]
+pub struct Snapshot(Arc<ShareSet>);
+
+impl Snapshot {
+    /// An entry whose path is longer than the kernel accepts for a path is
+    /// left out, because a receiver would fail on its piece.
+    pub fn entries(&self) -> impl Iterator<Item = (&String, &ShareEntry)> {
+        self.0.iter().filter(|(path, _)| fits(path))
+    }
+
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.entries().count()
+    }
 }
 
 #[derive(Debug)]
@@ -245,7 +264,7 @@ struct Subscriber {
     queue: Arc<NotificationQueue>,
     /// A delta is the difference between this and a fresh computation, so an
     /// event is a function of the session-scoped set, not of the raw table.
-    entries: ShareSet,
+    entries: Arc<ShareSet>,
 }
 
 impl Subscribers {
@@ -282,8 +301,10 @@ impl Subscribers {
             queue.finish(ended_frame(SHARE_END_NAMESPACE_REMOVED));
             return;
         };
-        let entries = share_set(&namespace, subpath);
+        let entries = shared_set(&namespace, subpath);
         queue.resume(snapshot_frames(&entries));
+        // A BTreeMap insert cannot return an error, so a refusal of its node
+        // aborts the process.
         drop(self.locked().insert(
             id,
             Subscriber {
@@ -321,7 +342,7 @@ impl Subscribers {
             drop(subscribers.remove(&id));
             return;
         };
-        let entries = share_set(&namespace, &subscriber.subpath);
+        let entries = shared_set(&namespace, &subscriber.subpath);
         subscriber.queue.resume(snapshot_frames(&entries));
         subscriber.entries = entries;
     }
@@ -333,9 +354,7 @@ impl Subscribers {
     /// A namespace that has left the registry ends the streams of its subscribers
     /// with a final `ended` event: a frozen tombstone can never change again.
     pub fn republish(&self, registry: &Registry) {
-        let mut subscribers = self.locked();
-        let mut ended = Vec::new();
-        for (id, subscriber) in subscribers.iter_mut() {
+        self.locked().retain(|_, subscriber| {
             let Some(namespace) = registry.get(&subscriber.name) else {
                 // Through `finish`, not `push`: the subscriber is about to leave
                 // the registry, so a lapsed queue that swallowed this frame could
@@ -343,14 +362,11 @@ impl Subscribers {
                 subscriber
                     .queue
                     .finish(ended_frame(SHARE_END_NAMESPACE_REMOVED));
-                ended.push(*id);
-                continue;
+                return false;
             };
-            subscriber.publish(&self.memory, share_set(&namespace, &subscriber.subpath));
-        }
-        for id in ended {
-            drop(subscribers.remove(&id));
-        }
+            subscriber.publish(&self.memory, shared_set(&namespace, &subscriber.subpath));
+            true
+        });
     }
 
     fn locked(&self) -> MutexGuard<'_, BTreeMap<u64, Subscriber>> {
@@ -361,7 +377,7 @@ impl Subscribers {
 impl Subscriber {
     /// The publish path cannot wait for memory, and a delta can be replaced by
     /// a snapshot, so a refused delta lapses the queue.
-    fn publish(&mut self, memory: &Arc<Memory>, entries: ShareSet) {
+    fn publish(&mut self, memory: &Arc<Memory>, entries: Arc<ShareSet>) {
         let queued = memory.optional(|attempt| {
             let mut frames = diff_frames(attempt, &self.entries, &entries)?;
             self.queue.push(attempt, &mut frames)
@@ -373,25 +389,34 @@ impl Subscriber {
     }
 }
 
-/// An entry whose path is longer than the kernel accepts for a path is left out,
-/// with a log, because a receiver would refuse its piece. The count the begin
-/// contains is the count the part contains. An empty share set still brackets
-/// itself, with no part between.
-fn snapshot_frames(entries: &ShareSet) -> impl Iterator<Item = Notice> + use<> {
-    let longest = LIMITS.path_max.saturating_sub(1) as usize;
-    let carried: Vec<(String, ShareEntry)> = entries
-        .iter()
-        .filter(|(path, _)| {
-            let fits = path.len() <= longest;
-            if !fits {
-                tracing::error!(path, "a share path is longer than a path can be carried");
-            }
-            fits
-        })
-        .map(|(path, entry)| (path.clone(), *entry))
-        .collect();
-    let begin = begin_frame(carried.len()).map(|begin| Notice::Frame(NoticeFrame::Fixed(begin)));
-    let part = (!carried.is_empty()).then_some(Notice::Part(carried));
+/// One set for the subscriber and its snapshot, which the snapshot shares
+/// instead of copying, since it is made under the publish lock.
+fn shared_set(namespace: &Namespace, subpath: &NamespacePath) -> Arc<ShareSet> {
+    // `Arc::new` cannot return an error, so a refusal of the set aborts the
+    // process.
+    Arc::new(share_set(namespace, subpath))
+}
+
+fn fits(path: &str) -> bool {
+    path.len() <= LIMITS.path_max.saturating_sub(1) as usize
+}
+
+/// The begin frame contains the number of [`Snapshot::entries`] that the parts
+/// send, and each entry left out is logged. An empty share set still
+/// brackets itself, with the begin and end frames next to each other.
+fn snapshot_frames(entries: &Arc<ShareSet>) -> impl Iterator<Item = Notice> + use<> {
+    for path in entries.keys().filter(|path| !fits(path)) {
+        tracing::error!(
+            path,
+            "The snapshot omits a shared folder because its path exceeds the maximum length \
+             allowed by the protocol, so the subscriber does not see that folder. Share the \
+             folder under a shorter path to include it in future snapshots."
+        );
+    }
+    let snapshot = Snapshot(Arc::clone(entries));
+    let count = snapshot.count();
+    let begin = begin_frame(count).map(|begin| Notice::Frame(NoticeFrame::Fixed(begin)));
+    let part = (count > 0).then_some(Notice::Part(snapshot));
     let end = end_frame().map(|end| Notice::Frame(NoticeFrame::Fixed(end)));
     [begin, part, end].into_iter().flatten()
 }
@@ -677,10 +702,10 @@ mod tests {
     fn a_snapshot_is_a_begin_some_parts_and_an_end() {
         use voidport_proto::opcode::notifications;
 
-        let frames = snapshot_frames(&set(&[
+        let frames = snapshot_frames(&Arc::new(set(&[
             ("/a", EffectiveMode::Rw, ShareKind::Directory),
             ("/b", EffectiveMode::Ro, ShareKind::File),
-        ]));
+        ])));
         let opcodes: Vec<u16> = frames.map(|notice| notice_opcode(&notice)).collect();
         assert_eq!(
             opcodes,
@@ -691,7 +716,7 @@ mod tests {
             ]
         );
 
-        let empty: Vec<u16> = snapshot_frames(&ShareSet::new())
+        let empty: Vec<u16> = snapshot_frames(&Arc::default())
             .map(|notice| notice_opcode(&notice))
             .collect();
         assert_eq!(
@@ -708,17 +733,18 @@ mod tests {
         use voidport_proto::opcode::notifications;
 
         let long = "b".repeat(3000);
-        let entries: ShareSet = (0..2000)
+        let entries: Arc<ShareSet> = (0..2000)
             .map(|index| {
                 (
                     format!("/{index:06}{long}"),
                     entry(EffectiveMode::Rw, ShareKind::Directory),
                 )
             })
-            .collect();
-        let parts: Vec<Vec<(String, ShareEntry)>> = snapshot_frames(&entries)
+            .collect::<ShareSet>()
+            .into();
+        let parts: Vec<Snapshot> = snapshot_frames(&entries)
             .filter_map(|notice| match notice {
-                Notice::Part(entries) => Some(entries),
+                Notice::Part(snapshot) => Some(snapshot),
                 Notice::Frame(frame) => {
                     assert_ne!(opcode(&frame), notifications::SHARE_SNAPSHOT_PART);
                     None
@@ -726,9 +752,9 @@ mod tests {
             })
             .collect();
         assert_eq!(parts.len(), 1, "one part, whatever the size");
-        assert_eq!(parts[0].len(), entries.len());
+        assert_eq!(parts[0].count(), entries.len());
         let mut piece = vec![0u8; size_of::<ShareEntryHeader>() + LIMITS.path_max as usize];
-        for (path, entry) in &parts[0] {
+        for (path, entry) in parts[0].entries() {
             let len = encode_entry(path, entry, &mut piece).expect("an entry fits its piece");
             assert_eq!(len, size_of::<ShareEntryHeader>() + path.len());
         }
@@ -737,15 +763,15 @@ mod tests {
     #[test]
     fn a_path_longer_than_a_path_can_be_is_left_out_of_the_snapshot() {
         let long = format!("/{}", "c".repeat(LIMITS.path_max as usize));
-        let entries = set(&[
+        let entries = Arc::new(set(&[
             ("/a", EffectiveMode::Rw, ShareKind::Directory),
             (&long, EffectiveMode::Ro, ShareKind::File),
-        ]);
+        ]));
         let notices: Vec<Notice> = snapshot_frames(&entries).collect();
-        let Some(Notice::Part(carried)) = notices.get(1) else {
+        let Some(Notice::Part(part)) = notices.get(1) else {
             panic!("a part follows the begin");
         };
-        assert_eq!(carried.len(), 1);
+        assert_eq!(part.count(), 1);
         let Notice::Frame(begin) = &notices[0] else {
             panic!("the begin is a frame");
         };
@@ -847,10 +873,10 @@ mod tests {
             name: NamespaceName::new("shares").expect("a valid name"),
             subpath: NamespacePath::root(),
             queue: Arc::clone(&queue),
-            entries: set(&[]),
+            entries: Arc::default(),
         };
-        let added = set(&[("/a", EffectiveMode::Rw, ShareKind::File)]);
-        subscriber.publish(&memory, added.clone());
+        let added = Arc::new(set(&[("/a", EffectiveMode::Rw, ShareKind::File)]));
+        subscriber.publish(&memory, Arc::clone(&added));
         assert!(lapsed(&queue));
         assert!(!pending(&mut pressure).await, "the refusal raised pressure");
         assert_eq!(
