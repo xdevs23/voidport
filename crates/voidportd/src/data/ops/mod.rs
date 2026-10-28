@@ -7,8 +7,10 @@ pub mod file;
 mod node;
 mod xattr;
 
+use std::sync::Arc;
+
 use rustix::io::Errno;
-use voidport_memory::Buffer;
+use voidport_memory::{Buffer, Memory};
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::{Frame, FrameWriter};
@@ -24,6 +26,7 @@ pub use file::LockWait;
 use voidport_rules::Name;
 
 use super::cache::{Postponed, Unserved};
+use super::locks::Records;
 use super::session::Session;
 
 #[derive(Debug)]
@@ -52,6 +55,11 @@ pub enum Served {
     /// Nothing ran: the cache of the file delays the request. The caller waits
     /// until it may go ahead and runs it again.
     Postponed(Postponed),
+    /// Nothing ran: the host failed to allocate room for this many lock ranges
+    /// that the request needs, on a pool thread, which may not wait for it.
+    /// The caller waits for the room and runs the request again with it in
+    /// [`Buffers::records`].
+    NeedsRoom(usize),
     /// A confirm to write back, and then register the share subscription of the
     /// session. The confirm reply must precede the first snapshot part, and
     /// registration queues the snapshot, so the connection layer registers after
@@ -63,17 +71,23 @@ pub enum Served {
 pub struct Buffers {
     pub reply: Option<Buffer>,
     pub list: Option<Buffer>,
+    pub records: Option<Records>,
 }
 
 type OpResult = Result<Reply, Errno>;
 
-pub fn serve(session: &Session, bytes: &[u8], buffers: Buffers) -> Result<Served, FramingError> {
+pub fn serve(
+    session: &Session,
+    memory: &Arc<Memory>,
+    bytes: &[u8],
+    buffers: Buffers,
+) -> Result<Served, FramingError> {
     let frame = Frame::parse(bytes, &LIMITS)?;
     let request_id = frame.request_id();
     let opcode = frame
         .opcode()
         .map_err(|unknown| FramingError::UnknownOpcode { opcode: unknown.0 })?;
-    match serve_request(session, &frame, opcode, buffers)? {
+    match serve_request(session, memory, &frame, opcode, buffers)? {
         Ok(served) => Ok(served),
         Err(errno) => Ok(Served::Reply(Reply::Frame(error_reply(
             request_id, opcode, errno,
@@ -83,6 +97,7 @@ pub fn serve(session: &Session, bytes: &[u8], buffers: Buffers) -> Result<Served
 
 fn serve_request(
     session: &Session,
+    memory: &Arc<Memory>,
     frame: &Frame<'_>,
     opcode: Opcode,
     buffers: Buffers,
@@ -100,6 +115,7 @@ fn serve_request(
 
     let context = Context {
         session,
+        memory,
         request_id,
     };
     if opcode == Opcode::Subscribe {
@@ -148,10 +164,12 @@ fn serve_request(
         // Handled before dispatch because it may not be finished when its
         // function returns: a blocking request whose range is held hands back a
         // wait instead of a frame, and so does the cache of the file.
-        let locked = file::setlk(&context, frame.request()?).map(|locked| match locked {
-            file::Locked::Answered(reply) => Served::Reply(reply),
-            file::Locked::Waiting(wait) => Served::Waiting(wait),
-        });
+        let locked =
+            file::setlk(&context, frame.request()?, buffers.records).map(|locked| match locked {
+                file::Locked::Answered(reply) => Served::Reply(reply),
+                file::Locked::Waiting(wait) => Served::Waiting(wait),
+                file::Locked::NeedsRoom(len) => Served::NeedsRoom(len),
+            });
         return Ok(unserved(locked));
     }
     Ok(dispatch(&context, opcode, frame, buffers)?.map(Served::Reply))
@@ -218,6 +236,7 @@ fn unserved(served: Result<Served, Unserved>) -> Result<Served, Errno> {
 #[derive(Clone, Copy)]
 pub struct Context<'a> {
     pub session: &'a Session,
+    pub memory: &'a Arc<Memory>,
     pub request_id: u64,
 }
 

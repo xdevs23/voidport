@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
+use voidport_memory::{Memory, Reserved};
 
 use crate::host::Description;
 use crate::host::attr::NodeIdentity;
@@ -65,17 +66,42 @@ impl LockAccess {
     }
 }
 
+/// The lock ranges of one holder.
+pub type Records = Reserved<(LockKind, LockRange)>;
+
+/// Where the record of a lock change gets its room: from `reserved`, an empty
+/// reservation, when it has enough, else from `memory` without waiting, since
+/// a change runs on a pool thread or in the order of its link.
+#[derive(Debug)]
+pub struct RecordRoom<'a> {
+    pub memory: &'a Arc<Memory>,
+    pub reserved: Option<Records>,
+}
+
 /// In the coordinates of the kernel (see [`LockRange::as_held`]): sorted,
 /// disjoint, never of kind unlock.
 #[derive(Debug, Default)]
 struct Held {
-    ranges: Vec<(LockKind, LockRange)>,
+    ranges: Records,
 }
 
 impl Held {
-    fn apply(&mut self, kind: LockKind, range: LockRange) {
-        let mut ranges = Vec::with_capacity(self.ranges.len() + 2);
-        for &(held, span) in &self.ranges {
+    /// Room for the ranges once one range changes. A held span keeps at most
+    /// its parts outside the change: one piece, or two for the one span that
+    /// contains the change. The change adds one span. `Err` is the number of
+    /// ranges the host failed to allocate room for.
+    fn room(&self, room: RecordRoom<'_>) -> Result<Records, usize> {
+        let len = self.ranges.len() + 2;
+        room.reserved
+            .filter(|reserved| reserved.capacity() >= len)
+            .or_else(|| room.memory.optional(|attempt| attempt.reserved(len)))
+            .ok_or(len)
+    }
+
+    /// The ranges once `range` is set to `kind`, built in `ranges`, which is
+    /// the empty reservation [`Self::room`] gave.
+    fn applied(&self, kind: LockKind, range: LockRange, mut ranges: Records) -> Records {
+        for &(held, span) in self.ranges.iter() {
             if span.end < range.start || span.start > range.end {
                 ranges.push((held, span));
                 continue;
@@ -94,20 +120,17 @@ impl Held {
         if kind != LockKind::Unlock {
             ranges.push((kind, range));
         }
-        ranges.sort_by_key(|&(_, span)| span.start);
+        // The spans are disjoint, so no two start at one offset.
+        ranges.sort_unstable_by_key(|&(_, span)| span.start);
         // Adjacent ranges of one kind are one lock, as the kernel merges them.
-        let mut merged: Vec<(LockKind, LockRange)> = Vec::with_capacity(ranges.len());
-        for (held, span) in ranges {
-            match merged.last_mut() {
-                Some((last, joined))
-                    if *last == held && joined.end.checked_add(1) == Some(span.start) =>
-                {
-                    joined.end = span.end;
-                }
-                _ => merged.push((held, span)),
+        ranges.dedup_by(|&mut (held, span), (last, joined)| {
+            let adjacent = *last == held && joined.end.checked_add(1) == Some(span.start);
+            if adjacent {
+                joined.end = span.end;
             }
-        }
-        self.ranges = merged;
+            adjacent
+        });
+        ranges
     }
 
     fn is_empty(&self) -> bool {
@@ -158,6 +181,9 @@ impl Holder {
 pub enum Placed {
     Done,
     Waiting,
+    /// Nothing changed: the host failed to allocate room for this many ranges
+    /// to record the change.
+    NeedsRoom(usize),
 }
 
 #[derive(Debug, Default)]
@@ -199,44 +225,57 @@ impl FileLocks {
         range: LockRange,
         wait: bool,
         description: &Arc<Description>,
+        room: RecordRoom<'_>,
     ) -> Result<Placed, Errno> {
         if kind == LockKind::Unlock {
-            return self.unlock(holder, range).map(|()| Placed::Done);
+            return self.unlock(holder, range, room);
         }
         let mut state = self.state();
         state.carry(kind, description)?;
-        match state.lock(holder, kind, range) {
+        let placed = match state.lock(holder, kind, range, room) {
             Err(error) if is_conflict(error) && wait => {
                 state.holders.entry(holder).or_default().waiters += 1;
-                Ok(Placed::Waiting)
+                return Ok(Placed::Waiting);
             }
-            placed => {
-                state.forget_if_idle(holder);
-                placed.map(|()| Placed::Done)
-            }
-        }
-    }
-
-    pub fn unlock(&self, holder: u64, range: LockRange) -> Result<(), Errno> {
-        let mut state = self.state();
-        state.unlock(holder, range.as_held()?);
+            placed => placed,
+        };
         state.forget_if_idle(holder);
-        Ok(())
+        placed
     }
 
-    pub fn retry(&self, holder: u64, kind: LockKind, range: LockRange) -> Result<bool, Errno> {
+    /// Returns [`Placed::Done`] or [`Placed::NeedsRoom`].
+    pub fn unlock(
+        &self,
+        holder: u64,
+        range: LockRange,
+        room: RecordRoom<'_>,
+    ) -> Result<Placed, Errno> {
+        let mut state = self.state();
+        let unlocked = state.unlock(holder, range.as_held()?, room);
+        state.forget_if_idle(holder);
+        Ok(unlocked)
+    }
+
+    /// Returns [`Placed::Waiting`] while another holder has the range.
+    pub fn retry(
+        &self,
+        holder: u64,
+        kind: LockKind,
+        range: LockRange,
+        room: RecordRoom<'_>,
+    ) -> Result<Placed, Errno> {
         let mut state = self.state();
         if state.released {
             return Err(Errno::BADF);
         }
-        match state.lock(holder, kind, range) {
-            Ok(()) => {
+        match state.lock(holder, kind, range, room) {
+            Ok(Placed::Done) => {
                 let waiting = state.holders.entry(holder).or_default();
                 waiting.waiters = waiting.waiters.saturating_sub(1);
-                Ok(true)
+                Ok(Placed::Done)
             }
-            Err(error) if is_conflict(error) => Ok(false),
-            Err(error) => Err(error),
+            Err(error) if is_conflict(error) => Ok(Placed::Waiting),
+            retried => retried,
         }
     }
 
@@ -260,9 +299,13 @@ impl FileLocks {
             .sum()
     }
 
+    /// Uses no memory: the holder does not record a range.
     pub fn release_holder(&self, holder: u64) {
         let mut state = self.state();
-        state.unlock(holder, LockRange::whole_file());
+        state.release_on_host(holder, LockRange::whole_file());
+        if let Some(released) = state.holders.get_mut(&holder) {
+            released.held = Held::default();
+        }
         state.forget_if_idle(holder);
     }
 
@@ -342,45 +385,72 @@ impl SetState {
         Ok(())
     }
 
-    fn lock(&mut self, holder: u64, kind: LockKind, range: LockRange) -> Result<(), Errno> {
+    /// The change is recorded before it is sent to the host, so a change
+    /// whose record has no room leaves the host and the set as they were.
+    fn lock(
+        &mut self,
+        holder: u64,
+        kind: LockKind,
+        range: LockRange,
+        room: RecordRoom<'_>,
+    ) -> Result<Placed, Errno> {
         let held = range.as_held()?;
         if self.conflict(holder, kind, held).is_some() {
             return Err(Errno::AGAIN);
         }
         let description = self.description.as_ref().ok_or(Errno::BADF)?;
+        let none = Held::default();
+        let current = self
+            .holders
+            .get(&holder)
+            .map_or(&none, |holder| &holder.held);
+        let applied = match current.room(room) {
+            Ok(room) => current.applied(kind, held, room),
+            Err(len) => return Ok(Placed::NeedsRoom(len)),
+        };
         set(description.fd(), kind, range)?;
-        self.holders
-            .entry(holder)
-            .or_default()
-            .held
-            .apply(kind, held);
-        Ok(())
+        self.holders.entry(holder).or_default().held.ranges = applied;
+        Ok(Placed::Done)
     }
 
-    fn unlock(&mut self, holder: u64, range: LockRange) {
+    /// Returns [`Placed::Done`] or [`Placed::NeedsRoom`]. A change whose
+    /// record has no room is not sent to the host.
+    fn unlock(&mut self, holder: u64, range: LockRange, room: RecordRoom<'_>) -> Placed {
         let Some(released) = self.holders.get(&holder) else {
+            return Placed::Done;
+        };
+        let remaining = match released.held.room(room) {
+            Ok(room) => released.held.applied(LockKind::Unlock, range, room),
+            Err(len) => return Placed::NeedsRoom(len),
+        };
+        self.release_on_host(holder, range);
+        if let Some(released) = self.holders.get_mut(&holder) {
+            released.held.ranges = remaining;
+        }
+        Placed::Done
+    }
+
+    /// Releases on the host the part of `range` that `holder` has locked and
+    /// no other holder of the set has.
+    fn release_on_host(&self, holder: u64, range: LockRange) {
+        let (Some(released), Some(description)) = (self.holders.get(&holder), &self.description)
+        else {
             return;
         };
-        if let Some(description) = &self.description {
-            let mut others: Vec<LockRange> = self
-                .holders
+        let others = || {
+            self.holders
                 .iter()
                 .filter(|&(&other, _)| other != holder)
                 .flat_map(|(_, other)| other.held.ranges.iter().map(|&(_, span)| span))
-                .collect();
-            others.sort_by_key(|span| span.start);
-            for &(_, span) in &released.held.ranges {
-                if span.end < range.start || span.start > range.end {
-                    continue;
-                }
-                let piece = LockRange::new(span.start.max(range.start), span.end.min(range.end));
-                for free in uncovered(piece, &others) {
-                    unlock_on_host(description, free.from_held());
-                }
+        };
+        for &(_, span) in released.held.ranges.iter() {
+            if span.end < range.start || span.start > range.end {
+                continue;
             }
-        }
-        if let Some(released) = self.holders.get_mut(&holder) {
-            released.held.apply(LockKind::Unlock, range);
+            let piece = LockRange::new(span.start.max(range.start), span.end.min(range.end));
+            for free in uncovered(piece, others) {
+                unlock_on_host(description, free.from_held());
+            }
         }
     }
 
@@ -401,7 +471,7 @@ impl SetState {
 
     fn place_union(&self, description: &Description) -> Result<(), Errno> {
         for holder in self.holders.values() {
-            for &(held, span) in &holder.held.ranges {
+            for &(held, span) in holder.held.ranges.iter() {
                 set(description.fd(), held, span.from_held())?;
             }
         }
@@ -409,27 +479,28 @@ impl SetState {
     }
 }
 
-fn uncovered(range: LockRange, taken: &[LockRange]) -> Vec<LockRange> {
-    let mut free = Vec::new();
+/// The parts of `range` that no span of `taken` covers, in order. The spans
+/// are scanned again for each part instead of collected and sorted, so the
+/// release of every lock of a holder allocates nothing.
+fn uncovered<I: Iterator<Item = LockRange>>(
+    range: LockRange,
+    taken: impl Fn() -> I,
+) -> impl Iterator<Item = LockRange> {
     let mut next = Some(range.start);
-    for span in taken {
-        let Some(start) = next else {
-            break;
-        };
-        if span.end < start || span.start > range.end {
-            continue;
+    std::iter::from_fn(move || {
+        while let Some(start) = next.filter(|&start| start <= range.end) {
+            let first = taken()
+                .filter(|span| span.end >= start && span.start <= range.end)
+                .min_by_key(|span| span.start);
+            next = first.and_then(|span| span.end.checked_add(1));
+            match first {
+                Some(span) if span.start <= start => {}
+                Some(span) => return Some(LockRange::new(start, span.start - 1)),
+                None => return Some(LockRange::new(start, range.end)),
+            }
         }
-        if span.start > start {
-            free.push(LockRange::new(start, span.start - 1));
-        }
-        next = span.end.checked_add(1);
-    }
-    if let Some(start) = next
-        && start <= range.end
-    {
-        free.push(LockRange::new(start, range.end));
-    }
-    free
+        None
+    })
 }
 
 /// When the last handle leaves, every lock in the set is released while the

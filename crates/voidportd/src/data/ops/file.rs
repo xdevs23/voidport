@@ -5,6 +5,7 @@ use std::time::Duration;
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use voidport_control::HostDirectIo;
+use voidport_memory::Memory;
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::message::Request;
@@ -25,7 +26,7 @@ use super::node::entry_of;
 use super::{Context, OpResult, Reply, name_of};
 use crate::data::cache::{Grant, Pages, Unserved};
 use crate::data::handle::{Backing, FileHandle, Handle};
-use crate::data::locks::{FileLocks, Placed};
+use crate::data::locks::{FileLocks, Placed, RecordRoom, Records};
 use crate::data::node::Node;
 use crate::data::session::{Link, Session};
 use crate::data::unnamed::NodeFd;
@@ -325,6 +326,9 @@ pub fn getlk(context: &Context<'_>, request: Request<'_, GetlkRequest>) -> Resul
 pub enum Locked {
     Answered(Reply),
     Waiting(LockWait),
+    /// Nothing changed: the host failed to allocate room for this many ranges
+    /// to record the lock.
+    NeedsRoom(usize),
 }
 
 /// The locks of the wire lock holders of the session are on one open file
@@ -341,9 +345,13 @@ pub enum Locked {
 /// A blocking request never blocks a thread: the host call is always the
 /// non-blocking one, and a conflict on a request that asked to wait becomes a
 /// [`LockWait`] the connection polls asynchronously.
+///
+/// `records` is the room that an earlier run of the request asked for in
+/// [`Locked::NeedsRoom`].
 pub fn setlk(
     context: &Context<'_>,
     request: Request<'_, SetlkRequest>,
+    records: Option<Records>,
 ) -> Result<Locked, Unserved> {
     let body = request.body();
     let file = context.session.handles().file(body.handle.get())?;
@@ -351,21 +359,27 @@ pub fn setlk(
     file.permits(kind)?;
     let holder = body.lock.owner.get();
     let wait = body.flags.get() & setlk_flags::WAIT != 0;
+    let room = RecordRoom {
+        memory: context.memory,
+        reserved: records,
+    };
     let placed = match kind {
-        LockKind::Unlock => file.locks().unlock(holder, range).map(|()| Placed::Done)?,
+        LockKind::Unlock => file.locks().unlock(holder, range, room)?,
         LockKind::Read | LockKind::Write => {
             file.locks()
-                .place(holder, kind, range, wait, file.io()?.description())?
+                .place(holder, kind, range, wait, file.io()?.description(), room)?
         }
     };
     match placed {
         Placed::Done => Ok(Locked::Answered(context.reply(&SetlkResponse {})?)),
+        Placed::NeedsRoom(len) => Ok(Locked::NeedsRoom(len)),
         Placed::Waiting => Ok(Locked::Waiting(LockWait {
             locks: Arc::downgrade(file.locks()),
             holder,
             kind,
             range,
             request_id: context.request_id,
+            memory: Arc::clone(context.memory),
             attempts: 0,
             settled: false,
         })),
@@ -397,6 +411,8 @@ pub struct LockWait {
     kind: LockKind,
     range: LockRange,
     request_id: u64,
+    /// The memory that an attempt waits on for the room of its record.
+    memory: Arc<Memory>,
     attempts: u32,
     /// Tells the drop glue a cancelled wait from a finished one.
     settled: bool,
@@ -413,15 +429,18 @@ impl LockWait {
     /// releases its locks and leaves this wait waiting, as it does locally. The
     /// close of the last handle of the session on the file ends it with `EBADF`.
     pub async fn settle(mut self, link: &Link) -> Option<Result<FixedFrame, FramingError>> {
+        let mut room = None;
+        tokio::time::sleep(self.backoff()).await;
         loop {
-            tokio::time::sleep(self.backoff()).await;
-            let attempt = link.unless_closed(|| self.retry())?;
+            let attempt = link.unless_closed(|| self.retry(room.take()))?;
             match attempt {
-                Ok(true) => {
+                Ok(Placed::Done) => {
                     self.settled = true;
                     return Some(self.encode(Ok(())));
                 }
-                Ok(false) => {}
+                Ok(Placed::Waiting) => tokio::time::sleep(self.backoff()).await,
+                // The attempt is made again at once with the room.
+                Ok(Placed::NeedsRoom(len)) => room = Some(self.memory.reserved(len).await),
                 Err(error) => {
                     self.settled = true;
                     self.abandon();
@@ -471,11 +490,15 @@ impl LockWait {
 impl LockWait {
     /// A set gone with the last handle of the session on the file returns
     /// `EBADF`, as a waiting lock whose descriptor was closed does.
-    fn retry(&self) -> Result<bool, Errno> {
+    fn retry(&self, reserved: Option<Records>) -> Result<Placed, Errno> {
+        let room = RecordRoom {
+            memory: &self.memory,
+            reserved,
+        };
         self.locks
             .upgrade()
             .ok_or(Errno::BADF)?
-            .retry(self.holder, self.kind, self.range)
+            .retry(self.holder, self.kind, self.range, room)
     }
 
     fn abandon(&self) {

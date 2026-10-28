@@ -3,6 +3,7 @@ use crate::host::attr::HostAttr;
 use crate::host::open::reopen;
 use std::fs;
 use std::os::fd::{AsFd, OwnedFd};
+use voidport_memory::Memory;
 use voidport_test_host::TempDir;
 
 const READ_ONLY: LockAccess = LockAccess {
@@ -21,6 +22,44 @@ fn placed(placed: Result<Placed, Errno>, expected: &str) {
         matches!(placed.expect(expected), Placed::Done),
         "{expected}"
     );
+}
+
+/// Room from the host for each record.
+fn room(memory: &Arc<Memory>) -> RecordRoom<'_> {
+    RecordRoom {
+        memory,
+        reserved: None,
+    }
+}
+
+/// The calls of the set with room from the host for the record.
+impl FileLocks {
+    fn place_with_room(
+        &self,
+        holder: u64,
+        kind: LockKind,
+        range: LockRange,
+        wait: bool,
+        description: &Arc<Description>,
+    ) -> Result<Placed, Errno> {
+        self.place(
+            holder,
+            kind,
+            range,
+            wait,
+            description,
+            room(&Memory::host()),
+        )
+    }
+
+    fn retry_with_room(
+        &self,
+        holder: u64,
+        kind: LockKind,
+        range: LockRange,
+    ) -> Result<Placed, Errno> {
+        self.retry(holder, kind, range, room(&Memory::host()))
+    }
 }
 
 fn pin(path: &std::path::Path) -> Arc<OwnedFd> {
@@ -72,7 +111,7 @@ fn a_holder_locks_through_any_handle_and_never_conflicts_with_itself() {
     let (locks, description, probe) = file(&scratch, "file");
     for _ in 0..2 {
         placed(
-            locks.place(1, LockKind::Write, range(0, 9), false, &description),
+            locks.place_with_room(1, LockKind::Write, range(0, 9), false, &description),
             "the holder's own lock",
         );
     }
@@ -85,7 +124,7 @@ fn a_holder_locks_through_any_handle_and_never_conflicts_with_itself() {
     );
     assert_eq!(
         locks
-            .place(2, LockKind::Write, range(5, 6), false, &description)
+            .place_with_room(2, LockKind::Write, range(5, 6), false, &description)
             .expect_err("another holder does"),
         Errno::AGAIN
     );
@@ -101,7 +140,7 @@ fn a_record_is_kept_only_while_its_holder_has_a_lock_or_a_wait() {
     let scratch = TempDir::new("locks");
     let (locks, description, probe) = file(&scratch, "file");
     placed(
-        locks.place(1, LockKind::Unlock, range(0, 9), false, &description),
+        locks.place_with_room(1, LockKind::Unlock, range(0, 9), false, &description),
         "nothing to release",
     );
     assert_eq!(
@@ -111,12 +150,12 @@ fn a_record_is_kept_only_while_its_holder_has_a_lock_or_a_wait() {
     );
 
     placed(
-        locks.place(1, LockKind::Write, range(0, 9), false, &description),
+        locks.place_with_room(1, LockKind::Write, range(0, 9), false, &description),
         "free",
     );
     assert_eq!(
         locks
-            .place(2, LockKind::Write, range(0, 9), false, &description)
+            .place_with_room(2, LockKind::Write, range(0, 9), false, &description)
             .expect_err("locked by lock holder 1"),
         Errno::AGAIN
     );
@@ -127,12 +166,12 @@ fn a_record_is_kept_only_while_its_holder_has_a_lock_or_a_wait() {
     );
 
     placed(
-        locks.place(2, LockKind::Write, range(20, 29), false, &description),
+        locks.place_with_room(2, LockKind::Write, range(20, 29), false, &description),
         "free",
     );
     assert_eq!(
         locks
-            .place(2, LockKind::Write, range(0, 9), false, &description)
+            .place_with_room(2, LockKind::Write, range(0, 9), false, &description)
             .expect_err("still locked by lock holder 1"),
         Errno::AGAIN
     );
@@ -142,12 +181,12 @@ fn a_record_is_kept_only_while_its_holder_has_a_lock_or_a_wait() {
     );
 
     placed(
-        locks.place(1, LockKind::Unlock, range(0, 4), false, &description),
+        locks.place_with_room(1, LockKind::Unlock, range(0, 4), false, &description),
         "releases",
     );
     assert_eq!(locks.state().holders.len(), 2);
     placed(
-        locks.place(1, LockKind::Unlock, range(5, 9), false, &description),
+        locks.place_with_room(1, LockKind::Unlock, range(5, 9), false, &description),
         "releases",
     );
     assert_eq!(locks.state().holders.len(), 1);
@@ -164,13 +203,13 @@ fn read_locks_move_to_the_description_the_session_opens_again() {
     let read_only = described(&pinned, OFlags::RDONLY);
     for span in [range(0, 9), range(20, 29)] {
         placed(
-            locks.place(1, LockKind::Read, span, false, &read_only),
+            locks.place_with_room(1, LockKind::Read, span, false, &read_only),
             "free",
         );
     }
     assert_eq!(
         locks
-            .place(1, LockKind::Write, range(40, 49), false, &read_only)
+            .place_with_room(1, LockKind::Write, range(40, 49), false, &read_only)
             .expect_err("a read-only description has no write lock"),
         Errno::BADF
     );
@@ -184,14 +223,14 @@ fn read_locks_move_to_the_description_the_session_opens_again() {
         "the old description is another opener's now, and meets the set's locks"
     );
     placed(
-        locks.place(1, LockKind::Write, range(40, 49), false, &both),
+        locks.place_with_room(1, LockKind::Write, range(40, 49), false, &both),
         "the new description accepts it",
     );
     for span in [range(0, 9), range(20, 29), range(40, 49)] {
         assert!(taken(&probe, span), "{span:?} is still the holder's");
     }
     placed(
-        locks.place(1, LockKind::Write, range(0, 9), false, &both),
+        locks.place_with_room(1, LockKind::Write, range(0, 9), false, &both),
         "converts",
     );
     assert!(
@@ -205,7 +244,7 @@ fn read_locks_move_to_the_description_the_session_opens_again() {
 fn waiting(locks: &FileLocks, description: &Arc<Description>, holder: u64, span: LockRange) {
     assert!(
         matches!(
-            locks.place(holder, LockKind::Write, span, true, description),
+            locks.place_with_room(holder, LockKind::Write, span, true, description),
             Ok(Placed::Waiting)
         ),
         "the range is locked, so the request waits"
@@ -217,25 +256,25 @@ fn a_waiting_request_keeps_its_record_until_it_ends() {
     let scratch = TempDir::new("locks");
     let (locks, description, probe) = file(&scratch, "file");
     placed(
-        locks.place(1, LockKind::Write, range(0, 9), false, &description),
+        locks.place_with_room(1, LockKind::Write, range(0, 9), false, &description),
         "free",
     );
     waiting(&locks, &description, 2, range(0, 9));
-    let retry = |holder| locks.retry(holder, LockKind::Write, range(0, 9));
-    assert!(!retry(2).expect("retries"));
+    let retry = |holder| locks.retry_with_room(holder, LockKind::Write, range(0, 9));
+    assert!(matches!(retry(2), Ok(Placed::Waiting)), "still held");
     locks.release_holder(1);
-    assert!(retry(2).expect("placed"));
+    placed(retry(2), "placed");
 
     // A close of another descriptor of the lock holder releases what it has
     // locked and leaves its pending wait waiting, as it does locally.
     placed(
-        locks.place(3, LockKind::Read, range(20, 29), false, &description),
+        locks.place_with_room(3, LockKind::Read, range(20, 29), false, &description),
         "free",
     );
     waiting(&locks, &description, 3, range(0, 9));
     locks.release_holder(3);
     assert!(!taken(&probe, range(20, 29)), "lock holder 3's lock went");
-    assert!(!retry(3).expect("waits on"));
+    assert!(matches!(retry(3), Ok(Placed::Waiting)), "waits on");
 
     waiting(&locks, &description, 4, range(0, 9));
     assert_eq!(locks.state().holders.len(), 3);
@@ -243,7 +282,7 @@ fn a_waiting_request_keeps_its_record_until_it_ends() {
     assert_eq!(locks.state().holders.len(), 2);
 
     locks.release_holder(2);
-    assert!(retry(3).expect("placed"));
+    placed(retry(3), "placed");
 }
 
 #[test]
@@ -251,21 +290,20 @@ fn a_failed_request_leaves_the_wait_of_its_holder_alone() {
     let scratch = TempDir::new("locks");
     let (locks, description, _probe) = file(&scratch, "file");
     placed(
-        locks.place(1, LockKind::Write, range(0, 9), false, &description),
+        locks.place_with_room(1, LockKind::Write, range(0, 9), false, &description),
         "free",
     );
     waiting(&locks, &description, 2, range(0, 9));
     assert_eq!(
         locks
-            .place(2, LockKind::Write, range(0, 9), false, &description)
+            .place_with_room(2, LockKind::Write, range(0, 9), false, &description)
             .expect_err("still held"),
         Errno::AGAIN
     );
     locks.release_holder(1);
-    assert!(
-        locks
-            .retry(2, LockKind::Write, range(0, 9))
-            .expect("placed")
+    placed(
+        locks.retry_with_room(2, LockKind::Write, range(0, 9)),
+        "placed",
     );
 }
 
@@ -275,7 +313,7 @@ fn a_lock_to_the_end_of_the_file_ends_at_the_kernels_last_offset() {
     let (locks, description, _probe) = file(&scratch, "file");
     let last = u64::try_from(i64::MAX).expect("positive");
     placed(
-        locks.place(
+        locks.place_with_room(
             1,
             LockKind::Read,
             LockRange::whole_file(),
@@ -285,11 +323,11 @@ fn a_lock_to_the_end_of_the_file_ends_at_the_kernels_last_offset() {
         "free",
     );
     placed(
-        locks.place(1, LockKind::Unlock, range(0, last - 1), false, &description),
+        locks.place_with_room(1, LockKind::Unlock, range(0, last - 1), false, &description),
         "releases",
     );
     placed(
-        locks.place(1, LockKind::Unlock, range(last, last), false, &description),
+        locks.place_with_room(1, LockKind::Unlock, range(last, last), false, &description),
         "releases",
     );
     assert_eq!(
@@ -306,7 +344,7 @@ fn ranges_are_kept_as_the_kernel_holds_them() {
     let last = u64::try_from(i64::MAX).expect("positive");
     // The kernel holds a lock past its offset range at the last offset.
     placed(
-        locks.place(
+        locks.place_with_room(
             1,
             LockKind::Read,
             range(last + 1, last + 1),
@@ -316,7 +354,7 @@ fn ranges_are_kept_as_the_kernel_holds_them() {
         "free",
     );
     placed(
-        locks.place(1, LockKind::Unlock, range(last, last), false, &description),
+        locks.place_with_room(1, LockKind::Unlock, range(last, last), false, &description),
         "releases",
     );
     assert_eq!(
@@ -336,11 +374,11 @@ fn the_last_handle_closing_releases_every_lock_a_wait_still_has() {
         OFlags::RDWR,
     );
     placed(
-        other.place(9, LockKind::Write, range(20, 29), false, &theirs),
+        other.place_with_room(9, LockKind::Write, range(20, 29), false, &theirs),
         "free",
     );
     placed(
-        locks.place(1, LockKind::Write, range(0, 9), false, &description),
+        locks.place_with_room(1, LockKind::Write, range(0, 9), false, &description),
         "free",
     );
     waiting(&locks, &description, 1, range(20, 29));
@@ -351,8 +389,10 @@ fn the_last_handle_closing_releases_every_lock_a_wait_still_has() {
         "the holder's placed lock went with the file's last handle"
     );
     assert_eq!(
-        locks.retry(1, LockKind::Write, range(20, 29)),
-        Err(Errno::BADF)
+        locks
+            .retry_with_room(1, LockKind::Write, range(20, 29))
+            .expect_err("the set is released"),
+        Errno::BADF
     );
 }
 
@@ -361,11 +401,11 @@ fn the_union_of_the_lock_holders_locks_remains_on_the_description() {
     let scratch = TempDir::new("locks");
     let (locks, description, probe) = file(&scratch, "file");
     placed(
-        locks.place(1, LockKind::Read, range(0, 9), false, &description),
+        locks.place_with_room(1, LockKind::Read, range(0, 9), false, &description),
         "free",
     );
     placed(
-        locks.place(2, LockKind::Read, range(5, 14), false, &description),
+        locks.place_with_room(2, LockKind::Read, range(5, 14), false, &description),
         "read locks of two lock holders share a range",
     );
     assert_eq!(
@@ -381,7 +421,7 @@ fn the_union_of_the_lock_holders_locks_remains_on_the_description() {
     assert!(!taken(&probe, range(0, 4)));
     assert!(taken(&probe, range(5, 14)));
     placed(
-        locks.place(2, LockKind::Unlock, range(5, 9), false, &description),
+        locks.place_with_room(2, LockKind::Unlock, range(5, 9), false, &description),
         "releases",
     );
     assert!(!taken(&probe, range(0, 9)) && taken(&probe, range(10, 14)));
@@ -392,7 +432,7 @@ fn the_set_drops_the_description_once_it_has_no_lock() {
     let scratch = TempDir::new("locks");
     let (locks, description, probe) = file(&scratch, "file");
     placed(
-        locks.place(1, LockKind::Read, range(0, 9), false, &description),
+        locks.place_with_room(1, LockKind::Read, range(0, 9), false, &description),
         "free",
     );
     assert_eq!(
@@ -414,7 +454,7 @@ fn write_locks_remain_on_the_description_they_are_on() {
     let scratch = TempDir::new("locks");
     let (locks, description, probe) = file(&scratch, "file");
     placed(
-        locks.place(1, LockKind::Write, range(0, 9), false, &description),
+        locks.place_with_room(1, LockKind::Write, range(0, 9), false, &description),
         "free",
     );
     let again = Description::of(
@@ -423,7 +463,7 @@ fn write_locks_remain_on_the_description_they_are_on() {
     );
     locks.move_to(&again).expect("nothing moves");
     placed(
-        locks.place(2, LockKind::Write, range(20, 29), false, &again),
+        locks.place_with_room(2, LockKind::Write, range(20, 29), false, &again),
         "free",
     );
     for span in [range(0, 9), range(20, 29)] {
@@ -437,26 +477,33 @@ fn write_locks_remain_on_the_description_they_are_on() {
     }
 }
 
+fn apply(held: &mut Held, kind: LockKind, range: LockRange) {
+    let room = held
+        .room(room(&Memory::host()))
+        .expect("room for the ranges");
+    held.ranges = held.applied(kind, range, room);
+}
+
 #[test]
 fn adjacent_ranges_of_one_kind_are_one_range() {
     let mut held = Held::default();
-    held.apply(LockKind::Read, range(0, 99));
+    apply(&mut held, LockKind::Read, range(0, 99));
     for byte in 0..50 {
-        held.apply(LockKind::Read, range(byte, byte));
+        apply(&mut held, LockKind::Read, range(byte, byte));
     }
-    assert_eq!(held.ranges, vec![(LockKind::Read, range(0, 99))]);
-    held.apply(LockKind::Read, range(100, 109));
-    assert_eq!(held.ranges, vec![(LockKind::Read, range(0, 109))]);
+    assert_eq!(*held.ranges, vec![(LockKind::Read, range(0, 99))]);
+    apply(&mut held, LockKind::Read, range(100, 109));
+    assert_eq!(*held.ranges, vec![(LockKind::Read, range(0, 109))]);
 }
 
 #[test]
 fn held_ranges_follow_the_kernels_record_of_them() {
     let mut held = Held::default();
-    held.apply(LockKind::Read, range(0, 99));
-    held.apply(LockKind::Write, range(10, 19));
-    held.apply(LockKind::Unlock, range(50, 59));
+    apply(&mut held, LockKind::Read, range(0, 99));
+    apply(&mut held, LockKind::Write, range(10, 19));
+    apply(&mut held, LockKind::Unlock, range(50, 59));
     assert_eq!(
-        held.ranges,
+        *held.ranges,
         vec![
             (LockKind::Read, range(0, 9)),
             (LockKind::Write, range(10, 19)),
@@ -464,15 +511,28 @@ fn held_ranges_follow_the_kernels_record_of_them() {
             (LockKind::Read, range(60, 99)),
         ]
     );
-    held.apply(LockKind::Write, LockRange::whole_file());
+    apply(&mut held, LockKind::Write, LockRange::whole_file());
     assert_eq!(
-        held.ranges,
+        *held.ranges,
         vec![(LockKind::Write, LockRange::whole_file())]
     );
-    held.apply(LockKind::Unlock, range(0, 0));
-    assert_eq!(held.ranges, vec![(LockKind::Write, range(1, u64::MAX))]);
-    held.apply(LockKind::Unlock, LockRange::whole_file());
+    apply(&mut held, LockKind::Unlock, range(0, 0));
+    assert_eq!(*held.ranges, vec![(LockKind::Write, range(1, u64::MAX))]);
+    apply(&mut held, LockKind::Unlock, LockRange::whole_file());
     assert!(held.is_empty());
+}
+
+#[test]
+fn the_uncovered_parts_of_a_range_skip_every_taken_span() {
+    let taken = [range(10, 12), range(0, 5), range(11, 30), range(40, 49)];
+    let free: Vec<_> = uncovered(range(4, 45), || taken.iter().copied()).collect();
+    assert_eq!(free, vec![range(6, 9), range(31, 39)]);
+    let to_the_end = [range(40, u64::MAX)];
+    assert_eq!(
+        uncovered(range(45, u64::MAX), || to_the_end.iter().copied()).count(),
+        0,
+        "a span to the last byte covers the rest"
+    );
 }
 
 #[test]
@@ -535,7 +595,7 @@ fn the_last_handle_to_leave_releases_the_set_before_another_starts() {
     placed(
         first
             .locks()
-            .place(1, LockKind::Write, range(0, 9), false, &description),
+            .place_with_room(1, LockKind::Write, range(0, 9), false, &description),
         "free",
     );
     let old = Arc::clone(first.locks());
@@ -556,7 +616,7 @@ fn the_last_handle_to_leave_releases_the_set_before_another_starts() {
     placed(
         again
             .locks()
-            .place(1, LockKind::Write, range(0, 9), false, &description),
+            .place_with_room(1, LockKind::Write, range(0, 9), false, &description),
         "the holder meets nothing of the old set",
     );
 }
@@ -572,7 +632,7 @@ fn a_waiting_request_is_counted_until_it_ends() {
         placed(
             joined
                 .locks()
-                .place(1, LockKind::Write, range(0, 9), false, &description),
+                .place_with_room(1, LockKind::Write, range(0, 9), false, &description),
             "free",
         );
         (joined, description)
@@ -585,10 +645,9 @@ fn a_waiting_request_is_counted_until_it_ends() {
     assert_eq!(sets.waiting_requests(), 3);
 
     one.locks().release_holder(1);
-    assert!(
-        one.locks()
-            .retry(2, LockKind::Write, range(0, 9))
-            .expect("placed")
+    placed(
+        one.locks().retry_with_room(2, LockKind::Write, range(0, 9)),
+        "placed",
     );
     two.locks().abandon(2);
     assert_eq!(sets.waiting_requests(), 1, "only lock holder 3 still waits");

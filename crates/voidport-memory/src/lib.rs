@@ -134,7 +134,7 @@ impl Attempt<'_> {
         vec.try_reserve_exact(len).map_err(|_| Refused)?;
         Ok(Reserved {
             vec,
-            _release: Release(Arc::clone(self.memory)),
+            _release: Some(Release(Arc::clone(self.memory))),
         })
     }
 
@@ -362,7 +362,17 @@ impl DerefMut for Buffer {
 
 pub struct Reserved<T> {
     vec: Vec<T>,
-    _release: Release,
+    /// `None` in the empty reservation, which holds no memory.
+    _release: Option<Release>,
+}
+
+impl<T> Default for Reserved<T> {
+    fn default() -> Self {
+        Self {
+            vec: Vec::new(),
+            _release: None,
+        }
+    }
 }
 
 impl<T> fmt::Debug for Reserved<T> {

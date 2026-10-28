@@ -797,6 +797,16 @@ impl<P: Replies> Threads for Connection<P> {
 }
 
 impl<P: Replies> Connection<P> {
+    /// A request whose reply is kept runs to its end once read, whether or not
+    /// the connection stops meanwhile.
+    async fn thread_for(&self, opcode: Opcode) -> Result<Thread, End> {
+        if keeps(opcode) {
+            self.thread_to_end().await
+        } else {
+            self.thread().await
+        }
+    }
+
     /// The connection stopping does not end the wait.
     async fn thread_to_end(&self) -> Result<Thread, End> {
         let _waiting = self.waiting.for_thread();
@@ -1095,14 +1105,7 @@ where
             let Ok(buffers) = buffers_for(connection, &frame).await else {
                 return Ok(false);
             };
-            // A request whose reply is kept runs to its end once read, whether
-            // or not the connection stops meanwhile.
-            let thread = if keeps(opcode) {
-                connection.thread_to_end().await
-            } else {
-                connection.thread().await
-            };
-            let Ok(thread) = thread else {
+            let Ok(thread) = connection.thread_for(opcode).await else {
                 return Ok(false);
             };
             let task = serve_plain(
@@ -1132,11 +1135,12 @@ async fn forget<P: Replies>(
         return Ok(false);
     };
     let session = Arc::clone(&connection.session);
+    let memory = Arc::clone(connection.plane.memory());
     let runtime = connection.runtime.clone();
     let served = thread
         .run(move || {
             let _runtime = runtime.enter();
-            ops::serve(&session, &bytes, Buffers::default())
+            ops::serve(&session, &memory, &bytes, Buffers::default())
         })
         .await;
     drop(thread);
@@ -1216,6 +1220,7 @@ async fn buffers_for<P: Replies>(
             ))
             .await?,
             list: None,
+            records: None,
         },
         Ok(Opcode::Getxattr) => {
             let size = frame
@@ -1231,6 +1236,7 @@ async fn buffers_for<P: Replies>(
                     .await?
                 },
                 list: None,
+                records: None,
             }
         }
         Ok(Opcode::Listxattr) => {
@@ -1245,6 +1251,7 @@ async fn buffers_for<P: Replies>(
             Buffers {
                 reply: reply(FrameWriter::response_len::<ListxattrResponse>(stream)).await?,
                 list: Some(connection.buffer(LIMITS.xattr_list_max as usize, 1).await?),
+                records: None,
             }
         }
         _ => Buffers::default(),
@@ -1266,12 +1273,13 @@ async fn serve_plain<P: Replies>(
     let mut waited = None;
     let served = loop {
         let session = Arc::clone(&connection.session);
+        let memory = Arc::clone(connection.plane.memory());
         let runtime = connection.runtime.clone();
         let handed = std::mem::take(&mut buffers);
         let served = thread
             .run(move || {
                 let _runtime = runtime.enter();
-                let served = ops::serve(&session, &bytes, handed);
+                let served = ops::serve(&session, &memory, &bytes, handed);
                 (served, bytes)
             })
             .await;
@@ -1294,23 +1302,23 @@ async fn serve_plain<P: Replies>(
             }
         };
         drop(waited.take());
-        let Served::Postponed(postponed) = served else {
-            break served;
-        };
-        // The wait is a future, as a lock wait is: a connection that stops
+        // Each wait is a future, as a lock wait is: a connection that stops
         // meanwhile ends it, and the request never started.
-        let ended = until_ahead(&connection, request_id, &postponed).await;
+        let (ended, postponed) = match served {
+            Served::Postponed(postponed) => {
+                let ended = until_ahead(&connection, request_id, &postponed).await;
+                (ended, Some(postponed))
+            }
+            Served::NeedsRoom(len) => (until_room(&connection, len, &mut buffers).await, None),
+            served => break served,
+        };
         if let Some(Err(errno)) = ended {
             match ops::error_reply(request_id, opcode, errno) {
                 Ok(reply) => break Served::Reply(Reply::Frame(reply)),
                 Err(error) => return connection.poison(&error),
             }
         }
-        let again = if keeps(opcode) {
-            connection.thread_to_end().await
-        } else {
-            connection.thread().await
-        };
+        let again = connection.thread_for(opcode).await;
         let (Some(_), Ok(again)) = (ended, again) else {
             if keeps(opcode) {
                 connection.link.keep(request_id, Kept::NotStarted);
@@ -1318,7 +1326,7 @@ async fn serve_plain<P: Replies>(
             return;
         };
         thread = again;
-        waited = Some(postponed);
+        waited = postponed;
     };
     match served {
         Served::Reply(reply) => {
@@ -1347,7 +1355,7 @@ async fn serve_plain<P: Replies>(
                 connection.stop();
             }
         }
-        Served::Postponed(_) => unreachable!("served again above"),
+        Served::Postponed(_) | Served::NeedsRoom(_) => unreachable!("served again above"),
         Served::Waiting(wait) => {
             // Dropping the wait cancels it where a blocking SETLKW would have
             // held a pool thread until the holder let go. The grant and the close
@@ -1376,6 +1384,19 @@ async fn serve_plain<P: Replies>(
             }
         }
     }
+}
+
+/// Puts room for `len` lock ranges into `buffers` for the next run of the
+/// request. `None` once the connection stops first, and the request never
+/// started.
+async fn until_room<P: Replies>(
+    connection: &Connection<P>,
+    len: usize,
+    buffers: &mut Buffers,
+) -> Option<Result<(), Errno>> {
+    let room = connection.plane.memory().reserved(len);
+    buffers.records = Some(connection.unless_stopped(room).await.ok()?);
+    Some(Ok(()))
 }
 
 /// No byte of the file is read while the sink cannot take it, and no piece is
@@ -2865,9 +2886,14 @@ mod tests {
         use super::harness::{Client, Plane, parsed};
         use super::*;
         use crate::data::session::{Link, Session};
+        use crate::host::lock::{LockKind, LockRange};
         use rustix::fs::OFlags;
+        use std::os::fd::AsFd;
+        use std::sync::atomic::AtomicBool;
         use voidport_memory::{Memory, Room};
-        use voidport_proto::ops::file::{OpenResponse, WriteRequest};
+        use voidport_proto::ops::file::{
+            FileLock, OpenResponse, SetlkRequest, WriteRequest, lock_type, setlk_flags,
+        };
         use voidport_proto::ops::handshake::RemovedNames;
         use voidport_proto::ops::node::{
             GetattrRequest, GetattrResponse, LookupRequest, LookupResponse,
@@ -2899,7 +2925,16 @@ mod tests {
             parked.send(bytes).await;
             pressure.await;
             assert_eq!(memory.parked(), 1, "the refused allocation parks");
+            served_meanwhile(other, &memory, len).await;
 
+            refused.store(usize::MAX, Ordering::SeqCst);
+            memory.wake();
+            parked.reply().await
+        }
+
+        /// Checks that `other` is served while an allocation of `memory` is
+        /// parked and the plane fails allocations of `len`.
+        async fn served_meanwhile(other: &mut Client, memory: &Memory, len: usize) {
             let getattr = GetattrRequest {
                 handle: U64::ZERO,
                 flags: U32::ZERO,
@@ -2910,10 +2945,21 @@ mod tests {
             let reply = other.call_raw(ROOT_NODE_ID, &getattr, &[]).await;
             let _attr = Client::body::<GetattrResponse>(&reply);
             assert_eq!(memory.parked(), 1, "still parked");
+        }
 
-            refused.store(usize::MAX, Ordering::SeqCst);
-            memory.wake();
-            parked.reply().await
+        /// The node and a handle of the file `log` in the shared tree.
+        async fn opened(client: &mut Client, flags: OFlags) -> (u64, U64) {
+            let mut node = ROOT_NODE_ID;
+            for name in [&b"tree"[..], b"log"] {
+                let lookup = LookupRequest {
+                    name_len: U32::new(wire_len(name.len()).expect("a short name")),
+                };
+                let found = client.call_raw(node, &lookup, name).await;
+                node = Client::body::<LookupResponse>(&found).entry.node_id.get();
+            }
+            let open = voidport_test_server::wire::open_request(flags);
+            let opened = client.call_raw(node, &open, &[]).await;
+            (node, Client::body::<OpenResponse>(&opened).handle)
         }
 
         fn mounting(plane: &Plane) -> (Client, tokio::task::JoinHandle<()>, Vec<u8>) {
@@ -2979,22 +3025,7 @@ mod tests {
             let log = plane.file("log", b"");
             let (mut first, first_serving) = plane.mount().await;
             let (mut second, second_serving) = plane.mount().await;
-            let mut node = ROOT_NODE_ID;
-            for name in [&b"tree"[..], b"log"] {
-                let lookup = LookupRequest {
-                    name_len: U32::new(wire_len(name.len()).expect("a short name")),
-                };
-                let found = first.call_raw(node, &lookup, name).await;
-                node = Client::body::<LookupResponse>(&found).entry.node_id.get();
-            }
-            let opened = first
-                .call_raw(
-                    node,
-                    &voidport_test_server::wire::open_request(OFlags::WRONLY | OFlags::APPEND),
-                    &[],
-                )
-                .await;
-            let handle = Client::body::<OpenResponse>(&opened).handle;
+            let (node, handle) = opened(&mut first, OFlags::WRONLY | OFlags::APPEND).await;
             let data = b"appended";
             let write = WriteRequest {
                 handle,
@@ -3020,6 +3051,115 @@ mod tests {
             drop((first, second));
             first_serving.await.expect("the first connection ended");
             second_serving.await.expect("the second connection ended");
+        }
+
+        /// The record of the first lock of a holder has room for two ranges.
+        const FIRST_RECORD: usize = 2 * size_of::<(LockKind, LockRange)>();
+
+        /// The plane fails every allocation of a first record from the `first`
+        /// one on, until the returned flag is set, and counts the failures.
+        fn refusing_records(
+            label: &str,
+            first: usize,
+        ) -> (Plane, Arc<AtomicBool>, watch::Receiver<usize>) {
+            let lifted = Arc::new(AtomicBool::new(false));
+            let lifting = Arc::clone(&lifted);
+            let asked = AtomicUsize::new(0);
+            let (failed, failures) = watch::channel(0);
+            let memory = Memory::refusing(move |len| {
+                let refused = len == FIRST_RECORD
+                    && asked.fetch_add(1, Ordering::SeqCst) + 1 >= first
+                    && !lifting.load(Ordering::SeqCst);
+                if refused {
+                    failed.send_modify(|count| *count += 1);
+                }
+                refused
+            });
+            (Plane::start_with(label, memory), lifted, failures)
+        }
+
+        /// A lock request has parked on its record once it failed it in an
+        /// attempt that does not wait, and then in the park before and after
+        /// the park counts itself.
+        async fn parked_on_its_record(memory: &Memory, failures: &mut watch::Receiver<usize>) {
+            let _three = failures
+                .wait_for(|&failed| failed == 3)
+                .await
+                .expect("the memory has the counter");
+            assert_eq!(memory.parked(), 1, "the record parks");
+        }
+
+        fn write_lock(handle: U64, flags: u32) -> SetlkRequest {
+            SetlkRequest {
+                handle,
+                lock: FileLock {
+                    start: U64::ZERO,
+                    end: U64::new(9),
+                    owner: U64::new(1),
+                    pid: U32::ZERO,
+                    lock_type: U32::new(lock_type::WRITE),
+                },
+                flags: U32::new(flags),
+                reserved: U32::ZERO,
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_lock_record_parks_while_another_connection_is_served() {
+            let (plane, lifted, mut failures) = refusing_records("conn-refused-lock", 1);
+            let memory = Arc::clone(plane.plane.memory());
+            let _log = plane.file("log", b"");
+            let (mut first, first_serving) = plane.mount().await;
+            let (mut second, second_serving) = plane.mount().await;
+            let (node, handle) = opened(&mut first, OFlags::RDWR).await;
+            let (id, bytes) = first.request(node, &write_lock(handle, 0), &[]);
+            assert_ne!(
+                bytes.len(),
+                FIRST_RECORD,
+                "the request frame is not refused"
+            );
+
+            first.send(&bytes).await;
+            parked_on_its_record(&memory, &mut failures).await;
+            served_meanwhile(&mut second, &memory, FIRST_RECORD).await;
+            lifted.store(true, Ordering::SeqCst);
+            memory.wake();
+            let reply = first.reply().await;
+            assert_eq!(parsed(&reply.0).request_id(), id);
+            assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "locked");
+            drop((first, second));
+            first_serving.await.expect("the first connection ended");
+            second_serving.await.expect("the second connection ended");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_waiting_lock_whose_record_is_refused_parks_until_a_wake() {
+            // The first run of the request gets its record, and meets the lock
+            // of another open file description of the log on the host.
+            let (plane, lifted, mut failures) = refusing_records("conn-refused-lock-wait", 2);
+            let memory = Arc::clone(plane.plane.memory());
+            let log = plane.file("log", b"");
+            let theirs = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&log)
+                .expect("the log");
+            crate::host::lock::set(theirs.as_fd(), LockKind::Write, LockRange::new(0, 9))
+                .expect("free");
+            let (mut client, serving) = plane.mount().await;
+            let (node, handle) = opened(&mut client, OFlags::RDWR).await;
+            let (id, bytes) = client.request(node, &write_lock(handle, setlk_flags::WAIT), &[]);
+
+            client.send(&bytes).await;
+            parked_on_its_record(&memory, &mut failures).await;
+            drop(theirs);
+            lifted.store(true, Ordering::SeqCst);
+            memory.wake();
+            let reply = client.reply().await;
+            assert_eq!(parsed(&reply.0).request_id(), id);
+            assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "locked");
+            drop(client);
+            serving.await.expect("the connection ended");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
