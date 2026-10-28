@@ -35,10 +35,9 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    pub(crate) fn connect(
-        stream: UnixStream,
-        record: Option<&Record>,
-    ) -> Result<Self, HandOverError> {
+    /// Agrees on the features with voidportd without changing the state of
+    /// the device.
+    pub(crate) fn negotiate(stream: UnixStream) -> Result<Self, HandOverError> {
         let socket = stream.try_clone()?;
         let mut frontend = Frontend::from_stream(stream, u64::from(QUEUES));
         // The library learns from the virtio features whether it may ask for
@@ -52,9 +51,6 @@ impl Server {
         }
         frontend.set_protocol_features(PROTOCOL_FEATURES)?;
         frontend.set_hdr_flags(VhostUserHeaderFlag::NEED_REPLY);
-        if let Some(record) = record {
-            hand_record(&mut frontend, record)?;
-        }
         Ok(Self { frontend, socket })
     }
 

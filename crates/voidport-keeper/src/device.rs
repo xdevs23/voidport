@@ -13,7 +13,6 @@ mod qemu;
 use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::os::unix::net::UnixStream;
 
 use vhost::vhost_user::Frontend;
 use voidport_vhost::queue::Features;
@@ -64,11 +63,14 @@ impl Device {
             .collect()
     }
 
+    /// Hands the device to voidportd on a connection whose features are
+    /// agreed.
+    ///
     /// # Errors
     ///
     /// [`HandOverError`] when voidportd fails a part of it. The keeper then
     /// goes on running the device.
-    pub(crate) fn hand_over(&mut self, stream: UnixStream) -> Result<(), HandOverError> {
+    pub(crate) fn hand_over(&mut self, mut server: Server) -> Result<(), HandOverError> {
         let started: Vec<(u8, u16)> = self
             .rings
             .iter()
@@ -78,7 +80,9 @@ impl Device {
         for (index, size) in started {
             self.cover(index, size).map_err(HandOverError::Record)?;
         }
-        let mut server = Server::connect(stream, self.record.as_ref())?;
+        if let Some(record) = &self.record {
+            hand_record(server.frontend(), record)?;
+        }
         if let Err(error) = self.replay(server.frontend()) {
             server.release();
             self.take_over();

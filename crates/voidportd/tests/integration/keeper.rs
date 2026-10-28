@@ -3,8 +3,9 @@
 use voidport_test_server as support;
 
 use std::fs::{self, File};
+use std::io::Read as _;
 use std::os::fd::AsFd as _;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 
@@ -78,6 +79,21 @@ impl Fixture {
 
     fn kill_voidportd(&mut self) {
         drop(self.voidportd.take());
+    }
+
+    /// Kills voidportd and listens in its place without replying, as a
+    /// listener of voidportd does while no process runs behind it. Returns the
+    /// keeper's connection once the keeper waits for its first reply.
+    fn hold_the_next_dial(&mut self) -> UnixStream {
+        self.kill_voidportd();
+        let socket = self.directory.join("vhost-user.sock");
+        fs::remove_file(&socket).expect("the socket file of the killed voidportd");
+        let listener = UnixListener::bind(&socket).expect("a listener in place of voidportd");
+        let (mut dialed, _) = listener.accept().expect("the keeper dials");
+        dialed
+            .read_exact(&mut [0])
+            .expect("the keeper asks for the features of voidportd");
+        dialed
     }
 
     fn host_file(&self, name: &str) -> PathBuf {
@@ -299,5 +315,32 @@ fn a_queue_stopped_while_voidportd_runs_it_goes_on_from_its_position() {
     let reply = device.exchange(&fixture, 0, 4, &getattr(2), &[], &[REPLY_LEN]);
     assert!(reply.is_empty(), "a request while voidportd is away");
     drop(device);
+    fixture.end_keeper();
+}
+
+#[test]
+fn qemu_is_answered_while_the_keeper_waits_for_the_first_reply_of_voidportd() {
+    let (mut fixture, qemu) = Fixture::start("keeper-held-dial");
+    let (memory, file) = guest_memory();
+    let mut device = Device::set_up(qemu, &memory, &file, 1, FEATURES);
+    hello_once_served(&mut device, &fixture, 1);
+
+    let dialed = fixture.hold_the_next_dial();
+    let _features = device
+        .frontend
+        .get_features()
+        .expect("the keeper answers QEMU while it waits");
+    drop(dialed);
+    fixture.start_voidportd();
+    hello_once_served(&mut device, &fixture, 2);
+    drop(device);
+    fixture.end_keeper();
+}
+
+#[test]
+fn qemu_going_away_ends_the_keeper_while_it_waits_for_the_first_reply_of_voidportd() {
+    let (mut fixture, qemu) = Fixture::start("keeper-held-dial-end");
+    let _dialed = fixture.hold_the_next_dial();
+    drop(qemu);
     fixture.end_keeper();
 }

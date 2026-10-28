@@ -22,10 +22,10 @@ mod server;
 
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::io;
+use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -37,6 +37,7 @@ use voidport_vhost::backend::Handler;
 use voidport_vhost::eventfd;
 
 use self::device::Device;
+use self::server::{HandOverError, Server};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -58,13 +59,13 @@ pub fn serve(qemu: UnixStream, server: &Path) -> Result<(), Error> {
         rustix::event::eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
             .map_err(|errno| Error::Wake(errno.into()))?,
     );
-    let ended = Arc::new(AtomicBool::new(false));
+    let ending = Arc::new(Ending::default());
     let link = {
-        let (device, wake, ended) = (Arc::clone(&device), Arc::clone(&wake), Arc::clone(&ended));
+        let (device, wake, ending) = (Arc::clone(&device), Arc::clone(&wake), Arc::clone(&ending));
         let server = server.to_path_buf();
         std::thread::Builder::new()
             .name("voidport-keeper-link".to_owned())
-            .spawn(move || stay_connected(&device, &server, &wake, &ended))
+            .spawn(move || stay_connected(&device, &server, &wake, &ending))
             .map_err(Error::Thread)?
     };
     let mut handler = BackendReqHandler::from_stream(qemu, Arc::clone(&device));
@@ -76,7 +77,7 @@ pub fn serve(qemu: UnixStream, server: &Path) -> Result<(), Error> {
             Err(error) => break Err(Error::Qemu(error)),
         }
     };
-    ended.store(true, Ordering::Release);
+    ending.end();
     signal(&wake);
     if link.join().is_err() {
         tracing::error!("the thread that connected to voidportd panicked");
@@ -85,17 +86,12 @@ pub fn serve(qemu: UnixStream, server: &Path) -> Result<(), Error> {
     ended_by
 }
 
-/// Runs until `ended` shows that QEMU has gone. `wake` is signalled whenever
-/// QEMU changed the device.
-fn stay_connected(
-    device: &Mutex<Handler<Device>>,
-    server: &Path,
-    wake: &OwnedFd,
-    ended: &AtomicBool,
-) {
+/// Runs until QEMU has gone. `wake` is signalled whenever QEMU changed the
+/// device.
+fn stay_connected(device: &Mutex<Handler<Device>>, server: &Path, wake: &OwnedFd, ending: &Ending) {
     let mut pauses = Pauses::seeded(seed());
     let mut next_attempt = Some(Instant::now());
-    while !ended.load(Ordering::Acquire) {
+    while !ending.ended() {
         let watched = lock(device).backend().watched();
         let timeout = next_attempt.map(|at| {
             Timespec::try_from(at.saturating_duration_since(Instant::now())).unwrap_or(Timespec {
@@ -133,7 +129,7 @@ fn stay_connected(
             }
         }
         if next_attempt.is_some_and(|at| at <= Instant::now()) {
-            next_attempt = if connect(device, server) {
+            next_attempt = if connect(device, server, ending) {
                 None
             } else {
                 Some(Instant::now() + pauses.draw().pause.duration())
@@ -142,7 +138,7 @@ fn stay_connected(
     }
 }
 
-fn connect(device: &Mutex<Handler<Device>>, server: &Path) -> bool {
+fn connect(device: &Mutex<Handler<Device>>, server: &Path, ending: &Ending) -> bool {
     let stream = match UnixStream::connect(server) {
         Ok(stream) => stream,
         Err(error) => {
@@ -150,15 +146,83 @@ fn connect(device: &Mutex<Handler<Device>>, server: &Path) -> bool {
             return false;
         }
     };
-    match lock(device).backend().hand_over(stream) {
-        Ok(()) => {
+    // A listener of voidportd accepts connections while no process runs
+    // behind it, so the first reply can come late. QEMU waits for the device lock, so
+    // the lock is taken only once voidportd has replied.
+    let handed = ending.unless_ended(stream, |stream| {
+        let server = Server::negotiate(stream)?;
+        lock(device).backend().hand_over(server)
+    });
+    match handed {
+        None => false,
+        Some(Ok(())) => {
             tracing::info!(server = %server.display(), "voidportd runs the device");
             true
         }
-        Err(error) => {
+        Some(Err(_shut_down_as_qemu_went_away)) if ending.ended() => false,
+        Some(Err(error)) => {
             tracing::warn!(%error, server = %server.display(), "voidportd did not take the device over");
             false
         }
+    }
+}
+
+/// QEMU going away, which ends the link thread and the connection on which
+/// it waits for voidportd.
+#[derive(Default)]
+struct Ending(Mutex<Link>);
+
+#[derive(Default)]
+enum Link {
+    #[default]
+    Running,
+    /// A duplicate of the connection to voidportd that is not handed the
+    /// device yet.
+    Dialing(UnixStream),
+    Ended,
+}
+
+impl Ending {
+    fn end(&self) {
+        let link = std::mem::replace(&mut *self.link(), Link::Ended);
+        if let Link::Dialing(stream) = link {
+            // For a unix stream, a shutdown fails only under a security
+            // policy, and the dial then has to wait for its reply.
+            let _refused_by_policy = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn ended(&self) -> bool {
+        matches!(*self.link(), Link::Ended)
+    }
+
+    /// Hands `stream` to `dial` so that QEMU going away ends it, or returns
+    /// `None` when QEMU has gone already.
+    fn unless_ended(
+        &self,
+        stream: UnixStream,
+        dial: impl FnOnce(UnixStream) -> Result<(), HandOverError>,
+    ) -> Option<Result<(), HandOverError>> {
+        {
+            let mut link = self.link();
+            if matches!(*link, Link::Ended) {
+                return None;
+            }
+            match stream.try_clone() {
+                Ok(duplicate) => *link = Link::Dialing(duplicate),
+                Err(error) => return Some(Err(HandOverError::Descriptor(error))),
+            }
+        }
+        let dialed = dial(stream);
+        let mut link = self.link();
+        if matches!(*link, Link::Dialing(_)) {
+            *link = Link::Running;
+        }
+        Some(dialed)
+    }
+
+    fn link(&self) -> MutexGuard<'_, Link> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
