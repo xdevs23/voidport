@@ -1047,8 +1047,10 @@ impl Reply {
 }
 
 pub(crate) enum Received {
-    /// It dropped a notification, or a caller receives the reply.
+    /// A caller receives the reply.
     Taken,
+    /// It dropped a notification.
+    Dropped,
     Notification(KBox<Notification>),
     /// It read a reply no caller waits for, with the cleanup that reply owes,
     /// and nothing more is owed on the connection.

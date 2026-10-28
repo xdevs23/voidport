@@ -126,7 +126,7 @@ impl StreamLink {
     ) -> core::result::Result<Received, Death> {
         let cleanup = match received {
             Received::Callerless(cleanup) => cleanup,
-            Received::Taken | Received::Notification(_) => None,
+            Received::Taken | Received::Dropped | Received::Notification(_) => None,
         };
         let cancel = || self.cancel(connection, request_id);
         ahead::feed(&self.stream, cancel, rest, &handoff)?;
@@ -272,12 +272,12 @@ impl Link for StreamLink {
                 let Message::Whole(message) =
                     read_message(stream, &header, &mut scratch).map_err(death_of)?
                 else {
-                    return Ok(Received::Taken);
+                    return Ok(Received::Dropped);
                 };
                 let Some(notification) = Notification::of(message, connection.generation())
                     .map_err(|fault| Death::Protocol(Fault::Framing(fault)))?
                 else {
-                    return Ok(Received::Taken);
+                    return Ok(Received::Dropped);
                 };
                 let notification = KBox::new(notification, GFP_KERNEL)
                     .map_err(|_| Death::Local("a notification did not fit in memory"))?;

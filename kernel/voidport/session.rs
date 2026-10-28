@@ -1089,7 +1089,7 @@ pub(crate) fn serve(session: Arc<Session>, pool: Arc<Pool>, member: Member) {
     let _scope = crate::task::NoFsScope::enter();
     let death = loop {
         match member.connection.receive() {
-            Ok(Received::Taken) => {}
+            Ok(Received::Taken | Received::Dropped) => {}
             Ok(Received::Notification(notification)) => {
                 if session.notified(&notification).is_err() {
                     break Death::Local("a notification could not be handled");
