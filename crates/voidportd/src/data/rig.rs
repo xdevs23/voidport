@@ -1,6 +1,7 @@
 //! What the tests of leases and delegations share.
 
 use std::os::fd::AsFd as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustix::fs::{Mode, OFlags};
@@ -11,7 +12,7 @@ use voidport_session::Window;
 use voidport_test_host::TempDir;
 
 use crate::data::recall::Recalls;
-use crate::data::subscribe::{Notice, NotificationQueue, Wake};
+use crate::data::subscribe::{NotificationQueue, Wake, recall_frame};
 use crate::data::unnamed::NodeFd;
 use crate::host::attr::{HostAttr, NodeIdentity};
 
@@ -30,10 +31,17 @@ pub async fn renew_window(recalls: &Recalls, length: Duration) {
     let _window = recalls.renew(window.expect("a window")).await;
 }
 
-pub async fn sent_recall(queue: &NotificationQueue) -> Recall {
-    let Wake::Notice(Notice::Frame(bytes)) = queue.next().await else {
-        panic!("a recall is sent");
+/// The next recall the writer of `queue` reads from `recalls`.
+pub async fn sent_recall(recalls: &Recalls, queue: &Arc<NotificationQueue>) -> Recall {
+    let notice = loop {
+        let Wake::RecallsOwed = queue.next().await else {
+            panic!("a recall is sent");
+        };
+        if let Some(notice) = recalls.take_owed(queue) {
+            break notice;
+        }
     };
+    let bytes = recall_frame(&notice).expect("an encodable recall");
     let frame = Frame::parse(&bytes, &LIMITS).expect("a frame");
     *frame.notification::<Recall>().expect("a recall").body()
 }

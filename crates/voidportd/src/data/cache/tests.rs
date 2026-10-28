@@ -13,8 +13,8 @@ use crate::data::rig::{pinned_file, renew_window, sent_recall};
 use crate::data::subscribe::NotificationQueue;
 use crate::host::Io;
 
-async fn recall_sent(queue: &NotificationQueue) -> u64 {
-    sent_recall(queue).await.recall.get()
+async fn recall_sent(recalls: &Recalls, queue: &Arc<NotificationQueue>) -> u64 {
+    sent_recall(recalls, queue).await.recall.get()
 }
 
 fn uncached(grant: Result<Grant, Unserved>) -> Grant {
@@ -142,8 +142,8 @@ async fn a_lease_takes_a_slot_once_its_last_handle_is_closed_or_is_given_up() {
     );
 
     drop(second_grant);
-    let refused = sent_recall(&queue).await;
-    let asked = sent_recall(&queue).await;
+    let refused = sent_recall(&recalls, &queue).await;
+    let asked = sent_recall(&recalls, &queue).await;
     assert_eq!(
         (refused.node_id.get(), asked.node_id.get()),
         (2, 1),
@@ -180,9 +180,9 @@ async fn a_lease_settled_by_a_recall_is_given_up_once_its_last_handle_finds_no_s
         Some(Errno::WOULDBLOCK),
         "the writer breaks the lease"
     );
-    recalls.replied(recall_sent(&queue).await);
+    recalls.replied(recall_sent(&recalls, &queue).await);
     drop(rustix::fs::open(&path, OFlags::WRONLY, Mode::empty()).expect("the writer opens"));
-    let settling = recall_sent(&queue).await;
+    let settling = recall_sent(&recalls, &queue).await;
     assert!(
         cache.leased(),
         "the lease is gained again once the writer is gone"
@@ -264,7 +264,7 @@ async fn a_read_into_the_page_cache_waits_for_an_open_that_widens_the_descriptio
     let Err(Unserved::Postponed(widening)) = cache.open(&pinned, OFlags::RDWR, &locks, None) else {
         panic!("an open for writing recalls the pages of the read lease first");
     };
-    let recall = recall_sent(&queue).await;
+    let recall = recall_sent(&recalls, &queue).await;
     drop(cached);
     recalls.replied(recall);
     assert!(!cache.leased(), "the read lease is given up");
@@ -305,7 +305,7 @@ async fn an_open_takes_no_lease_on_the_description_that_a_waiting_open_replaces(
     let Err(Unserved::Postponed(widening)) = cache.open(&pinned, OFlags::RDWR, &locks, None) else {
         panic!("an open for writing recalls the pages of the read lease first");
     };
-    let recall = recall_sent(&queue).await;
+    let recall = recall_sent(&recalls, &queue).await;
     drop(reading);
     recalls.replied(recall);
     assert!(!cache.leased(), "the read lease is given up");

@@ -67,6 +67,8 @@ pub enum Wake {
     /// The queue overflowed and was dropped. The task sends the consumer a fresh
     /// snapshot.
     Lapsed,
+    /// The session has recalls to send to the consumer.
+    RecallsOwed,
     /// The session owes the consumer removed names.
     NamesOwed,
 }
@@ -79,13 +81,20 @@ pub struct NotificationQueue {
 
 #[derive(Debug)]
 struct QueueState {
-    recalls: std::collections::VecDeque<FixedFrame>,
+    recalls_owed: bool,
     frames: std::collections::VecDeque<Notice>,
-    lapsed: bool,
+    lapse: Lapse,
+    names_owed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Lapse {
+    Current,
+    /// The deltas were dropped, and the lapse notice is not sent yet.
+    Owed,
     /// The lapse has been handed to the writer, so it is not handed out again
     /// while the writer computes the resnapshot.
-    announced: bool,
-    names_owed: bool,
+    Announced,
 }
 
 impl NotificationQueue {
@@ -93,10 +102,9 @@ impl NotificationQueue {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(QueueState {
-                recalls: std::collections::VecDeque::new(),
+                recalls_owed: false,
                 frames: std::collections::VecDeque::new(),
-                lapsed: false,
-                announced: false,
+                lapse: Lapse::Current,
                 names_owed: false,
             }),
             ready: Notify::new(),
@@ -112,7 +120,7 @@ impl NotificationQueue {
     /// [`Refused`] when the queue cannot grow by `frames`.
     pub fn push(&self, attempt: &Attempt<'_>, frames: &mut Vec<Buffer>) -> Result<(), Refused> {
         let mut state = self.locked();
-        if state.lapsed {
+        if state.lapse != Lapse::Current {
             // A delta relative to a set the consumer never received would be
             // wrong. The pending resnapshot replaces it.
             return Ok(());
@@ -133,17 +141,10 @@ impl NotificationQueue {
         Ok(())
     }
 
-    pub fn recall(&self, notice: &RecallNotice) {
-        let recall = Recall {
-            node_id: U64::new(notice.node_id),
-            recall: U64::new(notice.recall),
-            covers: notice.covers.to_wire(),
-            reserved: U32::ZERO,
-        };
-        let Some(frame) = fixed(Ok(recall)) else {
-            return;
-        };
-        self.locked().recalls.push_back(frame);
+    /// The recalls are kept in the record of the session until the writer
+    /// reads them, so a recall costs the queue nothing in memory.
+    pub fn owe_recalls(&self) {
+        self.locked().recalls_owed = true;
         self.ready.notify_one();
     }
 
@@ -159,8 +160,7 @@ impl NotificationQueue {
     fn lapse(&self) {
         let mut state = self.locked();
         state.frames.clear();
-        state.lapsed = true;
-        state.announced = false;
+        state.lapse = Lapse::Owed;
         drop(state);
         self.ready.notify_one();
     }
@@ -173,10 +173,9 @@ impl NotificationQueue {
     /// everything the lapse dropped.
     fn finish(&self, frame: Option<FixedFrame>) {
         let mut state = self.locked();
-        if state.lapsed {
+        if state.lapse != Lapse::Current {
             state.frames.clear();
-            state.lapsed = false;
-            state.announced = false;
+            state.lapse = Lapse::Current;
         }
         state
             .frames
@@ -190,8 +189,7 @@ impl NotificationQueue {
     fn resume(&self, frames: impl IntoIterator<Item = Notice>) {
         let mut state = self.locked();
         state.frames.clear();
-        state.lapsed = false;
-        state.announced = false;
+        state.lapse = Lapse::Current;
         state.frames.extend(frames);
         drop(state);
         self.ready.notify_one();
@@ -207,14 +205,14 @@ impl NotificationQueue {
             let waiting = self.ready.notified();
             {
                 let mut state = self.locked();
-                if let Some(recall) = state.recalls.pop_front() {
-                    return Wake::Notice(Notice::Frame(NoticeFrame::Fixed(recall)));
+                if std::mem::take(&mut state.recalls_owed) {
+                    return Wake::RecallsOwed;
                 }
                 if let Some(notice) = state.frames.pop_front() {
                     return Wake::Notice(notice);
                 }
-                if state.lapsed && !state.announced {
-                    state.announced = true;
+                if state.lapse == Lapse::Owed {
+                    state.lapse = Lapse::Announced;
                     return Wake::Lapsed;
                 }
                 if std::mem::take(&mut state.names_owed) {
@@ -531,6 +529,16 @@ pub fn name_removed_frame(
     Ok(writer.finish()?.len())
 }
 
+#[must_use]
+pub fn recall_frame(notice: &RecallNotice) -> Option<FixedFrame> {
+    fixed(Ok(Recall {
+        node_id: U64::new(notice.node_id),
+        recall: U64::new(notice.recall),
+        covers: notice.covers.to_wire(),
+        reserved: U32::ZERO,
+    }))
+}
+
 fn ended_frame(reason: u32) -> Option<FixedFrame> {
     fixed(Ok(ShareEnded {
         reason: U32::new(reason),
@@ -631,7 +639,7 @@ mod tests {
     }
 
     fn lapsed(queue: &NotificationQueue) -> bool {
-        queue.locked().lapsed
+        queue.locked().lapse != Lapse::Current
     }
 
     fn is_frame(wake: &Wake, expected: &[u8]) -> bool {

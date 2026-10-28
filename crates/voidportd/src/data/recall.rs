@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
+use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
@@ -21,9 +22,23 @@ pub struct Recalls {
 #[derive(Debug, Default)]
 struct State {
     last: u64,
-    route: Option<Arc<NotificationQueue>>,
+    route: Option<Route>,
     open: BTreeMap<u64, Open>,
     grant: Grant,
+}
+
+/// The queue the recalls of the session are written through.
+#[derive(Debug)]
+struct Route {
+    queue: Arc<NotificationQueue>,
+    /// The last recall the writer of the queue read.
+    read: u64,
+}
+
+impl Route {
+    fn goes_through(&self, queue: &Arc<NotificationQueue>) -> bool {
+        Arc::ptr_eq(&self.queue, queue)
+    }
 }
 
 #[derive(Debug)]
@@ -135,6 +150,8 @@ impl Recalls {
             recall: state.last,
             covers,
         };
+        // A BTreeMap insert cannot return an error, so a refusal of its node
+        // aborts the process.
         match state.open.entry(notice.recall) {
             Entry::Vacant(vacant) => {
                 let _open = vacant.insert(Open { notice, holder });
@@ -143,10 +160,27 @@ impl Recalls {
                 tracing::error!(recall = notice.recall, "a recall id was sent twice");
             }
         }
-        if let Some(queue) = &state.route {
-            queue.recall(&notice);
+        if let Some(route) = &state.route {
+            route.queue.owe_recalls();
         }
         notice.recall
+    }
+
+    /// The next open recall the writer of `queue` has not yet read, in the order
+    /// they were sent, while `queue` is the route.
+    pub fn take_owed(&self, queue: &Arc<NotificationQueue>) -> Option<RecallNotice> {
+        let mut state = self.locked();
+        let State { route, open, .. } = &mut *state;
+        let route = route.as_mut().filter(|route| route.goes_through(queue))?;
+        let mut owed = open
+            .range((Bound::Excluded(route.read), Bound::Unbounded))
+            .map(|(_, open)| open.notice);
+        let notice = owed.next()?;
+        if owed.next().is_some() {
+            queue.owe_recalls();
+        }
+        route.read = notice.recall;
+        Some(notice)
     }
 
     /// A reply to a recall that is closed already is no error: a guest replies
@@ -182,13 +216,17 @@ impl Recalls {
         }
     }
 
+    /// Every open recall is sent again through a new route.
     pub fn route(&self, queue: Option<&Arc<NotificationQueue>>) {
         let mut state = self.locked();
-        state.route = queue.cloned();
-        if let Some(queue) = queue {
-            for open in state.open.values() {
-                queue.recall(&open.notice);
-            }
+        state.route = queue.map(|queue| Route {
+            queue: Arc::clone(queue),
+            read: 0,
+        });
+        if let Some(queue) = queue
+            && !state.open.is_empty()
+        {
+            queue.owe_recalls();
         }
         self.delivery.notify_waiters();
     }
@@ -196,8 +234,8 @@ impl Recalls {
     /// Wakes the connection of the route, which takes the owed names from the
     /// node table of the session as it writes them.
     pub fn owe_names(&self) {
-        if let Some(queue) = &self.locked().route {
-            queue.owe_names();
+        if let Some(route) = &self.locked().route {
+            route.queue.owe_names();
         }
     }
 
@@ -206,7 +244,7 @@ impl Recalls {
         self.locked()
             .route
             .as_ref()
-            .is_some_and(|route| Arc::ptr_eq(route, queue))
+            .is_some_and(|route| route.goes_through(queue))
     }
 
     pub async fn renew(&self, window: Window) -> Option<Window> {
@@ -291,6 +329,42 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::data::subscribe::Wake;
+
+    #[derive(Debug)]
+    struct Nobody;
+
+    impl RecallHolder for Nobody {
+        fn settle(self: Arc<Self>, _recall: u64, _replied: bool) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn the_writer_of_the_route_reads_the_open_recalls_in_their_order() {
+        let recalls = Recalls::new();
+        let queue = NotificationQueue::new();
+        let send = |node_id| recalls.send(node_id, Grants::NONE, Weak::<Nobody>::new());
+        let taken = |queue| recalls.take_owed(queue).map(|notice| notice.node_id);
+        let _first = send(1);
+        recalls.route(Some(&queue));
+        let second = send(2);
+        let _third = send(3);
+        recalls.close(second);
+
+        assert!(matches!(queue.next().await, Wake::RecallsOwed));
+        assert_eq!(taken(&queue), Some(1));
+        assert_eq!(taken(&queue), Some(3), "a closed recall is not sent");
+        assert_eq!(taken(&queue), None);
+        let other = NotificationQueue::new();
+        assert_eq!(taken(&other), None, "only the route reads");
+        recalls.route(Some(&queue));
+        assert_eq!(
+            taken(&queue),
+            Some(1),
+            "a new route is owed every open recall"
+        );
+    }
 
     #[tokio::test]
     async fn a_lease_can_come_while_the_guest_may_still_renew_a_window() {

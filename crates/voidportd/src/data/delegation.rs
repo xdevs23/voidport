@@ -360,7 +360,7 @@ mod tests {
         }
 
         async fn recall_sent(&self) -> Recall {
-            sent_recall(&self.queue).await
+            sent_recall(&self.recalls, &self.queue).await
         }
 
         async fn sent_nothing(&self) -> bool {

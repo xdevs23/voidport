@@ -57,7 +57,9 @@ use super::ops::{self, Buffers, Reply, Served};
 use super::pool::Thread;
 use super::server::DataPlane;
 use super::session::{Kept, Left, Link, MountTarget, Peer, Session};
-use super::subscribe::{NAME_REMOVED_LONGEST, Notice, Wake, encode_entry, name_removed_frame};
+use super::subscribe::{
+    NAME_REMOVED_LONGEST, Notice, Wake, encode_entry, name_removed_frame, recall_frame,
+};
 use super::token::Refused;
 use super::wire::{self, End, Ending, FileSink, FileSource, Out, ReplySink, SocketSource, Threads};
 use crate::data::cache::{Postponed, Unserved};
@@ -1971,6 +1973,19 @@ async fn notify<W: Socket>(connection: Arc<Connection<Stream<W>>>) {
                 );
                 connection.session.refresh_subscription();
                 continue;
+            }
+            Wake::RecallsOwed => {
+                let recalls = connection.session.recalls();
+                let Some(frame) = recalls
+                    .take_owed(&queue)
+                    .and_then(|owed| recall_frame(&owed))
+                else {
+                    continue;
+                };
+                let Ok(mut sink) = connection.writer().await else {
+                    return;
+                };
+                sink.put(&frame).await.is_ok() && sink.flush().await.is_ok()
             }
             Wake::NamesOwed => {
                 let Some(removed) = connection.session.next_removed_name(&queue) else {
