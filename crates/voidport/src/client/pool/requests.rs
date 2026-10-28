@@ -211,7 +211,9 @@ async fn write_forgets<'f>(connection: &Checkout, forgets: &'f [Forget]) -> &'f 
             tracing::error!("a forget could not be encoded");
             continue;
         };
-        connection.wrote_forget(Forgotten { request_id, forget });
+        connection
+            .wrote_forget(Forgotten { request_id, forget })
+            .await;
         if let ForgetSent::Lost = forget_sent(connection.send(&frame).await) {
             let send_again = connection.withdraw_forget(request_id);
             connection.lost();

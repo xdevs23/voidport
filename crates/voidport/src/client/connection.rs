@@ -715,11 +715,17 @@ impl Connection {
         self.id
     }
 
-    pub fn wrote_forget(&self, forgotten: Forgotten) {
-        self.forgets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(forgotten);
+    /// The record parks while the host refuses its room, with the lock let
+    /// go.
+    pub async fn wrote_forget(&self, forgotten: Forgotten) {
+        self.memory
+            .obtain(|attempt| {
+                let mut forgets = self.forgets.lock().unwrap_or_else(PoisonError::into_inner);
+                attempt.reserve(&mut *forgets, 1)?;
+                forgets.push(forgotten);
+                Ok(())
+            })
+            .await;
     }
 
     pub fn take_forgets(&self) -> Vec<Forgotten> {
@@ -2134,6 +2140,35 @@ pub(crate) mod tests {
         refusals.parked().await;
         refusals.lift();
         assert_eq!(reading.await.expect("joined"), bytes);
+    }
+
+    #[tokio::test]
+    async fn a_refused_record_of_a_forget_parks_until_a_wake() {
+        let mut refusals = RefusingMemory::of(Ask::of::<Forgotten>(1).expect("one record"));
+        let (connection, _reader, _server) = pair_with(Arc::clone(&refusals.memory));
+        let forget = Forget {
+            caller: Caller::default(),
+            node_id: 2,
+            nlookup: 1,
+        };
+        let writing = tokio::spawn({
+            let connection = Arc::clone(&connection);
+            async move {
+                connection
+                    .wrote_forget(Forgotten {
+                        request_id: 7,
+                        forget,
+                    })
+                    .await;
+            }
+        });
+
+        refusals.parked().await;
+        refusals.lift();
+        writing.await.expect("joined");
+        let forgets = connection.take_forgets();
+        assert_eq!(forgets.len(), 1);
+        assert_eq!(forgets[0].request_id, 7);
     }
 
     #[tokio::test]
