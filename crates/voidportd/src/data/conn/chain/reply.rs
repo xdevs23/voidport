@@ -1,11 +1,11 @@
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, ReadBuf};
+use voidport_memory::Memory;
 use voidport_proto::chain::CHAIN_HEAD_LEN;
 
 use super::super::{Replies, Room};
@@ -36,14 +36,26 @@ impl Framed {
 pub(super) struct Chains(Mutex<HashMap<u64, Arc<Framed>>>);
 
 impl Chains {
-    pub(super) fn register(&self, request_id: u64, framed: &Arc<Framed>) -> Option<Registered<'_>> {
-        match self.lock().entry(request_id) {
-            Entry::Occupied(_) => return None,
-            Entry::Vacant(vacant) => {
-                let _registered = vacant.insert(Arc::clone(framed));
-            }
-        }
-        Some(Registered {
+    /// The room of the entry parks while the host refuses it, with the lock
+    /// let go. `None` when `request_id` is registered already.
+    pub(super) async fn register(
+        &self,
+        request_id: u64,
+        framed: &Arc<Framed>,
+        memory: &Arc<Memory>,
+    ) -> Option<Registered<'_>> {
+        let registered = memory
+            .obtain(|attempt| {
+                let mut chains = self.lock();
+                if chains.contains_key(&request_id) {
+                    return Ok(false);
+                }
+                attempt.reserve(&mut *chains, 1)?;
+                let _vacant = chains.insert(request_id, Arc::clone(framed));
+                Ok(true)
+            })
+            .await;
+        registered.then_some(Registered {
             chains: self,
             request_id,
         })

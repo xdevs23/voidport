@@ -18,8 +18,9 @@ use tokio::io::unix::AsyncFd;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
-use virtio_queue::{Queue, QueueOwnedT as _, QueueT as _};
+use virtio_queue::{DescriptorChain, Queue, QueueOwnedT as _, QueueT as _};
 use vm_memory::GuestMemoryMmap;
+use voidport_memory::{Memory, Reserved};
 use voidport_vhost::eventfd;
 use voidport_vhost::inflight::Slot;
 use voidport_vhost::queue::{self, Features, Layout};
@@ -88,10 +89,14 @@ impl Ring {
         kick: File,
         mapped: &Arc<Mapped>,
         features: Features,
-        channels: &Arc<Channels>,
-        runtime: &Handle,
+        serving: &Serving,
         in_flight: Option<Slot>,
     ) -> Result<(), StartError> {
+        let Serving {
+            channels,
+            memory,
+            runtime,
+        } = serving;
         let kick = OwnedFd::from(kick);
         eventfd::read_without_blocking(&kick).map_err(StartError::Kick)?;
         let started = match self.started.take() {
@@ -119,6 +124,7 @@ impl Ring {
             kick,
             Arc::clone(mapped),
             Arc::clone(channels),
+            Arc::clone(memory),
         ));
         self.started = Some(Running { started, kicks });
         Ok(())
@@ -140,6 +146,15 @@ impl Ring {
         };
         queue::split(memory, size, layout, features, self.base).map_err(StartError::Invalid)
     }
+}
+
+/// What the kicks tasks of the queues of a device serve their chains with.
+#[derive(Debug)]
+pub(super) struct Serving {
+    pub(super) channels: Arc<Channels>,
+    /// The memory of the data plane, which the rooms of the queues come from.
+    pub(super) memory: Arc<Memory>,
+    pub(super) runtime: Handle,
 }
 
 #[derive(Debug, Default)]
@@ -177,10 +192,14 @@ impl Switch {
     }
 }
 
+type Chains = Reserved<DescriptorChain<Arc<GuestMemoryMmap>>>;
+
 #[derive(Debug)]
 struct Tracked {
     queue: Queue,
-    pulled: Vec<bool>,
+    /// Whether each descriptor heads a chain in flight. `None` until the
+    /// kicks of the queue have obtained its room.
+    pulled: Option<Reserved<bool>>,
     in_flight: Option<Slot>,
 }
 
@@ -191,15 +210,20 @@ impl Tracked {
             slot
         });
         Self {
-            pulled: vec![false; usize::from(queue.size())],
             queue,
+            pulled: None,
             in_flight,
         }
     }
 
+    /// # Panics
+    ///
+    /// When the kicks of the queue have not obtained its record.
     fn pull(&mut self, head: u16) -> Result<(), virtio_queue::Error> {
         let pulled = self
             .pulled
+            .as_mut()
+            .expect("chains are pulled only after the record of the queue is made")
             .get_mut(usize::from(head))
             .ok_or(virtio_queue::Error::InvalidDescriptorIndex)?;
         *pulled = true;
@@ -215,7 +239,11 @@ impl Tracked {
         head: u16,
         written: u32,
     ) -> Result<(), virtio_queue::Error> {
-        if let Some(pulled) = self.pulled.get_mut(usize::from(head)) {
+        if let Some(pulled) = self
+            .pulled
+            .as_mut()
+            .and_then(|pulled| pulled.get_mut(usize::from(head)))
+        {
             *pulled = false;
         }
         if let Some(slot) = &self.in_flight {
@@ -228,10 +256,21 @@ impl Tracked {
         Ok(())
     }
 
-    fn in_flight(&self) -> Vec<u16> {
-        (0..self.queue.size())
-            .filter(|&head| self.pulled[usize::from(head)])
-            .collect()
+    /// Whether a chain was in flight. A queue whose record is not made yet has
+    /// pulled no chain.
+    fn put_back_in_flight(
+        &mut self,
+        memory: &GuestMemoryMmap,
+    ) -> Result<bool, virtio_queue::Error> {
+        let mut any = false;
+        for head in 0..self.queue.size() {
+            let pulled = self.pulled.as_ref().map(|pulled| pulled[usize::from(head)]);
+            if pulled == Some(true) {
+                self.put_back(memory, head, 0)?;
+                any = true;
+            }
+        }
+        Ok(any)
     }
 }
 
@@ -269,25 +308,34 @@ impl Started {
     /// The chains are pulled during one access with the queue locked, and
     /// handed on once both are over: a chain that finishes at once puts itself
     /// back through both.
+    /// `chains` has room for as many chains as the queue has descriptors,
+    /// which bounds the chains available at once.
     fn hand_available_chains(
         self: &Arc<Self>,
         memory: &Arc<GuestMemoryMmap>,
         channels: &Arc<Channels>,
+        chains: &mut Chains,
     ) -> Result<(), virtio_queue::Error> {
         loop {
-            let (pulled, more) = {
+            let more = {
                 let Some(_open) = self.access() else {
                     return Ok(());
                 };
                 let mut tracked = self.tracked();
                 tracked.queue.disable_notification(&**memory)?;
-                let pulled: Vec<_> = tracked.queue.iter(Arc::clone(memory))?.collect();
-                for chain in &pulled {
+                for chain in tracked.queue.iter(Arc::clone(memory))? {
+                    // The queue yields at most as many chains as it has
+                    // descriptors, which is the room of `chains`.
+                    chains
+                        .push_within(chain)
+                        .map_err(|_| virtio_queue::Error::InvalidAvailRingIndex)?;
+                }
+                for chain in chains.iter() {
                     tracked.pull(chain.head_index())?;
                 }
-                (pulled, tracked.queue.enable_notification(&**memory)?)
+                tracked.queue.enable_notification(&**memory)?
             };
-            for chain in pulled {
+            for chain in chains.drain(..) {
                 channels.serve(Chain::new(Arc::clone(self), Arc::clone(memory), chain));
             }
             if !more {
@@ -299,11 +347,9 @@ impl Started {
     fn stop(&self, memory: &GuestMemoryMmap) -> u16 {
         *self.open.write().unwrap_or_else(PoisonError::into_inner) = false;
         let mut tracked = self.tracked();
-        let heads = tracked.in_flight();
-        let put_back = heads
-            .iter()
-            .try_for_each(|&head| tracked.put_back(memory, head, 0))
-            .and_then(|()| Ok(!heads.is_empty() && tracked.queue.needs_notification(memory)?));
+        let put_back = tracked
+            .put_back_in_flight(memory)
+            .and_then(|any| Ok(any && tracked.queue.needs_notification(memory)?));
         match put_back {
             Ok(true) => self.call.signal(),
             Ok(false) => {}
@@ -318,19 +364,36 @@ impl Started {
     fn tracked(&self) -> MutexGuard<'_, Tracked> {
         self.tracked.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Room for the chains of one kick, and the record of the chains in
+    /// flight, which a queue started again already has. A kicks task of an
+    /// earlier start may still run for a moment after its abort, so the
+    /// record is set only where it is still missing, under one guard.
+    async fn room(&self, memory: &Arc<Memory>) -> Chains {
+        let size = usize::from(self.tracked().queue.size());
+        if self.tracked().pulled.is_none() {
+            let mut pulled = memory.reserved(size).await;
+            pulled.resize(size, false);
+            let _made_meanwhile = self.tracked().pulled.get_or_insert(pulled);
+        }
+        memory.reserved(size).await
+    }
 }
 
 /// Hands on the chains once at the start too, since chains may be waiting from
-/// before it.
+/// before it. Its room parks until the memory of the data plane gives it, and
+/// the task handles a chain only after that wait ends.
 async fn serve_kicks(
     started: Arc<Started>,
     kick: AsyncFd<OwnedFd>,
     mapped: Arc<Mapped>,
     channels: Arc<Channels>,
+    memory: Arc<Memory>,
 ) {
+    let mut chains = started.room(&memory).await;
     loop {
         if started.switch.enabled()
-            && let Err(error) = started.hand_available_chains(&mapped.get(), &channels)
+            && let Err(error) = started.hand_available_chains(&mapped.get(), &channels, &mut chains)
         {
             tracing::warn!(%error, "a queue the driver broke is not handled any more");
             return;
@@ -359,5 +422,56 @@ async fn serve_kicks(
             }
             () = started.switch.changed.notified() => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use voidport_memory::Ask;
+
+    use super::*;
+
+    const SIZE: u16 = 16;
+
+    fn started() -> Started {
+        Started {
+            tracked: Mutex::new(Tracked::new(Queue::new(SIZE).expect("a queue"), None)),
+            open: RwLock::new(true),
+            call: Arc::default(),
+            switch: Arc::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_parked_room_keeps_the_record_an_earlier_start_made_meanwhile() {
+        let refusing = Arc::new(AtomicBool::new(true));
+        let record = Ask::of::<bool>(usize::from(SIZE)).expect("a record");
+        let memory = Memory::refusing({
+            let refusing = Arc::clone(&refusing);
+            move |ask| ask == record && refusing.load(Ordering::SeqCst)
+        });
+        let started = started();
+        let mut room = std::pin::pin!(started.room(&memory));
+        assert!(crate::data::pending(&mut room).await, "the record parks");
+        assert_eq!(memory.parked(), 1);
+
+        let mut earlier = Memory::host()
+            .optional(|attempt| attempt.reserved::<bool>(usize::from(SIZE)))
+            .expect("a record");
+        earlier.resize(usize::from(SIZE), false);
+        earlier[3] = true;
+        started.tracked().pulled = Some(earlier);
+        refusing.store(false, Ordering::SeqCst);
+        memory.wake();
+        let chains = room.await;
+        assert_eq!(chains.capacity(), usize::from(SIZE));
+        let tracked = started.tracked();
+        let pulled = tracked.pulled.as_ref().expect("a record");
+        assert!(
+            pulled[3],
+            "the chain the earlier start pulled is still in flight"
+        );
     }
 }

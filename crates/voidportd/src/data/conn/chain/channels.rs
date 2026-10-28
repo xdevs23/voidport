@@ -279,7 +279,11 @@ async fn serve_request(
     // A request without a reply, a `forget`, may share its id with a later
     // request.
     let _registered = if opcode.has_response() {
-        let Some(registered) = connection.replies.register(request_id, &framed) else {
+        let registering =
+            connection
+                .replies
+                .register(request_id, &framed, connection.plane.memory());
+        let Some(registered) = registering.await else {
             return connection.poison(&FramingError::DuplicateRequestId { request_id });
         };
         Some(registered)

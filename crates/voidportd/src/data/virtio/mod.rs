@@ -13,9 +13,11 @@ use std::thread::JoinHandle;
 
 use tokio::runtime::Handle;
 use vhost::vhost_user::BackendReqHandler;
+use voidport_memory::Memory;
 use voidport_vhost::backend::Handler;
 
 use self::device::Device;
+use self::ring::Serving;
 use super::conn::Channels;
 use super::server::DataPlane;
 use super::session::Peer;
@@ -72,12 +74,13 @@ fn start(
     let socket = Arc::new(Mutex::new(Some(stream.try_clone()?)));
     let runtime = Handle::current();
     let open = plane.open_connections().open();
+    let memory = Arc::clone(plane.memory());
     let channels = Arc::new(Channels::new(plane, peer));
     let let_go = Arc::clone(&socket);
     let thread = std::thread::Builder::new()
         .name("voidport-vhost-user".to_owned())
         .spawn(move || {
-            converse(stream, &channels, &runtime);
+            converse(stream, &channels, memory, &runtime);
             drop(taken(&let_go));
             runtime.block_on(channels.close());
             drop(open);
@@ -89,11 +92,12 @@ fn taken(socket: &Mutex<Option<UnixStream>>) -> Option<UnixStream> {
     socket.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
-fn converse(stream: UnixStream, channels: &Arc<Channels>, runtime: &Handle) {
-    let device = Arc::new(Mutex::new(Handler::new(Device::new(
-        Arc::clone(channels),
-        runtime.clone(),
-    ))));
+fn converse(stream: UnixStream, channels: &Arc<Channels>, memory: Arc<Memory>, runtime: &Handle) {
+    let device = Arc::new(Mutex::new(Handler::new(Device::new(Serving {
+        channels: Arc::clone(channels),
+        memory,
+        runtime: runtime.clone(),
+    }))));
     let mut handler = BackendReqHandler::from_stream(stream, Arc::clone(&device));
     let ended = loop {
         if let Err(error) = handler.handle_request() {

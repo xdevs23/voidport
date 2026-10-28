@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::sync::Arc;
 
-use tokio::runtime::Handle;
 use vhost::vhost_user::Error;
 use vhost::vhost_user::message::{VhostUserInflight, VhostUserMemoryRegion};
 use voidport_vhost::backend::{Address, Backend, Result, failed};
@@ -11,13 +10,11 @@ use voidport_vhost::memory::{self, Translations};
 use voidport_vhost::queue::Features;
 
 use super::guest::Mapped;
-use super::ring::Ring;
-use crate::data::conn::Channels;
+use super::ring::{Ring, Serving};
 
 #[derive(Debug)]
 pub(super) struct Device {
-    channels: Arc<Channels>,
-    runtime: Handle,
+    serving: Serving,
     features: Features,
     mapped: Arc<Mapped>,
     translations: Translations,
@@ -26,10 +23,9 @@ pub(super) struct Device {
 }
 
 impl Device {
-    pub(super) fn new(channels: Arc<Channels>, runtime: Handle) -> Self {
+    pub(super) fn new(serving: Serving) -> Self {
         Self {
-            channels,
-            runtime,
+            serving,
             features: Features::default(),
             mapped: Arc::default(),
             translations: Translations::default(),
@@ -98,13 +94,13 @@ impl Backend for Device {
 
     fn set_vring_kick(&mut self, index: u8, kick: File) -> Result<()> {
         let (mapped, features) = (Arc::clone(&self.mapped), self.features);
-        let (channels, runtime) = (Arc::clone(&self.channels), self.runtime.clone());
         let record = self.in_flight.clone();
-        let ring = self.ring(index);
+        let Self { rings, serving, .. } = self;
+        let ring = rings.entry(index).or_default();
         let in_flight = record
             .zip(ring.size())
             .and_then(|(record, size)| record.slot(u32::from(index), size));
-        ring.start(kick, &mapped, features, &channels, &runtime, in_flight)
+        ring.start(kick, &mapped, features, serving, in_flight)
             .map_err(failed)
     }
 
