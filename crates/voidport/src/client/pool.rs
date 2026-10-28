@@ -3,7 +3,7 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::Notify;
-use voidport_memory::{Buffer, Memory, Refused};
+use voidport_memory::{Buffer, Memory, Refused, Reserved};
 use voidport_session::Instant;
 use voidport_session::handshake::Failure;
 use voidport_session::pool::{
@@ -16,7 +16,7 @@ use voidport_tasks::Tasks;
 
 use super::connection::ahead::{Release, StreamEnd};
 use super::connection::{Connection, Established, Forgotten, Replies, read_replies};
-use super::storage::grow_vacant;
+use super::storage::{Grown, retry_with_room};
 use super::{Client, Death, Target};
 
 mod requests;
@@ -29,20 +29,26 @@ pub struct Ended;
 
 type Core = voidport_session::pool::Pool<Arc<Connection>, Storage>;
 
-#[derive(Debug, Default)]
-struct Storage(Vec<Cell<Arc<Connection>>>);
+#[derive(Debug)]
+struct Storage(Grown<Cell<Arc<Connection>>>);
 
 impl Cells<Arc<Connection>> for Storage {
+    type Room = Reserved<Cell<Arc<Connection>>>;
+
     fn cells(&self) -> &[Cell<Arc<Connection>>] {
-        &self.0
+        self.0.cells()
+    }
+
+    fn give_room(&mut self, room: Self::Room) {
+        self.0.give_room(room);
     }
 
     fn cells_mut(&mut self) -> &mut [Cell<Arc<Connection>>] {
-        &mut self.0
+        self.0.cells_mut()
     }
 
     fn grow(&mut self, len: usize) -> Result<(), AllocationRefused> {
-        grow_vacant(&mut self.0, len, Cell::vacant)
+        self.0.grow(len, Cell::vacant)
     }
 }
 
@@ -173,8 +179,10 @@ impl First {
         let Established { connection, reader } = established;
         let connection = Arc::new(connection);
         let (core, place) = memory
-            .obtain(|_| {
-                Core::first(Storage::default(), connection.id(), Arc::clone(&connection))
+            .obtain(|attempt| {
+                // One cell for the first connection.
+                let storage = Storage(Grown::new(attempt.reserved(1)?));
+                Core::first(storage, connection.id(), Arc::clone(&connection))
                     .map_err(|AllocationRefused| Refused)
             })
             .await;
@@ -302,6 +310,29 @@ impl Pool {
         }
     }
 
+    /// Room for the pool to grow into is reserved with the lock let go, and
+    /// handed in under the lock by the join that needs it. `None` once the
+    /// session ended.
+    async fn join(&self, connection: &Arc<Connection>) -> Option<Place> {
+        let joined = retry_with_room(&self.memory, |room| {
+            let mut state = self.lock();
+            if let Some(room) = room {
+                state.give_room(room);
+            }
+            match state.join(connection.id(), Arc::clone(connection)) {
+                Ok(Joined::Added(place)) => Ok(Ok(Some(place))),
+                Ok(Joined::Ended) => Ok(Ok(None)),
+                Ok(Joined::NoRoom { wanted }) => Err(wanted),
+                Err(error) => Ok(Err(error)),
+            }
+        })
+        .await;
+        joined.unwrap_or_else(|InvariantError| {
+            self.inconsistent();
+            None
+        })
+    }
+
     async fn dial(self: &Arc<Self>) -> Result<Checkout, Dialed> {
         let joined = Connection::join(&self.target, &self.token, self.generation, &self.memory);
         let established = match joined.await {
@@ -314,26 +345,7 @@ impl Pool {
         };
         let Established { connection, reader } = established;
         let connection = Arc::new(connection);
-        let joining = &connection;
-        // The room is made under the lock, so no other connection takes it
-        // before this one is added, and a refusal parks with the lock let go
-        // and reads the state again on every try.
-        let added = self
-            .memory
-            .obtain(|_| {
-                let joined = self.lock().join(joining.id(), Arc::clone(joining));
-                match joined {
-                    Ok(Joined::Added(place)) => Ok(Some(place)),
-                    Ok(Joined::NoRoom) => Err(Refused),
-                    Ok(Joined::Ended) => Ok(None),
-                    Err(InvariantError) => {
-                        self.inconsistent();
-                        Ok(None)
-                    }
-                }
-            })
-            .await;
-        let Some(place) = added else {
+        let Some(place) = self.join(&connection).await else {
             connection.bury(Death::Closed);
             return Err(Dialed::Ended);
         };

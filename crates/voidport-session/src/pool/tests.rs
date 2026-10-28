@@ -38,8 +38,14 @@ struct Limited {
 }
 
 impl Cells<&'static Link> for Limited {
+    type Room = core::convert::Infallible;
+
     fn cells(&self) -> &[Cell<&'static Link>] {
         &self.cells
+    }
+
+    fn give_room(&mut self, room: Self::Room) {
+        match room {}
     }
 
     fn cells_mut(&mut self) -> &mut [Cell<&'static Link>] {
@@ -377,7 +383,10 @@ fn a_joined_connection_is_busy_and_one_that_joins_an_ended_session_is_not_added(
 fn a_join_the_storage_has_no_room_for_is_refused_and_a_vacated_cell_is_used_again() {
     let (mut pool, _, _) = opened(2);
     let (two, second) = joined(&mut pool, 2, "two");
-    assert_eq!(pool.join(3, link("three")), Ok(Joined::NoRoom));
+    assert_eq!(
+        pool.join(3, link("three")),
+        Ok(Joined::NoRoom { wanted: 4 })
+    );
     assert_eq!(pool.connections(), 2, "a refused join changes nothing");
     second.carried.set(false);
     assert_eq!(lost(&mut pool, two, 0), left(Remaining::Nothing));
@@ -397,7 +406,10 @@ fn every_vacated_cell_is_used_again_before_the_storage_grows() {
     let (five, _) = joined(&mut pool, 5, "five");
     let (six, _) = joined(&mut pool, 6, "six");
     assert_eq!((five.index, six.index), (two.index, three.index));
-    assert_eq!(pool.join(7, link("seven")), Ok(Joined::NoRoom));
+    assert_eq!(
+        pool.join(7, link("seven")),
+        Ok(Joined::NoRoom { wanted: 8 })
+    );
     assert_eq!(lost(&mut pool, four, 0), retired_now(4));
     let (seven, _) = joined(&mut pool, 7, "seven");
     assert_eq!(seven.index, four.index);

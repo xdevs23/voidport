@@ -22,8 +22,16 @@ use crate::thread::Thread;
 struct Cells(KVec<Cell<Arc<Connection>>>);
 
 impl pool::Cells<Arc<Connection>> for Cells {
+    /// The cells grow with `GFP_KERNEL` under the lock of the pool, so they are
+    /// never given room.
+    type Room = core::convert::Infallible;
+
     fn cells(&self) -> &[Cell<Arc<Connection>>] {
         &self.0
+    }
+
+    fn give_room(&mut self, room: Self::Room) {
+        match room {}
     }
 
     fn cells_mut(&mut self) -> &mut [Cell<Arc<Connection>>] {
@@ -155,6 +163,14 @@ pub(crate) struct Pool {
     /// joined, and the end of the session.
     #[pin]
     changed: CondVar,
+}
+
+/// What became of a connection that joined the session.
+enum Added {
+    Lent(Place),
+    /// The pool could not store it.
+    NoRoom,
+    Ended,
 }
 
 enum Outcome {
@@ -335,20 +351,24 @@ impl Pool {
 
     /// Adds `connection`, which joined the session, lent to the request that
     /// dialed it. A connection the pool does not store is closed.
-    fn add(&self, connection: &Arc<Connection>) -> Joined {
+    fn add(&self, connection: &Arc<Connection>) -> Added {
         let mut shared = self.shared.lock();
-        let joined = match shared.make_room() {
+        let added = match shared.make_room() {
             Ok(()) => {
                 let joined = shared.core.join(connection.id(), connection.clone());
-                self.sound(&mut shared, joined).unwrap_or(Joined::Ended)
+                match self.sound(&mut shared, joined) {
+                    Some(Joined::Added(place)) => Added::Lent(place),
+                    Some(Joined::NoRoom { .. }) => Added::NoRoom,
+                    Some(Joined::Ended) | None => Added::Ended,
+                }
             }
-            Err(_) => Joined::NoRoom,
+            Err(_) => Added::NoRoom,
         };
-        match joined {
-            Joined::Added(_) => shared.unretired += 1,
-            Joined::NoRoom | Joined::Ended => connection.bury(Death::Closed),
+        match added {
+            Added::Lent(_) => shared.unretired += 1,
+            Added::NoRoom | Added::Ended => connection.bury(Death::Closed),
         }
-        joined
+        added
     }
 
     /// A dial of the request `taking` did not join, for `failure`. A failed
@@ -378,7 +398,7 @@ impl Pool {
                         return Ok(Some(Member {
                             connection: open.connection.clone(),
                             place: open.place,
-                        }))
+                        }));
                     }
                     Subscription::Dead(_) => {
                         if self.changed.wait_interruptible(&mut shared) {
@@ -559,9 +579,9 @@ fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
     state.task = None;
     let outcome = match joined {
         Ok(connection) => match pool.add(&connection) {
-            Joined::Added(place) => Outcome::Joined(Member { connection, place }),
-            Joined::NoRoom => Outcome::NoRoom,
-            Joined::Ended => Outcome::Again(core::mem::take(&mut state.taking)),
+            Added::Lent(place) => Outcome::Joined(Member { connection, place }),
+            Added::NoRoom => Outcome::NoRoom,
+            Added::Ended => Outcome::Again(core::mem::take(&mut state.taking)),
         },
         Err(dial) => {
             pool.dial_failed(&mut state.taking, dial.failure());

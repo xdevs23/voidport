@@ -110,8 +110,16 @@ struct Storage {
 }
 
 impl Slots<Armed> for Storage {
+    /// The slots grow with `GFP_KERNEL` under the lock of the table, so they
+    /// are never given room.
+    type Room = core::convert::Infallible;
+
     fn slots(&self) -> &[Slot<Armed>] {
         &self.slots
+    }
+
+    fn give_room(&mut self, room: Self::Room) {
+        match room {}
     }
 
     fn slots_mut(&mut self) -> &mut [Slot<Armed>] {
@@ -798,7 +806,7 @@ impl Reply {
                 }
                 ReplyState::Waiting { .. } | ReplyState::Filling { .. } => {}
                 ReplyState::Abandoned { .. } | ReplyState::Unsettled { .. } | ReplyState::Done => {
-                    return Wait::Interrupted(ERESTARTSYS)
+                    return Wait::Interrupted(ERESTARTSYS);
                 }
             }
             drop(state);
@@ -1414,7 +1422,7 @@ impl Connection {
         }
         match state.requests.claim(opcode, replay) {
             Ok(ticket) => Ok(ticket),
-            Err(voidport_session::table::ClaimError::Allocation) => Err(Claim::Allocation),
+            Err(voidport_session::table::ClaimError::Allocation { .. }) => Err(Claim::Allocation),
             Err(voidport_session::table::ClaimError::Invariant(_)) => {
                 drop(state);
                 self.bury(Death::Local("inconsistent request table"));
@@ -1761,7 +1769,7 @@ fn fill(
             follows
         }
         ReadFrame::BufferTooSmall { declared, .. } => {
-            return Err(Death::Protocol(Fault::ReplyTooLong { declared, allowed }))
+            return Err(Death::Protocol(Fault::ReplyTooLong { declared, allowed }));
         }
         ReadFrame::HeaderClosed => {
             return Err(Death::Transport(crate::errno::econnreset()));

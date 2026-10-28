@@ -379,6 +379,7 @@ mod tests {
         let checkout = pool.take().await.expect("the idle connection");
         let ticket = checkout
             .claim(Opcode::Read, OpenFlags::NONE)
+            .await
             .expect("a slot");
         let request_id = ticket.request_id();
         let pending = checkout
@@ -480,6 +481,7 @@ mod tests {
         let checkout = taking.await.expect("the connection goes back");
         let ticket = checkout
             .claim(Opcode::Getattr, OpenFlags::NONE)
+            .await
             .expect("a slot");
         let getattr = ticket.request_id();
         let pending = checkout

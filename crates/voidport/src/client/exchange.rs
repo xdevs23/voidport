@@ -436,8 +436,7 @@ async fn read_kept<D: Destination>(
 
 fn unsent_errno(unsent: Unsent) -> Errno {
     match unsent {
-        Unsent::Claim(voidport_session::table::ClaimError::Allocation) => Errno::NOMEM,
-        Unsent::Claim(voidport_session::table::ClaimError::Invariant(_)) => Errno::IO,
+        Unsent::Claim(voidport_session::table::InvariantError) => Errno::IO,
         Unsent::Encode(error) => unencodable(error),
     }
 }

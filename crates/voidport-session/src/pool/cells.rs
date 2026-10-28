@@ -29,8 +29,15 @@ impl<C> Default for Cell<C> {
 /// Both accessors expose the same cells. Their number changes only through a
 /// successful [`Cells::grow`], and the cells a pool starts with are vacant.
 pub trait Cells<C> {
+    /// Room for a later growth, which an adapter that cannot allocate under
+    /// the lock of its pool reserves outside it.
+    type Room;
+
     fn cells(&self) -> &[Cell<C>];
     fn cells_mut(&mut self) -> &mut [Cell<C>];
+    /// Puts `room` aside for a later [`Self::grow`]. The cells must remain
+    /// unchanged.
+    fn give_room(&mut self, room: Self::Room);
     /// # Errors
     ///
     /// [`AllocationRefused`] when the storage cannot be enlarged to `len`.
@@ -117,7 +124,10 @@ impl Outstanding {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Unplaced {
-    Refused,
+    /// The cells could not grow to `wanted`.
+    Refused {
+        wanted: usize,
+    },
     Broken,
 }
 
@@ -149,10 +159,12 @@ impl<C, S: Cells<C>> Storage<C, S> {
         } else {
             let len = self.cells.cells().len();
             if self.fresh == len {
-                let grown = len.checked_add(1).ok_or(Unplaced::Refused)?;
+                // Doubled, so that growing to n connections moves each cell
+                // a constant number of times on average.
+                let grown = len.checked_mul(2).ok_or(Unplaced::Broken)?.max(1);
                 self.cells
                     .grow(grown)
-                    .map_err(|AllocationRefused| Unplaced::Refused)?;
+                    .map_err(|AllocationRefused| Unplaced::Refused { wanted: grown })?;
             }
             self.fresh
         };
@@ -181,6 +193,10 @@ impl<C, S: Cells<C>> Storage<C, S> {
         *self.content_mut(index).ok_or(InvariantError)? = Content::Vacant { next };
         self.vacated = Some(index);
         Ok(())
+    }
+
+    pub(super) fn give_room(&mut self, room: S::Room) {
+        self.cells.give_room(room);
     }
 
     pub(super) fn content(&self, index: usize) -> Option<&Content<C>> {

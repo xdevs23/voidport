@@ -108,8 +108,11 @@ pub enum DialFailed {
 #[must_use]
 pub enum Joined {
     Added(Place),
-    /// Nothing changed, and the adapter tries again once memory is freed.
-    NoRoom,
+    /// Nothing changed: the cells could not grow to `wanted`. The adapter
+    /// tries again once memory is freed.
+    NoRoom {
+        wanted: usize,
+    },
     Ended,
 }
 
@@ -208,6 +211,11 @@ where
         Ok((pool, place))
     }
 
+    /// Gives the cells room for the growth that a [`Joined::NoRoom`] wanted.
+    pub fn give_room(&mut self, room: S::Room) {
+        self.storage.give_room(room);
+    }
+
     #[must_use]
     pub fn is_ended(&self) -> bool {
         matches!(self.state, State::Ended { .. })
@@ -303,7 +311,7 @@ where
                 live.pooled += 1;
                 Ok(Joined::Added(place))
             }
-            Err(Unplaced::Refused) => Ok(Joined::NoRoom),
+            Err(Unplaced::Refused { wanted }) => Ok(Joined::NoRoom { wanted }),
             Err(Unplaced::Broken) => Err(InvariantError),
         }
     }

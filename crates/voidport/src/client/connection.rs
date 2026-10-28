@@ -33,11 +33,12 @@ use voidport_session::handshake;
 use voidport_session::pool::Pooled;
 use voidport_session::replay::{self, Decision, OpenFlags, Sent};
 use voidport_session::table::{
-    AllocationRefused, ClaimError, Requests, RoutingFault, Slot, Ticket,
+    AllocationRefused, ClaimError, INITIAL_SLOTS, InvariantError, Requests, RoutingFault, Slot,
+    Ticket,
 };
 use zerocopy::byteorder::little_endian::U64;
 
-use super::storage::grow_vacant;
+use super::storage::{Grown, retry_with_room};
 use super::transport::{ReadHalf, ReadVectored, Stream as Transport, WriteHalf};
 use super::{Caller, ConnectError, Death, DirEntry, Entry, Target};
 
@@ -527,18 +528,30 @@ struct State {
 type Table = Requests<Waiter, Storage>;
 
 #[derive(Debug)]
-struct Storage(Vec<Slot<Waiter>>);
+struct Storage(Grown<Slot<Waiter>>);
 
 impl voidport_session::table::Slots<Waiter> for Storage {
+    type Room = Reserved<Slot<Waiter>>;
+
     fn slots(&self) -> &[Slot<Waiter>] {
-        &self.0
+        self.0.cells()
     }
     fn slots_mut(&mut self) -> &mut [Slot<Waiter>] {
-        &mut self.0
+        self.0.cells_mut()
+    }
+    fn give_room(&mut self, room: Self::Room) {
+        self.0.give_room(room);
     }
     fn grow(&mut self, len: usize) -> Result<(), AllocationRefused> {
-        grow_vacant(&mut self.0, len, Slot::vacant)
+        self.0.grow(len, Slot::vacant)
     }
+}
+
+/// The slots a request table starts with.
+fn vacant_slots(attempt: &Attempt<'_>) -> Result<Reserved<Slot<Waiter>>, Refused> {
+    let mut slots = attempt.reserved(INITIAL_SLOTS)?;
+    slots.resize_with(INITIAL_SLOTS, Slot::vacant);
+    Ok(slots)
 }
 
 pub type Replies = ReadHalf;
@@ -551,7 +564,8 @@ pub struct Established {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Unsent {
-    Claim(ClaimError),
+    /// The request table is damaged, and the connection is buried.
+    Claim(InvariantError),
     Encode(FramingError),
 }
 
@@ -651,6 +665,7 @@ impl Connection {
         // bits.
         let accepted = handshake::session(&bytes, &LIMITS)?;
         let token = keep(accepted.token).await;
+        let slots = memory.obtain(vacant_slots).await;
 
         let connection = Self::over(
             generation,
@@ -658,6 +673,7 @@ impl Connection {
             socket,
             writer,
             Arc::clone(memory),
+            slots,
         )
         .map_err(transport)?;
         Ok((Established { connection, reader }, token))
@@ -669,10 +685,9 @@ impl Connection {
         socket: OwnedFd,
         writer: WriteHalf,
         memory: Arc<Memory>,
+        slots: Reserved<Slot<Waiter>>,
     ) -> io::Result<Self> {
-        let mut slots = Vec::new();
-        slots.resize_with(voidport_session::table::INITIAL_SLOTS, Slot::vacant);
-        let requests = Requests::new(Storage(slots)).map_err(|_| {
+        let requests = Requests::new(Storage(Grown::new(slots))).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid request storage length",
@@ -737,12 +752,24 @@ impl Connection {
         self.lock().death.clone()
     }
 
-    fn claim(&self, opcode: Opcode, open: OpenFlags) -> Result<Ticket, ClaimError> {
-        let result = self.lock().requests.claim(opcode, replay::of(opcode, open));
-        if matches!(result, Err(ClaimError::Invariant(_))) {
+    /// A full table grows into room reserved outside its lock, so a refusal
+    /// parks with the lock let go.
+    async fn claim(&self, opcode: Opcode, open: OpenFlags) -> Result<Ticket, InvariantError> {
+        let claimed = retry_with_room(&self.memory, |room| {
+            let mut state = self.lock();
+            if let Some(room) = room {
+                state.requests.give_room(room);
+            }
+            match state.requests.claim(opcode, replay::of(opcode, open)) {
+                Ok(ticket) => Ok(Ok(ticket)),
+                Err(ClaimError::Allocation { wanted }) => Err(wanted),
+                Err(ClaimError::Invariant(error)) => Ok(Err(error)),
+            }
+        })
+        .await;
+        claimed.inspect_err(|InvariantError| {
             self.bury(Death::Local("inconsistent request table".to_owned()));
-        }
-        result
+        })
     }
 
     /// A claim whose frame cannot be encoded is released. The frame is made
@@ -758,7 +785,7 @@ impl Connection {
     ) -> Result<(Ticket, Buffer), Unsent> {
         let len = FrameWriter::request_len::<Q>(payload.len());
         let mut frame = self.memory.buffer(len, 1).await;
-        let ticket = self.claim(opcode, open).map_err(Unsent::Claim)?;
+        let ticket = self.claim(opcode, open).await.map_err(Unsent::Claim)?;
         match write_request(
             &mut frame,
             ticket.request_id(),
@@ -1523,20 +1550,6 @@ pub(crate) mod tests {
         .await;
     }
 
-    #[test]
-    fn storage_growth_ignores_nonincreasing_lengths() {
-        use voidport_session::table::Slots;
-
-        let mut storage = Storage(Vec::new());
-        storage.grow(4).unwrap();
-        for len in [4, 3, 0] {
-            storage.grow(len).unwrap();
-            assert_eq!(storage.slots().len(), 4);
-        }
-        storage.grow(8).unwrap();
-        assert_eq!(storage.slots().len(), 8);
-    }
-
     pub(crate) fn over_pair(id: u64) -> (Established, tokio::net::UnixStream) {
         let (client, server) = tokio::net::UnixStream::pair().expect("a socket pair");
         (
@@ -1548,7 +1561,9 @@ pub(crate) mod tests {
     fn established(stream: Transport, id: u64, memory: Arc<Memory>) -> Established {
         let socket = stream.duplicate().expect("a duplicate");
         let (reader, writer) = stream.split().expect("two halves");
-        let connection = Connection::over(1, id, socket, writer, memory).expect("a connection");
+        let slots = memory.optional(vacant_slots).expect("room for the slots");
+        let connection =
+            Connection::over(1, id, socket, writer, memory, slots).expect("a connection");
         Established { connection, reader }
     }
 
@@ -1644,7 +1659,10 @@ pub(crate) mod tests {
         opcode: Opcode,
         destination: D,
     ) -> (u64, tokio::task::JoinHandle<(D, Result<Answer, Decision>)>) {
-        let ticket = connection.claim(opcode, OpenFlags::NONE).expect("a slot");
+        let ticket = connection
+            .claim(opcode, OpenFlags::NONE)
+            .await
+            .expect("a slot");
         let request_id = ticket.request_id();
         let calling = Arc::clone(connection);
         let call = tokio::spawn(async move { calling.call(ticket, b"q", &[], destination).await });
@@ -1732,6 +1750,7 @@ pub(crate) mod tests {
             .expect("shut down");
         let ticket = connection
             .claim(Opcode::Read, OpenFlags::NONE)
+            .await
             .expect("a slot");
         let (data, outcome) = connection.call(ticket, b"q", &[], data(8).await).await;
         let decision = outcome.expect_err("the write failed");
@@ -2147,6 +2166,30 @@ pub(crate) mod tests {
         refusals.parked().await;
         refusals.lift();
         assert!(composing.await.expect("joined"), "the frame carries its id");
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_finds_the_table_full_parks_until_a_wake() {
+        let mut refusals =
+            RefusingMemory::of(Ask::of::<Slot<Waiter>>(2 * INITIAL_SLOTS).expect("a short table"));
+        let (connection, _reader, _server) = pair_with(Arc::clone(&refusals.memory));
+        let mut held = Vec::new();
+        for _ in 0..INITIAL_SLOTS {
+            let claimed = connection.claim(Opcode::Getattr, OpenFlags::NONE).await;
+            held.push(claimed.expect("a slot"));
+        }
+        let claiming = tokio::spawn({
+            let connection = Arc::clone(&connection);
+            async move { connection.claim(Opcode::Getattr, OpenFlags::NONE).await }
+        });
+
+        refusals.parked().await;
+        refusals.lift();
+        held.push(claiming.await.expect("joined").expect("a slot"));
+        assert_eq!(connection.lock().requests.storage_len(), 2 * INITIAL_SLOTS);
+        for ticket in held {
+            connection.release(ticket);
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 use super::*;
 use std::path::PathBuf;
+use voidport_memory::Ask;
 
 use tokio::io::AsyncWriteExt as _;
 use voidport_proto::frame::FrameWriter;
@@ -11,7 +12,7 @@ use zerocopy::byteorder::little_endian::U64;
 
 use crate::client::RemovedNames;
 use crate::client::connection::Notice;
-use crate::client::connection::tests::over_pair;
+use crate::client::connection::tests::{RefusingMemory, over_pair};
 use crate::url::Endpoint;
 
 impl Pool {
@@ -20,32 +21,32 @@ impl Pool {
     }
 }
 
-fn join(pool: &Pool, connection: &Arc<Connection>) -> Placed {
-    let joined = pool.lock().join(connection.id(), Arc::clone(connection));
-    let Ok(Joined::Added(place)) = joined else {
-        panic!("room for the connection, not {joined:?}");
-    };
+async fn join(pool: &Pool, connection: &Arc<Connection>) -> Placed {
+    let place = pool.join(connection).await.expect("a session that lives");
     Placed {
         connection: Arc::clone(connection),
         place,
     }
 }
 
-fn add(pool: &Arc<Pool>, established: Established) -> Placed {
+async fn add(pool: &Arc<Pool>, established: Established) -> Placed {
     let Established { connection, reader } = established;
-    let placed = join(pool, &Arc::new(connection));
+    let placed = join(pool, &Arc::new(connection)).await;
     assert_eq!(pool.lock().give_back(placed.place), Ok(None));
     pool.watch(placed.clone(), reader);
     placed
 }
 
-fn install_subscribed(pool: &Arc<Pool>, connection: &Arc<Connection>) {
-    let placed = join(pool, connection);
+async fn install_subscribed(pool: &Arc<Pool>, connection: &Arc<Connection>) {
+    let placed = join(pool, connection).await;
     assert_eq!(pool.lock().install(placed.place), Ok(Install::Installed));
 }
 
 pub(crate) async fn pool_at(path: &std::path::Path, first: Established) -> Arc<Pool> {
-    let memory = Memory::host();
+    pool_with(path, first, Memory::host()).await
+}
+
+async fn pool_with(path: &std::path::Path, first: Established, memory: Arc<Memory>) -> Arc<Pool> {
     let target = Arc::new(Target {
         endpoint: Endpoint::Unix {
             path: path.to_path_buf(),
@@ -143,7 +144,7 @@ async fn a_waiting_request_whose_pool_loses_its_last_connection_dials_until_one_
     let (subscribed, _subscribed_server) = over_pair(2);
     let pool = pool_at(&path, only).await;
     let subscribed = Arc::new(subscribed.connection);
-    install_subscribed(&pool, &subscribed);
+    install_subscribed(&pool, &subscribed).await;
     let busy = pool.take().await.expect("the idle connection");
 
     let mut taking = std::pin::pin!(pool.take());
@@ -215,7 +216,7 @@ async fn a_subscription_installed_meanwhile_is_not_used_once_its_connection_is_l
     let mut subscribing = std::pin::pin!(pool.subscription());
     assert!(poll_once(subscribing.as_mut()).await.is_pending());
     let other = Arc::new(other.connection);
-    install_subscribed(&pool, &other);
+    install_subscribed(&pool, &other).await;
     other.bury(Death::Transport("lost after it was installed".to_owned()));
 
     let (installed, _joined) = answering_a_join(subscribing.as_mut(), &listener, 7).await;
@@ -403,9 +404,9 @@ async fn a_connection_lost_while_taken_for_the_subscription_is_never_installed()
         First::new(spare, &memory).await,
     );
     spare.watch();
-    let living = add(&pool, living);
+    let living = add(&pool, living).await;
     // Idle last, so it is the one taken first.
-    let dying = add(&pool, dying);
+    let dying = add(&pool, dying).await;
 
     dying.bury(Death::Transport("lost while taken".to_owned()));
     let subscribed = pool.subscription().await.expect("the session lives");
@@ -453,7 +454,7 @@ async fn connections_announced_with_the_same_id_are_told_apart() {
     let (first, _first_server) = over_pair(5);
     let (twin, _twin_server) = over_pair(5);
     let pool = pool_at(&endpoint_path("same-id"), first).await;
-    let twin = add(&pool, twin);
+    let twin = add(&pool, twin).await;
     let lost = pool.take().await.expect("the connection given back last");
     assert!(Arc::ptr_eq(&lost.connection, &twin.connection));
     let other = pool.take().await.expect("the first connection");
@@ -473,6 +474,24 @@ async fn connections_announced_with_the_same_id_are_told_apart() {
     let again = pool.take().await.expect("the first connection, idle");
     assert!(Arc::ptr_eq(&again.connection, &other));
     assert!(!pool.is_ended());
+}
+
+#[tokio::test]
+async fn a_join_that_finds_the_pool_full_parks_until_a_wake() {
+    let (first, _first_server) = over_pair(1);
+    let (second, _second_server) = over_pair(2);
+    let mut refusals = RefusingMemory::of(Ask::of::<Cell<Arc<Connection>>>(2).expect("two cells"));
+    let pool = pool_with(&endpoint_path("full"), first, Arc::clone(&refusals.memory)).await;
+    let joining = tokio::spawn({
+        let pool = Arc::clone(&pool);
+        async move { join(&pool, &Arc::new(second.connection)).await }
+    });
+
+    refusals.parked().await;
+    refusals.lift();
+    let joined = joining.await.expect("joined");
+    assert_eq!(pool.lock().connections(), 2);
+    assert_eq!(pool.lock().give_back(joined.place), Ok(None));
 }
 
 #[tokio::test]
