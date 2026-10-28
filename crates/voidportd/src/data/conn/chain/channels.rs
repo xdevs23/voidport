@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::watch;
+use voidport_memory::Buffer;
 use voidport_proto::chain::{ChainHead, ChainKind, ChannelNumber};
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::Frame;
@@ -128,7 +129,7 @@ impl Channels {
             }
         }
         let mut reader = Reader::new(&framed.chain);
-        let judged = handshake(&mut reader, &self.plane, &self.peer).await;
+        let judged = handshake(&mut reader, &self.plane, &self.peer, None).await;
         let whole = reader.is_done();
         let (request_id, session, link) = match judged {
             Ok(Hello::Accepted {
@@ -149,7 +150,8 @@ impl Channels {
             }
             Ok(Hello::Closed) | Err(_) => return self.abandon(channel, hello),
         };
-        let Ok(reply) = hello_reply(request_id, link.id(), &session) else {
+        let Ok(reply) = hello_reply(self.plane.memory(), request_id, link.id(), &session).await
+        else {
             self.abandon(channel, hello);
             return leave(&self.plane, &session, &link);
         };
@@ -197,7 +199,13 @@ impl Channels {
     ) {
         let (bytes, payload) = {
             let mut reader = Reader::new(&framed.chain);
-            match read_request(&mut reader).await {
+            let mut stopped = connection.stopped();
+            let read = tokio::select! {
+                biased;
+                _ = stopped.wait_for(|stopped| *stopped) => return,
+                read = read_request(&mut reader, connection.plane.memory()) => read,
+            };
+            match read {
                 Ok(Some(bytes)) => (bytes, framed.chain.readable().starting_at(reader.at)),
                 Ok(None) => return connection.stop(),
                 Err(error) => {
@@ -261,7 +269,7 @@ async fn left(mut gone: watch::Receiver<bool>) {
 async fn serve_request(
     connection: Arc<Connection<Chains>>,
     framed: Arc<Framed>,
-    bytes: Vec<u8>,
+    bytes: Buffer,
     payload: Areas,
 ) {
     let (request_id, opcode) = match fitting(&bytes, &payload) {

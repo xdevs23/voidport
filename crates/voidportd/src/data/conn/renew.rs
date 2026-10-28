@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use voidport_memory::Buffer;
 use voidport_proto::frame::Frame;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
@@ -15,7 +16,7 @@ use crate::host::lease;
 /// A break time that leaves no window, or that cannot be read, gets a window of
 /// zero, and the leases of the session are recalled and given up, since nothing
 /// bounds the pages the guest caches under them any more.
-pub(super) async fn renew<P: Replies>(connection: Arc<Connection<P>>, bytes: Vec<u8>) {
+pub(super) async fn renew<P: Replies>(connection: Arc<Connection<P>>, bytes: Buffer) {
     let Ok(frame) = Frame::parse(&bytes, &LIMITS) else {
         return connection.stop();
     };

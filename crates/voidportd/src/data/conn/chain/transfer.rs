@@ -2,6 +2,7 @@ use std::io;
 use std::sync::Arc;
 
 use rustix::io::{Errno, ReadWriteFlags};
+use voidport_memory::Buffer;
 use voidport_proto::frame::Frame;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
@@ -33,7 +34,7 @@ impl Source<Chains> for ChainRequest {
     fn read(
         &self,
         connection: &Arc<Connection<Chains>>,
-        bytes: Vec<u8>,
+        bytes: Buffer,
         reading: Reading,
     ) -> impl Future<Output = ()> + Send + 'static {
         read_into(
@@ -50,7 +51,7 @@ impl Source<Chains> for ChainRequest {
 async fn read_into(
     connection: Arc<Connection<Chains>>,
     framed: Arc<Framed>,
-    bytes: Vec<u8>,
+    bytes: Buffer,
     reading: Reading,
 ) {
     let parsed = Frame::parse(&bytes, &LIMITS).and_then(|frame| {

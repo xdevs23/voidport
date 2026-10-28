@@ -71,7 +71,11 @@ pub struct DataPlane {
 impl DataPlane {
     /// The start time of the server is taken here: every synthesized directory
     /// presents it.
-    pub fn new(service: &Service, signer: Signer) -> Result<Arc<Self>, PlaneError> {
+    pub fn new(
+        service: &Service,
+        signer: Signer,
+        memory: Arc<Memory>,
+    ) -> Result<Arc<Self>, PlaneError> {
         let budget = service.descriptor_budget();
         let handed_over = budget
             .take_unnamed_receiver()
@@ -83,7 +87,6 @@ impl DataPlane {
             .spawn(tell_handed_over(handed_over, Arc::downgrade(&sessions)));
         let generations = Generations::seeded();
         let pool = Pool::new().map_err(PlaneError::Pool)?;
-        let memory = Memory::host();
         let releases = Arc::new(Releases::new());
         let reclaiming = leases.leases().spawn(reclaim::reclaim(
             pool.idle(),

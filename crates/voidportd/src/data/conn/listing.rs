@@ -35,7 +35,7 @@ use super::{Connection, Counted, Replies};
 /// buffer ends when the connection closes. The listing then never started.
 pub(super) async fn list<P: Replies>(
     connection: Arc<Connection<P>>,
-    bytes: Vec<u8>,
+    bytes: Buffer,
     named: Result<Listing, Errno>,
     waiting: Counted,
 ) {

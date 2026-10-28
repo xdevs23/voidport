@@ -18,15 +18,17 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io::{self, IoSlice};
+use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::io::Errno;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, Interest};
 use tokio::net::{TcpStream, UnixStream, tcp, unix};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
-use voidport_memory::Buffer;
+use voidport_memory::{Buffer, Memory};
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
@@ -138,7 +140,7 @@ async fn converse<S: DataStream>(stream: S, plane: Arc<DataPlane>, peer: Peer) -
         biased;
         // Without a session the connection has no request to answer.
         _ = draining.wait_for(|draining| *draining) => return Ok(()),
-        hello = handshake(&mut reader, &plane, &peer) => hello?,
+        hello = handshake(&mut reader, &plane, &peer, Some(writer.socket())) => hello?,
     };
     let (request_id, session, link) = match hello {
         Hello::Accepted {
@@ -186,7 +188,11 @@ where
     R: AsyncRead + Unpin + Send,
     W: Socket,
 {
-    let reply = hello_reply(request_id, link.id(), session).map_err(framing)?;
+    let reply = hello_reply(plane.memory(), request_id, link.id(), session);
+    let Some(reply) = unless_closed(Some(writer.socket()), reply).await? else {
+        return Ok(());
+    };
+    let reply = reply.map_err(framing)?;
     writer.write_all(&reply).await?;
     writer.flush().await?;
 
@@ -229,20 +235,21 @@ async fn handshake<R: AsyncRead + Unpin>(
     reader: &mut R,
     plane: &DataPlane,
     peer: &Peer,
+    socket: Option<BorrowedFd<'_>>,
 ) -> io::Result<Hello> {
     const FIXED: usize = FRAME_HEADER_LEN + REQUEST_HEAD_LEN + size_of::<HelloRequest>();
-    let mut bytes = vec![0u8; FIXED];
-    if !read_whole(reader, &mut bytes).await? {
+    let mut fixed = [0u8; FIXED];
+    if !read_whole(reader, &mut fixed).await? {
         return Ok(Hello::Closed);
     }
-    let Ok(header) = FrameHeader::parse(&bytes) else {
+    let Ok(header) = FrameHeader::parse(&fixed) else {
         return Ok(Hello::Closed);
     };
     if header.kind() != FrameKind::Request || header.opcode.get() != values::HELLO {
         return Ok(Hello::Closed);
     }
     let request_id = header.request_id.get();
-    let Ok((head, rest)) = RequestHead::ref_from_prefix(&bytes[FRAME_HEADER_LEN..]) else {
+    let Ok((head, rest)) = RequestHead::ref_from_prefix(&fixed[FRAME_HEADER_LEN..]) else {
         return Ok(Hello::Closed);
     };
     if head.reserved.get() != 0 {
@@ -257,7 +264,10 @@ async fn handshake<R: AsyncRead + Unpin>(
     let regions = body.namespace_len.get() as usize
         + body.subpath_len.get() as usize
         + body.token_len.get() as usize;
-    bytes.resize(FIXED + regions, 0);
+    let bytes = plane.memory().buffer_from(&fixed, FIXED + regions, 1);
+    let Some(mut bytes) = unless_closed(socket, bytes).await? else {
+        return Ok(Hello::Closed);
+    };
     if !read_whole(reader, &mut bytes[FIXED..]).await? {
         return Ok(Hello::Closed);
     }
@@ -268,10 +278,15 @@ async fn handshake<R: AsyncRead + Unpin>(
         return Ok(Hello::Closed);
     };
 
-    let joined = if body.joins() {
-        join_session(plane, request.token()).await
-    } else {
-        mount_namespace(plane, peer, &request).await
+    let joined = async {
+        if body.joins() {
+            join_session(plane, request.token()).await
+        } else {
+            mount_namespace(plane, peer, &request).await
+        }
+    };
+    let Some(joined) = unless_closed(socket, joined).await? else {
+        return Ok(Hello::Closed);
     };
     Ok(match joined {
         Ok((session, link)) => Hello::Accepted {
@@ -281,6 +296,34 @@ async fn handshake<R: AsyncRead + Unpin>(
         },
         Err(errno) => Hello::Refused { request_id, errno },
     })
+}
+
+/// `None` once the peer closed its end, so a connection whose client went away
+/// does not stay parked on memory. A socket is watched, on a duplicate of its
+/// descriptor, only once `wait` is pending.
+async fn unless_closed<T>(
+    socket: Option<BorrowedFd<'_>>,
+    wait: impl Future<Output = T>,
+) -> io::Result<Option<T>> {
+    let Some(socket) = socket else {
+        return Ok(Some(wait.await));
+    };
+    tokio::select! {
+        biased;
+        value = wait => Ok(Some(value)),
+        closed = peer_closed(socket) => closed.map(|()| None),
+    }
+}
+
+async fn peer_closed(socket: BorrowedFd<'_>) -> io::Result<()> {
+    let socket = AsyncFd::with_interest(socket.try_clone_to_owned()?, Interest::READABLE)?;
+    loop {
+        let mut ready = socket.readable().await?;
+        if ready.ready().is_read_closed() {
+            return Ok(());
+        }
+        ready.clear_ready();
+    }
 }
 
 /// Checks the fixed part of a `Hello`, before the regions it announces are
@@ -358,13 +401,16 @@ async fn mount_namespace(
     Ok((session, link))
 }
 
-fn hello_reply(
+async fn hello_reply(
+    memory: &Arc<Memory>,
     request_id: u64,
     connection_id: u64,
     session: &Session,
-) -> Result<Vec<u8>, FramingError> {
+) -> Result<Buffer, FramingError> {
     let token = session.token().as_bytes();
-    let mut buffer = vec![0u8; FrameWriter::response_len::<HelloReply>(token.len())];
+    let mut buffer = memory
+        .buffer(FrameWriter::response_len::<HelloReply>(token.len()), 1)
+        .await;
     let mut writer = FrameWriter::response(
         &mut buffer,
         &LIMITS,
@@ -778,7 +824,7 @@ where
         let message = tokio::select! {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => return Ok(()),
-            message = read_request(reader) => message?,
+            message = read_request(reader, connection.plane.memory()) => message?,
         };
         let Some(bytes) = message else {
             return Ok(());
@@ -915,7 +961,7 @@ trait Source<P: Replies>: Send {
     fn read(
         &self,
         connection: &Arc<Connection<P>>,
-        bytes: Vec<u8>,
+        bytes: Buffer,
         reading: Reading,
     ) -> impl Future<Output = ()> + Send + 'static;
 }
@@ -934,7 +980,7 @@ where
     fn read(
         &self,
         connection: &Arc<Connection<P>>,
-        bytes: Vec<u8>,
+        bytes: Buffer,
         reading: Reading,
     ) -> impl Future<Output = ()> + Send + 'static {
         read(Arc::clone(connection), bytes, reading)
@@ -958,7 +1004,7 @@ async fn start<P: Replies, S: Source<P>>(
 async fn dispatch<P, S>(
     connection: &Arc<Connection<P>>,
     source: S,
-    bytes: Vec<u8>,
+    bytes: Buffer,
 ) -> io::Result<bool>
 where
     P: Replies,
@@ -1068,7 +1114,7 @@ fn keeps(opcode: Opcode) -> bool {
 
 async fn forget<P: Replies>(
     connection: &Arc<Connection<P>>,
-    bytes: Vec<u8>,
+    bytes: Buffer,
     request_id: u64,
 ) -> io::Result<bool> {
     let Ok(mut thread) = connection.thread().await else {
@@ -1099,29 +1145,38 @@ async fn forget<P: Replies>(
 /// `Ok(None)` is end of stream on a frame boundary, or a header that stopped
 /// half way, which is a client that went away mid-write and not a protocol
 /// fault.
-async fn read_request<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
-    let mut bytes = vec![0u8; FRAME_HEADER_LEN];
-    if !read_whole(reader, &mut bytes).await? {
+async fn read_request<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    memory: &Arc<Memory>,
+) -> io::Result<Option<Buffer>> {
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    if !read_whole(reader, &mut header).await? {
         return Ok(None);
     }
-    let header = FrameHeader::parse(&bytes).map_err(framing)?;
-    if header.kind() != FrameKind::Request {
+    let parsed = FrameHeader::parse(&header).map_err(framing)?;
+    if parsed.kind() != FrameKind::Request {
         return Err(framing(FramingError::UnexpectedFrameKind {
             expected: FrameKind::Request,
-            found: header.kind(),
+            found: parsed.kind(),
         }));
     }
     // A session accepts exactly one handshake, and it has been read: a second is
     // a framing error before a byte of its body is read.
-    if header.opcode.get() == values::HELLO {
+    if parsed.opcode.get() == values::HELLO {
         return Err(framing(FramingError::RepeatedHandshake));
     }
+    let needed = match Frame::parse_prefix(&header, &LIMITS).map_err(framing)? {
+        Parsed::Frame(_) => FRAME_HEADER_LEN,
+        Parsed::Need(needed) => needed,
+    };
+    let mut bytes = memory.buffer_from(&header, needed, 1).await;
+    let _read = reader.read_exact(&mut bytes[FRAME_HEADER_LEN..]).await?;
     loop {
         match Frame::parse_prefix(&bytes, &LIMITS).map_err(framing)? {
             Parsed::Frame(_) => return Ok(Some(bytes)),
             Parsed::Need(needed) => {
                 let have = bytes.len();
-                bytes.resize(needed, 0);
+                bytes = memory.buffer_from(&bytes, needed, 1).await;
                 let _read = reader.read_exact(&mut bytes[have..]).await?;
             }
         }
@@ -1189,7 +1244,7 @@ async fn buffers_for<P: Replies>(
 /// the client is waiting for an answer that can never come.
 async fn serve_plain<P: Replies>(
     connection: Arc<Connection<P>>,
-    mut bytes: Vec<u8>,
+    mut bytes: Buffer,
     mut buffers: Buffers,
     mut thread: Thread,
     request_id: u64,
@@ -1315,7 +1370,7 @@ async fn serve_plain<P: Replies>(
 /// No byte of the file is read while the sink cannot take it, and no piece is
 /// kept after it is written. While one read of a connection is in flight, the
 /// other replies of that connection wait behind it.
-async fn read<P: Replies>(connection: Arc<Connection<P>>, bytes: Vec<u8>, reading: Reading) {
+async fn read<P: Replies>(connection: Arc<Connection<P>>, bytes: Buffer, reading: Reading) {
     let Ok(frame) = Frame::parse(&bytes, &LIMITS) else {
         return connection.stop();
     };
@@ -1907,6 +1962,11 @@ mod tests {
         }
     }
 
+    async fn read_one(reader: &mut std::io::Cursor<Vec<u8>>) -> io::Result<Option<Vec<u8>>> {
+        let read = read_request(reader, &voidport_memory::Memory::host()).await?;
+        Ok(read.map(|bytes| bytes.to_vec()))
+    }
+
     #[tokio::test]
     async fn the_reader_takes_exactly_one_message() {
         let mut stream = request(1, &getattr());
@@ -1914,7 +1974,7 @@ mod tests {
         stream.extend_from_slice(&second);
         let mut reader = std::io::Cursor::new(stream);
         assert_eq!(
-            read_request(&mut reader).await.expect("readable"),
+            read_one(&mut reader).await.expect("readable"),
             Some(request(1, &getattr()))
         );
         let position = usize::try_from(reader.position()).expect("a position in memory");
@@ -1923,14 +1983,8 @@ mod tests {
             second.as_slice(),
             "the second message is left where it was"
         );
-        assert_eq!(
-            read_request(&mut reader).await.expect("readable"),
-            Some(second)
-        );
-        assert_eq!(
-            read_request(&mut reader).await.expect("a clean close"),
-            None
-        );
+        assert_eq!(read_one(&mut reader).await.expect("readable"), Some(second));
+        assert_eq!(read_one(&mut reader).await.expect("a clean close"), None);
     }
 
     /// A header that never completes is a peer that went away, and a body the
@@ -1939,10 +1993,10 @@ mod tests {
     async fn a_missing_body_is_not_a_close() {
         let bytes = request(5, &getattr());
         let mut half_header = std::io::Cursor::new(bytes[..8].to_vec());
-        assert_eq!(read_request(&mut half_header).await.expect("closed"), None);
+        assert_eq!(read_one(&mut half_header).await.expect("closed"), None);
         let mut half_body = std::io::Cursor::new(bytes[..bytes.len() - 1].to_vec());
         assert_eq!(
-            read_request(&mut half_body)
+            read_one(&mut half_body)
                 .await
                 .expect_err("truncated")
                 .kind(),
@@ -1954,10 +2008,10 @@ mod tests {
     async fn a_repeated_handshake_is_refused_at_its_header() {
         let hello = FrameHeader::new(values::HELLO, 0, 9);
         let mut reader = std::io::Cursor::new(zerocopy::IntoBytes::as_bytes(&hello).to_vec());
-        assert!(read_request(&mut reader).await.is_err());
+        assert!(read_one(&mut reader).await.is_err());
         let reply = FrameHeader::new(values::LOOKUP, voidport_proto::frame::FLAG_RESPONSE, 9);
         let mut reader = std::io::Cursor::new(zerocopy::IntoBytes::as_bytes(&reply).to_vec());
-        assert!(read_request(&mut reader).await.is_err());
+        assert!(read_one(&mut reader).await.is_err());
     }
 
     #[test]
@@ -2015,6 +2069,10 @@ mod tests {
 
         impl Plane {
             pub fn start(label: &str) -> Self {
+                Self::start_with(label, voidport_memory::Memory::host())
+            }
+
+            pub fn start_with(label: &str, memory: Arc<voidport_memory::Memory>) -> Self {
                 let scratch = TempDir::new(label);
                 let tree = scratch.directory("tree").display().to_string();
                 let state = format!(
@@ -2032,7 +2090,7 @@ mod tests {
                     None,
                 ));
                 let signer = crate::data::token::Signer::generated().expect("a signing key");
-                let plane = DataPlane::new(&service, signer).expect("the pool starts");
+                let plane = DataPlane::new(&service, signer, memory).expect("the pool starts");
                 Self { scratch, plane }
             }
 
@@ -2777,6 +2835,185 @@ mod tests {
             );
             assert_eq!(received.pieces.concat(), contents);
             serving.await.expect("the connection ended");
+        }
+    }
+
+    mod refused {
+        use super::harness::{Client, Plane, parsed};
+        use super::*;
+        use crate::data::session::Link;
+        use voidport_memory::{Memory, Room};
+        use voidport_proto::ops::handshake::RemovedNames;
+        use voidport_proto::ops::node::{GetattrRequest, GetattrResponse, LookupRequest};
+
+        /// The plane fails every allocation of the length given by the
+        /// returned count, and none of the longest length.
+        fn refusing(label: &str) -> (Plane, Arc<AtomicUsize>) {
+            let refused = Arc::new(AtomicUsize::new(usize::MAX));
+            let refusing = Arc::clone(&refused);
+            let memory = Memory::refusing(move |len| len == refusing.load(Ordering::SeqCst));
+            (Plane::start_with(label, memory), refused)
+        }
+
+        /// Sends the request `bytes` on `parked` while the plane fails
+        /// allocations of `len`, waits until the plane parks it, and checks
+        /// that `other` is served meanwhile. Returns the reply of the parked
+        /// request, read after the refusal ends and the memory wakes.
+        async fn parked_while_another_is_served(
+            plane: &Plane,
+            refused: &AtomicUsize,
+            len: usize,
+            (parked, bytes): (&mut Client, &[u8]),
+            other: &mut Client,
+        ) -> super::harness::Reply {
+            let memory = Arc::clone(plane.plane.memory());
+            let pressure = memory.pressure();
+            refused.store(len, Ordering::SeqCst);
+            parked.send(bytes).await;
+            pressure.await;
+            assert_eq!(memory.parked(), 1, "the refused allocation parks");
+
+            let getattr = GetattrRequest {
+                handle: U64::ZERO,
+                flags: U32::ZERO,
+                reserved: U32::ZERO,
+            };
+            let (_, served) = other.request(ROOT_NODE_ID, &getattr, &[]);
+            assert_ne!(served.len(), len, "the other request is not refused");
+            let reply = other.call_raw(ROOT_NODE_ID, &getattr, &[]).await;
+            let _attr = Client::body::<GetattrResponse>(&reply);
+            assert_eq!(memory.parked(), 1, "still parked");
+
+            refused.store(usize::MAX, Ordering::SeqCst);
+            memory.wake();
+            parked.reply().await
+        }
+
+        fn mounting(plane: &Plane) -> (Client, tokio::task::JoinHandle<()>, Vec<u8>) {
+            let (mut client, serving) = plane.connect();
+            let namespace = b"plain";
+            let body = HelloRequest::new(
+                wire_len(namespace.len()).expect("a short name"),
+                0,
+                RemovedNames::Ignored,
+            );
+            let (_, hello) = client.request(0, &body, namespace);
+            (client, serving, hello)
+        }
+
+        /// Mounts a session on a fresh connection while the plane fails
+        /// allocations of `len`, and checks the mount once it is served.
+        async fn mounted_after_a_park(label: &str, len: impl FnOnce(&Client) -> usize) {
+            let (plane, refused) = refusing(label);
+            let (mut other, other_serving) = plane.mount().await;
+            let (mut parked, parked_serving, hello) = mounting(&plane);
+            let len = len(&other);
+            let reply = parked_while_another_is_served(
+                &plane,
+                &refused,
+                len,
+                (&mut parked, &hello),
+                &mut other,
+            )
+            .await;
+            assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "mounted");
+            drop((parked, other));
+            parked_serving.await.expect("the parked connection ended");
+            other_serving.await.expect("the other connection ended");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_handshake_buffer_parks_while_another_connection_is_served() {
+            mounted_after_a_park("conn-refused-handshake", |_| {
+                FrameWriter::request_len::<HelloRequest>(b"plain".len())
+            })
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_connection_room_parks_while_another_connection_is_served() {
+            mounted_after_a_park("conn-refused-room", |_| {
+                <HashMap<u64, Arc<Link>> as Room>::ELEMENT
+            })
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_hello_reply_parks_while_another_connection_is_served() {
+            mounted_after_a_park("conn-refused-hello", |other| {
+                FrameWriter::response_len::<HelloReply>(other.token.len())
+            })
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_parked_handshake_ends_once_its_client_goes_away() {
+            let (plane, refused) = refusing("conn-refused-gone");
+            let memory = Arc::clone(plane.plane.memory());
+            let (mut parked, serving, hello) = mounting(&plane);
+            let pressure = memory.pressure();
+            refused.store(hello.len(), Ordering::SeqCst);
+            parked.send(&hello).await;
+            pressure.await;
+            assert_eq!(memory.parked(), 1, "the handshake buffer parks");
+            drop(parked);
+            serving.await.expect("the connection ended");
+            assert_eq!(memory.parked(), 0, "the park ended with its client");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_request_frame_parks_while_another_connection_is_served() {
+            let (plane, refused) = refusing("conn-refused-frame");
+            let (mut first, first_serving) = plane.mount().await;
+            let (mut second, second_serving) = plane.mount().await;
+            let lookup = LookupRequest {
+                name_len: U32::new(4),
+            };
+            let (id, bytes) = first.request(ROOT_NODE_ID, &lookup, b"tree");
+
+            let reply = parked_while_another_is_served(
+                &plane,
+                &refused,
+                bytes.len(),
+                (&mut first, &bytes),
+                &mut second,
+            )
+            .await;
+            assert_eq!(parsed(&reply.0).request_id(), id);
+            assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "found");
+            drop((first, second));
+            first_serving.await.expect("the first connection ended");
+            second_serving.await.expect("the second connection ended");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_reply_buffer_parks_while_another_connection_is_served() {
+            let (plane, refused) = refusing("conn-refused-reply");
+            let (mut first, first_serving) = plane.mount().await;
+            let (mut second, second_serving) = plane.mount().await;
+            let name = b"user.absent";
+            let getxattr = GetxattrRequest {
+                size: U32::new(64),
+                name_len: U32::new(wire_len(name.len()).expect("a short name")),
+            };
+            let (id, bytes) = first.request(ROOT_NODE_ID, &getxattr, name);
+
+            let reply = parked_while_another_is_served(
+                &plane,
+                &refused,
+                FrameWriter::response_len::<GetxattrResponse>(64),
+                (&mut first, &bytes),
+                &mut second,
+            )
+            .await;
+            assert_eq!(parsed(&reply.0).request_id(), id);
+            assert!(
+                parsed(&reply.0).status().expect("a reply") < 0,
+                "the attribute is absent"
+            );
+            drop((first, second));
+            first_serving.await.expect("the first connection ended");
+            second_serving.await.expect("the second connection ended");
         }
     }
 

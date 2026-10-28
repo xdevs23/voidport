@@ -133,6 +133,16 @@ impl Attempt<'_> {
     }
 }
 
+#[cfg(feature = "test-host")]
+struct Refusing<F>(F);
+
+#[cfg(feature = "test-host")]
+impl<F: Fn(usize) -> bool + Send + Sync> Host for Refusing<F> {
+    fn refuses(&self, len: usize) -> bool {
+        (self.0)(len)
+    }
+}
+
 pub struct Memory {
     host: Box<dyn Host>,
     released: Notify,
@@ -165,8 +175,34 @@ impl Memory {
         Self::new(Box::new(HostMemory))
     }
 
+    /// The memory of the host, except that every allocation of a length for
+    /// which `refuses` returns `true` fails. The length is the one asked of
+    /// the host, so a buffer aligned beyond one byte asks for its slack too,
+    /// and a reservation asks for its elements in bytes.
+    #[cfg(feature = "test-host")]
+    #[must_use]
+    pub fn refusing(refuses: impl Fn(usize) -> bool + Send + Sync + 'static) -> Arc<Self> {
+        Self::new(Box::new(Refusing(refuses)))
+    }
+
     pub async fn buffer(self: &Arc<Self>, len: usize, alignment: usize) -> Buffer {
         self.obtain(|attempt| attempt.buffer(len, alignment)).await
+    }
+
+    /// `len` bytes that start with `prefix`.
+    ///
+    /// # Panics
+    ///
+    /// When `prefix` is longer than `len`.
+    pub async fn buffer_from(
+        self: &Arc<Self>,
+        prefix: &[u8],
+        len: usize,
+        alignment: usize,
+    ) -> Buffer {
+        let mut buffer = self.buffer(len, alignment).await;
+        buffer[..prefix.len()].copy_from_slice(prefix);
+        buffer
     }
 
     /// `attempt` is called again on every wake, so a refused attempt must hold
@@ -206,8 +242,13 @@ impl Memory {
             .ok()
     }
 
+    /// Only while an allocation is parked. A parked allocation is counted
+    /// before it tries again, so a release that counts none came before that
+    /// try, which then finds the memory.
     pub fn wake(&self) {
-        self.released.notify_waiters();
+        if self.parked() > 0 {
+            self.released.notify_waiters();
+        }
     }
 
     pub fn press(&self) {
@@ -310,6 +351,12 @@ mod tests {
         let mut future = future;
         std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx).is_pending()))
             .await
+    }
+
+    #[tokio::test]
+    async fn a_buffer_from_a_prefix_starts_with_it() {
+        let buffer = Memory::host().buffer_from(b"head", 6, 1).await;
+        assert_eq!(&buffer[..], b"head\0\0");
     }
 
     #[tokio::test]

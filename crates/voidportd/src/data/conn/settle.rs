@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use voidport_memory::Buffer;
 use voidport_proto::frame::{Frame, FrameWriter};
 use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
@@ -24,7 +25,7 @@ use super::{Connection, Replies};
 /// way, because each closes the connection of the other before it waits.
 pub(super) async fn settle<P: Replies>(
     connection: Arc<Connection<P>>,
-    bytes: Vec<u8>,
+    bytes: Buffer,
     opcode: Opcode,
 ) {
     let Ok(frame) = Frame::parse(&bytes, &LIMITS) else {

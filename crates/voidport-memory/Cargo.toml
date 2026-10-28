@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# A host that fails the allocations of the lengths a test lists.
+test-host = []
+
 [dependencies]
 libc = { workspace = true }
 procfs = { workspace = true }
