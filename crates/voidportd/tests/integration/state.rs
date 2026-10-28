@@ -57,6 +57,7 @@ fn service(directory: &Path, state_file: &Path) -> Service {
         loaded,
         DescriptorLimit::reached(u64::MAX),
         None,
+        voidport_memory::Memory::host(),
     )
 }
 

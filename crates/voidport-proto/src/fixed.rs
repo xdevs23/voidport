@@ -4,7 +4,7 @@ use core::ops::Deref;
 use crate::error::FramingError;
 use crate::frame::{FRAME_HEADER_LEN, FrameWriter};
 use crate::limits::LIMITS;
-use crate::message::{RESPONSE_HEAD_LEN, ResponseBody};
+use crate::message::{NotificationBody, RESPONSE_HEAD_LEN, ResponseBody};
 use crate::opcode::{NotificationOpcode, Opcode};
 use crate::table;
 
@@ -54,6 +54,18 @@ impl FixedFrame {
 
     /// # Errors
     ///
+    /// The errors of [`FrameWriter::notification`], and of
+    /// [`FrameWriter::finish`] for a body that declares a payload.
+    pub fn notification<M: NotificationBody>(body: &M) -> Result<Self, FramingError> {
+        Self::written(|into| {
+            FrameWriter::notification(into, &LIMITS, body)?
+                .finish()
+                .map(<[u8]>::len)
+        })
+    }
+
+    /// # Errors
+    ///
     /// The errors of [`FrameWriter::error_response`].
     pub fn error_response(
         request_id: u64,
@@ -96,6 +108,7 @@ mod tests {
     use super::*;
     use crate::frame::Frame;
     use crate::ops::node::LookupResponse;
+    use crate::ops::share::ShareEnded;
 
     #[test]
     fn the_longest_fixed_frames_fit() {
@@ -105,6 +118,8 @@ mod tests {
             Frame::parse(&reply, &LIMITS).expect("framed").request_id(),
             7
         );
+        let ended = FixedFrame::notification(&ShareEnded::default()).expect("fits");
+        assert_eq!(ended.len(), FrameWriter::notification_len::<ShareEnded>(0));
         let refused = FixedFrame::error_response(7, Opcode::Lookup, -2).expect("fits");
         assert_eq!(refused.len(), FrameWriter::ERROR_RESPONSE_LEN);
     }

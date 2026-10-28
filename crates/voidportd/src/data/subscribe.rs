@@ -6,14 +6,18 @@
 //! snapshot, so every delta a subscriber receives comes after its snapshot.
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
 use voidport_control::NamespaceName;
+use voidport_memory::{Attempt, Buffer, Memory, Refused, Reserved};
 use voidport_proto::error::FramingError;
+use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::FrameWriter;
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
+use voidport_proto::message::NotificationBody;
 use voidport_proto::ops::recall::{NameRemoved, Recall};
 use voidport_proto::ops::share::{
     SHARE_END_NAMESPACE_REMOVED, SHARE_KIND_DIRECTORY, SHARE_KIND_FILE, SHARE_KIND_UNKNOWN,
@@ -36,8 +40,25 @@ pub const NOTIFICATION_QUEUE_DEPTH: usize = 256;
 pub enum Notice {
     /// A notification frame, whole. It bypasses request-id retirement: a
     /// notification replies to no request.
-    Frame(Vec<u8>),
+    Frame(NoticeFrame),
     Part(Vec<(String, ShareEntry)>),
+}
+
+#[derive(Debug)]
+pub enum NoticeFrame {
+    Fixed(FixedFrame),
+    Payload(Buffer),
+}
+
+impl Deref for NoticeFrame {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Fixed(frame) => frame,
+            Self::Payload(frame) => frame,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -58,7 +79,7 @@ pub struct NotificationQueue {
 
 #[derive(Debug)]
 struct QueueState {
-    recalls: std::collections::VecDeque<Vec<u8>>,
+    recalls: std::collections::VecDeque<FixedFrame>,
     frames: std::collections::VecDeque<Notice>,
     lapsed: bool,
     /// The lapse has been handed to the writer, so it is not handed out again
@@ -83,9 +104,33 @@ impl NotificationQueue {
     }
 
     /// Called from the publish path, which holds the write lock of the published
-    /// snapshot, so it never waits and never allocates more than the frame.
-    pub fn push(&self, frame: Vec<u8>) {
-        self.push_notice(Notice::Frame(frame));
+    /// snapshot, so it never waits: the room for `frames` comes from an attempt
+    /// of the optional form.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the queue cannot grow by `frames`.
+    pub fn push(&self, attempt: &Attempt<'_>, frames: &mut Vec<Buffer>) -> Result<(), Refused> {
+        let mut state = self.locked();
+        if state.lapsed {
+            // A delta relative to a set the consumer never received would be
+            // wrong. The pending resnapshot replaces it.
+            return Ok(());
+        }
+        if state.frames.len() + frames.len() > NOTIFICATION_QUEUE_DEPTH {
+            drop(state);
+            self.lapse();
+            return Ok(());
+        }
+        attempt.reserve(&mut state.frames, frames.len())?;
+        state.frames.extend(
+            frames
+                .drain(..)
+                .map(|frame| Notice::Frame(NoticeFrame::Payload(frame))),
+        );
+        drop(state);
+        self.ready.notify_one();
+        Ok(())
     }
 
     pub fn recall(&self, notice: &RecallNotice) {
@@ -95,7 +140,9 @@ impl NotificationQueue {
             covers: notice.covers.to_wire(),
             reserved: U32::ZERO,
         };
-        let frame = encode(Ok(recall), &[]);
+        let Some(frame) = fixed(Ok(recall)) else {
+            return;
+        };
         self.locked().recalls.push_back(frame);
         self.ready.notify_one();
     }
@@ -107,22 +154,13 @@ impl NotificationQueue {
         self.ready.notify_one();
     }
 
-    fn push_notice(&self, notice: Notice) {
+    /// The deltas queued so far are dropped: the consumer gets a fresh
+    /// snapshot instead.
+    fn lapse(&self) {
         let mut state = self.locked();
-        if state.lapsed {
-            // A delta relative to a set the consumer never received would be
-            // wrong. The pending resnapshot replaces it.
-            return;
-        }
-        if state.frames.len() >= NOTIFICATION_QUEUE_DEPTH {
-            state.frames.clear();
-            state.lapsed = true;
-            state.announced = false;
-            drop(state);
-            self.ready.notify_one();
-            return;
-        }
-        state.frames.push_back(notice);
+        state.frames.clear();
+        state.lapsed = true;
+        state.announced = false;
         drop(state);
         self.ready.notify_one();
     }
@@ -133,21 +171,23 @@ impl NotificationQueue {
     /// computed from, so a dropped `ended` leaves a consumer waiting forever.
     /// The lapse is cleared with it, because the stream being over supersedes
     /// everything the lapse dropped.
-    fn finish(&self, frame: Vec<u8>) {
+    fn finish(&self, frame: Option<FixedFrame>) {
         let mut state = self.locked();
         if state.lapsed {
             state.frames.clear();
             state.lapsed = false;
             state.announced = false;
         }
-        state.frames.push_back(Notice::Frame(frame));
+        state
+            .frames
+            .extend(frame.map(|frame| Notice::Frame(NoticeFrame::Fixed(frame))));
         drop(state);
         self.ready.notify_one();
     }
 
     /// Called under the publish lock, so the set the notices describe and the
     /// set the registry now records for this subscriber are the same set.
-    fn resume(&self, frames: Vec<Notice>) {
+    fn resume(&self, frames: impl IntoIterator<Item = Notice>) {
         let mut state = self.locked();
         state.frames.clear();
         state.lapsed = false;
@@ -168,7 +208,7 @@ impl NotificationQueue {
             {
                 let mut state = self.locked();
                 if let Some(recall) = state.recalls.pop_front() {
-                    return Wake::Notice(Notice::Frame(recall));
+                    return Wake::Notice(Notice::Frame(NoticeFrame::Fixed(recall)));
                 }
                 if let Some(notice) = state.frames.pop_front() {
                     return Wake::Notice(notice);
@@ -194,9 +234,10 @@ impl NotificationQueue {
 /// [`Published`](crate::control::service::Published) by registration and
 /// publication, plus the lock-free [`is_subscribed`](Self::is_subscribed) the
 /// session list reads.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Subscribers {
     state: Mutex<BTreeMap<u64, Subscriber>>,
+    memory: Arc<Memory>,
 }
 
 #[derive(Debug)]
@@ -211,8 +252,11 @@ struct Subscriber {
 
 impl Subscribers {
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(memory: Arc<Memory>) -> Self {
+        Self {
+            state: Mutex::default(),
+            memory,
+        }
     }
 
     /// Re-registration is the resync path of the consumer: the stored set is
@@ -304,11 +348,7 @@ impl Subscribers {
                 ended.push(*id);
                 continue;
             };
-            let entries = share_set(&namespace, &subscriber.subpath);
-            for frame in diff_frames(&subscriber.entries, &entries) {
-                subscriber.queue.push(frame);
-            }
-            subscriber.entries = entries;
+            subscriber.publish(&self.memory, share_set(&namespace, &subscriber.subpath));
         }
         for id in ended {
             drop(subscribers.remove(&id));
@@ -320,11 +360,26 @@ impl Subscribers {
     }
 }
 
+impl Subscriber {
+    /// The publish path cannot wait for memory, and a delta can be replaced by
+    /// a snapshot, so a refused delta lapses the queue.
+    fn publish(&mut self, memory: &Arc<Memory>, entries: ShareSet) {
+        let queued = memory.optional(|attempt| {
+            let mut frames = diff_frames(attempt, &self.entries, &entries)?;
+            self.queue.push(attempt, &mut frames)
+        });
+        if queued.is_none() {
+            self.queue.lapse();
+        }
+        self.entries = entries;
+    }
+}
+
 /// An entry whose path is longer than the kernel accepts for a path is left out,
 /// with a log, because a receiver would refuse its piece. The count the begin
 /// contains is the count the part contains. An empty share set still brackets
 /// itself, with no part between.
-fn snapshot_frames(entries: &ShareSet) -> Vec<Notice> {
+fn snapshot_frames(entries: &ShareSet) -> impl Iterator<Item = Notice> + use<> {
     let longest = LIMITS.path_max.saturating_sub(1) as usize;
     let carried: Vec<(String, ShareEntry)> = entries
         .iter()
@@ -337,12 +392,10 @@ fn snapshot_frames(entries: &ShareSet) -> Vec<Notice> {
         })
         .map(|(path, entry)| (path.clone(), *entry))
         .collect();
-    let mut notices = vec![Notice::Frame(begin_frame(carried.len()))];
-    if !carried.is_empty() {
-        notices.push(Notice::Part(carried));
-    }
-    notices.push(Notice::Frame(end_frame()));
-    notices
+    let begin = begin_frame(carried.len()).map(|begin| Notice::Frame(NoticeFrame::Fixed(begin)));
+    let part = (!carried.is_empty()).then_some(Notice::Part(carried));
+    let end = end_frame().map(|end| Notice::Frame(NoticeFrame::Fixed(end)));
+    [begin, part, end].into_iter().flatten()
 }
 
 #[must_use]
@@ -363,21 +416,34 @@ pub fn encode_entry(path: &str, entry: &ShareEntry, piece: &mut [u8]) -> Option<
 /// An entry only in `previous` was removed, one only in `current` was added,
 /// and one in both whose mode or kind differs changed. A two-operation re-mode,
 /// a remove followed by an add, arrives as the two publishes it was.
-fn diff_frames(previous: &ShareSet, current: &ShareSet) -> Vec<Vec<u8>> {
-    let mut frames = Vec::new();
+fn diff_frames(
+    attempt: &Attempt<'_>,
+    previous: &ShareSet,
+    current: &ShareSet,
+) -> Result<Reserved<Buffer>, Refused> {
+    let mut frames = attempt.reserved(0)?;
     for (path, was) in previous {
-        match current.get(path) {
-            None => frames.push(removed_frame(path)),
-            Some(now) if now != was => frames.push(changed_frame(path, *now)),
-            Some(_) => {}
-        }
+        let encoded = match current.get(path) {
+            None => removed_frame(attempt, path)?,
+            Some(now) if now != was => changed_frame(attempt, path, *now)?,
+            Some(_) => continue,
+        };
+        keep(attempt, &mut frames, encoded)?;
     }
     for (path, now) in current {
         if !previous.contains_key(path) {
-            frames.push(added_frame(path, *now));
+            keep(attempt, &mut frames, added_frame(attempt, path, *now)?)?;
         }
     }
-    frames
+    Ok(frames)
+}
+
+fn keep(attempt: &Attempt<'_>, frames: &mut Vec<Buffer>, encoded: Encoded) -> Result<(), Refused> {
+    if let Encoded::Frame(frame) = encoded {
+        attempt.reserve(frames, 1)?;
+        frames.push(frame);
+    }
+    Ok(())
 }
 
 fn wire_mode(mode: EffectiveMode) -> u16 {
@@ -395,27 +461,22 @@ fn wire_kind(kind: ShareKind) -> u16 {
     }
 }
 
-fn begin_frame(entries: usize) -> Vec<u8> {
-    encode(
-        wire_len(entries).map(|entries| ShareSnapshotBegin {
-            entries,
-            reserved: U32::ZERO,
-        }),
-        &[],
-    )
+fn begin_frame(entries: usize) -> Option<FixedFrame> {
+    fixed(wire_len(entries).map(|entries| ShareSnapshotBegin {
+        entries,
+        reserved: U32::ZERO,
+    }))
 }
 
-fn end_frame() -> Vec<u8> {
-    encode(
-        Ok(ShareSnapshotEnd {
-            reserved: U32::ZERO,
-        }),
-        &[],
-    )
+fn end_frame() -> Option<FixedFrame> {
+    fixed(Ok(ShareSnapshotEnd {
+        reserved: U32::ZERO,
+    }))
 }
 
-fn added_frame(path: &str, entry: ShareEntry) -> Vec<u8> {
+fn added_frame(attempt: &Attempt<'_>, path: &str, entry: ShareEntry) -> Result<Encoded, Refused> {
     encode(
+        attempt,
         wire_len(path.len()).map(|path_len| ShareAdded {
             mode: U16::new(wire_mode(entry.mode)),
             kind: U16::new(wire_kind(entry.kind)),
@@ -425,8 +486,9 @@ fn added_frame(path: &str, entry: ShareEntry) -> Vec<u8> {
     )
 }
 
-fn changed_frame(path: &str, entry: ShareEntry) -> Vec<u8> {
+fn changed_frame(attempt: &Attempt<'_>, path: &str, entry: ShareEntry) -> Result<Encoded, Refused> {
     encode(
+        attempt,
         wire_len(path.len()).map(|path_len| ShareChanged {
             mode: U16::new(wire_mode(entry.mode)),
             kind: U16::new(wire_kind(entry.kind)),
@@ -436,54 +498,89 @@ fn changed_frame(path: &str, entry: ShareEntry) -> Vec<u8> {
     )
 }
 
-fn removed_frame(path: &str) -> Vec<u8> {
+fn removed_frame(attempt: &Attempt<'_>, path: &str) -> Result<Encoded, Refused> {
     encode(
+        attempt,
         wire_len(path.len()).map(|path_len| ShareRemoved { path_len }),
         path.as_bytes(),
     )
 }
 
-#[must_use]
-pub fn name_removed_frame(parent: u64, name: &Name) -> Vec<u8> {
-    encode(
-        wire_len(name.as_bytes().len()).map(|name_len| NameRemoved {
-            parent_node_id: U64::new(parent),
-            name_len,
-        }),
-        name.as_bytes(),
-    )
+/// A name is at most as long as the kernel allows one, so the notification of
+/// any removed name fits in place.
+pub const NAME_REMOVED_LONGEST: usize =
+    FrameWriter::notification_len::<NameRemoved>(LIMITS.name_max as usize);
+
+/// Writes the notification of a removed name into `into`, which is
+/// [`NAME_REMOVED_LONGEST`] long, and returns its length.
+///
+/// # Errors
+///
+/// When the frame cannot be encoded.
+pub fn name_removed_frame(
+    parent: u64,
+    name: &Name,
+    into: &mut [u8],
+) -> Result<usize, FramingError> {
+    let body = NameRemoved {
+        parent_node_id: U64::new(parent),
+        name_len: wire_len(name.as_bytes().len())?,
+    };
+    let mut writer = FrameWriter::notification(into, &LIMITS, &body)?;
+    writer.payload(name.as_bytes())?;
+    Ok(writer.finish()?.len())
 }
 
-fn ended_frame(reason: u32) -> Vec<u8> {
-    encode(
-        Ok(ShareEnded {
-            reason: U32::new(reason),
-        }),
-        &[],
-    )
+fn ended_frame(reason: u32) -> Option<FixedFrame> {
+    fixed(Ok(ShareEnded {
+        reason: U32::new(reason),
+    }))
 }
 
-/// An entry that cannot be encoded is dropped with a log, not allowed to poison
-/// a connection: a subscriber must never cost its session the mount.
-fn encode<M: voidport_proto::message::NotificationBody>(
+/// A frame that cannot be encoded is dropped with a log. It does not poison a
+/// connection: a subscriber must never cost its session the mount.
+fn fixed<M: NotificationBody>(body: Result<M, FramingError>) -> Option<FixedFrame> {
+    dropped(body.and_then(|body| FixedFrame::notification(&body)))
+}
+
+enum Encoded {
+    Frame(Buffer),
+    /// Dropped with a log, as in [`fixed`].
+    Unencodable,
+}
+
+/// The frame is made through an attempt of the optional form, since the
+/// publish path cannot wait for memory.
+fn encode<M: NotificationBody>(
+    attempt: &Attempt<'_>,
     body: Result<M, FramingError>,
     payload: &[u8],
-) -> Vec<u8> {
-    let mut buffer = vec![0u8; FrameWriter::notification_len::<M>(payload.len())];
-    let build = || -> Result<Vec<u8>, FramingError> {
-        let mut writer = FrameWriter::notification(&mut buffer, &LIMITS, &body?)?;
+) -> Result<Encoded, Refused> {
+    let mut frame = attempt.buffer(FrameWriter::notification_len::<M>(payload.len()), 1)?;
+    let written = body.and_then(|body| {
+        let mut writer = FrameWriter::notification(&mut frame, &LIMITS, &body)?;
         writer.payload(payload)?;
-        Ok(writer.finish()?.to_vec())
-    };
-    build().unwrap_or_else(|error| {
-        tracing::error!(%error, "a share notification could not be encoded");
-        Vec::new()
+        writer.finish().map(<[u8]>::len)
+    });
+    Ok(match dropped(written) {
+        Some(len) => {
+            frame.truncate(len);
+            Encoded::Frame(frame)
+        }
+        None => Encoded::Unencodable,
     })
+}
+
+fn dropped<T>(encoded: Result<T, FramingError>) -> Option<T> {
+    encoded
+        .inspect_err(|error| tracing::error!(%error, "a share notification could not be encoded"))
+        .ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::pending;
     use crate::share::ShareEntry;
 
     fn entry(mode: EffectiveMode, kind: ShareKind) -> ShareEntry {
@@ -508,16 +605,29 @@ mod tests {
         }
     }
 
-    fn frame(byte: u8) -> Vec<u8> {
-        vec![byte]
+    fn frame(byte: u8) -> Buffer {
+        let mut frame = Memory::host().spare(1, 1).expect("one byte");
+        frame[0] = byte;
+        frame
+    }
+
+    fn push(queue: &NotificationQueue, bytes: impl IntoIterator<Item = u8>) {
+        let mut frames: Vec<Buffer> = bytes.into_iter().map(frame).collect();
+        Memory::host()
+            .optional(|attempt| queue.push(attempt, &mut frames))
+            .expect("the host gives the room");
     }
 
     fn full_queue() -> Arc<NotificationQueue> {
         let queue = NotificationQueue::new();
-        for _ in 0..NOTIFICATION_QUEUE_DEPTH {
-            queue.push(frame(0));
-        }
+        push(&queue, std::iter::repeat_n(0, NOTIFICATION_QUEUE_DEPTH));
         queue
+    }
+
+    fn diff(previous: &ShareSet, current: &ShareSet) -> Reserved<Buffer> {
+        Memory::host()
+            .optional(|attempt| diff_frames(attempt, previous, current))
+            .expect("the host gives the frames")
     }
 
     fn lapsed(queue: &NotificationQueue) -> bool {
@@ -525,7 +635,7 @@ mod tests {
     }
 
     fn is_frame(wake: &Wake, expected: &[u8]) -> bool {
-        matches!(wake, Wake::Notice(Notice::Frame(frame)) if frame == expected)
+        matches!(wake, Wake::Notice(Notice::Frame(frame)) if **frame == *expected)
     }
 
     #[test]
@@ -540,7 +650,7 @@ mod tests {
             ("/b", EffectiveMode::Rw, ShareKind::Unknown),
             ("/c", EffectiveMode::Ro, ShareKind::File),
         ]);
-        let frames: Vec<u16> = diff_frames(&before, &after)
+        let frames: Vec<u16> = diff(&before, &after)
             .iter()
             .map(|frame| opcode(frame))
             .collect();
@@ -552,7 +662,7 @@ mod tests {
                 notifications::SHARE_ADDED,
             ]
         );
-        assert!(diff_frames(&after, &after).is_empty());
+        assert!(diff(&after, &after).is_empty());
     }
 
     #[test]
@@ -563,7 +673,7 @@ mod tests {
             ("/a", EffectiveMode::Rw, ShareKind::Directory),
             ("/b", EffectiveMode::Ro, ShareKind::File),
         ]));
-        let opcodes: Vec<u16> = frames.iter().map(notice_opcode).collect();
+        let opcodes: Vec<u16> = frames.map(|notice| notice_opcode(&notice)).collect();
         assert_eq!(
             opcodes,
             vec![
@@ -574,8 +684,7 @@ mod tests {
         );
 
         let empty: Vec<u16> = snapshot_frames(&ShareSet::new())
-            .iter()
-            .map(notice_opcode)
+            .map(|notice| notice_opcode(&notice))
             .collect();
         assert_eq!(
             empty,
@@ -599,13 +708,11 @@ mod tests {
                 )
             })
             .collect();
-        let notices = snapshot_frames(&entries);
-        let parts: Vec<&Vec<(String, ShareEntry)>> = notices
-            .iter()
+        let parts: Vec<Vec<(String, ShareEntry)>> = snapshot_frames(&entries)
             .filter_map(|notice| match notice {
                 Notice::Part(entries) => Some(entries),
                 Notice::Frame(frame) => {
-                    assert_ne!(opcode(frame), notifications::SHARE_SNAPSHOT_PART);
+                    assert_ne!(opcode(&frame), notifications::SHARE_SNAPSHOT_PART);
                     None
                 }
             })
@@ -613,7 +720,7 @@ mod tests {
         assert_eq!(parts.len(), 1, "one part, whatever the size");
         assert_eq!(parts[0].len(), entries.len());
         let mut piece = vec![0u8; size_of::<ShareEntryHeader>() + LIMITS.path_max as usize];
-        for (path, entry) in parts[0] {
+        for (path, entry) in &parts[0] {
             let len = encode_entry(path, entry, &mut piece).expect("an entry fits its piece");
             assert_eq!(len, size_of::<ShareEntryHeader>() + path.len());
         }
@@ -626,7 +733,7 @@ mod tests {
             ("/a", EffectiveMode::Rw, ShareKind::Directory),
             (&long, EffectiveMode::Ro, ShareKind::File),
         ]);
-        let notices = snapshot_frames(&entries);
+        let notices: Vec<Notice> = snapshot_frames(&entries).collect();
         let Some(Notice::Part(carried)) = notices.get(1) else {
             panic!("a part follows the begin");
         };
@@ -650,9 +757,9 @@ mod tests {
     async fn an_overflowing_queue_lapses_instead_of_blocking() {
         let queue = full_queue();
         assert!(!lapsed(&queue));
-        queue.push(frame(1));
+        push(&queue, [1]);
         assert!(lapsed(&queue));
-        queue.push(frame(2));
+        push(&queue, [2]);
 
         assert!(matches!(queue.next().await, Wake::Lapsed));
         let mut next = std::pin::pin!(queue.next());
@@ -664,7 +771,7 @@ mod tests {
             "an announced lapse is not repeated"
         );
 
-        queue.resume(vec![Notice::Frame(frame(9)), Notice::Frame(frame(10))]);
+        queue.resume([9, 10].map(|byte| Notice::Frame(NoticeFrame::Payload(frame(byte)))));
         assert!(!lapsed(&queue));
         assert!(is_frame(&next.await, &[9]));
         assert!(is_frame(&queue.next().await, &[10]));
@@ -678,7 +785,7 @@ mod tests {
         use voidport_proto::opcode::notifications;
 
         let queue = full_queue();
-        queue.push(frame(1));
+        push(&queue, [1]);
         assert!(lapsed(&queue));
         queue.finish(ended_frame(SHARE_END_NAMESPACE_REMOVED));
         assert!(!lapsed(&queue), "the stream is over, not behind");
@@ -687,7 +794,7 @@ mod tests {
         );
 
         let queue = full_queue();
-        queue.push(frame(1));
+        push(&queue, [1]);
         assert!(matches!(queue.next().await, Wake::Lapsed));
         queue.finish(ended_frame(SHARE_END_NAMESPACE_REMOVED));
         assert!(
@@ -700,7 +807,7 @@ mod tests {
         use voidport_proto::opcode::notifications;
 
         let queue = NotificationQueue::new();
-        let subscribers = Subscribers::new();
+        let subscribers = Subscribers::new(Memory::host());
         let registry = Registry::new();
         let name = NamespaceName::new("gone").expect("a valid name");
 
@@ -724,10 +831,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_delta_raises_pressure_and_lapses_the_queue() {
+        let memory = Memory::refusing(|_| true);
+        let mut pressure = std::pin::pin!(memory.pressure());
+        let queue = NotificationQueue::new();
+        let mut subscriber = Subscriber {
+            name: NamespaceName::new("shares").expect("a valid name"),
+            subpath: NamespacePath::root(),
+            queue: Arc::clone(&queue),
+            entries: set(&[]),
+        };
+        let added = set(&[("/a", EffectiveMode::Rw, ShareKind::File)]);
+        subscriber.publish(&memory, added.clone());
+        assert!(lapsed(&queue));
+        assert!(!pending(&mut pressure).await, "the refusal raised pressure");
+        assert_eq!(
+            subscriber.entries, added,
+            "the resnapshot starts from the new set"
+        );
+    }
+
+    #[tokio::test]
     async fn frames_are_delivered_in_the_order_they_were_enqueued() {
         let queue = NotificationQueue::new();
         for index in 0..16u8 {
-            queue.push(frame(index));
+            push(&queue, [index]);
         }
         for index in 0..16u8 {
             assert!(is_frame(&queue.next().await, &[index]));

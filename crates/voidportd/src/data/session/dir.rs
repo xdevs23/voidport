@@ -10,7 +10,7 @@ use voidport_rules::Name;
 use super::{ParentDir, Session, Site};
 use crate::data::handle::DirListing;
 use crate::data::node::{GuestName, Move, Node, NodeKey, Removal};
-use crate::data::subscribe::{NotificationQueue, name_removed_frame};
+use crate::data::subscribe::NotificationQueue;
 use crate::data::unnamed::NodeFd;
 use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::host::open::{pin_child, pin_relative, reopen};
@@ -162,7 +162,7 @@ impl Session {
     /// The next removed name for `queue`, the queue of the connection that
     /// asks. A connection that is no longer the route gets none: the names are
     /// owed again on the next route.
-    pub fn next_removed_name(&self, queue: &Arc<NotificationQueue>) -> Option<Vec<u8>> {
+    pub fn next_removed_name(&self, queue: &Arc<NotificationQueue>) -> Option<GuestName> {
         if !self.recalls().routes_to(queue) {
             return None;
         }
@@ -173,7 +173,7 @@ impl Session {
         if more {
             queue.owe_names();
         }
-        Some(name_removed_frame(name.parent, &name.name))
+        Some(name)
     }
 
     /// Called once the session has a new route.

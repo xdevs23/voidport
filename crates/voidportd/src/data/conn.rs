@@ -57,7 +57,7 @@ use super::ops::{self, Buffers, Reply, Served};
 use super::pool::Thread;
 use super::server::DataPlane;
 use super::session::{Kept, Left, Link, MountTarget, Peer, Session};
-use super::subscribe::{Notice, Wake, encode_entry};
+use super::subscribe::{NAME_REMOVED_LONGEST, Notice, Wake, encode_entry, name_removed_frame};
 use super::token::Refused;
 use super::wire::{self, End, Ending, FileSink, FileSource, Out, ReplySink, SocketSource, Threads};
 use crate::data::cache::{Postponed, Unserved};
@@ -1877,13 +1877,21 @@ async fn notify<W: Socket>(connection: Arc<Connection<Stream<W>>>) {
                 continue;
             }
             Wake::NamesOwed => {
-                let Some(bytes) = connection.session.next_removed_name(&queue) else {
+                let Some(removed) = connection.session.next_removed_name(&queue) else {
                     continue;
+                };
+                let mut frame = [0u8; NAME_REMOVED_LONGEST];
+                let len = match name_removed_frame(removed.parent, &removed.name, &mut frame) {
+                    Ok(len) => len,
+                    Err(error) => {
+                        tracing::error!(%error, "a removed name could not be encoded");
+                        continue;
+                    }
                 };
                 let Ok(mut sink) = connection.writer().await else {
                     return;
                 };
-                sink.put(&bytes).await.is_ok() && sink.flush().await.is_ok()
+                sink.put(&frame[..len]).await.is_ok() && sink.flush().await.is_ok()
             }
             Wake::Notice(Notice::Frame(bytes)) => {
                 let Ok(mut sink) = connection.writer().await else {
@@ -2102,6 +2110,7 @@ mod tests {
                     loaded,
                     DescriptorLimit::reached(u64::MAX),
                     None,
+                    Arc::clone(&memory),
                 ));
                 let signer = crate::data::token::Signer::generated().expect("a signing key");
                 let plane = DataPlane::new(&service, signer, memory).expect("the pool starts");

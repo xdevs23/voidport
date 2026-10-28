@@ -5,6 +5,7 @@ use voidport_control::{
     AdmittedMode, ControlError, ErrorCode, Listener, ListenerInfo, NamespaceName, NamespaceSpec,
     NamespaceSummary, PathResolution, Reply, Request, Response, Rule, XattrRule,
 };
+use voidport_memory::Memory;
 use voidport_rules::{EffectiveMode, NamespacePath, Resolution, TableError, XattrRulesError};
 
 use crate::data::descriptor_budget::{DescriptorBudget, DescriptorLimit};
@@ -37,10 +38,10 @@ pub struct Published {
 
 impl Published {
     #[must_use]
-    pub fn new(snapshot: Snapshot) -> Arc<Self> {
+    pub fn new(snapshot: Snapshot, memory: Arc<Memory>) -> Arc<Self> {
         Arc::new(Self {
             snapshot: RwLock::new(Arc::new(snapshot)),
-            subscribers: Subscribers::new(),
+            subscribers: Subscribers::new(memory),
         })
     }
 
@@ -166,6 +167,7 @@ impl Service {
         loaded: LoadedState,
         descriptors: DescriptorLimit,
         log_file: Option<PathBuf>,
+        memory: Arc<Memory>,
     ) -> Self {
         let descriptor_budget =
             DescriptorBudget::sized(loaded.document.server.node_descriptor_budget, descriptors);
@@ -177,10 +179,13 @@ impl Service {
             environment,
             records,
             mutations: Mutex::new(()),
-            published: Published::new(Snapshot {
-                document: loaded.document,
-                registry: loaded.registry,
-            }),
+            published: Published::new(
+                Snapshot {
+                    document: loaded.document,
+                    registry: loaded.registry,
+                },
+                memory,
+            ),
             sessions: Sessions::new(),
             open_connections: OpenConnections::new(),
             listeners: OnceLock::new(),
@@ -747,6 +752,7 @@ pub(super) mod tests {
             },
             DescriptorLimit::reached(u64::MAX),
             None,
+            Memory::host(),
         )
     }
 

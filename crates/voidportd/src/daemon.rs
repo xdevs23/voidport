@@ -110,6 +110,9 @@ impl Daemon {
         // Read once: a key the server cannot use stops it before any listener
         // is bound.
         let signer = Signer::load(loaded.document.server.signing_key.as_deref())?;
+        // One memory for the published shares and the data plane, so a refusal
+        // on either raises the pressure that both answer.
+        let memory = Memory::host();
         let service = Arc::new(Service::new(
             &config.state_file,
             &control_socket,
@@ -117,9 +120,10 @@ impl Daemon {
             loaded,
             DescriptorLimit::reached(soft),
             config.log_file.clone(),
+            Arc::clone(&memory),
         ));
         log_descriptor_budget(&service.descriptor_budget(), soft);
-        let plane = DataPlane::new(&service, signer, Memory::host())?;
+        let plane = DataPlane::new(&service, signer, memory)?;
         let data = DataListeners::bind(plane, &listeners)?;
         // The registry, not a snapshot: `server info` reports runtime additions
         // and resolved ephemeral ports.

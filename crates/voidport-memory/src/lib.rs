@@ -7,7 +7,7 @@
 
 pub mod cgroup;
 
-use std::collections::{HashMap, TryReserveError};
+use std::collections::{HashMap, TryReserveError, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::hash::{BuildHasher, Hash};
@@ -56,6 +56,18 @@ pub trait Room {
 }
 
 impl<T> Room for Vec<T> {
+    const ELEMENT: usize = size_of::<T>();
+
+    fn spare(&self) -> usize {
+        self.capacity() - self.len()
+    }
+
+    fn try_grow(&mut self, additional: usize) -> Result<(), TryReserveError> {
+        self.try_reserve(additional)
+    }
+}
+
+impl<T> Room for VecDeque<T> {
     const ELEMENT: usize = size_of::<T>();
 
     fn spare(&self) -> usize {
