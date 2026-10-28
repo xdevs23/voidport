@@ -443,7 +443,9 @@ mod tests {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BindError {
-    #[error("unix socket path {path} does not end in a file name")]
+    #[error(
+        "cannot bind unix socket path {path} because it does not end in a file name; configure a path that ends in the socket file name"
+    )]
     NoFileName { path: PathBuf },
     #[error("unix socket {path} is already served by another voidportd instance")]
     InUse { path: PathBuf },

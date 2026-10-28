@@ -369,7 +369,7 @@ fn only_the_first_watch_failure_of_a_probe_is_logged() {
     assert_eq!(
         output
             .to_string()
-            .matches("cannot watch for the server")
+            .matches("The client cannot detect when voidportd becomes available.")
             .count(),
         1,
         "{output}"

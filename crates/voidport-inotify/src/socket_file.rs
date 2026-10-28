@@ -15,17 +15,17 @@ use crate::EVENT_ROOM;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SocketWatchError {
-    #[error("cannot create an inotify instance")]
+    #[error("cannot create an inotify instance to watch for the socket file")]
     Init(#[source] Errno),
-    #[error("cannot watch the directory {}", directory.display())]
+    #[error("cannot watch the directory {} for the socket file", directory.display())]
     Add {
         directory: PathBuf,
         #[source]
         source: Errno,
     },
-    #[error("the socket path {} has no file name to watch for", path.display())]
+    #[error("the socket path {} does not end in a file name to watch for", path.display())]
     NoName { path: PathBuf },
-    #[error("cannot read the inotify events")]
+    #[error("cannot read inotify events")]
     Read(#[source] Errno),
 }
 

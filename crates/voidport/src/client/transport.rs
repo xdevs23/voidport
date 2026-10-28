@@ -98,7 +98,7 @@ pub enum WatchError {
     SocketFile(#[from] SocketWatchError),
     #[error(transparent)]
     Network(#[from] NetworkWatchError),
-    #[error("cannot register the watch with the runtime")]
+    #[error("cannot register the reconnect watch with the runtime")]
     Runtime(#[source] io::Error),
 }
 

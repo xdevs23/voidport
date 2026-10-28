@@ -125,7 +125,7 @@ fn reconnect(session: &Arc<Session>, probe: u64) -> Option<(Arc<Pool>, Member)> 
         .unwrap_or_else(|error| {
             warn_limited!(
                 Transport,
-                "the reconnect probe cannot watch the network for the server to come back ({error:?}); each pause runs to its end before the next attempt"
+                "The reconnect probe cannot detect network changes that may make voidportd reachable ({error:?}). It will try again after each full pause. Fix the reported error so the next attempt can start as soon as the network changes."
             );
             None
         });

@@ -60,7 +60,7 @@ impl WatchFailures {
             tracing::warn!(
                 %endpoint,
                 error = error as &(dyn std::error::Error + 'static),
-                "the reconnect probe cannot watch for the server to come back; each pause runs to its end before the next attempt"
+                "The client cannot detect when voidportd becomes available. It will try again after each full pause. Fix the reported error so the next attempt can start as soon as voidportd is available."
             );
         }
     }

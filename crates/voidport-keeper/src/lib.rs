@@ -263,7 +263,7 @@ impl WatchFailures {
             tracing::warn!(
                 server = %server.display(),
                 error = error as &(dyn std::error::Error + 'static),
-                "the keeper cannot watch for the socket file of voidportd; each pause runs to its end before the next attempt"
+                "The keeper cannot detect when the socket file for voidportd appears. It will try again after each full pause. Fix the reported error so the next attempt can start as soon as voidportd is available."
             );
         }
     }

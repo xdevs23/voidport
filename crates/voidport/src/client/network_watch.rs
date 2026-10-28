@@ -15,11 +15,11 @@ const NETLINK_GROUPS: libc::c_int = libc::RTMGRP_LINK
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum NetworkWatchError {
-    #[error("cannot open a NETLINK_ROUTE socket")]
+    #[error("cannot open a NETLINK_ROUTE socket to watch for network changes")]
     Socket(#[source] Errno),
-    #[error("cannot subscribe to the changes of links, addresses and routes")]
+    #[error("cannot subscribe to link, address and route changes")]
     Bind(#[source] Errno),
-    #[error("cannot read the changes of the network")]
+    #[error("cannot read network change notifications")]
     Read(#[source] Errno),
 }
 
