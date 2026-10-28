@@ -472,6 +472,19 @@ fn a_drop_merges_the_spans_that_overlap_or_touch() {
     assert_eq!(merged(vec![10..20, WHOLE]), [WHOLE]);
 }
 
+#[test]
+fn the_whole_file_takes_in_every_span_and_a_take_leaves_nothing() {
+    let mut cached = Cached::Whole;
+    cached.add(0..10);
+    assert_eq!(cached.take(), Cached::Whole);
+    assert!(cached.is_empty());
+    cached.add(10..20);
+    cached.extend(Cached::Spans(vec![30..40, 0..10]));
+    assert_eq!(cached.take(), Cached::Spans(vec![0..20, 30..40]));
+    cached.extend(Cached::Whole);
+    assert_eq!(cached.spans().collect::<Vec<_>>(), [WHOLE]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_ending_mount_shows_its_pages_gone_once_dropped_or_destroyed() {
     let (pages, dropper, _guardian) = pages(plain(1).0);

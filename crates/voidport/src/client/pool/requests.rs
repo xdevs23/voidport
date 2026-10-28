@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
+use voidport_memory::Reserved;
 use voidport_proto::error::FramingError;
+use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::Frame;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{RequestBody, ResponseOutcome};
@@ -18,9 +20,7 @@ use voidport_session::settling::{
 use zerocopy::byteorder::little_endian::U64;
 
 use super::{Checkout, Pool};
-use crate::client::connection::{
-    Answer, Data, Destination, Forget, Forgotten, Nothing, Unsent, encode,
-};
+use crate::client::connection::{Answer, Data, Destination, Forget, Forgotten, Nothing, Unsent};
 use crate::client::ops::release_request;
 use crate::client::{Caller, reply_value};
 
@@ -103,7 +103,7 @@ impl Pool {
                 return;
             }
         };
-        match reply_value::<ReleaseResponse, ()>(&answer.frame, |_, _| Ok(())) {
+        match reply_value::<ReleaseResponse, (), FramingError>(&answer.frame, |_, _| Ok(())) {
             Ok(Ok(())) => {}
             Ok(Err(errno)) => {
                 tracing::warn!(%errno, handle, "a handle the kernel never learned of stays open");
@@ -143,14 +143,10 @@ impl Pool {
     ) -> Result<(Checkout, D, Answer), Uncarried> {
         loop {
             let connection = self.take().await.map_err(|_| Uncarried::Ended)?;
-            let (ticket, frame) = match connection.compose(
-                opcode,
-                OpenFlags::NONE,
-                Caller::default(),
-                0,
-                body,
-                &[],
-            ) {
+            let composed = connection
+                .compose(opcode, OpenFlags::NONE, Caller::default(), 0, body, &[])
+                .await;
+            let (ticket, frame) = match composed {
                 Ok(composed) => composed,
                 Err(unsent) => {
                     drop(connection.give_back());
@@ -200,7 +196,8 @@ impl Pool {
 }
 
 /// Each forget is recorded on `connection` before it is written, so the loss of
-/// that connection settles it. Returns the forgets that follow a loss.
+/// that connection settles it. Returns the forgets that follow a loss. The
+/// frames are made in place, so giving lookups back needs no memory.
 async fn write_forgets<'f>(connection: &Checkout, forgets: &'f [Forget]) -> &'f [Forget] {
     for (at, &forget) in forgets.iter().enumerate() {
         let Ok(request_id) = connection.take_request_id() else {
@@ -209,7 +206,8 @@ async fn write_forgets<'f>(connection: &Checkout, forgets: &'f [Forget]) -> &'f 
         let body = ForgetRequest {
             nlookup: U64::new(forget.nlookup),
         };
-        let Ok(frame) = encode(request_id, forget.caller, forget.node_id, &body, &[]) else {
+        let head = forget.caller.request_head(forget.node_id);
+        let Ok(frame) = FixedFrame::request(request_id, &head, &body) else {
             tracing::error!("a forget could not be encoded");
             continue;
         };
@@ -229,9 +227,9 @@ async fn write_forgets<'f>(connection: &Checkout, forgets: &'f [Forget]) -> &'f 
 
 /// What a reply counted on the server, which the kernel learns of only
 /// through that reply.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(crate) struct Counted {
-    pub(crate) lookups: Vec<u64>,
+    pub(crate) lookups: Reserved<u64>,
     pub(crate) handle: Option<u64>,
 }
 

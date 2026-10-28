@@ -30,6 +30,7 @@ use std::sync::Arc;
 use rustix::io::Errno;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
+use voidport_memory::{Attempt, Refused};
 use voidport_proto::frame::{Frame, FrameKind};
 use voidport_proto::limits::{LIMITS, Part};
 use voidport_proto::message::Notification;
@@ -157,13 +158,21 @@ pub(crate) struct RemovedName {
     pub name: Vec<u8>,
 }
 
-impl From<&Notification<'_, NameRemoved>> for RemovedName {
-    fn from(notice: &Notification<'_, NameRemoved>) -> Self {
-        Self {
+impl RemovedName {
+    fn of(notice: &Notification<'_, NameRemoved>, attempt: &Attempt<'_>) -> Result<Self, Refused> {
+        Ok(Self {
             parent: notice.body().parent_node_id.get(),
-            name: notice.name().to_vec(),
-        }
+            name: copied(attempt, notice.name())?,
+        })
     }
+}
+
+/// A vector, as the share events and the removed names carry their bytes.
+fn copied(attempt: &Attempt<'_>, bytes: &[u8]) -> Result<Vec<u8>, Refused> {
+    let mut copy = Vec::new();
+    attempt.reserve(&mut copy, bytes.len())?;
+    copy.extend_from_slice(bytes);
+    Ok(copy)
 }
 
 /// Where a subscription hands what the kernel of the mount drops.
@@ -263,7 +272,9 @@ impl Subscription {
             tokio::select! {
                 frame = self.frames.recv() => {
                     let frame = frame?;
-                    if let Some(event) = self.decode(&frame) {
+                    let memory = Arc::clone(self.client.memory());
+                    let decoded = memory.obtain(|attempt| self.decode(attempt, &frame).transpose());
+                    if let Some(event) = decoded.await {
                         return Some(event);
                     }
                 }
@@ -363,14 +374,16 @@ impl Subscription {
 
     /// A snapshot part produces nothing on its own. The `end` marker hands the
     /// aggregated snapshot over, and the entries streamed after it arrive here
-    /// one notice each.
-    fn decode(&mut self, notice: &Notice) -> Option<ShareEvent> {
+    /// one notice each. A refused copy leaves the subscription as it was, so
+    /// the notice can be decoded again.
+    fn decode(
+        &mut self,
+        attempt: &Attempt<'_>,
+        notice: &Notice,
+    ) -> Option<Result<ShareEvent, Refused>> {
         let bytes = match notice {
             Notice::Message(bytes) => bytes,
-            Notice::Entry(entry) => {
-                self.take_entry(entry);
-                return None;
-            }
+            Notice::Entry(entry) => return self.take_entry(attempt, entry).err().map(Err),
         };
         let frame = Frame::parse(bytes, &LIMITS).ok()?;
         if frame.kind() != FrameKind::Notification {
@@ -386,7 +399,7 @@ impl Subscription {
                     self.expected = false;
                     None
                 } else {
-                    Some(ShareEvent::Lapsed)
+                    Some(Ok(ShareEvent::Lapsed))
                 }
             }
             NotificationOpcode::ShareSnapshotPart => None,
@@ -395,29 +408,31 @@ impl Subscription {
                     return None;
                 }
                 let entries = self.building.take()?;
-                Some(ShareEvent::Snapshot { entries })
+                Some(Ok(ShareEvent::Snapshot { entries }))
             }
             NotificationOpcode::ShareAdded => {
                 let event = frame.notification::<ShareAdded>().ok()?;
-                Some(ShareEvent::Added(ShareEntry {
-                    path: event.path().to_vec(),
-                    mode: ShareMode::of(event.body().mode.get()),
-                    kind: ShareKind::of(event.body().kind.get()),
+                Some(copied(attempt, event.path()).map(|path| {
+                    ShareEvent::Added(ShareEntry {
+                        path,
+                        mode: ShareMode::of(event.body().mode.get()),
+                        kind: ShareKind::of(event.body().kind.get()),
+                    })
                 }))
             }
             NotificationOpcode::ShareChanged => {
                 let event = frame.notification::<ShareChanged>().ok()?;
-                Some(ShareEvent::Changed(ShareEntry {
-                    path: event.path().to_vec(),
-                    mode: ShareMode::of(event.body().mode.get()),
-                    kind: ShareKind::of(event.body().kind.get()),
+                Some(copied(attempt, event.path()).map(|path| {
+                    ShareEvent::Changed(ShareEntry {
+                        path,
+                        mode: ShareMode::of(event.body().mode.get()),
+                        kind: ShareKind::of(event.body().kind.get()),
+                    })
                 }))
             }
             NotificationOpcode::ShareRemoved => {
                 let event = frame.notification::<ShareRemoved>().ok()?;
-                Some(ShareEvent::Removed {
-                    path: event.path().to_vec(),
-                })
+                Some(copied(attempt, event.path()).map(|path| ShareEvent::Removed { path }))
             }
             NotificationOpcode::Recall => {
                 let recall = frame.notification::<RecallBody>().ok()?;
@@ -432,42 +447,47 @@ impl Subscription {
             }
             NotificationOpcode::NameRemoved => {
                 let removed = frame.notification::<NameRemoved>().ok()?;
-                if let Some(cache) = &self.cache {
-                    let _receiver_ends_with_the_mount =
-                        cache.removed_names.send(RemovedName::from(&removed));
+                let cache = self.cache.as_ref()?;
+                match RemovedName::of(&removed, attempt) {
+                    Ok(name) => {
+                        let _receiver_ends_with_the_mount = cache.removed_names.send(name);
+                        None
+                    }
+                    Err(refused) => Some(Err(refused)),
                 }
-                None
             }
             NotificationOpcode::ShareEnded => {
                 let event = frame.notification::<ShareEnded>().ok()?;
                 self.finished = true;
-                Some(ShareEvent::Ended {
+                Some(Ok(ShareEvent::Ended {
                     reason: match event.body().reason.get() {
                         SHARE_END_NAMESPACE_REMOVED => EndReason::NamespaceRemoved,
                         _ => EndReason::Other,
                     },
-                })
+                }))
             }
         }
     }
 
     /// An entry outside a snapshot, or a notice that is not exactly one
     /// well-formed entry, adds nothing.
-    fn take_entry(&mut self, entry: &[u8]) {
+    fn take_entry(&mut self, attempt: &Attempt<'_>, entry: &[u8]) -> Result<(), Refused> {
         let Some(building) = self.building.as_mut() else {
-            return;
+            return Ok(());
         };
         let longest_path = LIMITS
             .bound(Part::Path)
             .expect("a path part always has a bound");
         let Ok(entry) = piece::entry::<ShareEntryHeader>(entry, longest_path) else {
-            return;
+            return Ok(());
         };
+        attempt.reserve(building, 1)?;
         building.push(ShareEntry {
-            path: entry.tail.to_vec(),
+            path: copied(attempt, entry.tail)?,
             mode: ShareMode::of(entry.header.mode.get()),
             kind: ShareKind::of(entry.header.kind.get()),
         });
+        Ok(())
     }
 }
 
@@ -483,9 +503,56 @@ impl Drop for Subscription {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use voidport_memory::Memory;
     use voidport_proto::frame::FrameWriter;
     use voidport_proto::ops::share::SHARE_MODE_RO;
-    use zerocopy::byteorder::little_endian::{U32, U64};
+    use zerocopy::byteorder::little_endian::{U16, U32, U64};
+
+    use crate::client::RefusingMemory;
+    use crate::fuse::tests::mounted_with;
+
+    #[tokio::test]
+    async fn a_refused_path_copy_parks_the_event_until_a_wake() {
+        const PATH: &[u8] = b"/parked/share";
+        let mut refusals = RefusingMemory::of(PATH.len());
+        let (client, _server) = mounted_with("parked-share", Arc::clone(&refusals.memory)).await;
+        let (sink, frames) = mpsc::unbounded_channel();
+        let mut subscription = Subscription {
+            changes: client.changes(),
+            client,
+            frames,
+            subscribed: None,
+            building: None,
+            expected: false,
+            finished: false,
+            routing: false,
+            cache: None,
+        };
+        let body = ShareAdded {
+            mode: U16::new(SHARE_MODE_RW),
+            kind: U16::new(SHARE_KIND_FILE),
+            path_len: U32::new(PATH.len().try_into().expect("a short path")),
+        };
+        let mut buffer = [0u8; 64];
+        let mut writer = FrameWriter::notification(&mut buffer, &LIMITS, &body).expect("room");
+        writer.payload(PATH).expect("room");
+        let added = Memory::host()
+            .copied(writer.finish().expect("a frame"))
+            .await;
+        sink.send(Notice::Message(added)).expect("a receiver");
+        let next = tokio::spawn(async move { subscription.next().await });
+
+        refusals.parked().await;
+        refusals.lift();
+        assert_eq!(
+            next.await.expect("joined"),
+            Some(ShareEvent::Added(ShareEntry {
+                path: PATH.to_vec(),
+                mode: ShareMode::Rw,
+                kind: ShareKind::File,
+            }))
+        );
+    }
 
     #[test]
     fn a_removed_name_is_read_from_its_notice() {
@@ -504,11 +571,11 @@ mod tests {
         );
         let notice = frame.notification::<NameRemoved>().expect("a removed name");
         assert_eq!(
-            RemovedName::from(&notice),
-            RemovedName {
+            Memory::host().optional(|attempt| RemovedName::of(&notice, attempt)),
+            Some(RemovedName {
                 parent: 4,
                 name: b"gone".to_vec(),
-            }
+            })
         );
     }
 

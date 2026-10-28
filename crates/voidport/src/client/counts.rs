@@ -1,3 +1,4 @@
+use voidport_memory::{Attempt, Refused, Reserved};
 use voidport_proto::ops::recall::Granted;
 use voidport_session::owed::{Lookups, Owed};
 
@@ -10,7 +11,7 @@ use super::{Entry, Pages};
 pub(super) trait Counts<T> {
     const OWED: Owed;
 
-    fn counted(value: &T) -> Counted;
+    fn counted(value: &T, attempt: &Attempt<'_>) -> Result<Counted, Refused>;
 }
 
 pub(super) struct Nothing;
@@ -18,8 +19,8 @@ pub(super) struct Nothing;
 impl<T> Counts<T> for Nothing {
     const OWED: Owed = Owed::NOTHING;
 
-    fn counted(_: &T) -> Counted {
-        Counted::default()
+    fn counted(_: &T, _: &Attempt<'_>) -> Result<Counted, Refused> {
+        Ok(Counted::default())
     }
 }
 
@@ -32,19 +33,16 @@ impl Counts<Entry> for Lookup {
         release: false,
     };
 
-    fn counted(entry: &Entry) -> Counted {
-        Counted {
-            lookups: vec![entry.node_id],
-            handle: None,
-        }
+    fn counted(entry: &Entry, attempt: &Attempt<'_>) -> Result<Counted, Refused> {
+        one_lookup(attempt, entry.node_id, None)
     }
 }
 
 impl Counts<Granted<Entry>> for Lookup {
     const OWED: Owed = <Self as Counts<Entry>>::OWED;
 
-    fn counted(granted: &Granted<Entry>) -> Counted {
-        <Self as Counts<Entry>>::counted(&granted.value)
+    fn counted(granted: &Granted<Entry>, attempt: &Attempt<'_>) -> Result<Counted, Refused> {
+        <Self as Counts<Entry>>::counted(&granted.value, attempt)
     }
 }
 
@@ -57,11 +55,11 @@ impl Counts<(u64, Pages)> for Handle {
         release: true,
     };
 
-    fn counted(&(handle, _): &(u64, Pages)) -> Counted {
-        Counted {
-            lookups: Vec::new(),
+    fn counted(&(handle, _): &(u64, Pages), _: &Attempt<'_>) -> Result<Counted, Refused> {
+        Ok(Counted {
+            lookups: Reserved::default(),
             handle: Some(handle),
-        }
+        })
     }
 }
 
@@ -74,10 +72,20 @@ impl Counts<(Entry, u64, Pages)> for LookupAndHandle {
         release: true,
     };
 
-    fn counted(&(entry, handle, _): &(Entry, u64, Pages)) -> Counted {
-        Counted {
-            lookups: vec![entry.node_id],
-            handle: Some(handle),
-        }
+    fn counted(
+        &(entry, handle, _): &(Entry, u64, Pages),
+        attempt: &Attempt<'_>,
+    ) -> Result<Counted, Refused> {
+        one_lookup(attempt, entry.node_id, Some(handle))
     }
+}
+
+fn one_lookup(
+    attempt: &Attempt<'_>,
+    node_id: u64,
+    handle: Option<u64>,
+) -> Result<Counted, Refused> {
+    let mut lookups = attempt.reserved(1)?;
+    lookups.push(node_id);
+    Ok(Counted { lookups, handle })
 }

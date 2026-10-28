@@ -692,7 +692,7 @@ struct Recording(Arc<Mutex<Vec<Vec<u8>>>>);
 
 impl EntrySink for Recording {
     fn offer(&mut self, entry: &DirEntry) -> bool {
-        self.0.lock().expect("unpoisoned").push(entry.name.clone());
+        self.0.lock().expect("unpoisoned").push(entry.name.to_vec());
         false
     }
 }

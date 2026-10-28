@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use rustix::io::Errno;
-use voidport_proto::error::FramingError;
+use voidport_memory::{Buffer, Memory};
 use voidport_proto::message::RequestBody;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::OutcomeRequest;
@@ -20,7 +20,7 @@ use voidport_session::table::Ticket;
 use zerocopy::byteorder::little_endian::U64;
 
 use super::connection::{
-    Answer, Connection, Data, Destination, Overflow, Tail, Unsent, kept_answer,
+    Answer, Connection, Data, Destination, Overflow, Tail, Unread, Unsent, kept_answer,
 };
 use super::pool::{Checkout, Counted, Placed, Pool};
 use super::streams::EndedForChange;
@@ -53,7 +53,9 @@ impl<D: Send + 'static> Exchanged<D> {
     /// [`Interrupted`] for a request whose caller left.
     pub(super) fn or_hand_over(
         self,
-        counted: impl FnOnce(D, &Answer) -> Result<Counted, FramingError> + Send + 'static,
+        counted: impl FnMut(&D, &Answer, &voidport_memory::Attempt<'_>) -> Result<Counted, Unread>
+        + Send
+        + 'static,
     ) -> Result<(D, Result<Reply, Errno>), Interrupted> {
         match self {
             Self::Finished(destination, outcome) => Ok((destination, outcome)),
@@ -76,11 +78,20 @@ pub(super) struct Late<D> {
 }
 
 impl<D> Late<D> {
-    async fn finish(self, counted: impl FnOnce(D, &Answer) -> Result<Counted, FramingError>) {
-        let (destination, outcome) = self.attempt.await;
+    async fn finish(
+        self,
+        mut counted: impl FnMut(&D, &Answer, &voidport_memory::Attempt<'_>) -> Result<Counted, Unread>,
+    ) {
+        let (mut destination, outcome) = self.attempt.await;
         match outcome {
             AttemptOutcome::Finished(Ok(Reply::Answered(connection, answer))) => {
-                match counted(destination, &answer) {
+                let destination = &mut destination;
+                let read = self
+                    .pool
+                    .memory()
+                    .try_obtain(move |attempt| counted(destination, &answer, attempt))
+                    .await;
+                match read {
                     Ok(counted) => self.pool.undo_counted(self.caller, counted).await,
                     Err(fault) => {
                         tracing::error!(
@@ -185,7 +196,7 @@ impl Attempt {
     async fn run<D: Destination>(
         self,
         ticket: Ticket,
-        frame: Vec<u8>,
+        frame: Buffer,
         data: &[u8],
         destination: D,
     ) -> (D, AttemptOutcome) {
@@ -235,7 +246,8 @@ impl Attempt {
         let connection = connection.give_back();
         let outcome = match conclude(settled, decision, destination.restartable()) {
             Concluded::Answer(reply) => {
-                let answer = read_kept(&reply, request_id, opcode, &mut destination).await;
+                let kept = read_kept(pool.memory(), &reply, request_id, opcode, &mut destination);
+                let answer = kept.await;
                 AttemptOutcome::Finished(answer.map(|answer| Reply::Answered(connection, answer)))
             }
             Concluded::SendAgain => AttemptOutcome::SendAgain,
@@ -334,14 +346,16 @@ impl Client {
                 }
                 continue;
             };
-            let (ticket, frame) =
-                match connection.compose(opcode, open, origin.caller, node_id, body, payload) {
-                    Ok(composed) => composed,
-                    Err(unsent) => {
-                        drop(connection.give_back());
-                        return Exchanged::Finished(destination, Err(unsent_errno(unsent)));
-                    }
-                };
+            let composed = connection
+                .compose(opcode, open, origin.caller, node_id, body, payload)
+                .await;
+            let (ticket, frame) = match composed {
+                Ok(composed) => composed,
+                Err(unsent) => {
+                    drop(connection.give_back());
+                    return Exchanged::Finished(destination, Err(unsent_errno(unsent)));
+                }
+            };
             let cancel = Cancel {
                 carrier: Placed::clone(&connection),
                 request_id: ticket.request_id(),
@@ -354,7 +368,7 @@ impl Client {
                 kept,
             };
             let (returned, outcome) = if cutoff.ending() == Some(Ending::AnswerNow) {
-                let data = data.to_vec();
+                let data = self.copy(data).await;
                 let attempt =
                     Box::pin(async move { attempt.run(ticket, frame, &data, destination).await });
                 match cutoff.race(attempt).await {
@@ -406,12 +420,13 @@ async fn settle(
 }
 
 async fn read_kept<D: Destination>(
+    memory: &Arc<Memory>,
     reply: &Data,
     request_id: u64,
     opcode: Opcode,
     destination: &mut D,
 ) -> Result<Answer, Errno> {
-    kept_answer(reply.filled(), request_id, opcode, destination)
+    kept_answer(memory, reply.filled(), request_id, opcode, destination)
         .await
         .map_err(|reason| {
             tracing::warn!(%reason, %opcode, "a kept reply could not be read");

@@ -18,10 +18,6 @@ impl Pool {
     fn is_ended(&self) -> bool {
         self.lock().is_ended()
     }
-
-    pub(crate) fn memory(&self) -> &Arc<Memory> {
-        &self.memory
-    }
 }
 
 fn join(pool: &Pool, connection: &Arc<Connection>) -> Placed {
@@ -50,14 +46,14 @@ fn install_subscribed(pool: &Arc<Pool>, connection: &Arc<Connection>) {
 
 pub(crate) async fn pool_at(path: &std::path::Path, first: Established) -> Arc<Pool> {
     let memory = Memory::host();
-    let target = Target {
+    let target = Arc::new(Target {
         endpoint: Endpoint::Unix {
             path: path.to_path_buf(),
         },
         namespace: String::new(),
-        subpath: Vec::new(),
+        subpath: memory.buffer(0, 1).await,
         removed_names: RemovedNames::Ignored,
-    };
+    });
     let token = memory.buffer(1, 1).await;
     let (pool, first) = Pool::open(
         Weak::new(),
@@ -388,14 +384,14 @@ async fn a_connection_lost_while_taken_for_the_subscription_is_never_installed()
     let (spare, _spare_server) = over_pair(1);
     let (living, mut living_server) = over_pair(2);
     let (dying, _dying_server) = over_pair(3);
-    let target = Target {
+    let target = Arc::new(Target {
         endpoint: Endpoint::Unix {
             path: PathBuf::from("/nonexistent/voidport.sock"),
         },
         namespace: String::new(),
-        subpath: Vec::new(),
+        subpath: memory.buffer(0, 1).await,
         removed_names: RemovedNames::Ignored,
-    };
+    });
     let token = memory.buffer(1, 1).await;
     let (pool, spare) = Pool::open(
         Weak::new(),
@@ -435,7 +431,7 @@ async fn a_connection_lost_while_taken_for_the_subscription_is_never_installed()
     let Some(Notice::Message(message)) = notices.recv().await else {
         panic!("the notification arrives");
     };
-    assert_eq!(message, part);
+    assert_eq!(message[..], part);
 
     let handled = Connections {
         pooled: 1,

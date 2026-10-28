@@ -1,6 +1,8 @@
 use rustix::fs::OFlags;
 use rustix::io::Errno;
+use voidport_memory::{Attempt, Buffer, Reserved};
 use voidport_proto::attr::{Attr, Timespec};
+use voidport_proto::error::FramingError;
 use voidport_proto::length::wire_len;
 use voidport_proto::ops::dir::{
     LinkRequest, LinkResponse, MkdirRequest, MkdirResponse, MknodRequest, MknodResponse,
@@ -42,7 +44,7 @@ use voidport_session::replay::OpenFlags;
 use voidport_session::window::Granted;
 
 use super::connection::ahead::AheadStream;
-use super::connection::{Answer, Connection, Entries, Forget, Nothing, Overflow, Tail};
+use super::connection::{Answer, Connection, Entries, Forget, Nothing, Overflow, Tail, Unread};
 use super::counts;
 use super::exchange::Reply;
 use super::pool::Counted;
@@ -134,7 +136,7 @@ pub struct Placement {
 
 pub struct Listing {
     pub sink: Box<dyn EntrySink>,
-    pub accepted: Vec<u64>,
+    pub accepted: Reserved<u64>,
     /// The generation of the session that counted the lookups of
     /// [`accepted`](Self::accepted).
     pub generation: Option<u64>,
@@ -153,36 +155,57 @@ impl std::fmt::Debug for Listing {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Settled {
-    pub give_back: Vec<u64>,
-    pub accepted: Vec<u64>,
+    /// One lookup per entry received, those the sink accepted first.
+    lookups: Reserved<u64>,
+    accepted: usize,
     pub outcome: Result<bool, Errno>,
+}
+
+impl Settled {
+    fn failed(outcome: Result<bool, Errno>) -> Self {
+        Self {
+            lookups: Reserved::default(),
+            accepted: 0,
+            outcome,
+        }
+    }
+
+    pub(crate) fn give_back(&self) -> &[u64] {
+        &self.lookups[self.accepted..]
+    }
+
+    pub(crate) fn into_accepted(mut self) -> Reserved<u64> {
+        self.lookups.truncate(self.accepted);
+        self.lookups
+    }
 }
 
 /// A reply that ends in an errno answers the kernel that errno, so no entry is
 /// offered then. Otherwise the entries are offered to the sink until it is
 /// full, and every entry after the first one it refuses is refused too.
+/// `lookups` are those of `entries`, made before any entry is offered, so a
+/// refused allocation never offers an entry twice.
 pub(crate) fn settle(
     sink: &mut dyn EntrySink,
     entries: &Entries,
+    lookups: Reserved<u64>,
     streamed: Result<Streamed, Errno>,
 ) -> Settled {
-    let lookups = entries.lookups();
     match streamed {
         Ok(Streamed {
             exhausted,
             failed: None,
         }) => {
-            let taken = entries
+            let accepted = entries
                 .listed()
                 .iter()
                 .take_while(|listed| !sink.offer(listed))
                 .count();
-            let (accepted, refused) = lookups.split_at(taken);
             Settled {
-                give_back: refused.to_vec(),
-                accepted: accepted.to_vec(),
+                lookups,
+                accepted,
                 outcome: Ok(exhausted),
             }
         }
@@ -191,8 +214,8 @@ pub(crate) fn settle(
             ..
         })
         | Err(errno) => Settled {
-            give_back: lookups,
-            accepted: Vec::new(),
+            lookups,
+            accepted: 0,
             outcome: Err(errno),
         },
     }
@@ -220,7 +243,7 @@ pub(super) fn read_outcome(answered: Result<Reply, Errno>) -> Result<ReadReply, 
 
 /// The node of a file that a create opened.
 fn created_node(frame: &[u8]) -> Option<u64> {
-    reply_value::<CreateResponse, u64>(frame, |body, _| Ok(body.entry.node_id.get()))
+    reply_value::<CreateResponse, u64, FramingError>(frame, |body, _| Ok(body.entry.node_id.get()))
         .ok()?
         .ok()
 }
@@ -303,29 +326,31 @@ impl Lock {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct XattrValue {
     pub size: u32,
-    pub value: Vec<u8>,
+    pub value: Buffer,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct XattrNames {
     /// The size of the NUL-separated list of the guest, which is not the length
     /// of the wire stream.
     pub size: u32,
-    pub names: Vec<Vec<u8>>,
+    /// Each name followed by a NUL, as the kernel expects the list.
+    pub list: Reserved<u8>,
 }
 
 impl XattrNames {
-    #[must_use]
-    pub fn to_kernel_list(&self) -> Vec<u8> {
-        let mut list = Vec::with_capacity(self.names.iter().map(|name| name.len() + 1).sum());
-        for name in &self.names {
-            list.extend_from_slice(name);
+    fn of(size: u32, payload: &[u8], attempt: &Attempt<'_>) -> Result<Self, Unread> {
+        let names = || XattrNameIter::new(payload).map(|item| item.map(|item| item.tail));
+        let len = names().try_fold(0, |len, name| Ok::<_, FramingError>(len + name?.len() + 1))?;
+        let mut list = attempt.reserved(len)?;
+        for name in names() {
+            list.extend_from_slice(name?);
             list.push(0);
         }
-        list
+        Ok(Self { size, list })
     }
 }
 
@@ -363,12 +388,18 @@ impl Client {
         let body = LookupRequest {
             name_len: U32::new(length(name)?),
         };
-        self.call::<_, LookupResponse, _, counts::Lookup>(origin, parent, &body, name, |body, _| {
-            Ok(recall::Granted {
-                value: Entry::of(&body.entry),
-                grants: Grants::from_wire(body.grants),
-            })
-        })
+        self.call::<_, LookupResponse, _, counts::Lookup>(
+            origin,
+            parent,
+            &body,
+            name,
+            |body, _, _| {
+                Ok(recall::Granted {
+                    value: Entry::of(&body.entry),
+                    grants: Grants::from_wire(body.grants),
+                })
+            },
+        )
         .await
     }
 
@@ -428,7 +459,7 @@ impl Client {
             node_id,
             &body,
             &[],
-            |body, _| {
+            |body, _, _| {
                 Ok(recall::Granted {
                     value: body.attr,
                     grants: Grants::from_wire(body.grants),
@@ -505,24 +536,20 @@ impl Client {
                 .size
                 .map_or(Changes::Nothing, |_| Changes::Node(node_id)),
         };
-        self.call_on::<_, SetattrResponse, _, counts::Nothing>(origin, &request, |body, _| {
+        self.call_on::<_, SetattrResponse, _, counts::Nothing>(origin, &request, |body, _, _| {
             Ok(body.attr)
         })
         .await
         .map(|(attr, _)| attr)
     }
 
-    pub(crate) async fn readlink(
-        &self,
-        origin: Origin<'_>,
-        node_id: u64,
-    ) -> Result<Vec<u8>, Errno> {
+    pub(crate) async fn readlink(&self, origin: Origin<'_>, node_id: u64) -> Result<Buffer, Errno> {
         self.call::<_, ReadlinkResponse, _, counts::Nothing>(
             origin,
             node_id,
             &ReadlinkRequest {},
             &[],
-            |_, payload| Ok(payload.to_vec()),
+            |_, payload, attempt| Ok(attempt.copied(payload)?),
         )
         .await
     }
@@ -538,14 +565,13 @@ impl Client {
             name_len: U32::new(length(name)?),
             target_len: U32::new(length(target)?),
         };
-        let mut payload = name.to_vec();
-        payload.extend_from_slice(target);
+        let payload = self.memory.concatenated(&[name, target]).await;
         self.call::<_, SymlinkResponse, _, counts::Lookup>(
             origin,
             parent,
             &body,
             &payload,
-            |body, _| Ok(Entry::of(&body.entry)),
+            |body, _, _| Ok(Entry::of(&body.entry)),
         )
         .await
     }
@@ -568,9 +594,13 @@ impl Client {
             name_len: U32::new(length(name)?),
             reserved: U32::ZERO,
         };
-        self.call::<_, MkdirResponse, _, counts::Lookup>(origin, parent, &body, name, |body, _| {
-            Ok(Entry::of(&body.entry))
-        })
+        self.call::<_, MkdirResponse, _, counts::Lookup>(
+            origin,
+            parent,
+            &body,
+            name,
+            |body, _, _| Ok(Entry::of(&body.entry)),
+        )
         .await
     }
 
@@ -591,9 +621,13 @@ impl Client {
             rdev: U32::new(rdev),
             name_len: U32::new(length(name)?),
         };
-        self.call::<_, MknodResponse, _, counts::Lookup>(origin, parent, &body, name, |body, _| {
-            Ok(Entry::of(&body.entry))
-        })
+        self.call::<_, MknodResponse, _, counts::Lookup>(
+            origin,
+            parent,
+            &body,
+            name,
+            |body, _, _| Ok(Entry::of(&body.entry)),
+        )
         .await
     }
 
@@ -606,9 +640,13 @@ impl Client {
         let body = UnlinkRequest {
             name_len: U32::new(length(name)?),
         };
-        self.call::<_, UnlinkResponse, _, counts::Nothing>(origin, parent, &body, name, |_, _| {
-            Ok(())
-        })
+        self.call::<_, UnlinkResponse, _, counts::Nothing>(
+            origin,
+            parent,
+            &body,
+            name,
+            |_, _, _| Ok(()),
+        )
         .await
     }
 
@@ -621,13 +659,9 @@ impl Client {
         let body = RmdirRequest {
             name_len: U32::new(length(name)?),
         };
-        self.call::<_, RmdirResponse, _, counts::Nothing>(
-            origin,
-            parent,
-            &body,
-            name,
-            |_, _| Ok(()),
-        )
+        self.call::<_, RmdirResponse, _, counts::Nothing>(origin, parent, &body, name, |_, _, _| {
+            Ok(())
+        })
         .await
     }
 
@@ -647,14 +681,13 @@ impl Client {
             new_name_len: U32::new(length(new_name)?),
             reserved: U32::ZERO,
         };
-        let mut payload = name.to_vec();
-        payload.extend_from_slice(new_name);
+        let payload = self.memory.concatenated(&[name, new_name]).await;
         self.call::<_, RenameResponse, _, counts::Nothing>(
             origin,
             parent,
             &body,
             &payload,
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
         )
         .await
     }
@@ -671,9 +704,13 @@ impl Client {
             name_len: U32::new(length(name)?),
             reserved: U32::ZERO,
         };
-        self.call::<_, LinkResponse, _, counts::Lookup>(origin, parent, &body, name, |body, _| {
-            Ok(Entry::of(&body.entry))
-        })
+        self.call::<_, LinkResponse, _, counts::Lookup>(
+            origin,
+            parent,
+            &body,
+            name,
+            |body, _, _| Ok(Entry::of(&body.entry)),
+        )
         .await
     }
 
@@ -732,7 +769,7 @@ impl Client {
                 Changes::Nothing
             },
         };
-        self.call_on::<_, OpenResponse, _, counts::Handle>(origin, &request, |body, _| {
+        self.call_on::<_, OpenResponse, _, counts::Handle>(origin, &request, |body, _, _| {
             Ok((body.handle.get(), Pages::of(body.flags.get())))
         })
         .await
@@ -775,7 +812,7 @@ impl Client {
             .call_on::<_, CreateResponse, _, counts::LookupAndHandle>(
                 origin,
                 &request,
-                |body, _| {
+                |body, _, _| {
                     Ok((
                         Entry::of(&body.entry),
                         body.handle.get(),
@@ -878,7 +915,7 @@ impl Client {
         // of its reply is kept.
         self.exchange(origin, Opcode::Read, &request, data, 0)
             .await
-            .or_hand_over(|_, _| Ok(Counted::default()))
+            .or_hand_over(|_, _, _| Ok(Counted::default()))
     }
 
     /// The data follows the request on the socket, written under the same writer
@@ -943,7 +980,7 @@ impl Client {
                 super::kept_bound::<WriteResponse>(),
             )
             .await
-            .or_hand_over(|_, _| Ok(Counted::default()))
+            .or_hand_over(|_, _, _| Ok(Counted::default()))
             .map_err(|Interrupted| Errno::INTR)?;
         let Reply::Answered(connection, answer) = answered? else {
             return Err(Errno::IO);
@@ -1009,7 +1046,7 @@ impl Client {
         let body = RenewRequest {
             reserved: U32::ZERO,
         };
-        let window = |body: &RenewResponse, _: &[u8]| {
+        let window = |body: &RenewResponse, _: &[u8], _: &Attempt<'_>| {
             Ok(Window::from_nanos(
                 body.window_ns.get(),
                 body.period_ns.get(),
@@ -1074,13 +1111,9 @@ impl Client {
         };
         // A durability barrier is not re-issued by the client on its own, so a
         // written attempt that lost its answer fails.
-        self.call::<_, FsyncResponse, _, counts::Nothing>(
-            origin,
-            node_id,
-            &body,
-            &[],
-            |_, _| Ok(()),
-        )
+        self.call::<_, FsyncResponse, _, counts::Nothing>(origin, node_id, &body, &[], |_, _, _| {
+            Ok(())
+        })
         .await
     }
 
@@ -1094,7 +1127,7 @@ impl Client {
             node_id,
             &StatfsRequest {},
             &[],
-            |body, _| Ok(*body),
+            |body, _, _| Ok(*body),
         )
         .await
     }
@@ -1137,55 +1170,39 @@ impl Client {
                 listing_reply_bound(size),
             )
             .await
-            .or_hand_over(|entries, _| {
+            .or_hand_over(|entries, _, attempt| {
                 Ok(Counted {
-                    lookups: entries.lookups(),
+                    lookups: entries.lookups(attempt)?,
                     handle: None,
                 })
             });
         let Ok((entries, answered)) = exchanged else {
             return Listing {
                 sink,
-                accepted: Vec::new(),
+                accepted: Reserved::default(),
                 generation: None,
                 outcome: Err(Errno::INTR),
             };
         };
         let (generation, settled) = match answered {
-            Ok(Reply::Answered(connection, answer)) => (
-                Some(connection.generation()),
-                settle(
-                    sink.as_mut(),
-                    &entries,
-                    streamed::<ReaddirplusResponse>(&connection, &answer),
-                ),
-            ),
-            Ok(Reply::Moot) => (
-                None,
-                Settled {
-                    give_back: Vec::new(),
-                    accepted: Vec::new(),
-                    outcome: Err(Errno::IO),
-                },
-            ),
-            Err(errno) => (
-                None,
-                Settled {
-                    give_back: Vec::new(),
-                    accepted: Vec::new(),
-                    outcome: Err(errno),
-                },
-            ),
+            Ok(Reply::Answered(connection, answer)) => {
+                let lookups = self.memory.obtain(|attempt| entries.lookups(attempt)).await;
+                let streamed = streamed::<ReaddirplusResponse>(&connection, &answer);
+                let settled = settle(sink.as_mut(), &entries, lookups, streamed);
+                (Some(connection.generation()), settled)
+            }
+            Ok(Reply::Moot) => (None, Settled::failed(Err(Errno::IO))),
+            Err(errno) => (None, Settled::failed(Err(errno))),
         };
         if let Some(generation) = generation {
-            self.forget_each_on(origin.caller, generation, &settled.give_back)
+            self.forget_each_on(origin.caller, generation, settled.give_back())
                 .await;
         }
         Listing {
             sink,
-            accepted: settled.accepted,
             generation,
             outcome: settled.outcome,
+            accepted: settled.into_accepted(),
         }
     }
 
@@ -1205,10 +1222,10 @@ impl Client {
             node_id,
             &body,
             name,
-            |body, payload| {
+            |body, payload, attempt| {
                 Ok(XattrValue {
                     size: body.size.get(),
-                    value: payload.to_vec(),
+                    value: attempt.copied(payload)?,
                 })
             },
         )
@@ -1229,14 +1246,13 @@ impl Client {
             value_len: U32::new(length(value)?),
             reserved: U32::ZERO,
         };
-        let mut payload = name.to_vec();
-        payload.extend_from_slice(value);
+        let payload = self.memory.concatenated(&[name, value]).await;
         self.call::<_, SetxattrResponse, _, counts::Nothing>(
             origin,
             node_id,
             &body,
             &payload,
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
         )
         .await
     }
@@ -1262,15 +1278,7 @@ impl Client {
             node_id,
             &body,
             &[],
-            |body, payload| {
-                XattrNameIter::new(payload)
-                    .map(|item| Ok(item?.tail.to_vec()))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(|names| XattrNames {
-                        size: body.size.get(),
-                        names,
-                    })
-            },
+            |body, payload, attempt| XattrNames::of(body.size.get(), payload, attempt),
         )
         .await
     }
@@ -1289,7 +1297,7 @@ impl Client {
             node_id,
             &body,
             name,
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
         )
         .await
     }
@@ -1312,9 +1320,13 @@ impl Client {
             handle: U64::new(handle),
             lock: lock.wire(),
         };
-        self.call::<_, GetlkResponse, _, counts::Nothing>(origin, node_id, &body, &[], |body, _| {
-            Ok(Lock::of(&body.lock))
-        })
+        self.call::<_, GetlkResponse, _, counts::Nothing>(
+            origin,
+            node_id,
+            &body,
+            &[],
+            |body, _, _| Ok(Lock::of(&body.lock)),
+        )
         .await?
         .ok_or(Errno::IO)
     }
@@ -1348,13 +1360,9 @@ impl Client {
         } else {
             Origin::detached(origin.caller)
         };
-        self.call::<_, SetlkResponse, _, counts::Nothing>(
-            origin,
-            node_id,
-            &body,
-            &[],
-            |_, _| Ok(()),
-        )
+        self.call::<_, SetlkResponse, _, counts::Nothing>(origin, node_id, &body, &[], |_, _, _| {
+            Ok(())
+        })
         .await
     }
 
@@ -1397,6 +1405,7 @@ impl Client {
             }
             let (ticket, frame) = connection
                 .compose(Opcode::Subscribe, OpenFlags::NONE, caller, 0, &body, &[])
+                .await
                 .map_err(|_| Errno::IO)?;
             let (Nothing, outcome) = connection.call(ticket, &frame, &[], Nothing).await;
             match outcome {
@@ -1434,6 +1443,7 @@ impl Client {
         };
         let (ticket, frame) = connection
             .compose(Opcode::Unsubscribe, OpenFlags::NONE, caller, 0, &body, &[])
+            .await
             .map_err(|_| Errno::IO)?;
         let (Nothing, outcome) = connection.call(ticket, &frame, &[], Nothing).await;
         let answered = if let Ok(answer) = outcome {

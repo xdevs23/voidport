@@ -19,11 +19,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Notify, oneshot};
-use voidport_memory::{Buffer, Memory};
+use voidport_memory::{Attempt, Buffer, Failure, Memory, Refused, Reserved};
 use voidport_proto::error::FramingError;
+use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameKind, FrameWriter, Parsed};
 use voidport_proto::limits::LIMITS;
-use voidport_proto::message::{Follows, RequestBody, RequestHead};
+use voidport_proto::message::{Follows, RequestBody};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::CancelRequest;
 use voidport_proto::ops::dir::DirEntryHeader;
@@ -54,7 +55,8 @@ pub(crate) trait Destination: Send {
     /// no piece is ever copied past the destination.
     fn slot(&mut self, len: u32) -> Result<&mut [u8], FramingError>;
 
-    fn took(&mut self, len: usize) -> Result<(), FramingError>;
+    /// Called again after a refusal, which leaves the destination as it was.
+    fn took(&mut self, attempt: &Attempt<'_>, len: usize) -> Result<(), Unread>;
 
     /// Entries already received are lookups that session counted, so they are
     /// not dropped while it lives.
@@ -77,6 +79,37 @@ pub(crate) trait Destination: Send {
         Self: Sized;
 }
 
+/// A reply, or a piece of one, that breaks the protocol, or whose copy failed
+/// on the memory.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Unread {
+    Framing(FramingError),
+    Refused,
+}
+
+impl From<FramingError> for Unread {
+    fn from(fault: FramingError) -> Self {
+        Self::Framing(fault)
+    }
+}
+
+impl From<Refused> for Unread {
+    fn from(Refused: Refused) -> Self {
+        Self::Refused
+    }
+}
+
+impl Failure for Unread {
+    type Cause = FramingError;
+
+    fn cause(self) -> Result<FramingError, Refused> {
+        match self {
+            Self::Framing(fault) => Ok(fault),
+            Self::Refused => Err(Refused),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Nothing;
 
@@ -89,7 +122,7 @@ impl Destination for Nothing {
         piece::check(len, 0).map(|()| &mut [][..])
     }
 
-    fn took(&mut self, _len: usize) -> Result<(), FramingError> {
+    fn took(&mut self, _attempt: &Attempt<'_>, _len: usize) -> Result<(), Unread> {
         Ok(())
     }
 
@@ -153,7 +186,7 @@ impl Destination for Data {
         Ok(&mut self.buffer[self.filled..end])
     }
 
-    fn took(&mut self, len: usize) -> Result<(), FramingError> {
+    fn took(&mut self, _attempt: &Attempt<'_>, len: usize) -> Result<(), Unread> {
         self.filled += len;
         Ok(())
     }
@@ -188,10 +221,11 @@ pub trait EntrySink: std::any::Any + Send {
 /// entry of the reply, and the caller gives back the lookups of the entries the
 /// kernel does not take.
 pub(crate) struct Entries {
-    piece: Buffer,
     listed: Vec<DirEntry>,
     /// Entries of a kept reply already received before the connection was lost.
     skip: usize,
+    /// Last, so the release of this buffer comes after `listed` is freed.
+    piece: Buffer,
 }
 
 impl fmt::Debug for Entries {
@@ -216,9 +250,9 @@ impl Entries {
 
     pub(crate) fn new(piece: Buffer) -> Self {
         Self {
-            piece,
             listed: Vec::new(),
             skip: 0,
+            piece,
         }
     }
 
@@ -227,11 +261,10 @@ impl Entries {
     }
 
     /// The nodes of every entry received, one lookup each.
-    pub(crate) fn lookups(&self) -> Vec<u64> {
-        self.listed
-            .iter()
-            .map(|listed| listed.entry.node_id)
-            .collect()
+    pub(crate) fn lookups(&self, attempt: &Attempt<'_>) -> Result<Reserved<u64>, Refused> {
+        let mut lookups = attempt.reserved(self.listed.len())?;
+        lookups.extend(self.listed.iter().map(|listed| listed.entry.node_id));
+        Ok(lookups)
     }
 }
 
@@ -245,14 +278,15 @@ impl Destination for Entries {
         Ok(&mut self.piece[..len as usize])
     }
 
-    fn took(&mut self, len: usize) -> Result<(), FramingError> {
+    fn took(&mut self, attempt: &Attempt<'_>, len: usize) -> Result<(), Unread> {
         let item = piece::entry::<DirEntryHeader>(&self.piece[..len], LIMITS.name_max)?;
         if self.skip > 0 {
             self.skip -= 1;
             return Ok(());
         }
+        attempt.reserve(&mut self.listed, 1)?;
         self.listed.push(DirEntry {
-            name: item.tail.to_vec(),
+            name: attempt.copied(item.tail)?,
             entry: Entry::of(&item.header.entry),
             next_cookie: item.header.next_cookie.get(),
             entry_type: item.header.entry_type()? as u32,
@@ -283,7 +317,7 @@ impl Destination for Entries {
 
 #[derive(Debug)]
 pub struct Answer {
-    pub frame: Vec<u8>,
+    pub frame: Buffer,
     pub tail: Tail,
 }
 
@@ -391,13 +425,13 @@ impl Waiter {
         self.deliver(Delivery::Buried);
     }
 
-    fn answer(mut self, frame: Vec<u8>, tail: Tail) {
+    fn answer(mut self, frame: Buffer, tail: Tail) {
         self.deliver(Delivery::Answered(Answer { frame, tail }));
     }
 
     /// Answers with the stream of the rest of the reply, whose reader is the
     /// returned tap.
-    fn park(self, frame: Vec<u8>) -> Arc<Tap> {
+    fn park(self, frame: Buffer) -> Arc<Tap> {
         let stream = AheadStream::new();
         let tap = stream.tap();
         self.answer(frame, Tail::Parked(stream));
@@ -443,8 +477,8 @@ impl<D> Pending<D> {
 
 #[derive(Debug)]
 pub enum Notice {
-    Message(Vec<u8>),
-    Entry(Vec<u8>),
+    Message(Buffer),
+    Entry(Buffer),
 }
 
 #[derive(Debug)]
@@ -467,6 +501,7 @@ pub struct Connection {
     carried: std::sync::atomic::AtomicBool,
     /// Raised when the connection is discarded.
     buried: Notify,
+    memory: Arc<Memory>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -542,7 +577,8 @@ impl Connection {
         memory: &Arc<Memory>,
     ) -> Result<(Established, Buffer), ConnectError> {
         let namespace = target.namespace.as_bytes();
-        let mut buffer = vec![0u8; handshake::request_len(namespace, &target.subpath)];
+        let len = handshake::request_len(namespace, &target.subpath);
+        let mut buffer = memory.buffer(len, 1).await;
         let hello = handshake::request(
             &mut buffer,
             &LIMITS,
@@ -550,10 +586,8 @@ impl Connection {
             &target.subpath,
             target.removed_names,
         )?;
-        Self::handshake(target, hello, generation, async |token: &[u8]| {
-            let mut copy = memory.buffer(token.len(), 1).await;
-            copy.copy_from_slice(token);
-            copy
+        Self::handshake(target, hello, generation, memory, async |token: &[u8]| {
+            memory.copied(token).await
         })
         .await
     }
@@ -563,10 +597,12 @@ impl Connection {
         target: &Target,
         token: &[u8],
         generation: u64,
+        memory: &Arc<Memory>,
     ) -> Result<Established, ConnectError> {
-        let mut buffer = vec![0u8; handshake::join_request_len(token)];
+        let len = handshake::join_request_len(token);
+        let mut buffer = memory.buffer(len, 1).await;
         let hello = handshake::join_request(&mut buffer, &LIMITS, token)?;
-        Self::handshake(target, hello, generation, async |_: &[u8]| {})
+        Self::handshake(target, hello, generation, memory, async |_: &[u8]| {})
             .await
             .map(|(established, ())| established)
     }
@@ -577,6 +613,7 @@ impl Connection {
         target: &Target,
         hello: &[u8],
         generation: u64,
+        memory: &Arc<Memory>,
         keep: impl AsyncFnOnce(&[u8]) -> T,
     ) -> Result<(Established, T), ConnectError> {
         let endpoint = &target.endpoint;
@@ -596,7 +633,7 @@ impl Connection {
         let (mut reader, mut writer) = stream.split().map_err(transport)?;
         writer.write_all(hello).await.map_err(transport)?;
 
-        let bytes = read_message(&mut reader)
+        let bytes = read_message(memory, &mut reader)
             .await
             .map_err(|error| match error {
                 ReadError::Transport(error) => transport(error),
@@ -620,12 +657,19 @@ impl Connection {
             accepted.negotiated.connection_id,
             socket,
             writer,
+            Arc::clone(memory),
         )
         .map_err(transport)?;
         Ok((Established { connection, reader }, token))
     }
 
-    fn over(generation: u64, id: u64, socket: OwnedFd, writer: WriteHalf) -> io::Result<Self> {
+    fn over(
+        generation: u64,
+        id: u64,
+        socket: OwnedFd,
+        writer: WriteHalf,
+        memory: Arc<Memory>,
+    ) -> io::Result<Self> {
         let mut slots = Vec::new();
         slots.resize_with(voidport_session::table::INITIAL_SLOTS, Slot::vacant);
         let requests = Requests::new(Storage(slots)).map_err(|_| {
@@ -647,6 +691,7 @@ impl Connection {
             forgets: Mutex::new(Vec::new()),
             carried: std::sync::atomic::AtomicBool::new(false),
             buried: Notify::new(),
+            memory,
         })
     }
 
@@ -700,8 +745,9 @@ impl Connection {
         result
     }
 
-    /// A claim whose frame cannot be encoded is released.
-    pub(crate) fn compose<Q: RequestBody>(
+    /// A claim whose frame cannot be encoded is released. The frame is made
+    /// before the claim, so a refusal parks without claiming a request id.
+    pub(crate) async fn compose<Q: RequestBody>(
         &self,
         opcode: Opcode,
         open: OpenFlags,
@@ -709,10 +755,19 @@ impl Connection {
         node_id: u64,
         body: &Q,
         payload: &[u8],
-    ) -> Result<(Ticket, Vec<u8>), Unsent> {
+    ) -> Result<(Ticket, Buffer), Unsent> {
+        let len = FrameWriter::request_len::<Q>(payload.len());
+        let mut frame = self.memory.buffer(len, 1).await;
         let ticket = self.claim(opcode, open).map_err(Unsent::Claim)?;
-        match encode(ticket.request_id(), caller, node_id, body, payload) {
-            Ok(frame) => Ok((ticket, frame)),
+        match write_request(
+            &mut frame,
+            ticket.request_id(),
+            caller,
+            node_id,
+            body,
+            payload,
+        ) {
+            Ok(()) => Ok((ticket, frame)),
             Err(error) => {
                 self.release(ticket);
                 Err(Unsent::Encode(error))
@@ -779,7 +834,8 @@ impl Connection {
 
     /// A cancel whose write fails is not sent again: the failed write ended the
     /// connection, and the end of a connection ends the waits of the requests on
-    /// it in the server.
+    /// it in the server. The frame is made in place, so ending a stream to give
+    /// memory back needs none.
     pub async fn cancel(&self, request_id: u64) {
         let Ok(id) = self.take_request_id() else {
             return;
@@ -787,7 +843,7 @@ impl Connection {
         let body = CancelRequest {
             request_id: U64::new(request_id),
         };
-        match encode(id, Caller::default(), 0, &body, &[]) {
+        match FixedFrame::request(id, &Caller::default().request_head(0), &body) {
             Ok(frame) => match self.send(&frame).await {
                 Sent::Written => {}
                 Sent::Queued => tracing::debug!(request_id, "a cancel was not sent"),
@@ -916,8 +972,9 @@ pub async fn read_replies<R: ReadVectored>(
     connection: std::sync::Arc<Connection>,
     mut reader: R,
 ) -> Death {
-    let mut entry = held_entry();
-    let mut discarded = vec![0; rustix::param::page_size()];
+    let memory = &connection.memory;
+    let mut entry = held_entry(memory).await;
+    let mut discarded = memory.buffer(rustix::param::page_size(), 1).await;
     let death = loop {
         match read_one(&connection, &mut reader, &mut entry, &mut discarded).await {
             Ok(true) => {}
@@ -935,8 +992,8 @@ pub async fn read_replies<R: ReadVectored>(
 /// Made once, with the reader, so reading an entry into it allocates nothing.
 /// Handing the entry on makes one owned copy per notice, because the
 /// notification channel takes owned values.
-fn held_entry() -> Vec<u8> {
-    vec![0; share_entry_bound() as usize]
+async fn held_entry(memory: &Arc<Memory>) -> Buffer {
+    memory.buffer(share_entry_bound() as usize, 1).await
 }
 
 fn share_entry_bound() -> u32 {
@@ -953,7 +1010,8 @@ async fn read_one<R: ReadVectored>(
     entry: &mut [u8],
     discarded: &mut [u8],
 ) -> Result<bool, ReadError> {
-    let Some(bytes) = read_message(reader).await? else {
+    let memory = &connection.memory;
+    let Some(bytes) = read_message(memory, reader).await? else {
         return Ok(false);
     };
     let frame = Frame::parse(&bytes, &LIMITS).map_err(Fault::Framing)?;
@@ -971,7 +1029,7 @@ async fn read_one<R: ReadVectored>(
             }
             match follows {
                 Follows::Pieces(Stream::ShareEntries) => {
-                    read_entries(reader, entry, sink.as_ref()).await?;
+                    read_entries(memory, reader, entry, sink.as_ref()).await?;
                 }
                 Follows::Pieces(_) => return Err(Fault::Unrequested.into()),
                 Follows::Nothing | Follows::Data(_) => {}
@@ -991,7 +1049,7 @@ async fn read_one<R: ReadVectored>(
             let overflow = waiter.overflow;
             let streamed = match waiter.destination() {
                 Some(destination) if destination.stream() == Some(stream) => {
-                    stream_into(reader, destination, overflow).await
+                    stream_into(memory, reader, destination, overflow).await
                 }
                 _ => Err(Fault::Unrequested.into()),
             };
@@ -1015,6 +1073,7 @@ async fn read_one<R: ReadVectored>(
 }
 
 pub(crate) async fn kept_answer(
+    memory: &Arc<Memory>,
     kept: &[u8],
     request_id: u64,
     opcode: Opcode,
@@ -1025,7 +1084,7 @@ pub(crate) async fn kept_answer(
         ReadError::Fault(fault) => fault.to_string(),
     };
     let mut reader = kept;
-    let bytes = read_message(&mut reader)
+    let bytes = read_message(memory, &mut reader)
         .await
         .map_err(fault)?
         .ok_or_else(|| "the kept reply is empty".to_owned())?;
@@ -1043,7 +1102,7 @@ pub(crate) async fn kept_answer(
     let tail = match frame.follows() {
         Follows::Pieces(stream) if destination.stream() == Some(stream) => {
             destination.resume();
-            match stream_into(&mut reader, destination, Overflow::Fault)
+            match stream_into(memory, &mut reader, destination, Overflow::Fault)
                 .await
                 .map_err(fault)?
             {
@@ -1071,6 +1130,7 @@ enum Received {
 /// A reply that may park stops where the room of `destination` ends, also
 /// inside a piece.
 async fn stream_into<R: ReadVectored>(
+    memory: &Arc<Memory>,
     reader: &mut R,
     destination: &mut dyn Destination,
     overflow: Overflow,
@@ -1095,7 +1155,10 @@ async fn stream_into<R: ReadVectored>(
         let fills = overflow == Overflow::Park && taken == destination.room();
         let slot = destination.slot(taken).map_err(Fault::Framing)?;
         let length = read_piece(reader, slot, fills).await?;
-        destination.took(taken as usize).map_err(Fault::Framing)?;
+        memory
+            .try_obtain(|attempt| destination.took(attempt, taken as usize))
+            .await
+            .map_err(Fault::Framing)?;
         if let Some(length) = length {
             next = Some(length.finish(reader).await?);
         }
@@ -1153,6 +1216,7 @@ impl Length {
 }
 
 async fn read_entries<R: AsyncRead + Unpin>(
+    memory: &Arc<Memory>,
     reader: &mut R,
     entry: &mut [u8],
     sink: Option<&tokio::sync::mpsc::UnboundedSender<Notice>>,
@@ -1167,7 +1231,8 @@ async fn read_entries<R: AsyncRead + Unpin>(
         let read = &mut entry[..len as usize];
         fill_whole(reader, read).await?;
         if let Some(sink) = sink {
-            let _subscriber_gone = sink.send(Notice::Entry(read.to_vec()));
+            let entry = memory.copied(read).await;
+            let _subscriber_gone = sink.send(Notice::Entry(entry));
         }
     }
 }
@@ -1239,21 +1304,37 @@ fn ended_inside_a_message() -> ReadError {
     ))
 }
 
-async fn read_message<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u8>>, ReadError> {
-    let mut bytes = vec![0u8; FRAME_HEADER_LEN];
-    match fill(reader, &mut bytes).await? {
+/// Nothing is allocated before the length of the message is known from its
+/// header.
+async fn read_message<R: AsyncRead + Unpin>(
+    memory: &Arc<Memory>,
+    reader: &mut R,
+) -> Result<Option<Buffer>, ReadError> {
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    match fill(reader, &mut header).await? {
         Filled::Complete => {}
         Filled::Empty => return Ok(None),
         Filled::Partial => return Err(ended_inside_a_message()),
     }
-    loop {
-        let needed = match Frame::parse_prefix(&bytes, &LIMITS).map_err(Fault::Framing)? {
-            Parsed::Frame(_) => return Ok(Some(bytes)),
-            Parsed::Need(needed) => needed,
-        };
-        let have = bytes.len();
-        bytes.resize(needed, 0);
+    let mut bytes = memory.buffer_from(&header, message_len(&header)?, 1).await;
+    let mut have = header.len();
+    while have < bytes.len() {
         fill_whole(reader, &mut bytes[have..]).await?;
+        have = bytes.len();
+        let len = message_len(&bytes)?;
+        if len > have {
+            bytes = memory.buffer_from(&bytes, len, 1).await;
+        }
+    }
+    Ok(Some(bytes))
+}
+
+/// The length of the message that begins with `prefix`, as far as `prefix`
+/// determines it.
+fn message_len(prefix: &[u8]) -> Result<usize, ReadError> {
+    match Frame::parse_prefix(prefix, &LIMITS).map_err(Fault::Framing)? {
+        Parsed::Frame(_) => Ok(prefix.len()),
+        Parsed::Need(needed) => Ok(needed),
     }
 }
 
@@ -1299,27 +1380,30 @@ async fn fill<R: AsyncRead + Unpin>(
     Ok(Filled::Complete)
 }
 
-pub fn encode<Q: RequestBody>(
+/// `frame` is as long as [`FrameWriter::request_len`] returns for `payload`.
+fn write_request<Q: RequestBody>(
+    frame: &mut Buffer,
     request_id: u64,
     caller: Caller,
     node_id: u64,
     body: &Q,
     payload: &[u8],
-) -> Result<Vec<u8>, FramingError> {
-    let head = RequestHead::new(node_id, caller.uid, caller.gid, caller.pid);
-    let mut buffer = vec![0u8; FrameWriter::request_len::<Q>(payload.len())];
-    let mut writer = FrameWriter::request(&mut buffer, &LIMITS, request_id, &head, body)?;
+) -> Result<(), FramingError> {
+    let head = caller.request_head(node_id);
+    let mut writer = FrameWriter::request(frame, &LIMITS, request_id, &head, body)?;
     writer.payload(payload)?;
     let len = writer.finish()?.len();
-    buffer.truncate(len);
-    Ok(buffer)
+    frame.truncate(len);
+    Ok(())
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    use tokio::sync::watch;
     use voidport_memory::Memory;
     use voidport_proto::attr::EntryOut;
     use voidport_proto::length::wire_len;
@@ -1368,7 +1452,7 @@ pub(crate) mod tests {
         pieces: &[Vec<u8>],
     ) -> usize {
         let (client, mut server) = socket_pair(transport);
-        let Established { connection, reader } = established(client, 1);
+        let Established { connection, reader } = established(client, 1, Memory::host());
         let connection = Arc::new(connection);
         let (id, call) = request(&connection, &mut server, opcode, destination).await;
         let mut stream = head(id, response);
@@ -1379,9 +1463,14 @@ pub(crate) mod tests {
         server.write_all(&stream).await.expect("sent");
         let mut reader = CountedReads { reader, reads: 0 };
         assert!(
-            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
-                .await
-                .expect("in frame")
+            read_one(
+                &connection,
+                &mut reader,
+                &mut held_entry(&connection.memory).await,
+                &mut [0; 64]
+            )
+            .await
+            .expect("in frame")
         );
         let (_, answered) = call.await.expect("joined");
         drop(answered.expect("answered"));
@@ -1450,13 +1539,16 @@ pub(crate) mod tests {
 
     pub(crate) fn over_pair(id: u64) -> (Established, tokio::net::UnixStream) {
         let (client, server) = tokio::net::UnixStream::pair().expect("a socket pair");
-        (established(Transport::Unix(client), id), server)
+        (
+            established(Transport::Unix(client), id, Memory::host()),
+            server,
+        )
     }
 
-    fn established(stream: Transport, id: u64) -> Established {
+    fn established(stream: Transport, id: u64, memory: Arc<Memory>) -> Established {
         let socket = stream.duplicate().expect("a duplicate");
         let (reader, writer) = stream.split().expect("two halves");
-        let connection = Connection::over(1, id, socket, writer).expect("a connection");
+        let connection = Connection::over(1, id, socket, writer, memory).expect("a connection");
         Established { connection, reader }
     }
 
@@ -1488,8 +1580,58 @@ pub(crate) mod tests {
     }
 
     fn pair() -> (Arc<Connection>, ReadHalf, tokio::net::UnixStream) {
-        let (Established { connection, reader }, server) = over_pair(1);
+        pair_with(Memory::host())
+    }
+
+    fn pair_with(memory: Arc<Memory>) -> (Arc<Connection>, ReadHalf, tokio::net::UnixStream) {
+        let (client, server) = tokio::net::UnixStream::pair().expect("a socket pair");
+        let Established { connection, reader } = established(Transport::Unix(client), 1, memory);
         (Arc::new(connection), reader, server)
+    }
+
+    /// A memory that refuses every allocation of one length until it is lifted.
+    pub(crate) struct RefusingMemory {
+        pub(crate) memory: Arc<Memory>,
+        refusing: Arc<AtomicBool>,
+        count: watch::Receiver<usize>,
+    }
+
+    impl RefusingMemory {
+        pub(crate) fn of(len: usize) -> Self {
+            let refusing = Arc::new(AtomicBool::new(true));
+            let (counted, count) = watch::channel(0);
+            let memory = Memory::refusing({
+                let refusing = Arc::clone(&refusing);
+                move |asked| {
+                    let refused = asked == len && refusing.load(Ordering::SeqCst);
+                    if refused {
+                        counted.send_modify(|count| *count += 1);
+                    }
+                    refused
+                }
+            });
+            Self {
+                memory,
+                refusing,
+                count,
+            }
+        }
+
+        /// A parked allocation was refused twice: once before it parked, and
+        /// once after it registered for a wake.
+        pub(crate) async fn parked(&mut self) {
+            let _refused = self
+                .count
+                .wait_for(|&count| count == 2)
+                .await
+                .expect("the memory lives");
+            assert_eq!(self.memory.parked(), 1);
+        }
+
+        pub(crate) fn lift(&self) {
+            self.refusing.store(false, Ordering::SeqCst);
+            self.memory.wake();
+        }
     }
 
     async fn request<D: Destination + 'static>(
@@ -1552,9 +1694,14 @@ pub(crate) mod tests {
         reply.extend(closing(-5, false));
         server.write_all(&reply).await.expect("sent");
         assert!(
-            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
-                .await
-                .expect("in frame")
+            read_one(
+                &connection,
+                &mut reader,
+                &mut held_entry(&connection.memory).await,
+                &mut [0; 64]
+            )
+            .await
+            .expect("in frame")
         );
         let (data, answered) = call.await.expect("joined");
         let answer = answered.expect("answered");
@@ -1658,18 +1805,32 @@ pub(crate) mod tests {
         server.write_all(&stream).await.expect("sent");
 
         assert!(
-            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
-                .await
-                .expect("in frame")
+            read_one(
+                &connection,
+                &mut reader,
+                &mut held_entry(&connection.memory).await,
+                &mut [0; 64]
+            )
+            .await
+            .expect("in frame")
         );
         assert!(
-            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
-                .await
-                .expect("in frame")
+            read_one(
+                &connection,
+                &mut reader,
+                &mut held_entry(&connection.memory).await,
+                &mut [0; 64]
+            )
+            .await
+            .expect("in frame")
         );
         let (Nothing, answered) = call.await.expect("joined");
         let answer = answered.expect("answered");
-        assert_eq!(answer.frame, refused, "the next reply is delivered whole");
+        assert_eq!(
+            answer.frame[..],
+            refused,
+            "the next reply is delivered whole"
+        );
     }
 
     struct Recording {
@@ -1716,9 +1877,14 @@ pub(crate) mod tests {
         stream.extend(close);
         server.write_all(&stream).await.expect("sent");
         assert!(
-            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
-                .await
-                .expect("in frame")
+            read_one(
+                &connection,
+                &mut reader,
+                &mut held_entry(&connection.memory).await,
+                &mut [0; 64]
+            )
+            .await
+            .expect("in frame")
         );
         let (entries, answered) = call.await.expect("joined");
         let closing = answered
@@ -1733,17 +1899,24 @@ pub(crate) mod tests {
         (entries, Ok(streamed))
     }
 
+    async fn lookups(entries: &Entries) -> Reserved<u64> {
+        Memory::host()
+            .obtain(|attempt| entries.lookups(attempt))
+            .await
+    }
+
     #[tokio::test]
     async fn a_listing_that_fails_partway_gives_every_entry_back() {
         let pieces = [entry(7, b"seven"), entry(8, b"eight")];
         let (entries, streamed) = listed(&pieces, closing(-5, false)).await;
-        assert_eq!(entries.lookups(), vec![7, 8]);
+        let lookups = lookups(&entries).await;
+        assert_eq!(lookups[..], [7, 8]);
         let mut sink = Recording::with_room(8);
-        let settled = settle(&mut sink, &entries, streamed);
+        let settled = settle(&mut sink, &entries, lookups, streamed);
         assert!(sink.taken.is_empty(), "no entry reaches the kernel");
-        assert_eq!(settled.give_back, vec![7, 8]);
-        assert!(settled.accepted.is_empty());
+        assert_eq!(settled.give_back(), [7, 8]);
         assert_eq!(settled.outcome, Err(rustix::io::Errno::IO));
+        assert!(settled.into_accepted().is_empty());
     }
 
     #[tokio::test]
@@ -1751,20 +1924,17 @@ pub(crate) mod tests {
         let pieces = [entry(1, b"one"), entry(2, b"two"), entry(3, b"three")];
         let (entries, streamed) = listed(&pieces, closing(0, true)).await;
         let mut sink = Recording::with_room(2);
-        let settled = settle(&mut sink, &entries, streamed);
+        let settled = settle(&mut sink, &entries, lookups(&entries).await, streamed);
         assert_eq!(sink.taken, vec![1, 2]);
-        assert_eq!(settled.accepted, vec![1, 2]);
-        assert_eq!(
-            settled.give_back,
-            vec![3],
-            "the refused entry is given back"
-        );
+        assert_eq!(settled.give_back(), [3], "the refused entry is given back");
         assert_eq!(settled.outcome, Ok(true));
+        assert_eq!(settled.into_accepted()[..], [1, 2]);
 
         let (entries, streamed) = listed(&pieces[..1], closing(0, false)).await;
-        let settled = settle(&mut Recording::with_room(8), &entries, streamed);
+        let lookups = lookups(&entries).await;
+        let settled = settle(&mut Recording::with_room(8), &entries, lookups, streamed);
         assert_eq!(settled.outcome, Ok(false), "a short batch is not the end");
-        assert!(settled.give_back.is_empty());
+        assert!(settled.give_back().is_empty());
     }
 
     #[tokio::test]
@@ -1787,17 +1957,53 @@ pub(crate) mod tests {
         stream.extend_from_slice(&refused);
         server.write_all(&stream).await.expect("sent");
         assert!(
-            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
-                .await
-                .expect("in frame")
+            read_one(
+                &connection,
+                &mut reader,
+                &mut held_entry(&connection.memory).await,
+                &mut [0; 64]
+            )
+            .await
+            .expect("in frame")
         );
         assert!(
-            read_one(&connection, &mut reader, &mut held_entry(), &mut [0; 64])
-                .await
-                .expect("in frame")
+            read_one(
+                &connection,
+                &mut reader,
+                &mut held_entry(&connection.memory).await,
+                &mut [0; 64]
+            )
+            .await
+            .expect("in frame")
         );
         let (Nothing, answered) = call.await.expect("joined");
-        assert_eq!(answered.expect("answered").frame, refused);
+        assert_eq!(answered.expect("answered").frame[..], refused);
+    }
+
+    #[tokio::test]
+    async fn a_refused_name_copy_parks_the_listing_until_a_wake() {
+        const NAME: &[u8] = b"parked-name";
+        let mut refusals = RefusingMemory::of(NAME.len());
+        let (connection, reader, mut server) = pair_with(Arc::clone(&refusals.memory));
+        let piece_buffer = Memory::host().buffer(Entries::piece_len(), 1).await;
+        let destination = Entries::new(piece_buffer);
+        let (id, call) = request(&connection, &mut server, Opcode::Readdirplus, destination).await;
+        let mut stream = head(id, &ReaddirplusResponse);
+        stream.extend(piece(&entry(7, NAME)));
+        stream.extend(closing(0, true));
+        server.write_all(&stream).await.expect("sent");
+        let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader));
+
+        refusals.parked().await;
+        refusals.lift();
+        let (entries, answered) = call.await.expect("joined");
+        assert!(answered.is_ok(), "the listing is answered");
+        assert_eq!(entries.listed()[0].name[..], *NAME);
+        drop(server);
+        assert!(matches!(
+            reading.await.expect("joined"),
+            Death::Transport(_)
+        ));
     }
 
     fn share_entry(path: &[u8]) -> Vec<u8> {
@@ -1833,11 +2039,11 @@ pub(crate) mod tests {
         let Some(Notice::Message(message)) = notices.recv().await else {
             panic!("the part's message comes first");
         };
-        assert_eq!(message, part);
+        assert_eq!(message[..], part);
         let Some(Notice::Entry(delivered)) = notices.recv().await else {
             panic!("the first entry is handed on");
         };
-        assert_eq!(delivered, first);
+        assert_eq!(delivered[..], first);
 
         let last = share_entry(b"last");
         let mut rest = piece(&last);
@@ -1846,7 +2052,7 @@ pub(crate) mod tests {
         let Some(Notice::Entry(delivered)) = notices.recv().await else {
             panic!("the last entry is handed on");
         };
-        assert_eq!(delivered, last);
+        assert_eq!(delivered[..], last);
 
         drop(server);
         assert!(matches!(
@@ -1866,21 +2072,111 @@ pub(crate) mod tests {
         two.extend_from_slice(&bytes);
         let mut stream = std::io::Cursor::new(two);
         for _ in 0..2 {
-            assert_eq!(
-                read_message(&mut stream).await.expect("a whole message"),
-                Some(bytes.clone())
-            );
+            let message = read_message(&Memory::host(), &mut stream)
+                .await
+                .expect("a whole message")
+                .expect("a message");
+            assert_eq!(message[..], bytes);
         }
-        assert_eq!(
-            read_message(&mut stream).await.expect("a clean close"),
-            None
+        assert!(
+            read_message(&Memory::host(), &mut stream)
+                .await
+                .expect("a clean close")
+                .is_none()
         );
         for cut in [3, bytes.len() - 1] {
             let mut stream = std::io::Cursor::new(bytes[..cut].to_vec());
             assert!(matches!(
-                read_message(&mut stream).await,
+                read_message(&Memory::host(), &mut stream).await,
                 Err(ReadError::Transport(error)) if error.kind() == io::ErrorKind::UnexpectedEof,
             ));
         }
+    }
+    #[tokio::test]
+    async fn a_refused_frame_parks_the_reader_until_a_wake() {
+        let mut error = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
+        let bytes = FrameWriter::error_response(&mut error, 7, Opcode::Getattr, -2)
+            .expect("encodable")
+            .to_vec();
+        let mut refusals = RefusingMemory::of(bytes.len());
+        let reading = tokio::spawn({
+            let memory = Arc::clone(&refusals.memory);
+            let mut stream = std::io::Cursor::new(bytes.clone());
+            async move {
+                let read = read_message(&memory, &mut stream).await;
+                read.expect("a whole message").expect("a message").to_vec()
+            }
+        });
+
+        refusals.parked().await;
+        refusals.lift();
+        assert_eq!(reading.await.expect("joined"), bytes);
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_frame_parks_until_a_wake() {
+        use voidport_proto::ops::node::GetattrRequest;
+
+        let mut refusals = RefusingMemory::of(FrameWriter::request_len::<GetattrRequest>(0));
+        let (connection, _reader, _server) = pair_with(Arc::clone(&refusals.memory));
+        let composing = tokio::spawn({
+            let connection = Arc::clone(&connection);
+            async move {
+                let body = GetattrRequest::new_zeroed();
+                let composed = connection
+                    .compose(
+                        Opcode::Getattr,
+                        OpenFlags::NONE,
+                        Caller::default(),
+                        1,
+                        &body,
+                        &[],
+                    )
+                    .await;
+                let (ticket, frame) = composed.expect("composed");
+                let request_id = ticket.request_id();
+                connection.release(ticket);
+                Frame::parse(&frame, &LIMITS).expect("a frame").request_id() == request_id
+            }
+        });
+
+        refusals.parked().await;
+        refusals.lift();
+        assert!(composing.await.expect("joined"), "the frame carries its id");
+    }
+
+    #[tokio::test]
+    async fn a_refused_notice_copy_parks_the_reader_until_a_wake() {
+        use voidport_proto::ops::share::ShareSnapshotPart;
+
+        let entry = share_entry(b"parked/notice");
+        let mut refusals = RefusingMemory::of(entry.len());
+        let (connection, reader, mut server) = pair_with(Arc::clone(&refusals.memory));
+        let (sink, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        connection.route_notifications(sink);
+        let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader));
+        let mut buffer = [0u8; 32];
+        let mut sent = FrameWriter::notification(&mut buffer, &LIMITS, &ShareSnapshotPart)
+            .and_then(FrameWriter::finish)
+            .expect("encodable")
+            .to_vec();
+        sent.extend(piece(&entry));
+        sent.extend(closing(0, false));
+        server.write_all(&sent).await.expect("sent");
+        let Some(Notice::Message(_)) = notices.recv().await else {
+            panic!("the part's message comes first");
+        };
+
+        refusals.parked().await;
+        refusals.lift();
+        let Some(Notice::Entry(delivered)) = notices.recv().await else {
+            panic!("the entry is handed on");
+        };
+        assert_eq!(delivered[..], entry);
+        drop(server);
+        assert!(matches!(
+            reading.await.expect("joined"),
+            Death::Transport(_)
+        ));
     }
 }

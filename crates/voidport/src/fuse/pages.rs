@@ -112,7 +112,7 @@ struct Fills {
     /// What may be cached that no drop has removed since: the whole file
     /// while the node is not held, and the spans of the requests from the page
     /// cache that went ahead during a drop.
-    cached: Vec<Span>,
+    cached: Cached,
     /// Whether a read or a write from the page cache went ahead since a drop
     /// last took `cached`.
     filled: bool,
@@ -170,7 +170,7 @@ impl Drops {
 enum Pass {
     /// Waits for the end of another drop of the node.
     After(watch::Receiver<()>),
-    Drops(Vec<Span>),
+    Drops(Cached),
 }
 
 #[derive(Debug)]
@@ -185,7 +185,7 @@ impl Default for Fills {
     fn default() -> Self {
         Self {
             holds: 0,
-            cached: vec![WHOLE],
+            cached: Cached::Whole,
             filled: false,
             dropping: false,
             told: None,
@@ -195,6 +195,49 @@ impl Default for Fills {
 }
 
 const WHOLE: Span = 0..u64::MAX;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Cached {
+    /// Allocates nothing, so a hold can end whatever memory is left.
+    Whole,
+    Spans(Vec<Span>),
+}
+
+impl Cached {
+    fn add(&mut self, span: Span) {
+        if let Self::Spans(spans) = self {
+            spans.push(span);
+        }
+    }
+
+    fn extend(&mut self, other: Self) {
+        match (&mut *self, other) {
+            (Self::Spans(spans), Self::Spans(more)) => spans.extend(more),
+            (Self::Spans(_), Self::Whole) => *self = Self::Whole,
+            (Self::Whole, _) => {}
+        }
+    }
+
+    /// What may be cached, which leaves nothing cached.
+    fn take(&mut self) -> Self {
+        match std::mem::replace(self, Self::Spans(Vec::new())) {
+            Self::Whole => Self::Whole,
+            Self::Spans(spans) => Self::Spans(merged(spans)),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Spans(spans) if spans.is_empty())
+    }
+
+    fn spans(&self) -> impl Iterator<Item = Span> + '_ {
+        let (whole, spans) = match self {
+            Self::Whole => (Some(WHOLE), &[][..]),
+            Self::Spans(spans) => (None, &spans[..]),
+        };
+        whole.into_iter().chain(spans.iter().cloned())
+    }
+}
 
 impl Counts {
     fn add(&mut self, node_id: u64) {
@@ -254,7 +297,7 @@ impl PageCache {
                     if access == Access::PageCache {
                         fills.filled = true;
                         if held {
-                            fills.cached.push(span);
+                            fills.cached.add(span);
                         }
                     }
                     return;
@@ -393,7 +436,7 @@ impl PageCache {
                 if fills.dropping {
                     Pass::After(fills.changed.subscribe())
                 } else {
-                    let spans = merged(std::mem::take(&mut fills.cached));
+                    let spans = fills.cached.take();
                     fills.filled = false;
                     if spans.is_empty() {
                         return Ok(());
@@ -506,10 +549,10 @@ impl PageCache {
         (lapse, nodes)
     }
 
-    async fn invalidate(&self, node_id: u64, spans: Vec<Span>) -> Result<(), DropError> {
+    async fn invalidate(&self, node_id: u64, cached: Cached) -> Result<(), DropError> {
         self.notifications
             .notify(move |kernel| {
-                spans.into_iter().try_for_each(|span| {
+                cached.spans().try_for_each(|span| {
                     let len = (span.end != u64::MAX).then(|| span.end - span.start);
                     kernel.invalidate(node_id, span.start, len)
                 })
@@ -585,7 +628,7 @@ impl Drop for Held {
                 if let Some(fills) = shard.nodes.get_mut(&node_id) {
                     fills.holds -= 1;
                     if fills.holds == 0 && !lapsed {
-                        fills.cached = vec![WHOLE];
+                        fills.cached = Cached::Whole;
                     }
                 }
             });
@@ -603,7 +646,7 @@ impl Drop for Lapsed {
                     return;
                 }
                 for fills in shard.nodes.values_mut().filter(|fills| fills.holds == 0) {
-                    fills.cached = vec![WHOLE];
+                    fills.cached = Cached::Whole;
                 }
             });
         }

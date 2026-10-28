@@ -33,12 +33,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use rustix::io::Errno;
 use tokio::sync::watch;
-use voidport_memory::Buffer;
+use voidport_memory::{Attempt, Buffer};
 use voidport_proto::attr::Attr;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::Frame;
 use voidport_proto::limits::{LIMITS, Part};
-use voidport_proto::message::{RequestBody, ResponseBody, ResponseOutcome};
+use voidport_proto::message::{RequestBody, RequestHead, ResponseBody, ResponseOutcome};
 use voidport_session::Backoff;
 use voidport_session::handshake::{Disposition, HandshakeError, TooLong};
 use voidport_session::owed;
@@ -47,7 +47,9 @@ use voidport_session::reconnect::{Cause, FIRST_GENERATION, Lost, Machine, Phase,
 use voidport_session::replay::OpenFlags;
 
 use crate::url::Endpoint;
-use connection::{Connection, Forget, Nothing};
+#[cfg(test)]
+pub(crate) use connection::tests::RefusingMemory;
+use connection::{Connection, Forget, Nothing, Unread};
 use counts::Counts;
 use exchange::Reply;
 pub use pool::Connections;
@@ -64,6 +66,12 @@ pub struct Caller {
     pub uid: u32,
     pub gid: u32,
     pub pid: u32,
+}
+
+impl Caller {
+    pub(crate) fn request_head(self, node_id: u64) -> RequestHead {
+        RequestHead::new(node_id, self.uid, self.gid, self.pid)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,9 +91,9 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct DirEntry {
-    pub name: Vec<u8>,
+    pub name: Buffer,
     pub entry: Entry,
     pub next_cookie: u64,
     pub entry_type: u32,
@@ -108,18 +116,18 @@ impl MountState {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct Target {
     pub endpoint: Endpoint,
     pub namespace: String,
-    pub subpath: Vec<u8>,
+    pub subpath: Buffer,
     /// Asked again by every session that a reconnect opens.
     pub removed_names: RemovedNames,
 }
 
 #[derive(Debug)]
 pub struct Client {
-    target: Target,
+    target: Arc<Target>,
     state: Mutex<State>,
     changes: watch::Sender<u64>,
     memory: Arc<Memory>,
@@ -217,12 +225,12 @@ impl Client {
         removed_names: RemovedNames,
         memory: Arc<Memory>,
     ) -> Result<Arc<Self>, ConnectError> {
-        let target = Target {
+        let target = Arc::new(Target {
             endpoint: endpoint.clone(),
             namespace: namespace.to_owned(),
-            subpath: subpath.to_vec(),
+            subpath: memory.copied(subpath).await,
             removed_names,
-        };
+        });
         let (first, token) = Connection::open(&target, FIRST_GENERATION, &memory).await?;
         let first = pool::First::new(first, &memory).await;
         let (changes, _) = watch::channel(0);
@@ -238,7 +246,7 @@ impl Client {
                 .abort_handle();
             let (pool, first) = Pool::open(
                 me.clone(),
-                target.clone(),
+                Arc::clone(&target),
                 FIRST_GENERATION,
                 token,
                 Arc::clone(&memory),
@@ -318,15 +326,19 @@ impl Client {
         }
     }
 
-    /// The FUSE library reuses its buffer when the callback returns, and a lost
-    /// connection may require sending the data again. Made on the thread of the
+    /// The FUSE library reuses its buffer when the callback returns, so the
+    /// names and the data of a request are copied out of it, and a lost
+    /// connection may require sending them again. Made on the thread of the
     /// callback, which is not one of the runtime: a refusal parks that call until
     /// a buffer of this mount is released.
     #[must_use]
     pub fn copy_of(&self, data: &[u8]) -> Buffer {
-        let mut copy = self.runtime.block_on(self.memory.buffer(data.len(), 1));
-        copy.copy_from_slice(data);
-        copy
+        self.memory.obtain_blocking(|attempt| attempt.copied(data))
+    }
+
+    /// A refusal parks the asking request, as [`Self::buffer`] does.
+    pub async fn copy(&self, data: &[u8]) -> Buffer {
+        self.memory.copied(data).await
     }
 
     /// A refusal parks the asking request, and never the reader task, until a
@@ -334,6 +346,10 @@ impl Client {
     /// in flight brings about.
     pub async fn buffer(&self, len: usize) -> Buffer {
         self.memory.buffer(len, 1).await
+    }
+
+    pub(crate) fn memory(&self) -> &Arc<Memory> {
+        &self.memory
     }
 
     /// It never waits for a caller that is mid-write, which keeps teardown
@@ -457,7 +473,7 @@ impl Client {
         node_id: u64,
         body: &Q,
         payload: &[u8],
-        extract: fn(&R, &[u8]) -> Result<T, FramingError>,
+        extract: fn(&R, &[u8], &Attempt<'_>) -> Result<T, Unread>,
     ) -> Result<T, Errno>
     where
         Q: RequestBody,
@@ -490,7 +506,7 @@ impl Client {
         &self,
         origin: Origin<'_>,
         request: &Outgoing<'_, Q>,
-        extract: fn(&R, &[u8]) -> Result<T, FramingError>,
+        extract: fn(&R, &[u8], &Attempt<'_>) -> Result<T, Unread>,
     ) -> Result<(T, u64), Errno>
     where
         Q: RequestBody,
@@ -507,9 +523,14 @@ impl Client {
         let (Nothing, answered) = self
             .exchange(origin, R::OPCODE, request, Nothing, kept_bound::<R>())
             .await
-            .or_hand_over(move |Nothing, answer| {
-                let value = reply_value::<R, T>(&answer.frame, extract)?;
-                Ok(value.map(|value| C::counted(&value)).unwrap_or_default())
+            .or_hand_over(move |&Nothing, answer, attempt| {
+                let value = reply_value(&answer.frame, |body, payload| {
+                    extract(body, payload, attempt)
+                })?;
+                match value {
+                    Ok(value) => Ok(C::counted(&value, attempt)?),
+                    Err(_) => Ok(Counted::default()),
+                }
             })
             .map_err(|Interrupted| Errno::INTR)?;
         // Only a moot operation answers without a reply, and those take
@@ -518,7 +539,15 @@ impl Client {
         let Reply::Answered(connection, answer) = answered? else {
             return Err(Errno::IO);
         };
-        let value = interpret::<R, T>(&connection, &answer.frame, extract)?;
+        let value = self
+            .memory
+            .try_obtain(|attempt| {
+                reply_value(&answer.frame, |body, payload| {
+                    extract(body, payload, attempt)
+                })
+            })
+            .await
+            .unwrap_or_else(|fault| Err(poison(&connection, fault)))?;
         Ok((value, connection.generation()))
     }
 
@@ -558,7 +587,7 @@ impl Client {
                 kept_bound::<R>(),
             )
             .await
-            .or_hand_over(|Nothing, _| Ok(Counted::default()))
+            .or_hand_over(|&Nothing, _, _| Ok(Counted::default()))
             .map_err(|Interrupted| Errno::INTR)?;
         match answered? {
             Reply::Answered(connection, answer) => {
@@ -666,7 +695,7 @@ impl Client {
         let Some(me) = self.weak() else { return };
         let (pool, first) = Pool::open(
             me,
-            self.target.clone(),
+            Arc::clone(&self.target),
             generation,
             token,
             Arc::clone(&self.memory),
@@ -943,14 +972,14 @@ fn interpret<R: ResponseBody, T>(
     bytes: &[u8],
     extract: impl FnOnce(&R, &[u8]) -> Result<T, FramingError>,
 ) -> Result<T, Errno> {
-    reply_value::<R, T>(bytes, extract).unwrap_or_else(|fault| Err(poison(connection, fault)))
+    reply_value(bytes, extract).unwrap_or_else(|fault| Err(poison(connection, fault)))
 }
 
 /// The inner `Err` is the errno a well-formed reply reports.
-fn reply_value<R: ResponseBody, T>(
+fn reply_value<R: ResponseBody, T, E: From<FramingError>>(
     bytes: &[u8],
-    extract: impl FnOnce(&R, &[u8]) -> Result<T, FramingError>,
-) -> Result<Result<T, Errno>, FramingError> {
+    extract: impl FnOnce(&R, &[u8]) -> Result<T, E>,
+) -> Result<Result<T, Errno>, E> {
     match Frame::parse(bytes, &LIMITS)?.response::<R>()? {
         ResponseOutcome::Success(response) => extract(response.body(), response.payload()).map(Ok),
         ResponseOutcome::Error(status) => Ok(Err(errno_of(status))),

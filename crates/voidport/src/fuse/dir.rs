@@ -14,6 +14,7 @@ use std::any::Any;
 
 use rustix::io::Errno;
 use voidport_fuse::{Attributes, FileType};
+use voidport_memory::Reserved;
 
 use crate::client::{Caller, Client, DirEntry, EntrySink, Origin};
 use crate::fuse::attr::{dirent_kind, present_attributes};
@@ -138,7 +139,7 @@ pub async fn read_directory<S: DirectorySink>(
 
 struct Taken {
     generation: u64,
-    node_ids: Vec<u64>,
+    node_ids: Reserved<u64>,
 }
 
 /// A batch answered by a session that has since ended owes nothing: its lookups

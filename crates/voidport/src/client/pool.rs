@@ -58,7 +58,7 @@ pub struct Connections {
 pub struct Pool {
     generation: u64,
     token: Buffer,
-    target: Target,
+    target: Arc<Target>,
     client: Weak<Client>,
     runtime: tokio::runtime::Handle,
     memory: Arc<Memory>,
@@ -207,7 +207,7 @@ impl Unwatched {
 impl Pool {
     pub(crate) fn open(
         client: Weak<Client>,
-        target: Target,
+        target: Arc<Target>,
         generation: u64,
         token: Buffer,
         memory: Arc<Memory>,
@@ -242,6 +242,10 @@ impl Pool {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn memory(&self) -> &Arc<Memory> {
+        &self.memory
     }
 
     #[must_use]
@@ -299,7 +303,8 @@ impl Pool {
     }
 
     async fn dial(self: &Arc<Self>) -> Result<Checkout, Dialed> {
-        let established = match Connection::join(&self.target, &self.token, self.generation).await {
+        let joined = Connection::join(&self.target, &self.token, self.generation, &self.memory);
+        let established = match joined.await {
             Ok(established) => established,
             Err(error) => {
                 tracing::debug!(%error, "a connection could not join the session");

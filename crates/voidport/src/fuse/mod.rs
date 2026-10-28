@@ -40,6 +40,7 @@ use voidport_fuse::{
     ReplyLock, ReplyOpen, ReplyPoll, ReplyStatfs, ReplyWrite, ReplyXattr, Request, Setattr, Setlk,
     Setxattr, Statfs, Symlink, Write, XattrFlags,
 };
+use voidport_memory::Buffer;
 use voidport_proto::ops::dir::rename_flags;
 use voidport_proto::ops::file::ReadInto;
 use voidport_proto::ops::recall::Granted;
@@ -307,7 +308,7 @@ impl voidport_fuse::Filesystem for VoidportFs {
 impl VoidportFs {
     fn lookup(&self, request: Request, lookup: Child<'_>, reply: ReplyEntry) {
         let (client, caller, entry) = (self.client(), caller_of(request), self.entry());
-        let name = lookup.name.as_bytes().to_vec();
+        let name = client.copy_of(lookup.name.as_bytes());
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
                 caller,
@@ -452,7 +453,7 @@ impl VoidportFs {
             return;
         }
         let (client, caller, entry) = (self.client(), caller_of(request), self.entry());
-        let name = mknod.name.as_bytes().to_vec();
+        let name = client.copy_of(mknod.name.as_bytes());
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
                 caller,
@@ -474,7 +475,7 @@ impl VoidportFs {
 
     fn mkdir(&self, request: Request, mkdir: Mkdir<'_>, reply: ReplyEntry) {
         let (client, caller, entry) = (self.client(), caller_of(request), self.entry());
-        let name = mkdir.name.as_bytes().to_vec();
+        let name = client.copy_of(mkdir.name.as_bytes());
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
                 caller,
@@ -489,7 +490,7 @@ impl VoidportFs {
 
     fn unlink(&self, request: Request, child: Child<'_>, reply: ReplyEmpty) {
         let (client, caller) = (self.client(), caller_of(request));
-        let name = child.name.as_bytes().to_vec();
+        let name = client.copy_of(child.name.as_bytes());
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
                 caller,
@@ -501,7 +502,7 @@ impl VoidportFs {
 
     fn rmdir(&self, request: Request, child: Child<'_>, reply: ReplyEmpty) {
         let (client, caller) = (self.client(), caller_of(request));
-        let name = child.name.as_bytes().to_vec();
+        let name = client.copy_of(child.name.as_bytes());
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
                 caller,
@@ -513,8 +514,8 @@ impl VoidportFs {
 
     fn symlink(&self, request: Request, symlink: Symlink<'_>, reply: ReplyEntry) {
         let (client, caller, entry) = (self.client(), caller_of(request), self.entry());
-        let name = symlink.name.as_bytes().to_vec();
-        let target = symlink.target.as_bytes().to_vec();
+        let name = client.copy_of(symlink.name.as_bytes());
+        let target = client.copy_of(symlink.target.as_bytes());
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
                 caller,
@@ -527,8 +528,8 @@ impl VoidportFs {
 
     fn rename(&self, request: Request, rename: Rename<'_>, reply: ReplyEmpty) {
         let (client, caller) = (self.client(), caller_of(request));
-        let name = rename.name.as_bytes().to_vec();
-        let new_name = rename.new_name.as_bytes().to_vec();
+        let name = client.copy_of(rename.name.as_bytes());
+        let new_name = client.copy_of(rename.new_name.as_bytes());
         let (parent, new_parent) = (rename.parent, rename.new_parent);
         let flags = wire_rename_flags(rename.flags);
         self.spawn(request, |interrupt| async move {
@@ -547,7 +548,7 @@ impl VoidportFs {
 
     fn link(&self, request: Request, link: Link<'_>, reply: ReplyEntry) {
         let (client, caller, entry) = (self.client(), caller_of(request), self.entry());
-        let name = link.new_name.as_bytes().to_vec();
+        let name = client.copy_of(link.new_name.as_bytes());
         let (node, new_parent) = (link.node, link.new_parent);
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
@@ -805,8 +806,8 @@ impl VoidportFs {
 
     fn setxattr(&self, request: Request, setxattr: Setxattr<'_>, reply: ReplyEmpty) {
         let (client, caller) = (self.client(), caller_of(request));
-        let name = setxattr.name.as_bytes().to_vec();
-        let value = setxattr.value.to_vec();
+        let name = client.copy_of(setxattr.name.as_bytes());
+        let value = client.copy_of(setxattr.value);
         let (node, flags) = (setxattr.node, wire_xattr_flags(setxattr.flags));
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
@@ -822,7 +823,7 @@ impl VoidportFs {
 
     fn getxattr(&self, request: Request, getxattr: Getxattr<'_>, reply: ReplyXattr) {
         let (client, caller) = (self.client(), caller_of(request));
-        let name = getxattr.name.as_bytes().to_vec();
+        let name = client.copy_of(getxattr.name.as_bytes());
         let (node, size) = (getxattr.node, getxattr.size);
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
@@ -850,7 +851,7 @@ impl VoidportFs {
             };
             match client.listxattr(origin, node, size).await {
                 Ok(names) if size == 0 => reply.size(names.size),
-                Ok(names) => reply.data(&names.to_kernel_list()),
+                Ok(names) => reply.data(&names.list),
                 Err(error) => reply.error(error),
             }
         });
@@ -858,7 +859,7 @@ impl VoidportFs {
 
     fn removexattr(&self, request: Request, removexattr: Removexattr<'_>, reply: ReplyEmpty) {
         let (client, caller) = (self.client(), caller_of(request));
-        let name = removexattr.name.as_bytes().to_vec();
+        let name = client.copy_of(removexattr.name.as_bytes());
         let node = removexattr.node;
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
@@ -871,7 +872,7 @@ impl VoidportFs {
 
     fn create(&self, request: Request, create: Create<'_>, reply: ReplyCreate) {
         let (client, caller, entry) = (self.client(), caller_of(request), self.entry());
-        let name = create.name.as_bytes().to_vec();
+        let name = client.copy_of(create.name.as_bytes());
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
                 caller,
@@ -1054,7 +1055,10 @@ async fn serial_read(
         let before = data.filled().len();
         // The buffer goes with a request that an interrupt ends, so the bytes
         // of the requests before are copied out first.
-        let copied = (before > 0).then(|| data.filled().to_vec());
+        let copied = match before {
+            0 => None,
+            _ => Some(client.copy(data.filled()).await),
+        };
         let Ok((returned, outcome)) = client
             .read(origin, node_id, handle, offset + before as u64, data, into)
             .await
@@ -1087,7 +1091,7 @@ async fn serial_read(
 /// out of a buffer that went with an interrupted request.
 enum Received {
     Buffer(Data),
-    Copied(Vec<u8>),
+    Copied(Buffer),
 }
 
 impl Received {
@@ -1305,16 +1309,20 @@ impl DirectorySink for PlainSink {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameWriter, Parsed};
     use voidport_proto::limits::LIMITS;
     use voidport_proto::ops::file::ReadResponse;
+    use voidport_proto::ops::node::GetattrResponse;
     use voidport_proto::piece::{self, Closing};
+    use zerocopy::FromZeros as _;
 
-    use crate::client::{Memory, endpoint_path, join_reply};
+    use crate::client::{Memory, RefusingMemory, endpoint_path, join_reply};
     use crate::url::Endpoint;
 
     async fn next_request(server: &mut tokio::net::UnixStream) -> u64 {
@@ -1349,6 +1357,13 @@ mod tests {
     }
 
     pub(super) async fn mounted(name: &str) -> (Arc<Client>, tokio::net::UnixStream) {
+        mounted_with(name, Memory::host()).await
+    }
+
+    pub(crate) async fn mounted_with(
+        name: &str,
+        memory: Arc<Memory>,
+    ) -> (Arc<Client>, tokio::net::UnixStream) {
         let path = endpoint_path(name);
         let listener = tokio::net::UnixListener::bind(&path).expect("a listener");
         let serving = async {
@@ -1359,10 +1374,93 @@ mod tests {
             accepted
         };
         let endpoint = Endpoint::Unix { path: path.clone() };
-        let (client, server) =
-            tokio::join!(Client::mount(&endpoint, "", b"", Memory::host()), serving);
+        let (client, server) = tokio::join!(Client::mount(&endpoint, "", b"", memory), serving);
         std::fs::remove_file(&path).expect("the socket file is removed");
         (client.expect("the mount"), server)
+    }
+
+    #[tokio::test]
+    async fn a_refused_name_copy_parks_its_dispatch_thread_alone() {
+        const NAME: &[u8] = b"held";
+        let refusing = Arc::new(AtomicBool::new(false));
+        let memory = Memory::refusing({
+            let refusing = Arc::clone(&refusing);
+            move |len| len == NAME.len() && refusing.load(Ordering::SeqCst)
+        });
+        let (client, mut server) = mounted_with("parked-name", Arc::clone(&memory)).await;
+        refusing.store(true, Ordering::SeqCst);
+        let parked = memory.pressure();
+        let naming = tokio::task::spawn_blocking({
+            let client = Arc::clone(&client);
+            move || client.copy_of(NAME).to_vec()
+        });
+        parked.await;
+
+        let answering = tokio::spawn(async move {
+            let request_id = next_request(&mut server).await;
+            let mut answer = vec![0u8; FrameWriter::response_len::<GetattrResponse>(0)];
+            let answer = FrameWriter::response(
+                &mut answer,
+                &LIMITS,
+                request_id,
+                &GetattrResponse::new_zeroed(),
+            )
+            .and_then(FrameWriter::finish)
+            .expect("encodable");
+            server.write_all(answer).await.expect("the answer");
+            server
+        });
+        let attributes = tokio::task::spawn_blocking({
+            let (client, runtime) = (Arc::clone(&client), tokio::runtime::Handle::current());
+            move || {
+                let asked = client.getattr(Origin::default(), 1, None);
+                runtime.block_on(asked).is_ok()
+            }
+        });
+        assert!(
+            attributes.await.expect("joined"),
+            "a request on another dispatch thread is answered"
+        );
+        assert_eq!(memory.parked(), 1, "the name copy is still parked");
+        let _server = answering.await.expect("joined");
+
+        refusing.store(false, Ordering::SeqCst);
+        memory.wake();
+        assert_eq!(naming.await.expect("joined"), NAME);
+        assert_eq!(memory.parked(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_refused_link_target_copy_parks_its_request_until_a_wake() {
+        use voidport_proto::length::wire_len;
+        use voidport_proto::ops::node::ReadlinkResponse;
+
+        const TARGET: &[u8] = b"parked/link/target";
+        let mut refusals = RefusingMemory::of(TARGET.len());
+        let (client, mut server) = mounted_with("parked-link", Arc::clone(&refusals.memory)).await;
+        let reading = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move {
+                let target = client.readlink(Origin::default(), 1).await;
+                target.expect("a target").to_vec()
+            }
+        });
+        let request_id = next_request(&mut server).await;
+        let body = ReadlinkResponse {
+            target_len: wire_len(TARGET.len()).expect("a short target"),
+        };
+        let mut answer = vec![0u8; FrameWriter::response_len::<ReadlinkResponse>(TARGET.len())];
+        let mut writer =
+            FrameWriter::response(&mut answer, &LIMITS, request_id, &body).expect("room");
+        writer.payload(TARGET).expect("room");
+        server
+            .write_all(writer.finish().expect("a frame"))
+            .await
+            .expect("the answer");
+
+        refusals.parked().await;
+        refusals.lift();
+        assert_eq!(reading.await.expect("joined"), TARGET);
     }
 
     #[tokio::test]

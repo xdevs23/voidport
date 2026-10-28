@@ -493,7 +493,7 @@ mod tests {
         server.write_all(&refused).await.expect("sent");
         let (Nothing, answered) = pending.answer().await;
         assert_eq!(
-            answered.expect("answered").frame,
+            answered.expect("answered").frame[..],
             refused,
             "the next reply on the connection is read whole"
         );
