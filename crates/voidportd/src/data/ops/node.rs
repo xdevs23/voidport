@@ -18,7 +18,7 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 use super::{Context, OpResult, Reply, name_of};
 use crate::data::cache::Unserved;
 use crate::data::handle::FileHandle;
-use crate::data::node::{GENERATION, Node};
+use crate::data::node::{GENERATION, Node, NodeRoom};
 use crate::data::session::{Resolved, Session, record_locators};
 use crate::data::unnamed::NodeFd;
 use crate::host::lock::LockKind;
@@ -35,10 +35,14 @@ pub fn entry_of(resolved: &Resolved) -> EntryOut {
     }
 }
 
-pub fn lookup(context: &Context<'_>, request: Request<'_, LookupRequest>) -> OpResult {
+pub fn lookup(
+    context: &Context<'_>,
+    request: Request<'_, LookupRequest>,
+    mut room: NodeRoom,
+) -> OpResult {
     let parent = context.session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
-    let granted = context.session.granted_lookup(&parent, &name)?;
+    let granted = context.session.granted_lookup(&parent, &name, &mut room)?;
     context.reply(&LookupResponse {
         entry: entry_of(&granted.value),
         grants: granted.grants.to_wire(),

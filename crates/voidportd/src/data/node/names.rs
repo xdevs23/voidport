@@ -2,12 +2,13 @@
 //! the session sends it again, since a notice taken off for an earlier route
 //! may never have reached the guest.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use voidport_memory::{Attempt, Refused, Room as _};
 use voidport_rules::Name;
 
+use super::shrunk;
 use crate::data::unnamed::Unnamed;
 use crate::host::HostIdentity;
 use crate::host::attr::NodeIdentity;
@@ -70,9 +71,10 @@ impl Gone<'_> {
 
 #[derive(Debug, Default)]
 pub(super) struct Names {
+    /// Every node of a file, also one that gave its key up.
     of_node: HashMap<u64, NodeNames>,
-    /// Also a node that gave its key up, by device and inode.
-    nodes_of_file: HashMap<(u64, u64), Vec<u64>>,
+    /// The nodes of each file, by device and inode.
+    of_file: HashMap<(u64, u64), FileNodes>,
     /// The removed names not sent on the current route, in the order of
     /// their removal.
     owed: BTreeMap<u64, GuestName>,
@@ -85,61 +87,138 @@ struct NodeNames {
     given: BTreeMap<GuestName, HostName>,
     /// Each with the order of its removal.
     removed: HashMap<GuestName, u64>,
+    /// The node of the same file added after this one.
+    next_of_file: Option<u64>,
+}
+
+/// The ends of the list of the nodes of one file, in the order they were
+/// added, which runs through [`NodeNames::next_of_file`]. A list kept in the
+/// maps grows only into the room a promise of the node table reserved.
+#[derive(Clone, Copy, Debug)]
+struct FileNodes {
+    first: u64,
+    last: u64,
 }
 
 impl Names {
+    /// Room in every map for `places` more nodes.
+    pub(super) fn reserve(&mut self, attempt: &Attempt<'_>, places: usize) -> Result<(), Refused> {
+        attempt.reserve(&mut self.of_node, places)?;
+        attempt.reserve(&mut self.of_file, places)
+    }
+
+    /// The nodes every map has room for.
+    pub(super) fn spare(&self) -> usize {
+        self.of_node.spare().min(self.of_file.spare())
+    }
+
     pub(super) fn insert(&mut self, id: u64, file: NodeIdentity) {
-        self.nodes_of_file
-            .entry((file.device, file.inode))
-            .or_default()
-            .push(id);
+        let key = (file.device, file.inode);
+        match self.of_file.get_mut(&key) {
+            Some(nodes) => {
+                if let Some(last) = self.of_node.get_mut(&nodes.last) {
+                    last.next_of_file = Some(id);
+                }
+                nodes.last = id;
+            }
+            None => {
+                let _first = self.of_file.insert(
+                    key,
+                    FileNodes {
+                        first: id,
+                        last: id,
+                    },
+                );
+            }
+        }
+        let _earlier = self.of_node.insert(id, NodeNames::default());
     }
 
     pub(super) fn remove(&mut self, id: u64, file: Option<NodeIdentity>) {
-        if let Some(file) = file
-            && let Entry::Occupied(mut nodes) = self.nodes_of_file.entry((file.device, file.inode))
-        {
-            nodes.get_mut().retain(|node| *node != id);
-            if nodes.get().is_empty() {
-                let _last = nodes.remove();
-            }
+        let Some(names) = self.of_node.remove(&id) else {
+            return;
+        };
+        for removal in names.removed.values() {
+            let _sent_or_owed = self.owed.remove(removal);
         }
-        if let Some(names) = self.of_node.remove(&id) {
-            for removal in names.removed.values() {
-                let _sent_or_owed = self.owed.remove(removal);
+        let Some(file) = file else {
+            return;
+        };
+        let key = (file.device, file.inode);
+        let Some(nodes) = self.of_file.get(&key).copied() else {
+            return;
+        };
+        let mut before = None;
+        let mut at = Some(nodes.first);
+        while let Some(node) = at.filter(|&node| node != id) {
+            before = Some(node);
+            at = self.of_node.get(&node).and_then(|names| names.next_of_file);
+        }
+        if at.is_none() {
+            return;
+        }
+        match (before, names.next_of_file) {
+            (None, None) => {
+                let _last = self.of_file.remove(&key);
+            }
+            (None, Some(next)) => {
+                if let Some(nodes) = self.of_file.get_mut(&key) {
+                    nodes.first = next;
+                }
+            }
+            (Some(before), next) => {
+                if let Some(names) = self.of_node.get_mut(&before) {
+                    names.next_of_file = next;
+                }
+                if next.is_none()
+                    && let Some(nodes) = self.of_file.get_mut(&key)
+                {
+                    nodes.last = before;
+                }
             }
         }
     }
 
     /// A name given again is no longer owed.
     pub(super) fn record(&mut self, id: u64, given: GivenName) {
-        let names = self.of_node.entry(id).or_default();
+        let Some(names) = self.of_node.get_mut(&id) else {
+            return;
+        };
         if let Some(removal) = names.removed.remove(&given.guest) {
             let _sent_or_owed = self.owed.remove(&removal);
         }
+        // A BTreeMap insert cannot return an error, so a refusal of its node
+        // aborts the process.
         let _given_before = names.given.insert(given.guest, given.host);
     }
 
     /// The node of `file` that the guest had at `from` it now has at `to`.
     pub(super) fn moved(&mut self, file: (u64, u64), from: &GuestName, to: GivenName) {
-        let Some(nodes) = self.nodes_of_file.get(&file) else {
-            return;
-        };
-        for id in nodes {
-            if let Some(names) = self.of_node.get_mut(id)
-                && names.given.remove(from).is_some()
-            {
+        let mut at = self.of_file.get(&file).map(|nodes| nodes.first);
+        while let Some(id) = at {
+            let Some(names) = self.of_node.get_mut(&id) else {
+                return;
+            };
+            if names.given.remove(from).is_some() {
+                // A BTreeMap insert cannot return an error, so a refusal of
+                // its node aborts the process.
                 let _given_before = names.given.insert(to.guest, to.host);
                 return;
             }
+            at = names.next_of_file;
         }
     }
 
-    pub(super) fn nodes_of(&self, file: &NodeIdentity) -> Vec<u64> {
-        self.nodes_of_file
+    /// The first node of `file`, in the order the nodes were added.
+    pub(super) fn first_of(&self, file: &NodeIdentity) -> Option<u64> {
+        self.of_file
             .get(&(file.device, file.inode))
-            .cloned()
-            .unwrap_or_default()
+            .map(|nodes| nodes.first)
+    }
+
+    /// The node of the same file added after `id`.
+    pub(super) fn next_of(&self, id: u64) -> Option<u64> {
+        self.of_node.get(&id)?.next_of_file
     }
 
     /// `except` is the name the guest of the removal dropped itself. Whether a
@@ -153,20 +232,15 @@ impl Names {
         let Some(names) = self.of_node.get_mut(&id) else {
             return false;
         };
-        let removed: Vec<GuestName> = names
-            .given
-            .iter()
-            .filter(|(_, host)| gone.covers(host))
-            .map(|(guest, _)| guest.clone())
-            .collect();
         let mut owed = false;
-        for guest in removed {
-            let _host = names.given.remove(&guest);
+        for (guest, _host) in names.given.extract_if(.., |_, host| gone.covers(host)) {
             if Some(&guest) == except {
                 continue;
             }
             self.removals += 1;
             let _removed_before = names.removed.insert(guest.clone(), self.removals);
+            // A BTreeMap insert cannot return an error, so a refusal of its
+            // node aborts the process.
             let _new = self.owed.insert(self.removals, guest);
             owed = true;
         }
@@ -183,6 +257,8 @@ impl Names {
 
     /// Every removed name is owed again, in the order of its removal.
     pub(super) fn owe_again(&mut self) -> bool {
+        // A BTreeMap is built without a fallible form, so a refusal of one of
+        // its nodes aborts the process.
         self.owed = self
             .of_node
             .values()
@@ -196,9 +272,17 @@ impl Names {
         self.owes()
     }
 
-    pub(super) fn shrink_to_fit(&mut self) {
-        self.of_node.shrink_to_fit();
-        self.nodes_of_file.shrink_to_fit();
+    /// Clearing does not shrink the maps, whose room promised places may need.
+    pub(super) fn clear(&mut self) {
+        self.of_node.clear();
+        self.of_file.clear();
+        self.owed.clear();
+    }
+
+    /// Maps with room for their nodes and `keep` more.
+    pub(super) fn shrink(&mut self, attempt: &Attempt<'_>, keep: usize) -> Result<(), Refused> {
+        shrunk(attempt, &mut self.of_node, keep)?;
+        shrunk(attempt, &mut self.of_file, keep)
     }
 }
 
@@ -275,7 +359,29 @@ mod tests {
 
         names.remove(7, Some(FILE));
         assert!(!names.owe_again());
-        assert!(names.nodes_of(&FILE).is_empty());
+        assert_eq!(names.first_of(&FILE), None);
+    }
+
+    #[test]
+    fn a_removed_node_leaves_the_other_nodes_of_its_file_in_order() {
+        let mut names = Names::default();
+        for id in [7, 8, 9, 10] {
+            names.insert(id, FILE);
+        }
+        let nodes = |names: &Names| {
+            std::iter::successors(names.first_of(&FILE), |&id| names.next_of(id))
+                .collect::<Vec<_>>()
+        };
+        names.remove(8, Some(FILE));
+        assert_eq!(nodes(&names), [7, 9, 10]);
+        names.remove(7, Some(FILE));
+        assert_eq!(nodes(&names), [9, 10]);
+        names.remove(10, Some(FILE));
+        names.insert(11, FILE);
+        assert_eq!(nodes(&names), [9, 11]);
+        names.remove(9, Some(FILE));
+        names.remove(11, Some(FILE));
+        assert_eq!(names.first_of(&FILE), None);
     }
 
     #[test]

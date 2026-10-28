@@ -7,6 +7,7 @@ use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::dir::{ReaddirplusRequest, ReaddirplusResponse};
 
+use super::super::node::NodeRoom;
 use super::super::ops;
 use super::super::ops::dir::{Admit, Listing};
 use super::super::session::Session;
@@ -32,7 +33,10 @@ use super::{Connection, Counted, Replies};
 /// sends its other replies while the listing runs on its thread.
 ///
 /// Until its first admission a listing has counted nothing, so the wait for its
-/// buffer ends when the connection closes. The listing then never started.
+/// buffer and for the place of its first node ends when the connection closes.
+/// The listing then never started. Once an entry is in the reply, a place for
+/// the next one that the host refuses ends the reply, as an entry that does
+/// not fit does.
 pub(super) async fn list<P: Replies>(
     connection: Arc<Connection<P>>,
     bytes: Buffer,
@@ -62,6 +66,9 @@ pub(super) async fn list<P: Replies>(
         Ok(reply) => reply,
         Err(error) => return unbuilt(&connection, &error),
     };
+    let Ok(nodes) = connection.node_room().await else {
+        return;
+    };
     // Once the request is read, a listing runs to its end. The pool thread it
     // needs is waited for whether or not the connection stops meanwhile.
     let thread = connection.plane.pool().acquire().await;
@@ -72,7 +79,7 @@ pub(super) async fn list<P: Replies>(
     let session = Arc::clone(&connection.session);
     let room = size as usize;
     let Ok(built) = thread
-        .run(move || fill(reply, &listing, &session, room))
+        .run(move || fill(reply, &listing, &session, room, nodes))
         .await
     else {
         tracing::error!("a directory listing failed");
@@ -103,11 +110,14 @@ fn unbuilt<P: Replies>(connection: &Connection<P>, error: &Unbuilt) {
     connection.unkept();
 }
 
+/// `nodes` has a place whenever an entry is admitted: the first is reserved
+/// before the thread, and each later one right after an entry is in the reply.
 fn fill(
     mut reply: ReplyBuffer,
     listing: &Listing,
     session: &Session,
     mut room: usize,
+    mut nodes: NodeRoom,
 ) -> Result<Buffer, Unbuilt> {
     let mut index = 0;
     let ended = loop {
@@ -115,11 +125,17 @@ fn fill(
             break Ended::Exhausted;
         }
         let mut next = reply.next_piece()?;
-        match listing.admit(session, index, next.room(), room) {
+        match listing.admit(session, index, next.room(), room, &mut nodes) {
             Ok(Admit::Entry(entry)) => {
                 next.commit(entry.len)?;
                 room -= entry.len;
                 index += 1;
+                if index < listing.remaining()
+                    && nodes.is_spent()
+                    && !session.widen_node_room(&mut nodes)
+                {
+                    break Ended::Cut;
+                }
             }
             Ok(Admit::Gone) => index += 1,
             Ok(Admit::Unfit) if !reply.has_pieces() => break Ended::Failed(Errno::OVERFLOW),
@@ -194,6 +210,50 @@ mod tests {
             ops::error_reply(4, Opcode::Readdirplus, Errno::OVERFLOW).expect("an error reply")[..],
             "a listing that fails before its first entry is the error reply alone"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_listing_whose_next_place_is_refused_ends_after_the_entries_it_has() {
+        use crate::data::node::NodeKey;
+        use std::sync::atomic::AtomicBool;
+
+        let refusing = Arc::new(AtomicBool::new(false));
+        let memory = voidport_memory::Memory::refusing({
+            let refusing = Arc::clone(&refusing);
+            move |ask| ask.is::<(NodeKey, u64)>() && refusing.load(Ordering::SeqCst)
+        });
+        let plane = Plane::start_with("conn-listing-refused", memory);
+        let names: Vec<String> = (0..32).map(|at| format!("file-{at:02}")).collect();
+        for name in &names {
+            drop(plane.file(name, b""));
+        }
+        let transport = socket_transports().next().expect("a transport");
+        let (mut guest, _writes, serving) = plane.serve_counted(transport);
+        let (cut, rest) = tokio::task::spawn_blocking(move || {
+            let _hello = guest.hello("plain", "/tree").expect("the session opens");
+            let handle = guest
+                .open(ROOT, OFlags::RDONLY)
+                .expect("the directory opens");
+            refusing.store(true, Ordering::SeqCst);
+            let cut = guest
+                .readdirplus_page(ROOT, handle, 0, 64 * 1024)
+                .expect("the directory lists");
+            refusing.store(false, Ordering::SeqCst);
+            let cookie = cut.0.len() as u64;
+            let rest = guest
+                .readdirplus_page(ROOT, handle, cookie, 64 * 1024)
+                .expect("the directory lists");
+            (cut, rest)
+        })
+        .await
+        .expect("the client ran");
+        serving.await.expect("the connection ended");
+
+        let ((listed, exhausted), (more, finished)) = (cut, rest);
+        assert!(!listed.is_empty(), "the entries admitted before are sent");
+        assert!(!exhausted, "the reply ends before the directory does");
+        assert!(finished, "the next page lists the rest");
+        assert_eq!(listed.len() + more.len(), names.len());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

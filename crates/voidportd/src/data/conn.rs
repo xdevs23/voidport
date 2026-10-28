@@ -60,7 +60,7 @@ use super::subscribe::{NAME_REMOVED_LONGEST, Notice, Wake, encode_entry, name_re
 use super::token::Refused;
 use super::wire::{self, End, Ending, FileSink, FileSource, Out, ReplySink, SocketSource, Threads};
 use crate::data::cache::{Postponed, Unserved};
-use crate::data::node::ROOT_NODE_ID;
+use crate::data::node::{NodeRoom, ROOT_NODE_ID, TableRoom};
 use crate::host::{FileOffset, Io, Transfer};
 
 mod ahead;
@@ -380,6 +380,11 @@ async fn mount_namespace(
     let subpath = parse_subpath(request.subpath())?;
     let id = plane.sessions().next_id()?;
     let token = plane.signer().mint(id)?;
+    let removed_names = request.body().removed_names();
+    let room = plane
+        .memory()
+        .obtain(|attempt| TableRoom::make(attempt, removed_names))
+        .await;
     let session = Arc::new(Session::mount(
         id,
         token,
@@ -389,9 +394,10 @@ async fn mount_namespace(
             namespace,
             records,
             subpath,
-            removed_names: request.body().removed_names(),
+            removed_names,
         },
         plane.identity(),
+        room,
     )?);
     // Registered before the reply is written, so a client that has its reply
     // finds the session in the registry. The registration is held only once
@@ -666,6 +672,10 @@ impl<P: Replies> Connection<P> {
                 })
                 .ok_or_else(End::stopping),
         }
+    }
+
+    async fn node_room(&self) -> Result<NodeRoom, End> {
+        self.unless_stopped(self.session.node_room()).await
     }
 
     async fn buffer(&self, len: usize, alignment: usize) -> Result<Buffer, End> {
@@ -1216,7 +1226,8 @@ async fn read_whole<R: AsyncRead + Unpin>(reader: &mut R, buffer: &mut [u8]) -> 
 }
 
 /// The reply buffers of a link target, an attribute value and an attribute name
-/// list, and the buffer for the name list read from the host.
+/// list, the buffer for the name list read from the host, and the place of a
+/// node a request may admit.
 async fn buffers_for<P: Replies>(
     connection: &Connection<P>,
     frame: &Frame<'_>,
@@ -1230,6 +1241,7 @@ async fn buffers_for<P: Replies>(
             .await?,
             list: None,
             records: None,
+            nodes: None,
         },
         Ok(Opcode::Getxattr) => {
             let size = frame
@@ -1246,6 +1258,7 @@ async fn buffers_for<P: Replies>(
                 },
                 list: None,
                 records: None,
+                nodes: None,
             }
         }
         Ok(Opcode::Listxattr) => {
@@ -1261,8 +1274,13 @@ async fn buffers_for<P: Replies>(
                 reply: reply(FrameWriter::response_len::<ListxattrResponse>(stream)).await?,
                 list: Some(connection.buffer(LIMITS.xattr_list_max as usize, 1).await?),
                 records: None,
+                nodes: None,
             }
         }
+        Ok(opcode) if ops::admits_a_node(opcode) => Buffers {
+            nodes: Some(connection.node_room().await?),
+            ..Buffers::default()
+        },
         _ => Buffers::default(),
     })
 }
@@ -1315,8 +1333,8 @@ async fn serve_plain<P: Replies>(
         // meanwhile ends it, and the request never started.
         let (ended, postponed) = match served {
             Served::Postponed(postponed) => {
-                let ended = until_ahead(&connection, request_id, &postponed).await;
-                (ended, Some(postponed))
+                let ended = until_again(&connection, &bytes, &postponed, &mut buffers);
+                (ended.await, Some(postponed))
             }
             Served::NeedsRoom(len) => (until_room(&connection, len, &mut buffers).await, None),
             served => break served,
@@ -1393,6 +1411,27 @@ async fn serve_plain<P: Replies>(
             }
         }
     }
+}
+
+/// [`until_ahead`], and then the buffers of the request `bytes` for its next
+/// run, since its first run used its own. `None` once the connection stops
+/// first.
+///
+/// # Panics
+///
+/// When `bytes` is no frame, which the reader checked before the request ran.
+async fn until_again<P: Replies>(
+    connection: &Connection<P>,
+    bytes: &[u8],
+    postponed: &Postponed,
+    buffers: &mut Buffers,
+) -> Option<Result<(), Errno>> {
+    let frame = Frame::parse(bytes, &LIMITS).expect("the reader parsed the frame");
+    let ended = until_ahead(connection, frame.request_id(), postponed).await?;
+    if ended.is_ok() {
+        *buffers = buffers_for(connection, &frame).await.ok()?;
+    }
+    Some(ended)
 }
 
 /// Puts room for `len` lock ranges into `buffers` for the next run of the

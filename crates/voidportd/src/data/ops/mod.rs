@@ -27,6 +27,7 @@ use voidport_rules::Name;
 
 use super::cache::{Postponed, Unserved};
 use super::locks::Records;
+use super::node::NodeRoom;
 use super::session::Session;
 
 #[derive(Debug)]
@@ -72,6 +73,35 @@ pub struct Buffers {
     pub reply: Option<Buffer>,
     pub list: Option<Buffer>,
     pub records: Option<Records>,
+    /// The place of a request that [`admits_a_node`].
+    pub nodes: Option<NodeRoom>,
+}
+
+impl Buffers {
+    /// # Panics
+    ///
+    /// When the connection reserved no place for a request that
+    /// [`admits_a_node`].
+    fn node_room(&mut self) -> NodeRoom {
+        self.nodes
+            .take()
+            .expect("the connection reserves a place for every request that admits a node")
+    }
+}
+
+/// Whether a request may admit a node, whose place in the node table the
+/// connection reserves before the request gets its pool thread.
+#[must_use]
+pub fn admits_a_node(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::Lookup
+            | Opcode::Create
+            | Opcode::Mkdir
+            | Opcode::Mknod
+            | Opcode::Symlink
+            | Opcode::Link
+    )
 }
 
 type OpResult = Result<Reply, Errno>;
@@ -100,7 +130,7 @@ fn serve_request(
     memory: &Arc<Memory>,
     frame: &Frame<'_>,
     opcode: Opcode,
-    buffers: Buffers,
+    mut buffers: Buffers,
 ) -> Result<Result<Served, Errno>, FramingError> {
     let request_id = frame.request_id();
     if opcode == Opcode::Hello {
@@ -153,7 +183,7 @@ fn serve_request(
         // request, which hands back a wait instead of a frame.
         let served = match opcode {
             Opcode::Open => file::open(&context, frame.request()?),
-            Opcode::Create => file::create(&context, frame.request()?),
+            Opcode::Create => file::create(&context, frame.request()?, buffers.node_room()),
             Opcode::Fsync => file::fsync(&context, frame.request()?),
             Opcode::Getlk => file::getlk(&context, frame.request()?),
             _ => node::setattr(&context, frame.request()?),
@@ -179,7 +209,7 @@ fn dispatch(
     context: &Context<'_>,
     opcode: Opcode,
     frame: &Frame<'_>,
-    buffers: Buffers,
+    mut buffers: Buffers,
 ) -> Result<OpResult, FramingError> {
     Ok(match opcode {
         Opcode::Hello
@@ -203,17 +233,17 @@ fn dispatch(
         Opcode::Outcome | Opcode::Retire | Opcode::Renew | Opcode::Cancel => {
             unreachable!("served by the connection")
         }
-        Opcode::Lookup => node::lookup(context, frame.request()?),
+        Opcode::Lookup => node::lookup(context, frame.request()?, buffers.node_room()),
         Opcode::Getattr => node::getattr(context, frame.request()?),
         Opcode::Readlink => node::readlink(context, frame.request()?, buffers.reply),
         Opcode::Statfs => node::statfs(context, frame.request()?),
-        Opcode::Mkdir => dir::mkdir(context, frame.request()?),
-        Opcode::Mknod => dir::mknod(context, frame.request()?),
+        Opcode::Mkdir => dir::mkdir(context, frame.request()?, buffers.node_room()),
+        Opcode::Mknod => dir::mknod(context, frame.request()?, buffers.node_room()),
         Opcode::Unlink => dir::unlink(context, frame.request()?),
         Opcode::Rmdir => dir::rmdir(context, frame.request()?),
         Opcode::Rename => dir::rename(context, frame.request()?),
-        Opcode::Link => dir::link(context, frame.request()?),
-        Opcode::Symlink => dir::symlink(context, frame.request()?),
+        Opcode::Link => dir::link(context, frame.request()?, buffers.node_room()),
+        Opcode::Symlink => dir::symlink(context, frame.request()?, buffers.node_room()),
         Opcode::Release => file::release(context, frame.request()?),
         Opcode::Flush => file::flush(context, frame.request()?),
         Opcode::Recalled => file::recalled(context, frame.request()?),

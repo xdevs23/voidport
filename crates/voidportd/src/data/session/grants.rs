@@ -15,7 +15,7 @@ use voidport_rules::Name;
 use super::{PrivilegedView, Resolved, Session};
 use crate::data::delegation::{Delegation, grant_under};
 use crate::data::host_paths::HostPaths;
-use crate::data::node::Node;
+use crate::data::node::{Node, NodeRoom};
 use crate::data::unnamed::NodeFd;
 use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::namespace::Namespace;
@@ -46,11 +46,16 @@ impl Session {
         })
     }
 
-    pub fn granted_lookup(&self, parent: &Node, name: &Name) -> Result<Granted<Resolved>, Errno> {
+    pub fn granted_lookup(
+        &self,
+        parent: &Node,
+        name: &Name,
+        room: &mut NodeRoom,
+    ) -> Result<Granted<Resolved>, Errno> {
         let namespace = self.namespace();
         let directory = self.take_delegation(&namespace, parent);
         let privileged = self.privileged(&namespace);
-        let resolved = self.lookup(&namespace, &privileged, parent, name)?;
+        let resolved = self.lookup(&namespace, &privileged, parent, name, room)?;
         let grants = directory.map_or(Grants::NONE, |directory| {
             self.name_grant(&namespace, &privileged, &directory, name, &resolved.node)
         });

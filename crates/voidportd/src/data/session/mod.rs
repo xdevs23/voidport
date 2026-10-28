@@ -24,11 +24,13 @@ use voidport_rules::NamespacePath;
 use crate::control::service::Published;
 use crate::data::descriptor_budget::{DescriptorBudget, Pinned};
 use crate::data::handle::HandleTable;
+use voidport_memory::Places;
+
 use crate::data::ino::InoAllocator;
 use crate::data::leases::Leases;
 use crate::data::listener::Transport;
 use crate::data::locks::LockSets;
-use crate::data::node::{Node, NodeBacking, NodeKey, NodeTable, ROOT_NODE_ID};
+use crate::data::node::{Node, NodeBacking, NodeKey, NodeTable, ROOT_NODE_ID, TableRoom};
 use crate::data::recall::Recalls;
 use crate::data::server::{Identity, Registries};
 use crate::data::sessions::Sessions;
@@ -41,7 +43,7 @@ use crate::records::RecordStore;
 pub use attr::{PrivilegedView, record_locators};
 pub use connections::{Kept, Left, Link, Outcome};
 pub use dir::OpenedEntry;
-pub use resolve::{ParentDir, Site};
+pub use resolve::{Admission, ParentDir, Site};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Peer {
@@ -100,6 +102,8 @@ pub struct Session {
     budget: Arc<DescriptorBudget>,
     removed_names: RemovedNames,
     nodes: Mutex<NodeTable>,
+    /// The free places of the node table.
+    node_places: Places,
     handles: Mutex<HandleTable>,
     connections: Mutex<connections::Connections>,
     locks: Arc<LockSets>,
@@ -123,6 +127,7 @@ impl Session {
         registries: Registries,
         target: MountTarget,
         identity: Identity,
+        room: TableRoom,
     ) -> Result<Self, Errno> {
         let MountTarget {
             namespace,
@@ -144,7 +149,7 @@ impl Session {
         } = identity;
         let context = namespace.rules().walk(&subpath).ok_or(Errno::NOENT)?;
         let recalls = Recalls::new();
-        let mut nodes = NodeTable::new(generations.space(), removed_names, releases);
+        let mut nodes = NodeTable::new(room, generations.space(), releases);
         match context.state() {
             voidport_rules::DirState::Synthesized => {
                 let root_ino = ino.synthesized(namespace.name(), context.path());
@@ -212,6 +217,7 @@ impl Session {
             synthesized_times,
             budget,
             removed_names,
+            node_places: nodes.places(),
             nodes: Mutex::new(nodes),
             handles: Mutex::new(HandleTable::new(generations.space())),
             connections: Mutex::default(),

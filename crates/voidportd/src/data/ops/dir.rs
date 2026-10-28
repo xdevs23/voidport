@@ -16,14 +16,20 @@ use voidport_rules::GuestIds;
 use super::node::entry_of;
 use super::{Context, OpResult, name_of};
 use crate::data::handle::DirListing;
-use crate::data::node::Move;
-use crate::data::session::{OpenedEntry, ParentDir, PrivilegedView, Resolved, Session, Site};
+use crate::data::node::{Move, NodeRoom};
+use crate::data::session::{
+    Admission, OpenedEntry, ParentDir, PrivilegedView, Resolved, Session, Site,
+};
 use crate::host::attr::NodeIdentity;
 use crate::host::open::{MadeEntry, dup, pin_child, proc_path};
 use crate::host::{HostAttr, HostIdentity};
 use crate::namespace::Namespace;
 
-pub fn mkdir(context: &Context<'_>, request: Request<'_, MkdirRequest>) -> OpResult {
+pub fn mkdir(
+    context: &Context<'_>,
+    request: Request<'_, MkdirRequest>,
+    mut room: NodeRoom,
+) -> OpResult {
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
@@ -45,6 +51,7 @@ pub fn mkdir(context: &Context<'_>, request: Request<'_, MkdirRequest>) -> OpRes
             caller: caller(&request),
             mode: Some(mode),
         },
+        &mut room,
     )?;
     context.reply(&MkdirResponse {
         entry: entry_of(&resolved),
@@ -58,7 +65,11 @@ pub fn mkdir(context: &Context<'_>, request: Request<'_, MkdirRequest>) -> OpRes
 /// kernel installs its own pipe operations and no open, read or write for it
 /// reaches this server, so two mounts of one host FIFO are two independent
 /// pipes.
-pub fn mknod(context: &Context<'_>, request: Request<'_, MknodRequest>) -> OpResult {
+pub fn mknod(
+    context: &Context<'_>,
+    request: Request<'_, MknodRequest>,
+    mut room: NodeRoom,
+) -> OpResult {
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
@@ -84,6 +95,7 @@ pub fn mknod(context: &Context<'_>, request: Request<'_, MknodRequest>) -> OpRes
             caller: caller(&request),
             mode: Some(mode),
         },
+        &mut room,
     )?;
     context.reply(&MknodResponse {
         entry: entry_of(&resolved),
@@ -228,7 +240,11 @@ fn identity_at(site: &Site) -> Option<NodeIdentity> {
 /// [`Session::site`] checks the destination, but the source node must be
 /// writable too: linking a read-only node into a read-write directory would let
 /// the guest open that inode for writing under the new name.
-pub fn link(context: &Context<'_>, request: Request<'_, LinkRequest>) -> OpResult {
+pub fn link(
+    context: &Context<'_>,
+    request: Request<'_, LinkRequest>,
+    mut room: NodeRoom,
+) -> OpResult {
     let session = context.session;
     let target = session.node(request.body().target_node_id.get())?;
     target.require_writable()?;
@@ -246,7 +262,7 @@ pub fn link(context: &Context<'_>, request: Request<'_, LinkRequest>) -> OpResul
         site.name.as_bytes(),
         AtFlags::SYMLINK_FOLLOW,
     )?;
-    let resolved = session.admit_created(&site, &parent, &name, linked)?;
+    let resolved = session.admit_created(&site, &parent, &name, linked, &mut room)?;
     // Every node for the inode, in this mount and in the others, records the
     // new name, so the file can still be reopened once its other names are
     // removed.
@@ -261,7 +277,11 @@ pub fn link(context: &Context<'_>, request: Request<'_, LinkRequest>) -> OpResul
     })
 }
 
-pub fn symlink(context: &Context<'_>, request: Request<'_, SymlinkRequest>) -> OpResult {
+pub fn symlink(
+    context: &Context<'_>,
+    request: Request<'_, SymlinkRequest>,
+    mut room: NodeRoom,
+) -> OpResult {
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
@@ -281,6 +301,7 @@ pub fn symlink(context: &Context<'_>, request: Request<'_, SymlinkRequest>) -> O
             caller: caller(&request),
             mode: None,
         },
+        &mut room,
     )?;
     context.reply(&SymlinkResponse {
         entry: entry_of(&resolved),
@@ -366,11 +387,19 @@ impl Listing {
         index: usize,
         piece: &mut [u8],
         room: usize,
+        nodes: &mut NodeRoom,
     ) -> Result<Admit, Errno> {
         let Some(name) = self.entries.starting_at(self.cookie).get(index) else {
             return Ok(Admit::Gone);
         };
-        let resolved = match session.admit(&self.namespace, &self.privileged, &self.parent, name) {
+        let admitted = session.admit(Admission {
+            namespace: &self.namespace,
+            privileged: &self.privileged,
+            parent: &self.parent,
+            name,
+            room: nodes,
+        });
+        let resolved = match admitted {
             Ok(resolved) => resolved,
             Err(Errno::NOENT) => return Ok(Admit::Gone),
             Err(error) => return Err(error),
@@ -423,6 +452,7 @@ fn adopt(
     parent: &crate::data::node::Node,
     name: &voidport_rules::Name,
     adoption: &Adoption<'_>,
+    room: &mut NodeRoom,
 ) -> Result<Resolved, Errno> {
     let fd = pin_child(site.directory.as_fd(), &site.name)?;
     // Everything an operation does to the new entry is done to this descriptor.
@@ -454,7 +484,7 @@ fn adopt(
              are left as they are"
         );
     }
-    session.admit_created(site, parent, name, fd)
+    session.admit_created(site, parent, name, fd, room)
 }
 
 /// For a symlink, the ownership applies to the link itself and never follows to

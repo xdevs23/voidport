@@ -9,13 +9,32 @@ use voidport_rules::{DirContext, EffectiveMode, HostBacking, Name, NamespacePath
 use super::{PrivilegedView, Resolved, Session};
 use crate::data::descriptor_budget::{NodePin, Pinned};
 use crate::data::node::{
-    Found, GivenName, GuestName, HostName, Interned, Node, NodeBacking, NodeKey, Placement,
+    Found, GivenName, GuestName, HostName, Interned, Node, NodeBacking, NodeKey, NodeRoom,
+    Placement,
 };
 use crate::data::unnamed::NodeFd;
 use crate::host::attr::HostAttr;
 use crate::host::open::{pin_child, pin_relative};
 use crate::host::{FileKind, synthesized_attr};
 use crate::namespace::Namespace;
+
+/// One name to admit, in a directory resolved against the snapshot of one
+/// operation, and the room of the node it may create.
+#[derive(Debug)]
+pub struct Admission<'a> {
+    pub namespace: &'a Namespace,
+    pub privileged: &'a PrivilegedView,
+    pub parent: &'a ParentDir,
+    pub name: &'a Name,
+    pub room: &'a mut NodeRoom,
+}
+
+/// Where the rules put a host-backed name, and under which mode.
+#[derive(Debug)]
+struct HostBacked {
+    backing: HostBacking,
+    mode: EffectiveMode,
+}
 
 #[derive(Debug)]
 struct PinnedEntry {
@@ -34,9 +53,16 @@ impl Session {
         privileged: &PrivilegedView,
         parent: &Node,
         name: &Name,
+        room: &mut NodeRoom,
     ) -> Result<Resolved, Errno> {
         let parent = ParentDir::of(namespace, parent)?;
-        self.admit(namespace, privileged, &parent, name)
+        self.admit(Admission {
+            namespace,
+            privileged,
+            parent: &parent,
+            name,
+            room,
+        })
     }
 
     /// A lookup and every entry of a `readdirplus` reply bind the name to the
@@ -45,20 +71,22 @@ impl Session {
     ///
     /// The caller passes the snapshot, so one operation cannot resolve a rule
     /// against one snapshot and a graft against the next.
-    pub fn admit(
-        &self,
-        namespace: &Namespace,
-        privileged: &PrivilegedView,
-        parent: &ParentDir,
-        name: &Name,
-    ) -> Result<Resolved, Errno> {
+    pub fn admit(&self, admission: Admission<'_>) -> Result<Resolved, Errno> {
+        let Admission {
+            namespace,
+            parent,
+            name,
+            ..
+        } = admission;
         match namespace.rules().resolve(&parent.context, name) {
             Resolution::Nonexistent => Err(Errno::NOENT),
-            Resolution::SynthesizedDir => {
-                Ok(self.admit_synthesized(namespace, parent.context.path().child(name)))
-            }
+            Resolution::SynthesizedDir => Ok(self.admit_synthesized(
+                namespace,
+                parent.context.path().child(name),
+                admission.room,
+            )),
             Resolution::HostBacked { backing, mode } => {
-                self.admit_host(namespace, privileged, parent, name, &backing, mode)
+                self.admit_host(admission, HostBacked { backing, mode })
             }
         }
     }
@@ -73,14 +101,17 @@ impl Session {
     /// released before the open.
     fn admit_host(
         &self,
-        namespace: &Namespace,
-        privileged: &PrivilegedView,
-        parent: &ParentDir,
-        name: &Name,
-        backing: &HostBacking,
-        mode: EffectiveMode,
+        admission: Admission<'_>,
+        HostBacked { backing, mode }: HostBacked,
     ) -> Result<Resolved, Errno> {
-        let site = parent.entry_site(namespace, name, backing)?;
+        let Admission {
+            namespace,
+            privileged,
+            parent,
+            name,
+            room,
+        } = admission;
+        let site = parent.entry_site(namespace, name, &backing)?;
         let host = site.stat(name)?;
         let identity = host.host_identity();
         let found = host.node_identity();
@@ -93,8 +124,8 @@ impl Session {
             .ok_or(Errno::NOENT)?;
         let path = parent.context.path().child(name);
         let key = NodeKey::of(&path, identity, mode);
-        let host_path = site.host_path(name, backing);
-        let given = self.given_name(|| parent.given_name(namespace, name, backing));
+        let host_path = site.host_path(name, &backing);
+        let given = self.given_name(|| parent.given_name(namespace, name, &backing));
         let seen = {
             let mut nodes = self.nodes();
             let seen = nodes.revisit(
@@ -116,18 +147,23 @@ impl Session {
             path,
             fd: site.open(name)?,
             host_path,
-            backing: backing.clone(),
+            backing,
             mode,
             given,
         };
-        self.admit_pinned_in(namespace, privileged, entry)
+        self.admit_pinned_in(namespace, privileged, entry, room)
     }
 
-    fn admit_synthesized(&self, namespace: &Namespace, path: NamespacePath) -> Resolved {
+    fn admit_synthesized(
+        &self,
+        namespace: &Namespace,
+        path: NamespacePath,
+        room: &mut NodeRoom,
+    ) -> Resolved {
         let ino = self.ino.synthesized(&self.name, &path);
         let (node, _) = self
             .nodes()
-            .intern(NodeKey::Directory(path.clone()), None, |id| Node {
+            .intern(room, NodeKey::Directory(path.clone()), None, |id| Node {
                 id,
                 ino,
                 path,
@@ -149,6 +185,7 @@ impl Session {
         parent: &Node,
         name: &Name,
         fd: OwnedFd,
+        room: &mut NodeRoom,
     ) -> Result<Resolved, Errno> {
         let namespace = self.namespace();
         let privileged = self.privileged(&namespace);
@@ -160,7 +197,7 @@ impl Session {
             mode: site.mode,
             given: self.given_name(|| site.given_name().map(Some)),
         };
-        self.admit_pinned_in(&namespace, &privileged, entry)
+        self.admit_pinned_in(&namespace, &privileged, entry, room)
     }
 
     /// The name an entry reply gives the guest, where the guest asked for
@@ -194,6 +231,7 @@ impl Session {
         namespace: &Namespace,
         privileged: &PrivilegedView,
         entry: PinnedEntry,
+        room: &mut NodeRoom,
     ) -> Result<Resolved, Errno> {
         let PinnedEntry {
             path,
@@ -230,7 +268,7 @@ impl Session {
         };
         let (node, interned) = {
             let mut nodes = self.nodes();
-            let interned = nodes.intern(key, Some(found), |id| Node {
+            let interned = nodes.intern(room, key, Some(found), |id| Node {
                 id,
                 ino,
                 path,

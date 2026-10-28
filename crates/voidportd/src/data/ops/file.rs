@@ -27,7 +27,7 @@ use super::{Context, OpResult, Reply, name_of};
 use crate::data::cache::{Grant, Pages, Unserved};
 use crate::data::handle::{Backing, FileHandle, Handle};
 use crate::data::locks::{FileLocks, Placed, RecordRoom, Records};
-use crate::data::node::Node;
+use crate::data::node::{Node, NodeRoom};
 use crate::data::session::{Link, Session};
 use crate::data::unnamed::NodeFd;
 use crate::host::Io;
@@ -137,6 +137,7 @@ fn reply_flags(grant: Option<&Grant>) -> u32 {
 pub fn create(
     context: &Context<'_>,
     request: Request<'_, CreateRequest>,
+    mut room: NodeRoom,
 ) -> Result<Reply, Unserved> {
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
@@ -172,7 +173,7 @@ pub fn create(
     // The node is built from the `O_PATH` descriptor returned by
     // `create_or_pin`, so a rename that puts another file at the name in the
     // meantime changes neither the reply nor the handle.
-    let resolved = session.admit_created(&site, &parent, &name, pinned)?;
+    let resolved = session.admit_created(&site, &parent, &name, pinned, &mut room)?;
     let node_pin = resolved
         .node
         .descriptor(&session.namespace())?
