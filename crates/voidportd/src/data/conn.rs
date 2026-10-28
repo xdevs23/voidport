@@ -16,7 +16,6 @@
 //! session.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::io::{self, IoSlice};
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -701,18 +700,25 @@ impl<P: Replies> Connection<P> {
     }
 
     /// A `forget` retires the moment its frame is accepted, so its id is never
-    /// tracked here.
-    fn track(&self, opcode: Opcode, request_id: u64) -> Result<(), FramingError> {
+    /// tracked here. The room for the id parks until the host gives it.
+    async fn track(
+        &self,
+        opcode: Opcode,
+        request_id: u64,
+    ) -> Result<Result<(), FramingError>, End> {
         if !opcode.has_response() {
-            return Ok(());
+            return Ok(Ok(()));
         }
-        match self.outstanding().entry(request_id) {
-            Entry::Vacant(entry) => {
-                let _tracked = entry.insert(false);
-                Ok(())
+        let tracked = self.plane.memory().obtain(|attempt| {
+            let mut outstanding = self.outstanding();
+            if outstanding.contains_key(&request_id) {
+                return Ok(Err(FramingError::DuplicateRequestId { request_id }));
             }
-            Entry::Occupied(_) => Err(FramingError::DuplicateRequestId { request_id }),
-        }
+            attempt.reserve(&mut *outstanding, 1)?;
+            let _untracked = outstanding.insert(request_id, false);
+            Ok(Ok(()))
+        });
+        self.unless_stopped(tracked).await
     }
 
     fn cancel(&self, request_id: u64) {
@@ -1036,7 +1042,10 @@ where
     let opcode = frame
         .opcode()
         .map_err(|unknown| framing(FramingError::UnknownOpcode { opcode: unknown.0 }))?;
-    connection.track(opcode, request_id).map_err(framing)?;
+    let Ok(tracked) = connection.track(opcode, request_id).await else {
+        return Ok(false);
+    };
+    tracked.map_err(framing)?;
     if opcode.has_response() {
         connection.link.read(request_id, keeps(opcode));
     }
@@ -3229,6 +3238,34 @@ pub(crate) mod tests {
                 &plane,
                 &refused,
                 self::bytes(bytes.len()),
+                (&mut first, &bytes),
+                &mut second,
+            )
+            .await;
+            assert_eq!(parsed(&reply.0).request_id(), id);
+            assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "found");
+            drop((first, second));
+            first_serving.await.expect("the first connection ended");
+            second_serving.await.expect("the second connection ended");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_place_among_the_outstanding_requests_parks_while_another_is_served() {
+            let (plane, refused) = refusing("conn-refused-outstanding");
+            let (mut first, first_serving) = plane.mount().await;
+            let (mut second, second_serving) = plane.mount().await;
+            // The map of the other connection is of the refused kind too, so
+            // one request served before gives it the room its next one needs.
+            let _attr = second.call_raw(ROOT_NODE_ID, &getattr(), &[]).await;
+            let lookup = LookupRequest {
+                name_len: U32::new(4),
+            };
+            let (id, bytes) = first.request(ROOT_NODE_ID, &lookup, b"tree");
+
+            let reply = parked_while_another_is_served(
+                &plane,
+                &refused,
+                one::<(u64, bool)>(),
                 (&mut first, &bytes),
                 &mut second,
             )
