@@ -2828,6 +2828,7 @@ dependencies = [
  "url",
  "voidport-control",
  "voidport-fuse",
+ "voidport-inotify",
  "voidport-memory",
  "voidport-proto",
  "voidport-rules",

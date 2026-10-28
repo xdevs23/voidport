@@ -10,6 +10,7 @@ use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use rustix::io::{Errno, retry_on_intr};
+use voidport_inotify::EVENT_ROOM;
 
 /// `abort` ends the connection while the mountpoint is still mounted, because a
 /// successful unmount alone may not end it: a process that copied the mount
@@ -32,12 +33,6 @@ struct Abort {
     directory: PathBuf,
     file: Arc<File>,
 }
-
-/// Room for one inotify event with the longest name Linux allows (`NAME_MAX`,
-/// 255, `include/uapi/linux/limits.h`, checked 2026-10-28), after the bytes
-/// that [`inotify::Reader`] skips to align it.
-const EVENT_ROOM: usize =
-    size_of::<libc::inotify_event>() + 255 + 1 + align_of::<libc::inotify_event>();
 
 #[derive(Clone, Debug)]
 pub struct AbortHandle {

@@ -4,13 +4,14 @@
 //! lock-free split of their own. `voidport_vsock` splits a vsock stream.
 
 use std::io::{self, IoSliceMut};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UnixStream, tcp, unix};
 use tokio_vsock::{VsockAddr, VsockStream};
+use voidport_inotify::{SocketWatch, SocketWatchError};
 
 use crate::url::Endpoint;
 
@@ -42,6 +43,16 @@ impl Stream {
         }
     }
 
+    /// Watches for what can let a failed connect to `endpoint` succeed. Made
+    /// before the connect, so an event after the connect started is not
+    /// missed. `None` for an endpoint that is not a unix socket.
+    pub fn watch(endpoint: &Endpoint) -> Result<Option<Watch>, WatchError> {
+        Ok(match endpoint {
+            Endpoint::Unix { path } => Some(Watch::SocketFile(SocketWatch::new(path)?)),
+            Endpoint::Tcp { .. } | Endpoint::Vsock { .. } => None,
+        })
+    }
+
     /// `shutdown(2)` acts on the socket, not on the descriptor, so shutting this
     /// duplicate down aborts an in-flight write instead of queueing behind the
     /// task that owns the writing half. Unlike a raw descriptor number, a
@@ -64,6 +75,37 @@ impl Stream {
                 let (reader, writer) = voidport_vsock::split(stream.as_fd())?;
                 Ok((ReadHalf::Vsock(reader), WriteHalf::Vsock(writer)))
             }
+        }
+    }
+}
+
+/// Reports that a connect which failed may succeed now.
+#[derive(Debug)]
+pub enum Watch {
+    /// The socket file of a unix endpoint appeared.
+    SocketFile(SocketWatch),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WatchError {
+    #[error(transparent)]
+    SocketFile(#[from] SocketWatchError),
+    #[error("cannot register the watch with the runtime")]
+    Runtime(#[source] io::Error),
+}
+
+impl Watch {
+    pub fn reported(&self) -> Result<bool, WatchError> {
+        Ok(match self {
+            Self::SocketFile(watch) => watch.may_have_appeared()?,
+        })
+    }
+}
+
+impl AsRawFd for Watch {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::SocketFile(watch) => watch.as_raw_fd(),
         }
     }
 }

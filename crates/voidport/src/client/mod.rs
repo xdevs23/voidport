@@ -19,6 +19,7 @@ mod storage;
 mod streams;
 mod transport;
 mod waiter;
+mod wakeup;
 
 pub use connection::{Data, EntrySink, Notice};
 pub(crate) use connection_log::ConnectionLog;
@@ -64,6 +65,7 @@ pub use voidport_memory::Memory;
 pub use voidport_proto::ops::handshake::RemovedNames;
 pub use voidport_session::cache::Pages;
 pub use voidport_session::handshake::ROOT_NODE_ID;
+use wakeup::{Wakeup, WatchFailures};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Caller {
@@ -841,12 +843,18 @@ async fn reconnect(client: Weak<Client>, token: u64) {
     let mut established = None;
     let mut reason = None;
     let mut failure = None;
+    let mut wakeup = Wakeup::default();
+    let mut watch_failures = WatchFailures::default();
     loop {
         let Some(client) = client.upgrade() else {
             return;
         };
         match client.probe_action(&mut driver, event, reason.take()) {
             ProbeAction::Dial { generation } => {
+                wakeup = Wakeup::before_dial(&client.target.endpoint).unwrap_or_else(|error| {
+                    watch_failures.report(&client.target.endpoint, &error);
+                    Wakeup::default()
+                });
                 event = match Connection::open(&client.target, generation, &client.memory).await {
                     Ok((first, token)) => {
                         established = Some(Opened {
@@ -883,19 +891,38 @@ async fn reconnect(client: Weak<Client>, token: u64) {
                     report,
                     failure.take().as_ref(),
                 );
-                event = wait_out(client, pause).await;
+                let wakeup = std::mem::take(&mut wakeup);
+                event = wait_out(client, pause, wakeup, &mut watch_failures).await;
             }
-            ProbeAction::RepliedToNothing { pause } => event = wait_out(client, pause).await,
+            ProbeAction::RepliedToNothing { pause } => {
+                let wakeup = std::mem::take(&mut wakeup);
+                event = wait_out(client, pause, wakeup, &mut watch_failures).await;
+            }
             ProbeAction::Stop => return,
         }
     }
 }
 
-/// Lets go of the client first, so a pause never keeps a dropped mount alive.
-async fn wait_out(client: Arc<Client>, pause: Pause) -> Event {
-    let waiting = client.waiter.wait(pause);
+/// Drops the client first, so a pause does not extend the life of a dropped
+/// mount. A watch that fails leaves the rest of the pause to its timer.
+async fn wait_out(
+    client: Arc<Client>,
+    pause: Pause,
+    wakeup: Wakeup,
+    watch_failures: &mut WatchFailures,
+) -> Event {
+    let mut waiting = client.waiter.wait(pause);
+    let target = Arc::clone(&client.target);
     drop(client);
-    waiting.await;
+    tokio::select! {
+        () = &mut waiting => {}
+        fired = wakeup.fired() => {
+            if let Err(error) = fired {
+                watch_failures.report(&target.endpoint, &error);
+                waiting.await;
+            }
+        }
+    }
     Event::Continue
 }
 
@@ -1195,31 +1222,7 @@ mod tests {
         let client = client.expect("the mount");
         // A session that replied ends the outage before it, so the pauses of the
         // next one start over.
-        let asking = client.statfs(Origin::detached(Caller::default()), ROOT_NODE_ID);
-        let answering = async {
-            use tokio::io::AsyncReadExt as _;
-            use voidport_proto::frame::{FRAME_HEADER_LEN, FrameHeader, FrameWriter};
-
-            let mut hello = vec![0u8; voidport_session::handshake::request_len(b"", b"")];
-            let _hello_len = accepted.read_exact(&mut hello).await.expect("the hello");
-            let mut header = [0u8; FRAME_HEADER_LEN];
-            let _header_len = accepted.read_exact(&mut header).await.expect("the request");
-            let request_id = FrameHeader::parse(&header)
-                .expect("a request")
-                .request_id
-                .get();
-            let mut reply = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
-            let refused = FrameWriter::error_response(
-                &mut reply,
-                request_id,
-                voidport_proto::opcode::Opcode::Statfs,
-                -Errno::NOENT.raw_os_error(),
-            )
-            .expect("encodable");
-            accepted.write_all(refused).await.expect("the reply");
-        };
-        let (answered, ()) = tokio::join!(asking, answering);
-        assert_eq!(answered.map(|_| ()), Err(Errno::NOENT));
+        refuse_a_statfs(&client, &mut accepted).await;
         drop(listener);
         std::fs::remove_file(&path).expect("the socket file goes");
         drop(accepted);
@@ -1386,6 +1389,131 @@ mod tests {
         client.close();
         drop(listener);
         std::fs::remove_file(&path).expect("the socket file goes");
+    }
+
+    /// The waiter of the test never ends a pause, so only the socket file
+    /// moved onto its path can start the attempt that connects.
+    #[tokio::test]
+    async fn the_socket_file_appearing_ends_the_pause() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let directory = voidport_test_support::TempDir::new("appears");
+        let path = directory.join("data.sock");
+        let endpoint = Endpoint::Unix { path: path.clone() };
+        let listener = tokio::net::UnixListener::bind(&path).expect("a listener");
+        let hello_reply = || join_reply(voidport_session::handshake::HELLO_REQUEST_ID, 1, b"t");
+        let serving = async {
+            let (mut accepted, _) = listener.accept().await.expect("the mount dials");
+            accepted.write_all(&hello_reply()).await.expect("the reply");
+            accepted
+        };
+        let (waiter, mut paused) = waiter_that_never_ends();
+        let mounted = Client::mount_with(
+            &endpoint,
+            "",
+            b"",
+            RemovedNames::Ignored,
+            Memory::host(),
+            ConnectionLog::Mount(PathBuf::from("/mnt/project")),
+            waiter,
+        );
+        let (client, mut accepted) = tokio::join!(mounted, serving);
+        let client = client.expect("the mount");
+        // Only a session that replied lets the next probe dial at once.
+        refuse_a_statfs(&client, &mut accepted).await;
+        drop(listener);
+        std::fs::remove_file(&path).expect("the socket file goes");
+        drop(accepted);
+
+        let _pause = paused.recv().await.expect("the probe pauses");
+        let mut changes = client.changes();
+        let published = voidportd::socket::UnixSocket::bind(&path).expect("the socket binds");
+        let listener = std::os::unix::net::UnixListener::from(
+            std::os::fd::AsFd::as_fd(&published)
+                .try_clone_to_owned()
+                .expect("a copy of the listener"),
+        );
+        let listener =
+            tokio::net::UnixListener::from_std(listener).expect("a listener of the runtime");
+        let (mut next, _) = listener.accept().await.expect("the probe dials");
+        next.write_all(&hello_reply()).await.expect("the reply");
+        while client.state() != MountState::Connected {
+            changes
+                .changed()
+                .await
+                .expect("the mount announces its state");
+        }
+        assert!(paused.try_recv().is_err(), "the probe paused only once");
+        client.close();
+    }
+
+    #[test]
+    fn only_the_first_watch_failure_of_a_probe_is_logged() {
+        let (output, _logging) = capture_log();
+        let endpoint = Endpoint::Unix {
+            path: PathBuf::from("/run/voidportd/data.sock"),
+        };
+        let mut failures = WatchFailures::default();
+        for _ in 0..2 {
+            failures.report(
+                &endpoint,
+                &transport::WatchError::Runtime(io::Error::from_raw_os_error(
+                    Errno::MFILE.raw_os_error(),
+                )),
+            );
+        }
+        let output = output.text();
+        assert_eq!(
+            output
+                .to_string()
+                .matches("cannot watch for the server")
+                .count(),
+            1,
+            "{output}"
+        );
+    }
+
+    /// Hands every pause to the test and never ends it.
+    fn waiter_that_never_ends() -> (Waiter, tokio::sync::mpsc::UnboundedReceiver<Pause>) {
+        let (sender, paused) = tokio::sync::mpsc::unbounded_channel();
+        let waiter = Waiter::new(move |pause| {
+            let _test_done_counting = sender.send(pause);
+            std::future::pending()
+        });
+        (waiter, paused)
+    }
+
+    /// Refuses the first request of the session on `accepted`, after its hello,
+    /// so the session counts as one that replied.
+    async fn refuse_a_statfs(
+        client: &Client,
+        accepted: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use voidport_proto::frame::{FRAME_HEADER_LEN, FrameHeader, FrameWriter};
+
+        let asking = client.statfs(Origin::detached(Caller::default()), ROOT_NODE_ID);
+        let answering = async {
+            let mut hello = vec![0u8; voidport_session::handshake::request_len(b"", b"")];
+            let _hello_len = accepted.read_exact(&mut hello).await.expect("the hello");
+            let mut header = [0u8; FRAME_HEADER_LEN];
+            let _header_len = accepted.read_exact(&mut header).await.expect("the request");
+            let request_id = FrameHeader::parse(&header)
+                .expect("a request")
+                .request_id
+                .get();
+            let mut reply = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
+            let refused = FrameWriter::error_response(
+                &mut reply,
+                request_id,
+                voidport_proto::opcode::Opcode::Statfs,
+                -Errno::NOENT.raw_os_error(),
+            )
+            .expect("encodable");
+            accepted.write_all(refused).await.expect("the reply");
+        };
+        let (answered, ()) = tokio::join!(asking, answering);
+        assert_eq!(answered.map(|_| ()), Err(Errno::NOENT));
     }
 
     /// Records every line logged on this thread until the guard is dropped.

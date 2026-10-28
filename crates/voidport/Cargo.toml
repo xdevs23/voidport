@@ -9,6 +9,7 @@ autotests = false
 [dependencies]
 voidport-control = { workspace = true }
 voidport-fuse = { workspace = true }
+voidport-inotify = { workspace = true }
 voidport-memory = { workspace = true }
 voidport-proto = { workspace = true, features = ["userspace"] }
 voidport-session = { workspace = true }
