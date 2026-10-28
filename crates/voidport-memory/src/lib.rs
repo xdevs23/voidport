@@ -1,7 +1,11 @@
-//! Memory that the kernel frees without this process freeing any raises no
-//! wake. A parked request then waits until [`Memory::wake`] is called.
+//! Memory given back outside this process raises a wake only through a change
+//! of a watched `memory.events` ([`cgroup`]). Any other memory freed outside
+//! raises none, and a parked request then waits until [`Memory::wake`] is
+//! called.
 
 #![forbid(unsafe_code)]
+
+pub mod cgroup;
 
 use std::collections::{HashMap, TryReserveError};
 use std::fmt;
@@ -302,7 +306,7 @@ mod tests {
         )
     }
 
-    async fn pending<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> bool {
+    pub(crate) async fn pending<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> bool {
         let mut future = future;
         std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx).is_pending()))
             .await
