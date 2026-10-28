@@ -3184,6 +3184,7 @@ dependencies = [
  "vm-memory",
  "vmm-sys-util",
  "voidport-control",
+ "voidport-inotify",
  "voidport-keeper",
  "voidport-memory",
  "voidport-proto",

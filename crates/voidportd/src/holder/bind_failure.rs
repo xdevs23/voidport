@@ -18,6 +18,9 @@ pub(super) enum BindFailure {
         address: SocketAddr,
         cause: Cause,
     },
+    UnixNoFileName {
+        path: PathBuf,
+    },
     UnixInUse {
         path: PathBuf,
     },
@@ -126,6 +129,7 @@ impl From<ListenerError> for BindFailure {
                 address,
                 cause: source.into(),
             },
+            ListenerError::Unix(BindError::NoFileName { path }) => Self::UnixNoFileName { path },
             ListenerError::Unix(BindError::InUse { path }) => Self::UnixInUse { path },
             ListenerError::Unix(BindError::NotASocket { path }) => Self::UnixNotASocket { path },
             ListenerError::Unix(BindError::Io { path, source }) => Self::UnixIo {
@@ -148,6 +152,7 @@ impl From<BindFailure> for ListenerError {
                 address,
                 source: cause.into(),
             },
+            BindFailure::UnixNoFileName { path } => Self::Unix(BindError::NoFileName { path }),
             BindFailure::UnixInUse { path } => Self::Unix(BindError::InUse { path }),
             BindFailure::UnixNotASocket { path } => Self::Unix(BindError::NotASocket { path }),
             BindFailure::UnixIo { path, cause } => Self::Unix(BindError::Io {
@@ -197,6 +202,7 @@ mod tests {
                 address: "127.0.0.1:9000".parse().expect("an address"),
                 source: io::Error::from_raw_os_error(libc::EADDRINUSE),
             },
+            ListenerError::Unix(BindError::NoFileName { path: path.clone() }),
             ListenerError::Unix(BindError::InUse { path: path.clone() }),
             ListenerError::Unix(BindError::NotASocket { path: path.clone() }),
             ListenerError::Unix(BindError::Io {
@@ -225,7 +231,11 @@ mod tests {
             ListenerError::Tcp { source, .. }
             | ListenerError::Unix(BindError::Io { source, .. })
             | ListenerError::Vsock { source, .. } => Some(source.kind()),
-            ListenerError::Unix(BindError::InUse { .. } | BindError::NotASocket { .. }) => None,
+            ListenerError::Unix(
+                BindError::NoFileName { .. }
+                | BindError::InUse { .. }
+                | BindError::NotASocket { .. },
+            ) => None,
         }
     }
 }
