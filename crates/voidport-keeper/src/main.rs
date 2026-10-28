@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use anyhow::Context as _;
 use clap::Parser as _;
 use rustix::fs::Mode;
+use voidport_session::backoff::Pause;
 
 use self::cli::Args;
 
@@ -42,7 +43,7 @@ fn run(args: &Args) -> anyhow::Result<()> {
         .listener
         .accept()
         .with_context(|| format!("waiting for QEMU on {}", args.vm.display()))?;
-    voidport_keeper::serve(qemu, &args.server)?;
+    voidport_keeper::serve(qemu, &args.server, Pause::duration)?;
     Ok(())
 }
 

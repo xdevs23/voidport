@@ -23,16 +23,18 @@ mod server;
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::io;
 use std::net::Shutdown;
-use std::os::fd::OwnedFd;
+use std::ops::Range;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 use vhost::vhost_user::{BackendReqHandler, Error as VhostUserError};
-use voidport_session::backoff::Pauses;
+use voidport_inotify::{SocketWatch, SocketWatchError};
+use voidport_session::backoff::{Pause, Pauses};
 use voidport_vhost::backend::Handler;
 use voidport_vhost::eventfd;
 
@@ -49,11 +51,18 @@ pub enum Error {
     Qemu(#[source] VhostUserError),
 }
 
+/// `pause` gives how long the keeper waits after a failed dial to voidportd,
+/// unless the socket file of voidportd appears first.
+///
 /// # Errors
 ///
 /// [`Error`] when the keeper cannot start, or QEMU breaks its connection.
 /// QEMU closing its connection ends the keeper without an error.
-pub fn serve(qemu: UnixStream, server: &Path) -> Result<(), Error> {
+pub fn serve(
+    qemu: UnixStream,
+    server: &Path,
+    pause: impl Fn(Pause) -> Duration + Send + 'static,
+) -> Result<(), Error> {
     let device = Arc::new(Mutex::new(Handler::new(Device::default())));
     let wake = Arc::new(
         rustix::event::eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
@@ -65,7 +74,7 @@ pub fn serve(qemu: UnixStream, server: &Path) -> Result<(), Error> {
         let server = server.to_path_buf();
         std::thread::Builder::new()
             .name("voidport-keeper-link".to_owned())
-            .spawn(move || stay_connected(&device, &server, &wake, &ending))
+            .spawn(move || stay_connected(&device, &server, &wake, &ending, &pause))
             .map_err(Error::Thread)?
     };
     let mut handler = BackendReqHandler::from_stream(qemu, Arc::clone(&device));
@@ -88,31 +97,40 @@ pub fn serve(qemu: UnixStream, server: &Path) -> Result<(), Error> {
 
 /// Runs until QEMU has gone. `wake` is signalled whenever QEMU changed the
 /// device.
-fn stay_connected(device: &Mutex<Handler<Device>>, server: &Path, wake: &OwnedFd, ending: &Ending) {
+fn stay_connected(
+    device: &Mutex<Handler<Device>>,
+    server: &Path,
+    wake: &OwnedFd,
+    ending: &Ending,
+    pause: &impl Fn(Pause) -> Duration,
+) {
     let mut pauses = Pauses::seeded(seed());
-    let mut next_attempt = Some(Instant::now());
+    let mut next_dial = NextDial::At(Instant::now());
+    // Set while a pause runs, where the directory can be watched. The socket
+    // file appearing ends that pause.
+    let mut appearing: Option<SocketWatch> = None;
+    let mut watch_failures = WatchFailures::default();
     while !ending.ended() {
         let watched = lock(device).backend().watched();
-        let timeout = next_attempt.map(|at| {
-            Timespec::try_from(at.saturating_duration_since(Instant::now())).unwrap_or(Timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            })
-        });
-        let mut ready: Vec<PollFd<'_>> = std::iter::once(wake)
-            .chain(&watched)
-            .map(|descriptor| PollFd::new(descriptor, PollFlags::IN))
-            .collect();
-        if let Err(errno) = poll(&mut ready, timeout.as_ref())
-            && errno != Errno::INTR
-        {
-            tracing::warn!(%errno, "the keeper cannot wait for the device");
+        let (woken, signalled) = {
+            let mut waiting = PollSet::new(wake, &watched, appearing.as_ref());
+            if let Err(errno) = waiting.wait(next_dial.timeout())
+                && errno != Errno::INTR
+            {
+                tracing::warn!(%errno, "the keeper cannot wait for the device");
+            }
+            (waiting.watched_ready(), waiting.appeared())
+        };
+        if signalled && let Some(watch) = &appearing {
+            match watch.may_have_appeared() {
+                Ok(true) => next_dial = NextDial::At(Instant::now()),
+                Ok(false) => {}
+                Err(error) => {
+                    watch_failures.report(server, &error);
+                    appearing = None;
+                }
+            }
         }
-        let woken = ready
-            .iter()
-            .skip(1)
-            .any(|ready| !ready.revents().is_empty());
-        drop(ready);
         if let Err(error) = eventfd::drain(wake) {
             tracing::warn!(%error, "the wake-up of the connection to voidportd cannot be read");
         }
@@ -123,17 +141,130 @@ fn stay_connected(device: &Mutex<Handler<Device>>, server: &Path, wake: &OwnedFd
                 device.check();
             }
             device.serve();
-            if !device.connected() && next_attempt.is_none() {
+            if !device.connected() && matches!(next_dial, NextDial::OnLoss) {
                 pauses.restart();
-                next_attempt = Some(Instant::now());
+                next_dial = NextDial::At(Instant::now());
             }
         }
-        if next_attempt.is_some_and(|at| at <= Instant::now()) {
-            next_attempt = if connect(device, server, ending) {
-                None
+        if next_dial.due() {
+            // Made before the dial, so a socket file that appears after a
+            // refusal ends the pause that follows it.
+            let watch = SocketWatch::new(server)
+                .inspect_err(|error| watch_failures.report(server, error))
+                .ok();
+            (next_dial, appearing) = if connect(device, server, ending) {
+                watch_failures = WatchFailures::default();
+                (NextDial::OnLoss, None)
             } else {
-                Some(Instant::now() + pauses.draw().pause.duration())
+                (NextDial::after(pause(pauses.draw().pause)), watch)
             };
+        }
+    }
+}
+
+/// When the link thread dials voidportd next.
+#[derive(Clone, Copy)]
+enum NextDial {
+    /// Once voidportd lets go of the device it runs.
+    OnLoss,
+    At(Instant),
+    /// Once the socket file appears, after a pause that ends later than the
+    /// clock can count.
+    OnAppearing,
+}
+
+impl NextDial {
+    fn after(pause: Duration) -> Self {
+        Instant::now()
+            .checked_add(pause)
+            .map_or(Self::OnAppearing, Self::At)
+    }
+
+    /// How long the link thread waits for a descriptor, or `None` until one
+    /// is ready.
+    fn timeout(self) -> Option<Timespec> {
+        match self {
+            Self::At(at) => Some(
+                Timespec::try_from(at.saturating_duration_since(Instant::now())).unwrap_or(
+                    Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    },
+                ),
+            ),
+            Self::OnLoss | Self::OnAppearing => None,
+        }
+    }
+
+    fn due(self) -> bool {
+        matches!(self, Self::At(at) if at <= Instant::now())
+    }
+}
+
+/// The descriptors the link thread waits on, with the role of each.
+struct PollSet<'fd> {
+    descriptors: Vec<PollFd<'fd>>,
+    /// The descriptors of the device: the kicks of the queues the keeper
+    /// serves, or the socket of voidportd.
+    watched: Range<usize>,
+    /// The watch of the socket file, while a pause runs.
+    appearing: Option<usize>,
+}
+
+impl<'fd> PollSet<'fd> {
+    /// The eventfd that wakes the link thread comes first, and needs no
+    /// role: each turn reads it.
+    fn new(
+        wake: &'fd OwnedFd,
+        watched: &'fd [OwnedFd],
+        appearing: Option<&'fd SocketWatch>,
+    ) -> Self {
+        let watched_range = 1..1 + watched.len();
+        let descriptors = std::iter::once(wake.as_fd())
+            .chain(watched.iter().map(AsFd::as_fd))
+            .chain(appearing.map(AsFd::as_fd))
+            .map(|descriptor| PollFd::from_borrowed_fd(descriptor, PollFlags::IN))
+            .collect();
+        Self {
+            descriptors,
+            appearing: appearing.map(|_| watched_range.end),
+            watched: watched_range,
+        }
+    }
+
+    fn wait(&mut self, timeout: Option<Timespec>) -> Result<(), Errno> {
+        poll(&mut self.descriptors, timeout.as_ref()).map(|_ready_count| ())
+    }
+
+    fn watched_ready(&self) -> bool {
+        self.descriptors[self.watched.clone()].iter().any(ready)
+    }
+
+    fn appeared(&self) -> bool {
+        self.appearing
+            .is_some_and(|index| ready(&self.descriptors[index]))
+    }
+}
+
+fn ready(descriptor: &PollFd<'_>) -> bool {
+    !descriptor.revents().is_empty()
+}
+
+/// Logs the first watch of an outage that cannot be made or read. The ones
+/// after it fail for the same cause.
+#[derive(Default)]
+struct WatchFailures {
+    reported: bool,
+}
+
+impl WatchFailures {
+    fn report(&mut self, server: &Path, error: &SocketWatchError) {
+        if !std::mem::replace(&mut self.reported, true) {
+            tracing::warn!(
+                server = %server.display(),
+                error = error as &(dyn std::error::Error + 'static),
+                "the keeper cannot watch for the socket file of voidportd; each pause runs to its end before the next attempt"
+            );
         }
     }
 }

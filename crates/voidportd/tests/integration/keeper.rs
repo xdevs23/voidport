@@ -7,7 +7,9 @@ use std::io::Read as _;
 use std::os::fd::AsFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::frontend::{
     Device, EVENT_INDEX, FEATURES, INDIRECT, REPLY_LEN, Wait, body, frame, frame_chain,
@@ -20,6 +22,7 @@ use voidport_proto::frame::Frame;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::ops::file::SetlkResponse;
 use voidport_proto::ops::node::GetattrRequest;
+use voidport_session::backoff::Pause;
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::{KilledOnDrop, ReadinessSocket, Startup, until};
 use zerocopy::byteorder::little_endian::{U32, U64};
@@ -32,7 +35,11 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn start(label: &str) -> (Self, UnixStream) {
+    /// `pause` gives the pauses of the keeper.
+    fn start(
+        label: &str,
+        pause: impl Fn(Pause) -> Duration + Send + 'static,
+    ) -> (Self, UnixStream) {
         let directory = TempDir::new(label);
         let tree = directory.directory("tree");
         let socket = directory.join("vhost-user.sock");
@@ -47,7 +54,7 @@ impl Fixture {
         fixture.start_voidportd();
         let (qemu, keeper) = UnixStream::pair().expect("a socket pair");
         fixture.keeper = Some(std::thread::spawn(move || {
-            voidport_keeper::serve(keeper, &socket)
+            voidport_keeper::serve(keeper, &socket, pause)
         }));
         (fixture, qemu)
     }
@@ -150,7 +157,7 @@ fn getattr(request_id: u64) -> Vec<u8> {
 
 #[test]
 fn a_restart_of_voidportd_ends_the_sessions_of_the_device_and_new_ones_open_after() {
-    let (mut fixture, qemu) = Fixture::start("keeper-restart");
+    let (mut fixture, qemu) = Fixture::start("keeper-restart", Pause::duration);
     let path = fixture.host_file("data.bin");
     fs::write(&path, b"held").expect("a host file");
     let (memory, file) = guest_memory();
@@ -249,7 +256,7 @@ fn hold_lock(device: &mut Device<'_>, fixture: &Fixture, channel: u64, name: &st
 
 #[test]
 fn a_kill_puts_back_the_chains_in_flight_on_every_queue_in_order() {
-    let (mut fixture, qemu) = Fixture::start("keeper-in-flight");
+    let (mut fixture, qemu) = Fixture::start("keeper-in-flight", Pause::duration);
     fs::write(fixture.host_file("data.bin"), b"held").expect("a host file");
     let (memory, file) = guest_memory();
     let mut device = Device::set_up(qemu, &memory, &file, 2, FEATURES | EVENT_INDEX);
@@ -291,7 +298,7 @@ fn a_kill_puts_back_the_chains_in_flight_on_every_queue_in_order() {
 
 #[test]
 fn a_queue_stopped_while_voidportd_runs_it_goes_on_from_its_position() {
-    let (mut fixture, qemu) = Fixture::start("keeper-stop");
+    let (mut fixture, qemu) = Fixture::start("keeper-stop", Pause::duration);
     fs::write(fixture.host_file("data.bin"), b"held").expect("a host file");
     let (memory, file) = guest_memory();
     let mut device = Device::set_up(qemu, &memory, &file, 1, FEATURES | INDIRECT);
@@ -320,7 +327,7 @@ fn a_queue_stopped_while_voidportd_runs_it_goes_on_from_its_position() {
 
 #[test]
 fn qemu_is_answered_while_the_keeper_waits_for_the_first_reply_of_voidportd() {
-    let (mut fixture, qemu) = Fixture::start("keeper-held-dial");
+    let (mut fixture, qemu) = Fixture::start("keeper-held-dial", Pause::duration);
     let (memory, file) = guest_memory();
     let mut device = Device::set_up(qemu, &memory, &file, 1, FEATURES);
     hello_once_served(&mut device, &fixture, 1);
@@ -339,8 +346,30 @@ fn qemu_is_answered_while_the_keeper_waits_for_the_first_reply_of_voidportd() {
 
 #[test]
 fn qemu_going_away_ends_the_keeper_while_it_waits_for_the_first_reply_of_voidportd() {
-    let (mut fixture, qemu) = Fixture::start("keeper-held-dial-end");
+    let (mut fixture, qemu) = Fixture::start("keeper-held-dial-end", Pause::duration);
     let _dialed = fixture.hold_the_next_dial();
     drop(qemu);
+    fixture.end_keeper();
+}
+
+/// The pauses of the test never end, so only the socket file of the started
+/// voidportd can start the dial that hands it the device.
+#[test]
+fn the_socket_file_of_voidportd_ends_the_pause_of_the_keeper() {
+    let (sender, pauses) = mpsc::channel();
+    let (mut fixture, qemu) = Fixture::start("keeper-appearing", move |pause| {
+        sender.send(pause).expect("the test receives every pause");
+        Duration::MAX
+    });
+    let (memory, file) = guest_memory();
+    let mut device = Device::set_up(qemu, &memory, &file, 1, FEATURES);
+    hello_once_served(&mut device, &fixture, 1);
+
+    fixture.kill_voidportd();
+    let _pause = pauses.recv().expect("the keeper pauses");
+    fixture.start_voidportd();
+    hello_once_served(&mut device, &fixture, 2);
+    assert!(pauses.try_recv().is_err(), "the keeper paused only once");
+    drop(device);
     fixture.end_keeper();
 }

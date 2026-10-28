@@ -2926,6 +2926,7 @@ dependencies = [
  "virtio-queue",
  "vm-memory",
  "vmm-sys-util",
+ "voidport-inotify",
  "voidport-session",
  "voidport-vhost",
 ]
