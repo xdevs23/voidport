@@ -28,7 +28,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, In
 use tokio::net::{TcpStream, UnixStream, tcp, unix};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
-use voidport_memory::{Buffer, Memory};
+use voidport_memory::{Buffer, Memory, Reserved};
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
@@ -664,11 +664,16 @@ impl<P: Replies> Connection<P> {
     }
 
     async fn buffer(&self, len: usize, alignment: usize) -> Result<Buffer, End> {
+        self.unless_stopped(self.plane.memory().buffer(len, alignment))
+            .await
+    }
+
+    async fn unless_stopped<T>(&self, wanted: impl Future<Output = T>) -> Result<T, End> {
         let mut stopped = self.stopped();
         tokio::select! {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => Err(End::stopping()),
-            buffer = self.plane.memory().buffer(len, alignment) => Ok(buffer),
+            wanted = wanted => Ok(wanted),
         }
     }
 
@@ -1690,7 +1695,7 @@ async fn collect<R, P>(
     reader: &mut R,
     len: u32,
     transfer: Transfer,
-) -> io::Result<Option<Vec<Buffer>>>
+) -> io::Result<Option<Reserved<Buffer>>>
 where
     R: AsyncRead + Unpin,
     P: Replies,
@@ -1700,7 +1705,10 @@ where
         .piece_len()
         .max(rest.div_ceil(WRITE_CALL_PIECES))
         .next_multiple_of(transfer.piece_len());
-    let mut pieces = Vec::with_capacity(rest.div_ceil(piece));
+    let room = connection.plane.memory().reserved(rest.div_ceil(piece));
+    let Ok(mut pieces) = connection.unless_stopped(room).await else {
+        return Ok(None);
+    };
     let mut stopped = connection.stopped();
     while rest > 0 {
         let Ok(mut buffer) = connection
@@ -1728,7 +1736,7 @@ async fn write_postponed<P: Replies>(
     request_id: u64,
     file: Arc<FileHandle>,
     postponed: Postponed,
-    (data, offset): (Vec<Buffer>, FileOffset),
+    (data, offset): (Reserved<Buffer>, FileOffset),
 ) {
     let Some(io) = go_ahead(&connection, request_id, postponed, || file.writing()).await else {
         return connection.link.keep(request_id, Kept::NotStarted);
@@ -2842,9 +2850,13 @@ mod tests {
         use super::harness::{Client, Plane, parsed};
         use super::*;
         use crate::data::session::Link;
+        use rustix::fs::OFlags;
         use voidport_memory::{Memory, Room};
+        use voidport_proto::ops::file::{OpenResponse, WriteRequest};
         use voidport_proto::ops::handshake::RemovedNames;
-        use voidport_proto::ops::node::{GetattrRequest, GetattrResponse, LookupRequest};
+        use voidport_proto::ops::node::{
+            GetattrRequest, GetattrResponse, LookupRequest, LookupResponse,
+        };
 
         /// The plane fails every allocation of the length given by the
         /// returned count, and none of the longest length.
@@ -2944,6 +2956,55 @@ mod tests {
                 FrameWriter::response_len::<HelloReply>(other.token.len())
             })
             .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_list_of_append_pieces_parks_while_another_connection_is_served() {
+            let (plane, refused) = refusing("conn-refused-append");
+            let log = plane.file("log", b"");
+            let (mut first, first_serving) = plane.mount().await;
+            let (mut second, second_serving) = plane.mount().await;
+            let mut node = ROOT_NODE_ID;
+            for name in [&b"tree"[..], b"log"] {
+                let lookup = LookupRequest {
+                    name_len: U32::new(wire_len(name.len()).expect("a short name")),
+                };
+                let found = first.call_raw(node, &lookup, name).await;
+                node = Client::body::<LookupResponse>(&found).entry.node_id.get();
+            }
+            let opened = first
+                .call_raw(
+                    node,
+                    &voidport_test_server::wire::open_request(OFlags::WRONLY | OFlags::APPEND),
+                    &[],
+                )
+                .await;
+            let handle = Client::body::<OpenResponse>(&opened).handle;
+            let data = b"appended";
+            let write = WriteRequest {
+                handle,
+                offset: U64::ZERO,
+                data_len: U32::new(wire_len(data.len()).expect("a short write")),
+                flags: U32::ZERO,
+                write_flags: U32::ZERO,
+                reserved: U32::ZERO,
+            };
+            let (id, bytes) = first.request(node, &write, data);
+
+            let reply = parked_while_another_is_served(
+                &plane,
+                &refused,
+                size_of::<Buffer>(),
+                (&mut first, &bytes),
+                &mut second,
+            )
+            .await;
+            assert_eq!(parsed(&reply.0).request_id(), id);
+            assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "written");
+            assert_eq!(std::fs::read(log).expect("the log"), data);
+            drop((first, second));
+            first_serving.await.expect("the first connection ended");
+            second_serving.await.expect("the second connection ended");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

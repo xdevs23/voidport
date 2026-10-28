@@ -106,7 +106,23 @@ impl Attempt<'_> {
             bytes,
             offset,
             len,
-            memory: Arc::clone(self.memory),
+            _release: Release(Arc::clone(self.memory)),
+        })
+    }
+
+    /// An empty vector with room for `len` elements.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the host fails to allocate the room, or its bytes
+    /// pass the address space.
+    pub fn reserved<T>(&self, len: usize) -> Result<Reserved<T>, Refused> {
+        self.admit(len.checked_mul(size_of::<T>()).ok_or(Refused)?)?;
+        let mut vec = Vec::new();
+        vec.try_reserve_exact(len).map_err(|_| Refused)?;
+        Ok(Reserved {
+            vec,
+            _release: Release(Arc::clone(self.memory)),
         })
     }
 
@@ -187,6 +203,10 @@ impl Memory {
 
     pub async fn buffer(self: &Arc<Self>, len: usize, alignment: usize) -> Buffer {
         self.obtain(|attempt| attempt.buffer(len, alignment)).await
+    }
+
+    pub async fn reserved<T>(self: &Arc<Self>, len: usize) -> Reserved<T> {
+        self.obtain(|attempt| attempt.reserved(len)).await
     }
 
     /// `len` bytes that start with `prefix`.
@@ -282,11 +302,21 @@ impl Drop for Parked<'_> {
     }
 }
 
+/// Wakes the parked allocations of its memory when dropped. Declared last in
+/// its owner, so it drops after the memory of the owner is freed.
+struct Release(Arc<Memory>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.wake();
+    }
+}
+
 pub struct Buffer {
     bytes: Vec<u8>,
     offset: usize,
     len: usize,
-    memory: Arc<Memory>,
+    _release: Release,
 }
 
 impl Buffer {
@@ -318,10 +348,31 @@ impl DerefMut for Buffer {
     }
 }
 
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        self.bytes = Vec::new();
-        self.memory.wake();
+pub struct Reserved<T> {
+    vec: Vec<T>,
+    _release: Release,
+}
+
+impl<T> fmt::Debug for Reserved<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Reserved")
+            .field("len", &self.vec.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> Deref for Reserved<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Vec<T> {
+        &self.vec
+    }
+}
+
+impl<T> DerefMut for Reserved<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        &mut self.vec
     }
 }
 
@@ -523,6 +574,30 @@ mod tests {
         let mut pressure = std::pin::pin!(memory.pressure());
         memory.press();
         assert!(!pending(pressure.as_mut()).await);
+    }
+
+    #[test]
+    fn a_reservation_has_its_room_or_is_refused() {
+        let memory = Memory::host();
+        let reserved = memory.optional(|attempt| attempt.reserved::<u64>(4));
+        assert!(reserved.expect("room").capacity() >= 4);
+        assert!(
+            memory
+                .optional(|attempt| attempt.reserved::<u64>(usize::MAX))
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_reservation_wakes_a_parked_allocation() {
+        let (memory, allowing) = memory(64);
+        let held = memory.reserved::<u64>(8).await;
+        allowing.store(0, Ordering::SeqCst);
+        let mut asked = std::pin::pin!(memory.buffer(64, 1));
+        assert!(pending(asked.as_mut()).await, "the host refuses");
+        allowing.store(64, Ordering::SeqCst);
+        drop(held);
+        assert_eq!(asked.await.len(), 64);
     }
 
     #[tokio::test]
