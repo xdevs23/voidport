@@ -48,7 +48,7 @@ use rustix::mount::UnmountFlags;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedReceiver;
 use voidport_fuse::{Fusermount, Session, StartError, Stopper};
-use voidport_memory::cgroup;
+use voidport_memory::press_on_outside_pressure;
 use voidport_tasks::Tasks;
 
 pub use self::connection::{AbortError, AbortHandle};
@@ -212,7 +212,7 @@ impl Mount {
         let inflight = Arc::<InFlight>::default();
         let tasks = Arc::new(Tasks::new("a mount"));
         tasks.spawn_on(
-            cgroup::press_on_memory_events(Arc::clone(&memory)),
+            press_on_outside_pressure(Arc::clone(&memory)),
             runtime.handle(),
         );
         let feed = Unstarted::new().map_err(MountError::Guardian)?;

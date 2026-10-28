@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::watch;
 use voidport_control::NamespaceName;
-use voidport_memory::{Memory, cgroup};
+use voidport_memory::{Memory, press_on_outside_pressure};
 
 use super::descriptor_budget::DescriptorBudget;
 use super::ids::Generations;
@@ -95,7 +95,7 @@ impl DataPlane {
         ));
         let pressing = leases
             .leases()
-            .spawn(cgroup::press_on_memory_events(Arc::clone(&memory)));
+            .spawn(press_on_outside_pressure(Arc::clone(&memory)));
         Ok(Arc::new(Self {
             namespaces: service.published(),
             sessions,

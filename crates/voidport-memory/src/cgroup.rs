@@ -108,7 +108,7 @@ fn event_files(cgroups: &ProcessCGroups, mounts: &MountInfos) -> Vec<PathBuf> {
 }
 
 /// `None` when none of `files` exists.
-fn watch(files: &[PathBuf]) -> Result<Option<OwnedFd>, Errno> {
+pub(crate) fn watch(files: &[PathBuf]) -> Result<Option<OwnedFd>, Errno> {
     let changes = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
     let mut watched = false;
     for file in files {
@@ -121,7 +121,7 @@ fn watch(files: &[PathBuf]) -> Result<Option<OwnedFd>, Errno> {
     Ok(watched.then_some(changes))
 }
 
-async fn press_on_changes(changes: OwnedFd, memory: &Memory) -> io::Result<Infallible> {
+pub(crate) async fn press_on_changes(changes: OwnedFd, memory: &Memory) -> io::Result<Infallible> {
     let changes = AsyncFd::new(changes)?;
     let mut buffer = [MaybeUninit::<u8>::uninit(); EVENT_ROOM];
     loop {

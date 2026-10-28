@@ -8,6 +8,7 @@
 pub mod cgroup;
 mod places;
 pub mod psi;
+mod sources;
 
 use std::alloc::Layout;
 use std::any::TypeId;
@@ -25,6 +26,7 @@ use std::thread::{self, Thread};
 use tokio::sync::Notify;
 
 pub use places::{Places, Promise, Spare, Spent};
+pub use sources::press_on_outside_pressure;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Refused;
