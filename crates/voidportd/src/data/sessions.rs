@@ -1,10 +1,11 @@
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rustix::io::Errno;
 use voidport_control::SessionSummary;
+use voidport_memory::Memory;
 use voidport_proto::ops::handshake::RemovedNames;
 
 use super::node::Removal;
@@ -53,7 +54,7 @@ impl Asking {
 #[derive(Debug, Default)]
 struct State {
     next_id: u64,
-    live: BTreeMap<u64, Arc<Session>>,
+    live: HashMap<u64, Arc<Session>>,
 }
 
 impl Sessions {
@@ -71,24 +72,40 @@ impl Sessions {
         Ok(state.next_id)
     }
 
-    #[must_use]
-    pub fn register(self: &Arc<Self>, session: Arc<Session>) -> Registered {
+    /// Room for it in the map is reserved under the registry lock with a
+    /// reservation that fails instead of aborting, through `memory`, which
+    /// parks a refused attempt outside the lock and tries again whenever this
+    /// process releases memory. A caller that stops waiting drops what was
+    /// registered so far with the registration it never received.
+    pub async fn register(
+        self: &Arc<Self>,
+        session: Arc<Session>,
+        memory: &Arc<Memory>,
+    ) -> Registered {
         let id = session.id();
         let removed_names = session.removed_names();
-        if removed_names == RemovedNames::Asked {
-            self.asking.add(&session);
-        }
-        match self.locked().live.entry(id) {
-            Entry::Vacant(vacant) => {
-                let _registered = vacant.insert(session);
-            }
-            Entry::Occupied(_) => tracing::error!(id, "a session id was registered twice"),
-        }
-        Registered {
+        let registered = Registered {
             sessions: Arc::clone(self),
             id,
             removed_names,
+        };
+        if removed_names == RemovedNames::Asked {
+            self.asking.add(&session);
         }
+        memory
+            .obtain(|attempt| {
+                let mut state = self.locked();
+                attempt.reserve(&mut state.live, 1)?;
+                match state.live.entry(id) {
+                    Entry::Vacant(vacant) => {
+                        let _registered = vacant.insert(Arc::clone(&session));
+                    }
+                    Entry::Occupied(_) => tracing::error!(id, "a session id was registered twice"),
+                }
+                Ok(())
+            })
+            .await;
+        registered
     }
 
     #[must_use]
@@ -96,11 +113,14 @@ impl Sessions {
         self.locked().live.get(&id).map(Arc::clone)
     }
 
-    /// A snapshot: a session that ends while the caller walks is kept alive by
-    /// the reference in the snapshot instead of disappearing mid-walk.
+    /// A snapshot in the order of the session ids: a session that ends while
+    /// the caller walks is kept alive by the reference in the snapshot instead
+    /// of disappearing mid-walk.
     #[must_use]
     pub fn live(&self) -> Vec<Arc<Session>> {
-        self.locked().live.values().map(Arc::clone).collect()
+        let mut live: Vec<Arc<Session>> = self.locked().live.values().map(Arc::clone).collect();
+        live.sort_unstable_by_key(|session| session.id());
+        live
     }
 
     /// `None` while no session asked, without taking a lock.
@@ -124,13 +144,17 @@ impl Sessions {
         }
     }
 
+    /// In the order of the session ids.
     #[must_use]
     pub fn list(&self) -> Vec<SessionSummary> {
-        self.locked()
+        let mut list: Vec<SessionSummary> = self
+            .locked()
             .live
             .values()
             .map(|session| session.summary())
-            .collect()
+            .collect();
+        list.sort_unstable_by_key(|summary| summary.id);
+        list
     }
 
     #[must_use]

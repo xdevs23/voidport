@@ -394,10 +394,16 @@ async fn mount_namespace(
         },
         plane.identity(),
     )?);
-    let link = session.attach(plane.memory()).await?;
     // Registered before the reply is written, so a client that has its reply
-    // finds the session in the registry.
-    session.hold(plane.sessions().register(Arc::clone(&session)));
+    // finds the session in the registry. The registration is held only once
+    // the connection is attached: a wait for memory that ends before drops it,
+    // and the session leaves the registry with it.
+    let registration = plane
+        .sessions()
+        .register(Arc::clone(&session), plane.memory())
+        .await;
+    let link = session.attach(plane.memory()).await?;
+    session.hold(registration);
     Ok((session, link))
 }
 
@@ -2849,7 +2855,7 @@ mod tests {
     mod refused {
         use super::harness::{Client, Plane, parsed};
         use super::*;
-        use crate::data::session::Link;
+        use crate::data::session::{Link, Session};
         use rustix::fs::OFlags;
         use voidport_memory::{Memory, Room};
         use voidport_proto::ops::file::{OpenResponse, WriteRequest};
@@ -3005,6 +3011,31 @@ mod tests {
             drop((first, second));
             first_serving.await.expect("the first connection ended");
             second_serving.await.expect("the second connection ended");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_place_in_the_registry_parks_the_mount_until_a_wake() {
+            let (plane, refused) = refusing("conn-refused-registry");
+            let memory = Arc::clone(plane.plane.memory());
+            let (mut parked, serving, hello) = mounting(&plane);
+            let pressure = memory.pressure();
+            let registry_room = <HashMap<u64, Arc<Session>> as Room>::ELEMENT;
+            refused.store(registry_room, Ordering::SeqCst);
+            parked.send(&hello).await;
+            pressure.await;
+            assert_eq!(memory.parked(), 1, "the place in the registry parks");
+            assert!(
+                plane.plane.sessions().live().is_empty(),
+                "not registered yet"
+            );
+
+            refused.store(usize::MAX, Ordering::SeqCst);
+            memory.wake();
+            let reply = parked.reply().await;
+            assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "mounted");
+            assert_eq!(plane.plane.sessions().live().len(), 1);
+            drop(parked);
+            serving.await.expect("the connection ended");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
