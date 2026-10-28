@@ -2,13 +2,13 @@
 
 mod cli;
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser as _;
 use voidport::guardian::Launch;
 use voidport::url::MountUrl;
+use voidport_spawn::Program;
 use voidport_test_host::TempDir;
 
 use voidport_torture::mounts::GUARDIAN;
@@ -84,7 +84,7 @@ fn torture(arguments: &cli::Run) -> anyhow::Result<bool> {
         seed: Seed::default(),
         server,
         guardian: Launch {
-            program: PathBuf::from("/proc/self/exe"),
+            program: Program::current_executable().to_path_buf(),
             arguments: vec![GUARDIAN.into()],
         },
     };

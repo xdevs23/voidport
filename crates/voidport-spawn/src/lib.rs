@@ -13,6 +13,7 @@
 //! by another thread meanwhile is released only once the launcher has closed
 //! the copy, and a `flock` lock on it lasts until then.
 
+pub mod channel;
 mod launcher;
 
 use std::collections::BTreeMap;
@@ -71,6 +72,14 @@ pub enum SpawnError {
 }
 
 impl<'fd> Program<'fd> {
+    /// The executable of this process. `/proc/self/exe` names it even after
+    /// the file on disk was replaced, so a child started from it runs the same
+    /// build.
+    #[must_use]
+    pub fn current_executable() -> &'static Path {
+        Path::new("/proc/self/exe")
+    }
+
     #[must_use]
     pub fn new(program: impl AsRef<OsStr>) -> Self {
         Self {

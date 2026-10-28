@@ -7,7 +7,7 @@ mod helper;
 mod report;
 
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
@@ -20,6 +20,7 @@ use voidport::kernel::{self, Availability, KernelError, KernelMountOptions, Pend
 use voidport::mount::{Access, AutoUnmount, FileIo, Mount, MountOptions, Privileged, Reach};
 use voidport::subscribe::Subscription;
 use voidport::url::MountUrl;
+use voidport_spawn::Program;
 
 use crate::cli::{Cli, Command};
 
@@ -103,7 +104,7 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
                 }
             }
             let guardian = Launch {
-                program: PathBuf::from("/proc/self/exe"),
+                program: Program::current_executable().to_path_buf(),
                 arguments: vec![defaults::GUARDIAN_COMMAND.into()],
             };
             let mount = Mount::new(&parsed, &mountpoint, &options, &guardian)

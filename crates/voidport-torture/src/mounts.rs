@@ -201,11 +201,13 @@ pub fn loop_devices_under(root: &Path) -> Vec<(String, String)> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use voidport_spawn::Program;
+
     use super::*;
 
     pub(crate) fn guardian() -> Launch {
         Launch {
-            program: PathBuf::from("/proc/self/exe"),
+            program: Program::current_executable().to_path_buf(),
             arguments: vec![GUARDIAN.into()],
         }
     }

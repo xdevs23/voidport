@@ -1,6 +1,6 @@
 [package]
 name = "voidport-spawn"
-description = "voidport child processes: started from a thread whose descriptor table contains no file of the process"
+description = "voidport child processes: started from a thread whose descriptor table contains no file of the process, and handed descriptors over a socket"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

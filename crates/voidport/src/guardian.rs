@@ -44,8 +44,7 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
-use std::io::{self, IoSlice, IoSliceMut};
-use std::mem::MaybeUninit;
+use std::io::{self, IoSlice};
 use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::os::fd::{AsFd as _, OwnedFd};
@@ -56,11 +55,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, retry_on_intr};
-use rustix::net::{
-    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
-    SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags, SocketType, recv, recvmsg,
-    send, sendmsg, socketpair,
-};
+use rustix::net::{RecvFlags, SendFlags, recv, send};
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
@@ -73,6 +68,7 @@ use voidport_fuse::{
 };
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::{LIMITS, Part};
+use voidport_spawn::channel::{self, ChannelError, Datagram};
 use voidport_spawn::{Program, SpawnError, Stream};
 use voidport_tasks::Tasks;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
@@ -203,8 +199,6 @@ pub enum GuardianError {
     Connection(#[source] io::Error),
     #[error("the lifeline of the mount failed")]
     Lifeline(#[from] LifelineError),
-    #[error("the mount has {0} descriptors to hand its guardian, more than one message takes")]
-    TooManyDescriptors(usize),
     #[error("the guardian could not be started")]
     Spawn(#[source] SpawnError),
     #[error("the exit of the guardian cannot be followed")]
@@ -229,8 +223,10 @@ pub enum GuardianError {
     CachedTwice(u64),
     #[error("the mount told its guardian to forget node {0}, which it had not told of")]
     ForgotUntold(u64),
-    #[error("the mount sent {sent} of the {total} bytes of what it hands its guardian")]
-    ShortHandOver { sent: usize, total: usize },
+    #[error("the mount could not send the hand-over to the guardian")]
+    SendHandOver(#[source] ChannelError),
+    #[error("the guardian could not receive the hand-over from the mount")]
+    ReceiveHandOver(#[source] ChannelError),
     #[error("the standard input of the guardian could not be taken")]
     Stdin(#[source] io::Error),
     #[error("the watch of the dispatch threads panicked")]
@@ -289,10 +285,6 @@ struct HandOverData {
     reserved: [u8; 3],
 }
 
-/// The most descriptors one `SCM_RIGHTS` message carries (`SCM_MAX_FD` in
-/// `include/net/scm.h`).
-const MOST_DESCRIPTORS: usize = 253;
-
 fn longest_path() -> u32 {
     LIMITS
         .bound(Part::Path)
@@ -318,14 +310,6 @@ impl HandOver {
             .chain(&self.threads)
             .map(|descriptor| descriptor.as_fd())
             .collect();
-        if descriptors.len() > MOST_DESCRIPTORS {
-            return Err(GuardianError::TooManyDescriptors(descriptors.len()));
-        }
-        let mut space =
-            vec![MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(descriptors.len()))];
-        let mut control = SendAncillaryBuffer::new(&mut space);
-        let fits = control.push(SendAncillaryMessage::ScmRights(&descriptors));
-        assert!(fits, "the space has room for every descriptor");
         let (mountpoint, helper) = match &self.auto_unmount {
             Some(auto_unmount) => (
                 auto_unmount.mountpoint.as_os_str().as_bytes(),
@@ -340,42 +324,25 @@ impl HandOver {
             expires_names: self.negotiated.expires_names,
             reserved: [0; 3],
         };
-        // The message has a header, so it is never empty, which a receive could
-        // not tell from the end of the socket. A SEQPACKET socket sends it whole
-        // or not at all, so a short count is an error.
+        // The message has a header, so it is never empty, which a receive
+        // would read as the end of the socket.
         let parts = [
             IoSlice::new(data.as_bytes()),
             IoSlice::new(mountpoint),
             IoSlice::new(helper),
         ];
-        let sent = sendmsg(socket, &parts, &mut control, SendFlags::NOSIGNAL)
-            .map_err(GuardianError::Socket)?;
-        let total = parts.iter().map(|part| part.len()).sum();
-        if sent != total {
-            return Err(GuardianError::ShortHandOver { sent, total });
-        }
-        Ok(())
+        channel::send(socket, &parts, &descriptors).map_err(GuardianError::SendHandOver)
     }
 
     fn receive(socket: &OwnedFd) -> Result<Self, GuardianError> {
         let longest = usize::try_from(longest_path()).expect("a path length fits in memory");
-        let mut payload = vec![0; size_of::<HandOverData>() + 2 * longest];
-        let mut space =
-            vec![MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MOST_DESCRIPTORS))];
-        let mut control = RecvAncillaryBuffer::new(&mut space);
-        let received = retry_on_intr(|| {
-            recvmsg(
-                socket,
-                &mut [IoSliceMut::new(&mut payload)],
-                &mut control,
-                RecvFlags::CMSG_CLOEXEC,
-            )
-        })
-        .map_err(GuardianError::Socket)?;
-        if received.flags.contains(ReturnFlags::TRUNC) {
-            return Err(GuardianError::MalformedHandOver);
-        }
-        let (data, paths) = HandOverData::try_read_from_prefix(&payload[..received.bytes])
+        let Datagram { bytes, descriptors } = channel::receive(
+            socket,
+            size_of::<HandOverData>() + 2 * longest,
+            channel::MOST_DESCRIPTORS,
+        )
+        .map_err(GuardianError::ReceiveHandOver)?;
+        let (data, paths) = HandOverData::try_read_from_prefix(&bytes)
             .map_err(|_| GuardianError::MalformedHandOver)?;
         // Only the hand-over of a mount with auto-unmount has paths, and each of
         // its two paths has at least one byte.
@@ -389,13 +356,7 @@ impl HandOver {
                 .ok_or(GuardianError::MalformedHandOver)?;
             Some((OsStr::from_bytes(mountpoint), OsStr::from_bytes(helper)))
         };
-        let mut descriptors = control
-            .drain()
-            .filter_map(|message| match message {
-                RecvAncillaryMessage::ScmRights(descriptors) => Some(descriptors),
-                _ => None,
-            })
-            .flatten();
+        let mut descriptors = descriptors.into_iter();
         let (Some(device), Some(lifeline)) = (descriptors.next(), descriptors.next()) else {
             return Err(GuardianError::MissingDescriptors);
         };
@@ -699,13 +660,7 @@ fn ready(
 
 impl Unstarted {
     pub(crate) fn new() -> Result<Self, GuardianError> {
-        let (socket, theirs) = socketpair(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .map_err(GuardianError::Socket)?;
+        let (socket, theirs) = channel::pair().map_err(GuardianError::Socket)?;
         let (queue, messages) = mpsc::unbounded_channel();
         let (written, sent) = watch::channel(0);
         let feed = Arc::new(Feed {
@@ -827,10 +782,7 @@ impl Writer {
 /// A [`GuardianError`] for a hand-over that cannot be read, a connection or
 /// lifeline that fails, or a mountpoint that cannot be released.
 pub fn serve() -> Result<(), GuardianError> {
-    let socket = io::stdin()
-        .as_fd()
-        .try_clone_to_owned()
-        .map_err(GuardianError::Stdin)?;
+    let socket = channel::from_stdin().map_err(GuardianError::Stdin)?;
     serve_over(&socket)
 }
 
@@ -1018,10 +970,14 @@ pub(crate) fn receive(socket: &OwnedFd) -> Result<Option<Event>, GuardianError> 
 
 #[cfg(test)]
 mod tests {
-    use std::mem::offset_of;
+    use std::mem::{MaybeUninit, offset_of};
 
     use rustix::event::{EventfdFlags, eventfd};
     use rustix::fs::fstat;
+    use rustix::net::{
+        AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SocketFlags, SocketType, sendmsg,
+        socketpair,
+    };
 
     use super::*;
 
@@ -1031,13 +987,7 @@ mod tests {
     };
 
     fn socket_pair() -> (OwnedFd, OwnedFd) {
-        socketpair(
-            AddressFamily::UNIX,
-            SocketType::SEQPACKET,
-            SocketFlags::CLOEXEC,
-            None,
-        )
-        .expect("a socket pair")
+        channel::pair().expect("a socket pair")
     }
 
     fn tell(socket: &OwnedFd, events: &[Event]) {
@@ -1166,7 +1116,7 @@ mod tests {
         let truncated = payload(1, &vec![b'a'; 2 * longest + 1]);
         let mut unknown_flag = payload(0, &[]);
         unknown_flag[offset_of!(HandOverData, expires_names)] = 2;
-        let malformed: [(&str, &[u8]); 6] = [
+        let malformed: [(&str, &[u8]); 5] = [
             ("shorter than the header", &[0; 4]),
             ("an empty mountpoint", &payload(0, b"/bin/fusermount3")),
             ("an empty path of the helper", &payload(4, b"/mnt")),
@@ -1174,7 +1124,6 @@ mod tests {
                 "a mountpoint past the end",
                 &payload(40, b"/mnt/bin/fusermount3"),
             ),
-            ("longer than the guardian reads", &truncated),
             ("a flag that is neither true nor false", &unknown_flag),
         ];
         for (case, payload) in malformed {
@@ -1186,6 +1135,13 @@ mod tests {
                 "{case}"
             );
         }
+        assert!(
+            matches!(
+                receive(&truncated, &all),
+                Err(GuardianError::ReceiveHandOver(ChannelError::Truncated))
+            ),
+            "longer than the guardian reads"
+        );
         assert!(matches!(
             receive(&payload(4, b"/mnt/bin/fusermount3"), &[&device, &lifeline]),
             Err(GuardianError::MissingDescriptors)
