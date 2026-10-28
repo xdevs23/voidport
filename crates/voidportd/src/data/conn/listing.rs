@@ -191,7 +191,7 @@ mod tests {
             .expect("the error reply fits");
         assert_eq!(
             refused[..],
-            ops::error_reply(4, Opcode::Readdirplus, Errno::OVERFLOW).expect("an error reply"),
+            ops::error_reply(4, Opcode::Readdirplus, Errno::OVERFLOW).expect("an error reply")[..],
             "a listing that fails before its first entry is the error reply alone"
         );
     }

@@ -22,6 +22,7 @@ use rustix::io::{Errno, ReadWriteFlags};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use voidport_memory::Buffer;
 use voidport_proto::error::FramingError;
+use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::FrameWriter;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::ResponseBody;
@@ -280,7 +281,7 @@ fn write_refusal(
 #[derive(Debug)]
 pub struct ReplySink<'o, O> {
     out: &'o mut O,
-    head: Vec<u8>,
+    head: FixedFrame,
     started: bool,
     request_id: u64,
     opcode: Opcode,
@@ -291,12 +292,9 @@ impl<'o, O: Out> ReplySink<'o, O> {
         out: &'o mut O,
         request_id: u64,
     ) -> Result<Self, FramingError> {
-        let mut head = vec![0u8; FrameWriter::response_len::<M>(0)];
-        let len = write_head::<M>(&mut head, request_id)?;
-        head.truncate(len);
         Ok(Self {
             out,
-            head,
+            head: FixedFrame::response(request_id, &M::default())?,
             started: false,
             request_id,
             opcode: M::OPCODE,

@@ -96,20 +96,21 @@ async fn read_into(
     let Ok(mut sink) = connection.sink(request_id).await else {
         return;
     };
-    let Ok(mut reply) = ReplySink::new::<ReadResponse>(&mut sink, request_id) else {
-        return connection.stop();
+    let written = {
+        let Ok(mut reply) = ReplySink::new::<ReadResponse>(&mut sink, request_id) else {
+            return connection.stop();
+        };
+        connection.retire(request_id);
+        let placed = match usize::try_from(carried.moved) {
+            Ok(0) => Ok(()),
+            Ok(moved) => reply.placed(moved).await,
+            Err(_) => Err(io::Error::other("a read longer than the address space")),
+        };
+        match placed {
+            Ok(()) => reply.finish(carried.ending).await,
+            Err(error) => Err(error),
+        }
     };
-    connection.retire(request_id);
-    let placed = match usize::try_from(carried.moved) {
-        Ok(0) => Ok(()),
-        Ok(moved) => reply.placed(moved).await,
-        Err(_) => Err(io::Error::other("a read longer than the address space")),
-    };
-    let written = match placed {
-        Ok(()) => reply.finish(carried.ending).await,
-        Err(error) => Err(error),
-    };
-    drop(reply);
     if written.is_err() || sink.flush().await.is_err() {
         connection.stop();
     }

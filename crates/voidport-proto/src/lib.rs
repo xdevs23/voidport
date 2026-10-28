@@ -56,6 +56,8 @@ extern crate std;
 pub mod attr;
 pub mod chain;
 pub mod error;
+#[cfg(feature = "userspace")]
+pub mod fixed;
 pub mod frame;
 pub mod length;
 pub mod limits;

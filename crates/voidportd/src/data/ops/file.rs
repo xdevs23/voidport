@@ -6,6 +6,7 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 use voidport_control::HostDirectIo;
 use voidport_proto::error::FramingError;
+use voidport_proto::fixed::FixedFrame;
 use voidport_proto::message::Request;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::{
@@ -411,7 +412,7 @@ impl LockWait {
     /// nothing is answered. A close of another descriptor of the lock holder
     /// releases its locks and leaves this wait waiting, as it does locally. The
     /// close of the last handle of the session on the file ends it with `EBADF`.
-    pub async fn settle(mut self, link: &Link) -> Option<Result<Vec<u8>, FramingError>> {
+    pub async fn settle(mut self, link: &Link) -> Option<Result<FixedFrame, FramingError>> {
         loop {
             tokio::time::sleep(self.backoff()).await;
             let attempt = link.unless_closed(|| self.retry())?;
@@ -458,7 +459,7 @@ impl LockWait {
         state & 0xFF
     }
 
-    fn encode(&self, outcome: Result<(), Errno>) -> Result<Vec<u8>, FramingError> {
+    fn encode(&self, outcome: Result<(), Errno>) -> Result<FixedFrame, FramingError> {
         super::encode_outcome(
             self.request_id,
             Opcode::Setlk,

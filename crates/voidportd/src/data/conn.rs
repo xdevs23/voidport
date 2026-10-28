@@ -29,6 +29,7 @@ use tokio::sync::{Notify, watch};
 use voidport_memory::Buffer;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::error::FramingError;
+use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, FrameKind, FrameWriter, Parsed};
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
@@ -1734,7 +1735,7 @@ fn spawn_answer<P: Replies>(
     connection: &Arc<Connection<P>>,
     request_id: u64,
     outcome: Result<u64, Errno>,
-    kept: Option<Vec<u8>>,
+    kept: Option<FixedFrame>,
 ) {
     let answering = Arc::clone(connection);
     connection.spawn(async move { answer_write(&answering, request_id, outcome, kept).await });
@@ -1744,7 +1745,7 @@ async fn answer_write<P: Replies>(
     connection: &Connection<P>,
     request_id: u64,
     outcome: Result<u64, Errno>,
-    kept: Option<Vec<u8>>,
+    kept: Option<FixedFrame>,
 ) {
     let reply = match kept {
         Some(reply) => reply,
@@ -1759,7 +1760,7 @@ async fn answer_write<P: Replies>(
     connection.answer(request_id, &reply).await;
 }
 
-fn written_reply(request_id: u64, outcome: Result<u64, Errno>) -> Result<Vec<u8>, FramingError> {
+fn written_reply(request_id: u64, outcome: Result<u64, Errno>) -> Result<FixedFrame, FramingError> {
     match outcome {
         Ok(written) => ops::encode_outcome(
             request_id,

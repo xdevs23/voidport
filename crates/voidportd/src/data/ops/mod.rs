@@ -10,6 +10,7 @@ mod xattr;
 use rustix::io::Errno;
 use voidport_memory::Buffer;
 use voidport_proto::error::FramingError;
+use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::{Frame, FrameWriter};
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::ResponseBody;
@@ -27,7 +28,7 @@ use super::session::Session;
 
 #[derive(Debug)]
 pub enum Reply {
-    Frame(Vec<u8>),
+    Frame(FixedFrame),
     Buffer(Buffer),
 }
 
@@ -221,31 +222,15 @@ pub struct Context<'a> {
 }
 
 impl Context<'_> {
-    fn reply<M: ResponseBody>(&self, body: &M) -> OpResult {
-        self.reply_with(body, &[])
-    }
-
-    /// The frame is built once, in the buffer that is handed back, so the reply
-    /// is never copied into a second allocation.
-    ///
     /// An encoding failure becomes `EOVERFLOW`, not a closed connection: the
     /// request was well framed, so the client gets an answer.
-    fn reply_with<M: ResponseBody>(&self, body: &M, payload: &[u8]) -> OpResult {
-        let mut buffer = vec![0u8; FrameWriter::response_len::<M>(payload.len())];
-        let length = {
-            let mut encode = || -> Result<usize, FramingError> {
-                let mut writer =
-                    FrameWriter::response(&mut buffer, &LIMITS, self.request_id, body)?;
-                writer.payload(payload)?;
-                Ok(writer.finish()?.len())
-            };
-            encode().map_err(|error| {
+    fn reply<M: ResponseBody>(&self, body: &M) -> OpResult {
+        FixedFrame::response(self.request_id, body)
+            .map(Reply::Frame)
+            .map_err(|error| {
                 tracing::warn!(%error, "a reply could not be encoded");
                 Errno::OVERFLOW
-            })?
-        };
-        buffer.truncate(length);
-        Ok(Reply::Frame(buffer))
+            })
     }
 
     fn reply_in<M: ResponseBody>(
@@ -278,23 +263,19 @@ pub(super) fn encode_outcome<M: ResponseBody>(
     request_id: u64,
     opcode: Opcode,
     outcome: Result<M, Errno>,
-) -> Result<Vec<u8>, FramingError> {
+) -> Result<FixedFrame, FramingError> {
     match outcome {
-        Ok(body) => {
-            let mut buffer = vec![0u8; FrameWriter::response_len::<M>(0)];
-            Ok(
-                FrameWriter::response(&mut buffer, &LIMITS, request_id, &body)
-                    .and_then(FrameWriter::finish)?
-                    .to_vec(),
-            )
-        }
+        Ok(body) => FixedFrame::response(request_id, &body),
         Err(errno) => error_reply(request_id, opcode, errno),
     }
 }
 
-pub fn error_reply(request_id: u64, opcode: Opcode, errno: Errno) -> Result<Vec<u8>, FramingError> {
-    let mut buffer = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
-    Ok(FrameWriter::error_response(&mut buffer, request_id, opcode, status(errno))?.to_vec())
+pub fn error_reply(
+    request_id: u64,
+    opcode: Opcode,
+    errno: Errno,
+) -> Result<FixedFrame, FramingError> {
+    FixedFrame::error_response(request_id, opcode, status(errno))
 }
 
 fn status(errno: Errno) -> i32 {
