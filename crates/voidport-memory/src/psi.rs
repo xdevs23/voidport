@@ -1,7 +1,7 @@
 //! Linux pressure stall information reports a stall of any task on the host.
-//! The trigger uses the smallest window that the kernel accepts. The program
-//! finds that window by asking the kernel, instead of choosing one here
-//! (Documentation/accounting/psi.rst, "Triggers", checked 2026-10-28).
+//! The trigger uses the smallest accepted window at or above the documented
+//! 500 ms minimum. The program finds it by asking the kernel
+//! (Documentation/accounting/psi.rst, "Triggers", checked 2026-10-29).
 
 use std::convert::Infallible;
 use std::fmt;
@@ -21,10 +21,13 @@ use crate::{Memory, report_outside_pressure};
 
 const PRESSURE_MEMORY: &str = "/proc/pressure/memory";
 const STALL_KIND: &str = "some";
-/// One microsecond is the smallest threshold of the format and means any stall.
+/// The trigger reports one microsecond of stall within its window.
 const ANY_STALL_MICROS: u32 = 1;
-/// The approved stepped search starts with this interval between probes.
-const WINDOW_STEP: u32 = 1_000_000;
+/// The minimum trigger window in Documentation/accounting/psi.rst, "Triggers"
+/// (checked 2026-10-29).
+const MIN_WINDOW_MICROS: u32 = 500_000;
+/// The search probes multiples of this interval after the first window.
+const WINDOW_STEP_MICROS: u32 = 1_000_000;
 const ANY_STALL_DIGITS: usize = ANY_STALL_MICROS.ilog10() as usize + 1;
 /// The kernel reads the window with `%u`.
 const MAX_WINDOW_DIGITS: usize = u32::MAX.ilog10() as usize + 1;
@@ -34,9 +37,9 @@ const TRAILING_ZERO: usize = 1;
 const TRIGGER_ROOM: usize =
     STALL_KIND.len() + ANY_STALL_DIGITS + MAX_WINDOW_DIGITS + TRIGGER_SEPARATORS + TRAILING_ZERO;
 
-/// Registers the smallest trigger the kernel accepts and presses memory on
-/// each report. The future needs a runtime with I/O and a blocking pool, and
-/// ends at once where PSI is absent or unusable.
+/// Registers the smallest trigger at or above the documented minimum and
+/// presses memory on each report. The future needs a runtime with I/O and a
+/// blocking pool, and ends at once where PSI is absent or unusable.
 pub(crate) fn press_on_stalls(memory: Arc<Memory>) -> impl Future<Output = ()> + Send + 'static {
     press_on_stalls_at(memory, PathBuf::from(PRESSURE_MEMORY))
 }
@@ -122,10 +125,9 @@ impl std::error::Error for StartError {
 fn search_is_unavailable(error: &SearchError<TriggerError>) -> bool {
     matches!(
         error,
-        SearchError::NoneAccepted
-            | SearchError::Failed(TriggerError::Open(
-                Errno::NOENT | Errno::ACCESS | Errno::ROFS
-            ))
+        SearchError::Failed(TriggerError::Open(
+            Errno::NOENT | Errno::ACCESS | Errno::ROFS
+        ))
     )
 }
 
@@ -234,22 +236,23 @@ enum SearchError<E> {
     Failed(E),
 }
 
-/// Steps from 0 by `WINDOW_STEP` until a window is accepted, then halves the
-/// gap between the last refused step and the accepted one until the ends are
-/// adjacent. The result is exact when every window above the smallest accepted
-/// one within that last step is accepted too. Otherwise the result is an
-/// accepted window that need not be the smallest.
+/// Probes `MIN_WINDOW_MICROS`, then each multiple of `WINDOW_STEP_MICROS`
+/// above it until a window is accepted. It then halves the gap between the
+/// last refused step and the accepted one until the ends are adjacent. The
+/// result is exact when every window above the smallest accepted one within
+/// that last step is accepted too. Otherwise the result is an accepted window
+/// that need not be the smallest.
 fn find_smallest_window<T, E>(
     mut register: impl FnMut(u32) -> Result<Answer<T>, E>,
 ) -> Result<(u32, T), SearchError<E>> {
-    let mut lower = 0;
-    let mut window = 0;
+    let mut lower = MIN_WINDOW_MICROS;
+    let mut window = MIN_WINDOW_MICROS;
     let (mut upper, mut best) = loop {
         match register(window) {
             Ok(Answer::Accepted(registration)) => break (window, registration),
             Ok(Answer::Refused) if window < u32::MAX => {
                 lower = window;
-                window = window.saturating_add(WINDOW_STEP);
+                window = (window / WINDOW_STEP_MICROS + 1).saturating_mul(WINDOW_STEP_MICROS);
             }
             Ok(Answer::Refused) => return Err(SearchError::NoneAccepted),
             Err(error) => return Err(SearchError::Failed(error)),
@@ -302,8 +305,21 @@ mod tests {
     use tokio::sync::mpsc;
 
     #[test]
+    fn the_search_accepts_the_documented_minimum_immediately() {
+        let mut calls = 0;
+        let (window, registration) = find_smallest_window(|window| {
+            calls += 1;
+            Ok::<_, Errno>(Answer::Accepted(window))
+        })
+        .expect("the documented minimum is accepted");
+        assert_eq!(window, 500_000);
+        assert_eq!(registration, 500_000);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
     fn the_search_finds_the_first_window_of_a_contiguous_accepted_set() {
-        for minimum in [1, 1_000_000, 1_000_001, u32::MAX] {
+        for minimum in [1_000_000, 1_000_001, 2_000_000, u32::MAX] {
             let (window, registration) = find_smallest_window(|window| {
                 if window >= minimum {
                     Ok::<_, Errno>(Answer::Accepted(window))
@@ -318,17 +334,17 @@ mod tests {
     }
 
     #[test]
-    fn the_search_finds_the_first_multiple_of_a_step() {
-        let multiple = 2_000_000;
+    fn the_search_finds_the_window_required_without_privilege() {
         let (window, _) = find_smallest_window(|window| {
-            if window > 0 && window % multiple == 0 {
+            // Documentation/accounting/psi.rst, "Triggers", checked 2026-10-29.
+            if window <= 10_000_000 && window.is_multiple_of(2_000_000) {
                 Ok::<_, Errno>(Answer::Accepted(window))
             } else {
                 Ok(Answer::Refused)
             }
         })
-        .expect("a multiple is accepted");
-        assert_eq!(window, multiple);
+        .expect("the unprivileged window is accepted");
+        assert_eq!(window, 2_000_000);
     }
 
     #[test]
@@ -400,7 +416,7 @@ mod tests {
     fn an_error_other_than_a_refused_window_ends_the_search() {
         let result = find_smallest_window(|window| match window {
             1_000_000 => Err(Errno::OPNOTSUPP),
-            0 => Ok(Answer::Refused),
+            MIN_WINDOW_MICROS => Ok(Answer::Refused),
             _ => Ok(Answer::Accepted(window)),
         });
         assert_eq!(result, Err(SearchError::Failed(Errno::OPNOTSUPP)));
@@ -492,18 +508,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_running_kernel_accepts_only_the_smallest_trigger() {
+    async fn the_running_kernel_accepts_only_the_smallest_trigger_at_or_above_the_minimum() {
         match register_smallest_trigger(Path::new(PRESSURE_MEMORY)) {
             Err(error) if search_is_unavailable(&error) => {
                 press_on_stalls_at(Memory::host(), PathBuf::from(PRESSURE_MEMORY)).await;
             }
             Err(error) => panic!("the search failed with an error from the kernel: {error:?}"),
             Ok(trigger) => {
+                assert!(
+                    trigger.window == 500_000 || trigger.window.is_multiple_of(2_000_000),
+                    "the kernel returned an unexpected window: {}",
+                    trigger.window
+                );
                 assert_eq!(
                     write_trigger(&trigger.descriptor, trigger.window),
                     Err(TriggerError::Write(Errno::BUSY))
                 );
-                if trigger.window > 0 {
+                if trigger.window > MIN_WINDOW_MICROS {
                     let descriptor =
                         open_pressure(Path::new(PRESSURE_MEMORY)).expect("the pressure file opens");
                     assert_eq!(
