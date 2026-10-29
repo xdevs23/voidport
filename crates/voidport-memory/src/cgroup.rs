@@ -17,7 +17,7 @@ use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use rustix::io::Errno;
 use tokio::io::unix::AsyncFd;
 
-use crate::Memory;
+use crate::{Memory, report_outside_pressure};
 
 const MEMORY_EVENTS: &str = "memory.events";
 
@@ -33,7 +33,9 @@ const EVENT_ROOM: usize = size_of::<libc::inotify_event>() + align_of::<libc::in
 /// The cgroup is resolved and watched at this call, so a change after it is
 /// not missed. The returned future needs a runtime with I/O enabled, and ends
 /// at once where there is nothing to watch.
-pub fn press_on_memory_events(memory: Arc<Memory>) -> impl Future<Output = ()> + Send + 'static {
+pub(crate) fn press_on_memory_events(
+    memory: Arc<Memory>,
+) -> impl Future<Output = ()> + Send + 'static {
     let changes = watch_own_cgroup();
     async move {
         let Some(changes) = changes else {
@@ -42,7 +44,7 @@ pub fn press_on_memory_events(memory: Arc<Memory>) -> impl Future<Output = ()> +
         let Err(error) = press_on_changes(changes, &memory).await;
         tracing::warn!(
             %error,
-            "The memory.events watch stopped. The program runs normally and detects memory shortage only when an allocation fails."
+            "The memory.events watch stopped."
         );
     }
 }
@@ -53,7 +55,7 @@ fn watch_own_cgroup() -> Option<OwnedFd> {
         Err(error) => {
             tracing::debug!(
                 %error,
-                "The program could not determine which cgroup it runs in. It does not watch memory.events and detects memory shortage only when an allocation fails."
+                "The memory.events source could not determine the cgroup of the process."
             );
             return None;
         }
@@ -61,15 +63,13 @@ fn watch_own_cgroup() -> Option<OwnedFd> {
     match watch(&files) {
         Ok(Some(changes)) => Some(changes),
         Ok(None) => {
-            tracing::debug!(
-                "The cgroup does not provide memory.events. The program runs without the memory pressure watch and detects memory shortage only when an allocation fails."
-            );
+            tracing::debug!("The cgroup does not provide memory.events.");
             None
         }
         Err(errno) => {
             tracing::warn!(
                 %errno,
-                "The memory.events watch could not be set up. The program runs normally and detects memory shortage only when an allocation fails."
+                "The memory.events watch could not be set up."
             );
             None
         }
@@ -108,7 +108,7 @@ fn event_files(cgroups: &ProcessCGroups, mounts: &MountInfos) -> Vec<PathBuf> {
 }
 
 /// `None` when none of `files` exists.
-pub(crate) fn watch(files: &[PathBuf]) -> Result<Option<OwnedFd>, Errno> {
+fn watch(files: &[PathBuf]) -> Result<Option<OwnedFd>, Errno> {
     let changes = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK)?;
     let mut watched = false;
     for file in files {
@@ -121,7 +121,7 @@ pub(crate) fn watch(files: &[PathBuf]) -> Result<Option<OwnedFd>, Errno> {
     Ok(watched.then_some(changes))
 }
 
-pub(crate) async fn press_on_changes(changes: OwnedFd, memory: &Memory) -> io::Result<Infallible> {
+async fn press_on_changes(changes: OwnedFd, memory: &Memory) -> io::Result<Infallible> {
     let changes = AsyncFd::new(changes)?;
     let mut buffer = [MaybeUninit::<u8>::uninit(); EVENT_ROOM];
     loop {
@@ -133,8 +133,7 @@ pub(crate) async fn press_on_changes(changes: OwnedFd, memory: &Memory) -> io::R
                 Ok(event) if event.events().contains(ReadFlags::IGNORED) => {}
                 // An overflow means that some changes were lost.
                 Ok(_) => {
-                    memory.press();
-                    memory.wake();
+                    report_outside_pressure(memory);
                 }
                 Err(Errno::AGAIN) => {
                     ready.clear_ready();
@@ -150,10 +149,7 @@ pub(crate) async fn press_on_changes(changes: OwnedFd, memory: &Memory) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Refused;
-    use crate::tests::pending;
     use procfs::FromBufRead;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn resolved(cgroups: &str, mounts: &str) -> Vec<PathBuf> {
         event_files(
@@ -215,7 +211,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_write_to_any_watched_file_raises_pressure_and_wakes_a_parked_allocation() {
+    async fn a_write_to_any_watched_file_raises_pressure() {
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let files = ["own", "parent"].map(|cgroup| scratch.path().join(cgroup));
         for file in &files {
@@ -225,18 +221,12 @@ mod tests {
             let memory = Memory::host();
             let changes = watch(&files).expect("the watch").expect("a watched file");
             let mut watching = std::pin::pin!(press_on_changes(changes, &memory));
-            let giving = AtomicBool::new(false);
-            let mut asked = std::pin::pin!(
-                memory.obtain(|_| { giving.load(Ordering::SeqCst).then_some(()).ok_or(Refused) })
-            );
-            assert!(pending(asked.as_mut()).await, "the attempt is refused");
             let pressure = memory.pressure();
 
-            giving.store(true, Ordering::SeqCst);
             std::fs::write(file, "high 1\n").expect("the file is written");
             tokio::select! {
                 error = &mut watching => panic!("the watch ended: {error:?}"),
-                ((), ()) = async { tokio::join!(pressure, asked) } => {}
+                () = pressure => {}
             }
         }
     }

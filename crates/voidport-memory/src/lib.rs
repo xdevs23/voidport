@@ -1,13 +1,12 @@
-//! Memory given back outside this process raises a wake through a change of a
-//! watched `memory.events` ([`cgroup`]) or a memory stall reported by Linux
-//! pressure stall information ([`psi`]). Any other memory freed outside raises
-//! none, and a parked request then waits until [`Memory::wake`] is called.
+//! Memory given back outside this process wakes a parked request through
+//! [`press_on_outside_pressure`]. Other memory freed outside does not wake a
+//! parked request. That request waits until [`Memory::wake`] is called.
 
 #![forbid(unsafe_code)]
 
-pub mod cgroup;
+mod cgroup;
 mod places;
-pub mod psi;
+mod psi;
 mod sources;
 
 use std::alloc::Layout;
@@ -27,6 +26,11 @@ use tokio::sync::Notify;
 
 pub use places::{Places, Promise, Spare, Spent};
 pub use sources::press_on_outside_pressure;
+
+fn report_outside_pressure(memory: &Memory) {
+    memory.press();
+    memory.wake();
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Refused;

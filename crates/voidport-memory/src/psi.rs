@@ -1,9 +1,10 @@
 //! Linux pressure stall information reports a stall of any task on the host.
-//! The trigger keeps the smallest window found by asking the kernel, rather
-//! than a window chosen here (Documentation/accounting/psi.rst, "Triggers",
-//! checked 2026-10-28).
+//! The trigger uses the smallest window that the kernel accepts. The program
+//! finds that window by asking the kernel, instead of choosing one here
+//! (Documentation/accounting/psi.rst, "Triggers", checked 2026-10-28).
 
 use std::convert::Infallible;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::io::Write as _;
@@ -16,90 +17,199 @@ use rustix::io::Errno;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
-use crate::Memory;
+use crate::{Memory, report_outside_pressure};
 
 const PRESSURE_MEMORY: &str = "/proc/pressure/memory";
+const STALL_KIND: &str = "some";
+/// One microsecond is the smallest threshold of the format and means any stall.
+const ANY_STALL_MICROS: u32 = 1;
+/// The approved stepped search starts with this interval between probes.
 const WINDOW_STEP: u32 = 1_000_000;
-const TRIGGER_ROOM: usize = "some 1 ".len() + u32::MAX.ilog10() as usize + 2;
+const ANY_STALL_DIGITS: usize = ANY_STALL_MICROS.ilog10() as usize + 1;
+/// The kernel reads the window with `%u`.
+const MAX_WINDOW_DIGITS: usize = u32::MAX.ilog10() as usize + 1;
+const TRIGGER_SEPARATORS: usize = 2;
+/// The kernel's trigger format requires a trailing zero byte.
+const TRAILING_ZERO: usize = 1;
+const TRIGGER_ROOM: usize =
+    STALL_KIND.len() + ANY_STALL_DIGITS + MAX_WINDOW_DIGITS + TRIGGER_SEPARATORS + TRAILING_ZERO;
 
-/// The search is synchronous because each answer is one write to the kernel.
-/// The entry point runs it on the blocking pool.
-pub fn press_on_stalls(memory: Arc<Memory>) -> impl Future<Output = ()> + Send + 'static {
+/// Registers the smallest trigger the kernel accepts and presses memory on
+/// each report. The future needs a runtime with I/O and a blocking pool, and
+/// ends at once where PSI is absent or unusable.
+pub(crate) fn press_on_stalls(memory: Arc<Memory>) -> impl Future<Output = ()> + Send + 'static {
     press_on_stalls_at(memory, PathBuf::from(PRESSURE_MEMORY))
 }
 
-pub(crate) async fn press_on_stalls_at(memory: Arc<Memory>, path: PathBuf) {
-    let descriptor = match tokio::task::spawn_blocking(move || register(&path)).await {
-        Ok(Ok((_window, descriptor))) => descriptor,
-        Ok(Err(RegistrationError::Unavailable(error))) => {
-            tracing::debug!(
-                %error,
-                "Linux memory pressure stall information is unavailable. The program runs without the PSI pressure source."
-            );
-            return;
-        }
-        Ok(Err(RegistrationError::Failed(error))) => {
-            warn_start_failure(error);
+async fn press_on_stalls_at(memory: Arc<Memory>, path: PathBuf) {
+    let reports = match start(path).await {
+        Ok(reports) => reports,
+        Err(StartError::Cancelled) => return,
+        Err(error) if error.is_unavailable() => {
+            tracing::debug!(%error, "The PSI memory pressure source is unavailable.");
             return;
         }
         Err(error) => {
-            warn_start_failure(error);
+            tracing::warn!(%error, "The PSI memory pressure source could not start.");
             return;
         }
     };
-    let reports = match AsyncFd::with_interest(descriptor, Interest::PRIORITY) {
-        Ok(descriptor) => KernelReports(descriptor),
-        Err(error) => {
-            warn_start_failure(error);
-            return;
-        }
-    };
+    tracing::debug!(
+        window_micros = reports.window_micros,
+        "The PSI memory pressure source started."
+    );
     let Err(error) = press_on_reports(reports, &memory).await;
-    tracing::warn!(
-        %error,
-        "The PSI memory pressure source stopped. The other memory pressure sources keep running."
-    );
+    tracing::warn!(%error, "The PSI memory pressure source stopped.");
 }
 
-fn warn_start_failure(error: impl std::fmt::Display) {
-    tracing::warn!(
-        %error,
-        "The PSI memory pressure source could not start. The other memory pressure sources keep running."
-    );
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RegistrationError {
-    Unavailable(Errno),
-    Failed(Errno),
-}
-
-fn register(path: &Path) -> Result<(u32, OwnedFd), RegistrationError> {
-    smallest(|window| try_register(path, window)).map_err(|error| match error {
-        Errno::NOENT | Errno::ACCESS | Errno::ROFS => RegistrationError::Unavailable(error),
-        _ => RegistrationError::Failed(error),
+async fn start(path: PathBuf) -> Result<KernelReports, StartError> {
+    let trigger = match tokio::task::spawn_blocking(move || register_smallest_trigger(&path)).await
+    {
+        Ok(result) => result.map_err(StartError::Search)?,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_cancelled) => return Err(StartError::Cancelled),
+    };
+    let window_micros = trigger.window;
+    let descriptor = AsyncFd::with_interest(trigger.descriptor, Interest::PRIORITY)
+        .map_err(StartError::Watch)?;
+    Ok(KernelReports {
+        descriptor,
+        window_micros,
     })
 }
 
-fn try_register(path: &Path, window: u32) -> Result<OwnedFd, Errno> {
-    let descriptor = rustix::fs::open(
+#[derive(Debug)]
+enum StartError {
+    Search(SearchError<TriggerError>),
+    Watch(io::Error),
+    Cancelled,
+}
+
+impl StartError {
+    fn is_unavailable(&self) -> bool {
+        match self {
+            Self::Search(error) => search_is_unavailable(error),
+            Self::Watch(_) | Self::Cancelled => false,
+        }
+    }
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Search(SearchError::NoneAccepted) => {
+                f.write_str("the kernel accepted no PSI trigger window")
+            }
+            Self::Search(SearchError::Failed(error)) => fmt::Display::fmt(error, f),
+            Self::Watch(error) => {
+                write!(f, "cannot watch the Linux memory pressure trigger: {error}")
+            }
+            Self::Cancelled => f.write_str("the runtime cancelled the PSI memory pressure source"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Search(SearchError::Failed(error)) => Some(error),
+            Self::Watch(error) => Some(error),
+            Self::Search(SearchError::NoneAccepted) | Self::Cancelled => None,
+        }
+    }
+}
+
+fn search_is_unavailable(error: &SearchError<TriggerError>) -> bool {
+    matches!(
+        error,
+        SearchError::NoneAccepted
+            | SearchError::Failed(TriggerError::Open(
+                Errno::NOENT | Errno::ACCESS | Errno::ROFS
+            ))
+    )
+}
+
+#[derive(Debug)]
+struct Trigger {
+    window: u32,
+    descriptor: OwnedFd,
+}
+
+/// A refused write registers no trigger, so the next try uses the same
+/// descriptor. While a smaller window is tried, the search uses the accepted
+/// descriptor. Dropping the previous value closes its descriptor when a
+/// smaller one is accepted.
+fn register_smallest_trigger(path: &Path) -> Result<Trigger, SearchError<TriggerError>> {
+    let mut spare = None;
+    let (window, descriptor) = find_smallest_window(|window| {
+        let descriptor = match spare.take() {
+            Some(descriptor) => descriptor,
+            None => open_pressure(path).map_err(TriggerError::Open)?,
+        };
+        match write_trigger(&descriptor, window) {
+            Ok(()) => Ok(Answer::Accepted(descriptor)),
+            Err(TriggerError::Write(Errno::INVAL)) => {
+                spare = Some(descriptor);
+                Ok(Answer::Refused)
+            }
+            Err(error) => Err(error),
+        }
+    })?;
+    Ok(Trigger { window, descriptor })
+}
+
+fn open_pressure(path: &Path) -> Result<OwnedFd, Errno> {
+    rustix::fs::open(
         path,
         OFlags::RDWR | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
-    )?;
-    write_trigger(&descriptor, window)?;
-    Ok(descriptor)
+    )
 }
 
-fn write_trigger(descriptor: &OwnedFd, window: u32) -> Result<(), Errno> {
+#[derive(Debug, Eq, PartialEq)]
+enum TriggerError {
+    Open(Errno),
+    Write(Errno),
+    ShortWrite { written: usize, len: usize },
+}
+
+impl fmt::Display for TriggerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Open(error) => {
+                write!(f, "cannot open the Linux memory pressure file: {error}")
+            }
+            Self::Write(error) => {
+                write!(f, "cannot write the Linux memory pressure trigger: {error}")
+            }
+            Self::ShortWrite { written, len } => {
+                write!(
+                    f,
+                    "wrote {written} of {len} bytes of the Linux memory pressure trigger"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for TriggerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Open(error) | Self::Write(error) => Some(error),
+            Self::ShortWrite { .. } => None,
+        }
+    }
+}
+
+fn write_trigger(descriptor: &OwnedFd, window: u32) -> Result<(), TriggerError> {
     let mut line = [0; TRIGGER_ROOM];
     let len = format_trigger(window, &mut line);
     loop {
         match rustix::io::write(descriptor, &line[..len]) {
             Ok(written) if written == len => return Ok(()),
-            Ok(_) => return Err(Errno::IO),
+            Ok(written) => return Err(TriggerError::ShortWrite { written, len }),
             Err(Errno::INTR) => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(TriggerError::Write(error)),
         }
     }
 }
@@ -107,35 +217,53 @@ fn write_trigger(descriptor: &OwnedFd, window: u32) -> Result<(), Errno> {
 fn format_trigger(window: u32, line: &mut [u8; TRIGGER_ROOM]) -> usize {
     let mut unwritten = line.as_mut_slice();
     unwritten
-        .write_fmt(format_args!("some 1 {window}\0"))
+        .write_fmt(format_args!("{STALL_KIND} {ANY_STALL_MICROS} {window}\0"))
         .expect("the largest trigger line fits its stack array");
     TRIGGER_ROOM - unwritten.len()
 }
 
-/// The accepted registration is kept while a smaller window is tried. Dropping
-/// the previous value closes its descriptor when a smaller one is accepted.
-fn smallest<T>(mut register: impl FnMut(u32) -> Result<T, Errno>) -> Result<(u32, T), Errno> {
+#[derive(Debug, Eq, PartialEq)]
+enum Answer<T> {
+    Accepted(T),
+    Refused,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum SearchError<E> {
+    NoneAccepted,
+    Failed(E),
+}
+
+/// Steps from 0 by `WINDOW_STEP` until a window is accepted, then halves the
+/// gap between the last refused step and the accepted one until the ends are
+/// adjacent. The result is exact when every window above the smallest accepted
+/// one within that last step is accepted too. Otherwise the result is an
+/// accepted window that need not be the smallest.
+fn find_smallest_window<T, E>(
+    mut register: impl FnMut(u32) -> Result<Answer<T>, E>,
+) -> Result<(u32, T), SearchError<E>> {
     let mut lower = 0;
     let mut window = 0;
     let (mut upper, mut best) = loop {
         match register(window) {
-            Ok(registration) => break (window, registration),
-            Err(Errno::INVAL) if window < u32::MAX => {
+            Ok(Answer::Accepted(registration)) => break (window, registration),
+            Ok(Answer::Refused) if window < u32::MAX => {
                 lower = window;
                 window = window.saturating_add(WINDOW_STEP);
             }
-            Err(error) => return Err(error),
+            Ok(Answer::Refused) => return Err(SearchError::NoneAccepted),
+            Err(error) => return Err(SearchError::Failed(error)),
         }
     };
     while upper - lower > 1 {
         let middle = lower + (upper - lower) / 2;
         match register(middle) {
-            Ok(registration) => {
+            Ok(Answer::Accepted(registration)) => {
                 upper = middle;
                 best = registration;
             }
-            Err(Errno::INVAL) => lower = middle,
-            Err(error) => return Err(error),
+            Ok(Answer::Refused) => lower = middle,
+            Err(error) => return Err(SearchError::Failed(error)),
         }
     }
     Ok((upper, best))
@@ -145,11 +273,14 @@ trait Reports {
     async fn next(&mut self) -> io::Result<()>;
 }
 
-struct KernelReports(AsyncFd<OwnedFd>);
+struct KernelReports {
+    descriptor: AsyncFd<OwnedFd>,
+    window_micros: u32,
+}
 
 impl Reports for KernelReports {
     async fn next(&mut self) -> io::Result<()> {
-        let mut ready = self.0.ready(Interest::PRIORITY).await?;
+        let mut ready = self.descriptor.ready(Interest::PRIORITY).await?;
         ready.clear_ready();
         Ok(())
     }
@@ -158,8 +289,7 @@ impl Reports for KernelReports {
 async fn press_on_reports(mut reports: impl Reports, memory: &Memory) -> io::Result<Infallible> {
     loop {
         reports.next().await?;
-        memory.press();
-        memory.wake();
+        report_outside_pressure(memory);
     }
 }
 
@@ -173,12 +303,12 @@ mod tests {
 
     #[test]
     fn the_search_finds_the_first_window_of_a_contiguous_accepted_set() {
-        for minimum in [1, WINDOW_STEP, WINDOW_STEP + 1, u32::MAX] {
-            let (window, registration) = smallest(|window| {
+        for minimum in [1, 1_000_000, 1_000_001, u32::MAX] {
+            let (window, registration) = find_smallest_window(|window| {
                 if window >= minimum {
-                    Ok(window)
+                    Ok::<_, Errno>(Answer::Accepted(window))
                 } else {
-                    Err(Errno::INVAL)
+                    Ok(Answer::Refused)
                 }
             })
             .expect("a window is accepted");
@@ -189,12 +319,12 @@ mod tests {
 
     #[test]
     fn the_search_finds_the_first_multiple_of_a_step() {
-        let multiple = 2 * WINDOW_STEP;
-        let (window, _) = smallest(|window| {
+        let multiple = 2_000_000;
+        let (window, _) = find_smallest_window(|window| {
             if window > 0 && window % multiple == 0 {
-                Ok(window)
+                Ok::<_, Errno>(Answer::Accepted(window))
             } else {
-                Err(Errno::INVAL)
+                Ok(Answer::Refused)
             }
         })
         .expect("a multiple is accepted");
@@ -203,12 +333,12 @@ mod tests {
 
     #[test]
     fn the_search_finds_one_single_step_value() {
-        let only = 3 * WINDOW_STEP;
-        let (window, _) = smallest(|window| {
+        let only = 3_000_000;
+        let (window, _) = find_smallest_window(|window| {
             if window == only {
-                Ok(window)
+                Ok::<_, Errno>(Answer::Accepted(window))
             } else {
-                Err(Errno::INVAL)
+                Ok(Answer::Refused)
             }
         })
         .expect("the step value is accepted");
@@ -216,21 +346,22 @@ mod tests {
     }
 
     #[test]
-    fn the_search_refuses_an_empty_accepted_set() {
-        let result = smallest::<u32>(|_| Err(Errno::INVAL));
-        assert_eq!(result, Err(Errno::INVAL));
+    fn the_search_fails_without_an_accepted_window() {
+        let result = find_smallest_window::<u32, Errno>(|_| Ok(Answer::Refused));
+        assert_eq!(result, Err(SearchError::NoneAccepted));
     }
 
     #[test]
-    fn the_search_makes_no_call_after_an_acceptance_at_zero() {
-        let mut calls = 0;
-        let (window, _) = smallest(|window| {
-            calls += 1;
-            Ok(window)
+    fn the_search_returns_an_accepted_window_that_is_not_the_smallest() {
+        let (window, _) = find_smallest_window(|window| {
+            if matches!(window, 1_250_000 | 2_000_000) {
+                Ok::<_, Errno>(Answer::Accepted(window))
+            } else {
+                Ok(Answer::Refused)
+            }
         })
-        .expect("zero is accepted");
-        assert_eq!(window, 0);
-        assert_eq!(calls, 1);
+        .expect("a window is accepted");
+        assert_eq!(window, 2_000_000);
     }
 
     struct Live(Arc<AtomicUsize>);
@@ -249,17 +380,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_registration_of_the_window_found_stays_alive() {
+    fn only_the_descriptor_of_the_window_found_is_still_open() {
         let live = Arc::new(AtomicUsize::new(0));
-        let (window, best) = smallest(|window| {
-            if window > WINDOW_STEP {
-                Ok(Live::new(&live))
+        let (window, best) = find_smallest_window(|window| {
+            if window > 1_000_000 {
+                Ok::<_, Errno>(Answer::Accepted(Live::new(&live)))
             } else {
-                Err(Errno::INVAL)
+                Ok(Answer::Refused)
             }
         })
         .expect("a window is accepted");
-        assert_eq!(window, WINDOW_STEP + 1);
+        assert_eq!(window, 1_000_001);
         assert_eq!(live.load(Ordering::SeqCst), 1);
         drop(best);
         assert_eq!(live.load(Ordering::SeqCst), 0);
@@ -267,12 +398,25 @@ mod tests {
 
     #[test]
     fn an_error_other_than_a_refused_window_ends_the_search() {
-        let result = smallest(|window| match window {
-            0 => Err(Errno::INVAL),
-            WINDOW_STEP => Err(Errno::OPNOTSUPP),
-            _ => Ok(window),
+        let result = find_smallest_window(|window| match window {
+            1_000_000 => Err(Errno::OPNOTSUPP),
+            0 => Ok(Answer::Refused),
+            _ => Ok(Answer::Accepted(window)),
         });
-        assert_eq!(result, Err(Errno::OPNOTSUPP));
+        assert_eq!(result, Err(SearchError::Failed(Errno::OPNOTSUPP)));
+    }
+
+    #[test]
+    fn an_error_during_halving_is_returned_and_closes_the_accepted_descriptor() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let result = find_smallest_window(|window| match window {
+            1_500_000 => Err(Errno::OPNOTSUPP),
+            window if window > 1_000_000 => Ok(Answer::Accepted(Live::new(&live))),
+            _ => Ok(Answer::Refused),
+        });
+        let error = result.err().expect("the halving error is returned");
+        assert_eq!(error, SearchError::Failed(Errno::OPNOTSUPP));
+        assert_eq!(live.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -306,7 +450,7 @@ mod tests {
         let mut asked = std::pin::pin!(
             memory.obtain(|_| { giving.load(Ordering::SeqCst).then_some(()).ok_or(Refused) })
         );
-        assert!(pending(asked.as_mut()).await, "the attempt is refused");
+        assert!(pending(asked.as_mut()).await, "the attempt is rejected");
         let pressure = memory.pressure();
 
         giving.store(true, Ordering::SeqCst);
@@ -314,6 +458,17 @@ mod tests {
         tokio::select! {
             error = &mut watching => panic!("the watch ended: {error:?}"),
             ((), ()) = async { tokio::join!(pressure, asked) } => {}
+        }
+
+        let mut again = std::pin::pin!(memory.pressure());
+        assert!(
+            pending(again.as_mut()).await,
+            "one report raises pressure once"
+        );
+        send.send(Ok(())).expect("the second report is sent");
+        tokio::select! {
+            error = &mut watching => panic!("the watch ended: {error:?}"),
+            () = again.as_mut() => {}
         }
     }
 
@@ -337,18 +492,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_running_kernel_keeps_only_the_smallest_registered_trigger() {
-        match register(Path::new(PRESSURE_MEMORY)) {
-            Err(RegistrationError::Unavailable(_)) => {
+    async fn the_running_kernel_accepts_only_the_smallest_trigger() {
+        match register_smallest_trigger(Path::new(PRESSURE_MEMORY)) {
+            Err(error) if search_is_unavailable(&error) => {
                 press_on_stalls_at(Memory::host(), PathBuf::from(PRESSURE_MEMORY)).await;
             }
-            Err(error) => panic!("the running kernel refused the search: {error:?}"),
-            Ok((window, trigger)) => {
-                assert_eq!(write_trigger(&trigger, window), Err(Errno::BUSY));
-                if window > 0 {
+            Err(error) => panic!("the search failed with an error from the kernel: {error:?}"),
+            Ok(trigger) => {
+                assert_eq!(
+                    write_trigger(&trigger.descriptor, trigger.window),
+                    Err(TriggerError::Write(Errno::BUSY))
+                );
+                if trigger.window > 0 {
+                    let descriptor =
+                        open_pressure(Path::new(PRESSURE_MEMORY)).expect("the pressure file opens");
                     assert_eq!(
-                        try_register(Path::new(PRESSURE_MEMORY), window - 1).map(|_| ()),
-                        Err(Errno::INVAL)
+                        write_trigger(&descriptor, trigger.window - 1),
+                        Err(TriggerError::Write(Errno::INVAL))
                     );
                 }
             }
