@@ -101,6 +101,7 @@ async fn converse(
         line = given_back;
         let response = match answer {
             Handled::Answered(response) => response,
+            Handled::SessionList => Response::ok(service.session_list().await),
             Handled::OnceDisconnected => session_list_once_disconnected(&service, &mut stop).await,
         };
         if respond(&mut writer, &response, &mut stop, service.memory()).await?

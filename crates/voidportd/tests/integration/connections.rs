@@ -33,7 +33,10 @@ use voidport_test_support::until;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 fn sessions(fixture: &Fixture) -> Vec<SessionSummary> {
-    fixture.server.service().sessions().list()
+    let service = fixture.server.service();
+    tokio::runtime::Runtime::new()
+        .expect("a runtime")
+        .block_on(service.sessions().list(service.memory()))
 }
 
 fn session(fixture: &Fixture) -> SessionSummary {

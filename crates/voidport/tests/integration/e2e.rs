@@ -1285,14 +1285,10 @@ fn parked_lock_waiter(fixture: &Fixture, path: &Path) -> KilledOnDrop {
 }
 
 fn parked_lock_requests(fixture: &Fixture) -> usize {
-    fixture
-        .server
-        .service()
-        .sessions()
-        .live()
-        .iter()
-        .map(|session| session.locks().waiting_requests())
-        .sum()
+    let sessions = fixture.server.service().sessions();
+    let mut total = 0;
+    sessions.walk(|session| total += session.locks().waiting_requests());
+    total
 }
 
 /// Run any other way, it does nothing.

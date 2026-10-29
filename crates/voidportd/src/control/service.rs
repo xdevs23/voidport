@@ -137,6 +137,7 @@ impl Published {
 #[derive(Debug)]
 pub enum Handled {
     Answered(Response),
+    SessionList,
     OnceDisconnected,
 }
 
@@ -310,7 +311,7 @@ impl Service {
                 spec.auth = mode;
                 Ok(())
             }),
-            Request::SessionList {} => Ok(self.session_list()),
+            Request::SessionList {} => return Handled::SessionList,
             Request::SessionListOnceDisconnected {} => return Handled::OnceDisconnected,
             Request::ListenerAdd { listener } => self.listener_add(&listener),
             Request::ListenerRemove { endpoint } => self.listener_remove(&endpoint),
@@ -324,7 +325,7 @@ impl Service {
 
     pub async fn session_list_once_disconnected(&self) -> Reply {
         self.open_connections.none().await;
-        self.session_list()
+        self.session_list().await
     }
 
     fn server_info(&self) -> Reply {
@@ -363,9 +364,9 @@ impl Service {
         Reply::NamespaceList { namespaces }
     }
 
-    fn session_list(&self) -> Reply {
+    pub async fn session_list(&self) -> Reply {
         Reply::SessionList {
-            sessions: self.sessions.list(),
+            sessions: self.sessions.list(&self.memory).await,
         }
     }
 
@@ -669,7 +670,7 @@ impl Service {
     fn publish(&self, document: StateDocument, registry: Registry) {
         let before = self.published.snapshot();
         self.published.publish(Snapshot { document, registry });
-        for session in self.sessions.live() {
+        self.sessions.walk(|session| {
             let name = session.namespace_name();
             let replaced = match (before.registry.get(name), self.published.namespace(name)) {
                 (Some(before), Some(now)) => !Arc::ptr_eq(&before, &now),
@@ -678,7 +679,7 @@ impl Service {
             if replaced {
                 session.recall_grants();
             }
-        }
+        });
     }
 
     /// Takes the mutation lock, ignoring poisoning: a panicking mutation

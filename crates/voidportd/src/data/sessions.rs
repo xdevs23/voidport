@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -54,7 +52,22 @@ impl Asking {
 #[derive(Debug, Default)]
 struct State {
     next_id: u64,
-    live: HashMap<u64, Arc<Session>>,
+    /// Stored in id order so a walk can resume after one session without a
+    /// snapshot allocation.
+    live: Vec<Arc<Session>>,
+}
+
+impl State {
+    fn find(&self, id: u64) -> Result<usize, usize> {
+        self.live.binary_search_by_key(&id, |session| session.id())
+    }
+
+    fn after(&self, previous: Option<u64>) -> Option<Arc<Session>> {
+        let at = previous.map_or(0, |id| {
+            self.live.partition_point(|session| session.id() <= id)
+        });
+        self.live.get(at).map(Arc::clone)
+    }
 }
 
 impl Sessions {
@@ -96,11 +109,10 @@ impl Sessions {
             .obtain(|attempt| {
                 let mut state = self.locked();
                 attempt.reserve(&mut state.live, 1)?;
-                match state.live.entry(id) {
-                    Entry::Vacant(vacant) => {
-                        let _registered = vacant.insert(Arc::clone(&session));
-                    }
-                    Entry::Occupied(_) => tracing::error!(id, "a session id was registered twice"),
+                if let Err(at) = state.find(id) {
+                    state.live.insert(at, Arc::clone(&session));
+                } else {
+                    tracing::error!(id, "a session id was registered twice");
                 }
                 Ok(())
             })
@@ -110,17 +122,25 @@ impl Sessions {
 
     #[must_use]
     pub fn get(&self, id: u64) -> Option<Arc<Session>> {
-        self.locked().live.get(&id).map(Arc::clone)
+        let state = self.locked();
+        let at = state.find(id).ok()?;
+        Some(Arc::clone(&state.live[at]))
     }
 
-    /// A snapshot in the order of the session ids: a session that ends while
-    /// the caller walks is kept alive by the reference in the snapshot instead
-    /// of disappearing mid-walk.
-    #[must_use]
-    pub fn live(&self) -> Vec<Arc<Session>> {
-        let mut live: Vec<Arc<Session>> = self.locked().live.values().map(Arc::clone).collect();
-        live.sort_unstable_by_key(|session| session.id());
-        live
+    /// Calls `visit` in id order. Each session is referenced only while it is
+    /// being visited. A session registered while the walk is in progress is
+    /// visited when its id follows the last one; one removed before its turn is
+    /// skipped. `visit` runs without the registry lock.
+    pub fn walk(&self, mut visit: impl FnMut(&Arc<Session>)) {
+        let mut previous = None;
+        loop {
+            let next = self.locked().after(previous);
+            let Some(session) = next else {
+                return;
+            };
+            previous = Some(session.id());
+            visit(&session);
+        }
     }
 
     /// `None` while no session asked, without taking a lock.
@@ -144,16 +164,21 @@ impl Sessions {
         }
     }
 
-    /// In the order of the session ids.
-    #[must_use]
-    pub fn list(&self) -> Vec<SessionSummary> {
-        let mut list: Vec<SessionSummary> = self
-            .locked()
-            .live
-            .values()
-            .map(|session| session.summary())
-            .collect();
-        list.sort_unstable_by_key(|summary| summary.id);
+    /// In the order of the session ids, in room reserved through `memory`.
+    pub async fn list(&self, memory: &Arc<Memory>) -> Vec<SessionSummary> {
+        let count = self.len();
+        let mut list = Vec::new();
+        memory
+            .obtain(|attempt| attempt.reserve(&mut list, count))
+            .await;
+        let mut left = count;
+        self.walk(|session| {
+            if left > 0 {
+                // Within the room reserved above, so this cannot allocate again.
+                list.push(session.summary());
+                left -= 1;
+            }
+        });
         list
     }
 
@@ -192,7 +217,9 @@ impl Drop for Registered {
     fn drop(&mut self) {
         let asked = (self.removed_names == RemovedNames::Asked)
             .then(|| self.sessions.asking.remove(self.id));
-        let removed = self.sessions.locked().live.remove(&self.id);
+        let mut state = self.sessions.locked();
+        let removed = state.find(self.id).ok().map(|at| state.live.remove(at));
+        drop(state);
         // Dropped with the locks released: the last reference tears the whole
         // session down, and every handshake and session list waits on the lock.
         drop((asked, removed));
@@ -216,6 +243,74 @@ pub(super) fn id_after(last: u64) -> Result<u64, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_walk_is_in_id_order_and_skips_a_session_removed_during_it() {
+        use crate::data::conn::tests::harness::Plane;
+        use crate::data::session::Link;
+
+        let plane = Plane::start("sessions-walk");
+        let (first, first_serving) = plane.mount().await;
+        let (second, second_serving) = plane.mount().await;
+        let (third, third_serving) = plane.mount().await;
+        let sessions = plane.plane.sessions();
+        let mut visited = Vec::new();
+        sessions.walk(|session| visited.push(session.id()));
+        assert_eq!(visited, [1, 2, 3]);
+
+        let mut visited = Vec::new();
+        sessions.walk(|session| {
+            visited.push(session.id());
+            if session.id() == 1 {
+                let second = sessions.get(2).expect("the second session");
+                drop(second.detach(&Link::new(1)));
+            }
+        });
+        assert_eq!(visited, [1, 3]);
+
+        for id in [1, 2, 3] {
+            if let Some(session) = sessions.get(id) {
+                session.end();
+            }
+        }
+        drop((first, second, third));
+        for serving in [first_serving, second_serving, third_serving] {
+            serving.await.expect("the connection ended");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_list_whose_allocation_fails_parks_until_a_wake() {
+        use std::sync::atomic::AtomicBool;
+
+        let refusing = Arc::new(AtomicBool::new(false));
+        let memory = Memory::refusing({
+            let refusing = Arc::clone(&refusing);
+            move |ask| ask.is::<SessionSummary>() && refusing.load(Ordering::SeqCst)
+        });
+        let plane = crate::data::conn::tests::harness::Plane::start_with(
+            "sessions-list-refused",
+            Arc::clone(&memory),
+        );
+        let (client, serving) = plane.mount().await;
+        let sessions = plane.plane.sessions();
+        refusing.store(true, Ordering::SeqCst);
+        let pressure = memory.pressure();
+        let listing = tokio::spawn({
+            let memory = Arc::clone(&memory);
+            async move { sessions.list(&memory).await }
+        });
+        pressure.await;
+        assert_eq!(memory.parked(), 1);
+
+        refusing.store(false, Ordering::SeqCst);
+        memory.wake();
+        let list = listing.await.expect("joined");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, 1);
+        drop(client);
+        serving.await.expect("the connection ended");
+    }
 
     #[test]
     fn session_ids_start_at_one() {

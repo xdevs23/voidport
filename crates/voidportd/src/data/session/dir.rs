@@ -228,18 +228,18 @@ impl Session {
     /// left naming the old place would drop recorded truth at the next restart.
     pub fn rebind(&self, moves: &[Move]) {
         self.records.relocate(moves);
-        let peers = self
-            .peers
-            .upgrade()
-            .map(|peers| peers.live())
-            .unwrap_or_default();
-        self.each_mount(&peers, |mount| {
-            let mut nodes = mount.nodes();
+        {
+            let mut nodes = self.nodes();
             nodes.rebind_moved(moves);
-            if mount.name == self.name {
-                nodes.place_moved(moves);
-            }
-        });
+            nodes.place_moved(moves);
+        }
+        if let Some(peers) = self.peers.upgrade() {
+            peers.walk(|mount| {
+                if !std::ptr::eq(mount.as_ref(), self) {
+                    mount.nodes().rebind_moved(moves);
+                }
+            });
+        }
     }
 
     /// This mount first, then every one of `peers` but this one.

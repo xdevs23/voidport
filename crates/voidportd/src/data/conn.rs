@@ -2667,7 +2667,7 @@ pub(crate) mod tests {
             let (mut joined, joined_serving) = plane.connect();
             let reply = joined.call_raw(0, &join, &token).await;
             assert_eq!(hello_status(&reply), 0, "joined");
-            let session = plane.plane.sessions().live().remove(0);
+            let session = plane.plane.sessions().get(1).expect("one session is registered");
             assert_eq!(session.open_connections(), 2);
 
             session.end();
@@ -2779,7 +2779,7 @@ pub(crate) mod tests {
         async fn subscribing_while_a_connection_closes_leaves_one_subscriber() {
             let plane = Plane::start("conn-subscribe-close");
             let (first, serving) = plane.mount().await;
-            let session = plane.plane.sessions().live().remove(0);
+            let session = plane.plane.sessions().get(1).expect("one session is registered");
             for round in 0..500 {
                 let one = session.attach(plane.plane.memory()).await.expect("one");
                 let two = session.attach(plane.plane.memory()).await.expect("two");
@@ -2838,7 +2838,7 @@ pub(crate) mod tests {
         async fn a_subscription_on_a_closed_connection_installs_nothing() {
             let plane = Plane::start("conn-subscribe-closed");
             let (first, serving) = plane.mount().await;
-            let session = plane.plane.sessions().live().remove(0);
+            let session = plane.plane.sessions().get(1).expect("one session is registered");
             let closed = session
                 .attach(plane.plane.memory())
                 .await
@@ -3366,12 +3366,12 @@ pub(crate) mod tests {
             let memory = Arc::clone(plane.plane.memory());
             let (mut parked, serving, hello) = mounting(&plane);
             let pressure = memory.pressure();
-            refuse(&refused, Some(one::<(u64, Arc<Session>)>()));
+            refuse(&refused, Some(one::<Arc<Session>>()));
             parked.send(&hello).await;
             pressure.await;
             assert_eq!(memory.parked(), 1, "the place in the registry parks");
             assert!(
-                plane.plane.sessions().live().is_empty(),
+                plane.plane.sessions().is_empty(),
                 "not registered yet"
             );
 
@@ -3379,7 +3379,7 @@ pub(crate) mod tests {
             memory.wake();
             let reply = parked.reply().await;
             assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "mounted");
-            assert_eq!(plane.plane.sessions().live().len(), 1);
+            assert_eq!(plane.plane.sessions().len(), 1);
             drop(parked);
             serving.await.expect("the connection ended");
         }

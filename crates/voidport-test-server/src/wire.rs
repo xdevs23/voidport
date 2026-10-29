@@ -415,10 +415,9 @@ impl WireClient {
         drop(self);
         let sessions = server.service().sessions();
         server.until(|| {
-            !sessions
-                .live()
-                .iter()
-                .any(|session| session.token().as_bytes() == token)
+            let mut found = false;
+            sessions.walk(|session| found |= session.token().as_bytes() == token);
+            !found
         });
     }
 

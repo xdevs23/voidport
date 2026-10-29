@@ -61,7 +61,10 @@ impl Server {
     }
 
     fn sessions(&self) -> Vec<SessionSummary> {
-        self.running.service().sessions().list()
+        let service = self.running.service();
+        tokio::runtime::Runtime::new()
+            .expect("a runtime")
+            .block_on(service.sessions().list(service.memory()))
     }
 
     fn host_file(&self, name: &str) -> PathBuf {
