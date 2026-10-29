@@ -1,6 +1,8 @@
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
@@ -1393,6 +1395,50 @@ impl WireClient {
         self.next_request_id += 1;
         id
     }
+}
+
+/// The handle is read through, which shows the server that the guest kernel
+/// finished the open.
+///
+/// # Panics
+///
+/// Panics when the open, read or release fails.
+pub fn read_reply(guest: &mut WireClient, file: u64) -> u32 {
+    let (handle, flags) = guest
+        .open_replying(file, OFlags::RDONLY)
+        .expect("the file opens");
+    drop(guest.read(handle, 0, 1).expect("the handle reads"));
+    guest.release(handle).expect("the handle releases");
+    flags
+}
+
+/// Opens `path` for writing without waiting for a lease to break. The open
+/// fails with `EWOULDBLOCK` while a lease is held, and starts the break.
+///
+/// # Errors
+///
+/// The error of the host open.
+pub fn host_writer(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
+        .open(path)
+}
+
+/// Takes the next recall and checks that it names `file`.
+///
+/// # Panics
+///
+/// Panics when the next share notification is not a recall of `file`.
+pub fn recall_of(guest: &mut WireClient, file: u64) -> u64 {
+    let ShareNotification::Recall {
+        node_id, recall, ..
+    } = guest.share_event()
+    else {
+        panic!("a lease break recalls the pages");
+    };
+    assert_eq!(node_id, file);
+    recall
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

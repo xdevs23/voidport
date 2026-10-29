@@ -16,7 +16,8 @@ use support::Dial as _;
 use support::fixture::Fixture;
 use support::wire::Received;
 use support::wire::{
-    ROOT, ShareNotification, WireClient, decode_notification, open_request, status,
+    ROOT, ShareNotification, WireClient, decode_notification, host_writer, open_request,
+    read_reply, recall_of, status,
 };
 use voidport_proto::frame::FrameKind;
 use voidport_proto::message::ResponseOutcome;
@@ -65,37 +66,6 @@ fn leased(fixture: &Fixture) -> (WireClient, u64) {
     assert_eq!(read_reply(&mut guest, file), 0);
     assert_eq!(read_reply(&mut guest, file), KEEP_CACHE);
     (guest, file)
-}
-
-fn recall_of(guest: &mut WireClient, file: u64) -> u64 {
-    let ShareNotification::Recall {
-        node_id, recall, ..
-    } = guest.share_event()
-    else {
-        panic!("a lease break recalls the pages");
-    };
-    assert_eq!(node_id, file);
-    recall
-}
-
-/// The handle is read through, which shows the server that the guest kernel
-/// finished the open.
-fn read_reply(guest: &mut WireClient, file: u64) -> u32 {
-    let (handle, flags) = guest
-        .open_replying(file, OFlags::RDONLY)
-        .expect("the file opens");
-    drop(guest.read(handle, 0, 1).expect("the handle reads"));
-    guest.release(handle).expect("the handle releases");
-    flags
-}
-
-/// Opens `path` for writing without waiting for a lease to break. The open
-/// fails with `EWOULDBLOCK` while a lease is held, and starts the break.
-fn host_writer(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .custom_flags(OFlags::NONBLOCK.bits().cast_signed())
-        .open(path)
 }
 
 fn held_back(path: &Path) -> bool {

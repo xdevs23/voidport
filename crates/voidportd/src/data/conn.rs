@@ -3502,6 +3502,96 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_postponed_create_whose_next_node_place_is_refused_parks_until_a_wake() {
+            use voidport_memory::Promise;
+            use voidport_proto::ops::file::{CreateRequest, CreateResponse, open_flags};
+            use voidport_test_server::grants_leases;
+            use voidport_test_server::wire::{ROOT, host_writer, read_reply, recall_of};
+
+            let refusing = Arc::new(AtomicBool::new(false));
+            let memory = Memory::refusing({
+                let refusing = Arc::clone(&refusing);
+                move |ask| {
+                    ask.is::<(crate::data::node::NodeKey, u64)>() && refusing.load(Ordering::SeqCst)
+                }
+            });
+            let plane = Plane::start_with("conn-refused-create-again", memory);
+            let memory = Arc::clone(plane.plane.memory());
+            let log = plane.file("log", b"leased");
+            assert!(grants_leases(log.parent().expect("the tree")));
+            let transport = super::harness::socket_transports()
+                .next()
+                .expect("a transport");
+            let (guest, _writes, serving) = plane.serve_counted(transport);
+            let (mut guest, node, recall, writer) = tokio::task::spawn_blocking(move || {
+                let mut guest = guest;
+                let _hello = guest.hello("plain", "/tree").expect("the session opens");
+                guest.lease_files();
+                let node = guest.lookup(ROOT, "log").expect("the file").node_id;
+                let flags = read_reply(&mut guest, node);
+                assert_eq!(flags & open_flags::UNCACHED, 0, "the file is leased");
+                let writer = match host_writer(&log) {
+                    Ok(writer) => Some(writer),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
+                    Err(error) => panic!("the host writer starts the recall: {error}"),
+                };
+                let recall = recall_of(&mut guest, node);
+                (guest, node, recall, writer)
+            })
+            .await
+            .expect("the leased file opened");
+
+            let session = plane
+                .plane
+                .sessions()
+                .get(1)
+                .expect("one session is registered");
+            let places = session.nodes().places();
+            let (release, released) = tokio::sync::oneshot::channel();
+            let making = tokio::task::spawn_blocking(move || {
+                let create = CreateRequest {
+                    flags: U32::new(OFlags::RDWR.bits()),
+                    mode: U32::new(0o600),
+                    umask: U32::ZERO,
+                    name_len: wire_len(3).expect("a short name"),
+                };
+                let request_id = guest.send(ROOT, &create, b"log");
+                released
+                    .blocking_recv()
+                    .expect("the test releases the recall");
+                guest
+                    .recalled(node, recall)
+                    .expect("the recall is answered");
+                let reply = guest.receive_message().expect("the create is answered");
+                (guest, request_id, reply)
+            });
+            // The first create run frees its unused node room when the recall
+            // postpones it and gives its pool thread back. Holding every free
+            // place makes the run through `until_again` reserve anew.
+            plane.plane.pool().idle().reached().await;
+            let drained: Vec<Promise> = std::iter::from_fn(|| places.take(1)).collect();
+            drop(writer);
+
+            let pressure = memory.pressure();
+            refusing.store(true, Ordering::SeqCst);
+            release.send(()).expect("the create is waiting");
+            pressure.await;
+            assert_eq!(memory.parked(), 1, "the rerun reserves its node place");
+            refusing.store(false, Ordering::SeqCst);
+            memory.wake();
+
+            let (guest, request_id, reply) = making.await.expect("the create ran");
+            assert_eq!(reply.parsed().request_id(), request_id);
+            assert_eq!(reply.parsed().status().expect("a reply"), 0, "created");
+            let _created = reply
+                .parsed()
+                .response::<CreateResponse>()
+                .expect("a create response");
+            drop((drained, guest));
+            serving.await.expect("the connection ended");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_parked_handshake_ends_once_its_client_goes_away() {
             let (plane, refused) = refusing("conn-refused-gone");
             let memory = Arc::clone(plane.plane.memory());
