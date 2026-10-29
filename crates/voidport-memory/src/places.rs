@@ -219,6 +219,11 @@ pub struct Promise {
 
 impl Promise {
     #[must_use]
+    pub fn places(&self) -> usize {
+        self.places
+    }
+
+    #[must_use]
     pub fn is_spent(&self) -> bool {
         self.places == 0
     }

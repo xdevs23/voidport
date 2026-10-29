@@ -161,14 +161,19 @@ impl Session {
         room: &mut NodeRoom,
     ) -> Resolved {
         let ino = self.ino.synthesized(&self.name, &path);
-        let (node, _) = self
-            .nodes()
-            .intern(room, NodeKey::Directory(path.clone()), None, |id| Node {
+        let admitted = self.rebind_position();
+        let (node, _) = self.nodes().intern(
+            room,
+            NodeKey::Directory(path.clone()),
+            None,
+            admitted,
+            |id| Node {
                 id,
                 ino,
                 path,
                 backing: NodeBacking::Synthesized,
-            });
+            },
+        );
         Resolved {
             attr: synthesized_attr(node.ino, namespace.ownership(), self.synthesized_times),
             node,
@@ -267,8 +272,9 @@ impl Session {
             at: &host_path,
         };
         let (node, interned) = {
+            let admitted = self.rebind_position();
             let mut nodes = self.nodes();
-            let interned = nodes.intern(room, key, Some(found), |id| Node {
+            let interned = nodes.intern(room, key, Some(found), admitted, |id| Node {
                 id,
                 ino,
                 path,

@@ -1,6 +1,7 @@
 use std::hash::Hash;
 
 use indexmap::IndexSet;
+use voidport_memory::{Attempt, Refused, Room};
 
 /// The host paths at which a file has been seen, the most recent first. A hard
 /// link gives a file several names, and the guest may remove any of them, so
@@ -61,13 +62,47 @@ impl<P: Hash + Eq> HostPaths<P> {
         let _removed = self.0.shift_remove(path);
     }
 
-    /// Two paths that become one are listed once, at the place of the first.
-    pub fn rewrite(&mut self, moved: impl Fn(&P) -> Option<P>) {
-        self.0 = self
-            .0
-            .drain(..)
-            .map(|path| moved(&path).unwrap_or(path))
-            .collect();
+    /// Builds the set after `moved`, with every path from `put_first` promoted
+    /// in iteration order. `additional` includes those promotions and any other
+    /// new path the caller will insert. The original set is unchanged when the
+    /// host fails a reservation.
+    pub fn followed(
+        &self,
+        attempt: &Attempt<'_>,
+        additional: usize,
+        moved: impl Fn(&P) -> Option<P>,
+        put_first: impl IntoIterator<Item = P>,
+    ) -> Result<Self, Refused>
+    where
+        P: Clone + 'static,
+    {
+        let mut rewritten = HostPaths(IndexSet::new());
+        attempt.reserve(
+            &mut rewritten,
+            self.0.len().checked_add(additional).ok_or(Refused)?,
+        )?;
+        for listed in &self.0 {
+            // Cloning a path cannot return an allocation error, so a refusal
+            // of the clone aborts the process.
+            let path = moved(listed).unwrap_or_else(|| listed.clone());
+            let _added = rewritten.0.insert(path);
+        }
+        for path in put_first {
+            let _added = rewritten.0.shift_insert(0, path);
+        }
+        Ok(rewritten)
+    }
+}
+
+impl<P: Hash + Eq + 'static> Room for HostPaths<P> {
+    type Element = P;
+
+    fn spare(&self) -> usize {
+        self.0.capacity() - self.0.len()
+    }
+
+    fn try_grow(&mut self, additional: usize) -> Result<(), Refused> {
+        self.0.try_reserve(additional).map_err(|_| Refused)
     }
 }
 
@@ -83,6 +118,7 @@ impl<P: Hash + Eq> Eq for HostPaths<P> {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use voidport_memory::Memory;
     use voidport_rules::{HostBacking, HostTarget, Name};
 
     fn path(name: &str) -> HostBacking {
@@ -117,7 +153,16 @@ mod tests {
     fn a_promotion_never_adds_a_path_a_rename_rewrote() {
         let mut paths = HostPaths::new(path("a"));
         paths.put_first(path("b"));
-        paths.rewrite(|listed| (*listed == path("a")).then(|| path("c")));
+        paths = Memory::host()
+            .optional(|attempt| {
+                paths.followed(
+                    attempt,
+                    0,
+                    |listed| (*listed == path("a")).then(|| path("c")),
+                    [],
+                )
+            })
+            .expect("room for the rewritten paths");
         paths.promote(&path("a"));
         assert_eq!(listed(&paths), [path("b"), path("c")]);
         paths.promote(&path("c"));
@@ -128,7 +173,34 @@ mod tests {
     fn a_rewrite_onto_a_listed_path_lists_it_once() {
         let mut paths = HostPaths::new(path("a"));
         paths.put_first(path("b"));
-        paths.rewrite(|listed| (*listed == path("b")).then(|| path("a")));
+        paths = Memory::host()
+            .optional(|attempt| {
+                paths.followed(
+                    attempt,
+                    0,
+                    |listed| (*listed == path("b")).then(|| path("a")),
+                    [],
+                )
+            })
+            .expect("room for the rewritten paths");
         assert_eq!(listed(&paths), [path("a")]);
+    }
+
+    #[test]
+    fn a_failed_reservation_leaves_the_original_paths_unchanged() {
+        let mut paths = HostPaths::new(path("a"));
+        paths.put_first(path("b"));
+        let before = listed(&paths);
+        let memory = Memory::refusing(|ask| ask.is::<HostBacking>());
+        let rewritten = memory.optional(|attempt| {
+            paths.followed(
+                attempt,
+                1,
+                |listed| (*listed == path("a")).then(|| path("c")),
+                [path("d")],
+            )
+        });
+        assert!(rewritten.is_none());
+        assert_eq!(listed(&paths), before);
     }
 }

@@ -249,6 +249,46 @@ impl Placement {
     }
 }
 
+/// One move, or the two directions of one exchange. An empty set of moves is
+/// not representable.
+#[derive(Clone, Debug)]
+pub enum Moves {
+    One([Move; 1]),
+    Exchange([Move; 2]),
+}
+
+impl Moves {
+    #[must_use]
+    pub fn one(moved: Move) -> Self {
+        Self::One([moved])
+    }
+
+    #[must_use]
+    pub fn exchange(first: Move, second: Move) -> Self {
+        Self::Exchange([first, second])
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[Move] {
+        match self {
+            Self::One(moves) => moves,
+            Self::Exchange(moves) => moves,
+        }
+    }
+
+    #[must_use]
+    pub fn has_placements(&self) -> bool {
+        self.as_slice()
+            .iter()
+            .any(|moved| moved.placements.is_some())
+    }
+
+    #[must_use]
+    pub fn carries_a_subtree(&self) -> bool {
+        self.as_slice().iter().any(Move::carries_a_subtree)
+    }
+}
+
 /// A link gives an inode a second name and moves nothing. A rename also records
 /// the old path, because the recorded paths of the descendants of a directory
 /// run through it.
@@ -322,6 +362,8 @@ impl Move {
     /// The new path of a host path at or beneath the old one.
     fn rewritten(&self, path: &HostBacking) -> Option<HostBacking> {
         let below = path.strip_prefix(self.from.as_ref()?)?;
+        // `HostBacking::extend` allocates an `Arc<[Name]>`, which cannot
+        // return an allocation error, so a refusal aborts the process.
         Some(self.to.extend(below))
     }
 
@@ -335,15 +377,24 @@ impl Move {
 /// file of an entry that moved is at the new path whatever path the node
 /// recorded for it (an alias under a differently spelled graft), and the other
 /// names of a hard link remain recorded.
-fn follow_moves(pin: &NodePin, moves: &[Move]) {
+fn follow_moves(pin: &NodePin, moves: &[Move], attempt: &Attempt<'_>) -> Result<(), Refused> {
     pin.with_host_paths(|paths| {
-        paths.rewrite(|path| moves.iter().find_map(|moved| moved.rewritten(path)));
-        for moved in moves {
-            if pin.identity().names(moved.entry) {
-                paths.put_first(moved.to.clone());
-            }
-        }
-    });
+        let additional = moves
+            .iter()
+            .filter(|moved| pin.identity().names(moved.entry))
+            .count();
+        let fresh = paths.followed(
+            attempt,
+            additional,
+            |path| moves.iter().find_map(|moved| moved.rewritten(path)),
+            moves
+                .iter()
+                .filter(|moved| pin.identity().names(moved.entry))
+                .map(|moved| moved.to.clone()),
+        )?;
+        *paths = fresh;
+        Ok(())
+    })
 }
 
 /// What a resolution found under a key, and the host path it found it at.
@@ -433,14 +484,18 @@ struct Entry {
     node: Node,
     key: Keyed,
     lookups: u64,
+    /// The rebind position this node was admitted after. A completion whose
+    /// position is earlier leaves it alone.
+    admitted: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Keyed {
     /// The index names the node under this key.
     Indexed(NodeKey),
-    /// Within [`NodeTable::place_moved`] only: the key the node moves to,
-    /// which the index does not name yet.
+    /// The key the node moves to, which the index does not contain yet.
+    /// Deferred completion leaves this state in place until index room is
+    /// available.
     Moving(NodeKey),
     /// The node gave its key up to a fresh node.
     GivenUp,
@@ -494,6 +549,11 @@ impl NodeTable {
         self.spare.places()
     }
 
+    #[must_use]
+    pub fn memory(&self) -> &Arc<Memory> {
+        self.spare.memory()
+    }
+
     /// `count` places for nodes not made yet, with room in every map.
     ///
     /// # Errors
@@ -515,6 +575,27 @@ impl NodeTable {
             }
             Ok(spare_of(nodes, index, names.as_ref()))
         })
+    }
+
+    /// Adds the places `needed` still lacks to `room`, taking free places
+    /// before reserving more through `attempt`.
+    pub fn top_up(
+        &mut self,
+        attempt: &Attempt<'_>,
+        needed: usize,
+        room: &mut Promise,
+    ) -> Result<(), Refused> {
+        let missing = needed.saturating_sub(room.places());
+        if missing == 0 {
+            return Ok(());
+        }
+        if let Some(more) = self.spare.places().take(missing) {
+            room.join(more);
+            return Ok(());
+        }
+        let more = self.promise(attempt, missing)?;
+        room.join(more);
+        Ok(())
     }
 
     /// Frees the room the maps have beyond the places accounted.
@@ -541,6 +622,7 @@ impl NodeTable {
                 path,
                 backing,
             },
+            0,
         );
     }
 
@@ -563,6 +645,7 @@ impl NodeTable {
         room: &mut NodeRoom,
         key: NodeKey,
         found: Option<Found<'_>>,
+        admitted: u64,
         build: impl FnOnce(u64) -> Node,
     ) -> (Node, Interned) {
         if let Some(node) = self.revisit(&key, found) {
@@ -573,7 +656,7 @@ impl NodeTable {
             .expect("a request reserves the place of each node it admits");
         let id = self.ids.take();
         let node = build(id);
-        self.insert(id, key, node.clone());
+        self.insert(id, key, node.clone(), admitted);
         (node, Interned::Created)
     }
 
@@ -796,78 +879,135 @@ impl NodeTable {
         self.nodes.is_empty()
     }
 
-    /// A node records whole host paths, so a directory move is a subtree
-    /// rewrite: the old path is a prefix of every path recorded beneath it, and
-    /// swapping that prefix re-points them all. A move without a subtree, a
-    /// file rename or a link, is keyed by host identity, so its nodes are two
-    /// hash lookups. A directory move scans, because a subtree is not a key:
-    /// only directory renames pay for it, never the file renames a build system
-    /// runs on.
-    ///
-    /// All moves go in one pass and at most one applies per host path:
-    /// `RENAME_EXCHANGE` swaps two subtrees, and rewriting one prefix and then
-    /// the other in turn would move the paths of the first subtree straight
-    /// back over the second.
-    ///
-    /// Nothing here calls the host, so it is safe under the table lock.
-    pub fn rebind_moved(&mut self, moves: &[Move]) {
-        if moves.iter().any(Move::carries_a_subtree) {
-            for pin in self.nodes.values().filter_map(|entry| entry.node.pin()) {
-                follow_moves(pin, moves);
-            }
-            return;
+    /// Lists the node ids whose bindings follow `moves`, excluding nodes
+    /// admitted at or after `before`. A directory move makes one table pass;
+    /// file moves use the inode index.
+    pub fn rebind_ids(
+        &self,
+        moves: &Moves,
+        before: u64,
+        attempt: &Attempt<'_>,
+        ids: &mut Vec<u64>,
+    ) -> Result<(), Refused> {
+        let eligible = |id: &u64| {
+            self.nodes
+                .get(id)
+                .is_some_and(|entry| entry.admitted < before && entry.node.pin().is_some())
+        };
+        ids.clear();
+        if moves.carries_a_subtree() {
+            attempt.reserve(ids, self.nodes.len())?;
+            ids.extend(self.nodes.keys().filter(|id| eligible(id)).copied());
+            return Ok(());
         }
-        for moved in moves {
-            for pin in self.pins_of(moved.entry) {
-                follow_moves(pin, moves);
-            }
+        let count = moves.as_slice().len().checked_mul(2).ok_or(Refused)?;
+        attempt.reserve(ids, count)?;
+        for moved in moves.as_slice() {
+            ids.extend(self.ids_of(moved.entry).filter(|id| eligible(id)));
         }
+        Ok(())
+    }
+
+    /// Rewrites the binding of one node without changing it when the host fails
+    /// any reservation. A node removed or admitted since the ids were listed is
+    /// left alone.
+    pub fn rebind_node(
+        &mut self,
+        id: u64,
+        moves: &Moves,
+        before: u64,
+        attempt: &Attempt<'_>,
+    ) -> Result<(), Refused> {
+        let Some(pin) = self.nodes.get(&id).and_then(|entry| {
+            (entry.admitted < before)
+                .then(|| entry.node.pin())
+                .flatten()
+        }) else {
+            return Ok(());
+        };
+        follow_moves(pin, moves.as_slice(), attempt)
     }
 
     /// One node per share mode, through the index: a file is keyed by inode.
-    fn pins_of(&self, entry: HostIdentity) -> impl Iterator<Item = &Arc<NodePin>> {
+    fn ids_of(&self, entry: HostIdentity) -> impl Iterator<Item = u64> {
         [EffectiveMode::Ro, EffectiveMode::Rw]
             .into_iter()
             .filter_map(move |mode| {
-                let id = self.index.get(&NodeKey::Inode {
-                    device: entry.device,
-                    inode: entry.inode,
-                    mode,
-                })?;
-                self.nodes.get(id)?.node.pin()
+                self.index
+                    .get(&NodeKey::Inode {
+                        device: entry.device,
+                        inode: entry.inode,
+                        mode,
+                    })
+                    .copied()
             })
     }
 
-    /// A directory renamed through a mount of this namespace is where the guest
-    /// sees it from now on, so the nodes at and beneath it are keyed, resolved
-    /// and reopened at the new namespace path. Otherwise a directory reached
-    /// through the renamed one and a directory reached through a new entry at
-    /// the old name would share a key.
+    /// How many directory keys the first placement and insertion need. File
+    /// moves return before touching the table.
+    pub fn rekeys_needed(&self, moves: &Moves, before: u64) -> usize {
+        if !moves.has_placements() {
+            return 0;
+        }
+        self.nodes
+            .values()
+            .filter(|entry| {
+                if entry.admitted >= before {
+                    return false;
+                }
+                if matches!(entry.key, Keyed::Moving(_)) {
+                    return true;
+                }
+                if !matches!(entry.key, Keyed::Indexed(NodeKey::Directory(_))) {
+                    return false;
+                }
+                let Some(pin) = entry.node.pin() else {
+                    return false;
+                };
+                let held = pin.placement();
+                moves
+                    .as_slice()
+                    .iter()
+                    .any(|moved| moved.placement_of(&held).is_some())
+            })
+            .count()
+    }
+
+    /// How many inserted keys an earlier placement left `Moving`.
+    pub fn moving_keys(&self, before: u64) -> usize {
+        self.nodes
+            .values()
+            .filter(|entry| entry.admitted < before && matches!(entry.key, Keyed::Moving(_)))
+            .count()
+    }
+
+    /// Places each directory affected by `moves` exactly once. At most one move
+    /// applies to a node, so an exchange cannot swap a subtree back. Only mounts
+    /// of the namespace that issued the rename call this; host paths follow the
+    /// moves in every mount through [`Self::rebind_node`]. One table is locked at
+    /// a time, and nothing here calls the host.
     ///
-    /// All moves go in one pass and at most one applies per node, as in
-    /// [`Self::rebind_moved`]. A node keyed at a new path, a directory the
-    /// rename replaced, gives the key up.
-    ///
-    /// A node whose new key finds the index without room the host gives
-    /// without waiting gives the key up, as a node moved away from its key
-    /// does: the rename on the host is done and cannot be undone, and the next
-    /// lookup at the new path admits a fresh node.
-    pub fn place_moved(&mut self, moves: &[Move]) {
-        if moves.iter().all(|moved| moved.placements.is_none()) {
+    /// A node whose insertion lacks room remains `Moving`. Call
+    /// [`Self::finish_moved_keys`] with more room; a retry does not place it
+    /// again.
+    pub fn place_moved(&mut self, moves: &Moves, before: u64, room: Promise) {
+        if !moves.has_placements() {
             return;
         }
-        let Self {
-            nodes,
-            index,
-            spare,
-            ..
-        } = self;
+        let Self { nodes, index, .. } = self;
         for (&id, entry) in nodes.iter_mut() {
+            if entry.admitted >= before {
+                continue;
+            }
             let Some(pin) = entry.node.pin() else {
                 continue;
             };
             let held = pin.placement();
-            let Some(placement) = moves.iter().find_map(|moved| moved.placement_of(&held)) else {
+            let Some(placement) = moves
+                .as_slice()
+                .iter()
+                .find_map(|moved| moved.placement_of(&held))
+            else {
                 continue;
             };
             pin.place(placement.clone());
@@ -879,6 +1019,17 @@ impl NodeTable {
             }
             entry.node.path = placement.path;
         }
+        self.finish_moved_keys(room);
+    }
+
+    /// Inserts only keys left `Moving`, then retires keys a moved node replaced.
+    pub fn finish_moved_keys(&mut self, mut room: Promise) {
+        let Self {
+            nodes,
+            index,
+            spare,
+            ..
+        } = self;
         for (&id, entry) in nodes.iter_mut() {
             if !matches!(entry.key, Keyed::Moving(_)) {
                 continue;
@@ -886,18 +1037,13 @@ impl NodeTable {
             let Keyed::Moving(key) = std::mem::replace(&mut entry.key, Keyed::GivenUp) else {
                 continue;
             };
-            // After the insert, the index has room for every accounted place.
-            let room = spare.accounted().checked_add(1).is_some_and(|places| {
-                index.spare() >= places
-                    || spare
-                        .memory()
-                        .optional(|attempt| attempt.reserve(index, places))
-                        .is_some()
-            });
-            if room {
-                let _replaced = index.insert(key.clone(), id);
-                entry.key = Keyed::Indexed(key);
+            if spare.spend(&mut room).is_err() {
+                entry.key = Keyed::Moving(key);
+                continue;
             }
+            // The promised place was reserved in the index, so this does not grow it.
+            let _replaced = index.insert(key.clone(), id);
+            entry.key = Keyed::Indexed(key);
         }
         // A node keyed at a new path, a directory the rename replaced, gives
         // the key up.
@@ -910,7 +1056,7 @@ impl NodeTable {
         }
     }
 
-    fn insert(&mut self, id: u64, key: NodeKey, node: Node) {
+    fn insert(&mut self, id: u64, key: NodeKey, node: Node, admitted: u64) {
         if let (Slot::Vacant(index), Slot::Vacant(nodes)) =
             (self.index.entry(key.clone()), self.nodes.entry(id))
         {
@@ -922,6 +1068,7 @@ impl NodeTable {
                 node,
                 key: Keyed::Indexed(key),
                 lookups: 1,
+                admitted,
             });
         } else {
             tracing::error!(id, "a node key or id was already in the table");
@@ -998,7 +1145,16 @@ mod tests {
         let promised = memory
             .optional(|attempt| table.promise(attempt, 1))
             .expect("a place");
-        table.intern(&mut NodeRoom::new(promised), key, found, build)
+        table.intern(&mut NodeRoom::new(promised), key, found, 0, build)
+    }
+
+    /// Reserves the keys through the table, as a production caller does.
+    fn rekey_promise(table: &mut NodeTable, moves: &Moves) -> Promise {
+        let needed = table.rekeys_needed(moves, u64::MAX);
+        let memory = Arc::clone(table.spare.memory());
+        memory
+            .optional(|attempt| table.promise(attempt, needed))
+            .expect("room for the moved keys")
     }
 
     /// Every place the table promised can be spent without a growth.
@@ -1055,14 +1211,16 @@ mod tests {
         pressure.await;
         assert_eq!(memory.parked(), 1, "the room parks");
         let key = NodeKey::Directory(path("/held"));
-        let (_, interned) = locked().intern(&mut spent, key, None, |id| synthesized(id, "/held"));
+        let (_, interned) =
+            locked().intern(&mut spent, key, None, 0, |id| synthesized(id, "/held"));
         assert_eq!(interned, Interned::Created, "a promised place is spent");
         assert_eq!(memory.parked(), 1, "a spent place frees nothing");
 
         drop(given_back);
         let mut room = parked.await.expect("the room");
         let key = NodeKey::Directory(path("/woken"));
-        let (_, interned) = locked().intern(&mut room, key, None, |id| synthesized(id, "/woken"));
+        let (_, interned) =
+            locked().intern(&mut room, key, None, 0, |id| synthesized(id, "/woken"));
         assert_eq!(interned, Interned::Created, "the place given back is spent");
         assert!(room.is_spent());
         assert!(keeps_its_promises(&locked()));
@@ -1083,7 +1241,7 @@ mod tests {
                 .expect("a place"),
         );
         let _free: Vec<Promise> = std::iter::from_fn(|| places.take(1)).collect();
-        let (_, interned) = table.intern(&mut room, key, None, |_| unreachable!("known"));
+        let (_, interned) = table.intern(&mut room, key, None, 0, |_| unreachable!("known"));
         assert_eq!(interned, Interned::Existing);
         assert!(places.take(1).is_none(), "every free place is held");
         drop(room);
@@ -1122,29 +1280,40 @@ mod tests {
     }
 
     #[test]
-    fn a_rename_under_refusal_keeps_every_promised_place_spare() {
+    fn a_rename_whose_rekey_reservation_fails_preserves_every_moved_key() {
         let scratch = voidport_test_host::TempDir::new("node-placed-refused");
         let (memory, refusing) = refusing();
         let mut table = table_of(&memory);
         let working = directory_at(&mut table, &scratch, "/working");
         let sub = directory_at(&mut table, &scratch, "/working/sub");
+        let moves = Moves::one(renamed("/working", "/finished"));
         refusing.store(true, Ordering::SeqCst);
         let places = table.places();
         let _promised: Vec<Promise> =
             std::iter::from_fn(|| places.optional(1, |attempt| table.promise(attempt, 1)))
                 .collect();
+        let empty = places.take(0).expect("zero places are free");
 
-        table.place_moved(&[renamed("/working", "/finished")]);
+        table.place_moved(&moves, u64::MAX, empty);
         assert!(keeps_its_promises(&table));
         assert_eq!(keyed(&table, "/working"), None);
         for (id, at) in [(working, "/finished"), (sub, "/finished/sub")] {
-            let key = &table.nodes[&id].key;
-            assert!(
-                *key == Keyed::Indexed(NodeKey::Directory(path(at))) || *key == Keyed::GivenUp,
-                "{at} is keyed at its new path or by nothing"
+            assert_eq!(
+                table.nodes[&id].key,
+                Keyed::Moving(NodeKey::Directory(path(at))),
+                "the moved key survives until its insertion has room"
             );
             assert_eq!(table.nodes[&id].node.path, path(at));
         }
+
+        refusing.store(false, Ordering::SeqCst);
+        let needed = table.moving_keys(u64::MAX);
+        let room = memory
+            .optional(|attempt| table.promise(attempt, needed))
+            .expect("room to finish the rekey");
+        table.finish_moved_keys(room);
+        assert_eq!(keyed(&table, "/finished"), Some(working));
+        assert_eq!(keyed(&table, "/finished/sub"), Some(sub));
     }
 
     fn file(id: u64, name: &str, ino: u64, mode: EffectiveMode) -> Node {
@@ -1433,14 +1602,16 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_directory_moves_the_keys_beneath_it_and_an_exchange_swaps_them() {
+    fn a_renamed_directory_moves_the_keys_beneath_it_and_an_exchange_retries_only_its_keys() {
         let scratch = voidport_test_host::TempDir::new("node-placed");
         let mut table = table();
         let working = directory_at(&mut table, &scratch, "/working");
         let sub = directory_at(&mut table, &scratch, "/working/sub");
         let other = directory_at(&mut table, &scratch, "/other");
 
-        table.place_moved(&[renamed("/working", "/finished")]);
+        let first = Moves::one(renamed("/working", "/finished"));
+        let room = rekey_promise(&mut table, &first);
+        table.place_moved(&first, u64::MAX, room);
         assert_eq!(keyed(&table, "/finished"), Some(working));
         assert_eq!(keyed(&table, "/finished/sub"), Some(sub));
         assert_eq!(keyed(&table, "/working"), None);
@@ -1448,10 +1619,19 @@ mod tests {
         let pin = table.nodes[&sub].node.pin().expect("host-backed").clone();
         assert_eq!(pin.placement(), placement("/finished/sub"));
 
-        table.place_moved(&[
+        let exchange = Moves::exchange(
             renamed("/finished", "/other"),
             renamed("/other", "/finished"),
-        ]);
+        );
+        let empty = table.places().take(0).expect("zero places are free");
+        table.place_moved(&exchange, u64::MAX, empty);
+        assert_eq!(table.moving_keys(u64::MAX), 3);
+        let needed = table.moving_keys(u64::MAX);
+        let memory = Arc::clone(table.spare.memory());
+        let room = memory
+            .optional(|attempt| table.promise(attempt, needed))
+            .expect("room to finish the exchange");
+        table.finish_moved_keys(room);
         assert_eq!(keyed(&table, "/other"), Some(working));
         assert_eq!(keyed(&table, "/other/sub"), Some(sub));
         assert_eq!(keyed(&table, "/finished"), Some(other));
@@ -1464,7 +1644,9 @@ mod tests {
         let moved = directory_at(&mut table, &scratch, "/moved");
         let replaced = directory_at(&mut table, &scratch, "/replaced");
 
-        table.place_moved(&[renamed("/moved", "/replaced")]);
+        let move_set = Moves::one(renamed("/moved", "/replaced"));
+        let room = rekey_promise(&mut table, &move_set);
+        table.place_moved(&move_set, u64::MAX, room);
         assert_eq!(keyed(&table, "/replaced"), Some(moved));
         assert_eq!(table.nodes[&replaced].key, Keyed::GivenUp);
         table.forget(replaced, 1);

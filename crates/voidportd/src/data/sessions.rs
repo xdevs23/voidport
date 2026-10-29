@@ -7,13 +7,14 @@ use voidport_memory::Memory;
 use voidport_proto::ops::handshake::RemovedNames;
 
 use super::node::Removal;
-use super::session::Session;
+use super::session::{RebindQueue, Session};
 use super::unnamed::{HandedOver, Unnamed};
 
 #[derive(Debug)]
 pub struct Sessions {
     state: Mutex<State>,
     asking: Asking,
+    pub(crate) rebinds: RebindQueue,
 }
 
 /// The sessions whose guest asked for removed names, read by every removal
@@ -76,6 +77,7 @@ impl Sessions {
         Arc::new(Self {
             state: Mutex::new(State::default()),
             asking: Asking::default(),
+            rebinds: RebindQueue::default(),
         })
     }
 
@@ -125,6 +127,22 @@ impl Sessions {
         let state = self.locked();
         let at = state.find(id).ok()?;
         Some(Arc::clone(&state.live[at]))
+    }
+
+    /// The highest session id present now, the boundary of one rebind.
+    pub(crate) fn rebind_boundary(&self) -> u64 {
+        self.locked().live.last().map_or(0, |session| session.id())
+    }
+
+    /// The next session in id order through `boundary`.
+    pub(crate) fn after_through(
+        &self,
+        previous: Option<u64>,
+        boundary: u64,
+    ) -> Option<Arc<Session>> {
+        self.locked()
+            .after(previous)
+            .filter(|session| session.id() <= boundary)
     }
 
     /// Calls `visit` in id order. Each session is referenced only while it is

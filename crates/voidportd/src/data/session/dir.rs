@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use rustix::fs::{Dir, OFlags};
 use rustix::io::Errno;
+use voidport_memory::Promise;
 use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::Name;
 
-use super::{ParentDir, Session, Site};
+use super::{ParentDir, Rebind, RekeyWanted, Session, Site};
 use crate::data::handle::DirListing;
-use crate::data::node::{GuestName, Move, Node, NodeKey, Removal};
+use crate::data::node::{GuestName, Moves, Node, NodeKey, Removal};
 use crate::data::subscribe::NotificationQueue;
 use crate::data::unnamed::NodeFd;
 use crate::host::attr::{HostAttr, NodeIdentity};
@@ -211,37 +212,6 @@ impl Session {
         self.each_mount(&asking, |mount| mount.record_removal(&removal, None));
     }
 
-    /// A rename or a link through the mount moves a file the server may still
-    /// be asked about by node id. Another mount of the same namespace, or
-    /// another namespace grafting the same host directory, has nodes for the
-    /// entry that moved, so the nodes of every mount are re-pointed, to a whole
-    /// host path from a graft root. The mounts of this namespace also move the
-    /// namespace paths of a renamed directory: the paths of another namespace
-    /// are its own.
-    ///
-    /// One table at a time: the peers are taken as a snapshot and each table is
-    /// locked and released in turn, so no session locks two node tables and no
-    /// lock is held across the registry lock.
-    ///
-    /// The record store of the namespace is re-pointed here once, in one pass,
-    /// so an exchange applies at most one of the moves to any record. A locator
-    /// left naming the old place would drop recorded truth at the next restart.
-    pub fn rebind(&self, moves: &[Move]) {
-        self.records.relocate(moves);
-        {
-            let mut nodes = self.nodes();
-            nodes.rebind_moved(moves);
-            nodes.place_moved(moves);
-        }
-        if let Some(peers) = self.peers.upgrade() {
-            peers.walk(|mount| {
-                if !std::ptr::eq(mount.as_ref(), self) {
-                    mount.nodes().rebind_moved(moves);
-                }
-            });
-        }
-    }
-
     /// This mount first, then every one of `peers` but this one.
     fn each_mount(&self, peers: &[Arc<Self>], mut act: impl FnMut(&Self)) {
         act(self);
@@ -250,6 +220,44 @@ impl Session {
                 act(peer);
             }
         }
+    }
+
+    /// Reserves the directory rekey places before the host rename. A failure is
+    /// passed to the connection, which parks and runs the request again with the
+    /// room in its buffers.
+    pub fn rekey_room(&self, moves: &Moves, held: Option<Promise>) -> Result<Promise, RekeyWanted> {
+        let mut room =
+            held.unwrap_or_else(|| self.node_places.take(0).expect("zero places are free"));
+        let needed = self.nodes().rekeys_needed(moves, u64::MAX);
+        let missing = needed.saturating_sub(room.places());
+        if missing == 0 {
+            return Ok(room);
+        }
+        match self.try_promise_nodes(missing) {
+            Some(more) => {
+                room.join(more);
+                Ok(room)
+            }
+            None => Err(RekeyWanted::new(
+                self.peers.clone(),
+                self.id(),
+                room,
+                missing,
+            )),
+        }
+    }
+
+    /// The returned completion owns this session and follows the moves after
+    /// the host operation. Its allocations park on the asynchronous connection.
+    pub fn rebind(self: &Arc<Self>, moves: Moves, rekey: Option<Promise>) -> Rebind {
+        Rebind::new(Arc::clone(self), moves, rekey)
+    }
+
+    /// The position a node admitted now must not precede.
+    pub(super) fn rebind_position(&self) -> u64 {
+        self.peers
+            .upgrade()
+            .map_or(0, |sessions| sessions.rebinds.position())
     }
 }
 

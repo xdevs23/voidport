@@ -52,8 +52,7 @@ use zerocopy::FromBytes as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::handle::FileHandle;
-use super::locks::Wanted;
-use super::ops::{self, Buffers, Reply, Served};
+use super::ops::{self, Buffers, Needed, Reply, Served};
 use super::pool::Thread;
 use super::server::DataPlane;
 use super::session::{Kept, Left, Link, MountTarget, Peer, Session};
@@ -1269,11 +1268,7 @@ async fn buffers_for<P: Replies>(
                 LIMITS.path_max as usize,
             ))
             .await?,
-            list: None,
-            lock_room: None,
-            nodes: None,
-            handle: None,
-            lock_set: None,
+            ..Buffers::default()
         },
         Ok(Opcode::Getxattr) => {
             let size = frame
@@ -1288,11 +1283,7 @@ async fn buffers_for<P: Replies>(
                     ))
                     .await?
                 },
-                list: None,
-                lock_room: None,
-                nodes: None,
-                handle: None,
-                lock_set: None,
+                ..Buffers::default()
             }
         }
         Ok(Opcode::Listxattr) => {
@@ -1307,10 +1298,7 @@ async fn buffers_for<P: Replies>(
             Buffers {
                 reply: reply(FrameWriter::response_len::<ListxattrResponse>(stream)).await?,
                 list: Some(connection.buffer(LIMITS.xattr_list_max as usize, 1).await?),
-                lock_room: None,
-                nodes: None,
-                handle: None,
-                lock_set: None,
+                ..Buffers::default()
             }
         }
         Ok(opcode) => Buffers {
@@ -1405,11 +1393,10 @@ async fn serve_plain<P: Replies>(
         waited = postponed;
     };
     match served {
-        Served::Reply(reply) => {
-            if keeps(opcode) {
-                connection.keep_reply(request_id, reply.bytes()).await;
-            }
-            connection.answer(request_id, reply.bytes()).await;
+        Served::Reply(reply) => answer_reply(&connection, request_id, opcode, reply).await,
+        Served::Rebinding { rebind, reply } => {
+            rebind.finish().await;
+            answer_reply(&connection, request_id, opcode, reply).await;
         }
         Served::Silent => {}
         Served::Subscribed(reply) => {
@@ -1462,6 +1449,18 @@ async fn serve_plain<P: Replies>(
     }
 }
 
+async fn answer_reply<P: Replies>(
+    connection: &Connection<P>,
+    request_id: u64,
+    opcode: Opcode,
+    reply: Reply,
+) {
+    if keeps(opcode) {
+        connection.keep_reply(request_id, reply.bytes()).await;
+    }
+    connection.answer(request_id, reply.bytes()).await;
+}
+
 /// [`until_ahead`], and then the buffers of the request `bytes` for its next
 /// run, since its first run used its own. `None` once the connection stops
 /// first.
@@ -1483,15 +1482,22 @@ async fn until_again<P: Replies>(
     Some(ended)
 }
 
-/// Puts what a lock change asked for into `buffers` for the next run of the
-/// request. `None` once the connection stops first, and the request never
-/// started.
+/// Puts what a lock change or a directory rekey needs into `buffers` for the
+/// next run of the request. `None` once the connection stops first, and the
+/// request never started.
 async fn until_room<P: Replies>(
     connection: &Connection<P>,
-    wanted: &Wanted,
+    wanted: &Needed,
     buffers: &mut Buffers,
 ) -> Option<Result<(), Errno>> {
-    buffers.lock_room = connection.unless_stopped(wanted.obtain()).await.ok()?;
+    match wanted {
+        Needed::Lock(wanted) => {
+            buffers.lock_room = connection.unless_stopped(wanted.obtain()).await.ok()?;
+        }
+        Needed::Rekey(wanted) => {
+            buffers.rekey = connection.unless_stopped(wanted.obtain()).await.ok()?;
+        }
+    }
     Some(Ok(()))
 }
 
@@ -2202,6 +2208,7 @@ pub(crate) mod tests {
         use std::task::{Context, Poll};
 
         use voidport_proto::message::{Follows, ResponseBody};
+        use voidport_proto::ops::dir::RenameRequest;
         use voidport_proto::ops::file::{OpenRequest, OpenResponse};
         use voidport_proto::ops::handshake::{HelloReply, HelloRequest, RemovedNames};
         use voidport_proto::ops::node::{LookupRequest, LookupResponse};
@@ -2535,6 +2542,49 @@ pub(crate) mod tests {
                 }
             }
 
+            pub async fn lookup(&mut self, parent: u64, name: &str) -> Reply {
+                self.call_raw(
+                    parent,
+                    &LookupRequest {
+                        name_len: U32::new(wire_len(name.len()).expect("a short name")),
+                    },
+                    name.as_bytes(),
+                )
+                .await
+            }
+
+            pub fn request_rename(
+                &mut self,
+                parent: u64,
+                old: &str,
+                new_parent: u64,
+                new: &str,
+                flags: u32,
+            ) -> (u64, Vec<u8>) {
+                let body = RenameRequest {
+                    new_parent_node_id: U64::new(new_parent),
+                    flags: U32::new(flags),
+                    old_name_len: U32::new(wire_len(old.len()).expect("a short name")),
+                    new_name_len: U32::new(wire_len(new.len()).expect("a short name")),
+                    reserved: U32::ZERO,
+                };
+                let mut names = old.as_bytes().to_vec();
+                names.extend_from_slice(new.as_bytes());
+                self.request(parent, &body, &names)
+            }
+
+            pub async fn rename(
+                &mut self,
+                parent: u64,
+                old: &str,
+                new_parent: u64,
+                new: &str,
+            ) -> Reply {
+                let (_, bytes) = self.request_rename(parent, old, new_parent, new, 0);
+                self.send(&bytes).await;
+                self.reply().await
+            }
+
             pub async fn open(&mut self, name: &str, flags: u32) -> (u64, u64) {
                 let tree = Self::body::<LookupResponse>(
                     &self
@@ -2667,7 +2717,11 @@ pub(crate) mod tests {
             let (mut joined, joined_serving) = plane.connect();
             let reply = joined.call_raw(0, &join, &token).await;
             assert_eq!(hello_status(&reply), 0, "joined");
-            let session = plane.plane.sessions().get(1).expect("one session is registered");
+            let session = plane
+                .plane
+                .sessions()
+                .get(1)
+                .expect("one session is registered");
             assert_eq!(session.open_connections(), 2);
 
             session.end();
@@ -2779,7 +2833,11 @@ pub(crate) mod tests {
         async fn subscribing_while_a_connection_closes_leaves_one_subscriber() {
             let plane = Plane::start("conn-subscribe-close");
             let (first, serving) = plane.mount().await;
-            let session = plane.plane.sessions().get(1).expect("one session is registered");
+            let session = plane
+                .plane
+                .sessions()
+                .get(1)
+                .expect("one session is registered");
             for round in 0..500 {
                 let one = session.attach(plane.plane.memory()).await.expect("one");
                 let two = session.attach(plane.plane.memory()).await.expect("two");
@@ -2838,7 +2896,11 @@ pub(crate) mod tests {
         async fn a_subscription_on_a_closed_connection_installs_nothing() {
             let plane = Plane::start("conn-subscribe-closed");
             let (first, serving) = plane.mount().await;
-            let session = plane.plane.sessions().get(1).expect("one session is registered");
+            let session = plane
+                .plane
+                .sessions()
+                .get(1)
+                .expect("one session is registered");
             let closed = session
                 .attach(plane.plane.memory())
                 .await
@@ -3069,6 +3131,7 @@ pub(crate) mod tests {
     mod refused {
         use super::harness::{Client, Plane, parsed};
         use super::*;
+        use crate::data::node::NodeKey;
         use crate::data::session::{Link, Session};
         use crate::host::lock::{LockKind, LockRange};
         use rustix::fs::OFlags;
@@ -3083,6 +3146,7 @@ pub(crate) mod tests {
         use voidport_proto::ops::node::{
             GetattrRequest, GetattrResponse, LookupRequest, LookupResponse,
         };
+        use voidport_rules::{HostBacking, HostTarget, Name, NamespacePath};
 
         /// The plane fails every allocation of the kind in the returned
         /// slot, and none while it is empty.
@@ -3159,6 +3223,62 @@ pub(crate) mod tests {
             let open = voidport_test_server::wire::open_request(flags);
             let opened = client.call_raw(node, &open, &[]).await;
             (node, Client::body::<OpenResponse>(&opened).handle)
+        }
+
+        async fn looked_up(client: &mut Client, parent: u64, name: &str) -> u64 {
+            let found = client.lookup(parent, name).await;
+            Client::body::<LookupResponse>(&found).entry.node_id.get()
+        }
+
+        async fn tree(client: &mut Client) -> u64 {
+            looked_up(client, ROOT_NODE_ID, "tree").await
+        }
+
+        fn host_path(plane: &Plane, path: &str) -> HostBacking {
+            let root = HostBacking::graft_root(HostTarget::new(
+                plane.scratch.join("tree").display().to_string(),
+            ));
+            path.split('/').fold(root, |parent, name| {
+                parent.child(&Name::new(name).expect("a valid test name"))
+            })
+        }
+
+        fn assert_rebound(session: &Session, node_id: u64, host: HostBacking, namespace: &str) {
+            let node = session.node(node_id).expect("the moved node remains");
+            let namespace = NamespacePath::parse(namespace).expect("a valid namespace path");
+            assert_eq!(node.path, namespace);
+            let pin = node.pin().expect("a host node");
+            assert_eq!(pin.placement().path, namespace);
+            assert_eq!(pin.first_host_path(), Some(host));
+        }
+
+        fn moved_in(
+            directory: std::path::PathBuf,
+            expected: &'static str,
+        ) -> tokio::task::JoinHandle<()> {
+            use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+            use std::mem::MaybeUninit;
+
+            let changes = inotify::init(CreateFlags::CLOEXEC).expect("an inotify instance");
+            let _watch = inotify::add_watch(&changes, directory, WatchFlags::MOVED_TO)
+                .expect("the directory is watched");
+            tokio::task::spawn_blocking(move || {
+                let mut buffer = [MaybeUninit::<u8>::uninit(); 4096];
+                loop {
+                    let mut reader = inotify::Reader::new(&changes, &mut buffer);
+                    match reader.next() {
+                        Ok(event)
+                            if event
+                                .file_name()
+                                .is_some_and(|name| name.to_bytes() == expected.as_bytes()) =>
+                        {
+                            return;
+                        }
+                        Ok(_) | Err(Errno::INTR) => {}
+                        Err(errno) => panic!("the directory event could not be read: {errno}"),
+                    }
+                }
+            })
         }
 
         fn mounting(plane: &Plane) -> (Client, tokio::task::JoinHandle<()>, Vec<u8>) {
@@ -3370,10 +3490,7 @@ pub(crate) mod tests {
             parked.send(&hello).await;
             pressure.await;
             assert_eq!(memory.parked(), 1, "the place in the registry parks");
-            assert!(
-                plane.plane.sessions().is_empty(),
-                "not registered yet"
-            );
+            assert!(plane.plane.sessions().is_empty(), "not registered yet");
 
             refuse(&refused, None);
             memory.wake();
@@ -3477,6 +3594,212 @@ pub(crate) mod tests {
                 parsed(&reply.0).status().expect("a reply") < 0,
                 "the attribute is absent"
             );
+            drop((first, second));
+            first_serving.await.expect("the first connection ended");
+            second_serving.await.expect("the second connection ended");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_rename_rekeys_every_session_of_its_namespace() {
+            let plane = Plane::start("conn-rebind-peers");
+            drop(plane.scratch.directory("tree/old"));
+            let _child = plane.file("old/child", b"contents");
+            let (mut first, first_serving) = plane.mount().await;
+            let (mut second, second_serving) = plane.mount().await;
+            let first_tree = tree(&mut first).await;
+            let second_tree = tree(&mut second).await;
+            let first_dir = looked_up(&mut first, first_tree, "old").await;
+            let first_child = looked_up(&mut first, first_dir, "child").await;
+            let second_dir = looked_up(&mut second, second_tree, "old").await;
+            let second_child = looked_up(&mut second, second_dir, "child").await;
+
+            let reply = first.rename(first_tree, "old", first_tree, "new").await;
+            assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "renamed");
+            for (session_id, dir, child) in
+                [(1, first_dir, first_child), (2, second_dir, second_child)]
+            {
+                let session = plane
+                    .plane
+                    .sessions()
+                    .get(session_id)
+                    .expect("the session remains registered");
+                assert_rebound(&session, dir, host_path(&plane, "new"), "/tree/new");
+                assert_rebound(
+                    &session,
+                    child,
+                    host_path(&plane, "new/child"),
+                    "/tree/new/child",
+                );
+            }
+            let found = second.lookup(second_tree, "new").await;
+            assert_eq!(
+                Client::body::<LookupResponse>(&found).entry.node_id.get(),
+                second_dir,
+                "the peer's new directory key names the moved node"
+            );
+            let old = second.lookup(second_tree, "old").await;
+            assert_eq!(
+                parsed(&old.0).status().expect("a reply"),
+                -Errno::NOENT.raw_os_error()
+            );
+            drop((first, second));
+            first_serving.await.expect("the first connection ended");
+            second_serving.await.expect("the second connection ended");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_rename_whose_rekey_room_is_refused_does_not_touch_the_host() {
+            let (plane, refused) = refusing("conn-refused-rekey");
+            let memory = Arc::clone(plane.plane.memory());
+            drop(plane.scratch.directory("tree/old"));
+            let (mut client, serving) = plane.mount().await;
+            let tree = tree(&mut client).await;
+            let _old = looked_up(&mut client, tree, "old").await;
+            let session = plane
+                .plane
+                .sessions()
+                .get(1)
+                .expect("one session is registered");
+            let places = session.nodes().places();
+            let drained: Vec<_> = std::iter::from_fn(|| places.take(1)).collect();
+            let (_id, bytes) = client.request_rename(tree, "old", tree, "new", 0);
+
+            let pressure = memory.pressure();
+            refuse(&refused, Some(one::<(NodeKey, u64)>()));
+            client.send(&bytes).await;
+            pressure.await;
+            while memory.parked() == 0 {
+                memory.pressure().await;
+            }
+            assert_eq!(memory.parked(), 1, "the rekey room parks");
+            assert!(plane.scratch.join("tree/old").is_dir());
+            assert!(!plane.scratch.join("tree/new").exists());
+
+            refuse(&refused, None);
+            memory.wake();
+            let reply = client.reply().await;
+            assert_eq!(
+                parsed(&reply.0).status().expect("a reply"),
+                0,
+                "renamed once"
+            );
+            assert!(!plane.scratch.join("tree/old").exists());
+            assert!(plane.scratch.join("tree/new").is_dir());
+            drop((drained, client));
+            serving.await.expect("the connection ended");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_later_finish_completes_an_earlier_rename_that_parked() {
+            let (plane, refused) = refusing("conn-rebind-ordered");
+            let memory = Arc::clone(plane.plane.memory());
+            let _log = plane.file("log", b"contents");
+            let (mut first, first_serving) = plane.mount().await;
+            let (mut second, second_serving) = plane.mount().await;
+            let first_tree = tree(&mut first).await;
+            let second_tree = tree(&mut second).await;
+            let first_node = looked_up(&mut first, first_tree, "log").await;
+            let second_node = looked_up(&mut second, second_tree, "log").await;
+            let (_first_id, first_bytes) =
+                first.request_rename(first_tree, "log", first_tree, "middle", 0);
+            let (_second_id, second_bytes) =
+                second.request_rename(second_tree, "middle", second_tree, "final", 0);
+            let refused_paths = Ask::of::<HostBacking>(2).expect("two host paths");
+
+            let pressure = memory.pressure();
+            refuse(&refused, Some(refused_paths));
+            first.send(&first_bytes).await;
+            pressure.await;
+            assert_eq!(memory.parked(), 1, "the first finish parks");
+            assert!(plane.scratch.join("tree/middle").is_file());
+
+            let final_moved = moved_in(plane.scratch.join("tree"), "final");
+            second.send(&second_bytes).await;
+            final_moved.await.expect("the second host rename ends");
+            assert_eq!(memory.parked(), 1, "the first finish is still parked");
+            assert!(plane.scratch.join("tree/final").is_file());
+
+            refuse(&refused, None);
+            memory.wake();
+            let second_reply = second.reply().await;
+            assert_eq!(
+                parsed(&second_reply.0).status().expect("a reply"),
+                0,
+                "the second host rename was not repeated"
+            );
+            let first_reply = first.reply().await;
+            assert_eq!(
+                parsed(&first_reply.0).status().expect("a reply"),
+                0,
+                "the first host rename was not repeated"
+            );
+            for (session_id, node_id) in [(1, first_node), (2, second_node)] {
+                let session = plane
+                    .plane
+                    .sessions()
+                    .get(session_id)
+                    .expect("the session remains registered");
+                let node = session.node(node_id).expect("the moved node remains");
+                assert_eq!(
+                    node.pin().expect("a host node").first_host_path(),
+                    Some(host_path(&plane, "final")),
+                    "both moves ran in host order"
+                );
+            }
+            drop((first, second));
+            first_serving.await.expect("the first connection ended");
+            second_serving.await.expect("the second connection ended");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_finish_rebinds_peers_after_its_origin_leaves_the_registry() {
+            let (plane, refused) = refusing("conn-rebind-origin-gone");
+            let memory = Arc::clone(plane.plane.memory());
+            let _log = plane.file("log", b"contents");
+            let (mut first, first_serving) = plane.mount().await;
+            let (mut second, second_serving) = plane.mount().await;
+            let first_tree = tree(&mut first).await;
+            let second_tree = tree(&mut second).await;
+            let first_node = looked_up(&mut first, first_tree, "log").await;
+            let second_node = looked_up(&mut second, second_tree, "log").await;
+            let (_id, bytes) = first.request_rename(first_tree, "log", first_tree, "new", 0);
+
+            let pressure = memory.pressure();
+            refuse(
+                &refused,
+                Some(Ask::of::<HostBacking>(2).expect("two host paths")),
+            );
+            first.send(&bytes).await;
+            pressure.await;
+            assert_eq!(memory.parked(), 1, "the finish parks");
+            let origin = plane
+                .plane
+                .sessions()
+                .get(1)
+                .expect("the origin is registered");
+            drop(origin.detach(&Link::new(1)));
+            assert!(plane.plane.sessions().get(1).is_none());
+
+            refuse(&refused, None);
+            memory.wake();
+            let reply = first.reply().await;
+            assert_eq!(
+                parsed(&reply.0).status().expect("a reply"),
+                0,
+                "renamed once"
+            );
+            let peer = plane
+                .plane
+                .sessions()
+                .get(2)
+                .expect("the peer remains registered");
+            for (session, node_id) in [(origin, first_node), (peer, second_node)] {
+                let node = session.node(node_id).expect("the moved node remains");
+                assert_eq!(
+                    node.pin().expect("a host node").first_host_path(),
+                    Some(host_path(&plane, "new"))
+                );
+            }
             drop((first, second));
             first_serving.await.expect("the first connection ended");
             second_serving.await.expect("the second connection ended");

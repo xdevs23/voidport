@@ -7,6 +7,8 @@ pub mod file;
 mod node;
 mod xattr;
 
+use std::sync::Arc;
+
 use rustix::io::Errno;
 use voidport_memory::{Buffer, Promise};
 use voidport_proto::error::FramingError;
@@ -26,7 +28,7 @@ use voidport_rules::Name;
 use super::cache::{Postponed, Unserved};
 use super::locks::{LockRoom, Wanted};
 use super::node::NodeRoom;
-use super::session::Session;
+use super::session::{Rebind, RekeyWanted, Session};
 
 #[derive(Debug)]
 pub enum Reply {
@@ -45,6 +47,12 @@ impl Reply {
 }
 
 #[derive(Debug)]
+pub enum Needed {
+    Lock(Wanted),
+    Rekey(RekeyWanted),
+}
+
+#[derive(Debug)]
 pub enum Served {
     Reply(Reply),
     Silent,
@@ -54,10 +62,16 @@ pub enum Served {
     /// Nothing ran: the cache of the file delays the request. The caller waits
     /// until it may go ahead and runs it again.
     Postponed(Postponed),
-    /// Nothing ran: the host failed to allocate what a lock change needs, on a
-    /// pool thread, which may not wait for it. The caller waits for it and
-    /// runs the request again with its room in [`Buffers::lock_room`].
-    NeedsRoom(Wanted),
+    /// Nothing ran: the host failed to allocate what the request needs on a
+    /// pool thread, which may not wait for it. The caller waits for it and runs
+    /// the request again with its room in [`Buffers`].
+    NeedsRoom(Needed),
+    /// The host rename or link is done. Its reply is sent after the node
+    /// tables finish following it, whose reservations may park the connection.
+    Rebinding {
+        rebind: Arc<Rebind>,
+        reply: Reply,
+    },
     /// A confirm to write back, and then register the share subscription of the
     /// session. The confirm reply must precede the first snapshot part, and
     /// registration queues the snapshot, so the connection layer registers after
@@ -70,6 +84,8 @@ pub struct Buffers {
     pub reply: Option<Buffer>,
     pub list: Option<Buffer>,
     pub lock_room: Option<LockRoom>,
+    /// Directory rekey places reserved before a rename.
+    pub rekey: Option<Promise>,
     /// The place of a request that [`admits_a_node`].
     pub nodes: Option<NodeRoom>,
     /// The place of a request that [`opens_a_handle`].
@@ -142,7 +158,11 @@ pub fn joins_a_lock_set(opcode: Opcode) -> bool {
 
 type OpResult = Result<Reply, Errno>;
 
-pub fn serve(session: &Session, bytes: &[u8], buffers: Buffers) -> Result<Served, FramingError> {
+pub fn serve(
+    session: &Arc<Session>,
+    bytes: &[u8],
+    buffers: Buffers,
+) -> Result<Served, FramingError> {
     let frame = Frame::parse(bytes, &LIMITS)?;
     let request_id = frame.request_id();
     let opcode = frame
@@ -157,7 +177,7 @@ pub fn serve(session: &Session, bytes: &[u8], buffers: Buffers) -> Result<Served
 }
 
 fn serve_request(
-    session: &Session,
+    session: &Arc<Session>,
     frame: &Frame<'_>,
     opcode: Opcode,
     mut buffers: Buffers,
@@ -204,6 +224,15 @@ fn serve_request(
         });
         return Ok(outcome.map(Served::Reply));
     }
+    if opcode == Opcode::Rename {
+        // A rename may need rekey room before its host call and has bookkeeping
+        // to finish after it.
+        return Ok(dir::rename(&context, frame.request()?, buffers.rekey));
+    }
+    if opcode == Opcode::Link {
+        // A link has bookkeeping to finish after its host call.
+        return Ok(dir::link(&context, frame.request()?, buffers.node_room()));
+    }
     if matches!(
         opcode,
         Opcode::Open | Opcode::Create | Opcode::Setattr | Opcode::Fsync | Opcode::Getlk
@@ -238,7 +267,7 @@ fn serve_request(
             file::setlk(&context, frame.request()?, buffers.lock_room).map(|locked| match locked {
                 file::Locked::Answered(reply) => Served::Reply(reply),
                 file::Locked::Waiting(wait) => Served::Waiting(wait),
-                file::Locked::NeedsRoom(len) => Served::NeedsRoom(len),
+                file::Locked::NeedsRoom(len) => Served::NeedsRoom(Needed::Lock(len)),
             });
         return Ok(unserved(locked));
     }
@@ -260,6 +289,8 @@ fn dispatch(
         | Opcode::Setattr
         | Opcode::Fsync
         | Opcode::Getlk
+        | Opcode::Rename
+        | Opcode::Link
         | Opcode::Subscribe
         | Opcode::Unsubscribe => {
             unreachable!("handled before dispatch")
@@ -281,8 +312,6 @@ fn dispatch(
         Opcode::Mknod => dir::mknod(context, frame.request()?, buffers.node_room()),
         Opcode::Unlink => dir::unlink(context, frame.request()?),
         Opcode::Rmdir => dir::rmdir(context, frame.request()?),
-        Opcode::Rename => dir::rename(context, frame.request()?),
-        Opcode::Link => dir::link(context, frame.request()?, buffers.node_room()),
         Opcode::Symlink => dir::symlink(context, frame.request()?, buffers.node_room()),
         Opcode::Release => file::release(context, frame.request()?),
         Opcode::Flush => file::flush(context, frame.request()?),
@@ -305,7 +334,7 @@ fn unserved(served: Result<Served, Unserved>) -> Result<Served, Errno> {
 
 #[derive(Clone, Copy)]
 pub struct Context<'a> {
-    pub session: &'a Session,
+    pub session: &'a Arc<Session>,
     pub request_id: u64,
 }
 

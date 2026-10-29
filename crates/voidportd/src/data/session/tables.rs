@@ -14,20 +14,30 @@ impl Session {
         self.nodes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A place in the node table for a request that admits a node, which
-    /// parks while the host refuses its room.
-    pub async fn node_room(&self) -> NodeRoom {
-        let places = self
-            .node_places
-            .promise(1, |attempt| self.nodes().promise(attempt, 1));
-        NodeRoom::new(places.await)
+    /// `count` places in the node table, which parks while the host fails
+    /// their reservation.
+    pub async fn promise_nodes(&self, count: usize) -> Promise {
+        self.node_places
+            .promise(count, |attempt| self.nodes().promise(attempt, count))
+            .await
     }
 
-    /// One more place in `room`, without waiting. `false` when the host
-    /// refuses it.
-    pub fn widen_node_room(&self, room: &mut NodeRoom) -> bool {
+    /// `count` places in the node table without waiting.
+    pub fn try_promise_nodes(&self, count: usize) -> Option<Promise> {
         self.node_places
-            .optional(1, |attempt| self.nodes().promise(attempt, 1))
+            .optional(count, |attempt| self.nodes().promise(attempt, count))
+    }
+
+    /// A place in the node table for a request that admits a node, which
+    /// parks while the host fails its reservation.
+    pub async fn node_room(&self) -> NodeRoom {
+        NodeRoom::new(self.promise_nodes(1).await)
+    }
+
+    /// One more place in `room`, without waiting. `false` when the host fails
+    /// the reservation.
+    pub fn widen_node_room(&self, room: &mut NodeRoom) -> bool {
+        self.try_promise_nodes(1)
             .map(|more| room.widen(more))
             .is_some()
     }

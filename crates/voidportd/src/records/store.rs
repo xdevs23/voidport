@@ -14,6 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use voidport_control::NamespaceName;
+use voidport_memory::{Attempt, Refused};
 
 use super::bits::PrivilegedBits;
 use super::sidecar::{HostLocator, RecordHome, SidecarDocument};
@@ -187,9 +188,13 @@ impl RecordStore {
     /// hard link, and the records beneath a moved directory follow by prefix
     /// rewrite, as the host paths of a node do. All moves apply in one pass, so
     /// an exchange applies at most one of them to any locator.
-    pub fn relocate(&self, moves: &[Move]) {
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the host fails to reserve the rewritten locators.
+    pub fn relocate(&self, attempt: &Attempt<'_>, moves: &[Move]) -> Result<(), Refused> {
         if self.is_retired() || moves.is_empty() {
-            return;
+            return Ok(());
         }
         let mut published = self
             .published
@@ -197,9 +202,11 @@ impl RecordStore {
             .unwrap_or_else(PoisonError::into_inner);
         let mut table: Option<BTreeMap<NodeIdentity, Record>> = None;
         for (identity, record) in published.iter() {
-            let Some(locators) = relocated(moves, identity, &record.locators) else {
+            let Some(locators) = relocated(attempt, moves, identity, &record.locators)? else {
                 continue;
             };
+            // A BTreeMap clone cannot return an allocation error, so a refusal
+            // of one of its nodes aborts the process.
             drop(table.get_or_insert_with(|| published.0.clone()).insert(
                 *identity,
                 Record {
@@ -209,12 +216,15 @@ impl RecordStore {
             ));
         }
         let Some(table) = table else {
-            return;
+            return Ok(());
         };
+        // `Arc::new` cannot return an allocation error, so a refusal aborts the
+        // process.
         let fresh = Arc::new(Records(table));
         *published = Arc::clone(&fresh);
         self.sidecar.owe(fresh);
         drop(published);
+        Ok(())
     }
 
     /// The daemon calls this for every store after both planes stop and before
@@ -283,25 +293,32 @@ impl Drop for RecordStore {
 /// A locator at or underneath a path that moved follows it, and the record of
 /// the entry that moved, whatever name reached it, has the new path first.
 fn relocated(
+    attempt: &Attempt<'_>,
     moves: &[Move],
     identity: &NodeIdentity,
     locators: &HostPaths<HostLocator>,
-) -> Option<HostPaths<HostLocator>> {
-    let mut fresh = locators.clone();
-    fresh.rewrite(|locator| {
-        moves.iter().find_map(|moved| {
-            locator.rebased(
-                &HostLocator::of(moved.from()?),
-                &HostLocator::of(moved.to()),
-            )
-        })
-    });
-    for moved in moves {
-        if identity.names(moved.entry()) {
-            fresh.put_first(HostLocator::of(moved.to()));
-        }
-    }
-    (fresh != *locators).then_some(fresh)
+) -> Result<Option<HostPaths<HostLocator>>, Refused> {
+    let additional = moves
+        .iter()
+        .filter(|moved| identity.names(moved.entry()))
+        .count();
+    let fresh = locators.followed(
+        attempt,
+        additional,
+        |locator| {
+            moves.iter().find_map(|moved| {
+                locator.rebased(
+                    &HostLocator::of(moved.from()?),
+                    &HostLocator::of(moved.to()),
+                )
+            })
+        },
+        moves
+            .iter()
+            .filter(|moved| identity.names(moved.entry()))
+            .map(|moved| HostLocator::of(moved.to())),
+    )?;
+    Ok((fresh != *locators).then_some(fresh))
 }
 
 fn load(path: &Path) -> Result<Records, RecordError> {
@@ -533,7 +550,14 @@ pub enum RecordError {
 mod tests {
     use super::*;
     use crate::host::attr::HostAttr;
+    use voidport_memory::Memory;
     use voidport_test_host::TempDir;
+
+    fn relocate(store: &RecordStore, moves: &[Move]) {
+        Memory::host()
+            .optional(|attempt| store.relocate(attempt, moves))
+            .expect("room for the relocated paths");
+    }
 
     fn name(raw: &str) -> NamespaceName {
         NamespaceName::new(raw).expect("valid namespace name")
@@ -932,7 +956,7 @@ mod tests {
                 PrivilegedBits::of(0o4755),
             );
             std::fs::hard_link(&file, scratch.join("linked")).expect("linkable");
-            store.relocate(&[Move::linked(held.host_identity(), linked)]);
+            relocate(&store, &[Move::linked(held.host_identity(), linked)]);
             std::fs::remove_file(scratch.join("linked")).expect("removable");
             store.flush().expect("the sidecar writes");
         }
@@ -968,11 +992,14 @@ mod tests {
         );
 
         let renamed = graft.child(&Name::new("renamed").expect("valid"));
-        store.relocate(&[Move::renamed(
-            held.host_identity(),
-            old.clone(),
-            renamed.clone(),
-        )]);
+        relocate(
+            &store,
+            &[Move::renamed(
+                held.host_identity(),
+                old.clone(),
+                renamed.clone(),
+            )],
+        );
         assert_eq!(
             store.records().get(&held).expect("recorded").locators,
             HostPaths::new(HostLocator::of(&renamed))
@@ -984,11 +1011,14 @@ mod tests {
             PrivilegedBits::of(0o4755),
         );
         let moved = graft.child(&Name::new("moved").expect("valid"));
-        store.relocate(&[Move::renamed(
-            identity(&directory).host_identity(),
-            graft.child(&Name::new("tree").expect("valid")),
-            moved.clone(),
-        )]);
+        relocate(
+            &store,
+            &[Move::renamed(
+                identity(&directory).host_identity(),
+                graft.child(&Name::new("tree").expect("valid")),
+                moved.clone(),
+            )],
+        );
         assert_eq!(
             store.records().get(&held).expect("recorded").locators,
             HostPaths::new(HostLocator::of(

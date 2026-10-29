@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use rustix::fs::{AtFlags, CWD, Mode, RenameFlags};
 use rustix::io::Errno;
+use voidport_memory::Promise;
 use voidport_proto::length::wire_len;
 use voidport_proto::message::Request;
 use voidport_proto::ops::dir::{
@@ -14,9 +15,9 @@ use voidport_proto::ops::dir::{
 use voidport_rules::GuestIds;
 
 use super::node::entry_of;
-use super::{Context, OpResult, name_of};
+use super::{Context, Needed, OpResult, Served, name_of};
 use crate::data::handle::DirListing;
-use crate::data::node::{Move, NodeRoom};
+use crate::data::node::{Move, Moves, NodeRoom};
 use crate::data::session::{
     Admission, OpenedEntry, ParentDir, PrivilegedView, Resolved, Session, Site,
 };
@@ -151,7 +152,11 @@ pub fn rmdir(context: &Context<'_>, request: Request<'_, RmdirRequest>) -> OpRes
 /// are identified before the syscall, because afterwards the old names are
 /// gone. A target the rename may replace is opened then and identified through
 /// that descriptor, which [`Session::remove_entry`] needs.
-pub fn rename(context: &Context<'_>, request: Request<'_, RenameRequest>) -> OpResult {
+pub fn rename(
+    context: &Context<'_>,
+    request: Request<'_, RenameRequest>,
+    rekey: Option<Promise>,
+) -> Result<Served, Errno> {
     let session = context.session;
     let source_parent = session.node(request.head().node_id.get())?;
     let target_parent = session.node(request.body().new_parent_node_id.get())?;
@@ -175,34 +180,55 @@ pub fn rename(context: &Context<'_>, request: Request<'_, RenameRequest>) -> OpR
         (moving, there) => (moving, there, replaced),
     };
     let exchanged = at_target.filter(|_| exchange);
-    session.remove_entry(&target, replaced, || {
-        rustix::fs::renameat_with(
-            source.directory.as_fd(),
-            source.name.as_bytes(),
-            target.directory.as_fd(),
-            target.name.as_bytes(),
-            flags,
-        )
-    })?;
-    // Both directions of an exchange are handed over together, so that one
-    // table pass applies at most one of them to any node: rewriting the two
-    // subtrees in turn would carry the first straight back over with the
-    // second.
-    let renames: Vec<Move> = moved
-        .map(|moved| renamed(moved.host_identity(), &source, &target))
-        .into_iter()
-        .chain(exchanged.map(|moved| renamed(moved.host_identity(), &target, &source)))
-        .collect();
-    if !renames.is_empty() {
-        session.rebind(&renames);
-    }
+    let move_set = match (moved, exchanged) {
+        (Some(first), Some(second)) => Some(Moves::exchange(
+            renamed(first.host_identity(), &source, &target),
+            renamed(second.host_identity(), &target, &source),
+        )),
+        (Some(moved), None) => Some(Moves::one(renamed(moved.host_identity(), &source, &target))),
+        (None, Some(exchanged)) => Some(Moves::one(renamed(
+            exchanged.host_identity(),
+            &target,
+            &source,
+        ))),
+        (None, None) => None,
+    };
+    let rekey = match &move_set {
+        Some(move_set) => match session.rekey_room(move_set, rekey) {
+            Ok(room) => Some(room),
+            Err(wanted) => return Ok(Served::NeedsRoom(Needed::Rekey(wanted))),
+        },
+        None => None,
+    };
+    let rebind = move_set.map(|move_set| session.rebind(move_set, rekey));
+    let host = || {
+        session.remove_entry(&target, replaced, || {
+            rustix::fs::renameat_with(
+                source.directory.as_fd(),
+                source.name.as_bytes(),
+                target.directory.as_fd(),
+                target.name.as_bytes(),
+                flags,
+            )
+        })
+    };
+    let rebind = if let Some(rebind) = rebind {
+        Some(rebind.run_host(host)?)
+    } else {
+        host()?;
+        None
+    };
     if let Some(moved) = moved {
         session.move_name(moved, &source, &target);
     }
     if let Some(exchanged) = exchanged {
         session.move_name(exchanged, &target, &source);
     }
-    context.reply(&RenameResponse {})
+    let reply = context.reply(&RenameResponse {})?;
+    Ok(match rebind {
+        Some(rebind) => Served::Rebinding { rebind, reply },
+        None => Served::Reply(reply),
+    })
 }
 
 /// A renamed directory also moves the namespace paths by which its nodes are
@@ -244,7 +270,7 @@ pub fn link(
     context: &Context<'_>,
     request: Request<'_, LinkRequest>,
     mut room: NodeRoom,
-) -> OpResult {
+) -> Result<Served, Errno> {
     let session = context.session;
     let target = session.node(request.body().target_node_id.get())?;
     target.require_writable()?;
@@ -254,26 +280,38 @@ pub fn link(
         .descriptor(&session.namespace())?
         .ok_or(Errno::PERM)?;
     let site = session.site(&parent, &name)?;
+    let rebind = target.identity().map(|identity| {
+        session.rebind(
+            Moves::one(Move::linked(
+                identity.host_identity(),
+                site.host_path.clone(),
+            )),
+            None,
+        )
+    });
     let linked = dup(target_fd.as_fd())?;
-    rustix::fs::linkat(
-        CWD,
-        proc_path(target_fd.as_fd()).as_str(),
-        site.directory.as_fd(),
-        site.name.as_bytes(),
-        AtFlags::SYMLINK_FOLLOW,
-    )?;
+    let host = || {
+        rustix::fs::linkat(
+            CWD,
+            proc_path(target_fd.as_fd()).as_str(),
+            site.directory.as_fd(),
+            site.name.as_bytes(),
+            AtFlags::SYMLINK_FOLLOW,
+        )
+    };
+    let rebind = if let Some(rebind) = rebind {
+        Some(rebind.run_host(host)?)
+    } else {
+        host()?;
+        None
+    };
     let resolved = session.admit_created(&site, &parent, &name, linked, &mut room)?;
-    // Every node for the inode, in this mount and in the others, records the
-    // new name, so the file can still be reopened once its other names are
-    // removed.
-    if let Some(identity) = resolved.node.identity() {
-        session.rebind(&[Move::linked(
-            identity.host_identity(),
-            site.host_path.clone(),
-        )]);
-    }
-    context.reply(&LinkResponse {
+    let reply = context.reply(&LinkResponse {
         entry: entry_of(&resolved),
+    })?;
+    Ok(match rebind {
+        Some(rebind) => Served::Rebinding { rebind, reply },
+        None => Served::Reply(reply),
     })
 }
 
