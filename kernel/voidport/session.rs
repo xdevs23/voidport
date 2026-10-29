@@ -1181,14 +1181,23 @@ impl Joiner for Session {
                 // Any answer shows that the peer is alive. One that breaks the
                 // protocol poisons the connection.
                 if let Err(error) = self.interpret(&owned, &body) {
-                    warn_limited!(Transport, "a ping returned an error: {error:?}");
+                    warn_limited!(
+                        Transport,
+                        "kernel received an error reply to ping: {error:?}"
+                    );
                 }
             }
             Attempt::Failed(error) => {
-                warn_limited!(Transport, "a ping could not be sent: {error:?}");
+                warn_limited!(
+                    Transport,
+                    "kernel ping attempt failed before an answer: {error:?}"
+                );
             }
             Attempt::Left(error) => {
-                warn_limited!(Transport, "a ping was interrupted: {error:?}");
+                warn_limited!(
+                    Transport,
+                    "kernel ping attempt was interrupted before an answer: {error:?}"
+                );
             }
             Attempt::Dead => {}
             Attempt::Lost(_loss_is_reported_by_the_connection_thread) => {}

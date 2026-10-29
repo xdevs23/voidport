@@ -190,10 +190,10 @@ impl Pool {
         {
             Acknowledged::Replied(Ok(())) | Acknowledged::Lost => {}
             Acknowledged::Replied(Err(errno)) => {
-                tracing::warn!(%errno, "a ping returned an error");
+                tracing::warn!(%errno, "fuse client received an error reply to ping");
             }
             Acknowledged::Unsent(unsent) => {
-                tracing::error!(?unsent, "a ping could not be sent");
+                tracing::error!(?unsent, "fuse client could not compose or send ping");
             }
         }
     }
