@@ -1,9 +1,10 @@
+use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::watch;
 use voidport_control::NamespaceName;
-use voidport_memory::{Memory, press_on_outside_pressure};
+use voidport_memory::Memory;
 
 use super::descriptor_budget::DescriptorBudget;
 use super::ids::Generations;
@@ -75,6 +76,7 @@ impl DataPlane {
         service: &Service,
         signer: Signer,
         memory: Arc<Memory>,
+        outside: impl Future<Output = ()> + Send + 'static,
     ) -> Result<Arc<Self>, PlaneError> {
         let budget = service.descriptor_budget();
         let handed_over = budget
@@ -93,9 +95,7 @@ impl DataPlane {
             Arc::clone(&memory),
             Arc::clone(&releases),
         ));
-        let pressing = leases
-            .leases()
-            .spawn(press_on_outside_pressure(Arc::clone(&memory)));
+        let pressing = leases.leases().spawn(outside);
         Ok(Arc::new(Self {
             namespaces: service.published(),
             sessions,

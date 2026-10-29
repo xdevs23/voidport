@@ -607,8 +607,15 @@ impl Ground {
     pub fn mount_with_url(&self, label: &str, url: &str, options: &MountOptions) -> Guest {
         let mountpoint = self.directory.directory(&format!("mnt-{label}"));
         let parsed = MountUrl::parse(url).unwrap_or_else(|error| panic!("{url}: {error}"));
-        let mount = Mount::new(&parsed, &mountpoint, options, &crate::guardian())
-            .unwrap_or_else(|error| panic!("mounting {url} failed: {error:?}"));
+        let mount = Mount::new(
+            &parsed,
+            &mountpoint,
+            options,
+            &crate::guardian(),
+            Memory::host(),
+            std::future::pending(),
+        )
+        .unwrap_or_else(|error| panic!("mounting {url} failed: {error:?}"));
         Guest::adopt(mount, mountpoint)
     }
 }

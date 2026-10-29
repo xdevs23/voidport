@@ -34,6 +34,7 @@
 
 mod connection;
 
+use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -48,7 +49,6 @@ use rustix::mount::UnmountFlags;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedReceiver;
 use voidport_fuse::{Fusermount, Session, StartError, Stopper};
-use voidport_memory::press_on_outside_pressure;
 use voidport_tasks::Tasks;
 
 pub use self::connection::{AbortError, AbortHandle};
@@ -190,13 +190,14 @@ impl Mount {
         mountpoint: &Path,
         options: &MountOptions,
         guardian: &Launch,
+        memory: Arc<Memory>,
+        outside: impl Future<Output = ()> + Send + 'static,
     ) -> Result<Self, MountError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("voidport-client")
             .build()
             .map_err(MountError::Runtime)?;
-        let memory = Memory::host();
         let client = runtime.block_on(Client::mount_with(
             &url.endpoint,
             url.namespace.as_str(),
@@ -211,10 +212,7 @@ impl Mount {
 
         let inflight = Arc::<InFlight>::default();
         let tasks = Arc::new(Tasks::new("a mount"));
-        tasks.spawn_on(
-            press_on_outside_pressure(Arc::clone(&memory)),
-            runtime.handle(),
-        );
+        tasks.spawn_on(outside, runtime.handle());
         let feed = Unstarted::new().map_err(MountError::Guardian)?;
         let filesystem = VoidportFs::new(
             Arc::clone(&client),

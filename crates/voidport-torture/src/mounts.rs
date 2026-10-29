@@ -141,7 +141,14 @@ impl Fleet {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
         let mountpoint = self.root.join(format!("mnt-{label}-{sequence}"));
         std::fs::create_dir_all(&mountpoint)?;
-        let mount = Mount::new(url, &mountpoint, &MountOptions::default(), &self.guardian)?;
+        let mount = Mount::new(
+            url,
+            &mountpoint,
+            &MountOptions::default(),
+            &self.guardian,
+            voidport::client::Memory::host(),
+            std::future::pending(),
+        )?;
         let listed = self.connections.register(Connection::Kernel {
             mountpoint: mountpoint.clone(),
             abort: mount.abort_handle(),

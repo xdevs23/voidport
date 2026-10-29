@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::watch;
-use voidport_memory::Memory;
+use voidport_memory::{Memory, press_on_outside_pressure};
 
 use crate::control::service::Service;
 use crate::control::socket::{BindError, ControlSocket};
@@ -160,7 +160,8 @@ impl Daemon {
             Arc::clone(&memory),
         ));
         log_descriptor_budget(&service.descriptor_budget(), soft);
-        let plane = DataPlane::new(&service, signer, memory)?;
+        let outside = press_on_outside_pressure(Arc::clone(&memory));
+        let plane = DataPlane::new(&service, signer, memory, outside)?;
         let data = DataListeners::new(plane, listeners, sockets);
         // The registry, not a snapshot: `server info` reports runtime additions
         // and resolved ephemeral ports.

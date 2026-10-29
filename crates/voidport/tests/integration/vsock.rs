@@ -68,6 +68,8 @@ impl Ground {
             &mountpoint,
             &MountOptions::default(),
             &support::guardian(),
+            voidport::client::Memory::host(),
+            std::future::pending(),
         )
         .unwrap_or_else(|error| panic!("mounting {url} failed: {error}"));
         Guest::adopt(mount, mountpoint)

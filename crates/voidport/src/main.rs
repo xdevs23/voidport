@@ -9,6 +9,7 @@ mod report;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use clap::parser::ValueSource;
@@ -20,6 +21,7 @@ use voidport::kernel::{self, Availability, KernelError, KernelMountOptions, Pend
 use voidport::mount::{Access, AutoUnmount, FileIo, Mount, MountOptions, Privileged, Reach};
 use voidport::subscribe::Subscription;
 use voidport::url::MountUrl;
+use voidport_memory::press_on_outside_pressure;
 use voidport_spawn::Program;
 
 use crate::cli::{Cli, Command};
@@ -107,7 +109,9 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
                 program: Program::current_executable().to_path_buf(),
                 arguments: vec![defaults::GUARDIAN_COMMAND.into()],
             };
-            let mount = Mount::new(&parsed, &mountpoint, &options, &guardian)
+            let memory = Memory::host();
+            let outside = press_on_outside_pressure(Arc::clone(&memory));
+            let mount = Mount::new(&parsed, &mountpoint, &options, &guardian, memory, outside)
                 .with_context(|| format!("cannot mount {url}"))?;
             // SIGINT and SIGTERM run the same ordered teardown as a clean
             // unmount, so a Ctrl-C leaves no mountpoint behind. They are caught

@@ -205,13 +205,20 @@ impl Fixture {
     pub fn mount_with(&self, label: &str, url: &str, options: &MountOptions) -> Guest {
         let mountpoint = self.directory.directory(&format!("mnt-{label}"));
         let parsed = MountUrl::parse(url).unwrap_or_else(|error| panic!("{url}: {error}"));
-        let mount =
-            Mount::new(&parsed, &mountpoint, options, &guardian()).unwrap_or_else(|error| {
-                panic!(
-                    "mounting {url} on {} failed: {error:?}",
-                    mountpoint.display()
-                )
-            });
+        let mount = Mount::new(
+            &parsed,
+            &mountpoint,
+            options,
+            &guardian(),
+            voidport::client::Memory::host(),
+            std::future::pending(),
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "mounting {url} on {} failed: {error:?}",
+                mountpoint.display()
+            )
+        });
         Guest { mount, mountpoint }
     }
 

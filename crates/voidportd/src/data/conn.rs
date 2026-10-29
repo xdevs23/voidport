@@ -2250,7 +2250,8 @@ pub(crate) mod tests {
                     Arc::clone(&memory),
                 ));
                 let signer = crate::data::token::Signer::generated().expect("a signing key");
-                let plane = DataPlane::new(&service, signer, memory).expect("the pool starts");
+                let plane = DataPlane::new(&service, signer, memory, std::future::pending())
+                    .expect("the pool starts");
                 Self { scratch, plane }
             }
 

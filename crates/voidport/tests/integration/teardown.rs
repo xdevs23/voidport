@@ -911,7 +911,14 @@ fn a_mount_whose_guardian_fails_fails_and_leaves_no_mountpoint() {
         arguments: vec!["-c".into(), "exit 1".into()],
     };
 
-    let Err(error) = Mount::new(&url, &mountpoint, &options, &failing) else {
+    let Err(error) = Mount::new(
+        &url,
+        &mountpoint,
+        &options,
+        &failing,
+        voidport::client::Memory::host(),
+        std::future::pending(),
+    ) else {
         panic!("a mount whose guardian failed serves");
     };
     assert!(
@@ -1010,7 +1017,15 @@ fn mount_in_this_process(url: &str, mountpoint: &Path, dispatch_threads: usize) 
         dispatch_threads: NonZeroUsize::new(dispatch_threads).expect("a dispatch thread"),
         ..MountOptions::default()
     };
-    Mount::new(&parsed, mountpoint, &options, &support::guardian()).expect("the client mounts")
+    Mount::new(
+        &parsed,
+        mountpoint,
+        &options,
+        &support::guardian(),
+        voidport::client::Memory::host(),
+        std::future::pending(),
+    )
+    .expect("the client mounts")
 }
 
 fn kill_and_see_no_page_behind(mut client: KilledOnDrop, mountpoint: &Path) {

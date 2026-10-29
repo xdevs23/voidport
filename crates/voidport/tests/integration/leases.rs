@@ -331,6 +331,8 @@ fn a_mount_fails_where_the_server_fails_its_subscription_to_recalls() {
         &mountpoint,
         &MountOptions::default(),
         &support::guardian(),
+        voidport::client::Memory::host(),
+        std::future::pending(),
     ) else {
         panic!("a mount that the server cannot recall goes on");
     };
