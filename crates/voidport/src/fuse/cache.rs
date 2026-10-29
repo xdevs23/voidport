@@ -126,9 +126,9 @@ impl MountCache {
     /// Holds every read and write until the returned lapse is dropped, and
     /// drops the pages of every node, the attributes the kernel caches and
     /// every name in the returned task.
-    fn lapse(self: &Arc<Self>) -> (Lapse, JoinHandle<()>) {
+    async fn lapse(self: &Arc<Self>) -> (Lapse, JoinHandle<()>) {
         let kept = self.kept.lapse();
-        let (pages, dropping_pages) = self.pages.lapse();
+        let (pages, dropping_pages) = self.pages.lapse().await;
         let grants = Arc::clone(&self.kept);
         let dropping = tokio::spawn(async move {
             let dropping_grants = until_dropped(None, || grants.try_drop_all());
@@ -147,7 +147,7 @@ impl MountCache {
     /// is dropped, and returns every node.
     pub(crate) fn hold(&self) -> (Lapse, Vec<u64>) {
         let kept = self.kept.lapse();
-        let (pages, nodes) = self.pages.hold();
+        let (pages, nodes) = self.pages.hold_blocking();
         (
             Lapse {
                 _pages: pages,
@@ -239,7 +239,7 @@ pub async fn renew_window(
         };
         match reply {
             Ok(granted) => {
-                window.granted(&cache, granted, sent);
+                window.granted(&cache, granted, sent).await;
                 let Some(granted_window) = granted.window else {
                     tracing::warn!(
                         "the server grants no window, so the mount caches no page of a leased file any more"
@@ -298,7 +298,7 @@ async fn served_after(client: &Client, generation: u64) {
 /// file after that, so the requests through cached handles fail, and the others
 /// go on.
 pub async fn relinquish(cache: Arc<MountCache>, client: Arc<Client>) {
-    let (lapse, dropping) = cache.lapse();
+    let (lapse, dropping) = cache.lapse().await;
     match dropping.await {
         Ok(()) => {}
         Err(error) if error.is_cancelled() => return,
@@ -345,7 +345,10 @@ impl PageWindow {
     ) -> T {
         tokio::pin!(future);
         loop {
-            self.settle(cache);
+            tokio::select! {
+                output = &mut future => return output,
+                () = self.settle(cache) => {}
+            }
             let deadline = self.validity.deadline().map(|at| self.sleep_until(at));
             tokio::select! {
                 output = &mut future => return output,
@@ -371,7 +374,7 @@ impl PageWindow {
             if client.state() == MountState::Closed {
                 return None;
             }
-            self.serving(cache, client.connected_generation());
+            self.serving(client.connected_generation());
             tokio::select! {
                 output = self.until_lapsed(cache, future.as_mut()) => return Some(output),
                 Ok(()) = changes.changed() => {}
@@ -379,14 +382,13 @@ impl PageWindow {
         }
     }
 
-    fn granted(&mut self, cache: &Arc<MountCache>, granted: Granted, sent: Instant) {
+    async fn granted(&mut self, cache: &Arc<MountCache>, granted: Granted, sent: Instant) {
         self.validity.granted(granted, sent, self.now());
-        self.settle(cache);
+        self.settle(cache).await;
     }
 
-    fn serving(&mut self, cache: &Arc<MountCache>, serving: Option<u64>) {
+    fn serving(&mut self, serving: Option<u64>) {
         self.validity.serving(serving);
-        self.settle(cache);
     }
 
     /// Drops every page, and what the server granted, once the validity sets
@@ -394,9 +396,9 @@ impl PageWindow {
     /// delays them. The drops go on in the background, and each node stays
     /// held until its pages are gone, so the validity counts the pages as
     /// dropped once the drops start.
-    fn settle(&mut self, cache: &Arc<MountCache>) {
+    async fn settle(&mut self, cache: &Arc<MountCache>) {
         if self.validity.drop_due(self.now()) {
-            let (lapse, _dropping) = cache.lapse();
+            let (lapse, _dropping) = cache.lapse().await;
             self.lapse = Some(lapse);
             self.validity.dropped(self.now());
         }

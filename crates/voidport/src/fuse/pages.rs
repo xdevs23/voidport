@@ -53,7 +53,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
 use voidport_fuse::{Access, Errno, FopenFlags};
-use voidport_memory::Memory;
+use voidport_memory::{Attempt, Memory, Refused};
 
 use crate::client::{Changes, Client, EndedForChange, EndsStreams, Pages};
 use crate::fuse::invalidate::{DropError, Notifications, until_dropped};
@@ -139,12 +139,15 @@ pub struct Held {
 #[derive(Debug)]
 pub struct Lapse {
     _ended: EndedForChange<Arc<dyn EndsStreams>>,
-    _lapsed: Lapsed,
+    lapsed: Lapsed,
 }
 
 #[derive(Debug)]
 struct Lapsed {
     pages: Arc<PageCache>,
+    /// The leading shards whose lapse count this value incremented. A hold
+    /// dropped part-way decrements only those.
+    shards: usize,
 }
 
 /// How the drops of [`PageCache::drop_every_node`] ended, the worst of them
@@ -261,6 +264,12 @@ impl Cached {
 }
 
 impl Counts {
+    fn count(&mut self, attempt: &Attempt<'_>, node_id: u64) -> Result<(), Refused> {
+        reserve_for_node(attempt, &mut self.0, node_id)?;
+        self.add(node_id);
+        Ok(())
+    }
+
     fn add(&mut self, node_id: u64) {
         *self.0.entry(node_id).or_default() += 1;
     }
@@ -364,9 +373,25 @@ impl PageCache {
     }
 
     /// Counts a lookup of node `node_id` that the kernel takes from a reply,
-    /// before the reply is sent.
-    pub fn looked_up(&self, node_id: u64) {
-        self.shard(node_id).lookups.add(node_id);
+    /// before the reply is sent. A new count reserves its place first and
+    /// parks while the host fails the reservation.
+    pub async fn looked_up(&self, node_id: u64) {
+        self.counted(node_id, |shard| &mut shard.lookups).await;
+    }
+
+    async fn counted(
+        &self,
+        node_id: u64,
+        select: impl for<'a> Fn(&'a mut Shard) -> &'a mut Counts + Copy,
+    ) {
+        self.memory
+            .obtain(|attempt| {
+                let mut shard = self.shard(node_id);
+                let counts = select(&mut shard);
+                counts.count(attempt, node_id)?;
+                Ok(())
+            })
+            .await;
     }
 
     /// The node is forgotten once no lookup is left: the kernel then has no inode
@@ -396,21 +421,22 @@ impl PageCache {
     /// The reads and writes are held until the server has received the reply,
     /// which is when the returned value is dropped.
     pub async fn recall(self: &Arc<Self>, node_id: u64) -> Held {
-        let held = Held::new(self, node_id, &mut *self.recorded(node_id).await);
+        let held = self.held(node_id).await;
         self.drop_pages(node_id).await;
         held
     }
 
-    fn held(self: &Arc<Self>, node_id: u64) -> Held {
-        Held::new(self, node_id, &mut self.shard(node_id))
+    async fn held(self: &Arc<Self>, node_id: u64) -> Held {
+        Held::new(self, node_id, &mut *self.recorded(node_id).await)
     }
 
     /// Counts a handle of node `node_id` that the kernel receives in a reply,
-    /// before the reply is sent, and returns the flags of that reply.
-    #[must_use]
-    pub fn opened(&self, node_id: u64, pages: Pages) -> FopenFlags {
+    /// before the reply is sent, and returns the flags of that reply. A new
+    /// count reserves its place first and parks while the host fails the
+    /// reservation.
+    pub async fn opened(&self, node_id: u64, pages: Pages) -> FopenFlags {
         if self.file_io.drops_pages_at_last_release() {
-            self.shard(node_id).handles.add(node_id);
+            self.counted(node_id, |shard| &mut shard.handles).await;
         }
         self.file_io.open_flags(pages)
     }
@@ -498,15 +524,22 @@ impl PageCache {
     /// until its pages are dropped, also after the lapse, except for the
     /// requests that go ahead during a pass of the drop of the node. A node
     /// first read meanwhile has no pages: the requests to it wait.
-    pub(crate) fn lapse(self: &Arc<Self>) -> (Lapse, impl Future<Output = ()> + Send + 'static) {
-        let (lapse, nodes) = self.hold();
-        let nodes = nodes
-            .into_iter()
-            .map(|node_id| (node_id, Retry::UntilDropped(self.held(node_id))))
-            .collect();
+    pub(crate) async fn lapse(
+        self: &Arc<Self>,
+    ) -> (Lapse, impl Future<Output = ()> + Send + 'static + use<>) {
+        let (lapse, nodes) = self.hold().await;
+        let mut retries = Vec::new();
+        self.memory
+            .obtain(|attempt| attempt.reserve(&mut retries, nodes.len()))
+            .await;
+        for node_id in nodes {
+            let held = self.held(node_id).await;
+            // Within the room reserved above, so this cannot allocate again.
+            retries.push((node_id, Retry::UntilDropped(held)));
+        }
         let pages = Arc::clone(self);
         let dropping = async move {
-            if pages.drop_every_node(nodes).await == Drops::Failed {
+            if pages.drop_every_node(retries).await == Drops::Failed {
                 tracing::error!(
                     "a drop of the pages of a file ended before it succeeded, so the guest may read pages of a lapsed window"
                 );
@@ -557,22 +590,42 @@ impl PageCache {
         ended
     }
 
-    #[must_use]
-    pub fn hold(self: &Arc<Self>) -> (Lapse, Vec<u64>) {
-        let mut nodes = Vec::new();
-        for shard in &self.shards {
-            locked(shard).change(Woken::Every, |shard| {
-                shard.lapses += 1;
-                nodes.extend(shard.nodes.keys().copied());
-            });
-        }
+    fn start_hold(self: &Arc<Self>) -> (Lapse, Vec<u64>) {
         let lapse = Lapse {
             _ended: EndedForChange::new(Arc::clone(&self.streams), Changes::Everything),
-            _lapsed: Lapsed {
+            lapsed: Lapsed {
                 pages: Arc::clone(self),
+                shards: 0,
             },
         };
-        (lapse, nodes)
+        (lapse, Vec::new())
+    }
+
+    /// Marks every node held and returns its ids. A failed reservation at a
+    /// later shard drops the partial lapse before the call parks, and the whole
+    /// walk starts again after a wake.
+    pub async fn hold(self: &Arc<Self>) -> (Lapse, Vec<u64>) {
+        self.memory
+            .obtain(|attempt| {
+                let (mut lapse, mut nodes) = self.start_hold();
+                for shard in &self.shards {
+                    hold_shard(&mut lapse, &mut nodes, shard, attempt)?;
+                }
+                Ok((lapse, nodes))
+            })
+            .await
+    }
+
+    /// [`Self::hold`] for a thread that runs without an async runtime.
+    #[must_use]
+    pub fn hold_blocking(self: &Arc<Self>) -> (Lapse, Vec<u64>) {
+        self.memory.obtain_blocking(|attempt| {
+            let (mut lapse, mut nodes) = self.start_hold();
+            for shard in &self.shards {
+                hold_shard(&mut lapse, &mut nodes, shard, attempt)?;
+            }
+            Ok((lapse, nodes))
+        })
     }
 
     async fn invalidate(&self, node_id: u64, cached: Cached) -> Result<(), DropError> {
@@ -593,14 +646,12 @@ impl PageCache {
     }
 
     /// The shard of node `node_id`, with room for the record of the node
-    /// where it has none, which parks while the host refuses the room.
+    /// where it has none, which parks while the host fails the reservation.
     async fn recorded(&self, node_id: u64) -> MutexGuard<'_, Shard> {
         self.memory
             .obtain(|attempt| {
                 let mut shard = self.shard(node_id);
-                if !shard.nodes.contains_key(&node_id) {
-                    attempt.reserve(&mut shard.nodes, 1)?;
-                }
+                reserve_for_node(attempt, &mut shard.nodes, node_id)?;
                 Ok(shard)
             })
             .await
@@ -610,6 +661,37 @@ impl PageCache {
         let shard = usize::try_from(node_id).unwrap_or(usize::MAX) % self.shards.len();
         locked(&self.shards[shard])
     }
+}
+
+/// Reserves the place of `node_id` where the map has none yet.
+fn reserve_for_node<V: 'static>(
+    attempt: &Attempt<'_>,
+    map: &mut HashMap<u64, V>,
+    node_id: u64,
+) -> Result<(), Refused> {
+    if map.contains_key(&node_id) {
+        Ok(())
+    } else {
+        attempt.reserve(map, 1)
+    }
+}
+
+/// Reserves the list of `shard`, collects its nodes and marks it held. Nothing
+/// changes when the host fails the reservation, so the caller may try again.
+fn hold_shard(
+    lapse: &mut Lapse,
+    nodes: &mut Vec<u64>,
+    shard: &Mutex<Shard>,
+    attempt: &Attempt<'_>,
+) -> Result<(), Refused> {
+    let mut shard = locked(shard);
+    attempt.reserve(nodes, shard.nodes.len())?;
+    nodes.extend(shard.nodes.keys().copied());
+    shard.change(Woken::Every, |shard| {
+        shard.lapses += 1;
+    });
+    lapse.lapsed.shards += 1;
+    Ok(())
 }
 
 fn locked(shard: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
@@ -681,7 +763,7 @@ impl Drop for Lapsed {
     /// Once no other lapse blocks them, the reads and writes of every node no
     /// recall covers go ahead, and may cache any page then.
     fn drop(&mut self) {
-        for shard in &self.pages.shards {
+        for shard in self.pages.shards.iter().take(self.shards) {
             locked(shard).change(Woken::Every, |shard| {
                 shard.lapses -= 1;
                 if shard.lapses > 0 {

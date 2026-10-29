@@ -245,7 +245,7 @@ pub(crate) async fn pending(future: &mut (impl Future + Unpin)) -> bool {
 }
 
 async fn lapsed(pages: &Arc<PageCache>) {
-    let (lapse, dropping) = pages.lapse();
+    let (lapse, dropping) = pages.lapse().await;
     dropping.await;
     drop(lapse);
 }
@@ -298,9 +298,9 @@ async fn a_waiting_request_goes_ahead_once_a_drop_starts() {
     let (dropper, mut pauses, _) = pausing(7);
     let (pages, dropper, _guardian) = pages(dropper);
     let page = pages.page;
-    open(&pages, 7);
+    open(&pages, 7).await;
     pages.fill(7, 0, page, Access::PageCache).await;
-    let (lapse, _) = pages.hold();
+    let (lapse, _) = pages.hold().await;
     let mut read = Box::pin(pages.fill(7, 0, page, Access::PageCache));
     assert!(
         pending(&mut read).await,
@@ -384,7 +384,7 @@ async fn the_writeback_started_by_a_drop_goes_ahead_and_a_direct_write_forces_no
     let (pages, dropper, _guardian) = pages(dropper);
     let page = pages.page;
     pages.fill(7, 0, page, Access::PageCache).await;
-    let (lapse, dropping) = pages.lapse();
+    let (lapse, dropping) = pages.lapse().await;
     let dropping = tokio::spawn(dropping);
 
     pauses.started.recv().await.expect("the first pass starts");
@@ -406,9 +406,9 @@ async fn the_writeback_started_by_a_drop_goes_ahead_and_a_direct_write_forces_no
 #[tokio::test(start_paused = true)]
 async fn a_request_waiting_on_a_node_that_is_forgotten_goes_ahead_after_the_lapse() {
     let (pages, _, guardian) = pages(plain(0).0);
-    pages.looked_up(7);
+    pages.looked_up(7).await;
     pages.fill(7, 0, 4096, Access::PageCache).await;
-    let (lapse, _) = pages.hold();
+    let (lapse, _) = pages.hold().await;
     let mut read = Box::pin(pages.fill(7, 0, 4096, Access::PageCache));
     assert!(
         pending(&mut read).await,
@@ -509,7 +509,127 @@ fn a_span_without_room_makes_the_whole_file_cached() {
 }
 
 #[tokio::test]
-async fn a_fill_whose_node_record_is_refused_parks_until_a_wake() {
+async fn a_lookup_count_whose_allocation_fails_parks_until_a_wake() {
+    let mut refusals = RefusingMemory::idle_kind::<(u64, u64)>();
+    let (notifications, _dropper) = plain(0).0.attached();
+    let (pages, _guardian) =
+        page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
+    refusals.refuse();
+    let counting = tokio::spawn({
+        let pages = Arc::clone(&pages);
+        async move { pages.looked_up(7).await }
+    });
+
+    refusals.parked().await;
+    assert!(!pages.shard(7).lookups.0.contains_key(&7));
+    refusals.lift();
+    counting.await.expect("joined");
+    assert_eq!(pages.shard(7).lookups.0.get(&7), Some(&1));
+}
+
+#[tokio::test]
+async fn a_hold_whose_node_list_allocation_fails_marks_nothing_until_a_wake() {
+    let mut refusals = RefusingMemory::idle_kind::<u64>();
+    let (notifications, _dropper) = plain(0).0.attached();
+    let (pages, _guardian) =
+        page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    refusals.refuse();
+    let holding = tokio::spawn({
+        let pages = Arc::clone(&pages);
+        async move { pages.hold().await }
+    });
+
+    refusals.parked().await;
+    assert_eq!(pages.shard(7).lapses, 0);
+    refusals.lift();
+    let (lapse, nodes) = holding.await.expect("joined");
+    assert_eq!(nodes, [7]);
+    assert_eq!(pages.shard(7).lapses, 1);
+    drop(lapse);
+    assert_eq!(pages.shard(7).lapses, 0);
+}
+
+#[tokio::test]
+async fn an_open_count_whose_allocation_fails_parks_until_a_wake() {
+    let mut refusals = RefusingMemory::idle_kind::<(u64, u64)>();
+    let (notifications, _dropper) = plain(0).0.attached();
+    let (pages, _guardian) =
+        page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
+    refusals.refuse();
+    let opening = tokio::spawn({
+        let pages = Arc::clone(&pages);
+        async move { pages.opened(7, Pages::UntilClose).await }
+    });
+
+    refusals.parked().await;
+    assert!(!pages.shard(7).handles.0.contains_key(&7));
+    refusals.lift();
+    let _flags = opening.await.expect("joined");
+    assert_eq!(pages.shard(7).handles.0.get(&7), Some(&1));
+}
+
+#[tokio::test]
+async fn a_lapse_whose_list_allocation_fails_completes_after_a_wake() {
+    let mut refusals = RefusingMemory::idle_kind::<(u64, Retry)>();
+    let (notifications, _dropper) = plain(0).0.attached();
+    let (pages, _guardian) =
+        page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    refusals.refuse();
+    let lapsing = tokio::spawn({
+        let pages = Arc::clone(&pages);
+        async move { pages.lapse().await }
+    });
+
+    refusals.parked().await;
+    refusals.lift();
+    let (lapse, dropping) = lapsing.await.expect("joined");
+    dropping.await;
+    drop(lapse);
+    assert_eq!(pages.shard(7).lapses, 0);
+}
+
+#[tokio::test]
+async fn cancelling_a_hold_after_a_later_shard_fails_unmarks_every_shard() {
+    let mut refusals = RefusingMemory::after_first_of_kind::<u64>();
+    let (notifications, _dropper) = plain(0).0.attached();
+    let (feed, guardian) = feed();
+    let mut cache = PageCache::new(
+        notifications,
+        feed,
+        Arc::new(NoStreams),
+        FileIo::Direct,
+        Arc::clone(&refusals.memory),
+    );
+    cache.shards = (0..2).map(|_| Mutex::default()).collect();
+    let pages = Arc::new(cache);
+    for node_id in 7..15 {
+        pages.fill(node_id, 0, 4096, Access::PageCache).await;
+    }
+    refusals.refuse();
+    let holding = tokio::spawn({
+        let pages = Arc::clone(&pages);
+        async move { pages.hold().await }
+    });
+
+    refusals.parked().await;
+    holding.abort();
+    assert!(holding.await.expect_err("cancelled").is_cancelled());
+    for shard in &pages.shards {
+        assert_eq!(locked(shard).lapses, 0);
+    }
+
+    refusals.lift();
+    let (lapse, mut nodes) = pages.hold().await;
+    nodes.sort_unstable();
+    assert_eq!(nodes, (7..15).collect::<Vec<_>>());
+    drop(lapse);
+    drop(guardian);
+}
+
+#[tokio::test]
+async fn a_fill_whose_node_record_allocation_fails_parks_until_a_wake() {
     let mut refusals = RefusingMemory::of(Ask::of::<(u64, Fills)>(1).expect("one record"));
     let (notifications, _dropper) = plain(0).0.attached();
     let (pages, _guardian) =
@@ -531,7 +651,7 @@ async fn an_ending_mount_shows_its_pages_gone_once_dropped_or_destroyed() {
     let (pages, dropper, _guardian) = pages(plain(1).0);
     pages.fill(7, 0, 4096, Access::PageCache).await;
 
-    let (_held, nodes) = pages.hold();
+    let (_held, nodes) = pages.hold().await;
     assert!(
         pages.shown_gone(nodes.clone(), true).await,
         "a destroyed connection removed the pages"
@@ -554,7 +674,7 @@ async fn a_lapse_drops_each_node_on_its_own() {
     let (pages, _, _guardian) = pages(dropper);
     pages.fill(7, 0, 4096, Access::PageCache).await;
     pages.fill(8, 0, 4096, Access::PageCache).await;
-    let (lapse, dropping) = pages.lapse();
+    let (lapse, dropping) = pages.lapse().await;
     let dropping = tokio::spawn(dropping);
 
     pauses
@@ -576,7 +696,7 @@ async fn a_lapse_drops_each_node_on_its_own() {
 async fn a_held_fill_fails_once_the_requests_of_the_mount_fail() {
     let (pages, _, _guardian) = pages(plain(0).0);
     let (client, _server) = mounted("failing-fill").await;
-    let (lapse, _) = pages.hold();
+    let (lapse, _) = pages.hold().await;
     let mut read = Box::pin(pages.fill_for(&client, 7, 0, 4096, Access::PageCache));
     assert!(
         pending(&mut read).await,
@@ -603,11 +723,11 @@ async fn a_drop_cancelled_with_the_runtime_is_no_failed_drop() {
 #[tokio::test(start_paused = true)]
 async fn a_node_is_forgotten_once_the_kernel_gave_every_lookup_back() {
     let (pages, dropper, _guardian) = pages(plain(0).0);
-    pages.looked_up(7);
+    pages.looked_up(7).await;
     pages.fill(7, 0, 4096, Access::PageCache).await;
     // A lookup gives the node a new inode before the forget of the old
     // inode arrives.
-    pages.looked_up(7);
+    pages.looked_up(7).await;
     assert!(!pages.forget(7, 1), "a lookup is left");
     lapsed(&pages).await;
     assert_eq!(
@@ -628,13 +748,13 @@ async fn a_node_is_forgotten_once_the_kernel_gave_every_lookup_back() {
 #[tokio::test(start_paused = true)]
 async fn the_guardian_is_told_of_a_node_once_and_of_its_forget_at_a_lookup_count_of_zero() {
     let (pages, _, guardian) = pages(plain(0).0);
-    pages.looked_up(7);
+    pages.looked_up(7).await;
     pages.fill(7, 0, 4096, Access::PageCache).await;
     pages.fill(7, 0, 4096, Access::PageCache).await;
-    pages.looked_up(7);
+    pages.looked_up(7).await;
     assert!(!pages.forget(7, 1), "a lookup is left");
     assert!(pages.forget(7, 1), "no lookup is left");
-    pages.looked_up(7);
+    pages.looked_up(7).await;
     pages.fill(7, 0, 4096, Access::PageCache).await;
 
     pages.feed.close();
@@ -657,25 +777,25 @@ fn a_count_is_removed_at_zero_and_an_uncounted_node_is_told_apart() {
 }
 
 /// Opens a handle of node `node_id`, of which only the count matters here.
-fn open(pages: &PageCache, node_id: u64) {
-    let _flags_of_a_reply_not_sent = pages.opened(node_id, Pages::UntilClose);
+async fn open(pages: &PageCache, node_id: u64) {
+    let _flags_of_a_reply_not_sent = pages.opened(node_id, Pages::UntilClose).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_release_of_the_last_handle_drops_the_pages_a_fill_from_the_page_cache_left() {
     let (pages, dropper, _guardian) = pages(plain(0).0);
-    open(&pages, 7);
-    open(&pages, 7);
+    open(&pages, 7).await;
+    open(&pages, 7).await;
     pages.fill(7, 0, 4096, Access::PageCache).await;
     pages.released(7).await.expect("nothing is dropped");
     assert!(dropper.drops().is_empty(), "node 7 has a handle open");
     pages.released(7).await.expect("the pages are dropped");
     assert_eq!(dropper.drops(), [(7, 0, None)]);
 
-    open(&pages, 8);
+    open(&pages, 8).await;
     pages.fill(8, 0, 4096, Access::Direct).await;
     pages.released(8).await.expect("nothing is dropped");
-    open(&pages, 7);
+    open(&pages, 7).await;
     pages.released(7).await.expect("nothing is dropped");
     assert_eq!(
         dropper.drops(),
@@ -688,12 +808,12 @@ async fn the_release_of_the_last_handle_drops_the_pages_a_fill_from_the_page_cac
 async fn a_failed_drop_at_the_last_release_is_tried_again_at_the_next_one() {
     let one_failing_drop = plain(1).0;
     let (pages, dropper, _guardian) = pages(one_failing_drop);
-    open(&pages, 7);
+    open(&pages, 7).await;
     pages.fill(7, 0, 4096, Access::PageCache).await;
     assert!(pages.released(7).await.is_err());
     assert_eq!(dropper.drops(), [(7, 0, None)], "the drop is tried once");
 
-    open(&pages, 7);
+    open(&pages, 7).await;
     pages.released(7).await.expect("the pages are dropped");
     assert_eq!(dropper.drops(), [(7, 0, None); 2]);
 }
@@ -701,7 +821,7 @@ async fn a_failed_drop_at_the_last_release_is_tried_again_at_the_next_one() {
 #[tokio::test(start_paused = true)]
 async fn a_recall_after_a_drop_at_the_last_release_drops_every_page() {
     let (pages, dropper, _guardian) = pages(plain(0).0);
-    open(&pages, 7);
+    open(&pages, 7).await;
     pages.fill(7, 0, 4096, Access::PageCache).await;
     pages.released(7).await.expect("the pages are dropped");
     pages.fill(7, 0, 4096, Access::PageCache).await;
@@ -712,7 +832,7 @@ async fn a_recall_after_a_drop_at_the_last_release_drops_every_page() {
 #[tokio::test(start_paused = true)]
 async fn a_mount_without_the_option_drops_no_page_at_a_release() {
     let (pages, dropper, _guardian) = pages_with(FileIo::AsServed, plain(0).0);
-    open(&pages, 7);
+    open(&pages, 7).await;
     pages.fill(7, 0, 4096, Access::PageCache).await;
     pages.released(7).await.expect("nothing is dropped");
     assert!(dropper.drops().is_empty());

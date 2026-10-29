@@ -317,7 +317,7 @@ impl VoidportFs {
             };
             let epoch = entry.cache.kept().epoch();
             let looked_up = client.lookup(origin, lookup.parent, &name).await;
-            entry.looked_up(reply, epoch, looked_up);
+            entry.looked_up(reply, epoch, looked_up).await;
         });
     }
 
@@ -470,7 +470,7 @@ impl VoidportFs {
                     mknod.rdev,
                 )
                 .await;
-            entry.reply(reply, made);
+            entry.reply(reply, made).await;
         });
     }
 
@@ -485,7 +485,7 @@ impl VoidportFs {
             let made = client
                 .mkdir(origin, mkdir.parent, &name, mkdir.mode, mkdir.umask)
                 .await;
-            entry.reply(reply, made);
+            entry.reply(reply, made).await;
         });
     }
 
@@ -523,7 +523,7 @@ impl VoidportFs {
                 interrupt: &interrupt,
             };
             let made = client.symlink(origin, symlink.parent, &name, &target).await;
-            entry.reply(reply, made);
+            entry.reply(reply, made).await;
         });
     }
 
@@ -556,7 +556,9 @@ impl VoidportFs {
                 caller,
                 interrupt: &interrupt,
             };
-            entry.reply(reply, client.link(origin, node, new_parent, &name).await);
+            entry
+                .reply(reply, client.link(origin, node, new_parent, &name).await)
+                .await;
         });
     }
 
@@ -572,7 +574,7 @@ impl VoidportFs {
                 interrupt: &interrupt,
             };
             match client.open_file(origin, open.node, open.flags.bits()).await {
-                Ok((handle, pages)) => reply.opened(handle, cache.opened(open.node, pages)),
+                Ok((handle, pages)) => reply.opened(handle, cache.opened(open.node, pages).await),
                 Err(error) => reply.error(error),
             }
         });
@@ -763,7 +765,7 @@ impl VoidportFs {
                 match outcome {
                     Ok(()) => {
                         for node_id in sink.taken {
-                            pages.looked_up(node_id);
+                            pages.looked_up(node_id).await;
                         }
                         sink.reply.ok();
                     }
@@ -886,7 +888,9 @@ impl VoidportFs {
                 mode: create.mode,
                 umask: create.umask,
             };
-            entry.created(reply, client.create(origin, file).await);
+            entry
+                .created(reply, client.create(origin, file).await)
+                .await;
         });
     }
 
@@ -1142,14 +1146,14 @@ struct EntryReply {
 }
 
 impl EntryReply {
-    fn reply(self, reply: ReplyEntry, entry: Result<crate::client::Entry, Errno>) {
+    async fn reply(self, reply: ReplyEntry, entry: Result<crate::client::Entry, Errno>) {
         match entry {
-            Ok(entry) => reply.entry(&self.counted(&entry)),
+            Ok(entry) => reply.entry(&self.counted(&entry).await),
             Err(error) => reply.error(error),
         }
     }
 
-    fn looked_up(
+    async fn looked_up(
         self,
         reply: ReplyEntry,
         epoch: Epoch,
@@ -1157,25 +1161,26 @@ impl EntryReply {
     ) {
         match looked_up {
             Ok(granted) => {
+                let counted = self.counted(&granted.value).await;
                 let kept = self.cache.kept().keep_name(epoch, granted.grants);
                 reply.entry(&Entry {
                     entry_valid: validity(kept),
-                    ..self.counted(&granted.value)
+                    ..counted
                 });
             }
             Err(error) => reply.error(error),
         }
     }
 
-    fn created(
+    async fn created(
         self,
         reply: ReplyCreate,
         created: Result<(crate::client::Entry, u64, Pages), Errno>,
     ) {
         match created {
             Ok((entry, handle, pages)) => {
-                let flags = self.cache.pages().opened(entry.node_id, pages);
-                reply.created(&self.counted(&entry), handle, flags);
+                let flags = self.cache.pages().opened(entry.node_id, pages).await;
+                reply.created(&self.counted(&entry).await, handle, flags);
             }
             Err(error) => reply.error(error),
         }
@@ -1183,8 +1188,8 @@ impl EntryReply {
 
     /// The lookup is counted before the reply is sent, so that the forget that
     /// gives it back finds it counted.
-    fn counted(&self, entry: &crate::client::Entry) -> Entry {
-        self.cache.pages().looked_up(entry.node_id);
+    async fn counted(&self, entry: &crate::client::Entry) -> Entry {
+        self.cache.pages().looked_up(entry.node_id).await;
         self.present.entry(entry)
     }
 }

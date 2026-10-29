@@ -40,7 +40,7 @@ fn granted() -> Granted {
 }
 
 async fn lapsed(cache: &Arc<MountCache>) {
-    let (lapse, dropping) = cache.lapse();
+    let (lapse, dropping) = cache.lapse().await;
     dropping.await.expect("the drops end");
     drop(lapse);
 }
@@ -129,7 +129,7 @@ async fn grants_are_kept_only_outside_a_lapse_which_drops_them() {
         Kept::Asked
     );
 
-    let (lapse, dropping) = cache.lapse();
+    let (lapse, dropping) = cache.lapse().await;
     let during = cache.kept().epoch();
     assert_eq!(
         cache.keep_attributes(9, during, Grants::ATTRIBUTES).await,
@@ -158,7 +158,7 @@ async fn grants_are_kept_only_outside_a_lapse_which_drops_them() {
 #[tokio::test(start_paused = true)]
 async fn a_forgotten_node_has_no_attributes_to_drop() {
     let (cache, dropper, _guardian) = cache(plain(0).0);
-    cache.pages.looked_up(7);
+    cache.pages.looked_up(7).await;
     let epoch = cache.kept().epoch();
     assert_eq!(
         cache.keep_attributes(7, epoch, Grants::ATTRIBUTES).await,
@@ -186,12 +186,12 @@ async fn an_ending_mount_drops_what_it_cached_under_grants() {
 async fn the_block_of_an_ending_mount_outlasts_a_renewal() {
     let (cache, _, _guardian) = cache(plain(0).0);
     let mut window = PageWindow::new();
-    window.granted(&cache, granted(), window.now());
+    window.granted(&cache, granted(), window.now()).await;
 
     let (ended, _) = cache.hold();
     let renewal = tokio::time::sleep(Duration::from_secs(20));
     window.until_lapsed(&cache, renewal).await;
-    window.granted(&cache, granted(), window.now());
+    window.granted(&cache, granted(), window.now()).await;
     let mut read = Box::pin(cache.pages.fill(8, 0, 4096, Access::PageCache));
     assert!(
         pending(&mut read).await,
@@ -207,7 +207,7 @@ async fn a_lapse_lets_the_renewal_go_on_while_a_drop_waits_for_a_locked_page() {
     let (cache, _, _guardian) = cache(dropper);
     cache.pages.fill(7, 0, 4096, Access::PageCache).await;
     let mut window = PageWindow::new();
-    window.granted(&cache, granted(), window.now());
+    window.granted(&cache, granted(), window.now()).await;
 
     // The drop of node 7 waits for a page locked by a read, and that read
     // waits at the server for the renewal.
@@ -222,7 +222,7 @@ async fn a_lapse_lets_the_renewal_go_on_while_a_drop_waits_for_a_locked_page() {
         "every read waits during the lapse"
     );
 
-    window.granted(&cache, granted(), window.now());
+    window.granted(&cache, granted(), window.now()).await;
     read.await;
     pauses.go.send(()).expect("the drop of node 7 ends");
 }
@@ -233,11 +233,13 @@ async fn the_end_of_the_granting_session_drops_the_pages_and_holds_the_reads() {
     let (cache, _, _guardian) = cache(dropper);
     cache.pages.fill(7, 0, 4096, Access::PageCache).await;
     let mut window = PageWindow::new();
-    window.granted(&cache, granted(), window.now());
-    window.serving(&cache, Some(1));
+    window.granted(&cache, granted(), window.now()).await;
+    window.serving(Some(1));
+    window.settle(&cache).await;
     cache.pages.fill(7, 0, 4096, Access::PageCache).await;
 
-    window.serving(&cache, None);
+    window.serving(None);
+    window.settle(&cache).await;
     let mut read = Box::pin(cache.pages.fill(7, 0, 4096, Access::PageCache));
     assert!(
         pending(&mut read).await,
@@ -247,7 +249,7 @@ async fn the_end_of_the_granting_session_drops_the_pages_and_holds_the_reads() {
         generation: 2,
         ..granted()
     };
-    window.granted(&cache, later, window.now());
+    window.granted(&cache, later, window.now()).await;
     read.await;
 
     // The task of the drops holds the last reference to the dropper once the
@@ -272,7 +274,7 @@ async fn a_closed_client_ends_the_window_without_a_lapse() {
         generation: client.connected_generation().expect("a session serves"),
         ..granted()
     };
-    window.granted(&cache, serving, window.now());
+    window.granted(&cache, serving, window.now()).await;
     let mut changes = client.changes();
 
     client.close();
