@@ -44,7 +44,7 @@ pub(crate) fn press_on_memory_events(
         let Err(error) = press_on_changes(changes, &memory).await;
         tracing::warn!(
             %error,
-            "The memory.events watch stopped."
+            "The memory.events watch stopped because of a failure."
         );
     }
 }
@@ -55,7 +55,7 @@ fn watch_own_cgroup() -> Option<OwnedFd> {
         Err(error) => {
             tracing::debug!(
                 %error,
-                "The memory.events source could not determine the cgroup of the process."
+                "The memory events source could not determine which cgroup contains this process."
             );
             return None;
         }
@@ -63,13 +63,13 @@ fn watch_own_cgroup() -> Option<OwnedFd> {
     match watch(&files) {
         Ok(Some(changes)) => Some(changes),
         Ok(None) => {
-            tracing::debug!("The cgroup does not provide memory.events.");
+            tracing::debug!("No applicable cgroup provides a memory.events file for this process.");
             None
         }
         Err(errno) => {
             tracing::warn!(
                 %errno,
-                "The memory.events watch could not be set up."
+                "The inotify watch for memory.events could not be set up."
             );
             None
         }

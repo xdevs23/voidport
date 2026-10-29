@@ -46,7 +46,7 @@ async fn press_on_stalls_at(memory: Arc<Memory>, path: PathBuf) {
         Ok(reports) => reports,
         Err(StartError::Cancelled) => return,
         Err(error) if error.is_unavailable() => {
-            tracing::debug!(%error, "The PSI memory pressure source is unavailable.");
+            tracing::debug!(%error, "Linux pressure stall information is unavailable for the memory pressure source.");
             return;
         }
         Err(error) => {
@@ -56,10 +56,10 @@ async fn press_on_stalls_at(memory: Arc<Memory>, path: PathBuf) {
     };
     tracing::debug!(
         window_micros = reports.window_micros,
-        "The PSI memory pressure source started."
+        "The PSI memory pressure source started with the accepted trigger window."
     );
     let Err(error) = press_on_reports(reports, &memory).await;
-    tracing::warn!(%error, "The PSI memory pressure source stopped.");
+    tracing::warn!(%error, "The running PSI memory pressure source stopped because readiness failed.");
 }
 
 async fn start(path: PathBuf) -> Result<KernelReports, StartError> {
@@ -98,13 +98,13 @@ impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Search(SearchError::NoneAccepted) => {
-                f.write_str("the kernel accepted no PSI trigger window")
+                f.write_str("kernel accepted no trigger window after the step phase tried every window through u32::MAX")
             }
             Self::Search(SearchError::Failed(error)) => fmt::Display::fmt(error, f),
             Self::Watch(error) => {
-                write!(f, "cannot watch the Linux memory pressure trigger: {error}")
+                write!(f, "failed to set up asynchronous watch for Linux memory pressure trigger: {error}")
             }
-            Self::Cancelled => f.write_str("the runtime cancelled the PSI memory pressure source"),
+            Self::Cancelled => f.write_str("runtime cancelled the blocking task that starts the PSI memory pressure source"),
         }
     }
 }
@@ -177,15 +177,15 @@ impl fmt::Display for TriggerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Open(error) => {
-                write!(f, "cannot open the Linux memory pressure file: {error}")
+                write!(f, "failed to open Linux memory pressure file: {error}")
             }
             Self::Write(error) => {
-                write!(f, "cannot write the Linux memory pressure trigger: {error}")
+                write!(f, "failed to write Linux memory pressure trigger: {error}")
             }
             Self::ShortWrite { written, len } => {
                 write!(
                     f,
-                    "wrote {written} of {len} bytes of the Linux memory pressure trigger"
+                    "short write of Linux memory pressure trigger: wrote {written} bytes of {len}-byte line"
                 )
             }
         }
