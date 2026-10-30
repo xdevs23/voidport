@@ -43,6 +43,7 @@ voidport-test-client = { workspace = true }
 voidport-test-host = { workspace = true }
 voidport-test-support = { workspace = true }
 sha2 = { workspace = true }
+serde = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 vsock = { workspace = true }
 

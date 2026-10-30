@@ -42,7 +42,7 @@ use voidport_proto::ops::share::{
 };
 use voidport_proto::piece;
 
-use crate::client::{Caller, Client, MountState, Notice};
+use crate::client::{Caller, Client, Notice, SubscriptionView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShareMode {
@@ -136,6 +136,9 @@ pub enum ShareEvent {
         path: Vec<u8>,
     },
     Lapsed,
+    /// The server session was lost. Requests and re-subscription wait for the
+    /// same URL and namespace.
+    Stalled,
     /// The connection broke away. Nothing arrives until `Resumed`.
     Disconnected,
     Resumed,
@@ -182,18 +185,28 @@ pub(crate) struct CacheNotices {
     pub removed_names: mpsc::UnboundedSender<RemovedName>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Disconnect {
+    Owed,
+    NotOwed,
+}
+
 #[derive(Debug)]
 pub struct Subscription {
     client: Arc<Client>,
     frames: mpsc::UnboundedReceiver<Notice>,
     changes: watch::Receiver<u64>,
+    /// The connected session whose loss has not been reported. This is separate
+    /// from the subscription because a replacement session can connect and die
+    /// while the bracket is open.
+    session: Option<u64>,
     /// The session generation and the id of the connection the stream is
-    /// subscribed on, or `None` while the bracket is open. The bracket keys on
-    /// this and not on the phase word, because a watch receiver coalesces: a
-    /// session that ended and came back inside one scheduling gap of this task
-    /// produces a single wake reading `Connected`. The connection id is part of
-    /// the key because a subscription belongs to the connection it was made on.
+    /// subscribed on, or `None` while the bracket is open. The connection id is
+    /// part of the key because a subscription belongs to the connection it was
+    /// made on.
     subscribed: Option<(u64, u64)>,
+    /// A whole-session loss reports `Stalled` before this owed disconnect.
+    disconnect: Disconnect,
     building: Option<Vec<ShareEntry>>,
     /// An unsolicited snapshot is the lapse signal, because the wire has no
     /// lapse message.
@@ -255,7 +268,9 @@ impl Subscription {
             client,
             frames,
             changes,
+            session: Some(key.0),
             subscribed: Some(key),
+            disconnect: Disconnect::NotOwed,
             building: None,
             expected: true,
             finished: false,
@@ -268,6 +283,10 @@ impl Subscription {
         loop {
             if self.finished {
                 return None;
+            }
+            if matches!(self.disconnect, Disconnect::Owed) {
+                self.disconnect = Disconnect::NotOwed;
+                return Some(ShareEvent::Disconnected);
             }
             tokio::select! {
                 frame = self.frames.recv() => {
@@ -313,57 +332,134 @@ impl Subscription {
     /// while the session lives on, so a changed key means a re-subscribe, and
     /// `resumed` is reported only once the re-subscribe has succeeded.
     async fn bracket(&mut self) -> Option<ShareEvent> {
-        if self.client.state() == MountState::Closed {
-            self.finished = true;
-            return Some(ShareEvent::Ended {
-                reason: EndReason::MountClosed,
-            });
-        }
-        let live = self.client.subscription_key();
-        if live.is_some() && live == self.subscribed {
-            return None;
-        }
-        // The re-subscribe waits for a session, so the consumer hears of the
-        // loss first, and the wake marked here runs the re-subscribe.
-        if self.subscribed.take().is_some() {
-            self.changes.mark_changed();
-            return Some(ShareEvent::Disconnected);
-        }
-        // A mount without a session re-subscribes at the wake that installs one.
-        let _connected = self.client.connected_generation()?;
-        // The new session or connection holds no subscription, and `Subscribe`
-        // is idempotent, so re-issuing it is the resync that the level-triggered
-        // consumer needs. The snapshot it answers with is expected, not a lapse.
-        self.expected = true;
-        self.building = None;
-        match self.client.subscribe_on(Caller::default()).await {
-            // The connection that *answered*, which a second death during this
-            // call makes a different one from the `live` read above. Recording
-            // anything else would either re-subscribe a session that is already
-            // subscribed, with a second snapshot the consumer never asked for,
-            // or leave a live subscription looking unestablished.
-            Ok(answered) => {
-                self.subscribed = Some(answered);
-                Some(ShareEvent::Resumed)
+        loop {
+            let view = self.client.subscription_view();
+            if let Some(event) = self.observe(view) {
+                return Some(event);
             }
-            // The namespace was deleted while the mount was away: the session
-            // serves its tombstone, which can never change again, so the
-            // consumer gets the same `ended` a live subscriber would have been
-            // sent.
-            Err(Errno::NOENT) => {
+            let SubscriptionView::Connected { .. } = view else {
+                return None;
+            };
+            if self.subscribed.is_some() {
+                return None;
+            }
+
+            // The new session or connection has no subscription, and `Subscribe`
+            // is idempotent, so re-issuing it is the resync that the level-triggered
+            // consumer needs. The snapshot it answers with is expected, not a lapse.
+            self.expected = true;
+            self.building = None;
+            let client = Arc::clone(&self.client);
+            let subscribing = client.subscribe_on(Caller::default());
+            tokio::pin!(subscribing);
+            let answered = loop {
+                tokio::select! {
+                    answered = &mut subscribing => break answered,
+                    changed = self.changes.changed() => {
+                        if changed.is_err() {
+                            self.finished = true;
+                            return Some(ShareEvent::Ended { reason: EndReason::MountClosed });
+                        }
+                        let view = client.subscription_view();
+                        if let Some(event) = self.observe(view) {
+                            // Cancelling is safe before transmission because no request
+                            // was sent, and after it because the connection owns the
+                            // request until its reply or loss. A later `Subscribe` is
+                            // idempotent and asks for a fresh snapshot.
+                            return Some(event);
+                        }
+                    }
+                }
+            };
+            match answered {
+                Ok(answered) => {
+                    // A session can change after the reply and before this task runs.
+                    // Establish only the subscription that the current view still
+                    // holds; a loss observed here precedes `Resumed`.
+                    let view = client.subscription_view();
+                    if let Some(event) = self.observe(view) {
+                        return Some(event);
+                    }
+                    match view {
+                        SubscriptionView::Connected {
+                            generation,
+                            connection: Some(connection),
+                        } if answered == (generation, connection) => {
+                            self.subscribed = Some(answered);
+                            return Some(ShareEvent::Resumed);
+                        }
+                        SubscriptionView::Connected { .. } => {}
+                        SubscriptionView::Reconnecting | SubscriptionView::Closed => return None,
+                    }
+                }
+                // The namespace was deleted while the mount was away: the session
+                // has its tombstone, which can never change again, so the consumer
+                // consumer gets the same `ended` a live subscriber would have been
+                // sent.
+                Err(Errno::NOENT) => {
+                    self.finished = true;
+                    return Some(ShareEvent::Ended {
+                        reason: EndReason::NamespaceRemoved,
+                    });
+                }
+                Err(errno) => {
+                    tracing::warn!(?errno, "the share subscription could not be re-established");
+                    // Re-subscription is still needed, so the next phase change
+                    // tries again. The consumer receives `Resumed` only after a
+                    // successful answer.
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn observe(&mut self, view: SubscriptionView) -> Option<ShareEvent> {
+        match view {
+            SubscriptionView::Closed => {
                 self.finished = true;
                 Some(ShareEvent::Ended {
-                    reason: EndReason::NamespaceRemoved,
+                    reason: EndReason::MountClosed,
                 })
             }
-            Err(errno) => {
-                tracing::warn!(?errno, "the share subscription could not be re-established");
-                // The bracket stays open, so the next phase change tries again
-                // and the consumer is never told the stream resumed when it did
-                // not.
-                None
+            SubscriptionView::Reconnecting => {
+                if self.session.take().is_some() {
+                    return Some(self.stall());
+                }
+                self.disconnect()
+            }
+            SubscriptionView::Connected {
+                generation,
+                connection,
+            } => {
+                if self.session.is_some_and(|session| session != generation) {
+                    self.session = Some(generation);
+                    return Some(self.stall());
+                }
+                self.session = Some(generation);
+                let live = connection.map(|connection| (generation, connection));
+                if live == self.subscribed {
+                    None
+                } else {
+                    self.disconnect()
+                }
             }
         }
+    }
+
+    fn stall(&mut self) -> ShareEvent {
+        self.disconnect = if self.subscribed.take().is_some() {
+            Disconnect::Owed
+        } else {
+            Disconnect::NotOwed
+        };
+        self.changes.mark_changed();
+        ShareEvent::Stalled
+    }
+
+    fn disconnect(&mut self) -> Option<ShareEvent> {
+        let (_, _) = self.subscribed.take()?;
+        self.changes.mark_changed();
+        Some(ShareEvent::Disconnected)
     }
 
     fn release(&mut self) {
@@ -521,7 +617,9 @@ mod tests {
             changes: client.changes(),
             client,
             frames,
+            session: None,
             subscribed: None,
+            disconnect: Disconnect::NotOwed,
             building: None,
             expected: false,
             finished: false,

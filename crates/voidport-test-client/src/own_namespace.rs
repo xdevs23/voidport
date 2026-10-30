@@ -150,6 +150,37 @@ pub fn this_test_binary() -> Program<'static> {
         .env(STARTED_IN_VARIABLE, started_in_namespace())
 }
 
+const OWN_NETWORK_VARIABLE: &str = "VOIDPORT_TEST_OWN_NETWORK";
+
+/// Runs `body` in a network namespace of its own. The outer invocation runs the
+/// same test again through `unshare`; the inner invocation prints a completion
+/// marker that the outer one requires, so an empty or filtered test run fails.
+///
+/// # Panics
+///
+/// Panics where the test binary cannot be re-executed or the inner test fails.
+pub fn run_in_own_network_namespace(test_name: &str, body: impl FnOnce()) {
+    let completed = format!("{test_name} completed in its own network namespace");
+    if env::var_os(OWN_NETWORK_VARIABLE).is_some() {
+        body();
+        println!("{completed}");
+        return;
+    }
+    let output = this_test_binary()
+        .args(["--exact", test_name, "--nocapture"])
+        .env(OWN_NETWORK_VARIABLE, "1")
+        .run_through("unshare", ["--net"])
+        .output()
+        .expect("unshare starts");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line == completed),
+        "the test in a network namespace of its own failed ({}):\n{stdout}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

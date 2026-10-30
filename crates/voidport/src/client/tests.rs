@@ -271,41 +271,21 @@ async fn the_socket_file_appearing_ends_the_pause() {
     client.close();
 }
 
-const OWN_NETWORK: &str = "VOIDPORT_TEST_OWN_NETWORK";
-
-const CONNECTED: &str = "the mount connected once the route was back";
-
 /// Runs in a network namespace of its own, so the test can take away the
 /// address and the route of the server and add them again. The waiter of
 /// the test never ends a pause, so only a network change can start the
 /// attempt that connects.
 #[test]
 fn a_network_change_ends_the_pause_of_a_tcp_endpoint() {
-    if std::env::var_os(OWN_NETWORK).is_some() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("a runtime")
-            .block_on(connect_once_the_route_comes_back());
-        println!("{CONNECTED}");
-        return;
-    }
-    let output = voidport_spawn::Program::new(std::env::current_exe().expect("a test binary"))
-        .args([
-            "--exact",
-            &voidport_test_support::test_name!(a_network_change_ends_the_pause_of_a_tcp_endpoint),
-            "--nocapture",
-        ])
-        .env(OWN_NETWORK, "1")
-        .run_through("unshare", ["--net"])
-        .output()
-        .expect("unshare starts");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.lines().any(|line| line == CONNECTED),
-        "the test in a network namespace of its own failed ({}):\n{stdout}{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
+    voidport_test_client::run_in_own_network_namespace(
+        &voidport_test_support::test_name!(a_network_change_ends_the_pause_of_a_tcp_endpoint),
+        || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime")
+                .block_on(connect_once_the_route_comes_back());
+        },
     );
 }
 

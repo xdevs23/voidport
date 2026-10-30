@@ -112,6 +112,9 @@ voidport subscribe "$url" | while IFS= read -r line; do
         lapsed)
             echo "voidport-mount-manager: the server forced a resync; a snapshot follows" >&2
             ;;
+        stalled)
+            echo "voidport-mount-manager: the server session is lost, and requests wait until the server is back at the same URL and namespace" >&2
+            ;;
         disconnected)
             echo "voidport-mount-manager: the server broke away; mounts stay up" >&2
             ;;

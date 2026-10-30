@@ -52,7 +52,7 @@ pub fn preflight() {
 
 pub use lines::Lines;
 pub use loopback::LoopbackListener;
-pub use own_namespace::this_test_binary;
+pub use own_namespace::{run_in_own_network_namespace, this_test_binary};
 pub use voidport_test_support::vsock::preflight as vsock_preflight;
 pub use voidport_test_support::{KilledOnDrop, TempDir, cleanup_failed, kill_and_reap};
 

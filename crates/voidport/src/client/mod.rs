@@ -123,6 +123,16 @@ impl MountState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubscriptionView {
+    Connected {
+        generation: u64,
+        connection: Option<u64>,
+    },
+    Reconnecting,
+    Closed,
+}
+
 #[derive(Debug)]
 pub(crate) struct Target {
     pub endpoint: Endpoint,
@@ -328,9 +338,22 @@ impl Client {
         self.lock().machine.connected_generation()
     }
 
-    pub(crate) fn subscription_key(&self) -> Option<(u64, u64)> {
-        let pool = self.current()?;
-        pool.subscribed_id().map(|id| (pool.generation(), id))
+    pub(crate) fn subscription_view(&self) -> SubscriptionView {
+        let state = self.lock();
+        match state.machine.phase() {
+            Phase::Connected => {
+                let pool = state
+                    .machine
+                    .installed()
+                    .expect("a connected mount has a pool");
+                SubscriptionView::Connected {
+                    generation: pool.generation(),
+                    connection: pool.subscribed_id(),
+                }
+            }
+            Phase::Reconnecting => SubscriptionView::Reconnecting,
+            Phase::Closed => SubscriptionView::Closed,
+        }
     }
 
     #[must_use]

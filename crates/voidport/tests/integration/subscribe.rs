@@ -1,14 +1,18 @@
+mod event_line;
+mod silent_peer;
+
 use voidport_test_client as support;
 
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Child;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use serde_json::Value;
+use event_line::{EndReason, EventKind, EventLine, EventMode, EventShare};
 use support::daemon::Restartable;
 use support::{Lines, temp_dir_for_mounts};
 use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
@@ -70,7 +74,7 @@ impl Stream {
         Self { child, lines }
     }
 
-    fn next(&mut self) -> Value {
+    fn next(&mut self) -> EventLine {
         let line = match self.lines.next_within(PATIENCE) {
             Ok(line) => line,
             Err(error) => panic!(
@@ -82,16 +86,47 @@ impl Stream {
         // on stdout instead of stderr fails here instead of quietly breaking the
         // pipeline of a consumer.
         serde_json::from_str(&line)
-            .unwrap_or_else(|error| panic!("every line is one JSON object: {error} in {line:?}"))
+            .unwrap_or_else(|error| panic!("every line is one event object: {error} in {line:?}"))
     }
 
-    fn next_named(&mut self, event: &str) -> Value {
-        let deadline = Instant::now() + PATIENCE;
+    fn next_snapshot(&mut self) -> Vec<EventShare> {
         loop {
-            assert!(Instant::now() < deadline, "no {event} arrived in time");
-            let line = self.next();
-            if line["event"] == event {
-                return line;
+            if let EventLine::Snapshot { v, entries } = self.next() {
+                assert_eq!(v, 1);
+                return entries;
+            }
+        }
+    }
+
+    fn next_added(&mut self) -> (String, EventMode, EventKind) {
+        loop {
+            if let EventLine::Added {
+                v,
+                path,
+                mode,
+                kind,
+            } = self.next()
+            {
+                assert_eq!(v, 1);
+                return (path, mode, kind);
+            }
+        }
+    }
+
+    fn next_removed(&mut self) -> String {
+        loop {
+            if let EventLine::Removed { v, path } = self.next() {
+                assert_eq!(v, 1);
+                return path;
+            }
+        }
+    }
+
+    fn next_resumed(&mut self) {
+        loop {
+            if let EventLine::Resumed { v } = self.next() {
+                assert_eq!(v, 1);
+                return;
             }
         }
     }
@@ -110,17 +145,28 @@ impl Drop for Stream {
     }
 }
 
-fn paths(snapshot: &Value) -> Vec<String> {
-    snapshot["entries"]
-        .as_array()
-        .expect("a snapshot carries an entry array")
-        .iter()
-        .map(|entry| entry["path"].as_str().expect("a path is text").to_owned())
-        .collect()
+fn paths(snapshot: &[EventShare]) -> Vec<String> {
+    snapshot.iter().map(|entry| entry.path.clone()).collect()
 }
 
 fn namespace(name: &str) -> NamespaceName {
     NamespaceName::new(name).expect("a valid namespace name")
+}
+
+async fn mount_and_subscribe(
+    endpoint: &voidport::url::Endpoint,
+) -> (
+    Arc<voidport::client::Client>,
+    voidport::subscribe::Subscription,
+) {
+    let client =
+        voidport::client::Client::mount(endpoint, "work", b"", voidport::client::Memory::host())
+            .await
+            .expect("the handshake succeeds");
+    let shares = voidport::subscribe::Subscription::open(Arc::clone(&client))
+        .await
+        .expect("the subscription opens");
+    (client, shares)
 }
 
 #[test]
@@ -132,49 +178,39 @@ fn the_command_emits_the_documented_json_lines() {
 
     let mut stream = Stream::open(&server.url("work", ""));
 
-    let snapshot = stream.next_named("snapshot");
-    assert_eq!(snapshot["v"], 1);
+    let snapshot = stream.next_snapshot();
     assert_eq!(paths(&snapshot), vec!["/tree".to_owned()]);
-    let entry = &snapshot["entries"][0];
-    assert_eq!(entry["path"], "/tree");
-    assert_eq!(entry["mode"], "rw");
-    assert_eq!(entry["kind"], "directory");
-    assert_eq!(
-        entry.as_object().expect("an entry is an object").len(),
-        3,
-        "an entry carries exactly path, mode and kind"
-    );
+    let entry = &snapshot[0];
+    assert_eq!(entry.path, "/tree");
+    assert_eq!(entry.mode, EventMode::Rw);
+    assert_eq!(entry.kind, EventKind::Directory);
 
     server.connect().apply(&Request::RuleAdd {
         namespace: namespace("work"),
         rule: Rule::new("/tree/docs", ShareMode::Ro),
     });
-    let added = stream.next_named("added");
-    assert_eq!(added["v"], 1);
-    assert_eq!(added["path"], "/tree/docs");
-    assert_eq!(added["mode"], "ro");
-    assert_eq!(added["kind"], "unknown");
+    let (path, mode, kind) = stream.next_added();
+    assert_eq!(path, "/tree/docs");
+    assert_eq!(mode, EventMode::Ro);
+    assert_eq!(kind, EventKind::Unknown);
 
     server.connect().apply(&Request::RuleRemove {
         namespace: namespace("work"),
         path: "/tree/docs".to_owned(),
         r#match: None,
     });
-    let removed = stream.next_named("removed");
-    assert_eq!(removed["v"], 1);
-    assert_eq!(removed["path"], "/tree/docs");
-    assert_eq!(
-        removed.as_object().expect("an object").len(),
-        3,
-        "removed carries v, event and path"
-    );
+    assert_eq!(stream.next_removed(), "/tree/docs");
 
     server.connect().apply(&Request::NamespaceDelete {
         name: namespace("work"),
     });
-    let ended = stream.next_named("ended");
-    assert_eq!(ended["v"], 1);
-    assert_eq!(ended["reason"], "namespace-removed");
+    assert_eq!(
+        stream.next(),
+        EventLine::Ended {
+            v: 1,
+            reason: EndReason::NamespaceRemoved,
+        }
+    );
     assert!(
         stream.wait().success(),
         "the command exits cleanly once the stream has ended"
@@ -193,7 +229,7 @@ fn a_restart_brackets_the_outage_and_resumes_with_the_correct_set() {
     let mut server = Restartable::start(&directory, &state_file(&tree, &socket));
 
     let mut stream = Stream::open(&server.url("work", ""));
-    assert_eq!(paths(&stream.next_named("snapshot")), vec!["/tree"]);
+    assert_eq!(paths(&stream.next_snapshot()), vec!["/tree"]);
 
     // The configuration the server comes back with is a different one: a second
     // graft, and the first one downgraded to read-only.
@@ -224,28 +260,22 @@ target = "{other}"
         other = other.display(),
     ));
 
-    let disconnected = stream.next_named("disconnected");
-    assert_eq!(disconnected["v"], 1);
+    assert_eq!(stream.next(), EventLine::Stalled { v: 1 });
+    assert_eq!(stream.next(), EventLine::Disconnected { v: 1 });
 
     server.start_again();
 
-    let resumed = stream.next_named("resumed");
-    assert_eq!(resumed["v"], 1);
+    stream.next_resumed();
 
-    let snapshot = stream.next_named("snapshot");
+    let snapshot = stream.next_snapshot();
     assert_eq!(
         paths(&snapshot),
         vec!["/other".to_owned(), "/tree".to_owned()]
     );
-    let modes: Vec<&str> = snapshot["entries"]
-        .as_array()
-        .expect("an entry array")
-        .iter()
-        .map(|entry| entry["mode"].as_str().expect("a mode is text"))
-        .collect();
+    let modes: Vec<EventMode> = snapshot.iter().map(|entry| entry.mode).collect();
     assert_eq!(
         modes,
-        vec!["rw", "ro"],
+        vec![EventMode::Rw, EventMode::Ro],
         "the re-moded graft comes back with the mode the new configuration gives it"
     );
 
@@ -255,8 +285,8 @@ target = "{other}"
         namespace: namespace("work"),
         rule: Rule::new("/other/inner", ShareMode::Rw),
     });
-    let added = stream.next_named("added");
-    assert_eq!(added["path"], "/other/inner");
+    let (path, _, _) = stream.next_added();
+    assert_eq!(path, "/other/inner");
 }
 
 /// `Unsubscribe` against the fresh session a reconnect built has nothing to
@@ -410,10 +440,7 @@ fn one_subscription_per_mount_and_the_second_is_refused() {
 /// stream records the connection that answered instead.
 #[test]
 fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
-    use std::sync::Arc;
-
-    use voidport::client::{Client, Memory};
-    use voidport::subscribe::{ShareEvent, Subscription};
+    use voidport::subscribe::ShareEvent;
     use voidport::url::Endpoint;
 
     let (address, observed, replaying) = replaying_server();
@@ -421,18 +448,10 @@ fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
         host: address.ip().to_string(),
         port: address.port(),
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("a runtime");
+    let runtime = support::daemon::runtime();
 
     runtime.block_on(async move {
-        let client = Client::mount(&endpoint, "work", b"", Memory::host())
-            .await
-            .expect("the handshake succeeds");
-        let mut shares = Subscription::open(Arc::clone(&client))
-            .await
-            .expect("the replayed subscribe establishes the stream");
+        let (_client, mut shares) = mount_and_subscribe(&endpoint).await;
         assert!(
             matches!(shares.next().await, Some(ShareEvent::Snapshot { entries }) if entries.is_empty()),
             "the stream opens with the snapshot the surviving connection sent"
@@ -453,16 +472,25 @@ fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
     replaying.join().expect("the replaying server returns");
 }
 
+fn answer_next_subscribe(stream: &mut TcpStream, frames: &[Vec<u8>]) {
+    let request_id = read_subscribe(stream);
+    answer_subscribe(stream, request_id, frames);
+}
+
+fn read_subscribe(stream: &mut TcpStream) -> u64 {
+    let subscribe = read_frame(stream).expect("a subscribe");
+    let (header, _) = FrameHeader::ref_from_prefix(&subscribe).expect("a header");
+    assert_eq!(header.opcode.get(), Opcode::Subscribe.as_u16());
+    header.request_id.get()
+}
+
 /// The count in the start of a snapshot comes from the server and nothing
 /// checks it, so the client builds the snapshot from the entries that arrive. A
 /// list reserved from this count asks for about 128 GiB, and a refused
 /// allocation aborts the process.
 #[test]
 fn a_snapshot_is_built_from_its_entries_not_from_the_count_it_announces() {
-    use std::sync::Arc;
-
-    use voidport::client::{Client, Memory};
-    use voidport::subscribe::{ShareEvent, Subscription};
+    use voidport::subscribe::ShareEvent;
     use voidport::url::Endpoint;
 
     let (address, serving) = snapshot_server(snapshot(u32::MAX, &[b"/first", b"/second"]));
@@ -470,18 +498,10 @@ fn a_snapshot_is_built_from_its_entries_not_from_the_count_it_announces() {
         host: address.ip().to_string(),
         port: address.port(),
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("a runtime");
+    let runtime = support::daemon::runtime();
 
     let paths = runtime.block_on(async move {
-        let client = Client::mount(&endpoint, "work", b"", Memory::host())
-            .await
-            .expect("the handshake succeeds");
-        let mut shares = Subscription::open(Arc::clone(&client))
-            .await
-            .expect("the subscribe is confirmed");
+        let (_client, mut shares) = mount_and_subscribe(&endpoint).await;
         match shares.next().await {
             Some(ShareEvent::Snapshot { entries }) => entries
                 .into_iter()
@@ -492,6 +512,38 @@ fn a_snapshot_is_built_from_its_entries_not_from_the_count_it_announces() {
     });
 
     assert_eq!(paths, [b"/first".to_vec(), b"/second".to_vec()]);
+    serving.join().expect("the snapshot server returns");
+}
+
+#[test]
+fn closing_a_client_ends_its_subscription_without_stalling() {
+    use voidport::subscribe::{EndReason, ShareEvent};
+    use voidport::url::Endpoint;
+
+    let (address, serving) = snapshot_server(snapshot(0, &[]));
+    let endpoint = Endpoint::Tcp {
+        host: address.ip().to_string(),
+        port: address.port(),
+    };
+    let runtime = support::daemon::runtime();
+    let (client, mut shares) = runtime.block_on(async {
+        let (client, mut shares) = mount_and_subscribe(&endpoint).await;
+        assert!(matches!(
+            shares.next().await,
+            Some(ShareEvent::Snapshot { .. })
+        ));
+        (client, shares)
+    });
+
+    client.close();
+    assert_eq!(
+        runtime.block_on(shares.next()),
+        Some(ShareEvent::Ended {
+            reason: EndReason::MountClosed,
+        })
+    );
+    drop(shares);
+    drop(client);
     serving.join().expect("the snapshot server returns");
 }
 
@@ -607,10 +659,7 @@ fn snapshot_server(frames: Vec<Vec<u8>>) -> (SocketAddr, JoinHandle<()>) {
             .set_read_timeout(Some(PATIENCE))
             .expect("a settable timeout");
         handshake(&mut stream);
-        let subscribe = read_frame(&mut stream).expect("a subscribe");
-        let (header, _) = FrameHeader::ref_from_prefix(&subscribe).expect("a header");
-        assert_eq!(header.opcode.get(), Opcode::Subscribe.as_u16());
-        answer_subscribe(&mut stream, header.request_id.get(), &frames);
+        answer_next_subscribe(&mut stream, &frames);
         while read_frame(&mut stream).is_some() {}
     });
     (address, serving)

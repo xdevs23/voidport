@@ -18,6 +18,7 @@ pub fn render(event: &ShareEvent) -> String {
             "path": text(path),
         }),
         ShareEvent::Lapsed => plain("lapsed"),
+        ShareEvent::Stalled => plain("stalled"),
         ShareEvent::Disconnected => plain("disconnected"),
         ShareEvent::Resumed => plain("resumed"),
         ShareEvent::Ended { reason } => json!({
@@ -104,6 +105,7 @@ mod tests {
             r#"{"event":"removed","path":"/docs","v":1}"#
         );
         assert_eq!(render(&ShareEvent::Lapsed), r#"{"event":"lapsed","v":1}"#);
+        assert_eq!(render(&ShareEvent::Stalled), r#"{"event":"stalled","v":1}"#);
         assert_eq!(
             render(&ShareEvent::Disconnected),
             r#"{"event":"disconnected","v":1}"#

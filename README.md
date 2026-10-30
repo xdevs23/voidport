@@ -201,9 +201,26 @@ with ENODEV.
 ## Follow a namespace
 
 `voidport subscribe URL` prints one JSON object per line: a `snapshot` of
-every share first, then `added`, `changed`, `removed`, `lapsed`,
+every share first, then `added`, `changed`, `removed`, `lapsed`, `stalled`,
 `disconnected`, `resumed` and `ended`. After `lapsed` and `resumed`, a new
 snapshot replaces all earlier state.
+
+`stalled` means the server session was lost and requests and re-subscription
+are waiting for the same URL and namespace. It is emitted once for that session
+loss, and reconnect attempts do not repeat it. A whole-session loss emits
+`stalled` immediately before `disconnected` unless loss of the subscribed
+connection already emitted `disconnected`; in that case, the later session loss
+emits only `stalled`. When only the subscribed connection is lost and the session
+survives, the stream still emits only `disconnected`.
+
+`stalled` reports when the loss became known, not when the peer went silent. TCP
+clients use the operating system's keepalive mechanism, and voidport chooses no
+probe timing. Linux documents defaults of two hours before probes, nine probes,
+and 75 seconds between probes, so detection can take about 2 hours 11 minutes.
+`net.ipv4.tcp_keepalive_time`, `net.ipv4.tcp_keepalive_intvl` and
+`net.ipv4.tcp_keepalive_probes` control this delay (Linux
+`Documentation/networking/ip-sysctl.rst`, checked 2026-10-29). Unix and vsock
+connections use the loss signals they already had.
 
 ```console
 $ voidport subscribe voidport://10.0.2.2:9000/@project

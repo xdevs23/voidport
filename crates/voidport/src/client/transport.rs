@@ -8,6 +8,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use rustix::net::sockopt::set_socket_keepalive;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UnixStream, tcp, unix};
 use tokio_vsock::{VsockAddr, VsockStream};
@@ -33,6 +34,9 @@ impl Stream {
                 // waiting for a delayed ACK turns a microsecond round trip into
                 // forty milliseconds.
                 stream.set_nodelay(true)?;
+                // An idle connection has no writes whose retransmission could
+                // detect a silent peer. The operating system owns the probe timing.
+                set_socket_keepalive(&stream, true)?;
                 Ok(Self::Tcp(stream))
             }
             Endpoint::Unix { path } => Ok(Self::Unix(UnixStream::connect(path).await?)),
