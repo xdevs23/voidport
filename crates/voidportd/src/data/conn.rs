@@ -3502,10 +3502,56 @@ pub(crate) mod tests {
             serving.await.expect("the connection ended");
         }
 
+        fn run_postponed_create_request(
+            mut guest: voidport_test_server::wire::WireClient,
+            node: u64,
+            recall: u64,
+            dispatched: tokio::sync::oneshot::Sender<()>,
+            released: tokio::sync::oneshot::Receiver<()>,
+            recall_answered: tokio::sync::oneshot::Sender<()>,
+        ) -> (
+            voidport_test_server::wire::WireClient,
+            u64,
+            voidport_test_server::wire::Received,
+        ) {
+            use voidport_proto::ops::connection::PingRequest;
+            use voidport_proto::ops::file::CreateRequest;
+            use voidport_test_server::wire::ROOT;
+
+            let create = CreateRequest {
+                flags: U32::new(OFlags::RDWR.bits()),
+                mode: U32::new(0o600),
+                umask: U32::ZERO,
+                name_len: wire_len(3).expect("a short name"),
+            };
+            let request_id = guest.send(ROOT, &create, b"log");
+            drop(
+                guest
+                    .exchange(0, &PingRequest::new(), &[])
+                    .expect("the ping is answered"),
+            );
+            dispatched
+                .send(())
+                .expect("the test waits for the first run");
+            released
+                .blocking_recv()
+                .expect("the test releases the recall");
+            guest
+                .recalled(node, recall)
+                .expect("the recall is answered");
+            recall_answered
+                .send(())
+                .expect("the test waits for the recall reply");
+            let reply = guest
+                .receive_message()
+                .expect("the create request is answered");
+            (guest, request_id, reply)
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_postponed_create_whose_next_node_place_is_refused_parks_until_a_wake() {
             use voidport_memory::Promise;
-            use voidport_proto::ops::file::{CreateRequest, CreateResponse, open_flags};
+            use voidport_proto::ops::file::{CreateResponse, open_flags};
             use voidport_test_server::grants_leases;
             use voidport_test_server::wire::{ROOT, host_writer, read_reply, recall_of};
 
@@ -3524,7 +3570,7 @@ pub(crate) mod tests {
                 .next()
                 .expect("a transport");
             let (guest, _writes, serving) = plane.serve_counted(transport);
-            let (mut guest, node, recall, writer) = tokio::task::spawn_blocking(move || {
+            let (guest, node, recall, writer) = tokio::task::spawn_blocking(move || {
                 let mut guest = guest;
                 let _hello = guest.hello("plain", "/tree").expect("the session opens");
                 guest.lease_files();
@@ -3548,40 +3594,55 @@ pub(crate) mod tests {
                 .get(1)
                 .expect("one session is registered");
             let places = session.nodes().places();
+            let (dispatched, create_dispatched) = tokio::sync::oneshot::channel();
             let (release, released) = tokio::sync::oneshot::channel();
-            let making = tokio::task::spawn_blocking(move || {
-                let create = CreateRequest {
-                    flags: U32::new(OFlags::RDWR.bits()),
-                    mode: U32::new(0o600),
-                    umask: U32::ZERO,
-                    name_len: wire_len(3).expect("a short name"),
-                };
-                let request_id = guest.send(ROOT, &create, b"log");
-                released
-                    .blocking_recv()
-                    .expect("the test releases the recall");
-                guest
-                    .recalled(node, recall)
-                    .expect("the recall is answered");
-                let reply = guest.receive_message().expect("the create is answered");
-                (guest, request_id, reply)
+            let (recall_answered, recall_was_answered) = tokio::sync::oneshot::channel();
+            let mut making = tokio::task::spawn_blocking(move || {
+                run_postponed_create_request(
+                    guest,
+                    node,
+                    recall,
+                    dispatched,
+                    released,
+                    recall_answered,
+                )
             });
-            // The first create run frees its unused node room when the recall
-            // postpones it and gives its pool thread back. Holding every free
-            // place makes the run through `until_again` reserve anew.
+            // The reply to a ping sent after the create request shows that the
+            // first run acquired a thread from the pool. The idle wait then ends
+            // after that run frees the unused node place reserved by it when the
+            // recall postpones it. With every free place reserved by the test,
+            // the run through `until_again` must reserve anew.
+            create_dispatched
+                .await
+                .expect("the create request was dispatched");
             plane.plane.pool().idle().reached().await;
             let drained: Vec<Promise> = std::iter::from_fn(|| places.take(1)).collect();
             drop(writer);
 
             let pressure = memory.pressure();
             refusing.store(true, Ordering::SeqCst);
-            release.send(()).expect("the create is waiting");
-            pressure.await;
+            release.send(()).expect("the create request is waiting");
+            tokio::select! {
+                biased;
+                ended = &mut making => {
+                    let (_guest, request_id, reply) =
+                        ended.expect("the create request did not panic");
+                    panic!(
+                        "the create request finished before parking for the node place promised to it: request id {request_id}, reply id {}, status {:?}",
+                        reply.parsed().request_id(),
+                        reply.parsed().status(),
+                    );
+                }
+                () = pressure => {}
+            }
             assert_eq!(memory.parked(), 1, "the rerun reserves its node place");
+            recall_was_answered
+                .await
+                .expect("the guest thread read the recall reply");
             refusing.store(false, Ordering::SeqCst);
             memory.wake();
 
-            let (guest, request_id, reply) = making.await.expect("the create ran");
+            let (guest, request_id, reply) = making.await.expect("the create request ran");
             assert_eq!(reply.parsed().request_id(), request_id);
             assert_eq!(reply.parsed().status().expect("a reply"), 0, "created");
             let _created = reply
