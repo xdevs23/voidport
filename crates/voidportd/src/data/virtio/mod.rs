@@ -37,10 +37,12 @@ impl Conversation {
     }
 
     /// Blocks until the thread has closed the connection, so it belongs off
-    /// the threads of the runtime.
+    /// the threads of the runtime. Only the reading side is shut down: the
+    /// frontend sees the connection end once the thread has stopped every
+    /// queue and closed it, and only then accesses the queues itself.
     pub(super) fn end(self) {
         if let Some(socket) = taken(&self.socket)
-            && let Err(error) = socket.shutdown(Shutdown::Both)
+            && let Err(error) = socket.shutdown(Shutdown::Read)
         {
             tracing::warn!(%error, "a vhost-user connection could not be shut down");
         }
