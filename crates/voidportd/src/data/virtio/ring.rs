@@ -347,12 +347,17 @@ impl Started {
             .put_back_in_flight(memory)
             .and_then(|any| Ok(any && tracked.queue.needs_notification(memory)?));
         match put_back {
-            Ok(true) => self.call.signal(),
-            Ok(false) => {}
+            Ok(signal) => {
+                if signal {
+                    self.call.signal();
+                }
+                if let Some(slot) = &tracked.in_flight {
+                    slot.release();
+                }
+            }
+            // The slot still marks the chains not put back, and the keeper
+            // puts them back once voidportd has gone.
             Err(error) => tracing::warn!(%error, "a chain in flight could not be put back"),
-        }
-        if let Some(slot) = &tracked.in_flight {
-            slot.release();
         }
         tracked.queue.next_avail()
     }
