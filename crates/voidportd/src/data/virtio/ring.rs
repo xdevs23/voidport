@@ -246,14 +246,10 @@ impl Tracked {
         {
             *pulled = false;
         }
-        if let Some(slot) = &self.in_flight {
-            slot.finishing(head);
+        match &self.in_flight {
+            Some(slot) => slot.put_back(&mut self.queue, memory, head, written),
+            None => self.queue.add_used(memory, head, written),
         }
-        self.queue.add_used(memory, head, written)?;
-        if let Some(slot) = &self.in_flight {
-            slot.finished(head, self.queue.next_used());
-        }
-        Ok(())
     }
 
     /// Whether a chain was in flight. A queue whose record is not made yet has

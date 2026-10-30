@@ -382,11 +382,8 @@ mod tests {
         for &head in &pulled {
             slot.take(head);
         }
-        slot.finishing(2);
-        voidportd
-            .add_used(memory.mapped(), 2, 0x10)
+        slot.put_back(&mut voidportd, memory.mapped(), 2, 0x10)
             .expect("the chain is put back");
-        slot.finished(2, voidportd.next_used());
 
         ring.take_over(0, &memory, Features::default())
             .expect("the queue is taken over");

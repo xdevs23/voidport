@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use vhost::vhost_user::message::{DescStateSplit, QueueRegionSplit, VhostUserInflight};
 use virtio_queue::{Queue, QueueT as _};
-use vm_memory::{AtomicInteger, FileOffset, MmapRegion, VolatileMemory as _};
+use vm_memory::{AtomicInteger, FileOffset, GuestMemory, MmapRegion, VolatileMemory as _};
 
 use crate::Error;
 use crate::device::QUEUES;
@@ -158,23 +158,40 @@ impl Slot {
         self.inflight(head).store(1, Ordering::Release);
     }
 
-    /// Links the chain at `head` into the batch about to be put back, before
-    /// the used ring shows the chain.
+    /// Puts the chain at `head` back on `queue` with `written` bytes written
+    /// into it, and unmarks it.
+    ///
+    /// # Errors
+    ///
+    /// The error returned by `queue` when the chain cannot be put on the used
+    /// ring.
     ///
     /// # Panics
     ///
     /// As [`Self::take`].
-    pub fn finishing(&self, head: u16) {
+    pub fn put_back<M: GuestMemory>(
+        &self,
+        queue: &mut Queue,
+        memory: &M,
+        head: u16,
+        written: u32,
+    ) -> Result<(), virtio_queue::Error> {
+        self.finishing(head);
+        queue.add_used(memory, head, written)?;
+        self.finished(head, queue.next_used());
+        Ok(())
+    }
+
+    /// Links the chain at `head` into the batch about to be put back, before
+    /// the used ring shows the chain.
+    fn finishing(&self, head: u16) {
         self.check(head);
         let last = self.last_batch_head().load(Ordering::Relaxed);
         self.next(head).store(last, Ordering::Relaxed);
         self.last_batch_head().store(head, Ordering::Release);
     }
 
-    /// # Panics
-    ///
-    /// As [`Self::take`].
-    pub fn finished(&self, head: u16, used: u16) {
+    fn finished(&self, head: u16, used: u16) {
         self.check(head);
         self.inflight(head).store(0, Ordering::Release);
         self.used_idx().store(used, Ordering::Release);
