@@ -88,9 +88,6 @@ impl Device {
             self.take_over();
             return Err(error);
         }
-        for ring in self.rings.values_mut() {
-            ring.handed_over();
-        }
         self.server = Some(server);
         Ok(())
     }
@@ -109,9 +106,9 @@ impl Device {
         let Some(memory) = &self.memory else {
             return;
         };
-        let enables = self.features().enables;
+        let features = self.features();
         for (index, ring) in &mut self.rings {
-            if let Err(error) = ring.serve(memory.mapped(), enables) {
+            if let Err(error) = ring.serve(memory.mapped(), features) {
                 tracing::warn!(index, %error, "a queue the driver broke is not run any more");
                 ring.break_off();
             }

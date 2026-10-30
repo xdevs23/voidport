@@ -89,11 +89,13 @@ impl Backend for Device {
         let features = self.features();
         let Self { memory, rings, .. } = self;
         let memory = memory.as_ref().ok_or(Error::InvalidParam)?;
-        rings
-            .entry(index)
-            .or_default()
-            .start(kick, memory, features, connected)
-            .map_err(failed)?;
+        let ring = rings.entry(index).or_default();
+        if connected {
+            ring.start_for_voidportd(kick, memory, features)
+        } else {
+            ring.start(kick, memory, features)
+        }
+        .map_err(failed)?;
         let forwarded =
             self.forward(|frontend| frontend.set_vring_kick(usize::from(index), &handed));
         if let Forwarded::Replied(()) = forwarded

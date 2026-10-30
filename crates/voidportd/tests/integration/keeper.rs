@@ -2,6 +2,7 @@
 
 use voidport_test_server as support;
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::os::fd::AsFd as _;
@@ -15,6 +16,7 @@ use crate::frontend::{
     Device, EVENT_INDEX, FEATURES, INDIRECT, REPLY_LEN, Wait, body, frame, frame_chain,
     guest_memory, hello, lock, open, state_with_vhost_user,
 };
+use rustix::process::{Pid, Signal, kill_process};
 use support::TempDir;
 use support::wire::ROOT;
 use vhost::VhostBackend as _;
@@ -86,6 +88,20 @@ impl Fixture {
 
     fn kill_voidportd(&mut self) {
         drop(self.voidportd.take());
+    }
+
+    /// Stops voidportd as a service manager stops it, and returns once it has
+    /// exited.
+    fn stop_voidportd(&mut self) {
+        let mut voidportd = self.voidportd.take().expect("voidportd runs");
+        kill_process(Pid::from_child(&voidportd.child), Signal::TERM)
+            .expect("the signal is delivered");
+        let status = voidportd.child.wait().expect("voidportd exits");
+        assert!(
+            status.success(),
+            "{status}: {}",
+            fs::read_to_string(self.directory.join("voidportd.log")).unwrap_or_default()
+        );
     }
 
     /// Kills voidportd and listens in its place without replying, as a
@@ -291,6 +307,31 @@ fn a_kill_puts_back_the_chains_in_flight_on_every_queue_in_order() {
             queue.call.read().is_err(),
             "no signal the driver did not ask for"
         );
+    }
+    drop(device);
+    fixture.end_keeper();
+}
+
+#[test]
+fn a_graceful_stop_of_voidportd_puts_back_each_chain_in_flight_once() {
+    let (mut fixture, qemu) = Fixture::start("keeper-graceful", Pause::duration);
+    fs::write(fixture.host_file("data.bin"), b"held").expect("a host file");
+    let (memory, file) = guest_memory();
+    let mut device = Device::set_up(qemu, &memory, &file, 2, FEATURES);
+    hello_once_served(&mut device, &fixture, 1);
+    hold_lock(&mut device, &fixture, 2, "data.bin");
+    let heads = wait_for_lock(&mut device, &fixture, "data.bin", &[(0, 3), (1, 4), (0, 5)]);
+
+    fixture.stop_voidportd();
+    // voidportd puts back the chains of a queue in no fixed order, and may
+    // answer a lock wait as it ends the session.
+    let first: BTreeSet<u16> = (0..2).map(|_| device.finished(&fixture, 0).0).collect();
+    assert_eq!(first, BTreeSet::from([heads[0], heads[2]]));
+    assert_eq!(device.finished(&fixture, 1).0, heads[1]);
+    for (queue, request_id) in [(0, 6), (1, 7)] {
+        // `exchange` checks that the chain finished is the one just sent.
+        let reply = device.exchange(&fixture, queue, 2, &getattr(request_id), &[], &[REPLY_LEN]);
+        assert!(reply.is_empty(), "a request while voidportd is away");
     }
     drop(device);
     fixture.end_keeper();
