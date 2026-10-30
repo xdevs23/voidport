@@ -98,14 +98,15 @@ fn uncached_on_the_host(fixture: &Fixture) {
     });
 }
 
-/// `None` where the filesystem of the fixture does not open files `O_DIRECT`.
-fn opened_direct(fixture: &Fixture) -> Option<OwnedFd> {
+/// The file `NAME` in the fixture, opened `O_DIRECT`. The test fails where
+/// the filesystem of the fixture does not open files `O_DIRECT`.
+fn opened_direct(fixture: &Fixture) -> OwnedFd {
     rustix::fs::open(
         fixture.tree(NAME),
         OFlags::RDONLY | OFlags::DIRECT,
         rustix::fs::Mode::empty(),
     )
-    .ok()
+    .expect("the filesystem of the fixture opens files O_DIRECT")
 }
 
 /// Blocks until `name` is created in the watched directory.
@@ -266,10 +267,7 @@ fn a_read_ahead_under_host_direct_io_returns_the_rest_of_the_file() {
     file.contents
         .truncate(file.contents.len() - file.len_of_piece() / 2 - 1);
     fs::write(fixture.tree(NAME), &file.contents).expect("writable");
-    if opened_direct(&fixture).is_none() {
-        eprintln!("skip: the filesystem of the fixture does not open files O_DIRECT");
-        return;
-    }
+    drop(opened_direct(&fixture));
     let handle = leased_handle(&fixture, &mut guest, file.node);
 
     let read = guest.read_ahead(handle, 0, file.piece);
@@ -287,10 +285,7 @@ fn a_read_ahead_under_host_direct_io_with_an_unaligned_end_returns_its_size() {
     uncached_on_the_host(&fixture);
     let mut guest = mounted(&fixture);
     let file = written(&fixture, &mut guest);
-    let Some(host) = opened_direct(&fixture) else {
-        eprintln!("skip: the filesystem of the fixture does not open files O_DIRECT");
-        return;
-    };
+    let host = opened_direct(&fixture);
     let page = rustix::param::page_size();
     let mut buffer = vec![0u8; 2 * page];
     let start = buffer.as_ptr().align_offset(page);
