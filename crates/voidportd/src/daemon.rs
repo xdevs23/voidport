@@ -108,6 +108,9 @@ impl Daemon {
     /// Serves what the holder process hands over, with the listeners the state
     /// file lists. The holder process already applied the seed.
     ///
+    /// `memory` is shared by the published shares and the data plane. When an
+    /// allocation fails on either one, the pressure in `memory` rises for both.
+    ///
     /// # Errors
     ///
     /// Returns a [`StartupError`] naming the step that failed.
@@ -115,6 +118,7 @@ impl Daemon {
         config: &DaemonConfig,
         handed: Handed,
         holder: Holder,
+        memory: PressuredMemory,
     ) -> Result<Self, StartupError> {
         let Handed {
             lock,
@@ -147,9 +151,6 @@ impl Daemon {
 
         // Read once: a key the server cannot use stops it before it runs.
         let signer = Signer::load(loaded.document.server.signing_key.as_deref())?;
-        // One memory for the published shares and the data plane, so a refusal
-        // on either raises the pressure that both answer.
-        let memory = PressuredMemory::host_wide();
         let service = Arc::new(Service::new(
             &config.state_file,
             control.path(),

@@ -5,6 +5,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
 use tokio::sync::oneshot;
+use voidport_memory::{Memory, PressuredMemory};
 use voidport_spawn::channel;
 use voidportd::control::service::Service;
 use voidportd::daemon::{self, Daemon, DaemonConfig, StartupError};
@@ -197,7 +198,8 @@ fn hold_and_serve(
                            ready,
                            stopped,
                        }| {
-                    let daemon = match Daemon::start_on(config, handed, holder).await {
+                    let memory = PressuredMemory::isolated(Memory::host());
+                    let daemon = match Daemon::start_on(config, handed, holder, memory).await {
                         Ok(daemon) => daemon,
                         Err(error) => {
                             drop(started.send(Err(error)));

@@ -13,6 +13,7 @@ use anyhow::{Context as _, Result, anyhow};
 use clap::Parser as _;
 use tokio::sync::Notify;
 use voidport_control::{NamespaceName, ShareMode, find_control_socket};
+use voidport_memory::PressuredMemory;
 use voidport_spawn::{Program, Stream, channel};
 use voidportd::daemon::{self, Daemon, DaemonConfig};
 use voidportd::error::render;
@@ -259,7 +260,8 @@ async fn serve(config: &DaemonConfig, control_socket: &Path) -> Result<()> {
                    ready,
                    stopped,
                }| {
-            let daemon = Daemon::start_on(config, handed, holder).await?;
+            let memory = PressuredMemory::host_wide();
+            let daemon = Daemon::start_on(config, handed, holder, memory).await?;
             ready.report().await?;
             let mut asked = Ok(());
             daemon
