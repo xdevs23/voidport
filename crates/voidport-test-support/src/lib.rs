@@ -21,8 +21,8 @@ pub use server::{
 pub use voidport_test_host::{
     KilledOnDrop, Pidfd, TempDir, children_of, cleanup_failed, create_directory, is_in_temp_dir,
     kill_and_reap, kill_with_children, only_child, remove_directory, scratch_root, test_name,
-    vsock,
+    until, vsock,
 };
 pub use voidportd::daemon::DaemonConfig;
-pub use wait::{readable, until};
+pub use wait::readable;
 pub use watch::{DirectoryEvent, DirectoryWatch};

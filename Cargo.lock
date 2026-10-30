@@ -3054,6 +3054,7 @@ name = "voidport-test-host"
 version = "2.0.0"
 dependencies = [
  "libc",
+ "procfs",
  "rustix",
  "vsock",
 ]

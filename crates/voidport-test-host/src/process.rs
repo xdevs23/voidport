@@ -1,6 +1,9 @@
-use std::fs;
+use std::mem::ManuallyDrop;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::process::Child;
+
+use procfs::process::{ProcState, Process, Task};
+use procfs::{ProcError, ProcResult};
 
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::{Errno, retry_on_intr};
@@ -9,7 +12,7 @@ use rustix::process::{
     waitid,
 };
 
-use crate::{TempDir, cleanup_failed};
+use crate::{TempDir, cleanup_failed, until};
 
 pub fn kill_and_reap(child: &mut Child) {
     if let Err(error) = child.kill().and_then(|()| child.wait()) {
@@ -139,9 +142,15 @@ impl AsFd for Pidfd {
 pub fn children_of(parent: Pid) -> Vec<Pidfd> {
     let opened: Vec<_> = listed_children(parent)
         .into_iter()
-        .filter_map(|pid| {
-            let descriptor = pidfd_open(pid, PidfdFlags::empty()).ok()?;
-            Some(Pidfd { pid, descriptor })
+        .filter_map(|pid| match pidfd_open(pid, PidfdFlags::empty()) {
+            Ok(descriptor) => Some(Pidfd { pid, descriptor }),
+            Err(Errno::SRCH) => None,
+            Err(error) => {
+                cleanup_failed(format_args!(
+                    "the child {pid} of the process {parent} cannot be opened: {error}"
+                ));
+                None
+            }
         })
         .collect();
     let still_listed = listed_children(parent);
@@ -152,44 +161,138 @@ pub fn children_of(parent: Pid) -> Vec<Pidfd> {
 }
 
 /// Every thread lists the children it started in
-/// `/proc/<pid>/task/<tid>/children` (`proc_pid_task_children(5)`).
+/// `/proc/<pid>/task/<tid>/children` (`proc_pid_task_children(5)`). A thread
+/// that ended meanwhile has passed its children on.
 fn listed_children(parent: Pid) -> Vec<Pid> {
-    let tasks = match fs::read_dir(format!("/proc/{parent}/task")) {
-        Ok(tasks) => tasks,
-        Err(error) => {
-            cleanup_failed(format_args!(
-                "the threads of the process {parent} cannot be listed: {error}"
-            ));
-            return Vec::new();
-        }
-    };
-    tasks
-        .filter_map(Result::ok)
-        // A thread that ended meanwhile has passed its children on.
-        .filter_map(|task| fs::read_to_string(task.path().join("children")).ok())
-        .flat_map(|listed| {
-            listed
-                .split_whitespace()
-                .filter_map(|pid| pid.parse().ok().and_then(Pid::from_raw))
-                .collect::<Vec<_>>()
+    threads_of(parent)
+        .iter()
+        .filter_map(|thread| {
+            unless_gone(thread.children(), |error| {
+                cleanup_failed(format_args!(
+                    "the children of the thread {} of the process {parent} cannot be listed: {error}",
+                    thread.tid
+                ));
+            })
+        })
+        .flatten()
+        .filter_map(|child| {
+            let pid = i32::try_from(child).ok().and_then(Pid::from_raw);
+            if pid.is_none() {
+                cleanup_failed(format_args!(
+                    "the process {parent} lists {child} as a child, which is no process id"
+                ));
+            }
+            pid
         })
         .collect()
 }
 
-/// The children are listed before the parent is killed, because they get
-/// another parent once it has exited. Returns once every child has exited,
-/// with the result of the signal to the parent.
+/// The threads of `process`, empty for a process that is gone.
+fn threads_of(process: Pid) -> Vec<Task> {
+    let listed = Process::new(process.as_raw_pid()).and_then(|found| found.tasks());
+    unless_gone(listed, |error| {
+        cleanup_failed(format_args!(
+            "the threads of the process {process} cannot be listed: {error}"
+        ));
+    })
+    .into_iter()
+    .flatten()
+    .filter_map(|thread| {
+        unless_gone(thread, |error| {
+            cleanup_failed(format_args!(
+                "a thread of the process {process} cannot be read: {error}"
+            ));
+        })
+    })
+    .collect()
+}
+
+/// The states of the threads of `process` that have not exited
+/// (`proc_pid_stat(5)`).
+fn live_thread_states(process: Pid) -> Vec<ProcState> {
+    threads_of(process)
+        .iter()
+        .filter_map(|thread| {
+            unless_gone(thread.stat().and_then(|stat| stat.state()), |error| {
+                cleanup_failed(format_args!(
+                    "the state of the thread {} of the process {process} cannot be read: {error}",
+                    thread.tid
+                ));
+            })
+        })
+        .filter(|state| !matches!(state, ProcState::Zombie | ProcState::Dead))
+        .collect()
+}
+
+/// `None` where the process or the file read by `read` is already gone, and
+/// where `failed` has reported any other error.
+fn unless_gone<T>(read: ProcResult<T>, failed: impl FnOnce(ProcError)) -> Option<T> {
+    match read {
+        Ok(value) => Some(value),
+        Err(ProcError::NotFound(_)) => None,
+        Err(error) => {
+            failed(error);
+            None
+        }
+    }
+}
+
+/// A process stopped by SIGSTOP in every thread, so it can neither start a
+/// process nor react to the end of one. Dropping it kills the process.
+struct Stopped(Pid);
+
+impl Stopped {
+    /// Returns once every thread of `process` has stopped. No event reports
+    /// the stop of a process that is not a child of the caller.
+    fn stop(process: Pid) -> rustix::io::Result<Self> {
+        kill_process(process, Signal::STOP)?;
+        let stopped = Self(process);
+        until(
+            || live_thread_states(process).is_empty(),
+            || {
+                let states = live_thread_states(process);
+                !states.is_empty() && states.iter().all(|&state| state == ProcState::Stopped)
+            },
+        );
+        Ok(stopped)
+    }
+
+    fn kill(self) -> rustix::io::Result<()> {
+        let stopped = ManuallyDrop::new(self);
+        kill_process(stopped.0, Signal::KILL)
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        if let Err(error) = kill_process(self.0, Signal::KILL) {
+            cleanup_failed(format_args!(
+                "the stopped process {} is not killed: {error}",
+                self.0
+            ));
+        }
+    }
+}
+
+/// Every child is killed while the parent is stopped, so the parent cannot
+/// start a child after the list is read, or react to the end of a child. A
+/// child that is killed ends as a crash ends it, and the parent is killed
+/// last. Returns once every child has exited, with the error from the stop or
+/// the kill of the parent, if either fails.
 ///
 /// # Errors
 ///
-/// The failure of the signal to `parent`.
+/// An error from a signal sent to `parent`.
+///
+/// # Panics
+///
+/// Panics when `parent` ends by itself before it has stopped.
 pub fn kill_with_children(parent: Pid) -> rustix::io::Result<()> {
-    let children = children_of(parent);
-    let killed = kill_process(parent, Signal::KILL);
-    for child in children {
+    let stopped = Stopped::stop(parent)?;
+    for child in children_of(parent) {
         child.kill();
     }
-    killed
+    stopped.kill()
 }
 
 /// # Errors
@@ -257,6 +360,38 @@ mod tests {
         )
         .expect("the exit is read");
         assert_eq!(exited, 1, "the child has exited");
+    }
+
+    #[test]
+    fn a_child_is_killed_before_the_end_of_the_parent_reaches_it() {
+        // The child writes the marker once the read of a pipe ends, which
+        // happens when the shell, the only writer, has ended.
+        let directory = TempDir::new("process-kill-order");
+        let mut parent = Command::new("sh")
+            .args([
+                "-c",
+                r#"cd "$0" || exit
+mkfifo pipe || exit
+{ read -r line < pipe; : > marker; } &
+exec 3> pipe
+echo started
+wait"#,
+            ])
+            .arg(directory.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("sh starts");
+        let mut started = String::new();
+        let _read = BufReader::new(parent.stdout.take().expect("a piped stdout"))
+            .read_line(&mut started)
+            .expect("the child of sh reads the pipe");
+
+        kill_with_children(Pid::from_child(&parent)).expect("sh is killed");
+        assert!(!parent.wait().expect("sh is reaped").success());
+        assert!(
+            !directory.join("marker").exists(),
+            "the child wrote the marker after the end of sh"
+        );
     }
 
     #[test]
