@@ -210,8 +210,7 @@ impl Fixture {
             &mountpoint,
             options,
             &guardian(),
-            voidport::client::Memory::host(),
-            std::future::pending(),
+            voidport::client::PressuredMemory::isolated(voidport::client::Memory::host()),
         )
         .unwrap_or_else(|error| {
             panic!(

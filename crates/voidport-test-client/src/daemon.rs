@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
-use voidport::client::{Client, Memory, MountState};
+use voidport::client::{Client, Memory, MountState, PressuredMemory};
 use voidport::mount::{Mount, MountOptions};
 use voidport::url::{Endpoint, MountUrl};
 use voidport_control::{Reply, Request};
@@ -612,8 +612,7 @@ impl Ground {
             &mountpoint,
             options,
             &crate::guardian(),
-            Memory::host(),
-            std::future::pending(),
+            PressuredMemory::isolated(Memory::host()),
         )
         .unwrap_or_else(|error| panic!("mounting {url} failed: {error:?}"));
         Guest::adopt(mount, mountpoint)

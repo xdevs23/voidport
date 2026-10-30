@@ -34,7 +34,6 @@
 
 mod connection;
 
-use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -53,7 +52,9 @@ use voidport_tasks::Tasks;
 
 pub use self::connection::{AbortError, AbortHandle};
 use self::connection::{KernelConnection, report_unended};
-use crate::client::{Caller, Client, ConnectError, ConnectionLog, Memory, RemovedNames, Waiter};
+use crate::client::{
+    Caller, Client, ConnectError, ConnectionLog, PressuredMemory, RemovedNames, Waiter,
+};
 use crate::defaults;
 use crate::fuse::cache::{
     Lapse, MountCache, answer_recalls, drop_removed_names, relinquish, renew_window,
@@ -190,9 +191,9 @@ impl Mount {
         mountpoint: &Path,
         options: &MountOptions,
         guardian: &Launch,
-        memory: Arc<Memory>,
-        outside: impl Future<Output = ()> + Send + 'static,
+        memory: PressuredMemory,
     ) -> Result<Self, MountError> {
+        let (memory, outside) = memory.into_parts();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("voidport-client")

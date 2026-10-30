@@ -1,10 +1,9 @@
-use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::watch;
 use voidport_control::NamespaceName;
-use voidport_memory::Memory;
+use voidport_memory::{Memory, PressuredMemory};
 
 use super::descriptor_budget::DescriptorBudget;
 use super::ids::Generations;
@@ -75,9 +74,9 @@ impl DataPlane {
     pub fn new(
         service: &Service,
         signer: Signer,
-        memory: Arc<Memory>,
-        outside: impl Future<Output = ()> + Send + 'static,
+        memory: PressuredMemory,
     ) -> Result<Arc<Self>, PlaneError> {
+        let (memory, outside) = memory.into_parts();
         let budget = service.descriptor_budget();
         let handed_over = budget
             .take_unnamed_receiver()

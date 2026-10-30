@@ -146,8 +146,7 @@ impl Fleet {
             &mountpoint,
             &MountOptions::default(),
             &self.guardian,
-            voidport::client::Memory::host(),
-            std::future::pending(),
+            voidport::client::PressuredMemory::isolated(voidport::client::Memory::host()),
         )?;
         let listed = self.connections.register(Connection::Kernel {
             mountpoint: mountpoint.clone(),

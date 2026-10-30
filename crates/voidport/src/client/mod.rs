@@ -62,7 +62,7 @@ pub use pool::Connections;
 #[cfg(test)]
 pub(crate) use pool::tests::{endpoint_path, join_reply};
 use pool::{Counted, Pool};
-pub use voidport_memory::Memory;
+pub use voidport_memory::{Memory, PressuredMemory};
 pub use voidport_proto::ops::handshake::RemovedNames;
 pub use voidport_session::cache::Pages;
 pub use voidport_session::handshake::ROOT_NODE_ID;

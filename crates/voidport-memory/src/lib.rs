@@ -1,5 +1,5 @@
 //! Memory given back outside this process wakes a parked request through
-//! [`press_on_outside_pressure`]. Other memory freed outside does not wake a
+//! [`PressuredMemory::host_wide`]. Other memory freed outside does not wake a
 //! parked request. That request waits until [`Memory::wake`] is called.
 
 #![forbid(unsafe_code)]
@@ -25,7 +25,7 @@ use std::thread::{self, Thread};
 use tokio::sync::Notify;
 
 pub use places::{Places, Promise, Spare, Spent};
-pub use sources::press_on_outside_pressure;
+pub use sources::PressuredMemory;
 
 fn report_outside_pressure(memory: &Memory) {
     memory.press();

@@ -916,8 +916,7 @@ fn a_mount_whose_guardian_fails_fails_and_leaves_no_mountpoint() {
         &mountpoint,
         &options,
         &failing,
-        voidport::client::Memory::host(),
-        std::future::pending(),
+        voidport::client::PressuredMemory::isolated(voidport::client::Memory::host()),
     ) else {
         panic!("a mount whose guardian failed serves");
     };
@@ -1022,8 +1021,7 @@ fn mount_in_this_process(url: &str, mountpoint: &Path, dispatch_threads: usize) 
         mountpoint,
         &options,
         &support::guardian(),
-        voidport::client::Memory::host(),
-        std::future::pending(),
+        voidport::client::PressuredMemory::isolated(voidport::client::Memory::host()),
     )
     .expect("the client mounts")
 }

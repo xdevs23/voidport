@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tokio::sync::watch;
-use voidport_memory::{Memory, press_on_outside_pressure};
+use voidport_memory::PressuredMemory;
 
 use crate::control::service::Service;
 use crate::control::socket::{BindError, ControlSocket};
@@ -149,7 +149,7 @@ impl Daemon {
         let signer = Signer::load(loaded.document.server.signing_key.as_deref())?;
         // One memory for the published shares and the data plane, so a refusal
         // on either raises the pressure that both answer.
-        let memory = Memory::host();
+        let memory = PressuredMemory::host_wide();
         let service = Arc::new(Service::new(
             &config.state_file,
             control.path(),
@@ -157,11 +157,10 @@ impl Daemon {
             loaded,
             DescriptorLimit::reached(soft),
             config.log_file.clone(),
-            Arc::clone(&memory),
+            Arc::clone(memory.memory()),
         ));
         log_descriptor_budget(&service.descriptor_budget(), soft);
-        let outside = press_on_outside_pressure(Arc::clone(&memory));
-        let plane = DataPlane::new(&service, signer, memory, outside)?;
+        let plane = DataPlane::new(&service, signer, memory)?;
         let data = DataListeners::new(plane, listeners, sockets);
         // The registry, not a snapshot: `server info` reports runtime additions
         // and resolved ephemeral ports.
