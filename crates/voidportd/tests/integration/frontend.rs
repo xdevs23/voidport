@@ -366,6 +366,20 @@ impl<'m> Device<'m> {
             .expect("the ring is guest memory");
     }
 
+    /// Sets the position at which the driver of `queue` wants to be
+    /// signalled to the one before the first chain not seen yet, so no signal
+    /// is due until the used index has gone all the way round.
+    pub fn suppress_signals(&self, queue: usize) {
+        self.signal_after(queue, self.queues[queue].seen.wrapping_sub(1));
+    }
+
+    /// Sets the position at which the driver of `queue` wants to be
+    /// signalled to the first chain not seen yet, so the device signals once
+    /// that chain is put back.
+    pub fn signal_at_next_finish(&self, queue: usize) {
+        self.signal_after(queue, self.queues[queue].seen);
+    }
+
     /// Stops queue `index` as QEMU stops a queue whose virtual machine
     /// pauses, and starts it again where it stopped, as QEMU does when the
     /// machine resumes. Returns the position the device gave.

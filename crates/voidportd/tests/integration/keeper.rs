@@ -276,16 +276,17 @@ fn a_kill_puts_back_the_chains_in_flight_on_every_queue_in_order() {
     fs::write(fixture.host_file("data.bin"), b"held").expect("a host file");
     let (memory, file) = guest_memory();
     let mut device = Device::set_up(qemu, &memory, &file, 2, FEATURES | EVENT_INDEX);
+    // A device writes the used ring before it signals, so the used ring can
+    // show a finished chain before the signal for that chain arrives. With
+    // signals suppressed, no signal is due before the kill.
+    for queue in 0..device.queues.len() {
+        device.suppress_signals(queue);
+    }
     hello_once_served(&mut device, &fixture, 1);
     hold_lock(&mut device, &fixture, 2, "data.bin");
     let heads = wait_for_lock(&mut device, &fixture, "data.bin", &[(0, 3), (1, 4), (0, 5)]);
 
-    let finished = device.queues[0].ring.avail().idx().load() - 2;
-    device.signal_after(0, finished);
-    device.signal_after(1, u16::MAX / 2);
-    for queue in &device.queues {
-        let _earlier = queue.call.read();
-    }
+    device.signal_at_next_finish(0);
 
     fixture.kill_voidportd();
     assert_eq!(device.finished(&fixture, 0), (heads[0], 0));
