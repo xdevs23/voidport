@@ -38,7 +38,7 @@ zerocopy = { workspace = true }
 voidport-memory = { workspace = true, features = ["test-host"] }
 voidport-rules = { workspace = true }
 voidport-tui = { workspace = true }
-voidportd = { path = "../voidportd" }
+voidportd = { workspace = true }
 voidport-test-client = { workspace = true }
 voidport-test-host = { workspace = true }
 voidport-test-support = { workspace = true }

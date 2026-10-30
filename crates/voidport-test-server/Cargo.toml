@@ -10,7 +10,7 @@ publish = false
 voidport-control = { workspace = true }
 voidport-proto = { workspace = true, features = ["userspace"] }
 voidport-test-support = { workspace = true }
-voidportd = { path = "../voidportd" }
+voidportd = { workspace = true }
 
 rustix = { workspace = true }
 vsock = { workspace = true }

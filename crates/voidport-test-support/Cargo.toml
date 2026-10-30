@@ -12,7 +12,7 @@ voidport-memory = { workspace = true }
 voidport-spawn = { workspace = true }
 voidport-test-host = { workspace = true }
 voidport-tui = { workspace = true }
-voidportd = { path = "../voidportd" }
+voidportd = { workspace = true }
 
 rustix = { workspace = true }
 sd-notify = { workspace = true }

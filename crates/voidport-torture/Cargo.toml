@@ -10,7 +10,7 @@ autotests = false
 [dependencies]
 # The mount itself: the harness drives real FUSE mounts of a real server, and
 # mounting is what this crate does.
-voidport = { path = "../voidport" }
+voidport = { workspace = true }
 # The node and handle counts a leak would show up in are the control plane's
 # session view, and the control classes speak to it: this crate dials the
 # control socket itself, so it asks for the client and does not wait for another

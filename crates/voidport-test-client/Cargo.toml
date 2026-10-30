@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-voidport = { path = "../voidport" }
+voidport = { workspace = true }
 voidport-control = { workspace = true }
 voidport-proto = { workspace = true }
 voidport-spawn = { workspace = true }
