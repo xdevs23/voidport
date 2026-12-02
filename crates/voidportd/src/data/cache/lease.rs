@@ -2,6 +2,7 @@ use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Weak};
 
 use rustix::fs::OFlags;
+use rustix::io::Errno;
 
 use crate::data::descriptor_budget::LeaseSlot;
 use crate::data::leases::{LeaseFile, LeaseTask, Watched};
@@ -13,38 +14,43 @@ use crate::host::lease::{self, Kind};
 pub(super) enum Lease {
     #[default]
     Closed,
-    Open(Arc<Description>),
+    /// The handles of the session read and write through `kept`, which no
+    /// lease covers.
+    Open(Kept),
     /// `covered` is set once a request on a handle opened under the lease showed
     /// that the guest kernel finished that open, and with it the drop of the
     /// pages it read before the lease.
-    Held {
-        file: LeaseFile,
-        covered: bool,
-    },
+    Held { file: LeaseFile, covered: bool },
     Recalling {
         file: LeaseFile,
         recall: OpenRecall,
         then: Then,
     },
     /// Every request of the session that reads or writes the file waits until
-    /// the lease is gained again on a description opened with `access`, or no
-    /// handle caches the pages any more. `watch` reports the changes of the
-    /// file, and `retrying` tries the lease again since the last change.
+    /// the lease is gained again on a description opened with the access of
+    /// `kept`, or no handle caches the pages any more. `claimed` is set while
+    /// the session claims the lease against the other sessions of the file
+    /// ([`super::contend`]). `watch` reports the changes of the file, or holds
+    /// the error that the requests through the handles that cache the pages
+    /// fail with once nothing would bring the lease, and `retrying` tries the
+    /// lease again since the last change.
     Waiting {
-        access: OFlags,
         kept: Kept,
+        claimed: bool,
         slot: LeaseSlot,
-        watch: Option<Watched>,
+        watch: Result<Watched, Errno>,
         retrying: Option<LeaseTask>,
     },
     /// A read through an uncached handle that fills the page cache of the
-    /// guest waits for the lease on `description`, which another opener
-    /// blocks. `watch` reports the changes of the file, and `retrying` tries
-    /// the lease again since the last change.
+    /// guest waits for the lease on `kept`, which another opener blocks.
+    /// `claimed` and `retrying` as for [`Self::Waiting`]. `watch` reports the
+    /// changes of the file, or holds the error that the waiting reads fail
+    /// with once nothing would bring the lease.
     Wanted {
-        description: Arc<Description>,
+        kept: Kept,
+        claimed: bool,
         slot: LeaseSlot,
-        watch: Watched,
+        watch: Result<Watched, Errno>,
         retrying: Option<LeaseTask>,
     },
 }
@@ -69,15 +75,19 @@ pub(super) struct OpenRecall {
     pub(super) _deadline: LeaseTask,
 }
 
+/// The description a session reads and writes the file through while it has
+/// no lease.
 #[derive(Debug)]
 pub(super) enum Kept {
-    /// Kept open while no other session of the server has the file open in a
-    /// way the lease excludes: the opener the handles wait for is another
-    /// process.
     Open(Arc<Description>),
-    /// Closed, because another session opens the file. The description lives on
-    /// only while the locks of the session are on it.
-    Closed(Weak<Description>),
+    /// Closed, so that it blocks no lease that another session of the server
+    /// claims. The description lives on only while the locks of the session or
+    /// a request still use it, and the next request opens it again with
+    /// `access`.
+    Closed {
+        access: OFlags,
+        description: Weak<Description>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,7 +110,7 @@ impl Lease {
 
     pub(super) fn description(&self) -> Option<&Arc<Description>> {
         match self {
-            Self::Open(description) | Self::Wanted { description, .. } => Some(description),
+            Self::Open(kept) | Self::Wanted { kept, .. } => kept.open(),
             Self::Held { file, .. } | Self::Recalling { file, .. } => Some(file.description()),
             Self::Waiting { .. } | Self::Closed => None,
         }
@@ -108,19 +118,63 @@ impl Lease {
 
     pub(super) fn access(&self) -> Option<OFlags> {
         match self {
-            Self::Waiting { access, .. } => Some(*access),
-            _ => self.description().map(|description| description.access()),
+            Self::Open(kept) | Self::Waiting { kept, .. } | Self::Wanted { kept, .. } => {
+                Some(kept.access())
+            }
+            Self::Held { file, .. } | Self::Recalling { file, .. } => {
+                Some(file.description().access())
+            }
+            Self::Closed => None,
         }
     }
 
-    pub(super) fn holds(&self) -> Option<Kind> {
+    pub(super) fn leased(&self) -> Option<Kind> {
+        match self {
+            Self::Held { file, .. } | Self::Recalling { file, .. } => Some(file.kind()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn claimed(&self) -> Option<Kind> {
         match self {
             Self::Waiting {
-                kept: Kept::Open(description),
+                kept,
+                claimed: true,
                 ..
-            } => Some(Kind::of(description.access())),
-            Self::Waiting { .. } => None,
-            _ => self.access().map(Kind::of),
+            }
+            | Self::Wanted {
+                kept,
+                claimed: true,
+                ..
+            } => Some(kept.kind()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn waits(&self) -> bool {
+        matches!(self, Self::Waiting { .. } | Self::Wanted { .. })
+    }
+
+    /// The session waits for the lease, and a change of the file can still
+    /// bring it.
+    pub(super) fn waits_for_change(&self) -> bool {
+        matches!(
+            self,
+            Self::Waiting { watch: Ok(_), .. } | Self::Wanted { watch: Ok(_), .. }
+        )
+    }
+
+    /// The requests that wait for the lease stop waiting for it and fail with
+    /// `failure`: the reads that fill the page cache ([`Self::Wanted`]), and the
+    /// requests of the handles that cache the pages ([`Self::Waiting`]), while
+    /// those of the other handles go on once no handle caches them.
+    pub(super) fn give_up_waiting(&mut self, failure: Errno) {
+        match self {
+            Self::Waiting { watch, claimed, .. } | Self::Wanted { watch, claimed, .. } => {
+                *watch = Err(failure);
+                *claimed = false;
+            }
+            Self::Closed | Self::Open(_) | Self::Held { .. } | Self::Recalling { .. } => {}
         }
     }
 
@@ -148,14 +202,21 @@ impl Lease {
         }
     }
 
-    /// Ends the wait for the lease, with its slot and its watch. Returns
-    /// whether a wait ended.
-    pub(super) fn unwant(&mut self) -> bool {
-        let Self::Wanted { description, .. } = self else {
-            return false;
-        };
-        *self = Self::Open(Arc::clone(description));
-        true
+    /// Ends the wait for the lease, with its slot and its watch.
+    pub(super) fn unwant(&mut self) {
+        match std::mem::take(self) {
+            Self::Wanted { kept, .. } => *self = Self::Open(kept),
+            lease => *self = lease,
+        }
+    }
+
+    /// No handle caches the pages any more, so the requests of the session go
+    /// on through `kept`.
+    pub(super) fn stop_waiting(&mut self) {
+        match std::mem::take(self) {
+            Self::Waiting { kept, .. } => *self = Self::Open(kept),
+            lease => *self = lease,
+        }
     }
 
     pub(super) fn after(
@@ -181,16 +242,18 @@ impl Lease {
         if cached == 0 {
             let (description, _slot) = file.into_parts();
             return if handles > 0 {
-                Self::Open(description)
+                Self::Open(Kept::Open(description))
             } else {
                 Self::Closed
             };
         }
-        let watch = watched.unwrap_or_else(|| watch(file.fd(), file.kind()));
+        let watch = watched
+            .unwrap_or_else(|| watch(file.fd(), file.kind()))
+            .ok_or(Errno::IO);
         let (description, slot) = file.into_parts();
         Self::Waiting {
-            access: description.access(),
             kept: Kept::Open(description),
+            claimed: false,
             slot,
             watch,
             retrying: None,
@@ -199,17 +262,40 @@ impl Lease {
 }
 
 impl Kept {
+    pub(super) fn access(&self) -> OFlags {
+        match self {
+            Self::Open(description) => description.access(),
+            Self::Closed { access, .. } => *access,
+        }
+    }
+
+    pub(super) fn kind(&self) -> Kind {
+        Kind::of(self.access())
+    }
+
+    /// The description, also while a request or the locks of the session use
+    /// it after it was closed.
     pub(super) fn description(&self) -> Option<Arc<Description>> {
         match self {
             Self::Open(description) => Some(Arc::clone(description)),
-            Self::Closed(description) => description.upgrade(),
+            Self::Closed { description, .. } => description.upgrade(),
+        }
+    }
+
+    pub(super) fn open(&self) -> Option<&Arc<Description>> {
+        match self {
+            Self::Open(description) => Some(description),
+            Self::Closed { .. } => None,
         }
     }
 
     /// The description stored here would block a lease of another session.
     pub(super) fn close(&mut self) {
         if let Self::Open(description) = self {
-            *self = Self::Closed(Arc::downgrade(description));
+            *self = Self::Closed {
+                access: description.access(),
+                description: Arc::downgrade(description),
+            };
         }
     }
 }

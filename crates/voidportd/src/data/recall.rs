@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Instant;
 
 use tokio::sync::Notify;
@@ -18,8 +18,22 @@ pub struct Recalls {
 struct State {
     last: u64,
     route: Option<Arc<NotificationQueue>>,
-    open: BTreeMap<u64, u64>,
+    open: BTreeMap<u64, Sent>,
     grant: Grant,
+}
+
+/// An open recall: the guest drops the pages of node `node_id`, for the lease
+/// of `sender`.
+#[derive(Debug)]
+struct Sent {
+    node_id: u64,
+    sender: Weak<dyn RecallSender>,
+}
+
+/// The holder of the lease that a recall is sent for, which the reply to the
+/// recall settles.
+pub trait RecallSender: Send + Sync + std::fmt::Debug {
+    fn replied(self: Arc<Self>, recall: u64);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -57,15 +71,30 @@ impl Recalls {
         Arc::default()
     }
 
-    pub fn send(&self, node_id: u64) -> u64 {
+    pub fn send(&self, node_id: u64, sender: Weak<dyn RecallSender>) -> u64 {
         let mut state = self.locked();
         state.last += 1;
         let recall = state.last;
-        state.open.insert(recall, node_id);
+        state.open.insert(recall, Sent { node_id, sender });
         if let Some(queue) = &state.route {
             queue.recall(node_id, recall);
         }
         recall
+    }
+
+    /// The reply reaches the sender through the recall, since the guest may
+    /// have forgotten the node by the time it replies: a kernel that drops the
+    /// inode drops its pages. A reply to a recall that is closed already
+    /// changes nothing.
+    pub fn replied(&self, recall: u64) {
+        let sender = self
+            .locked()
+            .open
+            .get(&recall)
+            .and_then(|sent| sent.sender.upgrade());
+        if let Some(sender) = sender {
+            sender.replied(recall);
+        }
     }
 
     pub fn close(&self, recall: u64) {
@@ -80,8 +109,8 @@ impl Recalls {
         let mut state = self.locked();
         state.route = queue.cloned();
         if let Some(queue) = queue {
-            for (&recall, &node_id) in &state.open {
-                queue.recall(node_id, recall);
+            for (&recall, sent) in &state.open {
+                queue.recall(sent.node_id, recall);
             }
         }
         self.delivery.notify_waiters();

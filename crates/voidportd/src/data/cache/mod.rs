@@ -16,18 +16,20 @@
 //! remain until that window has passed ([`Leases::linger`]).
 //!
 //! After a break, every request of the session that reads or writes the file
-//! waits in the server until the lease is gained again, those of its uncached
-//! handles included, since a mapping of an uncached handle reads into the page
-//! cache shared by the cached handles (`fuse_file_mmap`), and a guest may send
-//! those reads as any other. An open meanwhile does not cache pages, so its
-//! handle never extends the wait: the opener waited for by the handles may
-//! itself wait for a request of that handle. A file whose changes cannot be
-//! watched delays nothing: the waiting requests fail with `EIO` instead.
+//! waits in the server until the lease is gained again ([`contend`]), those of
+//! its uncached handles included, since a mapping of an uncached handle reads
+//! into the page cache shared by the cached handles (`fuse_file_mmap`), and a
+//! guest may send those reads as any other. An open meanwhile does not cache
+//! pages, so its handle never extends the wait: the opener waited for by the
+//! handles may itself wait for a request of that handle. A file whose changes
+//! cannot be watched delays nothing: the waiting requests fail with `EIO`
+//! instead.
 //!
 //! A read that fills the page cache of the guest through an uncached handle
 //! first gets the lease ([`Grant::filling`]), so no page of the file is cached
 //! without one.
 
+mod contend;
 mod fill;
 mod grant;
 mod lease;
@@ -37,13 +39,13 @@ mod tests;
 
 use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use tokio::sync::Notify;
 
+use contend::{Need, Presence};
 use grant::Until;
 pub use grant::{Grant, Postponed, Unserved};
 pub use lease::Pages;
@@ -52,7 +54,7 @@ use lease::{Kept, Lease, Then};
 use crate::data::descriptor_budget::{LeaseHolder, give_back};
 use crate::data::leases::{LeaseFile, Leases};
 use crate::data::locks::FileLocks;
-use crate::data::recall::{Delivery, Recalls};
+use crate::data::recall::{Delivery, RecallSender, Recalls};
 use crate::host::attr::NodeIdentity;
 use crate::host::lease::Kind;
 use crate::host::{Description, Transfer};
@@ -64,9 +66,9 @@ pub struct FileCache {
     recalls: Arc<Recalls>,
     leases: Arc<Leases>,
     state: Mutex<State>,
-    /// What the session has of the file, as the other caches of the file see it
-    /// without locking this one: [`HOLDS_READ`], [`HOLDS_WRITE`] and [`WAITS`].
-    presence: AtomicU8,
+    /// The [`Presence`] of the session as its cache was last unlocked, or as
+    /// it last claimed the lease.
+    presence: Mutex<Presence>,
     changed: Notify,
 }
 
@@ -79,31 +81,16 @@ struct State {
     /// How many opens wait to read or write the file in a way the description of
     /// the session does not.
     widening: usize,
-    /// How many reads wait for [`Lease::Wanted`] to end.
-    fills: usize,
+    /// How many requests wait for the lease: the reads that fill the page
+    /// cache for [`Lease::Wanted`] to end, and the requests of every handle for
+    /// [`Lease::Waiting`] to end.
+    waiters: usize,
     pin: Option<Arc<OwnedFd>>,
 }
 
-const HOLDS_READ: u8 = 1;
-const HOLDS_WRITE: u8 = 2;
-const WAITS: u8 = 4;
-
-fn presence(lease: &Lease) -> u8 {
-    let holds = match lease.holds() {
-        None => 0,
-        Some(Kind::Read) => HOLDS_READ,
-        Some(Kind::Write) => HOLDS_WRITE,
-    };
-    let waits = if matches!(lease, Lease::Waiting { .. }) {
-        WAITS
-    } else {
-        0
-    };
-    holds | waits
-}
-
 /// The state of a cache, locked. Its presence is published when the lock is
-/// released.
+/// released, and a change of it is signalled to the requests and the sessions
+/// that wait for this one.
 struct Locked<'a> {
     cache: &'a FileCache,
     state: MutexGuard<'a, State>,
@@ -125,9 +112,10 @@ impl DerefMut for Locked<'_> {
 
 impl Drop for Locked<'_> {
     fn drop(&mut self) {
-        self.cache
-            .presence
-            .store(presence(&self.state.lease), Ordering::SeqCst);
+        let presence = Presence::of(&self.state);
+        if std::mem::replace(&mut *self.cache.published_presence(), presence) != presence {
+            self.cache.changed.notify_waiters();
+        }
     }
 }
 
@@ -168,12 +156,17 @@ impl Access {
     }
 }
 
-fn open_for(pinned: BorrowedFd<'_>, access: Access) -> Result<Arc<Description>, Errno> {
+/// Opens through `open`, such as [`Description::open`].
+fn open_with(
+    pinned: BorrowedFd<'_>,
+    access: Access,
+    open: fn(BorrowedFd<'_>, OFlags) -> Result<Arc<Description>, Errno>,
+) -> Result<Arc<Description>, Errno> {
     if !access.write {
-        return Description::open(pinned, OFlags::RDONLY);
+        return open(pinned, OFlags::RDONLY);
     }
-    match Description::open(pinned, OFlags::RDWR) {
-        Err(Errno::ACCESS) if !access.read => Description::open(pinned, OFlags::WRONLY),
+    match open(pinned, OFlags::RDWR) {
+        Err(Errno::ACCESS) if !access.read => open(pinned, OFlags::WRONLY),
         opened => opened,
     }
 }
@@ -192,7 +185,7 @@ impl FileCache {
             recalls: Arc::clone(recalls),
             leases: Arc::clone(leases),
             state: Mutex::default(),
-            presence: AtomicU8::new(0),
+            presence: Mutex::default(),
             changed: Notify::new(),
         });
         leases.join(identity, &cache);
@@ -212,17 +205,20 @@ impl FileCache {
         let transfer = Transfer::of(pinned.as_fd(), flags)?;
         let wanted = Access::wanted(flags);
         let reopened = self.locked().reopens();
-        self.make_way(reopened.map_or(wanted, |access| access.and(wanted)).kind())?;
+        self.make_way(
+            reopened.map_or(wanted, |access| access.and(wanted)).kind(),
+            Need::Open,
+        )?;
         let mut asked = None;
         let opened = {
             let mut state = self.locked();
             let opened = self
                 .opened(&mut state, pinned, flags, locks, created)
-                .and_then(|()| {
+                .and_then(|description| {
                     if self.recalls.delivery() == Delivery::Possible {
                         asked = self.lease(&mut state);
                     }
-                    self.truncate(&state, flags)
+                    self.truncate(&mut state, flags, description)
                 });
             if opened.is_err() {
                 state.close_if_unused();
@@ -240,7 +236,7 @@ impl FileCache {
         flags: OFlags,
         locks: &FileLocks,
         created: Option<OwnedFd>,
-    ) -> Result<(), Unserved> {
+    ) -> Result<Option<Arc<Description>>, Unserved> {
         let wanted = Access::wanted(flags);
         let widens = state
             .lease
@@ -255,79 +251,95 @@ impl FileCache {
             _ => {}
         }
         state.pin = Some(Arc::clone(pinned));
-        if let Some(description) = self.describe(state, pinned.as_fd(), wanted, created)? {
-            locks.move_to(&description)?;
+        let description = self.describe(state, pinned, wanted, created)?;
+        if let Some(description) = &description {
+            locks.move_to(description)?;
             if flags.contains(OFlags::DIRECT) {
                 description.accept(true)?;
             }
         }
-        Ok(())
+        Ok(description)
     }
 
-    fn truncate(self: &Arc<Self>, state: &State, flags: OFlags) -> Result<(), Unserved> {
+    /// `description` is the one the open returned, which the session may keep
+    /// only while it is used.
+    fn truncate(
+        self: &Arc<Self>,
+        state: &mut State,
+        flags: OFlags,
+        description: Option<Arc<Description>>,
+    ) -> Result<(), Unserved> {
         if !flags.contains(OFlags::TRUNC) {
             return Ok(());
         }
-        let description = state.lease.description().ok_or_else(|| {
-            self.postponed(Until::Usable {
-                through: Pages::Uncached,
-            })
-        })?;
+        let description = match description {
+            Some(description) if !matches!(state.lease, Lease::Waiting { .. }) => description,
+            _ => {
+                return Err(self
+                    .wait_for_lease(
+                        state,
+                        Until::Usable {
+                            through: Pages::Uncached,
+                        },
+                    )
+                    .into());
+            }
+        };
         Ok(rustix::fs::ftruncate(description.fd(), 0)?)
     }
 
+    /// A description opened while another session claims a lease that it
+    /// would block is kept only while it is used ([`Self::keep`]).
     fn describe(
         self: &Arc<Self>,
         state: &mut State,
-        pinned: BorrowedFd<'_>,
+        pinned: &Arc<OwnedFd>,
         wanted: Access,
         created: Option<OwnedFd>,
-    ) -> Result<Option<Arc<Description>>, Errno> {
-        state.resume()?;
+    ) -> Result<Option<Arc<Description>>, Unserved> {
         match &mut state.lease {
             Lease::Closed => {
                 let description = match created {
                     Some(fd) => Description::of(fd, OFlags::RDWR),
-                    None => open_for(pinned, wanted)?,
+                    None => self.open_for(pinned, wanted)?,
                 };
-                state.lease = Lease::Open(Arc::clone(&description));
+                state.lease = Lease::Open(self.keep(Arc::clone(&description)));
                 Ok(Some(description))
             }
-            Lease::Open(description) => {
-                let held = Access::of(description.access());
-                if !held.covers(wanted) {
-                    *description = open_for(pinned, held.and(wanted))?;
-                }
-                Ok(Some(Arc::clone(description)))
-            }
+            Lease::Open(kept) => self.reopen(kept, pinned, wanted).map(Some),
             Lease::Waiting {
-                access,
                 kept,
+                claimed,
                 watch,
                 ..
             } => {
-                let held = Access::of(*access);
+                let held = Access::of(kept.access());
                 if held.covers(wanted) {
                     return Ok(kept.description());
                 }
-                let description = open_for(pinned, held.and(wanted))?;
+                let description = self.open_for(pinned, held.and(wanted))?;
                 let kind = Kind::of(description.access());
-                if watch.is_some() && kind != Kind::of(*access) {
-                    *watch = self.leases.watch(description.fd(), self, kind);
+                if kind != kept.kind() {
+                    if watch.is_ok() {
+                        *watch = self
+                            .leases
+                            .watch(description.fd(), self, kind)
+                            .ok_or(Errno::IO);
+                    }
+                    *claimed = false;
                 }
-                *access = description.access();
-                *kept = Kept::Open(Arc::clone(&description));
+                *kept = self.keep(Arc::clone(&description));
                 Ok(Some(description))
             }
-            Lease::Wanted { description, .. } => {
-                let held = Access::of(description.access());
+            Lease::Wanted { kept, .. } => {
+                let held = Access::of(kept.access());
                 if held.covers(wanted) {
-                    return Ok(Some(Arc::clone(description)));
+                    return self.reopen(kept, pinned, wanted).map(Some);
                 }
                 // The reads that wait for the lease get it on the new
                 // description.
-                let description = open_for(pinned, held.and(wanted))?;
-                state.lease = Lease::Open(Arc::clone(&description));
+                let description = self.open_for(pinned, held.and(wanted))?;
+                state.lease = Lease::Open(self.keep(Arc::clone(&description)));
                 self.changed.notify_waiters();
                 Ok(Some(description))
             }
@@ -337,10 +349,64 @@ impl FileCache {
         }
     }
 
+    /// The description of `kept` that reads and writes as `wanted`, opened
+    /// again where it was closed or does not.
+    fn reopen(
+        self: &Arc<Self>,
+        kept: &mut Kept,
+        pinned: &Arc<OwnedFd>,
+        wanted: Access,
+    ) -> Result<Arc<Description>, Unserved> {
+        if let Some(description) = kept.open()
+            && Access::of(description.access()).covers(wanted)
+        {
+            return Ok(Arc::clone(description));
+        }
+        let held = Access::of(kept.access());
+        let description = match kept.description() {
+            Some(description) if held.covers(wanted) => description,
+            _ => self.open_for(pinned, held.and(wanted))?,
+        };
+        *kept = self.keep(Arc::clone(&description));
+        Ok(description)
+    }
+
+    /// The description a request of an uncached handle reads and writes
+    /// through.
+    fn usable_description(
+        self: &Arc<Self>,
+        state: &mut State,
+    ) -> Result<Arc<Description>, Unserved> {
+        let State { lease, pin, .. } = state;
+        match lease {
+            Lease::Open(kept) | Lease::Wanted { kept, .. } => {
+                let pin = pin.as_ref().ok_or(Errno::BADF)?;
+                let access = Access::of(kept.access());
+                self.reopen(kept, pin, access)
+            }
+            lease => Ok(lease.description().cloned().ok_or(Errno::BADF)?),
+        }
+    }
+
+    /// The open never waits for the lease of another opener to break while it
+    /// holds the lock of the cache, since the break of a lease of another
+    /// session can need that lock. It starts the break, and the request waits
+    /// for it outside the lock.
+    fn open_for(
+        self: &Arc<Self>,
+        pinned: &Arc<OwnedFd>,
+        access: Access,
+    ) -> Result<Arc<Description>, Unserved> {
+        match open_with(pinned.as_fd(), access, Description::open_without_waiting) {
+            Err(Errno::WOULDBLOCK) => Err(self.wait_for_break(pinned, access).into()),
+            opened => Ok(opened?),
+        }
+    }
+
     /// Returns the lease that a full budget asks back for the slot. The caller
     /// gives it back outside the lock ([`give_back`]).
     fn lease(self: &Arc<Self>, state: &mut State) -> Option<Arc<dyn LeaseHolder>> {
-        let Lease::Open(description) = &state.lease else {
+        let Lease::Open(Kept::Open(description)) = &state.lease else {
             self.retake(state);
             return None;
         };
@@ -356,35 +422,50 @@ impl FileCache {
         None
     }
 
-    fn make_way(&self, kind: Kind) -> Result<(), Unserved> {
+    fn make_way(&self, kind: Kind, need: Need) -> Result<(), Postponed> {
         for other in self.leases.others(self.identity, self) {
-            other.give_way(kind)?;
+            other.give_way(kind, need)?;
         }
         Ok(())
     }
 
-    fn give_way(self: &Arc<Self>, kind: Kind) -> Result<(), Unserved> {
+    /// Called by another session of the file, never under the lock of its own
+    /// cache. A description that the lease of that session excludes is closed
+    /// once it takes a lease, and the claim of the session ends. For an open,
+    /// only a description that no request uses while the session waits for the
+    /// lease is closed, so that the opener may take a lease, and the claim
+    /// stays.
+    fn give_way(self: &Arc<Self>, kind: Kind, need: Need) -> Result<(), Postponed> {
         let mut state = self.locked();
         let watch = match &mut state.lease {
             Lease::Held { file, .. } if file.kind().excludes(kind) => {
                 self.leases.watch(file.fd(), self, file.kind())
             }
             Lease::Recalling { file, .. } if file.kind().excludes(kind) => {
-                return Err(self.postponed(Until::Settled));
+                return Err(self.wait_until(Until::Settled));
             }
-            Lease::Waiting { kept, .. } => {
-                if kept
-                    .description()
-                    .is_some_and(|description| Kind::of(description.access()).excludes(kind))
-                {
-                    kept.close();
+            Lease::Waiting { kept, claimed, .. } if kept.kind().excludes(kind) => {
+                kept.close();
+                if need == Need::Lease {
+                    *claimed = false;
                 }
+                return Ok(());
+            }
+            Lease::Wanted { kept, claimed, .. }
+                if need == Need::Lease && kept.kind().excludes(kind) =>
+            {
+                kept.close();
+                *claimed = false;
+                return Ok(());
+            }
+            Lease::Open(kept) if need == Need::Lease && kept.kind().excludes(kind) => {
+                kept.close();
                 return Ok(());
             }
             _ => return Ok(()),
         };
         self.recall(&mut state, Then::Break(watch));
-        Err(self.postponed(Until::Settled))
+        Err(self.wait_until(Until::Settled))
     }
 
     fn requested(self: &Arc<Self>, taken: bool, epoch: u64) {
@@ -398,21 +479,9 @@ impl FileCache {
         self.retake(&mut state);
     }
 
-    fn holds(&self) -> Option<Kind> {
-        match self.presence.load(Ordering::SeqCst) & (HOLDS_READ | HOLDS_WRITE) {
-            HOLDS_READ => Some(Kind::Read),
-            HOLDS_WRITE => Some(Kind::Write),
-            _ => None,
-        }
-    }
-
-    fn waits(&self) -> bool {
-        self.presence.load(Ordering::SeqCst) & WAITS != 0
-    }
-
     fn others_wait(&self) -> bool {
         self.leases.arbitrate(self.identity, self, |others| {
-            others.iter().any(|other| other.waits())
+            others.iter().any(|other| other.presence().waits)
         })
     }
 
@@ -436,6 +505,12 @@ impl LeaseHolder for FileCache {
     }
 }
 
+impl RecallSender for FileCache {
+    fn replied(self: Arc<Self>, recall: u64) {
+        self.recalled(recall);
+    }
+}
+
 impl Drop for FileCache {
     fn drop(&mut self) {
         let state = self
@@ -450,33 +525,14 @@ impl Drop for FileCache {
 }
 
 impl State {
+    /// The access a closed description of the session is opened with again.
     fn reopens(&self) -> Option<Access> {
         match &self.lease {
-            Lease::Waiting { access, kept, .. }
-                if self.cached == 0 && kept.description().is_none() =>
-            {
-                Some(Access::of(*access))
+            Lease::Open(kept) | Lease::Wanted { kept, .. } if kept.description().is_none() => {
+                Some(Access::of(kept.access()))
             }
             _ => None,
         }
-    }
-
-    fn resume(&mut self) -> Result<(), Errno> {
-        let Lease::Waiting { access, kept, .. } = &self.lease else {
-            return Ok(());
-        };
-        if self.cached > 0 {
-            return Ok(());
-        }
-        let description = match kept.description() {
-            Some(description) => description,
-            None => {
-                let pin = self.pin.as_ref().ok_or(Errno::BADF)?;
-                Description::open(pin.as_fd(), *access)?
-            }
-        };
-        self.lease = Lease::Open(description);
-        Ok(())
     }
 
     fn close_if_unused(&mut self) {

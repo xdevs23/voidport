@@ -2,13 +2,16 @@
 
 use voidport_test_client as support;
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write as _;
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::sync::Barrier;
-use support::{Fixture, errno};
+use support::{Fixture, errno, splice};
+
+use crate::direct_io::direct_io;
+use crate::page_cache::{Mapper, PAGE, require_leases};
 
 /// Fixed, so the host file can be cut back into records with no framing: a
 /// chunk that is not one of the records anybody wrote is a torn write.
@@ -449,4 +452,46 @@ fn an_unlink_from_one_mount_leaves_the_other_mounts_open_handle_working() {
     // Closing the last handle frees the inode, as it does locally.
     drop(open);
     assert!(!fixture.host("tree/doomed").exists());
+}
+
+/// The first mount opens the file for writing and gets the write lease, which
+/// the open of the second mount recalls, so the first mount reads only once it
+/// gains the lease again. Every description of one mount on the server blocks
+/// the lease the reads of the other mount need, and both keep the file open
+/// throughout, as two `git` processes do with `packed-refs`.
+#[test]
+fn two_mounts_holding_one_file_open_both_read_it_through_their_page_cache() {
+    support::preflight();
+    let fixture = Fixture::start("both-open-mapped");
+    let host = fixture.host("tree/shared.bin");
+    fs::write(&host, vec![b'a'; PAGE]).expect("the host file is created");
+    require_leases(&fixture);
+    let writer = fixture.mount_with(
+        "both-open-b",
+        &fixture.unix_url("plain", "/tree"),
+        &direct_io(),
+    );
+    let reader = fixture.mount_with(
+        "both-open-a",
+        &fixture.unix_url("plain", "/tree"),
+        &direct_io(),
+    );
+
+    let written = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(writer.path("shared.bin"))
+        .expect("the first mount opens the file for writing");
+    let read = File::open(reader.path("shared.bin")).expect("the second mount opens the file");
+    let mut mapped = Mapper::start(&reader.path("shared.bin"));
+    assert_eq!(mapped.page(), vec![b'a'; PAGE]);
+    splice::through_a_pipe(&read).expect("the second mount splices the file");
+
+    let mut theirs = Mapper::start(&writer.path("shared.bin"));
+    assert_eq!(theirs.page(), vec![b'a'; PAGE]);
+    assert_eq!(
+        fs::read(reader.path("shared.bin")).expect("a fresh open of the second mount reads"),
+        vec![b'a'; PAGE]
+    );
+    drop((mapped, theirs, read, written));
 }

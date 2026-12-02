@@ -147,6 +147,21 @@ impl Description {
         Ok(Self::of(reopen(pinned, flags)?, flags))
     }
 
+    /// [`Self::open`] that fails with `EWOULDBLOCK` instead of waiting while
+    /// another opener holds a lease that the open breaks. The open starts the
+    /// break, and the description it returns blocks like one of
+    /// [`Self::open`].
+    ///
+    /// # Errors
+    ///
+    /// The host errno of the open, or of clearing `O_NONBLOCK` after it.
+    pub fn open_without_waiting(pinned: BorrowedFd<'_>, flags: OFlags) -> Result<Arc<Self>, Errno> {
+        let fd = reopen(pinned, flags | OFlags::NONBLOCK)?;
+        let status = rustix::fs::fcntl_getfl(&fd)?;
+        rustix::fs::fcntl_setfl(&fd, status.difference(OFlags::NONBLOCK))?;
+        Ok(Self::of(fd, flags))
+    }
+
     #[must_use]
     pub fn fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
@@ -326,6 +341,21 @@ mod tests {
         assert!(cached.continues_at(3));
         assert!(direct.continues_at(1024));
         assert!(!direct.continues_at(1000));
+    }
+
+    #[test]
+    fn a_description_opened_without_waiting_has_the_status_flags_of_one_opened_normally() {
+        let scratch = Scratch::new("direct");
+        let path = scratch.file("flags.bin", b"data");
+        let pinned = pinned(&path);
+        let flags = OFlags::RDWR;
+        let normal = Description::open(pinned.as_fd(), flags).expect("opens");
+        let unwaited = Description::open_without_waiting(pinned.as_fd(), flags).expect("opens");
+        assert_eq!(
+            rustix::fs::fcntl_getfl(unwaited.fd()).expect("status flags"),
+            rustix::fs::fcntl_getfl(normal.fd()).expect("status flags"),
+        );
+        assert_eq!(unwaited.access(), normal.access());
     }
 
     #[test]

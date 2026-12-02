@@ -500,7 +500,7 @@ fn another_session_opening_the_file_recalls_the_writing_session_first() {
 }
 
 #[test]
-fn a_handle_opened_while_the_cached_handles_wait_goes_on_once_they_are_released() {
+fn a_write_while_the_cached_handles_wait_closes_the_unleased_description_of_another_session() {
     let fixture = Fixture::start("lease-wait-ends");
     let path = fixture.tree("data.bin");
     let (mut guest, file, cached) = writing(&fixture);
@@ -516,8 +516,9 @@ fn a_handle_opened_while_the_cached_handles_wait_goes_on_once_they_are_released(
     assert_eq!(flags, UNCACHED);
     drop(writer);
 
-    // The description of the other session stops the lease from going to the
-    // cached handle, so a write of a handle opened meanwhile waits for it.
+    // The description of the other session holds no lease, so the write that
+    // waits for the lease closes it, and the lease gained again recalls the
+    // pages of the cached handle.
     let (again, flags) = guest
         .open_replying(file, OFlags::RDWR)
         .expect("the file opens");
@@ -527,13 +528,42 @@ fn a_handle_opened_while_the_cached_handles_wait_goes_on_once_they_are_released(
     );
     let (write, bytes) = guest.write_request(again, 0, b"guest");
     guest.send_bytes(&bytes);
-    guest.getattr(file).expect("the server replies meanwhile");
+    let replies = replied_and_settled(&mut guest, &[write], file);
+    assert_eq!(replies[0].parsed().status().expect("a reply"), 0);
 
+    // The other session opens its description again, once the write lease is
+    // recalled.
+    let read = send_read(&mut other, reading, 5);
+    let recall = recall_of(&mut guest, file);
+    guest.recalled(file, recall).expect("the reply is received");
+    let replied = other.receive_message().expect("the read is replied to");
+    assert_eq!(replied.parsed().request_id(), read);
+    assert_eq!(replied.pieces.concat(), b"guest");
     let released = send_release(&mut guest, cached);
-    assert_eq!(statuses(&mut guest, &[write, released]), [0, 0]);
+    assert_eq!(statuses(&mut guest, &[released]), [0]);
+}
+
+/// The guest kernel forgets an inode whose pages it dropped, as it does with
+/// one that a rename replaced, and the forget can reach the server before the
+/// reply to the recall that dropped them. The open of the other session holds
+/// the lease meanwhile.
+#[test]
+fn a_reply_to_a_recall_gives_the_lease_up_after_the_guest_forgot_the_node() {
+    let fixture = Fixture::start("lease-forgotten");
+    let path = fixture.tree("data.bin");
+    let (mut first, file) = leased(&fixture);
+    let (mut second, second_file) = mounted(&fixture, false);
+
+    let opening = second.send(second_file, &open_request(OFlags::RDWR), &[]);
+    let recall = recall_of(&mut first, file);
+    first.forget(file, 1);
+    first.fence();
+    first.recalled(file, recall).expect("the reply is received");
+    assert!(!held_back(&path), "the reply gave the read lease up");
     assert_eq!(
-        other.read(reading, 0, 5).expect("the other session reads"),
-        b"guest"
+        statuses(&mut second, &[opening]),
+        [0],
+        "the open for writing goes on"
     );
 }
 
@@ -586,15 +616,17 @@ fn two_sessions_that_read_the_file_hand_it_over_to_the_one_that_writes() {
         b"first"
     );
 
+    // The read of the second session, whose cached handle waits, recalls the
+    // write lease, and the read lease it gains recalls the pages it cached
+    // before.
     let read = send_read(&mut second, reading, 5);
-    second
-        .getattr(second_file)
-        .expect("the server replies meanwhile");
-    first.release(written).expect("the handle releases");
-    let released = send_release(&mut first, cached);
-    replied_and_settled(&mut first, &[released], file);
+    let recall = recall_of(&mut first, file);
+    first.recalled(file, recall).expect("the reply is received");
     let replies = replied_and_settled(&mut second, &[read], second_file);
     assert_eq!(replies[0].pieces.concat(), b"first");
+    first.release(written).expect("the handle releases");
+    let released = send_release(&mut first, cached);
+    assert_eq!(statuses(&mut first, &[released]), [0]);
 }
 
 #[test]
