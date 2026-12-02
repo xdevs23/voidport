@@ -1,6 +1,7 @@
 //! What the tests of leases and delegations share.
 
 use std::os::fd::AsFd as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,17 +19,26 @@ use crate::host::attr::{HostAttr, NodeIdentity};
 
 /// A file of `scratch` opened by path, as a node pins it.
 pub fn pinned_file(scratch: &TempDir, name: &str) -> (NodeFd, NodeIdentity) {
-    let pinned = rustix::fs::open(scratch.write(name, b"data"), OFlags::PATH, Mode::empty())
-        .expect("the file opens by path");
+    pinned_path(&scratch.write(name, b"data"))
+}
+
+/// The file at `path` opened by path, as a node pins it.
+pub fn pinned_path(path: &Path) -> (NodeFd, NodeIdentity) {
+    let pinned =
+        rustix::fs::open(path, OFlags::PATH, Mode::empty()).expect("the file opens by path");
     let identity = HostAttr::of(pinned.as_fd())
         .expect("stattable")
         .node_identity();
     (NodeFd::detached(pinned), identity)
 }
 
+/// A window of `length` that the guest renews every 100 ms.
+pub fn window(length: Duration) -> Window {
+    Window::new(length, Duration::from_millis(100)).expect("a window")
+}
+
 pub async fn renew_window(recalls: &Recalls, length: Duration) {
-    let window = Window::new(length, Duration::from_millis(100));
-    let _window = recalls.renew(window.expect("a window")).await;
+    let _window = recalls.renew(window(length)).await;
 }
 
 /// The next recall the writer of `queue` reads from `recalls`.

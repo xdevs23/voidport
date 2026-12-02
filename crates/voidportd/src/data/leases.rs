@@ -66,8 +66,9 @@ pub struct Leases {
     /// Whether the host kernel delegates at all, asked once at start.
     delegates: bool,
     mounts: Mutex<Mounts>,
-    /// The lease thread while it runs. Every break signal goes to it, since it
-    /// sleeps only interruptibly.
+    /// The thread that serves the leases while it does
+    /// ([`Self::serve_here`]). Every break signal goes to it, since it sleeps
+    /// only interruptibly.
     thread: RwLock<Option<Pid>>,
     /// The holders kept by [`Self::linger`], given up when the lease thread
     /// ends at the latest.
@@ -125,8 +126,30 @@ struct Registered {
     fd: RawFd,
 }
 
+/// Ends the break signals to the thread that served the leases once the
+/// serving ends, also where it never started: the kernel can give the number of
+/// an ended thread to another thread, which would then get them.
+struct Served(Arc<Leases>);
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        *self
+            .0
+            .thread
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 #[derive(Debug)]
 pub struct LeaseTask(AbortHandle);
+
+impl LeaseTask {
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+}
 
 impl Drop for LeaseTask {
     fn drop(&mut self) {
@@ -143,8 +166,6 @@ pub struct LeaseThread {
 
 impl LeaseThread {
     pub fn start(budget: Arc<DescriptorBudget>) -> io::Result<Self> {
-        let breaks = Breaks::install()?;
-        let closes = Closes::new()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -153,49 +174,25 @@ impl LeaseThread {
         let thread = std::thread::Builder::new()
             .name("voidportd-leases".into())
             .spawn(move || {
-                let mounts = mount_table(&runtime);
-                let leases = Arc::new(Leases {
-                    files: Mutex::default(),
-                    budget,
-                    runtime: runtime.handle().clone(),
-                    closes,
-                    watches: Mutex::new(Watches {
-                        watchers: HashMap::new(),
-                        reading: true,
-                    }),
-                    caches: ByIdentity::default(),
-                    delegations: ByIdentity::default(),
-                    delegates: host_lease::delegates(breaks.unknown()),
-                    mounts: Mutex::new(Mounts {
-                        watched: mounts.is_some(),
-                        ..Mounts::default()
-                    }),
-                    thread: RwLock::new(Some(rustix::thread::gettid())),
-                    lingering: Tasks::new("the lease thread"),
-                });
-                if started.send(Arc::clone(&leases)).is_ok() {
-                    runtime.block_on(async {
-                        tokio::select! {
-                            _ = stopped => {}
-                            _ = async {
-                                tokio::join!(
-                                    leases.dispatch(&breaks),
-                                    leases.changes(),
-                                    leases.watch_mounts(mounts),
-                                )
-                            } => {}
+                runtime.block_on(async {
+                    match Leases::serve_here(budget) {
+                        Ok((leases, serving)) => {
+                            if started.send(Ok(Arc::clone(&leases))).is_ok() {
+                                tokio::select! {
+                                    _ = stopped => {}
+                                    () = serving => {}
+                                }
+                            }
+                            leases.lingering.abort_and_join().await;
                         }
-                        leases.lingering.abort_and_join().await;
-                    });
-                }
-                // The kernel can give the number of an ended thread to another
-                // thread, which would then get the break signals.
-                *leases
-                    .thread
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner) = None;
+                        Err(error) => {
+                            // Nothing receives this once the caller is gone.
+                            let _caller_gone = started.send(Err(error));
+                        }
+                    }
+                });
             })?;
-        let leases = running.recv().map_err(io::Error::other)?;
+        let leases = running.recv().map_err(io::Error::other)??;
         Ok(Self {
             leases,
             stop: Some(stop),
@@ -221,6 +218,47 @@ impl Drop for LeaseThread {
 }
 
 impl Leases {
+    /// The leases, which are granted while the returned future runs on the
+    /// runtime and the thread that call this: the break signals go to this
+    /// thread, and the future reads them, the changes of the watched files and
+    /// those of the mount table.
+    pub fn serve_here(
+        budget: Arc<DescriptorBudget>,
+    ) -> io::Result<(Arc<Self>, impl Future<Output = ()> + use<>)> {
+        let breaks = Breaks::install()?;
+        let closes = Closes::new()?;
+        let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+        let mounts = mount_table();
+        let leases = Arc::new(Leases {
+            files: Mutex::default(),
+            budget,
+            runtime,
+            closes,
+            watches: Mutex::new(Watches {
+                watchers: HashMap::new(),
+                reading: true,
+            }),
+            caches: ByIdentity::default(),
+            delegations: ByIdentity::default(),
+            delegates: host_lease::delegates(breaks.unknown()),
+            mounts: Mutex::new(Mounts {
+                watched: mounts.is_some(),
+                ..Mounts::default()
+            }),
+            thread: RwLock::new(Some(rustix::thread::gettid())),
+            lingering: Tasks::new("the lease thread"),
+        });
+        let served = Served(Arc::clone(&leases));
+        Ok((leases, async move {
+            let Served(serving) = &served;
+            let ((), (), ()) = tokio::join!(
+                serving.dispatch(&breaks),
+                serving.changes(),
+                serving.watch_mounts(mounts),
+            );
+        }))
+    }
+
     /// A full budget returns the lease it asks back
     /// ([`DescriptorBudget::lease_slot`]).
     pub fn slot(&self, cache: &Arc<FileCache>) -> Result<LeaseSlot, AskedBack> {
@@ -518,10 +556,10 @@ const UNWATCHED_MOUNTS: &str =
     "the mount table cannot be watched, so the guests are granted no attributes and no names";
 
 /// The kernel reports a change of the mount table as `POLLPRI` on `mountinfo`
-/// (`mounts_poll`, `fs/proc_namespace.c`). Registered before the lease thread
-/// starts, so that nothing is granted before a change can be seen.
-fn mount_table(runtime: &tokio::runtime::Runtime) -> Option<AsyncFd<File>> {
-    let _entered = runtime.enter();
+/// (`mounts_poll`, `fs/proc_namespace.c`). Registered on the runtime of the
+/// caller before the leases are served, so that nothing is granted before a
+/// change can be seen.
+fn mount_table() -> Option<AsyncFd<File>> {
     File::open("/proc/self/mountinfo")
         .and_then(|table| AsyncFd::with_interest(table, Interest::PRIORITY))
         .inspect_err(|error| tracing::error!(%error, "{UNWATCHED_MOUNTS}"))
@@ -693,5 +731,29 @@ impl Drop for Registered {
     /// file.
     fn drop(&mut self) {
         drop(self.leases.locked().remove(&self.fd));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsFd;
+
+    use voidport_test_host::TempDir;
+
+    use super::*;
+
+    /// The break signals of a lease would go to a thread that no longer serves
+    /// them, such as one whose runtime stopped first.
+    #[tokio::test]
+    async fn no_lease_is_granted_once_the_serving_was_dropped_before_it_ran() {
+        let (leases, serving) =
+            Leases::serve_here(DescriptorBudget::new(1)).expect("the leases are served");
+        drop(serving);
+        let scratch = TempDir::new("leases-unserved");
+        let file = std::fs::File::open(scratch.write("file", b"data")).expect("the file opens");
+        assert!(matches!(
+            leases.take(file.as_fd(), Kind::Read),
+            Err(LeaseError::Unavailable(Errno::SRCH))
+        ));
     }
 }

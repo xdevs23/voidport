@@ -10,22 +10,25 @@
 
 use std::sync::Arc;
 
-use super::grant::{Unserved, Until};
+use super::contend::Claim;
+use super::grant::{Postponed, Until};
 use super::lease::Lease;
 use super::{FileCache, State};
-use crate::data::leases::LeaseFile;
+use crate::data::leases::{LeaseFile, Watched};
 use crate::data::recall::Delivery;
 use crate::host::Description;
 use crate::host::lease::{Kind, LeaseError};
 
 pub(super) enum FillLease {
     Go,
-    Waits(Unserved),
+    Waits(Postponed),
     Never,
 }
 
 impl FileCache {
-    /// `description` is the one of the session, which the read uses.
+    /// `description` is the one of the session, which the read uses. The read
+    /// claims the lease, and waits while another session claims one first or
+    /// another opener blocks it ([`super::contend`]).
     pub(super) fn lease_for_fill(
         self: &Arc<Self>,
         state: &mut State,
@@ -35,14 +38,14 @@ impl FileCache {
             return FillLease::Go;
         }
         if matches!(state.lease, Lease::Wanted { .. }) {
-            return FillLease::Waits(self.waiting_for_lease(state));
+            return FillLease::Waits(self.wait_for_lease(state, Until::Leased));
         }
         if state.widening_replaces(description) {
-            return FillLease::Waits(self.postponed(Until::Widened));
+            return FillLease::Waits(self.wait_until(Until::Widened));
         }
         match self.recalls.delivery() {
             Delivery::Possible => {}
-            Delivery::Pending => return FillLease::Waits(self.postponed(Until::Renewed)),
+            Delivery::Pending => return FillLease::Waits(self.wait_until(Until::Renewed)),
             Delivery::Impossible => return FillLease::Never,
         }
         let kind = Kind::of(description.access());
@@ -50,54 +53,35 @@ impl FileCache {
         let Some(watch) = self.leases.watch(description.fd(), self, kind) else {
             return FillLease::Never;
         };
+        if self.claim(kind, Claim::Contending).is_err() {
+            return self.want(state, Arc::clone(description), false, watch);
+        }
         let file = LeaseFile::new(&self.leases, Arc::clone(description), None, self);
         match self.leases.take(file.fd(), kind) {
             Ok(()) => {
                 state.lease_taken(file);
                 FillLease::Go
             }
-            Err(LeaseError::Blocked) => {
-                state.lease = Lease::Wanted {
-                    description: file.into_description(),
-                    watch,
-                    retrying: None,
-                };
-                FillLease::Waits(self.waiting_for_lease(state))
-            }
+            Err(LeaseError::Blocked) => self.want(state, file.into_description(), true, watch),
             Err(LeaseError::Unavailable(_)) => FillLease::Never,
         }
     }
 
-    /// The reads that wait go on once the lease is taken, and try again once
-    /// the guest can no longer be recalled within a window, or the host fails
-    /// the lease for good.
-    pub(super) fn retake_wanted(self: &Arc<Self>, state: &mut State) {
-        if self.recalls.delivery() != Delivery::Possible {
-            state.lease.unwant();
-            self.changed.notify_waiters();
-            return;
-        }
-        let Lease::Wanted {
-            description,
-            watch,
-            retrying,
-        } = std::mem::take(&mut state.lease)
-        else {
-            return;
+    /// The read waits for the lease on `description`, which the session keeps
+    /// closed while another session claims a lease it would block.
+    fn want(
+        self: &Arc<Self>,
+        state: &mut State,
+        description: Arc<Description>,
+        claimed: bool,
+        watch: Watched,
+    ) -> FillLease {
+        state.lease = Lease::Wanted {
+            kept: self.keep(description),
+            claimed,
+            watch: Ok(watch),
+            retrying: None,
         };
-        let file = LeaseFile::new(&self.leases, description, None, self);
-        match self.leases.take(file.fd(), file.kind()) {
-            Ok(()) => state.lease_taken(file),
-            Err(LeaseError::Blocked) => {
-                state.lease = Lease::Wanted {
-                    description: file.into_description(),
-                    watch,
-                    retrying,
-                };
-                return;
-            }
-            Err(LeaseError::Unavailable(_)) => state.lease = Lease::Open(file.into_description()),
-        }
-        self.changed.notify_waiters();
+        FillLease::Waits(self.wait_for_lease(state, Until::Leased))
     }
 }
