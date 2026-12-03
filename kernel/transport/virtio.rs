@@ -441,6 +441,7 @@ impl Device {
         let added = device.queues[0]
             .room(
                 &device.reset,
+                ChainKind::Reset,
                 device.slots(reset.descriptors()),
                 Wait::Always,
             )
@@ -513,16 +514,21 @@ impl Channel {
         self.device.longest.checked_sub(fixed).ok_or(EIO)
     }
 
-    /// Room on the queue of this CPU for a chain of `descriptors`, once the
-    /// queue has enough free descriptors for it, with the wait given by
-    /// `wait`. `EIO` for more descriptors than a chain of the device can use.
+    /// Room on the queue of this CPU for a frame chain of `descriptors`, once
+    /// the queue has enough free descriptors for it, with the wait given by
+    /// `wait`. `EIO` for more descriptors than a chain of the device can use,
+    /// and `ENOTCONN` once the channel is shut, also during the wait.
     pub fn room(&self, descriptors: usize, wait: Wait) -> Result<Room<'_>> {
+        self.room_for(ChainKind::Frame, descriptors, wait)
+    }
+
+    fn room_for(&self, kind: ChainKind, descriptors: usize, wait: Wait) -> Result<Room<'_>> {
         if descriptors > self.device.longest {
             return Err(EIO);
         }
         self.device
             .queue_here()
-            .room(&self.mailbox, self.device.slots(descriptors), wait)
+            .room(&self.mailbox, kind, self.device.slots(descriptors), wait)
     }
 
     /// The next chain of this channel that the device returned, with the
@@ -532,16 +538,21 @@ impl Channel {
         self.mailbox.next(wait)
     }
 
-    /// Ends the channel: no chain is made available on it any more, and
-    /// [`Channel::next`] returns `None` once the device has returned every
-    /// chain of it. The close chain follows the hello of the channel.
+    /// Ends the channel: no chain is made available on it any more, every
+    /// wait for room of a chain of it ends, and [`Channel::next`] returns
+    /// `None` once the device has returned every chain of it. The close chain
+    /// follows the hello of the channel.
     pub fn shut(&self) {
-        let Some(close) = self.mailbox.shut() else {
+        let close = self.mailbox.shut();
+        for queue in &self.device.queues {
+            queue.wake();
+        }
+        let Some(close) = close else {
             return;
         };
         // A device being removed makes no chain available any more, and its
         // reset ends the channel.
-        if let Ok(room) = self.room(close.descriptors(), Wait::Always) {
+        if let Ok(room) = self.room_for(ChainKind::Close, close.descriptors(), Wait::Always) {
             room.add_close(close);
         }
     }

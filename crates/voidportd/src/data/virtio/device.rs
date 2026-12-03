@@ -36,8 +36,10 @@ impl Device {
 
     pub(super) fn stop(&mut self) {
         let memory = self.mapped.get();
-        for ring in self.rings.values_mut() {
-            let _position = ring.stop(&memory);
+        for (index, ring) in &mut self.rings {
+            if let Err(error) = ring.stop(&memory) {
+                tracing::warn!(index, %error, "a queue stopped with chains in flight");
+            }
         }
         self.rings.clear();
     }
@@ -89,7 +91,7 @@ impl Backend for Device {
 
     fn get_vring_base(&mut self, index: u8) -> Result<u16> {
         let memory = self.mapped.get();
-        Ok(self.ring(index).stop(&memory))
+        self.ring(index).stop(&memory).map_err(failed)
     }
 
     fn set_vring_kick(&mut self, index: u8, kick: File) -> Result<()> {
@@ -109,8 +111,8 @@ impl Backend for Device {
         Ok(())
     }
 
-    fn set_vring_err(&mut self, _index: u8, _err: Option<File>) -> Result<()> {
-        // The device reports no error through an eventfd.
+    fn set_vring_err(&mut self, index: u8, err: Option<File>) -> Result<()> {
+        self.ring(index).set_err(err);
         Ok(())
     }
 

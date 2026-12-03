@@ -96,14 +96,12 @@ impl Backend for Device {
             ring.start(kick, memory, features)
         }
         .map_err(failed)?;
-        let forwarded =
-            self.forward(|frontend| frontend.set_vring_kick(usize::from(index), &handed));
-        if let Forwarded::Replied(()) = forwarded
-            && let Some(record) = &self.record
-        {
+        if connected && let Some(record) = &self.record {
             let record = Arc::clone(record.inflight());
             self.ring(index).track_in(&record);
         }
+        let _forwarded =
+            self.forward(|frontend| frontend.set_vring_kick(usize::from(index), &handed));
         Ok(())
     }
 

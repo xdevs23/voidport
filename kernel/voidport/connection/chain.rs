@@ -73,8 +73,10 @@ impl Flights {
 ///
 /// Every chain is made available under the lock of `flights`, which the end
 /// of the connection acquires too, so a chain is made available only on a
-/// connection that lives. The lock of `flights` is acquired before the lock
-/// of the state of the connection.
+/// connection that lives. The lock of a queue is acquired before the lock of
+/// `flights`, and the lock of `flights` before the lock of the state of the
+/// connection. The shut of the channel ends every wait for room of a chain
+/// of the connection.
 #[pin_data]
 pub(super) struct ChannelLink {
     channel: Channel,
@@ -366,7 +368,8 @@ impl Link for ChannelLink {
             }
         };
         // The cleanup waits for room as it waits for a stream to accept a
-        // frame: no signal ends the wait.
+        // frame: no signal ends the wait, only the end of the connection or
+        // the removal of the device.
         let room = match self.channel.room(chain.descriptors(), Wait::Always) {
             Ok(room) => room,
             Err(error) => {
@@ -464,20 +467,24 @@ impl Link for ChannelLink {
         Ok(())
     }
 
-    /// Shuts the channel and records the death, either way the connection
+    /// Records the death and shuts the channel, either way the connection
     /// ends: the server ends the channel once the device returned every
-    /// chain of it. No chain is made available meanwhile, since that needs
-    /// the lock of the flights.
+    /// chain of it. A chain is made available only under the lock of the
+    /// flights on a connection whose death is not recorded, so none is made
+    /// available after the death. The channel is shut once the lock of the
+    /// flights is released, since a sender holds the lock of a queue while
+    /// it acquires the lock of the flights, and the shut waits for room on a
+    /// queue.
     fn end(&self, connection: &Connection, _ending: Ending, death: Death) -> bool {
         let mut flights = self.flights.lock();
         if flights.ended.is_some() {
             return false;
         }
         flights.ended = Some(death);
-        self.channel.shut();
         connection.record(death);
         drop(flights);
         self.returned.notify_all();
+        self.channel.shut();
         true
     }
 

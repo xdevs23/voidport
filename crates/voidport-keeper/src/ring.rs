@@ -28,6 +28,8 @@ pub(crate) enum Broken {
     Rings(#[from] virtio_queue::Error),
     #[error("the queue was started before its size and address were set")]
     Unset,
+    #[error("voidportd ran the queue without a record of the chains it had in flight")]
+    Untracked,
 }
 
 #[derive(Debug, Default)]
@@ -242,14 +244,14 @@ impl Ring {
     /// flight. Each chain shown in flight by the record is put back first,
     /// with nothing written. A slot released by voidportd is empty, since
     /// voidportd releases it only once every chain pulled by voidportd is
-    /// put back. A queue without a slot pulls the chains in flight again
-    /// from the available ring. A queue run by the keeper is left as it is,
-    /// with its signal state.
+    /// put back. A queue run by the keeper is left as it is, with its signal
+    /// state.
     ///
     /// # Errors
     ///
-    /// [`Broken`] when the queue does not lie in `memory` or the driver broke
-    /// its rings.
+    /// [`Broken`] when the queue does not lie in `memory`, the driver broke
+    /// its rings, or the queue has no slot, so nothing shows the chains in
+    /// flight, which going on from the used index would pull again.
     pub(crate) fn take_over(
         &mut self,
         index: u8,
@@ -264,11 +266,8 @@ impl Ring {
         };
         let mut queue = queue?;
         let used = queue.next_used();
-        let slot = self.slot(index);
-        let heads = slot
-            .as_ref()
-            .and_then(|slot| slot.in_flight(used))
-            .unwrap_or_default();
+        let slot = self.slot(index).ok_or(Broken::Untracked)?;
+        let heads = slot.in_flight(used).unwrap_or_default();
         queue.set_next_avail(
             heads
                 .iter()
@@ -280,9 +279,7 @@ impl Ring {
         if !heads.is_empty() && queue.needs_notification(memory.mapped())? {
             self.signal();
         }
-        if let Some(slot) = slot {
-            slot.release();
-        }
+        slot.release();
         self.tracked_in = None;
         self.runner = Runner::Keeper(queue);
         Ok(())

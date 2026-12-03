@@ -74,6 +74,10 @@ impl Flight {
         self.kind == ChainKind::Close
     }
 
+    fn resets(&self) -> bool {
+        self.kind == ChainKind::Reset
+    }
+
     /// Lists `len` bytes from `offset` on in `page` on `side` of the chain.
     fn name(&mut self, side: Side, page: *mut bindings::page, offset: usize, len: usize) -> Result {
         self.sg.push(pin_init::zeroed(), GFP_KERNEL)?;
@@ -234,6 +238,10 @@ impl Chain {
     /// The number of the chain on the channel it belongs to.
     pub fn id(&self) -> ChainId {
         self.0.id
+    }
+
+    pub(super) fn kind(&self) -> ChainKind {
+        self.0.kind
     }
 
     /// How many descriptors the chain uses.
@@ -402,6 +410,15 @@ struct Post {
 }
 
 impl Post {
+    /// Whether the channel takes a chain of `kind`: `ENOTCONN` for a chain
+    /// other than the close chain once the channel is shut.
+    fn admit(&self, kind: ChainKind) -> Result {
+        if self.shut && kind != ChainKind::Close {
+            return Err(crate::errno::enotconn());
+        }
+        Ok(())
+    }
+
     /// The close chain, once the channel is shut and the close cannot
     /// overtake the hello: the hello has returned, or the device has no chain
     /// of the channel. The server ends the chains of a channel it closes, so a
@@ -455,6 +472,12 @@ impl Mailbox {
         self.post.lock().close = Some(close);
     }
 
+    /// Whether the channel takes a chain of `kind`: `ENOTCONN` for a chain
+    /// other than the close chain once the channel is shut.
+    pub(super) fn admit(&self, kind: ChainKind) -> Result {
+        self.post.lock().admit(kind)
+    }
+
     /// Counts `chain`, which the device has from now on until it returns it.
     /// `ENOTCONN` for a chain other than the close chain once the channel is
     /// shut.
@@ -463,9 +486,7 @@ impl Mailbox {
             return Ok(());
         }
         let mut post = self.post.lock();
-        if post.shut {
-            return Err(crate::errno::enotconn());
-        }
+        post.admit(chain.0.kind)?;
         post.in_flight += 1;
         Ok(())
     }
@@ -485,7 +506,8 @@ impl Mailbox {
     }
 
     /// Hands `flight`, which the device returned, to the channel, and returns
-    /// the close chain when it is due now. A returned close chain is dropped.
+    /// the close chain when it is due now. A returned close chain is dropped,
+    /// and so is a returned reset chain, whose pages no one reads.
     pub(super) fn deliver(&self, mut flight: KBox<Flight>) -> Option<Chain> {
         if flight.closes() {
             return None;
@@ -493,10 +515,16 @@ impl Mailbox {
         let mut post = self.post.lock();
         post.in_flight -= 1;
         post.opened = true;
-        flight.next = post.returned.take();
-        post.returned = Some(flight);
+        let unread = if flight.resets() {
+            Some(flight)
+        } else {
+            flight.next = post.returned.take();
+            post.returned = Some(flight);
+            None
+        };
         let due = post.due();
         drop(post);
+        drop(unread);
         self.changed.notify_all();
         due
     }

@@ -1,26 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use core::convert::Infallible;
-use core::mem::MaybeUninit;
 use core::ops::ControlFlow;
 
 use kernel::bindings;
-use kernel::page::PAGE_SIZE;
+use kernel::page::{Page, PAGE_SIZE};
 use kernel::prelude::*;
 
 use crate::part::{ended, step, Part};
 use crate::parts::within_pages;
 use crate::wire::Source;
 
-/// The extraction holds the pages of a program until the buffer is dropped, so
-/// any task can map them, such as the reader of the connection that receives
-/// the reply to a direct read.
+/// The extraction holds the pages of a program, and the buffer owns the pages
+/// allocated for it, until the buffer is dropped, so any task can map them,
+/// such as the reader of the connection that receives the reply to a direct
+/// read.
 pub(crate) struct Buffer {
     runs: KVec<Run>,
     len: usize,
-    /// The memory in which the runs lie for a buffer made by [`Buffer::bounce`],
-    /// and empty otherwise. It is dropped after the runs.
-    memory: KVVec<u8>,
 }
 
 // SAFETY: the pages of every run remain valid until the buffer is dropped, and
@@ -33,32 +30,86 @@ unsafe impl Sync for Buffer {}
 /// Pages of the buffer that follow each other: `len` bytes from `offset` in
 /// the first page, which are the bytes from `start` on in the buffer.
 struct Run {
-    /// The array of `count` pages the extraction allocated.
-    pages: *mut *mut bindings::page,
-    count: usize,
+    pages: Pages,
     offset: usize,
     len: usize,
     start: usize,
-    pinned: bool,
-    /// Whether the pages receive the bytes of a read, which marks them dirty
-    /// as they are released.
-    dirty: bool,
 }
 
-impl Drop for Run {
-    fn drop(&mut self) {
-        // SAFETY: `pages` is the array the extraction allocated, or null, and
-        // contains `count` pages, held by the extraction when `pinned`.
+/// The pages of a run, and what keeps them from being freed.
+enum Pages {
+    /// The `count` pages of a program that the extraction pinned.
+    Pinned {
+        extracted: Extracted,
+        count: usize,
+        /// Whether the pages receive the bytes of a read, which marks them
+        /// dirty as they are released.
+        dirty: bool,
+    },
+    /// Pages of kernel memory that the extraction listed without taking a
+    /// reference, which may have no count of references.
+    Listed(Extracted),
+    /// Pages allocated for the buffer.
+    Allocated(KVec<Page>),
+}
+
+impl Pages {
+    /// The `len` bytes from `offset` on in the page `index` of the run.
+    ///
+    /// # Safety
+    ///
+    /// The run has a page `index`, and `offset + len` is at most the size of
+    /// a page.
+    unsafe fn part(&self, index: usize, offset: usize, len: usize) -> Part {
+        // SAFETY: the pages remain valid until the buffer is dropped, the run
+        // has the page, and the part stops at the end of it, as the caller
+        // promises. The kernel counts the references of the pages of a
+        // program and of the pages allocated for the buffer, and may not
+        // count those of a kernel iterator.
         unsafe {
-            if self.pinned {
-                bindings::unpin_user_pages_dirty_lock(
-                    self.pages,
-                    self.count as c_ulong,
-                    self.dirty,
-                );
+            match self {
+                Self::Pinned { extracted, .. } => Part::page(extracted.page(index), offset, len),
+                Self::Listed(extracted) => Part::kernel(extracted.page(index), offset, len),
+                Self::Allocated(pages) => Part::page(pages[index].as_ptr(), offset, len),
             }
-            bindings::kvfree(self.pages.cast::<c_void>());
         }
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        if let Self::Pinned {
+            extracted,
+            count,
+            dirty,
+        } = self
+        {
+            // SAFETY: the extraction pinned the `count` pages of the array,
+            // which the array frees only after this.
+            unsafe {
+                bindings::unpin_user_pages_dirty_lock(extracted.0, *count as c_ulong, *dirty)
+            };
+        }
+    }
+}
+
+/// The page array that the extraction allocated, or null.
+struct Extracted(*mut *mut bindings::page);
+
+impl Extracted {
+    /// # Safety
+    ///
+    /// The array has a page `index`.
+    unsafe fn page(&self, index: usize) -> *mut bindings::page {
+        // SAFETY: the array has the page, as the caller promises.
+        unsafe { *self.0.add(index) }
+    }
+}
+
+impl Drop for Extracted {
+    fn drop(&mut self) {
+        // SAFETY: the array is the one the extraction allocated, or null.
+        unsafe { bindings::kvfree(self.0.cast::<c_void>()) };
     }
 }
 
@@ -76,7 +127,6 @@ impl Buffer {
         let mut buffer = Self {
             runs: KVec::new(),
             len: 0,
-            memory: KVVec::new(),
         };
         while buffer.len < length {
             let mut pages = core::ptr::null_mut();
@@ -95,20 +145,25 @@ impl Buffer {
             };
             // The extraction may allocate the array even when it extracts
             // nothing.
-            let mut run = Run {
-                pages,
-                count: 0,
-                offset,
-                len: 0,
-                start: buffer.len,
-                pinned,
-                dirty,
-            };
+            let extracted = Extracted(pages);
             match usize::try_from(taken) {
                 Ok(0) => break,
                 Ok(len) => {
-                    run.len = len;
-                    run.count = (offset + len).div_ceil(PAGE_SIZE);
+                    let pages = if pinned {
+                        Pages::Pinned {
+                            extracted,
+                            count: (offset + len).div_ceil(PAGE_SIZE),
+                            dirty,
+                        }
+                    } else {
+                        Pages::Listed(extracted)
+                    };
+                    let run = Run {
+                        pages,
+                        offset,
+                        len,
+                        start: buffer.len,
+                    };
                     buffer.runs.push(run, GFP_KERNEL)?;
                     buffer.len += len;
                 }
@@ -119,24 +174,27 @@ impl Buffer {
         Ok(buffer)
     }
 
-    /// `length` bytes of memory allocated for the buffer, which the reply to a
-    /// read can fill after a fatal signal ended the caller of the read, as it
-    /// can fill the pages of a program.
+    /// `length` bytes in zeroed pages allocated for the buffer, which the
+    /// reply to a read can fill after a fatal signal ended the caller of the
+    /// read, as it can fill the pages of a program, and which a chain holds
+    /// as it holds those.
     pub(crate) fn bounce(length: usize) -> Result<Self> {
-        let mut memory = KVVec::from_elem(0u8, length, GFP_KERNEL)?;
-        let segment = bindings::kvec {
-            iov_base: memory.as_mut_ptr().cast(),
-            iov_len: length,
-        };
-        let mut iter = MaybeUninit::<bindings::iov_iter>::uninit();
-        // SAFETY: the segment lies in the memory, and the iterator is set up
-        // before it is read.
-        let mut buffer = unsafe {
-            bindings::iov_iter_kvec(iter.as_mut_ptr(), bindings::ITER_DEST, &segment, 1, length);
-            Self::take(iter.as_mut_ptr(), length)?
-        };
-        buffer.memory = memory;
-        Ok(buffer)
+        let count = length.div_ceil(PAGE_SIZE);
+        let mut pages = KVec::with_capacity(count, GFP_KERNEL)?;
+        for _ in 0..count {
+            pages.push(Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?, GFP_KERNEL)?;
+        }
+        let mut runs = KVec::with_capacity(1, GFP_KERNEL)?;
+        runs.push(
+            Run {
+                pages: Pages::Allocated(pages),
+                offset: 0,
+                len: length,
+                start: 0,
+            },
+            GFP_KERNEL,
+        )?;
+        Ok(Self { runs, len: length })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -161,21 +219,11 @@ impl Buffer {
             let from = run.offset + core::mem::take(&mut skip);
             let taken = (run.offset + run.len - from).min(left);
             for (position, len) in within_pages(from, taken, PAGE_SIZE) {
-                // SAFETY: `position` lies in the run, whose array has a page
-                // for every page it spans.
-                let page = unsafe { *run.pages.add(position / PAGE_SIZE) };
-                let offset = position % PAGE_SIZE;
-                // SAFETY: the pages of the run remain valid until the buffer
-                // is dropped, and the part stops at the end of its page. The
-                // kernel counts the references of the extracted pages of a
-                // program, and may not count those of a kernel iterator.
-                let part = unsafe {
-                    if run.pinned {
-                        Part::page(page, offset, len)
-                    } else {
-                        Part::kernel(page, offset, len)
-                    }
-                };
+                let (index, offset) = (position / PAGE_SIZE, position % PAGE_SIZE);
+                // SAFETY: `position` lies in the run, which has a page for
+                // every page it spans, and the part stops at the end of its
+                // page.
+                let part = unsafe { run.pages.part(index, offset, len) };
                 visit(part)?;
             }
             left -= taken;

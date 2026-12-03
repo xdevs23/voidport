@@ -38,12 +38,19 @@ pub(super) enum StartError {
     Kick(#[source] io::Error),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum StopError {
+    #[error("a chain in flight could not be put back")]
+    PutBack(#[source] virtio_queue::Error),
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Ring {
     size: Option<u16>,
     base: u16,
     layout: Option<Layout>,
-    call: Arc<Call>,
+    call: Arc<Notifier>,
+    err: Arc<Notifier>,
     switch: Arc<Switch>,
     started: Option<Running>,
 }
@@ -73,6 +80,10 @@ impl Ring {
 
     pub(super) fn set_call(&self, call: Option<File>) {
         self.call.set(call);
+    }
+
+    pub(super) fn set_err(&self, err: Option<File>) {
+        self.err.set(err);
     }
 
     pub(super) fn enable(&self, enabled: bool) {
@@ -111,6 +122,7 @@ impl Ring {
                 )),
                 open: RwLock::new(true),
                 call: Arc::clone(&self.call),
+                err: Arc::clone(&self.err),
                 switch: Arc::clone(&self.switch),
             }),
         };
@@ -130,14 +142,21 @@ impl Ring {
         Ok(())
     }
 
-    pub(super) fn stop(&mut self, memory: &GuestMemoryMmap) -> u16 {
+    /// # Errors
+    ///
+    /// [`StopError`] when a chain in flight could not be put back. The record
+    /// still marks it, and the queue is stopped all the same.
+    pub(super) fn stop(&mut self, memory: &GuestMemoryMmap) -> Result<u16, StopError> {
         self.switch.set(false);
-        if let Some(running) = self.started.take() {
-            running.kicks.abort();
-            self.base = running.started.stop(memory);
-        }
+        let stopped = match self.started.take() {
+            Some(running) => {
+                running.kicks.abort();
+                running.started.stop(memory).map(|base| self.base = base)
+            }
+            None => Ok(()),
+        };
         self.call.set(None);
-        self.base
+        stopped.map(|()| self.base)
     }
 
     fn queue(&self, memory: &GuestMemoryMmap, features: Features) -> Result<Queue, StartError> {
@@ -157,20 +176,23 @@ pub(super) struct Serving {
     pub(super) runtime: Handle,
 }
 
+/// An eventfd of a queue that the device signals: the call eventfd, through
+/// which the driver learns of chains put back, or the err eventfd, through
+/// which the frontend learns that the queue broke.
 #[derive(Debug, Default)]
-struct Call(Mutex<Option<File>>);
+struct Notifier(Mutex<Option<File>>);
 
-impl Call {
-    fn set(&self, call: Option<File>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = call;
+impl Notifier {
+    fn set(&self, file: Option<File>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = file;
     }
 
     fn signal(&self) {
-        let call = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(call) = call.as_ref()
-            && let Err(error) = eventfd::signal(call)
+        let file = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(file) = file.as_ref()
+            && let Err(error) = eventfd::signal(file)
         {
-            tracing::warn!(%error, "the driver could not be signalled");
+            tracing::warn!(%error, "an eventfd of a queue could not be signalled");
         }
     }
 }
@@ -252,6 +274,47 @@ impl Tracked {
         }
     }
 
+    /// Pulls every chain available into `chains`, and returns whether more
+    /// became available meanwhile.
+    fn pull_available(
+        &mut self,
+        memory: &Arc<GuestMemoryMmap>,
+        chains: &mut Chains,
+    ) -> Result<bool, virtio_queue::Error> {
+        self.queue.disable_notification(&**memory)?;
+        for chain in self.queue.iter(Arc::clone(memory))? {
+            // The queue yields at most as many chains as it has descriptors,
+            // which is the room of `chains`.
+            chains
+                .push_within(chain)
+                .map_err(|_| virtio_queue::Error::InvalidAvailRingIndex)?;
+        }
+        for chain in chains.iter() {
+            self.pull(chain.head_index())?;
+        }
+        self.queue.enable_notification(&**memory)
+    }
+
+    /// Puts back every chain of `chains`, which were pulled and not handed
+    /// on, with nothing written, and returns whether the driver is to be
+    /// signalled. A head past the queue names no chain to put back.
+    fn put_back_unhanded(
+        &mut self,
+        memory: &GuestMemoryMmap,
+        chains: &mut Chains,
+    ) -> Result<bool, virtio_queue::Error> {
+        let size = self.queue.size();
+        let mut any = false;
+        for chain in chains.drain(..) {
+            let head = chain.head_index();
+            if head < size {
+                self.put_back(memory, head, 0)?;
+                any = true;
+            }
+        }
+        Ok(any && self.queue.needs_notification(memory)?)
+    }
+
     /// Whether a chain was in flight. A queue whose record is not made yet has
     /// pulled no chain.
     fn put_back_in_flight(
@@ -274,7 +337,8 @@ impl Tracked {
 pub(super) struct Started {
     tracked: Mutex<Tracked>,
     open: RwLock<bool>,
-    call: Arc<Call>,
+    call: Arc<Notifier>,
+    err: Arc<Notifier>,
     switch: Arc<Switch>,
 }
 
@@ -305,7 +369,8 @@ impl Started {
     /// handed on once both are over: a chain that finishes at once puts itself
     /// back through both.
     /// `chains` has room for as many chains as the queue has descriptors,
-    /// which bounds the chains available at once.
+    /// which bounds the chains available at once. A failure puts back the
+    /// chains pulled and not handed on, with nothing written.
     fn hand_available_chains(
         self: &Arc<Self>,
         memory: &Arc<GuestMemoryMmap>,
@@ -318,18 +383,18 @@ impl Started {
                     return Ok(());
                 };
                 let mut tracked = self.tracked();
-                tracked.queue.disable_notification(&**memory)?;
-                for chain in tracked.queue.iter(Arc::clone(memory))? {
-                    // The queue yields at most as many chains as it has
-                    // descriptors, which is the room of `chains`.
-                    chains
-                        .push_within(chain)
-                        .map_err(|_| virtio_queue::Error::InvalidAvailRingIndex)?;
+                let pulled = tracked.pull_available(memory, chains);
+                if pulled.is_err() {
+                    match tracked.put_back_unhanded(memory, chains) {
+                        Ok(true) => self.call.signal(),
+                        Ok(false) => {}
+                        Err(error) => tracing::warn!(
+                            %error,
+                            "a chain that was not handed on could not be put back"
+                        ),
+                    }
                 }
-                for chain in chains.iter() {
-                    tracked.pull(chain.head_index())?;
-                }
-                tracked.queue.enable_notification(&**memory)?
+                pulled?
             };
             for chain in chains.drain(..) {
                 channels.serve(Chain::new(Arc::clone(self), Arc::clone(memory), chain));
@@ -340,26 +405,23 @@ impl Started {
         }
     }
 
-    fn stop(&self, memory: &GuestMemoryMmap) -> u16 {
+    /// A chain that cannot be put back leaves the slot marking the chains not
+    /// put back, so the keeper takes the queue over and puts them back once
+    /// the stop fails.
+    fn stop(&self, memory: &GuestMemoryMmap) -> Result<u16, StopError> {
         *self.open.write().unwrap_or_else(PoisonError::into_inner) = false;
         let mut tracked = self.tracked();
-        let put_back = tracked
+        let signal = tracked
             .put_back_in_flight(memory)
-            .and_then(|any| Ok(any && tracked.queue.needs_notification(memory)?));
-        match put_back {
-            Ok(signal) => {
-                if signal {
-                    self.call.signal();
-                }
-                if let Some(slot) = &tracked.in_flight {
-                    slot.release();
-                }
-            }
-            // The slot still marks the chains not put back, and the keeper
-            // puts them back once voidportd has gone.
-            Err(error) => tracing::warn!(%error, "a chain in flight could not be put back"),
+            .and_then(|any| Ok(any && tracked.queue.needs_notification(memory)?))
+            .map_err(StopError::PutBack)?;
+        if signal {
+            self.call.signal();
         }
-        tracked.queue.next_avail()
+        if let Some(slot) = &tracked.in_flight {
+            slot.release();
+        }
+        Ok(tracked.queue.next_avail())
     }
 
     fn tracked(&self) -> MutexGuard<'_, Tracked> {
@@ -381,9 +443,8 @@ impl Started {
     }
 }
 
-/// Hands on the chains once at the start too, since chains may be waiting from
-/// before it. Its room parks until the memory of the data plane gives it, and
-/// the task handles a chain only after that wait ends.
+/// Signals the err eventfd of the queue once the queue is not handled any
+/// more.
 async fn serve_kicks(
     started: Arc<Started>,
     kick: AsyncFd<OwnedFd>,
@@ -391,10 +452,25 @@ async fn serve_kicks(
     channels: Arc<Channels>,
     memory: Arc<Memory>,
 ) {
-    let mut chains = started.room(&memory).await;
+    handle_kicks_until_broken(&started, &kick, &mapped, &channels, &memory).await;
+    started.err.signal();
+}
+
+/// Hands on the chains once at the start too, since chains may be waiting from
+/// before it. Its room parks until the memory of the data plane gives it, and
+/// the task handles a chain only after that wait ends. Returns once the queue
+/// cannot be handled any more.
+async fn handle_kicks_until_broken(
+    started: &Arc<Started>,
+    kick: &AsyncFd<OwnedFd>,
+    mapped: &Mapped,
+    channels: &Arc<Channels>,
+    memory: &Arc<Memory>,
+) {
+    let mut chains = started.room(memory).await;
     loop {
         if started.switch.enabled()
-            && let Err(error) = started.hand_available_chains(&mapped.get(), &channels, &mut chains)
+            && let Err(error) = started.hand_available_chains(&mapped.get(), channels, &mut chains)
         {
             tracing::warn!(%error, "a queue the driver broke is not handled any more");
             return;
@@ -441,6 +517,7 @@ mod tests {
             tracked: Mutex::new(Tracked::new(Queue::new(SIZE).expect("a queue"), None)),
             open: RwLock::new(true),
             call: Arc::default(),
+            err: Arc::default(),
             switch: Arc::default(),
         }
     }
