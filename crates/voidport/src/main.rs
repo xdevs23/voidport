@@ -13,13 +13,13 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _};
-use voidport::client::{Client, Memory, PressuredMemory};
+use voidport::client::{self, Client, Memory, PressuredMemory};
 use voidport::defaults;
 use voidport::guardian::Launch;
 use voidport::kernel::{self, Availability, KernelError, KernelMountOptions, PendingMount};
 use voidport::mount::{Access, AutoUnmount, FileIo, Mount, MountOptions, Privileged, Reach};
 use voidport::subscribe::Subscription;
-use voidport::url::MountUrl;
+use voidport::url::{MountUrl, VIRTIO_SCHEME};
 use voidport_spawn::Program;
 
 use crate::cli::{Cli, Command};
@@ -84,12 +84,16 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
                     FileIo::AsServed
                 },
             };
-            // The module dials only TCP and unix sockets, and a process that
-            // may not mount gets its mount from the FUSE client.
+            let dispatch_threads_given = given(matches, "dispatch_threads");
+            if !client::can_dial(&parsed.endpoint) {
+                return mount_device(&url, &mountpoint, &options, dispatch_threads_given)
+                    .with_context(|| format!("cannot mount {url}"));
+            }
+            // Of the sockets the module dials only TCP and unix ones, and a
+            // process that may not mount gets its mount from the FUSE client.
             if kernel::can_dial(&parsed.endpoint) {
                 match kernel::availability().with_context(|| format!("cannot mount {url}"))? {
                     Availability::Usable => {
-                        let dispatch_threads_given = given(matches, "dispatch_threads");
                         return mount_through_kernel(
                             &url,
                             &mountpoint,
@@ -134,6 +138,9 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
 }
 
 fn subscribe(url: &MountUrl) -> Result<()> {
+    if !client::can_dial(&url.endpoint) {
+        return Err(DeviceSubscriptionError.into());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -187,15 +194,44 @@ fn mount_through_kernel(
     Ok(())
 }
 
+/// The kernel module is the only way to a virtio device, so a module that is
+/// missing or may not be used fails the mount instead of sending it to FUSE.
+fn mount_device(
+    url: &str,
+    mountpoint: &Path,
+    options: &MountOptions,
+    dispatch_threads_given: bool,
+) -> Result<(), KernelMountError> {
+    mount_through_kernel(url, mountpoint, options, dispatch_threads_given).map_err(|error| {
+        match error {
+            KernelMountError::Kernel(
+                source @ (KernelError::NoModule | KernelError::NotPermitted),
+            ) => KernelMountError::DeviceNeedsModule { source },
+            error => error,
+        }
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 enum KernelMountError {
     #[error(
         "{flag} shapes only the FUSE client, and this mount goes through the voidport kernel module"
     )]
     FuseOnly { flag: &'static str },
+    #[error("virtio mounts require the voidport kernel module (FUSE cannot mount a virtio device)")]
+    DeviceNeedsModule {
+        #[source]
+        source: KernelError,
+    },
     #[error(transparent)]
     Kernel(#[from] KernelError),
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "cannot subscribe on a {VIRTIO_SCHEME} URL; subscriptions require a TCP, unix socket, or vsock URL"
+)]
+struct DeviceSubscriptionError;
 
 fn ready() -> Result<(), ReadyError> {
     sd_notify::notify(&[sd_notify::NotifyState::Ready]).map_err(|source| ReadyError { source })
@@ -220,6 +256,15 @@ mod tests {
         assert!(!given(&matches(&mount), "dispatch_threads"));
         let explicit = [&mount[..], &["--dispatch-threads", "1"]].concat();
         assert!(given(&matches(&explicit), "dispatch_threads"));
+    }
+
+    #[test]
+    fn a_subscription_to_a_virtio_device_is_refused_before_any_connect() {
+        let url = MountUrl::parse("voidport+virtio://voidport-0/@ns").expect("a virtio URL");
+        assert!(
+            subscribe(&url).is_err_and(|error| error.is::<DeviceSubscriptionError>()),
+            "a virtio URL has no socket to subscribe on"
+        );
     }
 
     #[test]

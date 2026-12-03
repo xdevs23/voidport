@@ -95,6 +95,9 @@ impl Session {
             Endpoint::Vsock { cid, port } => Transport::Vsock(
                 vsock::VsockStream::connect_with_cid_port(*cid, u32::from(*port))?,
             ),
+            Endpoint::Virtio { tag } => {
+                anyhow::bail!("the virtio device {tag} has no socket for the storm to connect to")
+            }
         };
         stream.set_read_timeout(read_timeout)?;
         let mut session = Self {

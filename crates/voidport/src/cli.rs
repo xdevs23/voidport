@@ -22,18 +22,19 @@ pub struct Cli {
 pub enum Command {
     /// Mount a namespace.
     ///
-    /// Where the kernel has the voidport kernel module and this process may
-    /// mount, the mount goes through the module and the command returns once it
-    /// is made. Otherwise, and for a vsock URL, since the module dials only TCP
-    /// and unix sockets, the FUSE client mounts it and runs until the
-    /// mountpoint is unmounted. `mount -t voidport URL DIR` and an fstab line of
-    /// type voidport take the same URL, through the mount.voidport helper
-    /// installed beside this command.
+    /// When the voidport kernel module is loaded and this process may mount,
+    /// TCP, unix, and virtio URLs mount through the kernel module and return
+    /// immediately. Otherwise (and for vsock URLs), the FUSE client mounts it
+    /// and runs until unmounted. Virtio URLs always require the kernel module
+    /// and fail without it or without mount privileges. `mount -t voidport URL
+    /// DIR` and fstab entries of type voidport take the same URL through
+    /// mount.voidport.
     Mount {
         /// `voidport://host:port/@namespace[/subpath]`,
         /// `voidport+unix://<percent-encoded socket path>/@namespace[/subpath]`,
-        /// or `voidport+vsock://cid:port/@namespace[/subpath]` (a guest reaches
-        /// its host at cid 2).
+        /// `voidport+vsock://cid:port/@namespace[/subpath]` (host is cid 2), or
+        /// `voidport+virtio://<tag>/@namespace[/subpath]` (device tag starting
+        /// with `voidport-`).
         url: String,
         /// Where to mount it.
         mountpoint: PathBuf,
@@ -94,8 +95,9 @@ pub enum Command {
     Subscribe {
         /// `voidport://host:port/@namespace[/subpath]`,
         /// `voidport+unix://<percent-encoded socket path>/@namespace[/subpath]`,
-        /// or `voidport+vsock://cid:port/@namespace[/subpath]` (a guest reaches
-        /// its host at cid 2).
+        /// or `voidport+vsock://cid:port/@namespace[/subpath]` (host is cid 2).
+        /// Virtio URLs cannot be subscribed to; use a socket URL for the same
+        /// server alongside virtio mounts.
         url: String,
     },
     /// Runs the guardian of a mount, which `voidport mount` starts with its

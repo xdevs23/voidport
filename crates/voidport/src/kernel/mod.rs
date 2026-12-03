@@ -80,10 +80,19 @@ fn open_context() -> Result<OwnedFd, KernelError> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Server(Address);
 
+impl Server {
+    #[must_use]
+    pub fn is_virtio(&self) -> bool {
+        matches!(self.0, Address::Virtio(_))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Address {
     Tcp(SocketAddr),
     Unix(PathBuf),
+    /// Virtio filesystem device tag.
+    Virtio(String),
 }
 
 impl fmt::Display for Server {
@@ -91,6 +100,7 @@ impl fmt::Display for Server {
         match &self.0 {
             Address::Tcp(address) => write!(f, "{address}"),
             Address::Unix(path) => write!(f, "{}", path.display()),
+            Address::Virtio(tag) => write!(f, "virtio device {tag}"),
         }
     }
 }
@@ -98,6 +108,7 @@ impl fmt::Display for Server {
 enum Route<'a> {
     Tcp { host: &'a str, port: u16 },
     Unix(&'a Path),
+    Virtio(&'a str),
 }
 
 impl<'a> Route<'a> {
@@ -106,6 +117,7 @@ impl<'a> Route<'a> {
             Endpoint::Tcp { host, port } => Ok(Self::Tcp { host, port: *port }),
             Endpoint::Unix { path } => Ok(Self::Unix(path)),
             Endpoint::Vsock { .. } => Err(KernelError::Vsock),
+            Endpoint::Virtio { tag } => Ok(Self::Virtio(tag)),
         }
     }
 
@@ -129,6 +141,10 @@ impl<'a> Route<'a> {
             }
             Self::Unix(path) => Ok(Servers {
                 first: Server(Address::Unix(path.to_owned())),
+                rest: Vec::new(),
+            }),
+            Self::Virtio(tag) => Ok(Servers {
+                first: Server(Address::Virtio(tag.to_owned())),
                 rest: Vec::new(),
             }),
         }
@@ -208,6 +224,7 @@ fn share(written: &str, url: &MountUrl, server: &Server) -> Vec<SharePart> {
                 path.as_os_str().as_bytes(),
             ));
         }
+        Address::Virtio(tag) => parts.push(SharePart::new(MountOption::Tag, tag.as_str())),
     }
     if !url.subpath.is_empty() {
         parts.push(SharePart::new(MountOption::Path, url.subpath.clone()));
@@ -378,7 +395,9 @@ pub fn remount(target: &Path, options: &KernelMountOptions) -> Result<(), Kernel
 pub enum KernelError {
     #[error(transparent)]
     Url(#[from] UrlError),
-    #[error("the voidport kernel module dials only TCP and unix sockets, not a {VSOCK_SCHEME} URL")]
+    #[error(
+        "the voidport kernel module supports TCP, unix socket, and virtio URLs, not {VSOCK_SCHEME}"
+    )]
     Vsock,
     #[error("the URL sets the server, the namespace and the path: {name} is not an option")]
     ShareOption { name: String },

@@ -18,6 +18,12 @@ use voidport_session::handshake::Failure;
 use super::network_watch::{NetworkWatch, NetworkWatchError};
 use crate::url::Endpoint;
 
+#[derive(Debug, thiserror::Error)]
+#[error("virtio device {tag} has no userspace socket; mount it with the voidport kernel module")]
+pub struct NoSocket {
+    tag: String,
+}
+
 #[derive(Debug)]
 pub enum Stream {
     Tcp(TcpStream),
@@ -46,6 +52,10 @@ impl Stream {
                 // grammar can name, so the two agree.
                 VsockStream::connect(VsockAddr::new(*cid, u32::from(*port))).await?,
             )),
+            Endpoint::Virtio { tag } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                NoSocket { tag: tag.clone() },
+            )),
         }
     }
 
@@ -57,7 +67,7 @@ impl Stream {
         Ok(match endpoint {
             Endpoint::Unix { path } => Some(Watch::SocketFile(SocketWatch::new(path)?)),
             Endpoint::Tcp { .. } => Some(Watch::Network(NetworkWatch::new()?)),
-            Endpoint::Vsock { .. } => None,
+            Endpoint::Vsock { .. } | Endpoint::Virtio { .. } => None,
         })
     }
 

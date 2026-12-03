@@ -2,16 +2,24 @@
 # Mounts every share of a namespace under a directory and unmounts it when the
 # namespace stops sharing it, following the events of `voidport subscribe`.
 #
-# Usage: voidport-mount-manager <voidport-url> <mount-root>
+# Usage: voidport-mount-manager <voidport-url> <mount-root> [<mount-url>]
 # Needs voidport and jq on PATH.
 #
-# The subscription uses a connection separate from the mounts, so a manager
-# that stops reading cannot stall file I/O of the mounts.
+# The subscription uses a separate connection from mounts so a stalled reader
+# never blocks file I/O. Shares mount from <mount-url> (or VOIDPORT_MOUNT_URL)
+# when provided, falling back to <voidport-url>. Both must target the same
+# namespace and subpath. Because virtio devices do not carry subscriptions,
+# subscribe over vsock and mount over virtio:
+#
+#   voidport-mount-manager voidport+vsock://2:1024/@project /mnt/project \
+#     voidport+virtio://voidport-0/@project
 
 set -uo pipefail
 
-url=${1:?usage: voidport-mount-manager <voidport-url> <mount-root>}
-root=${2:?usage: voidport-mount-manager <voidport-url> <mount-root>}
+usage='usage: voidport-mount-manager <voidport-url> <mount-root> [<mount-url>]'
+url=${1:?$usage}
+root=${2:?$usage}
+mount_url=${3:-${VOIDPORT_MOUNT_URL:-$url}}
 
 mkdir -p "$root"
 
@@ -28,9 +36,9 @@ mountpoint_for() {
 url_for() {
     local share=$1
     if [ "$share" = "/" ]; then
-        printf '%s\n' "$url"
+        printf '%s\n' "$mount_url"
     else
-        printf '%s%s\n' "${url%/}" "$share"
+        printf '%s%s\n' "${mount_url%/}" "$share"
     fi
 }
 
@@ -43,8 +51,9 @@ mount_share() {
     local options=()
     [ "$mode" = "ro" ] && options+=(--read-only)
     echo "voidport-mount-manager: mounting $share at $point ($mode)" >&2
-    # A mount over FUSE runs in the foreground until it is unmounted. A share
-    # of kind "unknown" may not be a directory, so a failed mount is only logged.
+    # A mount over FUSE runs in the foreground until it is unmounted, and a
+    # mount through the kernel module returns once it is made. A share of kind
+    # "unknown" may not be a directory, so a failed mount is only logged.
     voidport mount "$(url_for "$share")" "$point" "${options[@]}" &
 }
 

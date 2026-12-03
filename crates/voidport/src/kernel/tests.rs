@@ -89,6 +89,34 @@ fn the_namespace_root_needs_no_path() {
 }
 
 #[test]
+fn a_virtio_share_gives_the_url_the_namespace_the_tag_and_the_path() {
+    let written = "voidport+virtio://voidport-0/@project/src";
+    let servers = servers(written);
+    assert!(servers.rest.is_empty());
+    assert_eq!(
+        share(written, &url(written), &servers.first),
+        [
+            SharePart::new(MountOption::Source, written),
+            SharePart::new(MountOption::Namespace, "project"),
+            SharePart::new(MountOption::Tag, "voidport-0"),
+            SharePart::new(MountOption::Path, "/src"),
+        ]
+    );
+}
+
+#[test]
+fn a_virtio_mount_is_prepared_without_dialing_anything() {
+    assert!(
+        PendingMount::new(
+            "voidport+virtio://voidport-0/@ns",
+            Path::new("/"),
+            &options(&[])
+        )
+        .is_ok()
+    );
+}
+
+#[test]
 fn a_vsock_url_has_no_server_the_module_can_dial() {
     let vsock = url("voidport+vsock://2:9000/@ns");
     assert!(!can_dial(&vsock.endpoint));
@@ -97,6 +125,7 @@ fn a_vsock_url_has_no_server_the_module_can_dial() {
         Err(KernelError::Vsock)
     ));
     assert!(can_dial(&url("voidport://h:1/@ns").endpoint));
+    assert!(can_dial(&url("voidport+virtio://voidport-0/@ns").endpoint));
 }
 
 #[test]
@@ -197,6 +226,7 @@ fn a_mount_takes_its_share_from_the_url_alone() {
         "addr=10.0.0.1",
         "port=1",
         "unix=/s",
+        "tag=voidport-0",
         "path=/p",
         "source=ns",
         "namespace=ns",

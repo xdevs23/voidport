@@ -190,7 +190,12 @@ in
   suffix = "module";
 }).overrideAttrs
   (previous: {
+    # Install through kbuild's modules_install so the module is signed,
+    # compressed to match the target kernel, and paired with the .ko.cer file
+    # NixOS aggregateModules expects, while keeping uncompressed
+    # voidport/voidport.ko at the build-tree path for test harnesses.
     postInstall = ''
+      make ${compilerFlags}-C "$KDIR" M="$PWD" INSTALL_MOD_PATH="$out" INSTALL_MOD_DIR=extra DEPMOD=true modules_install
       install -Dm444 udev/60-voidport.rules "$out/lib/udev/rules.d/60-voidport.rules"
     '';
     passthru = (previous.passthru or { }) // {

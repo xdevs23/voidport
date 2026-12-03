@@ -150,6 +150,8 @@ enum HelperError {
 
 #[cfg(test)]
 mod tests {
+    use voidport::url::UrlError;
+
     use super::*;
 
     fn parse(arguments: &[&str]) -> Helper {
@@ -213,6 +215,28 @@ mod tests {
                 .options
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_helper_takes_a_virtio_url_as_the_module_does() {
+        let helper = parse(&[
+            NAME,
+            "voidport+virtio://voidport-0/@project/src",
+            "/",
+            "-f",
+            "-o",
+            "ro,no_privileged_bits",
+        ]);
+        assert_eq!(helper.url, "voidport+virtio://voidport-0/@project/src");
+        assert!(helper.run().is_ok());
+        let not_voidport = parse(&[NAME, "voidport+virtio://virtiofs-0/@project", "/", "-f"]);
+        assert!(matches!(
+            not_voidport.run(),
+            Err(HelperError::Mount {
+                source: KernelError::Url(UrlError::TagPrefix { .. }),
+                ..
+            })
+        ));
     }
 
     #[test]

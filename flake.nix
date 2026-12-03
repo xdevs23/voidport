@@ -19,6 +19,8 @@
           nixpkgsPath = nixpkgs;
         };
 
+      kernelModule = ./kernel/nix/module.nix;
+
       noStdTarget = "x86_64-unknown-none";
 
       # A sysroot with `core`, `compiler_builtins` and `alloc` built for the
@@ -80,6 +82,46 @@
           '';
     in
     {
+      # `voidport.ko` for any kernel package that is built with Rust support,
+      # such as `config.boot.kernelPackages.kernel` of a NixOS system.
+      lib.kernelModuleFor = pkgs: kernel: pkgs.callPackage kernelModule { inherit kernel; };
+
+      nixosModules.guest = import ./nix/nixos/guest.nix {
+        inherit kernelModule;
+        inherit (self) packages;
+      };
+
+      checks = forAllSystems (
+        pkgs:
+        let
+          guest = nixpkgs.lib.nixosSystem {
+            modules = [
+              self.nixosModules.guest
+              {
+                nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
+                hardware.voidport.enable = true;
+                boot.kernelPackages = pkgs.linuxPackages_latest;
+                system.stateVersion = nixpkgs.lib.trivial.release;
+              }
+            ];
+          };
+        in
+        {
+          nixos-guest = pkgs.runCommand "voidport-nixos-guest" { } ''
+            modules=${guest.config.system.modulesTree}/lib/modules/${guest.config.boot.kernelPackages.kernel.modDirVersion}
+            grep -qE '^extra/(voidport/)?voidport\.ko(\.(xz|zst|gz))?:' "$modules/modules.dep" || {
+              echo "depmod of the guest did not index voidport.ko" >&2
+              exit 1
+            }
+            test -f ${guest.config.environment.etc."udev/rules.d".source}/60-voidport.rules || {
+              echo "the udev rules of the guest lack 60-voidport.rules" >&2
+              exit 1
+            }
+            touch "$out"
+          '';
+        }
+      );
+
       packages = forAllSystems (pkgs: {
         kernel-module = (kernelFor pkgs.stdenv.hostPlatform.system).module;
 

@@ -2,16 +2,19 @@
 //! voidport://host:port/@namespace[/subpath…]
 //! voidport+unix://<socket>/@namespace[/subpath…]
 //! voidport+vsock://cid:port/@namespace[/subpath…]
+//! voidport+virtio://<tag>/@namespace[/subpath…]
 //! ```
 //!
 //! The `url` crate answers whether a string is a URL, and this module answers
 //! whether it is a mount. A socket path is the authority, so it is written
 //! percent-encoded: a path contains `/`, which is not a legal host character.
 //! A vsock mount has no default cid, because the cid is a fact about the
-//! machine and not about the client. One trailing empty path segment is the same
-//! as none and names the namespace root, and an empty segment anywhere else is
-//! rejected. Userinfo, query and fragment are rejected, because accepting them
-//! would silently ignore what was written.
+//! machine and not about the client. A virtio mount names the tag of a virtio
+//! filesystem device of this machine, which only the kernel module drives.
+//! One trailing empty path segment is the same as none and names the namespace
+//! root, and an empty segment anywhere else is rejected. Userinfo, query and
+//! fragment are rejected, because accepting them would silently ignore what
+//! was written.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -29,6 +32,17 @@ pub const TCP_SCHEME: &str = "voidport";
 pub const UNIX_SCHEME: &str = "voidport+unix";
 
 pub const VSOCK_SCHEME: &str = "voidport+vsock";
+
+pub const VIRTIO_SCHEME: &str = "voidport+virtio";
+
+/// The tag of every virtio filesystem device that voidport drives starts with
+/// it, which is how the guest tells such a device from one of virtiofs.
+pub const VIRTIO_TAG_PREFIX: &str = "voidport-";
+
+/// The size of `tag` in `struct virtio_fs_config`, from
+/// <https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/linux/virtio_fs.h?h=v6.18.56>,
+/// checked on 2026-12-03.
+const VIRTIO_TAG_MAX: usize = 36;
 
 /// What an authority component must not carry literally: the forbidden host
 /// code points of the URL standard, plus `%`, so that an encoded byte is never
@@ -74,6 +88,12 @@ pub enum Endpoint {
         /// Port; always explicit, and 16-bit because the URL grammar's port is.
         port: u16,
     },
+    /// A virtio filesystem device of this machine. No socket reaches it, so
+    /// only the kernel module mounts it.
+    Virtio {
+        /// The tag the configuration of the device carries.
+        tag: String,
+    },
 }
 
 /// An IPv6 literal is re-bracketed and a socket path is percent-encoded, so
@@ -91,6 +111,11 @@ impl fmt::Display for Endpoint {
                 percent_encode(path.as_os_str().as_bytes(), AUTHORITY)
             ),
             Self::Vsock { cid, port } => write!(f, "{VSOCK_SCHEME}://{cid}:{port}"),
+            Self::Virtio { tag } => write!(
+                f,
+                "{VIRTIO_SCHEME}://{}",
+                percent_encode(tag.as_bytes(), AUTHORITY)
+            ),
         }
     }
 }
@@ -127,6 +152,7 @@ impl MountUrl {
             TCP_SCHEME => tcp_endpoint(&url)?,
             UNIX_SCHEME => unix_endpoint(&url)?,
             VSOCK_SCHEME => vsock_endpoint(&url)?,
+            VIRTIO_SCHEME => virtio_endpoint(&url)?,
             scheme => {
                 return Err(UrlError::Scheme {
                     scheme: scheme.to_owned(),
@@ -234,6 +260,29 @@ fn vsock_endpoint(url: &Url) -> Result<Endpoint, UrlError> {
     Ok(Endpoint::Vsock { cid, port })
 }
 
+/// A tag is what the kernel module accepts as one: text of the size of the
+/// tag of a device, starting with [`VIRTIO_TAG_PREFIX`].
+fn virtio_endpoint(url: &Url) -> Result<Endpoint, UrlError> {
+    if url.port().is_some() {
+        return Err(UrlError::DevicePort);
+    }
+    let host = url.host_str().unwrap_or_default();
+    if host.is_empty() {
+        return Err(UrlError::MissingTag);
+    }
+    let tag = String::from_utf8(decode(host)?).map_err(|_| UrlError::TagNotUtf8)?;
+    if tag.contains('/') {
+        return Err(UrlError::TagSeparator { tag });
+    }
+    if !tag.starts_with(VIRTIO_TAG_PREFIX) {
+        return Err(UrlError::TagPrefix { tag });
+    }
+    if tag.len() > VIRTIO_TAG_MAX {
+        return Err(UrlError::TagTooLong { tag });
+    }
+    Ok(Endpoint::Virtio { tag })
+}
+
 fn decode(component: &str) -> Result<Vec<u8>, UrlError> {
     let bytes = percent_decode(component.as_bytes()).collect::<Vec<u8>>();
     if bytes.contains(&0) {
@@ -247,7 +296,9 @@ fn decode(component: &str) -> Result<Vec<u8>, UrlError> {
 pub enum UrlError {
     #[error("not a URL: {reason}")]
     Syntax { reason: String },
-    #[error("unknown scheme {scheme:?}: expected {TCP_SCHEME}, {UNIX_SCHEME} or {VSOCK_SCHEME}")]
+    #[error(
+        "unknown scheme {scheme:?}: expected {TCP_SCHEME}, {UNIX_SCHEME}, {VSOCK_SCHEME} or {VIRTIO_SCHEME}"
+    )]
     Scheme { scheme: String },
     #[error("no host: a {TCP_SCHEME} URL is {TCP_SCHEME}://host:port/@namespace")]
     MissingHost,
@@ -268,6 +319,18 @@ pub enum UrlError {
     Cid { cid: String },
     #[error("no port: a {VSOCK_SCHEME} URL must state the server's port explicitly")]
     MissingVsockPort,
+    #[error("missing device tag: expected {VIRTIO_SCHEME}://<tag>/@namespace")]
+    MissingTag,
+    #[error("{VIRTIO_SCHEME} URLs do not take a port")]
+    DevicePort,
+    #[error("invalid device tag: must be valid UTF-8")]
+    TagNotUtf8,
+    #[error("invalid device tag {tag:?}: cannot contain '/'")]
+    TagSeparator { tag: String },
+    #[error("invalid device tag {tag:?}: must start with {VIRTIO_TAG_PREFIX}")]
+    TagPrefix { tag: String },
+    #[error("invalid device tag {tag:?}: exceeds {VIRTIO_TAG_MAX}-byte virtio-fs tag limit")]
+    TagTooLong { tag: String },
     #[error("no namespace: the first path segment must be @namespace")]
     MissingNamespace,
     #[error("invalid namespace name: {source}")]
@@ -413,6 +476,70 @@ mod tests {
     }
 
     #[test]
+    fn a_virtio_url_carries_the_tag_of_a_device_as_its_authority() {
+        let url = parse("voidport+virtio://voidport-0/@project/src");
+        assert_eq!(
+            url.endpoint,
+            Endpoint::Virtio {
+                tag: "voidport-0".to_owned(),
+            }
+        );
+        assert_eq!(url.namespace.as_str(), "project");
+        assert_eq!(url.subpath, b"/src");
+        assert_eq!(parse("voidport+virtio://voidport-0/@ns/").subpath, b"");
+        // The tag fills the whole configuration field of the device.
+        let longest = format!(
+            "{VIRTIO_TAG_PREFIX}{}",
+            "t".repeat(VIRTIO_TAG_MAX - VIRTIO_TAG_PREFIX.len())
+        );
+        assert_eq!(
+            parse(&format!("voidport+virtio://{longest}/@ns")).endpoint,
+            Endpoint::Virtio { tag: longest }
+        );
+    }
+
+    #[test]
+    fn a_virtio_url_refuses_what_no_device_tag_of_voidport_is() {
+        assert_eq!(error("voidport+virtio:///@ns"), UrlError::MissingTag);
+        assert_eq!(
+            error("voidport+virtio://voidport-0:1/@ns"),
+            UrlError::DevicePort
+        );
+        assert_eq!(
+            error("voidport+virtio://virtiofs-0/@ns"),
+            UrlError::TagPrefix {
+                tag: "virtiofs-0".to_owned(),
+            }
+        );
+        let too_long = format!(
+            "{VIRTIO_TAG_PREFIX}{}",
+            "t".repeat(VIRTIO_TAG_MAX - VIRTIO_TAG_PREFIX.len() + 1)
+        );
+        assert_eq!(
+            error(&format!("voidport+virtio://{too_long}/@ns")),
+            UrlError::TagTooLong { tag: too_long }
+        );
+        assert_eq!(
+            error("voidport+virtio://voidport-a%2Fb/@ns"),
+            UrlError::TagSeparator {
+                tag: "voidport-a/b".to_owned(),
+            }
+        );
+        assert_eq!(
+            error("voidport+virtio://voidport-a%00b/@ns"),
+            UrlError::NulByte
+        );
+        assert_eq!(
+            error("voidport+virtio://voidport-%FF/@ns"),
+            UrlError::TagNotUtf8
+        );
+        assert_eq!(
+            error("voidport+virtio://voidport-0/ns"),
+            UrlError::MissingNamespace
+        );
+    }
+
+    #[test]
     fn components_are_percent_decoded_exactly_once() {
         // The subpath decodes to a space and a literal percent sign, not to a
         // second round of escapes.
@@ -481,6 +608,8 @@ mod tests {
             "voidport+unix://%2Ftmp%2Fa%20b.sock/@ns",
             "voidport+vsock://2:9000/@ns/a/b",
             "voidport+vsock://1:65535/@a%20b",
+            "voidport+virtio://voidport-0/@ns/a/b",
+            "voidport+virtio://voidport-a%20b/@a%20b",
         ] {
             let url = parse(raw);
             let rendered = url.to_string();
@@ -505,6 +634,10 @@ mod tests {
         assert_eq!(
             parse("voidport+vsock://2:9000/@ns/a/b").to_string(),
             "voidport+vsock://2:9000/@ns/a/b"
+        );
+        assert_eq!(
+            parse("voidport+virtio://voidport-0/@ns/a/b").to_string(),
+            "voidport+virtio://voidport-0/@ns/a/b"
         );
     }
 }

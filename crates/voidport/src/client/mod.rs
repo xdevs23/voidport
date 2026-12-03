@@ -68,6 +68,13 @@ pub use voidport_session::cache::Pages;
 pub use voidport_session::handshake::ROOT_NODE_ID;
 use wakeup::{Wakeup, WatchFailures};
 
+/// Whether the client reaches `endpoint` through a socket. A virtio device has
+/// none, and only the kernel module mounts it.
+#[must_use]
+pub fn can_dial(endpoint: &Endpoint) -> bool {
+    !matches!(endpoint, Endpoint::Virtio { .. })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Caller {
     pub uid: u32,

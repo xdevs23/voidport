@@ -4,7 +4,7 @@ use std::iter;
 use voidport::kernel::KernelError;
 use voidport::mount::TeardownError;
 
-use crate::{KernelMountError, ReadyError};
+use crate::{DeviceSubscriptionError, KernelMountError, ReadyError};
 
 pub fn report(program: &str, error: &(dyn Error + 'static)) {
     let mut causes = iter::successors(Some(error), |&error| error.source());
@@ -28,8 +28,15 @@ fn next_step(error: &(dyn Error + 'static)) -> Option<&'static str> {
             KernelMountError::FuseOnly { .. } => {
                 "leave that flag out, because a mount through the kernel module runs no FUSE client"
             }
-            KernelMountError::Kernel(error) => kernel_step(error),
+            KernelMountError::DeviceNeedsModule { source } | KernelMountError::Kernel(source) => {
+                kernel_step(source)
+            }
         });
+    }
+    if error.is::<DeviceSubscriptionError>() {
+        return Some(
+            "subscribe over TCP, unix socket, or vsock (for example voidport+vsock://2:<port>/@namespace), then mount shares with the virtio URL",
+        );
     }
     if let Some(TeardownError::Unmount(_)) = error.downcast_ref::<TeardownError>() {
         return Some(
@@ -59,6 +66,9 @@ fn kernel_step(error: &KernelError) -> &'static str {
             "check what stops this process from opening a filesystem context, such as a seccomp filter"
         }
         KernelError::Configure { .. } => "correct the mount options the kernel names above",
+        KernelError::Refused { server, .. } if server.is_virtio() => {
+            "check that the virtio device is bound to voidport and that voidportd serves the namespace and path in the URL"
+        }
         KernelError::Refused { .. } => {
             "check that voidportd runs at that address and shares the namespace and the path of the URL"
         }
@@ -75,5 +85,21 @@ mod tests {
     fn a_mountpoint_left_mounted_names_the_unmount_as_the_next_step() {
         let failed = TeardownError::Unmount(io::Error::from_raw_os_error(libc::EPERM));
         assert!(next_step(&failed).is_some_and(|step| step.contains("voidport umount")));
+    }
+
+    #[test]
+    fn a_virtio_mount_without_the_module_names_the_module_as_the_next_step() {
+        let failed = KernelMountError::DeviceNeedsModule {
+            source: KernelError::NoModule,
+        };
+        assert!(next_step(&failed).is_some_and(|step| step.contains("modprobe voidport")));
+    }
+
+    #[test]
+    fn a_virtio_subscription_names_a_socket_url_as_the_next_step() {
+        assert!(
+            next_step(&DeviceSubscriptionError)
+                .is_some_and(|step| step.contains("voidport+vsock://"))
+        );
     }
 }
