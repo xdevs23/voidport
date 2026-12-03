@@ -221,8 +221,8 @@ pub(crate) mod tests {
     #[test]
     fn an_untouched_directory_holds_no_mounts_and_no_loop_devices() {
         let quiet = Path::new("/proc/self/fd/nothing-is-mounted-here");
-        assert!(mounted_under(quiet).is_empty());
-        assert!(loop_devices_under(quiet).is_empty());
+        assert_eq!(mounted_under(quiet), Vec::<String>::new());
+        assert_eq!(loop_devices_under(quiet), Vec::new());
     }
 
     #[test]

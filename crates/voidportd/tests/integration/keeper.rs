@@ -512,7 +512,7 @@ fn a_map_of_voidportd_reaches_qemu_and_is_taken_back_when_voidportd_dies() {
         writable: true,
         file: FileId::of(&path).expect("the host file"),
     };
-    assert_eq!(window.requests(), [mapped.clone()]);
+    assert_eq!(window.requests(), std::slice::from_ref(&mapped));
 
     fixture.kill_voidportd();
     let taken_back = WindowRequest::Unmap {

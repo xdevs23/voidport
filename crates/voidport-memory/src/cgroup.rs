@@ -190,13 +190,16 @@ mod tests {
 
     #[test]
     fn a_cgroup_without_a_mount_that_shows_it_has_no_files() {
-        assert!(resolved("1:name=systemd:/legacy\n", HOST_MOUNTS).is_empty());
-        assert!(
+        assert_eq!(
+            resolved("1:name=systemd:/legacy\n", HOST_MOUNTS),
+            [] as [std::path::PathBuf; 0]
+        );
+        assert_eq!(
             resolved(
                 "0::/system.slice\n",
                 "35 24 0:30 /user.slice /srv/user rw - cgroup2 cgroup2 rw\n"
-            )
-            .is_empty()
+            ),
+            [] as [std::path::PathBuf; 0]
         );
     }
 

@@ -1226,7 +1226,7 @@ mod tests {
     #[test]
     fn findings_are_drained_and_not_repeated() {
         let findings = Findings::default();
-        assert!(findings.drain().is_empty());
+        assert_eq!(findings.drain(), Vec::new());
 
         let leaked = |path: &str| Violation::LeakedMount {
             path: path.to_owned(),
@@ -1234,7 +1234,7 @@ mod tests {
         findings.file(leaked("/a"));
         findings.file(leaked("/b"));
         assert_eq!(findings.drain(), [leaked("/a"), leaked("/b")]);
-        assert!(findings.drain().is_empty());
+        assert_eq!(findings.drain(), Vec::new());
     }
 
     #[test]

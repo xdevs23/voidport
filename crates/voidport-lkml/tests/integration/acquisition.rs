@@ -285,7 +285,10 @@ fn non_utf8_runtime_is_rejected_before_client_spawn() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("non-UTF8 runtime path"));
-    assert!(fixture.state().records.attempts.is_empty());
+    assert_eq!(
+        fixture.state().records.attempts,
+        [] as [voidport_lkml::model::Attempt; 0]
+    );
     assert!(fixture.attempt(1).is_dir());
     for receipt in ["setup.stdout", "daemon.json", "query.json"] {
         assert!(!fixture.attempt(1).join(receipt).exists());
@@ -460,7 +463,10 @@ fn inter_unit_signals_preserve_completed_attempt_and_restart_only_second() {
         );
         let before = fixture.state();
         assert_eq!(before.records.attempts.len(), 1);
-        assert!(before.records.attempts[0].errors.is_empty());
+        assert_eq!(
+            before.records.attempts[0].errors,
+            [] as [std::string::String; 0]
+        );
         assert_eq!(before.records.attempts[0].deliveries.len(), 2);
         rustix::process::kill_process(rustix::process::Pid::from_child(&child), signal).unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(1));
@@ -514,7 +520,10 @@ fn fatal_store_failure_preserves_ordered_diagnostics_and_stops_ingestion() {
             "ingestion failed: invalid Maildir entry \"a-invalid\": expected a regular Maildir input file; store Maildir input new/\"b-store\": existing blob differs from delivered bytes"
         ]
     );
-    assert!(attempt.deliveries.is_empty());
+    assert_eq!(
+        attempt.deliveries,
+        [] as [voidport_lkml::model::Delivery; 0]
+    );
     assert!(state.records.artifacts.is_empty());
     assert!(!fixture.attempt(2).exists());
     for (name, parent) in [
@@ -1139,9 +1148,15 @@ fn observable_failures_never_become_empty_success_or_retry() {
         if query == "empty" {
             assert_eq!(state.records.attempts.len(), 1);
             assert_eq!(state.records.attempts[0].state, AttemptState::Complete);
-            assert!(state.records.attempts[0].deliveries.is_empty());
+            assert_eq!(
+                state.records.attempts[0].deliveries,
+                [] as [voidport_lkml::model::Delivery; 0]
+            );
             assert!(state.records.artifacts.is_empty());
-            assert!(state.records.observations.is_empty());
+            assert_eq!(
+                state.records.observations,
+                [] as [voidport_lkml::model::Observation; 0]
+            );
             assert_eq!(
                 fixture.status()["counts"],
                 serde_json::json!({

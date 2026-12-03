@@ -865,10 +865,10 @@ mod tests {
             request(opcode::LOOKUP, 1, 4, &[b"a\0"]),
         ]);
         assert!(ended.is_ok());
-        assert!(recorded.is_empty());
+        assert_eq!(recorded, [] as [std::string::String; 0]);
         let (reply, payload) = answer(&kernel);
         assert_eq!((reply.unique.get(), reply.error.get()), (2, 0));
-        assert!(payload.is_empty());
+        assert_eq!(payload, [] as [u8; 0]);
         kernel.set_nonblocking(true).expect("non-blocking");
         assert!(
             kernel.recv(&mut [0; 64]).is_err(),
@@ -975,7 +975,7 @@ mod tests {
         for code in [NotifyCode::Resend, NotifyCode::IncEpoch] {
             let (header, payload) = answer(&kernel);
             assert_eq!((header.unique.get(), header.error.get()), (0, code.wire()));
-            assert!(payload.is_empty());
+            assert_eq!(payload, [] as [u8; 0]);
         }
     }
 

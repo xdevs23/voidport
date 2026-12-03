@@ -104,7 +104,10 @@ fn every_occurrence_is_inspected_and_reply_absence_is_not_malformed() {
     assert_eq!(duplicate.message_ids[1].values, ["second@example.invalid"]);
     assert_eq!(duplicate.primary_id, None);
     assert!(duplicate.ambiguities.contains(&"message_id".into()));
-    assert!(parse("From: torvalds@osdl.org").message_ids.is_empty());
+    assert_eq!(
+        parse("From: torvalds@osdl.org").message_ids,
+        [] as [voidport_lkml::mail::IdField; 0]
+    );
     for fields in [
         "In-Reply-To: broken",
         "In-Reply-To: <p@example.invalid> <q@example.invalid>",
@@ -202,7 +205,10 @@ fn variants_later_parents_and_cycles_have_finite_exact_links() {
     );
     let mut messages = BTreeMap::from([("child".into(), child)]);
     let missing = mail::links(&messages);
-    assert!(missing.relationships["child"].targets.is_empty());
+    assert_eq!(
+        missing.relationships["child"].targets,
+        [] as [std::string::String; 0]
+    );
     assert_eq!(
         missing.relationships["child"]
             .missing

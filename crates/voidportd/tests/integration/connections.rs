@@ -151,7 +151,10 @@ fn a_join_with_the_token_of_an_ended_session_is_refused_with_enoent() {
     let first = fixture.server.mount("plain", "/tree");
     let token = first.token().to_vec();
     first.disconnect(&fixture.server);
-    assert!(sessions(&fixture).is_empty());
+    assert_eq!(
+        sessions(&fixture),
+        [] as [voidport_control::SessionSummary; 0]
+    );
     assert_eq!(
         fixture.server.dial().join(&token).err(),
         Some(status::NOENT)
@@ -229,7 +232,10 @@ fn a_join_to_a_server_with_no_session_is_judged_by_its_token() {
     let minting = Fixture::start_with("join-no-session-minting", &signing_key(&path));
     let empty = Fixture::start_with("join-no-session-empty", &signing_key(&path));
     let token = minting.server.mount("plain", "/tree").token().to_vec();
-    assert!(sessions(&empty).is_empty());
+    assert_eq!(
+        sessions(&empty),
+        [] as [voidport_control::SessionSummary; 0]
+    );
 
     let mut changed = token.clone();
     let last = changed.len() - 2;
@@ -239,7 +245,10 @@ fn a_join_to_a_server_with_no_session_is_judged_by_its_token() {
         Some(status::ACCESS)
     );
     assert_eq!(empty.server.dial().join(&token).err(), Some(status::NOENT));
-    assert!(sessions(&empty).is_empty());
+    assert_eq!(
+        sessions(&empty),
+        [] as [voidport_control::SessionSummary; 0]
+    );
 }
 
 #[test]

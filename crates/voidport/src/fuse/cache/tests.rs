@@ -104,7 +104,7 @@ async fn a_kernel_that_cannot_expire_names_caches_none_and_is_sent_no_expiry() {
     assert_eq!(cache.kept().keep_name(epoch, Grants::NAMES), Kept::Asked);
     drop(cache.recall(7, Grants::NAMES).await);
     lapsed(&cache).await;
-    assert!(dropper.grants().is_empty());
+    assert_eq!(dropper.grants(), Vec::new());
 }
 
 #[tokio::test(start_paused = true)]

@@ -1460,7 +1460,7 @@ fn read_reply_envelope_is_pinned() {
         panic!("the head is all there");
     };
     let (data, closing) = pieces(&exhausted[frame.len()..], Stream::Data);
-    assert!(data.is_empty());
+    assert_eq!(data, [] as [std::vec::Vec<u8>; 0]);
     assert_eq!(closing, Closing::done(true));
 }
 
@@ -1578,7 +1578,7 @@ fn write_data_follows_the_message() {
     assert_eq!(frame.len(), message.len());
     assert_eq!(frame.follows(), voidport_proto::message::Follows::Data(6));
     let request = frame.request::<WriteRequest>().unwrap();
-    assert!(request.payload().is_empty());
+    assert_eq!(request.payload(), []);
     assert!(matches!(
         Frame::parse(&stream, &LIMITS),
         Err(voidport_proto::error::FramingError::TrailingBytes { extra: 6 })

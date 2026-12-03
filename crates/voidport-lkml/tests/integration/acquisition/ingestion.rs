@@ -81,9 +81,15 @@ fn unexpected_top_level_entry_is_named_without_losing_delivered_bytes() {
         state.records.attempts[0].errors,
         ["ingestion failed: unexpected Maildir entry \"unexpected-name\""]
     );
-    assert!(state.records.attempts[0].deliveries.is_empty());
+    assert_eq!(
+        state.records.attempts[0].deliveries,
+        [] as [voidport_lkml::model::Delivery; 0]
+    );
     assert!(state.records.artifacts.is_empty());
-    assert!(state.records.observations.is_empty());
+    assert_eq!(
+        state.records.observations,
+        [] as [voidport_lkml::model::Observation; 0]
+    );
     for (name, parent) in [("new/anything", true), ("cur/unusual-name", false)] {
         assert_eq!(
             fs::read(fixture.attempt(1).join("maildir").join(name)).unwrap(),

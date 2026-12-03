@@ -245,7 +245,10 @@ fn a_chain_that_does_not_belong_to_an_open_session_gets_nothing_written() {
         &[REPLY_LEN],
     );
     assert!(reply.is_empty(), "a frame on a channel that is not open");
-    assert!(server.sessions().is_empty());
+    assert_eq!(
+        server.sessions(),
+        [] as [voidport_control::SessionSummary; 0]
+    );
 
     let reply = device.exchange(&server, 0, 1, &hello(1), &[], &[REPLY_LEN]);
     assert_eq!(
@@ -363,7 +366,10 @@ fn a_subscribed_channel_receives_its_notifications_in_listen_chains() {
         (kept.head, 0),
         "the listen chain kept when its channel ends finishes with nothing written"
     );
-    assert!(server.sessions().is_empty());
+    assert_eq!(
+        server.sessions(),
+        [] as [voidport_control::SessionSummary; 0]
+    );
 }
 
 #[test]

@@ -43,7 +43,10 @@ fn malformed_daemon_pid_names_retained_output_and_preserves_parser_errors() {
         assert_eq!(attempt.errors[1], cleanup);
         assert_eq!(attempt.cleanup, cleanup);
         assert_eq!(attempt.exit_code, None);
-        assert!(attempt.deliveries.is_empty());
+        assert_eq!(
+            attempt.deliveries,
+            [] as [voidport_lkml::model::Delivery; 0]
+        );
         assert!(state.records.artifacts.is_empty());
         assert_eq!(
             fs::read(fixture.attempt(1).join("setup.stdout")).unwrap(),

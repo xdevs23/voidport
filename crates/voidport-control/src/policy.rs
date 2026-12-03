@@ -709,7 +709,7 @@ mod tests {
             spec.privileged_bits,
             "a namespace that says nothing records and presents privileged bits"
         );
-        assert!(spec.rules.is_empty());
+        assert_eq!(spec.rules, Vec::new());
         assert!(spec.rule("/a").is_none());
 
         let misspelled = serde_json::from_str::<NamespaceSpec>(
@@ -794,7 +794,7 @@ mod tests {
     #[test]
     fn xattr_rules_live_on_the_namespace_and_stay_out_of_a_spec_that_has_none() {
         let spec: NamespaceSpec = parse(r#"{"name":"project"}"#);
-        assert!(spec.xattr.is_empty());
+        assert_eq!(spec.xattr, Vec::new());
         assert_eq!(
             json(&spec),
             r#"{"name":"project","permission":"passthrough","direct_io":"cached","auth":"none","ownership":{"mode":"passthrough"},"privileged_bits":true}"#

@@ -426,7 +426,7 @@ mod tests {
 
         assert_eq!(removals, 1, "the file vanished once");
         assert!(opened.created.is_some(), "the create made a file");
-        assert!(contents(opened.pinned.as_fd()).is_empty());
+        assert_eq!(contents(opened.pinned.as_fd()), [] as [u8; 0]);
     }
 
     fn fifo(directory: BorrowedFd<'_>, name: &str) {

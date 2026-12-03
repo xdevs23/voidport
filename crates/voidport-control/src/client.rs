@@ -300,8 +300,8 @@ mod tests {
         );
         assert_eq!(read(b"{\"ok\":1}\n{\"ok\":2}"), ["{\"ok\":1}"]);
         assert_eq!(read(b"{\"ok\":1}\n{\"o"), ["{\"ok\":1}"]);
-        assert!(read(b"{\"ok\":1}").is_empty());
-        assert!(read(b"").is_empty());
+        assert_eq!(read(b"{\"ok\":1}"), Vec::<String>::new());
+        assert_eq!(read(b""), Vec::<String>::new());
     }
 
     #[test]

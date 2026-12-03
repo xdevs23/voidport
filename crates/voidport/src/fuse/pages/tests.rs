@@ -835,7 +835,7 @@ async fn a_mount_without_the_option_drops_no_page_at_a_release() {
     open(&pages, 7).await;
     pages.fill(7, 0, 4096, Access::PageCache).await;
     pages.released(7).await.expect("nothing is dropped");
-    assert!(dropper.drops().is_empty());
+    assert_eq!(dropper.drops(), Vec::new());
     assert_eq!(
         pages.shard(7).handles.give_back(7, 1),
         Remaining::Uncounted,

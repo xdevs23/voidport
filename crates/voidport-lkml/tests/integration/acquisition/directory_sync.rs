@@ -65,7 +65,10 @@ fn assert_complete_attempt_kept(stopped: &CorpusState, earlier: &CorpusState) {
     assert_eq!(stopped.generation, earlier.generation + 2);
     assert_eq!(stopped.records.attempts[0], earlier.records.attempts[0]);
     assert_eq!(stopped.records.attempts[1].state, AttemptState::Complete);
-    assert!(stopped.records.attempts[1].errors.is_empty());
+    assert_eq!(
+        stopped.records.attempts[1].errors,
+        [] as [std::string::String; 0]
+    );
     assert_eq!(stopped.records.attempts[1].deliveries.len(), 2);
 }
 fn assert_retried(stopped: &CorpusState, restarted: &CorpusState) {

@@ -799,7 +799,10 @@ pub(super) mod tests {
             response.expect_err("the mutation failed").code,
             ErrorCode::PersistFailed
         );
-        assert!(service.snapshot().document.namespaces.is_empty());
+        assert_eq!(
+            service.snapshot().document.namespaces,
+            [] as [voidport_control::NamespaceSpec; 0]
+        );
     }
 
     #[test]
@@ -824,7 +827,10 @@ pub(super) mod tests {
     #[test]
     fn the_listener_operations_need_a_data_plane() {
         let service = service();
-        assert!(service.listeners().is_empty());
+        assert_eq!(
+            service.listeners(),
+            [] as [voidport_control::ListenerInfo; 0]
+        );
         for request in [
             Request::ListenerAdd {
                 listener: Listener::vsock(1024),

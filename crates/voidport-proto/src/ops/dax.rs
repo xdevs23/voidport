@@ -178,7 +178,7 @@ mod tests {
             let request = parsed.request::<MapWindowRequest>().expect("a map request");
             assert_eq!(*request.body(), sent);
             assert_eq!(request.body().access(), access);
-            assert!(request.payload().is_empty());
+            assert_eq!(request.payload(), []);
         }
     }
 

@@ -52,7 +52,7 @@ fn a_tcp_share_gives_the_url_the_namespace_the_address_the_port_and_the_path() {
 fn an_ipv6_address_goes_to_the_module_without_brackets() {
     let written = "voidport://[::1]:9000/@ns";
     let servers = servers(written);
-    assert!(servers.rest.is_empty());
+    assert_eq!(servers.rest, Vec::new());
     assert_eq!(
         share(written, &url(written), &servers.first)[2..],
         [
@@ -92,7 +92,7 @@ fn the_namespace_root_needs_no_path() {
 fn a_virtio_share_gives_the_url_the_namespace_the_tag_and_the_path() {
     let written = "voidport+virtio://voidport-0/@project/src";
     let servers = servers(written);
-    assert!(servers.rest.is_empty());
+    assert_eq!(servers.rest, Vec::new());
     assert_eq!(
         share(written, &url(written), &servers.first),
         [
@@ -159,7 +159,7 @@ fn generic_options_become_the_attributes_of_the_mount() {
             | MountFlags::NODIRATIME
             | MountFlags::RELATIME
     );
-    assert!(read.given.is_empty());
+    assert_eq!(read.given, Vec::new());
     assert_eq!(
         options(&["ro", "nosuid", "nosymfollow", "rw", "suid", "symfollow"])
             .flags

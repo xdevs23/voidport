@@ -279,6 +279,6 @@ mod tests {
         ));
         let attempt = staging.attempt(&committed, handle).unwrap();
         assert_eq!(attempt.state, AttemptState::Complete);
-        assert!(attempt.errors.is_empty());
+        assert_eq!(attempt.errors, [] as [std::string::String; 0]);
     }
 }

@@ -408,7 +408,7 @@ fn an_answer_to_something_else_is_ignored() {
             result: Ok(Reply::Done {}),
         },
     );
-    assert!(effects.is_empty());
+    assert_eq!(effects, Vec::new());
     assert!(
         model.pending.is_some(),
         "the real mutation is still outstanding"
@@ -520,7 +520,7 @@ fn help_opens_scrolls_and_closes() {
     assert!(model.help);
     assert_eq!(model.help_scroll, 0, "it opens at its first line");
     let effects = press_for_effects(&mut model, KeyCode::Char('q'));
-    assert!(effects.is_empty());
+    assert_eq!(effects, Vec::new());
     assert!(!model.finished);
 
     let last = crate::keys::help_rows() - 1;
@@ -775,7 +775,7 @@ fn a_form_refused_locally_stays_open_and_sends_nothing() {
     press(&mut model, KeyCode::Char('n'));
     type_text(&mut model, "a/b");
     let effects = press_for_effects(&mut model, KeyCode::Enter);
-    assert!(effects.is_empty());
+    assert_eq!(effects, Vec::new());
     assert!(matches!(model.dialog, Some(Dialog::Form(_))));
     assert_eq!(model.status.tone, Tone::Failure);
 }
@@ -1102,16 +1102,28 @@ fn an_untouched_mode_buffer_follows_the_server_and_a_touched_one_does_not() {
 fn an_operation_needing_a_selection_says_so() {
     let mut model = model();
     model.screen = Screen::Namespaces;
-    assert!(press_for_effects(&mut model, KeyCode::Char('d')).is_empty());
+    assert_eq!(
+        press_for_effects(&mut model, KeyCode::Char('d')),
+        Vec::new()
+    );
     assert_eq!(model.status.tone, Tone::Failure);
 
     model.screen = Screen::Rules;
-    assert!(press_for_effects(&mut model, KeyCode::Char('a')).is_empty());
-    assert!(press_for_effects(&mut model, KeyCode::Char('d')).is_empty());
+    assert_eq!(
+        press_for_effects(&mut model, KeyCode::Char('a')),
+        Vec::new()
+    );
+    assert_eq!(
+        press_for_effects(&mut model, KeyCode::Char('d')),
+        Vec::new()
+    );
     model.screen = Screen::Ownership;
-    assert!(press_for_effects(&mut model, KeyCode::Char('e')).is_empty());
+    assert_eq!(
+        press_for_effects(&mut model, KeyCode::Char('e')),
+        Vec::new()
+    );
     model.screen = Screen::Modes;
-    assert!(press_for_effects(&mut model, KeyCode::Enter).is_empty());
+    assert_eq!(press_for_effects(&mut model, KeyCode::Enter), Vec::new());
 }
 
 /// [`exercise`] is an exhaustive match over [`Action`], so an action added to
@@ -1415,15 +1427,15 @@ fn a_presented_server_stopping_ends_the_interface() {
 #[test]
 fn a_resize_is_remembered_so_the_placeholder_can_be_decided() {
     let mut model = model();
-    assert!(
+    assert_eq!(
         update(
             &mut model,
             Event::Resize {
                 width: 20,
                 height: 5
             }
-        )
-        .is_empty()
+        ),
+        Vec::new()
     );
     assert_eq!(model.size, (20, 5));
     assert!(!model.fits());

@@ -395,7 +395,7 @@ fn the_control_plane_lists_live_sessions_with_their_counts() {
     assert_eq!(session.namespace.as_str(), "plain");
     assert_eq!(session.subpath, "/tree");
     assert_eq!(session.transport, "tcp");
-    assert!(!session.peer.is_empty());
+    assert_ne!(session.peer, "");
     assert_eq!(session.nodes, 2, "the mount root and the file");
     assert_eq!(session.handles, 1);
 

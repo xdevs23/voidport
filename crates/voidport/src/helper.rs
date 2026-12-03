@@ -210,10 +210,9 @@ mod tests {
         assert_eq!(helper.url, "voidport://h:1/@ns");
         assert_eq!(helper.mountpoint, Path::new("/mnt"));
         assert_eq!(helper.options, ["no_privileged_bits"]);
-        assert!(
-            parse(&[NAME, "voidport://h:1/@ns", "/mnt"])
-                .options
-                .is_empty()
+        assert_eq!(
+            parse(&[NAME, "voidport://h:1/@ns", "/mnt"]).options,
+            [] as [std::string::String; 0]
         );
     }
 

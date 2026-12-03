@@ -472,8 +472,8 @@ async fn two_sessions_holding_the_file_without_a_lease_both_read_it_into_the_pag
     let path = scratch.write("file", b"data");
     let [(writing, written), (reading, read)] = unleased_pair(&leases, &path).await;
 
-    let waiting = postponed(written.filling());
-    ends(&waiting)
+    let pending = postponed(written.filling());
+    ends(&pending)
         .await
         .expect("the reading session closes its description");
     assert_eq!(
@@ -517,10 +517,10 @@ async fn a_session_whose_read_lease_was_broken_reads_into_the_page_cache_beside_
     assert!(writing.cache.leased(), "the write lease is taken");
 
     // The writing session keeps its handle open throughout.
-    let waiting = postponed(cached.filling());
+    let pending = postponed(cached.filling());
     writing.answer_recall().await;
     reading.answer_recall().await;
-    ends(&waiting)
+    ends(&pending)
         .await
         .expect("the read lease is gained again");
     assert_eq!(
@@ -542,8 +542,8 @@ async fn a_description_that_gave_way_opens_again_after_the_file_was_unlinked() {
     let [(writing, written), (reading, read)] = unleased_pair(&leases, &path).await;
     std::fs::remove_file(&path).expect("the file is unlinked");
 
-    let waiting = postponed(written.filling());
-    ends(&waiting)
+    let pending = postponed(written.filling());
+    ends(&pending)
         .await
         .expect("the reading session closes its description");
     let io = written.filling().expect("the write lease is held");
@@ -577,7 +577,7 @@ async fn an_open_that_the_lease_of_another_server_blocks_waits_for_its_break_out
     let scratch = TempDir::new("open-blocked");
     let path = scratch.write("file", b"data");
     let leasing = Session::start(other_server.leases(), &path, 1).await;
-    let Ok(leased) = leasing.open(OFlags::RDONLY) else {
+    let Ok(leased_open) = leasing.open(OFlags::RDONLY) else {
         panic!("the file opens");
     };
     assert!(leasing.cache.leased(), "the read lease is taken");
@@ -597,7 +597,7 @@ async fn an_open_that_the_lease_of_another_server_blocks_waits_for_its_break_out
         !leasing.cache.leased(),
         "the read lease went with its recall"
     );
-    drop((written, leased));
+    drop((written, leased_open));
 }
 
 /// The open would keep the description of the second session for as long as
@@ -749,7 +749,7 @@ async fn a_claimant_whose_waiting_request_is_dropped_lets_the_other_session_take
     let scratch = TempDir::new("fill-interrupted");
     let path = scratch.write("file", b"data");
     let [(writing, written), (reading, read)] = unleased_pair(&leases, &path).await;
-    let writer =
+    let host_writer =
         rustix::fs::open(&path, OFlags::WRONLY, Mode::empty()).expect("the host writer opens");
     let reads = postponed(read.filling());
     let writes = postponed(written.filling());
@@ -762,7 +762,7 @@ async fn a_claimant_whose_waiting_request_is_dropped_lets_the_other_session_take
     );
 
     drop(reads);
-    drop(writer);
+    drop(host_writer);
     ends(&writes)
         .await
         .expect("the reading session no longer claims the lease");

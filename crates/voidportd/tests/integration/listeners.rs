@@ -322,12 +322,12 @@ fn removing_the_last_listener_leaves_a_control_socket_only_server() {
         endpoint: endpoint.clone(),
     });
 
-    assert!(case.endpoints().is_empty());
-    assert!(case.persisted().is_empty());
+    assert_eq!(case.endpoints(), [] as [std::string::String; 0]);
+    assert_eq!(case.persisted(), [] as [voidport_control::Listener; 0]);
     drop(client.expect_ok(&Request::NamespaceList {}));
 
     case.restart();
-    assert!(case.endpoints().is_empty());
+    assert_eq!(case.endpoints(), [] as [std::string::String; 0]);
     let endpoint = add(&mut case.control(), tcp_listener());
     mounts(WireClient::tcp(endpoint.parse().expect("a bound address")).expect("it accepts"));
 }

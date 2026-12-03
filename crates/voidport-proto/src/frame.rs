@@ -634,7 +634,7 @@ mod tests {
         let mut buf = [0xAAu8; FRAME_HEADER_LEN + 1];
         buf[1..].copy_from_slice(&HEADER_GOLDEN);
         let (header, rest) = FrameHeader::ref_from_prefix(&buf[1..]).unwrap();
-        assert!(rest.is_empty());
+        assert_eq!(rest, []);
         assert_eq!(header.opcode.get(), 0x5566);
     }
 

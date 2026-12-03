@@ -446,8 +446,8 @@ mod tests {
     #[test]
     fn a_frame_the_census_cannot_read_ends_the_connection_and_fails_the_count() {
         let (totals, received, answered) = forwarded(&[0xff; 64], b"");
-        assert!(received.is_empty());
-        assert!(answered.is_empty());
+        assert_eq!(received, [] as [u8; 0]);
+        assert_eq!(answered, [] as [u8; 0]);
         assert!(
             matches!(totals, Err(CensusError::Frame(_))),
             "the census returned {totals:?}"

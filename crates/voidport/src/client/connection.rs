@@ -2070,7 +2070,7 @@ pub(crate) mod tests {
         let lookups = lookups(&entries).await;
         let settled = settle(&mut Recording::with_room(8), &entries, lookups, streamed);
         assert_eq!(settled.outcome, Ok(false), "a short batch is not the end");
-        assert!(settled.give_back().is_empty());
+        assert_eq!(settled.give_back(), &[] as &[u64]);
     }
 
     #[tokio::test]

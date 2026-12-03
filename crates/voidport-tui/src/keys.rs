@@ -650,7 +650,7 @@ mod tests {
                 BINDINGS.iter().any(|binding| binding.action == *action),
                 "{action:?} has no binding, so Help could never mention it"
             );
-            assert!(!action.label().is_empty());
+            assert_ne!(action.label(), "");
         }
         for binding in BINDINGS {
             assert!(

@@ -518,9 +518,9 @@ fn a_write_while_the_cached_handles_wait_closes_the_unleased_description_of_anot
     let read = send_read(&mut other, reading, 5);
     let recall = recall_of(&mut guest, file);
     guest.recalled(file, recall).expect("the reply is received");
-    let replied = other.receive_message().expect("the read is replied to");
-    assert_eq!(replied.parsed().request_id(), read);
-    assert_eq!(replied.pieces.concat(), b"guest");
+    let read_reply = other.receive_message().expect("the read is replied to");
+    assert_eq!(read_reply.parsed().request_id(), read);
+    assert_eq!(read_reply.pieces.concat(), b"guest");
     let released = send_release(&mut guest, cached);
     assert_eq!(statuses(&mut guest, &[released]), [0]);
 }

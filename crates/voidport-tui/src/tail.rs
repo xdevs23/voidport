@@ -244,7 +244,7 @@ mod tests {
 
         let mut tail = Tail::new();
         let read = tail.read(&path);
-        assert!(read.lines.is_empty());
+        assert_eq!(read.lines, Vec::<String>::new());
         assert!(read.trouble.is_some(), "a missing file said nothing");
         assert_eq!(read.path, path);
 

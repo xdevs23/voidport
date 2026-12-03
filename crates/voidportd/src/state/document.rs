@@ -228,9 +228,15 @@ mod tests {
     fn an_empty_document_is_a_server_with_nothing_configured() {
         let document = StateDocument::from_toml("").expect("parses");
         assert_eq!(document, StateDocument::default());
-        assert!(document.namespaces.is_empty());
+        assert_eq!(
+            document.namespaces,
+            [] as [voidport_control::NamespaceSpec; 0]
+        );
         assert_eq!(document.server.control_socket, None);
-        assert!(document.server.listeners.is_empty());
+        assert_eq!(
+            document.server.listeners,
+            [] as [voidport_control::Listener; 0]
+        );
         assert_eq!(document.to_toml().expect("serializable"), "[server]\n");
     }
 

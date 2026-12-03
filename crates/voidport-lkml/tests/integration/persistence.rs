@@ -174,7 +174,10 @@ fn assert_published(path: &Path, previous: u64, parent: &str, child: &str) {
         assert_eq!(fs::read(path.join("raw").join(key)).unwrap(), bytes);
     }
     corpus.verify().unwrap();
-    assert!(corpus.inventory().unwrap().0.is_empty());
+    assert_eq!(
+        corpus.inventory().unwrap().0,
+        [] as [std::string::String; 0]
+    );
     corpus.publish().unwrap();
     assert_eq!(corpus.state().generation, previous + 2);
     corpus.verify().unwrap();
@@ -684,7 +687,10 @@ fn each_publication_writes_only_the_records_it_adds() {
     assert_eq!(segments[4].records.attempts[0], state.records.attempts[1]);
     for reservation in [&segments[1], &segments[3]] {
         assert!(reservation.records.artifacts.is_empty());
-        assert!(reservation.records.observations.is_empty());
+        assert_eq!(
+            reservation.records.observations,
+            [] as [voidport_lkml::model::Observation; 0]
+        );
         assert_eq!(reservation.records.links, Links::default());
     }
     for (finished, digest) in [(&segments[2], &child), (&segments[4], &parent)] {

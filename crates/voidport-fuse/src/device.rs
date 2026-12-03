@@ -262,7 +262,7 @@ pub(crate) mod tests {
         let (header, payload) = answer(&kernel);
         assert_eq!(header.error.get(), -Errno::NOENT.raw_os_error());
         assert_eq!(header.unique.get(), 77);
-        assert!(payload.is_empty());
+        assert_eq!(payload, [] as [u8; 0]);
     }
 
     #[test]
@@ -287,7 +287,7 @@ pub(crate) mod tests {
             (header.unique.get(), header.error.get()),
             (0, NotifyCode::Resend.wire())
         );
-        assert!(payload.is_empty());
+        assert_eq!(payload, [] as [u8; 0]);
     }
 
     #[test]

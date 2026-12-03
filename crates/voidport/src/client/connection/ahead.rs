@@ -455,7 +455,7 @@ mod tests {
         drop(checkout.give_back());
 
         let (data, taken) = stream.take(data(4).await).await;
-        assert!(data.filled().is_empty());
+        assert_eq!(data.filled(), b"");
         assert!(
             matches!(taken, Taken::Closed(closing) if closing == Closing::done(true)),
             "{taken:?}"

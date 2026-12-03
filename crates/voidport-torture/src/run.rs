@@ -885,8 +885,9 @@ mod tests {
     fn nothing_in_flight_is_judged_at_once() {
         let crew = [Worker::new(Class::Walk, 0), Worker::new(Class::Xattr, 0)];
         let reference = Reference::new(PathBuf::new());
-        assert!(
-            wait_for_the_operations_in_flight(&crew, &reference, &Progress::default()).is_empty()
+        assert_eq!(
+            wait_for_the_operations_in_flight(&crew, &reference, &Progress::default()),
+            Vec::new()
         );
     }
 

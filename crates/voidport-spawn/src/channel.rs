@@ -206,7 +206,7 @@ mod tests {
         let (sender, receiver) = socket_pair();
         drop(sender);
         let datagram = receive(&receiver, 8, 0).expect("the end");
-        assert!(datagram.bytes.is_empty());
+        assert_eq!(datagram.bytes, [] as [u8; 0]);
         assert!(datagram.descriptors.is_empty());
     }
 }

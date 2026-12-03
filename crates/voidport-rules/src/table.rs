@@ -569,7 +569,7 @@ mod tests {
         assert_eq!(rule.mode, ShareMode::Rw);
         let backing = rule.backing.as_ref().expect("admitting rule is backed");
         assert_eq!(backing.graft(), &HostTarget::new("/srv/project"));
-        assert!(backing.relative().is_empty());
+        assert_eq!(backing.relative(), []);
         assert!(backing.is_graft_root());
     }
 

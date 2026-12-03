@@ -105,7 +105,10 @@ fn a_signal_during_cleanup_lets_the_cleanup_finish() {
         release(&attempt.join("identify-release"));
         assert_eq!(child.wait().unwrap().code(), Some(1), "{}", setup.error);
         let recorded = interrupted_attempt(&fixture, setup.error);
-        assert!(recorded.deliveries.is_empty());
+        assert_eq!(
+            recorded.deliveries,
+            [] as [voidport_lkml::model::Delivery; 0]
+        );
         assert!(!attempt.join("query.json").exists());
         assert!(!fixture.attempt(2).exists());
         assert!(has_exited(&daemon));

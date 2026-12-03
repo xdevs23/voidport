@@ -425,7 +425,7 @@ mod tests {
         assert_eq!(Screen::Overview.step(false), Screen::Logs);
         assert_eq!(Screen::Logs.step(true), Screen::Overview);
         for screen in SCREENS {
-            assert!(!screen.title().is_empty());
+            assert_ne!(screen.title(), "");
         }
         assert!(Screen::Namespaces.is_list());
         assert!(!Screen::Overview.is_list());
@@ -439,7 +439,7 @@ mod tests {
         assert!(!model.connection.is_connected());
         assert!(model.server.ready().is_none());
         assert!(model.selected_namespace().is_none());
-        assert!(model.keys().is_empty());
+        assert_eq!(model.keys(), Vec::<String>::new());
         assert!(model.selection().is_none());
     }
 
