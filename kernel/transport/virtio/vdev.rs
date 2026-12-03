@@ -164,6 +164,17 @@ impl VirtioDevice {
         features[(BIT / u64::BITS) as usize] & (1 << (BIT % u64::BITS)) != 0
     }
 
+    /// The shared memory region `id` of the device, or `None` when its
+    /// transport has no shared memory regions or the device has no region
+    /// `id`.
+    pub(super) fn shm_region(&self, id: u8) -> Option<generated::virtio_shm_region> {
+        let get_shm_region = self.config().get_shm_region?;
+        let mut region = generated::virtio_shm_region { addr: 0, len: 0 };
+        // SAFETY: the device is live, by the type invariant, and `region` is
+        // a record the transport fills.
+        unsafe { get_shm_region(self.as_raw(), &mut region, id) }.then_some(region)
+    }
+
     /// Finds a queue for each entry of `info`, and stores it in the same
     /// entry of `vqs`.
     ///

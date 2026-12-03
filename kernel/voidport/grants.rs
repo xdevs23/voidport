@@ -21,6 +21,7 @@ use voidport_session::time::{deadline_verdict, DeadlineVerdict, Instant};
 use voidport_session::window::{Granted, Validity};
 
 use crate::clock::{boottime_now, wait_until};
+use crate::dax::{DaxMount, Zap};
 use crate::diag::warn_limited;
 use crate::inodes::{Inodes, Scope};
 use crate::node::end_streams;
@@ -260,17 +261,29 @@ fn before(fills_until: u64, now: Instant) -> bool {
 /// What the mount caches under the grants of its session: the page cache as
 /// the leases cover it, and the attributes and names as the delegations of
 /// the server cover them.
+#[derive(Clone)]
 pub(crate) struct MountCache {
     gate: Arc<FillGate>,
     inodes: Arc<Inodes>,
     kept: Arc<Kept>,
+    /// The DAX window of the mount, whose slots of a file a recall takes
+    /// back, since the writer it lets go ahead may truncate the file.
+    dax: Option<Arc<DaxMount>>,
 }
 
 impl MountCache {
-    pub(crate) fn new(inodes: Arc<Inodes>) -> Result<Arc<Self>> {
+    pub(crate) fn new(inodes: Arc<Inodes>, dax: Option<Arc<DaxMount>>) -> Result<Arc<Self>> {
         let gate = Arc::pin_init(FillGate::new(), GFP_KERNEL)?;
         let kept = Arc::new(Kept::new(gate.clone()), GFP_KERNEL)?;
-        Ok(Arc::new(Self { gate, inodes, kept }, GFP_KERNEL)?)
+        Ok(Arc::new(
+            Self {
+                gate,
+                inodes,
+                kept,
+                dax,
+            },
+            GFP_KERNEL,
+        )?)
     }
 
     pub(crate) fn gate(&self) -> &FillGate {
@@ -287,11 +300,11 @@ impl MountCache {
         if !session.start_lease(self.clone())? {
             return Ok(());
         }
-        let (gate, inodes, kept) = (self.gate.clone(), self.inodes.clone(), self.kept.clone());
+        let cache = MountCache::clone(self);
         let gate_for_cancel = self.gate.clone();
         session.spawn(
             c"voidport-lapse",
-            move |session| lapse(&session, &gate, &inodes, &kept),
+            move |session| lapse(&session, &cache),
             move || gate_for_cancel.close(),
         )
     }
@@ -302,8 +315,13 @@ impl LeaseHolder for MountCache {
         self.gate.granted(granted, sent);
     }
 
+    /// The slots of the DAX window that the connections of the session
+    /// mapped belong to the server again, so their guest mappings go.
     fn session_ended(&self, generation: u64) {
         self.gate.session_ended(generation);
+        if let Some(dax) = &self.dax {
+            dax.drop_stale();
+        }
     }
 
     fn recalled(&self, session: &Session, recall: Recall) -> Result {
@@ -311,10 +329,10 @@ impl LeaseHolder for MountCache {
         if pages {
             self.gate.recall_arrived(recall.node_id)?;
         }
-        let (gate, inodes, kept) = (self.gate.clone(), self.inodes.clone(), self.kept.clone());
+        let cache = MountCache::clone(self);
         let started = session.spawn(
             c"voidport-recall",
-            move |session| drop_for_recall(&session, &gate, &inodes, &kept, recall, pages),
+            move |session| drop_for_recall(&session, &cache, recall, pages),
             || {},
         );
         if started.is_err() && pages {
@@ -330,15 +348,14 @@ impl LeaseHolder for MountCache {
 
 /// Drops what `recall` covers of its node, and then replies to it. `pages`
 /// is whether it covers the pages, whose fills wait until the reply.
-fn drop_for_recall(
-    session: &Session,
-    gate: &FillGate,
-    inodes: &Inodes,
-    kept: &Kept,
-    recall: Recall,
-    pages: bool,
-) {
+fn drop_for_recall(session: &Session, cache: &MountCache, recall: Recall, pages: bool) {
     let _scope = crate::task::NoFsScope::enter();
+    let MountCache {
+        gate,
+        inodes,
+        kept,
+        dax,
+    } = cache;
     let scope = Scope::Node(recall.node_id);
     if recall.covers.contains(Grants::ATTRIBUTES) {
         kept.drop_attributes(inodes, scope);
@@ -350,6 +367,11 @@ fn drop_for_recall(
         // SAFETY: `each` passes live inodes of the registry.
         inodes.each(scope, |inode| unsafe { crate::node::doubt_size(inode) });
         drop_pages(session, inodes, scope);
+        if let Some(dax) = dax {
+            if let Err(error) = dax.invalidate(recall.node_id, 0, Zap::FilePages) {
+                warn_limited!(Cache, "failed to reclaim DAX slots on recall: {error:?}");
+            }
+        }
     }
     if let Err(error) = session.recalled(recall) {
         warn_limited!(
@@ -365,10 +387,19 @@ fn drop_for_recall(
 }
 
 /// Drops every cached page, and the attributes and names kept, once the
-/// window lapses.
-fn lapse(session: &Session, gate: &FillGate, inodes: &Inodes, kept: &Kept) {
+/// window lapses, and the DAX slots whose connection ended.
+fn lapse(session: &Session, cache: &MountCache) {
     let _scope = crate::task::NoFsScope::enter();
+    let MountCache {
+        gate,
+        inodes,
+        kept,
+        dax,
+    } = cache;
     while gate.wait_for_lapse() {
+        if let Some(dax) = dax {
+            dax.drop_stale();
+        }
         kept.drop_attributes(inodes, Scope::Every);
         kept.expire_names();
         // SAFETY: `each` passes live inodes of the registry.

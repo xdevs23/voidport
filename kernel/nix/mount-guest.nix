@@ -321,7 +321,7 @@ let
       done_now
     fi
 
-    if [ "$VOIDPORT_FOCUS" = virtio ]; then
+    if [ "$VOIDPORT_FOCUS" = virtio ] || [ "$VOIDPORT_FOCUS" = dax ]; then
       mapping_case() {
         name=$1
         shift
@@ -351,6 +351,10 @@ let
       fi
       mapping_case virtio-read-write --read-write /virtio "$virtio"
       mapping_case virtio-mapping --mapping /virtio "$virtio"
+      if [ "$VOIDPORT_FOCUS" = dax ]; then
+        mapping_case dax-coherence --dax-coherence /virtio "$virtio"
+        mapping_case dax-evict --dax-evict /virtio "$virtio"
+      fi
       mapping_case virtio-restart --restart /virtio "$virtio"
 
       if umount /virtio && rmmod voidport; then

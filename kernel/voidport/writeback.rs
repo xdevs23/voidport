@@ -40,11 +40,14 @@ static FILE_VM_OPS: Table<bindings::vm_operations_struct> =
     });
 
 /// The server stores the access time, so the mapping changes no time of the
-/// file. A shared mapping shows and changes the cached pages of its file, so
-/// it fails for a file the server opened without a lease. A private mapping of
-/// such a file starts from the pages cached since the open, which dropped the
-/// pages cached before it, since the mapping lock held here leaves no room to
-/// wait for the server.
+/// file. A shared mapping of a file of a mount with a DAX window maps the
+/// pages of the host through the window, when the file has a whole page and
+/// the window maps a range for the access of the handle. Any other shared
+/// mapping shows and
+/// changes the cached pages of its file, so it fails for a file the server
+/// opened without a lease. A private mapping of such a file starts from the
+/// pages cached since the open, which dropped the pages cached before it,
+/// since the mapping lock held here leaves no room to wait for the server.
 pub(crate) unsafe extern "C" fn mmap_prepare(desc: *mut bindings::vm_area_desc) -> c_int {
     // SAFETY: the mapping code passes the live description of a new mapping
     // of an open voidport file.
@@ -56,6 +59,10 @@ pub(crate) unsafe extern "C" fn mmap_prepare(desc: *mut bindings::vm_area_desc) 
 /// `desc` is the live description of a new mapping of an open voidport file.
 unsafe fn prepare_mapping(desc: *mut bindings::vm_area_desc) -> Result {
     // SAFETY: the caller upholds the contract of this function.
+    if unsafe { crate::dax::shared_mapping(desc) } {
+        return Ok(());
+    }
+    // SAFETY: as above.
     let file = unsafe { (*desc).file };
     // SAFETY: as above.
     if let Some(pages) = unsafe { file_handle(file) }.map(Handle::pages) {

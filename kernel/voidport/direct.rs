@@ -114,7 +114,7 @@ pub(crate) unsafe fn read(
 /// # Safety
 ///
 /// `iter` is live for this access.
-unsafe fn count_of(iter: *const bindings::iov_iter) -> usize {
+pub(crate) unsafe fn count_of(iter: *const bindings::iov_iter) -> usize {
     // SAFETY: the caller keeps the iterator live, and every kind of iterator
     // has its count in this member.
     unsafe { (*iter).__bindgen_anon_1.__bindgen_anon_1.as_ref().count }

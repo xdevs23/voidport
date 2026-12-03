@@ -15,7 +15,7 @@ use super::{
     Notification, Outbound, PageData, Received, Removed, Reply, Transmit, FORGET_LEN,
 };
 use crate::socket::SCRATCH_LEN;
-use crate::virtio::{Chain, Channel, Reply as ChainReply, Returned, Room, Wait};
+use crate::virtio::{Chain, Channel, ChannelWindow, Reply as ChainReply, Returned, Room, Wait};
 use crate::wire::{
     read_header, read_piece, read_rest, Caller, Piece, ReadError, ReadFrame, Source, LIMITS,
 };
@@ -587,6 +587,10 @@ impl Link for ChannelLink {
 
     fn abort(&self) {
         self.channel.shut();
+    }
+
+    fn window(&self) -> Option<ChannelWindow> {
+        self.channel.window()
     }
 }
 

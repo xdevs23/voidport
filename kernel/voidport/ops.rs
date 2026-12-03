@@ -28,6 +28,7 @@ use crate::task::NoFsScope;
 use crate::wire::{reply_capacity, Caller, LIMITS};
 use voidport_proto::message::ResponseOutcome;
 
+pub(crate) mod dax;
 pub(crate) mod file;
 pub(crate) mod lease;
 pub(crate) mod namespace;

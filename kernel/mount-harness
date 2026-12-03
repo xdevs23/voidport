@@ -44,6 +44,12 @@ case "${VOIDPORT_FOCUS:-full}" in
       virtio-mount virtio-read-write virtio-mapping
       virtio-restart module-unload)
     ;;
+  dax)
+    expected_tests=(virtio-handover virtio-absent-tag
+      virtio-mount virtio-read-write virtio-mapping
+      dax-coherence dax-evict
+      virtio-restart module-unload)
+    ;;
   *) printf 'unknown focused suite\n' >&2; exit 1 ;;
 esac
 case "${VOIDPORT_KERNEL_MEMBER:-stable}" in

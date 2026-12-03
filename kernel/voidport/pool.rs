@@ -152,7 +152,9 @@ impl Lent<'_> {
         self.left = true;
     }
 
-    fn into_member(mut self) -> Member {
+    /// Keeps the connection lent until [`Pool::give_back`] gives `Member`
+    /// back.
+    pub(crate) fn into_member(mut self) -> Member {
         self.left = true;
         self.member.clone()
     }

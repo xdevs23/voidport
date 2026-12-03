@@ -11,6 +11,7 @@ from fractions import Fraction
 import importlib.util
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import shutil
@@ -86,6 +87,27 @@ VIRTIO_FOCUS = "virtio"
 VHOST_USER_LISTENER = VhostUserListener("vhost-user.sock")
 KEEPER_SOCKET = "vm.sock"
 TAG = "voidport-0"
+# The focus whose guest boots with a virtio filesystem device of voidport that
+# has a DAX window of DAX_WINDOW bytes. QEMU offers it as a generic vhost-user
+# device, whose configuration and window the keeper describes.
+DAX_FOCUS = "dax"
+DAX_WINDOW = 64 * 1024 * 1024
+DEVICE_FOCUSES = frozenset({VIRTIO_FOCUS, DAX_FOCUS})
+# The device id of a filesystem device: section 5.11 of the virtio 1.3
+# specification, checked 2026-12-03.
+VIRTIO_ID_FS = 26
+# The size of `struct virtio_fs_config` of the Linux uapi header
+# include/uapi/linux/virtio_fs.h: a tag of 36 bytes and the le32 count of
+# request queues, checked 2026-12-03.
+VIRTIO_FS_CONFIG_SIZE = 40
+# The size QEMU gives each queue of a vhost-user-fs-pci device by default, so
+# the queues of both device foci have the same size.
+QUEUE_SIZE = 128
+# The fixture that the host and the guest of the dax focus map at once, and the
+# bytes each side stores in it for the other side to read.
+DAX_LIVE_FILE = "dax-live.bin"
+DAX_HOST_BYTES = b"from-host-live\x00"
+DAX_GUEST_BYTES = b"from-guest-live"
 # The file to which the virtio console of every guest is written. Init sends
 # its standard output and standard error and those of every program it runs
 # there, so the serial console contains the records of the kernel log only. The
@@ -194,13 +216,42 @@ def lay_tree(tree, note, pattern):
         "hello.sh": b"#!/bin/sh\nprintf 'hello from the mount\\n'\n",
         "secret.txt": b"restricted", "grow.txt": b"small",
         "mtime.txt": b"before", "swap": b"a file for now", "artifact.jar": b"jar",
-        "lock": b"", "leased.txt": b"first",
+        "lock": b"", "leased.txt": b"first", DAX_LIVE_FILE: bytes(4096),
     }.items():
         (tree / name).write_bytes(data)
     (tree / "hello.sh").chmod(0o755)
     (tree / "secret.txt").chmod(0o600)
     (tree / "link").symlink_to("note.txt")
     os.mkfifo(tree / "fifo")
+
+
+@dataclasses.dataclass
+class HostMapping:
+    """A shared writable mapping of a whole file of the tree, which the host
+    keeps open while the guest maps the same file."""
+    file: typing.BinaryIO
+    mapping: mmap.mmap
+
+    @classmethod
+    def open(cls, path):
+        file = path.open("r+b")
+        try:
+            mapping = mmap.mmap(file.fileno(), 0, flags=mmap.MAP_SHARED,
+                                prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        except BaseException:
+            file.close()
+            raise
+        return cls(file, mapping)
+
+    def store(self, data):
+        self.mapping[:len(data)] = data
+
+    def load(self, length):
+        return self.mapping[:length]
+
+    def close(self):
+        self.mapping.close()
+        self.file.close()
 
 
 def lock_free(path):
@@ -303,6 +354,7 @@ async def run(args, work):
     children = []
     server = vm = None
     writer = None
+    host_mapping = None
     outcome = {"verdict": "incomplete"}
     (work / "verdict.json").write_bytes(events.encode(outcome))
     try:
@@ -313,7 +365,8 @@ async def run(args, work):
             namespace = {"name": args.namespace, "rules": [
                 {"path": "/tree", "mode": "rw", "target": str(tree)}
             ]}
-        virtio = args.focus == VIRTIO_FOCUS
+        virtio = args.focus in DEVICE_FOCUSES
+        dax = args.focus == DAX_FOCUS
         device_listeners = [VHOST_USER_LISTENER] if virtio else []
         state = state_of([LISTENER, *device_listeners], namespace)
         if closure:
@@ -326,9 +379,13 @@ async def run(args, work):
         if virtio:
             keeper_directory = work / "keeper"
             keeper_directory.mkdir()
+            device_description = [
+                "--tag", TAG, "--queues", str(PROCESSORS), "--dax-window", str(DAX_WINDOW),
+            ] if dax else []
             keeper = await Child.start(
                 [args.keeper, "--vm", KEEPER_SOCKET, "--server",
-                 os.path.relpath(server_directory / VHOST_USER_LISTENER.path, keeper_directory)],
+                 os.path.relpath(server_directory / VHOST_USER_LISTENER.path, keeper_directory),
+                 *device_description],
                 keeper_directory, "keeper", cwd=keeper_directory,
             )
             children.append(keeper)
@@ -348,12 +405,19 @@ async def run(args, work):
             # The backend of a vhost-user device maps guest memory, so the
             # memory is a file the keeper can hand on.
             machine += ",memory-backend=guest-memory"
+            if dax:
+                # The queue of urgent requests comes before the request queues.
+                filesystem = (f"vhost-user-test-device-pci,chardev=voidport,"
+                              f"virtio-id={VIRTIO_ID_FS},config_size={VIRTIO_FS_CONFIG_SIZE},"
+                              f"num_vqs={PROCESSORS + 1},vq_size={QUEUE_SIZE}")
+            else:
+                filesystem = (f"vhost-user-fs-pci,chardev=voidport,tag={TAG},"
+                              f"num-request-queues={PROCESSORS}")
             device = [
                 "-object", f"memory-backend-memfd,id=guest-memory,size={memory}M,share=on",
                 "-chardev", "socket,id=voidport,path="
                 + os.path.relpath(keeper_directory / KEEPER_SOCKET, attempt),
-                "-device", f"vhost-user-fs-pci,chardev=voidport,tag={TAG},"
-                f"num-request-queues={PROCESSORS}",
+                "-device", filesystem,
             ]
         command = [
             args.qemu, "-machine", machine, "-cpu", "host",
@@ -444,6 +508,20 @@ async def run(args, work):
                         holder.close()
                     elif operation is events.Operation.LOCK_FREE and args.mode == "mount":
                         acknowledged = lock_free(tree / "lock")
+                    elif (operation is events.Operation.DAX_HOST_MAP and args.mode == "mount"
+                          and not host_mapping):
+                        host_mapping = HostMapping.open(tree / DAX_LIVE_FILE)
+                    elif operation is events.Operation.DAX_HOST_WRITE and host_mapping:
+                        host_mapping.store(DAX_HOST_BYTES)
+                    elif operation is events.Operation.DAX_HOST_CHECK and host_mapping:
+                        try:
+                            stored = host_mapping.load(len(DAX_GUEST_BYTES))
+                        finally:
+                            host_mapping.close()
+                            host_mapping = None
+                        if stored != DAX_GUEST_BYTES:
+                            raise AssertionError(
+                                f"the host mapping shows {stored!r}, not the bytes the guest stored")
                     elif operation is events.Operation.COMPLETE:
                         if closure:
                             closure.complete(message.get("evidence"))
@@ -497,6 +575,8 @@ async def run(args, work):
         outcome = {"verdict": "fail", "reason": str(error)}
         raise
     finally:
+        if host_mapping:
+            host_mapping.close()
         cleanup_errors = []
         for child in reversed(children):
             try:
@@ -524,7 +604,7 @@ async def main():
     parser.add_argument("--mode", choices=("mount", "closure", "speed"), required=True)
     for name in ("guest", "server", "ctl", "qemu", "directory", "source"):
         parser.add_argument("--" + name, required=True)
-    parser.add_argument("--keeper", help="the keeper, which the virtio focus needs")
+    parser.add_argument("--keeper", help="the keeper, which the virtio and dax foci need")
     parser.add_argument("--python", default="python3")
     parser.add_argument("--focus", default="full")
     parser.add_argument("--bad-child-open", default="0")
@@ -536,8 +616,8 @@ async def main():
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("runs must be positive")
-    if args.focus == VIRTIO_FOCUS and args.keeper is None:
-        parser.error(f"the {VIRTIO_FOCUS} focus needs --keeper")
+    if args.focus in DEVICE_FOCUSES and args.keeper is None:
+        parser.error(f"the {args.focus} focus needs --keeper")
     directory = Path(args.directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     task = asyncio.current_task()

@@ -83,6 +83,8 @@ unsafe fn open_truncating(inode: *mut bindings::inode, file: *mut bindings::file
     // held.
     unsafe { write_back_all(inode) }?;
     // SAFETY: as above.
+    unsafe { crate::dax::truncating(inode, 0) }?;
+    // SAFETY: as above.
     let session_write = unsafe { SessionWrite::start(inode, Change::WholeNode) };
     // SAFETY: as above, with the invalidate lock held exclusively.
     unsafe { open_handle(inode, file, Some(&invalidate)) }?;
@@ -92,6 +94,9 @@ unsafe fn open_truncating(inode: *mut bindings::inode, file: *mut bindings::file
     Ok(())
 }
 
+/// A read that does not go past the page cache reads through the DAX window
+/// of the mount, when it has one, and through the page cache from the first
+/// byte the window does not map.
 unsafe extern "C" fn read_iter(iocb: *mut bindings::kiocb, to: *mut bindings::iov_iter) -> isize {
     // SAFETY: the VFS passes a live request on a voidport file and its
     // destination.
@@ -100,13 +105,16 @@ unsafe extern "C" fn read_iter(iocb: *mut bindings::kiocb, to: *mut bindings::io
         if crate::direct::bypasses_cache(file, crate::vfs::direct(iocb)) {
             length(crate::direct::read(iocb, to))
         } else {
-            length(refresh_size(file, false).map(|()| bindings::generic_file_read_iter(iocb, to)))
+            length(refresh_size(file, false).and_then(|()| {
+                crate::dax::read_iter(iocb, to)?
+                    .finish(|| bindings::generic_file_read_iter(iocb, to))
+            }))
         }
     }
 }
 
-/// A splice past the page cache reads through [`read_iter`] into pages that
-/// it then adds to the pipe.
+/// A splice past the page cache, or through the DAX window of the mount,
+/// reads through [`read_iter`] into pages that it then adds to the pipe.
 unsafe extern "C" fn splice_read(
     file: *mut bindings::file,
     position: *mut bindings::loff_t,
@@ -118,7 +126,8 @@ unsafe extern "C" fn splice_read(
     // pipe that the splice fills.
     unsafe {
         let o_direct = (*file).f_flags & bindings::O_DIRECT != 0;
-        if crate::direct::bypasses_cache(file, o_direct) {
+        let dax = inode_mount((*file).f_inode).dax().is_some();
+        if dax || crate::direct::bypasses_cache(file, o_direct) {
             bindings::copy_splice_read(file, position, pipe, len, flags)
         } else {
             length(
@@ -150,12 +159,13 @@ unsafe extern "C" fn llseek(
 
 /// Asks the server for the attributes of the file when `always` holds, or
 /// when a recall or a lapse let the host change its size, so that a read or a
-/// seek through the page cache ends at the size the file has on the server.
+/// seek through the page cache, or an access through the DAX window, ends at
+/// the size the file has on the server.
 ///
 /// # Safety
 ///
 /// `file` is a live voidport file.
-unsafe fn refresh_size(file: *mut bindings::file, always: bool) -> Result {
+pub(crate) unsafe fn refresh_size(file: *mut bindings::file, always: bool) -> Result {
     // SAFETY: the caller upholds the contract of this function, and the
     // inode of a live file is live.
     let inode = unsafe { (*file).f_inode };

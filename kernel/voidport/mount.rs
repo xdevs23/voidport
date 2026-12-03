@@ -5,6 +5,7 @@ use kernel::prelude::*;
 use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::Arc;
 
+use crate::dax::{DaxMount, DaxWindow};
 use crate::grants::MountCache;
 use crate::handshake::Server;
 use crate::inodes::Inodes;
@@ -23,6 +24,8 @@ pub(crate) struct Mount {
     /// Every inode of the mount.
     pub(crate) inodes: Arc<Inodes>,
     pub(crate) grants: Arc<MountCache>,
+    /// The DAX window of the device of the server, on a device with one.
+    dax: Option<DaxWindow>,
     options: Options,
     /// How many writes this mount applied: the count the session core places
     /// replies with attributes by.
@@ -33,10 +36,16 @@ pub(crate) struct Mount {
 impl Mount {
     pub(crate) fn new(session: Arc<Session>, options: Options) -> Result<Self> {
         let inodes = Arc::pin_init(Inodes::new(), GFP_KERNEL)?;
+        let dax = session
+            .shm_window()
+            .map(|window| DaxWindow::new(session.clone(), window))
+            .transpose()?;
+        let dax_mount = dax.as_ref().map(|window| window.mount().clone());
         Ok(Self {
+            grants: MountCache::new(inodes.clone(), dax_mount)?,
             session,
-            grants: MountCache::new(inodes.clone())?,
             inodes,
+            dax,
             options,
             writes: Atomic::new(0),
             // SAFETY: calls into the kernel's random source, which needs no
@@ -59,6 +68,12 @@ impl Mount {
 
     pub(crate) fn direct_io(&self) -> bool {
         self.options.direct_io
+    }
+
+    /// The DAX window of the mount, or `None` for a server behind no device
+    /// with one.
+    pub(crate) fn dax(&self) -> Option<&DaxMount> {
+        self.dax.as_ref().map(|window| &**window.mount())
     }
 
     /// A caller reads it before it sends a request whose reply includes

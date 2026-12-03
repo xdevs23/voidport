@@ -103,6 +103,11 @@ unsafe fn change(
         // SAFETY: as above.
         unsafe { write_back_all(inode) }?;
         // SAFETY: as above.
+        if attr.ia_size < unsafe { crate::inode::Inode::from_raw(inode) }.size() {
+            // SAFETY: as above, with the invalidate lock held exclusively.
+            unsafe { crate::dax::truncating(inode, request.size.get()) }?;
+        }
+        // SAFETY: as above.
         let session_write = unsafe { SessionWrite::start(inode, Change::WholeNode) };
         let reply = session.setattr(caller, node_id, request)?;
         // The reply shows the file after the size change, so it is placed at

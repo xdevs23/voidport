@@ -2,7 +2,7 @@
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead as _, BufReader, Lines};
+use std::io::{self, BufRead as _, BufReader, Lines, Read as _};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -289,7 +289,7 @@ pub fn mapping(mount: &Mount) -> io::Result<()> {
         (libc::MAP_SHARED, "a shared mapping"),
     ] {
         let mapping = Mapping::new(&served, pattern.len(), libc::PROT_READ, flags)?;
-        mapping.copy_first_byte()?;
+        mapping.copy_byte_at(0)?;
         require_same(mapping.bytes(), &pattern, what);
     }
     write_through_mapping(mount, &pattern)?;
@@ -387,6 +387,151 @@ pub fn restart(mount: &Mount) -> io::Result<()> {
         &fs::read(view.file(name))?,
         &pattern,
         "a file written after the restart",
+    );
+    Ok(())
+}
+
+/// The fixture that the host and the guest map at once, and the bytes each
+/// side stores in it for the other side to read, as `run-guest.py` names
+/// them.
+const DAX_LIVE_FILE: &str = "dax-live.bin";
+const DAX_HOST_BYTES: &[u8] = b"from-host-live\0";
+const DAX_GUEST_BYTES: &[u8] = b"from-guest-live";
+
+/// A store on either side of a file mapped through the DAX window shows on
+/// the other side at once: the mapping the guest made before the host stored
+/// shows the stored bytes with no read, sync or new mapping, and the host
+/// reads the bytes the guest stores from the mapping it keeps.
+pub fn dax_coherence(mount: &Mount) -> io::Result<()> {
+    // Open and map on the host first so the guest opens an unleased handle
+    // alongside a live host mapping: MAP_SHARED succeeds only because DAX maps
+    // the host page directly, and the subsequent host store triggers no recall
+    // or guest page fault.
+    host("dax-host-map")?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mount.file(DAX_LIVE_FILE))?;
+    let len = usize::try_from(file.metadata()?.len()).expect("an addressable file");
+    let mapping = Mapping::new(
+        &file,
+        len,
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_SHARED,
+    )?;
+    require_same(mapping.bytes(), &vec![0; len], "the file before the host stored");
+    host("dax-host-write")?;
+    require_same(
+        mapping.first_bytes(DAX_HOST_BYTES.len()),
+        DAX_HOST_BYTES,
+        "the bytes the host stored, through the live mapping without a recall",
+    );
+    // SAFETY: the mapping is writable and longer than the bytes, and no slice
+    // of it is borrowed while they are copied in.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            DAX_GUEST_BYTES.as_ptr(),
+            mapping.address.cast::<u8>(),
+            DAX_GUEST_BYTES.len(),
+        );
+    }
+    host("dax-host-check")
+}
+
+/// Bytes that differ at every offset within 251 bytes, so bytes read from
+/// the wrong place do not compare equal.
+fn counting_bytes(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|index| u8::try_from(index % 251).expect("a remainder below 251"))
+        .collect()
+}
+
+/// A shared mapping of a file larger than two slots of a window of 64 MiB,
+/// whose slots are 2 MiB, reads every slot, and a truncation of the file
+/// while it is mapped, to a size in the middle of a slot, takes the slots
+/// past the new end back: the bytes before the end read as before, a fault
+/// past the end fails, and the server keeps the size the guest gave the
+/// file, since no slot maps a byte past the end of the file.
+pub fn dax_evict(mount: &Mount) -> io::Result<()> {
+    let name = "dax-evict.bin";
+    let len = 5 << 20;
+    let content = counting_bytes(len);
+    fs::write(mount.file(name), &content)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mount.file(name))?;
+    let mapping = Mapping::new(
+        &file,
+        len,
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_SHARED,
+    )?;
+    require_same(mapping.bytes(), &content, "a shared mapping across slots");
+    require_same(&fs::read(mount.file(name))?, &content, "a read across slots");
+
+    let kept = (len / 2) & !(page_size() - 1);
+    file.set_len(u64::try_from(kept).expect("a length"))?;
+    require_same(
+        mapping.first_bytes(kept),
+        &content[..kept],
+        "the mapping before the new end",
+    );
+    require_same(
+        &fs::read(mount.file(name))?,
+        &content[..kept],
+        "a read after the truncation",
+    );
+    let error = mapping
+        .copy_byte_at(kept)
+        .expect_err("a copy from the mapping past the end of the file");
+    assert_eq!(error.raw_os_error(), Some(libc::EFAULT), "{error}");
+    drop(mapping);
+    drop(file);
+
+    let view = mount.view()?;
+    require_same(
+        &fs::read(view.file(name))?,
+        &content[..kept],
+        "the truncated file on the server",
+    );
+    dax_partial_tail(mount)
+}
+
+/// A non-page-aligned file reads its whole pages from the DAX window and its
+/// trailing partial page from the page cache in one read, maps every byte
+/// cleanly through a shared mapping without SIGBUS, and keeps its exact size
+/// on the server.
+fn dax_partial_tail(mount: &Mount) -> io::Result<()> {
+    let name = "dax-tail.bin";
+    let whole_pages = 2 << 20;
+    let len = whole_pages + 137;
+    let content = counting_bytes(len);
+    fs::write(mount.file(name), &content)?;
+
+    let mut rw_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mount.file(name))?;
+    let mut read_once = vec![0; len + 1];
+    let read = rw_file.read(&mut read_once)?;
+    require_same(&read_once[..read], &content, "one O_RDWR read of whole pages plus partial tail");
+    require_same(&fs::read(mount.file(name))?, &content, "an O_RDONLY read to the end");
+
+    let mapping = Mapping::new(&rw_file, len, libc::PROT_READ, libc::MAP_SHARED)?;
+    require_same(
+        mapping.bytes(),
+        &content,
+        "a shared mapping of a non-page-aligned file reads every byte",
+    );
+    drop(mapping);
+    drop(rw_file);
+
+    let view = mount.view()?;
+    require_same(
+        &fs::read(view.file(name))?,
+        &content,
+        "the file on the server",
     );
     Ok(())
 }

@@ -33,10 +33,14 @@ use voidport_proto::chain::{ChainId, ChainKind, ChannelNumber};
 
 mod chain;
 mod queue;
+mod shm;
 mod vdev;
 
 pub use chain::{Chain, Reply, Returned};
 pub use queue::Room;
+pub use shm::{
+    ChannelWindow, HolderRegistration, LentSlot, ShmWindow, SlotHolder, SlotSpan, WindowSlot,
+};
 
 use chain::Mailbox;
 use queue::Queue;
@@ -57,6 +61,14 @@ const TAG_LEN: usize = offset_of!(generated::virtio_fs_config, num_request_queue
     - offset_of!(generated::virtio_fs_config, tag);
 
 const TAG_PREFIX: &[u8] = b"voidport-";
+
+/// The id of the shared memory region of a virtio filesystem device that is
+/// its DAX window. The build fails if the id does not fit the parameter of
+/// the transport.
+const CACHE_SHMID: u8 = {
+    assert!(generated::VIRTIO_FS_SHMCAP_ID_CACHE == 0);
+    0
+};
 
 /// The tag of a virtio filesystem device, by which a mount selects the
 /// device.
@@ -298,6 +310,8 @@ pub struct Device {
     /// Where the device returns the reset chain, which ends the channels
     /// that an earlier driver left open.
     reset: Arc<Mailbox>,
+    /// The DAX window, on a device that has one.
+    shm: Option<Arc<ShmWindow>>,
 }
 
 // SAFETY: the device record is used only through the virtio core, which
@@ -332,13 +346,20 @@ impl Device {
         self.reset.wait_idle()
     }
 
+    /// The DAX window of the device, which every mount on it shares, or
+    /// `None` on a device without one.
+    pub fn shm_window(&self) -> Option<Arc<ShmWindow>> {
+        self.shm.clone()
+    }
+
     /// Opens a channel with a number no channel of this driver had on the
     /// device.
     pub fn open(self: &Arc<Self>) -> Result<Channel> {
+        let number = ChannelNumber(self.channels.fetch_add(1, Relaxed) + 1);
         let channel = Channel {
             device: self.clone(),
-            number: ChannelNumber(self.channels.fetch_add(1, Relaxed) + 1),
-            mailbox: Mailbox::new()?,
+            number,
+            mailbox: Mailbox::new(number, self.shm.clone())?,
         };
         let close = channel.new_chain(ChainKind::Close, &[], 0)?;
         channel.mailbox.keep_close(close);
@@ -433,6 +454,7 @@ impl Device {
             longest = longest.min(size);
             queues.push(Queue::new(vq)?, GFP_KERNEL)?;
         }
+        let shm = vdev.shm_region(CACHE_SHMID).and_then(map_cache_window);
         let device = Arc::new(
             Device {
                 vdev: NonNull::from(vdev),
@@ -442,7 +464,8 @@ impl Device {
                 longest,
                 indirect: vdev.has_feature::<{ generated::VIRTIO_RING_F_INDIRECT_DESC }>(),
                 channels: Atomic::new(0),
-                reset: Mailbox::new()?,
+                reset: Mailbox::new(ChannelNumber(0), None)?,
+                shm,
             },
             GFP_KERNEL,
         )?;
@@ -506,6 +529,14 @@ impl Device {
         // uses no chain any more, and no task uses a queue that is retired.
         unsafe { self.vdev().del_vqs() };
     }
+}
+
+/// The DAX window of a device mapped from `region`, or `None` when it cannot
+/// be mapped, which leaves the mounts on the device without one.
+fn map_cache_window(region: generated::virtio_shm_region) -> Option<Arc<ShmWindow>> {
+    ShmWindow::map(&region)
+        .inspect_err(|error| pr_warn!("failed to map virtio DAX window: {:?}\n", error))
+        .ok()
 }
 
 /// One connection of a session on a device: chains of one channel number,
@@ -577,6 +608,12 @@ impl Channel {
             return Err(EIO);
         }
         queue.room(&self.mailbox, kind, self.device.slots(descriptors), wait)
+    }
+
+    /// The DAX window of the device as this channel uses it, or `None` on a
+    /// device without one.
+    pub fn window(&self) -> Option<ChannelWindow> {
+        self.mailbox.window()
     }
 
     /// The next chain of this channel that the device returned, with the

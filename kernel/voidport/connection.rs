@@ -32,6 +32,7 @@ use crate::handshake;
 use crate::part::{ended, for_first_bytes, Part, Step};
 use crate::socket::SCRATCH_LEN;
 use crate::stats::{self, Counted, Event, Gauge, Reference};
+use crate::virtio::ChannelWindow;
 use crate::wire::{
     encode, read_header, read_piece, read_rest, request_len, Caller, Kept, Piece, ReadError,
     ReadFrame, Source, LIMITS,
@@ -1254,6 +1255,12 @@ trait Link: Send + Sync {
     /// Shuts both directions of a link that ended cleanly, which ends a
     /// drain and cuts a request still in progress.
     fn abort(&self);
+
+    /// The DAX window of the device the link travels on, as the link uses
+    /// it. `None` for a link on a device without one, and for a stream.
+    fn window(&self) -> Option<ChannelWindow> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1361,6 +1368,12 @@ impl Connection {
 
     pub(crate) fn death(&self) -> Option<Death> {
         self.state.lock().death
+    }
+
+    /// The DAX window of the device of the connection, as its channel uses
+    /// it, or `None` on a link without one.
+    pub(crate) fn window(&self) -> Option<ChannelWindow> {
+        self.link.window()
     }
 
     pub(crate) fn carried(&self) -> bool {

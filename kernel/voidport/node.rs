@@ -722,6 +722,7 @@ fn timestamp(time: &Timespec) -> Timestamp {
 pub(crate) unsafe fn evict(inode: *mut bindings::inode) {
     // SAFETY: the evict path passes a live inode this filesystem owns.
     unsafe {
+        crate::dax::evicting(inode);
         bindings::truncate_inode_pages_final((*inode).i_mapping);
         bindings::clear_inode(inode);
         let private = (*inode).i_private;

@@ -2,9 +2,9 @@
 quiet_cmd_voidport_vfs_bindgen = BINDGEN $@
       cmd_voidport_vfs_bindgen = $(call voidport-bindgen,fs.h, \
 	--allowlist-type 'fs_context|fs_context_operations|fs_context_purpose|fs_context_phase|p_log|fc_log|fs_parameter|fs_parameter_spec|fs_parse_result|fs_value_type|fs_param_type|kstatfs|xattr_handler|file_lock|file_lock_core|file_lock_operations|lock_manager_operations|nfs_lock_info|nfs4_lock_info|nlm_lockowner|nfs4_lock_state|fs_struct' \
-	--allowlist-function '__fs_parse|get_tree_nodev|logfc|fs_param_is_u32|fs_param_is_string|posix_acl_from_xattr|posix_acl_to_xattr|posix_acl_update_mode' \
+	--allowlist-function '__fs_parse|get_tree_nodev|logfc|fs_param_is_u32|fs_param_is_string|posix_acl_from_xattr|posix_acl_to_xattr|posix_acl_update_mode|vmf_insert_pfn|unmap_mapping_range' \
 	--allowlist-var 'XATTR_CREATE|XATTR_REPLACE|XATTR_NAME_POSIX_ACL_.*|ACL_TYPE_ACCESS|ACL_TYPE_DEFAULT|FL_SLEEP|LOOKUP_RCU|SB_RDONLY|SB_POSIXACL|SB_SYNCHRONOUS|FMODE_OPENED|FMODE_CREATED|FMODE_CAN_ODIRECT|FOP_DONTCACHE|FGP_LOCK|FGP_CREAT|IOCB_DSYNC|IOCB_SYNC', \
-	linux/filelock.h linux/fs_context.h linux/fs_parser.h linux/fs_struct.h \
+	linux/filelock.h linux/fs_context.h linux/fs_parser.h linux/fs_struct.h linux/mm.h \
 	linux/namei.h linux/pagemap.h linux/posix_acl.h linux/posix_acl_xattr.h \
 	linux/statfs.h linux/xattr.h)
 

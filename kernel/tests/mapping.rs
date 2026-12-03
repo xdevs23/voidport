@@ -37,10 +37,18 @@ impl Mapping {
     }
 
     fn bytes(&self) -> &[u8] {
-        // SAFETY: every mapping this test creates has PROT_READ, and the host
-        // neither truncates nor changes a mapped fixture while a slice of it
-        // is in use.
-        unsafe { std::slice::from_raw_parts(self.address.cast(), self.len) }
+        self.first_bytes(self.len)
+    }
+
+    /// The first `len` bytes of the mapping, all of which lie before the end
+    /// of the file.
+    fn first_bytes(&self, len: usize) -> &[u8] {
+        assert!(len <= self.len, "bytes of the mapping");
+        // SAFETY: every mapping this test creates has PROT_READ, the caller
+        // reads only bytes before the end of the file, and the host neither
+        // truncates nor changes a mapped fixture while a slice of it is in
+        // use.
+        unsafe { std::slice::from_raw_parts(self.address.cast(), len) }
     }
 
     /// Whether the first page of the mapping is in the page cache.
@@ -55,13 +63,17 @@ impl Mapping {
         }
     }
 
-    /// Copies the first byte of the mapping into a pipe. A fault the module
-    /// fails ends that copy with EFAULT, where a load would raise SIGBUS.
-    fn copy_first_byte(&self) -> io::Result<()> {
+    /// Copies the byte at `offset` of the mapping into a pipe. A fault the
+    /// module fails ends that copy with EFAULT, where a load would raise
+    /// SIGBUS.
+    fn copy_byte_at(&self, offset: usize) -> io::Result<()> {
+        assert!(offset < self.len, "a byte of the mapping");
         let (_reader, writer) = io::pipe()?;
-        // SAFETY: the byte is the first one of the live mapping this object
-        // owns, and the kernel reads it on behalf of the call.
-        if unsafe { libc::write(writer.as_raw_fd(), self.address, 1) } == 1 {
+        // SAFETY: the byte lies inside the live mapping this object owns, and
+        // the kernel reads it on behalf of the call.
+        let byte = unsafe { self.address.cast::<u8>().add(offset) };
+        // SAFETY: as above.
+        if unsafe { libc::write(writer.as_raw_fd(), byte.cast(), 1) } == 1 {
             Ok(())
         } else {
             Err(io::Error::last_os_error())
@@ -288,6 +300,12 @@ fn main() -> io::Result<()> {
     }
     if first == "--restart" {
         return transports::restart(&transports::Mount::from_args(args));
+    }
+    if first == "--dax-coherence" {
+        return transports::dax_coherence(&transports::Mount::from_args(args));
+    }
+    if first == "--dax-evict" {
+        return transports::dax_evict(&transports::Mount::from_args(args));
     }
     if first == "--record-locks" {
         let path = args.next().expect("path of the locked file");

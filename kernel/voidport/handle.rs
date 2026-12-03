@@ -4,6 +4,7 @@ use kernel::bindings;
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::{new_spinlock, Arc, ArcBorrow, SpinLock};
+use voidport_proto::ops::dax::WindowAccess;
 use voidport_session::cache::Pages;
 
 use crate::cleanup::Closing;
@@ -76,6 +77,18 @@ impl Handle {
 
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// What the server maps of the file into the DAX window through the
+    /// handle: for reading through a handle that may read, and for writing
+    /// as well through one that may also write. `None` for a handle that may
+    /// not read, through which the server maps nothing.
+    pub(crate) fn window_access(&self) -> Option<WindowAccess> {
+        match self.flags & bindings::O_ACCMODE {
+            bindings::O_RDONLY => Some(WindowAccess::Read),
+            bindings::O_RDWR => Some(WindowAccess::ReadWrite),
+            _ => None,
+        }
     }
 
     pub(crate) fn pages(&self) -> Pages {

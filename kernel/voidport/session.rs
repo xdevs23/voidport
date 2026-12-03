@@ -33,10 +33,12 @@ use crate::socket::Network;
 use crate::stats;
 use crate::task::{FatalSignalsOnly, Killable};
 use crate::thread::Thread;
+use crate::virtio::ShmWindow;
 use crate::wire::{encode, request_len, Caller, LIMITS};
 
 pub(crate) mod lease;
 mod probe;
+pub(crate) mod window;
 mod worker;
 
 /// What a read answers when its caller left while the reply was streaming
@@ -129,6 +131,8 @@ pub(crate) struct Session {
     listeners: Mutex<Listeners>,
     #[pin]
     pub(crate) lease: lease::Lease,
+    #[pin]
+    window: window::Window,
 }
 
 pub(crate) struct Owned {
@@ -417,6 +421,7 @@ impl Session {
                 cleanup_ready <- new_condvar!("voidport::cleanup_ready"),
                 listeners <- new_mutex!(Listeners::default(), "voidport::listeners"),
                 lease <- lease::Lease::new(),
+                window <- window::Window::new(),
             }),
             GFP_KERNEL,
         )
@@ -429,6 +434,12 @@ impl Session {
 
     pub(crate) fn path(&self) -> &[u8] {
         self.dialer.path()
+    }
+
+    /// The DAX window of the device of the server, which every mount on the
+    /// device shares, or `None` for a server behind no device with one.
+    pub(crate) fn shm_window(&self) -> Option<Arc<ShmWindow>> {
+        self.dialer.shm_window()
     }
 
     /// Starts the thread that reads the first connection. It starts once, and a
@@ -1015,6 +1026,7 @@ impl Session {
     pub(crate) fn close(&self) {
         let _scope = crate::task::NoFsScope::enter();
         self.lease.close();
+        self.window.close();
         // Once the session has started a thread, every connection it installs
         // is read by a thread of its own.
         let threaded = self

@@ -214,6 +214,9 @@ unsafe fn teardown(sb: *mut bindings::super_block) {
         }
         (*sb).s_fs_info = core::ptr::null_mut();
         let mount = KBox::from_raw(raw);
+        if let Some(dax) = mount.dax() {
+            dax.unmount();
+        }
         mount.session.close();
         drop(mount);
     }

@@ -20,7 +20,7 @@ use voidport_session::handshake::{self, HandshakeError, Negotiated};
 
 use crate::network::{NetworkWatch, WatchError};
 use crate::socket::{Endpoint, Network, Stream, Unconnected};
-use crate::virtio::{Channel, Device, Tag, Wait};
+use crate::virtio::{Channel, Device, ShmWindow, Tag, Wait};
 use crate::wire::{read_header, read_rest, ReadError, ReadFrame, Source, LIMITS};
 
 /// Where the sessions of a mount are.
@@ -399,6 +399,15 @@ impl Dialer {
                 KBox::try_pin_init(NetworkWatch::new(&self.network, changed), GFP_KERNEL).map(Some)
             }
             Server::Socket(Endpoint::Unix(_)) | Server::Device(_) => Ok(None),
+        }
+    }
+
+    /// The DAX window of the device of the server, or `None` for a server
+    /// behind no device with a window.
+    pub fn shm_window(&self) -> Option<Arc<ShmWindow>> {
+        match self.server {
+            Server::Device(tag) => Device::find(&tag)?.shm_window(),
+            Server::Socket(_) => None,
         }
     }
 

@@ -19,6 +19,7 @@ mod buffer;
 mod cleanup;
 mod compat;
 mod connection;
+mod dax;
 mod device_number;
 mod diag;
 mod direct;

@@ -12,6 +12,7 @@ use kernel::static_assert;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::chain::{ChainHead, ChainId, ChainKind, ChannelNumber, CHAIN_HEAD_LEN};
 
+use super::shm::{ChannelWindow, ShmWindow, WindowSlot};
 use super::Wait;
 use crate::pages::PageRef;
 use crate::part::Part;
@@ -393,6 +394,9 @@ impl Source for Reply<'_> {
 /// Where the device returns the chains of one channel.
 #[pin_data]
 pub(super) struct Mailbox {
+    number: ChannelNumber,
+    /// The shared memory window of the device, on a device that has one.
+    window: Option<Arc<ShmWindow>>,
     #[pin]
     post: Mutex<Post>,
     #[pin]
@@ -415,6 +419,9 @@ struct Post {
     shut: bool,
     /// The close chain, until it is made available.
     close: Option<Chain>,
+    /// Whether the device returned the close chain, after which the server
+    /// has no range of the window for the channel.
+    closed: bool,
 }
 
 impl Post {
@@ -451,9 +458,12 @@ impl Drop for Post {
 }
 
 impl Mailbox {
-    pub(super) fn new() -> Result<Arc<Self>> {
+    /// The mailbox of the channel `number` of a device with `window`.
+    pub(super) fn new(number: ChannelNumber, window: Option<Arc<ShmWindow>>) -> Result<Arc<Self>> {
         Arc::pin_init(
             pin_init!(Self {
+                number,
+                window,
                 post <- new_mutex!(Post {
                     returned: None,
                     in_flight: 0,
@@ -461,6 +471,7 @@ impl Mailbox {
                     built: 0,
                     shut: false,
                     close: None,
+                    closed: false,
                 }, "voidport::mailbox"),
                 changed <- new_condvar!("voidport::returned"),
             }),
@@ -514,10 +525,17 @@ impl Mailbox {
     }
 
     /// Hands `flight`, which the device returned, to the channel, and returns
-    /// the close chain when it is due now. A returned close chain is dropped,
-    /// and so is a returned reset chain, whose pages no one reads.
+    /// the close chain when it is due now. A returned close chain is dropped
+    /// once it frees the slots of the window parked for the channel, and a
+    /// returned reset chain is dropped, since no one reads its pages.
     pub(super) fn deliver(&self, mut flight: KBox<Flight>) -> Option<Chain> {
         if flight.closes() {
+            let mut post = self.post.lock();
+            post.closed = true;
+            if let Some(window) = &self.window {
+                window.release_parked(self.number);
+            }
+            drop(post);
             return None;
         }
         let mut post = self.post.lock();
@@ -535,6 +553,30 @@ impl Mailbox {
         drop(unread);
         self.changed.notify_all();
         due
+    }
+
+    /// The window of the device as the channel uses it, on a device that has
+    /// one.
+    pub(super) fn window(self: &Arc<Self>) -> Option<ChannelWindow> {
+        self.window
+            .as_ref()
+            .map(|_| ChannelWindow::new(self.clone()))
+    }
+
+    /// Whether `slot` is a slot of the window of the device of the channel.
+    pub(super) fn window_has(&self, slot: &WindowSlot) -> bool {
+        self.window.as_ref().is_some_and(|window| slot.of(window))
+    }
+
+    /// Parks `slot`, a slot of the window of the device of the channel, until
+    /// the device returned the close chain of the channel, or frees it when
+    /// the device returned it already. The lock of the post is held while the
+    /// slot is parked, so the return of the close chain, which frees the
+    /// parked slots under that lock, cannot come in between.
+    pub(super) fn park(&self, slot: WindowSlot) {
+        let post = self.post.lock();
+        slot.park(self.number, post.closed);
+        drop(post);
     }
 
     /// Shuts the channel, and returns the close chain when it is due now.
@@ -564,6 +606,7 @@ impl Mailbox {
     /// every chain of it.
     pub(super) fn next(&self, wait: Wait) -> Result<Option<Returned>> {
         let mut post = self.post.lock();
+        let mut signalled = false;
         loop {
             if let Some(mut flight) = post.returned.take() {
                 post.returned = flight.next.take();
@@ -577,6 +620,9 @@ impl Mailbox {
                     if self.changed.wait_interruptible(&mut post) {
                         return Err(ERESTARTSYS);
                     }
+                }
+                Wait::Always if !signalled => {
+                    signalled = self.changed.wait_interruptible(&mut post);
                 }
                 Wait::Always => self.changed.wait(&mut post),
             }

@@ -147,6 +147,40 @@ pub(crate) unsafe fn maps_shared(desc: *const bindings::vm_area_desc) -> bool {
     }
 }
 
+/// Marks a new mapping as one of page frames without pages, as
+/// `vmf_insert_pfn` requires: memory of a device, which a mapping never grows
+/// over and a core dump leaves out.
+///
+/// # Safety
+///
+/// `desc` is the live description of a new mapping, which the caller may
+/// change.
+pub(crate) unsafe fn set_pfnmap_flags(desc: *mut bindings::vm_area_desc) {
+    #[cfg(voidport_legacy_kernel)]
+    {
+        let flags =
+            bindings::VM_PFNMAP | bindings::VM_IO | bindings::VM_DONTEXPAND | bindings::VM_DONTDUMP;
+        // SAFETY: the caller upholds the contract of this function.
+        unsafe { (*desc).vm_flags |= flags as bindings::vm_flags_t };
+    }
+    // The bindings of the `VM_` flags of these kernels do not have their
+    // values, so the bits are set by their numbers. The first word of the
+    // flag bitmap has the bits of the one flag word of the older kernels.
+    #[cfg(not(voidport_legacy_kernel))]
+    {
+        let flags = [
+            bindings::VMA_PFNMAP_BIT,
+            bindings::VMA_IO_BIT,
+            bindings::VMA_DONTEXPAND_BIT,
+            bindings::VMA_DONTDUMP_BIT,
+        ]
+        .into_iter()
+        .fold(0, |flags: c_ulong, bit| flags | (1 << bit));
+        // SAFETY: the caller upholds the contract of this function.
+        unsafe { (*desc).vma_flags.__vma_flags[0] |= flags };
+    }
+}
+
 /// Remove the smallest entry using the available mutable cursor API.
 pub(crate) fn pop_first<K: Ord, V>(
     tree: &mut kernel::rbtree::RBTree<K, V>,
