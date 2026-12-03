@@ -40,6 +40,13 @@ impl Owner {
         Self { channel, stopped }
     }
 
+    /// The owner of a range no request names, so the next request over it
+    /// takes it back.
+    fn stopped(channel: ChannelNumber) -> Self {
+        let (_stopped_for_good, stopped) = watch::channel(true);
+        Self { channel, stopped }
+    }
+
     fn same_connection(&self, other: &Self) -> bool {
         self.stopped.same_channel(&other.stopped)
     }
@@ -98,6 +105,20 @@ enum MapFailure {
     /// handling of `RAM_READONLY_FD` fails a descriptor open for reading
     /// only.
     ReadOnlyRefused,
+    /// [`Self::ReadOnlyRefused`], and the frontend failed to take back the
+    /// page open for writing, which stays mapped at the offset of the range.
+    ReadOnlyRefusedProbeLeftMapped,
+}
+
+/// What became of the page open for writing that tells a refused map of a
+/// descriptor open for reading only apart.
+enum Probe {
+    /// The frontend mapped the page and took it back.
+    Unmapped,
+    /// The frontend mapped the page and failed to take it back.
+    LeftMapped,
+    /// The page was not mapped.
+    Failed,
 }
 
 struct Claimed {
@@ -188,8 +209,9 @@ impl DaxShmem {
 
     /// # Errors
     ///
-    /// `EOPNOTSUPP` without a frontend, or for a descriptor open for reading
-    /// only where the frontend maps none but maps one open for writing,
+    /// `ENODEV` without a frontend or once the window is emptied meanwhile,
+    /// `EOPNOTSUPP` only for a descriptor open for reading only where the
+    /// frontend maps none but maps one open for writing,
     /// `EINVAL` for a range not on page boundaries, `EBUSY` for a range that
     /// shares a byte with a range of another connection that has not stopped,
     /// and the errno of the frontend, or `EIO`, when the frontend fails the
@@ -210,7 +232,7 @@ impl DaxShmem {
         let end = at.end()?;
         let (frontend, emptied, abandoned) = {
             let mut state = self.settled_over(at.offset, end);
-            let frontend = state.frontend.clone().ok_or(Errno::OPNOTSUPP)?;
+            let frontend = state.frontend.clone().ok_or(Errno::NODEV)?;
             if file.fd_read_only && state.read_only_unsupported {
                 return Err(Errno::OPNOTSUPP);
             }
@@ -249,7 +271,7 @@ impl DaxShmem {
         let mut state = self.state();
         self.settled.notify_all();
         if state.emptied != emptied {
-            return Err(Errno::OPNOTSUPP);
+            return Err(Errno::NODEV);
         }
         let failure = match mapped {
             Ok(()) => {
@@ -260,9 +282,19 @@ impl DaxShmem {
             }
             Err(failure) => failure,
         };
-        let _unclaimed = state.ranges.remove(&at.offset);
+        if matches!(failure, MapFailure::ReadOnlyRefusedProbeLeftMapped)
+            && let Some(claimed) = state.ranges.get_mut(&at.offset)
+        {
+            *claimed = Claimed {
+                len: page,
+                owner: Owner::stopped(owner.channel),
+                stage: Stage::Mapped,
+            };
+        } else {
+            let _unclaimed = state.ranges.remove(&at.offset);
+        }
         match failure {
-            MapFailure::ReadOnlyRefused => {
+            MapFailure::ReadOnlyRefused | MapFailure::ReadOnlyRefusedProbeLeftMapped => {
                 state.read_only_unsupported = true;
                 Err(Errno::OPNOTSUPP)
             }
@@ -286,12 +318,12 @@ impl DaxShmem {
         take_back(frontend, abandoned).map_err(MapFailure::Failed)?;
         match frontend.shmem_map(request, &file.fd) {
             Ok(_acked_with_zero) => Ok(()),
-            Err(_refused)
-                if file.fd_read_only
-                    && self.unemptied_since(emptied)
-                    && maps_writable_page(frontend, request.shm_offset) =>
-            {
-                Err(MapFailure::ReadOnlyRefused)
+            Err(refused) if file.fd_read_only && self.unemptied_since(emptied) => {
+                Err(match maps_writable_page(frontend, request.shm_offset) {
+                    Probe::Unmapped => MapFailure::ReadOnlyRefused,
+                    Probe::LeftMapped => MapFailure::ReadOnlyRefusedProbeLeftMapped,
+                    Probe::Failed => MapFailure::Failed(refused),
+                })
             }
             Err(error) => Err(MapFailure::Failed(error)),
         }
@@ -301,7 +333,7 @@ impl DaxShmem {
     ///
     /// # Errors
     ///
-    /// `EOPNOTSUPP` without a frontend, `EPERM` when another connection that
+    /// `ENODEV` without a frontend, `EPERM` when another connection that
     /// has not stopped has mapped a byte of the range, `EINVAL` when `at`
     /// covers part of a range of `owner` but is not exactly that range,
     /// `EBUSY` while that range is being mapped or taken back, and the errno
@@ -310,7 +342,7 @@ impl DaxShmem {
         let end = at.end()?;
         let (frontend, emptied, abandoned, own) = {
             let mut state = self.settled_over(at.offset, end);
-            let frontend = state.frontend.clone().ok_or(Errno::OPNOTSUPP)?;
+            let frontend = state.frontend.clone().ok_or(Errno::NODEV)?;
             if state.overlapping(at.offset, end).any(|(_, claimed)| {
                 !claimed.owner.same_connection(owner) && !claimed.owner.has_stopped()
             }) {
@@ -472,20 +504,20 @@ fn take_back(frontend: &Backend, abandoned: &[WindowRange]) -> io::Result<()> {
     })
 }
 
-/// Whether the frontend maps a page of an anonymous file open for reading and
-/// writing at `offset`, which is taken back at once.
-fn maps_writable_page(frontend: &Backend, offset: u64) -> bool {
+/// Asks the frontend to map a page of an anonymous file open for reading and
+/// writing at `offset`, and to take it back at once.
+fn maps_writable_page(frontend: &Backend, offset: u64) -> Probe {
     let page = page_size();
     let Ok(probe) = rustix::fs::memfd_create(
         c"voidport-dax-probe",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
     ) else {
-        return false;
+        return Probe::Failed;
     };
     if rustix::fs::ftruncate(&probe, page).is_err()
         || rustix::fs::fcntl_add_seals(&probe, SealFlags::SHRINK).is_err()
     {
-        return false;
+        return Probe::Failed;
     }
     let request = VhostUserMMap {
         shmid: FS_CACHE_SHMID,
@@ -496,13 +528,16 @@ fn maps_writable_page(frontend: &Backend, offset: u64) -> bool {
         flags: VhostUserMMapFlags::WRITABLE.bits(),
     };
     if frontend.shmem_map(&request, &probe).is_err() {
-        return false;
+        return Probe::Failed;
     }
     let mapped = WindowRange { offset, len: page };
-    if let Err(error) = frontend.shmem_unmap(&unmap_request(mapped)) {
-        tracing::warn!(%error, offset, "failed to unmap DAX read-only probe page");
+    match frontend.shmem_unmap(&unmap_request(mapped)) {
+        Ok(_acked_with_zero) => Probe::Unmapped,
+        Err(error) => {
+            tracing::warn!(%error, offset, "failed to unmap DAX read-only probe page");
+            Probe::LeftMapped
+        }
     }
-    true
 }
 
 fn unmap_request(range: WindowRange) -> VhostUserMMap {
@@ -586,8 +621,25 @@ mod tests {
         }
     }
 
+    fn read_write(file: &File) -> FileRange<'_> {
+        FileRange {
+            fd: file.as_fd(),
+            fd_read_only: false,
+            offset: 0,
+            access: WindowAccess::ReadWrite,
+        }
+    }
+
     fn scratch_file() -> File {
         File::open("/dev/null").expect("a file to hand over")
+    }
+
+    fn writable_scratch_file() -> File {
+        File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .expect("a file open for writing to hand over")
     }
 
     fn channels_by_offset(shmem: &DaxShmem) -> Vec<(u64, u64)> {
@@ -638,9 +690,9 @@ mod tests {
         let file = scratch_file();
         assert_eq!(
             shmem.map(&one.owner, range(0, 1), read_only(&file)),
-            Err(Errno::OPNOTSUPP)
+            Err(Errno::NODEV)
         );
-        assert_eq!(shmem.unmap(&one.owner, range(0, 1)), Err(Errno::OPNOTSUPP));
+        assert_eq!(shmem.unmap(&one.owner, range(0, 1)), Err(Errno::NODEV));
     }
 
     #[test]
@@ -755,16 +807,26 @@ mod tests {
         Everything,
     }
 
-    /// A frontend that answers on the backend channel, and records whether
-    /// each map it is asked for is writable.
+    /// A frontend that answers on the backend channel, records whether each
+    /// map it is asked for is writable and each range it is asked to unmap,
+    /// and fails the first `failing_unmaps` unmaps.
     struct AnsweringFrontend {
         refuses: Refuses,
+        failing_unmaps: usize,
         maps: Mutex<Vec<bool>>,
+        unmaps: Mutex<Vec<WindowRange>>,
     }
 
     impl AnsweringFrontend {
         fn maps(&self) -> Vec<bool> {
             self.maps
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn unmaps(&self) -> Vec<WindowRange> {
+            self.unmaps
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
@@ -784,8 +846,17 @@ mod tests {
             }
         }
 
-        fn shmem_unmap(&self, _request: &VhostUserMMap) -> io::Result<u64> {
-            Ok(0)
+        fn shmem_unmap(&self, request: &VhostUserMMap) -> io::Result<u64> {
+            let mut unmaps = self.unmaps.lock().unwrap_or_else(PoisonError::into_inner);
+            unmaps.push(WindowRange {
+                offset: request.shm_offset,
+                len: request.len,
+            });
+            if unmaps.len() <= self.failing_unmaps {
+                Err(Errno::INVAL.into())
+            } else {
+                Ok(0)
+            }
         }
     }
 
@@ -799,9 +870,15 @@ mod tests {
 
     impl AnsweredWindow {
         fn new(refuses: Refuses) -> Self {
+            Self::failing_unmaps(refuses, 0)
+        }
+
+        fn failing_unmaps(refuses: Refuses, failing_unmaps: usize) -> Self {
             let frontend = Arc::new(AnsweringFrontend {
                 refuses,
+                failing_unmaps,
                 maps: Mutex::default(),
+                unmaps: Mutex::default(),
             });
             let (channel, handed) =
                 BackendChannel::serve(Arc::clone(&frontend), true, "test-frontend")
@@ -851,19 +928,58 @@ mod tests {
             "the frontend was asked nothing more"
         );
 
-        let writable = File::options()
-            .read(true)
-            .write(true)
-            .open("/dev/null")
-            .expect("a file open for writing to hand over");
-        let written = FileRange {
-            fd: writable.as_fd(),
-            fd_read_only: false,
-            offset: 0,
-            access: WindowAccess::ReadWrite,
-        };
-        assert_eq!(window.shmem.map(&one.owner, range(0, 1), written), Ok(()));
+        let writable = writable_scratch_file();
+        assert_eq!(
+            window
+                .shmem
+                .map(&one.owner, range(0, 1), read_write(&writable)),
+            Ok(())
+        );
         assert_eq!(channels_by_offset(&window.shmem), [(0, 1)]);
+    }
+
+    #[test]
+    fn a_probe_page_the_frontend_fails_to_take_back_is_taken_back_before_the_next_map_over_it() {
+        let window = AnsweredWindow::failing_unmaps(Refuses::ReadOnly, 1);
+        let one = StoppableConnection::new(1);
+        let file = scratch_file();
+        assert_eq!(
+            window.shmem.map(&one.owner, range(0, 2), read_only(&file)),
+            Err(Errno::OPNOTSUPP)
+        );
+        assert_eq!(
+            window.frontend.unmaps(),
+            [range(0, 1)],
+            "the probe page the frontend failed to unmap"
+        );
+        {
+            let state = window.shmem.state();
+            let probe = state.ranges.get(&0).expect("the probe page stays tracked");
+            assert_eq!((probe.len, probe.stage), (pages(1), Stage::Mapped));
+            assert!(probe.owner.has_stopped(), "no request names the probe page");
+        }
+
+        let writable = writable_scratch_file();
+        assert_eq!(
+            window
+                .shmem
+                .map(&one.owner, range(0, 2), read_write(&writable)),
+            Ok(())
+        );
+        assert_eq!(
+            window.frontend.unmaps(),
+            [range(0, 1), range(0, 1)],
+            "the probe page was taken back"
+        );
+        assert_eq!(
+            window.frontend.maps(),
+            [false, true, true],
+            "the map over the probe page reached the frontend"
+        );
+        let state = window.shmem.state();
+        let mapped = state.ranges.get(&0).expect("the range is mapped");
+        assert_eq!((mapped.len, mapped.stage), (pages(2), Stage::Mapped));
+        assert!(mapped.owner.same_connection(&one.owner));
     }
 
     #[test]
@@ -897,7 +1013,7 @@ mod tests {
         assert_eq!(channels_by_offset(&shmem), []);
         assert_eq!(
             shmem.map(&one.owner, range(4, 1), read_only(&file)),
-            Err(Errno::OPNOTSUPP)
+            Err(Errno::NODEV)
         );
     }
 }

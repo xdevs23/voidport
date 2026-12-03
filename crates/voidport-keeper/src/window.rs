@@ -6,15 +6,19 @@
 //! answer of QEMU on that channel: no lock is held across a request to QEMU,
 //! and the thread of a relay voidportd let go of is stopped, and the ranges
 //! it left are taken back, by the link thread outside the lock of the device
-//! ([`WindowCleanup`]).
+//! ([`WindowCleanup`]). The channel of a relay is cut for voidportd as the
+//! relay is retired, so a map of voidportd that waits for QEMU ends at once,
+//! and voidportd lets go of the device while a message of QEMU waits.
 //!
-//! QEMU 11.1.2 dereferences the device it has dropped when a map or an unmap
-//! reaches it while the device is stopped or reset, which ends QEMU. So the
-//! keeper hands on a request of voidportd only while the device runs. A stop
-//! that QEMU sends between that check and the request is not seen, since
-//! holding the request back would make the stop wait for QEMU. A reset empties
-//! the window of QEMU itself, so the keeper forgets its ranges then without
-//! unmapping them, and records no range of a request it handed on before.
+//! QEMU 11.1.2 (`backend_read`) answers a map or an unmap that reaches it
+//! after it dropped the device, while the device is stopped or reset, with a
+//! failure. The keeper hands on a request of voidportd only while the device
+//! runs, so it sends no request QEMU would fail. A stop that QEMU sends
+//! between that check and the request is not seen, since holding the request
+//! back would make the stop wait for QEMU before QEMU reads the reply to
+//! `GET_VRING_BASE`. A reset empties the window of QEMU itself, so the keeper
+//! forgets its ranges then without unmapping them, and records no range of a
+//! request it handed on before.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -155,10 +159,7 @@ impl Window {
     /// The error of making the channel.
     pub(crate) fn relay(&mut self) -> io::Result<OwnedFd> {
         if let Some(relay) = self.relay.take() {
-            self.retired.push(WindowCleanup {
-                relay,
-                leftovers: Leftovers::Emptied,
-            });
+            self.retire(relay, Leftovers::Emptied);
         }
         let proxy = Arc::new(ShmemProxy {
             len: self.len,
@@ -175,15 +176,19 @@ impl Window {
     /// taken back once the relay serves nothing any more.
     pub(crate) fn retire_relay(&mut self) {
         if let Some(relay) = self.relay.take() {
-            let generation = self.qemu.generation.load(Ordering::Acquire);
-            self.retired.push(WindowCleanup {
-                relay,
-                leftovers: Leftovers::Mapped {
-                    window: Arc::clone(&self.qemu),
-                    generation,
-                },
-            });
+            let leftovers = Leftovers::Mapped {
+                window: Arc::clone(&self.qemu),
+                generation: self.qemu.generation.load(Ordering::Acquire),
+            };
+            self.retire(relay, leftovers);
         }
+    }
+
+    /// Cuts the channel of `relay` for voidportd at once, without waiting
+    /// for QEMU, and leaves the rest to [`WindowCleanup::run`].
+    fn retire(&mut self, relay: BackendChannel, leftovers: Leftovers) {
+        relay.disconnect_peer();
+        self.retired.push(WindowCleanup { relay, leftovers });
     }
 
     pub(crate) fn take_retired(&mut self) -> Vec<WindowCleanup> {

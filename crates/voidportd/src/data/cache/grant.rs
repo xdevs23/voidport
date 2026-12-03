@@ -204,17 +204,19 @@ impl Grant {
     /// of the guest, which only a lease covers: the guest reads and writes the
     /// range without asking, and a host change of the file under it, such as
     /// a truncation, would fault the guest. So it is mapped only while the
-    /// lease is held, and waits while the lease is recalled or gained again.
+    /// lease is held, and waits while the lease is gained again. While the
+    /// lease is recalled it fails with `EAGAIN` at once: the guest answers the
+    /// recall only once its maps in flight end.
     pub fn window(&self) -> Result<Io, Unserved> {
         if self.pages == Pages::Uncached {
-            return Err(Errno::OPNOTSUPP.into());
+            return Err(Errno::NODEV.into());
         }
         let mut state = self.cache.locked();
         match state.lease {
             Lease::Held { ref file, .. } => {
                 Ok(Io::measured(Arc::clone(file.description()), self.transfer))
             }
-            Lease::Recalling { .. } => Err(self.cache.wait_until(Until::Settled).into()),
+            Lease::Recalling { .. } => Err(Errno::AGAIN.into()),
             Lease::Waiting { .. } => Err(self
                 .cache
                 .wait_for_lease(
@@ -224,7 +226,7 @@ impl Grant {
                     },
                 )
                 .into()),
-            Lease::Closed | Lease::Open(_) | Lease::Wanted { .. } => Err(Errno::OPNOTSUPP.into()),
+            Lease::Closed | Lease::Open(_) | Lease::Wanted { .. } => Err(Errno::NODEV.into()),
         }
     }
 

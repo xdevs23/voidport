@@ -21,7 +21,7 @@ pub(super) fn map_window(
     context: &Context<'_>,
     request: Request<'_, MapWindowRequest>,
 ) -> Result<Reply, Unserved> {
-    let window = context.window.ok_or(Errno::OPNOTSUPP)?;
+    let window = context.window.ok_or(Errno::NODEV)?;
     let body = request.body();
     let access = body.access();
     let file = file_of(context.session, body.handle.get())?;
@@ -59,7 +59,7 @@ pub(super) fn unmap_window(
     context: &Context<'_>,
     request: Request<'_, UnmapWindowRequest>,
 ) -> OpResult {
-    let window = context.window.ok_or(Errno::OPNOTSUPP)?;
+    let window = context.window.ok_or(Errno::NODEV)?;
     let body = request.body();
     window.unmap(WindowRange {
         offset: body.window_offset.get(),

@@ -55,16 +55,28 @@ impl BackendChannel {
         Ok((Self { reading, thread }, handed))
     }
 
+    /// Ends the channel for the backend without waiting for the thread: a
+    /// reply the backend waits for reads the end of the channel, and the
+    /// thread serves no request after the one it serves. [`Self::stop`] waits
+    /// for the thread.
+    pub fn disconnect_peer(&self) {
+        shut_down(&self.reading, Shutdown::Both);
+    }
+
     /// Answers the request being served, serves no other, and waits for the
     /// thread to end.
     pub fn stop(self) {
         let Self { reading, thread } = self;
-        if let Err(error) = reading.shutdown(Shutdown::Read) {
-            tracing::debug!(%error, "the backend channel ended already");
-        }
+        shut_down(&reading, Shutdown::Read);
         if thread.join().is_err() {
             tracing::error!("the thread that served a backend channel panicked");
         }
+    }
+}
+
+fn shut_down(reading: &UnixStream, how: Shutdown) {
+    if let Err(error) = reading.shutdown(how) {
+        tracing::debug!(%error, "the backend channel ended already");
     }
 }
 

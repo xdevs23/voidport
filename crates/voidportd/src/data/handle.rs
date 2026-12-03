@@ -151,7 +151,7 @@ impl FileHandle {
     pub fn mapping(&self) -> Result<Io, Unserved> {
         match &self.backing {
             Backing::Session(grant) => grant.window(),
-            Backing::Own(_) => Err(Errno::OPNOTSUPP.into()),
+            Backing::Own(_) => Err(Errno::NODEV.into()),
         }
     }
 

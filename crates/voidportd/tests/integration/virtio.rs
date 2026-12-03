@@ -677,7 +677,7 @@ fn a_handle_without_a_lease_maps_nothing_into_the_window() {
     let map = MapWindowRequest::new(handle, 0, 0, page(), WindowAccess::ReadWrite);
     assert_eq!(
         status_of_request(&mut device, &server, 1, 5, node, &map),
-        errno_status(Errno::OPNOTSUPP),
+        errno_status(Errno::NODEV),
         "a session that never subscribed leases nothing"
     );
     assert_eq!(window.requests(), [], "the frontend was asked for nothing");
@@ -789,12 +789,12 @@ fn a_stream_has_no_window_to_map_into() {
         let map = MapWindowRequest::new(handle, 0, 0, page, WindowAccess::Read);
         assert_eq!(
             client.exchange(file, &map, &[]).map(drop),
-            Err(errno_status(Errno::OPNOTSUPP))
+            Err(errno_status(Errno::NODEV))
         );
         let unmap = UnmapWindowRequest::new(0, page);
         assert_eq!(
             client.exchange(file, &unmap, &[]).map(drop),
-            Err(errno_status(Errno::OPNOTSUPP))
+            Err(errno_status(Errno::NODEV))
         );
     }
 }
