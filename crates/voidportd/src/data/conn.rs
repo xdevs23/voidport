@@ -3673,8 +3673,8 @@ pub(crate) mod tests {
             let (guest, node, recall, writer) = tokio::task::spawn_blocking(move || {
                 let mut guest = guest;
                 let _hello = guest.hello("plain", "/tree").expect("the session opens");
-                guest.lease_files();
                 let node = guest.lookup(ROOT, "log").expect("the file").node_id;
+                guest.lease_files();
                 let flags = read_reply(&mut guest, node);
                 assert_eq!(flags & open_flags::UNCACHED, 0, "the file is leased");
                 let writer = match host_writer(&log) {
