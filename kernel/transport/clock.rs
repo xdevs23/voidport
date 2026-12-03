@@ -8,7 +8,11 @@ use core::time::Duration;
 
 use kernel::sync::lock::{Backend, Guard};
 use kernel::sync::CondVar;
-use kernel::time::{BootTime, ClockSource, Jiffies, Monotonic};
+#[cfg(voidport_clock_id)]
+use kernel::time::ClockId;
+#[cfg(not(voidport_clock_id))]
+use kernel::time::ClockSource;
+use kernel::time::{BootTime, Jiffies, Monotonic};
 use voidport_session::time::{deadline_verdict, DeadlineVerdict};
 use voidport_session::Instant;
 

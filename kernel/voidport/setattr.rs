@@ -9,6 +9,7 @@ use voidport_session::metadata;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::ahead::Change;
+use crate::compat::Idmap;
 use crate::handle::handle_of;
 use crate::mount::Mount;
 use crate::node::{apply_attr, inode_mount, session_and_id, write_back_all, SessionWrite};
@@ -18,7 +19,7 @@ use crate::vfs::status;
 use crate::wire::Caller;
 
 pub(crate) unsafe extern "C" fn setattr(
-    idmap: *mut bindings::mnt_idmap,
+    idmap: Idmap,
     dentry: *mut bindings::dentry,
     attr: *mut bindings::iattr,
 ) -> c_int {
@@ -32,7 +33,7 @@ pub(crate) unsafe extern "C" fn setattr(
 /// As [`setattr`]: `dentry` is a live dentry of a voidport inode, `attr` is
 /// the change, and the caller holds the inode lock.
 unsafe fn change(
-    idmap: *mut bindings::mnt_idmap,
+    idmap: Idmap,
     dentry: *mut bindings::dentry,
     attr: *mut bindings::iattr,
 ) -> Result {

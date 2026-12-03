@@ -93,7 +93,6 @@ impl Logs {
         self.offset
     }
 
-    #[must_use]
     pub fn lines(&self) -> impl ExactSizeIterator<Item = &LogLine> {
         self.lines.iter()
     }

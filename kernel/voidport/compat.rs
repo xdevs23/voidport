@@ -39,6 +39,15 @@ pub(crate) unsafe fn filemap_get_folio(
     }
 }
 
+/// The idmap of a mount, as the VFS passes it to inode operations and takes it
+/// back. Kernels from 7.4 pass it as a pointer to a constant.
+#[cfg(voidport_const_idmap)]
+pub(crate) type Idmap = *const bindings::mnt_idmap;
+/// The idmap of a mount, as the VFS passes it to inode operations and takes it
+/// back.
+#[cfg(not(voidport_const_idmap))]
+pub(crate) type Idmap = *mut bindings::mnt_idmap;
+
 /// The kernel shows inode numbers and indexes the inode cache with this type.
 #[cfg(voidport_legacy_kernel)]
 pub(crate) type InodeNumber = c_ulong;
@@ -85,7 +94,7 @@ pub(crate) unsafe fn inode_is_new(inode: *mut bindings::inode) -> bool {
         // state under its lock, and a lockless reader reads it with
         // `READ_ONCE`, as this one does.
         let state = unsafe { Atomic::from_ptr(&raw mut (*inode).i_state) }.load(Relaxed);
-        state & bindings::inode_state_flags_t_I_NEW != 0
+        state & bindings::inode_state_flags_enum_I_NEW != 0
     }
     #[cfg(not(voidport_legacy_kernel))]
     {
@@ -159,7 +168,7 @@ pub(crate) trait Create {
     /// The arguments are the ones the VFS passes to the create inode
     /// operation.
     unsafe fn create(
-        idmap: *mut bindings::mnt_idmap,
+        idmap: Idmap,
         dir: *mut bindings::inode,
         dentry: *mut bindings::dentry,
         mode: bindings::umode_t,
@@ -176,7 +185,7 @@ pub(crate) trait Create {
 ///
 /// The arguments are the ones the VFS passes to the create inode operation.
 pub(crate) unsafe extern "C" fn create<C: Create>(
-    idmap: *mut bindings::mnt_idmap,
+    idmap: Idmap,
     dir: *mut bindings::inode,
     dentry: *mut bindings::dentry,
     mode: bindings::umode_t,

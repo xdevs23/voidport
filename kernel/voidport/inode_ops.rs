@@ -7,6 +7,7 @@ use kernel::error::from_err_ptr;
 use kernel::prelude::*;
 use voidport_proto::ops::recall::Grants;
 
+use crate::compat::Idmap;
 use crate::grants::kept::stamp_name;
 use crate::namespace;
 use crate::node::{iget, inode_mount, refresh, session_and_id, session_of};
@@ -164,11 +165,7 @@ pub(crate) unsafe fn inode_of(
 
 /// The lock-free walk cannot ask the server, so it fails with `ECHILD` and
 /// the walk comes back in a context that can sleep.
-unsafe extern "C" fn permission(
-    idmap: *mut bindings::mnt_idmap,
-    inode: *mut bindings::inode,
-    mask: c_int,
-) -> c_int {
+unsafe extern "C" fn permission(idmap: Idmap, inode: *mut bindings::inode, mask: c_int) -> c_int {
     if mask & bindings::MAY_NOT_BLOCK as c_int != 0 {
         return ECHILD.to_errno();
     }
@@ -235,7 +232,7 @@ unsafe extern "C" fn free_link(arg: *mut c_void) {
 /// The attributes come from the server, unless a grant covers them, and a
 /// changed size or mtime drops the cached data.
 unsafe extern "C" fn getattr(
-    idmap: *mut bindings::mnt_idmap,
+    idmap: Idmap,
     path: *const bindings::path,
     stat: *mut bindings::kstat,
     request_mask: u32,

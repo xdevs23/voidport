@@ -52,7 +52,7 @@ impl Places {
         let _earlier = self
             .0
             .free
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |free| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |free| {
                 free.checked_sub(count)
             })
             .ok()?;

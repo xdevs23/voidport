@@ -14,6 +14,8 @@ let
   exclusiveCreate = lib.versionAtLeast kernel.version "7.3";
   typedBarriers = lib.versionAtLeast kernel.version "7.3";
   userspaceInitFs = lib.versionAtLeast kernel.version "7.3";
+  clockId = lib.versionAtLeast kernel.version "7.4";
+  constIdmap = lib.versionAtLeast kernel.version "7.4";
   lockFile = ../../Cargo.lock;
   protoSrc = ../../crates/voidport-proto;
   sessionSrc = ../../crates/voidport-session;
@@ -125,7 +127,9 @@ let
         + lib.optionalString legacyKernel " --cfg voidport_legacy_kernel"
         + lib.optionalString exclusiveCreate " --cfg voidport_exclusive_create"
         + lib.optionalString typedBarriers " --cfg voidport_typed_barriers"
-        + lib.optionalString userspaceInitFs " --cfg voidport_userspace_init_fs";
+        + lib.optionalString userspaceInitFs " --cfg voidport_userspace_init_fs"
+        + lib.optionalString clockId " --cfg voidport_clock_id"
+        + lib.optionalString constIdmap " --cfg voidport_const_idmap";
       VOIDPORT_PROTO_SRC = protoSrc;
       VOIDPORT_SESSION_SRC = sessionSrc;
       VOIDPORT_ZEROCOPY_SRC = zerocopySrc;
