@@ -184,23 +184,16 @@ impl Buffer {
         for _ in 0..count {
             pages.push(Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?, GFP_KERNEL)?;
         }
-        let mut runs = KVec::with_capacity(1, GFP_KERNEL)?;
-        runs.push(
-            Run {
-                pages: Pages::Allocated(pages),
-                offset: 0,
-                len: length,
-                start: 0,
-            },
-            GFP_KERNEL,
-        )?;
-        Ok(Self { runs, len: length })
+        Self::allocated(pages, length)
     }
 
-    /// The bytes of `from`, up to `length`, copied into pages allocated for
-    /// the buffer, for a source whose pages the extraction cannot take, such
-    /// as a mapping of device memory. A fault after the first byte ends the
-    /// buffer there, so the buffer is shorter than `length`.
+    /// The bytes of `from`, up to `length` and at most one page, the block
+    /// size of the mount, copied into a page allocated for the buffer, for a
+    /// source whose pages the extraction cannot take, such as a mapping of
+    /// device memory. The buffer is allocated whole before `from` advances,
+    /// so no allocation fails once bytes were taken from it. A fault after
+    /// the first byte ends the buffer there, so the buffer is shorter than
+    /// `length`.
     ///
     /// # Safety
     ///
@@ -210,8 +203,9 @@ impl Buffer {
         from: *mut bindings::iov_iter,
         length: usize,
     ) -> Result<Self> {
+        let length = length.min(PAGE_SIZE);
         let mut buffer = Self::bounce(length)?;
-        let copied = buffer.copy_pages(length, &mut |page, offset, part_len| {
+        let copied = buffer.copy_pages(0, length, &mut |page, offset, part_len| {
             // SAFETY: the page was allocated for the buffer, nothing else
             // refers to it yet, the part lies inside it, and the caller
             // promises a live iterator.
@@ -221,8 +215,25 @@ impl Buffer {
             return Err(EFAULT);
         }
         buffer.len = copied;
-        buffer.runs[0].len = copied;
+        if let Some(run) = buffer.runs.first_mut() {
+            run.len = copied;
+        }
         Ok(buffer)
+    }
+
+    /// The buffer of the first `len` bytes of `pages`, allocated for it.
+    fn allocated(pages: KVec<Page>, len: usize) -> Result<Self> {
+        let mut runs = KVec::with_capacity(1, GFP_KERNEL)?;
+        runs.push(
+            Run {
+                pages: Pages::Allocated(pages),
+                offset: 0,
+                len,
+                start: 0,
+            },
+            GFP_KERNEL,
+        )?;
+        Ok(Self { runs, len })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -270,13 +281,19 @@ impl Buffer {
         }))
     }
 
-    /// Copies the bytes `0..len` into `to`, and returns how many it copied.
+    /// Copies the bytes `at..at + len` into `to`, and returns how many it
+    /// copied.
     ///
     /// # Safety
     ///
     /// `to` is a live iterator, and no reply streams into the bytes.
-    pub(crate) unsafe fn copy_to_iter(&self, len: usize, to: *mut bindings::iov_iter) -> usize {
-        self.copy_pages(len, &mut |page, offset, part_len| {
+    pub(crate) unsafe fn copy_to_iter(
+        &self,
+        at: usize,
+        len: usize,
+        to: *mut bindings::iov_iter,
+    ) -> usize {
+        self.copy_pages(at, len, &mut |page, offset, part_len| {
             // SAFETY: the page remains valid until the buffer is dropped, the
             // part lies inside it, and the caller promises a live iterator.
             unsafe { bindings::copy_page_to_iter(page, offset, part_len, to) }
@@ -284,15 +301,16 @@ impl Buffer {
     }
 
     /// Calls `copy` with the page, offset and length of each part of the
-    /// bytes `0..len`, in order, until it copies less than the whole part,
-    /// and returns how many bytes it copied.
+    /// bytes `at..at + len`, in order, until it copies less than the whole
+    /// part, and returns how many bytes it copied.
     fn copy_pages(
         &self,
+        at: usize,
         len: usize,
         copy: &mut dyn FnMut(*mut bindings::page, usize, usize) -> usize,
     ) -> usize {
         let mut copied = 0;
-        let visited = self.parts(0, len, &mut |part| {
+        let visited = self.parts(at, len, &mut |part| {
             let (page, offset) = part.page_of();
             let done = copy(page, offset, part.len());
             copied += done;

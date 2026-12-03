@@ -128,52 +128,124 @@ unsafe fn write_locked(
 ) -> Result<isize> {
     // SAFETY: the request is live.
     let offset = u64::try_from(unsafe { (*iocb).ki_pos }).map_err(|_| EINVAL)?;
-    // The server appends every write through an appending handle at its own
-    // end of the file, whatever the position of the write, and the cache past
-    // the presented end is dropped for it, also for a write that bypasses the
-    // page cache.
-    let placement = if handle.appends() {
-        Placement::End
-    } else if bypasses_cache {
-        Placement::Direct { offset }
-    } else {
-        Placement::At { offset }
-    };
-    let direct = placement.is_direct();
     // SAFETY: `inode` is the live inode of a voidport file.
     let ((session, node_id), gate) =
         unsafe { (session_and_id(inode), inode_mount(inode).grants.gate()) };
-    let write = Write {
-        session,
-        gate,
-        epoch: gate.epoch(),
-        through: Through {
-            caller: Caller::current(),
-            node_id,
-            handle: handle.id(),
-        },
-        offset,
-        placement,
-        direct,
-        // A writer without the file-mode privilege has the server clear the
-        // setuid and setgid bits. The presented mode cannot show whether the
-        // file has them: a mount may mask them.
-        // SAFETY: a check of the credentials of the current task.
-        privileged: if unsafe { bindings::capable(bindings::CAP_FSETID as c_int) } {
-            Privileged::Keep
+    let through = Through {
+        caller: Caller::current(),
+        node_id,
+        handle: handle.id(),
+    };
+    // A writer without the file-mode privilege has the server clear the
+    // setuid and setgid bits. The presented mode cannot show whether the file
+    // has them: a mount may mask them.
+    // SAFETY: a check of the credentials of the current task.
+    let privileged = if unsafe { bindings::capable(bindings::CAP_FSETID as c_int) } {
+        Privileged::Keep
+    } else {
+        Privileged::Strip
+    };
+    let write_at = |offset: u64, source: Buffer| {
+        // The server appends every write through an appending handle at its
+        // own end of the file, whatever the position of the write, and the
+        // cache past the presented end is dropped for it, also for a write
+        // that bypasses the page cache.
+        let placement = if handle.appends() {
+            Placement::End
+        } else if bypasses_cache {
+            Placement::Direct { offset }
         } else {
-            Privileged::Strip
+            Placement::At { offset }
+        };
+        Write {
+            session,
+            gate,
+            epoch: gate.epoch(),
+            through,
+            offset,
+            placement,
+            direct: placement.is_direct(),
+            privileged,
+            source,
+        }
+    };
+    // SAFETY: the source is live, and this task holds no lock that a fault on
+    // its pages could need.
+    let written = match unsafe { Buffer::take(from, length) } {
+        // SAFETY: the promises of the caller hold, and the buffer took the
+        // bytes of the source from the position of the request on.
+        Ok(source) => unsafe { write_part(iocb, from, inode, write_at(offset, source))? },
+        // SAFETY: as above. The failed extraction left the source as it was.
+        Err(error) if error == EFAULT => unsafe {
+            write_bounced(iocb, from, inode, offset, length, write_at)?
         },
+        Err(error) => return Err(error),
+    };
+    isize::try_from(written).map_err(|_| EOVERFLOW)
+}
+
+/// Writes the `length` bytes of `from`, whose pages the extraction cannot
+/// take, such as a mapping of device memory, from `offset` on, through
+/// buffers of at most one page, the block size of the mount, one part of the
+/// length at a time. `write_at` makes the write of a buffer to the offset it is called
+/// with. Each part is copied before the invalidate lock is taken, so a fault
+/// on the source never waits under it. Returns the bytes written. A fault or
+/// an error after some bytes ends the write with those bytes.
+///
+/// # Safety
+///
+/// As [`write_locked`], and `offset` is the position of the request.
+unsafe fn write_bounced<'a>(
+    iocb: *mut bindings::kiocb,
+    from: *mut bindings::iov_iter,
+    inode: *mut bindings::inode,
+    offset: u64,
+    length: usize,
+    write_at: impl Fn(u64, Buffer) -> Write<'a>,
+) -> Result<usize> {
+    let mut total = 0;
+    while total < length {
+        let wanted = (length - total).min(PAGE_SIZE);
         // SAFETY: the source is live, and this task holds no lock that a
         // fault on its pages could need.
-        source: match unsafe { Buffer::take(from, length) } {
-            Ok(buffer) => buffer,
-            // SAFETY: as above. The failed extraction left the source as it
-            // was.
-            Err(error) if error == EFAULT => unsafe { Buffer::bounce_from_iter(from, length)? },
-            Err(error) => return Err(error),
-        },
-    };
+        let source = match unsafe { Buffer::bounce_from_iter(from, wanted) } {
+            Ok(source) => source,
+            Err(error) if total == 0 => return Err(error),
+            Err(_) => break,
+        };
+        let copied = source.len();
+        let write = write_at(offset + total as u64, source);
+        // SAFETY: the promises of the caller hold, and the buffer copied the
+        // bytes of the source from the position of the request on.
+        match unsafe { write_part(iocb, from, inode, write) } {
+            Ok(written) => {
+                total += written;
+                if copied < wanted || written < copied {
+                    break;
+                }
+            }
+            Err(error) if total == 0 => return Err(error),
+            Err(_) => break,
+        }
+    }
+    Ok(total)
+}
+
+/// Sends `write` from the position of `iocb`, moves the position past the
+/// bytes the server wrote, gives the bytes it did not write back to `from`,
+/// and returns how many it wrote.
+///
+/// # Safety
+///
+/// As [`write_locked`], and the source of `write` holds the bytes that `from`
+/// advanced past last.
+unsafe fn write_part(
+    iocb: *mut bindings::kiocb,
+    from: *mut bindings::iov_iter,
+    inode: *mut bindings::inode,
+    write: Write<'_>,
+) -> Result<usize> {
+    let direct = write.direct;
     let outcome = (|| {
         if direct {
             // SAFETY: the request is live. Stores through a mapping of the
@@ -199,7 +271,7 @@ unsafe fn write_locked(
         bindings::iov_iter_revert(from, write.source.len() - written);
         (*iocb).ki_pos += written as bindings::loff_t;
     }
-    isize::try_from(outcome?).map_err(|_| EOVERFLOW)
+    outcome.map(|_| written)
 }
 
 struct Write<'a> {

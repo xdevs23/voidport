@@ -127,9 +127,9 @@ quiet_cmd_voidport_transport_bindgen = BINDGEN $@
 	--allowlist-type 'sockaddr_in|in_addr|sockaddr_un|virtio_driver|virtio_device_id|virtio_device|virtio_config_ops|virtio_shm_region|virtio_map|vringh_config_ops|virtio_map_ops|vduse_vq_group|irq_affinity|virtqueue|virtqueue_info|vq_callback_t|virtio_fs_config|__u8|__u32|__le32|fs_struct|net|proc_ns_operations|netns_.*|net_generic|ref_tracker_dir|uevent_sock|in_ifaddr|in_device|__be32|netdevice_tracker|ref_tracker|ip_mc_list|timer_list|neigh_parms|ipv4_devconf' \
 	--opaque-type 'vringh_config_ops|virtio_map_ops|vduse_vq_group|netns_.*|net_generic|ref_tracker_dir|uevent_sock|ref_tracker|ip_mc_list|timer_list|neigh_parms|ipv4_devconf' \
 	--allowlist-function 'in4_pton|in6_pton|register_inetaddr_notifier|unregister_inetaddr_notifier|register_netdevice_notifier_net|unregister_netdevice_notifier_net|dev_get_by_name_rcu|tcp_sock_set_nodelay|sk_net_refcnt_upgrade|get_net_ns|__register_virtio_driver|unregister_virtio_driver|virtio_reset_device|virtqueue_add_sgs|virtqueue_kick_prepare|virtqueue_notify|virtqueue_get_buf|virtqueue_disable_cb|virtqueue_enable_cb|virtqueue_detach_unused_buf|virtqueue_get_vring_size|virtio_check_driver_offered_feature|memremap|memunmap' \
-	--allowlist-var 'userspace_init_fs|UNIX_PATH_MAX|VIRTIO_ID_FS|VIRTIO_DEV_ANY_ID|VIRTIO_CONFIG_S_DRIVER_OK|VIRTIO_TRANSPORT_F_START|VIRTIO_FEATURES_BITS|VIRTIO_RING_F_INDIRECT_DESC|VIRTIO_FS_SHMCAP_ID_CACHE|GFP_NOIO|MEMREMAP_WB', \
+	--allowlist-var 'userspace_init_fs|UNIX_PATH_MAX|VIRTIO_ID_FS|VIRTIO_DEV_ANY_ID|VIRTIO_CONFIG_S_DRIVER_OK|VIRTIO_TRANSPORT_F_START|VIRTIO_FEATURES_BITS|VIRTIO_RING_F_INDIRECT_DESC|VIRTIO_FS_SHMCAP_ID_CACHE|GFP_NOIO|MEMREMAP_WB|PMD_SHIFT', \
 	linux/fs_struct.h linux/in.h linux/inet.h linux/inetdevice.h linux/io.h \
-	linux/mod_devicetable.h linux/netdevice.h linux/proc_ns.h linux/tcp.h \
+	linux/mm.h linux/mod_devicetable.h linux/netdevice.h linux/proc_ns.h linux/tcp.h \
 	linux/un.h linux/virtio_config.h net/sock.h \
 	uapi/linux/virtio_fs.h uapi/linux/virtio_ids.h uapi/linux/virtio_ring.h)
 

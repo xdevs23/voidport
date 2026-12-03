@@ -23,8 +23,8 @@ use crate::folio::{extent, Folio};
 use crate::handle::{file_handle, Handle};
 use crate::inode::Inode;
 use crate::node::{
-    copy_shared, enter_shared, inode_mount, leave_shared, refresh, session_and_id, size_doubted,
-    streams, writers, SessionWrite, SharedMapMode,
+    copy_shared, enter_shared_mapping, inode_mount, leave_shared, refresh, session_and_id,
+    size_doubted, streams, writers, SessionWrite, SharedMapMode,
 };
 use crate::ops::Unserved;
 use crate::part::{Part, Step};
@@ -47,8 +47,8 @@ static FILE_VM_OPS: Table<bindings::vm_operations_struct> =
 
 /// The server stores the access time, so the mapping changes no time of the
 /// file. A shared mapping of a file of a mount with a DAX window maps the
-/// pages of the host through the window, as [`crate::dax::shared_mapping`]
-/// decides. Any other shared mapping shows and changes the cached pages of
+/// pages of the host through the window when [`crate::dax::shared_offer`]
+/// offers it. Any other shared mapping shows and changes the cached pages of
 /// its file, so it fails for a file the server opened without a lease, and
 /// while a shared mapping of the file maps the pages of the host. A private
 /// mapping of such a file starts from the pages cached since the open, which
@@ -71,19 +71,16 @@ unsafe fn set_up_mapping(file: *mut bindings::file, vma: *mut bindings::vm_area_
     // SAFETY: the caller upholds the contract of this function.
     if unsafe { crate::compat::vma_maps_shared(vma) } {
         // SAFETY: as above.
-        let through_window = unsafe { crate::dax::shared_mapping(file, vma) }?;
-        if through_window {
-            return Ok(());
-        }
-        // SAFETY: as above.
-        let pages = unsafe { file_handle(file) }.map(Handle::pages);
-        if pages.is_some_and(|pages| !pages.allows_shared_mapping()) {
-            return Err(ENODEV);
-        }
+        let (offer, handle) = unsafe { (crate::dax::shared_offer(file), file_handle(file)) };
+        let allows_pagecache = handle.is_none_or(|handle| handle.pages().allows_shared_mapping());
         // SAFETY: as above. The inode of an open file lives as long. Nothing
         // fails after the count, and the close of the mapping undoes it.
-        if !unsafe { enter_shared((*file).f_inode, SharedMapMode::PageCache) } {
-            return Err(ENODEV);
+        let mode = unsafe { enter_shared_mapping((*file).f_inode, offer, allows_pagecache) }?;
+        if mode == SharedMapMode::Dax {
+            // SAFETY: as above, and the mapping is counted as reaching the
+            // bytes of the file through the window.
+            unsafe { crate::dax::attach_shared_mapping(vma) };
+            return Ok(());
         }
     }
     // SAFETY: as above.

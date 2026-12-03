@@ -24,7 +24,7 @@
 
 mod io;
 
-pub(crate) use io::{read_iter, shared_mapping};
+pub(crate) use io::{attach_shared_mapping, read_iter, shared_offer};
 
 use core::ops::Range;
 use core::ptr::NonNull;
@@ -241,6 +241,9 @@ struct State {
     /// Counts the ids handed out and the uses of the slots.
     tick: u64,
     read_only_maps: ReadOnlyMaps,
+    /// Counts the sessions that ended, so a map answered by a session that
+    /// ended meanwhile teaches nothing of the device of the next one.
+    sessions_ended: u64,
     /// Set once the device is being removed: no slot is pinned or mapped any
     /// more, and a slot is taken back without asking the server.
     revoked: bool,
@@ -375,6 +378,7 @@ impl DaxWindow {
                     slots: KVec::new(),
                     tick: 0,
                     read_only_maps: ReadOnlyMaps::Untried,
+                    sessions_ended: 0,
                     revoked: false,
                 }, "voidport::dax"),
                 changed <- new_condvar!("voidport::dax_changed"),
@@ -506,8 +510,9 @@ impl DaxMount {
     /// until a slot of the window is free or idle. While the fills of the
     /// file wait, the pin waits with them. A map that the server refuses
     /// with `EAGAIN`, since it recalls the file, waits until the recall it
-    /// sent first arrived, and the fills of the file go on. A signal ends the
-    /// waits. `EINVAL` for a byte past the last whole page of the file,
+    /// sent first arrived, and the fills of the file go on. A map whose slot
+    /// a lapse took back meanwhile is unmapped, and the pin starts again. A
+    /// signal ends the waits. `EINVAL` for a byte past the last whole page of the file,
     /// `EOPNOTSUPP` for `access` for reading only once the server answered a
     /// map for reading only with it, and `ENODEV` once the device is being
     /// removed or the server maps nothing for the session.
@@ -568,6 +573,7 @@ impl DaxMount {
                     },
                     GFP_KERNEL,
                 )?;
+                let sessions_ended = state.sessions_ended;
                 drop(state);
                 // The slot is in the mount before the gate is read, so a
                 // recall that arrives after the read finds the slot and
@@ -596,10 +602,19 @@ impl DaxMount {
                 state = self.state.lock();
                 self.changed.notify_all();
                 let Some(index) = state.position(id) else {
+                    // A lapse or the removal of the device took the slot
+                    // back while the server mapped it.
+                    let revoked = state.revoked;
+                    drop(state);
                     if let Ok(mapped) = mapped {
-                        mapped.abandon();
+                        if !revoked && self.session.window_mapping_lives(&mapped) {
+                            self.session.unmap_window(mapped);
+                        } else {
+                            mapped.abandon();
+                        }
                     }
-                    return Err(EIO);
+                    state = self.state.lock();
+                    continue;
                 };
                 if state.revoked {
                     drop(state.slots.remove(index));
@@ -608,10 +623,23 @@ impl DaxMount {
                     }
                     return Err(ENODEV);
                 }
+                let same_session = state.sessions_ended == sessions_ended;
                 let error = match mapped {
                     Ok(mapped) => {
-                        if probes_read_only_maps && state.read_only_maps == ReadOnlyMaps::Untried {
+                        if probes_read_only_maps
+                            && same_session
+                            && state.read_only_maps == ReadOnlyMaps::Untried
+                        {
                             state.read_only_maps = ReadOnlyMaps::Work;
+                        }
+                        if !self.session.window_mapping_lives(&mapped) {
+                            // The carrier ended after the reply, and the
+                            // server took the range back with its channel.
+                            drop(state.slots.remove(index));
+                            drop(state);
+                            mapped.abandon();
+                            state = self.state.lock();
+                            continue;
                         }
                         let slot = &mut state.slots[index];
                         slot.mapped = Some(mapped);
@@ -633,7 +661,9 @@ impl DaxMount {
                     Err(MapFailed::Refused(error))
                         if access == WindowAccess::Read && error == crate::errno::eopnotsupp() =>
                     {
-                        state.read_only_maps = ReadOnlyMaps::Unsupported;
+                        if same_session {
+                            state.read_only_maps = ReadOnlyMaps::Unsupported;
+                        }
                         error
                     }
                     Err(failed) => failed.into(),
@@ -821,11 +851,27 @@ impl DaxMount {
         self.take_back_every(self.state.lock());
     }
 
-    /// Takes every slot back as each one becomes idle. The pins, maps and
-    /// zaps under way end without a signal, so the wait for them is not
-    /// interruptible.
+    /// Takes every slot back as each one becomes idle. A slot the server is
+    /// mapping is removed at once: nothing uses it yet, and the server may
+    /// hold the map back for as long as the lease of the file waits, so the
+    /// pin that maps it takes the range back once the server answers. A slot
+    /// being unmapped is removed at once too: its guest mappings are already
+    /// zapped and nothing reaches its range, while its unmap may queue behind
+    /// a map the server holds back, so the take-back under way only finds the
+    /// slot gone once the unmap returns. The pins and zaps under way end
+    /// without a signal, so the wait for them is not interruptible.
     fn take_back_every<'a>(&'a self, mut state: MutexGuard<'a, State>) {
-        while !state.slots.is_empty() {
+        loop {
+            let before = state.slots.len();
+            state
+                .slots
+                .retain(|slot| !matches!(slot.phase, Phase::Mapping | Phase::Unmapping));
+            if state.slots.len() != before {
+                self.changed.notify_all();
+            }
+            if state.slots.is_empty() {
+                return;
+            }
             match state.slots.iter().position(Slot::idle) {
                 Some(index) => state = self.take_back(state, index, Zap::FilePages),
                 None => self.changed.wait(&mut state),
@@ -837,7 +883,10 @@ impl DaxMount {
     /// session that ended, and takes back the idle slots it mapped, as
     /// [`Self::drop_stale`] does.
     pub(crate) fn session_ended(&self) {
-        self.state.lock().read_only_maps = ReadOnlyMaps::Untried;
+        let mut state = self.state.lock();
+        state.read_only_maps = ReadOnlyMaps::Untried;
+        state.sessions_ended += 1;
+        drop(state);
         self.drop_stale();
     }
 

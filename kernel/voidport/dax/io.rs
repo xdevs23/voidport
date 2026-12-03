@@ -32,8 +32,8 @@ use crate::handle::file_handle;
 use crate::inode::Inode;
 use crate::mapping::{Mapping, Tag};
 use crate::node::{
-    copy_shared, enter_shared, id_of, inode_mount, join_dax_shared, leave_shared, shared_map_mode,
-    size_doubted, write_back_all, SharedMapMode,
+    copy_shared, id_of, inode_mount, leave_shared, shared_map_mode, size_doubted, write_back_all,
+    DaxOffer, SharedMapMode,
 };
 use crate::rwsem::{Hold, Locked};
 use crate::task::{FatalSignalsOnly, NoFsScope, PagefaultDisabled};
@@ -184,74 +184,68 @@ unsafe fn drop_page_cache(inode: *mut bindings::inode) -> Result {
     dropped
 }
 
-/// Makes a new shared mapping of a file of a mount with a DAX window a
-/// mapping of page frames of its slots, when the file has only whole pages,
-/// no shared mapping of the file reaches its bytes through the page cache,
-/// and the window maps a range for the access of the handle or another shared
-/// mapping of the file maps its slots already: the server then holds the file
-/// open for writing, and maps a range of it for reading also on a device that
-/// maps none for reading only. Returns whether it did. `ENODEV` for a file
-/// whose last page is partial while a shared mapping of it maps its slots,
-/// since a shared mapping of its page cache would not show what that one
-/// stores.
+/// How the DAX window is offered to a new shared mapping of `file`: always
+/// when the mount has a window, the server leases the file, the file has only
+/// whole pages and the window maps a range for the access of the handle; only
+/// to join another shared mapping of the file that maps its slots when the
+/// window maps no range for that access, since the server then holds the file
+/// open for writing and maps a range of it for reading also on a device that
+/// maps none for reading only; never otherwise. A file whose last page is
+/// partial is never offered the window, so its shared mappings reach its
+/// bytes through the page cache, which would not show what a mapping of its
+/// slots stores.
 ///
 /// # Safety
 ///
-/// `vma` is a new shared mapping of `file`, an open voidport file, that
-/// `f_op->mmap` is setting up.
-pub(crate) unsafe fn shared_mapping(
-    file: *mut bindings::file,
-    vma: *mut bindings::vm_area_struct,
-) -> Result<bool> {
-    // SAFETY: the caller upholds the contract of this function.
+/// `file` is an open voidport file.
+pub(crate) unsafe fn shared_offer(file: *mut bindings::file) -> DaxOffer {
+    // SAFETY: the caller promises an open voidport file.
     let Some(target) = (unsafe { Target::of(file) }) else {
-        return Ok(false);
+        return DaxOffer::Never;
     };
     // SAFETY: as above. The inode of an open file lives as long.
-    let inode = unsafe { (*file).f_inode };
-    // SAFETY: as above.
-    let size = unsafe { Inode::from_raw(inode) }.size();
+    let size = unsafe { Inode::from_raw((*file).f_inode) }.size();
     let page_aligned = u64::try_from(size).is_ok_and(|end| {
         end > 0 && end.is_multiple_of(PAGE_SIZE as u64) && target.dax.maps(0, end)
     });
     if !page_aligned {
-        // SAFETY: as above.
-        return match unsafe { shared_map_mode(inode) } {
-            Some(SharedMapMode::Dax) => Err(ENODEV),
-            Some(SharedMapMode::PageCache) | None => Ok(false),
-        };
-    }
-    let entered = if target.dax.maps_for(target.access) {
-        // SAFETY: as above.
-        unsafe { enter_shared(inode, SharedMapMode::Dax) }
+        DaxOffer::Never
+    } else if target.dax.maps_for(target.access) {
+        DaxOffer::Always
     } else {
-        // SAFETY: as above.
-        unsafe { join_dax_shared(inode) }
-    };
-    if !entered {
-        return Ok(false);
+        DaxOffer::JoinExisting
     }
-    // SAFETY: as above. Nothing fails after the count, and the close of the
-    // mapping undoes it.
+}
+
+/// Makes a new shared mapping a mapping of page frames of the slots of its
+/// file.
+///
+/// # Safety
+///
+/// `vma` is a new shared mapping of an open voidport file, that
+/// `f_op->mmap` is setting up and counted as reaching the bytes of the file
+/// through the DAX window. Nothing fails after this, and the close of the
+/// mapping undoes the count.
+pub(crate) unsafe fn attach_shared_mapping(vma: *mut bindings::vm_area_struct) {
+    // SAFETY: the caller promises a new shared mapping being set up.
     unsafe {
         crate::compat::vma_set_pfnmap_flags(vma);
         (*vma).vm_ops = DAX_VM_OPS.get();
     }
-    Ok(true)
 }
 
 /// A copy of a mapping of page frames of the slots maps them as the mapping
 /// does.
 unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes a live DAX mapping of a voidport file,
-    // whose inode lives as long, and which `shared_mapping` counted.
+    // whose inode lives as long, and which `mmap` counted.
     unsafe { copy_shared((*(*vma).vm_file).f_inode, SharedMapMode::Dax) };
 }
 
 /// A mapping of page frames of the slots that is closed no longer maps them.
 unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes a live DAX mapping of a voidport file,
-    // whose inode lives as long, and which `shared_mapping` or `open`
+    // whose inode lives as long, and which `mmap` or `open`
     // counted.
     unsafe { leave_shared((*(*vma).vm_file).f_inode, SharedMapMode::Dax) };
 }

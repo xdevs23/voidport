@@ -534,11 +534,19 @@ impl Device {
         }
     }
 
-    /// The window is taken back while the device still answers the chains
-    /// made available before the queues were retired: the pins and maps
-    /// under way end, the guest mappings of every slot go and the window is
-    /// unmapped before the reset empties the window, so no mount reaches the
-    /// memory of the device once the bus removed it.
+    /// The window is revoked after the queues are retired and before the
+    /// reset: every slot a mount mapped or pinned is zapped from every page
+    /// table and given up, and the window is unmapped from kernel memory, so
+    /// no mount reaches the memory of the device once the bus removed it.
+    ///
+    /// A map made available before the queues were retired may still be with
+    /// the device, which returns its chain only at the reset, so the
+    /// revocation drops its slot without waiting for it. The reset then
+    /// returns the chain, and the map finds its mount revoked and its slot
+    /// gone, and only gives up the slot, without touching the window. An
+    /// unmap whose zaps already ended may wait behind such a map, so the
+    /// revocation drops its slot without waiting too, and the unmap finds the
+    /// slot gone once the reset lets it return.
     fn remove(&self) {
         self.retire_queues();
         if let Some(window) = &self.shm {

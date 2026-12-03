@@ -587,38 +587,46 @@ pub(crate) unsafe fn shared_map_mode(inode: *mut bindings::inode) -> Option<Shar
     unsafe { node_of(inode) }.shared_maps.lock().mode()
 }
 
-/// Counts a new shared mapping of the file of `inode` that reaches its bytes
-/// as `mode` says, unless a shared mapping of the file reaches them the other
-/// way. Returns whether it counted it.
-///
-/// # Safety
-///
-/// `inode` must be a live, initialised voidport inode.
-pub(crate) unsafe fn enter_shared(inode: *mut bindings::inode, mode: SharedMapMode) -> bool {
-    // SAFETY: the caller promises a live, initialised inode.
-    let mut maps = unsafe { node_of(inode) }.shared_maps.lock();
-    if maps.mode().is_some_and(|current| current != mode) {
-        return false;
-    }
-    *maps.count(mode) += 1;
-    true
+/// When a new shared mapping of a file may reach its bytes through the DAX
+/// window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DaxOffer {
+    /// Unless a shared mapping of the file reaches them through the page
+    /// cache.
+    Always,
+    /// Only while another shared mapping of the file reaches them through
+    /// the window.
+    JoinExisting,
+    Never,
 }
 
-/// Counts a new shared mapping of the file of `inode` that reaches its bytes
-/// through the DAX window only while another one does. Returns whether it
-/// counted it.
+/// Decides how a new shared mapping of the file of `inode` reaches its bytes,
+/// with the window offered as `offer` says, and counts it, under one lock, so
+/// the shared mappings of the file reach them one way at a time.
+/// `allows_pagecache` tells whether the mapping may reach them through the
+/// page cache. `ENODEV` when it may reach them neither way.
 ///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
-pub(crate) unsafe fn join_dax_shared(inode: *mut bindings::inode) -> bool {
+pub(crate) unsafe fn enter_shared_mapping(
+    inode: *mut bindings::inode,
+    offer: DaxOffer,
+    allows_pagecache: bool,
+) -> Result<SharedMapMode> {
     // SAFETY: the caller promises a live, initialised inode.
     let mut maps = unsafe { node_of(inode) }.shared_maps.lock();
-    if maps.dax == 0 {
-        return false;
-    }
-    maps.dax += 1;
-    true
+    let mode = match offer {
+        DaxOffer::Always if maps.pagecache == 0 => SharedMapMode::Dax,
+        DaxOffer::JoinExisting if maps.dax > 0 => SharedMapMode::Dax,
+        DaxOffer::Never if maps.dax > 0 => return Err(ENODEV),
+        DaxOffer::Always | DaxOffer::JoinExisting | DaxOffer::Never if allows_pagecache => {
+            SharedMapMode::PageCache
+        }
+        DaxOffer::Always | DaxOffer::JoinExisting | DaxOffer::Never => return Err(ENODEV),
+    };
+    *maps.count(mode) += 1;
+    Ok(mode)
 }
 
 /// Counts the copy of a counted shared mapping of the file of `inode`, made

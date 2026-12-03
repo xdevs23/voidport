@@ -20,9 +20,9 @@ use voidport_proto::chain::ChannelNumber;
 
 use super::chain::Mailbox;
 
-/// The size of a slot on a window of at least that size: one PMD, the size of
-/// a huge page, which a page table of 512 entries maps below the PMD.
-const PMD_SIZE: usize = 1usize << (PAGE_SHIFT + 9);
+/// The bytes one entry of the page middle directory maps, which is the size of
+/// a slot on a window of at least that size.
+const PMD_SIZE: usize = 1usize << generated::PMD_SHIFT;
 
 /// The window mapped into kernel memory, until it is dropped.
 struct Mapping(NonNull<c_void>);
@@ -77,8 +77,21 @@ pub trait SlotHolder: Send + Sync {
     fn give_back_idle(&self) -> bool;
 
     /// Takes back every slot the holder holds, for the removal of the
-    /// device, and returns once no access of the holder reaches a slot and
-    /// no page table maps one. No slot is used after it.
+    /// device. Returns once every slot the holder mapped or pinned is zapped
+    /// from every page table and given up, so no page table and no access of
+    /// the holder reaches the window after it.
+    ///
+    /// A slot whose map request is still with the device is dropped without
+    /// waiting for the reply: the device returns that chain only at its
+    /// reset, which follows the revocation, and the server may hold the map
+    /// back meanwhile. Once the reset returns the chain, the map finds the
+    /// holder revoked and its slot gone, and only gives up the slot, without
+    /// touching the window.
+    ///
+    /// A slot being unmapped, whose guest mappings are already zapped, is
+    /// dropped without waiting too: its unmap request may queue behind such a
+    /// map until the reset. Once it returns, the take-back finds the slot
+    /// gone, without touching the window.
     fn revoke(&self);
 }
 
