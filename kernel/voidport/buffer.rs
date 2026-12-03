@@ -197,6 +197,34 @@ impl Buffer {
         Ok(Self { runs, len: length })
     }
 
+    /// The bytes of `from`, up to `length`, copied into pages allocated for
+    /// the buffer, for a source whose pages the extraction cannot take, such
+    /// as a mapping of device memory. A fault after the first byte ends the
+    /// buffer there, so the buffer is shorter than `length`.
+    ///
+    /// # Safety
+    ///
+    /// `from` is the live iterator of a write, and the caller holds no lock
+    /// that a fault on its pages could need.
+    pub(crate) unsafe fn bounce_from_iter(
+        from: *mut bindings::iov_iter,
+        length: usize,
+    ) -> Result<Self> {
+        let mut buffer = Self::bounce(length)?;
+        let copied = buffer.copy_pages(length, &mut |page, offset, part_len| {
+            // SAFETY: the page was allocated for the buffer, nothing else
+            // refers to it yet, the part lies inside it, and the caller
+            // promises a live iterator.
+            unsafe { bindings::copy_page_from_iter(page, offset, part_len, from) }
+        });
+        if copied == 0 && length > 0 {
+            return Err(EFAULT);
+        }
+        buffer.len = copied;
+        buffer.runs[0].len = copied;
+        Ok(buffer)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -248,12 +276,25 @@ impl Buffer {
     ///
     /// `to` is a live iterator, and no reply streams into the bytes.
     pub(crate) unsafe fn copy_to_iter(&self, len: usize, to: *mut bindings::iov_iter) -> usize {
+        self.copy_pages(len, &mut |page, offset, part_len| {
+            // SAFETY: the page remains valid until the buffer is dropped, the
+            // part lies inside it, and the caller promises a live iterator.
+            unsafe { bindings::copy_page_to_iter(page, offset, part_len, to) }
+        })
+    }
+
+    /// Calls `copy` with the page, offset and length of each part of the
+    /// bytes `0..len`, in order, until it copies less than the whole part,
+    /// and returns how many bytes it copied.
+    fn copy_pages(
+        &self,
+        len: usize,
+        copy: &mut dyn FnMut(*mut bindings::page, usize, usize) -> usize,
+    ) -> usize {
         let mut copied = 0;
         let visited = self.parts(0, len, &mut |part| {
             let (page, offset) = part.page_of();
-            // SAFETY: the page remains valid until the buffer is dropped, the
-            // part lies inside it, and the caller promises a live iterator.
-            let done = unsafe { bindings::copy_page_to_iter(page, offset, part.len(), to) };
+            let done = copy(page, offset, part.len());
             copied += done;
             if done == part.len() {
                 ControlFlow::Continue(())

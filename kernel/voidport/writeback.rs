@@ -23,8 +23,8 @@ use crate::folio::{extent, Folio};
 use crate::handle::{file_handle, Handle};
 use crate::inode::Inode;
 use crate::node::{
-    inode_mount, mark_pagecache_shared, refresh, session_and_id, size_doubted, writers,
-    SessionWrite,
+    copy_shared, enter_shared, inode_mount, leave_shared, refresh, session_and_id, size_doubted,
+    streams, writers, SessionWrite, SharedMapMode,
 };
 use crate::ops::Unserved;
 use crate::part::{Part, Step};
@@ -37,6 +37,8 @@ use crate::write::send_until_written;
 
 static FILE_VM_OPS: Table<bindings::vm_operations_struct> =
     Table::new(bindings::vm_operations_struct {
+        open: Some(open),
+        close: Some(close),
         fault: Some(fault),
         map_pages: Some(map_pages),
         page_mkwrite: Some(page_mkwrite),
@@ -47,25 +49,30 @@ static FILE_VM_OPS: Table<bindings::vm_operations_struct> =
 /// file. A shared mapping of a file of a mount with a DAX window maps the
 /// pages of the host through the window, as [`crate::dax::shared_mapping`]
 /// decides. Any other shared mapping shows and changes the cached pages of
-/// its file, so it fails for a file the server opened without a lease. A
-/// private mapping of such a file starts from the pages cached since the
-/// open, which dropped the pages cached before it, since the mapping lock
-/// held here leaves no room to wait for the server.
-pub(crate) unsafe extern "C" fn mmap_prepare(desc: *mut bindings::vm_area_desc) -> c_int {
-    // SAFETY: the mapping code passes the live description of a new mapping
-    // of an open voidport file.
-    status(unsafe { prepare_mapping(desc) })
+/// its file, so it fails for a file the server opened without a lease, and
+/// while a shared mapping of the file maps the pages of the host. A private
+/// mapping of such a file starts from the pages cached since the open, which
+/// dropped the pages cached before it, since the mapping lock held here
+/// leaves no room to wait for the server.
+pub(crate) unsafe extern "C" fn mmap(
+    file: *mut bindings::file,
+    vma: *mut bindings::vm_area_struct,
+) -> c_int {
+    // SAFETY: the mapping code passes an open voidport file and the new
+    // mapping of it that it sets up.
+    status(unsafe { set_up_mapping(file, vma) })
 }
 
 /// # Safety
 ///
-/// `desc` is the live description of a new mapping of an open voidport file.
-unsafe fn prepare_mapping(desc: *mut bindings::vm_area_desc) -> Result {
+/// `vma` is a new mapping of `file`, an open voidport file, that
+/// `f_op->mmap` is setting up.
+unsafe fn set_up_mapping(file: *mut bindings::file, vma: *mut bindings::vm_area_struct) -> Result {
     // SAFETY: the caller upholds the contract of this function.
-    let (file, shared) = unsafe { ((*desc).file, crate::compat::maps_shared(desc)) };
-    if shared {
+    if unsafe { crate::compat::vma_maps_shared(vma) } {
         // SAFETY: as above.
-        if unsafe { crate::dax::shared_mapping(desc) } {
+        let through_window = unsafe { crate::dax::shared_mapping(file, vma) }?;
+        if through_window {
             return Ok(());
         }
         // SAFETY: as above.
@@ -73,12 +80,39 @@ unsafe fn prepare_mapping(desc: *mut bindings::vm_area_desc) -> Result {
         if pages.is_some_and(|pages| !pages.allows_shared_mapping()) {
             return Err(ENODEV);
         }
-        // SAFETY: as above. The inode of an open file lives as long.
-        unsafe { mark_pagecache_shared((*file).f_inode) };
+        // SAFETY: as above. The inode of an open file lives as long. Nothing
+        // fails after the count, and the close of the mapping undoes it.
+        if !unsafe { enter_shared((*file).f_inode, SharedMapMode::PageCache) } {
+            return Err(ENODEV);
+        }
     }
     // SAFETY: as above.
-    unsafe { (*desc).vm_ops = FILE_VM_OPS.get() };
+    unsafe { (*vma).vm_ops = FILE_VM_OPS.get() };
     Ok(())
+}
+
+/// A copy of a shared mapping reaches the bytes of the file through the page
+/// cache, as the mapping does.
+unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
+    // SAFETY: the mapping code passes a live mapping of a voidport file,
+    // whose inode lives as long, and which `mmap` counted when it is shared.
+    unsafe {
+        if crate::compat::vma_maps_shared(vma) {
+            copy_shared((*(*vma).vm_file).f_inode, SharedMapMode::PageCache);
+        }
+    }
+}
+
+/// A shared mapping that is closed no longer reaches the bytes of the file.
+unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
+    // SAFETY: the mapping code passes a live mapping of a voidport file,
+    // whose inode lives as long, and which `mmap` or `open` counted when it
+    // is shared.
+    unsafe {
+        if crate::compat::vma_maps_shared(vma) {
+            leave_shared((*(*vma).vm_file).f_inode, SharedMapMode::PageCache);
+        }
+    }
 }
 
 /// Maps the cached folios around a fault, on a mount without a DAX window.
@@ -140,10 +174,9 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
         if !stale {
             return Ok(());
         }
-        // SAFETY: as above. The fault holds no folio of the mapping.
-        to_result(unsafe {
-            bindings::invalidate_inode_pages2_range((*inode).i_mapping, pgoff, pgoff)
-        })
+        // SAFETY: as above. The fault holds no folio and no lock of the
+        // file.
+        unsafe { drop_folio(inode, pgoff) }
     };
     let may_release = flags & bindings::fault_flag_FAULT_FLAG_ALLOW_RETRY != 0
         && flags & bindings::fault_flag_FAULT_FLAG_TRIED == 0;
@@ -167,6 +200,31 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
         Ok(()) => unsafe { bindings::filemap_fault(vmf) },
         Err(_) => bindings::vm_fault_reason_VM_FAULT_SIGBUS,
     }
+}
+
+/// Drops the folio of the page at `pgoff` of the file of `inode` from its
+/// page cache, after it sent the folio to the server when it is dirty. The
+/// invalidate lock is held exclusively, before the lock of the folio and the
+/// send lock that the drop takes, so no fill or store of the file runs
+/// meanwhile. The streams of the file end before and after, since a stream
+/// that read meanwhile may have read the page from before.
+///
+/// # Safety
+///
+/// `inode` is a live voidport inode, and the caller holds no folio and no
+/// lock of its file.
+unsafe fn drop_folio(inode: *mut bindings::inode, pgoff: c_ulong) -> Result {
+    // SAFETY: the caller promises a live inode, of which it holds no lock.
+    let _invalidate = unsafe { Locked::invalidate(inode, Hold::Exclusive) }?;
+    // SAFETY: as above.
+    let streams = unsafe { streams(inode) };
+    streams.end(Change::WholeNode);
+    // SAFETY: as above, with the invalidate lock held exclusively.
+    let dropped = to_result(unsafe {
+        bindings::invalidate_inode_pages2_range((*inode).i_mapping, pgoff, pgoff)
+    });
+    streams.end(Change::WholeNode);
+    dropped
 }
 
 unsafe extern "C" fn page_mkwrite(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t {

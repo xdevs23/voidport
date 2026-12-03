@@ -33,7 +33,7 @@ const FILE_OPERATIONS: bindings::file_operations = bindings::file_operations {
     flush: Some(flush),
     fsync: Some(fsync),
     lock: Some(crate::lock::lock),
-    mmap_prepare: Some(crate::writeback::mmap_prepare),
+    mmap: Some(crate::writeback::mmap),
     llseek: Some(llseek),
     ..pin_init::zeroed()
 };
@@ -114,8 +114,8 @@ unsafe extern "C" fn read_iter(iocb: *mut bindings::kiocb, to: *mut bindings::io
 }
 
 /// Reads a file of a mount with a DAX window the way its shared mappings
-/// that may write reach its bytes: through the page cache while they store
-/// into it, and otherwise through the window, after the dirty folios went to
+/// reach its bytes: through the page cache while they map it, and otherwise
+/// through the window, after the dirty folios went to
 /// the server, with the bytes the window does not map read from the server,
 /// so a read never fills the page cache with bytes a store through the window
 /// may change.
@@ -134,7 +134,7 @@ unsafe fn read_on_dax_mount(
     // SAFETY: as above.
     unsafe { refresh_size(file, false) }?;
     // SAFETY: as above.
-    if unsafe { shared_map_mode(inode) } == SharedMapMode::PageCache {
+    if unsafe { shared_map_mode(inode) } == Some(SharedMapMode::PageCache) {
         // SAFETY: as above.
         return Ok(unsafe { bindings::generic_file_read_iter(iocb, to) });
     }

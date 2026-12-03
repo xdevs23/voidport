@@ -124,16 +124,18 @@ pub(crate) fn inode_hash(identity: u64) -> InodeNumber {
     }
 }
 
-/// Whether a new mapping may share its pages with the file.
+/// Whether a mapping may share its pages with the file. The flag is set when
+/// the mapping is made and never changes.
 ///
 /// # Safety
 ///
-/// `desc` is the live description of a new mapping.
-pub(crate) unsafe fn maps_shared(desc: *const bindings::vm_area_desc) -> bool {
+/// `vma` is a live mapping.
+pub(crate) unsafe fn vma_maps_shared(vma: *const bindings::vm_area_struct) -> bool {
     #[cfg(voidport_legacy_kernel)]
     {
-        // SAFETY: the caller upholds the contract of this function.
-        let flags = unsafe { (*desc).vm_flags };
+        // SAFETY: the caller upholds the contract of this function. Both
+        // members of the union are the one flag word.
+        let flags = unsafe { (*vma).__bindgen_anon_2.vm_flags };
         flags & bindings::VM_MAYSHARE as bindings::vm_flags_t != 0
     }
     // The binding of `VM_MAYSHARE` of these kernels has the value of
@@ -141,8 +143,9 @@ pub(crate) unsafe fn maps_shared(desc: *const bindings::vm_area_desc) -> bool {
     // flag word of the older kernels.
     #[cfg(not(voidport_legacy_kernel))]
     {
-        // SAFETY: the caller upholds the contract of this function.
-        let flags = unsafe { (*desc).vma_flags.__vma_flags[0] };
+        // SAFETY: the caller upholds the contract of this function. Both
+        // members of the union are the flag bitmap.
+        let flags = unsafe { (*vma).__bindgen_anon_2.flags.__vma_flags[0] };
         flags >> bindings::VMA_MAYSHARE_BIT & 1 != 0
     }
 }
@@ -153,15 +156,16 @@ pub(crate) unsafe fn maps_shared(desc: *const bindings::vm_area_desc) -> bool {
 ///
 /// # Safety
 ///
-/// `desc` is the live description of a new mapping, which the caller may
-/// change.
-pub(crate) unsafe fn set_pfnmap_flags(desc: *mut bindings::vm_area_desc) {
+/// `vma` is a new mapping that `f_op->mmap` is setting up, which is not yet
+/// linked into the address space, so nothing else reads its flags.
+pub(crate) unsafe fn vma_set_pfnmap_flags(vma: *mut bindings::vm_area_struct) {
     #[cfg(voidport_legacy_kernel)]
     {
         let flags =
             bindings::VM_PFNMAP | bindings::VM_IO | bindings::VM_DONTEXPAND | bindings::VM_DONTDUMP;
-        // SAFETY: the caller upholds the contract of this function.
-        unsafe { (*desc).vm_flags |= flags as bindings::vm_flags_t };
+        // SAFETY: the caller upholds the contract of this function. The
+        // writable member of the union is the one `vm_flags_set` writes.
+        unsafe { (*vma).__bindgen_anon_2.__vm_flags |= flags as bindings::vm_flags_t };
     }
     // The bindings of the `VM_` flags of these kernels do not have their
     // values, so the bits are set by their numbers. The first word of the
@@ -177,7 +181,7 @@ pub(crate) unsafe fn set_pfnmap_flags(desc: *mut bindings::vm_area_desc) {
         .into_iter()
         .fold(0, |flags: c_ulong, bit| flags | (1 << bit));
         // SAFETY: the caller upholds the contract of this function.
-        unsafe { (*desc).vma_flags.__vma_flags[0] |= flags };
+        unsafe { (*vma).__bindgen_anon_2.flags.__vma_flags[0] |= flags };
     }
 }
 

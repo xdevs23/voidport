@@ -508,9 +508,20 @@ impl Device {
     /// more, the reset ends the use of every chain by the device, and each
     /// chain goes back to the channel it belongs to.
     fn stop(&self) {
+        self.retire_queues();
+        self.reset_device();
+    }
+
+    /// Makes no chain available on the queues any more.
+    fn retire_queues(&self) {
         for queue in &self.queues {
             queue.retire();
         }
+    }
+
+    /// Resets the device, which ends its use of every chain, and gives each
+    /// chain back to the channel it belongs to.
+    fn reset_device(&self) {
         // SAFETY: the device is bound to this driver until it is removed. The
         // reset ends the callbacks, so none reads the driver data after it is
         // cleared.
@@ -523,13 +534,17 @@ impl Device {
         }
     }
 
-    /// The window is unmapped before the queues go, so no mount reaches the
+    /// The window is taken back while the device still answers the chains
+    /// made available before the queues were retired: the pins and maps
+    /// under way end, the guest mappings of every slot go and the window is
+    /// unmapped before the reset empties the window, so no mount reaches the
     /// memory of the device once the bus removed it.
     fn remove(&self) {
-        self.stop();
+        self.retire_queues();
         if let Some(window) = &self.shm {
             window.revoke();
         }
+        self.reset_device();
         // SAFETY: the device is bound to this driver until it is removed. It
         // uses no chain any more, and no task uses a queue that is retired.
         unsafe { self.vdev().del_vqs() };

@@ -430,8 +430,10 @@ pub fn dax_coherence(mount: &Mount) -> io::Result<()> {
     dax_unleased(mount)
 }
 
-/// A shared mapping of a leased file maps the page frames of the DAX window.
-/// A read of another descriptor shows a store through it at once. A change
+/// A shared mapping of a leased file maps the page frames of the DAX window,
+/// and so does a shared mapping of a descriptor open for reading only beside
+/// it. A read of another descriptor, and that mapping, show a store through
+/// it at once. A change
 /// of the file on the host recalls the lease, which takes the slots back
 /// before the host goes ahead, so the mapping shows the bytes the host wrote,
 /// and a truncation on the host leaves the guest the page it kept and fails
@@ -456,15 +458,30 @@ fn dax_leased(mount: &Mount) -> io::Result<()> {
         flags.iter().any(|flag| flag == "pf"),
         "the shared mapping maps page frames of the DAX window: {flags:?}"
     );
+    let reader = File::open(&path)?;
+    let read_only = Mapping::new(&reader, len, libc::PROT_READ, libc::MAP_SHARED)?;
+    let read_only_flags = vm_flags(&read_only)?;
+    assert!(
+        read_only_flags.iter().any(|flag| flag == "pf"),
+        "a read-only shared mapping beside the writable one maps page frames of the DAX \
+         window: {read_only_flags:?}"
+    );
     // SAFETY: the mapping is writable, and no slice of it is borrowed.
     unsafe { store(&mapping, DAX_GUEST_BYTES) };
     let mut read = vec![0; DAX_GUEST_BYTES.len()];
-    File::open(&path)?.read_exact_at(&mut read, 0)?;
+    reader.read_exact_at(&mut read, 0)?;
     require_same(
         &read,
         DAX_GUEST_BYTES,
         "a read of another descriptor after a store through the DAX mapping",
     );
+    require_same(
+        read_only.first_bytes(DAX_GUEST_BYTES.len()),
+        DAX_GUEST_BYTES,
+        "the read-only shared mapping after a store through the writable one",
+    );
+    drop(read_only);
+    drop(reader);
     host("dax-host-check-and-write")?;
     require_same(
         mapping.first_bytes(DAX_HOST_BYTES.len()),

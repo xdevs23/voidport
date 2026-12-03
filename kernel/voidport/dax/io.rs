@@ -32,8 +32,8 @@ use crate::handle::file_handle;
 use crate::inode::Inode;
 use crate::mapping::{Mapping, Tag};
 use crate::node::{
-    id_of, inode_mount, mark_dax_shared, shared_map_mode, size_doubted, write_back_all,
-    SharedMapMode,
+    copy_shared, enter_shared, id_of, inode_mount, join_dax_shared, leave_shared, shared_map_mode,
+    size_doubted, write_back_all, SharedMapMode,
 };
 use crate::rwsem::{Hold, Locked};
 use crate::task::{FatalSignalsOnly, NoFsScope, PagefaultDisabled};
@@ -42,6 +42,8 @@ use crate::vtable::Table;
 
 static DAX_VM_OPS: Table<bindings::vm_operations_struct> =
     Table::new(bindings::vm_operations_struct {
+        open: Some(open),
+        close: Some(close),
         fault: Some(fault),
         ..pin_init::zeroed()
     });
@@ -72,14 +74,19 @@ impl Target {
         let handle = unsafe { file_handle(file) }.filter(|handle| handle.leased())?;
         // SAFETY: as above.
         let (node_id, mapping) = unsafe { (id_of(inode), InodeMapping::of(inode)?) };
+        let access = handle.window_access()?;
+        // SAFETY: as above.
+        let window_shared = access == WindowAccess::Read
+            && unsafe { shared_map_mode(inode) } == Some(SharedMapMode::Dax);
         Some(Self {
             dax,
             file: DaxFile {
                 node_id,
                 handle: handle.id(),
                 mapping,
+                window_shared,
             },
-            access: handle.window_access()?,
+            access,
         })
     }
 }
@@ -178,46 +185,75 @@ unsafe fn drop_page_cache(inode: *mut bindings::inode) -> Result {
 }
 
 /// Makes a new shared mapping of a file of a mount with a DAX window a
-/// mapping of page frames of its slots, when the file has a whole page, the
-/// window maps a range for the access of the handle, and no shared mapping
-/// that may write the file stores into its page cache. A file whose shared
-/// mappings that may write store through the window keeps them there also
-/// once a truncation left its last page partial. Returns whether it did.
+/// mapping of page frames of its slots, when the file has only whole pages,
+/// no shared mapping of the file reaches its bytes through the page cache,
+/// and the window maps a range for the access of the handle or another shared
+/// mapping of the file maps its slots already: the server then holds the file
+/// open for writing, and maps a range of it for reading also on a device that
+/// maps none for reading only. Returns whether it did. `ENODEV` for a file
+/// whose last page is partial while a shared mapping of it maps its slots,
+/// since a shared mapping of its page cache would not show what that one
+/// stores.
 ///
 /// # Safety
 ///
-/// `desc` is the live description of a new shared mapping of an open
-/// voidport file.
-pub(crate) unsafe fn shared_mapping(desc: *mut bindings::vm_area_desc) -> bool {
+/// `vma` is a new shared mapping of `file`, an open voidport file, that
+/// `f_op->mmap` is setting up.
+pub(crate) unsafe fn shared_mapping(
+    file: *mut bindings::file,
+    vma: *mut bindings::vm_area_struct,
+) -> Result<bool> {
     // SAFETY: the caller upholds the contract of this function.
-    let file = unsafe { (*desc).file };
-    // SAFETY: as above.
     let Some(target) = (unsafe { Target::of(file) }) else {
-        return false;
+        return Ok(false);
     };
     // SAFETY: as above. The inode of an open file lives as long.
     let inode = unsafe { (*file).f_inode };
     // SAFETY: as above.
-    let mode = unsafe { shared_map_mode(inode) };
-    if mode == SharedMapMode::PageCache {
-        return false;
-    }
-    // SAFETY: as above.
     let size = unsafe { Inode::from_raw(inode) }.size();
-    let whole_pages = u64::try_from(size).is_ok_and(|end| {
-        (mode == SharedMapMode::Dax || end.is_multiple_of(PAGE_SIZE as u64))
-            && target.dax.maps(0, end)
+    let page_aligned = u64::try_from(size).is_ok_and(|end| {
+        end > 0 && end.is_multiple_of(PAGE_SIZE as u64) && target.dax.maps(0, end)
     });
-    // SAFETY: as above.
-    if !whole_pages || !target.dax.maps_for(target.access) || !unsafe { mark_dax_shared(inode) } {
-        return false;
+    if !page_aligned {
+        // SAFETY: as above.
+        return match unsafe { shared_map_mode(inode) } {
+            Some(SharedMapMode::Dax) => Err(ENODEV),
+            Some(SharedMapMode::PageCache) | None => Ok(false),
+        };
     }
-    // SAFETY: as above.
+    let entered = if target.dax.maps_for(target.access) {
+        // SAFETY: as above.
+        unsafe { enter_shared(inode, SharedMapMode::Dax) }
+    } else {
+        // SAFETY: as above.
+        unsafe { join_dax_shared(inode) }
+    };
+    if !entered {
+        return Ok(false);
+    }
+    // SAFETY: as above. Nothing fails after the count, and the close of the
+    // mapping undoes it.
     unsafe {
-        crate::compat::set_pfnmap_flags(desc);
-        (*desc).vm_ops = DAX_VM_OPS.get();
+        crate::compat::vma_set_pfnmap_flags(vma);
+        (*vma).vm_ops = DAX_VM_OPS.get();
     }
-    true
+    Ok(true)
+}
+
+/// A copy of a mapping of page frames of the slots maps them as the mapping
+/// does.
+unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
+    // SAFETY: the mapping code passes a live DAX mapping of a voidport file,
+    // whose inode lives as long, and which `shared_mapping` counted.
+    unsafe { copy_shared((*(*vma).vm_file).f_inode, SharedMapMode::Dax) };
+}
+
+/// A mapping of page frames of the slots that is closed no longer maps them.
+unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
+    // SAFETY: the mapping code passes a live DAX mapping of a voidport file,
+    // whose inode lives as long, and which `shared_mapping` or `open`
+    // counted.
+    unsafe { leave_shared((*(*vma).vm_file).f_inode, SharedMapMode::Dax) };
 }
 
 /// The byte offset in the file of the page at `pgoff`.
@@ -318,8 +354,8 @@ pub(crate) enum DaxRead {
     /// It read this many bytes, which end the read: it reached the end of
     /// the file or of the destination, or failed after them.
     Ended(usize),
-    /// It read this many bytes and stopped before a byte that the window
-    /// does not map, from which the server reads the rest.
+    /// It read this many bytes and stopped before a byte that it does not
+    /// read through the window, from which the server reads the rest.
     Stopped(usize),
 }
 
@@ -355,7 +391,10 @@ enum SlotRead {
 
 /// Reads into `to` from the position of `iocb` through the DAX window. It
 /// stops at once when the mount has no window or the server maps nothing
-/// of the file, and it fails only when it read no byte.
+/// of the file, and when the window cannot hold the source and the
+/// destination at once, such as a window of one slot read into a mapping of
+/// its slots, whose fault takes the slot of the source back. It fails only
+/// when it read no byte.
 ///
 /// Each slot is pinned under the invalidate lock held shared, and the bytes
 /// are copied with the lock released and faults on the destination failing
@@ -382,6 +421,7 @@ pub(crate) unsafe fn read_iter(
     // SAFETY: as above. The inode of an open file lives as long.
     let inode = unsafe { (*file).f_inode };
     let mut done = 0;
+    let mut retried = false;
     loop {
         // SAFETY: the caller promises a live destination.
         let wanted = unsafe { crate::direct::count_of(to) };
@@ -390,11 +430,15 @@ pub(crate) unsafe fn read_iter(
         }
         // SAFETY: the caller promises a live request, and its inode is live.
         match unsafe { read_slot(iocb, to, inode, &target, wanted) } {
-            Ok(SlotRead::Copied(copied)) => done += copied,
-            Ok(SlotRead::Retry) => {}
+            Ok(SlotRead::Copied(copied)) => {
+                done += copied;
+                retried = false;
+            }
+            Ok(SlotRead::Retry) if retried => return Ok(DaxRead::Stopped(done)),
+            Ok(SlotRead::Retry) => retried = true,
             Ok(SlotRead::AtEnd) => return Ok(DaxRead::Ended(done)),
             Ok(SlotRead::Unmapped) => return Ok(DaxRead::Stopped(done)),
-            Err(error) if error == crate::errno::eopnotsupp() => {
+            Err(error) if error == crate::errno::eopnotsupp() || error == ENODEV => {
                 return Ok(DaxRead::Stopped(done));
             }
             Err(error) if done == 0 => return Err(error),

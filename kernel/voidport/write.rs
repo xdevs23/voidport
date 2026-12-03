@@ -166,7 +166,13 @@ unsafe fn write_locked(
         },
         // SAFETY: the source is live, and this task holds no lock that a
         // fault on its pages could need.
-        source: unsafe { Buffer::take(from, length)? },
+        source: match unsafe { Buffer::take(from, length) } {
+            Ok(buffer) => buffer,
+            // SAFETY: as above. The failed extraction left the source as it
+            // was.
+            Err(error) if error == EFAULT => unsafe { Buffer::bounce_from_iter(from, length)? },
+            Err(error) => return Err(error),
+        },
     };
     let outcome = (|| {
         if direct {

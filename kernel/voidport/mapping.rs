@@ -48,15 +48,6 @@ impl Mapping {
         unsafe { Atomic::from_ptr(&raw mut (*self.as_ptr()).nrpages) }.load(Relaxed) != 0
     }
 
-    /// Whether a shared mapping that may write maps the file, as
-    /// `mapping_writably_mapped` reads it.
-    pub(crate) fn has_writable_shared_maps(&self) -> bool {
-        // SAFETY: the mapping is live, and the kernel changes the count only
-        // through atomic operations.
-        unsafe { Atomic::from_ptr(&raw mut (*self.as_ptr()).i_mmap_writable.counter) }.load(Relaxed)
-            > 0
-    }
-
     /// The allocation flags of the folios of the page cache, as
     /// `mapping_gfp_mask` reads them.
     pub(crate) fn gfp_mask(&self) -> bindings::gfp_t {

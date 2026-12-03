@@ -17,7 +17,7 @@ use crate::handle::Writers;
 use crate::inode::{Inode, Timestamp};
 use crate::inode_kind::SupportedKind;
 use crate::inodes::{Inodes, Scope};
-use crate::mapping::{Mapping, Tag};
+use crate::mapping::Tag;
 use crate::mount::Mount;
 use crate::rwsem::{Hold, Locked};
 use crate::session::Session;
@@ -44,8 +44,8 @@ pub(crate) struct Node {
     /// The highest count of the mount at which a request was sent whose
     /// attributes were applied. It only grows.
     size_confirmed_at: Atomic<u64>,
-    /// The [`SharedMapMode`] of the shared mappings of the file.
-    shared_map_mode: Atomic<u32>,
+    #[pin]
+    shared_maps: Mutex<SharedMaps>,
     attributes: KeptAttributes,
     /// The Flush each lock owner owes the file once it placed a record lock
     /// on it, by the wire lock owner. The close of a descriptor by that owner
@@ -69,7 +69,10 @@ impl Node {
             written_at: Atomic::new(0),
             size_doubted_at: Atomic::new(0),
             size_confirmed_at: Atomic::new(0),
-            shared_map_mode: Atomic::new(SharedMapMode::None as u32),
+            shared_maps <- new_mutex!(
+                SharedMaps { dax: 0, pagecache: 0 },
+                "voidport::shared_maps"
+            ),
             attributes: KeptAttributes::new(),
             flushes <- new_mutex!(RBTree::new(), "voidport::flushes"),
             writers <- Writers::new(),
@@ -535,86 +538,113 @@ pub(crate) unsafe fn size_doubted(inode: *mut bindings::inode) -> bool {
     node.size_confirmed_at.load(Relaxed) < node.size_doubted_at.load(Relaxed)
 }
 
-/// How the shared mappings of a file that may write reach its bytes. They
-/// reach them one way at a time, so a read of the file reads what they
-/// store.
+/// How a shared mapping of a file reaches its bytes. The shared mappings of
+/// a file reach them one way at a time, so a read of the file reads what
+/// they store.
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
 pub(crate) enum SharedMapMode {
-    /// No shared mapping that may write maps the file.
-    None = 0,
-    /// They store into the page cache.
-    PageCache = 1,
-    /// They store into the pages of the host through the DAX window.
-    Dax = 2,
+    /// Through the page cache.
+    PageCache,
+    /// Through the DAX window, into the pages of the host.
+    Dax,
 }
 
-impl SharedMapMode {
-    /// The mode that a node holds as `value`.
-    fn of(value: u32) -> Self {
-        match value {
-            value if value == Self::PageCache as u32 => Self::PageCache,
-            value if value == Self::Dax as u32 => Self::Dax,
-            _ => Self::None,
+/// How many shared mappings of a file reach its bytes each way. Each mapping
+/// is counted from its creation, or from its copy by a split, a fork or a
+/// move, until it is closed, so at most one of the counts is above zero.
+struct SharedMaps {
+    dax: usize,
+    pagecache: usize,
+}
+
+impl SharedMaps {
+    fn count(&mut self, mode: SharedMapMode) -> &mut usize {
+        match mode {
+            SharedMapMode::PageCache => &mut self.pagecache,
+            SharedMapMode::Dax => &mut self.dax,
+        }
+    }
+
+    fn mode(&self) -> Option<SharedMapMode> {
+        if self.dax > 0 {
+            Some(SharedMapMode::Dax)
+        } else if self.pagecache > 0 {
+            Some(SharedMapMode::PageCache)
+        } else {
+            None
         }
     }
 }
 
-/// How the shared mappings of the file of `inode` that may write reach its
-/// bytes. The mode is forgotten once no such mapping is left.
+/// How the shared mappings of the file of `inode` reach its bytes, or `None`
+/// while no shared mapping maps the file.
 ///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
-pub(crate) unsafe fn shared_map_mode(inode: *mut bindings::inode) -> SharedMapMode {
-    // SAFETY: the caller promises a live, initialised inode, whose mapping
-    // lives as long.
-    let (node, mapping) = unsafe { (node_of(inode), Mapping::from_raw((*inode).i_mapping)) };
-    if !mapping.has_writable_shared_maps() {
-        node.shared_map_mode
-            .store(SharedMapMode::None as u32, Relaxed);
-        return SharedMapMode::None;
-    }
-    SharedMapMode::of(node.shared_map_mode.load(Relaxed))
+pub(crate) unsafe fn shared_map_mode(inode: *mut bindings::inode) -> Option<SharedMapMode> {
+    // SAFETY: the caller promises a live, initialised inode.
+    unsafe { node_of(inode) }.shared_maps.lock().mode()
 }
 
-/// Records that a new shared mapping of the file of `inode` reaches its bytes
-/// through the DAX window. Returns `false`, and records nothing, when the
-/// shared mappings that may write the file reach them through the page cache.
+/// Counts a new shared mapping of the file of `inode` that reaches its bytes
+/// as `mode` says, unless a shared mapping of the file reaches them the other
+/// way. Returns whether it counted it.
 ///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
-pub(crate) unsafe fn mark_dax_shared(inode: *mut bindings::inode) -> bool {
+pub(crate) unsafe fn enter_shared(inode: *mut bindings::inode, mode: SharedMapMode) -> bool {
     // SAFETY: the caller promises a live, initialised inode.
-    let node = unsafe { node_of(inode) };
-    let dax = SharedMapMode::Dax as u32;
-    match node
-        .shared_map_mode
-        .cmpxchg(SharedMapMode::None as u32, dax, Relaxed)
-    {
-        Ok(_none) => true,
-        Err(current) => current == dax,
+    let mut maps = unsafe { node_of(inode) }.shared_maps.lock();
+    if maps.mode().is_some_and(|current| current != mode) {
+        return false;
     }
+    *maps.count(mode) += 1;
+    true
 }
 
-/// Records that a new shared mapping of the file of `inode` reaches its bytes
-/// through the page cache, unless the shared mappings that may write the file
-/// reach them through the DAX window. Such a file keeps that mode: a read of
-/// it sends the dirty folios to the server first, and a fault of a mapping of
-/// it through the page cache drops the folio it would map.
+/// Counts a new shared mapping of the file of `inode` that reaches its bytes
+/// through the DAX window only while another one does. Returns whether it
+/// counted it.
 ///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
-pub(crate) unsafe fn mark_pagecache_shared(inode: *mut bindings::inode) {
+pub(crate) unsafe fn join_dax_shared(inode: *mut bindings::inode) -> bool {
     // SAFETY: the caller promises a live, initialised inode.
-    let node = unsafe { node_of(inode) };
-    let _kept_by_a_file_shared_through_dax = node.shared_map_mode.cmpxchg(
-        SharedMapMode::None as u32,
-        SharedMapMode::PageCache as u32,
-        Relaxed,
-    );
+    let mut maps = unsafe { node_of(inode) }.shared_maps.lock();
+    if maps.dax == 0 {
+        return false;
+    }
+    maps.dax += 1;
+    true
+}
+
+/// Counts the copy of a counted shared mapping of the file of `inode`, made
+/// by a split, a fork or a move of it, which reaches its bytes as `mode`
+/// says, as the mapping does.
+///
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode.
+pub(crate) unsafe fn copy_shared(inode: *mut bindings::inode, mode: SharedMapMode) {
+    // SAFETY: the caller promises a live, initialised inode.
+    let mut maps = unsafe { node_of(inode) }.shared_maps.lock();
+    *maps.count(mode) += 1;
+}
+
+/// Stops counting a shared mapping of the file of `inode` that reached its
+/// bytes as `mode` says, which is closed.
+///
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode, and the mapping was
+/// counted with `mode`.
+pub(crate) unsafe fn leave_shared(inode: *mut bindings::inode, mode: SharedMapMode) {
+    // SAFETY: the caller promises a live, initialised inode.
+    let mut maps = unsafe { node_of(inode) }.shared_maps.lock();
+    *maps.count(mode) -= 1;
 }
 
 /// Asks the server for the attributes of `inode`, unless a grant covers them.

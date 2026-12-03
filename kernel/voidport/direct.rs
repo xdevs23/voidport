@@ -34,8 +34,9 @@ pub(crate) unsafe fn bypasses_cache(file: *const bindings::file, o_direct: bool)
 ///
 /// A reply streams into the buffer of the read also after a fatal signal ended
 /// the caller, which only pages held in memory allow. A destination whose pages the
-/// extraction does not pin, such as the kernel iterator of a splice, is read
-/// into a buffer of the module first.
+/// extraction does not pin, such as the kernel iterator of a splice, or cannot
+/// take, such as a mapping of device memory, is read into a buffer of the
+/// module first.
 ///
 /// # Safety
 ///
@@ -65,12 +66,24 @@ pub(crate) unsafe fn read(
     // SAFETY: the request is live.
     to_result(unsafe { bindings::kiocb_write_and_wait(iocb, length) })?;
     // SAFETY: the destination is live.
-    let bounced = unsafe { !crate::vfs::user_backed(to) };
+    let mut bounced = unsafe { !crate::vfs::user_backed(to) };
     let buffer = if bounced {
         Buffer::bounce(length)?
     } else {
         // SAFETY: the destination is live, and this task holds no lock.
-        unsafe { Buffer::take(to, length)? }
+        match unsafe { Buffer::take(to, length) } {
+            Ok(buffer) => buffer,
+            Err(error) if error == EFAULT => {
+                // SAFETY: the destination is live, and this task holds no
+                // lock that a fault on it could need.
+                if unsafe { crate::vfs::generated::fault_in_iov_iter_writeable(to, 1) } != 0 {
+                    return Err(EFAULT);
+                }
+                bounced = true;
+                Buffer::bounce(length)?
+            }
+            Err(error) => return Err(error),
+        }
     };
     let buffer = Arc::new(buffer, GFP_KERNEL)?;
     let mut done = 0;
@@ -96,7 +109,11 @@ pub(crate) unsafe fn read(
     let done = if bounced {
         // SAFETY: the destination is live, and the replies that filled the
         // bytes have ended.
-        unsafe { buffer.copy_to_iter(done, to) }
+        let copied = unsafe { buffer.copy_to_iter(done, to) };
+        if done > 0 && copied == 0 {
+            return Err(EFAULT);
+        }
+        copied
     } else {
         // SAFETY: the destination is live, and still has room for the bytes
         // the read did not fill.

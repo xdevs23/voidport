@@ -136,6 +136,28 @@ impl FillGate {
         }
     }
 
+    /// Waits until a recall arrives or ends, or a lapse begins, after
+    /// [`Self::epoch`] returned `epoch`, or the fills of the file of
+    /// `node_id` wait, as they do once the session ends. A server that
+    /// refuses a request on the file with `EAGAIN` while it recalls it sent
+    /// the recall before the refusal. Fails once the gate closed. Only a
+    /// fatal signal ends the wait, as in [`Self::wait_to_fill`].
+    pub(crate) fn wait_for_recall(&self, node_id: u64, epoch: u64) -> Result {
+        let _signals = FatalSignalsOnly::enter();
+        let mut state = self.state.lock();
+        loop {
+            if self.epoch.load(Acquire) != epoch || state.delays(node_id, boottime_now()) {
+                return Ok(());
+            }
+            if state.closed {
+                return Err(EIO);
+            }
+            if self.changed.wait_interruptible(&mut state) {
+                return Err(ERESTARTSYS);
+            }
+        }
+    }
+
     /// The count that [`Self::may_fill_since`] compares with, read before a
     /// write is sent.
     pub(crate) fn epoch(&self) -> u64 {
@@ -167,6 +189,8 @@ impl FillGate {
         // Both are raised before the recall looks for folios.
         self.recalls.fetch_add(1, Full);
         self.epoch.fetch_add(1, Full);
+        drop(state);
+        self.changed.notify_all();
         Ok(())
     }
 
@@ -323,7 +347,7 @@ impl LeaseHolder for MountCache {
     fn session_ended(&self, generation: u64) {
         self.gate.session_ended(generation);
         if let Some(dax) = &self.dax {
-            dax.drop_stale();
+            dax.session_ended();
         }
     }
 
@@ -390,7 +414,7 @@ fn drop_for_recall(session: &Session, cache: &MountCache, recall: Recall, pages:
 }
 
 /// Drops every cached page, and the attributes and names kept, once the
-/// window lapses, and the DAX slots whose connection ended.
+/// window lapses, and takes back every DAX slot with its guest mappings.
 fn lapse(session: &Session, cache: &MountCache) {
     let _scope = crate::task::NoFsScope::enter();
     let MountCache {
@@ -401,7 +425,7 @@ fn lapse(session: &Session, cache: &MountCache) {
     } = cache;
     while gate.wait_for_lapse() {
         if let Some(dax) = dax {
-            dax.drop_stale();
+            dax.invalidate_all();
         }
         kept.drop_attributes(inodes, Scope::Every);
         kept.expire_names();
