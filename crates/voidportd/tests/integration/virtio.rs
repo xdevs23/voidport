@@ -614,13 +614,14 @@ fn a_channel_maps_ranges_of_an_open_file_into_the_window_and_takes_them_back() {
 #[test]
 fn a_mapping_needs_a_handle_that_reads_and_a_writable_one_a_handle_that_writes_too() {
     let server = Server::start("virtio-window-access");
-    fs::write(server.host_file("data.bin"), pattern(4096, 1)).expect("a host file");
+    let page = page();
+    let page_len = usize::try_from(page).expect("a page fits");
+    fs::write(server.host_file("data.bin"), pattern(page_len, 1)).expect("a host file");
     let (memory, file) = guest_memory();
     let mut device = server.windowed_device(&memory, &file);
     let window = Window::handed_to(&mut device);
     let (reading, node) = open_with(&mut device, &server, 1, "data.bin", OFlags::RDONLY);
     let (writing, _) = open_with(&mut device, &server, 2, "data.bin", OFlags::WRONLY);
-    let page = page();
     let map = |handle, access| MapWindowRequest::new(handle, 0, 0, page, access);
 
     let refused = [
@@ -645,16 +646,64 @@ fn a_mapping_needs_a_handle_that_reads_and_a_writable_one_a_handle_that_writes_t
     assert_eq!(window.requests().len(), 1);
 }
 
+/// The frontend would extend the file to the end of a range past its end, so
+/// such a range is refused before the frontend is asked.
+#[test]
+fn a_range_past_the_end_of_the_file_is_refused_and_leaves_the_file_as_it_was() {
+    let server = Server::start("virtio-window-past-end");
+    let page = page();
+    let two_pages = 2 * usize::try_from(page).expect("a page fits");
+    let contents = pattern(two_pages + 137, 3);
+    let path = server.host_file("data.bin");
+    fs::write(&path, &contents).expect("a host file");
+    let (memory, file) = guest_memory();
+    let mut device = server.windowed_device(&memory, &file);
+    let window = Window::handed_to(&mut device);
+    let (handle, node) = open(&mut device, &server, 1, "data.bin");
+
+    let past_end = [
+        MapWindowRequest::new(handle, 0, 0, 3 * page, WindowAccess::ReadWrite),
+        MapWindowRequest::new(handle, 2 * page, 0, page, WindowAccess::Read),
+        MapWindowRequest::new(
+            handle,
+            (u64::MAX & !(page - 1)) - page,
+            0,
+            page,
+            WindowAccess::Read,
+        ),
+    ];
+    for (request_id, request) in (5..).zip(&past_end) {
+        assert_eq!(
+            status_of_request(&mut device, &server, 1, request_id, node, request),
+            errno_status(Errno::INVAL),
+            "{} bytes from byte {}",
+            request.len.get(),
+            request.file_offset.get()
+        );
+    }
+    assert_eq!(window.requests(), [], "the frontend was asked for nothing");
+    assert_eq!(fs::read(&path).expect("the host file"), contents);
+
+    let whole_pages = MapWindowRequest::new(handle, 0, 0, 2 * page, WindowAccess::ReadWrite);
+    assert_eq!(
+        status_of_request(&mut device, &server, 1, 8, node, &whole_pages),
+        0,
+        "a range that ends at the last whole page of the file maps"
+    );
+    assert_eq!(window.requests().len(), 1);
+}
+
 #[test]
 fn a_range_belongs_to_the_channel_that_mapped_it_until_that_channel_closes() {
     let server = Server::start("virtio-window-owner");
-    fs::write(server.host_file("data.bin"), pattern(4096, 2)).expect("a host file");
+    let page = page();
+    let three_pages = 3 * usize::try_from(page).expect("a page fits");
+    fs::write(server.host_file("data.bin"), pattern(three_pages, 2)).expect("a host file");
     let (memory, file) = guest_memory();
     let mut device = server.windowed_device(&memory, &file);
     let window = Window::handed_to(&mut device);
     let (first, node) = open(&mut device, &server, 1, "data.bin");
     let (second, _) = open(&mut device, &server, 2, "data.bin");
-    let page = page();
     let owned = MapWindowRequest::new(first, 0, 0, 2 * page, WindowAccess::Read);
     let overlapping = MapWindowRequest::new(second, 0, page, 2 * page, WindowAccess::Read);
     let unmap = UnmapWindowRequest::new(0, 2 * page);

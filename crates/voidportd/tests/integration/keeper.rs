@@ -433,6 +433,13 @@ fn the_socket_file_of_voidportd_ends_the_pause_of_the_keeper() {
     fixture.end_keeper();
 }
 
+/// The contents of a file of one page, `text` repeated: voidportd maps no
+/// range past the end of a file.
+fn one_page_of(text: &[u8]) -> Vec<u8> {
+    let page_len = usize::try_from(page()).expect("a page fits");
+    text.iter().copied().cycle().take(page_len).collect()
+}
+
 /// A keeper with a window of sixteen pages.
 fn windowed() -> Config {
     Config {
@@ -480,12 +487,12 @@ fn the_keeper_gives_qemu_the_tag_the_queues_and_the_window_it_was_started_with()
 fn a_map_of_voidportd_reaches_qemu_and_is_taken_back_when_voidportd_dies() {
     let config = windowed();
     let (mut fixture, qemu) = Fixture::start_configured("keeper-window", Pause::duration, config);
-    let contents = b"mapped through the keeper".to_vec();
+    let page = page();
+    let contents = one_page_of(b"mapped through the keeper");
     fs::write(fixture.host_file("data.bin"), &contents).expect("a host file");
     let (memory, file) = guest_memory();
     let mut device = Device::set_up_taking(qemu, &memory, &file, 1, FEATURES, WINDOW_PROTOCOL);
     let window = Window::handed_to(&mut device);
-    let page = page();
     hello_once_served(&mut device, &fixture, 1);
     let (handle, node) = open(&mut device, &fixture, 2, "data.bin");
     let map = MapWindowRequest::new(handle, 0, page, page, WindowAccess::ReadWrite);
@@ -530,7 +537,7 @@ fn a_map_of_voidportd_reaches_qemu_and_is_taken_back_when_voidportd_dies() {
 fn a_map_of_voidportd_is_refused_once_qemu_begins_to_stop_the_device() {
     let config = windowed();
     let (mut fixture, qemu) = Fixture::start_configured("keeper-stopped", Pause::duration, config);
-    fs::write(fixture.host_file("data.bin"), b"stopped").expect("a host file");
+    fs::write(fixture.host_file("data.bin"), one_page_of(b"stopped")).expect("a host file");
     let (memory, file) = guest_memory();
     let mut device = Device::set_up_taking(qemu, &memory, &file, 2, FEATURES, WINDOW_PROTOCOL);
     let window = Window::handed_to(&mut device);

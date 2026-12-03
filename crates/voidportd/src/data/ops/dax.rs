@@ -15,7 +15,9 @@ use crate::data::virtio::dax::{FileRange, WindowRange};
 use crate::host::lock::LockKind;
 
 /// The handle is held until the frontend has answered, so its descriptor
-/// stays open while the frontend maps it.
+/// stays open while the frontend maps it. A range past the end of the file
+/// is refused: QEMU 11.1.2 (`qemu_ram_alloc_from_fd`) extends a file shorter
+/// than the end of the range it maps.
 pub(super) fn map_window(
     context: &Context<'_>,
     request: Request<'_, MapWindowRequest>,
@@ -37,14 +39,19 @@ pub(super) fn map_window(
         WindowAccess::Read => file.reading(ReadInto::Caller)?,
         WindowAccess::ReadWrite => file.writing()?,
     };
+    let (file_offset, len) = (body.file_offset.get(), body.len.get());
+    let size = u64::try_from(rustix::fs::fstat(io.fd())?.st_size).map_err(|_| Errno::INVAL)?;
+    if file_offset.checked_add(len).is_none_or(|end| end > size) {
+        return Err(Errno::INVAL.into());
+    }
     window.map(
         WindowRange {
             offset: body.window_offset.get(),
-            len: body.len.get(),
+            len,
         },
         FileRange {
             fd: io.fd(),
-            offset: body.file_offset.get(),
+            offset: file_offset,
             access,
         },
     )?;
