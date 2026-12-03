@@ -16,7 +16,9 @@ use voidport_proto::ops::file::WriteRequest;
 use voidport_tasks::Tasks;
 use zerocopy::IntoBytes as _;
 
-use super::super::{Connection, Hello, dispatch, handshake, hello_reply, leave, read_request};
+use super::super::{
+    Connection, Hello, dispatch, handshake, hello_reply, leave, notify, read_request,
+};
 use super::reply::{Chains, Framed, Reader, answer};
 use super::transfer::ChainRequest;
 use crate::data::ops;
@@ -101,9 +103,29 @@ impl Channels {
                 Some(framed) => self.frame(channel, Arc::new(framed)).await,
                 None => self.end(channel).await,
             },
+            Ok(ChainKind::Listen) => match Framed::listen(chain, head.reply_len.get()) {
+                Some(framed) => self.listen(channel, framed).await,
+                None => self.end(channel).await,
+            },
             Ok(ChainKind::Close) | Err(_) => self.end(channel).await,
             Ok(ChainKind::Reset) => self.reset().await,
         }
+    }
+
+    /// A listen chain of a channel that is not open, or that stops before the
+    /// chain is kept, finishes with nothing written.
+    async fn listen(&self, channel: ChannelNumber, framed: Framed) {
+        let open = match self.slots().get(&channel) {
+            Some(Slot::Open { connection, .. }) => Some(Arc::clone(connection)),
+            Some(Slot::Opening(_)) | None => None,
+        };
+        let Some(connection) = open else {
+            return;
+        };
+        let parking = connection
+            .replies
+            .park_listen(framed, connection.plane.memory());
+        let _stopped_first = connection.unless_stopped(parking).await;
     }
 
     async fn frame(self: &Arc<Self>, channel: ChannelNumber, framed: Arc<Framed>) {
@@ -178,6 +200,7 @@ impl Channels {
         }
         self.tasks
             .spawn(Arc::clone(self).watch(channel, Arc::clone(&connection), gone_sender));
+        connection.spawn(notify(Arc::clone(&connection)));
         if answer(&framed, &reply).await.is_err() {
             connection.stop();
         }
@@ -247,6 +270,7 @@ impl Channels {
     ) {
         let mut stopped = connection.stopped();
         drop(stopped.wait_for(|stopped| *stopped).await);
+        connection.replies.end_listening();
         {
             let mut slots = self.slots();
             if matches!(slots.get(&channel), Some(Slot::Open { connection: open, .. }) if Arc::ptr_eq(open, &connection))

@@ -14,9 +14,21 @@
 //!
 //! The bytes of the data pieces of a read reply go to the data area, one piece
 //! after the other, and only the length in front of each piece remains in the
-//! reply area. A `forget` has no reply, and nothing is written for it. Share
-//! notifications have no chain to travel in, so a `Subscribe` fails with
-//! `EOPNOTSUPP`.
+//! reply area. A `forget` has no reply, and nothing is written for it.
+//!
+//! A listen chain carries the notifications of its channel:
+//!
+//! ```text
+//! readable := [ChainHead 16]
+//! writable := [reply area: reply_len bytes]
+//! ```
+//!
+//! The device keeps it until it has a notification for the channel, writes
+//! that notification whole into the reply area and finishes the chain. A
+//! notification longer than the reply area is not sent. A snapshot part with
+//! more entries than fit goes out as several parts, each in a chain of its
+//! own. A listen chain still kept when its channel ends finishes with nothing
+//! written.
 //!
 //! A close chain ends the channel given in its head, and a reset chain ends
 //! every channel of the device. A driver that has just taken over the device
@@ -46,6 +58,7 @@ mod chain_kinds {
     pub(super) const FRAME: u32 = 0;
     pub(super) const CLOSE: u32 = 1;
     pub(super) const RESET: u32 = 2;
+    pub(super) const LISTEN: u32 = 3;
 }
 
 wire_struct! {
@@ -62,6 +75,7 @@ pub enum ChainKind {
     Frame,
     Close,
     Reset,
+    Listen,
 }
 
 impl ChainHead {
@@ -71,6 +85,7 @@ impl ChainHead {
             ChainKind::Frame => chain_kinds::FRAME,
             ChainKind::Close => chain_kinds::CLOSE,
             ChainKind::Reset => chain_kinds::RESET,
+            ChainKind::Listen => chain_kinds::LISTEN,
         };
         Self {
             channel: U64::new(channel.0),
@@ -99,6 +114,7 @@ impl ChainHead {
             chain_kinds::FRAME => ChainKind::Frame,
             chain_kinds::CLOSE => ChainKind::Close,
             chain_kinds::RESET => ChainKind::Reset,
+            chain_kinds::LISTEN => ChainKind::Listen,
             kind => return Err(FramingError::UnknownChainKind { kind }),
         };
         if kind == ChainKind::Reset && self.channel.get() != 0 {
@@ -131,14 +147,22 @@ mod tests {
 
     #[test]
     fn a_kind_is_read_back_and_an_unknown_one_or_a_reset_on_a_channel_is_refused() {
-        for kind in [ChainKind::Frame, ChainKind::Close, ChainKind::Reset] {
+        for kind in [
+            ChainKind::Frame,
+            ChainKind::Close,
+            ChainKind::Reset,
+            ChainKind::Listen,
+        ] {
             assert_eq!(ChainHead::new(ChannelNumber(0), kind, 0).kind(), Ok(kind));
         }
+        let listen = ChainHead::new(ChannelNumber(7), ChainKind::Listen, 0x40);
+        assert_eq!(listen.kind.get(), 3, "a listen chain is kind 3 on the wire");
+        assert_eq!(listen.kind(), Ok(ChainKind::Listen));
         let mut unknown = ChainHead::new(ChannelNumber(7), ChainKind::Frame, 0);
-        unknown.kind = U32::new(3);
+        unknown.kind = U32::new(4);
         assert_eq!(
             unknown.kind(),
-            Err(FramingError::UnknownChainKind { kind: 3 })
+            Err(FramingError::UnknownChainKind { kind: 4 })
         );
         assert_eq!(
             ChainHead::new(ChannelNumber(7), ChainKind::Reset, 0).kind(),

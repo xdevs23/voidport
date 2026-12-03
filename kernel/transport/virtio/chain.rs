@@ -317,6 +317,12 @@ impl Returned {
         self.0.id
     }
 
+    /// Whether the chain is a listen chain, which carries a notification
+    /// instead of the reply to a request.
+    pub fn listens(&self) -> bool {
+        self.0.kind == ChainKind::Listen
+    }
+
     /// How many bytes the device wrote into the reply area and the data area
     /// together.
     pub fn written(&self) -> usize {
@@ -396,7 +402,9 @@ pub(super) struct Mailbox {
 struct Post {
     /// The returned chains, the last one first.
     returned: Option<KBox<Flight>>,
-    /// How many chains other than the close chain the device has.
+    /// How many chains other than the close chain the device has, listen
+    /// chains included: the device returns each of them once the channel
+    /// ends.
     in_flight: usize,
     /// Whether the device has returned a chain of the channel. The first
     /// chain of a channel is the hello, and no chain follows it before it

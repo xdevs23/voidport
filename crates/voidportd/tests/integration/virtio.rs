@@ -7,8 +7,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 use crate::frontend::{
-    Device, EVENT_INDEX, FEATURES, INDIRECT, QUEUE_SIZE, REPLY_LEN, Wait, body, frame, frame_chain,
-    guest_memory, hello, lock, open, state_with_vhost_user,
+    Device, EVENT_INDEX, FEATURES, INDIRECT, QUEUE_SIZE, REPLY_LEN, Sent, Wait, body, frame,
+    frame_chain, guest_memory, hello, lock, open, state_with_vhost_user,
 };
 use support::wire::{ROOT, setattr_request, status};
 use support::{RunningServer, TempDir, daemon_config};
@@ -18,13 +18,17 @@ use voidport_proto::chain::{ChainHead, ChainKind, ChannelNumber};
 use voidport_proto::frame::{Frame, Parsed};
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
+use voidport_proto::opcode::NotificationOpcode;
 use voidport_proto::ops::file::{
     ReadRequest, SetlkResponse, WriteRequest, WriteResponse, write_flags,
 };
 use voidport_proto::ops::node::{
     GetattrRequest, GetattrResponse, SetattrRequest, SetattrResponse, setattr_valid,
 };
+use voidport_proto::ops::share::{SHARE_MODE_RW, ShareEntryHeader, ShareSnapshotBegin};
+use voidport_proto::ops::subscribe::{SubscribeRequest, SubscribeResponse};
 use voidport_proto::piece::{self, ClosingBody};
+use zerocopy::FromBytes as _;
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
@@ -81,6 +85,25 @@ impl Wait for Server {
 impl Device<'_> {
     fn disconnect(self) {
         drop(self.frontend);
+    }
+
+    fn listen(&mut self, queue: usize, channel: u64) -> Sent {
+        let reply_len = u32::try_from(REPLY_LEN).expect("a short reply area");
+        let readable = ChainHead::new(ChannelNumber(channel), ChainKind::Listen, reply_len)
+            .as_bytes()
+            .to_vec();
+        self.send(queue, &readable, &[], &[REPLY_LEN])
+    }
+
+    /// The notification in the next listen chain of `listening` that the
+    /// device finishes on `queue`.
+    fn notification(&mut self, server: &Server, queue: usize, listening: &[Sent]) -> Vec<u8> {
+        let (head, written) = self.finished(server, queue);
+        let sent = listening
+            .iter()
+            .find(|sent| sent.head == head)
+            .expect("a listen chain finished");
+        self.written(&sent.writable, written)
     }
 
     fn end(&mut self, server: &Server, queue: usize, channel: u64, kind: ChainKind) -> usize {
@@ -244,6 +267,84 @@ fn a_close_ends_its_channel_and_a_reset_ends_every_channel() {
         server.sessions().is_empty(),
         "the reset finished once every session ended"
     );
+}
+
+fn notification_opcode(notification: &[u8]) -> NotificationOpcode {
+    let Ok(Parsed::Frame(head)) = Frame::parse_prefix(notification, &LIMITS) else {
+        panic!("a notification head");
+    };
+    head.notification_opcode().expect("a known notification")
+}
+
+#[test]
+fn a_subscribed_channel_receives_its_notifications_in_listen_chains() {
+    let server = Server::start("virtio-listen");
+    let (memory, file) = guest_memory();
+    let mut device = server.device(&memory, &file, 2, FEATURES);
+    let reply = device.exchange(&server, 1, 1, &hello(1), &[], &[REPLY_LEN]);
+    assert_eq!(status_of(&reply), 0);
+
+    let listening: Vec<Sent> = (0..3).map(|_| device.listen(0, 1)).collect();
+    let subscribe = SubscribeRequest {
+        reserved: U32::ZERO,
+    };
+    let reply = device.exchange(
+        &server,
+        1,
+        1,
+        &frame(2, ROOT, &subscribe, &[]),
+        &[],
+        &[REPLY_LEN],
+    );
+    let _subscribed: SubscribeResponse = body(&reply);
+
+    let begin = device.notification(&server, 0, &listening);
+    let begin = Frame::parse(&begin, &LIMITS).expect("a whole begin");
+    let begin = begin
+        .notification::<ShareSnapshotBegin>()
+        .expect("the snapshot starts");
+    assert_eq!(
+        begin.body().entries.get(),
+        1,
+        "the one rule of the namespace"
+    );
+
+    let part = device.notification(&server, 0, &listening);
+    assert_eq!(
+        notification_opcode(&part),
+        NotificationOpcode::ShareSnapshotPart
+    );
+    let Ok(Parsed::Frame(head)) = Frame::parse_prefix(&part, &LIMITS) else {
+        panic!("a part head");
+    };
+    let pieces = &part[head.len()..];
+    let piece_len = piece::read_length(pieces[..4].try_into().expect("a length")) as usize;
+    let (entry, path) =
+        ShareEntryHeader::read_from_prefix(&pieces[4..4 + piece_len]).expect("an entry header");
+    assert_eq!(entry.mode.get(), SHARE_MODE_RW);
+    assert_eq!(path, b"/tree");
+    let closing = &pieces[4 + piece_len..];
+    assert_eq!(
+        piece::read_length(closing[..4].try_into().expect("a length")),
+        0
+    );
+    let closing = ClosingBody::parse(closing[4..].try_into().expect("a closing")).expect("legal");
+    assert_eq!(closing.status, 0, "the part ends with its closing piece");
+
+    let end = device.notification(&server, 0, &listening);
+    assert_eq!(
+        notification_opcode(&end),
+        NotificationOpcode::ShareSnapshotEnd
+    );
+
+    let kept = device.listen(0, 1);
+    assert_eq!(device.end(&server, 1, 1, ChainKind::Close), 0);
+    assert_eq!(
+        device.finished(&server, 0),
+        (kept.head, 0),
+        "the listen chain kept when its channel ends finishes with nothing written"
+    );
+    assert!(server.sessions().is_empty());
 }
 
 #[test]

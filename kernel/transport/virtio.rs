@@ -9,6 +9,12 @@
 //! for the chain. The close chain of a channel is made available once the
 //! device has returned the hello of the channel, so the close never overtakes
 //! the hello that opens the channel.
+//!
+//! The listen chains, which the device keeps until it has a notification, and
+//! the reset chain go on the high-priority queue. The chains of requests go on
+//! the request queues, so a listen chain never holds a descriptor a request
+//! waits for. A device without a request queue has every chain on its
+//! high-priority queue.
 
 use core::mem::offset_of;
 use core::num::NonZeroUsize;
@@ -277,9 +283,11 @@ pub struct Device {
     tag: Tag,
     /// The high-priority queue, then every request queue.
     queues: KVec<Arc<Queue>>,
-    /// How many queues `queues` has. The count is never zero, so choosing a
-    /// queue by the remainder of a division by it cannot divide by zero.
-    queue_count: NonZeroUsize,
+    /// How many queues carry the chains of requests: the last ones of
+    /// `queues`, which are the request queues, or the high-priority queue on a
+    /// device that has no request queue. The count is never zero, so choosing
+    /// a queue by the remainder of a division by it cannot divide by zero.
+    request_queues: NonZeroUsize,
     /// The most descriptors one chain uses: the size of the smallest queue.
     longest: usize,
     /// Whether the queues add a chain as one indirect descriptor, which
@@ -349,10 +357,17 @@ impl Device {
         }
     }
 
+    /// The queue of requests of the CPU of the current task.
     fn queue_here(&self) -> &Queue {
         // SAFETY: reads the number of the CPU of the current task.
         let cpu = unsafe { bindings::raw_smp_processor_id() } as usize;
-        &self.queues[cpu % self.queue_count]
+        let first = self.queues.len() - self.request_queues.get();
+        &self.queues[first + cpu % self.request_queues]
+    }
+
+    /// The queue of the listen chains and of the reset chain.
+    fn high_priority(&self) -> &Queue {
+        &self.queues[0]
     }
 
     /// Sets up `vdev`: its queues, the device of the driver, and the reset
@@ -403,7 +418,13 @@ impl Device {
     ///
     /// `vqs` are the queues just found on `vdev`, which no one uses yet.
     unsafe fn start(vdev: &VirtioDevice, tag: Tag, vqs: &[*mut generated::virtqueue]) -> Result {
-        let queue_count = NonZeroUsize::new(vqs.len()).ok_or(EINVAL)?;
+        // The high-priority queue comes before the request queues.
+        let request_queues = vqs
+            .len()
+            .checked_sub(1)
+            .and_then(NonZeroUsize::new)
+            .or_else(|| NonZeroUsize::new(vqs.len()))
+            .ok_or(EINVAL)?;
         let mut queues = KVec::with_capacity(vqs.len(), GFP_KERNEL)?;
         let mut longest = usize::MAX;
         for &vq in vqs {
@@ -417,7 +438,7 @@ impl Device {
                 vdev: NonNull::from(vdev),
                 tag,
                 queues,
-                queue_count,
+                request_queues,
                 longest,
                 indirect: vdev.has_feature::<{ generated::VIRTIO_RING_F_INDIRECT_DESC }>(),
                 channels: Atomic::new(0),
@@ -438,7 +459,8 @@ impl Device {
         unsafe { vdev.set_driver_data(core::ptr::from_ref::<Device>(&device).cast_mut().cast()) };
         // SAFETY: the queues are set up and the callbacks find them.
         unsafe { vdev.ready() };
-        let added = device.queues[0]
+        let added = device
+            .high_priority()
             .room(
                 &device.reset,
                 ChainKind::Reset,
@@ -501,6 +523,12 @@ impl Channel {
         self.new_chain(ChainKind::Frame, frame, reply_len)
     }
 
+    /// A listen chain of this channel, into which the device writes one
+    /// notification of at most `reply_len` bytes.
+    pub fn listen(&self, reply_len: usize) -> Result<Chain> {
+        self.new_chain(ChainKind::Listen, &[], reply_len)
+    }
+
     fn new_chain(&self, kind: ChainKind, frame: &[u8], reply_len: usize) -> Result<Chain> {
         let id = self.mailbox.next_id();
         Chain::new(id, self.number, kind, frame, reply_len)
@@ -519,16 +547,36 @@ impl Channel {
     /// `wait`. `EIO` for more descriptors than a chain of the device can use,
     /// and `ENOTCONN` once the channel is shut, also during the wait.
     pub fn room(&self, descriptors: usize, wait: Wait) -> Result<Room<'_>> {
-        self.room_for(ChainKind::Frame, descriptors, wait)
+        self.room_on(
+            self.device.queue_here(),
+            ChainKind::Frame,
+            descriptors,
+            wait,
+        )
     }
 
-    fn room_for(&self, kind: ChainKind, descriptors: usize, wait: Wait) -> Result<Room<'_>> {
+    /// Room on the high-priority queue for a listen chain of `descriptors`,
+    /// as [`Channel::room`] describes.
+    pub fn listen_room(&self, descriptors: usize, wait: Wait) -> Result<Room<'_>> {
+        self.room_on(
+            self.device.high_priority(),
+            ChainKind::Listen,
+            descriptors,
+            wait,
+        )
+    }
+
+    fn room_on<'a>(
+        &'a self,
+        queue: &'a Queue,
+        kind: ChainKind,
+        descriptors: usize,
+        wait: Wait,
+    ) -> Result<Room<'a>> {
         if descriptors > self.device.longest {
             return Err(EIO);
         }
-        self.device
-            .queue_here()
-            .room(&self.mailbox, kind, self.device.slots(descriptors), wait)
+        queue.room(&self.mailbox, kind, self.device.slots(descriptors), wait)
     }
 
     /// The next chain of this channel that the device returned, with the
@@ -552,7 +600,9 @@ impl Channel {
         };
         // A device being removed makes no chain available any more, and its
         // reset ends the channel.
-        if let Ok(room) = self.room_for(ChainKind::Close, close.descriptors(), Wait::Always) {
+        let queue = self.device.queue_here();
+        let room = self.room_on(queue, ChainKind::Close, close.descriptors(), Wait::Always);
+        if let Ok(room) = room {
             room.add_close(close);
         }
     }

@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, IoSlice};
+use std::iter::Peekable;
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -45,7 +46,7 @@ use voidport_proto::ops::share::{ShareEntryHeader, ShareSnapshotPart};
 use voidport_proto::ops::xattr::{
     GetxattrRequest, GetxattrResponse, ListxattrRequest, ListxattrResponse,
 };
-use voidport_proto::piece::{self, Closing};
+use voidport_proto::piece::{self, CLOSING_LEN, Closing, PIECE_LEN_LEN};
 use voidport_session::replay::{self, Settle};
 use voidport_tasks::Tasks;
 use zerocopy::FromBytes as _;
@@ -64,6 +65,7 @@ use super::wire::{self, End, Ending, FileSink, FileSource, Out, ReplySink, Socke
 use crate::data::cache::{Postponed, Unserved};
 use crate::data::node::{NodeRoom, ROOT_NODE_ID, TableRoom};
 use crate::host::{FileOffset, Io, Transfer};
+use crate::share::ShareEntry;
 
 mod ahead;
 mod chain;
@@ -467,9 +469,12 @@ fn parse_subpath(raw: &[u8]) -> Result<voidport_rules::NamespacePath, Errno> {
 /// Everything else a request does is the same on both transports, so one
 /// connection handles the requests of either.
 trait Replies: Send + Sync + 'static {
-    const NOTIFIES: bool;
-
     type Reply<'a>: Out
+    where
+        Self: 'a;
+
+    /// Where the notification task writes notifications, each flushed whole.
+    type Notices<'a>: Out
     where
         Self: 'a;
 
@@ -477,6 +482,13 @@ trait Replies: Send + Sync + 'static {
 
     /// What waits for room for the next piece of `reply`.
     fn room(reply: &Self::Reply<'_>) -> io::Result<Room>;
+
+    /// Waits until a notification can be written.
+    fn notices(&self) -> impl Future<Output = Self::Notices<'_>> + Send;
+
+    /// How many bytes the next notification written into `notices` may have,
+    /// or `None` when it may have any number.
+    fn notice_room(notices: &Self::Notices<'_>) -> Option<usize>;
 }
 
 /// The lock orders whole replies in the order the writers wait for it.
@@ -491,9 +503,9 @@ impl<W: AsyncWrite + Unpin + Send + 'static> Stream<W> {
 }
 
 impl<W: Socket> Replies for Stream<W> {
-    const NOTIFIES: bool = true;
-
     type Reply<'a> = Locked<'a, W>;
+
+    type Notices<'a> = Locked<'a, W>;
 
     async fn reply(&self, _request_id: u64) -> Option<Locked<'_, W>> {
         Some(self.lock().await)
@@ -501,6 +513,14 @@ impl<W: Socket> Replies for Stream<W> {
 
     fn room(reply: &Locked<'_, W>) -> io::Result<Room> {
         Room::of(reply.0.socket())
+    }
+
+    fn notices(&self) -> impl Future<Output = Locked<'_, W>> + Send {
+        self.lock()
+    }
+
+    fn notice_room(_notices: &Locked<'_, W>) -> Option<usize> {
+        None
     }
 }
 
@@ -573,12 +593,12 @@ impl Drop for Counted {
     }
 }
 
-struct Held<'a, P: Replies> {
-    reply: P::Reply<'a>,
+struct Held<O> {
+    reply: O,
     stopped: watch::Receiver<bool>,
 }
 
-impl<P: Replies> Out for Held<'_, P> {
+impl<O: Out> Out for Held<O> {
     async fn put_vectored(&mut self, parts: &mut [IoSlice<'_>]) -> io::Result<()> {
         tokio::select! {
             biased;
@@ -668,14 +688,17 @@ impl<P: Replies> Connection<P> {
         self.tasks.spawn(task);
     }
 
-    async fn sink(&self, request_id: u64) -> Result<Held<'_, P>, End> {
+    async fn sink(&self, request_id: u64) -> Result<Held<P::Reply<'_>>, End> {
         self.held(self.replies.reply(request_id)).await
     }
 
-    async fn held<'a>(
-        &'a self,
-        reply: impl Future<Output = Option<P::Reply<'a>>>,
-    ) -> Result<Held<'a, P>, End> {
+    /// Where the next notification goes.
+    async fn notices(&self) -> Result<Held<P::Notices<'_>>, End> {
+        self.held(async { Some(self.replies.notices().await) })
+            .await
+    }
+
+    async fn held<O>(&self, reply: impl Future<Output = Option<O>>) -> Result<Held<O>, End> {
         let _waiting = self.waiting.for_sink();
         let mut stopped = self.stopped();
         tokio::select! {
@@ -1141,11 +1164,6 @@ where
             let task = renew(Arc::clone(connection), bytes);
             start::<P, S>(connection, task).await;
         }
-        Opcode::Subscribe if !P::NOTIFIES => {
-            connection
-                .refuse(request_id, opcode, Errno::OPNOTSUPP)
-                .await;
-        }
         _ => {
             // The buffers the operation fills are made first, which may park on
             // the allocator, and then its thread is acquired; the reader waits
@@ -1402,9 +1420,10 @@ async fn serve_plain<P: Replies>(
         Served::Subscribed(reply) => {
             // The subscription is registered, and so shown in the session list,
             // before its confirm is written. Registering it queues the snapshot,
-            // which the notification task writes through the same sink, so
-            // holding the sink from before the registration until the confirm is
-            // flushed puts the snapshot behind the confirm.
+            // which the notification task writes through the same sink on a
+            // stream, so holding the sink from before the registration until the
+            // confirm is flushed puts the snapshot behind the confirm. A channel
+            // carries the snapshot in its listen chains, apart from the confirm.
             let Ok(mut sink) = connection.sink(request_id).await else {
                 return;
             };
@@ -1967,17 +1986,17 @@ fn written_reply(request_id: u64, outcome: Result<u64, Errno>) -> Result<FixedFr
     }
 }
 
-impl<W: Socket> Connection<Stream<W>> {
-    async fn writer(&self) -> Result<Held<'_, Stream<W>>, End> {
-        self.held(async { Some(self.replies.lock().await) }).await
-    }
+/// Why a notification did not reach the client.
+enum Unsent {
+    /// The connection stopped while the notification waited for its sink.
+    Stopping,
+    /// The write failed, which ends the connection.
+    Failed(io::Error),
 }
 
-/// A snapshot part streams one entry per piece through one buffer of one entry,
-/// and has the sink while it does; the other writers of this connection wait
-/// behind it. The notifications of the session reach the queue only while this
-/// connection has the subscription.
-async fn notify<W: Socket>(connection: Arc<Connection<Stream<W>>>) {
+/// The notifications of the session reach the queue only while this connection
+/// has the subscription.
+async fn notify<P: Replies>(connection: Arc<Connection<P>>) {
     let queue = Arc::clone(connection.link.queue());
     let mut stopped = connection.stopped();
     let mut draining = connection.plane.draining();
@@ -2007,10 +2026,7 @@ async fn notify<W: Socket>(connection: Arc<Connection<Stream<W>>>) {
                 else {
                     continue;
                 };
-                let Ok(mut sink) = connection.writer().await else {
-                    return;
-                };
-                sink.put(&frame).await.is_ok() && sink.flush().await.is_ok()
+                notify_frame(&connection, &frame).await
             }
             Wake::NamesOwed => {
                 let Some(removed) = connection.session.next_removed_name(&queue) else {
@@ -2024,17 +2040,9 @@ async fn notify<W: Socket>(connection: Arc<Connection<Stream<W>>>) {
                         continue;
                     }
                 };
-                let Ok(mut sink) = connection.writer().await else {
-                    return;
-                };
-                sink.put(&frame[..len]).await.is_ok() && sink.flush().await.is_ok()
+                notify_frame(&connection, &frame[..len]).await
             }
-            Wake::Notice(Notice::Frame(bytes)) => {
-                let Ok(mut sink) = connection.writer().await else {
-                    return;
-                };
-                sink.put(&bytes).await.is_ok() && sink.flush().await.is_ok()
-            }
+            Wake::Notice(Notice::Frame(bytes)) => notify_frame(&connection, &bytes).await,
             Wake::Notice(Notice::Part(snapshot)) => {
                 let Ok(mut piece) = connection
                     .buffer(size_of::<ShareEntryHeader>() + LIMITS.path_max as usize, 1)
@@ -2042,17 +2050,79 @@ async fn notify<W: Socket>(connection: Arc<Connection<Stream<W>>>) {
                 else {
                     return;
                 };
-                let Ok(mut sink) = connection.writer().await else {
-                    return;
-                };
-                stream_part(&mut sink, &snapshot, &mut piece).await.is_ok()
-                    && sink.flush().await.is_ok()
+                notify_parts(&connection, &snapshot, &mut piece).await
             }
         };
-        if !written {
-            return connection.stop();
+        match written {
+            Ok(()) => {}
+            Err(Unsent::Stopping) => return,
+            Err(Unsent::Failed(error)) => {
+                tracing::debug!(
+                    %error,
+                    "closing a data connection on a notification it could not write"
+                );
+                return connection.stop();
+            }
         }
     }
+}
+
+/// A notification longer than the client takes is left out with a log.
+async fn notify_frame<P: Replies>(connection: &Connection<P>, frame: &[u8]) -> Result<(), Unsent> {
+    let mut sink = connection
+        .notices()
+        .await
+        .map_err(|_stopping| Unsent::Stopping)?;
+    if P::notice_room(&sink.reply).is_some_and(|room| frame.len() > room) {
+        tracing::debug!(
+            len = frame.len(),
+            "a notification longer than the client takes is left out"
+        );
+        return Ok(());
+    }
+    sink.put(frame).await.map_err(Unsent::Failed)?;
+    sink.flush().await.map_err(Unsent::Failed)
+}
+
+/// The bytes of a snapshot part besides its entries: its head and its closing
+/// piece.
+const PART_FRAME_LEN: usize =
+    FrameWriter::notification_len::<ShareSnapshotPart>(0) + PIECE_LEN_LEN + CLOSING_LEN;
+
+/// Each part has as many entries as the client takes in one notification, and
+/// has the sink while it is written; the other writers of this connection wait
+/// behind it. A client that takes any number gets every entry in one part.
+async fn notify_parts<P: Replies>(
+    connection: &Connection<P>,
+    snapshot: &Snapshot,
+    piece: &mut Buffer,
+) -> Result<(), Unsent> {
+    let mut entries = snapshot.entries().peekable();
+    while entries.peek().is_some() {
+        let mut sink = connection
+            .notices()
+            .await
+            .map_err(|_stopping| Unsent::Stopping)?;
+        let entries_room = match P::notice_room(&sink.reply) {
+            None => None,
+            Some(room) => {
+                let Some(entries_room) = room.checked_sub(PART_FRAME_LEN) else {
+                    tracing::debug!(
+                        room,
+                        "a snapshot part is left out, since the client takes no notification \
+                         long enough for one"
+                    );
+                    return Ok(());
+                };
+                Some(entries_room)
+            }
+        };
+        stream_part(&mut sink, entries_room, &mut entries, piece)
+            .await
+            .map_err(Unsent::Failed)?;
+        sink.flush().await.map_err(Unsent::Failed)?;
+    }
+    Ok(())
 }
 
 /// A client of a unix or vsock socket then fails to send its next request and
@@ -2072,9 +2142,14 @@ async fn stop_receiving_at_drain<W: Socket>(connection: Arc<Connection<Stream<W>
     let _peer_already_gone = rustix::net::shutdown(writer.0.socket(), rustix::net::Shutdown::Read);
 }
 
-async fn stream_part<O: Out>(
+/// Streams one part of the next `entries`, one entry per piece through one
+/// buffer of one entry: every one of them when `entries_room` is `None`, and
+/// otherwise as many as fit in `entries_room` bytes of pieces. An entry longer
+/// than that is left out with a log.
+async fn stream_part<'s, O: Out>(
     sink: &mut O,
-    snapshot: &Snapshot,
+    entries_room: Option<usize>,
+    entries: &mut Peekable<impl Iterator<Item = (&'s String, &'s ShareEntry)>>,
     piece: &mut Buffer,
 ) -> io::Result<()> {
     let mut head = [0u8; FrameWriter::notification_len::<ShareSnapshotPart>(0)];
@@ -2082,14 +2157,32 @@ async fn stream_part<O: Out>(
         .and_then(FrameWriter::finish)
         .map_err(framing)?;
     sink.put(head).await?;
-    for (path, entry) in snapshot.entries() {
+    let mut left = entries_room;
+    let mut carried = false;
+    while let Some(&(path, entry)) = entries.peek() {
         let Some(len) = encode_entry(path, entry, piece) else {
             tracing::error!(path, "a share entry could not be encoded");
+            let _left_out = entries.next();
             continue;
         };
+        let needed = PIECE_LEN_LEN + len;
+        if left.is_some_and(|left| needed > left) {
+            if carried {
+                break;
+            }
+            tracing::debug!(
+                path,
+                "a share entry longer than the client takes in one notification is left out"
+            );
+            let _left_out = entries.next();
+            continue;
+        }
         let length = piece::length(len).map_err(framing)?;
         sink.put_vectored(&mut [IoSlice::new(&length), IoSlice::new(&piece[..len])])
             .await?;
+        left = left.map(|left| left - needed);
+        carried = true;
+        let _carried = entries.next();
     }
     sink.put(&Closing::done(false).encode()).await
 }

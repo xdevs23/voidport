@@ -7,7 +7,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
-use crate::{host, Mapping};
+use crate::{host, page_recall, Mapping};
 
 const NAMESPACE: &std::ffi::CStr = c"share";
 
@@ -277,30 +277,83 @@ pub fn read_write(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// A virtio mount gets no lease from the server, so every file is read
-/// uncached: a shared mapping fails, and a private mapping copies the file
-/// from the server.
+/// A virtio mount is subscribed to the recalls of its leases, so its files
+/// are cached: every mapping reads the file through the page cache, a shared
+/// writable mapping writes it back, a script on the mount runs, and a change
+/// on the host recalls the pages read under a lease.
 pub fn mapping(mount: &Mount) -> io::Result<()> {
     let pattern = fs::read(PATTERN)?;
     let served = File::open(mount.file("pattern.bin"))?;
-    let shared = Mapping::new(&served, pattern.len(), libc::PROT_READ, libc::MAP_SHARED).err();
-    assert_eq!(
-        shared.and_then(|error| error.raw_os_error()),
-        Some(libc::ENODEV),
-        "a shared mapping"
-    );
-    // A transport without recalls leaves the server no lease to take, so a
-    // fill of the page cache fails.
-    let private = Mapping::new(&served, pattern.len(), libc::PROT_READ, libc::MAP_PRIVATE)?;
-    assert_eq!(
-        private
-            .copy_first_byte()
-            .err()
-            .and_then(|error| error.raw_os_error()),
-        Some(libc::EFAULT),
-        "a private mapping"
+    for (flags, what) in [
+        (libc::MAP_PRIVATE, "a private mapping"),
+        (libc::MAP_SHARED, "a shared mapping"),
+    ] {
+        let mapping = Mapping::new(&served, pattern.len(), libc::PROT_READ, flags)?;
+        mapping.copy_first_byte()?;
+        require_same(mapping.bytes(), &pattern, what);
+    }
+    write_through_mapping(mount, &pattern)?;
+    run_script(mount)?;
+    recall_leased(mount)
+}
+
+/// The bytes written through a shared writable mapping reach the server once
+/// the mapping is synced, and a separate mount reads them.
+fn write_through_mapping(mount: &Mount, pattern: &[u8]) -> io::Result<()> {
+    let name = "mapped";
+    fs::write(mount.file(name), pattern)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mount.file(name))?;
+    let mapping = Mapping::new(
+        &file,
+        pattern.len(),
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_SHARED,
+    )?;
+    let expected: Vec<u8> = pattern.iter().map(|byte| byte ^ 0xff).collect();
+    // SAFETY: the mapping is writable and as long as `expected`, and no slice
+    // of it is borrowed while the bytes are copied in.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            expected.as_ptr(),
+            mapping.address.cast::<u8>(),
+            expected.len(),
+        );
+    }
+    // SAFETY: the address and the length are those of the live mapping.
+    if unsafe { libc::msync(mapping.address, mapping.len, libc::MS_SYNC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    drop(mapping);
+    drop(file);
+    let view = mount.view()?;
+    require_same(
+        &fs::read(view.file(name))?,
+        &expected,
+        "the bytes written through a shared mapping",
     );
     Ok(())
+}
+
+/// The kernel reads a script on the mount to run it.
+fn run_script(mount: &Mount) -> io::Result<()> {
+    let output = Command::new(mount.file("hello.sh")).output()?;
+    assert!(output.status.success(), "the script ended with {}", output.status);
+    require_same(&output.stdout, b"hello from the mount\n", "the output of the script");
+    Ok(())
+}
+
+/// A page read under a lease is dropped once the host changes the file, which
+/// recalls the lease, and the next read shows the new bytes.
+fn recall_leased(mount: &Mount) -> io::Result<()> {
+    let leased = File::open(mount.file("leased.txt"))?;
+    let map = Mapping::new(&leased, 5, libc::PROT_READ, libc::MAP_SHARED)?;
+    assert_eq!(map.bytes(), b"first");
+    assert!(map.first_page_cached()?, "the page read under a lease");
+    host("mutate")?;
+    page_recall(&leased, &map)
 }
 
 pub fn restart(mount: &Mount) -> io::Result<()> {

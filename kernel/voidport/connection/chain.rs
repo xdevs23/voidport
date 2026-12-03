@@ -4,16 +4,30 @@ use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::chain::ChainId;
 use voidport_proto::frame::{FrameHeader, FrameKind, FRAME_HEADER_LEN};
+use voidport_proto::message::Follows;
 use voidport_proto::opcode::Opcode;
+use voidport_proto::piece;
 use voidport_session::forgets::SenderAtLoss;
 use voidport_session::table::Ticket;
 
 use super::{
     death_of, fill, Arrival, Connection, Count, Death, Ending, Fault, Forgot, Landing, Link,
-    Outbound, PageData, Received, Removed, Reply, Transmit, FORGET_LEN,
+    Notification, Outbound, PageData, Received, Removed, Reply, Transmit, FORGET_LEN,
 };
+use crate::socket::SCRATCH_LEN;
 use crate::virtio::{Chain, Channel, Reply as ChainReply, Returned, Room, Wait};
-use crate::wire::{read_header, Caller};
+use crate::wire::{
+    read_header, read_piece, read_rest, Caller, Piece, ReadError, ReadFrame, Source, LIMITS,
+};
+
+/// How many listen chains the device has of a subscribed connection: one into
+/// which the server writes the next notification while the connection reads
+/// the one returned before, which is replaced before it is handled.
+const LISTENING: usize = 2;
+
+/// The room of a listen chain: as long as the longest notification the mount
+/// reads, which the server sends only when it fits.
+const LISTEN_LEN: usize = SCRATCH_LEN;
 
 /// A request in a chain that the device has, and where the reply lands,
 /// which the reader has from the moment the chain is made available.
@@ -43,8 +57,19 @@ struct Flights {
     /// The chain of the forget being sent, until the device returned it and
     /// its sender confirmed the forget.
     forget: Option<ForgetChain>,
+    /// How many listen chains the device has.
+    listening: usize,
     /// Why the connection ended, once [`Link::end`] recorded it.
     ended: Option<Death>,
+}
+
+/// Why a listen chain was not made available.
+enum Unlistened {
+    /// The chain could not be built, and nothing of it reached the device.
+    Built(Error),
+    /// The wait for room ended, the queue did not take the chain, or the
+    /// connection ended.
+    Queued(Error),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,6 +102,11 @@ impl Flights {
 /// `flights`, and the lock of `flights` before the lock of the state of the
 /// connection. The shut of the channel ends every wait for room of a chain
 /// of the connection.
+///
+/// A subscribe makes [`LISTENING`] listen chains available first, in which
+/// the notifications of the subscription arrive, and each listen chain the
+/// device returns with a notification is replaced before the notification is
+/// read. The device returns them with nothing written once the channel ends.
 #[pin_data]
 pub(super) struct ChannelLink {
     channel: Channel,
@@ -104,6 +134,7 @@ impl ChannelLink {
             flights <- new_mutex!(Flights {
                 request: None,
                 forget: None,
+                listening: 0,
                 ended: None,
             }, "voidport::flights"),
             returned <- new_condvar!("voidport::chain_returned"),
@@ -182,11 +213,67 @@ impl ChannelLink {
         Carried::Available
     }
 
+    /// Makes listen chains available until the device has [`LISTENING`] of
+    /// them, with the wait for room given by `wait`. Each is made available
+    /// under the lock of the flights, so none is made available on a
+    /// connection that ended, which is `EIO`.
+    fn listen(&self, wait: Wait) -> core::result::Result<(), Unlistened> {
+        loop {
+            if self.flights.lock().listening >= LISTENING {
+                return Ok(());
+            }
+            let chain = self.channel.listen(LISTEN_LEN).map_err(Unlistened::Built)?;
+            let room = self
+                .channel
+                .listen_room(chain.descriptors(), wait)
+                .map_err(Unlistened::Queued)?;
+            let mut flights = self.flights.lock();
+            if flights.ended.is_some() {
+                return Err(Unlistened::Queued(EIO));
+            }
+            if flights.listening >= LISTENING {
+                return Ok(());
+            }
+            room.make_available(chain).map_err(Unlistened::Queued)?;
+            flights.listening += 1;
+        }
+    }
+
+    /// Reads the notification in `returned`, a listen chain, once another
+    /// listen chain took its place. `None` when it contains no message for
+    /// the reader to report: the chain of a connection that ended, or one
+    /// with nothing written, which shows that the channel is not open.
+    fn take_notification(&self, connection: &Connection, returned: &Returned) -> Option<Received> {
+        let ended = {
+            let mut flights = self.flights.lock();
+            flights.listening -= 1;
+            flights.ended.is_some()
+        };
+        if ended {
+            return None;
+        }
+        if returned.written() == 0 {
+            connection.bury(Death::Transport(crate::errno::econnreset()));
+            return None;
+        }
+        let received = match self.listen(Wait::Always) {
+            Ok(()) => notification_in(connection, returned),
+            Err(Unlistened::Built(error) | Unlistened::Queued(error)) => {
+                Err(Death::Transport(error))
+            }
+        };
+        received.inspect_err(|&death| connection.bury(death)).ok()
+    }
+
     /// Marks the chain of the forget returned, or removes the request that
     /// `returned` was made available for from the flights and reads the reply
-    /// in it. `None` when it contains no message for the reader to report:
-    /// the chain of a forget, or one of a connection that ended.
+    /// in it, or reads the notification in a listen chain. `None` when it
+    /// contains no message for the reader to report: the chain of a forget,
+    /// or one of a connection that ended.
     fn take_returned(&self, connection: &Connection, returned: Returned) -> Option<Received> {
+        if returned.listens() {
+            return self.take_notification(connection, &returned);
+        }
         let mut flights = self.flights.lock();
         match flights.forget {
             Some(ForgetChain::Awaited(id)) if id == returned.id() => {
@@ -326,6 +413,16 @@ impl Link for ChannelLink {
             connection.abandon_claim(ticket);
             return Transmit::Cancelled;
         }
+        if ticket.opcode() == Opcode::Subscribe {
+            match self.listen(Wait::Interruptible) {
+                Ok(()) => {}
+                Err(Unlistened::Built(error)) => {
+                    connection.abandon_claim(ticket);
+                    return Transmit::Failed(error);
+                }
+                Err(Unlistened::Queued(error)) => return unqueued(connection, ticket, error),
+            }
+        }
         let chain = match self.chain_of(request) {
             Ok(chain) => chain,
             Err(error) => {
@@ -335,14 +432,7 @@ impl Link for ChannelLink {
         };
         let room = match self.channel.room(chain.descriptors(), Wait::Interruptible) {
             Ok(room) => room,
-            Err(error) => {
-                connection.abandon_claim(ticket);
-                if error == ERESTARTSYS {
-                    return Transmit::Cancelled;
-                }
-                connection.bury(Death::Transport(error));
-                return Transmit::Dead;
-            }
+            Err(error) => return unqueued(connection, ticket, error),
         };
         match self.carry(connection, room, ticket, chain, &reply) {
             Carried::Available => Transmit::Written,
@@ -497,6 +587,85 @@ impl Link for ChannelLink {
 
     fn abort(&self) {
         self.channel.shut();
+    }
+}
+
+/// Ends the request of `ticket`, whose chain did not reach the device, with
+/// `error`: a signal cancels it, and anything else ends the connection.
+fn unqueued(connection: &Connection, ticket: &mut Ticket, error: Error) -> Transmit {
+    connection.abandon_claim(ticket);
+    if error == ERESTARTSYS {
+        return Transmit::Cancelled;
+    }
+    connection.bury(Death::Transport(error));
+    Transmit::Dead
+}
+
+/// Reads the notification in `returned`, a listen chain: its frame, then the
+/// data or the pieces that follow it, which end where the device stopped
+/// writing. One longer than the buffer of a notification, or one the mount
+/// does not know, is dropped.
+fn notification_in(
+    connection: &Connection,
+    returned: &Returned,
+) -> core::result::Result<Received, Death> {
+    let source = returned.reply();
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    match read_header(&source, &mut header) {
+        Ok(true) => {}
+        Ok(false) => return Err(Death::Transport(crate::errno::econnreset())),
+        Err(error) => return Err(death_of(error)),
+    }
+    let head = FrameHeader::parse(&header)
+        .and_then(|head| head.validate().map(|()| head))
+        .map_err(|fault| Death::Protocol(Fault::Framing(fault)))?;
+    if head.kind() != FrameKind::Notification {
+        return Err(Death::Protocol(Fault::Link(
+            "a listen chain returned with a message that is not a notification",
+        )));
+    }
+    let mut message = [0u8; SCRATCH_LEN];
+    message[..FRAME_HEADER_LEN].copy_from_slice(&header);
+    let (len, follows) = match read_rest(&source, &mut message, FRAME_HEADER_LEN) {
+        Ok(ReadFrame::Whole(len, follows)) => (len, follows),
+        Ok(ReadFrame::HeaderClosed) => return Err(Death::Transport(crate::errno::econnreset())),
+        Ok(ReadFrame::BufferTooSmall { .. }) => return Ok(Received::Dropped),
+        Err(error) => return Err(death_of(error)),
+    };
+    skip_follows(&source, follows).map_err(death_of)?;
+    if !source.is_empty() {
+        return Err(Death::Protocol(Fault::Link(
+            "the device wrote more into a listen chain than its notification",
+        )));
+    }
+    let Some(notification) = Notification::of(&message[..len], connection.generation())
+        .map_err(|fault| Death::Protocol(Fault::Framing(fault)))?
+    else {
+        return Ok(Received::Dropped);
+    };
+    let notification = KBox::new(notification, GFP_KERNEL)
+        .map_err(|_| Death::Local("a notification did not fit in memory"))?;
+    Ok(Received::Notification(notification))
+}
+
+/// Reads and drops what follows a notification in `source`: its data, or its
+/// pieces up to and including its closing piece.
+fn skip_follows(source: &ChainReply<'_>, follows: Follows) -> core::result::Result<(), ReadError> {
+    match follows {
+        Follows::Nothing => Ok(()),
+        Follows::Data(len) => source.discard(len as usize).map_err(ReadError::Transport),
+        Follows::Pieces(kind) => {
+            let bound = kind.piece_bound(&LIMITS).map_or(u64::MAX, u64::from);
+            loop {
+                match read_piece(source)? {
+                    Piece::Closing(_) => return Ok(()),
+                    Piece::Of(len) => {
+                        piece::check(len, bound).map_err(ReadError::Framing)?;
+                        source.discard(len as usize).map_err(ReadError::Transport)?;
+                    }
+                }
+            }
+        }
     }
 }
 
