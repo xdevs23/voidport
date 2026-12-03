@@ -41,6 +41,22 @@ impl Mapping {
         flags & 1 << bindings::___GFP_LAST_BIT << tag as u32 != 0
     }
 
+    /// Whether the page cache has a page, as `mapping_empty` reads it.
+    pub(crate) fn has_pages(&self) -> bool {
+        // SAFETY: the mapping is live, and the kernel changes the count under
+        // the lock of the xarray, which this read does not take.
+        unsafe { Atomic::from_ptr(&raw mut (*self.as_ptr()).nrpages) }.load(Relaxed) != 0
+    }
+
+    /// Whether a shared mapping that may write maps the file, as
+    /// `mapping_writably_mapped` reads it.
+    pub(crate) fn has_writable_shared_maps(&self) -> bool {
+        // SAFETY: the mapping is live, and the kernel changes the count only
+        // through atomic operations.
+        unsafe { Atomic::from_ptr(&raw mut (*self.as_ptr()).i_mmap_writable.counter) }.load(Relaxed)
+            > 0
+    }
+
     /// The allocation flags of the folios of the page cache, as
     /// `mapping_gfp_mask` reads them.
     pub(crate) fn gfp_mask(&self) -> bindings::gfp_t {

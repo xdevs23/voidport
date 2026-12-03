@@ -14,11 +14,18 @@
 //! to unmap it, so no guest page table points into a range the server no
 //! longer maps. No lock of the mount is held across a request, a zap or a
 //! copy.
+//!
+//! A pin waits, as a fill of the page cache does, while a recall of its file
+//! is in progress and while the window of the grants of the mount lapses: a
+//! slot is either mapped before the recall takes the slots of the file back,
+//! or it is mapped once the reply to the recall was answered. The removal of
+//! the device takes every slot back and waits until none is in use.
 
 mod io;
 
 pub(crate) use io::{read_iter, shared_mapping};
 
+use core::ops::Range;
 use core::ptr::NonNull;
 
 use kernel::bindings;
@@ -27,8 +34,9 @@ use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex, MutexGuard};
 use voidport_proto::ops::dax::WindowAccess;
 
-use crate::node::{id_of, inode_mount};
-use crate::session::window::{MapFailed, Mapped};
+use crate::grants::FillGate;
+use crate::node::{id_of, inode_mount, shared_map_mode, SharedMapMode};
+use crate::session::window::{MapFailed, Mapped, WindowWatch, WindowWatcher};
 use crate::session::Session;
 use crate::task::NoFsScope;
 use crate::vfs::generated;
@@ -46,7 +54,7 @@ pub(crate) unsafe fn truncating(inode: *mut bindings::inode, size: u64) -> Resul
     // SAFETY: the caller promises a live, initialised inode.
     let (mount, node_id) = unsafe { (inode_mount(inode), id_of(inode)) };
     match mount.dax() {
-        Some(dax) => dax.invalidate(node_id, size, Zap::Truncated),
+        Some(dax) => dax.invalidate(node_id, size, Zap::TruncatedFrom(size)),
         None => Ok(()),
     }
 }
@@ -65,6 +73,23 @@ pub(crate) unsafe fn evicting(inode: *mut bindings::inode) {
     }
 }
 
+/// Whether the bytes of the file of `inode` on the host may change behind its
+/// page cache: a shared mapping of the DAX window of its mount that may write
+/// maps the file, or a slot maps it for writing.
+///
+/// # Safety
+///
+/// `inode` is a live, initialised voidport inode.
+pub(crate) unsafe fn writes_bypass_page_cache(inode: *mut bindings::inode) -> bool {
+    // SAFETY: the caller promises a live, initialised inode.
+    let (mount, node_id) = unsafe { (inode_mount(inode), id_of(inode)) };
+    mount.dax().is_some_and(|dax| {
+        // SAFETY: as above.
+        let mode = unsafe { shared_map_mode(inode) };
+        mode == SharedMapMode::Dax || dax.has_writable_slot(node_id)
+    })
+}
+
 /// The page cache of an inode, whose guest mappings a slot zaps.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InodeMapping(NonNull<bindings::address_space>);
@@ -80,6 +105,28 @@ impl InodeMapping {
     pub(crate) unsafe fn of(inode: *mut bindings::inode) -> Option<Self> {
         // SAFETY: the caller promises a live inode.
         NonNull::new(unsafe { (*inode).i_mapping }).map(Self)
+    }
+
+    /// Zaps every guest mapping of the bytes `range` of the file, and the
+    /// copies private mappings made of them as `copies` says.
+    ///
+    /// # Safety
+    ///
+    /// The inode of the mapping is live.
+    unsafe fn unmap(self, range: Range<u64>, copies: PrivateCopies) {
+        if range.is_empty() {
+            return;
+        }
+        let (Ok(start), Ok(len)) = (
+            bindings::loff_t::try_from(range.start),
+            bindings::loff_t::try_from(range.end - range.start),
+        ) else {
+            return;
+        };
+        // SAFETY: the caller promises that the inode, and so its mapping,
+        // lives, and the range is not empty, which would zap to the end of
+        // the file.
+        unsafe { generated::unmap_mapping_range(self.0.as_ptr(), start, len, copies.even_cows()) };
     }
 }
 
@@ -98,17 +145,27 @@ pub(crate) enum Zap {
     /// The pages that map the file. The copies a private mapping made of its
     /// pages stay: they belong to the process, not to the file.
     FilePages,
-    /// The copies of private mappings too, as a truncation of the file
-    /// removes them.
-    Truncated,
+    /// The pages that map the file, for a truncation of it to this size, and
+    /// the copies private mappings made of the pages wholly past that size,
+    /// as `truncate_pagecache` removes them. The copy of a page of which the
+    /// file keeps a byte stays.
+    TruncatedFrom(u64),
 }
 
-impl Zap {
-    /// The `even_cows` argument of `unmap_mapping_range` for this zap.
+/// What a zap does with the copies private mappings made of the pages of a
+/// file.
+#[derive(Clone, Copy)]
+enum PrivateCopies {
+    Keep,
+    Remove,
+}
+
+impl PrivateCopies {
+    /// The `even_cows` argument of `unmap_mapping_range`.
     fn even_cows(self) -> c_int {
         match self {
-            Self::FilePages => 0,
-            Self::Truncated => 1,
+            Self::Keep => 0,
+            Self::Remove => 1,
         }
     }
 }
@@ -160,15 +217,15 @@ impl Slot {
     }
 }
 
-/// Whether the device maps a range for reading only. QEMU 11.1.2 flags such
-/// a map `RAM_READONLY_FD` without `RAM_READONLY`, so it maps the descriptor
-/// writable and fails on one opened for reading only, which the server
-/// answers with `EIO`.
+/// Whether the device maps a range for reading only. The server answers a
+/// map for reading only with `EOPNOTSUPP` on a device that cannot, such as
+/// QEMU 11.1.2, which flags such a map `RAM_READONLY_FD` without
+/// `RAM_READONLY` and so maps the descriptor writable.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadOnlyMaps {
     Untried,
     Work,
-    Fail,
+    Unsupported,
 }
 
 struct State {
@@ -176,6 +233,9 @@ struct State {
     /// Counts the ids handed out and the uses of the slots.
     tick: u64,
     read_only_maps: ReadOnlyMaps,
+    /// Set once the device is being removed: no slot is pinned or mapped any
+    /// more, and a slot is taken back without asking the server.
+    revoked: bool,
 }
 
 impl State {
@@ -218,6 +278,9 @@ impl State {
 pub(crate) struct DaxMount {
     session: Arc<Session>,
     window: Arc<ShmWindow>,
+    /// The gate of the fills of the page cache of the mount, which the pins
+    /// pass too.
+    gate: Arc<FillGate>,
     #[pin]
     state: Mutex<State>,
     /// Notified when a slot changes its phase, is removed or is no longer
@@ -280,32 +343,42 @@ impl Drop for Pinned<'_> {
 }
 
 /// The DAX window of a mount, whose idle slots the other mounts on the device
-/// can have taken back while it lasts.
+/// can have taken back while it lasts, and whose slots of a carrier that
+/// ended are taken back at once.
 pub(crate) struct DaxWindow {
     mount: Arc<DaxMount>,
     _lends_idle_slots: HolderRegistration,
+    _drops_slots_of_ended_carriers: WindowWatch,
 }
 
 impl DaxWindow {
-    pub(crate) fn new(session: Arc<Session>, window: Arc<ShmWindow>) -> Result<Self> {
-        session.start_window()?;
+    pub(crate) fn new(
+        session: Arc<Session>,
+        window: Arc<ShmWindow>,
+        gate: Arc<FillGate>,
+    ) -> Result<Self> {
         let owned_window = window.clone();
         let mount = Arc::pin_init(
             pin_init!(DaxMount {
                 session,
                 window: owned_window,
+                gate,
                 state <- new_mutex!(State {
                     slots: KVec::new(),
                     tick: 0,
                     read_only_maps: ReadOnlyMaps::Untried,
+                    revoked: false,
                 }, "voidport::dax"),
                 changed <- new_condvar!("voidport::dax_changed"),
             }),
             GFP_KERNEL,
         )?;
+        let watcher: Arc<dyn WindowWatcher> = mount.clone();
+        let watch = mount.session.start_window(watcher)?;
         let holder: Arc<dyn SlotHolder> = mount.clone();
         Ok(Self {
             _lends_idle_slots: window.register(holder)?,
+            _drops_slots_of_ended_carriers: watch,
             mount,
         })
     }
@@ -324,6 +397,31 @@ impl SlotHolder for DaxMount {
         };
         drop(self.take_back(state, index, Zap::FilePages));
         true
+    }
+
+    /// Takes every slot back without asking the server, as each one becomes
+    /// idle. The pins and the zaps under way end without a signal, so the
+    /// wait for them is not interruptible. A map that waits for the session
+    /// to reconnect is woken to see its slot revoked.
+    fn revoke(&self) {
+        let _scope = NoFsScope::enter();
+        self.session.wake_waiters();
+        let mut state = self.state.lock();
+        state.revoked = true;
+        self.changed.notify_all();
+        while !state.slots.is_empty() {
+            let idle = state.slots.iter().position(Slot::idle);
+            match idle {
+                Some(index) => state = self.take_back(state, index, Zap::FilePages),
+                None => self.changed.wait(&mut state),
+            }
+        }
+    }
+}
+
+impl WindowWatcher for DaxMount {
+    fn carrier_ended(&self) {
+        self.drop_stale();
     }
 }
 
@@ -360,9 +458,18 @@ impl DaxMount {
         access == WindowAccess::ReadWrite || self.state.lock().read_only_maps == ReadOnlyMaps::Work
     }
 
+    /// Whether a slot maps a range of the file `node_id` for writing.
+    pub(crate) fn has_writable_slot(&self, node_id: u64) -> bool {
+        self.state
+            .lock()
+            .slots
+            .iter()
+            .any(|slot| slot.node_id == node_id && slot.access == WindowAccess::ReadWrite)
+    }
+
     /// Pins the slot that maps the byte at `offset` of `file`, whose size is
-    /// `file_end`, mapped for `access`, only when the mount has it ready.
-    /// Never waits.
+    /// `file_end`, mapped for `access`, only when the mount has it ready and
+    /// the fills of the file go ahead. Never waits.
     pub(crate) fn pin_ready(
         &self,
         file: &DaxFile,
@@ -372,12 +479,16 @@ impl DaxMount {
     ) -> Option<Pinned<'_>> {
         let range = self.range_of(offset, file_end)?;
         let mut state = self.state.lock();
+        if state.revoked {
+            return None;
+        }
         let index = state.find(file.node_id, range.start)?;
         let slot = &state.slots[index];
         if slot.phase != Phase::Ready
             || !slot.grants(access)
             || !slot.has(offset)
             || !self.lives(slot)
+            || !self.gate.may_fill(file.node_id)
         {
             return None;
         }
@@ -391,10 +502,12 @@ impl DaxMount {
     /// is taken back first. While the window has no free slot, an idle slot
     /// is taken back: the one of the mount used longest ago, or else one of
     /// another mount on the device. Without an idle slot, the pin waits
-    /// until a slot of the window is free or idle. A signal ends the waits.
-    /// `EINVAL` for a byte past the last whole page of the file, and
-    /// `EOPNOTSUPP` for `access` for reading only once the device failed to
-    /// map a range for reading only.
+    /// until a slot of the window is free or idle. While the fills of the
+    /// file wait, the pin waits with them. A signal ends the waits.
+    /// `EINVAL` for a byte past the last whole page of the file,
+    /// `EOPNOTSUPP` for `access` for reading only once the server answered a
+    /// map for reading only with it, and `ENODEV` once the device is being
+    /// removed.
     pub(crate) fn pin(
         &self,
         file: &DaxFile,
@@ -406,6 +519,9 @@ impl DaxMount {
         let range = self.range_of(offset, file_end).ok_or(EINVAL)?;
         let mut state = self.state.lock();
         loop {
+            if state.revoked {
+                return Err(ENODEV);
+            }
             if let Some(index) = state.find(file.node_id, range.start) {
                 let slot = &state.slots[index];
                 if slot.phase != Phase::Ready {
@@ -414,7 +530,11 @@ impl DaxMount {
                 }
                 let lives = self.lives(slot);
                 if lives && slot.grants(access) && slot.has(offset) {
-                    return self.pin_at(&mut state, index, file, file_end).ok_or(EIO);
+                    if self.gate.may_fill(file.node_id) {
+                        return self.pin_at(&mut state, index, file, file_end).ok_or(EIO);
+                    }
+                    state = self.wait_to_fill(state, file.node_id)?;
+                    continue;
                 }
                 if slot.active_io != 0 {
                     state = self.wait(state)?;
@@ -423,7 +543,7 @@ impl DaxMount {
                 state = self.take_back(state, index, Zap::FilePages);
                 continue;
             }
-            if access == WindowAccess::Read && state.read_only_maps == ReadOnlyMaps::Fail {
+            if access == WindowAccess::Read && state.read_only_maps == ReadOnlyMaps::Unsupported {
                 return Err(crate::errno::eopnotsupp());
             }
             let seen = self.window.changes();
@@ -445,6 +565,20 @@ impl DaxMount {
                     GFP_KERNEL,
                 )?;
                 drop(state);
+                // The slot is in the mount before the gate is read, so a
+                // recall that arrives after the read finds the slot and
+                // waits until the server mapped it, and one that arrived
+                // before stops the map.
+                if !self.gate.may_fill(file.node_id) {
+                    state = self.state.lock();
+                    if let Some(index) = state.position(id) {
+                        drop(state.slots.remove(index));
+                    }
+                    drop(window_slot);
+                    self.changed.notify_all();
+                    state = self.wait_to_fill(state, file.node_id)?;
+                    continue;
+                }
                 let (node_id, handle) = (file.node_id, file.handle);
                 let mapped = self.session.map_window(
                     node_id,
@@ -462,6 +596,13 @@ impl DaxMount {
                     }
                     return Err(EIO);
                 };
+                if state.revoked {
+                    drop(state.slots.remove(index));
+                    if let Ok(mapped) = mapped {
+                        mapped.abandon();
+                    }
+                    return Err(ENODEV);
+                }
                 return match mapped {
                     Ok(mapped) => {
                         if access == WindowAccess::Read {
@@ -473,13 +614,11 @@ impl DaxMount {
                         self.pin_at(&mut state, index, file, file_end).ok_or(EIO)
                     }
                     Err(MapFailed::Refused(error))
-                        if error == EIO
-                            && access == WindowAccess::Read
-                            && state.read_only_maps == ReadOnlyMaps::Untried =>
+                        if access == WindowAccess::Read && error == crate::errno::eopnotsupp() =>
                     {
-                        state.read_only_maps = ReadOnlyMaps::Fail;
+                        state.read_only_maps = ReadOnlyMaps::Unsupported;
                         drop(state.slots.remove(index));
-                        Err(crate::errno::eopnotsupp())
+                        Err(error)
                     }
                     Err(failed) => {
                         drop(state.slots.remove(index));
@@ -526,6 +665,9 @@ impl DaxMount {
         Some(pinned)
     }
 
+    /// Ends a pin of the slot `id`. The last pin of a slot that the server
+    /// no longer maps for the mount, since its connection ended or the
+    /// device is being removed, takes it back at once.
     fn unpin(&self, id: u64) {
         let mut state = self.state.lock();
         let Some(index) = state.position(id) else {
@@ -533,11 +675,17 @@ impl DaxMount {
         };
         let slot = &mut state.slots[index];
         slot.active_io -= 1;
-        if slot.active_io == 0 {
-            drop(state);
-            self.changed.notify_all();
-            self.window.report_idle();
+        if slot.active_io != 0 {
+            return;
         }
+        let slot = &state.slots[index];
+        if slot.phase == Phase::Ready && (state.revoked || !self.lives(slot)) {
+            let _scope = NoFsScope::enter();
+            state = self.take_back(state, index, Zap::FilePages);
+        }
+        drop(state);
+        self.changed.notify_all();
+        self.window.report_idle();
     }
 
     /// Whether the server still maps the range of `slot` for the mount.
@@ -554,10 +702,22 @@ impl DaxMount {
         Ok(state)
     }
 
+    /// Waits, with the lock released, until the fills of the file `node_id`
+    /// go ahead, and returns the lock.
+    fn wait_to_fill<'a>(
+        &'a self,
+        state: MutexGuard<'a, State>,
+        node_id: u64,
+    ) -> Result<MutexGuard<'a, State>> {
+        drop(state);
+        self.gate.wait_to_fill(&self.session, node_id)?;
+        Ok(self.state.lock())
+    }
+
     /// Takes back the idle slot at `index`: zaps the guest mappings of its
     /// range as `zap` says, then asks the server to unmap the range, unless
-    /// the connection that mapped it ended, and removes it. Returns the lock,
-    /// which it releases meanwhile.
+    /// the connection that mapped it ended or the device is being removed,
+    /// and removes it. Returns the lock, which it releases meanwhile.
     fn take_back<'a>(
         &'a self,
         mut state: MutexGuard<'a, State>,
@@ -572,6 +732,7 @@ impl DaxMount {
             self.zap(mapping, start, zap);
         }
         let mut state = self.state.lock();
+        let revoked = state.revoked;
         let mapped = state.position(id).and_then(|index| {
             let slot = &mut state.slots[index];
             slot.phase = Phase::Unmapping;
@@ -581,7 +742,7 @@ impl DaxMount {
         drop(state);
         self.changed.notify_all();
         if let Some(mapped) = mapped {
-            if self.session.window_mapping_lives(&mapped) {
+            if !revoked && self.session.window_mapping_lives(&mapped) {
                 self.session.unmap_window(mapped);
             } else {
                 mapped.abandon();
@@ -596,17 +757,22 @@ impl DaxMount {
     }
 
     /// Zaps every guest mapping of the slot of the file of `mapping` at
-    /// `start`.
+    /// `start`, as `zap` says.
     fn zap(&self, mapping: InodeMapping, start: u64, zap: Zap) {
-        let (Ok(start), Ok(len)) = (
-            bindings::loff_t::try_from(start),
-            bindings::loff_t::try_from(self.slot_len()),
-        ) else {
-            return;
+        let end = start.saturating_add(self.slot_len() as u64);
+        let copies_from = match zap {
+            Zap::FilePages => end,
+            Zap::TruncatedFrom(size) => size
+                .checked_next_multiple_of(PAGE_SIZE as u64)
+                .unwrap_or(u64::MAX)
+                .clamp(start, end),
         };
         // SAFETY: the slot is zapping, so the eviction of the inode waits
-        // until the zap ended, and the mapping lives meanwhile.
-        unsafe { generated::unmap_mapping_range(mapping.0.as_ptr(), start, len, zap.even_cows()) };
+        // until the zap ended, and the inode lives meanwhile.
+        unsafe {
+            mapping.unmap(start..copies_from, PrivateCopies::Keep);
+            mapping.unmap(copies_from..end, PrivateCopies::Remove);
+        }
     }
 
     /// Takes back every slot of the file `node_id` that maps a byte at or
@@ -634,7 +800,7 @@ impl DaxMount {
 
     /// Takes back every idle slot whose connection ended, without asking the
     /// server, which took the range back with the channel of the connection.
-    /// Never waits for a slot in use, which the next pin of it takes back.
+    /// Never waits for a slot in use, which its last unpin takes back.
     pub(crate) fn drop_stale(&self) {
         let _scope = NoFsScope::enter();
         let mut state = self.state.lock();

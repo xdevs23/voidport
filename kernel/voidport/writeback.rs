@@ -14,6 +14,7 @@
 use core::ops::{ControlFlow, Range};
 
 use kernel::bindings;
+use kernel::error::to_result;
 use kernel::prelude::*;
 
 use crate::ahead::Change;
@@ -21,7 +22,10 @@ use crate::connection::Data;
 use crate::folio::{extent, Folio};
 use crate::handle::{file_handle, Handle};
 use crate::inode::Inode;
-use crate::node::{refresh, session_and_id, size_doubted, writers, SessionWrite};
+use crate::node::{
+    inode_mount, mark_pagecache_shared, refresh, session_and_id, size_doubted, writers,
+    SessionWrite,
+};
 use crate::ops::Unserved;
 use crate::part::{Part, Step};
 use crate::rwsem::{Hold, Locked};
@@ -34,20 +38,19 @@ use crate::write::send_until_written;
 static FILE_VM_OPS: Table<bindings::vm_operations_struct> =
     Table::new(bindings::vm_operations_struct {
         fault: Some(fault),
-        map_pages: Some(bindings::filemap_map_pages),
+        map_pages: Some(map_pages),
         page_mkwrite: Some(page_mkwrite),
         ..pin_init::zeroed()
     });
 
 /// The server stores the access time, so the mapping changes no time of the
 /// file. A shared mapping of a file of a mount with a DAX window maps the
-/// pages of the host through the window, when the file has a whole page and
-/// the window maps a range for the access of the handle. Any other shared
-/// mapping shows and
-/// changes the cached pages of its file, so it fails for a file the server
-/// opened without a lease. A private mapping of such a file starts from the
-/// pages cached since the open, which dropped the pages cached before it,
-/// since the mapping lock held here leaves no room to wait for the server.
+/// pages of the host through the window, as [`crate::dax::shared_mapping`]
+/// decides. Any other shared mapping shows and changes the cached pages of
+/// its file, so it fails for a file the server opened without a lease. A
+/// private mapping of such a file starts from the pages cached since the
+/// open, which dropped the pages cached before it, since the mapping lock
+/// held here leaves no room to wait for the server.
 pub(crate) unsafe extern "C" fn mmap_prepare(desc: *mut bindings::vm_area_desc) -> c_int {
     // SAFETY: the mapping code passes the live description of a new mapping
     // of an open voidport file.
@@ -59,35 +62,66 @@ pub(crate) unsafe extern "C" fn mmap_prepare(desc: *mut bindings::vm_area_desc) 
 /// `desc` is the live description of a new mapping of an open voidport file.
 unsafe fn prepare_mapping(desc: *mut bindings::vm_area_desc) -> Result {
     // SAFETY: the caller upholds the contract of this function.
-    if unsafe { crate::dax::shared_mapping(desc) } {
-        return Ok(());
-    }
-    // SAFETY: as above.
-    let file = unsafe { (*desc).file };
-    // SAFETY: as above.
-    if let Some(pages) = unsafe { file_handle(file) }.map(Handle::pages) {
+    let (file, shared) = unsafe { ((*desc).file, crate::compat::maps_shared(desc)) };
+    if shared {
         // SAFETY: as above.
-        if !pages.allows_shared_mapping() && unsafe { crate::compat::maps_shared(desc) } {
+        if unsafe { crate::dax::shared_mapping(desc) } {
+            return Ok(());
+        }
+        // SAFETY: as above.
+        let pages = unsafe { file_handle(file) }.map(Handle::pages);
+        if pages.is_some_and(|pages| !pages.allows_shared_mapping()) {
             return Err(ENODEV);
         }
+        // SAFETY: as above. The inode of an open file lives as long.
+        unsafe { mark_pagecache_shared((*file).f_inode) };
     }
     // SAFETY: as above.
     unsafe { (*desc).vm_ops = FILE_VM_OPS.get() };
     Ok(())
 }
 
+/// Maps the cached folios around a fault, on a mount without a DAX window.
+/// On a mount with one, the window may change the bytes of a file on the host
+/// behind its folios, which only [`crate::dax::writes_bypass_page_cache`]
+/// tells, under a lock that this, which runs under the RCU read lock, cannot
+/// take: each page faults, which drops such a folio first.
+unsafe extern "C" fn map_pages(
+    vmf: *mut bindings::vm_fault,
+    start_pgoff: c_ulong,
+    end_pgoff: c_ulong,
+) -> bindings::vm_fault_t {
+    // SAFETY: the fault code passes a live fault in a mapping of a voidport
+    // file, which the mapping has open, and holds the lock of the mapping.
+    let inode = unsafe { (*(*(*vmf).__bindgen_anon_1.vma).vm_file).f_inode };
+    // SAFETY: as above. The inode of an open file lives as long.
+    if unsafe { inode_mount(inode) }.dax().is_some() {
+        return 0;
+    }
+    // SAFETY: as above.
+    unsafe { bindings::filemap_map_pages(vmf, start_pgoff, end_pgoff) }
+}
+
 /// A fault past the end of the file fails, and a fault inside it reads the
 /// file up to its end, so a fault asks the server for the size once a recall
-/// or a lapse let the host change it. A fault that may release its lock
-/// releases it for the request, as a fault that reads from the server does.
+/// or a lapse let the host change it. A fault of a file whose bytes on the
+/// host may have changed behind its page cache through the DAX window drops
+/// the folio of its page first, so it reads the page from the server. A
+/// fault that may release its lock releases it for the request, as a fault
+/// that reads from the server does.
 unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t {
     // SAFETY: the fault code passes a live fault in a mapping of a voidport
     // file, which the mapping has open, and holds the lock of the mapping.
-    let (file, flags) = unsafe { ((*(*vmf).__bindgen_anon_1.vma).vm_file, (*vmf).flags) };
+    let (file, flags, pgoff) = unsafe {
+        let fault = &(*vmf).__bindgen_anon_1;
+        ((*fault.vma).vm_file, (*vmf).flags, fault.pgoff)
+    };
     // SAFETY: as above. The inode of an open file lives as long.
     let inode = unsafe { (*file).f_inode };
     // SAFETY: as above.
-    if !unsafe { size_doubted(inode) } {
+    let stale = unsafe { crate::dax::writes_bypass_page_cache(inode) };
+    // SAFETY: as above.
+    if !stale && !unsafe { size_doubted(inode) } {
         // SAFETY: as above.
         return unsafe { bindings::filemap_fault(vmf) };
     }
@@ -97,6 +131,20 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
     let _scope = NoFsScope::enter();
     // Another signal would fail the fault.
     let _signals = FatalSignalsOnly::enter();
+    let fresh = || -> Result {
+        // SAFETY: as above.
+        if unsafe { size_doubted(inode) } {
+            // SAFETY: as above.
+            unsafe { refresh(inode, Caller::of_file(file)) }?;
+        }
+        if !stale {
+            return Ok(());
+        }
+        // SAFETY: as above. The fault holds no folio of the mapping.
+        to_result(unsafe {
+            bindings::invalidate_inode_pages2_range((*inode).i_mapping, pgoff, pgoff)
+        })
+    };
     let may_release = flags & bindings::fault_flag_FAULT_FLAG_ALLOW_RETRY != 0
         && flags & bindings::fault_flag_FAULT_FLAG_TRIED == 0;
     if may_release {
@@ -106,15 +154,15 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
         unsafe {
             bindings::get_file(file);
             crate::vfs::release_fault_lock(vmf);
-            // A failed refresh leaves the size doubted, so the retry, which
-            // keeps its lock, asks the server again and fails the fault.
-            let _refreshed = refresh(inode, Caller::of_file(file));
-            bindings::fput(file);
         }
+        // The retry, which keeps its lock, refreshes and drops again what
+        // this did not, and fails the fault when that fails.
+        let _retry_does_it_again_on_failure = fresh();
+        // SAFETY: the reference taken above.
+        unsafe { bindings::fput(file) };
         return bindings::vm_fault_reason_VM_FAULT_RETRY;
     }
-    // SAFETY: as above.
-    match unsafe { refresh(inode, Caller::of_file(file)) } {
+    match fresh() {
         // SAFETY: as above.
         Ok(()) => unsafe { bindings::filemap_fault(vmf) },
         Err(_) => bindings::vm_fault_reason_VM_FAULT_SIGBUS,

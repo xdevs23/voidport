@@ -11,7 +11,6 @@ from fractions import Fraction
 import importlib.util
 import json
 import math
-import mmap
 import os
 from pathlib import Path
 import shutil
@@ -103,11 +102,16 @@ VIRTIO_FS_CONFIG_SIZE = 40
 # The size QEMU gives each queue of a vhost-user-fs-pci device by default, so
 # the queues of both device foci have the same size.
 QUEUE_SIZE = 128
-# The fixture that the host and the guest of the dax focus map at once, and the
-# bytes each side stores in it for the other side to read.
-DAX_LIVE_FILE = "dax-live.bin"
-DAX_HOST_BYTES = b"from-host-live\x00"
-DAX_GUEST_BYTES = b"from-guest-live"
+# The fixtures of the dax focus, two pages each, which the host truncates to
+# one page: one the guest opens leased, and one the host holds open for
+# writing first, so the guest opens it unleased. And the bytes each side
+# writes into them.
+DAX_PAGE = 4096
+DAX_LEASED_FILE = "dax-leased.bin"
+DAX_UNLEASED_FILE = "dax-unleased.bin"
+DAX_GUEST_BYTES = b"from-guest-dax"
+DAX_HOST_BYTES = b"from-host-new"
+DAX_HELD_BYTES = b"from-host-held"
 # The file to which the virtio console of every guest is written. Init sends
 # its standard output and standard error and those of every program it runs
 # there, so the serial console contains the records of the kernel log only. The
@@ -216,7 +220,8 @@ def lay_tree(tree, note, pattern):
         "hello.sh": b"#!/bin/sh\nprintf 'hello from the mount\\n'\n",
         "secret.txt": b"restricted", "grow.txt": b"small",
         "mtime.txt": b"before", "swap": b"a file for now", "artifact.jar": b"jar",
-        "lock": b"", "leased.txt": b"first", DAX_LIVE_FILE: bytes(4096),
+        "lock": b"", "leased.txt": b"first", DAX_LEASED_FILE: bytes(2 * DAX_PAGE),
+        DAX_UNLEASED_FILE: DAX_HELD_BYTES.ljust(2 * DAX_PAGE, b"\x00"),
     }.items():
         (tree / name).write_bytes(data)
     (tree / "hello.sh").chmod(0o755)
@@ -225,33 +230,16 @@ def lay_tree(tree, note, pattern):
     os.mkfifo(tree / "fifo")
 
 
-@dataclasses.dataclass
-class HostMapping:
-    """A shared writable mapping of a whole file of the tree, which the host
-    keeps open while the guest maps the same file."""
-    file: typing.BinaryIO
-    mapping: mmap.mmap
-
-    @classmethod
-    def open(cls, path):
-        file = path.open("r+b")
-        try:
-            mapping = mmap.mmap(file.fileno(), 0, flags=mmap.MAP_SHARED,
-                                prot=mmap.PROT_READ | mmap.PROT_WRITE)
-        except BaseException:
-            file.close()
-            raise
-        return cls(file, mapping)
-
-    def store(self, data):
-        self.mapping[:len(data)] = data
-
-    def load(self, length):
-        return self.mapping[:length]
-
-    def close(self):
-        self.mapping.close()
-        self.file.close()
+def check_and_write(path):
+    """Opens the leased fixture for writing, which recalls the lease of the
+    guest, checks the bytes the guest stored through its mapping, and writes
+    the bytes of the host over them."""
+    with path.open("r+b") as file:
+        stored = file.read(len(DAX_GUEST_BYTES))
+        if stored != DAX_GUEST_BYTES:
+            raise AssertionError(f"the host reads {stored!r}, not the bytes the guest stored")
+        file.seek(0)
+        file.write(DAX_HOST_BYTES)
 
 
 def lock_free(path):
@@ -354,7 +342,7 @@ async def run(args, work):
     children = []
     server = vm = None
     writer = None
-    host_mapping = None
+    held_unleased = None
     outcome = {"verdict": "incomplete"}
     (work / "verdict.json").write_bytes(events.encode(outcome))
     try:
@@ -508,20 +496,20 @@ async def run(args, work):
                         holder.close()
                     elif operation is events.Operation.LOCK_FREE and args.mode == "mount":
                         acknowledged = lock_free(tree / "lock")
-                    elif (operation is events.Operation.DAX_HOST_MAP and args.mode == "mount"
-                          and not host_mapping):
-                        host_mapping = HostMapping.open(tree / DAX_LIVE_FILE)
-                    elif operation is events.Operation.DAX_HOST_WRITE and host_mapping:
-                        host_mapping.store(DAX_HOST_BYTES)
-                    elif operation is events.Operation.DAX_HOST_CHECK and host_mapping:
+                    elif (operation is events.Operation.DAX_HOST_CHECK_AND_WRITE
+                          and args.mode == "mount"):
+                        check_and_write(tree / DAX_LEASED_FILE)
+                    elif operation is events.Operation.DAX_HOST_TRUNCATE and args.mode == "mount":
+                        os.truncate(tree / DAX_LEASED_FILE, DAX_PAGE)
+                    elif (operation is events.Operation.DAX_HOST_HOLD and args.mode == "mount"
+                          and not held_unleased):
+                        held_unleased = (tree / DAX_UNLEASED_FILE).open("r+b")
+                    elif operation is events.Operation.DAX_HOST_TRUNCATE_HELD and held_unleased:
                         try:
-                            stored = host_mapping.load(len(DAX_GUEST_BYTES))
+                            held_unleased.truncate(DAX_PAGE)
                         finally:
-                            host_mapping.close()
-                            host_mapping = None
-                        if stored != DAX_GUEST_BYTES:
-                            raise AssertionError(
-                                f"the host mapping shows {stored!r}, not the bytes the guest stored")
+                            held_unleased.close()
+                            held_unleased = None
                     elif operation is events.Operation.COMPLETE:
                         if closure:
                             closure.complete(message.get("evidence"))
@@ -575,8 +563,8 @@ async def run(args, work):
         outcome = {"verdict": "fail", "reason": str(error)}
         raise
     finally:
-        if host_mapping:
-            host_mapping.close()
+        if held_unleased:
+            held_unleased.close()
         cleanup_errors = []
         for child in reversed(children):
             try:

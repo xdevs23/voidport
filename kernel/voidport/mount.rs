@@ -6,7 +6,7 @@ use kernel::sync::atomic::{Acquire, Atomic, Release};
 use kernel::sync::Arc;
 
 use crate::dax::{DaxMount, DaxWindow};
-use crate::grants::MountCache;
+use crate::grants::{FillGate, MountCache};
 use crate::handshake::Server;
 use crate::inodes::Inodes;
 use crate::session::Session;
@@ -36,13 +36,14 @@ pub(crate) struct Mount {
 impl Mount {
     pub(crate) fn new(session: Arc<Session>, options: Options) -> Result<Self> {
         let inodes = Arc::pin_init(Inodes::new(), GFP_KERNEL)?;
+        let gate = Arc::pin_init(FillGate::new(), GFP_KERNEL)?;
         let dax = session
             .shm_window()
-            .map(|window| DaxWindow::new(session.clone(), window))
+            .map(|window| DaxWindow::new(session.clone(), window, gate.clone()))
             .transpose()?;
         let dax_mount = dax.as_ref().map(|window| window.mount().clone());
         Ok(Self {
-            grants: MountCache::new(inodes.clone(), dax_mount)?,
+            grants: MountCache::new(gate, inodes.clone(), dax_mount)?,
             session,
             inodes,
             dax,

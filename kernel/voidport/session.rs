@@ -590,9 +590,21 @@ impl Session {
     /// reconnects. `EIO` once the mount closed, and once the server refused
     /// the session or broke the protocol after `since` was taken.
     pub(crate) fn connected(&self, since: Refusals) -> Result<Arc<Pool>> {
+        self.connected_unless(since, || Ok(()))
+    }
+
+    /// As [`Self::connected`], ending with the error of `stop` once it
+    /// returns one. What makes `stop` fail wakes the waiters of the session
+    /// ([`Self::wake_waiters`]).
+    pub(crate) fn connected_unless(
+        &self,
+        since: Refusals,
+        stop: impl Fn() -> Result,
+    ) -> Result<Arc<Pool>> {
         let mut state = self.state.lock();
         let mut signalled = false;
         loop {
+            stop()?;
             match state.machine.serve(since) {
                 Serve::Now { connection: pool } => return Ok(pool.clone()),
                 Serve::Fail => return Err(EIO),
@@ -601,6 +613,17 @@ impl Session {
             }
             signalled = self.changes.wait_interruptible(&mut state);
         }
+    }
+
+    /// Wakes the callers that wait for the session, for a change outside it
+    /// that a `stop` of [`Self::connected_unless`] reads. The change is made
+    /// before the call, and the lock taken here orders it before the check
+    /// of each waiter.
+    pub(crate) fn wake_waiters(&self) {
+        let mut state = self.state.lock();
+        state.bump();
+        drop(state);
+        self.changes.notify_all();
     }
 
     /// As [`Self::connected`], with `EAGAIN` in place of the wait.

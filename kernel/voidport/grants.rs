@@ -66,7 +66,7 @@ pub(crate) struct FillGate {
 }
 
 impl FillGate {
-    fn new() -> impl PinInit<Self> {
+    pub(crate) fn new() -> impl PinInit<Self> {
         pin_init!(Self {
             fills_until: Atomic::new(u64::MAX),
             recalls: Atomic::new(0),
@@ -272,8 +272,11 @@ pub(crate) struct MountCache {
 }
 
 impl MountCache {
-    pub(crate) fn new(inodes: Arc<Inodes>, dax: Option<Arc<DaxMount>>) -> Result<Arc<Self>> {
-        let gate = Arc::pin_init(FillGate::new(), GFP_KERNEL)?;
+    pub(crate) fn new(
+        gate: Arc<FillGate>,
+        inodes: Arc<Inodes>,
+        dax: Option<Arc<DaxMount>>,
+    ) -> Result<Arc<Self>> {
         let kept = Arc::new(Kept::new(gate.clone()), GFP_KERNEL)?;
         Ok(Arc::new(
             Self {

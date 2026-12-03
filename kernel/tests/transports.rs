@@ -3,6 +3,7 @@
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, Lines, Read as _};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -313,15 +314,8 @@ fn write_through_mapping(mount: &Mount, pattern: &[u8]) -> io::Result<()> {
         libc::MAP_SHARED,
     )?;
     let expected: Vec<u8> = pattern.iter().map(|byte| byte ^ 0xff).collect();
-    // SAFETY: the mapping is writable and as long as `expected`, and no slice
-    // of it is borrowed while the bytes are copied in.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            expected.as_ptr(),
-            mapping.address.cast::<u8>(),
-            expected.len(),
-        );
-    }
+    // SAFETY: the mapping is writable, and no slice of it is borrowed.
+    unsafe { store(&mapping, &expected) };
     // SAFETY: the address and the length are those of the live mapping.
     if unsafe { libc::msync(mapping.address, mapping.len, libc::MS_SYNC) } != 0 {
         return Err(io::Error::last_os_error());
@@ -391,51 +385,129 @@ pub fn restart(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// The fixture that the host and the guest map at once, and the bytes each
-/// side stores in it for the other side to read, as `run-guest.py` names
-/// them.
-const DAX_LIVE_FILE: &str = "dax-live.bin";
-const DAX_HOST_BYTES: &[u8] = b"from-host-live\0";
-const DAX_GUEST_BYTES: &[u8] = b"from-guest-live";
+/// The fixtures of the DAX window and the bytes each side writes into them,
+/// as `run-guest.py` names them. Each fixture is two pages of `DAX_PAGE`
+/// bytes, and the host truncates each to one page.
+const DAX_PAGE: usize = 4096;
+const DAX_LEASED_FILE: &str = "dax-leased.bin";
+const DAX_UNLEASED_FILE: &str = "dax-unleased.bin";
+const DAX_GUEST_BYTES: &[u8] = b"from-guest-dax";
+const DAX_HOST_BYTES: &[u8] = b"from-host-new";
+const DAX_HELD_BYTES: &[u8] = b"from-host-held";
 
-/// A store on either side of a file mapped through the DAX window shows on
-/// the other side at once: the mapping the guest made before the host stored
-/// shows the stored bytes with no read, sync or new mapping, and the host
-/// reads the bytes the guest stores from the mapping it keeps.
+/// Copies `bytes` to the start of `mapping`.
+///
+/// # Safety
+///
+/// `mapping` is writable, and no slice of it is borrowed.
+unsafe fn store(mapping: &Mapping, bytes: &[u8]) {
+    assert!(bytes.len() <= mapping.len, "bytes that fit the mapping");
+    // SAFETY: the caller promises a writable mapping of which no slice is
+    // borrowed, and the bytes fit it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.address.cast::<u8>(), bytes.len());
+    }
+}
+
+/// The flags that `/proc/self/smaps` shows for `mapping`.
+fn vm_flags(mapping: &Mapping) -> io::Result<Vec<String>> {
+    let start = format!("{:08x}-", mapping.address.addr());
+    let smaps = fs::read_to_string("/proc/self/smaps")?;
+    let flags = smaps
+        .lines()
+        .skip_while(|line| !line.starts_with(&start))
+        .skip(1)
+        .find_map(|line| line.strip_prefix("VmFlags:"))
+        .ok_or_else(|| io::Error::other("smaps shows no flags of the mapping"))?;
+    Ok(flags.split_whitespace().map(str::to_owned).collect())
+}
+
+/// A file the server leases maps through the DAX window, and one it does not
+/// lease never does.
 pub fn dax_coherence(mount: &Mount) -> io::Result<()> {
-    // Open and map on the host first so the guest opens an unleased handle
-    // alongside a live host mapping: MAP_SHARED succeeds only because DAX maps
-    // the host page directly, and the subsequent host store triggers no recall
-    // or guest page fault.
-    host("dax-host-map")?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(mount.file(DAX_LIVE_FILE))?;
-    let len = usize::try_from(file.metadata()?.len()).expect("an addressable file");
+    assert_eq!(page_size(), DAX_PAGE, "the page size of the fixtures");
+    dax_leased(mount)?;
+    dax_unleased(mount)
+}
+
+/// A shared mapping of a leased file maps the page frames of the DAX window.
+/// A read of another descriptor shows a store through it at once. A change
+/// of the file on the host recalls the lease, which takes the slots back
+/// before the host goes ahead, so the mapping shows the bytes the host wrote,
+/// and a truncation on the host leaves the guest the page it kept and fails
+/// an access past it.
+fn dax_leased(mount: &Mount) -> io::Result<()> {
+    let path = mount.file(DAX_LEASED_FILE);
+    let file = OpenOptions::new().read(true).write(true).open(&path)?;
+    let len = 2 * DAX_PAGE;
+    assert_eq!(
+        file.metadata()?.len(),
+        u64::try_from(len).expect("a length"),
+        "the size of the leased fixture"
+    );
     let mapping = Mapping::new(
         &file,
         len,
         libc::PROT_READ | libc::PROT_WRITE,
         libc::MAP_SHARED,
     )?;
-    require_same(mapping.bytes(), &vec![0; len], "the file before the host stored");
-    host("dax-host-write")?;
+    let flags = vm_flags(&mapping)?;
+    assert!(
+        flags.iter().any(|flag| flag == "pf"),
+        "the shared mapping maps page frames of the DAX window: {flags:?}"
+    );
+    // SAFETY: the mapping is writable, and no slice of it is borrowed.
+    unsafe { store(&mapping, DAX_GUEST_BYTES) };
+    let mut read = vec![0; DAX_GUEST_BYTES.len()];
+    File::open(&path)?.read_exact_at(&mut read, 0)?;
+    require_same(
+        &read,
+        DAX_GUEST_BYTES,
+        "a read of another descriptor after a store through the DAX mapping",
+    );
+    host("dax-host-check-and-write")?;
     require_same(
         mapping.first_bytes(DAX_HOST_BYTES.len()),
         DAX_HOST_BYTES,
-        "the bytes the host stored, through the live mapping without a recall",
+        "the mapping after the host wrote under a recall",
     );
-    // SAFETY: the mapping is writable and longer than the bytes, and no slice
-    // of it is borrowed while they are copied in.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            DAX_GUEST_BYTES.as_ptr(),
-            mapping.address.cast::<u8>(),
-            DAX_GUEST_BYTES.len(),
-        );
-    }
-    host("dax-host-check")
+    host("dax-host-truncate")?;
+    require_same(
+        mapping.first_bytes(DAX_HOST_BYTES.len()),
+        DAX_HOST_BYTES,
+        "the page the truncation on the host kept",
+    );
+    let error = mapping
+        .copy_byte_at(DAX_PAGE)
+        .expect_err("a copy from the mapping past the end the host truncated to");
+    assert_eq!(error.raw_os_error(), Some(libc::EFAULT), "{error}");
+    Ok(())
+}
+
+/// A file the host holds open for writing is not leased: a shared mapping of
+/// it fails with ENODEV, a read shows the bytes of the host, and a
+/// truncation on the host shows in the next read.
+fn dax_unleased(mount: &Mount) -> io::Result<()> {
+    host("dax-host-hold")?;
+    let path = mount.file(DAX_UNLEASED_FILE);
+    let file = OpenOptions::new().read(true).write(true).open(&path)?;
+    let error = Mapping::new(
+        &file,
+        2 * DAX_PAGE,
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_SHARED,
+    )
+    .map(drop)
+    .expect_err("a shared mapping of a file the server does not lease");
+    assert_eq!(error.raw_os_error(), Some(libc::ENODEV), "{error}");
+    let mut held = vec![0; DAX_HELD_BYTES.len()];
+    file.read_exact_at(&mut held, 0)?;
+    require_same(&held, DAX_HELD_BYTES, "a read of a file the server does not lease");
+    host("dax-host-truncate-held")?;
+    let mut expected = vec![0; DAX_PAGE];
+    expected[..DAX_HELD_BYTES.len()].copy_from_slice(DAX_HELD_BYTES);
+    require_same(&fs::read(&path)?, &expected, "the file after the host truncated it");
+    Ok(())
 }
 
 /// Bytes that differ at every offset within 251 bytes, so bytes read from
@@ -495,7 +567,91 @@ pub fn dax_evict(mount: &Mount) -> io::Result<()> {
         &content[..kept],
         "the truncated file on the server",
     );
-    dax_partial_tail(mount)
+    dax_partial_tail(mount)?;
+    dax_private_copy_kept(mount)?;
+    dax_read_into_own_mapping(mount)
+}
+
+/// A truncation to a size inside the slot of the file keeps the copy that a
+/// private mapping made of a page before the new end. Taking the slot back
+/// for the truncation zaps the copies of the pages past the new end only, as
+/// a truncation of the page cache does: zapping every copy of the slot made
+/// the mapping show the file again.
+fn dax_private_copy_kept(mount: &Mount) -> io::Result<()> {
+    let name = "dax-private.bin";
+    let page = page_size();
+    let content = counting_bytes(2 * page);
+    fs::write(mount.file(name), &content)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mount.file(name))?;
+    let mut read = vec![0; content.len()];
+    file.read_exact_at(&mut read, 0)?;
+    require_same(&read, &content, "a read that maps the slot of the file");
+    let private = Mapping::new(
+        &file,
+        content.len(),
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_PRIVATE,
+    )?;
+    let changed = content[0] ^ 0xff;
+    // SAFETY: the mapping is writable, and no slice of it is borrowed.
+    unsafe { store(&private, &[changed]) };
+    file.set_len(u64::try_from(page).expect("a length"))?;
+    assert_eq!(
+        private.first_bytes(1),
+        [changed],
+        "the private copy of the page the truncation kept"
+    );
+    Ok(())
+}
+
+/// How often [`dax_read_into_own_mapping`] lets a truncation run beside the
+/// read, each a new chance for it to come between the pin of the slot and
+/// the copy.
+const OWN_MAPPING_ROUNDS: usize = 16;
+
+/// A read into a shared mapping of the same file that is not faulted in yet
+/// ends beside a truncation of the file. The truncation holds the invalidate
+/// lock exclusively while it waits for the slot the read pins, and the fault
+/// on the destination needs that lock shared: the read faults its
+/// destination in with no slot pinned, so neither waits for the other.
+fn dax_read_into_own_mapping(mount: &Mount) -> io::Result<()> {
+    let name = "dax-own-mapping.bin";
+    let page = page_size();
+    let len = 2 * page;
+    fs::write(mount.file(name), counting_bytes(len))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mount.file(name))?;
+    for round in 0..OWN_MAPPING_ROUNDS {
+        file.set_len(u64::try_from(len).expect("a length"))?;
+        let mapping = Mapping::new(
+            &file,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+        )?;
+        let destination = mapping.address.expose_provenance();
+        let (read, truncated) = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let destination = std::ptr::with_exposed_provenance_mut(destination);
+                // SAFETY: the destination is the first page of the live
+                // mapping, which outlives the thread, and nothing else
+                // accesses it meanwhile.
+                let read = unsafe { libc::pread(file.as_raw_fd(), destination, page, 0) };
+                usize::try_from(read).map_err(|_| io::Error::last_os_error())
+            });
+            let truncated = file.set_len(u64::try_from(page).expect("a length"));
+            (reader.join().expect("the reading thread"), truncated)
+        });
+        truncated?;
+        assert_eq!(read?, page, "round {round}: the read into the own mapping");
+        drop(mapping);
+    }
+    Ok(())
 }
 
 /// A non-page-aligned file reads its whole pages from the DAX window and its

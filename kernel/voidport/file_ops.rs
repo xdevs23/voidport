@@ -8,9 +8,10 @@ use voidport_session::cache::Pages;
 use crate::ahead::Change;
 use crate::handle::{attach, detach, file_handle, handle_of, shared_handle, Handle};
 use crate::listing::Listing;
+use crate::mapping::{Mapping, Tag};
 use crate::node::{
-    doubt_size, inode_mount, placed_locks, refresh, session_and_id, size_doubted, streams,
-    take_flush, write_back_all, SessionWrite,
+    doubt_size, inode_mount, placed_locks, refresh, session_and_id, shared_map_mode, size_doubted,
+    streams, take_flush, write_back_all, SessionWrite, SharedMapMode,
 };
 use crate::ops::{SyncScope, Through};
 use crate::rwsem::{Hold, Locked};
@@ -95,8 +96,8 @@ unsafe fn open_truncating(inode: *mut bindings::inode, file: *mut bindings::file
 }
 
 /// A read that does not go past the page cache reads through the DAX window
-/// of the mount, when it has one, and through the page cache from the first
-/// byte the window does not map.
+/// of the mount, when it has one, as [`read_on_dax_mount`] does, and through
+/// the page cache otherwise.
 unsafe extern "C" fn read_iter(iocb: *mut bindings::kiocb, to: *mut bindings::iov_iter) -> isize {
     // SAFETY: the VFS passes a live request on a voidport file and its
     // destination.
@@ -104,13 +105,48 @@ unsafe extern "C" fn read_iter(iocb: *mut bindings::kiocb, to: *mut bindings::io
         let file = (*iocb).ki_filp;
         if crate::direct::bypasses_cache(file, crate::vfs::direct(iocb)) {
             length(crate::direct::read(iocb, to))
+        } else if inode_mount((*file).f_inode).dax().is_some() {
+            length(read_on_dax_mount(iocb, to))
         } else {
-            length(refresh_size(file, false).and_then(|()| {
-                crate::dax::read_iter(iocb, to)?
-                    .finish(|| bindings::generic_file_read_iter(iocb, to))
-            }))
+            length(refresh_size(file, false).map(|()| bindings::generic_file_read_iter(iocb, to)))
         }
     }
+}
+
+/// Reads a file of a mount with a DAX window the way its shared mappings
+/// that may write reach its bytes: through the page cache while they store
+/// into it, and otherwise through the window, after the dirty folios went to
+/// the server, with the bytes the window does not map read from the server,
+/// so a read never fills the page cache with bytes a store through the window
+/// may change.
+///
+/// # Safety
+///
+/// `iocb` is a live request on a voidport file of a mount with a DAX window,
+/// and `to` its destination.
+unsafe fn read_on_dax_mount(
+    iocb: *mut bindings::kiocb,
+    to: *mut bindings::iov_iter,
+) -> Result<isize> {
+    // SAFETY: the caller promises a live request on a voidport file, whose
+    // inode lives as long.
+    let (file, inode) = unsafe { ((*iocb).ki_filp, (*(*iocb).ki_filp).f_inode) };
+    // SAFETY: as above.
+    unsafe { refresh_size(file, false) }?;
+    // SAFETY: as above.
+    if unsafe { shared_map_mode(inode) } == SharedMapMode::PageCache {
+        // SAFETY: as above.
+        return Ok(unsafe { bindings::generic_file_read_iter(iocb, to) });
+    }
+    // SAFETY: as above.
+    if unsafe { Mapping::from_raw((*inode).i_mapping) }.is_tagged(Tag::Dirty) {
+        // SAFETY: as above.
+        unsafe { write_back_all(inode) }?;
+    }
+    // SAFETY: as above.
+    let through_window = unsafe { crate::dax::read_iter(iocb, to) }?;
+    // SAFETY: as above.
+    through_window.finish(|| unsafe { crate::direct::read(iocb, to) })
 }
 
 /// A splice past the page cache, or through the DAX window of the mount,

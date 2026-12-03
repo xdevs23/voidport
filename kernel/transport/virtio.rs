@@ -523,8 +523,13 @@ impl Device {
         }
     }
 
+    /// The window is unmapped before the queues go, so no mount reaches the
+    /// memory of the device once the bus removed it.
     fn remove(&self) {
         self.stop();
+        if let Some(window) = &self.shm {
+            window.revoke();
+        }
         // SAFETY: the device is bound to this driver until it is removed. It
         // uses no chain any more, and no task uses a queue that is retired.
         unsafe { self.vdev().del_vqs() };

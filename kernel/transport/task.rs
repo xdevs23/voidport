@@ -2,6 +2,8 @@
 //! The state of the current task that the streams and the filesystem
 //! change: its signals, its fatal signal wakeups and its filesystem reclaim.
 
+use core::sync::atomic::{compiler_fence, Ordering};
+
 use kernel::bindings;
 use kernel::prelude::*;
 use kernel::sync::atomic::{Atomic, Relaxed};
@@ -131,5 +133,33 @@ impl Drop for NoFsScope {
         // SAFETY: NotThreadSafe confines the restore to the task that entered
         // the scope, whose flags change on the task itself.
         unsafe { (*Task::current_raw()).flags &= !self.0 };
+    }
+}
+
+/// Makes a fault of the current task on a user address fail at once, as
+/// `pagefault_disable` does, until it is dropped, so a copy to user memory
+/// copies only what is mapped. It cannot be moved to another task.
+pub struct PagefaultDisabled(NotThreadSafe);
+
+impl PagefaultDisabled {
+    /// Enter with faults on user addresses failing until the scope is
+    /// dropped.
+    pub fn enter() -> Self {
+        // SAFETY: the count of the current task, which changes only on the
+        // task itself.
+        unsafe { (*Task::current_raw()).pagefault_disabled += 1 };
+        // Orders the count before the accesses it covers, as the barrier of
+        // `pagefault_disable` does.
+        compiler_fence(Ordering::SeqCst);
+        Self(NotThreadSafe)
+    }
+}
+
+impl Drop for PagefaultDisabled {
+    fn drop(&mut self) {
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: NotThreadSafe confines the restore to the task that raised
+        // the count, which changes only on the task itself.
+        unsafe { (*Task::current_raw()).pagefault_disabled -= 1 };
     }
 }

@@ -34,14 +34,30 @@ impl Carrier {
     }
 }
 
+/// What learns that a carrier of the window ended, so that it gives up the
+/// slots the carrier mapped, which belong to the server again.
+pub(crate) trait WindowWatcher: Send + Sync {
+    fn carrier_ended(&self);
+}
+
 struct State {
     carrier: Option<Carrier>,
     /// Whether a request is in flight on the carrier. The end of that
     /// request gives the carrier back if the carrier ended meanwhile.
     busy: bool,
+    /// The watcher of the window, until its [`WindowWatch`] is dropped.
+    watcher: Option<Arc<dyn WindowWatcher>>,
 }
 
 impl State {
+    /// The watcher to tell, once the lock is released, that the carrier
+    /// `ended`, taken out, ended, when its connection did.
+    fn watcher_of(&self, ended: Option<&Carrier>) -> Option<Arc<dyn WindowWatcher>> {
+        ended
+            .filter(|carrier| carrier.member.connection.death().is_some())
+            .and_then(|_| self.watcher.clone())
+    }
+
     /// Takes the carrier out when `ended` holds for its connection.
     fn take_carrier_if(&mut self, ended: impl FnOnce(&Arc<Connection>) -> bool) -> Option<Carrier> {
         let connection = &self.carrier.as_ref()?.member.connection;
@@ -69,6 +85,7 @@ impl Window {
             state <- new_mutex!(State {
                 carrier: None,
                 busy: false,
+                watcher: None,
             }, "voidport::window"),
         })
     }
@@ -153,11 +170,28 @@ struct Carrying {
     channel: ChannelWindow,
 }
 
+/// The watch of `watcher` over the window of a session, until it is dropped.
+pub(crate) struct WindowWatch {
+    session: Arc<Session>,
+}
+
+impl Drop for WindowWatch {
+    fn drop(&mut self) {
+        let watcher = self.session.window.state.lock().watcher.take();
+        drop(watcher);
+    }
+}
+
 impl Session {
     /// Starts the carrier of the requests of the window, which goes back to
-    /// the pool once its connection ended.
-    pub(crate) fn start_window(&self) -> Result {
-        self.on_connection_ended(ended)
+    /// the pool once its connection ended, and tells `watcher` of each
+    /// carrier that ended until the returned watch is dropped.
+    pub(crate) fn start_window(&self, watcher: Arc<dyn WindowWatcher>) -> Result<WindowWatch> {
+        self.on_connection_ended(ended)?;
+        self.window.state.lock().watcher = Some(watcher);
+        Ok(WindowWatch {
+            session: self.shared(),
+        })
     }
 
     /// Maps `len` bytes of the file of `handle`, the file `node_id`, from
@@ -186,7 +220,12 @@ impl Session {
         self.sending(|| {
             let mut slot = slot;
             loop {
-                let carrying = self.any_carrier().map_err(MapFailed::Unanswered)?;
+                if slot.span().is_revoked() {
+                    return Err(MapFailed::Unanswered(ENODEV));
+                }
+                let carrying = self
+                    .any_carrier(slot.span())
+                    .map_err(MapFailed::Unanswered)?;
                 let lent = match carrying.channel.lend(slot) {
                     Ok(lent) => lent,
                     Err(_of_another_device) => {
@@ -300,8 +339,9 @@ impl Session {
     }
 
     /// The carrier, marked busy, with the window of its channel: the one the
-    /// mount has while it lives, or else one the pool lends.
-    fn any_carrier(&self) -> Result<Carrying> {
+    /// mount has while it lives, or else one the pool lends. `ENODEV` ends
+    /// the wait for a reconnect once the device of `slot` is being removed.
+    fn any_carrier(&self, slot: &SlotSpan) -> Result<Carrying> {
         let since = self.refusals();
         loop {
             let mut state = self.window.state.lock();
@@ -321,7 +361,13 @@ impl Session {
             if let Some(ended) = ended {
                 ended.give_back();
             }
-            let pool = self.connected(since)?;
+            let pool = self.connected_unless(since, || {
+                if slot.is_revoked() {
+                    Err(ENODEV)
+                } else {
+                    Ok(())
+                }
+            })?;
             let Some(lent) = pool.take(self)? else {
                 self.replaced(&pool)?;
                 continue;
@@ -332,30 +378,38 @@ impl Session {
     }
 
     /// The request in flight on `connection`, the carrier, ended. A carrier
-    /// that ended meanwhile goes back to its pool. One whose caller `left`
-    /// while its reply is owed is left to the thread of the connection,
-    /// which gives it back once the reply arrived.
+    /// that ended meanwhile goes back to its pool, and the watcher learns of
+    /// it. One whose caller `left` while its reply is owed is left to the
+    /// thread of the connection, which gives it back once the reply arrived.
     fn carried(&self, connection: &Arc<Connection>, left: bool) {
         let mut state = self.window.state.lock();
         state.busy = false;
         let ended = state.take_carrier_if(|carrier| {
             Arc::ptr_eq(carrier, connection) && (left || carrier.death().is_some())
         });
+        let watcher = state.watcher_of(ended.as_ref());
         drop(state);
         if let Some(ended) = ended.filter(|_| !left) {
             ended.give_back();
         }
+        if let Some(watcher) = watcher {
+            watcher.carrier_ended();
+        }
     }
 }
 
-/// The carrier that ended goes back to its pool, unless a request in flight
-/// on it gives it back once that request ended.
+/// The carrier that ended goes back to its pool, and the watcher learns of
+/// it, unless a request in flight on it does both once that request ended.
 fn ended(session: &Session, connection: ConnectionIdentity) {
     let mut state = session.window.state.lock();
     let idle = !state.busy;
     let ended = state.take_carrier_if(|carrier| idle && carrier.identity() == connection);
+    let watcher = state.watcher_of(ended.as_ref());
     drop(state);
     if let Some(ended) = ended {
         ended.give_back();
+    }
+    if let Some(watcher) = watcher {
+        watcher.carrier_ended();
     }
 }

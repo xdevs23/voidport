@@ -13,6 +13,7 @@ use core::ptr::NonNull;
 
 use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
+use kernel::sync::atomic::{Atomic, Relaxed};
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_bindings as generated;
 use voidport_proto::chain::ChannelNumber;
@@ -34,8 +35,9 @@ unsafe impl Sync for Mapping {}
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        // SAFETY: `memremap` returned the pointer, and no slot of the window
-        // outlives the window, so nothing uses the mapping any more.
+        // SAFETY: `memremap` returned the pointer. The mapping drops with the
+        // window, or once every holder gave its slots back for the removal of
+        // the device, so nothing uses it any more.
         unsafe { generated::memunmap(self.0.as_ptr()) };
     }
 }
@@ -57,6 +59,8 @@ struct Slots {
     /// Counts each slot that became free, and each slot that a holder
     /// reported idle.
     changes: u64,
+    /// Set once the device is being removed: no slot is reserved any more.
+    revoked: bool,
 }
 
 impl Slots {
@@ -71,6 +75,11 @@ pub trait SlotHolder: Send + Sync {
     /// Takes back one slot that the holder holds and uses for nothing, and
     /// returns whether it did.
     fn give_back_idle(&self) -> bool;
+
+    /// Takes back every slot the holder holds, for the removal of the
+    /// device, and returns once no access of the holder reaches a slot and
+    /// no page table maps one. No slot is used after it.
+    fn revoke(&self);
 }
 
 struct Holders {
@@ -79,13 +88,20 @@ struct Holders {
     /// Each holder with the id of its registration, in the order they
     /// registered.
     registered: KVec<(u64, Arc<dyn SlotHolder>)>,
+    /// Set once the device is being removed: no holder registers any more.
+    revoked: bool,
 }
 
 /// The shared memory window of a device, mapped write-back into kernel
 /// memory, and the slots of it, which every mount on the device shares.
 #[pin_data]
 pub struct ShmWindow {
-    mapping: Mapping,
+    /// The mapping, until the removal of the device unmaps it.
+    #[pin]
+    mapping: Mutex<Option<Mapping>>,
+    /// The address of the mapping, which a slot in use reads without the
+    /// lock, or zero once the mapping is gone.
+    mapping_base: Atomic<usize>,
     phys_addr: u64,
     slot_len: usize,
     #[pin]
@@ -117,17 +133,24 @@ impl ShmWindow {
         // into kernel memory, and the mapping is undone when it drops.
         let mapped =
             unsafe { generated::memremap(region.addr, len, generated::MEMREMAP_WB as c_ulong) };
-        let mapping = Mapping(NonNull::new(mapped).ok_or(ENOMEM)?);
+        let kernel_mapping = Mapping(NonNull::new(mapped).ok_or(ENOMEM)?);
+        let base = kernel_mapping.0.as_ptr().expose_provenance();
         Arc::pin_init(
             pin_init!(Self {
-                mapping,
+                mapping <- new_mutex!(Some(kernel_mapping), "voidport::shm_mapping"),
+                mapping_base: Atomic::new(base),
                 phys_addr: region.addr,
                 slot_len,
-                slots <- new_mutex!(Slots { uses, changes: 0 }, "voidport::shm_slots"),
+                slots <- new_mutex!(Slots {
+                    uses,
+                    changes: 0,
+                    revoked: false,
+                }, "voidport::shm_slots"),
                 changed <- new_condvar!("voidport::shm_slots_changed"),
                 holders <- new_mutex!(Holders {
                     last_id: 0,
                     registered: KVec::new(),
+                    revoked: false,
                 }, "voidport::shm_holders"),
             }),
             GFP_KERNEL,
@@ -140,15 +163,24 @@ impl ShmWindow {
     }
 
     /// A free slot, reserved until the returned slot is dropped or parked.
-    /// `None` while every slot is reserved or parked.
+    /// `None` while every slot is reserved or parked, and once the device is
+    /// being removed.
     pub fn reserve_slot(self: &Arc<Self>) -> Option<WindowSlot> {
         let mut slots = self.slots.lock();
+        if slots.revoked {
+            return None;
+        }
         let index = slots.uses.iter().position(|&used| used == SlotUse::Free)?;
         slots.uses[index] = SlotUse::Reserved;
         Some(WindowSlot(SlotSpan {
             window: self.clone(),
             index,
         }))
+    }
+
+    /// Whether the device is being removed, after which no slot is used.
+    fn is_revoked(&self) -> bool {
+        self.slots.lock().revoked
     }
 
     /// The count of changes so far, for [`ShmWindow::wait_for_change`].
@@ -158,15 +190,20 @@ impl ShmWindow {
 
     /// Waits until a slot became free, or a holder reported a slot idle,
     /// after [`ShmWindow::changes`] returned `seen`. A signal ends the wait
-    /// with `ERESTARTSYS`.
+    /// with `ERESTARTSYS`, and the removal of the device with `ENODEV`.
     pub fn wait_for_change(&self, seen: u64) -> Result {
         let mut slots = self.slots.lock();
-        while slots.changes == seen {
+        loop {
+            if slots.revoked {
+                return Err(ENODEV);
+            }
+            if slots.changes != seen {
+                return Ok(());
+            }
             if self.changed.wait_interruptible(&mut slots) {
                 return Err(ERESTARTSYS);
             }
         }
-        Ok(())
     }
 
     /// Reports that a holder no longer uses a slot it holds, so a holder
@@ -177,9 +214,13 @@ impl ShmWindow {
     }
 
     /// Registers `holder`, which [`ShmWindow::reclaim_idle`] asks for its
-    /// idle slots until the returned registration is dropped.
+    /// idle slots until the returned registration is dropped. `ENODEV` once
+    /// the device is being removed.
     pub fn register(self: &Arc<Self>, holder: Arc<dyn SlotHolder>) -> Result<HolderRegistration> {
         let mut holders = self.holders.lock();
+        if holders.revoked {
+            return Err(ENODEV);
+        }
         let id = holders.last_id + 1;
         holders.registered.push((id, holder), GFP_KERNEL)?;
         holders.last_id = id;
@@ -200,6 +241,29 @@ impl ShmWindow {
                 Some(holder.clone())
             })
             .any(|holder| holder.give_back_idle())
+    }
+
+    /// Ends the use of the window for the removal of the device: no slot is
+    /// reserved and no holder registers any more, every registered holder
+    /// takes its slots back, and then the window is unmapped from kernel
+    /// memory, before this returns.
+    pub(super) fn revoke(&self) {
+        let mut slots = self.slots.lock();
+        slots.revoked = true;
+        slots.changed();
+        drop(slots);
+        self.changed.notify_all();
+        let mut holders = self.holders.lock();
+        holders.revoked = true;
+        let registered = core::mem::take(&mut holders.registered);
+        drop(holders);
+        for (_, holder) in &registered {
+            holder.revoke();
+        }
+        drop(registered);
+        self.mapping_base.store(0, Relaxed);
+        let mapping = self.mapping.lock().take();
+        drop(mapping);
     }
 
     /// Frees every slot parked for the channel `number`, whose close chain
@@ -272,6 +336,12 @@ impl SlotSpan {
         self.window.slot_len
     }
 
+    /// Whether the device of the slot is being removed, which no reconnect
+    /// of the session undoes.
+    pub fn is_revoked(&self) -> bool {
+        self.window.is_revoked()
+    }
+
     /// The page frame number of the page at `offset` in the slot, or `None`
     /// for an offset past its end.
     pub fn pfn_at(&self, offset: usize) -> Option<c_ulong> {
@@ -282,12 +352,20 @@ impl SlotSpan {
 
     /// The kernel address of the byte at `offset` in the slot, and how many
     /// bytes of the slot follow from there, or `None` for an offset past its
-    /// end.
+    /// end and once the removal of the device unmapped the window. The
+    /// address stays valid while the holder of the slot keeps an access to
+    /// it, which the removal waits for.
     pub fn bytes_at(&self, offset: usize) -> Option<(*mut u8, usize)> {
         let at = self.in_window(offset)?;
-        // SAFETY: `at` lies inside the mapping, which has every slot of the
+        let base = self.window.mapping_base.load(Relaxed);
+        if base == 0 {
+            return None;
+        }
+        let mapping = core::ptr::with_exposed_provenance_mut::<u8>(base);
+        // SAFETY: `base` is the address of the mapping, exposed when it was
+        // made, and `at` lies inside the mapping, which has every slot of the
         // window.
-        let bytes = unsafe { self.window.mapping.0.as_ptr().cast::<u8>().add(at) };
+        let bytes = unsafe { mapping.add(at) };
         Some((bytes, self.window.slot_len - offset))
     }
 
