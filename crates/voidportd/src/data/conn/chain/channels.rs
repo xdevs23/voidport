@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
+use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -24,11 +25,13 @@ use super::transfer::ChainRequest;
 use crate::data::ops;
 use crate::data::server::DataPlane;
 use crate::data::session::Peer;
+use crate::data::virtio::dax::{ChannelDax, DaxShmem, Owner};
 use crate::data::virtio::guest::{Areas, Chain};
 
 pub(in crate::data) struct Channels {
     plane: Arc<DataPlane>,
     peer: Peer,
+    window: Arc<DaxShmem>,
     slots: Mutex<HashMap<ChannelNumber, Slot>>,
     /// Counts the `Hello` requests being replied to, so one whose channel was
     /// ended meanwhile opens nothing.
@@ -54,10 +57,11 @@ impl fmt::Debug for Channels {
 }
 
 impl Channels {
-    pub(in crate::data) fn new(plane: Arc<DataPlane>, peer: Peer) -> Self {
+    pub(in crate::data) fn new(plane: Arc<DataPlane>, peer: Peer, window: Arc<DaxShmem>) -> Self {
         Self {
             plane,
             peer,
+            window,
             slots: Mutex::default(),
             hellos: AtomicU64::new(0),
             tasks: Tasks::new("a vhost-user connection"),
@@ -179,7 +183,14 @@ impl Channels {
             self.abandon(channel, hello);
             return leave(&self.plane, &session, &link);
         };
-        let connection = Connection::new(&self.plane, &session, &link, Chains::default());
+        let window = ChannelDax::new(&self.window, Owner::new(channel, link.stopped()));
+        let connection = Connection::new(
+            &self.plane,
+            &session,
+            &link,
+            Chains::default(),
+            Some(window),
+        );
         let (gone_sender, gone) = watch::channel(false);
         let opened = {
             let mut slots = self.slots();
@@ -279,6 +290,9 @@ impl Channels {
             }
         }
         connection.close().await;
+        if let Some(window) = connection.window.clone() {
+            unmap_all(window).await;
+        }
         leave(&self.plane, &connection.session, &connection.link);
         gone.send_modify(|gone| *gone = true);
     }
@@ -290,6 +304,16 @@ impl Channels {
 
 async fn left(mut gone: watch::Receiver<bool>) {
     drop(gone.wait_for(|gone| *gone).await);
+}
+
+/// The ranges of the channel are taken back before its end is reported, so a
+/// guest that closed the channel finds them free.
+async fn unmap_all(window: ChannelDax) {
+    if let Err(failure) = tokio::task::spawn_blocking(move || window.unmap_all()).await
+        && failure.is_panic()
+    {
+        resume_unwind(failure.into_panic());
+    }
 }
 
 async fn serve_request(

@@ -2,6 +2,7 @@
 //! that reads them blocks. The connection ends at the first message that fails,
 //! and its end stops every queue and ends every channel of the device.
 
+pub(in crate::data) mod dax;
 mod device;
 pub(in crate::data) mod guest;
 mod ring;
@@ -16,6 +17,7 @@ use vhost::vhost_user::BackendReqHandler;
 use voidport_memory::Memory;
 use voidport_vhost::backend::Handler;
 
+use self::dax::DaxShmem;
 use self::device::Device;
 use self::ring::Serving;
 use super::conn::Channels;
@@ -77,12 +79,13 @@ fn start(
     let runtime = Handle::current();
     let open = plane.open_connections().open();
     let memory = Arc::clone(plane.memory());
-    let channels = Arc::new(Channels::new(plane, peer));
+    let window = Arc::new(DaxShmem::default());
+    let channels = Arc::new(Channels::new(plane, peer, Arc::clone(&window)));
     let let_go = Arc::clone(&socket);
     let thread = std::thread::Builder::new()
         .name("voidport-vhost-user".to_owned())
         .spawn(move || {
-            converse(stream, &channels, memory, &runtime);
+            converse(stream, &channels, memory, window, &runtime);
             drop(taken(&let_go));
             runtime.block_on(channels.close());
             drop(open);
@@ -94,12 +97,19 @@ fn taken(socket: &Mutex<Option<UnixStream>>) -> Option<UnixStream> {
     socket.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
-fn converse(stream: UnixStream, channels: &Arc<Channels>, memory: Arc<Memory>, runtime: &Handle) {
-    let device = Arc::new(Mutex::new(Handler::new(Device::new(Serving {
+fn converse(
+    stream: UnixStream,
+    channels: &Arc<Channels>,
+    memory: Arc<Memory>,
+    window: Arc<DaxShmem>,
+    runtime: &Handle,
+) {
+    let serving = Serving {
         channels: Arc::clone(channels),
         memory,
         runtime: runtime.clone(),
-    }))));
+    };
+    let device = Arc::new(Mutex::new(Handler::new(Device::new(serving, window))));
     let mut handler = BackendReqHandler::from_stream(stream, Arc::clone(&device));
     let ended = loop {
         if let Err(error) = handler.handle_request() {

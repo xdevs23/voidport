@@ -102,6 +102,13 @@ pub enum FramingError {
     UnknownChainKind {
         kind: u32,
     },
+    UnknownWindowFlags {
+        flags: u32,
+    },
+    EmptyWindowRange,
+    /// The range ends past the end of the 64-bit space of the file or of the
+    /// window.
+    WindowRangeOverflow,
 }
 
 impl fmt::Display for FramingError {
@@ -196,6 +203,13 @@ impl fmt::Display for FramingError {
                 )
             }
             Self::UnknownChainKind { kind } => write!(f, "unknown chain kind {kind}"),
+            Self::UnknownWindowFlags { flags } => {
+                write!(f, "unknown window map flag bits set in {flags:#010x}")
+            }
+            Self::EmptyWindowRange => f.write_str("a window range of zero bytes"),
+            Self::WindowRangeOverflow => {
+                f.write_str("a window range ends past the 64-bit offset space")
+            }
         }
     }
 }

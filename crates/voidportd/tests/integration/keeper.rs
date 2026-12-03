@@ -16,17 +16,26 @@ use crate::frontend::{
     Device, EVENT_INDEX, FEATURES, INDIRECT, REPLY_LEN, Wait, body, frame, frame_chain,
     guest_memory, hello, lock, open, state_with_vhost_user,
 };
+use crate::window::{
+    WINDOW_PROTOCOL, Window, WindowRequest, errno_status, page, status_of_request,
+};
+use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process};
 use support::TempDir;
 use support::wire::ROOT;
 use vhost::VhostBackend as _;
+use vhost::vhost_user::message::VhostUserConfigFlags;
+use vhost::vhost_user::{VhostUserFrontend as _, VhostUserProtocolFeatures};
+use voidport_keeper::Config;
 use voidport_proto::frame::Frame;
 use voidport_proto::limits::LIMITS;
+use voidport_proto::ops::dax::{MapWindowRequest, WindowAccess};
 use voidport_proto::ops::file::SetlkResponse;
 use voidport_proto::ops::node::GetattrRequest;
 use voidport_session::backoff::Pause;
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::{KilledOnDrop, ReadinessSocket, Startup, until};
+use voidport_vhost::device::FsConfig;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 struct Fixture {
@@ -42,6 +51,14 @@ impl Fixture {
         label: &str,
         pause: impl Fn(Pause) -> Duration + Send + 'static,
     ) -> (Self, UnixStream) {
+        Self::start_configured(label, pause, Config::default())
+    }
+
+    fn start_configured(
+        label: &str,
+        pause: impl Fn(Pause) -> Duration + Send + 'static,
+        config: Config,
+    ) -> (Self, UnixStream) {
         let directory = TempDir::new(label);
         let tree = directory.directory("tree");
         let socket = directory.join("vhost-user.sock");
@@ -56,7 +73,7 @@ impl Fixture {
         fixture.start_voidportd();
         let (qemu, keeper) = UnixStream::pair().expect("a socket pair");
         fixture.keeper = Some(std::thread::spawn(move || {
-            voidport_keeper::serve(keeper, &socket, pause)
+            voidport_keeper::serve_with_config(keeper, &socket, pause, config)
         }));
         (fixture, qemu)
     }
@@ -412,6 +429,125 @@ fn the_socket_file_of_voidportd_ends_the_pause_of_the_keeper() {
     fixture.start_voidportd();
     hello_once_served(&mut device, &fixture, 2);
     assert!(pauses.try_recv().is_err(), "the keeper paused only once");
+    drop(device);
+    fixture.end_keeper();
+}
+
+/// A keeper with a window of sixteen pages.
+fn windowed() -> Config {
+    Config {
+        fs_config: None,
+        dax_window: Some(16 * page()),
+    }
+}
+
+#[test]
+fn the_keeper_gives_qemu_the_tag_the_queues_and_the_window_it_was_started_with() {
+    let config = Config {
+        fs_config: Some(FsConfig::new("voidport-dax", 2).expect("a tag and queues")),
+        ..windowed()
+    };
+    let (mut fixture, qemu) = Fixture::start_configured("keeper-config", Pause::duration, config);
+    let (memory, file) = guest_memory();
+    let protocol = WINDOW_PROTOCOL
+        .union(VhostUserProtocolFeatures::CONFIG)
+        .union(VhostUserProtocolFeatures::MQ);
+    let mut device = Device::set_up_taking(qemu, &memory, &file, 1, FEATURES, protocol);
+
+    // `struct virtio_fs_config` of include/uapi/linux/virtio_fs.h: a tag of
+    // 36 bytes padded with zero bytes, then the request queues, little-endian.
+    let (_, space) = device
+        .frontend
+        .get_config(0, 40, VhostUserConfigFlags::empty(), &[0; 40])
+        .expect("the configuration space");
+    let mut tag = b"voidport-dax".to_vec();
+    tag.resize(36, 0);
+    assert_eq!(space[..36], tag[..]);
+    assert_eq!(space[36..], 2u32.to_le_bytes());
+    assert_eq!(
+        device.frontend.get_queue_num().expect("a queue count"),
+        3,
+        "the queue of urgent requests and the two request queues"
+    );
+    let window = device.frontend.get_shmem_config().expect("the regions");
+    assert_eq!(window.nregions, 1);
+    assert_eq!(window.memory_sizes[0], 16 * page());
+    drop(device);
+    fixture.end_keeper();
+}
+
+#[test]
+fn a_map_of_voidportd_reaches_qemu_and_is_taken_back_when_voidportd_dies() {
+    let config = windowed();
+    let (mut fixture, qemu) = Fixture::start_configured("keeper-window", Pause::duration, config);
+    let contents = b"mapped through the keeper".to_vec();
+    fs::write(fixture.host_file("data.bin"), &contents).expect("a host file");
+    let (memory, file) = guest_memory();
+    let mut device = Device::set_up_taking(qemu, &memory, &file, 1, FEATURES, WINDOW_PROTOCOL);
+    let window = Window::handed_to(&mut device);
+    let page = page();
+    hello_once_served(&mut device, &fixture, 1);
+    let (handle, node) = open(&mut device, &fixture, 2, "data.bin");
+    let map = MapWindowRequest::new(handle, 0, page, page, WindowAccess::ReadWrite);
+    assert_eq!(
+        status_of_request(&mut device, &fixture, 2, 5, node, &map),
+        0
+    );
+    let mapped = WindowRequest::Map {
+        offset: page,
+        len: page,
+        file_offset: 0,
+        writable: true,
+        file: contents,
+    };
+    assert_eq!(window.requests(), [mapped.clone()]);
+
+    fixture.kill_voidportd();
+    let taken_back = WindowRequest::Unmap {
+        offset: page,
+        len: page,
+    };
+    fixture.until(&mut || window.requests().len() == 2);
+    assert_eq!(window.requests(), [mapped.clone(), taken_back.clone()]);
+
+    fixture.start_voidportd();
+    hello_once_served(&mut device, &fixture, 3);
+    let (handle, node) = open(&mut device, &fixture, 4, "data.bin");
+    let map = MapWindowRequest::new(handle, 0, page, page, WindowAccess::ReadWrite);
+    assert_eq!(
+        status_of_request(&mut device, &fixture, 4, 5, node, &map),
+        0,
+        "the range is free for the voidportd that runs the device now"
+    );
+    assert_eq!(window.requests(), [mapped.clone(), taken_back, mapped]);
+    drop(device);
+    fixture.end_keeper();
+}
+
+/// QEMU 11.1.2 dereferences the device it dropped when a map reaches it after
+/// it began to stop the device, so the keeper refuses the map itself.
+#[test]
+fn a_map_of_voidportd_is_refused_once_qemu_begins_to_stop_the_device() {
+    let config = windowed();
+    let (mut fixture, qemu) = Fixture::start_configured("keeper-stopped", Pause::duration, config);
+    fs::write(fixture.host_file("data.bin"), b"stopped").expect("a host file");
+    let (memory, file) = guest_memory();
+    let mut device = Device::set_up_taking(qemu, &memory, &file, 2, FEATURES, WINDOW_PROTOCOL);
+    let window = Window::handed_to(&mut device);
+    hello_once_served(&mut device, &fixture, 1);
+    let (handle, node) = open(&mut device, &fixture, 2, "data.bin");
+
+    let _position = device
+        .frontend
+        .get_vring_base(1)
+        .expect("the second queue stops");
+    let map = MapWindowRequest::new(handle, 0, 0, page(), WindowAccess::Read);
+    assert_eq!(
+        status_of_request(&mut device, &fixture, 2, 5, node, &map),
+        errno_status(Errno::IO),
+        "the keeper refused the map, and voidportd learns no errno from it"
+    );
+    assert_eq!(window.requests(), [], "QEMU was sent nothing");
     drop(device);
     fixture.end_keeper();
 }

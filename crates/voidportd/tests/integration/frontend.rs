@@ -161,6 +161,20 @@ impl<'m> Device<'m> {
         queues: u16,
         features: u64,
     ) -> Self {
+        let protocol = VhostUserProtocolFeatures::REPLY_ACK;
+        Self::set_up_taking(stream, memory, file, queues, features, protocol)
+    }
+
+    /// `protocol` gives the protocol features the frontend takes where the
+    /// device offers them.
+    pub fn set_up_taking(
+        stream: UnixStream,
+        memory: &'m GuestMemoryMmap,
+        file: &File,
+        queues: u16,
+        features: u64,
+        protocol: VhostUserProtocolFeatures,
+    ) -> Self {
         let mut frontend = Frontend::from_stream(stream, u64::from(queues));
         frontend.set_owner().expect("owned");
         let offered = frontend.get_features().expect("features");
@@ -170,9 +184,9 @@ impl<'m> Device<'m> {
             "the device offers {offered:#x}"
         );
         frontend.set_features(features).expect("features acked");
-        let protocol = frontend.get_protocol_features().expect("protocol features");
+        let offered = frontend.get_protocol_features().expect("protocol features");
         frontend
-            .set_protocol_features(protocol & VhostUserProtocolFeatures::REPLY_ACK)
+            .set_protocol_features(offered & protocol)
             .expect("protocol features acked");
         frontend
             .set_mem_table(&[VhostUserMemoryRegionInfo {
@@ -533,6 +547,18 @@ fn lookup(request_id: u64, parent: u64, name: &str) -> Vec<u8> {
 }
 
 pub fn open(device: &mut Device<'_>, wait: &impl Wait, channel: u64, name: &str) -> (u64, u64) {
+    open_with(device, wait, channel, name, OFlags::RDWR)
+}
+
+/// Opens a session on `channel` and in it the file `name` with `flags`, and
+/// returns the handle and the node.
+pub fn open_with(
+    device: &mut Device<'_>,
+    wait: &impl Wait,
+    channel: u64,
+    name: &str,
+    flags: OFlags,
+) -> (u64, u64) {
     let reply = device.exchange(wait, 0, channel, &hello(1), &[], &[REPLY_LEN]);
     assert_eq!(
         Frame::parse(&reply, &LIMITS).expect("a reply").status(),
@@ -549,7 +575,7 @@ pub fn open(device: &mut Device<'_>, wait: &impl Wait, channel: u64, name: &str)
     let tree = body::<LookupResponse>(&reply).entry.node_id.get();
     let reply = device.exchange(wait, 0, channel, &lookup(3, tree, name), &[], &[REPLY_LEN]);
     let node = body::<LookupResponse>(&reply).entry.node_id.get();
-    let open = open_request(OFlags::RDWR);
+    let open = open_request(flags);
     let reply = device.exchange(
         wait,
         0,

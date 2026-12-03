@@ -48,6 +48,8 @@ pub mod values {
     pub const CANCEL: u16 = 0x0023;
     pub const RELINQUISH: u16 = 0x0024;
     pub const PING: u16 = 0x0025;
+    pub const MAP_WINDOW: u16 = 0x0026;
+    pub const UNMAP_WINDOW: u16 = 0x0027;
 }
 
 pub mod notifications {
@@ -123,10 +125,16 @@ pub enum Opcode {
     /// the handshake reply sets
     /// [`hello_flags::PING`](crate::ops::handshake::hello_flags::PING).
     Ping = values::PING,
+    /// Map a range of an open file into the shared memory window of the
+    /// device, at an offset the guest chooses. Only a virtio channel has a
+    /// window.
+    MapWindow = values::MAP_WINDOW,
+    /// Take back a range of the window that the same channel mapped.
+    UnmapWindow = values::UNMAP_WINDOW,
 }
 
 impl Opcode {
-    pub const ALL: [Self; 37] = [
+    pub const ALL: [Self; 39] = [
         Self::Hello,
         Self::Lookup,
         Self::Forget,
@@ -164,6 +172,8 @@ impl Opcode {
         Self::Cancel,
         Self::Relinquish,
         Self::Ping,
+        Self::MapWindow,
+        Self::UnmapWindow,
     ];
 
     #[must_use]
@@ -216,6 +226,8 @@ impl Opcode {
             Self::Cancel => "cancel",
             Self::Relinquish => "relinquish",
             Self::Ping => "ping",
+            Self::MapWindow => "map-window",
+            Self::UnmapWindow => "unmap-window",
         }
     }
 }
@@ -268,6 +280,8 @@ impl TryFrom<u16> for Opcode {
             values::CANCEL => Ok(Self::Cancel),
             values::RELINQUISH => Ok(Self::Relinquish),
             values::PING => Ok(Self::Ping),
+            values::MAP_WINDOW => Ok(Self::MapWindow),
+            values::UNMAP_WINDOW => Ok(Self::UnmapWindow),
             other => Err(UnknownOpcode(other)),
         }
     }

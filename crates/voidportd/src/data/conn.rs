@@ -61,6 +61,7 @@ use super::subscribe::{
     NAME_REMOVED_LONGEST, Notice, Snapshot, Wake, encode_entry, name_removed_frame, recall_frame,
 };
 use super::token::Refused;
+use super::virtio::dax::ChannelDax;
 use super::wire::{self, End, Ending, FileSink, FileSource, Out, ReplySink, SocketSource, Threads};
 use crate::data::cache::{Postponed, Unserved};
 use crate::data::node::{NodeRoom, ROOT_NODE_ID, TableRoom};
@@ -217,6 +218,7 @@ where
         Stream {
             writer: tokio::sync::Mutex::new(writer),
         },
+        None,
     );
     let _aborted_with_the_serving = connection.tasks.aborted_on_drop();
     connection.spawn(notify(Arc::clone(&connection)));
@@ -541,6 +543,8 @@ struct Connection<P> {
     session: Arc<Session>,
     link: Arc<Link>,
     replies: P,
+    /// Only a channel of a virtio device has a window to map files into.
+    window: Option<ChannelDax>,
     outstanding: Mutex<HashMap<u64, bool>>,
     cancels: Notify,
     tasks: Tasks,
@@ -620,12 +624,14 @@ impl<P: Replies> Connection<P> {
         session: &Arc<Session>,
         link: &Arc<Link>,
         replies: P,
+        window: Option<ChannelDax>,
     ) -> Arc<Self> {
         Arc::new(Self {
             plane: Arc::clone(plane),
             session: Arc::clone(session),
             link: Arc::clone(link),
             replies,
+            window,
             outstanding: Mutex::default(),
             cancels: Notify::new(),
             tasks: Tasks::new("a data connection"),
@@ -1205,7 +1211,7 @@ async fn forget<P: Replies>(
     let served = thread
         .run(move || {
             let _runtime = runtime.enter();
-            ops::serve(&session, &bytes, Buffers::default())
+            ops::serve(&session, None, &bytes, Buffers::default())
         })
         .await;
     drop(thread);
@@ -1356,12 +1362,13 @@ async fn serve_plain<P: Replies>(
     let mut waited = None;
     let served = loop {
         let session = Arc::clone(&connection.session);
+        let window = connection.window.clone();
         let runtime = connection.runtime.clone();
         let handed = std::mem::take(&mut buffers);
         let served = thread
             .run(move || {
                 let _runtime = runtime.enter();
-                let served = ops::serve(&session, &bytes, handed);
+                let served = ops::serve(&session, window.as_ref(), &bytes, handed);
                 (served, bytes)
             })
             .await;

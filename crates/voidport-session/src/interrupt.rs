@@ -78,7 +78,11 @@ pub fn of(opcode: Opcode, open: OpenFlags) -> InterruptClass {
         | Opcode::Renew
         | Opcode::Cancel
         | Opcode::Relinquish
-        | Opcode::Ping => InterruptClass::NeverCutShort,
+        | Opcode::Ping
+        // The guest learns from the answer alone whether a range of the window
+        // holds the file, so it waits for it.
+        | Opcode::MapWindow
+        | Opcode::UnmapWindow => InterruptClass::NeverCutShort,
     }
 }
 

@@ -7,7 +7,7 @@ use std::os::unix::net::UnixStream;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use vhost::VhostBackend as _;
 use vhost::vhost_user::message::VhostUserHeaderFlag;
-use vhost::vhost_user::{Frontend, VhostUserFrontend as _};
+use vhost::vhost_user::{Frontend, VhostUserFrontend as _, VhostUserProtocolFeatures};
 use vmm_sys_util::eventfd::EventFd;
 use voidport_vhost::device::{PROTOCOL_FEATURES, QUEUES};
 
@@ -27,17 +27,25 @@ pub(crate) enum HandOverError {
     Record(#[source] voidport_vhost::Error),
 }
 
+/// The parts of vhost-user on which voidportd sends the window maps of its
+/// channels.
+const WINDOW_CHANNEL: VhostUserProtocolFeatures = VhostUserProtocolFeatures::BACKEND_REQ
+    .union(VhostUserProtocolFeatures::BACKEND_SEND_FD)
+    .union(VhostUserProtocolFeatures::SHMEM);
+
 pub(crate) struct Server {
     frontend: Frontend,
     /// The socket of the connection, on which the keeper sees voidportd go
     /// away and waits for it to let go of the device.
     socket: UnixStream,
+    window_channel: bool,
 }
 
 impl Server {
     /// Agrees on the features with voidportd without changing the state of
-    /// the device.
-    pub(crate) fn negotiate(stream: UnixStream) -> Result<Self, HandOverError> {
+    /// the device. A device with a window takes the backend channel too,
+    /// where voidportd offers it.
+    pub(crate) fn negotiate(stream: UnixStream, window: bool) -> Result<Self, HandOverError> {
         let socket = stream.try_clone()?;
         let mut frontend = Frontend::from_stream(stream, u64::from(QUEUES));
         // The library learns from the virtio features whether it may ask for
@@ -49,13 +57,28 @@ impl Server {
                 missing: PROTOCOL_FEATURES.difference(offered),
             });
         }
-        frontend.set_protocol_features(PROTOCOL_FEATURES)?;
+        let window_channel = window && offered.contains(WINDOW_CHANNEL);
+        let taken = if window_channel {
+            PROTOCOL_FEATURES.union(WINDOW_CHANNEL)
+        } else {
+            PROTOCOL_FEATURES
+        };
+        frontend.set_protocol_features(taken)?;
         frontend.set_hdr_flags(VhostUserHeaderFlag::NEED_REPLY);
-        Ok(Self { frontend, socket })
+        Ok(Self {
+            frontend,
+            socket,
+            window_channel,
+        })
     }
 
     pub(crate) fn frontend(&mut self) -> &mut Frontend {
         &mut self.frontend
+    }
+
+    /// Whether voidportd took the backend channel of the window.
+    pub(crate) fn window_channel(&self) -> bool {
+        self.window_channel
     }
 
     pub(crate) fn watch(&self) -> io::Result<OwnedFd> {
@@ -78,7 +101,9 @@ impl Server {
     /// device: voidportd stops every queue once it reads the end of the
     /// connection, and closes its side after that.
     pub(crate) fn release(self) {
-        let Self { frontend, socket } = self;
+        let Self {
+            frontend, socket, ..
+        } = self;
         drop(frontend);
         if let Err(error) = socket.shutdown(Shutdown::Write) {
             tracing::debug!(%error, "the connection to voidportd ended already");

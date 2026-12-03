@@ -4,6 +4,7 @@ mod cli;
 
 use std::fs;
 use std::io;
+use std::num::NonZeroU32;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -11,7 +12,9 @@ use std::process::ExitCode;
 use anyhow::Context as _;
 use clap::Parser as _;
 use rustix::fs::Mode;
+use voidport_keeper::Config;
 use voidport_session::backoff::Pause;
+use voidport_vhost::device::FsConfig;
 
 use self::cli::Args;
 
@@ -34,6 +37,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &Args) -> anyhow::Result<()> {
+    let config = build_config(args)?;
     let socket =
         Socket::bind(&args.vm).with_context(|| format!("binding {}", args.vm.display()))?;
     // From here on QEMU can be started: its connection waits in the queue of
@@ -43,8 +47,26 @@ fn run(args: &Args) -> anyhow::Result<()> {
         .listener
         .accept()
         .with_context(|| format!("waiting for QEMU on {}", args.vm.display()))?;
-    voidport_keeper::serve(qemu, &args.server, Pause::duration)?;
+    voidport_keeper::serve_with_config(qemu, &args.server, Pause::duration, config)?;
     Ok(())
+}
+
+/// Checked before QEMU can connect, so a device QEMU cannot use is never
+/// offered.
+fn build_config(args: &Args) -> anyhow::Result<Config> {
+    let fs_config = args
+        .tag
+        .as_deref()
+        .map(|tag| FsConfig::new(tag, args.queues.map_or(1, NonZeroU32::get)))
+        .transpose()
+        .context("the tag and the request queues of the device")?;
+    if let Some(len) = args.dax_window {
+        voidport_keeper::check_window_len(len)?;
+    }
+    Ok(Config {
+        fs_config,
+        dax_window: args.dax_window,
+    })
 }
 
 struct Socket {

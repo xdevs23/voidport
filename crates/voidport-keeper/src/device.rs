@@ -14,22 +14,28 @@ use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::OwnedFd;
 
-use vhost::vhost_user::Frontend;
+use vhost::vhost_user::{Frontend, VhostUserFrontend as _};
+use voidport_vhost::device::FsConfig;
 use voidport_vhost::queue::Features;
 
 use crate::memory::Memory;
 use crate::record::Record;
 use crate::ring::Ring;
 use crate::server::{HandOverError, Server, hand_record};
+use crate::window::Window;
 
 #[derive(Default)]
 pub(crate) struct Device {
     owned: bool,
     features: Option<u64>,
+    /// The protocol features QEMU took.
+    protocol: u64,
     memory: Option<Memory>,
     rings: BTreeMap<u8, Ring>,
     record: Option<Record>,
     server: Option<Server>,
+    fs_config: Option<FsConfig>,
+    window: Option<Window>,
 }
 
 enum Forwarded<T> {
@@ -39,6 +45,14 @@ enum Forwarded<T> {
 }
 
 impl Device {
+    pub(crate) fn new(fs_config: Option<FsConfig>, window: Option<Window>) -> Self {
+        Self {
+            fs_config,
+            window,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn connected(&self) -> bool {
         self.server.is_some()
     }
@@ -83,8 +97,12 @@ impl Device {
         if let Some(record) = &self.record {
             hand_record(server.frontend(), record)?;
         }
-        if let Err(error) = self.replay(server.frontend()) {
+        let replayed = self
+            .replay(server.frontend())
+            .and_then(|()| hand_window(self.window.as_mut(), &mut server));
+        if let Err(error) = replayed {
             server.release();
+            self.leave_window();
             self.take_over();
             return Err(error);
         }
@@ -119,6 +137,7 @@ impl Device {
         if let Some(server) = self.server.take() {
             server.release();
         }
+        self.leave_window();
     }
 
     /// Sends one message to voidportd while it runs the device. A message
@@ -145,7 +164,17 @@ impl Device {
         if let Some(server) = self.server.take() {
             server.release();
         }
+        self.leave_window();
         self.take_over();
+    }
+
+    /// Once voidportd has let go of the device, its backend channel is
+    /// served no more, and the ranges it left mapped are taken back.
+    fn leave_window(&mut self) {
+        if let Some(window) = &mut self.window {
+            window.stop_relay();
+            window.unmap_all();
+        }
     }
 
     fn take_over(&mut self) {
@@ -231,4 +260,15 @@ impl Device {
         }
         self.rings.clear();
     }
+}
+
+/// Hands voidportd a new backend channel for the window, where the device
+/// has one and voidportd took the channel.
+fn hand_window(window: Option<&mut Window>, server: &mut Server) -> Result<(), HandOverError> {
+    let Some(window) = window.filter(|_| server.window_channel()) else {
+        return Ok(());
+    };
+    let handed = window.relay()?;
+    server.frontend().set_backend_request_fd(&handed)?;
+    Ok(())
 }

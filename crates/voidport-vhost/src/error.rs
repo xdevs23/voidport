@@ -33,6 +33,23 @@ pub enum Error {
     MapInflight(#[source] MmapRegionError),
 }
 
+/// Why a tag and a number of request queues make no configuration of a
+/// virtio-fs device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum FsConfigError {
+    #[error("the tag of a virtio-fs device is empty")]
+    EmptyTag,
+    #[error(
+        "the tag of a virtio-fs device has {len} bytes, more than the {} it can hold",
+        crate::device::FS_TAG_LEN
+    )]
+    LongTag { len: usize },
+    #[error("the tag of a virtio-fs device contains a NUL byte")]
+    NulInTag,
+    #[error("a virtio-fs device needs at least one request queue")]
+    NoRequestQueue,
+}
+
 /// Why a file handed over by a frontend cannot be mapped safely. A mapping
 /// past the end of its file raises `SIGBUS` at the first access there, which
 /// ends the whole process.

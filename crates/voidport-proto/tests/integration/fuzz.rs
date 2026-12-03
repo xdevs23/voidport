@@ -8,6 +8,9 @@ use voidport_proto::ops::connection::{
     CancelRequest, OutcomeRequest, OutcomeResponse, PingRequest, PingResponse, RetireRequest,
     RetireResponse,
 };
+use voidport_proto::ops::dax::{
+    MapWindowRequest, MapWindowResponse, UnmapWindowRequest, UnmapWindowResponse,
+};
 use voidport_proto::ops::dir::DirEntryHeader;
 use voidport_proto::ops::dir::{
     LinkRequest, LinkResponse, MkdirRequest, MkdirResponse, MknodRequest, MknodResponse,
@@ -172,6 +175,8 @@ fn exercise_operation(frame: &Frame<'_>, opcode: Opcode) {
         }
         Opcode::Relinquish => exercise_bodies!(frame, RelinquishRequest, RelinquishResponse),
         Opcode::Ping => exercise_bodies!(frame, PingRequest, PingResponse),
+        Opcode::MapWindow => exercise_bodies!(frame, MapWindowRequest, MapWindowResponse),
+        Opcode::UnmapWindow => exercise_bodies!(frame, UnmapWindowRequest, UnmapWindowResponse),
     }
 }
 

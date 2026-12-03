@@ -14,11 +14,13 @@
 //! voidportd tells the keeper which chains it had in flight through the record
 //! both of them map ([`voidport_vhost::inflight`]).
 
+pub mod channel;
 mod device;
 mod memory;
 mod record;
 mod ring;
 mod server;
+mod window;
 
 use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::io;
@@ -36,19 +38,50 @@ use vhost::vhost_user::{BackendReqHandler, Error as VhostUserError};
 use voidport_inotify::{SocketWatch, SocketWatchError};
 use voidport_session::backoff::{Pause, Pauses};
 use voidport_vhost::backend::Handler;
+use voidport_vhost::device::FsConfig;
 use voidport_vhost::eventfd;
 
 use self::device::Device;
 use self::server::{HandOverError, Server};
+use self::window::Window;
+
+pub use self::window::{WindowLenError, check_window_len};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("the DAX window cannot be given to QEMU")]
+    Window(#[source] WindowLenError),
     #[error("the eventfd that wakes the connection to voidportd could not be made")]
     Wake(#[source] io::Error),
     #[error("the thread that connects to voidportd could not start")]
     Thread(#[source] io::Error),
     #[error("the connection to QEMU failed")]
     Qemu(#[source] VhostUserError),
+}
+
+/// What the device gives the guest beyond the queues.
+#[derive(Clone, Debug, Default)]
+pub struct Config {
+    /// The configuration space of a virtio-fs device, which QEMU reads when
+    /// it asks the device for it.
+    pub fs_config: Option<FsConfig>,
+    /// The length in bytes of the shared memory window QEMU maps file ranges
+    /// into for voidportd, a multiple of the page size ([`check_window_len`]).
+    pub dax_window: Option<u64>,
+}
+
+/// [`serve_with_config`] for a device that gives the guest nothing beyond the
+/// queues.
+///
+/// # Errors
+///
+/// See [`serve_with_config`].
+pub fn serve(
+    qemu: UnixStream,
+    server: &Path,
+    pause: impl Fn(Pause) -> Duration + Send + 'static,
+) -> Result<(), Error> {
+    serve_with_config(qemu, server, pause, Config::default())
 }
 
 /// `pause` gives how long the keeper waits after a failed dial to voidportd,
@@ -58,12 +91,22 @@ pub enum Error {
 ///
 /// [`Error`] when the keeper cannot start, or QEMU breaks its connection.
 /// QEMU closing its connection ends the keeper without an error.
-pub fn serve(
+pub fn serve_with_config(
     qemu: UnixStream,
     server: &Path,
     pause: impl Fn(Pause) -> Duration + Send + 'static,
+    config: Config,
 ) -> Result<(), Error> {
-    let device = Arc::new(Mutex::new(Handler::new(Device::default())));
+    let window = config
+        .dax_window
+        .map(|len| check_window_len(len).map(|()| Window::new(len)))
+        .transpose()
+        .map_err(Error::Window)?;
+    let has_window = window.is_some();
+    let device = Arc::new(Mutex::new(Handler::new(Device::new(
+        config.fs_config,
+        window,
+    ))));
     let wake = Arc::new(
         rustix::event::eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
             .map_err(|errno| Error::Wake(errno.into()))?,
@@ -74,7 +117,7 @@ pub fn serve(
         let server = server.to_path_buf();
         std::thread::Builder::new()
             .name("voidport-keeper-link".to_owned())
-            .spawn(move || stay_connected(&device, &server, &wake, &ending, &pause))
+            .spawn(move || stay_connected(&device, &server, has_window, &wake, &ending, &pause))
             .map_err(Error::Thread)?
     };
     let mut handler = BackendReqHandler::from_stream(qemu, Arc::clone(&device));
@@ -100,6 +143,7 @@ pub fn serve(
 fn stay_connected(
     device: &Mutex<Handler<Device>>,
     server: &Path,
+    has_window: bool,
     wake: &OwnedFd,
     ending: &Ending,
     pause: &impl Fn(Pause) -> Duration,
@@ -152,7 +196,7 @@ fn stay_connected(
             let watch = SocketWatch::new(server)
                 .inspect_err(|error| watch_failures.report(server, error))
                 .ok();
-            (next_dial, appearing) = if connect(device, server, ending) {
+            (next_dial, appearing) = if connect(device, server, has_window, ending) {
                 watch_failures = WatchFailures::default();
                 (NextDial::OnLoss, None)
             } else {
@@ -269,7 +313,12 @@ impl WatchFailures {
     }
 }
 
-fn connect(device: &Mutex<Handler<Device>>, server: &Path, ending: &Ending) -> bool {
+fn connect(
+    device: &Mutex<Handler<Device>>,
+    server: &Path,
+    has_window: bool,
+    ending: &Ending,
+) -> bool {
     let stream = match UnixStream::connect(server) {
         Ok(stream) => stream,
         Err(error) => {
@@ -281,7 +330,7 @@ fn connect(device: &Mutex<Handler<Device>>, server: &Path, ending: &Ending) -> b
     // behind it, so the first reply can come late. QEMU waits for the device lock, so
     // the lock is taken only once voidportd has replied.
     let handed = ending.unless_ended(stream, |stream| {
-        let server = Server::negotiate(stream)?;
+        let server = Server::negotiate(stream, has_window)?;
         lock(device).backend().hand_over(server)
     });
     match handed {

@@ -16,6 +16,12 @@ macro_rules! validate_wire_field {
 
 /// `Unaligned` proves at compile time that the struct has alignment 1, so it
 /// can be viewed at any offset of a byte buffer.
+///
+/// A struct with fields may end in `check = <path>;`, a function from `&Self`
+/// to `Result<(), FramingError>` that [`WireValidate`] runs after the reserved
+/// fields, for the values its fields cannot hold.
+///
+/// [`WireValidate`]: crate::message::WireValidate
 macro_rules! wire_struct {
     (
         $(#[$meta:meta])*
@@ -43,6 +49,7 @@ macro_rules! wire_struct {
                 $field_vis:vis $field:ident: $ty:ty
             ),* $(,)?
         }
+        $(check = $check:path;)?
     ) => {
         $(#[$meta])*
         #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -64,6 +71,7 @@ macro_rules! wire_struct {
         impl $crate::message::WireValidate for $name {
             fn validate(&self) -> Result<(), $crate::error::FramingError> {
                 $($crate::macros::validate_wire_field!(self, $field);)*
+                $($check(self)?;)?
                 Ok(())
             }
         }

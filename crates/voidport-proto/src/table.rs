@@ -12,6 +12,9 @@ use crate::ops::connection::{
     CancelRequest, OutcomeRequest, OutcomeResponse, PingRequest, PingResponse, RetireRequest,
     RetireResponse,
 };
+use crate::ops::dax::{
+    MapWindowRequest, MapWindowResponse, UnmapWindowRequest, UnmapWindowResponse,
+};
 use crate::ops::dir::{
     LinkRequest, LinkResponse, MkdirRequest, MkdirResponse, MknodRequest, MknodResponse,
     ReaddirplusRequest, ReaddirplusResponse, RenameRequest, RenameResponse, RmdirRequest,
@@ -137,6 +140,8 @@ pub const fn request(op: Opcode) -> Layout {
         Opcode::Cancel => layout!(CancelRequest),
         Opcode::Relinquish => layout!(RelinquishRequest),
         Opcode::Ping => layout!(PingRequest),
+        Opcode::MapWindow => layout!(MapWindowRequest),
+        Opcode::UnmapWindow => layout!(UnmapWindowRequest),
     }
 }
 
@@ -179,6 +184,8 @@ pub const fn response(op: Opcode) -> Option<Layout> {
         Opcode::Renew => layout!(RenewResponse),
         Opcode::Relinquish => layout!(RelinquishResponse),
         Opcode::Ping => layout!(PingResponse),
+        Opcode::MapWindow => layout!(MapWindowResponse),
+        Opcode::UnmapWindow => layout!(UnmapWindowResponse),
     })
 }
 

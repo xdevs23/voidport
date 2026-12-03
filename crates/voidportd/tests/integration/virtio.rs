@@ -8,9 +8,15 @@ use std::path::PathBuf;
 
 use crate::frontend::{
     Device, EVENT_INDEX, FEATURES, INDIRECT, QUEUE_SIZE, REPLY_LEN, Sent, Wait, body, frame,
-    frame_chain, guest_memory, hello, lock, open, state_with_vhost_user,
+    frame_chain, guest_memory, hello, lock, open, open_with, state_with_vhost_user,
 };
-use support::wire::{ROOT, setattr_request, status};
+use crate::window::{
+    WINDOW_PROTOCOL, Window, WindowRequest, errno_status, page, status_of_request,
+};
+use rustix::fs::OFlags;
+use rustix::io::Errno;
+use support::fixture::Fixture;
+use support::wire::{ROOT, WireClient, setattr_request, status};
 use support::{RunningServer, TempDir, daemon_config};
 use vm_memory::GuestMemoryMmap;
 use voidport_control::SessionSummary;
@@ -19,6 +25,7 @@ use voidport_proto::frame::{Frame, Parsed};
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::NotificationOpcode;
+use voidport_proto::ops::dax::{MapWindowRequest, UnmapWindowRequest, WindowAccess};
 use voidport_proto::ops::file::{
     ReadRequest, SetlkResponse, WriteRequest, WriteResponse, write_flags,
 };
@@ -62,6 +69,12 @@ impl Server {
     ) -> Device<'m> {
         let stream = UnixStream::connect(&self.socket).expect("the listener accepts");
         Device::set_up(stream, memory, file, queues, features)
+    }
+
+    /// A device on one queue whose frontend keeps a window for it.
+    fn windowed_device<'m>(&self, memory: &'m GuestMemoryMmap, file: &fs::File) -> Device<'m> {
+        let stream = UnixStream::connect(&self.socket).expect("the listener accepts");
+        Device::set_up_taking(stream, memory, file, 1, FEATURES, WINDOW_PROTOCOL)
     }
 
     fn sessions(&self) -> Vec<SessionSummary> {
@@ -543,4 +556,158 @@ fn a_channel_refuses_an_offset_past_the_last_file_offset_and_clears_nothing() {
         b"0123456789",
         "and no byte was written to the file"
     );
+}
+
+#[test]
+fn a_channel_maps_ranges_of_an_open_file_into_the_window_and_takes_them_back() {
+    let server = Server::start("virtio-window");
+    let page = page();
+    let contents = pattern(3 * usize::try_from(page).expect("a page fits"), 0x33);
+    fs::write(server.host_file("data.bin"), &contents).expect("a host file");
+    let (memory, file) = guest_memory();
+    let mut device = server.windowed_device(&memory, &file);
+    let window = Window::handed_to(&mut device);
+    let (handle, node) = open(&mut device, &server, 1, "data.bin");
+
+    let writable = MapWindowRequest::new(handle, page, 4 * page, 2 * page, WindowAccess::ReadWrite);
+    let read_only = MapWindowRequest::new(handle, 0, 8 * page, page, WindowAccess::Read);
+    let taken_back = UnmapWindowRequest::new(4 * page, 2 * page);
+    assert_eq!(
+        status_of_request(&mut device, &server, 1, 5, node, &writable),
+        0
+    );
+    assert_eq!(
+        status_of_request(&mut device, &server, 1, 6, node, &read_only),
+        0
+    );
+    assert_eq!(
+        status_of_request(&mut device, &server, 1, 7, node, &taken_back),
+        0
+    );
+    assert_eq!(
+        window.requests(),
+        [
+            WindowRequest::Map {
+                offset: 4 * page,
+                len: 2 * page,
+                file_offset: page,
+                writable: true,
+                file: contents.clone(),
+            },
+            WindowRequest::Map {
+                offset: 8 * page,
+                len: page,
+                file_offset: 0,
+                writable: false,
+                file: contents,
+            },
+            WindowRequest::Unmap {
+                offset: 4 * page,
+                len: 2 * page,
+            },
+        ]
+    );
+}
+
+/// The guest maps a slot of the window write-back, so it reads every mapped
+/// range whether or not the frontend maps it writable.
+#[test]
+fn a_mapping_needs_a_handle_that_reads_and_a_writable_one_a_handle_that_writes_too() {
+    let server = Server::start("virtio-window-access");
+    fs::write(server.host_file("data.bin"), pattern(4096, 1)).expect("a host file");
+    let (memory, file) = guest_memory();
+    let mut device = server.windowed_device(&memory, &file);
+    let window = Window::handed_to(&mut device);
+    let (reading, node) = open_with(&mut device, &server, 1, "data.bin", OFlags::RDONLY);
+    let (writing, _) = open_with(&mut device, &server, 2, "data.bin", OFlags::WRONLY);
+    let page = page();
+    let map = |handle, access| MapWindowRequest::new(handle, 0, 0, page, access);
+
+    let refused = [
+        (1, 5, map(reading, WindowAccess::ReadWrite)),
+        (2, 5, map(writing, WindowAccess::Read)),
+        (2, 6, map(writing, WindowAccess::ReadWrite)),
+    ];
+    for (channel, request_id, request) in refused {
+        assert_eq!(
+            status_of_request(&mut device, &server, channel, request_id, node, &request),
+            errno_status(Errno::ACCESS),
+            "{:?} through the handle of channel {channel}",
+            request.access()
+        );
+    }
+    assert_eq!(window.requests(), [], "the frontend was asked for nothing");
+    let read_only = map(reading, WindowAccess::Read);
+    assert_eq!(
+        status_of_request(&mut device, &server, 1, 6, node, &read_only),
+        0
+    );
+    assert_eq!(window.requests().len(), 1);
+}
+
+#[test]
+fn a_range_belongs_to_the_channel_that_mapped_it_until_that_channel_closes() {
+    let server = Server::start("virtio-window-owner");
+    fs::write(server.host_file("data.bin"), pattern(4096, 2)).expect("a host file");
+    let (memory, file) = guest_memory();
+    let mut device = server.windowed_device(&memory, &file);
+    let window = Window::handed_to(&mut device);
+    let (first, node) = open(&mut device, &server, 1, "data.bin");
+    let (second, _) = open(&mut device, &server, 2, "data.bin");
+    let page = page();
+    let owned = MapWindowRequest::new(first, 0, 0, 2 * page, WindowAccess::Read);
+    let overlapping = MapWindowRequest::new(second, 0, page, 2 * page, WindowAccess::Read);
+    let unmap = UnmapWindowRequest::new(0, 2 * page);
+
+    assert_eq!(
+        status_of_request(&mut device, &server, 1, 5, node, &owned),
+        0
+    );
+    assert_eq!(
+        status_of_request(&mut device, &server, 2, 5, node, &overlapping),
+        errno_status(Errno::BUSY)
+    );
+    assert_eq!(
+        status_of_request(&mut device, &server, 2, 6, node, &unmap),
+        errno_status(Errno::PERM)
+    );
+
+    assert_eq!(device.end(&server, 0, 1, ChainKind::Close), 0);
+    assert_eq!(
+        window.requests().last(),
+        Some(&WindowRequest::Unmap {
+            offset: 0,
+            len: 2 * page
+        }),
+        "the close finished once the range of its channel was taken back"
+    );
+    assert_eq!(
+        status_of_request(&mut device, &server, 2, 7, node, &overlapping),
+        0
+    );
+}
+
+#[test]
+fn a_stream_has_no_window_to_map_into() {
+    let fixture = Fixture::start("stream-window");
+    let page = page();
+    for connected in [
+        WireClient::tcp(fixture.server.data_tcp()),
+        WireClient::unix(&fixture.join("data.sock")),
+    ] {
+        let mut client = connected.expect("the listener accepts");
+        let _hello = client.hello("plain", "/tree").expect("the mount resolves");
+        let file = client.lookup(ROOT, "data.bin").expect("the file").node_id;
+        let handle = client.open(file, OFlags::RDWR).expect("the file opens");
+        let map = MapWindowRequest::new(handle, 0, 0, page, WindowAccess::Read);
+        assert_eq!(
+            client.exchange(file, &map, &[]).map(drop),
+            Err(errno_status(Errno::OPNOTSUPP))
+        );
+        let unmap = UnmapWindowRequest::new(0, page);
+        assert_eq!(
+            client.exchange(file, &unmap, &[]).map(drop),
+            Err(errno_status(Errno::OPNOTSUPP))
+        );
+    }
 }

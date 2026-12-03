@@ -148,6 +148,64 @@ pub trait Backend {
     ///
     /// The error the frontend is sent.
     fn set_inflight_fd(&mut self, description: &VhostUserInflight, file: File) -> Result<()>;
+
+    /// The parts of vhost-user the backend offers. A backend that offers more
+    /// than [`PROTOCOL_FEATURES`] handles the messages of what it adds.
+    fn protocol_features(&self) -> VhostUserProtocolFeatures {
+        PROTOCOL_FEATURES
+    }
+
+    /// The parts the frontend takes of [`Self::protocol_features`].
+    ///
+    /// # Errors
+    ///
+    /// The error the frontend is sent.
+    fn set_protocol_features(&mut self, _features: u64) -> Result<()> {
+        Ok(())
+    }
+
+    /// Stops every queue and forgets the state the frontend set up, while
+    /// the frontend stays the owner.
+    ///
+    /// # Errors
+    ///
+    /// The error the frontend is sent.
+    fn reset_device(&mut self) -> Result<()> {
+        not_offered()
+    }
+
+    /// # Errors
+    ///
+    /// The error the frontend is sent.
+    fn get_queue_num(&mut self) -> Result<u64> {
+        not_offered()
+    }
+
+    /// The `size` bytes of the configuration space of the device from
+    /// `offset`.
+    ///
+    /// # Errors
+    ///
+    /// The error the frontend is sent.
+    fn get_config(
+        &mut self,
+        _offset: u32,
+        _size: u32,
+        _flags: VhostUserConfigFlags,
+    ) -> Result<Vec<u8>> {
+        not_offered()
+    }
+
+    /// # Errors
+    ///
+    /// The error the frontend is sent.
+    fn get_shmem_config(&mut self) -> Result<VhostUserShMemConfig> {
+        not_offered()
+    }
+
+    /// The channel on which the backend sends its own requests to the
+    /// frontend. A backend that sends none drops it.
+    fn set_backend_req_fd(&mut self, _backend: vhost::vhost_user::Backend) {}
 }
 
 /// The reply to a message for a part of vhost-user the device does not
@@ -207,7 +265,7 @@ impl<B: Backend> VhostUserBackendReqHandlerMut for Handler<B> {
     }
 
     fn reset_device(&mut self) -> Result<()> {
-        not_offered()
+        self.backend.reset_device()
     }
 
     fn get_features(&mut self) -> Result<u64> {
@@ -275,18 +333,18 @@ impl<B: Backend> VhostUserBackendReqHandlerMut for Handler<B> {
     }
 
     fn get_protocol_features(&mut self) -> Result<VhostUserProtocolFeatures> {
-        Ok(PROTOCOL_FEATURES)
+        Ok(self.backend.protocol_features())
     }
 
     fn set_protocol_features(&mut self, features: u64) -> Result<()> {
-        if features & !PROTOCOL_FEATURES.bits() != 0 {
+        if features & !self.backend.protocol_features().bits() != 0 {
             return Err(Error::InvalidParam);
         }
-        Ok(())
+        self.backend.set_protocol_features(features)
     }
 
     fn get_queue_num(&mut self) -> Result<u64> {
-        not_offered()
+        self.backend.get_queue_num()
     }
 
     fn set_vring_enable(&mut self, index: u32, enable: bool) -> Result<()> {
@@ -295,11 +353,15 @@ impl<B: Backend> VhostUserBackendReqHandlerMut for Handler<B> {
 
     fn get_config(
         &mut self,
-        _offset: u32,
-        _size: u32,
-        _flags: VhostUserConfigFlags,
+        offset: u32,
+        size: u32,
+        flags: VhostUserConfigFlags,
     ) -> Result<Vec<u8>> {
-        not_offered()
+        self.backend.get_config(offset, size, flags)
+    }
+
+    fn set_backend_req_fd(&mut self, backend: vhost::vhost_user::Backend) {
+        self.backend.set_backend_req_fd(backend);
     }
 
     fn set_config(
@@ -356,10 +418,222 @@ impl<B: Backend> VhostUserBackendReqHandlerMut for Handler<B> {
     }
 
     fn get_shmem_config(&mut self) -> Result<VhostUserShMemConfig> {
-        not_offered()
+        self.backend.get_shmem_config()
     }
 
     fn set_log_base(&mut self, _log: &VhostUserLog, _file: File) -> Result<()> {
         not_offered()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+    use std::os::unix::net::UnixStream;
+
+    use vhost::vhost_user::VhostUserFrontendReqHandler as _;
+    use vhost::vhost_user::message::{BackendReq, VhostUserMMap};
+
+    use super::*;
+
+    type Offer = VhostUserProtocolFeatures;
+
+    /// A backend that offers only what every voidport device offers.
+    struct Plain;
+
+    /// A backend that offers a configuration space, queues and a shared memory
+    /// region, and records what reaches it.
+    #[derive(Default)]
+    struct Offering {
+        taken: Option<u64>,
+        resets: usize,
+        channel: Option<vhost::vhost_user::Backend>,
+    }
+
+    impl Offering {
+        const OFFER: Offer = PROTOCOL_FEATURES
+            .union(Offer::CONFIG)
+            .union(Offer::SHMEM)
+            .union(Offer::BACKEND_REQ);
+    }
+
+    macro_rules! queue_messages_unused {
+        () => {
+            fn set_owner(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn reset_owner(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn set_features(&mut self, _features: u64) -> Result<()> {
+                Ok(())
+            }
+            fn set_mem_table(
+                &mut self,
+                _regions: &[VhostUserMemoryRegion],
+                _files: Vec<File>,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn set_vring_num(&mut self, _index: u8, _size: u16) -> Result<()> {
+                Ok(())
+            }
+            fn set_vring_addr(&mut self, _index: u8, _address: Address) -> Result<()> {
+                Ok(())
+            }
+            fn set_vring_base(&mut self, _index: u8, _base: u16) -> Result<()> {
+                Ok(())
+            }
+            fn get_vring_base(&mut self, _index: u8) -> Result<u16> {
+                Ok(0)
+            }
+            fn set_vring_kick(&mut self, _index: u8, _kick: File) -> Result<()> {
+                Ok(())
+            }
+            fn set_vring_call(&mut self, _index: u8, _call: Option<File>) -> Result<()> {
+                Ok(())
+            }
+            fn set_vring_err(&mut self, _index: u8, _err: Option<File>) -> Result<()> {
+                Ok(())
+            }
+            fn set_vring_enable(&mut self, _index: u8, _enable: bool) -> Result<()> {
+                Ok(())
+            }
+            fn set_inflight_fd(
+                &mut self,
+                _description: &VhostUserInflight,
+                _file: File,
+            ) -> Result<()> {
+                Ok(())
+            }
+        };
+    }
+
+    impl Backend for Plain {
+        queue_messages_unused!();
+    }
+
+    impl Backend for Offering {
+        queue_messages_unused!();
+
+        fn protocol_features(&self) -> VhostUserProtocolFeatures {
+            Self::OFFER
+        }
+
+        fn set_protocol_features(&mut self, features: u64) -> Result<()> {
+            self.taken = Some(features);
+            Ok(())
+        }
+
+        fn reset_device(&mut self) -> Result<()> {
+            self.resets += 1;
+            Ok(())
+        }
+
+        fn get_queue_num(&mut self) -> Result<u64> {
+            Ok(3)
+        }
+
+        fn get_config(
+            &mut self,
+            offset: u32,
+            size: u32,
+            _flags: VhostUserConfigFlags,
+        ) -> Result<Vec<u8>> {
+            Ok(vec![u8::try_from(offset).unwrap_or(u8::MAX); size as usize])
+        }
+
+        fn get_shmem_config(&mut self) -> Result<VhostUserShMemConfig> {
+            Ok(VhostUserShMemConfig::new(1, &[1 << 21]))
+        }
+
+        fn set_backend_req_fd(&mut self, backend: vhost::vhost_user::Backend) {
+            self.channel = Some(backend);
+        }
+    }
+
+    #[test]
+    fn a_backend_offers_only_the_common_features_unless_it_adds_its_own() {
+        let mut plain = Handler::new(Plain);
+        assert_eq!(
+            plain.get_protocol_features().expect("an offer"),
+            PROTOCOL_FEATURES
+        );
+        assert!(
+            plain
+                .set_protocol_features(PROTOCOL_FEATURES.bits())
+                .is_ok()
+        );
+        assert!(matches!(
+            plain.set_protocol_features(Offer::CONFIG.bits()),
+            Err(Error::InvalidParam)
+        ));
+        assert!(plain.reset_device().is_err());
+        assert!(plain.get_queue_num().is_err());
+        assert!(
+            plain
+                .get_config(0, 4, VhostUserConfigFlags::empty())
+                .is_err()
+        );
+        assert!(plain.get_shmem_config().is_err());
+
+        let mut offering = Handler::new(Offering::default());
+        assert_eq!(
+            offering.get_protocol_features().expect("an offer"),
+            Offering::OFFER
+        );
+        assert!(matches!(
+            offering.set_protocol_features(Offer::MQ.bits()),
+            Err(Error::InvalidParam)
+        ));
+        assert_eq!(
+            offering.backend().taken,
+            None,
+            "a refused set never arrives"
+        );
+        let taken = Offer::CONFIG.union(Offer::SHMEM).bits();
+        assert!(offering.set_protocol_features(taken).is_ok());
+        assert_eq!(offering.backend().taken, Some(taken));
+    }
+
+    #[test]
+    fn the_messages_of_an_offered_part_reach_the_backend() {
+        let mut offering = Handler::new(Offering::default());
+        assert_eq!(offering.get_queue_num().expect("a count"), 3);
+        assert_eq!(
+            offering
+                .get_config(5, 2, VhostUserConfigFlags::empty())
+                .expect("a config"),
+            [5, 5]
+        );
+        let shmem = offering.get_shmem_config().expect("a region");
+        assert_eq!(shmem.nregions, 1);
+        assert_eq!(shmem.memory_sizes[0], 1 << 21);
+        assert!(offering.reset_device().is_ok());
+        assert_eq!(offering.backend().resets, 1);
+    }
+
+    #[test]
+    fn the_backend_channel_reaches_the_backend() {
+        let (ours, mut theirs) = UnixStream::pair().expect("a socket pair");
+        let mut offering = Handler::new(Offering::default());
+        offering.set_backend_req_fd(vhost::vhost_user::Backend::from_stream(ours));
+        let channel = offering
+            .backend()
+            .channel
+            .as_ref()
+            .expect("the channel the frontend handed over");
+        channel.set_shmem_flag(true);
+        let _sent_without_reply = channel
+            .shmem_unmap(&VhostUserMMap::default())
+            .expect("a request on the channel");
+        let mut request = [0; 4];
+        theirs
+            .read_exact(&mut request)
+            .expect("the request arrives at the end the frontend kept");
+        assert_eq!(
+            u32::from_le_bytes(request),
+            u32::from(BackendReq::SHMEM_UNMAP)
+        );
     }
 }

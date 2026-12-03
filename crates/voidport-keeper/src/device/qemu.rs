@@ -2,16 +2,55 @@ use std::fs::File;
 use std::sync::Arc;
 
 use vhost::VhostBackend as _;
-use vhost::vhost_user::message::{VhostUserInflight, VhostUserMemoryRegion};
-use vhost::vhost_user::{Error, VhostUserFrontend as _};
+use vhost::vhost_user::message::{
+    VhostUserConfigFlags, VhostUserInflight, VhostUserMemoryRegion, VhostUserShMemConfig,
+};
+use vhost::vhost_user::{Error, VhostUserFrontend as _, VhostUserProtocolFeatures};
 use vmm_sys_util::eventfd::{EFD_CLOEXEC, EventFd};
-use voidport_vhost::backend::{Address, Backend, Result, failed};
+use voidport_vhost::backend::{Address, Backend, Result, failed, not_offered};
+use voidport_vhost::device::PROTOCOL_FEATURES;
 use voidport_vhost::eventfd;
 
-use super::{Device, Forwarded};
+use super::{Device, Forwarded, hand_window};
 use crate::memory::Memory;
 use crate::record::Record;
 use crate::server::eventfd_of;
+
+/// What a device with a configuration space offers QEMU: the space, and the
+/// number of its queues.
+const FS_CONFIG_OFFER: VhostUserProtocolFeatures =
+    VhostUserProtocolFeatures::CONFIG.union(VhostUserProtocolFeatures::MQ);
+
+/// What a device with a window offers QEMU: the region of the window, the
+/// backend channel the maps of voidportd arrive on, and a reset that keeps
+/// the owner, after which QEMU sends no map until the device runs again.
+const WINDOW_OFFER: VhostUserProtocolFeatures = VhostUserProtocolFeatures::SHMEM
+    .union(VhostUserProtocolFeatures::BACKEND_REQ)
+    .union(VhostUserProtocolFeatures::BACKEND_SEND_FD)
+    .union(VhostUserProtocolFeatures::RESET_DEVICE);
+
+impl Device {
+    /// The keeper forgets the ranges of the window, since QEMU emptied it,
+    /// and voidportd stops its queues and drops its backend channel, which is
+    /// handed to it again.
+    fn reset(&mut self) {
+        if let Some(window) = &self.window {
+            window.reset();
+        }
+        let _forwarded = self.forward(|frontend| frontend.reset_owner());
+        if self.owned {
+            let _forwarded = self.forward(|frontend| frontend.set_owner());
+        }
+        self.reset_rings();
+        let Some(server) = self.server.as_mut() else {
+            return;
+        };
+        if let Err(error) = hand_window(self.window.as_mut(), server) {
+            tracing::warn!(%error, "voidportd did not take the window channel again, the keeper ends its sessions on the device");
+            self.lose();
+        }
+    }
+}
 
 impl Backend for Device {
     fn set_owner(&mut self) -> Result<()> {
@@ -22,9 +61,62 @@ impl Backend for Device {
 
     fn reset_owner(&mut self) -> Result<()> {
         self.owned = false;
-        let _forwarded = self.forward(|frontend| frontend.reset_owner());
-        self.reset_rings();
+        self.reset();
         Ok(())
+    }
+
+    fn reset_device(&mut self) -> Result<()> {
+        self.reset();
+        Ok(())
+    }
+
+    fn protocol_features(&self) -> VhostUserProtocolFeatures {
+        let mut offered = PROTOCOL_FEATURES;
+        if self.fs_config.is_some() {
+            offered |= FS_CONFIG_OFFER;
+        }
+        if self.window.is_some() {
+            offered |= WINDOW_OFFER;
+        }
+        offered
+    }
+
+    fn set_protocol_features(&mut self, features: u64) -> Result<()> {
+        self.protocol = features;
+        Ok(())
+    }
+
+    fn get_config(
+        &mut self,
+        offset: u32,
+        size: u32,
+        _flags: VhostUserConfigFlags,
+    ) -> Result<Vec<u8>> {
+        self.fs_config
+            .as_ref()
+            .map_or_else(not_offered, |config| config.read(offset, size))
+    }
+
+    /// The queue of urgent requests and the request queues.
+    fn get_queue_num(&mut self) -> Result<u64> {
+        self.fs_config.as_ref().map_or_else(not_offered, |config| {
+            Ok(1 + u64::from(config.request_queues().get()))
+        })
+    }
+
+    fn get_shmem_config(&mut self) -> Result<VhostUserShMemConfig> {
+        self.window.as_ref().map_or_else(not_offered, |window| {
+            Ok(VhostUserShMemConfig::new(1, &[window.byte_len()]))
+        })
+    }
+
+    fn set_backend_req_fd(&mut self, backend: vhost::vhost_user::Backend) {
+        if let Some(window) = &self.window {
+            window.attach(
+                backend,
+                VhostUserProtocolFeatures::from_bits_truncate(self.protocol),
+            );
+        }
     }
 
     fn set_features(&mut self, features: u64) -> Result<()> {
@@ -68,6 +160,9 @@ impl Backend for Device {
     }
 
     fn get_vring_base(&mut self, index: u8) -> Result<u16> {
+        if let Some(window) = &self.window {
+            window.stop();
+        }
         let stopped = self.forward(|frontend| frontend.get_vring_base(usize::from(index)));
         if let Forwarded::Replied(position) = stopped {
             // voidportd stopped the queue at that position, after it put back
@@ -102,6 +197,9 @@ impl Backend for Device {
         }
         let _forwarded =
             self.forward(|frontend| frontend.set_vring_kick(usize::from(index), &handed));
+        if let Some(window) = &self.window {
+            window.start();
+        }
         Ok(())
     }
 

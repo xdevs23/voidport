@@ -79,7 +79,9 @@ pub const fn of(opcode: Opcode) -> Owed {
         | Opcode::Renew
         | Opcode::Cancel
         | Opcode::Relinquish
-        | Opcode::Ping => Owed::NOTHING,
+        | Opcode::Ping
+        | Opcode::MapWindow
+        | Opcode::UnmapWindow => Owed::NOTHING,
     }
 }
 

@@ -2,35 +2,48 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::sync::Arc;
 
-use vhost::vhost_user::Error;
-use vhost::vhost_user::message::{VhostUserInflight, VhostUserMemoryRegion};
+use vhost::vhost_user::message::{VhostUserInflight, VhostUserMemoryRegion, VhostUserShMemConfig};
+use vhost::vhost_user::{Error, VhostUserProtocolFeatures};
 use voidport_vhost::backend::{Address, Backend, Result, failed};
+use voidport_vhost::device::PROTOCOL_FEATURES;
 use voidport_vhost::inflight::Inflight;
 use voidport_vhost::memory::{self, Translations};
 use voidport_vhost::queue::Features;
 
+use super::dax::DaxShmem;
 use super::guest::Mapped;
 use super::ring::{Ring, Serving};
+
+/// What the device offers beyond the common features: the backend channel,
+/// on which a window map of a channel goes to the frontend.
+const OFFERED: VhostUserProtocolFeatures = PROTOCOL_FEATURES
+    .union(VhostUserProtocolFeatures::BACKEND_REQ)
+    .union(VhostUserProtocolFeatures::BACKEND_SEND_FD)
+    .union(VhostUserProtocolFeatures::SHMEM);
 
 #[derive(Debug)]
 pub(super) struct Device {
     serving: Serving,
     features: Features,
+    protocol: VhostUserProtocolFeatures,
     mapped: Arc<Mapped>,
     translations: Translations,
     in_flight: Option<Arc<Inflight>>,
     rings: BTreeMap<u8, Ring>,
+    window: Arc<DaxShmem>,
 }
 
 impl Device {
-    pub(super) fn new(serving: Serving) -> Self {
+    pub(super) fn new(serving: Serving, window: Arc<DaxShmem>) -> Self {
         Self {
             serving,
             features: Features::default(),
+            protocol: VhostUserProtocolFeatures::empty(),
             mapped: Arc::default(),
             translations: Translations::default(),
             in_flight: None,
             rings: BTreeMap::new(),
+            window,
         }
     }
 
@@ -42,6 +55,7 @@ impl Device {
             }
         }
         self.rings.clear();
+        self.window.detach();
     }
 
     fn ring(&mut self, index: u8) -> &mut Ring {
@@ -125,5 +139,24 @@ impl Backend for Device {
         let record = Inflight::map(inflight, file).map_err(failed)?;
         self.in_flight = Some(Arc::new(record));
         Ok(())
+    }
+
+    fn protocol_features(&self) -> VhostUserProtocolFeatures {
+        OFFERED
+    }
+
+    fn set_protocol_features(&mut self, features: u64) -> Result<()> {
+        self.protocol = VhostUserProtocolFeatures::from_bits_truncate(features);
+        Ok(())
+    }
+
+    /// The window belongs to the frontend, which sets its size itself: the
+    /// device has no region of its own to report.
+    fn get_shmem_config(&mut self) -> Result<VhostUserShMemConfig> {
+        Ok(VhostUserShMemConfig::new(0, &[]))
+    }
+
+    fn set_backend_req_fd(&mut self, backend: vhost::vhost_user::Backend) {
+        self.window.attach(backend, self.protocol);
     }
 }

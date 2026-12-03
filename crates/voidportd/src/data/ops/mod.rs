@@ -2,6 +2,7 @@
 //! connection. A semantic error is an errno in a well-formed response, and the
 //! session lives on.
 
+mod dax;
 pub mod dir;
 pub mod file;
 mod node;
@@ -29,6 +30,7 @@ use super::cache::{Postponed, Unserved};
 use super::locks::{LockRoom, Wanted};
 use super::node::NodeRoom;
 use super::session::{Rebind, RekeyWanted, Session};
+use super::virtio::dax::ChannelDax;
 
 #[derive(Debug)]
 pub enum Reply {
@@ -158,8 +160,11 @@ pub fn joins_a_lock_set(opcode: Opcode) -> bool {
 
 type OpResult = Result<Reply, Errno>;
 
-pub fn serve(
+/// `window` is the window of the channel the request came on, which only a
+/// channel of a virtio device has.
+pub(in crate::data) fn serve(
     session: &Arc<Session>,
+    window: Option<&ChannelDax>,
     bytes: &[u8],
     buffers: Buffers,
 ) -> Result<Served, FramingError> {
@@ -168,7 +173,7 @@ pub fn serve(
     let opcode = frame
         .opcode()
         .map_err(|unknown| FramingError::UnknownOpcode { opcode: unknown.0 })?;
-    match serve_request(session, &frame, opcode, buffers)? {
+    match serve_request(session, window, &frame, opcode, buffers)? {
         Ok(served) => Ok(served),
         Err(errno) => Ok(Served::Reply(Reply::Frame(error_reply(
             request_id, opcode, errno,
@@ -178,6 +183,7 @@ pub fn serve(
 
 fn serve_request(
     session: &Arc<Session>,
+    window: Option<&ChannelDax>,
     frame: &Frame<'_>,
     opcode: Opcode,
     mut buffers: Buffers,
@@ -195,6 +201,7 @@ fn serve_request(
 
     let context = Context {
         session,
+        window,
         request_id,
     };
     if opcode == Opcode::Subscribe {
@@ -235,7 +242,12 @@ fn serve_request(
     }
     if matches!(
         opcode,
-        Opcode::Open | Opcode::Create | Opcode::Setattr | Opcode::Fsync | Opcode::Getlk
+        Opcode::Open
+            | Opcode::Create
+            | Opcode::Setattr
+            | Opcode::Fsync
+            | Opcode::Getlk
+            | Opcode::MapWindow
     ) {
         // Handled before dispatch because the cache of the file may delay the
         // request, which hands back a wait instead of a frame.
@@ -255,6 +267,7 @@ fn serve_request(
             ),
             Opcode::Fsync => file::fsync(&context, frame.request()?),
             Opcode::Getlk => file::getlk(&context, frame.request()?),
+            Opcode::MapWindow => dax::map_window(&context, frame.request()?),
             _ => node::setattr(&context, frame.request()?, buffers.lock_set_place()),
         };
         return Ok(unserved(served.map(Served::Reply)));
@@ -289,6 +302,7 @@ fn dispatch(
         | Opcode::Setattr
         | Opcode::Fsync
         | Opcode::Getlk
+        | Opcode::MapWindow
         | Opcode::Rename
         | Opcode::Link
         | Opcode::Subscribe
@@ -321,6 +335,7 @@ fn dispatch(
         Opcode::Setxattr => xattr::setxattr(context, frame.request()?),
         Opcode::Listxattr => xattr::listxattr(context, frame.request()?, buffers),
         Opcode::Removexattr => xattr::removexattr(context, frame.request()?),
+        Opcode::UnmapWindow => dax::unmap_window(context, frame.request()?),
     })
 }
 
@@ -335,6 +350,7 @@ fn unserved(served: Result<Served, Unserved>) -> Result<Served, Errno> {
 #[derive(Clone, Copy)]
 pub struct Context<'a> {
     pub session: &'a Arc<Session>,
+    pub(in crate::data) window: Option<&'a ChannelDax>,
     pub request_id: u64,
 }
 

@@ -11,4 +11,4 @@ pub mod inflight;
 pub mod memory;
 pub mod queue;
 
-pub use error::{Error, Unmappable};
+pub use error::{Error, FsConfigError, Unmappable};

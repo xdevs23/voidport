@@ -1,4 +1,5 @@
 pub mod connection;
+pub mod dax;
 pub mod dir;
 pub mod file;
 pub mod handshake;

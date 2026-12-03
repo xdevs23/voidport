@@ -107,7 +107,10 @@ pub fn of(opcode: Opcode, open: OpenFlags) -> Replay {
         | Opcode::Retire
         // A renewal sent again renews the window from the moment it was sent
         // again, in whichever session answers it.
-        | Opcode::Renew => Replay::Idempotent,
+        | Opcode::Renew
+        // A mapping ends with the connection that made it, so a lost one left
+        // nothing behind.
+        | Opcode::MapWindow => Replay::Idempotent,
         Opcode::Open => {
             if open.intersects(OpenFlags::MUTATING) {
                 Replay::Once
@@ -118,13 +121,15 @@ pub fn of(opcode: Opcode, open: OpenFlags) -> Replay {
         // A recall refers to a lease of the session that sent it, a cancel to
         // a request of that session, and a relinquish to all of its leases,
         // which ended with it. A ping is tied to the connection it was written
-        // to.
+        // to. The mapping an unmap takes back ended with the connection that
+        // made it.
         Opcode::Release
         | Opcode::Forget
         | Opcode::Recalled
         | Opcode::Cancel
         | Opcode::Relinquish
-        | Opcode::Ping => Replay::Moot,
+        | Opcode::Ping
+        | Opcode::UnmapWindow => Replay::Moot,
         Opcode::Hello
         | Opcode::Setattr
         | Opcode::Symlink
@@ -186,7 +191,11 @@ pub fn settle(opcode: Opcode) -> Settle {
         | Opcode::Cancel
         | Opcode::Relinquish
         | Opcode::Ping
-        | Opcode::Renew => Settle::Resend,
+        | Opcode::Renew
+        // A range of the connection that was lost belongs to no connection,
+        // and the request sent again takes it back before it maps or unmaps.
+        | Opcode::MapWindow
+        | Opcode::UnmapWindow => Settle::Resend,
         Opcode::Hello
         | Opcode::Lookup
         | Opcode::Open
