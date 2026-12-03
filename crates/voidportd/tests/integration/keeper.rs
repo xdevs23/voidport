@@ -13,19 +13,23 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::frontend::{
-    Device, EVENT_INDEX, FEATURES, INDIRECT, REPLY_LEN, Wait, body, frame, frame_chain,
+    Device, EVENT_INDEX, FEATURES, INDIRECT, REPLY_LEN, Sent, Wait, body, frame, frame_chain,
     guest_memory, hello, lock, open, state_with_vhost_user,
 };
+use crate::leasing::{leased_open, leasing_session};
 use crate::window::{
-    WINDOW_PROTOCOL, Window, WindowRequest, errno_status, page, status_of_request,
+    FileId, HeldMaps, WINDOW_PROTOCOL, Window, WindowRequest, errno_status, page, status_of_reply,
+    status_of_request,
 };
+use rustix::fs::OFlags;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process};
 use support::TempDir;
 use support::wire::ROOT;
 use vhost::VhostBackend as _;
-use vhost::vhost_user::message::VhostUserConfigFlags;
+use vhost::vhost_user::message::{VhostUserConfigFlags, VhostUserHeaderFlag};
 use vhost::vhost_user::{VhostUserFrontend as _, VhostUserProtocolFeatures};
+use vm_memory::GuestMemoryMmap;
 use voidport_keeper::Config;
 use voidport_proto::frame::Frame;
 use voidport_proto::limits::LIMITS;
@@ -488,13 +492,14 @@ fn a_map_of_voidportd_reaches_qemu_and_is_taken_back_when_voidportd_dies() {
     let config = windowed();
     let (mut fixture, qemu) = Fixture::start_configured("keeper-window", Pause::duration, config);
     let page = page();
-    let contents = one_page_of(b"mapped through the keeper");
-    fs::write(fixture.host_file("data.bin"), &contents).expect("a host file");
+    let path = fixture.host_file("data.bin");
+    fs::write(&path, one_page_of(b"mapped through the keeper")).expect("a host file");
     let (memory, file) = guest_memory();
-    let mut device = Device::set_up_taking(qemu, &memory, &file, 1, FEATURES, WINDOW_PROTOCOL);
+    let mut device = Device::set_up_taking(qemu, &memory, &file, 2, FEATURES, WINDOW_PROTOCOL);
     let window = Window::handed_to(&mut device);
     hello_once_served(&mut device, &fixture, 1);
-    let (handle, node) = open(&mut device, &fixture, 2, "data.bin");
+    leasing_session(&mut device, &fixture, 2, LISTENING);
+    let (handle, node) = leased_open(&mut device, &fixture, 2, "data.bin", OFlags::RDWR);
     let map = MapWindowRequest::new(handle, 0, page, page, WindowAccess::ReadWrite);
     assert_eq!(
         status_of_request(&mut device, &fixture, 2, 5, node, &map),
@@ -505,7 +510,7 @@ fn a_map_of_voidportd_reaches_qemu_and_is_taken_back_when_voidportd_dies() {
         len: page,
         file_offset: 0,
         writable: true,
-        file: contents,
+        file: FileId::of(&path).expect("the host file"),
     };
     assert_eq!(window.requests(), [mapped.clone()]);
 
@@ -519,7 +524,8 @@ fn a_map_of_voidportd_reaches_qemu_and_is_taken_back_when_voidportd_dies() {
 
     fixture.start_voidportd();
     hello_once_served(&mut device, &fixture, 3);
-    let (handle, node) = open(&mut device, &fixture, 4, "data.bin");
+    leasing_session(&mut device, &fixture, 4, LISTENING);
+    let (handle, node) = leased_open(&mut device, &fixture, 4, "data.bin", OFlags::RDWR);
     let map = MapWindowRequest::new(handle, 0, page, page, WindowAccess::ReadWrite);
     assert_eq!(
         status_of_request(&mut device, &fixture, 4, 5, node, &map),
@@ -539,15 +545,16 @@ fn a_map_of_voidportd_is_refused_once_qemu_begins_to_stop_the_device() {
     let (mut fixture, qemu) = Fixture::start_configured("keeper-stopped", Pause::duration, config);
     fs::write(fixture.host_file("data.bin"), one_page_of(b"stopped")).expect("a host file");
     let (memory, file) = guest_memory();
-    let mut device = Device::set_up_taking(qemu, &memory, &file, 2, FEATURES, WINDOW_PROTOCOL);
+    let mut device = Device::set_up_taking(qemu, &memory, &file, 3, FEATURES, WINDOW_PROTOCOL);
     let window = Window::handed_to(&mut device);
     hello_once_served(&mut device, &fixture, 1);
-    let (handle, node) = open(&mut device, &fixture, 2, "data.bin");
+    leasing_session(&mut device, &fixture, 2, STOPPED + 1);
+    let (handle, node) = leased_open(&mut device, &fixture, 2, "data.bin", OFlags::RDWR);
 
     let _position = device
         .frontend
-        .get_vring_base(1)
-        .expect("the second queue stops");
+        .get_vring_base(STOPPED)
+        .expect("the queue stops");
     let map = MapWindowRequest::new(handle, 0, 0, page(), WindowAccess::Read);
     assert_eq!(
         status_of_request(&mut device, &fixture, 2, 5, node, &map),
@@ -555,6 +562,137 @@ fn a_map_of_voidportd_is_refused_once_qemu_begins_to_stop_the_device() {
         "the keeper refused the map, and voidportd learns no errno from it"
     );
     assert_eq!(window.requests(), [], "QEMU was sent nothing");
+    drop(device);
+    fixture.end_keeper();
+}
+
+/// The queue of a windowed device on which its sessions listen.
+const LISTENING: usize = 1;
+
+/// The queue QEMU stops while voidportd runs the device, with the requests on
+/// the queue before it and the notifications on the one after it.
+const STOPPED: usize = 1;
+
+/// A keeper whose frontend leaves the map of voidportd unserved until the
+/// test lets it go.
+struct MapWaitingForQemu<'m> {
+    fixture: Fixture,
+    device: Device<'m>,
+    window: Window,
+    held: HeldMaps,
+    /// The chain of the map, sent through queue 0.
+    sent: Sent,
+    /// The range QEMU maps once the map is let go.
+    mapped: WindowRequest,
+}
+
+/// Sets up the device on `queues` queues, with the notifications of the
+/// session on queue `listening`, and sends a map of a leased file.
+fn map_waiting_for_qemu<'m>(
+    label: &str,
+    memory: &'m GuestMemoryMmap,
+    file: &File,
+    queues: u16,
+    listening: usize,
+) -> MapWaitingForQemu<'m> {
+    let (fixture, qemu) = Fixture::start_configured(label, Pause::duration, windowed());
+    let path = fixture.host_file("data.bin");
+    fs::write(&path, one_page_of(b"held in the frontend")).expect("a host file");
+    let mut device = Device::set_up_taking(qemu, memory, file, queues, FEATURES, WINDOW_PROTOCOL);
+    let (window, held) = Window::holding_maps_of(&mut device);
+    hello_once_served(&mut device, &fixture, 1);
+    leasing_session(&mut device, &fixture, 2, listening);
+    let (handle, node) = leased_open(&mut device, &fixture, 2, "data.bin", OFlags::RDWR);
+
+    let map = MapWindowRequest::new(handle, 0, 0, page(), WindowAccess::ReadWrite);
+    let sent = device.send_frame(0, 2, &frame(5, node, &map, &[]), &[], &[REPLY_LEN]);
+    held.wait_for_map();
+    let mapped = WindowRequest::Map {
+        offset: 0,
+        len: page(),
+        file_offset: 0,
+        writable: true,
+        file: FileId::of(&path).expect("the host file"),
+    };
+    MapWaitingForQemu {
+        fixture,
+        device,
+        window,
+        held,
+        sent,
+        mapped,
+    }
+}
+
+/// QEMU 11.1.2 serves no request on the backend channel while it waits for
+/// the reply to a message of its own, so the keeper answers the stop of a
+/// queue without waiting for the map QEMU leaves unserved.
+#[test]
+fn qemu_stops_a_queue_while_a_map_of_voidportd_waits_for_qemu() {
+    let (memory, file) = guest_memory();
+    let MapWaitingForQemu {
+        mut fixture,
+        mut device,
+        window,
+        held,
+        sent,
+        mapped,
+    } = map_waiting_for_qemu("keeper-held-stop", &memory, &file, 3, STOPPED + 1);
+
+    let _position = device
+        .frontend
+        .get_vring_base(STOPPED)
+        .expect("the keeper answers the stop while the map waits for QEMU");
+    held.release_map();
+    let (head, written) = device.finished(&fixture, 0);
+    assert_eq!(head, sent.head, "the chain of the map finished");
+    assert_eq!(
+        status_of_reply(&device.written(&sent.writable, written)),
+        0,
+        "QEMU mapped the range it was sent before the stop"
+    );
+    assert_eq!(window.requests(), [mapped]);
+    drop(device);
+    fixture.end_keeper();
+}
+
+/// QEMU 11.1.2 serves no request on the backend channel while it waits for
+/// the reply to a message of its own, so the keeper answers QEMU once
+/// voidportd has gone without waiting for the map QEMU leaves unserved, and
+/// takes the range back once QEMU has mapped it.
+#[test]
+fn qemu_is_answered_while_voidportd_goes_away_with_a_map_waiting_for_qemu() {
+    let (memory, file) = guest_memory();
+    let MapWaitingForQemu {
+        mut fixture,
+        mut device,
+        window,
+        held,
+        sent,
+        mapped,
+    } = map_waiting_for_qemu("keeper-held-loss", &memory, &file, 2, LISTENING);
+
+    fixture.kill_voidportd();
+    device
+        .frontend
+        .set_hdr_flags(VhostUserHeaderFlag::NEED_REPLY);
+    device
+        .frontend
+        .set_features(FEATURES)
+        .expect("the keeper answers QEMU while the map waits for QEMU");
+    device.frontend.set_hdr_flags(VhostUserHeaderFlag::empty());
+    held.release_map();
+    let taken_back = WindowRequest::Unmap {
+        offset: 0,
+        len: page(),
+    };
+    fixture.until(&mut || window.requests().len() == 2);
+    assert_eq!(window.requests(), [mapped, taken_back]);
+    assert_eq!(
+        device.finished(&fixture, 0),
+        (sent.head, 0),
+        "the map in flight ends with nothing written"
+    );
     drop(device);
     fixture.end_keeper();
 }

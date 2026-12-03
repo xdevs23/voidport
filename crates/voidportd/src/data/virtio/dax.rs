@@ -16,6 +16,7 @@ use std::io;
 use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use rustix::fs::{MemfdFlags, SealFlags};
 use rustix::io::Errno;
 use tokio::sync::watch;
 use vhost::vhost_user::message::{VhostUserMMap, VhostUserMMapFlags};
@@ -63,6 +64,8 @@ impl WindowRange {
 #[derive(Clone, Copy, Debug)]
 pub(in crate::data) struct FileRange<'fd> {
     pub(in crate::data) fd: BorrowedFd<'fd>,
+    /// Whether `fd` is open for reading only.
+    pub(in crate::data) fd_read_only: bool,
     pub(in crate::data) offset: u64,
     pub(in crate::data) access: WindowAccess,
 }
@@ -82,6 +85,19 @@ struct State {
     /// after that leaves the window as it is.
     emptied: u64,
     ranges: BTreeMap<u64, Claimed>,
+    /// The frontend maps no descriptor open for reading only, but maps one
+    /// open for writing. Learned once per frontend.
+    read_only_unsupported: bool,
+}
+
+/// Why the frontend did not map a range.
+enum MapFailure {
+    Failed(io::Error),
+    /// The frontend refused a descriptor open for reading only, and mapped
+    /// one open for writing at the same place, as QEMU 11.1.2 does, whose
+    /// handling of `RAM_READONLY_FD` fails a descriptor open for reading
+    /// only.
+    ReadOnlyRefused,
 }
 
 struct Claimed {
@@ -156,6 +172,7 @@ impl DaxShmem {
         frontend.set_shmem_flag(acked.contains(VhostUserProtocolFeatures::SHMEM));
         let mut state = self.state();
         state.frontend = Some(frontend);
+        state.read_only_unsupported = false;
         state.empty();
         self.settled.notify_all();
     }
@@ -164,16 +181,19 @@ impl DaxShmem {
     pub(in crate::data) fn detach(&self) {
         let mut state = self.state();
         state.frontend = None;
+        state.read_only_unsupported = false;
         state.empty();
         self.settled.notify_all();
     }
 
     /// # Errors
     ///
-    /// `EOPNOTSUPP` without a frontend, `EINVAL` for a range not on page
-    /// boundaries, `EBUSY` for a range that shares a byte with a range of
-    /// another connection that has not stopped, and the errno of the frontend,
-    /// or `EIO`, when the frontend fails the map.
+    /// `EOPNOTSUPP` without a frontend, or for a descriptor open for reading
+    /// only where the frontend maps none but maps one open for writing,
+    /// `EINVAL` for a range not on page boundaries, `EBUSY` for a range that
+    /// shares a byte with a range of another connection that has not stopped,
+    /// and the errno of the frontend, or `EIO`, when the frontend fails the
+    /// map.
     pub(in crate::data) fn map(
         &self,
         owner: &Owner,
@@ -191,6 +211,9 @@ impl DaxShmem {
         let (frontend, emptied, abandoned) = {
             let mut state = self.settled_over(at.offset, end);
             let frontend = state.frontend.clone().ok_or(Errno::OPNOTSUPP)?;
+            if file.fd_read_only && state.read_only_unsupported {
+                return Err(Errno::OPNOTSUPP);
+            }
             if state
                 .overlapping(at.offset, end)
                 .any(|(_, claimed)| !claimed.owner.has_stopped())
@@ -222,24 +245,55 @@ impl DaxShmem {
             len: at.len,
             flags: flags.bits(),
         };
-        let mapped =
-            take_back(&frontend, &abandoned).and_then(|()| frontend.shmem_map(&request, &file.fd));
+        let mapped = self.ask_map(&frontend, &abandoned, &request, file, emptied);
         let mut state = self.state();
         self.settled.notify_all();
         if state.emptied != emptied {
             return Err(Errno::OPNOTSUPP);
         }
-        match mapped {
-            Ok(_acked_with_zero) => {
+        let failure = match mapped {
+            Ok(()) => {
                 if let Some(claimed) = state.ranges.get_mut(&at.offset) {
                     claimed.stage = Stage::Mapped;
                 }
-                Ok(())
+                return Ok(());
             }
-            Err(error) => {
-                let _unclaimed = state.ranges.remove(&at.offset);
-                Err(convert_to_errno(&error))
+            Err(failure) => failure,
+        };
+        let _unclaimed = state.ranges.remove(&at.offset);
+        match failure {
+            MapFailure::ReadOnlyRefused => {
+                state.read_only_unsupported = true;
+                Err(Errno::OPNOTSUPP)
             }
+            MapFailure::Failed(error) => Err(convert_to_errno(&error)),
+        }
+    }
+
+    /// Asks the frontend to take back `abandoned` and to map `request`. A map
+    /// of a descriptor open for reading only that the frontend fails is told
+    /// apart from a frontend that maps nothing, such as one that stops, by a
+    /// map of a page open for writing at the same place, while the window was
+    /// not emptied since `emptied`.
+    fn ask_map(
+        &self,
+        frontend: &Backend,
+        abandoned: &[WindowRange],
+        request: &VhostUserMMap,
+        file: FileRange<'_>,
+        emptied: u64,
+    ) -> Result<(), MapFailure> {
+        take_back(frontend, abandoned).map_err(MapFailure::Failed)?;
+        match frontend.shmem_map(request, &file.fd) {
+            Ok(_acked_with_zero) => Ok(()),
+            Err(_refused)
+                if file.fd_read_only
+                    && self.unemptied_since(emptied)
+                    && maps_writable_page(frontend, request.shm_offset) =>
+            {
+                Err(MapFailure::ReadOnlyRefused)
+            }
+            Err(error) => Err(MapFailure::Failed(error)),
         }
     }
 
@@ -371,6 +425,12 @@ impl DaxShmem {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Releases the lock before it returns, so the caller may ask the
+    /// frontend next.
+    fn unemptied_since(&self, emptied: u64) -> bool {
+        self.state().emptied == emptied
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -412,6 +472,39 @@ fn take_back(frontend: &Backend, abandoned: &[WindowRange]) -> io::Result<()> {
     })
 }
 
+/// Whether the frontend maps a page of an anonymous file open for reading and
+/// writing at `offset`, which is taken back at once.
+fn maps_writable_page(frontend: &Backend, offset: u64) -> bool {
+    let page = page_size();
+    let Ok(probe) = rustix::fs::memfd_create(
+        c"voidport-dax-probe",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    ) else {
+        return false;
+    };
+    if rustix::fs::ftruncate(&probe, page).is_err()
+        || rustix::fs::fcntl_add_seals(&probe, SealFlags::SHRINK).is_err()
+    {
+        return false;
+    }
+    let request = VhostUserMMap {
+        shmid: FS_CACHE_SHMID,
+        padding: [0; 7],
+        fd_offset: 0,
+        shm_offset: offset,
+        len: page,
+        flags: VhostUserMMapFlags::WRITABLE.bits(),
+    };
+    if frontend.shmem_map(&request, &probe).is_err() {
+        return false;
+    }
+    let mapped = WindowRange { offset, len: page };
+    if let Err(error) = frontend.shmem_unmap(&unmap_request(mapped)) {
+        tracing::warn!(%error, offset, "failed to unmap DAX read-only probe page");
+    }
+    true
+}
+
 fn unmap_request(range: WindowRange) -> VhostUserMMap {
     VhostUserMMap {
         shmid: FS_CACHE_SHMID,
@@ -436,8 +529,11 @@ fn convert_to_errno(error: &io::Error) -> Errno {
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::os::fd::AsFd as _;
+    use std::os::fd::{AsFd as _, AsRawFd};
     use std::os::unix::net::UnixStream;
+
+    use vhost::vhost_user::VhostUserFrontendReqHandler;
+    use voidport_keeper::channel::BackendChannel;
 
     use super::*;
 
@@ -484,6 +580,7 @@ mod tests {
     fn read_only(file: &File) -> FileRange<'_> {
         FileRange {
             fd: file.as_fd(),
+            fd_read_only: true,
             offset: 0,
             access: WindowAccess::Read,
         }
@@ -647,6 +744,145 @@ mod tests {
         one.stop();
         shmem.unmap_all(&one.owner);
         assert_eq!(channels_by_offset(&shmem), [(pages(1), 2)]);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Refuses {
+        /// Every map that is not writable, which the maps of a descriptor
+        /// open for reading only are here.
+        ReadOnly,
+        /// Every map, as a frontend that stops does.
+        Everything,
+    }
+
+    /// A frontend that answers on the backend channel, and records whether
+    /// each map it is asked for is writable.
+    struct AnsweringFrontend {
+        refuses: Refuses,
+        maps: Mutex<Vec<bool>>,
+    }
+
+    impl AnsweringFrontend {
+        fn maps(&self) -> Vec<bool> {
+            self.maps
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl VhostUserFrontendReqHandler for AnsweringFrontend {
+        fn shmem_map(&self, request: &VhostUserMMap, _fd: &dyn AsRawFd) -> io::Result<u64> {
+            let writable = request.flags & VhostUserMMapFlags::WRITABLE.bits() != 0;
+            self.maps
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(writable);
+            match self.refuses {
+                Refuses::ReadOnly if writable => Ok(0),
+                Refuses::ReadOnly | Refuses::Everything => Err(Errno::INVAL.into()),
+            }
+        }
+
+        fn shmem_unmap(&self, _request: &VhostUserMMap) -> io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    /// A window whose frontend answers each request, served until the
+    /// window is dropped.
+    struct AnsweredWindow {
+        shmem: DaxShmem,
+        frontend: Arc<AnsweringFrontend>,
+        channel: Option<BackendChannel>,
+    }
+
+    impl AnsweredWindow {
+        fn new(refuses: Refuses) -> Self {
+            let frontend = Arc::new(AnsweringFrontend {
+                refuses,
+                maps: Mutex::default(),
+            });
+            let (channel, handed) =
+                BackendChannel::serve(Arc::clone(&frontend), true, "test-frontend")
+                    .expect("the backend channel is served");
+            let shmem = DaxShmem::default();
+            shmem.attach(
+                Backend::from_stream(UnixStream::from(handed)),
+                VhostUserProtocolFeatures::REPLY_ACK | VhostUserProtocolFeatures::SHMEM,
+            );
+            Self {
+                shmem,
+                frontend,
+                channel: Some(channel),
+            }
+        }
+    }
+
+    impl Drop for AnsweredWindow {
+        fn drop(&mut self) {
+            if let Some(channel) = self.channel.take() {
+                channel.stop();
+            }
+        }
+    }
+
+    #[test]
+    fn a_frontend_that_maps_only_descriptors_open_for_writing_is_sent_no_read_only_map_again() {
+        let window = AnsweredWindow::new(Refuses::ReadOnly);
+        let one = StoppableConnection::new(1);
+        let file = scratch_file();
+        assert_eq!(
+            window.shmem.map(&one.owner, range(0, 1), read_only(&file)),
+            Err(Errno::OPNOTSUPP)
+        );
+        assert_eq!(
+            window.frontend.maps(),
+            [false, true],
+            "the map, then the page open for writing that tells the refusal apart"
+        );
+        assert_eq!(
+            window.shmem.map(&one.owner, range(0, 1), read_only(&file)),
+            Err(Errno::OPNOTSUPP)
+        );
+        assert_eq!(
+            window.frontend.maps().len(),
+            2,
+            "the frontend was asked nothing more"
+        );
+
+        let writable = File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .expect("a file open for writing to hand over");
+        let written = FileRange {
+            fd: writable.as_fd(),
+            fd_read_only: false,
+            offset: 0,
+            access: WindowAccess::ReadWrite,
+        };
+        assert_eq!(window.shmem.map(&one.owner, range(0, 1), written), Ok(()));
+        assert_eq!(channels_by_offset(&window.shmem), [(0, 1)]);
+    }
+
+    #[test]
+    fn a_frontend_that_maps_nothing_fails_a_read_only_map_with_eio_and_is_asked_again() {
+        let window = AnsweredWindow::new(Refuses::Everything);
+        let one = StoppableConnection::new(1);
+        let file = scratch_file();
+        for _ in 0..2 {
+            assert_eq!(
+                window.shmem.map(&one.owner, range(0, 1), read_only(&file)),
+                Err(Errno::IO)
+            );
+        }
+        assert_eq!(
+            window.frontend.maps(),
+            [false, true, false, true],
+            "each read-only map reached the frontend"
+        );
+        assert_eq!(channels_by_offset(&window.shmem), []);
     }
 
     #[test]

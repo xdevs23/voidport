@@ -564,6 +564,25 @@ pub fn open_with(
         Frame::parse(&reply, &LIMITS).expect("a reply").status(),
         Ok(0)
     );
+    let opened = open_in_session(device, wait, channel, name, flags);
+    (opened.handle, opened.node)
+}
+
+/// A file opened in a session.
+pub struct Opened {
+    pub handle: u64,
+    pub node: u64,
+    /// The flags of the reply to the open, of `open_flags`.
+    pub flags: u32,
+}
+
+/// Looks up `name` under `tree` in the session open on `channel`.
+pub fn lookup_in_session(
+    device: &mut Device<'_>,
+    wait: &impl Wait,
+    channel: u64,
+    name: &str,
+) -> u64 {
     let reply = device.exchange(
         wait,
         0,
@@ -574,7 +593,17 @@ pub fn open_with(
     );
     let tree = body::<LookupResponse>(&reply).entry.node_id.get();
     let reply = device.exchange(wait, 0, channel, &lookup(3, tree, name), &[], &[REPLY_LEN]);
-    let node = body::<LookupResponse>(&reply).entry.node_id.get();
+    body::<LookupResponse>(&reply).entry.node_id.get()
+}
+
+/// Opens `node` with `flags` in the session open on `channel`.
+pub fn open_node(
+    device: &mut Device<'_>,
+    wait: &impl Wait,
+    channel: u64,
+    node: u64,
+    flags: OFlags,
+) -> Opened {
     let open = open_request(flags);
     let reply = device.exchange(
         wait,
@@ -584,7 +613,24 @@ pub fn open_with(
         &[],
         &[REPLY_LEN],
     );
-    (body::<OpenResponse>(&reply).handle.get(), node)
+    let opened: OpenResponse = body(&reply);
+    Opened {
+        handle: opened.handle.get(),
+        node,
+        flags: opened.flags.get(),
+    }
+}
+
+/// Opens the file `name` with `flags` in the session open on `channel`.
+pub fn open_in_session(
+    device: &mut Device<'_>,
+    wait: &impl Wait,
+    channel: u64,
+    name: &str,
+    flags: OFlags,
+) -> Opened {
+    let node = lookup_in_session(device, wait, channel, name);
+    open_node(device, wait, channel, node, flags)
 }
 
 pub fn lock(request_id: u64, node: u64, handle: u64, owner: u64, wait: bool) -> Vec<u8> {

@@ -7,10 +7,12 @@
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use rustix::io::Errno;
-use vhost::vhost_user::message::{VhostUserMMap, VhostUserMMapFlags};
+use vhost::vhost_user::message::{VhostUserHeaderFlag, VhostUserMMap, VhostUserMMapFlags};
 use vhost::vhost_user::{
     VhostUserFrontend as _, VhostUserFrontendReqHandler, VhostUserProtocolFeatures,
 };
@@ -27,15 +29,34 @@ pub const WINDOW_PROTOCOL: VhostUserProtocolFeatures = VhostUserProtocolFeatures
     .union(VhostUserProtocolFeatures::BACKEND_SEND_FD)
     .union(VhostUserProtocolFeatures::SHMEM);
 
+/// The file a descriptor is open on, by its device and inode numbers. Read
+/// without opening the file, which would break a lease the server holds on
+/// it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileId {
+    device: u64,
+    inode: u64,
+}
+
+impl FileId {
+    pub fn of(path: &Path) -> io::Result<Self> {
+        let metadata = fs::metadata(path)?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WindowRequest {
-    /// `file` holds the bytes of the whole file handed over.
+    /// `file` is the file handed over.
     Map {
         offset: u64,
         len: u64,
         file_offset: u64,
         writable: bool,
-        file: Vec<u8>,
+        file: FileId,
     },
     Unmap {
         offset: u64,
@@ -46,6 +67,13 @@ pub enum WindowRequest {
 #[derive(Default)]
 struct Recorder {
     requests: Mutex<Vec<WindowRequest>>,
+    hold: Option<Hold>,
+}
+
+/// The frontend end of [`HeldMaps`].
+struct Hold {
+    arrived: mpsc::Sender<()>,
+    released: Mutex<mpsc::Receiver<()>>,
 }
 
 impl Recorder {
@@ -59,9 +87,19 @@ impl Recorder {
 
 impl VhostUserFrontendReqHandler for Recorder {
     fn shmem_map(&self, request: &VhostUserMMap, fd: &dyn AsRawFd) -> io::Result<u64> {
-        // The descriptor is open while the request is served, so the link of
-        // the process to it opens the same file.
-        let file = fs::read(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+        if let Some(hold) = &self.hold {
+            hold.arrived
+                .send(())
+                .map_err(|_| io::Error::from(Errno::PIPE))?;
+            hold.released
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv()
+                .map_err(|_| io::Error::from(Errno::PIPE))?;
+        }
+        // The link of the process to the descriptor, open while the request
+        // is served, leads to the file of the descriptor.
+        let file = FileId::of(Path::new(&format!("/proc/self/fd/{}", fd.as_raw_fd())))?;
         self.record(WindowRequest::Map {
             offset: request.shm_offset,
             len: request.len,
@@ -81,6 +119,29 @@ impl VhostUserFrontendReqHandler for Recorder {
     }
 }
 
+/// Each map waits in the frontend until the test lets it go, as QEMU leaves a
+/// request on the backend channel unserved while it waits for the reply to a
+/// message of its own.
+pub struct HeldMaps {
+    arrived: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+impl HeldMaps {
+    /// Returns once a map waits in the frontend.
+    pub fn wait_for_map(&self) {
+        self.arrived
+            .recv()
+            .expect("the frontend serves its backend channel");
+    }
+
+    pub fn release_map(&self) {
+        self.release
+            .send(())
+            .expect("the frontend serves its backend channel");
+    }
+}
+
 /// A window the test keeps for a device, which sends its maps and unmaps on
 /// a backend channel the test serves until the window is dropped.
 pub struct Window {
@@ -90,13 +151,39 @@ pub struct Window {
 
 impl Window {
     pub fn handed_to(device: &mut Device<'_>) -> Self {
-        let recorder = Arc::new(Recorder::default());
+        Self::serving(device, Recorder::default())
+    }
+
+    /// A window whose maps wait until the test lets each go.
+    pub fn holding_maps_of(device: &mut Device<'_>) -> (Self, HeldMaps) {
+        let (arrived, arrivals) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let recorder = Recorder {
+            requests: Mutex::default(),
+            hold: Some(Hold {
+                arrived,
+                released: Mutex::new(released),
+            }),
+        };
+        let held = HeldMaps {
+            arrived: arrivals,
+            release,
+        };
+        (Self::serving(device, recorder), held)
+    }
+
+    fn serving(device: &mut Device<'_>, recorder: Recorder) -> Self {
+        let recorder = Arc::new(recorder);
         let (channel, handed) = BackendChannel::serve(Arc::clone(&recorder), true, "test-window")
             .expect("the backend channel is served");
         device
             .frontend
+            .set_hdr_flags(VhostUserHeaderFlag::NEED_REPLY);
+        device
+            .frontend
             .set_backend_request_fd(&handed)
             .expect("the device takes the backend channel");
+        device.frontend.set_hdr_flags(VhostUserHeaderFlag::empty());
         Self {
             recorder,
             channel: Some(channel),
@@ -140,7 +227,11 @@ pub fn status_of_request<M: RequestBody>(
 ) -> i32 {
     let request = frame(request_id, node_id, body, &[]);
     let reply = device.exchange(wait, 0, channel, &request, &[], &[REPLY_LEN]);
-    Frame::parse(&reply, &LIMITS)
+    status_of_reply(&reply)
+}
+
+pub fn status_of_reply(reply: &[u8]) -> i32 {
+    Frame::parse(reply, &LIMITS)
         .expect("a reply")
         .status()
         .expect("a response")

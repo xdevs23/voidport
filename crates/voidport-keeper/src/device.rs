@@ -22,7 +22,7 @@ use crate::memory::Memory;
 use crate::record::Record;
 use crate::ring::Ring;
 use crate::server::{HandOverError, Server, hand_record};
-use crate::window::Window;
+use crate::window::{Window, WindowCleanup};
 
 #[derive(Default)]
 pub(crate) struct Device {
@@ -34,8 +34,20 @@ pub(crate) struct Device {
     rings: BTreeMap<u8, Ring>,
     record: Option<Record>,
     server: Option<Server>,
+    /// The connections voidportd lost, each to be waited on until voidportd
+    /// lets go of the queues it ran, before the keeper takes them back.
+    releasing: Vec<Server>,
     fs_config: Option<FsConfig>,
     window: Option<Window>,
+}
+
+/// What is left once voidportd lost the device, for the caller to run once it
+/// no longer holds the lock of the device: voidportd and a relay may wait for
+/// QEMU, and QEMU waits for the answer to a message it sends meanwhile.
+#[must_use]
+pub(crate) struct Lost {
+    released: Vec<Server>,
+    retired: Vec<WindowCleanup>,
 }
 
 enum Forwarded<T> {
@@ -83,7 +95,8 @@ impl Device {
     /// # Errors
     ///
     /// [`HandOverError`] when voidportd fails a part of it. The keeper then
-    /// goes on running the device.
+    /// goes on running the device once the connection is let go of
+    /// ([`Device::take_lost`]).
     pub(crate) fn hand_over(&mut self, mut server: Server) -> Result<(), HandOverError> {
         let started: Vec<(u8, u16)> = self
             .rings
@@ -101,9 +114,8 @@ impl Device {
             .replay(server.frontend())
             .and_then(|()| hand_window(self.window.as_mut(), &mut server));
         if let Err(error) = replayed {
-            server.release();
-            self.leave_window();
-            self.take_over();
+            self.releasing.push(server);
+            self.retire_relay();
             return Err(error);
         }
         self.server = Some(server);
@@ -118,7 +130,7 @@ impl Device {
     }
 
     pub(crate) fn serve(&mut self) {
-        if self.server.is_some() {
+        if self.server.is_some() || !self.releasing.is_empty() {
             return;
         }
         let Some(memory) = &self.memory else {
@@ -133,11 +145,30 @@ impl Device {
         }
     }
 
-    pub(crate) fn end(&mut self) {
-        if let Some(server) = self.server.take() {
-            server.release();
+    /// Lets voidportd go without taking the queues back, as QEMU has gone.
+    pub(crate) fn end(&mut self) -> Lost {
+        self.lose();
+        self.take_lost()
+    }
+
+    pub(crate) fn take_lost(&mut self) -> Lost {
+        Lost {
+            released: std::mem::take(&mut self.releasing),
+            retired: self
+                .window
+                .as_mut()
+                .map_or_else(Vec::new, Window::take_retired),
         }
-        self.leave_window();
+    }
+
+    /// Runs the queues once voidportd let go of them, unless voidportd lost
+    /// another connection meanwhile, whose release comes first.
+    pub(crate) fn take_back(&mut self) {
+        if self.server.is_some() || !self.releasing.is_empty() {
+            return;
+        }
+        self.take_over();
+        self.serve();
     }
 
     /// Sends one message to voidportd while it runs the device. A message
@@ -160,20 +191,18 @@ impl Device {
         }
     }
 
+    /// The queues stay with voidportd until it has let go of them, which the
+    /// link thread waits for outside the lock of the device ([`Lost`]).
     fn lose(&mut self) {
-        if let Some(server) = self.server.take() {
-            server.release();
-        }
-        self.leave_window();
-        self.take_over();
+        self.releasing.extend(self.server.take());
+        self.retire_relay();
     }
 
-    /// Once voidportd has let go of the device, its backend channel is
-    /// served no more, and the ranges it left mapped are taken back.
-    fn leave_window(&mut self) {
+    /// Once voidportd has let go of the device, its backend channel is to be
+    /// served no more, and the ranges it left mapped to be taken back.
+    fn retire_relay(&mut self) {
         if let Some(window) = &mut self.window {
-            window.stop_relay();
-            window.unmap_all();
+            window.retire_relay();
         }
     }
 
@@ -259,6 +288,21 @@ impl Device {
             ring.release(index);
         }
         self.rings.clear();
+    }
+}
+
+impl Lost {
+    /// Whether voidportd lets go of queues the keeper is to take back.
+    pub(crate) fn lets_go_of_queues(&self) -> bool {
+        !self.released.is_empty()
+    }
+
+    /// Waits until voidportd has let go of the device on each lost
+    /// connection, then runs the cleanup of the relays it let go of.
+    pub(crate) fn release(self) {
+        let Self { released, retired } = self;
+        released.into_iter().for_each(Server::release);
+        retired.into_iter().for_each(WindowCleanup::run);
     }
 }
 

@@ -13,6 +13,7 @@ mod holder;
 mod inline;
 mod keeper;
 mod leases;
+mod leasing;
 mod listeners;
 mod privileged_bits;
 mod readahead;

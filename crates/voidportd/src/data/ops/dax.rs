@@ -6,7 +6,6 @@ use voidport_proto::message::Request;
 use voidport_proto::ops::dax::{
     MapWindowRequest, MapWindowResponse, UnmapWindowRequest, UnmapWindowResponse, WindowAccess,
 };
-use voidport_proto::ops::file::ReadInto;
 
 use super::file::file_of;
 use super::{Context, OpResult, Reply};
@@ -35,10 +34,7 @@ pub(super) fn map_window(
     {
         return Err(Errno::ACCESS.into());
     }
-    let io = match access {
-        WindowAccess::Read => file.reading(ReadInto::Caller)?,
-        WindowAccess::ReadWrite => file.writing()?,
-    };
+    let io = file.mapping()?;
     let (file_offset, len) = (body.file_offset.get(), body.len.get());
     let size = u64::try_from(rustix::fs::fstat(io.fd())?.st_size).map_err(|_| Errno::INVAL)?;
     if file_offset.checked_add(len).is_none_or(|end| end > size) {
@@ -51,6 +47,7 @@ pub(super) fn map_window(
         },
         FileRange {
             fd: io.fd(),
+            fd_read_only: !io.description().writable(),
             offset: file_offset,
             access,
         },

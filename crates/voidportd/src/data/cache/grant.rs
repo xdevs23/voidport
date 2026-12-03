@@ -200,6 +200,34 @@ impl Grant {
         Ok(Io::measured(description, self.transfer))
     }
 
+    /// [`Self::io`] for a range of the file the frontend maps into the window
+    /// of the guest, which only a lease covers: the guest reads and writes the
+    /// range without asking, and a host change of the file under it, such as
+    /// a truncation, would fault the guest. So it is mapped only while the
+    /// lease is held, and waits while the lease is recalled or gained again.
+    pub fn window(&self) -> Result<Io, Unserved> {
+        if self.pages == Pages::Uncached {
+            return Err(Errno::OPNOTSUPP.into());
+        }
+        let mut state = self.cache.locked();
+        match state.lease {
+            Lease::Held { ref file, .. } => {
+                Ok(Io::measured(Arc::clone(file.description()), self.transfer))
+            }
+            Lease::Recalling { .. } => Err(self.cache.wait_until(Until::Settled).into()),
+            Lease::Waiting { .. } => Err(self
+                .cache
+                .wait_for_lease(
+                    &mut state,
+                    Until::Usable {
+                        through: self.pages,
+                    },
+                )
+                .into()),
+            Lease::Closed | Lease::Open(_) | Lease::Wanted { .. } => Err(Errno::OPNOTSUPP.into()),
+        }
+    }
+
     /// The state, locked once the lease lets a request through this grant read
     /// or write the file, and the description the request uses.
     fn usable(&self) -> Result<(Locked<'_>, Arc<Description>), Unserved> {

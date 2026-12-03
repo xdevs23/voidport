@@ -8,10 +8,12 @@ use std::path::PathBuf;
 
 use crate::frontend::{
     Device, EVENT_INDEX, FEATURES, INDIRECT, QUEUE_SIZE, REPLY_LEN, Sent, Wait, body, frame,
-    frame_chain, guest_memory, hello, lock, open, open_with, state_with_vhost_user,
+    frame_chain, guest_memory, hello, lock, open, open_in_session, open_with,
+    state_with_vhost_user,
 };
+use crate::leasing::{leased_open, leasing_session};
 use crate::window::{
-    WINDOW_PROTOCOL, Window, WindowRequest, errno_status, page, status_of_request,
+    FileId, WINDOW_PROTOCOL, Window, WindowRequest, errno_status, page, status_of_request,
 };
 use rustix::fs::OFlags;
 use rustix::io::Errno;
@@ -38,6 +40,9 @@ use voidport_proto::piece::{self, ClosingBody};
 use zerocopy::FromBytes as _;
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
+
+/// The queue of a windowed device on which its sessions listen.
+const LISTENING: usize = 1;
 
 struct Server {
     directory: TempDir,
@@ -71,10 +76,11 @@ impl Server {
         Device::set_up(stream, memory, file, queues, features)
     }
 
-    /// A device on one queue whose frontend keeps a window for it.
+    /// A device whose frontend keeps a window for it, with a queue for the
+    /// requests and one for the notifications ([`LISTENING`]).
     fn windowed_device<'m>(&self, memory: &'m GuestMemoryMmap, file: &fs::File) -> Device<'m> {
         let stream = UnixStream::connect(&self.socket).expect("the listener accepts");
-        Device::set_up_taking(stream, memory, file, 1, FEATURES, WINDOW_PROTOCOL)
+        Device::set_up_taking(stream, memory, file, 2, FEATURES, WINDOW_PROTOCOL)
     }
 
     fn sessions(&self) -> Vec<SessionSummary> {
@@ -567,7 +573,9 @@ fn a_channel_maps_ranges_of_an_open_file_into_the_window_and_takes_them_back() {
     let (memory, file) = guest_memory();
     let mut device = server.windowed_device(&memory, &file);
     let window = Window::handed_to(&mut device);
-    let (handle, node) = open(&mut device, &server, 1, "data.bin");
+    leasing_session(&mut device, &server, 1, LISTENING);
+    let (handle, node) = leased_open(&mut device, &server, 1, "data.bin", OFlags::RDWR);
+    let mapped = FileId::of(&server.host_file("data.bin")).expect("the host file");
 
     let writable = MapWindowRequest::new(handle, page, 4 * page, 2 * page, WindowAccess::ReadWrite);
     let read_only = MapWindowRequest::new(handle, 0, 8 * page, page, WindowAccess::Read);
@@ -592,14 +600,14 @@ fn a_channel_maps_ranges_of_an_open_file_into_the_window_and_takes_them_back() {
                 len: 2 * page,
                 file_offset: page,
                 writable: true,
-                file: contents.clone(),
+                file: mapped,
             },
             WindowRequest::Map {
                 offset: 8 * page,
                 len: page,
                 file_offset: 0,
                 writable: false,
-                file: contents,
+                file: mapped,
             },
             WindowRequest::Unmap {
                 offset: 4 * page,
@@ -620,8 +628,9 @@ fn a_mapping_needs_a_handle_that_reads_and_a_writable_one_a_handle_that_writes_t
     let (memory, file) = guest_memory();
     let mut device = server.windowed_device(&memory, &file);
     let window = Window::handed_to(&mut device);
-    let (reading, node) = open_with(&mut device, &server, 1, "data.bin", OFlags::RDONLY);
-    let (writing, _) = open_with(&mut device, &server, 2, "data.bin", OFlags::WRONLY);
+    let (writing, node) = open_with(&mut device, &server, 2, "data.bin", OFlags::WRONLY);
+    leasing_session(&mut device, &server, 1, LISTENING);
+    let reading = open_in_session(&mut device, &server, 1, "data.bin", OFlags::RDONLY).handle;
     let map = |handle, access| MapWindowRequest::new(handle, 0, 0, page, access);
 
     let refused = [
@@ -638,12 +647,40 @@ fn a_mapping_needs_a_handle_that_reads_and_a_writable_one_a_handle_that_writes_t
         );
     }
     assert_eq!(window.requests(), [], "the frontend was asked for nothing");
-    let read_only = map(reading, WindowAccess::Read);
+
+    assert_eq!(
+        device.end(&server, 0, 2, ChainKind::Close),
+        0,
+        "the session whose writer holds back a lease of the file closes"
+    );
+    let (leased, _) = leased_open(&mut device, &server, 1, "data.bin", OFlags::RDONLY);
+    let read_only = map(leased, WindowAccess::Read);
     assert_eq!(
         status_of_request(&mut device, &server, 1, 6, node, &read_only),
         0
     );
     assert_eq!(window.requests().len(), 1);
+}
+
+/// No lease would recall a range before a host change of the file, which
+/// would fault the guest that maps it.
+#[test]
+fn a_handle_without_a_lease_maps_nothing_into_the_window() {
+    let server = Server::start("virtio-window-unleased");
+    let page_len = usize::try_from(page()).expect("a page fits");
+    fs::write(server.host_file("data.bin"), pattern(page_len, 4)).expect("a host file");
+    let (memory, file) = guest_memory();
+    let mut device = server.windowed_device(&memory, &file);
+    let window = Window::handed_to(&mut device);
+    let (handle, node) = open(&mut device, &server, 1, "data.bin");
+
+    let map = MapWindowRequest::new(handle, 0, 0, page(), WindowAccess::ReadWrite);
+    assert_eq!(
+        status_of_request(&mut device, &server, 1, 5, node, &map),
+        errno_status(Errno::OPNOTSUPP),
+        "a session that never subscribed leases nothing"
+    );
+    assert_eq!(window.requests(), [], "the frontend was asked for nothing");
 }
 
 /// The frontend would extend the file to the end of a range past its end, so
@@ -659,18 +696,13 @@ fn a_range_past_the_end_of_the_file_is_refused_and_leaves_the_file_as_it_was() {
     let (memory, file) = guest_memory();
     let mut device = server.windowed_device(&memory, &file);
     let window = Window::handed_to(&mut device);
-    let (handle, node) = open(&mut device, &server, 1, "data.bin");
+    leasing_session(&mut device, &server, 1, LISTENING);
+    let (handle, node) = leased_open(&mut device, &server, 1, "data.bin", OFlags::RDWR);
 
     let past_end = [
         MapWindowRequest::new(handle, 0, 0, 3 * page, WindowAccess::ReadWrite),
         MapWindowRequest::new(handle, 2 * page, 0, page, WindowAccess::Read),
-        MapWindowRequest::new(
-            handle,
-            (u64::MAX & !(page - 1)) - page,
-            0,
-            page,
-            WindowAccess::Read,
-        ),
+        MapWindowRequest::new(handle, !(page - 1) - page, 0, page, WindowAccess::Read),
     ];
     for (request_id, request) in (5..).zip(&past_end) {
         assert_eq!(
@@ -682,7 +714,11 @@ fn a_range_past_the_end_of_the_file_is_refused_and_leaves_the_file_as_it_was() {
         );
     }
     assert_eq!(window.requests(), [], "the frontend was asked for nothing");
-    assert_eq!(fs::read(&path).expect("the host file"), contents);
+    assert_eq!(
+        fs::metadata(&path).expect("the host file").len(),
+        u64::try_from(contents.len()).expect("a short file"),
+        "the file was not extended, as its size shows without an open that would break the lease"
+    );
 
     let whole_pages = MapWindowRequest::new(handle, 0, 0, 2 * page, WindowAccess::ReadWrite);
     assert_eq!(
@@ -702,8 +738,10 @@ fn a_range_belongs_to_the_channel_that_mapped_it_until_that_channel_closes() {
     let (memory, file) = guest_memory();
     let mut device = server.windowed_device(&memory, &file);
     let window = Window::handed_to(&mut device);
-    let (first, node) = open(&mut device, &server, 1, "data.bin");
-    let (second, _) = open(&mut device, &server, 2, "data.bin");
+    leasing_session(&mut device, &server, 1, LISTENING);
+    let (first, node) = leased_open(&mut device, &server, 1, "data.bin", OFlags::RDONLY);
+    leasing_session(&mut device, &server, 2, LISTENING);
+    let (second, _) = leased_open(&mut device, &server, 2, "data.bin", OFlags::RDONLY);
     let owned = MapWindowRequest::new(first, 0, 0, 2 * page, WindowAccess::Read);
     let overlapping = MapWindowRequest::new(second, 0, page, 2 * page, WindowAccess::Read);
     let unmap = UnmapWindowRequest::new(0, 2 * page);

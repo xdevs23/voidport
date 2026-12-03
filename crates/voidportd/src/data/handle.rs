@@ -145,6 +145,16 @@ impl FileHandle {
         self.io()
     }
 
+    /// The description a range of the file is mapped into the window of the
+    /// guest from, which only a lease of the session covers ([`Grant::window`]).
+    /// A handle of its own has none.
+    pub fn mapping(&self) -> Result<Io, Unserved> {
+        match &self.backing {
+            Backing::Session(grant) => grant.window(),
+            Backing::Own(_) => Err(Errno::OPNOTSUPP.into()),
+        }
+    }
+
     #[must_use]
     pub fn write_flags(&self) -> ReadWriteFlags {
         self.write_flags

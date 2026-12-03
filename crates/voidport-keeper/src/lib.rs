@@ -41,7 +41,7 @@ use voidport_vhost::backend::Handler;
 use voidport_vhost::device::FsConfig;
 use voidport_vhost::eventfd;
 
-use self::device::Device;
+use self::device::{Device, Lost};
 use self::server::{HandOverError, Server};
 use self::window::Window;
 
@@ -134,8 +134,21 @@ pub fn serve_with_config(
     if link.join().is_err() {
         tracing::error!("the thread that connected to voidportd panicked");
     }
-    lock(&device).backend().end();
+    let lost = lock(&device).backend().end();
+    lost.release();
     ended_by
+}
+
+/// Lets go of what voidportd `lost` with the lock of the device released,
+/// since voidportd and a relay may wait for QEMU, which waits meanwhile for
+/// the answer to a message that needs the lock. The keeper then takes back
+/// the queues voidportd let go of.
+fn let_go(device: &Mutex<Handler<Device>>, lost: Lost) {
+    let queues_let_go = lost.lets_go_of_queues();
+    lost.release();
+    if queues_let_go {
+        lock(device).backend().take_back();
+    }
 }
 
 /// Runs until QEMU has gone. `wake` is signalled whenever QEMU changed the
@@ -178,7 +191,7 @@ fn stay_connected(
         if let Err(error) = eventfd::drain(wake) {
             tracing::warn!(%error, "the wake-up of the connection to voidportd cannot be read");
         }
-        {
+        let lost = {
             let mut locked = lock(device);
             let device = locked.backend();
             if woken {
@@ -189,7 +202,9 @@ fn stay_connected(
                 pauses.restart();
                 next_dial = NextDial::At(Instant::now());
             }
-        }
+            device.take_lost()
+        };
+        let_go(device, lost);
         if next_dial.due() {
             // Made before the dial, so a socket file that appears after a
             // refusal ends the pause that follows it.
@@ -202,6 +217,8 @@ fn stay_connected(
             } else {
                 (NextDial::after(pause(pauses.draw().pause)), watch)
             };
+            let lost = lock(device).backend().take_lost();
+            let_go(device, lost);
         }
     }
 }
