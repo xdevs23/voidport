@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use core::time::Duration;
+
 use kernel::prelude::*;
-use kernel::sync::Arc;
+use kernel::sync::lock::{Backend, Guard};
+use kernel::sync::{Arc, CondVar, CondVarTimeoutResult};
 use voidport_session::cleanup::{WorkerStep, Written};
 use voidport_session::time::{deadline_verdict, DeadlineVerdict};
 
@@ -47,24 +50,19 @@ impl Session {
 /// process oldest first; arrivals cannot indefinitely postpone an older batch.
 fn cleanup(session: &Session) {
     let _scope = crate::task::NoFsScope::enter();
+    let mut sleeps = Sleeps::Interruptible;
     loop {
         let mut records = session.records.lock();
         let (refused, arrived) = match records.step(now()) {
             WorkerStep::Pass { refused, arrived } => (refused, arrived),
             WorkerStep::Retry { deadline } => {
                 if let DeadlineVerdict::Wait(remaining) = deadline_verdict(deadline, now()) {
-                    let _ = session
-                        .cleanup_ready
-                        .wait_interruptible_timeout(&mut records, timeout_of(remaining));
+                    sleeps = sleeps.until(&session.cleanup_ready, &mut records, remaining);
                 }
                 continue;
             }
             WorkerStep::Sleep => {
-                // An idle worker sleeps interruptibly: an uninterruptible sleep
-                // counts toward the load average and trips the hung task check
-                // on a mount that is idle for a long time. This thread does not
-                // receive signals, so nothing is pending.
-                let _ = session.cleanup_ready.wait_interruptible(&mut records);
+                sleeps = sleeps.until_notified(&session.cleanup_ready, &mut records);
                 continue;
             }
             WorkerStep::Exit => return,
@@ -74,6 +72,60 @@ fn cleanup(session: &Session) {
             if let Some(cleanup) = crate::cleanup::discharge(cleanup, session) {
                 session.records.lock().finish_cleanup(cleanup);
             }
+        }
+    }
+}
+
+/// How the worker sleeps. An idle worker sleeps interruptibly: an
+/// uninterruptible sleep counts toward the load average and trips the hung
+/// task check on a mount that is idle for a long time. This thread does not
+/// receive signals, but one that reached it would stay pending and end every
+/// later interruptible sleep at once. From then on the worker sleeps until an
+/// arrival or the close of the records notifies it, also through the delay of
+/// a retry.
+#[derive(Clone, Copy)]
+enum Sleeps {
+    Interruptible,
+    /// A signal ended a sleep of the worker.
+    Uninterruptible,
+}
+
+impl Sleeps {
+    /// Sleeps on `ready` until it is notified, and returns how the next sleep
+    /// sleeps.
+    fn until_notified<T: ?Sized, B: Backend>(
+        self,
+        ready: &CondVar,
+        guard: &mut Guard<'_, T, B>,
+    ) -> Self {
+        match self {
+            Self::Interruptible if ready.wait_interruptible(guard) => Self::Uninterruptible,
+            Self::Interruptible => Self::Interruptible,
+            Self::Uninterruptible => {
+                ready.wait(guard);
+                Self::Uninterruptible
+            }
+        }
+    }
+
+    /// Sleeps on `ready` until it is notified or `remaining` passed, and
+    /// returns how the next sleep sleeps.
+    fn until<T: ?Sized, B: Backend>(
+        self,
+        ready: &CondVar,
+        guard: &mut Guard<'_, T, B>,
+        remaining: Duration,
+    ) -> Self {
+        match self {
+            Self::Interruptible => {
+                match ready.wait_interruptible_timeout(guard, timeout_of(remaining)) {
+                    CondVarTimeoutResult::Signal { .. } => Self::Uninterruptible,
+                    CondVarTimeoutResult::Timeout | CondVarTimeoutResult::Woken { .. } => {
+                        Self::Interruptible
+                    }
+                }
+            }
+            Self::Uninterruptible => self.until_notified(ready, guard),
         }
     }
 }
@@ -109,6 +161,8 @@ impl Connections for Session {
                     return Written::Sent;
                 }
                 Err(error) if error == EIO => {}
+                // A signal ended the wait for the connection, which lives on.
+                Err(error) if error == ERESTARTSYS => return Written::Later,
                 Err(error) => {
                     // A frame that cannot be written ends its connection,
                     // unless memory was refused.

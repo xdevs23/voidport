@@ -964,7 +964,8 @@ impl Session {
         }
     }
 
-    /// Ends peer waits without joining, including from a worker handle's drop.
+    /// Ends peer waits without joining, including from a worker handle's drop
+    /// and from the unmount, whose waits for a stalled server end with it.
     pub(crate) fn begin_close(&self) {
         self.shut(|connection| connection.bury(Death::Closed));
     }

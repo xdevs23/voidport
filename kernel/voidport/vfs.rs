@@ -421,6 +421,33 @@ pub(crate) fn posix_acl_from_xattr(value: &[u8]) -> *mut bindings::posix_acl {
         )
     }
 }
+/// What storing an access ACL changes of an inode.
+pub(crate) struct AccessAclUpdate {
+    pub(crate) mode: bindings::umode_t,
+    /// The ACL left to store, `None` where the mode expresses all of it.
+    pub(crate) acl: Option<*mut bindings::posix_acl>,
+}
+/// The mode that storing the access ACL `acl` gives `inode`, without the
+/// setgid bit unless the caller may keep it, and the ACL left to store.
+///
+/// # Safety
+/// `idmap` is the idmap of the mount, `inode` a live inode whose inode lock
+/// the caller holds, and `acl` a live ACL that the caller keeps referenced.
+pub(crate) unsafe fn posix_acl_update_mode(
+    idmap: crate::compat::Idmap,
+    inode: *mut bindings::inode,
+    mut acl: *mut bindings::posix_acl,
+) -> Result<AccessAclUpdate> {
+    let mut mode = 0;
+    // SAFETY: the caller promises the idmap, a live locked inode and a live
+    // ACL, and `mode` and `acl` are writable. The update sets `acl` to null
+    // without releasing the ACL, whose reference stays with the caller.
+    to_result(unsafe { generated::posix_acl_update_mode(idmap, inode, &mut mode, &mut acl) })?;
+    Ok(AccessAclUpdate {
+        mode,
+        acl: (!acl.is_null()).then_some(acl),
+    })
+}
 /// # Safety
 /// `iocb` is live for this access.
 pub(crate) unsafe fn direct(iocb: *const bindings::kiocb) -> bool {

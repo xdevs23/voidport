@@ -11,6 +11,8 @@ use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::{new_condvar, new_mutex, CondVar, Mutex};
 
+use crate::task::{current_killable, FatalSignalsOnly};
+
 /// An inode is keyed by its node and the address of its inode, since a node can
 /// have a second inode while the first one is evicted.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -182,10 +184,25 @@ impl Inodes {
     }
 
     /// Stops every walk, and waits until no inode is referenced by one, so
-    /// that the superblock can evict every inode.
-    pub(crate) fn close(&self) {
+    /// that the superblock can evict every inode. A walk can reference an
+    /// inode while it waits for a server that stopped answering, so a fatal
+    /// signal to a task that can receive one runs `end_server_waits`, which
+    /// fails those waits, and the wait goes on until the walks have given
+    /// their inodes back.
+    pub(crate) fn close(&self, end_server_waits: impl FnOnce()) {
         let mut state = self.state.lock();
         state.closed = true;
+        if current_killable().is_some() {
+            let _signals = FatalSignalsOnly::enter();
+            while state.grabbed != 0 {
+                if self.released.wait_interruptible(&mut state) {
+                    drop(state);
+                    end_server_waits();
+                    state = self.state.lock();
+                    break;
+                }
+            }
+        }
         while state.grabbed != 0 {
             self.released.wait(&mut state);
         }

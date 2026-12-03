@@ -15,6 +15,7 @@ use super::{
 };
 use crate::part::Part;
 use crate::socket::{Stream, SCRATCH_LEN};
+use crate::task::FatalSignalsOnly;
 use crate::wire::{encode, read_header, read_message, request_len, Caller, Message};
 
 const CANCEL_LEN: usize = request_len::<CancelRequest>(0);
@@ -23,7 +24,8 @@ const CANCEL_LEN: usize = request_len::<CancelRequest>(0);
 enum SendMode {
     /// Any signal ends the wait of a caller.
     Foreground,
-    /// The cleanup waits until the socket shuts down.
+    /// Only a fatal signal ends the wait of the cleanup, which a kernel
+    /// thread sleeps through without counting as hung.
     Cleanup,
 }
 
@@ -66,16 +68,19 @@ impl StreamLink {
     }
 
     /// Reserves the writing of one complete frame without holding a mutex
-    /// over peer I/O. Foreground waiters may leave on a signal, and cleanup
-    /// leaves on source shutdown. Releasing the sender wakes both classes.
+    /// over peer I/O. Every waiter leaves with `EIO` once the connection
+    /// ended, which wakes it, so none waits behind a frame that a dying
+    /// connection never finishes. A signal that [`SendMode`] lets through
+    /// ends the wait with `ERESTARTSYS`. Releasing the sender wakes both
+    /// classes.
     fn sender(&self, mode: SendMode) -> Result<Sender<'_>> {
         let mut send = self.send.lock();
         loop {
             match send.start() {
                 Start::Started => return Ok(Sender(self)),
                 Start::Ended => return Err(EIO),
-                Start::Busy if mode == SendMode::Cleanup => self.send_ready.wait(&mut send),
                 Start::Busy => {
+                    let _signals = (mode == SendMode::Cleanup).then(FatalSignalsOnly::enter);
                     if self.send_ready.wait_interruptible(&mut send) {
                         return Err(ERESTARTSYS);
                     }
@@ -207,7 +212,9 @@ impl Link for StreamLink {
         frame: &[u8],
         reply: Arc<Reply>,
     ) -> Result {
-        let _serialized = self.sender(SendMode::Cleanup).map_err(|_| EIO)?;
+        let _serialized = self.sender(SendMode::Cleanup).inspect_err(|_| {
+            connection.abandon_claim(&mut ticket);
+        })?;
         {
             let mut state = connection.state.lock();
             if state.death.is_some() {
@@ -239,7 +246,7 @@ impl Link for StreamLink {
         nlookup: u64,
         count: Count,
     ) -> Result<Forgot> {
-        let _serialized = self.sender(SendMode::Cleanup).map_err(|_| EIO)?;
+        let _serialized = self.sender(SendMode::Cleanup)?;
         let mut frame = [0u8; FORGET_LEN];
         let (request_id, frame) =
             connection.record_forget(caller, node_id, nlookup, count, &mut frame)?;

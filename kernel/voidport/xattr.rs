@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::bindings;
+use kernel::error::to_result;
 use kernel::prelude::*;
 
+use crate::compat::Idmap;
 use crate::node::session_and_id;
 use crate::ops::xattr::Xattr;
 use crate::task::NoFsScope;
 use crate::vfs::{
-    length, posix_acl_from_xattr, status, xattr_handler, ACL_TYPE_ACCESS, ACL_TYPE_DEFAULT,
-    XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
+    length, posix_acl_from_xattr, posix_acl_update_mode, status, xattr_handler, AccessAclUpdate,
+    ACL_TYPE_ACCESS, ACL_TYPE_DEFAULT, XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
 };
 use crate::vtable::Table;
 use crate::wire::{Caller, LIMITS};
@@ -52,7 +54,7 @@ unsafe extern "C" fn get(
 
 unsafe extern "C" fn set(
     _handler: *const xattr_handler,
-    _idmap: *mut bindings::mnt_idmap,
+    _idmap: Idmap,
     _dentry: *mut bindings::dentry,
     inode: *mut bindings::inode,
     name: *const c_char,
@@ -69,7 +71,7 @@ unsafe extern "C" fn set(
         )
     };
     // SAFETY: the VFS passes a live inode of this filesystem.
-    unsafe { change(inode, name, value, flags) }
+    status(unsafe { change(inode, name, value, flags) })
 }
 
 pub(crate) unsafe extern "C" fn listxattr(
@@ -102,7 +104,7 @@ pub(crate) unsafe extern "C" fn no_inode_acl(
 }
 
 pub(crate) unsafe extern "C" fn get_acl(
-    _idmap: *mut bindings::mnt_idmap,
+    _idmap: Idmap,
     dentry: *mut bindings::dentry,
     kind: c_int,
 ) -> *mut bindings::posix_acl {
@@ -121,29 +123,79 @@ pub(crate) unsafe extern "C" fn get_acl(
 }
 
 pub(crate) unsafe extern "C" fn set_acl(
-    _idmap: *mut bindings::mnt_idmap,
+    idmap: Idmap,
     dentry: *mut bindings::dentry,
     acl: *mut bindings::posix_acl,
     kind: c_int,
 ) -> c_int {
     let _scope = NoFsScope::enter();
-    // SAFETY: the VFS passes a live dentry of a live inode of this
-    // filesystem.
+    // SAFETY: the VFS passes the idmap of the mount, a live dentry of a live
+    // inode of this filesystem, whose inode lock it holds, and a live ACL or
+    // null.
+    status(unsafe { store_acl(idmap, dentry, acl, kind) })
+}
+
+/// Stores `acl` as the ACL of `kind` of the inode of `dentry`. An access ACL
+/// changes the mode of the inode as `posix_acl_update_mode` decides, which
+/// also clears the setgid bit for a caller outside the group of the file.
+///
+/// # Safety
+///
+/// As [`set_acl`].
+unsafe fn store_acl(
+    idmap: Idmap,
+    dentry: *mut bindings::dentry,
+    acl: *mut bindings::posix_acl,
+    kind: c_int,
+) -> Result {
+    // SAFETY: the caller promises a live dentry of a live inode.
     let inode = unsafe { (*dentry).d_inode };
-    let name = match acl_name(kind) {
-        Ok(name) => name,
-        Err(error) => return error.to_errno(),
-    };
+    let name = acl_name(kind)?;
     if acl.is_null() {
         // SAFETY: as above.
         return unsafe { change(inode, name, None, 0) };
     }
-    // SAFETY: the VFS passes a live ACL.
-    match unsafe { crate::compat::posix_acl_to_xattr(acl) } {
-        // SAFETY: as above.
-        Ok(value) => unsafe { change(inode, name, Some(&value), 0) },
-        Err(error) => error.to_errno(),
+    if name != ACCESS_ACL_NAME {
+        // SAFETY: as above, and the caller promises a live ACL.
+        return unsafe { change_to_acl(inode, name, acl) };
     }
+    // SAFETY: as above, and the caller holds the inode lock.
+    let AccessAclUpdate { mode, acl } = unsafe { posix_acl_update_mode(idmap, inode, acl) }?;
+    match acl {
+        // SAFETY: as above.
+        Some(acl) => unsafe { change_to_acl(inode, name, acl) }?,
+        // SAFETY: as above.
+        None => match unsafe { change(inode, name, None, 0) } {
+            Err(error) if error == crate::errno::enodata() => {}
+            removed => removed?,
+        },
+    }
+    // SAFETY: as above.
+    if mode == unsafe { (*inode).i_mode } {
+        return Ok(());
+    }
+    let mut attr = bindings::iattr {
+        ia_valid: bindings::ATTR_MODE,
+        ia_mode: mode,
+        ..Default::default()
+    };
+    // SAFETY: the caller passes the idmap of the mount and a live dentry, and
+    // holds the inode lock, which the setattr of this filesystem needs.
+    to_result(unsafe { crate::setattr::setattr(idmap, dentry, &mut attr) })
+}
+
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode, and `acl` a live ACL.
+unsafe fn change_to_acl(
+    inode: *mut bindings::inode,
+    name: &[u8],
+    acl: *const bindings::posix_acl,
+) -> Result {
+    // SAFETY: the caller promises a live ACL.
+    let value = unsafe { crate::compat::posix_acl_to_xattr(acl) }?;
+    // SAFETY: the caller promises a live, initialised inode.
+    unsafe { change(inode, name, Some(&value), 0) }
 }
 
 /// # Safety
@@ -154,15 +206,14 @@ unsafe fn change(
     name: &[u8],
     value: Option<&[u8]>,
     flags: c_int,
-) -> c_int {
+) -> Result {
     // SAFETY: the caller promises a live, initialised inode.
     let (session, node_id) = unsafe { session_and_id(inode) };
     let caller = Caller::current();
-    let changed = match value {
+    match value {
         Some(value) => session.setxattr(caller, node_id, name, value, flags),
         None => session.removexattr(caller, node_id, name),
-    };
-    status(changed)
+    }
 }
 
 /// Copies a reply into the buffer of the caller and returns how many bytes it

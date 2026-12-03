@@ -160,31 +160,37 @@ unsafe extern "C" fn evict_inode(inode: *mut bindings::inode) {
 }
 
 /// A mount without a session fails its requests from here on, so the final
-/// sync ends with `EIO` in place of leaving dirty data to a session that no
-/// longer comes. A thread that drops the pages of a file has a reference to
-/// its inode, so the threads stop dropping pages before the inodes are
-/// evicted.
+/// sync of `kill_anon_super` ends with `EIO` in place of leaving dirty data to
+/// a session that no longer comes. A connected mount keeps its session through
+/// that sync and through the releases and forgets of the eviction, and
+/// `put_super` ends it. A thread that drops the pages of a file has a
+/// reference to its inode, so the threads stop dropping pages before the
+/// inodes are evicted. Such a thread can wait for a server that stopped
+/// answering: `umount -f` ended that wait already, and a fatal signal to the
+/// unmount ends the session, and with it the wait.
 pub(crate) unsafe extern "C" fn kill_sb(sb: *mut bindings::super_block) {
-    // SAFETY: the VFS passes the superblock it takes down, whose `s_fs_info`
-    // is the mount `build` stored, or null when the fill did not get that far
-    // or failed and took the mount down.
+    // SAFETY: the VFS passes the superblock it takes down, with its
+    // `s_umount` held, whose `s_fs_info` is the mount `build` stored, or null
+    // when the fill did not get that far or failed and took the mount down.
     unsafe {
         if !(*sb).s_fs_info.is_null() {
             let mount = mount_of(sb);
             mount.session.stop_reconnecting();
-            mount.inodes.close();
+            mount.inodes.close(|| mount.session.begin_close());
         }
         bindings::kill_anon_super(sb);
     }
 }
 
-/// `umount -f` ends the requests that wait for a session, as the teardown
-/// does, so a mount whose server is gone can be unmounted once its callers
-/// have returned.
+/// `umount -f` ends the session, as the teardown does, which fails the
+/// requests that wait for a session and the ones that wait for a server that
+/// stopped answering, so a mount whose server is gone can be unmounted once
+/// its callers have returned. The mount serves no request from here on, also
+/// when the unmount then fails because the mount is busy.
 unsafe extern "C" fn umount_begin(sb: *mut bindings::super_block) {
     // SAFETY: the VFS passes a mounted superblock, whose `s_fs_info` is the
     // mount `build` stored.
-    unsafe { mount_of(sb) }.session.stop_reconnecting();
+    unsafe { mount_of(sb) }.session.begin_close();
 }
 
 /// Runs after every inode has been evicted.

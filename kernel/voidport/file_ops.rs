@@ -9,8 +9,8 @@ use crate::ahead::Change;
 use crate::handle::{attach, detach, file_handle, handle_of, shared_handle, Handle};
 use crate::listing::Listing;
 use crate::node::{
-    doubt_size, inode_mount, placed_locks, refresh, session_and_id, size_doubted, take_flush,
-    write_back_all, SessionWrite,
+    doubt_size, inode_mount, placed_locks, refresh, session_and_id, size_doubted, streams,
+    take_flush, write_back_all, SessionWrite,
 };
 use crate::ops::{SyncScope, Through};
 use crate::rwsem::{Hold, Locked};
@@ -78,14 +78,14 @@ unsafe fn open_truncating(inode: *mut bindings::inode, file: *mut bindings::file
     // SAFETY: the promises of the caller hold.
     let _lock = unsafe { Locked::take(&raw mut (*inode).i_rwsem, Hold::Exclusive) }?;
     // SAFETY: as above.
-    let _invalidate = unsafe { Locked::invalidate(inode, Hold::Exclusive) }?;
+    let invalidate = unsafe { Locked::invalidate(inode, Hold::Exclusive) }?;
     // SAFETY: as above. No store dirties a folio while the invalidate lock is
     // held.
     unsafe { write_back_all(inode) }?;
     // SAFETY: as above.
     let session_write = unsafe { SessionWrite::start(inode, Change::WholeNode) };
-    // SAFETY: as above.
-    unsafe { open_handle(inode, file) }?;
+    // SAFETY: as above, with the invalidate lock held exclusively.
+    unsafe { open_handle(inode, file, Some(&invalidate)) }?;
     // SAFETY: as above, with both locks held exclusively. The truncation is
     // a write of the mount: the server set the modification time with it.
     unsafe { session_write.resized(0) };
@@ -173,15 +173,19 @@ unsafe fn refresh_size(file: *mut bindings::file, always: bool) -> Result {
 unsafe extern "C" fn open(inode: *mut bindings::inode, file: *mut bindings::file) -> c_int {
     let _scope = NoFsScope::enter();
     // SAFETY: the VFS passes a live, initialised inode of this filesystem and
-    // the file being opened.
-    status(unsafe { open_handle(inode, file) })
+    // the file being opened, and holds no lock of its page cache.
+    status(unsafe { open_handle(inode, file, None) })
 }
 
 /// # Safety
 ///
-/// `inode` is a live, initialised inode of this filesystem, and `file` the
-/// file being opened.
-unsafe fn open_handle(inode: *mut bindings::inode, file: *mut bindings::file) -> Result {
+/// `inode` is a live, initialised inode of this filesystem, `file` the file
+/// being opened, and `invalidate` as [`settle_cache`] needs it.
+unsafe fn open_handle(
+    inode: *mut bindings::inode,
+    file: *mut bindings::file,
+    invalidate: Option<&Locked>,
+) -> Result {
     // SAFETY: the promises of the caller hold.
     let ((session, node_id), flags) = unsafe { (session_and_id(inode), (*file).f_flags) };
     let opened = session.open_handle(Caller::current(), node_id, flags)?;
@@ -190,28 +194,48 @@ unsafe fn open_handle(inode: *mut bindings::inode, file: *mut bindings::file) ->
     let handle = unsafe { Handle::of_file(inode_mount(inode), file, flags, opened) };
     // SAFETY: as above.
     unsafe {
-        settle_cache(inode, handle.pages())?;
+        settle_cache(inode, handle.pages(), invalidate)?;
         attach(inode, file, handle)
     }
 }
 
 /// The pages cached before an open whose handle caches pages only while it is
 /// open may show the file as it was before the lease taken for it by the
-/// server, and so may the size of the inode. The pages are dropped, and the
-/// size is asked from the server before the next read.
+/// server, and so may the size of the inode. So may the pages that a private
+/// mapping of a handle that caches no pages starts from, which the mapping
+/// cannot drop, since it may not wait for the server. The pages are dropped,
+/// with the bytes the streams of the file read ahead before and again after,
+/// since a read that started a stream meanwhile may have read bytes from
+/// before, and the size is asked from the server before the next read.
 ///
 /// # Safety
 ///
-/// `inode` is a live, initialised inode of this filesystem.
-unsafe fn settle_cache(inode: *mut bindings::inode, pages: Pages) -> Result {
-    if pages.drops_cached_pages_at_open() {
-        // SAFETY: the caller upholds the contract of this function.
-        unsafe {
-            doubt_size(inode);
-            to_result(bindings::invalidate_inode_pages2((*inode).i_mapping))?;
-        }
+/// `inode` is a live, initialised inode of this filesystem. `invalidate` is
+/// its invalidate lock, held exclusively by this task, or `None` when this
+/// task holds neither that lock nor the lock of a folio of the inode.
+unsafe fn settle_cache(
+    inode: *mut bindings::inode,
+    pages: Pages,
+    invalidate: Option<&Locked>,
+) -> Result {
+    if !pages.drops_cached_pages_at_open() && !pages.bypasses_page_cache() {
+        return Ok(());
     }
-    Ok(())
+    let _taken = match invalidate {
+        Some(_) => None,
+        // SAFETY: the caller upholds the contract of this function.
+        None => Some(unsafe { Locked::invalidate(inode, Hold::Exclusive) }?),
+    };
+    // SAFETY: as above.
+    let streams = unsafe { streams(inode) };
+    // SAFETY: as above.
+    unsafe { doubt_size(inode) };
+    streams.end(Change::WholeNode);
+    // SAFETY: as above. The invalidate lock is held exclusively, so no fill
+    // of the page cache runs meanwhile.
+    let dropped = to_result(unsafe { bindings::invalidate_inode_pages2((*inode).i_mapping) });
+    streams.end(Change::WholeNode);
+    dropped
 }
 
 /// Closing the handle is not forgetting the node: the inode has its lookup

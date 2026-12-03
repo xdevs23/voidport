@@ -8,14 +8,14 @@ use kernel::prelude::*;
 use voidport_session::metadata;
 
 use crate::cleanup::Closing;
+use crate::compat::Idmap;
 use crate::handle::{attach, detach, Handle};
 use crate::inode_kind::SupportedKind;
 use crate::inode_ops::{inode_of, lookup};
-use crate::inodes::Scope;
-use crate::node::{end_streams, id_of, inode_mount, kind_of, session_and_id};
+use crate::node::{id_of, inode_mount, kind_of, session_and_id};
 use crate::ops::namespace::rename_flags;
 use crate::ops::Entry;
-use crate::session::{CallError, Session};
+use crate::session::Session;
 use crate::task::NoFsScope;
 use crate::vfs::{dentry_bytes, file_opened, in_lookup, set_created, status};
 use crate::wire::Caller;
@@ -100,7 +100,10 @@ impl Directory {
 }
 
 /// Opens `dentry` in `dir` for `open(2)`. When the open creates and the name
-/// is absent, one Create request creates the file and opens it.
+/// is absent, one exclusive Create request creates the file and opens it. A
+/// name that another client created meanwhile is resolved again and opened as
+/// an existing file, through the checks of the VFS, unless the open is
+/// exclusive.
 pub(crate) unsafe extern "C" fn atomic_open(
     dir: *mut bindings::inode,
     dentry: *mut bindings::dentry,
@@ -108,30 +111,44 @@ pub(crate) unsafe extern "C" fn atomic_open(
     flags: c_uint,
     mode: bindings::umode_t,
 ) -> c_int {
-    let mut alias = core::ptr::null_mut();
     // A name the walk has not resolved yet is resolved first, since only an
     // absent name is created.
     // SAFETY: the VFS passes a live dentry.
-    if unsafe { in_lookup(dentry) } {
-        // SAFETY: the VFS passes a live directory and a dentry in lookup.
-        alias = unsafe { lookup(dir, dentry, 0) };
-        if let Err(error) = from_err_ptr(alias) {
-            return error.to_errno();
+    let mut resolve = unsafe { in_lookup(dentry) };
+    loop {
+        let mut alias = core::ptr::null_mut();
+        if resolve {
+            // SAFETY: the VFS passes a live directory, and the dentry is in
+            // lookup or unhashed.
+            alias = unsafe { lookup(dir, dentry, 0) };
+            if let Err(error) = from_err_ptr(alias) {
+                return error.to_errno();
+            }
+        }
+        // An alias is the dentry of an existing directory.
+        // SAFETY: the dentry is live.
+        let positive = unsafe { !(*dentry).d_inode.is_null() };
+        if flags & bindings::O_CREAT == 0 || !alias.is_null() || positive {
+            // SAFETY: the reference of the alias, if any, passes to the open.
+            return unsafe { bindings::finish_no_open(file, alias) };
+        }
+        // SAFETY: the VFS passes a live directory, a negative dentry of it
+        // whose name cannot change while the directory is locked, and the
+        // file it opens.
+        match unsafe { create_open(dir, dentry, file, flags, mode) } {
+            Err(error) if error == EEXIST && flags & bindings::O_EXCL == 0 => {
+                // SAFETY: the dentry is live and negative, and the lookup
+                // that follows hashes it again.
+                unsafe { bindings::d_drop(dentry) };
+                resolve = true;
+            }
+            created => return status(created),
         }
     }
-    // An alias is the dentry of an existing directory.
-    // SAFETY: the dentry is live.
-    if flags & bindings::O_CREAT == 0 || !alias.is_null() || unsafe { !(*dentry).d_inode.is_null() }
-    {
-        // SAFETY: the reference of the alias, if any, passes to the open.
-        return unsafe { bindings::finish_no_open(file, alias) };
-    }
-    // SAFETY: the VFS passes a live directory, a negative dentry of it whose
-    // name cannot change while the directory is locked, and the file it
-    // opens.
-    status(unsafe { create_open(dir, dentry, file, flags, mode) })
 }
 
+/// Creates the file `dentry` names and opens it. The Create request is
+/// exclusive, so the file it opens is one it created.
 ///
 /// # Safety
 ///
@@ -147,23 +164,13 @@ unsafe fn create_open(
     let dir = unsafe { Directory::new(dir) };
     // SAFETY: as above.
     let name = unsafe { dentry_bytes(dentry) };
-    let created = dir
-        .session
-        .create(dir.caller, dir.node_id, name, flags, mode.into());
-    if flags & bindings::O_TRUNC != 0 {
-        // A create cuts the file it opens when the file exists, and one whose
-        // outcome is unknown may have cut a file that no reply refers to.
-        let scope = match &created {
-            Ok(created) => Some(Scope::Node(created.entry.node_id.get())),
-            Err(CallError::Unchanged(_)) => None,
-            Err(CallError::Unknown(_)) => Some(Scope::Every),
-        };
-        if let Some(scope) = scope {
-            // SAFETY: the directory is a live inode of this filesystem.
-            end_streams(&unsafe { inode_mount(dir.inode) }.inodes, scope);
-        }
-    }
-    let created = created?;
+    let created = dir.session.create(
+        dir.caller,
+        dir.node_id,
+        name,
+        flags | bindings::O_EXCL,
+        mode.into(),
+    )?;
     // The handle goes back when it drops, also when no file uses it.
     // SAFETY: the open owns the file being opened.
     let handle = unsafe { Handle::of_file(inode_mount(dir.inode), file, flags, created.opened) };
@@ -197,7 +204,7 @@ pub(crate) struct Create;
 
 impl crate::compat::Create for Create {
     unsafe fn create(
-        _idmap: *mut bindings::mnt_idmap,
+        _idmap: Idmap,
         dir: *mut bindings::inode,
         dentry: *mut bindings::dentry,
         mode: bindings::umode_t,
@@ -228,7 +235,7 @@ impl crate::compat::Create for Create {
 }
 
 pub(crate) unsafe extern "C" fn mkdir(
-    _idmap: *mut bindings::mnt_idmap,
+    _idmap: Idmap,
     dir: *mut bindings::inode,
     dentry: *mut bindings::dentry,
     mode: bindings::umode_t,
@@ -245,7 +252,7 @@ pub(crate) unsafe extern "C" fn mkdir(
 
 /// Creates a FIFO or a socket. A device node is rejected before any request.
 pub(crate) unsafe extern "C" fn mknod(
-    _idmap: *mut bindings::mnt_idmap,
+    _idmap: Idmap,
     dir: *mut bindings::inode,
     dentry: *mut bindings::dentry,
     mode: bindings::umode_t,
@@ -267,7 +274,7 @@ pub(crate) unsafe extern "C" fn mknod(
 }
 
 pub(crate) unsafe extern "C" fn symlink(
-    _idmap: *mut bindings::mnt_idmap,
+    _idmap: Idmap,
     dir: *mut bindings::inode,
     dentry: *mut bindings::dentry,
     target: *const c_char,
@@ -348,7 +355,7 @@ unsafe fn remove(
 }
 
 pub(crate) unsafe extern "C" fn rename(
-    _idmap: *mut bindings::mnt_idmap,
+    _idmap: Idmap,
     old_dir: *mut bindings::inode,
     old: *mut bindings::dentry,
     new_dir: *mut bindings::inode,

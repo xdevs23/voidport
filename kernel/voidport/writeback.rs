@@ -14,7 +14,6 @@
 use core::ops::{ControlFlow, Range};
 
 use kernel::bindings;
-use kernel::error::to_result;
 use kernel::prelude::*;
 
 use crate::ahead::Change;
@@ -43,7 +42,9 @@ static FILE_VM_OPS: Table<bindings::vm_operations_struct> =
 /// The server stores the access time, so the mapping changes no time of the
 /// file. A shared mapping shows and changes the cached pages of its file, so
 /// it fails for a file the server opened without a lease. A private mapping of
-/// such a file starts from the file on the server.
+/// such a file starts from the pages cached since the open, which dropped the
+/// pages cached before it, since the mapping lock held here leaves no room to
+/// wait for the server.
 pub(crate) unsafe extern "C" fn mmap_prepare(desc: *mut bindings::vm_area_desc) -> c_int {
     // SAFETY: the mapping code passes the live description of a new mapping
     // of an open voidport file.
@@ -61,10 +62,6 @@ unsafe fn prepare_mapping(desc: *mut bindings::vm_area_desc) -> Result {
         // SAFETY: as above.
         if !pages.allows_shared_mapping() && unsafe { crate::compat::maps_shared(desc) } {
             return Err(ENODEV);
-        }
-        if pages.bypasses_page_cache() {
-            // SAFETY: the inode of an open file is live.
-            to_result(unsafe { bindings::invalidate_inode_pages2((*file).f_mapping) })?;
         }
     }
     // SAFETY: as above.
@@ -139,9 +136,7 @@ pub(crate) unsafe extern "C" fn writepages(
     wbc: *mut bindings::writeback_control,
 ) -> c_int {
     // SAFETY: writeback passes a live mapping of a voidport inode.
-    let Ok(size) = u64::try_from(unsafe { Inode::from_raw((*mapping).host) }.size()) else {
-        return EIO.to_errno();
-    };
+    let inode = unsafe { Inode::from_raw((*mapping).host) };
     let mut run: Option<Range<u64>> = None;
     let mut error = 0;
     let mut folio = core::ptr::null_mut();
@@ -153,7 +148,20 @@ pub(crate) unsafe extern "C" fn writepages(
             break;
         }
         error = 0;
-        // SAFETY: the iteration returns the folio locked and no longer dirty.
+        // The size is read under the lock of the folio, which a store holds
+        // while it dirties the folio, so the size covers every byte that the
+        // store found inside the file, also after the file grew.
+        let Ok(size) = u64::try_from(inode.size()) else {
+            // SAFETY: the iteration returns the folio locked and no longer
+            // dirty, and it stays dirty for a later writeback.
+            unsafe {
+                bindings::folio_redirty_for_writepage(wbc, folio);
+                bindings::folio_unlock(folio);
+            }
+            error = EIO.to_errno();
+            continue;
+        };
+        // SAFETY: as above.
         let extent = unsafe { extent(folio) };
         if extent.start >= size {
             // The truncation that moved the end of the file drops it.
