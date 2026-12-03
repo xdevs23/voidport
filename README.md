@@ -120,6 +120,7 @@ the namespace:
 * `voidport+unix://%2Frun%2Fvoidport%2Fdata.sock/@project` over a unix socket,
   with the socket path percent-encoded
 * `voidport+vsock://2:1024/@project` over vsock, where 2 is the cid of the host
+* `voidport+virtio://voidport-0/@project/src` over a virtio device tagged `voidport-0`
 
 `voidport umount DIR` unmounts either kind of mount.
 
@@ -157,22 +158,37 @@ directory of the guest and load it from there, only on that kernel:
 # insmod voidport.ko
 ```
 
-With the module loaded, `voidport mount` of a tcp or unix URL mounts through
-the module and returns at once. A kernel mount needs `CAP_SYS_ADMIN`. mount(8)
-and fstab use the same URL through the `mount.voidport` helper:
+With the module loaded, `voidport mount` of a tcp, unix, or virtio URL mounts
+through the module and returns at once. A kernel mount needs `CAP_SYS_ADMIN`.
+mount(8) and fstab use the same URLs through the `mount.voidport` helper:
 
 ```console
 # mount -t voidport voidport://build-host:9000/@project/src /mnt/src
+# mount -t voidport voidport+virtio://voidport-0/@project/src /mnt/src
 $ grep voidport /etc/fstab
-voidport://build-host:9000/@project/src /mnt/src voidport _netdev 0 0
+voidport+virtio://voidport-0/@project/src /mnt/src voidport _netdev 0 0
 ```
 
 The generic mount options work, and the module accepts `no_privileged_bits`
 and `direct_io`.
 Busybox mount does not pass the generic options, such as `ro`, to the helper.
 
-A virtual machine can also connect to the server through a virtio device.
-Add a vhost-user listener, start the keeper before QEMU, and give QEMU the
+On NixOS guests (with a kernel built with `CONFIG_RUST=y`, such as Linux 7.3),
+import `nixosModules.guest` from the flake to install the module, udev binding
+rule, and `voidport` / `mount.voidport` tools together:
+
+```nix
+{
+  imports = [ voidport.nixosModules.guest ];
+  hardware.voidport.enable = true;
+}
+```
+
+To build `voidport.ko` manually for another Rust-enabled kernel package, use
+`voidport.lib.kernelModuleFor pkgs config.boot.kernelPackages.kernel`.
+
+A virtual machine can connect to the server through a virtio device.
+Add a vhost-user listener, start the keeper before QEMU, and give QEMU a
 device with a tag that starts with `voidport-`:
 
 ```console
@@ -186,17 +202,44 @@ $ qemu-system-x86_64 ... -m 4G \
 ```
 
 The output of `nix build .#kernel-module` also contains the udev rule as
-`lib/udev/rules.d/60-voidport.rules`. Copy it into the udev rules directory of
-the guest, such as `/etc/udev/rules.d`. The rule binds the device to the
-module. Then mount the namespace by the tag, without the helper:
+`lib/udev/rules.d/60-voidport.rules`. Copy it into `/etc/udev/rules.d` when
+installing without the NixOS module; it binds `voidport-*` virtio devices to
+`voidport.ko`. Then mount via `voidport+virtio://` or directly by tag:
 
 ```console
+# voidport mount voidport+virtio://voidport-0/@project /mnt/project
 # mount -i -t voidport project /mnt/project -o tag=voidport-0
 ```
 
-The server does not recall a lease through a virtio device, so a mount by a
-tag reads every file from the server, and a shared mapping of a file fails
-with ENODEV.
+Virtio mounts support server-to-guest notifications (leases, delegations, page
+caching, and `MAP_SHARED` / `MAP_PRIVATE` mappings) and survive `voidportd`
+restarts through `voidport-keeper`.
+
+#### DAX shared-memory window
+
+To map host file pages directly into guest physical memory over virtio, give
+`voidport-keeper` a `--dax-window` size in bytes (a non-zero multiple of the
+host page size) together with `--tag` and `--queues`, and attach QEMU's
+`vhost-user-test-device-pci` (stock QEMU 11.1.2 `vhost-user-fs-pci` does not
+expose a DAX shared-memory region):
+
+```console
+$ voidport-keeper \
+    --vm /run/vm/voidport.sock \
+    --server /run/voidport/vhost-user.sock \
+    --tag voidport-0 --queues 2 --dax-window 67108864
+$ qemu-system-x86_64 ... -m 4G \
+    -object memory-backend-memfd,id=mem,size=4G,share=on \
+    -machine q35,memory-backend=mem \
+    -chardev socket,id=voidport,path=/run/vm/voidport.sock \
+    -device vhost-user-test-device-pci,chardev=voidport,virtio-id=26,config_size=40,num_vqs=3,vq_size=128
+```
+
+Leased handles use DAX automatically when the device advertises a window.
+Stock QEMU 11.1.2 opens `SHMEM_MAP` backing mappings `PROT_READ | PROT_WRITE`
+even for read-only maps, so files opened only read-only fall back cleanly to
+direct RPC reads while writable handles (and read-only handles sharing an open
+writable file) use DAX directly.
 
 ## Follow a namespace
 
@@ -229,11 +272,15 @@ $ voidport subscribe voidport://10.0.2.2:9000/@project
 {"event":"removed","path":"/docs","v":1}
 ```
 
-`voidport-mount-manager URL DIR` mounts every share under `DIR` and unmounts
-the shares that go away:
+`voidport-mount-manager URL DIR [MOUNT_URL]` mounts every share under `DIR` and
+unmounts the shares that go away. Pass a third argument (or set
+`VOIDPORT_MOUNT_URL`) to subscribe over one transport (such as vsock) while
+mounting shares over virtio:
 
 ```console
 $ voidport-mount-manager voidport://10.0.2.2:9000/@project /mnt/project
+$ voidport-mount-manager voidport+vsock://2:1024/@project /mnt/project \
+    voidport+virtio://voidport-0/@project
 ```
 
 ## Security
