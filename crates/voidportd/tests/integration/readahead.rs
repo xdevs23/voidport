@@ -42,23 +42,44 @@ impl Written {
     }
 }
 
-/// Subscribed, with a window, so that the server leases files to the session.
-fn mounted(fixture: &Fixture) -> WireClient {
+/// Where the file `NAME` ends.
+#[derive(Clone, Copy, Debug)]
+enum FileEnd {
+    /// Two pieces past twice the send buffer.
+    Full,
+    /// Half a piece and a byte before [`FileEnd::Full`], inside a piece.
+    InsideAPiece,
+}
+
+/// A session that looked `NAME` up, then subscribed, with a window, so that
+/// the server leases files to the session. A lookup under a window would
+/// delegate the tree and the file to the session, and every host change of
+/// them, such as the write of the file or an open of it for writing, would
+/// then wait for the reply to a recall that the thread of the test sends only
+/// after the change. The file is written and looked up before the window, so
+/// the session holds no delegation.
+fn mounted(fixture: &Fixture, end: FileEnd) -> (WireClient, Written) {
     let mut guest =
         WireClient::unix(fixture.server.data_unix()).expect("the unix listener accepts");
     guest
         .hello("plain", "/tree")
         .map(drop)
         .expect("the session opens");
+    let file = written(fixture, &mut guest, end);
     guest.lease_files();
-    guest
+    (guest, file)
 }
 
-fn written(fixture: &Fixture, guest: &mut WireClient) -> Written {
+fn written(fixture: &Fixture, guest: &mut WireClient, end: FileEnd) -> Written {
     let piece = fs::metadata(fixture.graft_root())
         .expect("the tree")
         .blksize();
-    let len = 2 * (guest.send_buffer_size() + usize::try_from(piece).expect("a block size"));
+    let len_of_piece = usize::try_from(piece).expect("a block size");
+    let full = 2 * (guest.send_buffer_size() + len_of_piece);
+    let len = match end {
+        FileEnd::Full => full,
+        FileEnd::InsideAPiece => full - len_of_piece / 2 - 1,
+    };
     let contents: Vec<u8> = (0..=250u8).cycle().take(len).collect();
     fs::write(fixture.tree(NAME), &contents).expect("writable");
     Written {
@@ -127,8 +148,7 @@ fn created(watch: &OwnedFd, name: &str) {
 #[test]
 fn a_read_ahead_of_a_leased_handle_returns_the_rest_of_the_file() {
     let fixture = Fixture::start("readahead-leased");
-    let mut guest = mounted(&fixture);
-    let file = written(&fixture, &mut guest);
+    let (mut guest, file) = mounted(&fixture, FileEnd::Full);
     let handle = leased_handle(&fixture, &mut guest, file.node);
 
     let read = guest.read_ahead(handle, 0, file.piece);
@@ -140,8 +160,7 @@ fn a_read_ahead_of_a_leased_handle_returns_the_rest_of_the_file() {
 #[test]
 fn a_read_ahead_of_a_handle_without_a_lease_returns_its_size() {
     let fixture = Fixture::start("readahead-unleased");
-    let mut guest = mounted(&fixture);
-    let file = written(&fixture, &mut guest);
+    let (mut guest, file) = mounted(&fixture, FileEnd::Full);
     let host_writer = OpenOptions::new()
         .write(true)
         .open(fixture.tree(NAME))
@@ -163,8 +182,7 @@ fn a_read_ahead_of_a_handle_without_a_lease_returns_its_size() {
 #[test]
 fn a_cancel_closes_a_read_ahead_and_the_connection_goes_on() {
     let fixture = Fixture::start("readahead-cancel");
-    let mut guest = mounted(&fixture);
-    let file = written(&fixture, &mut guest);
+    let (mut guest, file) = mounted(&fixture, FileEnd::Full);
     let handle = leased_handle(&fixture, &mut guest, file.node);
     let watch = inotify::init(inotify::CreateFlags::CLOEXEC).expect("an inotify instance");
     inotify::add_watch(&watch, fixture.graft_root(), inotify::WatchFlags::CREATE)
@@ -204,14 +222,13 @@ fn a_cancel_closes_a_read_ahead_and_the_connection_goes_on() {
 #[test]
 fn a_host_writer_stops_a_read_ahead_and_waits_for_the_reply_to_the_recall() {
     let fixture = Fixture::start("readahead-recall");
-    let mut guest = mounted(&fixture);
+    let (mut guest, file) = mounted(&fixture, FileEnd::Full);
     let mut reader =
         WireClient::unix(fixture.server.data_unix()).expect("the unix listener accepts");
     reader
         .join(guest.token())
         .map(drop)
         .expect("the connection joins");
-    let file = written(&fixture, &mut guest);
     let handle = leased_handle(&fixture, &mut reader, file.node);
     let read = reader.read_ahead(handle, 0, file.piece);
 
@@ -262,11 +279,7 @@ fn a_host_writer_stops_a_read_ahead_and_waits_for_the_reply_to_the_recall() {
 fn a_read_ahead_under_host_direct_io_returns_the_rest_of_the_file() {
     let fixture = Fixture::start("readahead-direct");
     uncached_on_the_host(&fixture);
-    let mut guest = mounted(&fixture);
-    let mut file = written(&fixture, &mut guest);
-    file.contents
-        .truncate(file.contents.len() - file.len_of_piece() / 2 - 1);
-    fs::write(fixture.tree(NAME), &file.contents).expect("writable");
+    let (mut guest, file) = mounted(&fixture, FileEnd::InsideAPiece);
     drop(opened_direct(&fixture));
     let handle = leased_handle(&fixture, &mut guest, file.node);
 
@@ -283,8 +296,7 @@ fn a_read_ahead_under_host_direct_io_returns_the_rest_of_the_file() {
 fn a_read_ahead_under_host_direct_io_with_an_unaligned_end_returns_its_size() {
     let fixture = Fixture::start("readahead-direct-unaligned");
     uncached_on_the_host(&fixture);
-    let mut guest = mounted(&fixture);
-    let file = written(&fixture, &mut guest);
+    let (mut guest, file) = mounted(&fixture, FileEnd::Full);
     let host = opened_direct(&fixture);
     let page = rustix::param::page_size();
     let mut buffer = vec![0u8; 2 * page];

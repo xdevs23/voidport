@@ -16,9 +16,12 @@ use std::task::Poll;
 use rustix::fs::OFlags;
 use support::Fixture;
 use support::relay::{Carried, Cut, Latch, Relay};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::task::JoinHandle;
 use voidport::client::{
     Caller, Client, Data, Interrupt, Interrupted, Memory, Origin, Pages, Placement,
 };
+use voidport::subscribe::Recall;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::CancelRequest;
 use voidport_proto::ops::file::{ReadInto, ReadRequest, read_flags};
@@ -218,10 +221,13 @@ fn a_lapse_ends_the_stream_before_a_host_writer_goes_ahead() {
 }
 
 /// A client of the server through the relay, subscribed and with a window, so
-/// that the server leases it the file. The runtime ends before the client, and
-/// both end before the relay and the server.
+/// that the server leases it the file and delegates it what a lookup grants,
+/// and answers the recalls of the server on its runtime as a mount does. The
+/// runtime ends before the client, and both end before the relay and the
+/// server.
 struct Rig {
     runtime: tokio::runtime::Runtime,
+    answering: JoinHandle<()>,
     client: Arc<Client>,
     memory: Arc<Memory>,
     node: u64,
@@ -236,6 +242,7 @@ impl Rig {
         let host = Host::write(&fixture, 8);
         require_leases(&fixture);
         let relay = Relay::start(fixture.server.data_unix());
+        let recalls = relay.recalls();
         let runtime = support::daemon::runtime();
         let memory = Memory::host();
         let (client, node) = runtime.block_on(async {
@@ -258,8 +265,10 @@ impl Rig {
                 .value;
             (client, file.node_id)
         });
+        let answering = runtime.spawn(answer_recalls(Arc::clone(&client), recalls));
         Self {
             runtime,
+            answering,
             client,
             memory,
             node,
@@ -302,6 +311,23 @@ impl Rig {
             handle,
             offset: self.host.offset(index),
         }
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.answering.abort();
+    }
+}
+
+/// The client of a rig caches nothing that a recall covers, so it replies at
+/// once, as a mount does once its kernel has dropped what the recall covers.
+async fn answer_recalls(client: Arc<Client>, mut recalls: UnboundedReceiver<Recall>) {
+    while let Some(recall) = recalls.recv().await {
+        client
+            .recalled(Caller::default(), recall.node_id, recall.recall)
+            .await
+            .expect("the server receives the reply to the recall");
     }
 }
 

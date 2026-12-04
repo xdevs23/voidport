@@ -7,7 +7,9 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread;
 
 use rustix::io::Errno;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use voidport::client::{Client, Origin};
+use voidport::subscribe::Recall;
 use voidport::url::Endpoint;
 use voidport_proto::frame::{
     FLAG_RESPONSE, FRAME_HEADER_LEN, Frame, FrameHeader, FrameWriter, Parsed,
@@ -15,6 +17,7 @@ use voidport_proto::frame::{
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{Follows, RequestBody};
 use voidport_proto::opcode::Opcode;
+use voidport_proto::ops::recall::{Grants, Recall as RecallBody};
 use voidport_proto::piece::{self, CLOSING_LEN, Closing, PIECE_LEN_LEN};
 use zerocopy::FromBytes as _;
 
@@ -196,6 +199,8 @@ struct State {
     log: Mutex<Vec<Logged>>,
     ends: Mutex<Vec<(usize, Ends)>>,
     latches: Mutex<Vec<Latch>>,
+    /// Where the recalls passed to the client go, once a test asked for them.
+    recalls: Mutex<Option<UnboundedSender<Recall>>>,
 }
 
 impl Relay {
@@ -215,6 +220,7 @@ impl Relay {
             log: Mutex::new(Vec::new()),
             ends: Mutex::new(Vec::new()),
             latches: Mutex::new(Vec::new()),
+            recalls: Mutex::new(None),
         });
         let accepting = Arc::clone(&state);
         let listener = LoopbackListener::start(move |client: TcpStream| {
@@ -316,6 +322,20 @@ impl Relay {
             }
         });
         releasing.join().expect("every reply was held");
+    }
+
+    /// The recalls that the server sends through the relay from now on, each
+    /// once the client has it, for a test that answers them as a mount does. A
+    /// client that subscribes without a subscription of its own drops them.
+    ///
+    /// # Panics
+    ///
+    /// Panics where a thread panicked while it held a lock of the relay.
+    #[must_use]
+    pub fn recalls(&self) -> UnboundedReceiver<Recall> {
+        let (sink, recalls) = unbounded_channel();
+        *self.state.recalls.lock().expect("unpoisoned") = Some(sink);
+        recalls
     }
 
     pub fn refuse_new(&self, refuse: bool) {
@@ -605,6 +625,10 @@ impl State {
                     let mut to = client.lock().expect("unpoisoned");
                     to.write_all(&message)?;
                     let _closing_passed = self.pass(&mut from, &mut to, opcode, bound)?;
+                    drop(to);
+                    if let Some(recall) = recall_of(&message) {
+                        self.forward_recall(recall);
+                    }
                 }
                 Some((Cut::HoldPieces { after, latch }, sprung)) => {
                     let mut to = client.lock().expect("unpoisoned");
@@ -642,6 +666,16 @@ impl State {
                     return Ok(());
                 }
             }
+        }
+    }
+
+    /// A test that stopped listening gets no more recalls.
+    fn forward_recall(&self, recall: Recall) {
+        let mut recalls = self.recalls.lock().expect("unpoisoned");
+        if let Some(sink) = recalls.as_ref()
+            && sink.send(recall).is_err()
+        {
+            *recalls = None;
         }
     }
 
@@ -807,6 +841,18 @@ fn failed(request: &[u8], errno: Errno) -> Vec<u8> {
     )
     .expect("an error reply to the request")
     .to_vec()
+}
+
+/// `None` for any message but a recall notification.
+fn recall_of(message: &[u8]) -> Option<Recall> {
+    let frame = Frame::parse(message, &LIMITS).ok()?;
+    let notice = frame.notification::<RecallBody>().ok()?;
+    let body = notice.body();
+    Some(Recall {
+        node_id: body.node_id.get(),
+        recall: body.recall.get(),
+        covers: Grants::from_wire(body.covers),
+    })
 }
 
 fn header(message: &[u8]) -> &FrameHeader {
