@@ -22,7 +22,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::PathBuf;
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode, percent_encode};
-use voidport_control::{NamespaceName, NamespaceNameError};
+use voidport_control::{ANY_PORT, NamespaceName, NamespaceNameError};
 // The crate root has a module of this name, so the extern crate is named
 // explicitly.
 use ::url::{Host, Url};
@@ -85,8 +85,8 @@ pub enum Endpoint {
     Unix { path: PathBuf },
     Vsock {
         cid: u32,
-        /// Port; always explicit, and 16-bit because the URL grammar's port is.
-        port: u16,
+        /// Always explicit, and never 0 or the kernel's wildcard [`ANY_PORT`].
+        port: u32,
     },
     /// A virtio filesystem device of this machine. No socket reaches it, so
     /// only the kernel module mounts it.
@@ -134,9 +134,10 @@ impl MountUrl {
     ///
     /// A [`UrlError`] that names what of `raw` is not a mount URL.
     pub fn parse(raw: &str) -> Result<Self, UrlError> {
-        let url = Url::parse(raw).map_err(|error| UrlError::Syntax {
-            reason: error.to_string(),
-        })?;
+        let (url, vsock_port) = match split_vsock_port(raw)? {
+            Some((without_port, port)) => (parse_url(&without_port)?, Some(port)),
+            None => (parse_url(raw)?, None),
+        };
 
         if !url.username().is_empty() || url.password().is_some() {
             return Err(UrlError::Userinfo);
@@ -151,7 +152,7 @@ impl MountUrl {
         let endpoint = match url.scheme() {
             TCP_SCHEME => tcp_endpoint(&url)?,
             UNIX_SCHEME => unix_endpoint(&url)?,
-            VSOCK_SCHEME => vsock_endpoint(&url)?,
+            VSOCK_SCHEME => vsock_endpoint(&url, vsock_port)?,
             VIRTIO_SCHEME => virtio_endpoint(&url)?,
             scheme => {
                 return Err(UrlError::Scheme {
@@ -244,11 +245,43 @@ fn unix_endpoint(url: &Url) -> Result<Endpoint, UrlError> {
     Ok(Endpoint::Unix { path })
 }
 
+fn parse_url(raw: &str) -> Result<Url, UrlError> {
+    Url::parse(raw).map_err(|error| UrlError::Syntax {
+        reason: error.to_string(),
+    })
+}
+
+/// The URL standard bounds a port to 16 bits and a vsock port is 32-bit, so
+/// the port of a vsock URL is taken off its authority, and the rest is parsed
+/// as a URL. Returns the URL without the port and the port, or `None` for a
+/// URL of another scheme or with no port. The authority runs from `//` to the
+/// first `/`, `?` or `#`, and leading C0 controls and spaces are skipped as
+/// the URL standard skips them. The port starts after the first `:`, so a
+/// second `:` is part of the port and refused with it, instead of the URL
+/// crate taking it as a port separator and the text before it as the port.
+fn split_vsock_port(raw: &str) -> Result<Option<(String, &str)>, UrlError> {
+    let unpadded = raw.trim_start_matches(|character: char| character <= ' ');
+    let Some(after) = unpadded
+        .get(..VSOCK_SCHEME.len())
+        .filter(|scheme| scheme.eq_ignore_ascii_case(VSOCK_SCHEME))
+        .and_then(|_| unpadded.get(VSOCK_SCHEME.len()..))
+        .and_then(|rest| rest.strip_prefix("://"))
+    else {
+        return Ok(None);
+    };
+    let (authority, rest) = after.split_at(after.find(['/', '?', '#']).unwrap_or(after.len()));
+    if authority.contains('@') {
+        return Err(UrlError::Userinfo);
+    }
+    Ok(authority
+        .split_once(':')
+        .map(|(cid, port)| (format!("{VSOCK_SCHEME}://{cid}{rest}"), port)))
+}
+
 /// The scheme is not a special one, so the URL crate treats the host as an
-/// opaque string and returns the port already parsed as a 16-bit number, which
-/// is the range of the vsock listeners of the server. What is left to check is
-/// the cid, a plain 32-bit number.
-fn vsock_endpoint(url: &Url) -> Result<Endpoint, UrlError> {
+/// opaque string. The cid is a plain 32-bit number, and so is the port, which
+/// [`split_vsock_port`] took off before the URL crate saw it.
+fn vsock_endpoint(url: &Url, port: Option<&str>) -> Result<Endpoint, UrlError> {
     let host = url.host_str().unwrap_or_default();
     if host.is_empty() {
         return Err(UrlError::MissingCid);
@@ -256,8 +289,17 @@ fn vsock_endpoint(url: &Url) -> Result<Endpoint, UrlError> {
     let cid = host.parse().map_err(|_| UrlError::Cid {
         cid: host.to_owned(),
     })?;
-    let port = url.port().ok_or(UrlError::MissingVsockPort)?;
-    Ok(Endpoint::Vsock { cid, port })
+    let port = port
+        .filter(|port| !port.is_empty())
+        .ok_or(UrlError::MissingVsockPort)?;
+    let number = Some(port)
+        .filter(|port| port.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|port| port.parse::<u32>().ok())
+        .filter(|number| *number != 0 && *number != ANY_PORT)
+        .ok_or_else(|| UrlError::VsockPort {
+            port: port.to_owned(),
+        })?;
+    Ok(Endpoint::Vsock { cid, port: number })
 }
 
 /// A tag is what the kernel module accepts as one: text of the size of the
@@ -319,6 +361,10 @@ pub enum UrlError {
     Cid { cid: String },
     #[error("no port: a {VSOCK_SCHEME} URL must state the server's port explicitly")]
     MissingVsockPort,
+    #[error(
+        "invalid vsock port {port:?}: must be in 1..{ANY_PORT} (0 and {ANY_PORT} are kernel wildcards)"
+    )]
+    VsockPort { port: String },
     #[error("missing device tag: expected {VIRTIO_SCHEME}://<tag>/@namespace")]
     MissingTag,
     #[error("{VIRTIO_SCHEME} URLs do not take a port")]
@@ -421,14 +467,29 @@ mod tests {
         assert_eq!(url.endpoint, Endpoint::Vsock { cid: 2, port: 9000 });
         assert_eq!(url.namespace.as_str(), "ns");
         assert_eq!(url.subpath, b"/sub/deeper");
-        // The whole 32-bit cid range is nameable, and the whole 16-bit port
-        // range with it.
+        // The whole 32-bit cid range is nameable, and the 32-bit port range
+        // with it but for the two ports that ask the kernel for any port.
         assert_eq!(
-            parse("voidport+vsock://4294967295:65535/@ns").endpoint,
+            parse("voidport+vsock://4294967295:4294967294/@ns").endpoint,
             Endpoint::Vsock {
                 cid: u32::MAX,
-                port: u16::MAX,
+                port: ANY_PORT - 1,
             }
+        );
+        assert_eq!(
+            parse("voidport+vsock://3:65536/@ns").endpoint,
+            Endpoint::Vsock {
+                cid: 3,
+                port: 65_536,
+            }
+        );
+        assert_eq!(
+            parse("VOIDPORT+VSOCK://3:70000/@ns").endpoint,
+            Endpoint::Vsock {
+                cid: 3,
+                port: 70_000,
+            },
+            "the scheme is case-insensitive as in every URL"
         );
         assert_eq!(parse("voidport+vsock://1:1/@ns/").subpath, b"");
         assert_eq!(
@@ -460,19 +521,41 @@ mod tests {
                 cid: "4294967296".to_owned(),
             }
         );
-        // A port past 16 bits is refused by the URL grammar itself, which is
-        // the same refusal the tcp scheme gets and the reason the server's own
-        // vsock ports are bounded the same way.
-        assert!(matches!(
-            error("voidport+vsock://2:65536/@ns"),
-            UrlError::Syntax { .. }
-        ));
+        assert_eq!(error("voidport+vsock://2:/@ns"), UrlError::MissingVsockPort);
+        for port in [
+            "0",
+            "4294967295",
+            "4294967296",
+            "+1",
+            "-1",
+            "x",
+            "3:4",
+            ":5",
+        ] {
+            assert_eq!(
+                error(&format!("voidport+vsock://2:{port}/@ns")),
+                UrlError::VsockPort {
+                    port: port.to_owned(),
+                },
+                "{port}"
+            );
+        }
         assert_eq!(error("voidport+vsock://2:1/ns"), UrlError::MissingNamespace);
         assert_eq!(
             error("voidport+vsock://2:1/@ns/a//b"),
             UrlError::EmptySegment
         );
         assert_eq!(error("voidport+vsock://user@2:1/@ns"), UrlError::Userinfo);
+        assert_eq!(
+            error("voidport+vsock://user:secret@2/@ns"),
+            UrlError::Userinfo
+        );
+        assert_eq!(error("voidport+vsock://2:70000/@ns?x=1"), UrlError::Query);
+        assert_eq!(
+            error("voidport+vsock://2:70000/@ns#top"),
+            UrlError::Fragment
+        );
+        assert_eq!(error("voidport+vsock://2:70000?x=1"), UrlError::Query);
     }
 
     #[test]
@@ -608,6 +691,7 @@ mod tests {
             "voidport+unix://%2Ftmp%2Fa%20b.sock/@ns",
             "voidport+vsock://2:9000/@ns/a/b",
             "voidport+vsock://1:65535/@a%20b",
+            "voidport+vsock://3:4294967294/@ns/a%20b",
             "voidport+virtio://voidport-0/@ns/a/b",
             "voidport+virtio://voidport-a%20b/@a%20b",
         ] {

@@ -4,7 +4,6 @@
 //! pair and runs them, so a connection made while the serving process is gone
 //! is queued on its socket.
 
-use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
@@ -30,6 +29,7 @@ mod serving;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use held::HandOverStep;
 pub use held::Held;
 pub use message::PairError;
 use message::{Answer, Outgoing, PairEnd, ToHolder};
@@ -155,37 +155,51 @@ async fn exchange(
 ) -> ServingHistory {
     let mut history = ServingHistory::default();
     let mut exited = pin!(exited);
-    let (mut outbox, mut talking) = match held.hand_over() {
-        Ok(outbox) => (outbox, true),
-        Err(error) => {
-            end(ServingError::Exchange(error));
-            (VecDeque::new(), false)
-        }
-    };
+    let mut hand_over = HandOverStep::default();
+    let mut stop_owed = false;
+    let mut talking = true;
+    // The one message being sent. The pair is not read while it is unsent, so
+    // a serving side that does not read its answers is held back by the pair
+    // instead of growing what the holder keeps.
+    let mut unsent: Option<Outgoing> = None;
     // One request at a time is answered, in the order of the requests, so the
     // pair is not read while a bind runs.
     let mut binding = None;
     loop {
+        if talking && unsent.is_none() {
+            match next_unprompted(held, &mut hand_over, &mut stop_owed) {
+                Ok(next) => unsent = next,
+                Err(error) => {
+                    end(ServingError::Exchange(error));
+                    talking = false;
+                }
+            }
+        }
+        // No serving process runs the listeners after this one, which closes
+        // its copies once the stop begins. A connection made during its drain
+        // is refused instead of queued unanswered. A hand-over that the stop
+        // interrupts still hands every listener first, so the serving process
+        // never finds one missing and asks to bind it again.
+        if history.stop_asked && (hand_over == HandOverStep::Done || !talking) {
+            held.close_listeners();
+        }
         // A stop or a message that arrives together with the exit still
         // counts, so their branches come first.
         let handled = tokio::select! {
             biased;
             () = stop.as_mut(), if !history.stop_asked => {
                 history.stop_asked = true;
-                // No serving process runs the listeners after this one, which
-                // closes its copies once the stop begins. A connection made
-                // during its drain is refused instead of queued unanswered.
-                held.close_listeners();
-                Outgoing::new(&Answer::Stop, []).map(|answer| outbox.push_back(answer))
+                stop_owed = true;
+                Ok(())
             }
-            (config, bound) = finished(&mut binding) => {
+            (config, bound) = finished(&mut binding), if unsent.is_none() => {
                 binding = None;
-                held.add(config, bound).map(|answer| outbox.push_back(answer))
+                history.answer_bound(held, config, bound).map(|answer| unsent = Some(answer))
             }
-            received = pair.receive::<ToHolder>(0), if talking && binding.is_none() => match received {
+            received = pair.receive::<ToHolder>(0), if talking && binding.is_none() && unsent.is_none() => match received {
                 Ok(Some((message, _none_contained))) => match history.handle(held, ready, message) {
                     Ok(Handling::Answer(answer)) => {
-                        outbox.push_back(answer);
+                        unsent = Some(answer);
                         Ok(())
                     }
                     Ok(Handling::Bind(config)) => {
@@ -206,7 +220,7 @@ async fn exchange(
                 }
                 Err(error) => Err(error),
             },
-            sent = send_first(pair, &outbox), if talking => sent.map(|()| drop(outbox.pop_front())),
+            sent = send_unsent(pair, unsent.as_ref()), if talking => sent.map(|()| unsent = None),
             exited = exited.as_mut() => {
                 if let Err(error) = exited {
                     end(ServingError::Follow(error));
@@ -257,9 +271,25 @@ async fn joined<T>(task: impl Future<Output = Result<T, JoinError>>) -> T {
         .unwrap_or_else(|failed| std::panic::resume_unwind(failed.into_panic()))
 }
 
-/// Pending while the outbox is empty.
-async fn send_first(pair: &PairEnd, outbox: &VecDeque<Outgoing>) -> Result<(), PairError> {
-    match outbox.front() {
+/// The message the holder sends without a request: the hand-over first, and
+/// then `Stop` once it is owed.
+fn next_unprompted(
+    held: &Held,
+    hand_over: &mut HandOverStep,
+    stop_owed: &mut bool,
+) -> Result<Option<Outgoing>, PairError> {
+    if let Some(message) = held.hand_over(hand_over)? {
+        return Ok(Some(message));
+    }
+    if std::mem::take(stop_owed) {
+        return Outgoing::new(&Answer::Stop, []).map(Some);
+    }
+    Ok(None)
+}
+
+/// Pending while nothing is to be sent.
+async fn send_unsent(pair: &PairEnd, unsent: Option<&Outgoing>) -> Result<(), PairError> {
+    match unsent {
         Some(message) => pair.send(message).await,
         None => std::future::pending().await,
     }
@@ -303,9 +333,28 @@ impl ServingHistory {
                 }
                 Ok(Handling::Done)
             }
+            ToHolder::Bind { .. } if self.stop_asked => {
+                Outgoing::new(&Answer::Stopping, []).map(Handling::Answer)
+            }
             ToHolder::Bind { config } => Ok(Handling::Bind(config)),
             ToHolder::Close { id } => held.close(id).map(Handling::Answer),
         }
+    }
+
+    /// The answer to a `Bind` whose socket is `bound`. A bind that finishes
+    /// once the stop is asked is closed instead of held, so no listener opens
+    /// while the serving process drains.
+    fn answer_bound(
+        self,
+        held: &mut Held,
+        config: Listener,
+        bound: Result<BoundSocket, ListenerError>,
+    ) -> Result<Outgoing, PairError> {
+        if self.stop_asked {
+            drop(bound);
+            return Outgoing::new(&Answer::Stopping, []);
+        }
+        held.add(config, bound)
     }
 
     fn after_exit(self) -> AfterExit {

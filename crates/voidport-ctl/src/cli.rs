@@ -111,9 +111,8 @@ pub struct ListenerArgs {
     /// when the listener goes away.
     #[arg(long, value_name = "PATH")]
     pub unix: Option<PathBuf>,
-    /// A vsock port, for guests of this machine's hypervisor. The range is
-    /// 1..=65535, because a mount URL's port is the URL standard's 16-bit one.
-    /// Port 0 asks the server for a free one.
+    /// A vsock port for hypervisor guests. Use 0 to let the kernel pick a free
+    /// port. Port 4294967295 is rejected as a kernel wildcard.
     #[arg(long, value_name = "PORT")]
     pub vsock: Option<u32>,
     /// A vhost-user socket path, where the frontend of a virtio device sets

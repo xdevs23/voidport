@@ -47,10 +47,7 @@ impl Stream {
             }
             Endpoint::Unix { path } => Ok(Self::Unix(UnixStream::connect(path).await?)),
             Endpoint::Vsock { cid, port } => Ok(Self::Vsock(
-                // The grammar's port is 16-bit and the kernel's is 32-bit. The
-                // listeners of the server are constrained to the range the
-                // grammar can name, so the two agree.
-                VsockStream::connect(VsockAddr::new(*cid, u32::from(*port))).await?,
+                VsockStream::connect(VsockAddr::new(*cid, *port)).await?,
             )),
             Endpoint::Virtio { tag } => Err(io::Error::new(
                 io::ErrorKind::Unsupported,

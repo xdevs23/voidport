@@ -44,16 +44,13 @@ impl DataAddress {
         }
     }
 
-    /// # Panics
-    ///
-    /// Panics where a vsock port is not one that a mount URL can name.
     #[must_use]
     pub fn endpoint(&self) -> Endpoint {
         match self {
             Self::Unix(path) => Endpoint::Unix { path: path.clone() },
             Self::Vsock { port } => Endpoint::Vsock {
                 cid: LOOPBACK_CID,
-                port: u16::try_from(*port).expect("a port a mount URL can name"),
+                port: *port,
             },
         }
     }

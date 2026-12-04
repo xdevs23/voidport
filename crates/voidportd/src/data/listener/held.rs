@@ -51,7 +51,8 @@ impl HeldListener {
 pub trait ListenerSockets: fmt::Debug + Send + Sync {
     /// # Errors
     ///
-    /// [`SocketsError::Bind`] where the listener cannot be bound, and
+    /// [`SocketsError::Bind`] where the listener cannot be bound,
+    /// [`SocketsError::Stopping`] where the holder process is stopping, and
     /// [`SocketsError::Unanswered`] where the request got no answer.
     fn bind(&self, config: &Listener) -> Result<HeldListener, SocketsError>;
 
@@ -68,6 +69,8 @@ pub trait ListenerSockets: fmt::Debug + Send + Sync {
 pub enum SocketsError {
     #[error(transparent)]
     Bind(ListenerError),
+    #[error("holder process is shutting down and cannot bind new listeners")]
+    Stopping,
     #[error(
         "the holder process of voidportd did not send a reply to a request to bind or close a listener"
     )]

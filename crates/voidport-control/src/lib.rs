@@ -32,7 +32,7 @@ pub use socket::{
 #[cfg(feature = "client")]
 pub use socket::{NoControlSocket, find_control_socket};
 
-pub use listener::{ANY_CID, Listener, VSOCK_PORTS, VsockPort};
+pub use listener::{ANY_CID, ANY_PORT, Listener, VsockPort};
 pub use policy::{
     AuthMode, DEFAULT_SQUASH_ID, HostDirectIo, HostId, IdMapping, IdSentinel, NamespaceName,
     NamespaceNameError, NamespaceSpec, OwnershipMode, OwnershipSpec, PermissionMode, Rule, RuleKey,

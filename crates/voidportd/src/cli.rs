@@ -114,11 +114,10 @@ pub struct ShareArgs {
     /// A vsock port to serve on, for guests of this machine's hypervisor.
     /// Repeatable.
     ///
-    /// The listener binds the vsock wildcard, which on a host means every
-    /// guest of it, and the printed mount command names the cid a guest dials
-    /// its host at. The port is 1..=65535, because a mount URL's port is the
-    /// URL standard's 16-bit one. Port 0 asks the server for a free one, and
-    /// the printed mount command shows the port it got.
+    /// The listener binds the vsock wildcard so every guest on this host can
+    /// connect, and the printed mount command shows the host cid. Use port 0
+    /// to pick a free port automatically. Port 4294967295 is rejected as a
+    /// kernel wildcard.
     #[arg(long, value_name = "PORT")]
     pub vsock: Vec<u32>,
     /// Share read-only. Entries show their host bits, and writes fail with

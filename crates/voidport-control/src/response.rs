@@ -208,9 +208,6 @@ pub enum ErrorCode {
     MalformedRequest,
     UnknownOperation,
     InvalidRequest,
-    /// The request line exceeded the size bound. The connection closes after
-    /// this response.
-    RequestTooLarge,
     NotFound,
     AlreadyExists,
     InvalidConfiguration,
@@ -231,7 +228,6 @@ impl ErrorCode {
             Self::MalformedRequest => "malformed-request",
             Self::UnknownOperation => "unknown-operation",
             Self::InvalidRequest => "invalid-request",
-            Self::RequestTooLarge => "request-too-large",
             Self::NotFound => "not-found",
             Self::AlreadyExists => "already-exists",
             Self::InvalidConfiguration => "invalid-configuration",
@@ -301,7 +297,6 @@ mod tests {
             ErrorCode::MalformedRequest,
             ErrorCode::UnknownOperation,
             ErrorCode::InvalidRequest,
-            ErrorCode::RequestTooLarge,
             ErrorCode::NotFound,
             ErrorCode::AlreadyExists,
             ErrorCode::InvalidConfiguration,

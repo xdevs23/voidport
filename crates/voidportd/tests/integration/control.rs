@@ -13,9 +13,8 @@ use voidport_control::{
     NamespaceSpec, OwnershipSpec, PathResolution, PermissionMode, Reply, Request, Response, Rule,
     ShareMode, UnmappedPolicy, XattrRule, XattrVerdict,
 };
-use voidport_rules::MAX_RULE_PATH_LEN;
 use voidport_test_support::create_directory;
-use voidportd::control::{CONTROL_SOCKET_MODE, ControlSocket, MAX_REQUEST_LINE, socket::BindError};
+use voidportd::control::{CONTROL_SOCKET_MODE, ControlSocket, socket::BindError};
 use voidportd::daemon::{DaemonConfig, StartupError};
 use voidportd::state::load_document;
 
@@ -383,18 +382,15 @@ fn resolve_reports_how_a_lookup_of_each_path_would_end() {
     for hidden in ["/project/secret", "/project/secret/key"] {
         assert_eq!(resolve(hidden), resolution(PathResolution::Absent {}));
     }
+    // Resolution reads rules only, so a path of any length is answered.
+    let deep = format!("/project/docs{}", "/x".repeat(4096));
+    assert_eq!(resolve(&deep), host(AdmittedMode::Ro, &deep[1..]));
 
     let refused = client.expect_error(&Request::Resolve {
         namespace: name("project"),
         path: "docs/x".to_owned(),
     });
     assert_eq!(refused.code, ErrorCode::InvalidRequest);
-
-    let too_long = client.expect_error(&Request::Resolve {
-        namespace: name("project"),
-        path: "/a".repeat(MAX_RULE_PATH_LEN / 2 + 1),
-    });
-    assert_eq!(too_long.code, ErrorCode::InvalidRequest);
 }
 
 /// An outside program parses this reply, so its spelling is part of the protocol.
@@ -498,38 +494,30 @@ fn an_empty_line_is_answered_like_any_other_malformed_input() {
     assert_eq!(namespaces, 1);
 }
 
-#[test]
-fn an_oversized_line_is_answered_and_then_the_connection_closes() {
-    let directory = temp("oversized");
-    let server = server(&directory, STATE);
-    let mut client = server.connect();
-
-    let mut line = Vec::with_capacity(MAX_REQUEST_LINE + 32);
-    line.extend_from_slice(br#"{"op":"namespace-show","name":""#);
-    line.resize(MAX_REQUEST_LINE + 16, b'x');
-    let answer = client.send_raw(&line).expect("an answer before the close");
-    let response: Response = serde_json::from_str(&answer).expect("an envelope");
-    assert_eq!(
-        response.as_error().map(|error| error.code),
-        Some(ErrorCode::RequestTooLarge)
-    );
-    assert_eq!(client.read_line(), None, "the connection must close");
-
-    let mut next = server.connect();
-    drop(next.expect_ok(&Request::NamespaceList {}));
+/// A namespace of this many hidden rules, each named at length, encodes as a
+/// request line of several mebibytes.
+fn namespace_with_many_rules(name: NamespaceName) -> NamespaceSpec {
+    let padding = "p".repeat(200);
+    let mut namespace = NamespaceSpec::new(name);
+    namespace.rules = (0..10_000)
+        .map(|index| Rule::new(format!("/bulk/{index:05}{padding}"), ShareMode::Hidden))
+        .collect();
+    namespace
 }
 
 #[test]
-fn a_line_at_the_bound_is_still_served_with_lf_or_crlf() {
-    for crlf in [false, true] {
-        let directory = temp("at-the-bound");
-        let server = server(&directory, STATE);
-        let mut client = server.connect();
+fn a_request_line_of_several_mebibytes_is_applied_with_lf_or_crlf() {
+    let directory = temp("large-request");
+    let server = server(&directory, STATE);
+    let mut client = server.connect();
 
-        // A syntactically valid request padded with spaces to exactly the
-        // content bound. The terminator is framing, not content.
-        let mut line = br#"{"op":"namespace-list"}"#.to_vec();
-        line.resize(MAX_REQUEST_LINE, b' ');
+    for (label, crlf) in [("bulk-lf", false), ("bulk-crlf", true)] {
+        let namespace = namespace_with_many_rules(name(label));
+        let mut line = serde_json::to_vec(&Request::NamespaceCreate {
+            namespace: namespace.clone(),
+        })
+        .expect("the request encodes");
+        assert!(line.len() > 2 * 1024 * 1024, "{} bytes", line.len());
         let answer = if crlf {
             line.extend_from_slice(b"\r\n");
             client.send_raw(&line).expect("an answer")
@@ -537,7 +525,14 @@ fn a_line_at_the_bound_is_still_served_with_lf_or_crlf() {
             client.send_line(&line).expect("an answer")
         };
         let response: Response = serde_json::from_str(&answer).expect("an envelope");
-        assert!(response.as_error().is_none(), "{response:?}");
+        assert_eq!(response, Response::ok(Reply::Done {}), "{label}");
+
+        let Reply::Namespace { namespace: stored } =
+            client.expect_ok(&Request::NamespaceShow { name: name(label) })
+        else {
+            panic!("expected a namespace");
+        };
+        assert_eq!(stored.rules, namespace.rules, "{label}");
     }
 }
 

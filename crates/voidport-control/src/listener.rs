@@ -7,7 +7,6 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -17,27 +16,26 @@ use serde::{Deserialize, Serialize};
 /// else; `voidportd` asserts the two agree at compile time.
 pub const ANY_CID: u32 = u32::MAX;
 
-/// Vsock ports are 32-bit in the kernel, but the port of the mount grammar is
-/// the one of the URL standard and therefore 16-bit.
-pub const VSOCK_PORTS: RangeInclusive<u32> = 1..=u16::MAX as u32;
+/// The port that asks the kernel for a free one. Restated from the kernel's
+/// `VMADDR_PORT_ANY` like [`ANY_CID`], and asserted the same way.
+pub const ANY_PORT: u32 = u32::MAX;
 
 /// The state file and the wire spell it as a number, and 0 asks the server for
 /// a free port as it does for a tcp listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(from = "u32", into = "u32")]
 pub enum VsockPort {
-    /// A free port, chosen by the server when it binds.
+    /// A free port, chosen by the kernel when the server binds.
     Any,
     Number(NonZeroU32),
 }
 
 impl VsockPort {
+    /// Whether this names [`ANY_PORT`], the kernel's wildcard, which a
+    /// listener spells as 0 so that the two do not both mean any port.
     #[must_use]
-    pub fn fits_mount_url(self) -> bool {
-        match self {
-            Self::Any => true,
-            Self::Number(port) => VSOCK_PORTS.contains(&port.get()),
-        }
+    pub fn is_kernel_wildcard(self) -> bool {
+        matches!(self, Self::Number(port) if port.get() == ANY_PORT)
     }
 }
 
@@ -77,8 +75,8 @@ pub enum Listener {
         /// The context id to bind. Absent means [`ANY_CID`].
         #[serde(default = "any_cid")]
         cid: u32,
-        /// The port, or [`VsockPort::Any`] for a free one. The server limits
-        /// any other port to [`VSOCK_PORTS`].
+        /// The port, or [`VsockPort::Any`] for a free one. The server refuses
+        /// [`ANY_PORT`] written as a number.
         port: VsockPort,
     },
     #[serde(rename = "vhost-user")]
@@ -163,17 +161,17 @@ mod tests {
     }
 
     #[test]
-    fn port_0_is_any_and_only_the_range_of_a_mount_url_fits() {
+    fn port_0_is_any_and_only_the_kernel_wildcard_is_marked() {
         assert_eq!(VsockPort::from(0), VsockPort::Any);
         assert_eq!(u32::from(VsockPort::Any), 0);
-        for number in [1, 65_535, 65_536, u32::MAX] {
+        assert!(!VsockPort::Any.is_kernel_wildcard());
+        for number in [1, 65_535, 65_536, ANY_PORT - 1, ANY_PORT] {
             let port = VsockPort::from(number);
             assert_ne!(port, VsockPort::Any, "{number}");
             assert_eq!(u32::from(port), number);
             assert_eq!(port.to_string(), number.to_string());
-            assert_eq!(port.fits_mount_url(), number <= 65_535, "{number}");
+            assert_eq!(port.is_kernel_wildcard(), number == ANY_PORT, "{number}");
         }
-        assert!(VsockPort::Any.fits_mount_url());
     }
 
     #[test]

@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 use support::wire::{ROOT, WireClient};
 use support::{ControlClient, RunningServer, TempDir};
-use voidport_control::{ErrorCode, Listener, ListenerInfo, Reply, Request};
+use voidport_control::{ANY_CID, ANY_PORT, ErrorCode, Listener, ListenerInfo, Reply, Request};
 use voidport_test_support::daemon_config;
-use voidportd::state::{StateDocument, load_document};
+use voidportd::error::render;
+use voidportd::state::{ServerSettingsError, StateDocument, load_document};
 
 const TCP_LISTENER: &str = "[[server.listeners]]\ntransport = \"tcp\"\naddr = \"127.0.0.1:0\"\n";
 
@@ -378,20 +379,25 @@ fn removing_an_endpoint_the_server_does_not_serve_is_a_typed_error() {
     assert_eq!(case.persisted(), before);
 }
 
-/// The vsock port range is validated by the settings check that a state file
-/// takes at load, so nothing is bound and no vsock transport is needed.
+/// The vsock port is validated by the settings check that a state file takes
+/// at load, so nothing is bound and no vsock transport is needed.
 #[test]
 fn a_runtime_vsock_port_is_validated_exactly_as_a_configured_one() {
     let case = Case::tcp("listener-vsock-port");
     let mut client = case.control();
     let before = case.persisted();
 
-    let port = 70_000;
     let error = client.expect_error(&Request::ListenerAdd {
-        listener: Listener::vsock(port),
+        listener: Listener::vsock(ANY_PORT),
     });
-    assert_eq!(error.code, ErrorCode::InvalidConfiguration, "{port}");
-    assert!(error.message.contains(&format!("port {port}")), "{error}");
-    assert!(error.message.contains("1..=65535"), "{error}");
+    assert_eq!(error.code, ErrorCode::InvalidConfiguration);
+    assert_eq!(
+        error.message,
+        render(&ServerSettingsError::VsockPort {
+            cid: ANY_CID,
+            port: ANY_PORT,
+        }),
+        "the refusal is the one a state file gets at load"
+    );
     assert_eq!(case.persisted(), before);
 }

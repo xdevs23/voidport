@@ -1,6 +1,5 @@
 //! What the holder process has open for its whole life.
 
-use std::collections::VecDeque;
 use std::os::fd::AsFd as _;
 use std::path::Path;
 
@@ -24,6 +23,17 @@ pub struct Held {
     /// Released after the sockets, so a voidportd started next on the same
     /// state file finds their paths free.
     lock: InstanceLock,
+}
+
+/// Where a hand-over stands: the message [`Held::hand_over`] makes next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum HandOverStep {
+    #[default]
+    Lock,
+    Control,
+    /// The held listener at this index, or `Handed` past the last one.
+    Listener(usize),
+    Done,
 }
 
 #[derive(Debug)]
@@ -86,16 +96,32 @@ impl Held {
         LaunchSummary::new(seed.namespace(), &endpoints, self.control.path())
     }
 
-    /// The messages that hand everything held to a serving process.
-    pub(super) fn hand_over(&self) -> Result<VecDeque<Outgoing>, PairError> {
-        let mut outbox = VecDeque::with_capacity(self.listeners.len() + 3);
-        outbox.push_back(Outgoing::new(&HandOver::Lock, self.lock.descriptors())?);
-        outbox.push_back(Outgoing::new(&HandOver::Control, [self.control.as_fd()])?);
-        for listener in &self.listeners {
-            outbox.push_back(listener.message(HandOver::Listener)?);
-        }
-        outbox.push_back(Outgoing::new(&HandOver::Handed, [])?);
-        Ok(outbox)
+    /// The message of the hand-over `at` its step, which then moves to the
+    /// next one, or `None` once everything held is handed over. A message is
+    /// made only when it is to be sent, so the copies of the descriptors of one
+    /// message at a time are open, and a listener closed meanwhile is not
+    /// handed over.
+    pub(super) fn hand_over(&self, at: &mut HandOverStep) -> Result<Option<Outgoing>, PairError> {
+        let (message, next) = match *at {
+            HandOverStep::Lock => (
+                Outgoing::new(&HandOver::Lock, self.lock.descriptors())?,
+                HandOverStep::Control,
+            ),
+            HandOverStep::Control => (
+                Outgoing::new(&HandOver::Control, [self.control.as_fd()])?,
+                HandOverStep::Listener(0),
+            ),
+            HandOverStep::Listener(index) => match self.listeners.get(index) {
+                Some(listener) => (
+                    listener.message(HandOver::Listener)?,
+                    HandOverStep::Listener(index + 1),
+                ),
+                None => (Outgoing::new(&HandOver::Handed, [])?, HandOverStep::Done),
+            },
+            HandOverStep::Done => return Ok(None),
+        };
+        *at = next;
+        Ok(Some(message))
     }
 
     /// Keeps a socket bound for `Bind` and returns the answer.
@@ -134,7 +160,7 @@ impl Held {
     }
 
     /// Drops every held listener, which closes it and unlinks its unix path.
-    /// A message still queued has its own copy of each socket.
+    /// A message made before has its own copy of each socket.
     pub(super) fn close_listeners(&mut self) {
         self.listeners.clear();
     }
@@ -156,6 +182,7 @@ mod tests {
 
     use super::super::message::PairEnd;
     use super::super::serving::{Handed, receive_hand_over};
+    use super::super::tests::hand_over;
     use super::*;
     use crate::data::listener::HeldListener;
 
@@ -184,16 +211,8 @@ mod tests {
         let (holder_end, serving_end) = channel::pair().expect("a socket pair");
         let holder_end = PairEnd::new(holder_end).expect("the holder end is watched");
         let serving_end = PairEnd::new(serving_end).expect("the serving end is watched");
-        let handing_over = async {
-            for message in held.hand_over().expect("the hand-over is encoded") {
-                holder_end
-                    .send(&message)
-                    .await
-                    .expect("the message is sent");
-            }
-        };
         let ((), received) = tokio::join!(
-            handing_over,
+            hand_over(&held, &holder_end),
             receive_hand_over(&serving_end, &state_file, &control_socket)
         );
         let Handed {

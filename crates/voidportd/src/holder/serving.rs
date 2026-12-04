@@ -172,6 +172,9 @@ impl Ask {
             (Self::Bind { answer, .. }, Answer::BindFailed { failure }) => {
                 settle(answer, Err(SocketsError::Bind(failure.into())));
             }
+            (Self::Bind { answer, .. }, Answer::Stopping) => {
+                settle(answer, Err(SocketsError::Stopping));
+            }
             (Self::Close { id, answer }, Answer::Closed { id: closed }) if id == closed => {
                 settle(answer, Ok(()));
             }

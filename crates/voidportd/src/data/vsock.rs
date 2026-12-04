@@ -4,16 +4,14 @@
 //! and [`Acceptor`] hands the descriptor to the reactor later.
 
 use std::io;
-use std::ops::RangeInclusive;
 use std::os::fd::AsFd as _;
 
 use tokio::io::unix::AsyncFd;
 use tokio_vsock::VsockAddr;
-use voidport_control::{VSOCK_PORTS, VsockPort};
+use voidport_control::{ANY_PORT, VsockPort};
 use voidport_vsock::{ReadHalf, WriteHalf};
 
 use super::conn::DataStream;
-use crate::random;
 
 #[derive(Debug)]
 pub struct Acceptor {
@@ -45,53 +43,16 @@ impl Acceptor {
     }
 }
 
-/// The kernel lets only a privileged process bind the ports below it.
-const FIRST_ANY_PORT: u32 = 1024;
-
-const ANY_PORTS: RangeInclusive<u32> = FIRST_ANY_PORT..=*VSOCK_PORTS.end();
-
-/// [`VsockPort::Any`] binds a free port inside [`ANY_PORTS`], the range that a
-/// mount URL accepts. The port chosen by the kernel for a vsock bind is a
-/// 32-bit number, mostly above that range, so a listener on it would print a
-/// mount line that no client can parse.
+/// [`VsockPort::Any`] lets the kernel choose a free port.
 pub fn bind(cid: u32, port: VsockPort) -> io::Result<vsock::VsockListener> {
-    let listener = match port {
-        VsockPort::Any => bind_any(cid)?,
-        VsockPort::Number(port) => vsock::VsockListener::bind_with_cid_port(cid, port.get())?,
+    let port = match port {
+        VsockPort::Any => ANY_PORT,
+        VsockPort::Number(port) => port.get(),
     };
+    let listener = vsock::VsockListener::bind_with_cid_port(cid, port)?;
     listener.set_nonblocking(true)?;
     crate::socket::listen_at_system_maximum(&listener)?;
     Ok(listener)
-}
-
-/// The start differs per call so that binds running at the same time do not
-/// try the same ports in the same order, and so that a port released a moment
-/// ago is not the first one tried by the next bind.
-fn bind_any(cid: u32) -> io::Result<vsock::VsockListener> {
-    let span = ANY_PORTS.end() - ANY_PORTS.start() + 1;
-    let first = ANY_PORTS.start() + u32::from_le_bytes(random::bytes()?) % span;
-    bind_in(cid, &ANY_PORTS, first)
-}
-
-fn search_order(ports: &RangeInclusive<u32>, first: u32) -> impl Iterator<Item = u32> {
-    (first..=*ports.end()).chain(*ports.start()..first)
-}
-
-fn bind_in(cid: u32, ports: &RangeInclusive<u32>, first: u32) -> io::Result<vsock::VsockListener> {
-    for port in search_order(ports, first) {
-        match vsock::VsockListener::bind_with_cid_port(cid, port) {
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
-            bound => return bound,
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AddrInUse,
-        format!(
-            "every vsock port from {} to {} is in use",
-            ports.start(),
-            ports.end()
-        ),
-    ))
 }
 
 /// Split at accept time, not in [`DataStream::split`], because duplicating a
@@ -130,7 +91,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bind_on_any_port_claims_distinct_ports_of_the_range() {
+    fn a_bind_on_any_port_claims_distinct_ports_chosen_by_the_kernel() {
         if !voidport_test_host::vsock::preflight() {
             return;
         }
@@ -139,7 +100,8 @@ mod tests {
             .collect();
         let mut ports: Vec<u32> = listeners.iter().map(port_of).collect();
         for port in &ports {
-            assert!(ANY_PORTS.contains(port), "{port}");
+            assert_ne!(*port, 0);
+            assert_ne!(*port, ANY_PORT, "a bound port is never the wildcard");
         }
         ports.sort_unstable();
         ports.dedup();
@@ -147,33 +109,14 @@ mod tests {
     }
 
     #[test]
-    fn a_search_skips_a_port_in_use_and_reports_a_range_in_use() {
+    fn a_numbered_port_in_use_is_refused() {
         if !voidport_test_host::vsock::preflight() {
             return;
         }
         let held = bind(vsock::VMADDR_CID_ANY, VsockPort::Any).expect("a free port binds");
-        let taken = port_of(&held);
-
-        let listener = bind_in(vsock::VMADDR_CID_ANY, &ANY_PORTS, taken)
-            .expect("another port of the range is free");
-        assert_ne!(port_of(&listener), taken);
-
-        let error = bind_in(vsock::VMADDR_CID_ANY, &(taken..=taken), taken)
-            .expect_err("the only port of the range is in use");
+        let taken = VsockPort::from(port_of(&held));
+        let error = bind(vsock::VMADDR_CID_ANY, taken).expect_err("the port is in use");
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("from {taken} to {taken}")),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn a_search_wraps_around_the_range() {
-        let order = |first| search_order(&(10..=14), first).collect::<Vec<_>>();
-        assert_eq!(order(12), [12, 13, 14, 10, 11]);
-        assert_eq!(order(10), [10, 11, 12, 13, 14]);
     }
 
     #[tokio::test]

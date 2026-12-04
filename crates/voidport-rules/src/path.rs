@@ -8,11 +8,6 @@ use super::pattern::{Pattern, PatternError};
 
 pub const WILDCARD: &str = "*";
 
-/// Aligned with `PATH_MAX`. The cap guarantees that one subscription entry fits
-/// one notification frame. Canonicalization only removes bytes, so a path that
-/// passes has a canonical form no longer than it.
-pub const MAX_RULE_PATH_LEN: usize = 4096;
-
 /// The empty component list is the namespace root. A clone shares the
 /// components.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -30,22 +25,6 @@ impl NamespacePath {
     /// and [`PathError::Component`] if a component is not a valid [`Name`].
     pub fn parse(path: &str) -> Result<Self, PathError> {
         Self::parse_bytes(path.as_bytes())
-    }
-
-    /// The length check runs first, so an oversized path is refused for its length.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PathError::TooLong`] for a longer path, and otherwise as
-    /// [`Self::parse`].
-    pub fn parse_bounded(path: &str) -> Result<Self, PathError> {
-        if path.len() > MAX_RULE_PATH_LEN {
-            return Err(PathError::TooLong {
-                len: path.len(),
-                max: MAX_RULE_PATH_LEN,
-            });
-        }
-        Self::parse(path)
     }
 
     /// # Errors
@@ -85,6 +64,19 @@ impl NamespacePath {
     #[must_use]
     pub fn depth(&self) -> usize {
         self.0.len()
+    }
+
+    /// The bytes of the canonical form, `/` for the root and `/` before each
+    /// component otherwise, without spelling it.
+    #[must_use]
+    pub fn canonical_len(&self) -> usize {
+        if self.is_root() {
+            return 1;
+        }
+        self.0
+            .iter()
+            .map(|component| 1 + component.as_bytes().len())
+            .sum()
     }
 
     #[must_use]
@@ -150,11 +142,10 @@ impl RulePath {
     ///
     /// # Errors
     ///
-    /// Returns [`PathError`] for a path over [`MAX_RULE_PATH_LEN`] bytes, a
-    /// non-absolute path, an invalid component, a misplaced `*`, or a literal
-    /// rule on the root.
+    /// Returns [`PathError`] for a non-absolute path, an invalid component, a
+    /// misplaced `*`, or a literal rule on the root.
     pub fn parse(path: &str) -> Result<Self, PathError> {
-        let parsed = NamespacePath::parse_bounded(path)?;
+        let parsed = NamespacePath::parse(path)?;
         let wildcards = parsed
             .components()
             .iter()
@@ -180,7 +171,7 @@ impl RulePath {
     /// component and [`PathError::InvalidMatch`] for a match the pattern syntax
     /// rejects.
     pub fn parse_match(path: &str, matches: &str) -> Result<Self, PathError> {
-        let directory = NamespacePath::parse_bounded(path)?;
+        let directory = NamespacePath::parse(path)?;
         if directory
             .components()
             .iter()
@@ -253,8 +244,6 @@ pub enum PathError {
     MisplacedWildcard,
     #[error("the namespace root cannot carry a literal rule; it is synthesized by definition")]
     RootLiteral,
-    #[error("a rule path may be at most {max} bytes, and this one is {len}")]
-    TooLong { len: usize, max: usize },
     #[error(
         "a rule with a match names the directory whose children it covers, so \
          its path must not contain a `{WILDCARD}` component"
@@ -305,26 +294,24 @@ mod tests {
     }
 
     #[test]
-    fn rule_paths_are_capped_at_the_hosts_own_path_max() {
-        let longest = format!("/{}", "a".repeat(MAX_RULE_PATH_LEN - 1));
-        assert_eq!(longest.len(), MAX_RULE_PATH_LEN);
-        assert!(RulePath::parse(&longest).is_ok(), "the cap itself is legal");
-
-        let over = format!("/{}", "a".repeat(MAX_RULE_PATH_LEN));
-        assert_eq!(
-            RulePath::parse(&over),
-            Err(PathError::TooLong {
-                len: MAX_RULE_PATH_LEN + 1,
-                max: MAX_RULE_PATH_LEN,
-            })
-        );
+    fn rule_paths_have_no_length_limit_of_their_own() {
+        let long = format!("/{}", "a/".repeat(8192));
+        assert!(matches!(RulePath::parse(&long), Ok(RulePath::Literal(_))));
         assert!(matches!(
-            RulePath::parse(&format!("{over}/*")),
-            Err(PathError::TooLong { .. })
+            RulePath::parse(&format!("{long}/*")),
+            Ok(RulePath::Wildcard(_))
         ));
-        // A mount subpath is not a rule path and has separate rules: the cap
-        // exists to bound what a *subscription entry* can carry.
-        assert!(NamespacePath::parse(&over).is_ok());
+        assert!(RulePath::parse_match(&long, "x*").is_ok());
+    }
+
+    #[test]
+    fn the_canonical_length_is_the_length_of_the_canonical_spelling() {
+        for raw in ["/", "///", "/a", "//a//bc/", "/ä/b"] {
+            let path = NamespacePath::parse(raw).unwrap();
+            assert_eq!(path.canonical_len(), path.to_string().len(), "{raw}");
+        }
+        assert_eq!(NamespacePath::root().canonical_len(), 1);
+        assert_eq!(NamespacePath::parse("//a//bc/").unwrap().canonical_len(), 5);
     }
 
     #[test]
@@ -456,11 +443,6 @@ mod tests {
             RulePath::parse_match("a/b", "x*"),
             Err(PathError::NotAbsolute)
         );
-        let over = format!("/{}", "a".repeat(MAX_RULE_PATH_LEN));
-        assert!(matches!(
-            RulePath::parse_match(&over, "x*"),
-            Err(PathError::TooLong { .. })
-        ));
     }
 
     #[test]

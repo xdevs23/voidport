@@ -1,12 +1,9 @@
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use voidport_control::{Listener, NamespaceName, NamespaceSpec, VSOCK_PORTS};
-
-/// The descriptors one operation uses at once: a rename uses both parents and
-/// both entries.
-pub const MIN_NODE_DESCRIPTOR_BUDGET: usize = 16;
+use voidport_control::{ANY_PORT, Listener, NamespaceName, NamespaceSpec};
 
 /// Field order is emission order, and TOML requires the scalar values of a
 /// table before its sub-tables.
@@ -66,10 +63,11 @@ impl StateDocument {
 pub struct ServerSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_socket: Option<PathBuf>,
-    /// Refused below [`MIN_NODE_DESCRIPTOR_BUDGET`]. Absent means the server
-    /// derives one from the descriptor limit reached at startup. Startup-only.
+    /// Absent means the server derives one from the descriptor limit reached
+    /// at startup. Startup-only. An operation holds its descriptors outside the
+    /// budget, which bounds only the cached ones, so any nonzero budget serves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_descriptor_budget: Option<usize>,
+    pub node_descriptor_budget: Option<NonZeroUsize>,
     /// Absent means the server generates a key at startup and has it in
     /// memory only. Servers given the same file verify the tokens of each other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,20 +83,12 @@ impl ServerSettings {
     ///
     /// # Errors
     ///
-    /// Returns [`ServerSettingsError`] naming the offending setting, or the
-    /// listener whose port no mount URL could name.
+    /// Returns [`ServerSettingsError`] naming the listener whose port is the
+    /// kernel's wildcard written as a number.
     pub fn validate(&self) -> Result<(), ServerSettingsError> {
-        if let Some(budget) = self.node_descriptor_budget
-            && budget < MIN_NODE_DESCRIPTOR_BUDGET
-        {
-            return Err(ServerSettingsError::TooSmall {
-                setting: "node_descriptor_budget",
-                minimum: MIN_NODE_DESCRIPTOR_BUDGET,
-            });
-        }
         for listener in &self.listeners {
             if let Listener::Vsock { cid, port } = listener
-                && !port.fits_mount_url()
+                && port.is_kernel_wildcard()
             {
                 return Err(ServerSettingsError::VsockPort {
                     cid: *cid,
@@ -113,23 +103,16 @@ impl ServerSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ServerSettingsError {
-    #[error("server.{setting} must be at least {minimum}")]
-    TooSmall {
-        setting: &'static str,
-        minimum: usize,
-    },
     #[error(
-        "vsock listener cid {cid} port {port}: a vsock port must be 0 (any free port) or \
-         {}..={}, because a mount URL's port is the URL standard's 16-bit one",
-        VSOCK_PORTS.start(),
-        VSOCK_PORTS.end()
+        "vsock listener cid {cid} port {port}: reserved kernel wildcard port; use 0 to pick a free port"
     )]
     VsockPort { cid: u32, port: u32 },
 }
 
-/// `voidport-control` restates the wildcard cid so that it does not depend on
-/// `vsock`. This checks that both are the same number.
+/// `voidport-control` restates the wildcards so that it does not depend on
+/// `vsock` or `libc`. This checks that both sides are the same numbers.
 const _: () = assert!(voidport_control::ANY_CID == vsock::VMADDR_CID_ANY);
+const _: () = assert!(ANY_PORT == libc::VMADDR_PORT_ANY);
 
 #[cfg(test)]
 mod tests {
@@ -262,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn the_node_descriptor_budget_is_optional_and_has_a_floor() {
+    fn the_node_descriptor_budget_is_optional_and_nonzero() {
         let bare = StateDocument::default();
         assert_eq!(bare.server.node_descriptor_budget, None);
         assert_eq!(bare.server.validate(), Ok(()));
@@ -273,24 +256,22 @@ mod tests {
                 .contains("node_descriptor_budget")
         );
 
-        let configured =
-            StateDocument::from_toml("[server]\nnode_descriptor_budget = 512\n").expect("parses");
-        assert_eq!(configured.server.node_descriptor_budget, Some(512));
-        assert_eq!(configured.server.validate(), Ok(()));
-        assert_eq!(
-            StateDocument::from_toml(&configured.to_toml().expect("serializable")).expect("parses"),
-            configured
-        );
+        for budget in [1, 512] {
+            let text = format!("[server]\nnode_descriptor_budget = {budget}\n");
+            let configured = StateDocument::from_toml(&text).expect("parses");
+            assert_eq!(
+                configured.server.node_descriptor_budget,
+                NonZeroUsize::new(budget)
+            );
+            assert_eq!(configured.server.validate(), Ok(()));
+            assert_eq!(
+                StateDocument::from_toml(&configured.to_toml().expect("serializable"))
+                    .expect("parses"),
+                configured
+            );
+        }
 
-        let tiny =
-            StateDocument::from_toml("[server]\nnode_descriptor_budget = 4\n").expect("parses");
-        assert_eq!(
-            tiny.server.validate().expect_err("below the floor"),
-            ServerSettingsError::TooSmall {
-                setting: "node_descriptor_budget",
-                minimum: MIN_NODE_DESCRIPTOR_BUDGET,
-            }
-        );
+        assert!(StateDocument::from_toml("[server]\nnode_descriptor_budget = 0\n").is_err());
     }
 
     #[test]
@@ -337,20 +318,25 @@ mod tests {
     }
 
     #[test]
-    fn a_vsock_port_is_in_the_range_a_mount_url_accepts_or_is_any() {
+    fn a_vsock_port_is_any_32_bit_port_but_the_kernel_wildcard() {
         let settings = |port| ServerSettings {
             listeners: vec![Listener::vsock(port)],
             ..ServerSettings::default()
         };
-        for port in [0, 1, u32::from(u16::MAX)] {
+        for port in [
+            0,
+            1,
+            u32::from(u16::MAX),
+            u32::from(u16::MAX) + 1,
+            ANY_PORT - 1,
+        ] {
             assert_eq!(settings(port).validate(), Ok(()), "{port}");
         }
-        let too_wide = u32::from(u16::MAX) + 1;
         assert_eq!(
-            settings(too_wide).validate(),
+            settings(ANY_PORT).validate(),
             Err(ServerSettingsError::VsockPort {
                 cid: voidport_control::ANY_CID,
-                port: too_wide,
+                port: ANY_PORT,
             })
         );
     }

@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
@@ -173,8 +174,12 @@ impl Service {
         log_file: Option<PathBuf>,
         memory: Arc<Memory>,
     ) -> Self {
-        let descriptor_budget =
-            DescriptorBudget::sized(loaded.document.server.node_descriptor_budget, descriptors);
+        let configured_budget = loaded
+            .document
+            .server
+            .node_descriptor_budget
+            .map(NonZeroUsize::get);
+        let descriptor_budget = DescriptorBudget::sized(configured_budget, descriptors);
         let state_file = state_file.into();
         let records = RecordHome::for_state_file(&state_file);
         Self {
@@ -385,7 +390,7 @@ impl Service {
             .published
             .namespace(name)
             .ok_or_else(|| not_found(name))?;
-        let path = NamespacePath::parse_bounded(path).map_err(|source| {
+        let path = NamespacePath::parse(path).map_err(|source| {
             ControlError::new(ErrorCode::InvalidRequest, format!("{path:?}: {source}"))
         })?;
         Ok(Reply::Resolution {
@@ -710,6 +715,7 @@ fn persist_error(code: ErrorCode, source: &PersistError) -> ControlError {
 fn sockets_error(source: &SocketsError) -> ControlError {
     let code = match source {
         SocketsError::Bind(_) => ErrorCode::BindFailed,
+        SocketsError::Stopping => ErrorCode::ShuttingDown,
         SocketsError::Unanswered(_) => ErrorCode::Internal,
     };
     ControlError::new(code, render(source))
@@ -761,6 +767,11 @@ pub(super) mod tests {
     use voidport_control::NamespaceName;
 
     pub(in crate::control) fn service() -> Service {
+        service_on(Memory::host())
+    }
+
+    /// A service whose allocations go through `memory`.
+    pub(in crate::control) fn service_on(memory: Arc<Memory>) -> Service {
         let document = StateDocument::default();
         Service::new(
             "state.toml",
@@ -772,7 +783,7 @@ pub(super) mod tests {
             },
             DescriptorLimit::reached(u64::MAX),
             None,
-            Memory::host(),
+            memory,
         )
     }
 

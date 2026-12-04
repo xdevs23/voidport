@@ -37,8 +37,15 @@ pub(super) enum HandOver {
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Answer {
     Listener(Handing),
-    BindFailed { failure: BindFailure },
-    Closed { id: HeldId },
+    BindFailed {
+        failure: BindFailure,
+    },
+    /// The answer to a `Bind` once the holder is asked to stop, which then
+    /// opens no listener.
+    Stopping,
+    Closed {
+        id: HeldId,
+    },
     Stop,
 }
 

@@ -133,20 +133,6 @@ fn a_vsock_listener_binds_from_the_state_file() {
 }
 
 #[test]
-fn a_vsock_port_outside_the_url_grammar_refuses_startup() {
-    let directory = TempDir::new("vsock-port");
-    let error = start(
-        &directory,
-        "[[server.listeners]]\ntransport = \"vsock\"\ncid = 3\nport = 70000\n",
-    )
-    .expect_err("70000 is not a port a mount URL can carry");
-    assert!(matches!(error, StartupError::Load(_)), "{error}");
-    let message = error.to_string();
-    assert!(message.contains("cid 3 port 70000"), "{message}");
-    assert!(message.contains("1..=65535"), "{message}");
-}
-
-#[test]
 fn one_failing_listener_fails_startup() {
     let directory = TempDir::new("partial-listeners");
     let blocked = directory.write("occupied", "not a socket");

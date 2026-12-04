@@ -11,7 +11,7 @@
 //! to the file.
 //!
 //! The name of the file is derived from the namespace name and has to be
-//! bounded, because a namespace name and a filename may both be 255 bytes, and
+//! bounded, because a namespace name has no length limit and a filename does, and
 //! injective, because two namespaces sharing a sidecar would serve the records
 //! of each other. A fixed-width digest of the name satisfies both.
 
@@ -268,8 +268,8 @@ mod tests {
     #[test]
     fn the_derivation_is_bounded_and_injective_over_the_whole_name_grammar() {
         let home = RecordHome::for_state_file(Path::new("state.toml"));
-        let longest = name(&"ä".repeat(127));
-        let file = home.sidecar(&longest);
+        let long = name(&"ä".repeat(4096));
+        let file = home.sidecar(&long);
         let file = file.file_name().expect("a file name").as_encoded_bytes();
         assert!(file.len() < 255, "{} bytes", file.len());
 

@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 
 use support::{RunningServer, TempDir, daemon_config};
-use voidport_control::{NamespaceName, Request, ShareMode, VsockPort};
+use voidport_control::{ANY_PORT, NamespaceName, Request, ShareMode, VsockPort};
 use voidportd::daemon::{DaemonConfig, SEEDED_CONTROL_SOCKET, StartupError};
 use voidportd::data::Transport;
 use voidportd::error::render;
@@ -289,15 +289,15 @@ fn relaunching_the_same_vsock_share_leaves_the_state_file_byte_identical() {
 }
 
 #[test]
-fn a_share_on_a_vsock_port_no_mount_url_could_name_refuses_startup() {
+fn a_share_on_the_kernel_wildcard_vsock_port_refuses_startup() {
     let directory = TempDir::new("startup-vsock-port");
     let state_file = directory.join("state.toml");
-    let port = u32::from(u16::MAX) + 1;
+    let port = ANY_PORT;
     let error = RunningServer::start(
         &config(&state_file).with_seed(vsock_seed(&directory, "project", port)),
         &directory,
     )
-    .expect_err("the port is outside the range that a mount URL accepts");
+    .expect_err("the wildcard written as a number is refused");
     assert!(
         matches!(
             error,
@@ -308,7 +308,7 @@ fn a_share_on_a_vsock_port_no_mount_url_could_name_refuses_startup() {
         "{error}"
     );
     let rendered = render(&error);
-    assert!(rendered.contains("1..=65535"), "{rendered}");
+    assert!(rendered.contains(&port.to_string()), "{rendered}");
     assert_eq!(
         load_document(&state_file).expect("the created file loads"),
         StateDocument::default()

@@ -4,6 +4,7 @@ use voidport_control::{
     HostId, IdSentinel, NamespaceSpec, OwnershipSpec, Rule, ShareMode, UnmappedPolicy, XattrRule,
     XattrVerdict,
 };
+use voidport_proto::limits::{LIMITS, Part};
 use voidport_rules::{
     HostTarget, IdMap, IdMapError, IdMapping, Ownership, OwnershipError, OwnershipMode, RuleSpec,
     RuleTable, ServerIdentity, SquashIds, TableError, XattrRules, XattrRulesError, XattrSpec,
@@ -103,8 +104,10 @@ pub fn build_ownership(
 /// # Errors
 ///
 /// Returns [`NamespaceError::Rules`] for anything the build of the engine
-/// rejects, and [`NamespaceError::NonUtf8Target`] if joining a relative target
-/// onto the state directory produces a path the rule table cannot hold.
+/// rejects, [`NamespaceError::NonUtf8Target`] if joining a relative target
+/// onto the state directory produces a path the rule table cannot hold, and
+/// [`NamespaceError::SharedPathTooLong`] for a rule that shares a path no share
+/// notification can carry.
 pub fn build_rules(rules: &[Rule], environment: &Environment) -> Result<RuleTable, NamespaceError> {
     let specs = rules
         .iter()
@@ -122,7 +125,30 @@ pub fn build_rules(rules: &[Rule], environment: &Environment) -> Result<RuleTabl
             })
         })
         .collect::<Result<Vec<_>, NamespaceError>>()?;
-    RuleTable::build(specs).map_err(NamespaceError::Rules)
+    let table = RuleTable::build(specs).map_err(NamespaceError::Rules)?;
+    check_shared_path_lengths(&table)?;
+    Ok(table)
+}
+
+/// The path of every literal rule that shares travels in the path region of a
+/// share notification, so a longer one could never be announced to a
+/// subscriber. The first such rule in path order is reported.
+fn check_shared_path_lengths(table: &RuleTable) -> Result<(), NamespaceError> {
+    let Some(bound) = LIMITS.bound(Part::Path) else {
+        return Ok(());
+    };
+    table
+        .literal_rules()
+        .filter(|(_, rule)| rule.mode.effective().is_some())
+        .map(|(path, _)| (path, path.canonical_len()))
+        .find(|(_, len)| !u32::try_from(*len).is_ok_and(|len| len <= bound))
+        .map_or(Ok(()), |(path, len)| {
+            Err(NamespaceError::SharedPathTooLong {
+                path: path.to_string(),
+                len,
+                bound,
+            })
+        })
 }
 
 fn share_mode(mode: ShareMode) -> voidport_rules::ShareMode {
@@ -203,6 +229,12 @@ pub enum NamespaceError {
     Graft(#[source] GraftError),
     #[error("host target {target:?} resolves to the non-UTF-8 path {state_dir:?}")]
     NonUtf8Target { target: String, state_dir: String },
+    #[error("rule {path}: shared path is {len} bytes, exceeding the {bound}-byte protocol limit")]
+    SharedPathTooLong {
+        path: String,
+        len: usize,
+        bound: u32,
+    },
 }
 
 #[cfg(test)]
@@ -452,6 +484,39 @@ mod tests {
                 .literal(&path("/a/ro"))
                 .and_then(|rule| rule.mode.effective()),
             Some(EffectiveMode::Ro)
+        );
+    }
+
+    #[test]
+    fn a_shared_path_is_admitted_up_to_the_path_bound_of_the_wire() {
+        let bound = LIMITS.bound(Part::Path).expect("a path is bounded");
+        let at = |len: u32| format!("/{}", "a".repeat(len as usize - 1));
+        let build = |rule: Rule| build_rules(&[rule], &environment());
+
+        for mode in [ShareMode::Rw, ShareMode::Ro] {
+            assert!(build(Rule::new(at(bound), mode).with_target("/srv/a")).is_ok());
+            let refused = build(Rule::new(at(bound + 1), mode).with_target("/srv/a"))
+                .expect_err("one byte past the bound");
+            assert!(
+                matches!(
+                    &refused,
+                    NamespaceError::SharedPathTooLong { len, bound: refused_at, .. }
+                        if *len == bound as usize + 1 && *refused_at == bound
+                ),
+                "{refused}"
+            );
+        }
+
+        let spelled_long = format!("/{}", at(bound));
+        assert_eq!(spelled_long.len(), bound as usize + 1);
+        assert!(
+            build(Rule::new(format!("{spelled_long}/"), ShareMode::Rw).with_target("/srv/a"))
+                .is_ok(),
+            "the canonical form is what travels, not the spelling"
+        );
+        assert!(
+            build(Rule::new(at(bound + 1), ShareMode::Hidden)).is_ok(),
+            "a hidden path is never announced"
         );
     }
 

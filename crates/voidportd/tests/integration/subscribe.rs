@@ -683,36 +683,61 @@ fn a_consumer_that_lets_its_queue_fill_lapses_and_costs_nobody_else() {
     assert_eq!(subscribed_flags(&fixture).iter().filter(|s| **s).count(), 1);
 }
 
+fn path_bound() -> usize {
+    use voidport_proto::limits::{LIMITS, Part};
+
+    LIMITS.bound(Part::Path).expect("a path is bounded") as usize
+}
+
+/// A path of `len` bytes under `parent`.
+fn path_of_len(parent: &str, len: usize) -> String {
+    format!("{parent}/{}", "a".repeat(len - parent.len() - 1))
+}
+
 #[test]
-fn rule_paths_are_capped_at_add_time_and_at_load() {
+fn a_shared_path_at_the_wire_bound_reaches_a_subscriber_and_one_past_it_is_refused_at_add() {
     use voidport_control::ErrorCode;
 
-    let fixture = Fixture::start("subscribe-path-cap");
-    let over = format!("/{}", "a".repeat(voidport_rules::MAX_RULE_PATH_LEN));
-    assert_eq!(over.len(), voidport_rules::MAX_RULE_PATH_LEN + 1);
+    let longest = path_of_len("/tree", path_bound());
+    let over = path_of_len("/tree", path_bound() + 1);
+    let fixture = Fixture::start("subscribe-path-bound");
+    let mut client = fixture.server.mount("plain", "");
+    client.subscribe().expect("subscribed");
+    assert_eq!(client.share_snapshot().len(), 2);
 
     let mut control = fixture.server.connect();
     let error = control.expect_error(&Request::RuleAdd {
         namespace: name("plain"),
-        rule: Rule::new(over.clone(), ShareMode::Hidden),
+        rule: Rule::new(over.clone(), ShareMode::Rw),
     });
     assert_eq!(error.code, ErrorCode::InvalidConfiguration);
-    assert!(
-        error.message.contains("4096"),
-        "the error names the cap: {}",
-        error.message
-    );
+    assert!(error.message.contains(&over), "{}", error.message);
 
     control.apply(&Request::RuleAdd {
         namespace: name("plain"),
-        rule: Rule::new(
-            &over[..voidport_rules::MAX_RULE_PATH_LEN],
-            ShareMode::Hidden,
-        ),
+        rule: Rule::new(longest.clone(), ShareMode::Rw),
     });
+    let entry = ShareLine::new(&longest, "rw", "unknown");
+    assert_eq!(
+        client.share_event(),
+        ShareNotification::Added(entry.clone())
+    );
 
-    let directory = support::TempDir::new("subscribe-path-cap-load");
-    let graft = directory.directory("tree");
+    client.subscribe().expect("a resubscribe is legal");
+    assert!(client.share_snapshot().contains(&entry));
+
+    remove_rule(&fixture, "plain", &longest);
+    assert_eq!(client.share_event(), ShareNotification::Removed(longest));
+}
+
+#[test]
+fn a_state_file_sharing_a_path_past_the_wire_bound_refuses_startup() {
+    use voidportd::daemon::StartupError;
+    use voidportd::state::{LoadError, NamespaceError};
+
+    let directory = support::TempDir::new("subscribe-path-bound-load");
+    let graft = directory.directory("tree").display().to_string();
+    let over = path_of_len(&graft, path_bound() + 1);
     let state = format!(
         r#"
 [[namespaces]]
@@ -725,18 +750,22 @@ target = "{graft}"
 
 [[namespaces.rules]]
 path = "{over}"
-mode = "hidden"
-"#,
-        graft = graft.display(),
+mode = "ro"
+"#
     );
     let state_file = directory.write("state.toml", &state);
     let config = voidport_test_support::daemon_config(&state_file);
     let error = support::RunningServer::start(&config, &directory)
-        .expect_err("a state file with an oversized rule path refuses startup");
-    let rendered = voidportd::error::render(&error);
+        .expect_err("a state file sharing an overlong path refuses startup");
     assert!(
-        rendered.contains("4096"),
-        "startup names the cap: {rendered}"
+        matches!(
+            &error,
+            StartupError::Load(LoadError::Namespace {
+                source: NamespaceError::SharedPathTooLong { path, .. },
+                ..
+            }) if *path == over
+        ),
+        "{error}"
     );
 }
 

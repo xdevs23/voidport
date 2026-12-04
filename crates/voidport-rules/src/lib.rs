@@ -53,7 +53,7 @@ pub use ownership::{
     OwnerPresentation, Ownership, OwnershipError, OwnershipMode, ServerIdentity, SquashIds,
     UnmappedPolicy,
 };
-pub use path::{MAX_RULE_PATH_LEN, NamespacePath, PathError, PatternKey, RulePath};
+pub use path::{NamespacePath, PathError, PatternKey, RulePath};
 pub use pattern::{Pattern, PatternError};
 pub use resolve::{DirContext, DirEntry, DirState, Resolution};
 pub use table::{HostBacking, HostTarget, LiteralRule, RuleSpec, RuleTable, TableError};

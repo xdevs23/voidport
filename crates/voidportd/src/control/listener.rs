@@ -12,8 +12,6 @@ use voidport_tasks::Tasks;
 use super::service::{Handled, Service};
 use crate::socket::HandedUnixSocket;
 
-pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
-
 /// Connections are asked to stop, not aborted: a handler on the blocking pool
 /// still runs when its join handle is dropped, and could persist after the
 /// socket is unlinked and the state file lock is released.
@@ -63,9 +61,10 @@ async fn converse(
 ) -> io::Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
-    let mut line = Vec::new();
     loop {
-        line.clear();
+        // A line of its own for each request, so a connection that waits for
+        // its next request holds nothing of its largest one.
+        let mut line = Vec::new();
         let read = tokio::select! {
             // Shutdown outranks a ready line, so a client that sends without
             // pause cannot hold the server open.
@@ -78,27 +77,20 @@ async fn converse(
         if read == 0 {
             return Ok(());
         }
-        let request = trim_line_ending(&line);
-        if request.len() > MAX_REQUEST_LINE {
-            let error = ControlError::new(
-                ErrorCode::RequestTooLarge,
-                format!("a request line must be at most {MAX_REQUEST_LINE} bytes"),
-            );
-            let response = Response::error(error);
-            let _delivery = respond(&mut writer, &response, &mut stop, service.memory()).await?;
-            return Ok(());
-        }
 
         // An empty line is malformed JSON and is answered like any other line.
-        // The line goes to the handler and comes back, so it is never copied.
+        // The line moves to the handler, so it is never copied, and is freed
+        // as soon as it is handled.
         let handler = Arc::clone(&service);
-        let (answer, given_back) = tokio::task::spawn_blocking(move || {
+        let answer = tokio::task::spawn_blocking(move || {
             let answer = handler.handle_line(trim_line_ending(&line));
-            (answer, line)
+            drop(line);
+            answer
         })
         .await
         .map_err(io::Error::other)?;
-        line = given_back;
+        // The freed line can be the room a parked allocation waits for.
+        service.memory().wake();
         let response = match answer {
             Handled::Answered(response) => response,
             Handled::SessionList => Response::ok(service.session_list().await),
@@ -126,15 +118,9 @@ async fn session_list_once_disconnected(
     }
 }
 
-/// How many bytes one line may consume: content, CRLF, and one proof byte.
-fn bound() -> usize {
-    MAX_REQUEST_LINE + 3
-}
-
-/// Reads up to the next newline, and at most [`bound`] bytes, into `line`,
-/// which grows through `memory` as the bytes arrive and parks while the host
-/// refuses its room. Returns the number of bytes read, 0 at the end of the
-/// stream.
+/// Reads up to the next newline into `line`, which grows through `memory` as
+/// the bytes arrive and parks while the host refuses its room. Returns the
+/// number of bytes read, 0 at the end of the stream.
 async fn read_line(
     reader: &mut BufReader<OwnedReadHalf>,
     line: &mut Vec<u8>,
@@ -143,17 +129,15 @@ async fn read_line(
     let mut read = 0;
     loop {
         let available = reader.fill_buf().await?;
-        let room = bound() - read;
-        let newline = available.iter().take(room).position(|&byte| byte == b'\n');
-        let (len, ended) = match newline {
+        let (len, ended) = match available.iter().position(|&byte| byte == b'\n') {
             Some(newline) => (newline + 1, true),
-            None => (available.len().min(room), available.is_empty()),
+            None => (available.len(), available.is_empty()),
         };
         memory.obtain(|attempt| attempt.reserve(line, len)).await;
         line.extend_from_slice(&available[..len]);
         reader.consume(len);
         read += len;
-        if ended || read == bound() {
+        if ended {
             return Ok(read);
         }
     }
@@ -309,10 +293,7 @@ mod tests {
     }
 
     fn response_of(size: usize) -> Response {
-        Response::error(ControlError::new(
-            ErrorCode::RequestTooLarge,
-            "x".repeat(size),
-        ))
+        Response::error(ControlError::new(ErrorCode::Internal, "x".repeat(size)))
     }
 
     #[tokio::test]
@@ -432,18 +413,62 @@ mod tests {
         drop(open);
     }
 
+    /// A connection that stays open after a large request keeps nothing of
+    /// its line, and an allocation parked meanwhile is told of the room.
     #[tokio::test]
-    async fn a_line_is_read_up_to_its_newline_and_at_most_the_bound() {
+    async fn an_answered_request_gives_its_line_back_while_the_connection_stays_open() {
+        let host_full = Arc::new(AtomicBool::new(true));
+        let full = Arc::clone(&host_full);
+        // Only the parked allocation asks for `u16`, so no line is refused.
+        let memory = Memory::refusing(move |ask| ask.is::<u16>() && full.load(Ordering::SeqCst));
+        let mut room: Vec<u16> = Vec::new();
+        let mut parked = std::pin::pin!(memory.obtain(|attempt| attempt.reserve(&mut room, 1)));
+        assert!(
+            crate::data::pending(&mut parked).await,
+            "the allocation parks"
+        );
+        assert_eq!(memory.parked(), 1);
+        // The host has the room now, but only a release in this process wakes
+        // the parked allocation.
+        host_full.store(false, Ordering::SeqCst);
+
+        let service = Arc::new(super::super::service::tests::service_on(Arc::clone(
+            &memory,
+        )));
+        let (server, client) = UnixStream::pair().expect("a socket pair");
+        let (stop, stopped) = watch::channel(false);
+        let conversing = tokio::spawn(converse(server, service, stopped));
+        let (reader, mut writer) = client.into_split();
+        let mut request = vec![b'x'; 2 * 1024 * 1024];
+        request.push(b'\n');
+        writer.write_all(&request).await.expect("sent");
+        let mut reader = BufReader::new(reader);
+        let mut answer = Vec::new();
+        let read = reader.read_until(b'\n', &mut answer).await.expect("read");
+        assert!(read > 0, "the request is answered");
+
+        assert!(
+            !crate::data::pending(&mut parked).await,
+            "the line of the answered request was given back"
+        );
+        drop((reader, writer));
+        conversing
+            .await
+            .expect("joined")
+            .expect("the connection ends at the end of its stream");
+        drop(stop);
+    }
+
+    #[tokio::test]
+    async fn a_line_is_read_whole_up_to_its_newline_at_any_length() {
         let (server, mut client) = UnixStream::pair().expect("a socket pair");
         let (reader, _writer) = server.into_split();
         let mut reader = BufReader::new(reader);
         let memory = voidport_memory::Memory::host();
+        let long = 2 * 1024 * 1024;
         let sending = tokio::spawn(async move {
             client.write_all(b"{}\n").await.expect("sent");
-            client
-                .write_all(&vec![b'x'; bound() + 5])
-                .await
-                .expect("sent");
+            client.write_all(&vec![b'x'; long]).await.expect("sent");
             client.write_all(b"\n{\"a\":1}").await.expect("sent");
         });
         let mut line = Vec::new();
@@ -453,16 +478,12 @@ mod tests {
         };
         assert_eq!(next(&mut line).await, 3);
         assert_eq!(line, b"{}\n");
-        assert_eq!(next(&mut line).await, bound(), "cut at the bound");
-        assert_eq!(next(&mut line).await, 6, "the rest of the long line");
+        assert_eq!(next(&mut line).await, long + 1, "the long line is whole");
+        assert!(line[..long].iter().all(|&byte| byte == b'x'));
+        assert_eq!(line[long], b'\n');
         sending.await.expect("joined");
         assert_eq!(next(&mut line).await, 7, "a last line without a newline");
         assert_eq!(line, b"{\"a\":1}");
         assert_eq!(next(&mut line).await, 0, "the end of the stream");
-    }
-
-    #[test]
-    fn the_read_bound_admits_maximal_content_crlf_and_one_proof_byte() {
-        assert_eq!(bound(), MAX_REQUEST_LINE + 3);
     }
 }

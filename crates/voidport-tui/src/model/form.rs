@@ -89,7 +89,11 @@ impl Form {
         Self::new(
             FormKind::NamespaceCreate,
             vec![
-                Field::text("name", "nonempty, no `/`, at most 255 bytes", ""),
+                Field::text(
+                    "name",
+                    "required; cannot contain `/` or control characters",
+                    "",
+                ),
                 Field::choice(
                     "permission",
                     "how host permission bits present",

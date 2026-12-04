@@ -28,8 +28,8 @@ transport = "vhost-user"
 path = "/run/voidport/vhost-user.sock"
 
 [[namespaces]]
-# What guests mount, as in voidport://10.0.2.2:9000/@project. At most 255
-# bytes, without `/`, NUL or control characters, unique in this file.
+# What guests mount, as in voidport://10.0.2.2:9000/@project. Must not contain
+# `/`, NUL or control characters, and must be unique in this file.
 name = "project"
 
 # "passthrough": host permission bits as they are, also through a read-only

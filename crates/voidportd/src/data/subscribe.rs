@@ -51,15 +51,15 @@ pub enum Notice {
 pub struct Snapshot(Arc<ShareSet>);
 
 impl Snapshot {
-    /// An entry whose path is longer than the kernel accepts for a path is
-    /// left out, because a receiver would fail on its piece.
+    /// Every path fits the path region of a piece, because a namespace refuses
+    /// a rule that shares a longer one.
     pub fn entries(&self) -> impl Iterator<Item = (&String, &ShareEntry)> {
-        self.0.iter().filter(|(path, _)| fits(path))
+        self.0.iter()
     }
 
     #[must_use]
     pub fn count(&self) -> usize {
-        self.entries().count()
+        self.0.len()
     }
 }
 
@@ -397,22 +397,10 @@ fn shared_set(namespace: &Namespace, subpath: &NamespacePath) -> Arc<ShareSet> {
     Arc::new(share_set(namespace, subpath))
 }
 
-fn fits(path: &str) -> bool {
-    path.len() <= LIMITS.path_max.saturating_sub(1) as usize
-}
-
 /// The begin frame contains the number of [`Snapshot::entries`] that the parts
-/// send, and each entry left out is logged. An empty share set still
-/// brackets itself, with the begin and end frames next to each other.
+/// send. An empty share set still brackets itself, with the begin and end
+/// frames next to each other.
 fn snapshot_frames(entries: &Arc<ShareSet>) -> impl Iterator<Item = Notice> + use<> {
-    for path in entries.keys().filter(|path| !fits(path)) {
-        tracing::error!(
-            path,
-            "The snapshot omits a shared folder because its path exceeds the maximum length \
-             allowed by the protocol, so the subscriber does not see that folder. Share the \
-             folder under a shorter path to include it in future snapshots."
-        );
-    }
     let snapshot = Snapshot(Arc::clone(entries));
     let count = snapshot.count();
     let begin = begin_frame(count).map(|begin| Notice::Frame(NoticeFrame::Fixed(begin)));
@@ -760,31 +748,42 @@ mod tests {
         }
     }
 
+    /// A namespace admits a shared path up to the path bound of the wire, so
+    /// a path of exactly that length is framed by every share notification.
     #[test]
-    fn a_path_longer_than_a_path_can_be_is_left_out_of_the_snapshot() {
-        let long = format!("/{}", "c".repeat(LIMITS.path_max as usize));
-        let entries = Arc::new(set(&[
-            ("/a", EffectiveMode::Rw, ShareKind::Directory),
-            (&long, EffectiveMode::Ro, ShareKind::File),
-        ]));
-        let notices: Vec<Notice> = snapshot_frames(&entries).collect();
-        let Some(Notice::Part(part)) = notices.get(1) else {
-            panic!("a part follows the begin");
-        };
-        assert_eq!(part.count(), 1);
-        let Notice::Frame(begin) = &notices[0] else {
-            panic!("the begin is a frame");
-        };
-        let frame = voidport_proto::frame::Frame::parse(begin, &LIMITS).expect("a frame");
+    fn a_path_at_the_wire_bound_is_framed_by_every_share_notification() {
+        use voidport_proto::limits::Part;
+        use voidport_proto::opcode::notifications;
+
+        let bound = LIMITS.bound(Part::Path).expect("a path is bounded") as usize;
+        let longest = format!("/{}", "c".repeat(bound - 1));
+        let at = |mode| set(&[(longest.as_str(), mode, ShareKind::Directory)]);
+        let frames: Vec<u16> = [
+            diff(&ShareSet::new(), &at(EffectiveMode::Rw)),
+            diff(&at(EffectiveMode::Rw), &at(EffectiveMode::Ro)),
+            diff(&at(EffectiveMode::Ro), &ShareSet::new()),
+        ]
+        .iter()
+        .flat_map(|frames| frames.iter().map(|frame| opcode(frame)))
+        .collect();
         assert_eq!(
-            frame
-                .notification::<ShareSnapshotBegin>()
-                .expect("a begin")
-                .body()
-                .entries
-                .get(),
-            1
+            frames,
+            vec![
+                notifications::SHARE_ADDED,
+                notifications::SHARE_CHANGED,
+                notifications::SHARE_REMOVED,
+            ]
         );
+
+        let snapshot = Snapshot(Arc::new(at(EffectiveMode::Rw)));
+        assert_eq!(snapshot.count(), 1);
+        let mut piece = vec![0u8; size_of::<ShareEntryHeader>() + bound];
+        for (path, entry) in snapshot.entries() {
+            assert_eq!(
+                encode_entry(path, entry, &mut piece),
+                Some(size_of::<ShareEntryHeader>() + bound)
+            );
+        }
     }
 
     #[tokio::test]

@@ -92,9 +92,9 @@ impl Session {
                 Transport::Tcp(stream)
             }
             Endpoint::Unix { path } => Transport::Unix(UnixStream::connect(path)?),
-            Endpoint::Vsock { cid, port } => Transport::Vsock(
-                vsock::VsockStream::connect_with_cid_port(*cid, u32::from(*port))?,
-            ),
+            Endpoint::Vsock { cid, port } => {
+                Transport::Vsock(vsock::VsockStream::connect_with_cid_port(*cid, *port)?)
+            }
             Endpoint::Virtio { tag } => {
                 anyhow::bail!("the virtio device {tag} has no socket for the storm to connect to")
             }

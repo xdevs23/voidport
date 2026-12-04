@@ -14,11 +14,9 @@ use serde::{Deserialize, Serialize};
 /// constant, and a test in `voidportd` checks that the two agree.
 pub const DEFAULT_SQUASH_ID: u32 = 65534;
 
-pub const MAX_NAMESPACE_NAME_LEN: usize = 255;
-
-/// Nonempty UTF-8, at most [`MAX_NAMESPACE_NAME_LEN`] bytes, and free of `/`,
-/// NUL and control characters, which could be mistaken for a path separator or
-/// truncate a C string in a mount URL or the registry.
+/// Nonempty UTF-8 free of `/`, NUL and control characters, which could be
+/// mistaken for a path separator or truncate a C string in a mount URL or the
+/// registry.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct NamespaceName(String);
@@ -26,15 +24,12 @@ pub struct NamespaceName(String);
 impl NamespaceName {
     /// # Errors
     ///
-    /// [`NamespaceNameError`] for an empty or too long name, or one that
-    /// contains a separator, a NUL, or any other control character.
+    /// [`NamespaceNameError`] for an empty name, or one that contains a
+    /// separator, a NUL, or any other control character.
     pub fn new(name: impl Into<String>) -> Result<Self, NamespaceNameError> {
         let name = name.into();
         if name.is_empty() {
             return Err(NamespaceNameError::Empty);
-        }
-        if name.len() > MAX_NAMESPACE_NAME_LEN {
-            return Err(NamespaceNameError::TooLong { len: name.len() });
         }
         if name.contains('/') {
             return Err(NamespaceNameError::Separator);
@@ -76,8 +71,6 @@ impl fmt::Display for NamespaceName {
 pub enum NamespaceNameError {
     #[error("a namespace name must not be empty")]
     Empty,
-    #[error("a namespace name must be at most {MAX_NAMESPACE_NAME_LEN} bytes, got {len}")]
-    TooLong { len: usize },
     #[error("a namespace name must not contain a `/` separator")]
     Separator,
     #[error("a namespace name must not contain the control character {character:?}")]
@@ -591,13 +584,15 @@ mod tests {
             NamespaceName::new("a\nb"),
             Err(NamespaceNameError::Control { character: '\n' })
         );
+    }
+
+    #[test]
+    fn a_namespace_name_has_no_length_limit_of_its_own() {
+        let long = "x".repeat(64 * 1024);
         assert_eq!(
-            NamespaceName::new("x".repeat(MAX_NAMESPACE_NAME_LEN + 1)),
-            Err(NamespaceNameError::TooLong {
-                len: MAX_NAMESPACE_NAME_LEN + 1
-            })
+            NamespaceName::new(long.clone()).expect("valid").as_str(),
+            long
         );
-        assert!(NamespaceName::new("x".repeat(MAX_NAMESPACE_NAME_LEN)).is_ok());
     }
 
     #[test]
