@@ -30,7 +30,7 @@ use voidport_memory::Places;
 use crate::data::ino::InoAllocator;
 use crate::data::leases::Leases;
 use crate::data::listener::Transport;
-use crate::data::locks::LockSets;
+use crate::data::locks::{LockSets, SynthesizedFlocks};
 use crate::data::node::{Node, NodeBacking, NodeKey, NodeTable, ROOT_NODE_ID, TableRoom};
 use crate::data::recall::Recalls;
 use crate::data::server::{Identity, Registries};
@@ -114,6 +114,9 @@ pub struct Session {
     locks: Arc<LockSets>,
     /// The free places of the lock sets.
     lock_set_places: Places,
+    /// The `flock(2)` locks of the directories the namespace synthesizes,
+    /// which every session of the server meets.
+    synthesized_flocks: Arc<SynthesizedFlocks>,
     leases: Arc<Leases>,
     recalls: Arc<Recalls>,
 }
@@ -146,6 +149,7 @@ impl Session {
             namespaces,
             peers,
             leases,
+            synthesized_flocks,
         } = registries;
         let Identity {
             ino,
@@ -233,6 +237,7 @@ impl Session {
             connections: Mutex::default(),
             lock_set_places: locks.places(),
             locks,
+            synthesized_flocks,
             leases,
             recalls,
         })

@@ -17,6 +17,7 @@ use voidport_session::time::{deadline_verdict, DeadlineVerdict};
 
 use crate::clock::{now, timeout_of};
 use crate::connection::{Connection, Death};
+use crate::diag::warn_limited;
 use crate::handshake::{Dial, Dialed, Token};
 use crate::thread::Thread;
 
@@ -111,6 +112,9 @@ pub(crate) trait Joiner: Send + Sync + Sized + 'static {
 
     fn serve(this: Arc<Self>, pool: Arc<Pool>, member: Member);
 
+    /// A connection joined the session, before its thread serves it.
+    fn joined(&self);
+
     /// Writes a ping on `member`, and returns once it is answered or the
     /// connection ended.
     fn ping(&self, member: &Member);
@@ -188,12 +192,15 @@ enum Added {
     Ended,
 }
 
+/// What became of a dial. The dials of the request so far go back to it in
+/// each case.
 enum Outcome {
     Joined(Member),
-    /// None joined: the request tries again, with its dials so far.
-    Again(Taking),
-    /// One joined, and the pool could not store it.
-    NoRoom,
+    /// None joined: the request tries again.
+    Again,
+    /// None joined: the kernel refused the dial a thread or memory, or the
+    /// pool could not store the connection that joined.
+    Refused,
 }
 
 enum Afterwards {
@@ -277,7 +284,11 @@ impl Pool {
     }
 
     /// Lends a connection to a request: the one given back last, or one
-    /// dialed for it, after waiting while the core returns wait. `None` once
+    /// dialed for it, after waiting while the core returns wait. A dial the
+    /// kernel refused a thread or memory holds the request back without
+    /// failing it ([`Taking::dial_refused`]). Before the first wait for a
+    /// connection of the pool after each dial, every stream that reads ahead
+    /// ends, so the connections those streams hold come back. `None` once
     /// the session ended.
     pub(crate) fn take<J: Joiner>(self: &Arc<Self>, joiner: &J) -> Result<Option<Lent<'_>>> {
         let mut taking = Taking::default();
@@ -296,13 +307,14 @@ impl Pool {
             match next {
                 Next::Dial => {
                     drop(shared);
-                    taking = match self.dial(joiner, taking)? {
+                    streams_ended = false;
+                    match self.dial(joiner, &mut taking)? {
                         Outcome::Joined(member) => return Ok(Some(self.lend(member))),
-                        Outcome::Again(taking) => taking,
-                        Outcome::NoRoom => return Err(ENOMEM),
-                    };
+                        Outcome::Again => {}
+                        Outcome::Refused => taking.dial_refused(now(), crate::random::seed()),
+                    }
                 }
-                Next::Wait if !streams_ended => {
+                Next::Wait | Next::WaitForThePoolUntil(_) if !streams_ended => {
                     drop(shared);
                     joiner.end_streams();
                     streams_ended = true;
@@ -312,7 +324,7 @@ impl Pool {
                         return Err(ERESTARTSYS);
                     }
                 }
-                Next::WaitUntil(at) => {
+                Next::WaitForThePoolUntil(at) | Next::WaitUntil(at) => {
                     if let DeadlineVerdict::Wait(remaining) = deadline_verdict(at, now()) {
                         let woke = self
                             .changed
@@ -337,12 +349,14 @@ impl Pool {
 
     /// Starts the thread that dials a connection for the request `taking`,
     /// and waits until it joined, a signal ends the wait, or teardown
-    /// cancels the dial.
-    fn dial<J: Joiner>(self: &Arc<Self>, joiner: &J, taking: Taking) -> Result<Outcome> {
+    /// cancels the dial. A dial that cannot start is returned as
+    /// [`unstarted`] decides.
+    fn dial<J: Joiner>(self: &Arc<Self>, joiner: &J, taking: &mut Taking) -> Result<Outcome> {
+        let starting = taking.clone();
         let dialing = Arc::pin_init(
             pin_init!(Dialing {
                 state <- new_mutex!(DialState {
-                    taking,
+                    taking: starting,
                     task: None,
                     outcome: None,
                     left: false,
@@ -350,21 +364,30 @@ impl Pool {
                 done <- new_condvar!("voidport::dialed"),
             }),
             GFP_KERNEL,
-        )?;
+        );
+        let dialing = match dialing {
+            Ok(dialing) => dialing,
+            Err(error) => return unstarted(error),
+        };
         let (pool, joining, cancelling) = (self.clone(), dialing.clone(), dialing.clone());
-        joiner.spawn_dial(
+        let started = joiner.spawn_dial(
             move |joiner| join(joiner, pool, joining),
             move || cancelling.cancel(),
-        )?;
+        );
+        if let Err(error) = started {
+            return unstarted(error);
+        }
         let mut state = dialing.state.lock();
         loop {
             if let Some(outcome) = state.outcome.take() {
+                *taking = core::mem::take(&mut state.taking);
                 return Ok(outcome);
             }
             // Teardown ended the session before it cancelled the dial, which
             // the next take returns.
             if state.left {
-                return Ok(Outcome::Again(core::mem::take(&mut state.taking)));
+                *taking = core::mem::take(&mut state.taking);
+                return Ok(Outcome::Again);
             }
             if dialing.done.wait_interruptible(&mut state) && state.outcome.is_none() {
                 state.left = true;
@@ -592,6 +615,28 @@ impl Pool {
     }
 }
 
+/// What a dial that could not start, for `error`, is to its request. A thread
+/// or memory the kernel refuses is [`Outcome::Refused`]: the request waits
+/// for a connection of the pool and dials again after a pause. A signal
+/// returns to the request, and so does `EIO` from teardown, which joined
+/// every thread of the session. Any other error returns to the request too.
+fn unstarted(error: Error) -> Result<Outcome> {
+    if error == ENOMEM || error == EAGAIN {
+        warn_limited!(
+            Transport,
+            "dial thread start refused ({error:?}); waiting for a pooled connection before retrying"
+        );
+        return Ok(Outcome::Refused);
+    }
+    if error != ERESTARTSYS && error != EINTR && error != EIO {
+        warn_limited!(
+            Transport,
+            "dial thread start failed ({error:?}); failing request"
+        );
+    }
+    Err(error)
+}
+
 /// The thread that dials a connection for one request: joins it to the
 /// session, lends it to the request or leaves it idle, and is then the
 /// thread of that connection. A dial that fails to connect to the server may
@@ -617,20 +662,14 @@ fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
                 let member = Member { connection, place };
                 (Outcome::Joined(member.clone()), Afterwards::Serve(member))
             }
-            Added::NoRoom => (Outcome::NoRoom, Afterwards::Done),
-            Added::Ended => (
-                Outcome::Again(core::mem::take(&mut state.taking)),
-                Afterwards::Done,
-            ),
+            Added::NoRoom => (Outcome::Refused, Afterwards::Done),
+            Added::Ended => (Outcome::Again, Afterwards::Done),
         },
         Err(dial) => {
             let afterwards = pool
                 .dial_failed(&mut state.taking, dial.failure())
                 .map_or(Afterwards::Done, Afterwards::Ping);
-            (
-                Outcome::Again(core::mem::take(&mut state.taking)),
-                afterwards,
-            )
+            (Outcome::Again, afterwards)
         }
     };
     if !state.left {
@@ -641,7 +680,10 @@ fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
     drop(state);
     dialing.done.notify_all();
     match afterwards {
-        Afterwards::Serve(member) => J::serve(joiner, pool, member),
+        Afterwards::Serve(member) => {
+            joiner.joined();
+            J::serve(joiner, pool, member);
+        }
         Afterwards::Ping(subscribed) => {
             joiner.ping(&subscribed);
             pool.pinged(&subscribed);

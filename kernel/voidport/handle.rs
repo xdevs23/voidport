@@ -20,8 +20,8 @@ pub(crate) struct Handle {
     id: u64,
     flags: u32,
     pages: Pages,
-    /// The lock owner of the open file description, whose record locks on
-    /// the file end with the release of the handle.
+    /// The lock owner of the open file description, whose `flock(2)` lock and
+    /// record locks on the file end with the release of the handle.
     lock_owner: u64,
 }
 
@@ -144,20 +144,18 @@ impl Writers {
 
     /// The last handle stays while the mapping is `dirty`: a writeback that a
     /// fatal signal ended leaves dirty folios for a later writeback, and the
-    /// eviction of the inode gives the handle back.
-    fn remove(&self, id: u64, dirty: bool) {
-        let removed = {
+    /// eviction of the inode gives the handle back. Returns whether it stays.
+    fn remove(&self, id: u64, dirty: bool) -> bool {
+        let (stays, removed) = {
             let mut handles = self.handles.lock();
-            let last = handles.keys().nth(1).is_none();
-            if last && dirty {
-                None
-            } else {
-                handles.remove(&id)
-            }
+            let stays = dirty && handles.keys().nth(1).is_none();
+            let removed = if stays { None } else { handles.remove(&id) };
+            (stays, removed)
         };
         // Giving the handle back acquires a lock that sleeps, so it waits until
         // the spinlock is released.
         drop(removed);
+        stays
     }
 
     pub(crate) fn clear(&self) {
@@ -208,18 +206,32 @@ pub(crate) unsafe fn detach(inode: *mut bindings::inode, file: *mut bindings::fi
         Arc::from_raw(private.cast::<Handle>())
     };
     // SAFETY: the inode of the file being released is live and initialised.
-    unsafe { crate::node::streams(inode) }.remove_handle(handle.id);
-    if handle.writes_in_place() {
-        // A failed writeback leaves its error on the mapping, for the next
-        // fsync of the file.
-        // SAFETY: the inode of the file being released is live and
-        // initialised.
-        unsafe {
-            let mapping = crate::inode::Inode::from_raw(inode).mapping();
-            bindings::filemap_fdatawrite(mapping.as_ptr());
-            let dirty = mapping.is_tagged(crate::mapping::Tag::Dirty);
-            crate::node::writers(inode).remove(handle.id, dirty);
-        }
+    let flock_unlock = unsafe {
+        crate::node::streams(inode).remove_handle(handle.id);
+        crate::node::take_flock_unlock(inode, handle.lock_owner)
+    };
+    if !handle.writes_in_place() {
+        return;
+    }
+    // A failed writeback leaves its error on the mapping, for the next fsync
+    // of the file.
+    // SAFETY: the inode of the file being released is live and initialised.
+    let stays = unsafe {
+        let mapping = crate::inode::Inode::from_raw(inode).mapping();
+        bindings::filemap_fdatawrite(mapping.as_ptr());
+        let dirty = mapping.is_tagged(crate::mapping::Tag::Dirty);
+        crate::node::writers(inode).remove(handle.id, dirty)
+    };
+    if !stays {
+        return;
+    }
+    // The Release of a handle that stays waits for the eviction of the inode,
+    // while the `flock(2)` lock of the open file description ends with its
+    // close: the cleanup worker sends its reserved unlock, also when a fatal
+    // signal ends the closing task. The record locks of the description wait
+    // for the Release.
+    if let Some(unlock) = flock_unlock {
+        handle.session.after_close(unlock, &handle);
     }
 }
 

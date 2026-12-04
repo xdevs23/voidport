@@ -3,7 +3,7 @@ use super::*;
 use std::boxed::Box;
 use std::vec::Vec;
 
-use crate::backoff::Backoff;
+use crate::backoff::Pauses;
 use crate::handshake::Refusal;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -302,7 +302,7 @@ fn a_failed_dial_pings_the_subscription_beside_a_busy_pooled_connection() {
 fn a_failed_dial_with_only_the_subscription_left_pings_it_and_dials_again_after_each_delay() {
     let (mut pool, two, subscription) = only_subscribed_left();
     subscription.pings.set(Pings::Answered);
-    let mut schedule = Backoff::seeded(SEED);
+    let mut schedule = Pauses::seeded(SEED);
     let mut taking = Taking::default();
     let mut now = NOW;
     assert_eq!(next(&mut pool, &taking, now), Next::Dial);
@@ -317,7 +317,7 @@ fn a_failed_dial_with_only_the_subscription_left_pings_it_and_dials_again_after_
             pinged,
             "the session is open while the subscribed connection is pinged once"
         );
-        let at = now.saturating_add(schedule.next_delay());
+        let at = now.saturating_add(schedule.draw().pause.duration());
         assert_eq!(
             next(&mut pool, &taking, now),
             Next::WaitUntil(at),
@@ -328,6 +328,85 @@ fn a_failed_dial_with_only_the_subscription_left_pings_it_and_dials_again_after_
         assert_eq!(next(&mut pool, &taking, at), Next::Dial, "dial {failed}");
         now = at;
     }
+}
+
+#[test]
+fn a_dial_the_kernel_refused_takes_a_connection_given_back_during_its_pause() {
+    let (mut pool, one, first) = opened(8);
+    assert_eq!(take_idle(&mut pool), (one, "one"));
+    let mut taking = Taking::default();
+    assert_eq!(next(&mut pool, &taking, NOW), Next::Dial);
+    taking.dial_refused(NOW, SEED);
+    assert!(matches!(
+        next(&mut pool, &taking, NOW),
+        Next::WaitForThePoolUntil(_)
+    ));
+    assert_eq!(given_back(&mut pool, one), None);
+    assert_eq!(pool.take(&taking, NOW), Ok(Take::Idle(open(one, &first))));
+}
+
+/// A busy connection can carry a request that waits for the refused one, so
+/// the refused request dials again whether or not the pool has connections.
+#[test]
+fn a_dial_the_kernel_refused_dials_again_after_each_pause_whatever_the_pool_has() {
+    type Case = (TestPool, usize, fn(Instant) -> Next);
+    let busy_pool = || {
+        let (mut pool, _, _) = opened(8);
+        assert_eq!(take_idle(&mut pool).1, "one");
+        pool
+    };
+    let subscription_only = || only_subscribed_left().0;
+    let cases: [Case; 2] = [
+        (busy_pool(), 1, Next::WaitForThePoolUntil),
+        (subscription_only(), 0, Next::WaitUntil),
+    ];
+    for (mut pool, pooled, wait) in cases {
+        assert_eq!(pool.connections(), pooled);
+        let mut schedule = Pauses::seeded(SEED);
+        let mut taking = Taking::default();
+        let mut now = NOW;
+        for refused in 1..=3 {
+            assert_eq!(next(&mut pool, &taking, now), Next::Dial, "dial {refused}");
+            taking.dial_refused(now, SEED);
+            let at = now.saturating_add(schedule.draw().pause.duration());
+            let before = Instant::from_nanos(at.as_nanos() - 1);
+            assert_eq!(
+                next(&mut pool, &taking, before),
+                wait(at),
+                "dial {refused} with {pooled} pooled"
+            );
+            now = at;
+        }
+        assert_eq!(next(&mut pool, &taking, now), Next::Dial);
+        assert!(!pool.is_ended(), "refused dials leave the session open");
+    }
+}
+
+/// A connection held by a stream that reads ahead comes back only once that
+/// stream ends, so the request of a refused dial waits for the pool, which
+/// ends those streams, while the pool has a connection. Once the pool has
+/// none, nothing can come back, and the request waits out the pause alone.
+#[test]
+fn a_dial_the_kernel_refused_waits_for_the_pool_only_while_the_pool_has_a_connection() {
+    let (mut pool, _, _) = opened(8);
+    let _subscription = subscribed(&mut pool, 2, "subscribed");
+    let (one, _) = take_idle(&mut pool);
+    let mut taking = Taking::default();
+    assert_eq!(next(&mut pool, &taking, NOW), Next::Dial);
+    taking.dial_refused(NOW, SEED);
+    let at = NOW.saturating_add(Pauses::seeded(SEED).draw().pause.duration());
+    assert_eq!(
+        next(&mut pool, &taking, NOW),
+        Next::WaitForThePoolUntil(at),
+        "the busy connection may be held by a stream that reads ahead"
+    );
+    assert_eq!(lost(&mut pool, one, 0), left(Remaining::Nothing));
+    assert_eq!(
+        next(&mut pool, &taking, NOW),
+        Next::WaitUntil(at),
+        "only the subscribed connection is left"
+    );
+    assert_eq!(next(&mut pool, &taking, at), Next::Dial);
 }
 
 #[test]

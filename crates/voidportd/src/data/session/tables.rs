@@ -5,7 +5,7 @@ use voidport_memory::Promise;
 
 use super::Session;
 use crate::data::handle::HandleTable;
-use crate::data::locks::LockSets;
+use crate::data::locks::{LockSets, SynthesizedFlocks};
 use crate::data::node::{Node, NodeRoom, NodeTable};
 use crate::data::recall::Recalls;
 
@@ -68,6 +68,10 @@ impl Session {
 
     pub fn locks(&self) -> &Arc<LockSets> {
         &self.locks
+    }
+
+    pub fn synthesized_flocks(&self) -> &Arc<SynthesizedFlocks> {
+        &self.synthesized_flocks
     }
 
     pub fn node(&self, id: u64) -> Result<Node, Errno> {

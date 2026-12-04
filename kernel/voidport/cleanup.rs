@@ -26,7 +26,8 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Closing {
     pub(crate) flags: u32,
-    /// The lock owner whose record locks on the file end with the handle.
+    /// The lock owner whose `flock(2)` lock and record locks on the file end
+    /// with the handle.
     pub(crate) lock_owner: Option<u64>,
 }
 
@@ -193,13 +194,15 @@ enum Ownership {
         visit: VisitDirectory,
         listing: Listing,
     },
-    /// A record lock that a Setlk on the node `node_id` places, which
-    /// `unlock` gives back with `reply` when the reply placed it after its
-    /// caller left.
+    /// A lock that a Setlk on the node `node_id` places, which `unlock` gives
+    /// back with `reply` when the reply placed it after its caller left, or
+    /// the `flock(2)` lock of an open file description, which `unlock` gives
+    /// back through the handle `through` once the description closed.
     Lock {
         node_id: u64,
         unlock: SetlkRequest,
         placed: bool,
+        through: Option<Arc<Handle>>,
         reply: Option<Arc<Reply>>,
     },
     /// The Flush of the node `node_id` for the lock owner of `flush`, which
@@ -275,12 +278,33 @@ impl Cleanup {
     }
 
     pub(crate) fn lock(caller: Caller, node_id: u64, unlock: SetlkRequest) -> Result<KBox<Self>> {
+        Self::unlock(caller, node_id, unlock, false)
+    }
+
+    /// The unlock of the `flock(2)` lock that an open file description may
+    /// hold on the node `node_id`, which the worker sends once the
+    /// description closed while its handle stays.
+    pub(crate) fn flock_unlock(
+        caller: Caller,
+        node_id: u64,
+        unlock: SetlkRequest,
+    ) -> Result<KBox<Self>> {
+        Self::unlock(caller, node_id, unlock, true)
+    }
+
+    fn unlock(
+        caller: Caller,
+        node_id: u64,
+        unlock: SetlkRequest,
+        placed: bool,
+    ) -> Result<KBox<Self>> {
         Self::new(
             caller,
             Ownership::Lock {
                 node_id,
                 unlock,
-                placed: false,
+                placed,
+                through: None,
                 reply: Some(callerless_reply::<SetlkResponse>()?),
             },
         )
@@ -302,9 +326,18 @@ impl Cleanup {
     }
 
     pub(crate) fn through(mut self: KBox<Self>, handle: Arc<Handle>) -> KBox<Self> {
-        if let Ownership::Flush { flush, through, .. } = &mut self.ownership {
-            flush.handle = U64::new(handle.id());
-            *through = Some(handle);
+        match &mut self.ownership {
+            Ownership::Flush { flush, through, .. } => {
+                flush.handle = U64::new(handle.id());
+                *through = Some(handle);
+            }
+            Ownership::Lock {
+                unlock, through, ..
+            } => {
+                unlock.handle = U64::new(handle.id());
+                *through = Some(handle);
+            }
+            _ => {}
         }
         self
     }
@@ -334,7 +367,7 @@ impl Cleanup {
     }
 
     /// What the statistics count the references of this record as. The
-    /// unlock of a record lock and a Flush give back none.
+    /// unlock of a lock and a Flush give back none.
     fn reference(&self) -> Option<Reference> {
         match self.ownership {
             Ownership::Node { .. } | Ownership::Directory { .. } => Some(Reference::Node),
@@ -545,7 +578,8 @@ pub(crate) struct Notice {
 #[derive(Clone, Copy)]
 enum NoticeBody {
     Release(ReleaseRequest),
-    /// The unlock of a record lock that a Setlk placed after its caller left.
+    /// The unlock of a lock that a Setlk placed after its caller left, or of
+    /// the `flock(2)` lock of an open file description that closed.
     Unlock(SetlkRequest),
     /// The Flush of a descriptor that a process closed as it died.
     Flush(FlushRequest),
@@ -568,8 +602,9 @@ impl Notice {
 /// or when its session ends.
 pub(crate) struct Callerless {
     notice: Notice,
-    /// The handle a Flush goes through. It is given back once the Flush
-    /// ended, so that the release of the handle comes after the Flush.
+    /// The handle a Flush or the unlock of a `flock(2)` lock goes through. It
+    /// is given back once the request ended, so that the release of the
+    /// handle comes after it.
     through: Option<Arc<Handle>>,
 }
 
@@ -609,16 +644,34 @@ impl Callerless {
 
 /// Identity lookup and session teardown have separate indexes over the same
 /// counts. All index nodes and worker queue storage precede admission.
-#[derive(Default)]
 pub(crate) struct Records {
     live: RBTree<(Kind, u64), BySession>,
     sessions: RBTree<u64, ByIdentity>,
     backlog: Backlog<Batch>,
 }
 
+/// Empty records, whose retries of refused records pause with a jitter of
+/// their own.
+impl Default for Records {
+    fn default() -> Self {
+        Self {
+            live: RBTree::new(),
+            sessions: RBTree::new(),
+            backlog: Backlog::seeded(crate::random::seed()),
+        }
+    }
+}
+
 impl Records {
     pub(crate) fn step(&mut self, now: Instant) -> WorkerStep<Batch> {
         self.backlog.step(now)
+    }
+
+    /// The refused records are attempted at the next step of the worker:
+    /// those of a session that ended end with it, and the others may be
+    /// written on a session or connection that started.
+    pub(crate) fn retry_refused_now(&mut self) {
+        self.backlog.retry_refused_now();
     }
 
     /// Moves a record after its attempt to where the core sends it: the record
@@ -787,12 +840,13 @@ impl Records {
         }
     }
 
-    /// Hands the worker `flush`, the record of a Flush through the handle
-    /// `handle`, in the latest session in which that handle is live. Returns
-    /// the record when the handle is live in none.
-    pub(crate) fn flush_after_close(
+    /// Hands the worker `record`, the record of a Flush or of a `flock(2)`
+    /// unlock through the handle `handle`, in the latest session in which
+    /// that handle is live. Returns the record when the handle is live in
+    /// none.
+    pub(crate) fn after_close(
         &mut self,
-        mut flush: KBox<Cleanup>,
+        mut record: KBox<Cleanup>,
         handle: u64,
     ) -> Option<KBox<Cleanup>> {
         let latest = self
@@ -800,10 +854,10 @@ impl Records {
             .get(&(Kind::Handle, handle))
             .and_then(|sessions| sessions.iter().map(|(generation, _)| *generation).last());
         let Some(generation) = latest else {
-            return Some(flush);
+            return Some(record);
         };
-        flush.admission = Admission::Admitted(generation);
-        self.backlog.arrive(flush);
+        record.admission = Admission::Admitted(generation);
+        self.backlog.arrive(record);
         None
     }
 
@@ -1012,10 +1066,12 @@ fn discharge_handle(
     }
 }
 
-/// Sends the unlock of a record lock that a Setlk placed after its caller
-/// left, with the same owner, range and handle, or the Flush of a descriptor
-/// that a process closed as it died, on a connection of the session of the
-/// record. Once that session ended, the lock ended with it on the server.
+/// Sends the unlock of a lock that a Setlk placed after its caller left, with
+/// the same owner, range and handle, the unlock of the `flock(2)` lock of an
+/// open file description that closed while its handle stays, or the Flush of
+/// a descriptor that a process closed as it died, on a connection of the
+/// session of the record. Once that session ended, the lock ended with it on
+/// the server.
 fn discharge_notice(
     mut cleanup: KBox<Cleanup>,
     generation: u64,
@@ -1027,8 +1083,14 @@ fn discharge_notice(
             node_id,
             unlock,
             placed: true,
+            through,
             reply,
-        } => (*node_id, NoticeBody::Unlock(*unlock), None, reply),
+        } => (
+            *node_id,
+            NoticeBody::Unlock(*unlock),
+            through.clone(),
+            reply,
+        ),
         Ownership::Flush {
             node_id,
             flush,

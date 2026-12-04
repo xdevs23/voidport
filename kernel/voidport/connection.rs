@@ -5,13 +5,16 @@ use kernel::prelude::*;
 use kernel::sync::{new_mutex, Arc, Mutex};
 use kernel::types::Opaque;
 use voidport_proto::error::FramingError;
-use voidport_proto::frame::{Frame, FrameHeader, FrameKind, FRAME_HEADER_LEN};
+use voidport_proto::frame::{
+    Frame, FrameHeader, FrameKind, FrameWriter, FRAME_HEADER_LEN, NOTIFICATION_FIXED_LEN_MAX,
+};
 use voidport_proto::message::{Follows, NotificationBody, RequestBody};
 use voidport_proto::opcode::{NotificationOpcode, Opcode};
 use voidport_proto::ops::dir::{listing_reply_bound, DirEntryHeader};
 use voidport_proto::ops::file::SetlkRequest;
 use voidport_proto::ops::handshake::Pings;
 use voidport_proto::ops::node::ForgetRequest;
+use voidport_proto::ops::recall::Recall;
 use voidport_proto::piece::{self, Closing, Stream as PieceKind};
 use voidport_session::cleanup::{Discharge, Forgot};
 use voidport_session::forgets::{self, Count, Recorded};
@@ -30,7 +33,6 @@ use crate::buffer::Buffer;
 use crate::cleanup::{Callerless, Cleanup};
 use crate::handshake;
 use crate::part::{ended, for_first_bytes, Part, Step};
-use crate::socket::SCRATCH_LEN;
 use crate::stats::{self, Counted, Event, Gauge, Reference};
 use crate::virtio::ChannelWindow;
 use crate::wire::{
@@ -1055,10 +1057,22 @@ pub(crate) enum Received {
     Callerless(Option<KBox<Cleanup>>),
 }
 
+/// The room for a notification the mount reads: the fixed part of every
+/// notification, so one the mount drops is read to its end, and the whole of
+/// a recall, the one the mount handles, which has no variable part.
+pub(crate) const NOTIFICATION_LEN: usize = {
+    let recall = FrameWriter::notification_len::<Recall>(0);
+    if recall > NOTIFICATION_FIXED_LEN_MAX {
+        recall
+    } else {
+        NOTIFICATION_FIXED_LEN_MAX
+    }
+};
+
 /// A notification read whole, with the session of the connection that
 /// received it.
 pub(crate) struct Notification {
-    message: [u8; SCRATCH_LEN],
+    message: [u8; NOTIFICATION_LEN],
     len: usize,
     opcode: NotificationOpcode,
     generation: u64,
@@ -1074,7 +1088,7 @@ impl Notification {
         let Ok(opcode) = frame.notification_opcode() else {
             return Ok(None);
         };
-        let mut copy = [0u8; SCRATCH_LEN];
+        let mut copy = [0u8; NOTIFICATION_LEN];
         let len = message.len();
         copy.get_mut(..len)
             .ok_or(FramingError::LengthOverflow)?

@@ -94,6 +94,10 @@ pub enum Follows {
 }
 
 pub trait WirePayload: WireStruct + WireValidate {
+    /// Whether anything of a length the body declares follows the fixed body:
+    /// a payload of regions, streamed pieces or raw data.
+    const HAS_VARIABLE_PART: bool;
+
     /// # Errors
     ///
     /// The errors of [`WireValidate::validate`] and of the checks that only a
@@ -275,5 +279,21 @@ mod tests {
     fn short_region_splits_keep_the_mismatch_visible() {
         assert_eq!(split_region(&[1, 2, 3], 9), (&[1, 2, 3][..], &[][..]));
         assert_eq!(split_region(&[1, 2, 3], 2), (&[1, 2][..], &[3][..]));
+    }
+
+    #[test]
+    fn a_body_has_a_variable_part_when_it_declares_regions_pieces_or_data() {
+        use crate::ops::file::WriteRequest;
+        use crate::ops::recall::Recall;
+        use crate::ops::share::{ShareAdded, ShareEnded, ShareSnapshotPart};
+
+        let declared = [
+            Recall::HAS_VARIABLE_PART,
+            ShareEnded::HAS_VARIABLE_PART,
+            ShareAdded::HAS_VARIABLE_PART,
+            ShareSnapshotPart::HAS_VARIABLE_PART,
+            WriteRequest::HAS_VARIABLE_PART,
+        ];
+        assert_eq!(declared, [false, false, true, true, true]);
     }
 }

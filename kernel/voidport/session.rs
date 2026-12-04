@@ -4,7 +4,8 @@ use core::time::Duration;
 
 use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, ArcBorrow, CondVar, Mutex};
-use voidport_proto::message::ResponseOutcome;
+use voidport_proto::frame::FrameWriter;
+use voidport_proto::message::{NotificationBody, ResponseOutcome};
 use voidport_proto::opcode::NotificationOpcode;
 use voidport_proto::ops::connection::PingRequest;
 use voidport_proto::ops::file::ReadRequest;
@@ -22,6 +23,7 @@ use crate::connection::ahead::AheadStream;
 use crate::connection::{
     reply_area, sent_of, Claim, ClosedConnection, Connection, ConnectionIdentity, Death, Interrupt,
     Landing, Notification, Outbound, Owed, PageData, Pieces, Received, Reply, Transmit, Wait,
+    NOTIFICATION_LEN,
 };
 use crate::diag::warn_limited;
 use crate::handle::Handle;
@@ -487,12 +489,16 @@ impl Session {
     }
 
     /// Runs `notified` on the thread of a connection for every notification
-    /// of `opcode`.
-    pub(crate) fn listen(&self, opcode: NotificationOpcode, notified: Notified) -> Result {
+    /// of `M`, which a connection reads whole into its notification room.
+    pub(crate) fn listen<M: NotificationBody>(&self, notified: Notified) -> Result {
+        const {
+            assert!(!M::HAS_VARIABLE_PART);
+            assert!(FrameWriter::notification_len::<M>(0) <= NOTIFICATION_LEN);
+        };
         self.listeners
             .lock()
             .notified
-            .push((opcode, notified), GFP_KERNEL)?;
+            .push((M::OPCODE, notified), GFP_KERNEL)?;
         Ok(())
     }
 
@@ -567,15 +573,17 @@ impl Session {
         self.cleanup_ready.notify_one();
     }
 
-    /// Hands the cleanup worker `flush`, the record of a Flush that the
-    /// process closing a descriptor of `handle` could not send as it died.
-    /// Once the session of the handle ended, the locks of the Flush ended with
+    /// Hands the cleanup worker `record`, which a close of a descriptor of
+    /// `handle` leaves to it: the record of a Flush that the process closing
+    /// the descriptor could not send as it died, or of the unlock of the
+    /// `flock(2)` lock of an open file description whose handle stays after
+    /// its close. Once the session of the handle ended, the locks ended with
     /// it, and the record drops.
-    pub(crate) fn flush_after_close(&self, flush: KBox<Cleanup>, handle: &Arc<Handle>) {
-        let flush = flush.through(handle.clone());
+    pub(crate) fn after_close(&self, record: KBox<Cleanup>, handle: &Arc<Handle>) {
+        let record = record.through(handle.clone());
         // An unsent record drops after the lock: the handle it holds may be
         // the last, and its release takes the lock.
-        let unsent = self.records.lock().flush_after_close(flush, handle.id());
+        let unsent = self.records.lock().after_close(record, handle.id());
         drop(unsent);
         self.cleanup_ready.notify_one();
     }
@@ -984,6 +992,7 @@ impl Session {
         drop(state);
         self.changes.notify_all();
         ended.complete();
+        self.retry_refused_cleanup();
     }
 
     /// The first step of a teardown that is decided: a mount without a session
@@ -1034,6 +1043,7 @@ impl Session {
             pool.end(end);
             let ended = self.records.lock().session_ended(pool.generation());
             ended.complete();
+            self.retry_refused_cleanup();
         }
         self.dialer.close();
     }
@@ -1206,6 +1216,11 @@ impl Joiner for Session {
 
     fn serve(this: Arc<Self>, pool: Arc<Pool>, member: Member) {
         serve(this, pool, member);
+    }
+
+    /// The refused cleanup records may be written on the connection now.
+    fn joined(&self) {
+        self.retry_refused_cleanup();
     }
 
     /// The thread of the connection reports the end of a connection that was

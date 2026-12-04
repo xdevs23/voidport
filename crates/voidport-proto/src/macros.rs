@@ -97,6 +97,10 @@ macro_rules! wire_body {
         $(, data = $data:ident)?
     ) => {
         impl $crate::message::WirePayload for $ty {
+            const HAS_VARIABLE_PART: bool = $crate::macros::wire_body!(
+                @variable $($($field)+)? $($stream)? $($data)?
+            );
+
             $(
                 fn validate_encode(&self) -> Result<(), $crate::error::FramingError> {
                     $validate(self)
@@ -120,6 +124,12 @@ macro_rules! wire_body {
                 }
             )?
         }
+    };
+    (@variable) => {
+        false
+    };
+    (@variable $($part:ident)+) => {
+        true
     };
 
     (request $ty:ty => $op:expr $(, $($rest:tt)*)?) => {

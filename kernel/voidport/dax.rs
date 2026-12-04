@@ -221,6 +221,10 @@ impl Slot {
     fn idle(&self) -> bool {
         self.phase == Phase::Ready && self.active_io == 0
     }
+
+    fn being_mapped_or_unmapped(&self) -> bool {
+        matches!(self.phase, Phase::Mapping | Phase::Unmapping)
+    }
 }
 
 /// Whether the device maps a range for reading only. The server answers a
@@ -420,7 +424,7 @@ impl SlotHolder for DaxMount {
         let mut state = self.state.lock();
         state.revoked = true;
         self.changed.notify_all();
-        self.take_back_every(state);
+        self.take_back_every(state, |_| true);
     }
 }
 
@@ -848,31 +852,45 @@ impl DaxMount {
     /// a writer change any file of the mount.
     pub(crate) fn invalidate_all(&self) {
         let _scope = NoFsScope::enter();
-        self.take_back_every(self.state.lock());
+        self.take_back_every(self.state.lock(), |_| true);
     }
 
-    /// Takes every slot back as each one becomes idle. A slot the server is
-    /// mapping is removed at once: nothing uses it yet, and the server may
-    /// hold the map back for as long as the lease of the file waits, so the
-    /// pin that maps it takes the range back once the server answers. A slot
-    /// being unmapped is removed at once too: its guest mappings are already
-    /// zapped and nothing reaches its range, while its unmap may queue behind
-    /// a map the server holds back, so the take-back under way only finds the
-    /// slot gone once the unmap returns. The pins and zaps under way end
-    /// without a signal, so the wait for them is not interruptible.
-    fn take_back_every<'a>(&'a self, mut state: MutexGuard<'a, State>) {
+    /// Takes back every slot of the file `node_id`, with its guest mappings
+    /// zapped, for a recall of the file, whose reply lets a writer of the
+    /// file go ahead. It returns only once no slot of the file is left, so
+    /// the reply never leaves a guest mapping of the file behind.
+    pub(crate) fn invalidate_for_recall(&self, node_id: u64) {
+        let _scope = NoFsScope::enter();
+        self.take_back_every(self.state.lock(), |slot| slot.node_id == node_id);
+    }
+
+    /// Takes every slot that `covers` back as each one becomes idle. A slot
+    /// the server is mapping is removed at once: nothing uses it yet, and the
+    /// server may hold the map back for as long as the lease of the file
+    /// waits, so the pin that maps it takes the range back once the server
+    /// answers. A slot being unmapped is removed at once too: its guest
+    /// mappings are already zapped and nothing reaches its range, while its
+    /// unmap may queue behind a map the server holds back, so the take-back
+    /// under way only finds the slot gone once the unmap returns. The pins
+    /// and zaps under way end without a signal, so the wait for them is not
+    /// interruptible.
+    fn take_back_every<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        covers: impl Fn(&Slot) -> bool,
+    ) {
+        let removed_at_once = |slot: &Slot| covers(slot) && slot.being_mapped_or_unmapped();
+        let taken_back_now = |slot: &Slot| covers(slot) && slot.idle();
         loop {
             let before = state.slots.len();
-            state
-                .slots
-                .retain(|slot| !matches!(slot.phase, Phase::Mapping | Phase::Unmapping));
+            state.slots.retain(|slot| !removed_at_once(slot));
             if state.slots.len() != before {
                 self.changed.notify_all();
             }
-            if state.slots.is_empty() {
+            if !state.slots.iter().any(&covers) {
                 return;
             }
-            match state.slots.iter().position(Slot::idle) {
+            match state.slots.iter().position(taken_back_now) {
                 Some(index) => state = self.take_back(state, index, Zap::FilePages),
                 None => self.changed.wait(&mut state),
             }

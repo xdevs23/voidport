@@ -33,6 +33,7 @@ const FILE_OPERATIONS: bindings::file_operations = bindings::file_operations {
     flush: Some(flush),
     fsync: Some(fsync),
     lock: Some(crate::lock::lock),
+    flock: Some(crate::lock::flock),
     mmap: Some(crate::writeback::mmap),
     llseek: Some(llseek),
     ..pin_init::zeroed()
@@ -48,6 +49,7 @@ pub(crate) static DIR_FILE_OPS: Table<bindings::file_operations> =
         release: Some(release),
         iterate_shared: Some(iterate),
         fsync: Some(fsync),
+        flock: Some(crate::lock::flock),
         llseek: Some(bindings::generic_file_llseek),
         ..pin_init::zeroed()
     });
@@ -332,7 +334,7 @@ unsafe extern "C" fn flush(file: *mut bindings::file, owner: bindings::fl_owner_
             Err(error) if error == ERESTARTSYS => {
                 // SAFETY: as above.
                 if let Some(reserved) = unsafe { take_flush(inode, lock_owner) } {
-                    session.flush_after_close(reserved, &handle);
+                    session.after_close(reserved, &handle);
                 }
                 Ok(())
             }

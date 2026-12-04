@@ -278,6 +278,9 @@ pub struct Setlk {
     pub owner: u64,
     pub lock: FileLock,
     pub wait: bool,
+    /// Whether the lock is a `flock(2)` lock of the open file description
+    /// `owner` over the whole file, which never conflicts with a record lock.
+    pub flock: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -741,19 +744,19 @@ impl Flush {
     }
 }
 
-fn lock_request(arguments: &mut Arguments<'_>) -> Result<(u64, u64, FileLock), Refusal> {
+fn lock_request<'a>(arguments: &mut Arguments<'a>) -> Result<(&'a abi::LkIn, FileLock), Refusal> {
     let lk = arguments.fixed::<abi::LkIn>()?;
     let lock = FileLock::decode(&lk.lk).ok_or(Refusal::Malformed)?;
-    Ok((lk.fh.get(), lk.owner.get(), lock))
+    Ok((lk, lock))
 }
 
 impl Getlk {
     fn decode(node: u64, arguments: &mut Arguments<'_>) -> Result<Self, Refusal> {
-        let (handle, owner, lock) = lock_request(arguments)?;
+        let (lk, lock) = lock_request(arguments)?;
         Ok(Self {
             node,
-            handle,
-            owner,
+            handle: lk.fh.get(),
+            owner: lk.owner.get(),
             lock,
         })
     }
@@ -761,13 +764,14 @@ impl Getlk {
 
 impl Setlk {
     fn decode(node: u64, arguments: &mut Arguments<'_>, wait: bool) -> Result<Self, Refusal> {
-        let (handle, owner, lock) = lock_request(arguments)?;
+        let (lk, lock) = lock_request(arguments)?;
         Ok(Self {
             node,
-            handle,
-            owner,
+            handle: lk.fh.get(),
+            owner: lk.owner.get(),
             lock,
             wait,
+            flock: lk.lk_flags.get() & abi::LK_FLOCK != 0,
         })
     }
 }
@@ -1225,6 +1229,7 @@ pub(crate) mod tests {
                 panic!("a setlk");
             };
             assert_eq!(setlk.wait, wait);
+            assert!(!setlk.flock, "a record lock");
             assert_eq!((setlk.owner, setlk.lock.end, setlk.lock.pid), (11, 9, 77));
         }
         let bytes = request(opcode::GETLK, 5, 2, &[lk.as_bytes()]);
@@ -1238,6 +1243,31 @@ pub(crate) mod tests {
             Some(Refusal::Malformed),
             "a lock type Linux does not have"
         );
+    }
+
+    #[test]
+    fn a_lock_request_marked_flock_is_a_flock_lock_and_others_are_record_locks() {
+        let lk = |lk_flags: u32| abi::LkIn {
+            fh: U64::new(3),
+            owner: U64::new(11),
+            lk: FileLock {
+                start: 0,
+                end: u64::MAX,
+                lock_type: LockType::Read,
+                pid: 77,
+            }
+            .encode(),
+            lk_flags: U32::new(lk_flags),
+            ..abi::LkIn::default()
+        };
+        for (lk_flags, flock) in [(abi::LK_FLOCK, true), (0, false), (!abi::LK_FLOCK, false)] {
+            let bytes = request(opcode::SETLKW, 5, 2, &[lk(lk_flags).as_bytes()]);
+            let Ok(Operation::Setlk(setlk, _)) = decoded(&bytes) else {
+                panic!("a setlk");
+            };
+            assert_eq!(setlk.flock, flock, "lk_flags {lk_flags:#x}");
+            assert!(setlk.wait);
+        }
     }
 
     #[test]

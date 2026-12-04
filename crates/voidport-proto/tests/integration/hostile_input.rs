@@ -8,7 +8,7 @@ use core::fmt;
 
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::attr::{Attr, EntryOut, Timespec};
-use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameKind, FrameWriter, Parsed};
+use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, FrameKind, FrameWriter, Parsed};
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::Limits;
 use voidport_proto::message::{
@@ -31,7 +31,7 @@ use voidport_proto::ops::file::{
     ReadResponse, ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest,
     WriteResponse,
 };
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
+use voidport_proto::ops::handshake::{HelloReply, HelloRequest, TOKEN_LEN_MAX};
 use voidport_proto::ops::node::{
     ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
@@ -178,6 +178,7 @@ fn check_buffer(buf: &[u8], case: Case) {
                 whole.is_err(),
                 "{case}: parse accepted a buffer parse_prefix wants more of"
             );
+            check_hello_reply_need(buf, needed, case);
         }
         Ok(Parsed::Frame(frame)) => {
             let tail = &buf[frame.len()..];
@@ -189,6 +190,21 @@ fn check_buffer(buf: &[u8], case: Case) {
             );
             check_every_body(buf, &frame, case);
         }
+    }
+}
+
+/// A client reads the reply to its hello by what the parser asks for, so the
+/// parser never asks for more than the reply of the longest session token.
+fn check_hello_reply_need(buf: &[u8], needed: usize, case: Case) {
+    let Ok(header) = FrameHeader::parse(buf) else {
+        return;
+    };
+    if header.kind() == FrameKind::Response && matches!(header.opcode(), Ok(Opcode::Hello)) {
+        let longest = FrameWriter::response_len::<HelloReply>(TOKEN_LEN_MAX);
+        assert!(
+            needed <= longest,
+            "{case}: a hello reply asked for {needed} bytes, more than the {longest} of the longest session token"
+        );
     }
 }
 
@@ -1460,5 +1476,72 @@ fn truncations_never_succeed_past_the_data() {
             "{case}: the sample frame itself must parse"
         );
         check_buffer(full, case);
+    }
+}
+
+const FLOCK_SEED: u64 = 0x5EED_0000_0000_0003;
+
+fn flock_setlk_sample(flags: u32) -> Sample {
+    request_sample(
+        "flock setlk request",
+        &SetlkRequest {
+            handle: U64::new(4),
+            lock: sample_lock(),
+            flags: U32::new(flags),
+            reserved: U32::ZERO,
+        },
+        &[],
+    )
+}
+
+#[test]
+fn the_flock_bit_alone_decides_the_lock_domain_of_a_setlk() {
+    use voidport_proto::ops::file::{LockDomain, setlk_flags};
+
+    let mut rng = Rng(FLOCK_SEED);
+    for index in 0..NOISE_CASES * rounds() {
+        let case = Case::seeded("flock setlk request", index, FLOCK_SEED);
+        let drawn =
+            u32::try_from(rng.next_u64() >> 32).expect("the high half of a u64 fits 32 bits");
+        let flock = rng.next_u8() & 1 == 1;
+        let (flags, expected) = if flock {
+            (drawn | setlk_flags::FLOCK, LockDomain::Flock)
+        } else {
+            (drawn & !setlk_flags::FLOCK, LockDomain::Record)
+        };
+        let sample = flock_setlk_sample(flags);
+        let frame = Frame::parse(&sample.bytes, &LIMITS)
+            .unwrap_or_else(|error| panic!("{case}: the sample must parse: {error}"));
+        let request = frame
+            .request::<SetlkRequest>()
+            .unwrap_or_else(|error| panic!("{case}: a Setlk of any flags decodes: {error}"));
+        assert_eq!(
+            request.body().domain(),
+            expected,
+            "{case}: flags {flags:#x}"
+        );
+    }
+}
+
+#[test]
+fn a_flock_setlk_refuses_every_truncation_and_survives_every_single_byte_change() {
+    use voidport_proto::ops::file::setlk_flags;
+
+    let sample = flock_setlk_sample(setlk_flags::FLOCK | setlk_flags::WAIT);
+    let full = &sample.bytes;
+    for cut in 0..full.len() {
+        let case = Case::exhaustive(sample.label, cut);
+        assert!(
+            Frame::parse(&full[..cut], &LIMITS).is_err(),
+            "{case}: parse accepted a truncated frame"
+        );
+    }
+    for at in 0..full.len() {
+        for mask in 1..=u8::MAX {
+            let mut mutated = full.clone();
+            mutated[at] ^= mask;
+            let index = at * usize::from(u8::MAX) + usize::from(mask - 1);
+            check_buffer(&mutated, Case::exhaustive(sample.label, index));
+        }
     }
 }

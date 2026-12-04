@@ -354,7 +354,7 @@ impl<'a> Unconnected<'a> {
 /// The size of the stack buffer that bytes the reader drops are read into. It
 /// is small because it is on the kernel stack of the reading task, and a
 /// longer run of bytes is read through it in turns.
-pub const SCRATCH_LEN: usize = 256;
+const SCRATCH_LEN: usize = 256;
 
 /// What one receive took from the stream.
 enum Received {

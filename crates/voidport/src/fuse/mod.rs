@@ -42,7 +42,7 @@ use voidport_fuse::{
 };
 use voidport_memory::Buffer;
 use voidport_proto::ops::dir::rename_flags;
-use voidport_proto::ops::file::ReadInto;
+use voidport_proto::ops::file::{LockDomain, ReadInto};
 use voidport_proto::ops::recall::Granted;
 use voidport_proto::ops::xattr::setxattr_flags;
 use voidport_session::metadata::{self, MaskedChmod};
@@ -192,7 +192,8 @@ impl VoidportFs {
     /// Each capability is required: without `FUSE_DO_READDIRPLUS` the kernel
     /// sends plain readdir, for which it does no `nlookup` accounting; without
     /// `FUSE_POSIX_LOCKS` it satisfies record locks guest-locally and the server
-    /// never sees them; without `FUSE_AUTO_INVAL_DATA` a same-size overwrite from
+    /// never sees them, and so `flock(2)` locks without `FUSE_FLOCK_LOCKS`;
+    /// without `FUSE_AUTO_INVAL_DATA` a same-size overwrite from
     /// elsewhere stays invisible to a held-open descriptor indefinitely; without
     /// `FUSE_HAS_RESEND` the guardian cannot have the requests a dead client had
     /// read sent again, so a page it cached could outlive the client; without
@@ -200,14 +201,13 @@ impl VoidportFs {
     /// every shared mapping (`FileIo::capabilities`). A kernel without them
     /// fails the mount.
     ///
-    /// `FUSE_FLOCK_LOCKS` is not negotiated: a lock request arrives without the
-    /// `lk_flags` of the kernel and the wire `FileLock` has no lock-namespace
-    /// field, so routing `flock(2)` to the server would conflate it with record
-    /// locks. `flock` is guest-local per mount.
+    /// FUSE sends no `flock(2)` lock of a directory (`fuse_dir_operations` in
+    /// `fs/fuse/dir.c` has no `flock`), so those stay guest-local per mount.
     pub(crate) fn negotiate(self, init: &mut Init) -> Result<Self, MissingCapabilities> {
         init.require(
             InitFlags::DO_READDIRPLUS
                 | InitFlags::POSIX_LOCKS
+                | InitFlags::FLOCK_LOCKS
                 | InitFlags::AUTO_INVAL_DATA
                 | InitFlags::HAS_RESEND
                 | self.cache.pages().file_io().capabilities(),
@@ -938,8 +938,13 @@ impl VoidportFs {
                 caller,
                 interrupt: &interrupt,
             };
+            let domain = if setlk.flock {
+                LockDomain::Flock
+            } else {
+                LockDomain::Record
+            };
             let placed = client
-                .setlk(origin, setlk.node, setlk.handle, lock, setlk.wait)
+                .place_lock(origin, setlk.node, setlk.handle, lock, setlk.wait, domain)
                 .await;
             answer(reply, placed);
         });

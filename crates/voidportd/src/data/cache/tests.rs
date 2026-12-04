@@ -11,12 +11,12 @@ use voidport_test_host::TempDir;
 use super::contend::Claim;
 use crate::data::descriptor_budget::DescriptorBudget;
 use crate::data::leases::{LeaseThread, Leases};
-use crate::data::locks::{LockRoom, Placed};
+use crate::data::locks::{FileFlocks, FileLocks, LockRoom, Placed};
 use crate::data::pending;
 use crate::data::rig::{pinned_file, pinned_path, renew_window, sent_recall, window};
 use crate::data::subscribe::NotificationQueue;
 use crate::host::Io;
-use crate::host::lock::{LockKind, LockRange};
+use crate::host::lock::{FlockMode, LockKind, LockRange};
 
 async fn recall_sent(recalls: &Recalls, queue: &Arc<NotificationQueue>) -> u64 {
     sent_recall(recalls, queue).await.recall.get()
@@ -671,22 +671,29 @@ const LOCK_OWNER: u64 = 1;
 /// A lock of the session through `grant`, which keeps the description of the
 /// session open until the session unlocks the file.
 fn lock(session: &Session, grant: &Grant) {
-    let io = grant
-        .io()
+    let description = grant
+        .lock_description()
         .expect("the description of the session is usable");
+    assert!(matches!(
+        lock_record(session, LockKind::Read, &description),
+        Ok(Placed::Done)
+    ));
+}
+
+fn lock_record(
+    session: &Session,
+    kind: LockKind,
+    description: &Arc<Description>,
+) -> Result<Placed, Errno> {
     let waits = false;
-    let placed = session
-        .locks
-        .place(
-            LOCK_OWNER,
-            LockKind::Read,
-            LockRange::whole_file(),
-            waits,
-            io.description(),
-            LockRoom::default(),
-        )
-        .expect("the file locks");
-    assert!(matches!(placed, Placed::Done));
+    session.locks.place(
+        LOCK_OWNER,
+        kind,
+        LockRange::whole_file(),
+        waits,
+        description,
+        LockRoom::default(),
+    )
 }
 
 fn unlock(session: &Session) {
@@ -739,6 +746,56 @@ async fn a_session_that_locks_the_file_holds_back_the_lease_of_the_other_until_i
         b"data"
     );
     assert!(reading.cache.leased());
+}
+
+/// The lock of the writing session keeps its description open, so the write
+/// lease that the cached handle waits for cannot be gained until it unlocks,
+/// and a lock that waited for that lease would wait for as long.
+#[tokio::test(start_paused = true)]
+async fn a_lock_through_a_handle_whose_session_waits_for_the_lease_is_placed_without_waiting() {
+    let leases = ServedLeases::start(DescriptorBudget::new(2));
+    let scratch = TempDir::new("lock-waiting");
+    let path = scratch.write("file", b"data");
+    let waiting = Session::start(&leases.leases, &path, 1).await;
+    let other = Session::start(&leases.leases, &path, 2).await;
+    let grant = cached(waiting.open(OFlags::RDWR));
+    assert!(waiting.cache.leased(), "the write lease is taken");
+    lock(&waiting, &grant);
+
+    let Err(Unserved::Postponed(breaking)) = other.open(OFlags::RDWR) else {
+        panic!("the open for writing recalls the write lease first");
+    };
+    waiting.answer_recall().await;
+    ends(&breaking).await.expect("the write lease is given up");
+    let written = uncached(other.open(OFlags::RDWR));
+    lock(&other, &written);
+    unlock(&waiting);
+    drop(postponed(grant.io()));
+
+    let description = grant
+        .lock_description()
+        .expect("a lock waits for no lease of the session");
+    assert!(matches!(
+        lock_record(&waiting, LockKind::Read, &description),
+        Ok(Placed::Done)
+    ));
+    assert_eq!(
+        lock_record(&waiting, LockKind::Write, &description).err(),
+        Some(Errno::AGAIN),
+        "the read lock of the writing session is in the way"
+    );
+    let flocks = Arc::new(FileFlocks::new(&Memory::host()));
+    let waits = false;
+    let flocked = flocks.place(
+        LOCK_OWNER,
+        FlockMode::Shared,
+        waits,
+        || Ok(description),
+        LockRoom::default(),
+    );
+    assert!(matches!(flocked, Ok(Placed::Done)));
+    drop(postponed(grant.io()));
+    drop(written);
 }
 
 /// The reading session claims the lease first, and its only waiting request

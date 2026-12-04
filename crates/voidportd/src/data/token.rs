@@ -241,6 +241,10 @@ mod tests {
         let signer = Signer::generated().expect("a generated key");
         let longest = signer.mint(u64::MAX).expect("signed").len();
         assert_eq!(signer.longest(), longest);
+        assert_eq!(
+            longest, TOKEN_LEN_MAX,
+            "the protocol bounds a token by the format this signer mints"
+        );
         for session in [1, 42, u64::from(u32::MAX), u64::MAX - 1] {
             assert!(signer.mint(session).expect("signed").len() <= longest);
         }

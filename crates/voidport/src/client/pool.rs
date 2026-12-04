@@ -312,7 +312,7 @@ impl Pool {
                     }
                 },
                 Ok(Next::Wait) => changed.await,
-                Ok(Next::WaitUntil(at)) => {
+                Ok(Next::WaitForThePoolUntil(at) | Next::WaitUntil(at)) => {
                     let at = self.origin + at.as_duration();
                     tokio::select! {
                         () = changed => {}

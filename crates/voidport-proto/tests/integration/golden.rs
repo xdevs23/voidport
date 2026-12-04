@@ -754,6 +754,37 @@ fn lock_messages() {
 }
 
 #[test]
+fn the_flock_domain_of_a_setlk_is_pinned_to_its_bit() {
+    use voidport_proto::ops::file::{LockDomain, setlk_flags};
+
+    let lock = FileLock {
+        start: U64::new(V[0]),
+        end: U64::new(V[1]),
+        owner: U64::new(V[2]),
+        pid: U32::new(W[0]),
+        lock_type: U32::new(W[1]),
+    };
+    let lock_bytes = bytes![VB[0], VB[1], VB[2], WB[0], WB[1]];
+    for (domain, flags) in [
+        (LockDomain::Record, [1u8, 0, 0, 0]),
+        (LockDomain::Flock, [3, 0, 0, 0]),
+    ] {
+        let request = SetlkRequest {
+            handle: U64::new(V[3]),
+            lock,
+            flags: U32::new(setlk_flags::WAIT | domain.flags()),
+            reserved: U32::ZERO,
+        };
+        assert_eq!(request.domain(), domain);
+        golden_message(
+            &request,
+            values::SETLK,
+            &bytes![VB[3], lock_bytes, flags, [0, 0, 0, 0]],
+        );
+    }
+}
+
+#[test]
 fn xattr_messages() {
     golden_message(
         &SetxattrRequest {

@@ -12,9 +12,9 @@ use voidport_proto::ops::dir::{
 };
 use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, FileLock, FlushRequest, FlushResponse, FsyncRequest,
-    FsyncResponse, GetlkRequest, GetlkResponse, OpenRequest, OpenResponse, ReadInto, ReadRequest,
-    ReadResponse, ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest,
-    WriteResponse, fsync_flags, lock_type, release_flags, setlk_flags, write_flags,
+    FsyncResponse, GetlkRequest, GetlkResponse, LockDomain, OpenRequest, OpenResponse, ReadInto,
+    ReadRequest, ReadResponse, ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse,
+    WriteRequest, WriteResponse, fsync_flags, lock_type, release_flags, setlk_flags, write_flags,
 };
 use voidport_proto::ops::node::{
     GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
@@ -1349,10 +1349,31 @@ impl Client {
         lock: Lock,
         wait: bool,
     ) -> Result<(), Errno> {
+        self.place_lock(origin, node_id, handle, lock, wait, LockDomain::Record)
+            .await
+    }
+
+    /// As [`Self::setlk`], for a lock of `domain`. A `flock(2)` lock belongs to
+    /// the open file description of `handle`, and ends with the release of
+    /// that handle.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::setlk`].
+    pub async fn place_lock(
+        &self,
+        origin: Origin<'_>,
+        node_id: u64,
+        handle: u64,
+        lock: Lock,
+        wait: bool,
+        domain: LockDomain,
+    ) -> Result<(), Errno> {
+        let waits = if wait { setlk_flags::WAIT } else { 0 };
         let body = SetlkRequest {
             handle: U64::new(handle),
             lock: lock.wire(),
-            flags: U32::new(if wait { setlk_flags::WAIT } else { 0 }),
+            flags: U32::new(waits | domain.flags()),
             reserved: U32::ZERO,
         };
         let origin = if interrupt::setlk_cut_short(lock.kind.as_raw()) {
@@ -1518,5 +1539,19 @@ mod tests {
                 "{mutating:?} makes an open a mutation"
             );
         }
+    }
+
+    #[test]
+    fn a_release_that_names_a_lock_owner_unlocks_the_locks_of_that_owner() {
+        let unlocking = release_request(7, 0, Some(9), false);
+        assert_eq!(unlocking.release_flags.get(), release_flags::UNLOCK);
+        assert_eq!(unlocking.lock_owner.get(), 9);
+
+        let plain = release_request(7, 0, None, true);
+        assert_eq!(
+            plain.release_flags.get(),
+            release_flags::FLUSH,
+            "a release without a lock owner unlocks nothing"
+        );
     }
 }

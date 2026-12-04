@@ -2,12 +2,12 @@
 
 use kernel::bindings;
 use kernel::prelude::*;
-use voidport_proto::ops::file::{lock_type, FileLock};
+use voidport_proto::ops::file::{lock_type, FileLock, LockDomain};
 use voidport_session::owed;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::handle::handle_of;
-use crate::node::{inode_mount, reserve_flush, session_and_id};
+use crate::node::{inode_mount, reserve_flock_unlock, reserve_flush, session_and_id};
 use crate::ops::{LockWait, Through};
 use crate::task::NoFsScope;
 use crate::vfs::{status, RecordLock};
@@ -87,12 +87,67 @@ unsafe fn record_lock(
         // SAFETY: the inode of a live file is live and initialised.
         unsafe { reserve_flush(inode, through.caller, request.owner.get()) }?;
     }
-    let wait = if asked.sleep {
+    let body = through.setlk(request, wait_of(&asked), LockDomain::Record);
+    session.setlk(through, body)
+}
+
+/// A `flock(2)` lock goes to the server through any open file of the mount,
+/// a directory too, whatever the file was opened for. The open file is its
+/// owner, so the Release of its handle ends it, and it needs no Flush. A
+/// close whose handle stays for its dirty pages ends it with the unlock
+/// reserved before the lock was placed.
+pub(crate) unsafe extern "C" fn flock(
+    file: *mut bindings::file,
+    _: c_int,
+    fl: *mut bindings::file_lock,
+) -> c_int {
+    let _scope = NoFsScope::enter();
+    // SAFETY: the VFS passes a live file this filesystem opened and the lock
+    // of the call.
+    status(unsafe { flock_lock(file, fl) })
+}
+
+/// # Safety
+///
+/// `file` is a live file this filesystem opened, and `fl` is the lock of the
+/// call.
+unsafe fn flock_lock(file: *mut bindings::file, fl: *mut bindings::file_lock) -> Result {
+    // SAFETY: the promises of the caller hold. The inode of a live file is
+    // live.
+    let (inode, handle, asked) = unsafe {
+        (
+            (*file).f_inode,
+            handle_of(file).ok_or(EIO)?,
+            RecordLock::read(fl),
+        )
+    };
+    // SAFETY: as above.
+    let (session, node_id) = unsafe { session_and_id(inode) };
+    // SAFETY: as above.
+    let owner = unsafe { inode_mount(inode) }.lock_owner(asked.owner);
+    let through = Through {
+        caller: Caller::current(),
+        node_id,
+        handle,
+    };
+    let body = through.setlk(
+        wire_lock(&asked, owner)?,
+        wait_of(&asked),
+        LockDomain::Flock,
+    );
+    if owed::setlk_leaves_lock(body.lock.lock_type.get()) {
+        // SAFETY: the inode of a live file is live and initialised.
+        unsafe { reserve_flock_unlock(inode, through.caller, &body) }?;
+    }
+    session.setlk(through, body)
+}
+
+fn wait_of(asked: &RecordLock) -> LockWait {
+    if asked.sleep && u32::from(asked.kind) != bindings::F_UNLCK {
         LockWait::Block
     } else {
         LockWait::Try
-    };
-    session.setlk(through, request, wait)
+    }
 }
 
 fn wire_lock(asked: &RecordLock, owner: u64) -> Result<FileLock> {

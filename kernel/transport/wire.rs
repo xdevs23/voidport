@@ -15,12 +15,14 @@ use kernel::bindings;
 use kernel::prelude::*;
 use kernel::time::Delta;
 use voidport_proto::error::FramingError;
-use voidport_proto::frame::{Frame, FrameWriter, Parsed, FRAME_HEADER_LEN};
+use voidport_proto::frame::{
+    Frame, FrameWriter, Parsed, FRAME_HEADER_LEN, NOTIFICATION_FIXED_LEN_MAX,
+};
 use voidport_proto::limits::Limits;
 use voidport_proto::message::{Follows, RequestBody, RequestHead, ResponseBody, RESPONSE_HEAD_LEN};
 use voidport_proto::piece::{self, Closing, ClosingBody, CLOSING_LEN, PIECE_LEN_LEN};
 
-use crate::socket::{Stream, SCRATCH_LEN};
+use crate::socket::Stream;
 
 /// The guest identity a request is made on behalf of. It is captured on the
 /// task that enters the filesystem, before any work moves to a worker, because
@@ -292,20 +294,22 @@ pub enum Message<'a> {
     Dropped,
 }
 
-/// Reads a whole message that no caller waits for, whose header is already
-/// read, into `scratch`, and drops whatever streams after it.
+/// Reads a whole notification, whose header is already read, into `buffer`,
+/// and drops whatever streams after it.
 ///
 /// The message is understood, not skipped by a total: its fixed part is read
-/// into `scratch`, variable parts that do not fit are dropped by the lengths
-/// the parser asks for, and its pieces are dropped one by one. Nothing is
-/// allocated, so reading a message cannot fail for memory.
-pub fn read_message<'a>(
+/// into `buffer`, which holds the fixed part of every notification, variable
+/// parts that do not fit are dropped by the lengths the parser asks for, and
+/// its pieces are dropped one by one. Nothing is allocated, so reading a
+/// message cannot fail for memory.
+pub fn read_message<'a, const N: usize>(
     stream: &Stream,
     header: &[u8; FRAME_HEADER_LEN],
-    scratch: &'a mut [u8; SCRATCH_LEN],
+    buffer: &'a mut [u8; N],
 ) -> core::result::Result<Message<'a>, ReadError> {
-    scratch[..FRAME_HEADER_LEN].copy_from_slice(header);
-    let (whole, follows) = match read_rest(stream, scratch, FRAME_HEADER_LEN)? {
+    const { assert!(N >= NOTIFICATION_FIXED_LEN_MAX) };
+    buffer[..FRAME_HEADER_LEN].copy_from_slice(header);
+    let (whole, follows) = match read_rest(stream, buffer, FRAME_HEADER_LEN)? {
         ReadFrame::Whole(len, follows) => (Some(len), follows),
         ReadFrame::HeaderClosed => (None, Follows::Nothing),
         // A fixed part the buffer cannot hold is one no notification has,
@@ -330,7 +334,7 @@ pub fn read_message<'a>(
             drain_pieces(stream, bound)?;
         }
     }
-    Ok(whole.map_or(Message::Dropped, |len| Message::Whole(&scratch[..len])))
+    Ok(whole.map_or(Message::Dropped, |len| Message::Whole(&buffer[..len])))
 }
 
 /// A bounded wait for one transfer, as a jiffies count the wait primitives

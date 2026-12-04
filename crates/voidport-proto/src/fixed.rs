@@ -2,12 +2,12 @@ use core::fmt;
 use core::ops::Deref;
 
 use crate::error::FramingError;
-use crate::frame::{FRAME_HEADER_LEN, FrameWriter};
+use crate::frame::{FRAME_HEADER_LEN, FrameWriter, NOTIFICATION_FIXED_LEN_MAX};
 use crate::limits::LIMITS;
 use crate::message::{
     NotificationBody, REQUEST_HEAD_LEN, RESPONSE_HEAD_LEN, RequestBody, RequestHead, ResponseBody,
 };
-use crate::opcode::{NotificationOpcode, Opcode};
+use crate::opcode::Opcode;
 use crate::table;
 
 /// A frame without a payload. Every such frame fits in place, so building one
@@ -30,13 +30,7 @@ const fn longest() -> usize {
         longest = max(longest, FRAME_HEADER_LEN + REQUEST_HEAD_LEN + layout.fixed);
         index += 1;
     }
-    let mut index = 0;
-    while index < NotificationOpcode::ALL.len() {
-        let layout = table::notification(NotificationOpcode::ALL[index]);
-        longest = max(longest, FRAME_HEADER_LEN + layout.fixed);
-        index += 1;
-    }
-    longest
+    max(longest, NOTIFICATION_FIXED_LEN_MAX)
 }
 
 const fn max(one: usize, other: usize) -> usize {

@@ -7,7 +7,7 @@
 //! description, cached or not ([`FileCache::open`]), so no handle of the
 //! session blocks the lease. It is opened for reading while the session only
 //! reads, and again for reading and writing once it writes, and the locks of
-//! the session move to it ([`FileLocks::move_to`]).
+//! the session move to it ([`FollowsDescription`]).
 //!
 //! A lease is given up only once the guest has dropped the pages it caches
 //! under it: the server recalls them ([`crate::data::recall`]), and gives the
@@ -53,7 +53,7 @@ use lease::{Kept, Lease, Then};
 
 use crate::data::descriptor_budget::{AskedBack, IdleLease, LeaseHolder};
 use crate::data::leases::{LeaseFile, Leases};
-use crate::data::locks::FileLocks;
+use crate::data::locks::FollowsDescription;
 use crate::data::recall::{Delivery, Recalls};
 use crate::data::unnamed::NodeFd;
 use crate::host::attr::NodeIdentity;
@@ -157,6 +157,13 @@ impl Access {
     }
 }
 
+/// `None` while the description of `kept` lives, open or used after its close.
+fn reopened_access(kept: &Kept) -> Option<Access> {
+    kept.description()
+        .is_none()
+        .then(|| Access::of(kept.access()))
+}
+
 /// Opens through `open`, such as [`Description::open`].
 fn open_with(
     pinned: BorrowedFd<'_>,
@@ -200,7 +207,7 @@ impl FileCache {
         self: &Arc<Self>,
         pinned: &NodeFd,
         flags: OFlags,
-        locks: &FileLocks,
+        locks: &impl FollowsDescription,
         created: Option<OwnedFd>,
     ) -> Result<Grant, Unserved> {
         let transfer = Transfer::of(pinned.as_fd(), flags)?;
@@ -236,7 +243,7 @@ impl FileCache {
         state: &mut State,
         pinned: &NodeFd,
         flags: OFlags,
-        locks: &FileLocks,
+        locks: &impl FollowsDescription,
         created: Option<OwnedFd>,
     ) -> Result<Option<Arc<Description>>, Unserved> {
         let wanted = Access::wanted(flags);
@@ -255,7 +262,7 @@ impl FileCache {
         state.pin = Some(pinned.clone());
         let description = self.describe(state, pinned, wanted, created)?;
         if let Some(description) = &description {
-            locks.move_to(description)?;
+            locks.follow(description)?;
             if flags.contains(OFlags::DIRECT) {
                 description.accept(true)?;
             }
@@ -373,15 +380,18 @@ impl FileCache {
         Ok(description)
     }
 
-    /// The description a request of an uncached handle reads and writes
-    /// through.
-    fn usable_description(
+    /// The description the requests of the session go through, opened again
+    /// where it was closed. While the session waits for the lease
+    /// ([`Lease::Waiting`]), only a request that neither reads nor writes the
+    /// file goes through it ([`Grant::lock_description`]), and the lease is
+    /// still tried on it.
+    fn session_description(
         self: &Arc<Self>,
         state: &mut State,
     ) -> Result<Arc<Description>, Unserved> {
         let State { lease, pin, .. } = state;
         match lease {
-            Lease::Open(kept) | Lease::Wanted { kept, .. } => {
+            Lease::Open(kept) | Lease::Wanted { kept, .. } | Lease::Waiting { kept, .. } => {
                 let pin = pin.as_ref().ok_or(Errno::BADF)?;
                 let access = Access::of(kept.access());
                 self.reopen(kept, pin, access)
@@ -558,10 +568,17 @@ impl State {
     /// The access a closed description of the session is opened with again.
     fn reopens(&self) -> Option<Access> {
         match &self.lease {
-            Lease::Open(kept) | Lease::Wanted { kept, .. } if kept.description().is_none() => {
-                Some(Access::of(kept.access()))
-            }
+            Lease::Open(kept) | Lease::Wanted { kept, .. } => reopened_access(kept),
             _ => None,
+        }
+    }
+
+    /// [`Self::reopens`] for a lock, which also opens the description again
+    /// while the session waits for the lease ([`Lease::Waiting`]).
+    fn reopens_for_locks(&self) -> Option<Access> {
+        match &self.lease {
+            Lease::Waiting { kept, .. } => reopened_access(kept),
+            _ => self.reopens(),
         }
     }
 

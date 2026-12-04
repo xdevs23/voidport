@@ -7,10 +7,9 @@
 
 use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
-use voidport_proto::opcode::NotificationOpcode;
 use voidport_proto::ops::recall::{Grants, Recall as RecallBody, RecalledRequest, RenewRequest};
 use voidport_proto::ops::subscribe::SubscribeRequest;
-use voidport_session::backoff::Backoff;
+use voidport_session::backoff::Pauses;
 use voidport_session::cache::Pages;
 use voidport_session::reconnect::{Due, Phase};
 use voidport_session::time::{DeadlineVerdict, Instant};
@@ -145,16 +144,16 @@ impl Session {
     pub(crate) fn start_lease(&self, holder: Arc<dyn LeaseHolder>) -> Result<bool> {
         self.lease.state.lock().holder = Some(holder);
         // A recall can arrive as soon as the subscription is made.
-        self.listen(NotificationOpcode::Recall, recalled)?;
+        self.listen::<RecallBody>(recalled)?;
         self.on_connection_ended(ended)?;
         if self.subscribe()? == Subscription::Refused {
             return Ok(false);
         }
-        let mut backoff = Backoff::seeded(crate::random::seed());
-        if let Some(renewal) = self.renew_window(&mut backoff) {
+        let mut pauses = Pauses::seeded(crate::random::seed());
+        if let Some(renewal) = self.renew_window(&mut pauses) {
             self.spawn(
                 c"voidport-renew",
-                move |session| renew_windows(&session, renewal, backoff),
+                move |session| renew_windows(&session, renewal, pauses),
                 self.lease_cancel(),
             )?;
         }
@@ -230,8 +229,9 @@ impl Session {
     }
 
     /// When to renew the window next, or `None` once the server does not grant
-    /// a window.
-    fn renew_window(&self, backoff: &mut Backoff) -> Option<Renewal> {
+    /// a window. A renewal that failed is sent again after the next of
+    /// `pauses`, which restart once one succeeds.
+    fn renew_window(&self, pauses: &mut Pauses) -> Option<Renewal> {
         let serving = self.state.lock().machine.connected_generation();
         let sent = boottime_now();
         match self.renew() {
@@ -239,7 +239,7 @@ impl Session {
                 if let Some(holder) = self.lease.holder() {
                     holder.granted(granted, sent);
                 }
-                backoff.restart();
+                pauses.restart();
                 granted.window.map(|window| Renewal {
                     next: window.next_renewal(sent),
                     renewed_in: Some(granted.generation),
@@ -250,8 +250,9 @@ impl Session {
                     Cache,
                     "the window of the cached pages was not renewed: {error:?}"
                 );
+                let pause = pauses.draw().pause.duration();
                 Some(Renewal {
-                    next: boottime_now().saturating_add(backoff.next_delay()),
+                    next: boottime_now().saturating_add(pause),
                     renewed_in: serving,
                 })
             }
@@ -324,10 +325,10 @@ fn ended(session: &Session, connection: ConnectionIdentity) {
     }
 }
 
-fn renew_windows(session: &Session, mut renewal: Renewal, mut backoff: Backoff) {
+fn renew_windows(session: &Session, mut renewal: Renewal, mut pauses: Pauses) {
     let _scope = crate::task::NoFsScope::enter();
     while session.wait_until_due(renewal.renewed_in, renewal.next) {
-        match session.renew_window(&mut backoff) {
+        match session.renew_window(&mut pauses) {
             Some(next) => renewal = next,
             None => return,
         }
@@ -339,18 +340,19 @@ fn renew_windows(session: &Session, mut renewal: Renewal, mut backoff: Backoff) 
 /// reply.
 fn subscribe_again(session: &Session) {
     let _scope = crate::task::NoFsScope::enter();
-    let mut backoff = Backoff::seeded(crate::random::seed());
+    let mut pauses = Pauses::seeded(crate::random::seed());
     while session.lease.wait_to_subscribe() {
         let serving = session.state.lock().machine.connected_generation();
         match session.subscribe() {
-            Ok(Subscription::Made) => backoff.restart(),
+            Ok(Subscription::Made) => pauses.restart(),
             Ok(Subscription::Refused) => {
                 warn_limited!(Cache, "the server no longer sends the recalls of leases");
                 return;
             }
             Err(error) => {
                 warn_limited!(Cache, "the mount was not subscribed again: {error:?}");
-                let again = boottime_now().saturating_add(backoff.next_delay());
+                let pause = pauses.draw().pause.duration();
+                let again = boottime_now().saturating_add(pause);
                 if !session.wait_until_due(serving, again) {
                     return;
                 }

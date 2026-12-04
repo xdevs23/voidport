@@ -125,6 +125,8 @@ pub(crate) const RELEASE_FLUSH: u32 = 1 << 0;
 
 pub(crate) const RELEASE_FLOCK_UNLOCK: u32 = 1 << 1;
 
+pub(crate) const LK_FLOCK: u32 = 1 << 0;
+
 pub(crate) const READ_LOCKOWNER: u32 = 1 << 1;
 
 pub(crate) const WRITE_LOCKOWNER: u32 = 1 << 1;

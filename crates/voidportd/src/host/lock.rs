@@ -15,6 +15,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 
+use rustix::fs::FlockOperation;
 use rustix::io::Errno;
 
 use super::constant::c_short_of;
@@ -171,6 +172,61 @@ pub fn test(
     }
 }
 
+/// What a `flock(2)` lock of a description lets others do: share it, or
+/// nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlockMode {
+    Shared,
+    Exclusive,
+}
+
+impl FlockMode {
+    /// The mode of a lock of `kind`, or `None` for an unlock.
+    #[must_use]
+    pub fn of(kind: LockKind) -> Option<Self> {
+        match kind {
+            LockKind::Read => Some(Self::Shared),
+            LockKind::Write => Some(Self::Exclusive),
+            LockKind::Unlock => None,
+        }
+    }
+
+    /// Whether a lock of this mode and one of `other`, held through two
+    /// descriptions, conflict.
+    #[must_use]
+    pub fn conflicts_with(self, other: Self) -> bool {
+        self == Self::Exclusive || other == Self::Exclusive
+    }
+
+    fn operation(self) -> FlockOperation {
+        match self {
+            Self::Shared => FlockOperation::NonBlockingLockShared,
+            Self::Exclusive => FlockOperation::NonBlockingLockExclusive,
+        }
+    }
+}
+
+/// `flock(2)` locks and the record locks of [`set`] are apart: neither ever
+/// conflicts with the other. Never sleeps in the kernel: a conflict is
+/// reported at once, as [`is_conflict`] tells.
+///
+/// Linux converts the lock a description has by removing it first, so a
+/// conversion that conflicts leaves the description without a lock (`flock(2)`).
+///
+/// # Errors
+///
+/// Returns the host errno: `EWOULDBLOCK` for a conflict.
+pub fn set_flock(fd: BorrowedFd<'_>, mode: FlockMode) -> Result<(), Errno> {
+    rustix::fs::flock(fd, mode.operation())
+}
+
+/// # Errors
+///
+/// Returns the host errno.
+pub fn remove_flock(fd: BorrowedFd<'_>) -> Result<(), Errno> {
+    rustix::fs::flock(fd, FlockOperation::NonBlockingUnlock)
+}
+
 fn flock(kind: LockKind, range: LockRange) -> Result<libc::flock, Errno> {
     let (start, length) = range.as_raw()?;
     Ok(libc::flock {
@@ -283,6 +339,50 @@ mod tests {
             test(second.as_fd(), LockKind::Read, LockRange::whole_file()).expect("testable"),
             None
         );
+    }
+
+    #[test]
+    fn flock_locks_of_two_descriptions_share_only_when_both_are_shared() {
+        let scratch = TempDir::new("lock");
+        let (first, second) = descriptions(&scratch);
+        set_flock(first.as_fd(), FlockMode::Shared).expect("free");
+        set_flock(second.as_fd(), FlockMode::Shared).expect("shared locks share");
+        let refused = set_flock(second.as_fd(), FlockMode::Exclusive)
+            .expect_err("a shared lock of another description is in the way");
+        assert!(is_conflict(refused), "{refused}");
+        remove_flock(first.as_fd()).expect("releasable");
+        set_flock(second.as_fd(), FlockMode::Exclusive).expect("nothing is in the way");
+        let refused =
+            set_flock(first.as_fd(), FlockMode::Shared).expect_err("an exclusive lock is held");
+        assert!(is_conflict(refused), "{refused}");
+    }
+
+    #[test]
+    fn a_refused_flock_conversion_leaves_the_description_without_a_lock() {
+        let scratch = TempDir::new("lock");
+        let (first, second) = descriptions(&scratch);
+        set_flock(first.as_fd(), FlockMode::Shared).expect("free");
+        set_flock(second.as_fd(), FlockMode::Shared).expect("shared locks share");
+        assert!(set_flock(second.as_fd(), FlockMode::Exclusive).is_err());
+        set_flock(first.as_fd(), FlockMode::Exclusive)
+            .expect("the refused conversion removed the shared lock it started from");
+    }
+
+    #[test]
+    fn flock_locks_and_record_locks_never_conflict() {
+        let scratch = TempDir::new("lock");
+        let (first, second) = descriptions(&scratch);
+        set_flock(first.as_fd(), FlockMode::Exclusive).expect("free");
+        set(second.as_fd(), LockKind::Write, LockRange::whole_file())
+            .expect("a flock lock is no record lock");
+        assert_eq!(
+            test(first.as_fd(), LockKind::Write, LockRange::new(0, 9))
+                .expect("testable")
+                .map(|conflict| conflict.kind),
+            Some(LockKind::Write),
+            "only the record lock is a record lock"
+        );
+        set_flock(first.as_fd(), FlockMode::Shared).expect("a downgrade meets nothing");
     }
 
     #[test]

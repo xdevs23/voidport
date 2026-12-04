@@ -13,8 +13,8 @@ use voidport_session::table::Ticket;
 use super::{
     death_of, fill, Arrival, Connection, Count, Death, Ending, Fault, Forgot, Landing, Link,
     Notification, Outbound, PageData, Received, Removed, Reply, Transmit, FORGET_LEN,
+    NOTIFICATION_LEN,
 };
-use crate::socket::SCRATCH_LEN;
 use crate::virtio::{Chain, Channel, ChannelWindow, Reply as ChainReply, Returned, Room, Wait};
 use crate::wire::{
     read_header, read_piece, read_rest, Caller, Piece, ReadError, ReadFrame, Source, LIMITS,
@@ -27,7 +27,7 @@ const LISTENING: usize = 2;
 
 /// The room of a listen chain: as long as the longest notification the mount
 /// reads, which the server sends only when it fits.
-const LISTEN_LEN: usize = SCRATCH_LEN;
+const LISTEN_LEN: usize = NOTIFICATION_LEN;
 
 /// A request in a chain that the device has, and where the reply lands,
 /// which the reader has from the moment the chain is made available.
@@ -628,7 +628,7 @@ fn notification_in(
             "a listen chain returned with a message that is not a notification",
         )));
     }
-    let mut message = [0u8; SCRATCH_LEN];
+    let mut message = [0u8; NOTIFICATION_LEN];
     message[..FRAME_HEADER_LEN].copy_from_slice(&header);
     let (len, follows) = match read_rest(&source, &mut message, FRAME_HEADER_LEN) {
         Ok(ReadFrame::Whole(len, follows)) => (len, follows),

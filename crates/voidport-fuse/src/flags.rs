@@ -13,6 +13,9 @@ bitflags::bitflags! {
         const POSIX_LOCKS = 1 << 1;
         /// Writes larger than a page are sent as one request.
         const BIG_WRITES = 1 << 5;
+        /// `flock(2)` locks of regular files are sent to the filesystem, as
+        /// lock requests marked `FUSE_LK_FLOCK`.
+        const FLOCK_LOCKS = 1 << 10;
         /// Cached pages are dropped when the size or modification time of a
         /// file is seen to change.
         const AUTO_INVAL_DATA = 1 << 12;

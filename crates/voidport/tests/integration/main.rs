@@ -7,6 +7,7 @@ mod direct_io;
 mod dispatch;
 mod e2e;
 mod faults;
+mod flocks;
 mod identity;
 mod leases;
 mod loopimage;

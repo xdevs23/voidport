@@ -5,14 +5,8 @@
 //! the session that admitted the reference
 //! ([`Machine::serving`](crate::reconnect::Machine::serving)).
 
-use core::time::Duration;
-
+use crate::backoff::Pauses;
 use crate::time::{DeadlineVerdict, Instant, deadline_verdict};
-
-/// A refused attempt leaves the references owed, and only the passing of time
-/// makes the next attempt more likely to succeed. The delay sets how soon the
-/// next attempt starts. It does not limit how many attempts there are.
-pub const RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// What became of the write of a cleanup frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,12 +285,29 @@ pub trait List: Default {
     fn is_empty(&self) -> bool;
 }
 
-#[derive(Debug, Default)]
+/// A refused attempt leaves the references owed, and no event tells when an
+/// attempt would succeed again, except the end and the start of a session and
+/// a connection that joins one. The refused records wait out the pauses of
+/// `pauses`, which grow while each pass leaves a record refused, and restart
+/// once a pass leaves none or one of those events makes the refused records
+/// due.
+#[derive(Debug)]
 pub struct Backlog<L> {
     arrived: L,
     refused: L,
-    retry: Option<Instant>,
+    pauses: Pauses,
+    retry: RetryPass,
     closed: bool,
+}
+
+/// When the next pass attempts the refused records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryPass {
+    /// No pause is drawn: refused records found alone draw one.
+    Undrawn,
+    At(Instant),
+    /// At the next step.
+    Due,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -308,6 +319,19 @@ pub enum WorkerStep<L> {
 }
 
 impl<L: List> Backlog<L> {
+    /// `seed` sets the jitter of the pauses, which only needs to differ
+    /// between two mounts.
+    #[must_use]
+    pub fn seeded(seed: u64) -> Self {
+        Self {
+            arrived: L::default(),
+            refused: L::default(),
+            pauses: Pauses::seeded(seed),
+            retry: RetryPass::Undrawn,
+            closed: false,
+        }
+    }
+
     pub fn arrive(&mut self, record: L::Record) {
         self.arrived.push(record);
     }
@@ -326,32 +350,50 @@ impl<L: List> Backlog<L> {
         self.closed = true;
     }
 
+    /// The refused records are due at the next step: a session ended, which
+    /// ended the references of its records, or a session started or a
+    /// connection joined one, so an attempt may succeed again. Their pauses
+    /// start again from the shortest.
+    pub fn retry_refused_now(&mut self) {
+        if !self.refused.is_empty() {
+            self.retry = RetryPass::Due;
+            self.pauses.restart();
+        }
+    }
+
     /// What the worker does next, on the instant `now`.
     ///
     /// Records that arrive run a pass at once, which attempts the refused
-    /// records too. Refused records alone wait [`RETRY_DELAY`], and records
-    /// that arrive meanwhile wait for that pass as well. Once the mount closed,
-    /// the worker runs a pass over what is left, and ends when nothing is.
+    /// records too. Refused records alone wait out the next pause, drawn when
+    /// they are first found alone, and records that arrive meanwhile wait for
+    /// that pass as well, so arrivals never cut the pause short. Once the
+    /// mount closed, the worker runs a pass over what is left, and ends when
+    /// nothing is.
     pub fn step(&mut self, now: Instant) -> WorkerStep<L> {
-        let idle = self.arrived.is_empty() && self.refused.is_empty();
-        if self.closed && idle {
-            return WorkerStep::Exit;
-        }
-        if !self.closed {
+        if self.closed {
+            if self.arrived.is_empty() && self.refused.is_empty() {
+                return WorkerStep::Exit;
+            }
+        } else {
             match self.retry {
-                Some(deadline) if deadline_verdict(deadline, now) != DeadlineVerdict::Proceed => {
+                RetryPass::At(deadline)
+                    if deadline_verdict(deadline, now) != DeadlineVerdict::Proceed =>
+                {
                     return WorkerStep::Retry { deadline };
                 }
-                None if idle => return WorkerStep::Sleep,
-                None if self.arrived.is_empty() => {
-                    let deadline = now.saturating_add(RETRY_DELAY);
-                    self.retry = Some(deadline);
+                RetryPass::Undrawn if self.arrived.is_empty() => {
+                    if self.refused.is_empty() {
+                        self.pauses.restart();
+                        return WorkerStep::Sleep;
+                    }
+                    let deadline = now.saturating_add(self.pauses.draw().pause.duration());
+                    self.retry = RetryPass::At(deadline);
                     return WorkerStep::Retry { deadline };
                 }
-                _ => {}
+                RetryPass::Undrawn | RetryPass::At(_) | RetryPass::Due => {}
             }
         }
-        self.retry = None;
+        self.retry = RetryPass::Undrawn;
         WorkerStep::Pass {
             refused: core::mem::take(&mut self.refused),
             arrived: core::mem::take(&mut self.arrived),
@@ -566,9 +608,15 @@ mod tests {
         assert!(listing.owes(2));
     }
 
+    const SEED: u64 = 0x5EED;
+
+    fn backlog() -> Backlog<Vec<u32>> {
+        Backlog::seeded(SEED)
+    }
+
     #[test]
     fn only_a_kept_reference_on_an_open_mount_is_retained() {
-        let mut backlog = Backlog::<Vec<u32>>::default();
+        let mut backlog = backlog();
         assert!(backlog.retains(Disposition::Retain));
         assert!(!backlog.retains(Disposition::GiveBack));
         backlog.close();
@@ -578,7 +626,7 @@ mod tests {
     #[test]
     fn an_idle_worker_sleeps_and_an_arrival_runs_a_pass_with_the_refused_ones() {
         let now = Instant::from_nanos(7);
-        let mut backlog = Backlog::<Vec<u32>>::default();
+        let mut backlog = backlog();
         assert_eq!(backlog.step(now), WorkerStep::Sleep);
         assert_eq!(backlog.refuse(1), None);
         backlog.arrive(2);
@@ -595,8 +643,9 @@ mod tests {
     #[test]
     fn a_pass_attempts_each_refused_record_once_and_keeps_those_refused_again() {
         let start = Instant::from_nanos(7);
-        let deadline = start.saturating_add(RETRY_DELAY);
-        let mut backlog = Backlog::<Vec<u32>>::default();
+        let mut schedule = Pauses::seeded(SEED);
+        let deadline = start.saturating_add(schedule.draw().pause.duration());
+        let mut backlog = backlog();
         for record in 0..8 {
             assert_eq!(backlog.refuse(record), None);
         }
@@ -605,7 +654,7 @@ mod tests {
         assert_eq!(backlog.step(start), WorkerStep::Retry { deadline });
 
         let WorkerStep::Pass { refused, arrived } = backlog.step(deadline) else {
-            panic!("the delay ended");
+            panic!("the pause ended");
         };
         assert_eq!(refused, (0..8).collect::<Vec<_>>());
         assert_eq!(arrived, [8]);
@@ -613,8 +662,12 @@ mod tests {
             assert_eq!(backlog.refuse(record), None);
         }
 
-        let next = deadline.saturating_add(RETRY_DELAY);
-        assert_eq!(backlog.step(deadline), WorkerStep::Retry { deadline: next });
+        let next = deadline.saturating_add(schedule.draw().pause.duration());
+        assert_eq!(
+            backlog.step(deadline),
+            WorkerStep::Retry { deadline: next },
+            "a pass that left records refused grows the pause"
+        );
         assert_eq!(
             backlog.step(next),
             WorkerStep::Pass {
@@ -622,12 +675,72 @@ mod tests {
                 arrived: vec![],
             }
         );
+
+        assert_eq!(
+            backlog.step(next),
+            WorkerStep::Sleep,
+            "the pass left none refused"
+        );
+        assert_eq!(backlog.refuse(9), None);
+        schedule.restart();
+        let restarted = next.saturating_add(schedule.draw().pause.duration());
+        assert_eq!(
+            backlog.step(next),
+            WorkerStep::Retry {
+                deadline: restarted
+            },
+            "the pauses start again from the shortest"
+        );
+    }
+
+    #[test]
+    fn refused_records_made_due_run_a_pass_at_once_and_their_pauses_start_again() {
+        let start = Instant::from_nanos(7);
+        let mut schedule = Pauses::seeded(SEED);
+        let mut backlog = backlog();
+        backlog.retry_refused_now();
+        assert_eq!(
+            backlog.step(start),
+            WorkerStep::Sleep,
+            "nothing was refused"
+        );
+
+        assert_eq!(backlog.refuse(1), None);
+        let first = start.saturating_add(schedule.draw().pause.duration());
+        assert_eq!(backlog.step(start), WorkerStep::Retry { deadline: first });
+        let WorkerStep::Pass { refused, arrived } = backlog.step(first) else {
+            panic!("the pause ended");
+        };
+        assert_eq!((refused, arrived), (vec![1], vec![]));
+        assert_eq!(backlog.refuse(1), None);
+        let grown = first.saturating_add(schedule.draw().pause.duration());
+        assert_eq!(backlog.step(first), WorkerStep::Retry { deadline: grown });
+
+        backlog.retry_refused_now();
+        assert_eq!(
+            backlog.step(first),
+            WorkerStep::Pass {
+                refused: vec![1],
+                arrived: vec![],
+            },
+            "before the pause ended"
+        );
+        assert_eq!(backlog.refuse(1), None);
+        schedule.restart();
+        let restarted = first.saturating_add(schedule.draw().pause.duration());
+        assert_eq!(
+            backlog.step(first),
+            WorkerStep::Retry {
+                deadline: restarted
+            },
+            "the pauses start again from the shortest"
+        );
     }
 
     #[test]
     fn a_closed_mount_attempts_its_refused_records_once_more_and_ends() {
         let now = Instant::ORIGIN;
-        let mut backlog = Backlog::<Vec<u32>>::default();
+        let mut backlog = backlog();
         assert_eq!(backlog.refuse(1), None);
         assert!(matches!(backlog.step(now), WorkerStep::Retry { .. }));
         backlog.close();

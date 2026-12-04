@@ -280,9 +280,10 @@ pub fn join_request<'a>(
 ///
 /// # Errors
 ///
-/// When the frame is malformed, answers another request, refuses the
-/// handshake, announces another protocol version, reserved flags or another
-/// root, or carries no token.
+/// When the frame is malformed, which includes a token longer than
+/// [`TOKEN_LEN_MAX`](voidport_proto::ops::handshake::TOKEN_LEN_MAX), when it
+/// answers another request, refuses the handshake, announces another protocol
+/// version, reserved flags or another root, or carries no token.
 pub fn session<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Accepted<'a>, HandshakeError> {
     let frame = Frame::parse(bytes, limits).map_err(|fault| HandshakeError::Malformed { fault })?;
     if frame.request_id() != HELLO_REQUEST_ID {

@@ -9,6 +9,7 @@ use super::descriptor_budget::DescriptorBudget;
 use super::ids::Generations;
 use super::ino::InoAllocator;
 use super::leases::{LeaseTask, LeaseThread, Leases};
+use super::locks::SynthesizedFlocks;
 use super::open::OpenConnections;
 use super::pool::Pool;
 use super::session::Session;
@@ -38,6 +39,7 @@ pub struct Registries {
     pub namespaces: Arc<Published>,
     pub peers: Weak<Sessions>,
     pub leases: Arc<Leases>,
+    pub synthesized_flocks: Arc<SynthesizedFlocks>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -60,6 +62,7 @@ pub struct DataPlane {
     memory: Arc<Memory>,
     signer: Signer,
     leases: LeaseThread,
+    synthesized_flocks: Arc<SynthesizedFlocks>,
     _telling: LeaseTask,
     _reclaiming: LeaseTask,
     _pressing: LeaseTask,
@@ -100,6 +103,7 @@ impl DataPlane {
             sessions,
             open_connections: service.open_connections(),
             leases,
+            synthesized_flocks: SynthesizedFlocks::new(&memory),
             _telling: telling,
             _reclaiming: reclaiming,
             _pressing: pressing,
@@ -151,6 +155,7 @@ impl DataPlane {
             namespaces: Arc::clone(&self.namespaces),
             peers: Arc::downgrade(&self.sessions),
             leases: Arc::clone(self.leases.leases()),
+            synthesized_flocks: Arc::clone(&self.synthesized_flocks),
         }
     }
 

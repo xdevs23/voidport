@@ -76,6 +76,10 @@ wire_body!(response CreateResponse => Opcode::Create);
 
 pub mod release_flags {
     pub const FLUSH: u32 = 1 << 0;
+    /// The record locks that `lock_owner`, the open file description the
+    /// handle closes for, holds on the file end. Its `flock(2)` lock belongs
+    /// to the handle and ends with every release. A `Flush` ends only the
+    /// record locks of a process.
     pub const UNLOCK: u32 = 1 << 1;
 }
 
@@ -286,6 +290,32 @@ wire_body!(response GetlkResponse => Opcode::Getlk);
 pub mod setlk_flags {
     /// Block until the lock can be taken; the `F_SETLKW` of this protocol.
     pub const WAIT: u32 = 1 << 0;
+    /// The lock is a `flock(2)` lock ([`LockDomain::Flock`](super::LockDomain::Flock)).
+    pub const FLOCK: u32 = 1 << 1;
+}
+
+/// Linux keeps the two apart: a `flock(2)` lock never conflicts with a record
+/// lock, not even one of another process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LockDomain {
+    /// `fcntl(2)` locks over a byte range, held by a process or by an open
+    /// file description.
+    Record,
+    /// `flock(2)` locks over the whole file, regular or directory, held by an
+    /// open file description, which the handle of the request names. The
+    /// server ignores the range and the owner, and no `Getlk` asks about them.
+    Flock,
+}
+
+impl LockDomain {
+    /// The bits of [`SetlkRequest::flags`] that name the domain.
+    #[must_use]
+    pub fn flags(self) -> u32 {
+        match self {
+            Self::Record => 0,
+            Self::Flock => setlk_flags::FLOCK,
+        }
+    }
 }
 
 wire_struct! {
@@ -298,6 +328,17 @@ wire_struct! {
 }
 
 wire_body!(request SetlkRequest => Opcode::Setlk);
+
+impl SetlkRequest {
+    #[must_use]
+    pub fn domain(&self) -> LockDomain {
+        if self.flags.get() & setlk_flags::FLOCK == 0 {
+            LockDomain::Record
+        } else {
+            LockDomain::Flock
+        }
+    }
+}
 
 wire_struct! {
     pub struct SetlkResponse;
@@ -321,5 +362,27 @@ mod tests {
         let mut unknown = ReadRequest::new(3, 0, 4096, ReadInto::Caller);
         unknown.flags = U32::new(!read_flags::FILL);
         assert_eq!(unknown.read_into(), ReadInto::Caller);
+    }
+
+    #[test]
+    fn a_setlk_names_its_lock_domain_apart_from_its_wait() {
+        let lock = FileLock {
+            start: U64::ZERO,
+            end: U64::new(u64::MAX),
+            owner: U64::new(7),
+            pid: U32::new(11),
+            lock_type: U32::new(lock_type::WRITE),
+        };
+        for domain in [LockDomain::Record, LockDomain::Flock] {
+            for wait in [0, setlk_flags::WAIT] {
+                let request = SetlkRequest {
+                    handle: U64::new(3),
+                    lock,
+                    flags: U32::new(domain.flags() | wait),
+                    reserved: U32::ZERO,
+                };
+                assert_eq!(request.domain(), domain, "waiting: {wait}");
+            }
+        }
     }
 }

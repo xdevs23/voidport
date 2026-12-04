@@ -11,6 +11,7 @@ use super::super::*;
 use super::{cached, postponed, recall_sent};
 use crate::data::descriptor_budget::DescriptorBudget;
 use crate::data::leases::LeaseThread;
+use crate::data::locks::FileLocks;
 use crate::data::rig::{pinned_file, renew_window};
 use crate::data::subscribe::NotificationQueue;
 

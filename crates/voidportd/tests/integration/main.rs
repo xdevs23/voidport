@@ -8,6 +8,7 @@ mod data;
 mod data_limits;
 mod descriptors;
 mod direct_io;
+mod flocks;
 mod frontend;
 mod holder;
 mod inline;

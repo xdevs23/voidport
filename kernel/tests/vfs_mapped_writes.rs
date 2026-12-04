@@ -13,10 +13,10 @@ const FILE: u64 = FIRST_FILE;
 
 const WRITEBACK_PERIOD: &str = "/proc/sys/vm/dirty_writeback_centisecs";
 
-struct NoPeriodicWriteback(String);
+pub(super) struct NoPeriodicWriteback(String);
 
 impl NoPeriodicWriteback {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let period = std::fs::read_to_string(WRITEBACK_PERIOD)?;
         std::fs::write(WRITEBACK_PERIOD, "0")?;
         Ok(Self(period))

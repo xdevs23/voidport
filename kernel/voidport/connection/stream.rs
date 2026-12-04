@@ -11,10 +11,10 @@ use zerocopy::byteorder::little_endian::U64;
 use super::ahead::{self, StreamHandoff};
 use super::{
     death_of, fill, Arrival, Connection, Count, Death, Ending, Fault, Forgot, Link, Notification,
-    Outbound, PageData, Received, Removed, Reply, Transmit, FORGET_LEN,
+    Outbound, PageData, Received, Removed, Reply, Transmit, FORGET_LEN, NOTIFICATION_LEN,
 };
 use crate::part::Part;
-use crate::socket::{Stream, SCRATCH_LEN};
+use crate::socket::Stream;
 use crate::task::FatalSignalsOnly;
 use crate::wire::{encode, read_header, read_message, request_len, Caller, Message};
 
@@ -275,9 +275,9 @@ impl Link for StreamLink {
             // that the mount does not know, is read to its end and dropped,
             // pieces included.
             FrameKind::Notification => {
-                let mut scratch = [0u8; SCRATCH_LEN];
+                let mut buffer = [0u8; NOTIFICATION_LEN];
                 let Message::Whole(message) =
-                    read_message(stream, &header, &mut scratch).map_err(death_of)?
+                    read_message(stream, &header, &mut buffer).map_err(death_of)?
                 else {
                     return Ok(Received::Dropped);
                 };

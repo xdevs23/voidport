@@ -131,8 +131,9 @@ file or a directory, and the names in a directory, only while the server
 has a delegation of it, which a host kernel grants from Linux 6.19 on.
 The server grants attributes only on a host mount with `noatime`. The
 server recalls the lease or the delegation before the change goes ahead.
-`fcntl` record locks work across mounts. `flock` locks
-work only within one mount.
+`fcntl` record locks and `flock` locks work across mounts and with the host
+(on FUSE mounts, directory `flock` stays local to the mount because Linux FUSE
+does not forward directory `flock`).
 
 ### FUSE client
 

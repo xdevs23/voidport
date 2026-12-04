@@ -30,6 +30,14 @@ impl Session {
         Ok(())
     }
 
+    /// Has the cleanup worker attempt the refused records now, instead of
+    /// after their pause: a session ended, started, or a connection joined
+    /// one ([`crate::cleanup::Records::retry_refused_now`]).
+    pub(crate) fn retry_refused_cleanup(&self) {
+        self.records.lock().retry_refused_now();
+        self.cleanup_ready.notify_one();
+    }
+
     /// Ends the cleanup worker once the mount closed: closes the records,
     /// which has the worker run a last pass over them and return, and joins
     /// it. A stop can end the worker before it ever ran, so this task runs the
@@ -136,7 +144,9 @@ impl Connections for Session {
     }
 
     /// Uses a connection of the pool of that session for the frame, and
-    /// another one while a connection died before it took the frame.
+    /// another one while a connection died before it took the frame or the
+    /// write of the frame ended it. A refusal of memory or a signal leaves the
+    /// frame to a later pass. Teardown ends the session of the frame.
     fn write_cleanup(
         &self,
         generation: u64,
@@ -149,6 +159,7 @@ impl Connections for Session {
             let lent = match pool.take(self) {
                 Ok(Some(lent)) => lent,
                 Ok(None) => return Written::Ended,
+                Err(error) if error == EIO => return Written::Ended,
                 Err(_) => return Written::Later,
             };
             match write(lent.connection()) {
@@ -161,16 +172,11 @@ impl Connections for Session {
                     return Written::Sent;
                 }
                 Err(error) if error == EIO => {}
-                // A signal ended the wait for the connection, which lives on.
-                Err(error) if error == ERESTARTSYS => return Written::Later,
-                Err(error) => {
-                    // A frame that cannot be written ends its connection,
-                    // unless memory was refused.
-                    if error != ENOMEM {
-                        lent.connection().bury(Death::Transport(error));
-                    }
-                    return Written::Later;
-                }
+                // A signal ended the wait for the connection, or memory was
+                // refused, and the connection lives on.
+                Err(error) if error == ERESTARTSYS || error == ENOMEM => return Written::Later,
+                // A frame that cannot be written ends its connection.
+                Err(error) => lent.connection().bury(Death::Transport(error)),
             }
         }
     }

@@ -293,9 +293,9 @@ where
     /// that connection handles pings and the earlier ping on it has ended.
     /// The request waits while the pool has another connection. While only
     /// the subscribed connection is left, the request dials again after the
-    /// next delay of a [`Backoff`](crate::backoff::Backoff). With no connection
-    /// left, the session ends. After a session has ended, the request takes
-    /// again.
+    /// next pause of its dials, a pause that grows with each failure. With no
+    /// connection left, the session ends. After a session has ended, the
+    /// request takes again.
     ///
     /// # Errors
     ///

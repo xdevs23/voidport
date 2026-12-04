@@ -13,7 +13,7 @@ use voidport_proto::ops::dir::EntryType;
 use voidport_proto::ops::file::{ReadRequest, ReleaseResponse};
 use voidport_proto::ops::node::StatfsResponse;
 use zerocopy::IntoBytes;
-use zerocopy::byteorder::little_endian::{U32, U64};
+use zerocopy::byteorder::little_endian::{U16, U32, U64};
 
 #[derive(Clone, Copy, Debug)]
 enum Fault {
@@ -57,6 +57,7 @@ enum Framing {
     NotificationId,
     NotificationResponse,
     Notification,
+    LongNotification,
     StreamedNotification,
     Mismatch,
     Unsent,
@@ -73,10 +74,11 @@ enum Next {
 impl Framing {
     fn bytes(self, id: u64, size: usize) -> Result<(Vec<u8>, Next)> {
         use voidport_proto::frame::{FLAG_RESPONSE, FLAGS_RESERVED_MASK, FrameHeader, FrameWriter};
+        use voidport_proto::limits::Part;
         use voidport_proto::opcode::NotificationOpcode;
         use voidport_proto::ops::file::ReadResponse;
         use voidport_proto::ops::share::{
-            SHARE_KIND_DIRECTORY, SHARE_MODE_RO, ShareEntryHeader, ShareSnapshotBegin,
+            SHARE_KIND_DIRECTORY, SHARE_MODE_RO, ShareAdded, ShareEntryHeader, ShareSnapshotBegin,
             ShareSnapshotPart,
         };
         use voidport_proto::piece::Closing;
@@ -96,6 +98,19 @@ impl Framing {
                     reserved: U32::ZERO,
                 };
                 let frame = FrameWriter::notification(&mut buffer, &LIMITS, &begin)?;
+                (frame.finish()?.to_vec(), Next::Reply)
+            }
+            Self::LongNotification => {
+                let path_len = LIMITS.bound(Part::Path).ok_or("paths are unbounded")?;
+                let path = vec![b'p'; usize::try_from(path_len)?];
+                let added = ShareAdded {
+                    mode: U16::new(SHARE_MODE_RO),
+                    kind: U16::new(SHARE_KIND_DIRECTORY),
+                    path_len: U32::new(path_len),
+                };
+                let mut buffer = vec![0; FrameWriter::notification_len::<ShareAdded>(path.len())];
+                let mut frame = FrameWriter::notification(&mut buffer, &LIMITS, &added)?;
+                frame.payload(&path)?;
                 (frame.finish()?.to_vec(), Next::Reply)
             }
             Self::StreamedNotification => {
@@ -348,6 +363,7 @@ pub(super) fn run() -> Result {
         (framing(Framing::NotificationId), Ended(EIO)),
         (framing(Framing::NotificationResponse), Ended(EIO)),
         (framing(Framing::Notification), Presented(None)),
+        (framing(Framing::LongNotification), Presented(None)),
         (framing(Framing::StreamedNotification), Presented(None)),
         (framing(Framing::Mismatch), Ended(EIO)),
         (framing(Framing::Unsent), Ended(EIO)),

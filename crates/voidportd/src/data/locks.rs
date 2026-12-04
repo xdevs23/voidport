@@ -11,6 +11,23 @@
 //! the description while a lock holder has a lock through it or a blocking
 //! request waits; the description itself belongs to the file of the session,
 //! which closes it.
+//!
+//! A `flock(2)` lock belongs to an open file description of the guest, its
+//! holder, and never meets a record lock. The server knows that holder by the
+//! handle of the description and not by its lock holder id: the guest derives
+//! that id from the address of the description, which a description opened
+//! after a close may reuse while the Release of the closed one is still on its
+//! way. The server checks the `flock` holders of one session against each
+//! other in [`FileFlocks`] and places the strongest of their locks with
+//! `flock(2)` on one description of the file, so other sessions and host
+//! processes meet them as one lock. A directory the
+//! namespace synthesizes has no host directory: each open of it has a set that
+//! places its strongest lock on the one lock the server keeps for that
+//! directory ([`SynthesizedFlocks`]), which every session of the server meets.
+
+mod synthesized;
+
+pub use synthesized::SynthesizedFlocks;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
@@ -22,7 +39,9 @@ use voidport_memory::{Attempt, Memory, Places, Promise, Refused, Reserved, Room 
 
 use crate::host::Description;
 use crate::host::attr::NodeIdentity;
-use crate::host::lock::{Conflict, LockKind, LockRange, is_conflict, set, test};
+use crate::host::lock::{
+    Conflict, FlockMode, LockKind, LockRange, is_conflict, remove_flock, set, set_flock, test,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LockAccess {
@@ -211,33 +230,53 @@ impl From<Errno> for Unchanged {
 /// memory does not preserve its locks.
 #[derive(Debug)]
 pub struct Wanted {
-    locks: Weak<FileLocks>,
+    set: WantedIn,
     holder: u64,
     memory: Arc<Memory>,
+}
+
+#[derive(Debug)]
+enum WantedIn {
+    Records(Weak<FileLocks>),
+    Flocks(Weak<FileFlocks>),
 }
 
 impl Wanted {
     /// Parks until the host gives the room, for the next run of the change.
     /// The place is obtained before the ranges, since a place given back when
     /// the ranges are refused would wake this park again at once. `None` when
-    /// the set is gone, which the next run of the change finds too.
+    /// the set is gone, which the next run of the change finds too. A `flock`
+    /// holder records no range.
     pub async fn obtain(&self) -> Option<LockRoom> {
         let place = self
             .memory
-            .obtain(|attempt| {
-                self.locks.upgrade().map_or(Ok(None), |locks| {
-                    let mut state = locks.state();
-                    if state.holders.contains_key(&self.holder) {
-                        return Ok(Some(None));
-                    }
-                    state.promise(attempt).map(|place| Some(Some(place)))
-                })
+            .obtain(|attempt| match &self.set {
+                WantedIn::Records(locks) => locks.upgrade().map_or(Ok(None), |locks| {
+                    locks
+                        .state()
+                        .holders
+                        .place_for(self.holder, attempt)
+                        .map(Some)
+                }),
+                WantedIn::Flocks(flocks) => flocks.upgrade().map_or(Ok(None), |flocks| {
+                    flocks
+                        .state()
+                        .holders
+                        .place_for(self.holder, attempt)
+                        .map(Some)
+                }),
             })
             .await?;
+        let WantedIn::Records(locks) = &self.set else {
+            return Some(LockRoom {
+                place,
+                ranges: None,
+            });
+        };
         let ranges = self
             .memory
             .obtain(|attempt| {
-                self.locks.upgrade().map_or(Ok(None), |locks| {
+                locks.upgrade().map_or(Ok(None), |locks| {
                     let len = locks.state().ranges_after_change(self.holder);
                     attempt.reserved(len).map(Some)
                 })
@@ -250,6 +289,105 @@ impl Wanted {
     }
 }
 
+/// The answer to a change of a set from what the change did.
+fn placed_from(
+    changed: Result<(), Unchanged>,
+    wanted: impl FnOnce() -> Wanted,
+) -> Result<Placed, Errno> {
+    match changed {
+        Ok(()) => Ok(Placed::Done),
+        Err(Unchanged::NeedsRoom) => Ok(Placed::NeedsRoom(wanted())),
+        Err(Unchanged::Host(errno)) => Err(errno),
+    }
+}
+
+/// The holders of one set, keyed by the id the wire names them with: the lock
+/// holder id of a record lock, the handle of a `flock(2)` lock.
+#[derive(Debug)]
+struct Holders<T> {
+    map: HashMap<u64, T>,
+    /// The room the map has for holders not entered yet, which a [`LockRoom`]
+    /// is promised.
+    spare: Spare,
+}
+
+impl<T: Default + 'static> Holders<T> {
+    fn new(memory: &Arc<Memory>) -> Self {
+        Self {
+            map: HashMap::new(),
+            spare: Spare::new(memory),
+        }
+    }
+
+    fn memory(&self) -> &Arc<Memory> {
+        self.spare.memory()
+    }
+
+    /// The place `holder` needs in the map, or `None` when it is in already.
+    fn place_for(
+        &mut self,
+        holder: u64,
+        attempt: &Attempt<'_>,
+    ) -> Result<Option<Promise>, Refused> {
+        if self.map.contains_key(&holder) {
+            return Ok(None);
+        }
+        self.promise(attempt).map(Some)
+    }
+
+    /// Whether `holder` is in the map, or `room` has a place for it: the one
+    /// it was given, or one the host gives without waiting.
+    fn has_place(&mut self, holder: u64, room: &mut LockRoom) -> bool {
+        if self.map.contains_key(&holder) || room.place.is_some() {
+            return true;
+        }
+        let memory = Arc::clone(self.memory());
+        room.place = memory.optional(|attempt| self.promise(attempt));
+        room.place.is_some()
+    }
+
+    /// A free place in the map, or one with room reserved for it now.
+    fn promise(&mut self, attempt: &Attempt<'_>) -> Result<Promise, Refused> {
+        if let Some(free) = self.spare.places().take(1) {
+            return Ok(free);
+        }
+        let Self { map, spare } = self;
+        spare.promise(attempt, 1, |attempt, places| {
+            attempt.reserve(map, places)?;
+            Ok(map.spare())
+        })
+    }
+
+    /// `holder` in the map, which a new holder enters with nothing held on the
+    /// place [`Self::has_place`] finds for it. `None` when it is not in the
+    /// map and the host has no place for it.
+    fn enter(&mut self, holder: u64, room: &mut LockRoom) -> Option<&mut T> {
+        if !self.has_place(holder, room) {
+            return None;
+        }
+        let Self { map, spare } = self;
+        match map.entry(holder) {
+            Slot::Occupied(entered) => Some(entered.into_mut()),
+            Slot::Vacant(vacant) => {
+                let mut place = room.place.take()?;
+                spare.spend(&mut place).ok()?;
+                Some(vacant.insert(T::default()))
+            }
+        }
+    }
+
+    fn forget(&mut self, holder: u64) {
+        drop(self.map.remove(&holder));
+        self.spare.credit(self.map.spare());
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        let spare = self.map.spare();
+        self.spare.credit(spare);
+    }
+}
+
 #[derive(Debug)]
 pub struct FileLocks {
     state: Mutex<SetState>,
@@ -258,10 +396,7 @@ pub struct FileLocks {
 #[derive(Debug)]
 struct SetState {
     description: Option<Arc<Description>>,
-    holders: HashMap<u64, Holder>,
-    /// The room the map has for holders not entered yet, which a [`LockRoom`]
-    /// is promised.
-    spare: Spare,
+    holders: Holders<Holder>,
     released: bool,
 }
 
@@ -271,8 +406,7 @@ impl FileLocks {
         Self {
             state: Mutex::new(SetState {
                 description: None,
-                holders: HashMap::new(),
-                spare: Spare::new(memory),
+                holders: Holders::new(memory),
                 released: false,
             }),
         }
@@ -313,8 +447,8 @@ impl FileLocks {
         state.carry(kind, description)?;
         let placed = match state.lock(holder, kind, range, &mut room) {
             Err(Unchanged::Host(error)) if is_conflict(error) && wait => {
-                if state.has_place(holder, &mut room) {
-                    state.holder(holder, &mut room).waiters += 1;
+                if let Some(waiting) = state.holders.enter(holder, &mut room) {
+                    waiting.waiters += 1;
                     return Ok(Placed::Waiting);
                 }
                 Err(Unchanged::NeedsRoom)
@@ -352,7 +486,7 @@ impl FileLocks {
         }
         match state.lock(holder, kind, range, &mut room) {
             Ok(()) => {
-                if let Some(waiting) = state.holders.get_mut(&holder) {
+                if let Some(waiting) = state.holders.map.get_mut(&holder) {
                     waiting.waiters = waiting.waiters.saturating_sub(1);
                 }
                 Ok(Placed::Done)
@@ -368,15 +502,11 @@ impl FileLocks {
         holder: u64,
         changed: Result<(), Unchanged>,
     ) -> Result<Placed, Errno> {
-        match changed {
-            Ok(()) => Ok(Placed::Done),
-            Err(Unchanged::NeedsRoom) => Ok(Placed::NeedsRoom(Wanted {
-                locks: Arc::downgrade(self),
-                holder,
-                memory: Arc::clone(state.spare.memory()),
-            })),
-            Err(Unchanged::Host(errno)) => Err(errno),
-        }
+        placed_from(changed, || Wanted {
+            set: WantedIn::Records(Arc::downgrade(self)),
+            holder,
+            memory: Arc::clone(state.holders.memory()),
+        })
     }
 
     pub fn abandon(&self, holder: u64) {
@@ -384,7 +514,7 @@ impl FileLocks {
         if state.released {
             return;
         }
-        if let Some(waiting) = state.holders.get_mut(&holder) {
+        if let Some(waiting) = state.holders.map.get_mut(&holder) {
             waiting.waiters = waiting.waiters.saturating_sub(1);
         }
         state.forget_if_idle(holder);
@@ -394,6 +524,7 @@ impl FileLocks {
     pub fn waiting_requests(&self) -> usize {
         self.state()
             .holders
+            .map
             .values()
             .map(|holder| holder.waiters)
             .sum()
@@ -403,7 +534,7 @@ impl FileLocks {
     pub fn release_holder(&self, holder: u64) {
         let mut state = self.state();
         state.release_on_host(holder, LockRange::whole_file());
-        if let Some(released) = state.holders.get_mut(&holder) {
+        if let Some(released) = state.holders.map.get_mut(&holder) {
             released.held = Held::default();
         }
         state.forget_if_idle(holder);
@@ -428,8 +559,6 @@ impl FileLocks {
         let mut state = self.state();
         state.released = true;
         state.holders.clear();
-        let spare = state.holders.spare();
-        state.spare.credit(spare);
         if let Some(description) = state.description.take() {
             unlock_all(&description);
         }
@@ -453,6 +582,7 @@ impl SetState {
             return None;
         }
         self.holders
+            .map
             .iter()
             .filter(|&(&other, _)| other != holder)
             .filter_map(|(_, other)| other.held.conflict(kind, range))
@@ -501,21 +631,26 @@ impl SetState {
         if self.conflict(holder, kind, held).is_some() {
             return Err(Errno::AGAIN.into());
         }
-        if !self.has_place(holder, room) {
+        if !self.holders.has_place(holder, room) {
             return Err(Unchanged::NeedsRoom);
         }
-        let description = self.description.as_ref().ok_or(Errno::BADF)?;
         let ranges = room
-            .ranges(self.spare.memory(), self.ranges_after_change(holder))
+            .ranges(self.holders.memory(), self.ranges_after_change(holder))
             .ok_or(Unchanged::NeedsRoom)?;
         let none = Held::default();
         let current = self
             .holders
+            .map
             .get(&holder)
             .map_or(&none, |holder| &holder.held);
         let applied = current.applied(kind, held, ranges);
+        let description = self.description.as_ref().ok_or(Errno::BADF)?;
+        let entered = self
+            .holders
+            .enter(holder, room)
+            .ok_or(Unchanged::NeedsRoom)?;
         set(description.fd(), kind, range)?;
-        self.holder(holder, room).held.ranges = applied;
+        entered.held.ranges = applied;
         Ok(())
     }
 
@@ -527,15 +662,15 @@ impl SetState {
         range: LockRange,
         room: &mut LockRoom,
     ) -> Result<(), Unchanged> {
-        let Some(released) = self.holders.get(&holder) else {
+        let Some(released) = self.holders.map.get(&holder) else {
             return Ok(());
         };
         let ranges = room
-            .ranges(self.spare.memory(), self.ranges_after_change(holder))
+            .ranges(self.holders.memory(), self.ranges_after_change(holder))
             .ok_or(Unchanged::NeedsRoom)?;
         let remaining = released.held.applied(LockKind::Unlock, range, ranges);
         self.release_on_host(holder, range);
-        if let Some(released) = self.holders.get_mut(&holder) {
+        if let Some(released) = self.holders.map.get_mut(&holder) {
             released.held.ranges = remaining;
         }
         Ok(())
@@ -545,6 +680,7 @@ impl SetState {
     fn ranges_after_change(&self, holder: u64) -> usize {
         ranges_after_change(
             self.holders
+                .map
                 .get(&holder)
                 .map_or(0, |holder| holder.held.ranges.len()),
         )
@@ -553,12 +689,14 @@ impl SetState {
     /// Releases on the host the part of `range` that `holder` has locked and
     /// no other holder of the set has.
     fn release_on_host(&self, holder: u64, range: LockRange) {
-        let (Some(released), Some(description)) = (self.holders.get(&holder), &self.description)
+        let (Some(released), Some(description)) =
+            (self.holders.map.get(&holder), &self.description)
         else {
             return;
         };
         let others = || {
             self.holders
+                .map
                 .iter()
                 .filter(|&(&other, _)| other != holder)
                 .flat_map(|(_, other)| other.held.ranges.iter().map(|&(_, span)| span))
@@ -574,51 +712,11 @@ impl SetState {
         }
     }
 
-    /// Whether `holder` is in the map, or `room` has a place for it: the one
-    /// it was given, or one the host gives without waiting.
-    fn has_place(&mut self, holder: u64, room: &mut LockRoom) -> bool {
-        if self.holders.contains_key(&holder) || room.place.is_some() {
-            return true;
-        }
-        let memory = Arc::clone(self.spare.memory());
-        room.place = memory.optional(|attempt| self.promise(attempt));
-        room.place.is_some()
-    }
-
-    /// A free place in the map, or one with room reserved for it now.
-    fn promise(&mut self, attempt: &Attempt<'_>) -> Result<Promise, Refused> {
-        if let Some(free) = self.spare.places().take(1) {
-            return Ok(free);
-        }
-        let Self { holders, spare, .. } = self;
-        spare.promise(attempt, 1, |attempt, places| {
-            attempt.reserve(holders, places)?;
-            Ok(holders.spare())
-        })
-    }
-
-    /// `holder` in the map. A new holder spends the place [`Self::has_place`]
-    /// gave `room`.
-    fn holder(&mut self, holder: u64, room: &mut LockRoom) -> &mut Holder {
-        let Self { holders, spare, .. } = self;
-        holders.entry(holder).or_insert_with(|| {
-            let place = room
-                .place
-                .as_mut()
-                .expect("a new holder has a place in its room");
-            spare
-                .spend(place)
-                .expect("the place of a room is spent by one holder");
-            Holder::default()
-        })
-    }
-
     fn forget_if_idle(&mut self, holder: u64) {
-        if self.holders.get(&holder).is_some_and(Holder::idle) {
-            drop(self.holders.remove(&holder));
-            self.spare.credit(self.holders.spare());
+        if self.holders.map.get(&holder).is_some_and(Holder::idle) {
+            self.holders.forget(holder);
         }
-        if self.holders.is_empty()
+        if self.holders.map.is_empty()
             && let Some(description) = self.description.take()
         {
             unlock_all(&description);
@@ -626,16 +724,331 @@ impl SetState {
     }
 
     fn writes(&self) -> bool {
-        self.holders.values().any(|holder| holder.held.writes())
+        self.holders.map.values().any(|holder| holder.held.writes())
     }
 
     fn place_union(&self, description: &Description) -> Result<(), Errno> {
-        for holder in self.holders.values() {
+        for holder in self.holders.map.values() {
             for &(held, span) in holder.held.ranges.iter() {
                 set(description.fd(), held, span.from_held())?;
             }
         }
         Ok(())
+    }
+}
+
+/// The `flock(2)` locks of one session on one file, regular or directory, or
+/// of one open of a directory the namespace synthesizes. A holder is the
+/// handle of the open file description that holds the lock, which the server
+/// never hands out twice.
+///
+/// The lock the set places for other openers to meet is the strongest its
+/// holders hold: the exclusive lock of the one holder that has the file to
+/// itself, or a shared lock while every holder shares. On a host file it is
+/// placed on one description, which the set references while a holder has a
+/// lock or a request waits. A regular file lends the description it is read
+/// and written through, since another open of the file would break the lease
+/// of the session on it. The set unlocks the description before it lets it
+/// go, because another reference, such as the handle it came from, may keep
+/// it open.
+#[derive(Debug)]
+pub struct FileFlocks {
+    state: Mutex<FlockState>,
+}
+
+#[derive(Debug)]
+struct FlockState {
+    target: FlockTarget,
+    holders: Holders<FlockHolder>,
+    released: bool,
+}
+
+/// Where a set places the strongest lock of its holders.
+#[derive(Debug)]
+enum FlockTarget {
+    /// A description of the host file, while a holder has a lock or a request
+    /// waits.
+    Host(Option<Arc<Description>>),
+    /// The lock the server keeps for a directory the namespace synthesizes.
+    Server(synthesized::Opener),
+}
+
+impl FlockTarget {
+    fn set(&self, mode: FlockMode) -> Result<(), Errno> {
+        match self {
+            Self::Host(Some(description)) => set_flock(description.fd(), mode),
+            Self::Host(None) => Err(Errno::BADF),
+            Self::Server(opener) => opener.set(mode),
+        }
+    }
+
+    fn remove(&self) {
+        match self {
+            Self::Host(Some(description)) => remove_flock_on_host(description),
+            Self::Host(None) => {}
+            Self::Server(opener) => opener.remove(),
+        }
+    }
+
+    /// Removes the lock and lets the description of a host file go.
+    fn let_go(&mut self) {
+        self.remove();
+        if let Self::Host(description) = self {
+            *description = None;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct FlockHolder {
+    held: Option<FlockMode>,
+    waiters: usize,
+}
+
+impl FlockHolder {
+    fn idle(&self) -> bool {
+        self.held.is_none() && self.waiters == 0
+    }
+}
+
+impl FileFlocks {
+    /// The set of a host file.
+    #[must_use]
+    pub fn new(memory: &Arc<Memory>) -> Self {
+        Self::placing_on(FlockTarget::Host(None), memory)
+    }
+
+    fn placing_on(target: FlockTarget, memory: &Arc<Memory>) -> Self {
+        Self {
+            state: Mutex::new(FlockState {
+                target,
+                holders: Holders::new(memory),
+                released: false,
+            }),
+        }
+    }
+
+    /// `open_description` opens the description of the host file the locks
+    /// of the set go on, where the set has none yet. A set of a directory the
+    /// namespace synthesizes never calls it.
+    ///
+    /// As `flock(2)` does, a holder that converts its lock to the other mode
+    /// loses the lock it had when the new one cannot be placed.
+    pub fn place(
+        self: &Arc<Self>,
+        holder: u64,
+        mode: FlockMode,
+        wait: bool,
+        open_description: impl FnOnce() -> Result<Arc<Description>, Errno>,
+        mut room: LockRoom,
+    ) -> Result<Placed, Errno> {
+        let mut state = self.state();
+        if let FlockTarget::Host(description) = &mut state.target
+            && description.is_none()
+        {
+            *description = Some(open_description()?);
+        }
+        let placed = match state.lock(holder, mode, &mut room) {
+            Err(Unchanged::Host(error)) if is_conflict(error) && wait => {
+                if let Some(waiting) = state.holders.enter(holder, &mut room) {
+                    waiting.waiters += 1;
+                    return Ok(Placed::Waiting);
+                }
+                Err(Unchanged::NeedsRoom)
+            }
+            placed => placed,
+        };
+        state.forget_if_idle(holder);
+        self.placed(&state, holder, placed)
+    }
+
+    /// Returns [`Placed::Waiting`] while another holder or another opener of
+    /// the file has a lock in the way.
+    pub fn retry(
+        self: &Arc<Self>,
+        holder: u64,
+        mode: FlockMode,
+        mut room: LockRoom,
+    ) -> Result<Placed, Errno> {
+        let mut state = self.state();
+        if state.released {
+            return Err(Errno::BADF);
+        }
+        match state.lock(holder, mode, &mut room) {
+            Ok(()) => {
+                if let Some(waiting) = state.holders.map.get_mut(&holder) {
+                    waiting.waiters = waiting.waiters.saturating_sub(1);
+                }
+                Ok(Placed::Done)
+            }
+            Err(Unchanged::Host(error)) if is_conflict(error) => Ok(Placed::Waiting),
+            retried => self.placed(&state, holder, retried),
+        }
+    }
+
+    fn placed(
+        self: &Arc<Self>,
+        state: &FlockState,
+        holder: u64,
+        changed: Result<(), Unchanged>,
+    ) -> Result<Placed, Errno> {
+        placed_from(changed, || Wanted {
+            set: WantedIn::Flocks(Arc::downgrade(self)),
+            holder,
+            memory: Arc::clone(state.holders.memory()),
+        })
+    }
+
+    pub fn abandon(&self, holder: u64) {
+        let mut state = self.state();
+        if state.released {
+            return;
+        }
+        if let Some(waiting) = state.holders.map.get_mut(&holder) {
+            waiting.waiters = waiting.waiters.saturating_sub(1);
+        }
+        state.forget_if_idle(holder);
+    }
+
+    #[must_use]
+    pub fn waiting_requests(&self) -> usize {
+        self.state()
+            .holders
+            .map
+            .values()
+            .map(|holder| holder.waiters)
+            .sum()
+    }
+
+    /// The unlock of a `flock(2)` lock, and the close of the open file
+    /// description that holds it. Uses no memory, and leaves the requests of
+    /// the holder that wait alone.
+    pub fn release_holder(&self, holder: u64) {
+        let mut state = self.state();
+        state.release(holder);
+        state.forget_if_idle(holder);
+    }
+
+    /// The lock moves to `description` while the one it is on still has it,
+    /// so no other opener can lock the file in between, and the set lets the
+    /// one it was on go. Only a shared lock moves that way: an exclusive lock
+    /// conflicts with its own copy on another description, so a set with one
+    /// remains where it is.
+    pub fn move_to(&self, description: &Arc<Description>) -> Result<(), Errno> {
+        self.state().move_to(description)
+    }
+
+    /// Ignores poisoning: a panicking caller leaves behind at worst a lock that
+    /// outlasts its need.
+    fn state(&self) -> MutexGuard<'_, FlockState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn release_all(&self) {
+        let mut state = self.state();
+        state.released = true;
+        state.holders.clear();
+        state.target.let_go();
+    }
+}
+
+impl Drop for FileFlocks {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+impl FlockState {
+    /// `flock(2)` removes the lock a description converts before it places
+    /// the new one, so the set forgets the lock a holder converts first. The
+    /// host converts the lock of the description itself, which keeps a
+    /// downgrade from letting another opener in between.
+    fn lock(&mut self, holder: u64, mode: FlockMode, room: &mut LockRoom) -> Result<(), Unchanged> {
+        let current = self.holders.map.get_mut(&holder);
+        if current
+            .as_ref()
+            .is_some_and(|current| current.held == Some(mode))
+        {
+            return Ok(());
+        }
+        if let Some(converted) = current {
+            converted.held = None;
+        }
+        let in_the_way = self
+            .holders
+            .map
+            .values()
+            .filter_map(|other| other.held)
+            .any(|held| mode.conflicts_with(held));
+        if in_the_way {
+            return Err(Errno::AGAIN.into());
+        }
+        let strongest = self.strongest();
+        let entered = self
+            .holders
+            .enter(holder, room)
+            .ok_or(Unchanged::NeedsRoom)?;
+        if strongest != Some(mode) {
+            self.target.set(mode)?;
+        }
+        entered.held = Some(mode);
+        Ok(())
+    }
+
+    /// The placed lock stays while another holder shares it.
+    fn release(&mut self, holder: u64) {
+        let released = self
+            .holders
+            .map
+            .get_mut(&holder)
+            .and_then(|released| released.held.take());
+        if released.is_some() && self.strongest().is_none() {
+            self.target.remove();
+        }
+    }
+
+    fn move_to(&mut self, description: &Arc<Description>) -> Result<(), Errno> {
+        let FlockTarget::Host(Some(current)) = &self.target else {
+            return Ok(());
+        };
+        if Arc::ptr_eq(current, description) {
+            return Ok(());
+        }
+        match self.strongest() {
+            Some(FlockMode::Exclusive) => return Ok(()),
+            Some(FlockMode::Shared) => set_flock(description.fd(), FlockMode::Shared)?,
+            None => {}
+        }
+        self.target.let_go();
+        self.target = FlockTarget::Host(Some(Arc::clone(description)));
+        Ok(())
+    }
+
+    /// The lock the holders of the set hold together on the host.
+    fn strongest(&self) -> Option<FlockMode> {
+        let held = || self.holders.map.values().filter_map(|holder| holder.held);
+        if held().any(|mode| mode == FlockMode::Exclusive) {
+            Some(FlockMode::Exclusive)
+        } else {
+            held().next()
+        }
+    }
+
+    fn forget_if_idle(&mut self, holder: u64) {
+        if self.holders.map.get(&holder).is_some_and(FlockHolder::idle) {
+            self.holders.forget(holder);
+        }
+        if self.holders.map.is_empty() {
+            self.target.let_go();
+        }
+    }
+}
+
+/// An unlock cannot conflict. Should it fail, closing the description still
+/// releases the lock with its last reference.
+fn remove_flock_on_host(description: &Description) {
+    if let Err(errno) = remove_flock(description.fd()) {
+        tracing::warn!(%errno, "failed to release host flock");
     }
 }
 
@@ -682,6 +1095,7 @@ struct Files {
 #[derive(Debug)]
 struct Joined {
     locks: Arc<FileLocks>,
+    flocks: Arc<FileFlocks>,
     handles: usize,
 }
 
@@ -733,10 +1147,11 @@ impl LockSets {
                 spare
                     .spend(room)
                     .expect("an open reserves the place of its lock set");
-                // `Arc::new` cannot return an error, so a refusal of the set
+                // `Arc::new` cannot return an error, so a refusal of the sets
                 // aborts the process.
                 vacant.insert(Joined {
                     locks: Arc::new(FileLocks::new(spare.memory())),
+                    flocks: Arc::new(FileFlocks::new(spare.memory())),
                     handles: 0,
                 })
             }
@@ -746,6 +1161,7 @@ impl LockSets {
             sets: Arc::clone(self),
             identity,
             locks: Arc::clone(&joined.locks),
+            flocks: Arc::clone(&joined.flocks),
         }
     }
 
@@ -754,7 +1170,7 @@ impl LockSets {
         self.files()
             .joined
             .values()
-            .map(|joined| joined.locks.waiting_requests())
+            .map(|joined| joined.locks.waiting_requests() + joined.flocks.waiting_requests())
             .sum()
     }
 
@@ -768,6 +1184,7 @@ impl LockSets {
             && let Some(joined) = files.joined.remove(&identity)
         {
             joined.locks.release_all();
+            joined.flocks.release_all();
             let spare = files.joined.spare();
             files.spare.credit(spare);
         }
@@ -783,12 +1200,52 @@ pub struct Membership {
     sets: Arc<LockSets>,
     identity: NodeIdentity,
     locks: Arc<FileLocks>,
+    flocks: Arc<FileFlocks>,
 }
 
 impl Membership {
     #[must_use]
     pub fn locks(&self) -> &Arc<FileLocks> {
         &self.locks
+    }
+
+    #[must_use]
+    pub fn flocks(&self) -> &Arc<FileFlocks> {
+        &self.flocks
+    }
+}
+
+/// Locks of a session on a file that sit on the description the session reads
+/// and writes the file through, and follow it to the description that replaces
+/// it, so they keep the one it replaced open no longer than they must. An
+/// exclusive `flock(2)` lock stays on the replaced description, because a
+/// second exclusive lock on the new one would conflict with the first, and the
+/// same holds for a record write lock. The set lets the replaced description go
+/// once its holders release those locks.
+pub trait FollowsDescription {
+    /// # Errors
+    ///
+    /// The host errno when the locks cannot be placed on `description`.
+    fn follow(&self, description: &Arc<Description>) -> Result<(), Errno>;
+}
+
+impl FollowsDescription for FileLocks {
+    fn follow(&self, description: &Arc<Description>) -> Result<(), Errno> {
+        self.move_to(description)
+    }
+}
+
+impl<T: FollowsDescription> FollowsDescription for Arc<T> {
+    fn follow(&self, description: &Arc<Description>) -> Result<(), Errno> {
+        T::follow(self, description)
+    }
+}
+
+/// The record locks and the `flock(2)` lock of the file.
+impl FollowsDescription for Membership {
+    fn follow(&self, description: &Arc<Description>) -> Result<(), Errno> {
+        self.locks.move_to(description)?;
+        self.flocks.move_to(description)
     }
 }
 

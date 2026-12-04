@@ -55,6 +55,7 @@ impl Session {
         state.bump();
         drop(state);
         self.changes.notify_all();
+        self.retry_refused_cleanup();
         Ok(())
     }
 

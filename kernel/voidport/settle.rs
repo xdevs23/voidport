@@ -6,7 +6,8 @@ use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::{
     OutcomeRequest, OutcomeResponse, RetireRequest, RetireResponse,
 };
-use voidport_session::cleanup::{Discharge, Disposition, Written, RETRY_DELAY};
+use voidport_session::backoff::Pauses;
+use voidport_session::cleanup::{Discharge, Disposition, Written};
 use voidport_session::pool::{Loss, Retire};
 use voidport_session::replay::Decision;
 use voidport_session::settling::{
@@ -124,13 +125,16 @@ impl Session {
         }
     }
 
-    /// Sends `retire` on connections of `pool`, again after each delay while
-    /// none answers it, until one does or the session ends.
+    /// Sends `retire` on connections of `pool`, again after each pause while
+    /// none answers it, until one does or the session ends. The pool waits
+    /// for its connections itself, so the pauses space out failed attempts,
+    /// such as refusals of memory, whose end no event announces.
     fn send_retire(&self, pool: &Arc<Pool>, retire: Retire) {
         let body = RetireRequest {
             connection_id: U64::new(retire.connection_id),
         };
         let retire = request(body, Expect::Nothing);
+        let mut pauses = Pauses::seeded(crate::random::seed());
         loop {
             match self.on_pool(pool, &retire) {
                 Ok(Some((owned, body))) => {
@@ -139,7 +143,7 @@ impl Session {
                     return;
                 }
                 Ok(None) => return,
-                Err(_) => self.wait_backoff(RETRY_DELAY),
+                Err(_) => self.wait_backoff(pauses.draw().pause.duration()),
             }
         }
     }
@@ -229,12 +233,15 @@ impl Session {
         }
     }
 
-    /// Writes one cleanup frame with `write`, again after each delay while no
-    /// connection accepts it, until one does or the session ends.
+    /// Writes one cleanup frame with `write`, again after each pause while no
+    /// connection accepts it, until one does or the session ends. A frame is
+    /// left for later only when memory was refused or a signal arrived, which
+    /// no event announces the end of.
     fn write_until_settled(&self, write: &mut dyn FnMut() -> Written) -> Written {
+        let mut pauses = Pauses::seeded(crate::random::seed());
         loop {
             match write() {
-                Written::Later => self.wait_backoff(RETRY_DELAY),
+                Written::Later => self.wait_backoff(pauses.draw().pause.duration()),
                 written => return written,
             }
         }

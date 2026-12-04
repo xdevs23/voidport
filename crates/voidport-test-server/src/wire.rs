@@ -29,9 +29,9 @@ use voidport_proto::ops::dir::{
 };
 use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, FileLock, FlushRequest, FlushResponse, FsyncRequest,
-    FsyncResponse, GetlkRequest, GetlkResponse, OpenRequest, OpenResponse, ReadRequest,
+    FsyncResponse, GetlkRequest, GetlkResponse, LockDomain, OpenRequest, OpenResponse, ReadRequest,
     ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest, WriteResponse,
-    read_flags,
+    read_flags, release_flags, setlk_flags,
 };
 use voidport_proto::ops::handshake::{HelloReply, HelloRequest, RemovedNames};
 use voidport_proto::ops::node::{
@@ -701,11 +701,29 @@ impl WireClient {
     ///
     /// Returns the negated errno of an error reply.
     pub fn release(&mut self, handle: u64) -> Result<(), i32> {
+        self.send_release(handle, None)
+    }
+
+    /// A release that also ends the record locks of the open file description
+    /// `lock_owner`, as the close of the last descriptor of it does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the negated errno of an error reply.
+    pub fn release_unlocking(&mut self, handle: u64, lock_owner: u64) -> Result<(), i32> {
+        self.send_release(handle, Some(lock_owner))
+    }
+
+    fn send_release(&mut self, handle: u64, unlocking: Option<u64>) -> Result<(), i32> {
         let body = ReleaseRequest {
             handle: U64::new(handle),
-            lock_owner: U64::ZERO,
+            lock_owner: U64::new(unlocking.unwrap_or_default()),
             flags: U32::ZERO,
-            release_flags: U32::ZERO,
+            release_flags: U32::new(if unlocking.is_some() {
+                release_flags::UNLOCK
+            } else {
+                0
+            }),
         };
         self.call::<_, ReleaseResponse, _>(0, &body, &[], |_, _| ())
     }
@@ -1019,10 +1037,30 @@ impl WireClient {
     ///
     /// Returns the negated errno of an error reply.
     pub fn setlk(&mut self, handle: u64, lock: FileLock, wait: bool) -> Result<(), i32> {
+        self.send_setlk(handle, lock, wait, LockDomain::Record)
+    }
+
+    /// A Setlk of a `flock(2)` lock, whose range is the whole file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the negated errno of an error reply.
+    pub fn flock(&mut self, handle: u64, lock: FileLock, wait: bool) -> Result<(), i32> {
+        self.send_setlk(handle, lock, wait, LockDomain::Flock)
+    }
+
+    fn send_setlk(
+        &mut self,
+        handle: u64,
+        lock: FileLock,
+        wait: bool,
+        domain: LockDomain,
+    ) -> Result<(), i32> {
+        let waits = if wait { setlk_flags::WAIT } else { 0 };
         let body = SetlkRequest {
             handle: U64::new(handle),
             lock,
-            flags: U32::new(u32::from(wait)),
+            flags: U32::new(waits | domain.flags()),
             reserved: U32::ZERO,
         };
         self.call::<_, SetlkResponse, _>(0, &body, &[], |_, _| ())

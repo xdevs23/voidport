@@ -154,7 +154,7 @@ fn a_holder_locks_through_any_handle_and_never_conflicts_with_itself() {
 
     locks.release_holder(1);
     assert!(!taken(&probe, range(0, 9)));
-    assert_eq!(locks.state().holders.len(), 0);
+    assert_eq!(locks.state().holders.map.len(), 0);
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn a_record_is_kept_only_while_its_holder_has_a_lock_or_a_wait() {
         "nothing to release",
     );
     assert_eq!(
-        locks.state().holders.len(),
+        locks.state().holders.map.len(),
         0,
         "releasing nothing opens nothing"
     );
@@ -182,7 +182,7 @@ fn a_record_is_kept_only_while_its_holder_has_a_lock_or_a_wait() {
         Errno::AGAIN
     );
     assert_eq!(
-        locks.state().holders.len(),
+        locks.state().holders.map.len(),
         1,
         "a refused lock holder has no record"
     );
@@ -206,12 +206,12 @@ fn a_record_is_kept_only_while_its_holder_has_a_lock_or_a_wait() {
         locks.place_with_room(1, LockKind::Unlock, range(0, 4), false, &description),
         "releases",
     );
-    assert_eq!(locks.state().holders.len(), 2);
+    assert_eq!(locks.state().holders.map.len(), 2);
     placed(
         locks.place_with_room(1, LockKind::Unlock, range(5, 9), false, &description),
         "releases",
     );
-    assert_eq!(locks.state().holders.len(), 1);
+    assert_eq!(locks.state().holders.map.len(), 1);
     assert!(!taken(&probe, range(0, 9)));
 }
 
@@ -299,9 +299,9 @@ fn a_waiting_request_keeps_its_record_until_it_ends() {
     assert!(matches!(retry(3), Ok(Placed::Waiting)), "waits on");
 
     waiting(&locks, &description, 4, range(0, 9));
-    assert_eq!(locks.state().holders.len(), 3);
+    assert_eq!(locks.state().holders.map.len(), 3);
     locks.abandon(4);
-    assert_eq!(locks.state().holders.len(), 2);
+    assert_eq!(locks.state().holders.map.len(), 2);
 
     locks.release_holder(2);
     placed(retry(3), "placed");
@@ -326,7 +326,7 @@ async fn a_refused_place_for_a_holder_changes_nothing_and_parks_until_a_wake() {
         panic!("the host refuses a place for the holder");
     };
     assert!(!taken(&probe, range(0, 9)), "nothing was locked");
-    assert_eq!(locks.state().holders.len(), 0);
+    assert_eq!(locks.state().holders.map.len(), 0);
 
     let mut obtained = std::pin::pin!(wanted.obtain());
     assert!(crate::data::pending(&mut obtained).await, "the room parks");
@@ -350,7 +350,7 @@ async fn a_conflict_whose_waiting_holder_is_refused_a_place_parks_and_then_waits
         "free",
     );
     let places: Vec<Promise> =
-        std::iter::from_fn(|| locks.state().spare.places().take(1)).collect();
+        std::iter::from_fn(|| locks.state().holders.spare.places().take(1)).collect();
     refusing.store(true, Ordering::SeqCst);
     let wait = |room| locks.place(2, LockKind::Write, range(0, 9), true, &description, room);
     let Ok(Placed::NeedsRoom(wanted)) = wait(LockRoom::default()) else {
@@ -433,7 +433,7 @@ fn a_lock_to_the_end_of_the_file_ends_at_the_kernels_last_offset() {
         "releases",
     );
     assert_eq!(
-        locks.state().holders.len(),
+        locks.state().holders.map.len(),
         0,
         "nothing is left past the last offset"
     );
@@ -460,7 +460,7 @@ fn ranges_are_kept_as_the_kernel_holds_them() {
         "releases",
     );
     assert_eq!(
-        locks.state().holders.len(),
+        locks.state().holders.map.len(),
         0,
         "the lock holder has no lock any more"
     );
@@ -780,4 +780,446 @@ fn a_file_joined_again_spends_no_place() {
     assert!(place.is_spent());
     let second = sets.sets.join(identity(&pinned), &mut place);
     assert!(Arc::ptr_eq(first.locks(), second.locks()));
+    assert!(Arc::ptr_eq(first.flocks(), second.flocks()));
+}
+
+/// The calls of the `flock` set with room from the host for the holder, on
+/// `description` where the set has none.
+impl FileFlocks {
+    fn place_with_room(
+        self: &Arc<Self>,
+        holder: u64,
+        mode: FlockMode,
+        wait: bool,
+        description: &Arc<Description>,
+    ) -> Result<Placed, Errno> {
+        self.place(
+            holder,
+            mode,
+            wait,
+            || Ok(Arc::clone(description)),
+            LockRoom::default(),
+        )
+    }
+}
+
+/// A `flock` set of a regular file, the description it is lent, and a
+/// description of another opener of the file.
+fn flock_file(scratch: &TempDir, name: &str) -> (Arc<FileFlocks>, Arc<Description>, OwnedFd) {
+    flock_file_in(&Memory::host(), scratch, name)
+}
+
+fn flock_file_in(
+    memory: &Arc<Memory>,
+    scratch: &TempDir,
+    name: &str,
+) -> (Arc<FileFlocks>, Arc<Description>, OwnedFd) {
+    let pinned = pin(&scratch.write(name, &[0u8; 64]));
+    let other_opener = reopen(pinned.as_fd(), OFlags::RDONLY).expect("reopens");
+    (
+        Arc::new(FileFlocks::new(memory)),
+        described(&pinned, OFlags::RDONLY),
+        other_opener,
+    )
+}
+
+/// Whether another opener of the file is refused a `flock` lock of `mode`.
+/// One it is given is released at once.
+fn flock_refused(other_opener: &OwnedFd, mode: FlockMode) -> bool {
+    match set_flock(other_opener.as_fd(), mode) {
+        Ok(()) => {
+            remove_flock(other_opener.as_fd()).expect("releasable");
+            false
+        }
+        Err(error) if is_conflict(error) => true,
+        Err(error) => panic!("flock failed: {error}"),
+    }
+}
+
+#[test]
+fn flock_holders_of_a_session_share_or_exclude_each_other_and_the_host_meets_their_lock() {
+    let scratch = TempDir::new("flocks");
+    let (flocks, description, other) = flock_file(&scratch, "file");
+    placed(
+        flocks.place_with_room(1, FlockMode::Shared, false, &description),
+        "free",
+    );
+    assert!(flock_refused(&other, FlockMode::Exclusive));
+    assert!(!flock_refused(&other, FlockMode::Shared));
+    placed(
+        flocks.place_with_room(2, FlockMode::Shared, false, &description),
+        "shared locks share",
+    );
+    assert_eq!(
+        flocks
+            .place_with_room(3, FlockMode::Exclusive, false, &description)
+            .expect_err("two holders share the file"),
+        Errno::AGAIN
+    );
+    assert_eq!(
+        flocks.state().holders.map.len(),
+        2,
+        "a refused holder is not kept"
+    );
+
+    flocks.release_holder(1);
+    assert!(
+        flock_refused(&other, FlockMode::Exclusive),
+        "the second holder still shares the file"
+    );
+    flocks.release_holder(2);
+    assert!(!flock_refused(&other, FlockMode::Exclusive));
+    assert_eq!(
+        Arc::strong_count(&description),
+        1,
+        "the set lets the lent description go once nobody holds a lock"
+    );
+}
+
+#[test]
+fn an_exclusive_flock_holder_downgrades_without_letting_another_opener_in() {
+    let scratch = TempDir::new("flocks");
+    let (flocks, description, other) = flock_file(&scratch, "file");
+    placed(
+        flocks.place_with_room(1, FlockMode::Exclusive, false, &description),
+        "free",
+    );
+    placed(
+        flocks.place_with_room(1, FlockMode::Exclusive, false, &description),
+        "a holder never conflicts with its own lock",
+    );
+    assert!(flock_refused(&other, FlockMode::Shared));
+    placed(
+        flocks.place_with_room(1, FlockMode::Shared, false, &description),
+        "downgrades",
+    );
+    assert!(!flock_refused(&other, FlockMode::Shared));
+    assert!(flock_refused(&other, FlockMode::Exclusive));
+    placed(
+        flocks.place_with_room(1, FlockMode::Exclusive, false, &description),
+        "upgrades, with no other holder in the way",
+    );
+    assert!(flock_refused(&other, FlockMode::Shared));
+}
+
+#[test]
+fn a_conversion_another_opener_refuses_leaves_the_holder_without_its_lock() {
+    let scratch = TempDir::new("flocks");
+    let (flocks, description, other) = flock_file(&scratch, "file");
+    placed(
+        flocks.place_with_room(1, FlockMode::Shared, false, &description),
+        "free",
+    );
+    set_flock(other.as_fd(), FlockMode::Shared).expect("shared locks share");
+    let refused = flocks
+        .place_with_room(1, FlockMode::Exclusive, false, &description)
+        .expect_err("the other opener shares the file");
+    assert!(is_conflict(refused), "{refused}");
+    assert_eq!(flocks.state().holders.map.len(), 0);
+    set_flock(other.as_fd(), FlockMode::Exclusive)
+        .expect("the refused conversion removed the shared lock of the session");
+}
+
+#[test]
+fn a_conversion_another_holder_is_in_the_way_of_drops_the_lock_it_converts() {
+    let scratch = TempDir::new("flocks");
+    let (flocks, description, other) = flock_file(&scratch, "file");
+    for holder in [1, 2] {
+        placed(
+            flocks.place_with_room(holder, FlockMode::Shared, false, &description),
+            "shared locks share",
+        );
+    }
+    assert_eq!(
+        flocks
+            .place_with_room(1, FlockMode::Exclusive, false, &description)
+            .expect_err("the second holder shares the file"),
+        Errno::AGAIN
+    );
+    flocks.release_holder(2);
+    assert!(
+        !flock_refused(&other, FlockMode::Exclusive),
+        "the first holder lost its shared lock in the refused conversion"
+    );
+}
+
+#[test]
+fn a_waiting_flock_request_is_placed_once_the_holder_in_its_way_releases() {
+    let scratch = TempDir::new("flocks");
+    let (flocks, description, other) = flock_file(&scratch, "file");
+    placed(
+        flocks.place_with_room(1, FlockMode::Exclusive, false, &description),
+        "free",
+    );
+    assert!(matches!(
+        flocks.place_with_room(2, FlockMode::Exclusive, true, &description),
+        Ok(Placed::Waiting)
+    ));
+    assert_eq!(flocks.waiting_requests(), 1);
+    assert!(matches!(
+        flocks.retry(2, FlockMode::Exclusive, LockRoom::default()),
+        Ok(Placed::Waiting)
+    ));
+    flocks.release_holder(1);
+    placed(
+        flocks.retry(2, FlockMode::Exclusive, LockRoom::default()),
+        "the holder in the way released",
+    );
+    assert_eq!(flocks.waiting_requests(), 0);
+    assert!(flock_refused(&other, FlockMode::Shared));
+}
+
+#[test]
+fn a_flock_request_waits_on_another_opener_and_gives_up_its_wait() {
+    let scratch = TempDir::new("flocks");
+    let (flocks, description, other) = flock_file(&scratch, "file");
+    set_flock(other.as_fd(), FlockMode::Exclusive).expect("free");
+    assert!(matches!(
+        flocks.place_with_room(1, FlockMode::Shared, true, &description),
+        Ok(Placed::Waiting)
+    ));
+    assert_eq!(
+        Arc::strong_count(&description),
+        2,
+        "a waiting request keeps the description of the set"
+    );
+    flocks.abandon(1);
+    assert_eq!(flocks.waiting_requests(), 0);
+    assert_eq!(flocks.state().holders.map.len(), 0);
+    assert_eq!(Arc::strong_count(&description), 1);
+}
+
+#[test]
+fn flock_locks_and_record_locks_of_one_file_never_meet() {
+    let scratch = TempDir::new("flocks");
+    let pinned = pin(&scratch.write("file", &[0u8; 64]));
+    let other = reopen(pinned.as_fd(), OFlags::RDWR).expect("reopens");
+    let description = described(&pinned, OFlags::RDWR);
+    let sets = Sets::new();
+    let joined = sets.join(&pinned);
+    placed(
+        joined.locks().place_with_room(
+            1,
+            LockKind::Write,
+            LockRange::whole_file(),
+            false,
+            &description,
+        ),
+        "free",
+    );
+    placed(
+        joined
+            .flocks()
+            .place_with_room(2, FlockMode::Exclusive, false, &description),
+        "a record lock is no flock lock",
+    );
+    assert!(taken(&other, range(0, 9)));
+    assert!(flock_refused(&other, FlockMode::Shared));
+
+    joined.locks().release_holder(1);
+    assert!(!taken(&other, range(0, 9)));
+    assert!(
+        flock_refused(&other, FlockMode::Shared),
+        "a release of record locks leaves the flock lock alone"
+    );
+    joined.flocks().release_holder(2);
+    assert!(!flock_refused(&other, FlockMode::Exclusive));
+}
+
+#[test]
+fn the_last_handle_to_leave_releases_the_flock_locks_and_ends_their_waits() {
+    let scratch = TempDir::new("flocks");
+    let pinned = pin(&scratch.write("file", &[0u8; 64]));
+    let other = reopen(pinned.as_fd(), OFlags::RDONLY).expect("reopens");
+    let description = described(&pinned, OFlags::RDONLY);
+    let sets = Sets::new();
+    let (first, second) = (sets.join(&pinned), sets.join(&pinned));
+    placed(
+        first
+            .flocks()
+            .place_with_room(1, FlockMode::Exclusive, false, &description),
+        "free",
+    );
+    assert!(matches!(
+        first
+            .flocks()
+            .place_with_room(2, FlockMode::Shared, true, &description),
+        Ok(Placed::Waiting)
+    ));
+    assert_eq!(sets.sets.waiting_requests(), 1);
+    let flocks = Arc::clone(first.flocks());
+
+    drop(first);
+    assert!(
+        flock_refused(&other, FlockMode::Shared),
+        "a handle is still open"
+    );
+    drop(second);
+    assert!(
+        !flock_refused(&other, FlockMode::Exclusive),
+        "the last handle released the set's lock"
+    );
+    assert_eq!(
+        flocks
+            .retry(2, FlockMode::Shared, LockRoom::default())
+            .expect_err("the set is released"),
+        Errno::BADF
+    );
+}
+
+#[test]
+fn a_directory_takes_flock_locks_through_the_one_description_the_set_opens() {
+    let scratch = TempDir::new("flocks");
+    let path = scratch.join("dir");
+    voidport_test_host::create_directory(&path);
+    let pinned = pin(&path);
+    let directory = OFlags::RDONLY | OFlags::DIRECTORY;
+    let other = reopen(pinned.as_fd(), directory).expect("reopens");
+    let flocks = Arc::new(FileFlocks::new(&Memory::host()));
+    let opened = || Description::open(pinned.as_fd(), directory);
+    placed(
+        flocks.place(1, FlockMode::Shared, false, opened, LockRoom::default()),
+        "free",
+    );
+    placed(
+        flocks.place(
+            2,
+            FlockMode::Shared,
+            false,
+            || panic!("the set opens its description once"),
+            LockRoom::default(),
+        ),
+        "shared locks share",
+    );
+    assert!(flock_refused(&other, FlockMode::Exclusive));
+    flocks.release_holder(1);
+    flocks.release_holder(2);
+    assert!(!flock_refused(&other, FlockMode::Exclusive));
+}
+
+#[tokio::test]
+async fn a_refused_place_for_a_flock_holder_changes_nothing_and_parks_until_a_wake() {
+    let scratch = TempDir::new("flocks");
+    let (memory, refusing) = refusing();
+    let (flocks, description, other) = flock_file_in(&memory, &scratch, "file");
+    let place = |room| {
+        flocks.place(
+            1,
+            FlockMode::Exclusive,
+            false,
+            || Ok(Arc::clone(&description)),
+            room,
+        )
+    };
+    let Ok(Placed::NeedsRoom(wanted)) = place(LockRoom::default()) else {
+        panic!("the host refuses a place for the holder");
+    };
+    assert!(
+        !flock_refused(&other, FlockMode::Exclusive),
+        "nothing was locked"
+    );
+
+    let mut obtained = std::pin::pin!(wanted.obtain());
+    assert!(crate::data::pending(&mut obtained).await, "the room parks");
+    refusing.store(false, Ordering::SeqCst);
+    memory.wake();
+    let room = obtained.await.expect("the set is still there");
+    refusing.store(true, Ordering::SeqCst);
+    placed(place(room), "placed with the room it waited for");
+    assert!(flock_refused(&other, FlockMode::Shared));
+}
+
+/// A file with a description for reading and one for reading and writing, as
+/// the session opens it again once it writes, and another opener.
+struct Widened {
+    pinned: Arc<OwnedFd>,
+    reading: Arc<Description>,
+    writing: Arc<Description>,
+    other: OwnedFd,
+}
+
+impl Widened {
+    fn new(scratch: &TempDir) -> Self {
+        let pinned = pin(&scratch.write("file", &[0u8; 64]));
+        Self {
+            reading: described(&pinned, OFlags::RDONLY),
+            writing: described(&pinned, OFlags::RDWR),
+            other: reopen(pinned.as_fd(), OFlags::RDWR).expect("reopens"),
+            pinned,
+        }
+    }
+}
+
+#[test]
+fn a_shared_flock_lock_follows_the_session_to_its_wider_description() {
+    let scratch = TempDir::new("flocks");
+    let file = Widened::new(&scratch);
+    let flocks = Arc::new(FileFlocks::new(&Memory::host()));
+    placed(
+        flocks.place_with_room(1, FlockMode::Shared, false, &file.reading),
+        "free",
+    );
+    flocks.move_to(&file.writing).expect("a shared lock moves");
+    assert_eq!(
+        Arc::strong_count(&file.reading),
+        1,
+        "the set lets the description it moved from go"
+    );
+    assert!(
+        flock_refused(&file.other, FlockMode::Exclusive),
+        "the lock is on the wider description"
+    );
+    flocks.release_holder(1);
+    assert!(!flock_refused(&file.other, FlockMode::Exclusive));
+    assert_eq!(Arc::strong_count(&file.writing), 1);
+}
+
+/// An exclusive lock cannot be on two descriptions at once, and a gap between
+/// its removal and its placement would let another opener in: the set keeps
+/// the description it is on until its holders release it.
+#[test]
+fn an_exclusive_flock_lock_stays_on_its_description_when_the_session_widens() {
+    let scratch = TempDir::new("flocks");
+    let file = Widened::new(&scratch);
+    let flocks = Arc::new(FileFlocks::new(&Memory::host()));
+    placed(
+        flocks.place_with_room(1, FlockMode::Exclusive, false, &file.reading),
+        "free",
+    );
+    flocks.move_to(&file.writing).expect("nothing moves");
+    assert_eq!(Arc::strong_count(&file.reading), 2);
+    assert_eq!(Arc::strong_count(&file.writing), 1);
+    assert!(flock_refused(&file.other, FlockMode::Shared));
+}
+
+#[test]
+fn the_record_locks_and_the_flock_lock_of_a_session_follow_its_description_together() {
+    let scratch = TempDir::new("flocks");
+    let file = Widened::new(&scratch);
+    let sets = Sets::new();
+    let joined = sets.join(&file.pinned);
+    placed(
+        joined.locks().place_with_room(
+            1,
+            LockKind::Read,
+            LockRange::whole_file(),
+            false,
+            &file.reading,
+        ),
+        "free",
+    );
+    placed(
+        joined
+            .flocks()
+            .place_with_room(2, FlockMode::Shared, false, &file.reading),
+        "a record lock is no flock lock",
+    );
+    joined.follow(&file.writing).expect("shared locks move");
+    assert_eq!(
+        Arc::strong_count(&file.reading),
+        1,
+        "no lock keeps the description the session replaced open"
+    );
+    assert!(taken(&file.other, range(0, 9)));
+    assert!(flock_refused(&file.other, FlockMode::Exclusive));
 }

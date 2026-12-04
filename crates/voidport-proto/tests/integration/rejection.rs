@@ -11,7 +11,7 @@ use voidport_proto::ops::dir::{
     SymlinkRequest,
 };
 use voidport_proto::ops::file::{OpenRequest, OpenResponse};
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest, hello_flags};
+use voidport_proto::ops::handshake::{HelloReply, HelloRequest, TOKEN_LEN_MAX, hello_flags};
 use voidport_proto::ops::node::{GetattrRequest, LookupRequest, LookupResponse, SetattrRequest};
 use voidport_proto::ops::xattr::{
     GetxattrRequest, ListxattrResponse, SetxattrRequest, XattrNameHeader,
@@ -220,56 +220,43 @@ fn every_part_one_byte_over_its_bound_is_a_framing_error() {
         size: U32::new(LIMITS.xattr_list_max),
         list_len: U32::new(list_bound + 1),
     };
+    let token_bound = LIMITS.bound(Part::Token).expect("a bound");
+    let token = HelloReply {
+        token_len: U32::new(token_bound + 1),
+        ..HelloReply::default()
+    };
+    let req = |op, body: &[u8]| frame(op, 0, 1, &request_body(&head, body, &[]));
+    let resp = |op, body: &[u8]| frame(op, FLAG_RESPONSE, 1, &response_body(0, body, &[]));
     let cases = [
         (
-            frame(
-                values::LOOKUP,
-                0,
-                1,
-                &request_body(&head, name.as_bytes(), &[]),
-            ),
+            req(values::LOOKUP, name.as_bytes()),
             Part::Name,
             LIMITS.name_max,
         ),
         (
-            frame(
-                values::SYMLINK,
-                0,
-                1,
-                &request_body(&head, target.as_bytes(), &[]),
-            ),
+            req(values::SYMLINK, target.as_bytes()),
             Part::Path,
             LIMITS.path_max - 1,
         ),
         (
-            frame(
-                values::GETXATTR,
-                0,
-                1,
-                &request_body(&head, attribute.as_bytes(), &[]),
-            ),
+            req(values::GETXATTR, attribute.as_bytes()),
             Part::XattrName,
             LIMITS.xattr_name_max,
         ),
         (
-            frame(
-                values::SETXATTR,
-                0,
-                1,
-                &request_body(&head, value.as_bytes(), &[]),
-            ),
+            req(values::SETXATTR, value.as_bytes()),
             Part::XattrValue,
             LIMITS.xattr_size_max,
         ),
         (
-            frame(
-                values::LISTXATTR,
-                FLAG_RESPONSE,
-                1,
-                &response_body(0, list.as_bytes(), &[]),
-            ),
+            resp(values::LISTXATTR, list.as_bytes()),
             Part::XattrList,
             list_bound,
+        ),
+        (
+            resp(values::HELLO, token.as_bytes()),
+            Part::Token,
+            token_bound,
         ),
     ];
     for (bytes, part, bound) in cases {
@@ -310,6 +297,56 @@ fn a_name_at_its_bound_is_awaited_and_one_over_is_not_encoded() {
         FrameWriter::request(&mut buf, &LIMITS, 1, &head, &over),
         Err(FramingError::RegionTooLong {
             part: Part::Name,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_hello_reply_is_awaited_up_to_the_longest_token_and_refused_before_more() {
+    let at = HelloReply {
+        token_len: wire_len(TOKEN_LEN_MAX).unwrap(),
+        ..HelloReply::default()
+    };
+    let bytes = frame(
+        values::HELLO,
+        FLAG_RESPONSE,
+        1,
+        &response_body(0, at.as_bytes(), &[]),
+    );
+    let longest_reply = FrameWriter::response_len::<HelloReply>(TOKEN_LEN_MAX);
+    assert_eq!(parse(&bytes), Ok(Parsed::Need(longest_reply)));
+
+    // A reply that claims the widest length is refused from its fixed part,
+    // so no reader sizes memory by that claim.
+    let widest = HelloReply {
+        token_len: U32::new(u32::MAX),
+        ..HelloReply::default()
+    };
+    let bytes = frame(
+        values::HELLO,
+        FLAG_RESPONSE,
+        1,
+        &response_body(0, widest.as_bytes(), &[]),
+    );
+    assert_eq!(
+        parse(&bytes),
+        Err(FramingError::RegionTooLong {
+            part: Part::Token,
+            declared: u32::MAX,
+            bound: wire_len(TOKEN_LEN_MAX).unwrap(),
+        })
+    );
+
+    let over = HelloReply {
+        token_len: wire_len(TOKEN_LEN_MAX + 1).unwrap(),
+        ..HelloReply::default()
+    };
+    let mut buf = vec![0u8; FrameWriter::response_len::<HelloReply>(TOKEN_LEN_MAX + 1)];
+    assert!(matches!(
+        FrameWriter::response(&mut buf, &LIMITS, 1, &over),
+        Err(FramingError::RegionTooLong {
+            part: Part::Token,
             ..
         })
     ));

@@ -17,6 +17,22 @@ use crate::table;
 
 pub const FRAME_HEADER_LEN: usize = 12;
 
+/// The header and the fixed body of the longest notification: what a reader
+/// holds to learn the length of any notification, before it reads or drops the
+/// variable parts that follow.
+pub const NOTIFICATION_FIXED_LEN_MAX: usize = {
+    let mut longest = 0;
+    let mut index = 0;
+    while index < NotificationOpcode::ALL.len() {
+        let fixed = table::notification(NotificationOpcode::ALL[index]).fixed;
+        if fixed > longest {
+            longest = fixed;
+        }
+        index += 1;
+    }
+    FRAME_HEADER_LEN + longest
+};
+
 pub const FLAG_RESPONSE: u16 = 1 << 0;
 
 pub const FLAGS_RESERVED_MASK: u16 = !FLAG_RESPONSE;
@@ -649,6 +665,31 @@ mod tests {
             FrameHeader::new(0x8000, 0, 0).kind(),
             FrameKind::Notification
         );
+    }
+
+    #[test]
+    fn the_longest_notification_header_holds_what_every_notification_is_read_by() {
+        // A header alone reaches no region, so no bound is consulted.
+        let no_regions = Limits {
+            name_max: 0,
+            path_max: 0,
+            xattr_name_max: 0,
+            xattr_size_max: 0,
+            xattr_list_max: 0,
+        };
+        let asked = NotificationOpcode::ALL.map(|opcode| {
+            let header = FrameHeader::new(opcode.as_u16(), 0, 0);
+            match Frame::parse_prefix(header.as_bytes(), &no_regions) {
+                Ok(Parsed::Need(needed)) => needed,
+                Ok(Parsed::Frame(frame)) => frame.len(),
+                Err(error) => panic!("{opcode}: {error}"),
+            }
+        });
+        assert!(
+            asked.iter().all(|len| *len <= NOTIFICATION_FIXED_LEN_MAX),
+            "{asked:?}"
+        );
+        assert!(asked.contains(&NOTIFICATION_FIXED_LEN_MAX), "{asked:?}");
     }
 
     #[test]

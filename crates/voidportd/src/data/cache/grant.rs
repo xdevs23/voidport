@@ -230,13 +230,28 @@ impl Grant {
         }
     }
 
+    /// The description the locks of the session on the file are placed on. A
+    /// lock neither reads nor writes the file, so it never waits for the lease,
+    /// also while the requests that do wait for it ([`Lease::Waiting`]).
+    pub fn lock_description(&self) -> Result<Arc<Description>, Unserved> {
+        self.make_way_to_reopen(State::reopens_for_locks)?;
+        self.cache.session_description(&mut self.cache.locked())
+    }
+
+    /// The other caches of the file give way for the description of the
+    /// session that `reopens` opens again.
+    fn make_way_to_reopen(&self, reopens: fn(&State) -> Option<Access>) -> Result<(), Postponed> {
+        let reopened = reopens(&self.cache.locked());
+        match reopened {
+            Some(access) => self.cache.make_way(access.kind(), Need::Open),
+            None => Ok(()),
+        }
+    }
+
     /// The state, locked once the lease lets a request through this grant read
     /// or write the file, and the description the request uses.
     fn usable(&self) -> Result<(Locked<'_>, Arc<Description>), Unserved> {
-        let reopened = self.cache.locked().reopens();
-        if let Some(access) = reopened {
-            self.cache.make_way(access.kind(), Need::Open)?;
-        }
+        self.make_way_to_reopen(State::reopens)?;
         let mut state = self.cache.locked();
         if let Lease::Waiting { .. } = state.lease {
             return Err(self
@@ -249,7 +264,7 @@ impl Grant {
                 )
                 .into());
         }
-        let description = self.cache.usable_description(&mut state)?;
+        let description = self.cache.session_description(&mut state)?;
         Ok((state, description))
     }
 }

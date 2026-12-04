@@ -12,9 +12,9 @@ use voidport_proto::message::Request;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, FileLock, FlushRequest, FlushResponse, FsyncRequest,
-    FsyncResponse, GetlkRequest, GetlkResponse, OpenRequest, OpenResponse, ReleaseRequest,
-    ReleaseResponse, SetlkRequest, SetlkResponse, fsync_flags, lock_type, open_flags,
-    release_flags, setlk_flags,
+    FsyncResponse, GetlkRequest, GetlkResponse, LockDomain, OpenRequest, OpenResponse,
+    ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, fsync_flags, lock_type,
+    open_flags, release_flags, setlk_flags,
 };
 use voidport_proto::ops::recall::{
     RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
@@ -25,14 +25,14 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 use super::node::entry_of;
 use super::{Context, OpResult, Reply, name_of};
 use crate::data::cache::{Grant, Pages, Unserved};
-use crate::data::handle::{Backing, FileHandle, Handle};
-use crate::data::locks::{FileLocks, LockRoom, Placed, Wanted};
+use crate::data::handle::{Backing, DirHandle, DirectoryFlocks, FileHandle, Handle};
+use crate::data::locks::{FileFlocks, FileLocks, LockRoom, Placed, Wanted};
 use crate::data::node::{Node, NodeRoom};
 use crate::data::session::{Link, Session};
 use crate::data::unnamed::NodeFd;
-use crate::host::Io;
-use crate::host::lock::{Conflict, LockKind, LockRange};
+use crate::host::lock::{Conflict, FlockMode, LockKind, LockRange};
 use crate::host::open::{IfExists, Opened, create_or_pin, reopen};
+use crate::host::{Description, Io};
 
 /// `O_CREAT`, `O_EXCL`, `O_NOFOLLOW`, `O_DIRECTORY` and `O_PATH` are dropped,
 /// because the server has already resolved the node under containment.
@@ -88,7 +88,11 @@ pub fn open(
     }
     if node.is_directory() {
         let (listing, pinned) = session.materialize(&node)?;
-        let directory = Handle::Directory(Arc::new(listing));
+        let flocks = match node.identity() {
+            Some(identity) => DirectoryFlocks::Host(session.locks().join(identity, &mut lock_set)),
+            None => DirectoryFlocks::Synthesized(session.synthesized_flocks().open(node.ino)),
+        };
+        let directory = Handle::Directory(Arc::new(DirHandle::new(listing, flocks)));
         let handle = session
             .handles()
             .insert(&mut place, node.id, directory, pinned);
@@ -130,7 +134,7 @@ pub(super) fn handle(
         .locks()
         .join(node.identity().ok_or(Errno::STALE)?, lock_set);
     let backing = match node.cache() {
-        Some(cache) => Backing::Session(cache.open(pinned, flags, locks.locks(), created)?),
+        Some(cache) => Backing::Session(cache.open(pinned, flags, &locks, created)?),
         None => Backing::Own(Io::reopen(pinned.as_fd(), flags)?),
     };
     Ok(FileHandle::new(backing, locks, flags))
@@ -269,10 +273,10 @@ pub fn relinquish(context: &Context<'_>, _request: Request<'_, RelinquishRequest
 pub fn release(context: &Context<'_>, request: Request<'_, ReleaseRequest>) -> OpResult {
     let body = request.body();
     let handle = body.handle.get();
-    if body.release_flags.get() & release_flags::UNLOCK != 0
-        && let Ok(file) = context.session.handles().file(handle)
-    {
-        file.locks().release_holder(body.lock_owner.get());
+    let released = context.session.handles().get(handle);
+    if let Some(released) = released {
+        let unlocks = body.release_flags.get() & release_flags::UNLOCK != 0;
+        released.release_locks(handle, unlocks.then_some(body.lock_owner.get()));
     }
     let _known = context.session.handles().remove(handle);
     context.reply(&ReleaseResponse {})
@@ -338,9 +342,10 @@ pub fn getlk(context: &Context<'_>, request: Request<'_, GetlkRequest>) -> Resul
     let body = request.body();
     let file = context.session.handles().file(body.handle.get())?;
     let (kind, range) = lock_request(&body.lock)?;
-    let conflict =
-        file.locks()
-            .test(body.lock.owner.get(), kind, range, file.io()?.description())?;
+    let description = file.lock_description()?;
+    let conflict = file
+        .locks()
+        .test(body.lock.owner.get(), kind, range, &description)?;
     Ok(context.reply(&GetlkResponse {
         lock: conflict_reply(&body.lock, conflict),
     })?)
@@ -359,8 +364,9 @@ pub enum Locked {
 /// instead of conflicting. Every handle on the file places the locks of its
 /// lock holder there, because a POSIX lock belongs to its process for the whole
 /// file (see [`crate::data::locks`]). A lock of a kind the access of the handle
-/// does not cover fails with `EBADF`. A lock waits while the requests of the
-/// session on the file wait; a release never does.
+/// does not cover fails with `EBADF`. A lock never waits for the lease that the
+/// requests of the session on the file wait for, since it neither reads nor
+/// writes the file ([`FileHandle::lock_description`]).
 ///
 /// The description exists only while a lock holder has a lock through it or a
 /// blocking request waits.
@@ -371,33 +377,116 @@ pub enum Locked {
 ///
 /// `room` is the room that an earlier run of the request asked for in
 /// [`Locked::NeedsRoom`].
+///
+/// A `flock(2)` lock ([`LockDomain::Flock`]) goes to the `flock` set of the
+/// file instead, on a regular file or a directory, whatever access the handle
+/// was opened with.
 pub fn setlk(
     context: &Context<'_>,
     request: Request<'_, SetlkRequest>,
     room: Option<LockRoom>,
 ) -> Result<Locked, Unserved> {
     let body = request.body();
+    let room = room.unwrap_or_default();
+    match body.domain() {
+        LockDomain::Record => set_record_lock(context, body, room),
+        LockDomain::Flock => set_flock(context, body, room),
+    }
+}
+
+fn set_record_lock(
+    context: &Context<'_>,
+    body: &SetlkRequest,
+    room: LockRoom,
+) -> Result<Locked, Unserved> {
     let file = context.session.handles().file(body.handle.get())?;
     let (kind, range) = lock_request(&body.lock)?;
     file.permits(kind)?;
     let holder = body.lock.owner.get();
-    let wait = body.flags.get() & setlk_flags::WAIT != 0;
-    let room = room.unwrap_or_default();
     let placed = match kind {
         LockKind::Unlock => file.locks().unlock(holder, range, room)?,
-        LockKind::Read | LockKind::Write => {
-            file.locks()
-                .place(holder, kind, range, wait, file.io()?.description(), room)?
-        }
-    };
-    match placed {
-        Placed::Done => Ok(Locked::Answered(context.reply(&SetlkResponse {})?)),
-        Placed::NeedsRoom(wanted) => Ok(Locked::NeedsRoom(wanted)),
-        Placed::Waiting => Ok(Locked::Waiting(LockWait {
-            locks: Arc::downgrade(file.locks()),
+        LockKind::Read | LockKind::Write => file.locks().place(
             holder,
             kind,
             range,
+            waits(body),
+            &file.lock_description()?,
+            room,
+        )?,
+    };
+    locked(context, placed, holder, || WaitedLock::Record {
+        locks: Arc::downgrade(file.locks()),
+        kind,
+        range,
+    })
+}
+
+/// The holder of the lock is the handle, the open file description it is for,
+/// and not the lock holder id of the request (see [`crate::data::locks`]).
+///
+/// A regular file lends the `flock` set the description of its handle. A
+/// directory handle has none, so the set opens the directory, through the path
+/// descriptor of its node: that is looked up before the set is locked, since
+/// the handle table drops the sets of the handles it removes while it is
+/// locked. A directory the namespace synthesizes has no path descriptor, and
+/// its set opens nothing.
+fn set_flock(
+    context: &Context<'_>,
+    body: &SetlkRequest,
+    room: LockRoom,
+) -> Result<Locked, Unserved> {
+    let holder = body.handle.get();
+    let handle = context.session.handles().get(holder);
+    let handle = handle.ok_or(Errno::BADF)?;
+    let flocks = handle.flocks();
+    let Some(mode) = FlockMode::of(lock_kind(&body.lock)?) else {
+        flocks.release_holder(holder);
+        return Ok(Locked::Answered(context.reply(&SetlkResponse {})?));
+    };
+    let wait = waits(body);
+    let placed = match &handle {
+        Handle::File(file) => {
+            let lent = file.lock_description()?;
+            flocks.place(holder, mode, wait, || Ok(lent), room)?
+        }
+        Handle::Directory(_) => {
+            let pinned = directory_descriptor(context.session, body.handle.get())?;
+            let opened = || {
+                let pinned = pinned.ok_or(Errno::NOLCK)?;
+                Description::open(pinned.as_fd(), OFlags::RDONLY | OFlags::DIRECTORY)
+            };
+            flocks.place(holder, mode, wait, opened, room)?
+        }
+    };
+    locked(context, placed, holder, || WaitedLock::Flock {
+        flocks: Arc::downgrade(flocks),
+        mode,
+    })
+}
+
+fn waits(body: &SetlkRequest) -> bool {
+    body.flags.get() & setlk_flags::WAIT != 0
+}
+
+/// `None` for a directory the namespace synthesizes, which has no host
+/// directory.
+fn directory_descriptor(session: &Session, handle: u64) -> Result<Option<NodeFd>, Errno> {
+    let node_id = session.handles().node_of(handle).ok_or(Errno::BADF)?;
+    session.node(node_id)?.descriptor(&session.namespace())
+}
+
+fn locked(
+    context: &Context<'_>,
+    placed: Placed,
+    holder: u64,
+    waited: impl FnOnce() -> WaitedLock,
+) -> Result<Locked, Unserved> {
+    match placed {
+        Placed::Done => Ok(Locked::Answered(context.reply(&SetlkResponse {})?)),
+        Placed::NeedsRoom(needed) => Ok(Locked::NeedsRoom(needed)),
+        Placed::Waiting => Ok(Locked::Waiting(LockWait {
+            lock: waited(),
+            holder,
             request_id: context.request_id,
             attempts: 0,
             settled: false,
@@ -423,16 +512,28 @@ const LOCK_RETRY_CAP: Duration = Duration::from_millis(8);
 /// converge on one instant. POSIX guarantees no order for `F_SETLKW` either.
 #[derive(Debug)]
 pub struct LockWait {
-    /// Weak, because the set lives as long as the handles of the session on the
-    /// file: a wait does not preserve its locks.
-    locks: Weak<FileLocks>,
+    lock: WaitedLock,
     holder: u64,
-    kind: LockKind,
-    range: LockRange,
     request_id: u64,
     attempts: u32,
     /// Tells the drop glue a cancelled wait from a finished one.
     settled: bool,
+}
+
+/// The lock a wait asks for, and the set it waits in. Weak, because the set
+/// lives as long as the handles of the session on the file: a wait does not
+/// preserve its locks.
+#[derive(Debug)]
+enum WaitedLock {
+    Record {
+        locks: Weak<FileLocks>,
+        kind: LockKind,
+        range: LockRange,
+    },
+    Flock {
+        flocks: Weak<FileFlocks>,
+        mode: FlockMode,
+    },
 }
 
 impl LockWait {
@@ -509,17 +610,35 @@ impl LockWait {
     /// A set gone with the last handle of the session on the file returns
     /// `EBADF`, as a waiting lock whose descriptor was closed does.
     fn retry(&self, room: Option<LockRoom>) -> Result<Placed, Errno> {
-        self.locks.upgrade().ok_or(Errno::BADF)?.retry(
-            self.holder,
-            self.kind,
-            self.range,
-            room.unwrap_or_default(),
-        )
+        let room = room.unwrap_or_default();
+        match &self.lock {
+            WaitedLock::Record { locks, kind, range } => {
+                locks
+                    .upgrade()
+                    .ok_or(Errno::BADF)?
+                    .retry(self.holder, *kind, *range, room)
+            }
+            WaitedLock::Flock { flocks, mode } => {
+                flocks
+                    .upgrade()
+                    .ok_or(Errno::BADF)?
+                    .retry(self.holder, *mode, room)
+            }
+        }
     }
 
     fn abandon(&self) {
-        if let Some(locks) = self.locks.upgrade() {
-            locks.abandon(self.holder);
+        match &self.lock {
+            WaitedLock::Record { locks, .. } => {
+                if let Some(locks) = locks.upgrade() {
+                    locks.abandon(self.holder);
+                }
+            }
+            WaitedLock::Flock { flocks, .. } => {
+                if let Some(flocks) = flocks.upgrade() {
+                    flocks.abandon(self.holder);
+                }
+            }
         }
     }
 }
@@ -573,14 +692,20 @@ pub(super) fn record_created_mode(
     Ok(())
 }
 
+fn lock_kind(lock: &FileLock) -> Result<LockKind, Errno> {
+    match lock.lock_type.get() {
+        lock_type::READ => Ok(LockKind::Read),
+        lock_type::WRITE => Ok(LockKind::Write),
+        lock_type::UNLOCK => Ok(LockKind::Unlock),
+        _ => Err(Errno::INVAL),
+    }
+}
+
 fn lock_request(lock: &FileLock) -> Result<(LockKind, LockRange), Errno> {
-    let kind = match lock.lock_type.get() {
-        lock_type::READ => LockKind::Read,
-        lock_type::WRITE => LockKind::Write,
-        lock_type::UNLOCK => LockKind::Unlock,
-        _ => return Err(Errno::INVAL),
-    };
-    Ok((kind, LockRange::new(lock.start.get(), lock.end.get())))
+    Ok((
+        lock_kind(lock)?,
+        LockRange::new(lock.start.get(), lock.end.get()),
+    ))
 }
 
 fn conflict_reply(request: &FileLock, conflict: Option<Conflict>) -> FileLock {

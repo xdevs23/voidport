@@ -1,8 +1,10 @@
 //! Locks belong to the file, not to the handle: a POSIX record lock belongs to
 //! its process for the whole file, whichever descriptor placed it, so a file
 //! handle joins the lock set of the session for its file
-//! ([`crate::data::locks`]). The handle decides whether a request through it
-//! may place a lock of its kind, from the access it was opened with.
+//! ([`crate::data::locks`]), and a directory handle joins it for its
+//! `flock(2)` locks, or has a set of its own on a directory the namespace
+//! synthesizes. The handle decides whether a request through it may place
+//! a record lock of its kind, from the access it was opened with.
 //!
 //! The listing a guest walks is materialized at opendir, so a readdirplus
 //! cookie indexes into one stable vector, and cookie 0 rewinds.
@@ -19,10 +21,10 @@ use voidport_rules::Name;
 
 use crate::data::cache::{Grant, Unserved};
 use crate::data::ids::IdSpace;
-use crate::data::locks::{FileLocks, LockAccess, Membership};
+use crate::data::locks::{FileFlocks, FileLocks, LockAccess, Membership};
 use crate::data::unnamed::NodeFd;
 use crate::host::lock::LockKind;
-use crate::host::{Io, Transfer};
+use crate::host::{Description, Io, Transfer};
 
 /// The listing contains only names. The file referred to by each name, and its
 /// attributes, are resolved when the entry is sent, because the guest kernel
@@ -110,6 +112,15 @@ impl FileHandle {
         }
     }
 
+    /// The description the locks placed through this handle go on, which never
+    /// waits for the lease ([`Grant::lock_description`]).
+    pub fn lock_description(&self) -> Result<Arc<Description>, Unserved> {
+        match &self.backing {
+            Backing::Session(grant) => grant.lock_description(),
+            Backing::Own(io) => Ok(Arc::clone(io.description())),
+        }
+    }
+
     #[must_use]
     pub fn transfer(&self) -> Transfer {
         match &self.backing {
@@ -171,6 +182,11 @@ impl FileHandle {
     }
 
     #[must_use]
+    pub fn flocks(&self) -> &Arc<FileFlocks> {
+        self.locks.flocks()
+    }
+
+    #[must_use]
     pub fn access(&self) -> LockAccess {
         self.access
     }
@@ -184,10 +200,67 @@ impl FileHandle {
     }
 }
 
+/// A directory has no record locks, only `flock(2)` locks.
+#[derive(Debug)]
+pub struct DirHandle {
+    listing: Arc<DirListing>,
+    flocks: DirectoryFlocks,
+}
+
+/// Where the `flock(2)` locks of a directory handle are.
+#[derive(Debug)]
+pub enum DirectoryFlocks {
+    /// In the set of the host directory, in the lock sets of the session.
+    Host(Membership),
+    /// In the set of the handle, of a directory the namespace synthesizes,
+    /// which places its lock where every session of the server meets it
+    /// ([`crate::data::locks::SynthesizedFlocks`]).
+    Synthesized(Arc<FileFlocks>),
+}
+
+impl DirHandle {
+    #[must_use]
+    pub fn new(listing: DirListing, flocks: DirectoryFlocks) -> Self {
+        Self {
+            listing: Arc::new(listing),
+            flocks,
+        }
+    }
+
+    #[must_use]
+    pub fn flocks(&self) -> &Arc<FileFlocks> {
+        match &self.flocks {
+            DirectoryFlocks::Host(membership) => membership.flocks(),
+            DirectoryFlocks::Synthesized(flocks) => flocks,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Handle {
     File(Arc<FileHandle>),
-    Directory(Arc<DirListing>),
+    Directory(Arc<DirHandle>),
+}
+
+impl Handle {
+    #[must_use]
+    pub fn flocks(&self) -> &Arc<FileFlocks> {
+        match self {
+            Self::File(file) => file.flocks(),
+            Self::Directory(directory) => directory.flocks(),
+        }
+    }
+
+    /// Ends the locks of the open file description that this handle, `id`,
+    /// is for, as its release does: its `flock(2)` lock, which nothing could
+    /// unlock once the handle is gone, and the record locks of `lock_owner`
+    /// when the release names it.
+    pub fn release_locks(&self, id: u64, lock_owner: Option<u64>) {
+        if let (Self::File(file), Some(owner)) = (self, lock_owner) {
+            file.locks().release_holder(owner);
+        }
+        self.flocks().release_holder(id);
+    }
 }
 
 #[derive(Debug)]
@@ -292,7 +365,7 @@ impl HandleTable {
 
     pub fn listing(&self, id: u64) -> Result<Arc<DirListing>, Errno> {
         match self.get(id) {
-            Some(Handle::Directory(listing)) => Ok(listing),
+            Some(Handle::Directory(directory)) => Ok(Arc::clone(&directory.listing)),
             Some(Handle::File(_)) => Err(Errno::NOTDIR),
             None => Err(Errno::BADF),
         }
@@ -341,8 +414,8 @@ mod tests {
     use super::*;
     use std::os::fd::{AsFd, OwnedFd};
 
-    use crate::data::locks::LockSets;
-    use crate::host::lock::LockKind;
+    use crate::data::locks::{LockRoom, LockSets, Placed, SynthesizedFlocks};
+    use crate::host::lock::{FlockMode, LockKind, LockRange};
     use voidport_test_host::TempDir;
 
     fn name(raw: &str) -> Name {
@@ -422,6 +495,84 @@ mod tests {
         }
     }
 
+    fn synthesized_directory(flocks: Arc<FileFlocks>) -> Handle {
+        Handle::Directory(Arc::new(DirHandle::new(
+            DirListing::new(Vec::new()),
+            DirectoryFlocks::Synthesized(flocks),
+        )))
+    }
+
+    #[test]
+    fn a_release_ends_the_flock_lock_of_its_handle_on_a_synthesized_directory() {
+        let registry = SynthesizedFlocks::new(&Memory::host());
+        let released = synthesized_directory(registry.open(2));
+        let other = synthesized_directory(registry.open(2));
+        let flock = |handle: &Handle, id: u64| {
+            handle.flocks().place(
+                id,
+                FlockMode::Exclusive,
+                false,
+                || panic!("a synthesized directory has no host directory to open"),
+                LockRoom::default(),
+            )
+        };
+        assert!(matches!(flock(&released, 7), Ok(Placed::Done)));
+        assert_eq!(
+            flock(&other, 8).expect_err("the first handle has the directory"),
+            Errno::AGAIN
+        );
+        released.release_locks(7, None);
+        assert!(
+            matches!(flock(&other, 8), Ok(Placed::Done)),
+            "the flock lock of the released handle is gone"
+        );
+    }
+
+    #[test]
+    fn a_release_ends_the_flock_lock_of_its_handle_and_the_record_locks_of_its_owner_only() {
+        let scratch = TempDir::new("handle");
+        let opened = Arc::new(handle(&scratch));
+        let file = Handle::File(Arc::clone(&opened));
+        let description = Arc::clone(opened.io().expect("its own").description());
+        let record = |owner: u64, start: u64| {
+            opened.locks().place(
+                owner,
+                LockKind::Write,
+                LockRange::new(start, start + 9),
+                false,
+                &description,
+                LockRoom::default(),
+            )
+        };
+        let flock = |id: u64| {
+            opened.flocks().place(
+                id,
+                FlockMode::Exclusive,
+                false,
+                || Ok(Arc::clone(&description)),
+                LockRoom::default(),
+            )
+        };
+        let handle_id = 3;
+        assert!(matches!(record(7, 0), Ok(Placed::Done)));
+        assert!(matches!(record(8, 20), Ok(Placed::Done)));
+        assert!(matches!(flock(handle_id), Ok(Placed::Done)));
+
+        file.release_locks(handle_id, Some(7));
+        assert!(
+            matches!(record(9, 0), Ok(Placed::Done)),
+            "the record locks of the released owner are gone"
+        );
+        assert_eq!(
+            record(9, 20).expect_err("another owner keeps its record locks"),
+            Errno::AGAIN
+        );
+        assert!(
+            matches!(flock(9), Ok(Placed::Done)),
+            "the flock lock of the released handle is gone"
+        );
+    }
+
     #[test]
     fn a_handle_records_that_it_appends_and_its_preferred_block() {
         let scratch = TempDir::new("handle");
@@ -469,7 +620,7 @@ mod tests {
         let listing = table.insert(
             &mut second,
             2,
-            Handle::Directory(Arc::new(DirListing::new(Vec::new()))),
+            synthesized_directory(SynthesizedFlocks::new(&memory).open(2)),
             None,
         );
         assert_eq!(table.len(), 2);

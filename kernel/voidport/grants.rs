@@ -16,12 +16,12 @@ use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::atomic::{Acquire, Atomic, Full, Relaxed, Release};
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::ops::recall::Grants;
-use voidport_session::backoff::Backoff;
+use voidport_session::backoff::Pauses;
 use voidport_session::time::{deadline_verdict, DeadlineVerdict, Instant};
 use voidport_session::window::{Granted, Validity};
 
 use crate::clock::{boottime_now, wait_until};
-use crate::dax::{DaxMount, Zap};
+use crate::dax::DaxMount;
 use crate::diag::warn_limited;
 use crate::inodes::{Inodes, Scope};
 use crate::node::end_streams;
@@ -395,9 +395,7 @@ fn drop_for_recall(session: &Session, cache: &MountCache, recall: Recall, pages:
         inodes.each(scope, |inode| unsafe { crate::node::doubt_size(inode) });
         drop_pages(session, inodes, scope);
         if let Some(dax) = dax {
-            if let Err(error) = dax.invalidate(recall.node_id, 0, Zap::FilePages) {
-                warn_limited!(Cache, "failed to reclaim DAX slots on recall: {error:?}");
-            }
+            dax.invalidate_for_recall(recall.node_id);
         }
     }
     if let Err(error) = session.recalled(recall) {
@@ -441,16 +439,17 @@ fn lapse(session: &Session, cache: &MountCache) {
 /// Drops the pages of every inode of `scope`, and the bytes its streams read
 /// ahead, before and again after, since a read that started a stream
 /// meanwhile may have read bytes from before. A removal of pages that fails
-/// is tried again after a backoff, with no reference to the inode meanwhile,
-/// until it succeeds or the mount closes.
+/// is tried again after a pause, with no reference to the inode meanwhile,
+/// until it succeeds or the mount closes. A page pinned by another part of
+/// the kernel fails the removal, and no event announces its unpin.
 fn drop_pages(session: &Session, inodes: &Inodes, scope: Scope) {
     end_streams(inodes, scope);
-    let mut backoff = Backoff::seeded(crate::random::seed());
+    let mut pauses = Pauses::seeded(crate::random::seed());
     let mut from = scope.first();
     while let Some(file) = inodes.grab_from(scope, from) {
         match file.drop_pages() {
             Ok(()) => {
-                backoff.restart();
+                pauses.restart();
                 match file.key().successor() {
                     Some(next) => from = next,
                     None => break,
@@ -460,7 +459,7 @@ fn drop_pages(session: &Session, inodes: &Inodes, scope: Scope) {
                 from = file.key();
                 drop(file);
                 warn_limited!(Cache, "the pages of a file were not dropped: {error:?}");
-                if !session.pause(backoff.next_delay()) {
+                if !session.pause(pauses.draw().pause.duration()) {
                     break;
                 }
             }

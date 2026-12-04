@@ -1,5 +1,6 @@
 use crate::error::FramingError;
 use crate::length::wire_size_of;
+use crate::ops::handshake::TOKEN_LEN_MAX;
 use crate::ops::xattr::XattrNameHeader;
 
 #[cfg(feature = "userspace")]
@@ -30,6 +31,8 @@ pub enum Part {
     /// A part that the server checks itself before it reads it. The parser puts
     /// no bound on it.
     Handshake,
+    /// A session token that a server hands out, bounded by its format.
+    Token,
 }
 
 impl Limits {
@@ -49,6 +52,7 @@ impl Limits {
                 self.xattr_list_max
                     .saturating_mul(wire_size_of::<XattrNameHeader>()),
             ),
+            Part::Token => Some(wire_size_of::<[u8; TOKEN_LEN_MAX]>()),
             Part::Handshake => None,
         }
     }
@@ -136,6 +140,7 @@ mod tests {
             (Part::XattrName, uapi::XATTR_NAME_MAX),
             (Part::XattrValue, uapi::XATTR_SIZE_MAX),
             (Part::XattrList, uapi::XATTR_LIST_MAX * header),
+            (Part::Token, u32::try_from(TOKEN_LEN_MAX).unwrap()),
         ] {
             assert_eq!(UAPI.bound(part), Some(bound));
             assert_eq!(UAPI.check(part, bound), Ok(()));

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 
-use super::writable::{FIRST_FILE, Held, Peer, Received, mount, path, unmount};
+use super::mapped_writes::NoPeriodicWriteback;
+use super::server::page;
+use super::writable::{FIRST_FILE, Held, Peer, Received, Released, mount, path, unmount};
 use crate::supervision::{Supervision, fork_child};
 use crate::{Result, load_module, unload_module};
 use std::ffi::CString;
@@ -9,6 +11,9 @@ use voidport_proto::ops::file::{FileLock, lock_type};
 use zerocopy::byteorder::little_endian::U32;
 
 const FILE: u64 = FIRST_FILE;
+const FLOCKED: u64 = FIRST_FILE + 1;
+const DIRECTORY: u64 = FIRST_FILE + 2;
+const DIRTY: u64 = FIRST_FILE + 3;
 
 fn wait_for_lock(path: &CString) -> libc::c_int {
     let file = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
@@ -29,6 +34,7 @@ fn waiting(received: &[Received]) -> Option<(u64, FileLock)> {
             handle,
             lock,
             wait: true,
+            flock: false,
         } if lock.lock_type.get() == lock_type::WRITE => Some((handle, lock)),
         _ => None,
     })
@@ -58,14 +64,16 @@ fn hold_lock(path: &CString, ready: libc::c_int) -> libc::c_int {
     }
 }
 
-fn unlock_of(handle: u64, lock: FileLock) -> Received {
-    let mut unlock = lock;
+/// The Setlk that gives back the lock `placed` placed on `node`.
+fn unlock_of(node: u64, placed: SentLock) -> Received {
+    let mut unlock = placed.lock;
     unlock.lock_type = U32::new(lock_type::UNLOCK);
     Received::Setlk {
-        node: FILE,
-        handle,
+        node,
+        handle: placed.handle,
         lock: unlock,
         wait: false,
+        flock: placed.flock,
     }
 }
 
@@ -73,8 +81,14 @@ fn kill_waiter(peer: &Peer, path: &CString, supervision: &Supervision) -> Result
     let (killed, handle, lock) = start_waiter(peer, path)?;
     supervision.kill_and_reap(killed, "the waiter")?;
     peer.send_withheld_and_withhold(&[Opcode::Setlk]);
+    let waited = SentLock {
+        handle,
+        lock,
+        wait: true,
+        flock: false,
+    };
     let sent = [
-        unlock_of(handle, lock),
+        unlock_of(FILE, waited),
         Received::Flush {
             node: FILE,
             owner: lock.owner.get(),
@@ -86,9 +100,306 @@ fn kill_waiter(peer: &Peer, path: &CString, supervision: &Supervision) -> Result
     Ok(())
 }
 
+/// A Setlk as the peer received it.
+#[derive(Clone, Copy)]
+struct SentLock {
+    handle: u64,
+    lock: FileLock,
+    wait: bool,
+    flock: bool,
+}
+
+/// The one Setlk of `node` that a lock call of the test sent, whose reply
+/// the call waited for.
+fn sent_lock(peer: &Peer, node: u64) -> Result<SentLock> {
+    let sent = peer.take();
+    let mut setlks = sent.iter().filter_map(|request| match *request {
+        Received::Setlk {
+            node: target,
+            handle,
+            lock,
+            wait,
+            flock,
+        } if target == node => Some(SentLock {
+            handle,
+            lock,
+            wait,
+            flock,
+        }),
+        _ => None,
+    });
+    let setlk = setlks.next().ok_or("the lock call sent no Setlk")?;
+    assert!(setlks.next().is_none(), "one lock call, one Setlk");
+    Ok(setlk)
+}
+
+/// Whether the peer received a Release of `node` that ends the locks of
+/// `owner`.
+fn released_locks_of(peer: &Peer, node: u64, owner: u64) -> bool {
+    peer.releases().contains(&Released {
+        node,
+        unlocks_owner: Some(owner),
+    })
+}
+
+/// `flock(2)` reaches the server as a flock lock through a descriptor opened
+/// only for reading, with the open file description as its owner, which the
+/// copy of a descriptor shares and whose last close ends it without a Flush
+/// and without a `LOCK_UN`. `F_OFD_SETLK` has the same owner and stays a
+/// record lock.
+fn flock_reaches_the_server(peer: &Peer) -> Result {
+    let name = CString::new(path("flock"))?;
+    let file = unsafe { libc::open(name.as_ptr(), libc::O_RDONLY) };
+    assert!(file >= 0, "the file opens");
+    peer.take();
+
+    assert_eq!(unsafe { libc::flock(file, libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    let exclusive = sent_lock(peer, FLOCKED)?;
+    assert!(exclusive.flock, "flock(2) sends a flock lock");
+    assert_eq!(exclusive.lock.lock_type.get(), lock_type::WRITE);
+    assert_eq!(
+        (exclusive.lock.start.get(), exclusive.lock.end.get()),
+        (0, u64::MAX)
+    );
+    assert!(!exclusive.wait, "LOCK_NB does not wait");
+    let owner = exclusive.lock.owner;
+
+    assert_eq!(unsafe { libc::flock(file, libc::LOCK_SH) }, 0);
+    let shared = sent_lock(peer, FLOCKED)?;
+    assert!(shared.flock);
+    assert_eq!(shared.lock.lock_type.get(), lock_type::READ);
+    assert!(shared.wait, "a flock without LOCK_NB waits");
+    assert_eq!(shared.lock.owner, owner, "one open file description");
+
+    let mut record: libc::flock = unsafe { std::mem::zeroed() };
+    record.l_type = libc::F_RDLCK as libc::c_short;
+    record.l_whence = libc::SEEK_SET as libc::c_short;
+    assert_eq!(
+        unsafe { libc::fcntl(file, libc::F_OFD_SETLK, &mut record) },
+        0
+    );
+    let described = sent_lock(peer, FLOCKED)?;
+    assert!(!described.flock, "an F_OFD_SETLK lock is a record lock");
+    assert_eq!(
+        described.lock.owner, owner,
+        "the owner of a flock lock is the open file description"
+    );
+
+    let copy = unsafe { libc::dup(file) };
+    assert!(copy >= 0);
+    assert_eq!(unsafe { libc::close(copy) }, 0);
+    assert_eq!(unsafe { libc::flock(file, libc::LOCK_UN) }, 0);
+    let unlocked = sent_lock(peer, FLOCKED)?;
+    assert!(unlocked.flock);
+    assert_eq!(unlocked.lock.lock_type.get(), lock_type::UNLOCK);
+    assert!(!unlocked.wait);
+    assert_eq!(unlocked.lock.owner, owner);
+
+    assert_eq!(unsafe { libc::flock(file, libc::LOCK_EX) }, 0);
+    assert!(sent_lock(peer, FLOCKED)?.flock);
+    assert_eq!(unsafe { libc::close(file) }, 0);
+    peer.wait_for(&Received::Release { node: FLOCKED })?;
+    assert!(
+        released_locks_of(peer, FLOCKED, owner.get()),
+        "the last close ends the flock lock that no LOCK_UN ended"
+    );
+    assert!(
+        !peer
+            .take()
+            .iter()
+            .any(|request| matches!(request, Received::Flush { node: FLOCKED, .. })),
+        "neither a flock lock nor a lock of an open file description is flushed"
+    );
+    Ok(())
+}
+
+/// Waits for the byte on `go`, then turns the flock lock of `directory`
+/// into a shared one. Returns 0 once the lock is shared.
+fn share_after_go(directory: libc::c_int, go: libc::c_int) -> libc::c_int {
+    let mut byte = 0u8;
+    if unsafe { libc::read(go, (&raw mut byte).cast(), 1) } != 1 {
+        return 1;
+    }
+    if unsafe { libc::flock(directory, libc::LOCK_SH) } != 0 {
+        return 1;
+    }
+    0
+}
+
+/// `flock(2)` reaches the server as a flock lock through a directory too.
+/// The lock lasts while a copy of the descriptor, in this process or in a
+/// child it forked, keeps the open file description, and the last close of
+/// the description ends it.
+fn flock_on_a_directory(peer: &Peer, supervision: &Supervision) -> Result {
+    let name = CString::new(path("flocked-directory"))?;
+    let directory = unsafe { libc::open(name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+    assert!(directory >= 0, "the directory opens");
+    peer.take();
+
+    assert_eq!(unsafe { libc::flock(directory, libc::LOCK_EX) }, 0);
+    let placed = sent_lock(peer, DIRECTORY)?;
+    assert!(placed.flock, "flock(2) on a directory sends a flock lock");
+    assert_eq!(placed.lock.lock_type.get(), lock_type::WRITE);
+
+    let copy = unsafe { libc::dup(directory) };
+    assert!(copy >= 0);
+    assert_eq!(unsafe { libc::close(directory) }, 0);
+    let mut go = [0; 2];
+    assert_eq!(unsafe { libc::pipe(go.as_mut_ptr()) }, 0);
+    let child = fork_child(|| share_after_go(copy, go[0]));
+    unsafe { libc::close(go[0]) };
+    // The child has the last descriptor of the description from here on.
+    assert_eq!(unsafe { libc::close(copy) }, 0);
+    assert_eq!(unsafe { libc::write(go[1], [1u8].as_ptr().cast(), 1) }, 1);
+    unsafe { libc::close(go[1]) };
+    assert_eq!(
+        supervision.reap(child)?,
+        0,
+        "the child shares the lock it inherited"
+    );
+
+    let release = Received::Release { node: DIRECTORY };
+    peer.wait_for(&release)?;
+    let fresh = peer.take();
+    let shared = fresh
+        .iter()
+        .position(|request| {
+            matches!(
+                request,
+                Received::Setlk { node: DIRECTORY, handle, lock, flock: true, .. }
+                    if *handle == placed.handle
+                        && lock.owner == placed.lock.owner
+                        && lock.lock_type.get() == lock_type::READ
+            )
+        })
+        .ok_or("the flock of the child went missing")?;
+    let released = fresh
+        .iter()
+        .position(|request| *request == release)
+        .ok_or("the Release went missing")?;
+    assert!(
+        shared < released,
+        "the description lasted until its last descriptor closed"
+    );
+    assert!(
+        released_locks_of(peer, DIRECTORY, placed.lock.owner.get()),
+        "the last close ends the flock lock of the directory"
+    );
+    Ok(())
+}
+
+/// Takes an exclusive flock lock on `path`, dirties the first byte of the
+/// file through a shared mapping of its first `len` bytes, which it unmaps,
+/// and closes the file. The close returns once the peer answers its
+/// writeback.
+fn close_dirty_and_flocked(path: &CString, len: usize) -> libc::c_int {
+    // SAFETY: `path` is a C string prepared before the fork, and `flock`
+    // receives the descriptor only once `open` returned it.
+    let file = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
+    if file < 0 || unsafe { libc::flock(file, libc::LOCK_EX) } != 0 {
+        return 1;
+    }
+    // SAFETY: mmap receives the open descriptor and no fixed address. Its
+    // result is checked before access.
+    let mapped = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file,
+            0,
+        )
+    };
+    if mapped == libc::MAP_FAILED {
+        return 1;
+    }
+    // SAFETY: the mapping is live, writable and `len` bytes long, which is
+    // more than the byte stored, and nothing uses it after the munmap.
+    let unmapped = unsafe {
+        mapped.cast::<u8>().write_volatile(1);
+        libc::munmap(mapped, len)
+    };
+    // SAFETY: `file` is the descriptor `open` returned, closed once.
+    if unmapped != 0 || unsafe { libc::close(file) } != 0 {
+        return 1;
+    }
+    0
+}
+
+/// A close whose writeback a fatal signal ends leaves the pages of the file
+/// dirty, and its handle stays for them until the eviction of the inode. The
+/// flock lock of the open file description ends with the close all the same:
+/// the cleanup worker sends the unlock reserved before the lock was placed,
+/// through that handle. The closer is killed inside `close(2)`, because a
+/// task that already exits waits for the writeback whatever signal it has.
+/// Returns the lock the closer placed, which
+/// [`unlocked_before_the_release`] checks once the unmount gave the handle
+/// back.
+fn dirty_close_unlocks_the_flock_lock(
+    peer: &Peer,
+    supervision: &Supervision,
+    len: usize,
+) -> Result<SentLock> {
+    let name = CString::new(path("dirty-flock"))?;
+    let periodic = NoPeriodicWriteback::new()?;
+    peer.take();
+    peer.withhold(&[Opcode::Write]);
+    let closer = fork_child(|| close_dirty_and_flocked(&name, len));
+    peer.wait(|fresh| {
+        fresh
+            .iter()
+            .any(|request| matches!(request, Received::Write { node: DIRTY, .. }))
+    })?;
+    let placed = sent_lock(peer, DIRTY)?;
+    assert!(placed.flock, "flock(2) sends a flock lock");
+    assert_eq!(placed.lock.lock_type.get(), lock_type::WRITE);
+
+    supervision.kill_and_reap(closer, "the closer")?;
+    // The writeback that the kill ended has no caller left for its reply.
+    peer.send_withheld();
+    peer.wait_for(&unlock_of(DIRTY, placed))?;
+    assert!(
+        !peer.received().contains(&Received::Release { node: DIRTY }),
+        "the handle stayed for its dirty page while the flock unlock went out"
+    );
+    drop(periodic);
+    // Write back the dirty page through the kept handle and evict the clean
+    // inode so its Release arrives while the session is still live.
+    unsafe { libc::sync() };
+    std::fs::write("/proc/sys/vm/drop_caches", "3\n")?;
+    peer.wait_for(&Received::Release { node: DIRTY })?;
+    Ok(placed)
+}
+
+/// The unlock of the flock lock `placed` placed on `node` reached the peer
+/// before the Release of the handle of `node`, which ends the locks of the
+/// owner of the lock too.
+fn unlocked_before_the_release(peer: &Peer, node: u64, placed: SentLock) -> Result {
+    let received = peer.received();
+    let at = |request: &Received| received.iter().position(|seen| seen == request);
+    let unlocked = at(&unlock_of(node, placed)).ok_or("the unlock went missing")?;
+    let released = at(&Received::Release { node }).ok_or("the Release went missing")?;
+    assert!(
+        unlocked < released,
+        "the flock lock ended with the close, before the Release of the handle that stayed"
+    );
+    assert!(
+        released_locks_of(peer, node, placed.lock.owner.get()),
+        "the Release of the handle that stayed ends the locks of its owner"
+    );
+    Ok(())
+}
+
 pub(crate) fn run() -> Result {
     load_module()?;
-    let peer = Peer::new(vec![Held::new("lock", libc::S_IFREG | 0o644, vec![])]);
+    let page_len = usize::try_from(page()?)?;
+    let peer = Peer::new(vec![
+        Held::new("lock", libc::S_IFREG | 0o644, vec![]),
+        Held::new("flock", libc::S_IFREG | 0o644, vec![]),
+        Held::new("flocked-directory", libc::S_IFDIR | 0o755, vec![]),
+        Held::new("dirty-flock", libc::S_IFREG | 0o644, vec![0; page_len]),
+    ]);
     let session = mount(&peer, "")?;
     let file = CString::new(path("lock"))?;
     let supervision = Supervision::new();
@@ -152,15 +463,23 @@ pub(crate) fn run() -> Result {
     );
     drop(other);
 
+    flock_reaches_the_server(&peer)?;
+    flock_on_a_directory(&peer, &supervision)?;
+    let dirty = dirty_close_unlocks_the_flock_lock(&peer, &supervision, page_len)?;
+
     unmount(session)?;
+    unlocked_before_the_release(&peer, DIRTY, dirty)?;
     let unlocks = peer
         .received()
         .iter()
-        .filter(|request| matches!(request, Received::Setlk { lock, .. } if lock.lock_type.get() == lock_type::UNLOCK))
+        .filter(|request| matches!(request, Received::Setlk { node: FILE, lock, .. } if lock.lock_type.get() == lock_type::UNLOCK))
         .count();
     assert_eq!(unlocks, 2, "the lock of each killed waiter went back once");
     println!(
         "record lock acceptance: F_SETLKW returns at the grant, the close releases the locks, a lock granted after a kill goes back once on a connection that comes back, and a killed holder's locks are flushed"
+    );
+    println!(
+        "flock acceptance: flock(2) reaches the server as a flock lock, through a directory too, with the open file description as its owner, LOCK_NB alone does not wait, the last close of the description, after a copy or a fork kept it, releases it without a Flush or a LOCK_UN, and a close that leaves its handle for dirty pages unlocks it before that handle's Release"
     );
     unload_module()
 }

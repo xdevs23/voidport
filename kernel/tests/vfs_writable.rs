@@ -26,7 +26,7 @@ use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, FileLock, FlushRequest, FlushResponse, FsyncRequest,
     FsyncResponse, GetlkRequest, GetlkResponse, OpenRequest, OpenResponse, ReadRequest,
     ReadResponse, ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest,
-    WriteResponse, fsync_flags, lock_type, open_flags, read_flags, setlk_flags,
+    WriteResponse, fsync_flags, lock_type, open_flags, read_flags, release_flags, setlk_flags,
 };
 use voidport_proto::ops::node::{
     ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, SetattrRequest,
@@ -301,11 +301,23 @@ pub(super) enum Received {
         handle: u64,
         lock: FileLock,
         wait: bool,
+        /// True for a `flock(2)` lock, false for a record lock.
+        flock: bool,
     },
     Recalled {
         node: u64,
         recall: u64,
     },
+}
+
+/// A Release of a handle of `node`, which ends the locks of
+/// `unlocks_owner`: the open file description that closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Released {
+    pub(super) node: u64,
+    /// The lock owner of the request when it carries
+    /// [`release_flags::UNLOCK`], and `None` without it.
+    pub(super) unlocks_owner: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,6 +339,8 @@ pub(super) enum Answer {
 #[derive(Default)]
 struct Log {
     received: Vec<Received>,
+    /// Every Release, with the locks it ends, in the order of `received`.
+    releases: Vec<Released>,
     seen: usize,
     withheld: Vec<Opcode>,
     /// The connections whose request the peer withholds the reply to, until
@@ -715,6 +729,10 @@ impl Peer {
         self.log.read(|log| log.received.clone())
     }
 
+    pub(super) fn releases(&self) -> Vec<Released> {
+        self.log.read(|log| log.releases.clone())
+    }
+
     pub(super) fn content(&self, node: u64) -> Vec<u8> {
         self.files.lock().unwrap().held[&node].content.clone()
     }
@@ -751,6 +769,15 @@ impl Peer {
 
     fn record(&self, request: Received) {
         self.log.update(|log| log.received.push(request));
+    }
+
+    /// Records a Release as [`Received::Release`], which a case that waits
+    /// for it sees once the locks it ends are recorded too.
+    fn record_release(&self, release: Released) {
+        self.log.update(|log| {
+            log.releases.push(release);
+            log.received.push(Received::Release { node: release.node });
+        });
     }
 
     fn take_withheld(&self) -> Result<Vec<(Box<dyn Handle>, Vec<u8>)>> {
@@ -1127,6 +1154,7 @@ fn reply(
                 handle: body.handle.get(),
                 lock: body.lock,
                 wait: body.flags.get() & setlk_flags::WAIT != 0,
+                flock: body.flags.get() & setlk_flags::FLOCK != 0,
             });
             response(id, &SetlkResponse {}, &[])?
         }
@@ -1136,7 +1164,11 @@ fn reply(
                 .handles
                 .remove(&body.handle.get())
                 .ok_or("a release of an unknown handle")?;
-            peer.record(Received::Release { node });
+            let unlocks = body.release_flags.get() & release_flags::UNLOCK != 0;
+            peer.record_release(Released {
+                node,
+                unlocks_owner: unlocks.then_some(body.lock_owner.get()),
+            });
             response(id, &ReleaseResponse {}, &[])?
         }
         Opcode::Forget => {

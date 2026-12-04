@@ -3,8 +3,8 @@
 use kernel::prelude::*;
 use voidport_proto::ops::file::{
     fsync_flags, lock_type, setlk_flags, write_flags, FileLock, FlushRequest, FlushResponse,
-    FsyncRequest, FsyncResponse, GetlkRequest, GetlkResponse, SetlkRequest, SetlkResponse,
-    WriteRequest, WriteResponse,
+    FsyncRequest, FsyncResponse, GetlkRequest, GetlkResponse, LockDomain, SetlkRequest,
+    SetlkResponse, WriteRequest, WriteResponse,
 };
 use voidport_session::owed;
 use zerocopy::byteorder::little_endian::{U32, U64};
@@ -20,6 +20,35 @@ pub(crate) struct Through {
     pub(crate) caller: Caller,
     pub(crate) node_id: u64,
     pub(crate) handle: u64,
+}
+
+impl Through {
+    /// The Setlk that places or ends `lock` in `domain` through the handle.
+    pub(crate) fn setlk(self, lock: FileLock, wait: LockWait, domain: LockDomain) -> SetlkRequest {
+        let waits = match wait {
+            LockWait::Try => 0,
+            LockWait::Block => setlk_flags::WAIT,
+        };
+        SetlkRequest {
+            handle: U64::new(self.handle),
+            lock,
+            flags: U32::new(waits | domain.flags()),
+            reserved: U32::ZERO,
+        }
+    }
+}
+
+/// The Setlk that gives back the lock `placing` places: one of the same
+/// owner, range, handle and lock domain that does not wait.
+pub(crate) fn unlock_of(placing: &SetlkRequest) -> SetlkRequest {
+    SetlkRequest {
+        lock: FileLock {
+            lock_type: U32::new(lock_type::UNLOCK),
+            ..placing.lock
+        },
+        flags: U32::new(placing.domain().flags()),
+        ..*placing
+    }
 }
 
 /// Whether a write keeps the setuid and setgid bits of its file, or has the
@@ -95,21 +124,14 @@ impl Operation for SetlkRequest {
     type Output = ();
 
     /// Reserves the record of the lock the reply places, as
-    /// `owed::setlk_leaves_lock` returns: an unlock of the same owner, range
-    /// and handle gives it back when the caller left before the reply.
+    /// `owed::setlk_leaves_lock` returns: an unlock of the same owner, range,
+    /// handle and lock domain gives it back when the caller left before the
+    /// reply.
     fn cleanup(&self, caller: Caller, node_id: u64) -> Result<Option<KBox<Cleanup>>> {
         if !owed::setlk_leaves_lock(self.lock.lock_type.get()) {
             return Ok(None);
         }
-        let unlock = SetlkRequest {
-            lock: FileLock {
-                lock_type: U32::new(lock_type::UNLOCK),
-                ..self.lock
-            },
-            flags: U32::ZERO,
-            ..*self
-        };
-        Cleanup::lock(caller, node_id, unlock).map(Some)
+        Cleanup::lock(caller, node_id, unlock_of(self)).map(Some)
     }
 
     fn extract(
@@ -179,16 +201,8 @@ impl Session {
         self.call(Request::new(through.caller, through.node_id, body))
     }
 
-    pub(crate) fn setlk(&self, through: Through, lock: FileLock, wait: LockWait) -> Result {
-        let body = SetlkRequest {
-            handle: U64::new(through.handle),
-            lock,
-            flags: U32::new(match wait {
-                LockWait::Try => 0,
-                LockWait::Block => setlk_flags::WAIT,
-            }),
-            reserved: U32::ZERO,
-        };
+    /// Sends `body`, which [`Through::setlk`] made for `through`.
+    pub(crate) fn setlk(&self, through: Through, body: SetlkRequest) -> Result {
         self.call(Request::new(through.caller, through.node_id, body))
     }
 }

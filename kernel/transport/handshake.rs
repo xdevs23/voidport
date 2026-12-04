@@ -548,7 +548,9 @@ fn dial_device<Kept>(
 /// the session negotiated, and what `keep` makes of its token.
 ///
 /// The reply is read header first, then into memory the kernel gives for the
-/// rest the parser asks for, so no constant sizes either.
+/// rest the parser asks for, so no constant sizes either. The parser refuses a
+/// reply that declares a token longer than [`TOKEN_LEN_MAX`] before it asks
+/// for any of it.
 fn accept<Kept>(
     source: &impl Source,
     keep: impl FnOnce(&[u8]) -> Result<Kept>,
