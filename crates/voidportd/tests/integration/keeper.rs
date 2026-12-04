@@ -8,9 +8,7 @@ use std::io::Read as _;
 use std::os::fd::AsFd as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use crate::frontend::{
     Device, EVENT_INDEX, FEATURES, INDIRECT, REPLY_LEN, Sent, Wait, body, frame, frame_chain,
@@ -36,7 +34,6 @@ use voidport_proto::limits::LIMITS;
 use voidport_proto::ops::dax::{MapWindowRequest, WindowAccess};
 use voidport_proto::ops::file::SetlkResponse;
 use voidport_proto::ops::node::GetattrRequest;
-use voidport_session::backoff::Pause;
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::{KilledOnDrop, ReadinessSocket, Startup, until};
 use voidport_vhost::device::FsConfig;
@@ -50,19 +47,11 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// `pause` gives the pauses of the keeper.
-    fn start(
-        label: &str,
-        pause: impl Fn(Pause) -> Duration + Send + 'static,
-    ) -> (Self, UnixStream) {
-        Self::start_configured(label, pause, Config::default())
+    fn start(label: &str) -> (Self, UnixStream) {
+        Self::start_configured(label, Config::default())
     }
 
-    fn start_configured(
-        label: &str,
-        pause: impl Fn(Pause) -> Duration + Send + 'static,
-        config: Config,
-    ) -> (Self, UnixStream) {
+    fn start_configured(label: &str, config: Config) -> (Self, UnixStream) {
         let directory = TempDir::new(label);
         let tree = directory.directory("tree");
         let socket = directory.join("vhost-user.sock");
@@ -77,7 +66,7 @@ impl Fixture {
         fixture.start_voidportd();
         let (qemu, keeper) = UnixStream::pair().expect("a socket pair");
         fixture.keeper = Some(std::thread::spawn(move || {
-            voidport_keeper::serve_with_config(keeper, &socket, pause, config)
+            voidport_keeper::serve(keeper, &socket, config)
         }));
         (fixture, qemu)
     }
@@ -194,7 +183,7 @@ fn getattr(request_id: u64) -> Vec<u8> {
 
 #[test]
 fn a_restart_of_voidportd_ends_the_sessions_of_the_device_and_new_ones_open_after() {
-    let (mut fixture, qemu) = Fixture::start("keeper-restart", Pause::duration);
+    let (mut fixture, qemu) = Fixture::start("keeper-restart");
     let path = fixture.host_file("data.bin");
     fs::write(&path, b"held").expect("a host file");
     let (memory, file) = guest_memory();
@@ -293,7 +282,7 @@ fn hold_lock(device: &mut Device<'_>, fixture: &Fixture, channel: u64, name: &st
 
 #[test]
 fn a_kill_puts_back_the_chains_in_flight_on_every_queue_in_order() {
-    let (mut fixture, qemu) = Fixture::start("keeper-in-flight", Pause::duration);
+    let (mut fixture, qemu) = Fixture::start("keeper-in-flight");
     fs::write(fixture.host_file("data.bin"), b"held").expect("a host file");
     let (memory, file) = guest_memory();
     let mut device = Device::set_up(qemu, &memory, &file, 2, FEATURES | EVENT_INDEX);
@@ -336,7 +325,7 @@ fn a_kill_puts_back_the_chains_in_flight_on_every_queue_in_order() {
 
 #[test]
 fn a_graceful_stop_of_voidportd_puts_back_each_chain_in_flight_once() {
-    let (mut fixture, qemu) = Fixture::start("keeper-graceful", Pause::duration);
+    let (mut fixture, qemu) = Fixture::start("keeper-graceful");
     fs::write(fixture.host_file("data.bin"), b"held").expect("a host file");
     let (memory, file) = guest_memory();
     let mut device = Device::set_up(qemu, &memory, &file, 2, FEATURES);
@@ -361,7 +350,7 @@ fn a_graceful_stop_of_voidportd_puts_back_each_chain_in_flight_once() {
 
 #[test]
 fn a_queue_stopped_while_voidportd_runs_it_goes_on_from_its_position() {
-    let (mut fixture, qemu) = Fixture::start("keeper-stop", Pause::duration);
+    let (mut fixture, qemu) = Fixture::start("keeper-stop");
     fs::write(fixture.host_file("data.bin"), b"held").expect("a host file");
     let (memory, file) = guest_memory();
     let mut device = Device::set_up(qemu, &memory, &file, 1, FEATURES | INDIRECT);
@@ -390,7 +379,7 @@ fn a_queue_stopped_while_voidportd_runs_it_goes_on_from_its_position() {
 
 #[test]
 fn qemu_is_answered_while_the_keeper_waits_for_the_first_reply_of_voidportd() {
-    let (mut fixture, qemu) = Fixture::start("keeper-held-dial", Pause::duration);
+    let (mut fixture, qemu) = Fixture::start("keeper-held-dial");
     let (memory, file) = guest_memory();
     let mut device = Device::set_up(qemu, &memory, &file, 1, FEATURES);
     hello_once_served(&mut device, &fixture, 1);
@@ -409,31 +398,9 @@ fn qemu_is_answered_while_the_keeper_waits_for_the_first_reply_of_voidportd() {
 
 #[test]
 fn qemu_going_away_ends_the_keeper_while_it_waits_for_the_first_reply_of_voidportd() {
-    let (mut fixture, qemu) = Fixture::start("keeper-held-dial-end", Pause::duration);
+    let (mut fixture, qemu) = Fixture::start("keeper-held-dial-end");
     let _dialed = fixture.hold_the_next_dial();
     drop(qemu);
-    fixture.end_keeper();
-}
-
-/// The pauses of the test never end, so only the socket file of the started
-/// voidportd can start the dial that hands it the device.
-#[test]
-fn the_socket_file_of_voidportd_ends_the_pause_of_the_keeper() {
-    let (sender, pauses) = mpsc::channel();
-    let (mut fixture, qemu) = Fixture::start("keeper-appearing", move |pause| {
-        sender.send(pause).expect("the test receives every pause");
-        Duration::MAX
-    });
-    let (memory, file) = guest_memory();
-    let mut device = Device::set_up(qemu, &memory, &file, 1, FEATURES);
-    hello_once_served(&mut device, &fixture, 1);
-
-    fixture.kill_voidportd();
-    let _pause = pauses.recv().expect("the keeper pauses");
-    fixture.start_voidportd();
-    hello_once_served(&mut device, &fixture, 2);
-    assert!(pauses.try_recv().is_err(), "the keeper paused only once");
-    drop(device);
     fixture.end_keeper();
 }
 
@@ -458,7 +425,7 @@ fn the_keeper_gives_qemu_the_tag_the_queues_and_the_window_it_was_started_with()
         fs_config: Some(FsConfig::new("voidport-dax", 2).expect("a tag and queues")),
         ..windowed()
     };
-    let (mut fixture, qemu) = Fixture::start_configured("keeper-config", Pause::duration, config);
+    let (mut fixture, qemu) = Fixture::start_configured("keeper-config", config);
     let (memory, file) = guest_memory();
     let protocol = WINDOW_PROTOCOL
         .union(VhostUserProtocolFeatures::CONFIG)
@@ -490,7 +457,7 @@ fn the_keeper_gives_qemu_the_tag_the_queues_and_the_window_it_was_started_with()
 #[test]
 fn a_map_of_voidportd_reaches_qemu_and_is_taken_back_when_voidportd_dies() {
     let config = windowed();
-    let (mut fixture, qemu) = Fixture::start_configured("keeper-window", Pause::duration, config);
+    let (mut fixture, qemu) = Fixture::start_configured("keeper-window", config);
     let page = page();
     let path = fixture.host_file("data.bin");
     fs::write(&path, one_page_of(b"mapped through the keeper")).expect("a host file");
@@ -542,7 +509,7 @@ fn a_map_of_voidportd_reaches_qemu_and_is_taken_back_when_voidportd_dies() {
 #[test]
 fn a_map_of_voidportd_is_refused_once_qemu_begins_to_stop_the_device() {
     let config = windowed();
-    let (mut fixture, qemu) = Fixture::start_configured("keeper-stopped", Pause::duration, config);
+    let (mut fixture, qemu) = Fixture::start_configured("keeper-stopped", config);
     fs::write(fixture.host_file("data.bin"), one_page_of(b"stopped")).expect("a host file");
     let (memory, file) = guest_memory();
     let mut device = Device::set_up_taking(qemu, &memory, &file, 3, FEATURES, WINDOW_PROTOCOL);
@@ -564,6 +531,115 @@ fn a_map_of_voidportd_is_refused_once_qemu_begins_to_stop_the_device() {
     assert_eq!(window.requests(), [], "QEMU was sent nothing");
     drop(device);
     fixture.end_keeper();
+}
+
+/// QEMU 11.1.2 keeps its window across a stop of the device and fails each
+/// request while the device is stopped, so the ranges of a voidportd lost
+/// while the device was stopped are unmapped once QEMU starts it again,
+/// without a reset in between.
+#[test]
+fn ranges_voidportd_left_while_the_device_was_stopped_are_unmapped_once_it_starts() {
+    let config = windowed();
+    let (mut fixture, qemu) = Fixture::start_configured("keeper-stopped-loss", config);
+    let page = page();
+    let path = fixture.host_file("data.bin");
+    fs::write(&path, one_page_of(b"left while stopped")).expect("a host file");
+    let (memory, file) = guest_memory();
+    let mut device = Device::set_up_taking(qemu, &memory, &file, 3, FEATURES, WINDOW_PROTOCOL);
+    let window = Window::handed_to(&mut device);
+    hello_once_served(&mut device, &fixture, 1);
+    leasing_session(&mut device, &fixture, 2, STOPPED + 1);
+    let (handle, node) = leased_open(&mut device, &fixture, 2, "data.bin", OFlags::RDWR);
+    let map = MapWindowRequest::new(handle, 0, page, page, WindowAccess::ReadWrite);
+    assert_eq!(
+        status_of_request(&mut device, &fixture, 2, 5, node, &map),
+        0
+    );
+    let mapped = WindowRequest::Map {
+        offset: page,
+        len: page,
+        file_offset: 0,
+        writable: true,
+        file: FileId::of(&path).expect("the host file"),
+    };
+
+    let _position = device
+        .frontend
+        .get_vring_base(STOPPED)
+        .expect("the queue stops");
+    fixture.kill_voidportd();
+    let reply = device.exchange(&fixture, 0, 2, &getattr(6), &[], &[REPLY_LEN]);
+    assert!(reply.is_empty(), "a request while voidportd is away");
+    assert_eq!(
+        window.requests(),
+        std::slice::from_ref(&mapped),
+        "QEMU is sent nothing while the device is stopped"
+    );
+
+    let _position = device.restart_queue(STOPPED);
+    let taken_back = WindowRequest::Unmap {
+        offset: page,
+        len: page,
+    };
+    fixture.until(&mut || window.requests().len() == 2);
+    assert_eq!(window.requests(), [mapped, taken_back]);
+    drop(device);
+    fixture.end_keeper();
+}
+
+/// The keeper may wait for the first reply of the voidportd it dials for as
+/// long as no process runs behind its listener. The ranges a lost voidportd
+/// left while the device was stopped are unmapped as QEMU starts the device
+/// all the same.
+#[test]
+fn ranges_left_while_stopped_are_unmapped_as_the_device_starts_while_a_dial_waits() {
+    let config = windowed();
+    let (mut fixture, qemu) = Fixture::start_configured("keeper-held-dial-unmap", config);
+    let page = page();
+    let path = fixture.host_file("data.bin");
+    fs::write(&path, one_page_of(b"left before the dial")).expect("a host file");
+    let (memory, file) = guest_memory();
+    let mut device = Device::set_up_taking(qemu, &memory, &file, 3, FEATURES, WINDOW_PROTOCOL);
+    let window = Window::handed_to(&mut device);
+    hello_once_served(&mut device, &fixture, 1);
+    leasing_session(&mut device, &fixture, 2, STOPPED + 1);
+    let (handle, node) = leased_open(&mut device, &fixture, 2, "data.bin", OFlags::RDWR);
+    let map = MapWindowRequest::new(handle, 0, page, page, WindowAccess::ReadWrite);
+    assert_eq!(
+        status_of_request(&mut device, &fixture, 2, 5, node, &map),
+        0
+    );
+    let mapped = WindowRequest::Map {
+        offset: page,
+        len: page,
+        file_offset: 0,
+        writable: true,
+        file: FileId::of(&path).expect("the host file"),
+    };
+    let idle = device.queues[STOPPED].ring.avail().idx().load();
+
+    let stopped_at = device
+        .frontend
+        .get_vring_base(STOPPED)
+        .expect("the queue stops");
+    assert_eq!(stopped_at, u32::from(idle), "the queue had no request");
+    let dialed = fixture.hold_the_next_dial();
+    assert_eq!(
+        window.requests(),
+        std::slice::from_ref(&mapped),
+        "QEMU is sent nothing while the device is stopped"
+    );
+
+    assert_eq!(device.restart_queue(STOPPED), idle);
+    let taken_back = WindowRequest::Unmap {
+        offset: page,
+        len: page,
+    };
+    fixture.until(&mut || window.requests().len() == 2);
+    assert_eq!(window.requests(), [mapped, taken_back]);
+    drop(device);
+    fixture.end_keeper();
+    drop(dialed);
 }
 
 /// The queue of a windowed device on which its sessions listen.
@@ -595,7 +671,7 @@ fn map_waiting_for_qemu<'m>(
     queues: u16,
     listening: usize,
 ) -> MapWaitingForQemu<'m> {
-    let (fixture, qemu) = Fixture::start_configured(label, Pause::duration, windowed());
+    let (fixture, qemu) = Fixture::start_configured(label, windowed());
     let path = fixture.host_file("data.bin");
     fs::write(&path, one_page_of(b"held in the frontend")).expect("a host file");
     let mut device = Device::set_up_taking(qemu, memory, file, queues, FEATURES, WINDOW_PROTOCOL);

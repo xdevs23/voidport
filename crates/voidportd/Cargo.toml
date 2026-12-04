@@ -12,6 +12,7 @@ voidport-memory = { workspace = true }
 voidport-proto = { workspace = true, features = ["userspace"] }
 voidport-rules = { workspace = true }
 voidport-session = { workspace = true }
+voidport-socket = { workspace = true }
 voidport-spawn = { workspace = true }
 voidport-tasks = { workspace = true }
 voidport-tui = { workspace = true }
@@ -49,7 +50,6 @@ zerocopy = { workspace = true }
 [dev-dependencies]
 ed25519-dalek = { workspace = true, features = ["pem"] }
 tokio = { workspace = true, features = ["test-util"] }
-voidport-inotify = { workspace = true }
 voidport-memory = { workspace = true, features = ["test-host"] }
 voidport-pty = { workspace = true }
 voidport-test-host = { workspace = true }

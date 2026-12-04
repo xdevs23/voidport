@@ -2929,6 +2929,8 @@ dependencies = [
  "vmm-sys-util",
  "voidport-inotify",
  "voidport-session",
+ "voidport-socket",
+ "voidport-test-host",
  "voidport-vhost",
 ]
 
@@ -3010,6 +3012,17 @@ version = "2.0.0"
 dependencies = [
  "voidport-proto",
  "zerocopy",
+]
+
+[[package]]
+name = "voidport-socket"
+version = "2.0.0"
+dependencies = [
+ "rustix",
+ "thiserror 2.0.20",
+ "tracing",
+ "voidport-inotify",
+ "voidport-test-host",
 ]
 
 [[package]]
@@ -3189,13 +3202,13 @@ dependencies = [
  "vm-memory",
  "vmm-sys-util",
  "voidport-control",
- "voidport-inotify",
  "voidport-keeper",
  "voidport-memory",
  "voidport-proto",
  "voidport-pty",
  "voidport-rules",
  "voidport-session",
+ "voidport-socket",
  "voidport-spawn",
  "voidport-tasks",
  "voidport-test-host",

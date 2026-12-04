@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 voidport-inotify = { workspace = true }
 voidport-session = { workspace = true }
+voidport-socket = { workspace = true }
 voidport-vhost = { workspace = true }
 
 anyhow = { workspace = true }
@@ -22,6 +23,8 @@ vm-memory = { workspace = true }
 vmm-sys-util = { workspace = true }
 
 [dev-dependencies]
+voidport-test-host = { workspace = true }
+
 virtio-bindings = { workspace = true }
 virtio-queue = { workspace = true, features = ["test-utils"] }
 

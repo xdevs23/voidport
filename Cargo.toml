@@ -27,6 +27,7 @@ members = [
     "crates/voidport-vsock",
     "crates/voidport-inotify",
     "crates/voidport-keeper",
+    "crates/voidport-socket",
 ]
 
 [workspace.package]
@@ -56,6 +57,7 @@ voidport-tui = { path = "crates/voidport-tui" }
 voidport-vhost = { path = "crates/voidport-vhost" }
 voidport-vsock = { path = "crates/voidport-vsock" }
 voidport-inotify = { path = "crates/voidport-inotify" }
+voidport-socket = { path = "crates/voidport-socket" }
 voidportd = { path = "crates/voidportd" }
 voidport = { path = "crates/voidport" }
 voidport-ctl = { path = "crates/voidport-ctl" }

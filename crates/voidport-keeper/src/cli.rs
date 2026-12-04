@@ -11,8 +11,10 @@ use std::path::PathBuf;
 pub struct Args {
     /// The socket QEMU connects to: the path of the `-chardev socket` used by
     /// the `vhost-user-fs-pci` device of the machine. It is created readable
-    /// and writable by the account that runs the process only, and one left
-    /// behind by a keeper that no longer runs is replaced.
+    /// and writable only by the current user. An abandoned socket is replaced;
+    /// any other entry at the path (including symlinks) is left untouched and
+    /// startup fails. An exclusive lock on `PATH.lock` prevents a second keeper
+    /// from binding the same path.
     #[arg(long, value_name = "PATH")]
     pub vm: PathBuf,
     /// The vhost-user listener of voidportd, as added by `voidport-ctl

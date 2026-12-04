@@ -132,7 +132,7 @@ impl Device {
     }
 
     /// Lets voidportd go without taking the queues back, as QEMU has gone.
-    pub(crate) fn end(&mut self) -> Vec<WindowCleanup> {
+    pub(crate) fn end(&mut self) -> Option<WindowCleanup> {
         if let Some(server) = self.server.take() {
             self.let_go(server);
         }
@@ -142,10 +142,8 @@ impl Device {
     /// What is left of the relays voidportd let go of, for the caller to run
     /// once it no longer holds the lock of the device: a relay may wait for
     /// QEMU, and QEMU waits for the answer to a message it sends meanwhile.
-    pub(crate) fn take_cleanup(&mut self) -> Vec<WindowCleanup> {
-        self.window
-            .as_mut()
-            .map_or_else(Vec::new, Window::take_retired)
+    pub(crate) fn take_cleanup(&mut self) -> Option<WindowCleanup> {
+        self.window.as_mut().map(Window::take_cleanup)
     }
 
     /// Sends one message to voidportd while it runs the device. A message

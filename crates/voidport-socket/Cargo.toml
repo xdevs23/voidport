@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "voidport-socket"
+description = "Binds the unix sockets voidportd and voidport-keeper serve: claims the path through a sidecar lock, replaces only an abandoned socket, and publishes the socket once it listens"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustix = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+voidport-inotify = { workspace = true }
+voidport-test-host = { workspace = true }
+
+[lints]
+workspace = true
