@@ -4,6 +4,7 @@
 //! Linux 7.3).
 
 use std::ffi::OsStr;
+use std::io::IoSlice;
 use std::marker::PhantomData;
 use std::os::unix::ffi::OsStrExt as _;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use zerocopy::byteorder::native_endian::{I32, U32, U64};
 
 use crate::abi;
 use crate::attributes::{self, Attributes, Entry};
-use crate::device::Device;
+use crate::device::{Device, PAYLOAD_SLICES};
 use crate::flags::{FopenFlags, PollEvents};
 use crate::lock::FileLock;
 
@@ -38,7 +39,28 @@ impl Reply {
     }
 
     fn ok(mut self, payload: [&[u8]; 2]) {
-        let sent = self.device.reply_ok(self.unique, payload);
+        let written = self.device.reply_ok(self.unique, payload);
+        self.sent_unless_too_long(written);
+    }
+
+    fn ok_vectored(mut self, payload: &[IoSlice<'_>]) {
+        let written = self.device.reply_ok_vectored(self.unique, payload);
+        self.sent_unless_too_long(written);
+    }
+
+    /// A reply too long for one message is not written, so the request is
+    /// answered with `EIO` in its place.
+    fn sent_unless_too_long(&mut self, written: Result<(), Errno>) {
+        let sent = match written {
+            Err(Errno::TOOBIG) => {
+                tracing::error!(
+                    unique = self.unique,
+                    "FUSE reply exceeds maximum message length; returning EIO"
+                );
+                self.device.reply_error(self.unique, Errno::IO)
+            }
+            written => written,
+        };
         self.sent(sent);
     }
 
@@ -137,9 +159,27 @@ impl ReplyAttr {
 }
 
 impl ReplyData {
+    /// The most slices [`Self::data_vectored`] takes.
+    pub const MAX_SLICES: usize = PAYLOAD_SLICES;
+
     /// For a read, fewer bytes than were asked for mean the end of the file.
     pub fn data(self, data: &[u8]) {
         self.0.ok([data, &[]]);
+    }
+
+    /// As [`Self::data`], for the bytes of `slices` in order, which go to the
+    /// kernel in one write without being copied together first. More than
+    /// [`Self::MAX_SLICES`] slices are answered with `EIO`.
+    pub fn data_vectored(self, slices: &[IoSlice<'_>]) {
+        if slices.len() > Self::MAX_SLICES {
+            tracing::error!(
+                slices = slices.len(),
+                "FUSE reply exceeds maximum writev slice count; returning EIO"
+            );
+            self.0.error(Errno::IO);
+            return;
+        }
+        self.0.ok_vectored(slices);
     }
 }
 
@@ -426,6 +466,47 @@ mod tests {
         drop(ReplyData(reply));
         let (header, _) = answer(&kernel);
         assert_eq!(header.error.get(), -Errno::IO.raw_os_error());
+    }
+
+    #[test]
+    fn vectored_data_is_one_reply_of_every_slice_in_order() {
+        let (reply, kernel) = reply();
+        let slices = [b"read ".as_slice(), b"", b"in three", b" parts"].map(IoSlice::new);
+        ReplyData(reply).data_vectored(&slices);
+        let (header, payload) = answer(&kernel);
+        assert_eq!(
+            header.len.get() as usize,
+            size_of::<abi::OutHeader>() + slices.iter().map(|slice| slice.len()).sum::<usize>()
+        );
+        assert_eq!((header.error.get(), header.unique.get()), (0, 77));
+        assert_eq!(payload, b"read in three parts");
+    }
+
+    #[test]
+    fn vectored_data_of_more_slices_than_one_write_takes_answers_eio() {
+        let (reply, kernel) = reply();
+        let slices = vec![IoSlice::new(b"x"); ReplyData::MAX_SLICES + 1];
+        ReplyData(reply).data_vectored(&slices);
+        let (header, payload) = answer(&kernel);
+        assert_eq!(header.error.get(), -Errno::IO.raw_os_error());
+        assert_eq!(payload, [] as [u8; 0]);
+    }
+
+    /// The slices repeat one part, so the payload passes the length one
+    /// message takes without the test holding that much memory.
+    #[test]
+    fn vectored_data_longer_than_one_message_takes_answers_eio() {
+        let (reply, kernel) = reply();
+        let message_max = usize::try_from(u32::MAX).expect("a 64-bit target");
+        let part = vec![0u8; message_max.div_ceil(ReplyData::MAX_SLICES) + 1];
+        let slices = vec![IoSlice::new(&part); ReplyData::MAX_SLICES];
+        ReplyData(reply).data_vectored(&slices);
+        let (header, payload) = answer(&kernel);
+        assert_eq!(
+            (header.error.get(), header.unique.get()),
+            (-Errno::IO.raw_os_error(), 77)
+        );
+        assert_eq!(payload, [] as [u8; 0]);
     }
 
     /// A stream socket whose peer closed with data unread reports an error

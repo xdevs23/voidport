@@ -37,6 +37,7 @@
 //!   helper waits for every copy to close before it checks the mountpoint,
 //!   so it checks only once the guardian has released the mountpoint.
 
+mod feed;
 mod lifeline;
 mod release;
 
@@ -49,7 +50,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 use std::process::Child;
-use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
+use std::sync::{Arc, Once};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{Errno, retry_on_intr};
@@ -58,7 +59,7 @@ use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use voidport_fuse::{
     AutoUnmountCopy, ClonedConnection, Connection, Filesystem, Fusermount, Negotiated, ReadError,
@@ -72,6 +73,8 @@ use voidport_spawn::{Program, SpawnError, Stream};
 use voidport_tasks::Tasks;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
+use self::feed::Round;
+pub use self::feed::{Feed, Place};
 pub use self::lifeline::LifelineError;
 use self::lifeline::{Lifeline, Waiting};
 
@@ -94,30 +97,18 @@ pub struct Guardian {
 }
 
 #[derive(Debug)]
-pub struct Feed {
-    /// The writer owns the socket, and closes it once it has sent what was
-    /// queued before the close.
-    queue: Mutex<Option<Queue>>,
-    written: watch::Receiver<u64>,
-}
-
-#[derive(Debug)]
-struct Queue {
-    messages: mpsc::UnboundedSender<Event>,
-    queued: u64,
-}
-
-#[derive(Debug)]
 pub struct Unstarted {
     pub feed: Arc<Feed>,
     pub(crate) writer: Writer,
     pub(crate) theirs: OwnedFd,
 }
 
+/// Owns the socket, and closes it once it has sent what was queued before the
+/// feed closed.
 #[derive(Debug)]
 pub(crate) struct Writer {
     socket: OwnedFd,
-    messages: mpsc::UnboundedReceiver<Event>,
+    feed: Arc<Feed>,
     written: watch::Sender<u64>,
 }
 
@@ -514,8 +505,7 @@ impl Guardian {
     /// once it has exited, which it does without dropping anything.
     pub fn end(mut self) {
         self.watch.abort();
-        let _not_awaited = self.feed.tell(Event::End);
-        self.feed.close();
+        self.feed.end();
         if let Err(error) = self.process.wait() {
             tracing::warn!(%error, "the exit of the guardian of the mount could not be awaited");
         }
@@ -646,55 +636,20 @@ fn ready(
 }
 
 impl Unstarted {
-    pub(crate) fn new() -> Result<Self, GuardianError> {
+    /// The messages the feed holds take their room from `memory`.
+    pub(crate) fn new(memory: &Arc<Memory>) -> Result<Self, GuardianError> {
         let (socket, theirs) = channel::pair().map_err(GuardianError::Socket)?;
-        let (queue, messages) = mpsc::unbounded_channel();
         let (written, sent) = watch::channel(0);
-        let feed = Arc::new(Feed {
-            queue: Mutex::new(Some(Queue {
-                messages: queue,
-                queued: 0,
-            })),
-            written: sent,
-        });
+        let feed = Arc::new(Feed::new(memory, sent));
         Ok(Self {
-            feed,
             writer: Writer {
                 socket,
-                messages,
+                feed: Arc::clone(&feed),
                 written,
             },
+            feed,
             theirs,
         })
-    }
-}
-
-impl Feed {
-    pub fn tell(&self, event: Event) -> u64 {
-        let mut queue = self.queue();
-        let Some(queue) = queue.as_mut() else {
-            return 0;
-        };
-        // The queue rejects a message only once the writer has stopped, and the
-        // task that watches the guardian treats that as its loss.
-        let _writer_stopped = queue.messages.send(event);
-        queue.queued += 1;
-        queue.queued
-    }
-
-    pub async fn written(&self, count: u64) {
-        let mut written = self.written.clone();
-        if written.wait_for(|written| *written >= count).await.is_err() {
-            tracing::debug!("the writer of the feed stopped before the message was sent");
-        }
-    }
-
-    pub(crate) fn close(&self) {
-        drop(self.queue().take());
-    }
-
-    fn queue(&self) -> MutexGuard<'_, Option<Queue>> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -715,45 +670,62 @@ impl Writer {
         );
     }
 
+    /// Every pass sends what was queued since the last one, and then tells the
+    /// waiters of its round, also of a round in which every message was taken
+    /// back.
     async fn write(self) -> io::Result<()> {
         let Self {
             socket,
-            mut messages,
+            feed,
             written,
         } = self;
         let socket = AsyncFd::with_interest(socket, Interest::WRITABLE)?;
-        while let Some(event) = messages.recv().await {
-            let wire = Wire::from(event);
-            loop {
-                let mut writable = socket.writable().await?;
-                let sent = writable.try_io(|socket| {
-                    retry_on_intr(|| {
-                        send(
-                            socket.get_ref(),
-                            wire.as_bytes(),
-                            SendFlags::NOSIGNAL | SendFlags::DONTWAIT,
-                        )
-                    })
-                    .map_err(io::Error::from)
-                });
-                match sent {
-                    Ok(Ok(sent)) if sent == wire.as_bytes().len() => break,
-                    Ok(Ok(sent)) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            format!(
-                                "{sent} of the {} bytes of a message were sent",
-                                wire.as_bytes().len()
-                            ),
-                        ));
-                    }
-                    Ok(Err(error)) => return Err(error),
-                    Err(_would_block) => {}
-                }
+        loop {
+            let Round {
+                wires,
+                number,
+                last,
+            } = feed.drain().await;
+            for wire in wires.iter() {
+                send_wire(&socket, wire).await?;
             }
-            written.send_modify(|count| *count += 1);
+            drop(wires);
+            written.send_modify(|round| *round = number);
+            if last {
+                return Ok(());
+            }
+            feed.queued().await;
         }
-        Ok(())
+    }
+}
+
+async fn send_wire(socket: &AsyncFd<OwnedFd>, wire: &Wire) -> io::Result<()> {
+    loop {
+        let mut writable = socket.writable().await?;
+        let sent = writable.try_io(|socket| {
+            retry_on_intr(|| {
+                send(
+                    socket.get_ref(),
+                    wire.as_bytes(),
+                    SendFlags::NOSIGNAL | SendFlags::DONTWAIT,
+                )
+            })
+            .map_err(io::Error::from)
+        });
+        match sent {
+            Ok(Ok(sent)) if sent == wire.as_bytes().len() => return Ok(()),
+            Ok(Ok(sent)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    format!(
+                        "{sent} of the {} bytes of a message were sent",
+                        wire.as_bytes().len()
+                    ),
+                ));
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_would_block) => {}
+        }
     }
 }
 
@@ -1297,13 +1269,13 @@ mod tests {
             feed,
             writer,
             theirs,
-        } = Unstarted::new().expect("a feed");
+        } = Unstarted::new(&Memory::host()).expect("a feed");
         let stopped = writer.stopped();
         drop(theirs);
         let writing = Tasks::new("the test");
         writer.start(&writing, &Handle::current());
 
-        let sent = feed.tell(Event::Cached(1));
+        let sent = feed.cached(1, feed.place().await);
         stopped.await;
         feed.written(sent).await;
         writing.join().await;

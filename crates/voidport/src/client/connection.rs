@@ -9,8 +9,8 @@
 //! fields inside its body. The pieces of a streamed reply are not part of the
 //! message. The reply to a request whose caller went away is still read to its
 //! end, so the connection stays in frame. A reply that goes on past its
-//! destination as a stream is read only as other reads read from it
-//! ([`ahead`]).
+//! destination parks, and is read only as other reads take from it
+//! ([`parked`]).
 
 use std::fmt;
 use std::io::{self, IoSliceMut};
@@ -18,7 +18,7 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use voidport_memory::{Attempt, Buffer, Failure, Memory, Refused, Reserved};
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
@@ -43,9 +43,9 @@ use super::storage::{Grown, retry_with_room};
 use super::transport::{ReadHalf, ReadVectored, Stream as Transport, WriteHalf};
 use super::{Caller, ConnectError, Death, DirEntry, Entry, Target};
 
-pub(crate) mod ahead;
+pub(crate) mod parked;
 
-use ahead::{AheadStream, Tap};
+use parked::{ParkedReply, Tap};
 
 /// A request whose connection was lost while its session lives on may be
 /// answered from the reply the server kept for it ([`Self::resume`]), streamed
@@ -174,6 +174,19 @@ impl Data {
 
     pub(crate) fn begin(&mut self) {
         self.start = self.filled;
+    }
+
+    /// Gives the room past the bytes received back to the memory, so a read
+    /// answered short holds only what it received, and takes no more.
+    pub fn shrink_to_filled(&mut self) {
+        self.buffer.truncate(self.filled);
+        self.buffer.shrink_to_fit();
+    }
+
+    /// The bytes of the memory the buffer holds.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.buffer.held()
     }
 }
 
@@ -330,7 +343,7 @@ pub enum Tail {
     Closed(Closing),
     /// The destination is full, and the rest of the reply waits on the
     /// connection.
-    Parked(AheadStream),
+    Parked(ParkedReply),
 }
 
 impl Answer {
@@ -431,12 +444,12 @@ impl Waiter {
         self.deliver(Delivery::Answered(Answer { frame, tail }));
     }
 
-    /// Answers with the stream of the rest of the reply, whose reader is the
-    /// returned tap.
+    /// Answers with the rest of the reply parked, whose reader is the returned
+    /// tap.
     fn park(self, frame: Buffer) -> Arc<Tap> {
-        let stream = AheadStream::new();
-        let tap = stream.tap();
-        self.answer(frame, Tail::Parked(stream));
+        let parked = ParkedReply::new();
+        let tap = parked.tap();
+        self.answer(frame, Tail::Parked(parked));
         tap
     }
 
@@ -497,7 +510,7 @@ pub struct Connection {
     state: Mutex<State>,
     /// Unset by default: a connection that does not carry the subscription of
     /// the mount reads and drops what it never asked for.
-    notifications: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Notice>>>,
+    notifications: Mutex<Option<mpsc::Sender<Notice>>>,
     /// The forgets written on this connection since the last reply it delivered,
     /// whose fate only the server knows if the connection is lost.
     forgets: Mutex<Vec<Forgotten>>,
@@ -987,14 +1000,14 @@ impl Connection {
 
     /// Installed by the mount before the reader task starts, so that no
     /// notification of this connection is missed.
-    pub fn route_notifications(&self, sink: tokio::sync::mpsc::UnboundedSender<Notice>) {
+    pub fn route_notifications(&self, sink: mpsc::Sender<Notice>) {
         *self
             .notifications
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(sink);
     }
 
-    fn notification_sink(&self) -> Option<tokio::sync::mpsc::UnboundedSender<Notice>> {
+    fn notification_sink(&self) -> Option<mpsc::Sender<Notice>> {
         self.notifications
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1075,16 +1088,14 @@ async fn read_one<R: ReadVectored>(
         // A notification answers nothing, so it wakes no waiter and retires no
         // id. Without a subscription listening it is read to its end and
         // dropped, since there is nothing to skip it by without a length in the
-        // header.
+        // header. The reader reads nothing more until the subscription has room
+        // for it.
         FrameKind::Notification => {
-            let sink = connection.notification_sink();
             let follows = frame.follows();
-            if let Some(sink) = &sink {
-                let _subscriber_gone = sink.send(Notice::Message(bytes));
-            }
+            let sink = hand_on(connection.notification_sink(), Notice::Message(bytes)).await;
             match follows {
                 Follows::Pieces(Stream::ShareEntries) => {
-                    read_entries(memory, reader, entry, sink.as_ref()).await?;
+                    read_entries(memory, reader, entry, sink).await?;
                 }
                 Follows::Pieces(_) => return Err(Fault::Unrequested.into()),
                 Follows::Nothing | Follows::Data(_) => {}
@@ -1113,7 +1124,7 @@ async fn read_one<R: ReadVectored>(
                 Ok(Received::Closed(closing)) => Tail::Closed(closing),
                 Ok(Received::Parked { rest }) => {
                     let tap = waiter.park(bytes);
-                    return ahead::serve(connection, reader, request_id, rest, &tap, discarded)
+                    return parked::serve(connection, reader, request_id, rest, &tap, discarded)
                         .await;
                 }
                 Err(error) => {
@@ -1271,11 +1282,12 @@ impl Length {
     }
 }
 
+/// An entry is copied only while a subscription takes the entries.
 async fn read_entries<R: AsyncRead + Unpin>(
     memory: &Arc<Memory>,
     reader: &mut R,
     entry: &mut [u8],
-    sink: Option<&tokio::sync::mpsc::UnboundedSender<Notice>>,
+    mut sink: Option<mpsc::Sender<Notice>>,
 ) -> Result<(), ReadError> {
     let bound = u64::from(share_entry_bound());
     loop {
@@ -1286,11 +1298,22 @@ async fn read_entries<R: AsyncRead + Unpin>(
         piece::check(len, bound).map_err(Fault::Framing)?;
         let read = &mut entry[..len as usize];
         fill_whole(reader, read).await?;
-        if let Some(sink) = sink {
+        if sink.is_some() {
             let entry = memory.copied(read).await;
-            let _subscriber_gone = sink.send(Notice::Entry(entry));
+            sink = hand_on(sink, Notice::Entry(entry)).await;
         }
     }
+}
+
+/// Waits until the subscription has room for `notice`. Returns the sink while
+/// its subscription takes notices, and `None` once it has gone.
+async fn hand_on(
+    sink: Option<mpsc::Sender<Notice>>,
+    notice: Notice,
+) -> Option<mpsc::Sender<Notice>> {
+    let sink = sink?;
+    sink.send(notice).await.ok()?;
+    Some(sink)
 }
 
 enum Piece {
@@ -2171,7 +2194,7 @@ pub(crate) mod tests {
         use voidport_proto::ops::share::ShareSnapshotPart;
 
         let (connection, reader, mut server) = pair();
-        let (sink, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        let (sink, mut notices) = mpsc::channel(1);
         connection.route_notifications(sink);
         let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader, || {}));
 
@@ -2354,7 +2377,7 @@ pub(crate) mod tests {
         let entry = share_entry(b"parked/notice");
         let mut refusals = RefusingMemory::bytes(entry.len());
         let (connection, reader, mut server) = pair_with(Arc::clone(&refusals.memory));
-        let (sink, mut notices) = tokio::sync::mpsc::unbounded_channel();
+        let (sink, mut notices) = mpsc::channel(1);
         connection.route_notifications(sink);
         let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader, || {}));
         let mut buffer = [0u8; 32];
@@ -2380,5 +2403,59 @@ pub(crate) mod tests {
             reading.await.expect("joined"),
             Death::Transport(_)
         ));
+    }
+
+    fn name_removed(name: &[u8]) -> Vec<u8> {
+        use voidport_proto::ops::recall::NameRemoved;
+        use zerocopy::byteorder::little_endian::U32;
+
+        let body = NameRemoved {
+            parent_node_id: U64::new(1),
+            name_len: U32::new(wire_len(name.len()).expect("a short name")),
+        };
+        let mut buffer = [0u8; 64];
+        let mut writer = FrameWriter::notification(&mut buffer, &LIMITS, &body).expect("room");
+        writer.payload(name).expect("room");
+        writer.finish().expect("a frame").to_vec()
+    }
+
+    #[tokio::test]
+    async fn a_notification_the_subscription_has_no_room_for_holds_back_the_frames_behind_it() {
+        let (connection, _replies, mut server) = pair();
+        let (sink, mut notices) = mpsc::channel(1);
+        connection.route_notifications(sink);
+        let (id, call) = request(&connection, &mut server, Opcode::Getattr, Nothing).await;
+        let (first, second) = (name_removed(b"first"), name_removed(b"second"));
+        let mut error = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
+        let refused = FrameWriter::error_response(&mut error, id, Opcode::Getattr, -2)
+            .expect("encodable")
+            .to_vec();
+        let stream = [first.as_slice(), &second, &refused].concat();
+        let (mut far, near) = tokio::io::duplex(stream.len());
+        far.write_all(&stream).await.expect("sent");
+        let mut reading = Box::pin(read_replies(Arc::clone(&connection), near, || {}));
+        let mut stalled = async || {
+            std::future::poll_fn(|cx| std::task::Poll::Ready(reading.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        };
+
+        assert!(stalled().await, "the second notification waits for room");
+        assert_eq!(
+            connection.lock().requests.outstanding(),
+            1,
+            "the reply behind it is unread"
+        );
+        let Some(Notice::Message(taken)) = notices.recv().await else {
+            panic!("the first notification is handed on");
+        };
+        assert_eq!(taken[..], first);
+        assert!(stalled().await, "the reader waits for the next frame");
+        let (Nothing, answered) = call.await.expect("joined");
+        assert_eq!(answered.expect("answered").frame[..], refused);
+        let Some(Notice::Message(taken)) = notices.recv().await else {
+            panic!("the second notification is handed on");
+        };
+        assert_eq!(taken[..], second);
     }
 }

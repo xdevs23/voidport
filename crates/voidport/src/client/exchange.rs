@@ -23,7 +23,7 @@ use super::connection::{
     Answer, Connection, Data, Destination, Overflow, Tail, Unread, Unsent, kept_answer,
 };
 use super::pool::{Checkout, Counted, Placed, Pool};
-use super::streams::EndedForChange;
+use super::streams::StreamEvents;
 use super::{Caller, Client, Interrupt, Origin, Outgoing, unencodable};
 
 /// The caller of a request left on an interrupt, before the answer came.
@@ -279,9 +279,9 @@ impl Client {
     /// [`voidport_session::interrupt::of`] sets whether the caller waits for the
     /// answer.
     ///
-    /// The streams that the request changes end before it is sent and again
-    /// once it is done ([`EndedForChange`]).
-    pub(super) async fn exchange<Q: RequestBody, D: Destination + 'static>(
+    /// The streams read ahead see the request before it is sent and once it is
+    /// done ([`Streams::sending`](super::streams::Streams::sending)).
+    pub(super) async fn exchange<Q: RequestBody + StreamEvents, D: Destination + 'static>(
         &self,
         origin: Origin<'_>,
         opcode: Opcode,
@@ -289,12 +289,14 @@ impl Client {
         destination: D,
         kept: usize,
     ) -> Exchanged<D> {
-        let mut ended = EndedForChange::new(&self.streams, request.changes);
+        let mut changing =
+            self.streams
+                .sending(&self.memory, request.node_id, request.body.stream_event());
         let exchanged = self
             .attempts(origin, opcode, request, destination, kept)
             .await;
-        if let Exchanged::Finished(_, Ok(Reply::Answered(_, answer))) = &exchanged {
-            ended.answered(&answer.frame);
+        if let Exchanged::Finished(_, Ok(Reply::Answered(connection, answer))) = &exchanged {
+            changing.answered(connection.generation(), &answer.frame);
         }
         exchanged
     }
@@ -314,7 +316,6 @@ impl Client {
             payload,
             data,
             overflow,
-            changes: _,
         } = *request;
         let mut cutoff = Cutoff::of(origin.interrupt, opcode, open);
         let since = self.refusals();

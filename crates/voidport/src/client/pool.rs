@@ -15,7 +15,7 @@ use voidport_session::settling::AfterLoss;
 use voidport_session::table::{AllocationRefused, InvariantError};
 use voidport_tasks::Tasks;
 
-use super::connection::ahead::{Release, StreamEnd};
+use super::connection::parked::{Release, StreamEnd};
 use super::connection::{Connection, Established, Forgotten, Replies, read_replies};
 use super::storage::{Grown, retry_with_room};
 use super::{Client, Death, Target};

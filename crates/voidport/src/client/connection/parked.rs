@@ -1,9 +1,9 @@
-//! A read request that asks for read-ahead and whose buffer is full before its
-//! reply closes leaves the rest of the reply on the connection it used, which
-//! is then the stream of the handle. The reader of the connection reads the
-//! rest only into the buffer of the read that reads from the stream next, so
-//! the bytes after that buffer wait in the socket buffers of the two kernels. A
-//! piece that goes on past a buffer goes on into the next one.
+//! A reply that goes on past the room of its destination, to a request that
+//! lets it park ([`Overflow::Park`](super::Overflow::Park)), leaves the rest of
+//! the reply on the connection it used. The reader of the connection reads the
+//! rest only into the buffer of the read that takes from the parked reply
+//! next, so the bytes after that buffer wait in the socket buffers of the two
+//! kernels. A piece that goes on past a buffer goes on into the next one.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -13,7 +13,7 @@ use voidport_proto::piece::Closing;
 
 use super::{Connection, Data, Piece, ReadError, ReadVectored, read_length, read_piece};
 
-/// How the reply of a stream ended.
+/// How a parked reply ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StreamEnd {
     Closed(Closing),
@@ -21,28 +21,28 @@ pub(crate) enum StreamEnd {
     Lost,
 }
 
-/// Run once the reply of a stream ended, to give its connection back.
+/// Run once a parked reply ended, to give its connection back.
 pub(crate) trait Release: Send + fmt::Debug {
     fn release(self: Box<Self>, ended: StreamEnd);
 }
 
-/// The rest of a reply on its connection. Dropped, it ends the stream: the
+/// The rest of a reply on its connection. Dropped, it ends the reply: the
 /// reader of the connection cancels the request, reads the reply to its
 /// closing piece and discards it.
 #[derive(Debug)]
-pub struct AheadStream {
+pub struct ParkedReply {
     tap: Arc<Tap>,
 }
 
 #[derive(Debug)]
 pub(crate) enum Taken {
-    /// The buffer is full, and the stream goes on.
-    Full(AheadStream),
+    /// The buffer is full, and the reply goes on.
+    Full(ParkedReply),
     Closed(Closing),
     Lost,
 }
 
-/// What the stream and the reader of its connection share.
+/// What the parked reply and the reader of its connection share.
 #[derive(Debug, Default)]
 pub(super) struct Tap {
     state: Mutex<TapState>,
@@ -58,7 +58,7 @@ struct TapState {
     release: Option<Box<dyn Release>>,
 }
 
-impl AheadStream {
+impl ParkedReply {
     pub(super) fn new() -> Self {
         Self {
             tap: Arc::default(),
@@ -81,7 +81,7 @@ impl AheadStream {
         }
     }
 
-    /// Fills `data` from the stream.
+    /// Fills `data` from the reply.
     pub(crate) async fn take(self, data: Data) -> (Data, Taken) {
         let (wake, woken) = oneshot::channel();
         {
@@ -102,7 +102,7 @@ impl AheadStream {
     }
 }
 
-impl Drop for AheadStream {
+impl Drop for ParkedReply {
     fn drop(&mut self) {
         let mut state = self.tap.lock();
         if state.ended.is_some() {
@@ -151,7 +151,7 @@ impl Tap {
         }
     }
 
-    /// Waits for a buffer, the end of the stream or the end of the connection.
+    /// Waits for a buffer, the end of the reply or the end of the connection.
     async fn next(&self, connection: &Connection) -> Next {
         loop {
             let changed = self.changed.notified();
@@ -182,8 +182,9 @@ enum Next {
     Buried,
 }
 
-/// The buffer of a read that reads from a stream. A buffer dropped before it
-/// is given back, because its connection was discarded, comes back lost.
+/// The buffer of a read that takes from a parked reply. A buffer dropped
+/// before it is given back, because its connection was discarded, comes back
+/// lost.
 #[derive(Debug)]
 struct Taking(Option<(Data, oneshot::Sender<(Data, Took)>)>);
 
@@ -218,8 +219,8 @@ impl Drop for Taking {
     }
 }
 
-/// Ends the stream with what the reader recorded last, on every way out of
-/// [`serve`].
+/// Ends the parked reply with what the reader recorded last, on every way out
+/// of [`serve`].
 struct Serving<'a> {
     tap: &'a Tap,
     ended: StreamEnd,
@@ -231,8 +232,8 @@ impl Drop for Serving<'_> {
     }
 }
 
-/// Feeds the reads that read from the stream of request `request_id` in turn,
-/// until the reply closes or the stream ends. `rest` is what is left of the
+/// Feeds the reads that take from the parked reply of request `request_id` in
+/// turn, until the reply closes or is ended. `rest` is what is left of the
 /// piece read last. Between two buffers, the next piece length is read, so a
 /// reply that closes there ends without a read. Returns `false` once the
 /// connection is discarded, which ends its reader.
@@ -392,17 +393,17 @@ mod tests {
         let (data, answered) = pending.answer().await;
         let answer = answered.expect("answered");
         match &answer.tail {
-            Tail::Parked(stream) => stream.release_with(Box::new(checkout)),
+            Tail::Parked(parked) => parked.release_with(Box::new(checkout)),
             Tail::Nothing | Tail::Closed(_) => drop(checkout.give_back()),
         }
         (data, answer.tail, request_id)
     }
 
-    fn parked(tail: Tail) -> AheadStream {
-        let Tail::Parked(stream) = tail else {
+    fn parked(tail: Tail) -> ParkedReply {
+        let Tail::Parked(parked) = tail else {
             panic!("the reply goes on, not {tail:?}");
         };
-        stream
+        parked
     }
 
     /// The id of the request that the cancel written to `server` refers to.
@@ -424,18 +425,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_reads_from_a_stream_split_its_pieces_where_their_buffers_end() {
-        let (pool, mut server) = pool("ahead-split").await;
+    async fn the_reads_from_a_parked_reply_split_its_pieces_where_their_buffers_end() {
+        let (pool, mut server) = pool("parked-split").await;
         let pieces = [piece(b"abcdef"), piece(b"gh"), closing(0, true)];
         let (first, tail, _) = started(&pool, &mut server, 4, &pieces).await;
         assert_eq!(first.filled(), b"abcd");
 
         let (second, taken) = parked(tail).take(data(3).await).await;
         assert_eq!(second.filled(), b"efg");
-        let Taken::Full(stream) = taken else {
+        let Taken::Full(rest) = taken else {
             panic!("the buffer is full, not {taken:?}");
         };
-        let (last, taken) = stream.take(data(4).await).await;
+        let (last, taken) = rest.take(data(4).await).await;
         assert_eq!(last.filled(), b"h");
         assert!(
             matches!(taken, Taken::Closed(closing) if closing == Closing::done(true)),
@@ -446,15 +447,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_that_closes_where_a_buffer_ends_gives_the_connection_back() {
-        let (pool, mut server) = pool("ahead-closed").await;
+        let (pool, mut server) = pool("parked-closed").await;
         let pieces = [piece(b"abcd"), closing(0, true)];
         let (first, tail, _) = started(&pool, &mut server, 4, &pieces).await;
         assert_eq!(first.filled(), b"abcd");
-        let stream = parked(tail);
+        let rest = parked(tail);
         let checkout = pool.take().await.expect("the connection goes back");
         drop(checkout.give_back());
 
-        let (data, taken) = stream.take(data(4).await).await;
+        let (data, taken) = rest.take(data(4).await).await;
         assert_eq!(data.filled(), b"");
         assert!(
             matches!(taken, Taken::Closed(closing) if closing == Closing::done(true)),
@@ -463,8 +464,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ended_stream_is_cancelled_and_read_to_its_end_before_its_connection_goes_back() {
-        let (pool, mut server) = pool("ahead-end").await;
+    async fn an_ended_reply_is_cancelled_and_read_to_its_end_before_its_connection_goes_back() {
+        let (pool, mut server) = pool("parked-end").await;
         let (_, tail, request_id) = started(&pool, &mut server, 4, &[piece(b"abcdef")]).await;
         drop(tail);
         assert_eq!(cancelled(&mut server).await, request_id);
@@ -503,8 +504,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ended_stream_wakes_a_parked_allocation_once_its_reply_closed() {
-        let (pool, mut server) = pool("ahead-wake").await;
+    async fn an_ended_reply_wakes_a_parked_allocation_once_it_closed() {
+        let (pool, mut server) = pool("parked-wake").await;
         let (_, tail, request_id) = started(&pool, &mut server, 4, &[piece(b"abcdef")]).await;
         let giving = AtomicBool::new(false);
         let mut parked = std::pin::pin!(pool.memory().obtain(|_| {
@@ -533,7 +534,7 @@ mod tests {
     /// drops it.
     #[tokio::test]
     async fn a_reply_that_closes_after_its_read_left_gives_the_connection_back() {
-        let (pool, mut server) = pool("ahead-left").await;
+        let (pool, mut server) = pool("parked-left").await;
         let (_, tail, _) = started(&pool, &mut server, 4, &[piece(b"abcdef")]).await;
         let mut taking = Box::pin(parked(tail).take(data(4).await));
         assert!(poll_once(taking.as_mut()).await.is_pending());
@@ -546,7 +547,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_piece_read_into_a_buffer_of_a_stream_takes_one_read() {
+    async fn each_piece_read_into_a_buffer_of_a_parked_reply_takes_one_read() {
         let bodies: Vec<Vec<u8>> = (0..9u8).map(|at| vec![at; 16]).collect();
         assert_one_read_per_piece(&bodies, async |transport, bodies| {
             let (client, mut server) = socket_pair(transport);
@@ -592,7 +593,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_from_a_lost_connection_gets_its_buffer_back() {
-        let (pool, mut server) = pool("ahead-lost").await;
+        let (pool, mut server) = pool("parked-lost").await;
         let (_, tail, _) = started(&pool, &mut server, 4, &[piece(b"abcd")]).await;
         let taking = tokio::spawn(parked(tail).take(data(4).await));
         drop(server);

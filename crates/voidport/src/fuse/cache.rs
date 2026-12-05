@@ -6,22 +6,26 @@ use std::future::Future;
 use std::io;
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 use voidport_fuse::Notifier;
-use voidport_memory::Memory;
+use voidport_memory::{Attempt, Memory, Refused};
 use voidport_proto::ops::recall::Grants;
 use voidport_session::time::Instant;
 use voidport_session::window::{Granted, Validity};
 use voidport_tasks::Tasks;
 
-use crate::client::{Caller, Client, EndsStreams, MountState};
+use crate::client::{Caller, Client, MountState};
 use crate::fuse::invalidate::{Notifications, until_dropped};
 use crate::fuse::kept::{Epoch, Kept, KeptGrants, KeptLapse};
 use crate::fuse::pages::{self, Held, PageCache};
 use crate::guardian::Feed;
 use crate::mount::FileIo;
-use crate::subscribe::{Recall, RemovedName};
+use crate::subscribe::{CacheNotices, Recall, RemovedName};
+
+mod removed_names;
+
+use removed_names::{DirectoryTask, Queued, RemovedNameQueue};
 
 /// What the guest kernel caches of the mount under the server: the pages of
 /// leased files, and the attributes and names the server granted.
@@ -30,6 +34,7 @@ pub struct MountCache {
     notifications: Arc<Notifications>,
     pages: Arc<PageCache>,
     kept: Arc<KeptGrants>,
+    removed_names: Arc<RemovedNameQueue>,
 }
 
 /// Nothing is cached and no request goes ahead until it is dropped, except a
@@ -45,18 +50,13 @@ impl MountCache {
     /// # Errors
     ///
     /// The refusal of the host to start the first thread that sends the drops.
-    pub(crate) fn new(
-        feed: Arc<Feed>,
-        streams: Arc<dyn EndsStreams>,
-        file_io: FileIo,
-        memory: Arc<Memory>,
-    ) -> io::Result<Self> {
+    pub(crate) fn new(feed: Arc<Feed>, file_io: FileIo, memory: Arc<Memory>) -> io::Result<Self> {
         let notifications = Arc::new(Notifications::new()?);
         Ok(Self {
+            removed_names: Arc::new(RemovedNameQueue::new(Arc::clone(&memory))),
             pages: Arc::new(PageCache::new(
                 Arc::clone(&notifications),
                 feed,
-                streams,
                 file_io,
                 memory,
             )),
@@ -117,10 +117,37 @@ impl MountCache {
         Some(self.pages.recall(node_id).await)
     }
 
+    /// Keeps `removed` until it is dropped, in room `attempt` reserves, and
+    /// returns the task that drops it when its directory has none yet.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the host refuses the room, which keeps nothing.
+    pub(crate) fn queue_removed_name(
+        &self,
+        removed: RemovedName<'_>,
+        attempt: &Attempt<'_>,
+    ) -> Result<Option<DirectoryTask>, Refused> {
+        let queued = self
+            .removed_names
+            .queue(removed.parent, removed.name, attempt)?;
+        let first = queued == Queued::FirstOfDirectory;
+        Ok(first.then(|| self.removed_names.task(removed.parent)))
+    }
+
+    /// Drops the removed names of the directory of `task`, one at a time,
+    /// until none waits, so a directory the kernel holds locked holds this
+    /// one task.
+    pub(crate) async fn drop_removed_names(&self, mut task: DirectoryTask) {
+        let parent = task.parent();
+        while let Some(name) = task.next_name() {
+            self.drop_removed_name(parent, name).await;
+        }
+    }
+
     /// A name the kernel refuses to drop is cached until its lookup times
     /// out.
-    pub(crate) async fn drop_removed_name(&self, removed: RemovedName) {
-        let RemovedName { parent, name } = removed;
+    async fn drop_removed_name(&self, parent: u64, name: Vec<u8>) {
         let name: Arc<[u8]> = name.into();
         let dropped = until_dropped(Some(parent), || {
             let name = Arc::clone(&name);
@@ -186,40 +213,46 @@ impl MountCache {
     }
 }
 
-/// A recall is answered in a task of `answering`, the tasks of the mount, so
-/// that one whose pages wait for a stalled read delays no other.
-pub async fn answer_recalls(
-    cache: Arc<MountCache>,
-    client: Arc<Client>,
-    mut recalls: mpsc::UnboundedReceiver<Recall>,
-    answering: Arc<Tasks>,
-) {
-    while let Some(Recall {
-        node_id,
-        recall,
-        covers,
-    }) = recalls.recv().await
-    {
-        let (cache, client) = (Arc::clone(&cache), Arc::clone(&client));
-        answering.spawn(async move {
-            let held = cache.recall(node_id, covers).await;
-            if let Err(errno) = client.recalled(Caller::default(), node_id, recall).await {
-                tracing::warn!(node_id, %errno, "the server did not receive the reply to a recall");
-            }
-            drop(held);
-        });
+/// Applies each notice of the subscription of the mount to its cache in a task
+/// of `tasks`, the tasks of the mount: a recall whose pages wait for a stalled
+/// read, or a removed name whose directory the kernel holds locked, delays no
+/// notice behind it. Each recall has a task of its own, and the removed names
+/// of a directory share one.
+#[derive(Debug)]
+pub(crate) struct CacheNoticeTasks {
+    pub(crate) cache: Arc<MountCache>,
+    pub(crate) client: Arc<Client>,
+    pub(crate) tasks: Arc<Tasks>,
+}
+
+impl CacheNotices for CacheNoticeTasks {
+    fn recalled(&self, recall: Recall) {
+        let cache = Arc::clone(&self.cache);
+        let client = Arc::clone(&self.client);
+        self.tasks.spawn(answer_recall(cache, client, recall));
+    }
+
+    fn name_removed(&self, removed: RemovedName<'_>, attempt: &Attempt<'_>) -> Result<(), Refused> {
+        if let Some(task) = self.cache.queue_removed_name(removed, attempt)? {
+            let cache = Arc::clone(&self.cache);
+            self.tasks
+                .spawn(async move { cache.drop_removed_names(task).await });
+        }
+        Ok(())
     }
 }
 
-/// One at a time, in the order the server sent them: a drop waits only for the
-/// lock of its directory in the kernel.
-pub(crate) async fn drop_removed_names(
-    cache: Arc<MountCache>,
-    mut removed: mpsc::UnboundedReceiver<RemovedName>,
-) {
-    while let Some(name) = removed.recv().await {
-        cache.drop_removed_name(name).await;
+async fn answer_recall(cache: Arc<MountCache>, client: Arc<Client>, recall: Recall) {
+    let Recall {
+        node_id,
+        recall,
+        covers,
+    } = recall;
+    let held = cache.recall(node_id, covers).await;
+    if let Err(errno) = client.recalled(Caller::default(), node_id, recall).await {
+        tracing::warn!(node_id, %errno, "the server did not receive the reply to a recall");
     }
+    drop(held);
 }
 
 /// A renewal is sent one period after the last one was sent, or as soon as a
@@ -228,29 +261,27 @@ pub(crate) async fn drop_removed_names(
 /// reconnect. A server that does not grant a window leases no file to the mount
 /// any more, so the pages cached under the last window are dropped and the
 /// renewals end. They also end once the client is closed, which fails every
-/// request, and the close starts no lapse ([`PageWindow::until_ended`]).
-pub async fn renew_window(
+/// request, and the close starts no lapse ([`until_ended`]). Each lapse calls
+/// `lapse_alongside`, and holds what it returns until the reads go on.
+pub async fn renew_window<Alongside>(
     cache: Arc<MountCache>,
     client: Arc<Client>,
+    lapse_alongside: impl Fn() -> Alongside,
     renewed: oneshot::Sender<()>,
 ) {
     let mut renewed = Some(renewed);
     let mut changes = client.changes();
     let mut sessions = client.changes();
-    let mut window = PageWindow::new();
+    let mut window = PageWindow::new(lapse_alongside);
     loop {
         let sent = window.now();
-        let reply = window
-            .until_ended(
-                &cache,
-                &client,
-                &mut sessions,
-                client.renew(Caller::default()),
-            )
-            .await;
+        let renewal = client.renew(Caller::default());
+        let reply = until_ended(&mut window, &cache, &client, &mut sessions, renewal).await;
         if let Some(renewed) = renewed.take() {
-            // Nothing receives this once the start of the mount is over.
-            let _start_over = renewed.send(());
+            match renewed.send(()) {
+                // Nothing receives this once the start of the mount is over.
+                Ok(()) | Err(()) => {}
+            }
         }
         let Some(reply) = reply else {
             return;
@@ -272,11 +303,8 @@ pub async fn renew_window(
                         () = moved_on => {}
                     }
                 };
-                if window
-                    .until_ended(&cache, &client, &mut sessions, due)
-                    .await
-                    .is_none()
-                {
+                let ended = until_ended(&mut window, &cache, &client, &mut sessions, due).await;
+                if ended.is_none() {
                     return;
                 }
             }
@@ -285,14 +313,37 @@ pub async fn renew_window(
                 tracing::warn!(%errno, "the window of the pages the mount caches was not renewed");
                 // The changes end only with the client, and so does the
                 // renewal then.
-                if window
-                    .until_ended(&cache, &client, &mut sessions, changes.changed())
-                    .await
-                    .is_none_or(|changed| changed.is_err())
-                {
+                let change = changes.changed();
+                let ended = until_ended(&mut window, &cache, &client, &mut sessions, change).await;
+                if ended.is_none_or(|changed| changed.is_err()) {
                     return;
                 }
             }
+        }
+    }
+}
+
+/// As [`PageWindow::until_lapsed`], and the grants of a session end once
+/// `client` tells through `changes` that the session no longer serves the
+/// mount. A closed client returns `None` and starts no lapse: the teardown
+/// that closes it has shown the pages gone or leaves them to the guardian, and
+/// then releases the runtime that the drops would run on.
+async fn until_ended<T, Alongside>(
+    window: &mut PageWindow<impl Fn() -> Alongside, Alongside>,
+    cache: &Arc<MountCache>,
+    client: &Client,
+    changes: &mut watch::Receiver<u64>,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(future);
+    loop {
+        if client.state() == MountState::Closed {
+            return None;
+        }
+        window.serving(client.connected_generation());
+        tokio::select! {
+            output = window.until_lapsed(cache, future.as_mut()) => return Some(output),
+            Ok(()) = changes.changed() => {}
         }
     }
 }
@@ -330,17 +381,20 @@ pub async fn relinquish(cache: Arc<MountCache>, client: Arc<Client>) {
 
 /// Applies the [`Validity`] of the pages of the mount on the clock of the
 /// runtime, and stops every read and write while a lapse delays the fills.
-#[derive(Debug)]
-struct PageWindow {
+/// Each lapse holds what `lapse_alongside` returns as well, which drops before
+/// the reads go on.
+struct PageWindow<LapseAlongside, Alongside> {
     validity: Validity,
-    lapse: Option<Lapse>,
+    lapse_alongside: LapseAlongside,
+    lapse: Option<(Alongside, Lapse)>,
     origin: tokio::time::Instant,
 }
 
-impl PageWindow {
-    fn new() -> Self {
+impl<LapseAlongside: Fn() -> Alongside, Alongside> PageWindow<LapseAlongside, Alongside> {
+    fn new(lapse_alongside: LapseAlongside) -> Self {
         Self {
             validity: Validity::default(),
+            lapse_alongside,
             lapse: None,
             origin: tokio::time::Instant::now(),
         }
@@ -375,31 +429,6 @@ impl PageWindow {
         }
     }
 
-    /// As [`Self::until_lapsed`], and the grants of a session end once
-    /// `client` tells through `changes` that the session no longer serves the
-    /// mount. A closed client returns `None` and starts no lapse: the teardown
-    /// that closes it has shown the pages gone or leaves them to the guardian,
-    /// and then releases the runtime that the drops would run on.
-    async fn until_ended<T>(
-        &mut self,
-        cache: &Arc<MountCache>,
-        client: &Client,
-        changes: &mut watch::Receiver<u64>,
-        future: impl Future<Output = T>,
-    ) -> Option<T> {
-        tokio::pin!(future);
-        loop {
-            if client.state() == MountState::Closed {
-                return None;
-            }
-            self.serving(client.connected_generation());
-            tokio::select! {
-                output = self.until_lapsed(cache, future.as_mut()) => return Some(output),
-                Ok(()) = changes.changed() => {}
-            }
-        }
-    }
-
     async fn granted(&mut self, cache: &Arc<MountCache>, granted: Granted, sent: Instant) {
         self.validity.granted(granted, sent, self.now());
         self.settle(cache).await;
@@ -416,8 +445,10 @@ impl PageWindow {
     /// dropped once the drops start.
     async fn settle(&mut self, cache: &Arc<MountCache>) {
         if self.validity.drop_due(self.now()) {
-            let (lapse, _dropping) = cache.lapse().await;
-            self.lapse = Some(lapse);
+            let alongside = (self.lapse_alongside)();
+            let (lapse, dropping) = cache.lapse().await;
+            drop(dropping);
+            self.lapse = Some((alongside, lapse));
             self.validity.dropped(self.now());
         }
         if !self.validity.delays_fills(self.now()) {

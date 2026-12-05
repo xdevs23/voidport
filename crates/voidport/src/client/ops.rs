@@ -43,15 +43,14 @@ use voidport_session::interrupt;
 use voidport_session::replay::OpenFlags;
 use voidport_session::window::Granted;
 
-use super::connection::ahead::AheadStream;
+use super::connection::parked::ParkedReply;
 use super::connection::{Answer, Connection, Entries, Forget, Nothing, Overflow, Tail, Unread};
 use super::counts;
 use super::exchange::Reply;
 use super::pool::{Acknowledged, Counted};
-use super::streams::Changes;
 use super::{
     Caller, Client, Data, Entry, EntrySink, Interrupted, Origin, Outgoing, Pages, errno_of,
-    interpret, reply_value,
+    interpret,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +104,7 @@ impl ReadMode {
 pub(super) enum ReadReply {
     Closed(Streamed),
     /// The buffer of the read is full, and the rest of the reply is the stream.
-    Parked(AheadStream),
+    Parked(ParkedReply),
 }
 
 impl ReadReply {
@@ -241,13 +240,6 @@ pub(super) fn read_outcome(answered: Result<Reply, Errno>) -> Result<ReadReply, 
     }
 }
 
-/// The node of a file that a create opened.
-fn created_node(frame: &[u8]) -> Option<u64> {
-    reply_value::<CreateResponse, u64, FramingError>(frame, |body, _| Ok(body.entry.node_id.get()))
-        .ok()?
-        .ok()
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeChange {
     Now,
@@ -352,10 +344,6 @@ impl XattrNames {
         }
         Ok(Self { size, list })
     }
-}
-
-fn truncates(flags: u32) -> bool {
-    OFlags::from_bits_retain(flags).contains(OFlags::TRUNC)
 }
 
 fn open_flags(flags: u32) -> OpenFlags {
@@ -532,9 +520,6 @@ impl Client {
             payload: &[],
             data: &[],
             overflow: Overflow::Fault,
-            changes: change
-                .size
-                .map_or(Changes::Nothing, |_| Changes::Node(node_id)),
         };
         self.call_on::<_, SetattrResponse, _, counts::Nothing>(origin, &request, |body, _, _| {
             Ok(body.attr)
@@ -740,9 +725,7 @@ impl Client {
         node_id: u64,
         flags: u32,
     ) -> Result<(u64, Pages), Errno> {
-        let (handle, pages) = self.open_request(origin, node_id, flags).await?;
-        self.streams.opened(&self.memory, node_id, handle, pages);
-        Ok((handle, pages))
+        self.open_request(origin, node_id, flags).await
     }
 
     async fn open_request(
@@ -763,11 +746,6 @@ impl Client {
             payload: &[],
             data: &[],
             overflow: Overflow::Fault,
-            changes: if truncates(flags) {
-                Changes::Node(node_id)
-            } else {
-                Changes::Nothing
-            },
         };
         self.call_on::<_, OpenResponse, _, counts::Handle>(origin, &request, |body, _, _| {
             Ok((body.handle.get(), Pages::of(body.flags.get())))
@@ -793,8 +771,6 @@ impl Client {
             umask: U32::new(file.umask),
             name_len: U32::new(length(file.name)?),
         };
-        // A create that truncates an existing file opens a node known only
-        // from the reply, and one that failed may have truncated it before.
         let request = Outgoing {
             node_id: file.parent,
             open: OpenFlags::NONE,
@@ -802,28 +778,20 @@ impl Client {
             payload: file.name,
             data: &[],
             overflow: Overflow::Fault,
-            changes: if truncates(file.flags) {
-                Changes::NodeNamedByReply(created_node)
-            } else {
-                Changes::Nothing
-            },
         };
-        let ((entry, handle, pages), _) = self
-            .call_on::<_, CreateResponse, _, counts::LookupAndHandle>(
-                origin,
-                &request,
-                |body, _, _| {
-                    Ok((
-                        Entry::of(&body.entry),
-                        body.handle.get(),
-                        Pages::of(body.flags.get()),
-                    ))
-                },
-            )
-            .await?;
-        self.streams
-            .opened(&self.memory, entry.node_id, handle, pages);
-        Ok((entry, handle, pages))
+        self.call_on::<_, CreateResponse, _, counts::LookupAndHandle>(
+            origin,
+            &request,
+            |body, _, _| {
+                Ok((
+                    Entry::of(&body.entry),
+                    body.handle.get(),
+                    Pages::of(body.flags.get()),
+                ))
+            },
+        )
+        .await
+        .map(|(created, _)| created)
     }
 
     /// `data` comes back with what was received whatever the outcome: with the
@@ -909,7 +877,6 @@ impl Client {
             payload: &[],
             data: &[],
             overflow: mode.overflow(),
-            changes: Changes::Nothing,
         };
         // A read changes nothing on the server: it is sent again, and nothing
         // of its reply is kept.
@@ -965,11 +932,6 @@ impl Client {
             payload: &[],
             data,
             overflow: Overflow::Fault,
-            changes: Changes::Bytes {
-                node_id: at.node_id,
-                offset: at.offset,
-                len: data.len() as u64,
-            },
         };
         let (Nothing, answered) = self
             .exchange(
@@ -1005,7 +967,6 @@ impl Client {
         lock_owner: Option<u64>,
         flush: bool,
     ) -> Result<(), Errno> {
-        self.streams.released(node_id, handle);
         let body = release_request(handle, flags, lock_owner, flush);
         self.call_moot::<_, ReleaseResponse>(caller, node_id, &body, &[])
             .await
@@ -1059,7 +1020,6 @@ impl Client {
             payload: &[],
             data: &[],
             overflow: Overflow::Fault,
-            changes: Changes::Nothing,
         };
         self.call_on::<_, RenewResponse, _, counts::Nothing>(
             Origin::detached(caller),
@@ -1159,7 +1119,6 @@ impl Client {
             payload: &[],
             data: &[],
             overflow: Overflow::Fault,
-            changes: Changes::Nothing,
         };
         let exchanged = self
             .exchange(

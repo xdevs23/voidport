@@ -548,6 +548,46 @@ fn closing_a_client_ends_its_subscription_without_stalling() {
     serving.join().expect("the snapshot server returns");
 }
 
+/// The client has room for one notice of a subscription, so the reader of the
+/// connection waits with the snapshots behind it while nothing reads the
+/// stream. The close lets them go, so the confirm of the unsubscribe behind
+/// them arrives.
+#[test]
+fn closing_a_subscription_with_unread_notifications_ends_it() {
+    use voidport::url::Endpoint;
+    use voidport_proto::ops::subscribe::UnsubscribeResponse;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let address = listener.local_addr().expect("a bound address");
+    let serving = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("the client connects");
+        handshake(&mut stream);
+        let unread: Vec<Vec<u8>> = (0..3).flat_map(|_| snapshot(0, &[])).collect();
+        answer_next_subscribe(&mut stream, &unread);
+        let unsubscribe = read_frame(&mut stream).expect("an unsubscribe");
+        let (header, _) = FrameHeader::ref_from_prefix(&unsubscribe).expect("a header");
+        assert_eq!(header.opcode.get(), Opcode::Unsubscribe.as_u16());
+        let unsubscribed = UnsubscribeResponse {
+            reserved: U32::ZERO,
+        };
+        confirm(&mut stream, header.request_id.get(), &unsubscribed);
+        while read_frame(&mut stream).is_some() {}
+    });
+    let endpoint = Endpoint::Tcp {
+        host: address.ip().to_string(),
+        port: address.port(),
+    };
+    let runtime = support::daemon::runtime();
+
+    runtime.block_on(async move {
+        let (client, mut shares) = mount_and_subscribe(&endpoint).await;
+        let closed = shares.close().await;
+        assert_eq!(closed, Ok(()), "the server confirms the unsubscribe");
+        client.close();
+    });
+    serving.join().expect("the server returns");
+}
+
 const QUIET: Duration = Duration::from_secs(2);
 
 fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
@@ -603,22 +643,26 @@ fn notification<M: voidport_proto::message::NotificationBody>(body: &M) -> Vec<u
 
 /// The confirm of a subscribe, followed by `frames`.
 fn answer_subscribe(stream: &mut TcpStream, request_id: u64, frames: &[Vec<u8>]) {
-    let mut buffer = [0u8; 64];
-    let confirm = FrameWriter::response(
-        &mut buffer,
-        &LIMITS,
-        request_id,
-        &SubscribeResponse {
-            reserved: U32::ZERO,
-        },
-    )
-    .and_then(FrameWriter::finish)
-    .expect("encodable")
-    .to_vec();
-    stream.write_all(&confirm).expect("the client is listening");
+    let subscribed = SubscribeResponse {
+        reserved: U32::ZERO,
+    };
+    confirm(stream, request_id, &subscribed);
     for frame in frames {
         stream.write_all(frame).expect("the client is listening");
     }
+}
+
+fn confirm<R: voidport_proto::message::ResponseBody>(
+    stream: &mut TcpStream,
+    request_id: u64,
+    body: &R,
+) {
+    let mut buffer = [0u8; 64];
+    let confirm = FrameWriter::response(&mut buffer, &LIMITS, request_id, body)
+        .and_then(FrameWriter::finish)
+        .expect("encodable")
+        .to_vec();
+    stream.write_all(&confirm).expect("the client is listening");
 }
 
 /// A snapshot as the server sends it: the part with the entries only when there

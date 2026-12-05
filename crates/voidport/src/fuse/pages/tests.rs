@@ -14,7 +14,7 @@ use super::*;
 use crate::client::RefusingMemory;
 use crate::fuse::invalidate::Invalidate;
 use crate::fuse::tests::mounted;
-use crate::guardian::{Unstarted, receive};
+use crate::guardian::{Event, Unstarted, receive};
 
 #[derive(Debug)]
 pub(crate) struct Dropper {
@@ -28,6 +28,9 @@ pub(crate) struct Dropper {
     /// What each of them fails with.
     failure: Errno,
     pausing: Option<Pausing>,
+    /// Pauses each drop of a name of the directory it names.
+    pausing_names: Option<Pausing>,
+    name_drops: Mutex<NameDrops>,
     ended: mpsc::UnboundedSender<u64>,
     pub(crate) expires_names: bool,
 }
@@ -37,6 +40,46 @@ struct Pausing {
     node_id: u64,
     started: mpsc::UnboundedSender<()>,
     go: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+/// The drops of names under way, now and at most at once.
+#[derive(Debug, Default)]
+struct NameDrops {
+    under_way: usize,
+    most: usize,
+}
+
+impl Pausing {
+    /// Waits for a go when `node_id` is the node it pauses. A test that
+    /// stopped watching the starts, or ended, leaves nothing to tell or to
+    /// wait for.
+    fn pause(&self, node_id: u64) {
+        if self.node_id != node_id {
+            return;
+        }
+        match self.started.send(()) {
+            Ok(()) | Err(mpsc::error::SendError(())) => {}
+        }
+        match self.go.lock().unwrap().recv() {
+            Ok(()) | Err(std::sync::mpsc::RecvError) => {}
+        }
+    }
+}
+
+/// A test end of a [`Pausing`] of node `node_id`.
+fn paused(node_id: u64) -> (Pausing, Pauses) {
+    let (started, starts) = mpsc::unbounded_channel();
+    let (go, gone) = std::sync::mpsc::channel();
+    let pausing = Pausing {
+        node_id,
+        started,
+        go: Mutex::new(gone),
+    };
+    let pauses = Pauses {
+        go,
+        started: starts,
+    };
+    (pausing, pauses)
 }
 
 pub(crate) struct Pauses {
@@ -55,7 +98,10 @@ impl Invalidate for Dropper {
         self.pause(node_id);
         self.drops.lock().unwrap().push((node_id, offset, len));
         self.fail()?;
-        let _test_may_have_stopped_watching = self.ended.send(node_id);
+        match self.ended.send(node_id) {
+            // The test may have stopped watching the ends.
+            Ok(()) | Err(mpsc::error::SendError(_)) => {}
+        }
         Ok(())
     }
 
@@ -66,7 +112,16 @@ impl Invalidate for Dropper {
     }
 
     fn invalidate_entry(&self, parent_id: u64, name: &[u8]) -> Result<(), Errno> {
+        {
+            let mut drops = self.name_drops.lock().unwrap();
+            drops.under_way += 1;
+            drops.most = drops.most.max(drops.under_way);
+        }
+        if let Some(pausing) = &self.pausing_names {
+            pausing.pause(parent_id);
+        }
         self.names.lock().unwrap().push((parent_id, name.to_vec()));
+        self.name_drops.lock().unwrap().under_way -= 1;
         self.name_results
             .lock()
             .unwrap()
@@ -98,6 +153,11 @@ impl Dropper {
         self.names.lock().unwrap().clone()
     }
 
+    /// The most drops of names that were under way at once.
+    pub(crate) fn most_name_drops_at_once(&self) -> usize {
+        self.name_drops.lock().unwrap().most
+    }
+
     pub(crate) fn dropping_names_with(
         self,
         results: impl IntoIterator<Item = Result<(), Errno>>,
@@ -127,9 +187,8 @@ impl Dropper {
     }
 
     fn pause(&self, node_id: u64) {
-        if let Some(pausing) = self.pausing.as_ref().filter(|p| p.node_id == node_id) {
-            let _test_may_have_stopped_watching = pausing.started.send(());
-            let _released_or_the_test_ended = pausing.go.lock().unwrap().recv();
+        if let Some(pausing) = &self.pausing {
+            pausing.pause(node_id);
         }
     }
 
@@ -141,14 +200,6 @@ impl Dropper {
         }
         Ok(())
     }
-}
-
-/// The page cache of these tests runs without a client.
-#[derive(Debug)]
-pub(crate) struct NoStreams;
-
-impl EndsStreams for NoStreams {
-    fn end(&self, _changes: Changes) {}
 }
 
 /// The socket a test reads the feed of a guardian from, and the writer of
@@ -168,11 +219,15 @@ impl Deref for GuardianEnd {
 
 /// The feed of a guardian, and the end the guardian reads it from.
 pub(crate) fn feed() -> (Arc<Feed>, GuardianEnd) {
+    feed_in(&Memory::host())
+}
+
+fn feed_in(memory: &Arc<Memory>) -> (Arc<Feed>, GuardianEnd) {
     let Unstarted {
         feed,
         writer,
         theirs,
-    } = Unstarted::new().expect("a feed");
+    } = Unstarted::new(memory).expect("a feed");
     let writing = Tasks::new("a test");
     writer.start(&writing, &Handle::current());
     (
@@ -197,8 +252,8 @@ fn page_cache_in(
     file_io: FileIo,
     memory: Arc<Memory>,
 ) -> (Arc<PageCache>, GuardianEnd) {
-    let (feed, guardian) = feed();
-    let pages = PageCache::new(notifications, feed, Arc::new(NoStreams), file_io, memory);
+    let (feed, guardian) = feed_in(&memory);
+    let pages = PageCache::new(notifications, feed, file_io, memory);
     (Arc::new(pages), guardian)
 }
 
@@ -224,6 +279,8 @@ pub(crate) fn plain(failing: usize) -> (Dropper, mpsc::UnboundedReceiver<u64>) {
         failing: Mutex::new(failing),
         failure: Errno::NOMEM,
         pausing: None,
+        pausing_names: None,
+        name_drops: Mutex::default(),
         ended,
         expires_names: true,
     };
@@ -231,22 +288,23 @@ pub(crate) fn plain(failing: usize) -> (Dropper, mpsc::UnboundedReceiver<u64>) {
 }
 
 pub(crate) fn pausing(node_id: u64) -> (Dropper, Pauses, mpsc::UnboundedReceiver<u64>) {
-    let (started, starts) = mpsc::unbounded_channel();
-    let (go, gone) = std::sync::mpsc::channel();
+    let (pausing, pauses) = paused(node_id);
     let (dropper, endings) = plain(0);
     let dropper = Dropper {
-        pausing: Some(Pausing {
-            node_id,
-            started,
-            go: Mutex::new(gone),
-        }),
+        pausing: Some(pausing),
         ..dropper
     };
-    let pauses = Pauses {
-        go,
-        started: starts,
-    };
     (dropper, pauses, endings)
+}
+
+/// Each drop of a name of directory `parent` waits for a go.
+pub(crate) fn pausing_names(parent: u64) -> (Dropper, Pauses) {
+    let (pausing, pauses) = paused(parent);
+    let dropper = Dropper {
+        pausing_names: Some(pausing),
+        ..plain(0).0
+    };
+    (dropper, pauses)
 }
 
 pub(crate) async fn pending(future: &mut (impl Future + Unpin)) -> bool {
@@ -628,7 +686,6 @@ async fn cancelling_a_hold_after_a_later_shard_fails_unmarks_every_shard() {
     let mut cache = PageCache::new(
         notifications,
         feed,
-        Arc::new(NoStreams),
         FileIo::Direct,
         Arc::clone(&refusals.memory),
     );

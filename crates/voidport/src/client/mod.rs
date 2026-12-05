@@ -30,7 +30,7 @@ pub use ops::{
     AttrChange, Listing, Lock, LockKind, NewFile, Placement, Streamed, TimeChange, XattrNames,
     XattrValue,
 };
-pub(crate) use streams::{Changes, EndedForChange, EndsStreams};
+pub(crate) use streams::WindowLapse;
 pub(crate) use waiter::Waiter;
 
 use std::fmt;
@@ -62,6 +62,7 @@ pub use pool::Connections;
 #[cfg(test)]
 pub(crate) use pool::tests::{endpoint_path, join_reply};
 use pool::{Counted, Pool};
+use streams::StreamEvents;
 pub use voidport_memory::{Memory, PressuredMemory};
 pub use voidport_proto::ops::handshake::RemovedNames;
 pub use voidport_session::cache::Pages;
@@ -168,15 +169,11 @@ pub struct Client {
     /// subscription is re-established on another and keeps feeding the same
     /// consumer. Unset until something subscribes, so a mount that never
     /// subscribes is byte-identical on the wire.
-    notifications: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Notice>>>,
-    /// Unbounded, because a dispatch thread queues on it and must not wait.
-    /// Each forget gives back lookups that the server answered, so the queue
-    /// grows only as fast as lookups complete, and each pass of the sending
-    /// task empties it.
-    forgets: tokio::sync::mpsc::UnboundedSender<forgets::QueuedForget>,
+    notifications: Mutex<Option<tokio::sync::mpsc::Sender<Notice>>>,
+    forgets: Arc<forgets::PendingForgets>,
     sending_forgets: tokio::task::AbortHandle,
     ending_streams: tokio::task::AbortHandle,
-    streams: streams::Streams,
+    streams: Arc<streams::Streams>,
 }
 
 #[derive(Debug)]
@@ -273,10 +270,10 @@ impl Client {
         let (changes, _) = watch::channel(0);
         let runtime = tokio::runtime::Handle::current();
         let mut unwatched = None;
-        let (forgets, queued) = tokio::sync::mpsc::unbounded_channel();
+        let forgets = Arc::new(forgets::PendingForgets::new(&memory));
         let client = Arc::new_cyclic(|me| {
             let sending_forgets = runtime
-                .spawn(forgets::send_queued(me.clone(), queued))
+                .spawn(forgets::send_queued(me.clone(), Arc::clone(&forgets)))
                 .abort_handle();
             let ending_streams = runtime
                 .spawn(streams::end_on_pressure(me.clone(), Arc::clone(&memory)))
@@ -310,7 +307,7 @@ impl Client {
                 forgets,
                 sending_forgets,
                 ending_streams,
-                streams: streams::Streams::default(),
+                streams: Arc::default(),
             }
         });
         let _fresh_lock_is_empty = client.me.set(Arc::downgrade(&client));
@@ -402,6 +399,13 @@ impl Client {
 
     pub(crate) fn memory(&self) -> &Arc<Memory> {
         &self.memory
+    }
+
+    /// For a lapse of the window: the server may have changed any leased file
+    /// meanwhile, so nothing read ahead before the returned value is dropped
+    /// is read from.
+    pub(crate) fn lapse_window(&self) -> WindowLapse {
+        WindowLapse::new(&self.streams)
     }
 
     /// It never waits for a caller that is mid-write, which keeps teardown
@@ -528,7 +532,7 @@ impl Client {
         extract: fn(&R, &[u8], &Attempt<'_>) -> Result<T, Unread>,
     ) -> Result<T, Errno>
     where
-        Q: RequestBody,
+        Q: RequestBody + StreamEvents,
         R: ResponseBody + 'static,
         T: 'static,
         C: Counts<T>,
@@ -540,7 +544,6 @@ impl Client {
             payload,
             data: &[],
             overflow: connection::Overflow::Fault,
-            changes: streams::Changes::Nothing,
         };
         self.call_on::<Q, R, T, C>(origin, &request, extract)
             .await
@@ -561,7 +564,7 @@ impl Client {
         extract: fn(&R, &[u8], &Attempt<'_>) -> Result<T, Unread>,
     ) -> Result<(T, u64), Errno>
     where
-        Q: RequestBody,
+        Q: RequestBody + StreamEvents,
         R: ResponseBody + 'static,
         T: 'static,
         C: Counts<T>,
@@ -606,7 +609,8 @@ impl Client {
     /// An attempt lost with its session is not an error: the handle it names is
     /// gone either way, so the guest is told the close succeeded. It never
     /// waits: with no session installed, every handle of the mount belongs to
-    /// a session that ended, and the request is moot.
+    /// a session that ended, and the request is moot. The streams see a moot
+    /// request as they see a sent one, so a released handle leaves no record.
     async fn call_moot<Q, R>(
         &self,
         caller: Caller,
@@ -615,10 +619,14 @@ impl Client {
         payload: &[u8],
     ) -> Result<(), Errno>
     where
-        Q: RequestBody,
+        Q: RequestBody + StreamEvents,
         R: ResponseBody,
     {
         if self.current().is_none() {
+            drop(
+                self.streams
+                    .sending(&self.memory, node_id, body.stream_event()),
+            );
             return Ok(());
         }
         let request = Outgoing {
@@ -628,7 +636,6 @@ impl Client {
             payload,
             data: &[],
             overflow: connection::Overflow::Fault,
-            changes: streams::Changes::Nothing,
         };
         let (Nothing, answered) = self
             .exchange(
@@ -812,10 +819,7 @@ impl Client {
     /// could only replace the first and starve a consumer that believes it is
     /// listening. A sink whose consumer has dropped its receiver does not stand
     /// in the way of a new one.
-    pub(crate) fn route_notifications(
-        &self,
-        sink: tokio::sync::mpsc::UnboundedSender<Notice>,
-    ) -> bool {
+    pub(crate) fn route_notifications(&self, sink: tokio::sync::mpsc::Sender<Notice>) -> bool {
         {
             let mut routed = self
                 .notifications
@@ -832,7 +836,7 @@ impl Client {
         true
     }
 
-    fn notification_route(&self) -> Option<tokio::sync::mpsc::UnboundedSender<Notice>> {
+    fn notification_route(&self) -> Option<tokio::sync::mpsc::Sender<Notice>> {
         self.notifications
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -973,7 +977,6 @@ struct Outgoing<'a, Q> {
     payload: &'a [u8],
     data: &'a [u8],
     overflow: connection::Overflow,
-    changes: streams::Changes,
 }
 
 /// No request whose reply is kept carries a variable part in it but a listing,

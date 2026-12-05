@@ -7,7 +7,7 @@ use voidport_session::Window;
 use super::*;
 use crate::fuse::invalidate::Invalidate;
 use crate::fuse::pages::tests::{
-    Dropper, Grant, GuardianEnd, NoStreams, feed, pausing, pending, plain,
+    Dropper, Grant, GuardianEnd, feed, pausing, pausing_names, pending, plain,
 };
 use crate::fuse::tests::mounted;
 use crate::guardian::{Event, receive};
@@ -19,7 +19,7 @@ fn cache(dropper: Dropper) -> (Arc<MountCache>, Arc<Dropper>, GuardianEnd) {
 }
 
 fn cache_with(feed: Arc<Feed>, dropper: Dropper) -> (Arc<MountCache>, Arc<Dropper>) {
-    let made = MountCache::new(feed, Arc::new(NoStreams), FileIo::Direct, Memory::host());
+    let made = MountCache::new(feed, FileIo::Direct, Memory::host());
     let cache = Arc::new(made.expect("the first thread that sends drops"));
     let dropper = Arc::new(dropper);
     cache
@@ -68,17 +68,9 @@ async fn a_name_is_dropped_again_only_after_the_kernel_lacked_memory_for_it() {
         Err(Errno::NOTDIR),
     ]);
     let (cache, dropper, _guardian) = cache(dropper);
-    let (removals, removed) = mpsc::unbounded_channel();
     for (parent, name) in [(4, b"gone".as_slice()), (9, b"refused"), (5, b"also gone")] {
-        removals
-            .send(RemovedName {
-                parent,
-                name: name.to_vec(),
-            })
-            .expect("the drops are running");
+        cache.drop_removed_name(parent, name.to_vec()).await;
     }
-    drop(removals);
-    drop_removed_names(Arc::clone(&cache), removed).await;
     assert_eq!(
         dropper.names(),
         [
@@ -91,6 +83,52 @@ async fn a_name_is_dropped_again_only_after_the_kernel_lacked_memory_for_it() {
         "a name refused for another reason is sent once"
     );
     assert!(dropper.grants().is_empty(), "no grant is dropped");
+}
+
+fn queue_removed_name(cache: &MountCache, parent: u64, name: &[u8]) -> Option<DirectoryTask> {
+    let removed = RemovedName { parent, name };
+    Memory::host()
+        .optional(|attempt| cache.queue_removed_name(removed, attempt))
+        .expect("the host gives the room")
+}
+
+#[tokio::test]
+async fn the_names_removed_in_one_directory_are_dropped_one_at_a_time_and_each_once() {
+    let (dropper, mut pauses) = pausing_names(4);
+    let (cache, dropper, _guardian) = cache(dropper);
+    let task = queue_removed_name(&cache, 4, b"a").expect("the first name starts a task");
+    let dropping = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.drop_removed_names(task).await }
+    });
+    pauses.started.recv().await.expect("the drop of a starts");
+
+    let storm: Vec<Vec<u8>> = (0..1000).map(|n: u32| n.to_string().into_bytes()).collect();
+    for name in storm.iter().chain(&storm) {
+        assert!(
+            queue_removed_name(&cache, 4, name).is_none(),
+            "the task of the directory drops the names behind the first"
+        );
+    }
+    for _ in 0..=storm.len() {
+        pauses.go.send(()).expect("a drop waits");
+    }
+    dropping.await.expect("the task ends once none waits");
+
+    let mut names = dropper.names();
+    names.sort();
+    let mut each_once: Vec<(u64, Vec<u8>)> = storm.into_iter().map(|name| (4, name)).collect();
+    each_once.push((4, b"a".to_vec()));
+    each_once.sort();
+    assert_eq!(
+        names, each_once,
+        "a name removed twice while it waited is dropped once"
+    );
+    assert_eq!(dropper.most_name_drops_at_once(), 1);
+    assert!(
+        queue_removed_name(&cache, 4, b"a").is_some(),
+        "a name after the end of the task starts another"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -190,7 +228,7 @@ async fn an_ending_mount_drops_what_it_cached_under_grants() {
 #[tokio::test(start_paused = true)]
 async fn the_block_of_an_ending_mount_outlasts_a_renewal() {
     let (cache, _, _guardian) = cache(plain(0).0);
-    let mut window = PageWindow::new();
+    let mut window = PageWindow::new(|| ());
     window.granted(&cache, granted(), window.now()).await;
 
     let (ended, _) = cache.hold();
@@ -211,7 +249,7 @@ async fn a_lapse_lets_the_renewal_go_on_while_a_drop_waits_for_a_locked_page() {
     let (dropper, mut pauses, _) = pausing(7);
     let (cache, _, _guardian) = cache(dropper);
     cache.pages.fill(7, 0, 4096, Access::PageCache).await;
-    let mut window = PageWindow::new();
+    let mut window = PageWindow::new(|| ());
     window.granted(&cache, granted(), window.now()).await;
 
     // The drop of node 7 waits for a page locked by a read, and that read
@@ -237,7 +275,7 @@ async fn the_end_of_the_granting_session_drops_the_pages_and_holds_the_reads() {
     let (dropper, mut endings) = plain(0);
     let (cache, _, _guardian) = cache(dropper);
     cache.pages.fill(7, 0, 4096, Access::PageCache).await;
-    let mut window = PageWindow::new();
+    let mut window = PageWindow::new(|| ());
     window.granted(&cache, granted(), window.now()).await;
     window.serving(Some(1));
     window.settle(&cache).await;
@@ -274,7 +312,7 @@ async fn the_end_of_the_granting_session_drops_the_pages_and_holds_the_reads() {
 async fn a_closed_client_ends_the_window_without_a_lapse() {
     let (cache, _, _guardian) = cache(plain(0).0);
     let (client, _server) = mounted("closed-window").await;
-    let mut window = PageWindow::new();
+    let mut window = PageWindow::new(|| ());
     let serving = Granted {
         generation: client.connected_generation().expect("a session serves"),
         ..granted()
@@ -283,8 +321,7 @@ async fn a_closed_client_ends_the_window_without_a_lapse() {
     let mut changes = client.changes();
 
     client.close();
-    let ended = window
-        .until_ended(&cache, &client, &mut changes, std::future::ready(()))
-        .await;
+    let unended = std::future::ready(());
+    let ended = until_ended(&mut window, &cache, &client, &mut changes, unended).await;
     assert_eq!(ended, None, "the close ends the renewal without a lapse");
 }

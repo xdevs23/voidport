@@ -1,6 +1,7 @@
 mod attach;
 
 use std::io::{self, IoSlice};
+use std::ops::Deref;
 use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -143,12 +144,7 @@ impl Device {
     }
 
     fn write(&self, unique: u64, error: i32, payload: [&[u8]; 2]) -> Result<(), Errno> {
-        let length = size_of::<OutHeader>() + payload[0].len() + payload[1].len();
-        let header = OutHeader {
-            len: U32::new(u32::try_from(length).map_err(|_| Errno::TOOBIG)?),
-            error: I32::new(error),
-            unique: U64::new(unique),
-        };
+        let header = header(unique, error, payload_len(payload.as_slice())?)?;
         let parts = [
             IoSlice::new(header.as_bytes()),
             IoSlice::new(payload[0]),
@@ -156,6 +152,48 @@ impl Device {
         ];
         rustix::io::writev(&self.descriptor, &parts).map(drop)
     }
+
+    /// The header and every slice of `payload` go in one `writev`, which the
+    /// kernel takes as one message, so no byte of the payload is copied here.
+    /// A payload of more than [`PAYLOAD_SLICES`] slices, or longer than one
+    /// message takes, is not written and fails with `E2BIG`.
+    pub(crate) fn reply_ok_vectored(
+        &self,
+        unique: u64,
+        payload: &[IoSlice<'_>],
+    ) -> Result<(), Errno> {
+        let header = header(unique, 0, payload_len(payload)?)?;
+        let mut parts = [IoSlice::new(&[]); PAYLOAD_SLICES + 1];
+        let parts = parts.get_mut(..=payload.len()).ok_or(Errno::TOOBIG)?;
+        parts[0] = IoSlice::new(header.as_bytes());
+        parts[1..].copy_from_slice(payload);
+        rustix::io::writev(&self.descriptor, parts).map(drop)
+    }
+}
+
+/// The most slices of a payload that one `writev` takes after the header of
+/// its message: `UIO_MAXIOV`, the most slices any `writev` takes, less one.
+pub(crate) const PAYLOAD_SLICES: usize = linux_raw_sys::general::UIO_MAXIOV as usize - 1;
+
+/// The bytes of every slice of `payload` together, or `E2BIG` where they pass
+/// the address space.
+fn payload_len(payload: &[impl Deref<Target = [u8]>]) -> Result<usize, Errno> {
+    payload
+        .iter()
+        .try_fold(0usize, |length, slice| length.checked_add(slice.len()))
+        .ok_or(Errno::TOOBIG)
+}
+
+/// The header of a message whose payload is `payload` bytes long.
+fn header(unique: u64, error: i32, payload: usize) -> Result<OutHeader, Errno> {
+    let length = size_of::<OutHeader>()
+        .checked_add(payload)
+        .ok_or(Errno::TOOBIG)?;
+    Ok(OutHeader {
+        len: U32::new(u32::try_from(length).map_err(|_| Errno::TOOBIG)?),
+        error: I32::new(error),
+        unique: U64::new(unique),
+    })
 }
 
 fn wait(ready: &mut [PollFd<'_>]) -> Result<(), Errno> {
@@ -259,6 +297,34 @@ pub(crate) mod tests {
         assert_eq!(header.error.get(), 0);
         assert_eq!(header.unique.get(), 42);
         assert_eq!(payload, b"abcde");
+    }
+
+    #[test]
+    fn a_vectored_message_is_one_header_with_the_sum_of_its_slices() {
+        let (device, kernel) = kernel(&[]);
+        let slices = [b"ab".as_slice(), b"", b"cdefg", b"h"].map(IoSlice::new);
+        device.reply_ok_vectored(42, &slices).expect("written");
+        let (header, payload) = answer(&kernel);
+        assert_eq!(header.len.get() as usize, size_of::<OutHeader>() + 8);
+        assert_eq!((header.error.get(), header.unique.get()), (0, 42));
+        assert_eq!(payload, b"abcdefgh");
+    }
+
+    #[test]
+    fn a_vectored_message_of_as_many_slices_as_a_writev_takes_is_written_whole() {
+        let (device, kernel) = kernel(&[]);
+        let bytes: Vec<u8> = (0..PAYLOAD_SLICES).map(|at| at.to_le_bytes()[0]).collect();
+        let slices: Vec<IoSlice<'_>> = bytes.chunks(1).map(IoSlice::new).collect();
+        device.reply_ok_vectored(7, &slices).expect("written");
+        let (_, payload) = answer(&kernel);
+        assert_eq!(payload, bytes);
+
+        let one_more: Vec<IoSlice<'_>> = slices
+            .iter()
+            .copied()
+            .chain(std::iter::once(IoSlice::new(b"x")))
+            .collect();
+        assert_eq!(device.reply_ok_vectored(7, &one_more), Err(Errno::TOOBIG));
     }
 
     #[test]

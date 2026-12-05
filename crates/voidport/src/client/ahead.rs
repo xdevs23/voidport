@@ -8,7 +8,7 @@ use voidport_session::ahead::Positioned;
 use voidport_session::interrupt::Ending;
 use voidport_session::replay::OpenFlags;
 
-use super::connection::ahead::{AheadStream, Taken};
+use super::connection::parked::{ParkedReply, Taken};
 use super::connection::{Data, Destination as _};
 use super::exchange::Cutoff;
 use super::ops::{ReadMode, ReadReply, read_outcome};
@@ -46,7 +46,7 @@ impl Client {
         &self,
         origin: Origin<'_>,
         mut returning: StreamReturn<'_>,
-        stream: AheadStream,
+        stream: ParkedReply,
         into: ReadInto,
         data: Data,
     ) -> Result<(Data, Result<Streamed, Errno>), Interrupted> {

@@ -52,8 +52,8 @@ use voidport_session::write::{self, Next};
 use voidport_tasks::Tasks;
 
 use crate::client::{
-    AttrChange, Caller, Client, Data, EndsStreams, Interrupt, Lock, LockKind, NewFile, Origin,
-    Pages, Placement, Streamed,
+    AttrChange, Caller, Client, Data, Interrupt, Lock, LockKind, NewFile, Origin, Pages, Placement,
+    Streamed,
 };
 use crate::fuse::attr::{present_attributes, time_change, timespec};
 use crate::fuse::cache::MountCache;
@@ -186,7 +186,6 @@ impl VoidportFs {
         inflight: Arc<InFlight>,
         feed: Arc<Feed>,
     ) -> io::Result<Self> {
-        let streams: Arc<dyn EndsStreams> = Arc::<Client>::clone(&client);
         let memory = Arc::clone(client.memory());
         Ok(Self {
             client,
@@ -194,7 +193,7 @@ impl VoidportFs {
             tasks,
             present,
             inflight,
-            cache: Arc::new(MountCache::new(feed, streams, file_io, memory)?),
+            cache: Arc::new(MountCache::new(feed, file_io, memory)?),
             directories: Arc::default(),
         })
     }
@@ -638,7 +637,7 @@ impl VoidportFs {
                 Access::Direct => ReadInto::Caller,
             };
             match serial_read(&client, origin, node, handle, offset, size, into).await {
-                Ok(received) => reply.data(received.bytes()),
+                Ok(received) => received.reply(reply),
                 Err(error) => reply.error(error),
             }
         });
@@ -1101,7 +1100,9 @@ async fn release_handle(client: &Client, caller: Caller, release: Release) -> Re
 
 /// A read that received bytes before an errno or an interrupt answers with
 /// those bytes, as a local read that fails partway returns what it read. One
-/// that received none answers the errno.
+/// that received none answers the errno. A short answer keeps only the memory
+/// of its bytes, so the answers and the buffer of the next read hold at most
+/// the memory of `size` bytes.
 async fn serial_read(
     client: &Client,
     origin: Origin<'_>,
@@ -1111,56 +1112,112 @@ async fn serial_read(
     size: u32,
     into: ReadInto,
 ) -> Result<Received, rustix::io::Errno> {
-    let mut data = Data::new(client.buffer(size as usize).await);
-    while data.remaining() > 0 {
-        let before = data.filled().len();
-        // The buffer goes with a request that an interrupt ends, so the bytes
-        // of the requests before are copied out first.
-        let copied = match before {
-            0 => None,
-            _ => Some(client.copy(data.filled()).await),
-        };
-        let Ok((returned, outcome)) = client
-            .read(origin, node_id, handle, offset + before as u64, data, into)
-            .await
+    let mut received = Received::default();
+    let mut remaining = size as usize;
+    while remaining > 0 {
+        received.make_room(client).await;
+        let data = Data::new(client.buffer(remaining).await);
+        let at = offset + received.len as u64;
+        let Ok((mut data, outcome)) = client.read(origin, node_id, handle, at, data, into).await
         else {
-            return copied.map(Received::Copied).ok_or(Errno::INTR);
+            return received.or_if_empty(Errno::INTR);
         };
-        data = returned;
-        let received = data.filled().len();
+        let taken = data.filled().len();
+        if taken < remaining {
+            data.shrink_to_filled();
+        }
+        remaining -= taken;
+        received.push(data);
         match outcome {
             Ok(Streamed {
                 exhausted,
                 failed: None,
-            }) if !exhausted && received > before => {}
+            }) if !exhausted && taken > 0 => {}
             Ok(Streamed {
                 failed: Some(error),
                 ..
             })
             | Err(error)
-                if received == 0 =>
+                if received.len == 0 =>
             {
                 return Err(error);
             }
             Ok(_) | Err(_) => break,
         }
     }
-    Ok(Received::Buffer(data))
+    Ok(received)
 }
 
-/// The bytes of a read: in the buffer the read received them in, or copied
-/// out of a buffer that went with an interrupted request.
-enum Received {
-    Buffer(Data),
-    Copied(Buffer),
+/// The bytes of a read, in the order they arrived. Each continuation of a
+/// short answer reads into a buffer of its own, because the buffer goes with a
+/// request that an interrupt ends, and the reply sends every buffer as it is.
+#[derive(Default)]
+struct Received {
+    segments: Vec<Segment>,
+    len: usize,
+}
+
+enum Segment {
+    Read(Data),
+    /// The segments before, copied together once a reply would take no more.
+    Joined(Buffer),
+}
+
+impl Segment {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Read(data) => data.filled(),
+            Self::Joined(bytes) => bytes,
+        }
+    }
 }
 
 impl Received {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Buffer(data) => data.filled(),
-            Self::Copied(bytes) => bytes,
+    /// Room for one more segment, so that no allocation waits after the read.
+    /// The segments are joined into one first once a reply takes no more.
+    async fn make_room(&mut self, client: &Client) {
+        if self.segments.len() >= ReplyData::MAX_SLICES {
+            let mut joined = client.buffer(self.len).await;
+            let mut at = 0;
+            for segment in self.segments.drain(..) {
+                let bytes = segment.bytes();
+                joined[at..at + bytes.len()].copy_from_slice(bytes);
+                at += bytes.len();
+            }
+            self.segments.push(Segment::Joined(joined));
         }
+        client
+            .memory()
+            .obtain(|attempt| attempt.reserve(&mut self.segments, 1))
+            .await;
+    }
+
+    /// Within the room of [`Self::make_room`].
+    fn push(&mut self, data: Data) {
+        self.len += data.filled().len();
+        self.segments.push(Segment::Read(data));
+    }
+
+    /// The bytes received, or `error` where none were.
+    fn or_if_empty(self, error: Errno) -> Result<Self, Errno> {
+        if self.len > 0 { Ok(self) } else { Err(error) }
+    }
+
+    fn reply(&self, reply: ReplyData) {
+        let mut room = [io::IoSlice::new(&[]); ReplyData::MAX_SLICES];
+        match self.slices(&mut room) {
+            Some(slices) => reply.data_vectored(slices),
+            None => reply.error(Errno::IO),
+        }
+    }
+
+    /// One slice per segment, in `room`, which has a place for each.
+    fn slices<'a>(&'a self, room: &'a mut [io::IoSlice<'a>]) -> Option<&'a [io::IoSlice<'a>]> {
+        let slices = room.get_mut(..self.segments.len())?;
+        for (slice, segment) in slices.iter_mut().zip(&self.segments) {
+            *slice = io::IoSlice::new(segment.bytes());
+        }
+        Some(slices)
     }
 }
 
@@ -1553,7 +1610,7 @@ pub(crate) mod tests {
                 };
                 serial_read(&client, origin, 2, 3, 0, 8, ReadInto::Caller)
                     .await
-                    .map(|received| received.bytes().to_vec())
+                    .map(|received| replied(&received))
             }
         });
         let first = next_request(&mut server).await;
@@ -1561,9 +1618,94 @@ pub(crate) mod tests {
             .write_all(&short_answer(first, b"abc"))
             .await
             .expect("the short answer");
-        let _continuation = next_request(&mut server).await;
+        let continuation = next_request(&mut server).await;
+        assert_ne!(
+            continuation, first,
+            "the continuation is a request of its own"
+        );
         raise.raise();
-        assert_eq!(reading.await.expect("joined"), Ok(b"abc".to_vec()));
+        assert_eq!(reading.await.expect("joined"), Ok(vec![b"abc".to_vec()]));
+    }
+
+    /// The slices of the reply of `received`, each as bytes of its own.
+    fn replied(received: &Received) -> Vec<Vec<u8>> {
+        let mut room = [io::IoSlice::new(&[]); ReplyData::MAX_SLICES];
+        let slices = received
+            .slices(&mut room)
+            .expect("a place for each segment");
+        slices.iter().map(|slice| slice.to_vec()).collect()
+    }
+
+    /// The bytes of memory the segments of `received` hold.
+    fn held(received: &Received) -> usize {
+        let held = received.segments.iter().map(|segment| match segment {
+            Segment::Read(data) => data.held(),
+            Segment::Joined(bytes) => bytes.held(),
+        });
+        held.sum()
+    }
+
+    #[tokio::test]
+    async fn a_read_continued_after_short_answers_holds_the_memory_of_its_size_at_most() {
+        const SIZE: u32 = 64 * 1024;
+        const ANSWER: usize = 4096;
+        let (client, mut server) = mounted("serial-held").await;
+        let (raise, interrupt) = Interrupt::new();
+        let reading = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move {
+                let origin = Origin {
+                    caller: Caller::default(),
+                    interrupt: &interrupt,
+                };
+                let received =
+                    serial_read(&client, origin, 2, 3, 0, SIZE, ReadInto::Caller).await?;
+                Ok::<_, Errno>((held(&received), replied(&received).concat()))
+            }
+        });
+        let file: Vec<u8> = (0..=250u8).cycle().take(SIZE as usize).collect();
+        for answer in file.chunks(ANSWER) {
+            let request_id = next_request(&mut server).await;
+            server
+                .write_all(&short_answer(request_id, answer))
+                .await
+                .expect("the short answer");
+        }
+        let (held, bytes) = reading.await.expect("joined").expect("the bytes");
+        assert!(
+            held <= SIZE as usize,
+            "the answers hold {held} bytes of memory"
+        );
+        assert!(bytes == file, "the reply has every answer in order");
+        drop(raise);
+    }
+
+    #[tokio::test]
+    async fn a_read_continued_after_short_answers_replies_with_each_answer_in_order() {
+        let (client, mut server) = mounted("serial-segments").await;
+        let (raise, interrupt) = Interrupt::new();
+        let reading = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move {
+                let origin = Origin {
+                    caller: Caller::default(),
+                    interrupt: &interrupt,
+                };
+                serial_read(&client, origin, 2, 3, 0, 8, ReadInto::Caller)
+                    .await
+                    .map(|received| replied(&received))
+            }
+        });
+        for bytes in [b"abc".as_slice(), b"de", b"fgh"] {
+            let request_id = next_request(&mut server).await;
+            server
+                .write_all(&short_answer(request_id, bytes))
+                .await
+                .expect("the short answer");
+        }
+        let segments = [b"abc".to_vec(), b"de".to_vec(), b"fgh".to_vec()];
+        assert_eq!(reading.await.expect("joined"), Ok(segments.to_vec()));
+        drop(raise);
     }
 
     #[test]

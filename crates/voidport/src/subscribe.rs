@@ -25,6 +25,7 @@
 //! # }
 //! ```
 
+use std::fmt;
 use std::sync::Arc;
 
 use rustix::io::Errno;
@@ -155,22 +156,22 @@ pub struct Recall {
 }
 
 /// `name` in the directory `parent` is gone.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RemovedName {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RemovedName<'a> {
     pub parent: u64,
-    pub name: Vec<u8>,
+    pub name: &'a [u8],
 }
 
-impl RemovedName {
-    fn of(notice: &Notification<'_, NameRemoved>, attempt: &Attempt<'_>) -> Result<Self, Refused> {
-        Ok(Self {
+impl<'a> RemovedName<'a> {
+    fn of(notice: &'a Notification<'_, NameRemoved>) -> Self {
+        Self {
             parent: notice.body().parent_node_id.get(),
-            name: copied(attempt, notice.name())?,
-        })
+            name: notice.name(),
+        }
     }
 }
 
-/// A vector, as the share events and the removed names carry their bytes.
+/// A vector, as the share events carry their bytes.
 fn copied(attempt: &Attempt<'_>, bytes: &[u8]) -> Result<Vec<u8>, Refused> {
     let mut copy = Vec::new();
     attempt.reserve(&mut copy, bytes.len())?;
@@ -178,11 +179,20 @@ fn copied(attempt: &Attempt<'_>, bytes: &[u8]) -> Result<Vec<u8>, Refused> {
     Ok(copy)
 }
 
-/// Where a subscription hands what the kernel of the mount drops.
-#[derive(Debug)]
-pub(crate) struct CacheNotices {
-    pub recalls: mpsc::UnboundedSender<Recall>,
-    pub removed_names: mpsc::UnboundedSender<RemovedName>,
+/// Where a subscription hands each notice of what the kernel of the mount is
+/// to drop, the moment it is decoded. The subscription keeps none, so a
+/// handler that cannot act at once keeps the notice for a task of its own.
+pub(crate) trait CacheNotices: fmt::Debug + Send + Sync {
+    fn recalled(&self, recall: Recall);
+
+    /// Keeps `removed` in room `attempt` reserves. A refusal keeps nothing,
+    /// and the subscription reads no further notice until the room is there,
+    /// so the server waits for the client.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the host refuses the room.
+    fn name_removed(&self, removed: RemovedName<'_>, attempt: &Attempt<'_>) -> Result<(), Refused>;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -194,7 +204,9 @@ enum Disconnect {
 #[derive(Debug)]
 pub struct Subscription {
     client: Arc<Client>,
-    frames: mpsc::UnboundedReceiver<Notice>,
+    /// Room for one notice: the reader of the connection reads the next frame
+    /// only once the one before is taken.
+    frames: mpsc::Receiver<Notice>,
     changes: watch::Receiver<u64>,
     /// The connected session whose loss has not been reported. This is separate
     /// from the subscription because a replacement session can connect and die
@@ -217,7 +229,7 @@ pub struct Subscription {
     /// drop.
     routing: bool,
     /// Without it the recalls and the removed names are dropped.
-    cache: Option<CacheNotices>,
+    cache: Option<Arc<dyn CacheNotices>>,
 }
 
 impl Subscription {
@@ -237,13 +249,16 @@ impl Subscription {
 
     pub(crate) async fn open_for_cache(
         client: Arc<Client>,
-        cache: CacheNotices,
+        cache: Arc<dyn CacheNotices>,
     ) -> Result<Self, Errno> {
         Self::open_with(client, Some(cache)).await
     }
 
-    async fn open_with(client: Arc<Client>, cache: Option<CacheNotices>) -> Result<Self, Errno> {
-        let (sink, frames) = mpsc::unbounded_channel();
+    async fn open_with(
+        client: Arc<Client>,
+        cache: Option<Arc<dyn CacheNotices>>,
+    ) -> Result<Self, Errno> {
+        let (sink, frames) = mpsc::channel(1);
         let changes = client.changes();
         if !client.route_notifications(sink) {
             return Err(Errno::BUSY);
@@ -316,6 +331,10 @@ impl Subscription {
     ///
     /// The errno the server answered the unsubscribe with.
     pub async fn close(&mut self) -> Result<(), Errno> {
+        // Closed before the unsubscribe is sent: the reader of the connection
+        // may wait for room for a notice nobody reads any more, and the reply
+        // to the unsubscribe arrives behind it.
+        self.frames.close();
         self.finished = true;
         self.subscribed = None;
         // Released here as well as on drop, so a consumer that closes and opens
@@ -532,25 +551,20 @@ impl Subscription {
             }
             NotificationOpcode::Recall => {
                 let recall = frame.notification::<RecallBody>().ok()?;
-                if let Some(cache) = &self.cache {
-                    let _receiver_ends_with_the_mount = cache.recalls.send(Recall {
-                        node_id: recall.body().node_id.get(),
-                        recall: recall.body().recall.get(),
-                        covers: Grants::from_wire(recall.body().covers),
-                    });
-                }
+                self.cache.as_ref()?.recalled(Recall {
+                    node_id: recall.body().node_id.get(),
+                    recall: recall.body().recall.get(),
+                    covers: Grants::from_wire(recall.body().covers),
+                });
                 None
             }
             NotificationOpcode::NameRemoved => {
                 let removed = frame.notification::<NameRemoved>().ok()?;
                 let cache = self.cache.as_ref()?;
-                match RemovedName::of(&removed, attempt) {
-                    Ok(name) => {
-                        let _receiver_ends_with_the_mount = cache.removed_names.send(name);
-                        None
-                    }
-                    Err(refused) => Some(Err(refused)),
-                }
+                cache
+                    .name_removed(RemovedName::of(&removed), attempt)
+                    .err()
+                    .map(Err)
             }
             NotificationOpcode::ShareEnded => {
                 let event = frame.notification::<ShareEnded>().ok()?;
@@ -612,7 +626,7 @@ mod tests {
         const PATH: &[u8] = b"/parked/share";
         let mut refusals = RefusingMemory::bytes(PATH.len());
         let (client, _server) = mounted_with("parked-share", Arc::clone(&refusals.memory)).await;
-        let (sink, frames) = mpsc::unbounded_channel();
+        let (sink, frames) = mpsc::channel(1);
         let mut subscription = Subscription {
             changes: client.changes(),
             client,
@@ -637,7 +651,7 @@ mod tests {
         let added = Memory::host()
             .copied(writer.finish().expect("a frame"))
             .await;
-        sink.send(Notice::Message(added)).expect("a receiver");
+        sink.send(Notice::Message(added)).await.expect("a receiver");
         let next = tokio::spawn(async move { subscription.next().await });
 
         refusals.parked().await;
@@ -669,11 +683,11 @@ mod tests {
         );
         let notice = frame.notification::<NameRemoved>().expect("a removed name");
         assert_eq!(
-            Memory::host().optional(|attempt| RemovedName::of(&notice, attempt)),
-            Some(RemovedName {
+            RemovedName::of(&notice),
+            RemovedName {
                 parent: 4,
-                name: b"gone".to_vec(),
-            })
+                name: b"gone",
+            }
         );
     }
 

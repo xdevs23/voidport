@@ -14,7 +14,7 @@ mod sources;
 
 use std::alloc::Layout;
 use std::any::TypeId;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
@@ -157,6 +157,18 @@ impl<K: Eq + Hash + 'static, V: 'static, S: BuildHasher> Room for HashMap<K, V, 
     }
 }
 
+impl<T: Eq + Hash + 'static, S: BuildHasher> Room for HashSet<T, S> {
+    type Element = T;
+
+    fn spare(&self) -> usize {
+        self.capacity() - self.len()
+    }
+
+    fn try_grow(&mut self, additional: usize) -> Result<(), Refused> {
+        self.try_reserve(additional).map_err(|_| Refused)
+    }
+}
+
 /// Every allocation of an attempt goes through the host of its [`Memory`].
 /// Only [`Memory::obtain`] and [`Memory::optional`] make one, so each refusal
 /// it reports raises the pressure signal there.
@@ -185,10 +197,10 @@ impl Attempt<'_> {
         let start = bytes.as_ptr() as usize;
         let offset = start.next_multiple_of(alignment) - start;
         Ok(Buffer {
-            storage: Storage::Heap(bytes),
+            storage: Storage::Heap { bytes, alignment },
             offset,
             len,
-            _release: Some(Release(Arc::clone(self.memory))),
+            release: Some(Release(Arc::clone(self.memory))),
         })
     }
 
@@ -222,10 +234,13 @@ impl Attempt<'_> {
             bytes.extend_from_slice(part);
         }
         Ok(Buffer {
-            storage: Storage::Heap(bytes),
+            storage: Storage::Heap {
+                bytes,
+                alignment: 1,
+            },
             offset: 0,
             len,
-            _release: Some(Release(Arc::clone(self.memory))),
+            release: Some(Release(Arc::clone(self.memory))),
         })
     }
 
@@ -494,19 +509,57 @@ pub struct Buffer {
     len: usize,
     /// `None` in a buffer made from the empty reservation, which holds no
     /// memory.
-    _release: Option<Release>,
+    release: Option<Release>,
 }
 
-/// Where the bytes of a buffer are: on the heap of the process, or in a
-/// mapping of an arena.
+/// Where the bytes of a buffer are: on the heap of the process, starting at
+/// a multiple of `alignment`, or in a mapping of an arena.
 enum Storage {
-    Heap(Vec<u8>),
+    Heap { bytes: Vec<u8>, alignment: usize },
     Mapped(Lent),
 }
 
 impl Buffer {
     pub fn truncate(&mut self, len: usize) {
         self.len = self.len.min(len);
+    }
+
+    /// Gives the room past the length back to the host, which wakes the
+    /// allocations parked on the memory. The bytes may move, and start at a
+    /// multiple of the alignment asked for still. A buffer in a mapping of an
+    /// arena keeps its room, which goes back to the arena with the buffer.
+    pub fn shrink_to_fit(&mut self) {
+        let Storage::Heap { bytes, alignment } = &mut self.storage else {
+            return;
+        };
+        let slack = *alignment - 1;
+        let held = bytes.capacity();
+        bytes.truncate(self.offset + self.len);
+        bytes.shrink_to(self.len + slack);
+        if bytes.capacity() == held {
+            return;
+        }
+        let start = bytes.as_ptr() as usize;
+        let offset = start.next_multiple_of(*alignment) - start;
+        if offset != self.offset {
+            // Within the room just kept, which has the slack for any start.
+            bytes.resize(self.len + slack, 0);
+            bytes.copy_within(self.offset..self.offset + self.len, offset);
+            self.offset = offset;
+        }
+        if let Some(release) = &self.release {
+            release.0.wake();
+        }
+    }
+
+    /// The bytes of the host the buffer holds: its length, and the room past
+    /// it.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        match &self.storage {
+            Storage::Heap { bytes, .. } => bytes.capacity(),
+            Storage::Mapped(lent) => lent.mapped_len(),
+        }
     }
 }
 
@@ -524,7 +577,7 @@ impl Deref for Buffer {
 
     fn deref(&self) -> &[u8] {
         match &self.storage {
-            Storage::Heap(bytes) => &bytes[self.offset..self.offset + self.len],
+            Storage::Heap { bytes, .. } => &bytes[self.offset..self.offset + self.len],
             Storage::Mapped(lent) => lent.bytes(self.offset, self.len),
         }
     }
@@ -533,7 +586,7 @@ impl Deref for Buffer {
 impl DerefMut for Buffer {
     fn deref_mut(&mut self) -> &mut [u8] {
         match &mut self.storage {
-            Storage::Heap(bytes) => &mut bytes[self.offset..self.offset + self.len],
+            Storage::Heap { bytes, .. } => &mut bytes[self.offset..self.offset + self.len],
             Storage::Mapped(lent) => lent.bytes_mut(self.offset, self.len),
         }
     }
@@ -579,9 +632,12 @@ impl From<Reserved<u8>> for Buffer {
         } = reserved;
         Self {
             len: vec.len(),
-            storage: Storage::Heap(vec),
+            storage: Storage::Heap {
+                bytes: vec,
+                alignment: 1,
+            },
             offset: 0,
-            _release: release,
+            release,
         }
     }
 }
@@ -654,6 +710,39 @@ mod tests {
             buffer.truncate(10);
             assert_eq!(buffer.len(), 10);
         }
+    }
+
+    #[tokio::test]
+    async fn a_shrunk_buffer_holds_its_bytes_aligned_as_asked_and_no_more_room() {
+        let memory = Memory::host();
+        for alignment in [1, 2, 512, 4096] {
+            let mut buffer = memory.buffer(64 * 1024, alignment).await;
+            buffer[..5].copy_from_slice(b"kept!");
+            buffer.truncate(5);
+            buffer.shrink_to_fit();
+            assert_eq!(&buffer[..], b"kept!", "alignment {alignment}");
+            assert_eq!(buffer.as_ptr() as usize % alignment, 0);
+            assert!(
+                buffer.held() < 5 + alignment,
+                "alignment {alignment}: the room past the bytes is given back"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shrinking_a_buffer_wakes_a_parked_allocation() {
+        let (memory, allowing) = memory(64);
+        let mut held = memory.spare(64, 1).expect("the host gives the first");
+        allowing.store(0, Ordering::SeqCst);
+        let mut asked = std::pin::pin!(memory.buffer(16, 1));
+        assert!(pending(asked.as_mut()).await, "the host refuses");
+        allowing.store(16, Ordering::SeqCst);
+        held.truncate(8);
+        held.shrink_to_fit();
+        assert!(
+            !pending(asked.as_mut()).await,
+            "the shrink woke the allocation"
+        );
     }
 
     #[test]

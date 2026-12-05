@@ -189,6 +189,10 @@ impl Lent {
     pub(crate) fn bytes_mut(&mut self, offset: usize, len: usize) -> &mut [u8] {
         self.region.bytes_mut(offset, len)
     }
+
+    pub(crate) fn mapped_len(&self) -> usize {
+        self.region.len
+    }
 }
 
 impl Drop for Lent {
@@ -325,7 +329,7 @@ impl Attempt<'_> {
             storage: Storage::Mapped(Lent::new(region, self.memory)),
             offset,
             len,
-            _release: Some(Release(Arc::clone(self.memory))),
+            release: Some(Release(Arc::clone(self.memory))),
         })
     }
 }

@@ -57,18 +57,15 @@ use tokio::task::{JoinError, JoinSet};
 use voidport_fuse::{Access, Errno, FopenFlags};
 use voidport_memory::{Attempt, Memory, Refused};
 
-use crate::client::{Changes, Client, EndedForChange, EndsStreams, Pages};
+use crate::client::{Client, Pages};
 use crate::fuse::invalidate::{DropError, Notifications, until_dropped};
-use crate::guardian::{Event, Feed};
+use crate::guardian::Feed;
 use crate::mount::FileIo;
 
 #[derive(Debug)]
 pub struct PageCache {
     notifications: Arc<Notifications>,
     feed: Arc<Feed>,
-    /// The bytes read ahead are part of what a drop removes, so the streams of
-    /// a node end before its pages are dropped.
-    streams: Arc<dyn EndsStreams>,
     /// How the mount asked to read and write files, which holds until
     /// `FUSE_INIT` settles how it does ([`Self::settle_file_io`]).
     asked_file_io: FileIo,
@@ -139,11 +136,8 @@ pub struct Held {
     node_id: u64,
 }
 
-/// The fields drop in order: the streams that a read started during the lapse
-/// end before the reads may cache pages again.
 #[derive(Debug)]
 pub struct Lapse {
-    _ended: EndedForChange<Arc<dyn EndsStreams>>,
     lapsed: Lapsed,
 }
 
@@ -298,7 +292,6 @@ impl PageCache {
     pub(crate) fn new(
         notifications: Arc<Notifications>,
         feed: Arc<Feed>,
-        streams: Arc<dyn EndsStreams>,
         file_io: FileIo,
         memory: Arc<Memory>,
     ) -> Self {
@@ -306,7 +299,6 @@ impl PageCache {
         Self {
             notifications,
             feed,
-            streams,
             asked_file_io: file_io,
             settled_file_io: OnceLock::new(),
             shards: (0..shards).map(|_| Mutex::default()).collect(),
@@ -361,16 +353,29 @@ impl PageCache {
 
     /// Notifies the guardian of node `node_id` once, and returns once the
     /// guardian has it: the guardian drops what the kernel caches of the node
-    /// if this client dies.
+    /// if this client dies. The room of the message is reserved before the
+    /// lock of the node is taken, since the reservation may park.
     pub(crate) async fn tell_guardian(&self, node_id: u64) {
-        let told = *self
+        let told = self
             .recorded(node_id)
             .await
             .nodes
             .entry(node_id)
             .or_default()
-            .told
-            .get_or_insert_with(|| self.feed.tell(Event::Cached(node_id)));
+            .told;
+        let told = if let Some(told) = told {
+            told
+        } else {
+            let place = self.feed.place().await;
+            *self
+                .recorded(node_id)
+                .await
+                .nodes
+                .entry(node_id)
+                .or_default()
+                .told
+                .get_or_insert_with(|| self.feed.cached(node_id, place))
+        };
         self.feed.written(told).await;
     }
 
@@ -429,7 +434,7 @@ impl PageCache {
             return true;
         };
         if fills.told.take().is_some() {
-            let _not_awaited = self.feed.tell(Event::Forgot(node_id));
+            self.feed.forgot(node_id);
         }
         if fills.holds == 0 && !fills.dropping {
             drop(shard.nodes.remove(&node_id));
@@ -502,7 +507,6 @@ impl PageCache {
     }
 
     async fn try_drop_pages(&self, node_id: u64) -> Result<(), DropError> {
-        self.streams.end(Changes::Node(node_id));
         loop {
             let pass = {
                 let mut shard = self.recorded(node_id).await;
@@ -616,7 +620,6 @@ impl PageCache {
 
     fn start_hold(self: &Arc<Self>) -> (Lapse, Vec<u64>) {
         let lapse = Lapse {
-            _ended: EndedForChange::new(Arc::clone(&self.streams), Changes::Everything),
             lapsed: Lapsed {
                 pages: Arc::clone(self),
                 shards: 0,

@@ -419,7 +419,7 @@ async fn a_connection_lost_while_taken_for_the_subscription_is_never_installed()
     assert_eq!(subscribed.id(), living.id());
     assert_eq!(pool.subscribed_id(), Some(living.id()));
 
-    let (sink, mut notices) = tokio::sync::mpsc::unbounded_channel();
+    let (sink, mut notices) = tokio::sync::mpsc::channel(1);
     subscribed.route_notifications(sink);
     let mut buffer = [0u8; 32];
     let part = FrameWriter::notification(&mut buffer, &LIMITS, &ShareSnapshotPart)
