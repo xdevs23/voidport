@@ -59,11 +59,13 @@ fn the_worked_example_lists_as_documented() {
     let project = dir(&table, "/path/to/project");
     assert_eq!(
         listing(&table.enumerate(&project, host_listing())),
-        // In the order the host listing came in, which is not name order.
+        // Every name the host has is a literal child or hidden, so the
+        // listing is the literal children, in the order of their ids and not
+        // the order the host listing came in.
         [
-            r#"foo Rw graft="/path/to/project" relative="foo""#.to_owned(),
             r#"bar Ro graft="/path/to/project" relative="bar""#.to_owned(),
             r#"file.txt Rw graft="/path/to/project" relative="file.txt""#.to_owned(),
+            r#"foo Rw graft="/path/to/project" relative="foo""#.to_owned(),
         ]
     );
 }

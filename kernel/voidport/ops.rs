@@ -7,7 +7,9 @@ use kernel::sync::Arc;
 use voidport_proto::attr::{Attr, EntryOut};
 use voidport_proto::message::{RequestBody, ResponseBody};
 use voidport_proto::ops::connection::{PingRequest, PingResponse};
-use voidport_proto::ops::dir::{DirEntryIter, EntryType, ReaddirplusRequest, ReaddirplusResponse};
+use voidport_proto::ops::dir::{
+    DirCursor, DirEntryIter, EntryType, ReaddirplusRequest, ReaddirplusResponse,
+};
 use voidport_proto::ops::file::{OpenRequest, OpenResponse, ReadInto, ReadRequest, ReadResponse};
 use voidport_proto::ops::node::{
     GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
@@ -242,7 +244,7 @@ pub(crate) struct DirItem {
     pub(crate) name: KVec<u8>,
     /// The inode number the listing presents; the entry is not instantiated.
     pub(crate) ino: u64,
-    pub(crate) next_cookie: u64,
+    pub(crate) next_cookie: DirCursor,
     pub(crate) entry_type: EntryType,
 }
 
@@ -596,7 +598,7 @@ impl Operation for ReaddirplusRequest {
                     DirItem {
                         name,
                         ino: item.header.entry.attr.ino.get(),
-                        next_cookie: item.header.next_cookie.get(),
+                        next_cookie: item.header.next_cookie,
                         entry_type: if entry_type == EntryType::Unknown {
                             from_mode.unwrap_or(EntryType::Unknown)
                         } else {
@@ -709,11 +711,11 @@ impl Session {
         caller: Caller,
         node_id: u64,
         handle: u64,
-        cookie: u64,
+        cookie: DirCursor,
     ) -> Result<(KVec<DirItem>, bool)> {
         let body = ReaddirplusRequest {
             handle: U64::new(handle),
-            cookie: U64::new(cookie),
+            cookie,
             size: U32::ZERO,
             reserved: U32::ZERO,
         };

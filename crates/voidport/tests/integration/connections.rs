@@ -17,6 +17,7 @@ use voidport::subscribe::{ShareEvent, Subscription};
 use voidport_control::{NamespaceName, Reply, Request, Response, Rule, SessionSummary, ShareMode};
 use voidport_proto::length::wire_len;
 use voidport_proto::opcode::Opcode;
+use voidport_proto::ops::dir::DirCursor;
 use voidport_proto::ops::file::ReadInto;
 use voidport_test_support::create_directory;
 
@@ -719,7 +720,7 @@ fn a_listing_cut_off_part_way_is_answered_whole_from_the_kept_reply() {
         Origin::default(),
         node,
         handle,
-        0,
+        DirCursor::START,
         65536,
         Box::new(Recording(Arc::clone(&names))),
     ));
@@ -770,7 +771,7 @@ fn a_listing_cut_off_with_its_session_is_answered_by_the_next_session() {
         Origin::default(),
         node,
         handle,
-        0,
+        DirCursor::START,
         65536,
         Box::new(Recording(Arc::clone(&names))),
     ));
@@ -1036,7 +1037,7 @@ fn an_interrupted_listing_ends_with_eintr_and_its_late_entries_are_forgotten() {
         move |client, interrupt| async move {
             let origin = raised_by(&interrupt);
             client
-                .readdirplus(origin, tree, handle, 0, 65536, sink)
+                .readdirplus(origin, tree, handle, DirCursor::START, 65536, sink)
                 .await
         },
     );

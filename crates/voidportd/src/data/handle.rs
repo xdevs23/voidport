@@ -6,8 +6,10 @@
 //! synthesizes. The handle decides whether a request through it may place
 //! a record lock of its kind, from the access it was opened with.
 //!
-//! The listing a guest walks is materialized at opendir, so a readdirplus
-//! cookie indexes into one stable vector, and cookie 0 rewinds.
+//! A directory handle holds no listing and no readable descriptor: each
+//! readdirplus opens the host directory, reads it from the position its
+//! cursor names and closes it, so an open directory costs the entries of one
+//! reply while it is read and no descriptor at rest.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
@@ -17,7 +19,6 @@ use rustix::fs::OFlags;
 use rustix::io::{Errno, ReadWriteFlags};
 use voidport_memory::{Attempt, Memory, Places, Promise, Refused, Room as _, Spare};
 use voidport_proto::ops::file::ReadInto;
-use voidport_rules::Name;
 
 use crate::data::cache::{Grant, Unserved};
 use crate::data::ids::IdSpace;
@@ -25,39 +26,6 @@ use crate::data::locks::{FileFlocks, FileLocks, LockAccess, Membership};
 use crate::data::unnamed::NodeFd;
 use crate::host::lock::LockKind;
 use crate::host::{Description, Io, Transfer};
-
-/// The listing contains only names. The file referred to by each name, and its
-/// attributes, are resolved when the entry is sent, because the guest kernel
-/// binds the name to the node in the entry.
-#[derive(Debug)]
-pub struct DirListing {
-    entries: Vec<Name>,
-}
-
-impl DirListing {
-    #[must_use]
-    pub fn new(entries: Vec<Name>) -> Self {
-        Self { entries }
-    }
-
-    /// Cookie 0 is the start of the listing, and entry `i` hands out cookie
-    /// `i + 1`.
-    #[must_use]
-    pub fn starting_at(&self, cookie: u64) -> &[Name] {
-        let start = usize::try_from(cookie).unwrap_or(usize::MAX);
-        self.entries.get(start..).unwrap_or_default()
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
 
 #[derive(Debug)]
 pub struct FileHandle {
@@ -203,8 +171,17 @@ impl FileHandle {
 /// A directory has no record locks, only `flock(2)` locks.
 #[derive(Debug)]
 pub struct DirHandle {
-    listing: Arc<DirListing>,
+    listed: ListedDirectory,
     flocks: DirectoryFlocks,
+}
+
+/// What the listings of a directory handle read, as found at its open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ListedDirectory {
+    /// The host directory, then the rule children.
+    HostBacked,
+    /// The rule children alone, of a directory the namespace synthesizes.
+    Synthesized,
 }
 
 /// Where the `flock(2)` locks of a directory handle are.
@@ -220,11 +197,13 @@ pub enum DirectoryFlocks {
 
 impl DirHandle {
     #[must_use]
-    pub fn new(listing: DirListing, flocks: DirectoryFlocks) -> Self {
-        Self {
-            listing: Arc::new(listing),
-            flocks,
-        }
+    pub fn new(listed: ListedDirectory, flocks: DirectoryFlocks) -> Self {
+        Self { listed, flocks }
+    }
+
+    #[must_use]
+    pub fn listed(&self) -> ListedDirectory {
+        self.listed
     }
 
     #[must_use]
@@ -281,8 +260,8 @@ struct Entry {
     /// open file whose names are all gone still has its attributes. The page
     /// cache of a regular file has a reference to the descriptor for its own
     /// use, and a file of any other kind has no page cache, so every kind of
-    /// handle needs this reference. `None` for a directory whose listing came
-    /// from no descriptor of the node.
+    /// handle needs this reference. `None` for a directory whose host
+    /// directory was opened from no descriptor of the node.
     _node_descriptor: Option<NodeFd>,
 }
 
@@ -363,9 +342,9 @@ impl HandleTable {
         }
     }
 
-    pub fn listing(&self, id: u64) -> Result<Arc<DirListing>, Errno> {
+    pub fn directory(&self, id: u64) -> Result<Arc<DirHandle>, Errno> {
         match self.get(id) {
-            Some(Handle::Directory(directory)) => Ok(Arc::clone(&directory.listing)),
+            Some(Handle::Directory(directory)) => Ok(directory),
             Some(Handle::File(_)) => Err(Errno::NOTDIR),
             None => Err(Errno::BADF),
         }
@@ -418,10 +397,6 @@ mod tests {
     use crate::host::lock::{FlockMode, LockKind, LockRange};
     use voidport_test_host::TempDir;
 
-    fn name(raw: &str) -> Name {
-        Name::new(raw).expect("valid name")
-    }
-
     fn membership(pinned: &OwnedFd) -> Membership {
         let identity = crate::host::attr::HostAttr::of(pinned.as_fd())
             .expect("stattable")
@@ -448,18 +423,6 @@ mod tests {
         );
         let io = Io::reopen(pinned.as_fd(), OFlags::RDWR).expect("the path descriptor reopens");
         FileHandle::new(Backing::Own(io), membership(&pinned), OFlags::RDWR)
-    }
-
-    #[test]
-    fn a_listing_hands_out_cookies_that_resume_and_rewind() {
-        let listing = DirListing::new(["a", "b", "c"].map(name).to_vec());
-        assert_eq!(listing.len(), 3);
-        assert!(!listing.is_empty());
-        assert_eq!(listing.starting_at(0).len(), 3);
-        assert_eq!(listing.starting_at(2).len(), 1);
-        assert_eq!(listing.starting_at(3).len(), 0);
-        assert_eq!(listing.starting_at(u64::MAX).len(), 0);
-        assert_eq!(listing.starting_at(1)[0], name("b"));
     }
 
     #[test]
@@ -498,7 +461,7 @@ mod tests {
 
     fn synthesized_directory(flocks: Arc<FileFlocks>) -> Handle {
         Handle::Directory(Arc::new(DirHandle::new(
-            DirListing::new(Vec::new()),
+            ListedDirectory::Synthesized,
             DirectoryFlocks::Synthesized(flocks),
         )))
     }
@@ -630,10 +593,10 @@ mod tests {
 
         assert!(table.file(file).is_ok());
         assert_eq!(table.file(listing).expect_err("a directory"), Errno::ISDIR);
-        assert!(table.listing(listing).is_ok());
-        assert_eq!(table.listing(file).expect_err("a file"), Errno::NOTDIR);
+        assert!(table.directory(listing).is_ok());
+        assert_eq!(table.directory(file).expect_err("a file"), Errno::NOTDIR);
         assert_eq!(table.file(99).expect_err("unknown"), Errno::BADF);
-        assert_eq!(table.listing(99).expect_err("unknown"), Errno::BADF);
+        assert_eq!(table.directory(99).expect_err("unknown"), Errno::BADF);
 
         assert!(table.owned_by(file, 1).is_ok());
         assert_eq!(

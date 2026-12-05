@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use super::allowlist::ChildAllowlist;
+use super::children::{RuleChild, RuleChildIds, RuleChildren};
 use super::mode::ShareMode;
 use super::name::Name;
 use super::path::{NamespacePath, PathError, RulePath};
@@ -186,6 +187,8 @@ type LiteralChildIndex = BTreeMap<NamespacePath, BTreeMap<Name, NamespacePath>>;
 
 type ChildIndex = BTreeMap<NamespacePath, BTreeSet<Name>>;
 
+type RuleChildIndex = BTreeMap<NamespacePath, RuleChildren>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiteralRule {
     pub mode: ShareMode,
@@ -201,6 +204,7 @@ pub struct RuleTable {
     allowlists: KeyedAllowlists,
     literal_children: LiteralChildIndex,
     intermediate_children: ChildIndex,
+    rule_children: RuleChildIndex,
 }
 
 impl RuleTable {
@@ -226,6 +230,12 @@ impl RuleTable {
         let literals = Self::derive_backings(literals, &allowlists)?;
         let (literal_children, intermediate_children) =
             Self::index_children(&literals, &allowlists);
+        let rule_children = index_rule_children(
+            &literal_children,
+            &intermediate_children,
+            &allowlists,
+            &mut RuleChildIds::default(),
+        );
         Ok(Self {
             literals,
             wildcards,
@@ -233,6 +243,7 @@ impl RuleTable {
             allowlists,
             literal_children,
             intermediate_children,
+            rule_children,
         })
     }
 
@@ -302,20 +313,44 @@ impl RuleTable {
             .is_some_and(|names| names.contains(name))
     }
 
-    /// The candidate set for enumerating a synthesized directory. The caller still
-    /// resolves each name, which filters hidden entries.
+    /// The candidates for enumerating a synthesized directory, in the order
+    /// of their ids. The caller still resolves each name, which filters
+    /// hidden entries.
     #[must_use]
-    pub fn structural_children(&self, directory: &NamespacePath) -> BTreeSet<Name> {
-        let mut names: BTreeSet<Name> = self
-            .literal_children
+    pub fn structural_children(&self, directory: &NamespacePath) -> &[RuleChild] {
+        self.rule_children
             .get(directory)
-            .map(|children| children.keys().cloned().collect())
-            .unwrap_or_default();
-        if let Some(children) = self.intermediate_children.get(directory) {
-            names.extend(children.iter().cloned());
+            .map(RuleChildren::structural)
+            .unwrap_or_default()
+    }
+
+    /// The candidates a host-backed directory lists after its host entries,
+    /// in the order of their ids.
+    pub(crate) fn children_after_host_entries(&self, directory: &NamespacePath) -> &[RuleChild] {
+        self.rule_children
+            .get(directory)
+            .map(RuleChildren::after_host_entries)
+            .unwrap_or_default()
+    }
+
+    /// Whether a host-backed `directory` lists `name` after its host
+    /// entries, from the rules, and not among them.
+    pub(crate) fn lists_after_host_entries(&self, directory: &NamespacePath, name: &Name) -> bool {
+        self.rule_children
+            .get(directory)
+            .is_some_and(|children| children.lists_after_host_entries(name))
+    }
+
+    /// Gives every rule child the id it has in `previous`, the table this one
+    /// replaces, so a listing that resumes after an id `previous` handed out
+    /// resumes in this table where it left off. A child that `previous` does
+    /// not give its directory takes the next id of `ids`, and so does every
+    /// child where there is no `previous`.
+    pub fn number_children_after(&mut self, previous: Option<&Self>, ids: &mut RuleChildIds) {
+        for (directory, children) in &mut self.rule_children {
+            let before = previous.and_then(|previous| previous.rule_children.get(directory));
+            children.number_after(before, ids);
         }
-        names.extend(self.allowlisted_names(directory).cloned());
-        names
     }
 
     /// The server opens these as `O_PATH` descriptors when it builds a namespace:
@@ -328,26 +363,6 @@ impl RuleTable {
             .map(HostBacking::graft)
             .chain(self.allowlists.values().map(ChildAllowlist::graft))
             .collect()
-    }
-
-    pub(crate) fn allowlisted_names(
-        &self,
-        directory: &NamespacePath,
-    ) -> impl Iterator<Item = &Name> {
-        self.allowlists
-            .get(directory)
-            .into_iter()
-            .flat_map(ChildAllowlist::names)
-    }
-
-    pub(crate) fn literal_child_names(
-        &self,
-        directory: &NamespacePath,
-    ) -> impl Iterator<Item = &Name> {
-        self.literal_children
-            .get(directory)
-            .into_iter()
-            .flat_map(|children| children.keys())
     }
 
     /// Rules are sorted by key before inspection, so the defect reported for a
@@ -623,6 +638,40 @@ fn leading_components(
     (0..components).map(move |depth| (path.prefix(depth), path.components()[depth].clone()))
 }
 
+/// The children of every directory a rule names a child of, numbered from
+/// `ids`.
+fn index_rule_children(
+    literal_children: &LiteralChildIndex,
+    intermediate_children: &ChildIndex,
+    allowlists: &KeyedAllowlists,
+    ids: &mut RuleChildIds,
+) -> RuleChildIndex {
+    let directories: BTreeSet<&NamespacePath> = literal_children
+        .keys()
+        .chain(intermediate_children.keys())
+        .chain(allowlists.keys())
+        .collect();
+    directories
+        .into_iter()
+        .map(|directory| {
+            let literal = literal_children.get(directory);
+            let allowlist = allowlists.get(directory);
+            let structural: BTreeSet<&Name> = literal
+                .into_iter()
+                .flat_map(BTreeMap::keys)
+                .chain(intermediate_children.get(directory).into_iter().flatten())
+                .chain(allowlist.into_iter().flat_map(ChildAllowlist::names))
+                .collect();
+            let after_host_entries = |name: &Name| {
+                literal.is_some_and(|children| children.contains_key(name))
+                    || allowlist.is_some_and(|allowlist| allowlist.covers(name))
+            };
+            let children = RuleChildren::new(structural, after_host_entries, ids);
+            (directory.clone(), children)
+        })
+        .collect()
+}
+
 /// Each directory with the children named under it.
 fn group_by_directory<Child, Children>(
     entries: impl Iterator<Item = (NamespacePath, Child)>,
@@ -717,6 +766,14 @@ mod tests {
 
     fn name(raw: &str) -> Name {
         Name::new(raw).expect("valid name")
+    }
+
+    fn structural(table: &RuleTable, raw: &str) -> Vec<Name> {
+        table
+            .structural_children(&path(raw))
+            .iter()
+            .map(|child| child.name().clone())
+            .collect()
     }
 
     fn backing_of(table: &RuleTable, raw: &str) -> Option<String> {
@@ -1270,19 +1327,10 @@ mod tests {
         ])
         .expect("valid table");
 
-        assert_eq!(
-            table.structural_children(&NamespacePath::root()),
-            BTreeSet::from([name("a"), name("hidden")])
-        );
-        assert_eq!(
-            table.structural_children(&path("/a")),
-            BTreeSet::from([name("b")])
-        );
-        assert_eq!(
-            table.structural_children(&path("/a/b")),
-            BTreeSet::from([name("c")])
-        );
-        assert!(table.structural_children(&path("/a/b/c")).is_empty());
+        assert_eq!(structural(&table, "/"), [name("a"), name("hidden")]);
+        assert_eq!(structural(&table, "/a"), [name("b")]);
+        assert_eq!(structural(&table, "/a/b"), [name("c")]);
+        assert_eq!(structural(&table, "/a/b/c"), []);
 
         assert!(table.is_intermediate_child(&NamespacePath::root(), &name("a")));
         assert!(table.is_intermediate_child(&path("/a"), &name("b")));
@@ -1313,6 +1361,6 @@ mod tests {
     fn an_empty_table_is_a_namespace_with_nothing_in_it() {
         let table = RuleTable::build([]).expect("valid table");
         assert_eq!(table, RuleTable::default());
-        assert!(table.structural_children(&NamespacePath::root()).is_empty());
+        assert_eq!(structural(&table, "/"), []);
     }
 }

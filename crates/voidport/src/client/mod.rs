@@ -109,7 +109,7 @@ impl Entry {
 pub struct DirEntry {
     pub name: Buffer,
     pub entry: Entry,
-    pub next_cookie: u64,
+    pub next_cookie: voidport_proto::ops::dir::DirCursor,
     pub entry_type: u32,
 }
 

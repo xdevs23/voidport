@@ -32,6 +32,7 @@
 extern crate alloc;
 
 pub mod allowlist;
+mod children;
 mod glob;
 pub mod mode;
 pub mod name;
@@ -48,6 +49,7 @@ mod test_support;
 mod tests;
 
 pub use allowlist::ChildAllowlist;
+pub use children::{RuleChild, RuleChildId, RuleChildIds};
 pub use mode::{EffectiveMode, ShareMode};
 pub use name::{Name, NameError};
 pub use ownership::{

@@ -22,6 +22,7 @@ mod connection;
 mod dax;
 mod device_number;
 mod diag;
+mod dir;
 mod direct;
 mod file_ops;
 mod folio;

@@ -5,19 +5,24 @@
 
 use voidport_test_client as support;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use support::Fixture;
 use support::relay::{Cut, Latch, Relay};
 use voidport::client::{Caller, Client, Memory, Origin};
-use voidport::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
+use voidport::fuse::dir::{
+    DirCursors, DirectoryEntry, DirectoryRead, DirectorySink, read_directory,
+};
 use voidport::mount::Privileged;
 use voidport::url::MountUrl;
 use voidport_proto::opcode::Opcode;
 
+/// The bytes a kernel asks for to read a directory: one page.
+const KERNEL_LISTING_SIZE: u32 = 4096;
+
 struct Collector {
     names: Vec<Vec<u8>>,
-    /// The cookie of each entry accepted, in order.
+    /// The offset of each entry accepted, in order.
     offsets: Vec<u64>,
     /// The node ids accepted, which a real kernel accounts for itself and this
     /// test therefore has to give back by hand.
@@ -68,6 +73,19 @@ impl DirectorySink for Collector {
     fn counts_lookups(&self) -> bool {
         self.counts
     }
+
+    /// A page while the sink takes entries, and nothing once it is full.
+    fn remaining(&self) -> u32 {
+        if self.names.len() >= self.capacity {
+            0
+        } else {
+            KERNEL_LISTING_SIZE
+        }
+    }
+}
+
+fn cursor_table() -> Arc<Mutex<DirCursors>> {
+    Arc::new(Mutex::new(DirCursors::default()))
 }
 
 fn session(fixture: &Fixture, runtime: &tokio::runtime::Runtime) -> Arc<Client> {
@@ -82,11 +100,12 @@ fn session(fixture: &Fixture, runtime: &tokio::runtime::Runtime) -> Arc<Client> 
         .expect("the mount is accepted")
 }
 
-fn at(node_id: u64, handle: u64, cookie: u64) -> DirectoryRead {
+fn at(node_id: u64, handle: u64, offset: u64, cursors: &Arc<Mutex<DirCursors>>) -> DirectoryRead {
     DirectoryRead {
         node_id,
         handle,
-        cookie,
+        offset,
+        cursors: Arc::clone(cursors),
     }
 }
 
@@ -168,9 +187,15 @@ fn a_plain_directory_read_gives_every_counted_lookup_back() {
                 .open(origin, root, 0)
                 .await
                 .unwrap_or_else(|error| panic!("opendir {round} failed: {error:?}"));
-            let sink = read(&client, origin, at(root, handle, 0), Collector::plain())
-                .await
-                .unwrap_or_else(|error| panic!("readdir {round} failed: {error:?}"));
+            let cursors = cursor_table();
+            let sink = read(
+                &client,
+                origin,
+                at(root, handle, 0, &cursors),
+                Collector::plain(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("readdir {round} failed: {error:?}"));
             client
                 .release(caller, root, handle, 0, None, false)
                 .await
@@ -204,9 +229,15 @@ fn entries_a_full_buffer_refuses_are_given_back() {
         let handle = client.open(origin, root, 0).await.expect("opendir");
         // A buffer with room for exactly one entry: the client asks the wire for
         // a page of entries and the "kernel" refuses all but one of them.
-        let sink = read(&client, origin, at(root, handle, 0), Collector::counting(1))
-            .await
-            .expect("readdir");
+        let cursors = cursor_table();
+        let sink = read(
+            &client,
+            origin,
+            at(root, handle, 0, &cursors),
+            Collector::counting(1),
+        )
+        .await
+        .expect("readdir");
         assert_eq!(sink.names.len(), 1);
         client
             .release(caller, root, handle, 0, None, false)
@@ -259,12 +290,23 @@ fn two_reads_of_one_handle_at_once_leave_nothing_behind() {
         runtime.block_on(async {
             let root = client.root_node_id();
             let handle = client.open(origin, root, 0).await.expect("opendir");
-            // Two reads of one handle at the same cookie, in flight together.
+            let cursors = cursor_table();
+            // Two reads of one handle at the same offset, in flight together.
             // The kernel serializes readdir per open file description, so a
             // mount never does this; the accounting may not depend on that.
             let (one, two) = tokio::join!(
-                read(&client, origin, at(root, handle, 0), Collector::counting(1)),
-                read(&client, origin, at(root, handle, 0), Collector::counting(1)),
+                read(
+                    &client,
+                    origin,
+                    at(root, handle, 0, &cursors),
+                    Collector::counting(1),
+                ),
+                read(
+                    &client,
+                    origin,
+                    at(root, handle, 0, &cursors),
+                    Collector::counting(1),
+                ),
             );
             let (first, second) = (one.expect("the first read"), two.expect("the second read"));
 
@@ -310,13 +352,14 @@ fn a_one_entry_at_a_time_walk_counts_every_entry_exactly_once() {
                 .open(origin, root, 0)
                 .await
                 .unwrap_or_else(|error| panic!("opendir {round} failed: {error:?}"));
-            let mut cookie = 0;
+            let cursors = cursor_table();
+            let mut offset = 0;
             let mut walked: Vec<Vec<u8>> = Vec::new();
             loop {
                 let sink = read(
                     &client,
                     origin,
-                    at(root, handle, cookie),
+                    at(root, handle, offset, &cursors),
                     Collector::counting(1),
                 )
                 .await
@@ -324,7 +367,7 @@ fn a_one_entry_at_a_time_walk_counts_every_entry_exactly_once() {
                 if sink.names.is_empty() {
                     break;
                 }
-                cookie = sink.resume();
+                offset = sink.resume();
                 walked.extend(sink.names);
                 for node_id in sink.accepted {
                     client.forget(caller, node_id, 1).await;

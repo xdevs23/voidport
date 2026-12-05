@@ -11,7 +11,7 @@ use std::path::Path;
 use rustix::fs::OFlags;
 use support::Dial;
 use support::fixture::Fixture;
-use support::wire::{ROOT, WireClient};
+use support::wire::{DirCursor, ROOT, WireClient};
 use voidport_control::{Reply, Request};
 use voidport_test_support::create_directory;
 
@@ -30,7 +30,7 @@ fn walk(client: &mut WireClient, directory: u64) -> Vec<u64> {
         .open(directory, OFlags::RDONLY)
         .expect("the directory opens");
     let mut ids = Vec::new();
-    let mut cookie = 0;
+    let mut cookie = DirCursor::START;
     loop {
         let batch = client
             .readdirplus(directory, handle, cookie, 64 * 1024)

@@ -290,7 +290,7 @@ impl Destination for Entries {
         self.listed.push(DirEntry {
             name: attempt.copied(item.tail)?,
             entry: Entry::of(&item.header.entry),
-            next_cookie: item.header.next_cookie.get(),
+            next_cookie: item.header.next_cookie,
             entry_type: item.header.entry_type()? as u32,
         });
         Ok(())
@@ -1463,7 +1463,7 @@ pub(crate) mod tests {
     use voidport_memory::{Ask, Memory};
     use voidport_proto::attr::EntryOut;
     use voidport_proto::length::wire_len;
-    use voidport_proto::ops::dir::{DirEntryWriter, EntryType, ReaddirplusResponse};
+    use voidport_proto::ops::dir::{DirCursor, DirEntryWriter, EntryType, ReaddirplusResponse};
     use voidport_proto::ops::file::ReadResponse;
     use voidportd::data::SocketTransport;
     use zerocopy::FromZeros as _;
@@ -1804,7 +1804,14 @@ pub(crate) mod tests {
         let mut out = EntryOut::new_zeroed();
         out.node_id = zerocopy::byteorder::little_endian::U64::new(node_id);
         let name_len = wire_len(name.len()).expect("a short name");
-        let header = DirEntryHeader::new(out, node_id, EntryType::Regular, name_len);
+        let mut cursor = [0; 16];
+        cursor[..8].copy_from_slice(&node_id.to_le_bytes());
+        let header = DirEntryHeader::new(
+            out,
+            DirCursor::from_bytes(cursor),
+            EntryType::Regular,
+            name_len,
+        );
         let mut buffer = [0u8; 512];
         let mut writer = DirEntryWriter::new(&mut buffer);
         writer.push(&header, name).expect("fits");

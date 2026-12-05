@@ -22,6 +22,7 @@ use voidport_proto::opcode::NotificationOpcode;
 use voidport_proto::ops::connection::{
     CancelRequest, OutcomeRequest, OutcomeResponse, RetireRequest, RetireResponse,
 };
+pub use voidport_proto::ops::dir::DirCursor;
 use voidport_proto::ops::dir::{
     DirEntryHeader, LinkRequest, LinkResponse, MkdirRequest, MkdirResponse, MknodRequest,
     MknodResponse, ReaddirplusRequest, RenameRequest, RenameResponse, RmdirRequest, RmdirResponse,
@@ -179,7 +180,7 @@ impl Entry {
 pub struct DirEntry {
     pub name: Vec<u8>,
     pub entry: Entry,
-    pub next_cookie: u64,
+    pub next_cookie: DirCursor,
     pub entry_type: u32,
 }
 
@@ -758,7 +759,7 @@ impl WireClient {
         &mut self,
         node: u64,
         handle: u64,
-        cookie: u64,
+        cookie: DirCursor,
         size: u32,
     ) -> Result<Vec<DirEntry>, i32> {
         self.readdirplus_page(node, handle, cookie, size)
@@ -777,12 +778,12 @@ impl WireClient {
         &mut self,
         node: u64,
         handle: u64,
-        cookie: u64,
+        cookie: DirCursor,
         size: u32,
     ) -> Result<(Vec<DirEntry>, bool), i32> {
         let body = ReaddirplusRequest {
             handle: U64::new(handle),
-            cookie: U64::new(cookie),
+            cookie,
             size: U32::new(size),
             reserved: U32::ZERO,
         };
@@ -807,7 +808,7 @@ impl WireClient {
                 DirEntry {
                     name: item.tail.to_vec(),
                     entry: Entry::of(&item.header.entry),
-                    next_cookie: item.header.next_cookie.get(),
+                    next_cookie: item.header.next_cookie,
                     entry_type: item.header.entry_type().expect("valid entry type") as u32,
                 }
             })
@@ -825,7 +826,7 @@ impl WireClient {
     pub fn list(&mut self, node: u64) -> Result<Vec<DirEntry>, i32> {
         let handle = self.open(node, OFlags::RDONLY)?;
         let mut entries = Vec::new();
-        let mut cookie = 0;
+        let mut cookie = DirCursor::START;
         loop {
             let (batch, exhausted) = self.readdirplus_page(node, handle, cookie, 64 * 1024)?;
             if let Some(last) = batch.last() {

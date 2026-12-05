@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use voidport_control::{AuthMode, HostDirectIo, NamespaceName, PermissionMode};
-use voidport_rules::{Ownership, RuleTable, XattrRules};
+use voidport_rules::{Ownership, RuleChildIds, RuleTable, XattrRules};
 
 use crate::host::Grafts;
 
@@ -90,6 +90,15 @@ impl Namespace {
     #[must_use]
     pub fn rules(&self) -> &RuleTable {
         &self.rules
+    }
+
+    /// Gives the rule children the ids `previous`, the namespace this one
+    /// replaces, gave them, and new ones from `ids`
+    /// ([`RuleTable::number_children_after`]), so a listing resumes across
+    /// the rebuild where it left off.
+    pub fn number_rule_children_after(&mut self, previous: Option<&Self>, ids: &mut RuleChildIds) {
+        self.rules
+            .number_children_after(previous.map(Self::rules), ids);
     }
 
     #[must_use]

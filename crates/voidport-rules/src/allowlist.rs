@@ -211,7 +211,8 @@ mod tests {
         assert_eq!(
             table
                 .structural_children(&path("/nix/store"))
-                .into_iter()
+                .iter()
+                .map(|child| child.name().clone())
                 .collect::<Vec<_>>(),
             names(&["bash", "glibc", "shared"])
         );
@@ -229,8 +230,10 @@ mod tests {
         );
     }
 
+    /// The host directory of the base has `shared` too, which the allowlist
+    /// lists from its own graft, once, among the allowlisted names.
     #[test]
-    fn a_listing_keeps_the_host_order_lists_a_shared_name_once_and_appends_the_rest() {
+    fn a_listing_keeps_the_host_order_of_unlisted_names_then_lists_every_allowlisted_one() {
         let table = store_table();
         let listed = table.enumerate(
             &dir(&table, "/nix/store"),
@@ -240,16 +243,16 @@ mod tests {
             listing(&listed),
             [
                 r#"new-build Rw graft="/srv/vm/nix-store" relative="new-build""#.to_owned(),
-                r#"shared Ro graft="/nix/store" relative="shared""#.to_owned(),
                 r#".lock Rw graft="/srv/vm/nix-store" relative=".lock""#.to_owned(),
                 r#"bash Ro graft="/nix/store" relative="bash""#.to_owned(),
                 r#"glibc Ro graft="/nix/store" relative="glibc""#.to_owned(),
+                r#"shared Ro graft="/nix/store" relative="shared""#.to_owned(),
             ]
         );
     }
 
     #[test]
-    fn a_listing_appends_literal_children_before_listed_ones_and_never_twice() {
+    fn a_listing_lists_a_name_a_literal_rule_and_the_allowlist_both_give_once() {
         let table = table([
             base(),
             RuleSpec::new("/nix/store", ShareMode::Ro)

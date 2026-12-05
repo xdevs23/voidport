@@ -57,7 +57,9 @@ use crate::client::{
 };
 use crate::fuse::attr::{present_attributes, time_change, timespec};
 use crate::fuse::cache::MountCache;
-use crate::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
+use crate::fuse::dir::{
+    DirectoryEntry, DirectoryRead, DirectorySink, OpenDirectories, read_directory,
+};
 use crate::fuse::inflight::{Delivery, Signals};
 use crate::fuse::kept::{Epoch, Kept};
 use crate::fuse::pages::PageCache;
@@ -167,6 +169,7 @@ pub struct VoidportFs {
     present: Presentation,
     inflight: Arc<InFlight>,
     cache: Arc<MountCache>,
+    directories: Arc<OpenDirectories>,
 }
 
 impl VoidportFs {
@@ -192,6 +195,7 @@ impl VoidportFs {
             present,
             inflight,
             cache: Arc::new(MountCache::new(feed, streams, file_io, memory)?),
+            directories: Arc::default(),
         })
     }
 
@@ -730,16 +734,36 @@ impl VoidportFs {
     /// either.
     fn opendir(&self, request: Request, open: Open, reply: ReplyOpen) {
         let (client, caller) = (self.client(), caller_of(request));
+        let directories = Arc::clone(&self.directories);
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
                 caller,
                 interrupt: &interrupt,
             };
-            match client.open(origin, open.node, open.flags.bits()).await {
+            let opened = match client.open(origin, open.node, open.flags.bits()).await {
+                Ok(handle) => directories
+                    .open(client.memory(), handle)
+                    .await
+                    .map(|()| handle),
+                Err(error) => Err(error),
+            };
+            match opened {
                 Ok(handle) => reply.opened(handle, FopenFlags::empty()),
                 Err(error) => reply.error(error),
             }
         });
+    }
+
+    /// The handle names the cursor table its `opendir` made, which a handle
+    /// the kernel never opened has none of.
+    fn directory_read(&self, read: Readdir) -> Result<DirectoryRead, Errno> {
+        let cursors = self.directories.cursors(read.handle).ok_or(Errno::BADF)?;
+        Ok(DirectoryRead {
+            node_id: read.node,
+            handle: read.handle,
+            offset: read.offset,
+            cursors,
+        })
     }
 
     /// The kernel does no `nlookup` accounting for this call, so every entry
@@ -749,15 +773,14 @@ impl VoidportFs {
     fn readdir(&self, request: Request, read: Readdir, reply: ReplyDirectory) {
         let (client, caller) = (self.client(), caller_of(request));
         let privileged = self.present.privileged;
+        let read = match self.directory_read(read) {
+            Ok(read) => read,
+            Err(error) => return reply.error(error),
+        };
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
                 caller,
                 interrupt: &interrupt,
-            };
-            let read = DirectoryRead {
-                node_id: read.node,
-                handle: read.handle,
-                cookie: read.offset,
             };
             let (sink, outcome) =
                 read_directory(&client, origin, read, privileged, PlainSink { reply }).await;
@@ -773,15 +796,14 @@ impl VoidportFs {
     fn readdirplus(&self, request: Request, read: Readdir, reply: ReplyDirectoryPlus) {
         let (client, caller, present) = (self.client(), caller_of(request), self.present);
         let pages = self.pages();
+        let read = match self.directory_read(read) {
+            Ok(read) => read,
+            Err(error) => return reply.error(error),
+        };
         self.spawn(request, |interrupt| async move {
             let origin = Origin {
                 caller,
                 interrupt: &interrupt,
-            };
-            let read = DirectoryRead {
-                node_id: read.node,
-                handle: read.handle,
-                cookie: read.offset,
             };
             let sink = PlusSink {
                 reply,
@@ -804,9 +826,10 @@ impl VoidportFs {
     }
 
     /// No interrupt ends it, as no interrupt ends a release. A directory does
-    /// not have pages to drop.
+    /// not have pages to drop. Its cursor table goes with it.
     fn releasedir(&self, request: Request, release: Release, reply: ReplyEmpty) {
         let (client, caller) = (self.client(), caller_of(request));
+        self.directories.close(release.handle);
         self.spawn(request, |_| async move {
             answer(reply, release_handle(&client, caller, release).await);
         });
@@ -1332,6 +1355,10 @@ impl DirectorySink for PlusSink {
     fn counts_lookups(&self) -> bool {
         true
     }
+
+    fn remaining(&self) -> u32 {
+        self.reply.remaining()
+    }
 }
 
 struct PlainSink {
@@ -1350,6 +1377,10 @@ impl DirectorySink for PlainSink {
 
     fn counts_lookups(&self) -> bool {
         false
+    }
+
+    fn remaining(&self) -> u32 {
+        self.reply.remaining()
     }
 }
 

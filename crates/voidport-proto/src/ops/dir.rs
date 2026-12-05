@@ -205,12 +205,59 @@ wire_struct! {
 
 wire_body!(response SymlinkResponse => Opcode::Symlink);
 
+/// A position in a listing, whose bytes only the server that handed it out
+/// reads. [`DirCursor::START`] is the start of the listing, and every other
+/// cursor is the [`DirEntryHeader::next_cookie`] of an entry the server sent.
+/// A client resumes from a cursor and compares cursors, and nothing else. For
+/// an entry of the host directory the server passes the `d_off` the host file
+/// system gave it through verbatim, so two such entries hand out one cursor
+/// wherever that file system gives them one `d_off`, as a hashed directory
+/// may for two names whose hashes collide. A reply whose entry hands back the
+/// cursor it was asked from has made no progress.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    zerocopy::FromBytes,
+    zerocopy::Immutable,
+    zerocopy::IntoBytes,
+    zerocopy::KnownLayout,
+    zerocopy::Unaligned,
+)]
+#[repr(transparent)]
+pub struct DirCursor([u8; 16]);
+
+impl DirCursor {
+    pub const START: Self = Self([0; 16]);
+
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+
+    #[must_use]
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.0
+    }
+
+    #[must_use]
+    pub fn is_start(self) -> bool {
+        self == Self::START
+    }
+}
+
 wire_struct! {
     pub struct ReaddirplusRequest {
         pub handle: U64,
-        /// 0 starts at the beginning, otherwise the
+        /// [`DirCursor::START`] starts at the beginning, otherwise the
         /// [`DirEntryHeader::next_cookie`] of the last entry consumed.
-        pub cookie: U64,
+        pub cookie: DirCursor,
         /// The server stops before an entry that would take the entries it
         /// sent past this, and it allocates nothing by it.
         pub size: U32,
@@ -232,34 +279,13 @@ wire_struct! {
 wire_body!(response ReaddirplusResponse => Opcode::Readdirplus, pieces = DirEntries);
 
 /// Each entry is at least a [`DirEntryHeader`] long, so a reply has at most
-/// `size` divided by that many length words. A server keeps a copy of the
-/// reply in a buffer of this size in case the connection is lost, and a client
-/// receives the reply into a buffer of the same size.
+/// `size` divided by that many length words. A reply is never longer, so a
+/// client receives it into a buffer of this size.
 #[must_use]
 pub const fn listing_reply_bound(size: u32) -> usize {
     let size = size as usize;
     crate::frame::FrameWriter::response_len::<ReaddirplusResponse>(0)
         + crate::piece::stream_len(size / core::mem::size_of::<DirEntryHeader>(), size)
-}
-
-/// The longest reply to a request for `size` bytes that entries with names of
-/// `name_lens` bytes, in listing order, can make. Once the entries passed are
-/// longer than `size`, `size` alone bounds the reply: an entry gone by the
-/// time the reply is built leaves room for one after it.
-#[must_use]
-pub fn listing_reply_bound_for(name_lens: impl IntoIterator<Item = usize>, size: u32) -> usize {
-    let size = size as usize;
-    let header = core::mem::size_of::<DirEntryHeader>();
-    let (pieces, bytes) = name_lens
-        .into_iter()
-        .try_fold((0, 0), |(pieces, bytes), name_len| {
-            (bytes <= size).then_some((pieces + 1, bytes + header + name_len))
-        })
-        .map_or((size / header, size), |(pieces, bytes)| {
-            (pieces.min(size / header), bytes.min(size))
-        });
-    crate::frame::FrameWriter::response_len::<ReaddirplusResponse>(0)
-        + crate::piece::stream_len(pieces, bytes)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -316,7 +342,7 @@ wire_struct! {
     /// with `forget`.
     pub struct DirEntryHeader {
         pub entry: EntryOut,
-        pub next_cookie: U64,
+        pub next_cookie: DirCursor,
         /// Unvalidated wire storage, read through [`DirEntryHeader::entry_type`].
         entry_type: U32,
         pub name_len: U32,
@@ -333,10 +359,15 @@ impl DirEntryHeader {
     }
 
     #[must_use]
-    pub fn new(entry: EntryOut, next_cookie: u64, entry_type: EntryType, name_len: u32) -> Self {
+    pub fn new(
+        entry: EntryOut,
+        next_cookie: DirCursor,
+        entry_type: EntryType,
+        name_len: u32,
+    ) -> Self {
         Self {
             entry,
-            next_cookie: U64::new(next_cookie),
+            next_cookie,
             entry_type: U32::new(entry_type as u32),
             name_len: U32::new(name_len),
         }
@@ -360,7 +391,8 @@ mod tests {
     #[test]
     fn directory_types_are_checked_without_changing_wire_layout() {
         for raw in 0..=255 {
-            let mut header = DirEntryHeader::new(EntryOut::default(), 1, EntryType::Unknown, 0);
+            let mut header =
+                DirEntryHeader::new(EntryOut::default(), DirCursor::START, EntryType::Unknown, 0);
             header.entry_type = U32::new(raw);
             let expected = matches!(raw, 0 | 1 | 2 | 4 | 6 | 8 | 10 | 12);
             assert_eq!(header.entry_type().is_ok(), expected, "type {raw}");
@@ -372,29 +404,25 @@ mod tests {
     }
 
     #[test]
-    fn a_listing_reply_is_bounded_by_its_entries_and_by_the_size_asked_for() {
-        let header = core::mem::size_of::<DirEntryHeader>();
-        let head = crate::frame::FrameWriter::response_len::<ReaddirplusResponse>(0);
-        let size = 4 * u32::try_from(header).unwrap();
-        assert_eq!(
-            listing_reply_bound_for([], size),
-            head + crate::piece::stream_len(0, 0)
-        );
-        assert_eq!(
-            listing_reply_bound_for([3, 5], size),
-            head + crate::piece::stream_len(2, 2 * header + 8),
-            "the entries are shorter than the size"
-        );
-        assert_eq!(
-            listing_reply_bound_for([1, 1, 1, header], size),
-            head + crate::piece::stream_len(4, size as usize),
-            "the last entry passes the size"
-        );
-        assert_eq!(
-            listing_reply_bound_for(core::iter::repeat_n(header, 9), size),
-            listing_reply_bound(size),
-            "entries past the size"
-        );
+    fn a_cursor_travels_as_its_sixteen_bytes_and_only_zeros_start_a_listing() {
+        use zerocopy::IntoBytes;
+
+        let bytes = [
+            0xff, 0, 0x80, 7, 0, 0, 0x10, 0xfe, 1, 0, 0, 0, 0, 0, 0, 0x80,
+        ];
+        let cursor = DirCursor::from_bytes(bytes);
+        assert_eq!(cursor.to_bytes(), bytes);
+        assert!(!cursor.is_start());
+        assert!(DirCursor::START.is_start());
+        assert_eq!(DirCursor::default(), DirCursor::START);
+        for at in 0..16 {
+            let mut one_bit = [0; 16];
+            one_bit[at] = 1;
+            assert!(!DirCursor::from_bytes(one_bit).is_start(), "byte {at}");
+        }
+        let header = DirEntryHeader::new(EntryOut::default(), cursor, EntryType::Regular, 0);
+        let at = core::mem::offset_of!(DirEntryHeader, next_cookie);
+        assert_eq!(header.as_bytes()[at..at + 16], bytes);
     }
 
     #[test]
@@ -420,7 +448,7 @@ mod tests {
         }
         assert_eq!(
             core::mem::size_of::<DirEntryHeader>(),
-            core::mem::size_of::<EntryOut>() + 16
+            core::mem::size_of::<EntryOut>() + core::mem::size_of::<DirCursor>() + 8
         );
     }
 }

@@ -21,7 +21,7 @@ use voidport_proto::ops::connection::{
     CancelRequest, OutcomeRequest, OutcomeResponse, RetireRequest, RetireResponse, outcome_state,
 };
 use voidport_proto::ops::dir::{
-    LinkRequest, LinkResponse, MkdirRequest, MkdirResponse, MknodRequest, MknodResponse,
+    DirCursor, LinkRequest, LinkResponse, MkdirRequest, MkdirResponse, MknodRequest, MknodResponse,
     ReaddirplusRequest, ReaddirplusResponse, RenameRequest, RenameResponse, RmdirRequest,
     RmdirResponse, SymlinkRequest, SymlinkResponse, UnlinkRequest, UnlinkResponse,
 };
@@ -1017,7 +1017,7 @@ fn handle_and_subscription_request_samples() -> Vec<Sample> {
             "readdirplus request",
             &ReaddirplusRequest {
                 handle: U64::new(4),
-                cookie: U64::new(0),
+                cookie: DirCursor::START,
                 size: U32::new(4096),
                 reserved: U32::ZERO,
             },

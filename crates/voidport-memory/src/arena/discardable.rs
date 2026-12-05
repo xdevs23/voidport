@@ -53,7 +53,7 @@ impl Discardable {
             storage: Storage::Mapped(lent),
             offset: 0,
             len,
-            _release: release,
+            _release: Some(release),
         })
     }
 }

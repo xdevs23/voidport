@@ -1,20 +1,19 @@
-use std::cell::Cell;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
-use rustix::fs::{Dir, OFlags};
+use rustix::fs::OFlags;
 use rustix::io::Errno;
 use voidport_memory::Promise;
 use voidport_proto::ops::handshake::RemovedNames;
-use voidport_rules::Name;
 
 use super::{ParentDir, Rebind, RekeyWanted, Session, Site};
-use crate::data::handle::DirListing;
+use crate::data::handle::ListedDirectory;
 use crate::data::node::{GuestName, Moves, Node, NodeKey, Removal};
 use crate::data::subscribe::NotificationQueue;
 use crate::data::unnamed::NodeFd;
 use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::host::open::{pin_child, pin_relative, reopen};
+use crate::namespace::Namespace;
 
 /// The entry at a site, opened before a removal takes its name.
 #[derive(Debug)]
@@ -27,6 +26,28 @@ impl OpenedEntry {
     #[must_use]
     pub fn identity(&self) -> NodeIdentity {
         self.identity
+    }
+}
+
+/// A host directory open for reading, for as long as one request reads it.
+#[derive(Debug)]
+pub struct HostDirectory {
+    readable: OwnedFd,
+    /// The path descriptor of the node it was opened through, `None` where
+    /// it was opened from its graft.
+    node_descriptor: Option<NodeFd>,
+}
+
+impl HostDirectory {
+    #[must_use]
+    pub fn readable(&self) -> BorrowedFd<'_> {
+        self.readable.as_fd()
+    }
+
+    /// Closes the readable descriptor.
+    #[must_use]
+    pub fn into_node_descriptor(self) -> Option<NodeFd> {
+        self.node_descriptor
     }
 }
 
@@ -52,55 +73,59 @@ impl Session {
         Ok(Some(OpenedEntry { fd, identity }))
     }
 
-    /// A host-backed directory lists the union of its host children and its
-    /// literal-rule children, so a re-targeted graft appears in `ls` as well as
-    /// in `stat`. Host names are consumed one at a time and only admitted
-    /// entries are retained, so the memory a listing costs is the size of the
-    /// listing, not of the host directory.
+    /// What a listing of `node` reads, checked by opening its host directory
+    /// for reading once, which is closed again: a handle keeps no readable
+    /// descriptor, and each readdirplus opens the host directory again
+    /// ([`Self::open_host_directory`]).
     ///
-    /// The path descriptor of the node comes back with the listing where the
-    /// listing was read through it. A synthesized directory and a re-pointed
-    /// graft have none. An open that finds no descriptor left evicts cache
-    /// slots to make room.
-    pub fn materialize(&self, node: &Node) -> Result<(DirListing, Option<NodeFd>), Errno> {
+    /// The path descriptor of the node comes back where the host directory
+    /// was opened through it, for the handle to keep the node reachable while
+    /// it is open. A synthesized directory and a re-pointed graft have none.
+    pub fn open_listing(&self, node: &Node) -> Result<(ListedDirectory, Option<NodeFd>), Errno> {
         let namespace = self.namespace();
         let parent = ParentDir::of(&namespace, node)?;
+        Ok(match self.open_host_directory(&namespace, &parent)? {
+            Some(opened) => (ListedDirectory::HostBacked, opened.into_node_descriptor()),
+            None => (ListedDirectory::Synthesized, None),
+        })
+    }
 
-        let failure = Cell::new(None);
-        let mut pinned = None;
-        let repinned;
-        let entries = match parent.context.backing() {
-            None => namespace
-                .rules()
-                .enumerate(&parent.context, std::iter::empty()),
-            Some(backing) => {
-                let fd = if let Some((_, fd)) = parent.pinned_at(backing, &namespace)? {
-                    let fd: &NodeFd = pinned.insert(fd);
-                    fd.as_fd()
-                } else {
-                    // The cached descriptor of the node no longer names this
-                    // directory: the graft was re-pointed.
-                    let graft = namespace.grafts().graft_of(backing).ok_or(Errno::NOENT)?;
-                    repinned = self
-                        .budget
-                        .open_making_room(|| pin_relative(graft, backing.relative()))?;
-                    repinned.as_fd()
-                };
-                let readable = self
-                    .budget
-                    .open_making_room(|| reopen(fd, OFlags::RDONLY | OFlags::DIRECTORY))?;
-                namespace
-                    .rules()
-                    .enumerate(&parent.context, host_names(readable, &failure)?)
-            }
+    /// The host directory of `parent`, opened for reading, `None` for a
+    /// directory the namespace synthesizes. It is opened from the path
+    /// descriptor of the node, which still names the directory the guest
+    /// opened after a host rename or removal, or from its graft where the
+    /// graft was re-pointed. That descriptor is `O_PATH`, which `getdents`
+    /// cannot use, so the directory is reopened through `/proc/self/fd`. An
+    /// open that finds no descriptor left evicts cache slots to make room.
+    pub fn open_host_directory(
+        &self,
+        namespace: &Namespace,
+        parent: &ParentDir,
+    ) -> Result<Option<HostDirectory>, Errno> {
+        let Some(backing) = parent.context.backing() else {
+            return Ok(None);
         };
-        // A directory the server could not finish reading has not been listed,
-        // and saying otherwise would report a short listing as the whole truth.
-        if let Some(error) = failure.get() {
-            return Err(error);
-        }
-        let entries = entries.into_iter().map(|entry| entry.name).collect();
-        Ok((DirListing::new(entries), pinned))
+        let mut node_descriptor = None;
+        let repinned;
+        let fd = if let Some((_, fd)) = parent.pinned_at(backing, namespace)? {
+            let fd: &NodeFd = node_descriptor.insert(fd);
+            fd.as_fd()
+        } else {
+            // The cached descriptor of the node no longer names this
+            // directory: the graft was re-pointed.
+            let graft = namespace.grafts().graft_of(backing).ok_or(Errno::NOENT)?;
+            repinned = self
+                .budget
+                .open_making_room(|| pin_relative(graft, backing.relative()))?;
+            repinned.as_fd()
+        };
+        let readable = self
+            .budget
+            .open_making_room(|| reopen(fd, OFlags::RDONLY | OFlags::DIRECTORY))?;
+        Ok(Some(HostDirectory {
+            readable,
+            node_descriptor,
+        }))
     }
 
     /// A program may go on using a file whose last name the guest removes, such
@@ -270,37 +295,4 @@ impl Session {
             .upgrade()
             .map_or(0, |sessions| sessions.rebinds.position())
     }
-}
-
-/// `readable` is the directory reopened through `/proc/self/fd`, since the
-/// cached descriptor is `O_PATH`, which `getdents` cannot use. `.` and `..`
-/// are dropped: the client kernel synthesizes them.
-///
-/// A directory that stops being readable part-way ends the stream and records
-/// its errno in `failure`, because an iterator cannot fail, and a quietly short
-/// listing would look like lost files.
-fn host_names(
-    readable: OwnedFd,
-    failure: &Cell<Option<Errno>>,
-) -> Result<impl Iterator<Item = Name>, Errno> {
-    let mut directory = Dir::new(readable)?;
-    Ok(std::iter::from_fn(move || {
-        loop {
-            match directory.next()? {
-                Ok(entry) => {
-                    let raw = entry.file_name().to_bytes();
-                    if raw != b"."
-                        && raw != b".."
-                        && let Ok(name) = Name::new(raw)
-                    {
-                        return Some(name);
-                    }
-                }
-                Err(error) => {
-                    failure.set(Some(error));
-                    return None;
-                }
-            }
-        }
-    }))
 }

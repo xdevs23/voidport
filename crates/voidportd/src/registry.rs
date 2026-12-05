@@ -3,6 +3,7 @@ use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use voidport_control::{NamespaceName, NamespaceSummary, OwnershipMode};
+use voidport_rules::RuleChildIds;
 
 use crate::namespace::Namespace;
 use crate::records::{RecordError, RecordHome, RecordStore};
@@ -11,6 +12,10 @@ use crate::records::{RecordError, RecordHome, RecordStore};
 pub struct Registry {
     namespaces: BTreeMap<NamespaceName, Arc<Namespace>>,
     records: BTreeMap<NamespaceName, Arc<RecordStore>>,
+    /// Never reset, also not by the removal of a namespace, so a namespace
+    /// created again under a name gives its rule children ids that no
+    /// listing of the one before handed out.
+    rule_child_ids: RuleChildIds,
 }
 
 impl Registry {
@@ -21,7 +26,9 @@ impl Registry {
 
     /// The record store of the name is opened the first time it appears and
     /// carried over on every republish, so a session writing through it never
-    /// finds it swapped.
+    /// finds it swapped. The rule children of the namespace keep the ids the
+    /// namespace it replaces gave them, so a listing resumes across the
+    /// republish where it left off.
     ///
     /// # Errors
     ///
@@ -29,13 +36,17 @@ impl Registry {
     /// read or parsed.
     pub fn insert(
         &mut self,
-        namespace: Namespace,
+        mut namespace: Namespace,
         home: &RecordHome,
     ) -> Result<Option<Arc<Namespace>>, RecordError> {
         let name = namespace.name().clone();
         if let Entry::Vacant(vacant) = self.records.entry(name.clone()) {
             let _opened = vacant.insert(RecordStore::open(&name, home)?);
         }
+        namespace.number_rule_children_after(
+            self.namespaces.get(&name).map(Arc::as_ref),
+            &mut self.rule_child_ids,
+        );
         Ok(self.namespaces.insert(name, Arc::new(namespace)))
     }
 
@@ -210,6 +221,64 @@ mod tests {
                 .structural_children(&NamespacePath::default())
                 .len(),
             0
+        );
+    }
+
+    /// Publishes the namespace `project` with a literal rule child under each
+    /// of `children`, and returns each child of its root with its id.
+    fn publish_children(
+        registry: &mut Registry,
+        scratch: &TempDir,
+        children: &[&str],
+    ) -> Vec<(String, u64)> {
+        let rules = children
+            .iter()
+            .map(|child| {
+                Rule::new(format!("/{child}"), ShareMode::Ro).with_target(scratch.as_target())
+            })
+            .collect();
+        drop(
+            registry
+                .insert(namespace("project", rules), &home(scratch))
+                .expect("a store"),
+        );
+        registry
+            .get(&name("project"))
+            .expect("present")
+            .rules()
+            .structural_children(&NamespacePath::default())
+            .iter()
+            .map(|child| (child.name().to_string(), child.id().get()))
+            .collect()
+    }
+
+    /// A listing resumes after the id of the last rule child it listed, so a
+    /// republish must not give that id to another child.
+    #[test]
+    fn a_republished_namespace_keeps_the_ids_of_its_rule_children_and_never_hands_one_out_twice() {
+        let scratch = TempDir::new("registry-child-ids");
+        let mut registry = Registry::new();
+        let id_of = |listed: &[(String, u64)], child: &str| {
+            listed
+                .iter()
+                .find(|(name, _)| name == child)
+                .map(|(_, id)| *id)
+        };
+        let highest = |listed: &[(String, u64)]| listed.iter().map(|(_, id)| *id).max();
+
+        let first = publish_children(&mut registry, &scratch, &["b", "d"]);
+        let second = publish_children(&mut registry, &scratch, &["a", "b", "d"]);
+        for child in ["b", "d"] {
+            assert_eq!(id_of(&first, child), id_of(&second, child), "{child}");
+        }
+        assert!(id_of(&second, "a") > highest(&first), "{second:?}");
+
+        let removed = registry.remove(&name("project")).expect("removed");
+        removed.records.expect("a store went with it").retire();
+        let recreated = publish_children(&mut registry, &scratch, &["b", "d"]);
+        assert!(
+            recreated.iter().all(|(_, id)| Some(*id) > highest(&second)),
+            "a namespace created again under the name takes ids no listing saw: {recreated:?}"
         );
     }
 

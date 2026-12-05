@@ -90,12 +90,12 @@ pub fn open(
         node.require_writable()?;
     }
     if node.is_directory() {
-        let (listing, pinned) = session.materialize(&node)?;
+        let (listed, pinned) = session.open_listing(&node)?;
         let flocks = match node.identity() {
             Some(identity) => DirectoryFlocks::Host(session.locks().join(identity, &mut lock_set)?),
             None => DirectoryFlocks::Synthesized(session.synthesized_flocks().open(node.ino)),
         };
-        let directory = Handle::Directory(Arc::new(DirHandle::new(listing, flocks)));
+        let directory = Handle::Directory(Arc::new(DirHandle::new(listed, flocks)));
         let handle = session
             .handles()
             .insert(&mut place, node.id, directory, pinned);

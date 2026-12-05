@@ -22,7 +22,9 @@ use voidport_proto::length::wire_len;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{REQUEST_HEAD_LEN, ResponseOutcome};
 use voidport_proto::ops::connection::{OutcomeRequest, RetireRequest};
-use voidport_proto::ops::dir::{DirEntryHeader, ReaddirplusRequest, ReaddirplusResponse};
+use voidport_proto::ops::dir::{
+    DirCursor, DirEntryHeader, ReaddirplusRequest, ReaddirplusResponse,
+};
 use voidport_proto::ops::file::{
     FileLock, OpenResponse, SetlkRequest, SetlkResponse, WriteResponse, lock_type, setlk_flags,
 };
@@ -895,7 +897,7 @@ fn a_listing_is_kept_whole_and_counted_once() {
         directory,
         &ReaddirplusRequest {
             handle: U64::new(handle),
-            cookie: U64::ZERO,
+            cookie: DirCursor::START,
             size: U32::new(65536),
             reserved: U32::ZERO,
         },
@@ -946,7 +948,7 @@ fn a_listing_admits_only_the_entries_that_fit() {
         .readdirplus_page(
             directory,
             handle,
-            0,
+            DirCursor::START,
             u32::try_from(4 * entry - 1).expect("small"),
         )
         .expect("the listing");
@@ -959,7 +961,7 @@ fn a_listing_admits_only_the_entries_that_fit() {
             .readdirplus_page(
                 directory,
                 handle,
-                0,
+                DirCursor::START,
                 u32::try_from(entry - 1).expect("small")
             )
             .err(),
@@ -977,7 +979,12 @@ const LONG_NAME: &str = "an-entry-whose-name-is-longer-than-the-room-left";
 fn page_for_s(client: &mut WireClient, directory: u64, handle: u64) -> (Vec<String>, bool) {
     let room = size_of::<DirEntryHeader>() + "s".len();
     let (entries, exhausted) = client
-        .readdirplus_page(directory, handle, 0, u32::try_from(room).expect("small"))
+        .readdirplus_page(
+            directory,
+            handle,
+            DirCursor::START,
+            u32::try_from(room).expect("small"),
+        )
         .expect("the listing");
     (entries.iter().map(DirEntry::name).collect(), exhausted)
 }
@@ -1063,7 +1070,7 @@ fn a_listing_followed_by_a_forget_of_its_directory_still_lists_it() {
         directory,
         &ReaddirplusRequest {
             handle: U64::new(handle),
-            cookie: U64::ZERO,
+            cookie: DirCursor::START,
             size: U32::new(65536),
             reserved: U32::ZERO,
         },

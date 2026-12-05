@@ -5,12 +5,13 @@ use super::guest::{
     set_binary, set_flag, set_string, stat,
 };
 use super::server::{
-    Behaviour, Flow, Listed, Listing, State, Stream, check_large, send, serve_sessions, wire_node,
+    Behaviour, Flow, Listed, Listing, State, Stream, check_large, cursor_after, send,
+    serve_sessions, wire_node,
 };
 use super::trace::Probe;
 use crate::{Result, load_module, unload_module};
 use std::collections::BTreeSet;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::net::{Ipv6Addr, TcpListener};
 use std::os::fd::AsRawFd;
@@ -21,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use voidport_proto::attr::{Attr, EntryOut};
 use voidport_proto::frame::Frame;
 use voidport_proto::opcode::Opcode;
+use voidport_proto::ops::dir::DirCursor;
 use voidport_proto::ops::file::{OpenRequest, ReadRequest, fsync_flags};
 use voidport_proto::ops::node::LookupRequest;
 use zerocopy::byteorder::little_endian::{U32, U64};
@@ -158,34 +160,92 @@ fn parser_contexts() -> Result {
     Ok(())
 }
 
+/// A page whose cursors do not move the listing, which would never end.
 #[derive(Clone, Copy, Debug)]
 enum CookieFault {
+    /// Each entry hands back the cursor of the entry before it.
     Repeat = 1,
-    Regress = 2,
-    Largest = 3,
+    /// Each entry hands back the start of the listing.
+    Start = 2,
 }
 
 impl CookieFault {
-    const ALL: [Self; 3] = [Self::Repeat, Self::Regress, Self::Largest];
+    const ALL: [Self; 2] = [Self::Repeat, Self::Start];
 
-    pub(super) fn next_cookie(self, cookie: u64) -> u64 {
+    pub(super) fn next_cookie(self) -> DirCursor {
         match self {
-            Self::Repeat => cookie,
-            Self::Regress => cookie.saturating_sub(1),
-            Self::Largest => u64::MAX,
-        }
-    }
-
-    fn expected_errno(self) -> i32 {
-        match self {
-            Self::Repeat | Self::Regress => libc::EIO,
-            Self::Largest => libc::EOVERFLOW,
+            Self::Repeat => cursor_after(1),
+            Self::Start => DirCursor::START,
         }
     }
 
     pub(super) fn node(self, entry: u64) -> u64 {
         self as u64 * 100 + entry
     }
+}
+
+/// How far the moved cursor of an entry is from the one it had: past every
+/// entry of the peer, so no moved cursor is one the peer handed out before.
+const MOVED_CURSORS: u64 = 10;
+
+/// The peer hands out cursors whose head has the high bits set and falls from
+/// one entry to the next. `telldir` hands back the positions the module maps
+/// them to, and `seekdir` to one resumes the listing after its entry, in any
+/// order of seeks. A rewind frees the positions of the listings before it, so
+/// a listing over cursors the directory moved meanwhile hands out the first
+/// positions again instead of new ones.
+fn seek_through_listing(directory: &CStr, replies: &Replies) -> Result {
+    let stream = unsafe { libc::opendir(directory.as_ptr()) };
+    if stream.is_null() {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let next = || {
+        unsafe { *libc::__errno_location() = 0 };
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            assert_eq!(errno(), 0, "a listing ends without an error");
+            return None;
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        Some((name.to_bytes().to_vec(), unsafe { libc::telldir(stream) }))
+    };
+    let listed: Vec<(Vec<u8>, libc::c_long)> = std::iter::from_fn(next).collect();
+    let names: Vec<&[u8]> = listed.iter().map(|(name, _)| name.as_slice()).collect();
+    assert_eq!(names, [&b"."[..], b"..", b"a", b"b"]);
+    let after = |wanted: &[u8]| {
+        listed
+            .iter()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, position)| *position)
+            .unwrap()
+    };
+    let resume = |position: libc::c_long| {
+        unsafe { libc::seekdir(stream, position) };
+        next().map(|(name, _)| name)
+    };
+    assert_eq!(resume(after(b"a")).as_deref(), Some(&b"b"[..]));
+    assert_eq!(resume(after(b"..")).as_deref(), Some(&b"a"[..]));
+    assert_eq!(resume(after(b"b")), None, "the listing ends after its last entry");
+    assert_eq!(
+        resume(after(b"a")).as_deref(),
+        Some(&b"b"[..]),
+        "a seek back past the end resumes after its entry"
+    );
+    assert_eq!(
+        resume(after(b"b") + 1000),
+        None,
+        "a position no listing handed out lists nothing"
+    );
+    replies.moved_cursors.store(true, Ordering::SeqCst);
+    unsafe { libc::rewinddir(stream) };
+    let relisted: Vec<(Vec<u8>, libc::c_long)> = std::iter::from_fn(next).collect();
+    replies.moved_cursors.store(false, Ordering::SeqCst);
+    assert_eq!(
+        relisted, listed,
+        "a rewind over moved cursors hands out the positions of the first listing"
+    );
+    unsafe { libc::closedir(stream) };
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -205,6 +265,9 @@ struct Replies {
     oversized: AtomicBool,
     refreshed_mode: Mutex<Option<u32>>,
     cookie_fault: Mutex<Option<CookieFault>>,
+    /// The listing from the start hands out other cursors for its entries,
+    /// as a directory changed since the last listing does.
+    moved_cursors: AtomicBool,
     credentials: AtomicBool,
     credentials_seen: Mutex<BTreeSet<Credential>>,
     path: Mutex<&'static [u8]>,
@@ -275,17 +338,25 @@ impl Behaviour for Replies {
         entry.generation = U64::new((entry.node_id.get() ^ 7).rotate_right(32));
     }
 
-    fn listing(&self, cookie: u64, listing: &mut Listing) {
-        let Some(fault) = *self.cookie_fault.lock().unwrap() else {
+    fn listing(&self, cookie: DirCursor, listing: &mut Listing) {
+        if let Some(fault) = *self.cookie_fault.lock().unwrap() {
+            listing.entries = [(1, b"a"), (2, b"b")]
+                .map(|(entry, name)| Listed {
+                    next_cookie: fault.next_cookie(),
+                    ..Listed::new(fault.node(entry), name)
+                })
+                .into();
+            listing.exhausted = false;
             return;
-        };
-        listing.entries = [(1, b"a"), (2, b"b")]
-            .map(|(entry, name)| Listed {
-                next_cookie: fault.next_cookie(cookie),
-                ..Listed::new(fault.node(entry), name)
-            })
-            .into();
-        listing.exhausted = false;
+        }
+        if cookie.is_start() && self.moved_cursors.load(Ordering::SeqCst) {
+            listing.entries = [(1, b"a"), (2, b"b")]
+                .map(|(entry, name)| Listed {
+                    next_cookie: cursor_after(entry + MOVED_CURSORS),
+                    ..Listed::new(entry, name)
+                })
+                .into();
+        }
     }
 
     fn deliver(
@@ -385,21 +456,20 @@ fn exercise(port: u16, state: &State, replies: &Replies) -> Result {
             })
             .collect();
         *replies.cookie_fault.lock().unwrap() = Some(fault);
-        // A positive previous cookie past the dots makes regression and
-        // repetition distinct, so they do not both degenerate to zero.
-        let listed = list_past_dots("/vfs-options", 10);
+        let listed = list_past_dots("/vfs-options", 2);
         assert_eq!(
             listed.unwrap_err().raw_os_error(),
-            Some(fault.expected_errno()),
+            Some(libc::EIO),
             "cookie fault {fault:?}"
         );
         *replies.cookie_fault.lock().unwrap() = None;
         state.wait_forgotten(1, &expected_forgets)?;
         println!(
-            "vfs acceptance: cookie fault={fault:?} errno={} both exact-ID admissions forgotten",
-            fault.expected_errno()
+            "vfs acceptance: cookie fault={fault:?} errno=EIO both exact-ID admissions forgotten"
         );
     }
+    seek_through_listing(c"/vfs-options", &replies)?;
+    println!("vfs acceptance: telldir and seekdir over opaque high-bit cursors ok");
     let recording = record_hashes()?;
     for name in ["n7000", "n7001"] {
         fs::metadata(format!("/vfs-options/{name}"))?;

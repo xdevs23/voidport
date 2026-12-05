@@ -7,24 +7,28 @@ use voidport_memory::Promise;
 use voidport_proto::length::wire_len;
 use voidport_proto::message::Request;
 use voidport_proto::ops::dir::{
-    DirEntryHeader, DirEntryWriter, LinkRequest, LinkResponse, MkdirRequest, MkdirResponse,
-    MknodRequest, MknodResponse, ReaddirplusRequest, RenameRequest, RenameResponse, RmdirRequest,
-    RmdirResponse, SymlinkRequest, SymlinkResponse, UnlinkRequest, UnlinkResponse,
-    listing_reply_bound_for, rename_flags,
+    DirCursor, DirEntryHeader, DirEntryWriter, LinkRequest, LinkResponse, MkdirRequest,
+    MkdirResponse, MknodRequest, MknodResponse, ReaddirplusRequest, RenameRequest, RenameResponse,
+    RmdirRequest, RmdirResponse, SymlinkRequest, SymlinkResponse, UnlinkRequest, UnlinkResponse,
+    rename_flags,
 };
-use voidport_rules::GuestIds;
+use voidport_rules::{GuestIds, Name, RuleChild};
 
 use super::node::entry_of;
 use super::{Context, Needed, OpResult, Served, name_of};
-use crate::data::handle::DirListing;
+use crate::data::handle::{DirHandle, ListedDirectory};
 use crate::data::node::{Move, Moves, NodeRoom};
 use crate::data::session::{
-    Admission, OpenedEntry, ParentDir, PrivilegedView, Resolved, Session, Site,
+    Admission, HostDirectory, OpenedEntry, ParentDir, PrivilegedView, Resolved, Session, Site,
 };
 use crate::host::attr::NodeIdentity;
 use crate::host::open::{MadeEntry, dup, pin_child, proc_path};
 use crate::host::{HostAttr, HostIdentity};
 use crate::namespace::Namespace;
+
+mod cursor;
+
+pub use cursor::ListingPosition;
 
 pub fn mkdir(
     context: &Context<'_>,
@@ -348,17 +352,20 @@ pub fn symlink(
     })
 }
 
-/// The listing was merged and filtered at opendir, so the cookies are stable
-/// over the view of the namespace, not of the host. The snapshot, the record
-/// table and the policy context are taken once for the whole reply, so the
-/// privileged bits of an entry cost a map lookup.
+/// A reply of a listing that resumes at the position its cursor names: the
+/// host entries the rules leave to the host, in the order the host directory
+/// gives them, then the rule children in the order of their ids
+/// ([`voidport_rules::RuleTable::rule_children`]). Nothing of the listing is
+/// kept between requests. The snapshot, the record table and the policy
+/// context are taken once for the whole reply, so the privileged bits of an
+/// entry cost a map lookup.
 #[derive(Debug)]
 pub struct Listing {
-    entries: Arc<DirListing>,
+    directory: Arc<DirHandle>,
     namespace: Arc<Namespace>,
     privileged: PrivilegedView,
     parent: ParentDir,
-    cookie: u64,
+    from: ListingPosition,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -378,6 +385,12 @@ pub struct Admitted {
     pub len: usize,
 }
 
+/// The bytes the entry of `name` takes of the size a listing asks for.
+#[must_use]
+pub fn entry_len(name: &Name) -> usize {
+    size_of::<DirEntryHeader>() + name.as_bytes().len()
+}
+
 pub fn listing(
     session: &Session,
     request: &Request<'_, ReaddirplusRequest>,
@@ -388,35 +401,75 @@ pub fn listing(
     // directory it was opened on, and walking it under another node would
     // resolve them in a directory they do not belong to.
     session.handles().owned_by(handle, node.id)?;
-    let listing = session.handles().listing(handle)?;
+    let directory = session.handles().directory(handle)?;
+    // A host offset on a handle that reads no host directory is no cursor
+    // this server handed out for it.
+    let from = ListingPosition::decode(request.body().cookie)
+        .filter(|from| {
+            directory.listed() == ListedDirectory::HostBacked
+                || !matches!(from, ListingPosition::Host(_))
+        })
+        .ok_or(Errno::INVAL)?;
     let namespace = session.namespace();
     let privileged = session.privileged(&namespace);
     let parent = ParentDir::of(&namespace, &node)?;
     Ok(Listing {
-        entries: listing,
+        directory,
         namespace,
         privileged,
         parent,
-        cookie: request.body().cookie.get(),
+        from,
     })
 }
 
 impl Listing {
     #[must_use]
-    pub fn remaining(&self) -> usize {
-        self.entries.starting_at(self.cookie).len()
+    pub fn resumes_at(&self) -> ListingPosition {
+        self.from
     }
 
+    /// Whether the entries before the rule children come from the host
+    /// directory: not where the directory is synthesized, also by a rule
+    /// changed since the handle was opened.
     #[must_use]
-    pub fn reply_bound(&self, size: u32) -> usize {
-        let entries = self.entries.starting_at(self.cookie);
-        listing_reply_bound_for(entries.iter().map(|name| name.as_bytes().len()), size)
+    pub fn reads_host(&self) -> bool {
+        self.directory.listed() == ListedDirectory::HostBacked
+            && self.parent.context.backing().is_some()
+    }
+
+    /// The host directory the entries before the rule children come from,
+    /// opened for this reply alone, `None` where [`Self::reads_host`] is
+    /// `false`.
+    pub fn open_host_directory(&self, session: &Session) -> Result<Option<HostDirectory>, Errno> {
+        if !self.reads_host() {
+            return Ok(None);
+        }
+        session.open_host_directory(&self.namespace, &self.parent)
+    }
+
+    /// Whether the rules list `name` among the rule children, so its host
+    /// entry is no entry of the listing.
+    #[must_use]
+    pub fn lists_from_rules(&self, name: &Name) -> bool {
+        self.namespace
+            .rules()
+            .lists_from_rules(&self.parent.context, name)
+    }
+
+    /// The rule children the listing has not listed yet, in the order of
+    /// their ids.
+    #[must_use]
+    pub fn rule_children_left(&self) -> &[RuleChild] {
+        self.namespace
+            .rules()
+            .rule_children_after(&self.parent.context, self.from.last_rule_child())
     }
 
     /// Each entry is an entry reply like any other: it counts a lookup, and the
     /// client balances it with `forget`. Whether the entry is still there is
     /// decided before whether it fits, so an entry that is gone is skipped
-    /// whatever its length, and one that does not fit counts nothing.
+    /// whatever its length, and one that does not fit counts nothing. `next`
+    /// is the cursor the listing resumes after this entry at.
     ///
     /// An error is the session failing, not the entry vanishing: dropping such
     /// an entry silently would hand the client a short listing with no way to
@@ -424,14 +477,12 @@ impl Listing {
     pub fn admit(
         &self,
         session: &Session,
-        index: usize,
+        name: &Name,
+        next: DirCursor,
         piece: &mut [u8],
         room: usize,
         nodes: &mut NodeRoom,
     ) -> Result<Admit, Errno> {
-        let Some(name) = self.entries.starting_at(self.cookie).get(index) else {
-            return Ok(Admit::Gone);
-        };
         let admitted = session.admit(Admission {
             namespace: &self.namespace,
             privileged: &self.privileged,
@@ -445,7 +496,7 @@ impl Listing {
             Err(error) => return Err(error),
         };
         let name_bytes = name.as_bytes();
-        if size_of::<DirEntryHeader>() + name_bytes.len() > room {
+        if entry_len(name) > room {
             session.nodes().forget(resolved.node.id, 1);
             return Ok(Admit::Unfit);
         }
@@ -453,7 +504,7 @@ impl Listing {
             let name_len = wire_len(name_bytes.len()).map_err(|_| Errno::NAMETOOLONG)?;
             let header = DirEntryHeader::new(
                 entry_of(&resolved),
-                self.cookie + index as u64 + 1,
+                next,
                 resolved
                     .kind
                     .dirent_type(resolved.attr.mode.get())

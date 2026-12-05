@@ -9,6 +9,7 @@ use voidport_session::cache::Pages;
 
 use crate::cleanup::Closing;
 use crate::connection::Data;
+use crate::dir::DirCursors;
 use crate::mount::Mount;
 use crate::ops::{Opened, Privileged, Through, Unserved};
 use crate::session::Session;
@@ -23,6 +24,9 @@ pub(crate) struct Handle {
     /// The lock owner of the open file description, whose `flock(2)` lock and
     /// record locks on the file end with the release of the handle.
     lock_owner: u64,
+    /// The positions of the listings through an open directory, `None` for
+    /// any other file.
+    dir_cursors: Option<Pin<KBox<DirCursors>>>,
 }
 
 impl Handle {
@@ -45,7 +49,19 @@ impl Handle {
             // A lock placed for an open file description has the file as its
             // owner.
             lock_owner: mount.lock_owner(file.cast()),
+            dir_cursors: None,
         }
+    }
+
+    /// The handle of an open directory, with a table for the positions of
+    /// its listings.
+    pub(crate) fn listing_directory(mut self) -> Result<Self> {
+        self.dir_cursors = Some(KBox::pin_init(DirCursors::new(), GFP_KERNEL_ACCOUNT)?);
+        Ok(self)
+    }
+
+    pub(crate) fn dir_cursors(&self) -> Option<&DirCursors> {
+        self.dir_cursors.as_deref()
     }
 
     pub(crate) fn appends(&self) -> bool {

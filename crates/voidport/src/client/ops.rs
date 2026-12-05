@@ -5,7 +5,7 @@ use voidport_proto::attr::{Attr, Timespec};
 use voidport_proto::error::FramingError;
 use voidport_proto::length::wire_len;
 use voidport_proto::ops::dir::{
-    LinkRequest, LinkResponse, MkdirRequest, MkdirResponse, MknodRequest, MknodResponse,
+    DirCursor, LinkRequest, LinkResponse, MkdirRequest, MkdirResponse, MknodRequest, MknodResponse,
     ReaddirplusRequest, ReaddirplusResponse, RenameRequest, RenameResponse, RmdirRequest,
     RmdirResponse, SymlinkRequest, SymlinkResponse, UnlinkRequest, UnlinkResponse,
     listing_reply_bound,
@@ -1141,13 +1141,13 @@ impl Client {
         origin: Origin<'_>,
         node_id: u64,
         handle: u64,
-        cookie: u64,
+        cookie: DirCursor,
         size: u32,
         mut sink: Box<dyn EntrySink>,
     ) -> Listing {
         let body = ReaddirplusRequest {
             handle: U64::new(handle),
-            cookie: U64::new(cookie),
+            cookie,
             size: U32::new(size),
             reserved: U32::ZERO,
         };

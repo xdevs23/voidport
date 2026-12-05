@@ -20,14 +20,14 @@ use std::task::Poll;
 
 use rustix::io::{Errno, ReadWriteFlags};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use voidport_memory::Buffer;
+use voidport_memory::{Attempt, Buffer, Refused, Reserved};
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::FrameWriter;
 use voidport_proto::limits::LIMITS;
 use voidport_proto::message::ResponseBody;
 use voidport_proto::opcode::Opcode;
-use voidport_proto::piece::{self, Closing, PIECE_LEN_LEN};
+use voidport_proto::piece::{self, CLOSING_LEN, Closing, PIECE_LEN_LEN};
 
 use super::pool::Thread;
 use crate::host::{FileOffset, Io};
@@ -363,11 +363,18 @@ pub enum Unbuilt {
     NoRoom { needed: usize, found: usize },
 }
 
-/// A reply of pieces built whole in one buffer, each piece encoded in place
-/// behind its length word.
+/// The closing piece of a reply of pieces, with its length word.
+const CLOSING_PIECE_LEN: usize = PIECE_LEN_LEN + CLOSING_LEN;
+
+/// A reply of pieces built whole in memory, each piece encoded in place
+/// behind its length word. It grows as pieces are added
+/// ([`Self::make_room`]), and its room always holds the closing piece or the
+/// error reply after its pieces, so closing it allocates nothing.
 #[derive(Debug)]
 pub struct ReplyBuffer {
-    buffer: Buffer,
+    /// As long as its capacity and zeroed past `len`, so a piece is encoded
+    /// into it without allocating.
+    bytes: Reserved<u8>,
     len: usize,
     head: usize,
     request_id: u64,
@@ -375,13 +382,38 @@ pub struct ReplyBuffer {
 }
 
 impl ReplyBuffer {
+    /// The room a reply of `M` needs before its first piece: its head and its
+    /// closing piece, or the error reply that replaces them.
+    #[must_use]
+    pub const fn len_without_pieces<M: ResponseBody>() -> usize {
+        let closed = FrameWriter::response_len::<M>(0) + CLOSING_PIECE_LEN;
+        if closed > FrameWriter::ERROR_RESPONSE_LEN {
+            closed
+        } else {
+            FrameWriter::ERROR_RESPONSE_LEN
+        }
+    }
+
+    /// The room a piece of `len` bytes takes in a reply.
+    #[must_use]
+    pub const fn piece_len(len: usize) -> usize {
+        PIECE_LEN_LEN + len
+    }
+
+    /// The reply takes all of `bytes`, its capacity included.
     pub fn start<M: ResponseBody + Default>(
-        mut buffer: Buffer,
+        mut bytes: Reserved<u8>,
         request_id: u64,
     ) -> Result<Self, Unbuilt> {
-        let head = write_head::<M>(&mut buffer, request_id).map_err(Unbuilt::Head)?;
+        fill_capacity(&mut bytes);
+        let found = bytes.len();
+        let needed = Self::len_without_pieces::<M>();
+        if found < needed {
+            return Err(Unbuilt::NoRoom { needed, found });
+        }
+        let head = write_head::<M>(&mut bytes, request_id).map_err(Unbuilt::Head)?;
         Ok(Self {
-            buffer,
+            bytes,
             len: head,
             head,
             request_id,
@@ -394,12 +426,37 @@ impl ReplyBuffer {
         self.len > self.head
     }
 
+    /// Grows the reply until a piece of `len` bytes fits after its pieces,
+    /// with the closing piece behind it. The host is asked only for the room
+    /// the reply lacks.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the host fails to allocate the growth.
+    pub fn make_room(&mut self, attempt: &Attempt<'_>, len: usize) -> Result<(), Refused> {
+        let needed = self
+            .len
+            .checked_add(Self::piece_len(len))
+            .and_then(|end| end.checked_add(CLOSING_PIECE_LEN))
+            .ok_or(Refused)?;
+        let more = needed.saturating_sub(self.bytes.len());
+        attempt.reserve(&mut *self.bytes, more)?;
+        fill_capacity(&mut self.bytes);
+        Ok(())
+    }
+
+    /// Where the pieces end at the latest, before the room of the closing
+    /// piece.
+    fn pieces_end(&self) -> usize {
+        self.bytes.len() - CLOSING_PIECE_LEN
+    }
+
     pub fn next_piece(&mut self) -> Result<NextPiece<'_>, Unbuilt> {
         let start = self.len + PIECE_LEN_LEN;
-        if start > self.buffer.len() {
+        if start > self.pieces_end() {
             return Err(Unbuilt::NoRoom {
-                needed: start,
-                found: self.buffer.len(),
+                needed: start + CLOSING_PIECE_LEN,
+                found: self.bytes.len(),
             });
         }
         Ok(NextPiece { reply: self, start })
@@ -408,7 +465,7 @@ impl ReplyBuffer {
     pub fn close(self, ended: Ended) -> Result<Buffer, Unbuilt> {
         let has_pieces = self.has_pieces();
         let Self {
-            mut buffer,
+            mut bytes,
             len,
             request_id,
             opcode,
@@ -416,24 +473,30 @@ impl ReplyBuffer {
         } = self;
         let len = match ended {
             Ended::Failed(errno) if !has_pieces => {
-                write_refusal(&mut buffer, request_id, opcode, errno)
+                write_refusal(&mut bytes, request_id, opcode, errno)
                     .map_err(Unbuilt::Refusal)?
                     .len()
             }
             ended => {
                 let closing = ended.closing().encode();
                 let end = len + closing.len();
-                let found = buffer.len();
-                buffer
+                let found = bytes.len();
+                bytes
                     .get_mut(len..end)
                     .ok_or(Unbuilt::NoRoom { needed: end, found })?
                     .copy_from_slice(&closing);
                 end
             }
         };
-        buffer.truncate(len);
-        Ok(buffer)
+        bytes.truncate(len);
+        Ok(Buffer::from(bytes))
     }
+}
+
+/// Lengthens `bytes` to its capacity with zeros, which allocates nothing.
+fn fill_capacity(bytes: &mut Reserved<u8>) {
+    let capacity = bytes.capacity();
+    bytes.resize(capacity, 0);
 }
 
 /// The piece is part of the reply only once it is committed.
@@ -445,19 +508,20 @@ pub struct NextPiece<'r> {
 
 impl NextPiece<'_> {
     pub fn room(&mut self) -> &mut [u8] {
-        &mut self.reply.buffer[self.start..]
+        let end = self.reply.pieces_end();
+        &mut self.reply.bytes[self.start..end]
     }
 
     pub fn commit(self, len: usize) -> Result<(), Unbuilt> {
         let end = self.start + len;
-        if end > self.reply.buffer.len() {
+        if end > self.reply.pieces_end() {
             return Err(Unbuilt::NoRoom {
-                needed: end,
-                found: self.reply.buffer.len(),
+                needed: end + CLOSING_PIECE_LEN,
+                found: self.reply.bytes.len(),
             });
         }
         let length = piece::length(len).map_err(Unbuilt::Length)?;
-        self.reply.buffer[self.reply.len..self.start].copy_from_slice(&length);
+        self.reply.bytes[self.reply.len..self.start].copy_from_slice(&length);
         self.reply.len = end;
         Ok(())
     }

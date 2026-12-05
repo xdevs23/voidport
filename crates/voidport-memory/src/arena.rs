@@ -325,7 +325,7 @@ impl Attempt<'_> {
             storage: Storage::Mapped(Lent::new(region, self.memory)),
             offset,
             len,
-            _release: Release(Arc::clone(self.memory)),
+            _release: Some(Release(Arc::clone(self.memory))),
         })
     }
 }

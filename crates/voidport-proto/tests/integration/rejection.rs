@@ -7,8 +7,8 @@ use voidport_proto::limits::{Limits, Part};
 use voidport_proto::message::{MAX_ERRNO, RequestHead, ResponseHead};
 use voidport_proto::opcode::{Opcode, values};
 use voidport_proto::ops::dir::{
-    DirEntryHeader, DirEntryIter, DirEntryWriter, EntryType, MkdirRequest, RenameRequest,
-    SymlinkRequest,
+    DirCursor, DirEntryHeader, DirEntryIter, DirEntryWriter, EntryType, MkdirRequest,
+    RenameRequest, SymlinkRequest,
 };
 use voidport_proto::ops::file::{OpenRequest, OpenResponse};
 use voidport_proto::ops::handshake::{HelloReply, HelloRequest, TOKEN_LEN_MAX, hello_flags};
@@ -785,7 +785,7 @@ fn a_piece_longer_than_its_receiver_can_take_is_a_framing_error() {
     assert!(piece::check(bound + 1, u64::from(bound)).is_err());
     let mut long = DirEntryHeader::new(
         EntryOut::default(),
-        1,
+        DirCursor::START,
         EntryType::Regular,
         LIMITS.name_max + 1,
     )
@@ -796,7 +796,7 @@ fn a_piece_longer_than_its_receiver_can_take_is_a_framing_error() {
         piece::entry::<DirEntryHeader>(&long, LIMITS.name_max),
         Err(FramingError::PieceTooLong { .. })
     ));
-    let mut two = DirEntryHeader::new(EntryOut::default(), 1, EntryType::Regular, 1)
+    let mut two = DirEntryHeader::new(EntryOut::default(), DirCursor::START, EntryType::Regular, 1)
         .as_bytes()
         .to_vec();
     two.extend_from_slice(b"ab");
@@ -815,14 +815,14 @@ fn entry_streams_reject_malformed_entries() {
     let mut writer = DirEntryWriter::new(&mut buf);
     writer
         .push(
-            &DirEntryHeader::new(EntryOut::default(), 1, EntryType::Regular, 5),
+            &DirEntryHeader::new(EntryOut::default(), DirCursor::START, EntryType::Regular, 5),
             b"three",
         )
         .unwrap();
     assert_eq!(
         writer
             .push(
-                &DirEntryHeader::new(EntryOut::default(), 2, EntryType::Regular, 9),
+                &DirEntryHeader::new(EntryOut::default(), DirCursor::START, EntryType::Regular, 9),
                 b"three"
             )
             .err(),
@@ -845,7 +845,7 @@ fn entry_streams_reject_malformed_entries() {
     let mut writer = DirEntryWriter::new(&mut tiny);
     assert!(matches!(
         writer.push(
-            &DirEntryHeader::new(EntryOut::default(), 1, EntryType::Regular, 1),
+            &DirEntryHeader::new(EntryOut::default(), DirCursor::START, EntryType::Regular, 1),
             b"a"
         ),
         Err(FramingError::BufferTooSmall { .. })

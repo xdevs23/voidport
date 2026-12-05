@@ -18,7 +18,9 @@ use rustix::io::Errno;
 use support::LoopbackListener;
 use support::daemon::{Ground, reconnected_after, runtime, state_is};
 use voidport::client::{Caller, MountState, Origin};
-use voidport::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
+use voidport::fuse::dir::{
+    DirCursors, DirectoryEntry, DirectoryRead, DirectorySink, read_directory,
+};
 use voidport::mount::Privileged;
 use voidport::url::Endpoint;
 use voidport_proto::frame::{FLAG_RESPONSE, FrameHeader};
@@ -439,6 +441,12 @@ impl DirectorySink for Tripwire {
     fn counts_lookups(&self) -> bool {
         true
     }
+
+    /// A page of room for every request, as a kernel buffer far larger than
+    /// the entries would leave.
+    fn remaining(&self) -> u32 {
+        4096
+    }
 }
 
 #[test]
@@ -478,7 +486,8 @@ fn a_listing_that_fails_after_a_reconnect_forgets_nothing_of_the_ended_connectio
     let read = DirectoryRead {
         node_id: directory.node_id,
         handle,
-        cookie: 0,
+        offset: 0,
+        cursors: Arc::new(Mutex::new(DirCursors::default())),
     };
     let (sink, outcome) = runtime.block_on(read_directory(
         &client,

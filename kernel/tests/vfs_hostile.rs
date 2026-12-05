@@ -9,7 +9,7 @@ use std::sync::Arc;
 use voidport_proto::attr::{Attr, EntryOut};
 use voidport_proto::frame::Frame;
 use voidport_proto::opcode::Opcode;
-use voidport_proto::ops::dir::EntryType;
+use voidport_proto::ops::dir::{DirCursor, EntryType};
 use voidport_proto::ops::file::{ReadRequest, ReleaseResponse};
 use voidport_proto::ops::node::StatfsResponse;
 use zerocopy::IntoBytes;
@@ -163,10 +163,10 @@ impl Behaviour for Fault {
         }
     }
 
-    fn listing(&self, cookie: u64, listing: &mut Listing) {
+    fn listing(&self, cookie: DirCursor, listing: &mut Listing) {
         let repeated = !matches!(self, Self::Listed(..));
         listing.exhausted = !repeated;
-        if cookie != 0 && !repeated {
+        if !cookie.is_start() && !repeated {
             return;
         }
         let mut second = Listed::new(2, b"b");

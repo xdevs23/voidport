@@ -10,7 +10,7 @@ use std::path::Path;
 use rustix::fs::{Mode, OFlags};
 use support::Dial as _;
 use support::fixture::Fixture;
-use support::wire::{ROOT, WireClient, setattr_request, status};
+use support::wire::{DirCursor, ROOT, WireClient, setattr_request, status};
 
 use crate::removed_names::asking;
 use voidport_control::{NamespaceName, NamespaceSpec, Reply, Request, Rule, ShareMode};
@@ -1285,7 +1285,7 @@ fn a_listed_file_removed_before_the_listing_is_read_again_leaves_no_node() {
         .expect("opens");
 
     let listed = client
-        .readdirplus(directory.node_id, handle, 0, 64 * 1024)
+        .readdirplus(directory.node_id, handle, DirCursor::START, 64 * 1024)
         .expect("the first read lists everything");
     assert_eq!(listed.len(), names.len());
     evict_everything(&fixture, &mut client, ROOT);
@@ -1294,7 +1294,7 @@ fn a_listed_file_removed_before_the_listing_is_read_again_leaves_no_node() {
     let removed = listed[listed.len() / 2].name();
     fs::remove_file(fixture.tree("listed").join(&removed)).expect("removable");
     let again = client
-        .readdirplus(directory.node_id, handle, 0, 64 * 1024)
+        .readdirplus(directory.node_id, handle, DirCursor::START, 64 * 1024)
         .expect("the second request lists what is left");
     let mut expected: Vec<String> = listed.iter().map(support::wire::DirEntry::name).collect();
     expected.retain(|name| *name != removed);

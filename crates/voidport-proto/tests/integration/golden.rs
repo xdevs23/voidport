@@ -20,10 +20,10 @@ use voidport_proto::ops::connection::{
     RetireResponse, outcome_state,
 };
 use voidport_proto::ops::dir::{
-    DirEntryHeader, DirEntryWriter, LinkRequest, LinkResponse, MkdirRequest, MkdirResponse,
-    MknodRequest, MknodResponse, ReaddirplusRequest, ReaddirplusResponse, RenameRequest,
-    RenameResponse, RmdirRequest, RmdirResponse, SymlinkRequest, SymlinkResponse, UnlinkRequest,
-    UnlinkResponse,
+    DirCursor, DirEntryHeader, DirEntryWriter, LinkRequest, LinkResponse, MkdirRequest,
+    MkdirResponse, MknodRequest, MknodResponse, ReaddirplusRequest, ReaddirplusResponse,
+    RenameRequest, RenameResponse, RmdirRequest, RmdirResponse, SymlinkRequest, SymlinkResponse,
+    UnlinkRequest, UnlinkResponse,
 };
 use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, FileLock, FlushRequest, FlushResponse, FsyncRequest,
@@ -214,6 +214,14 @@ fn golden_entry_bytes() -> Vec<u8> {
     bytes![VB[6], VB[7], golden_attr_bytes()]
 }
 
+/// A cursor is opaque, so its golden value is its sixteen bytes in order.
+fn golden_cursor(first: [u8; 8], second: [u8; 8]) -> DirCursor {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&first);
+    bytes[8..].copy_from_slice(&second);
+    DirCursor::from_bytes(bytes)
+}
+
 #[test]
 fn components() {
     golden(
@@ -254,9 +262,15 @@ fn components() {
         &bytes![VB[0], VB[1], VB[2], WB[0], WB[1]],
     );
     golden(
-        &DirEntryHeader::new(golden_entry(), V[0], EntryType::Regular, W[1]),
-        &bytes![golden_entry_bytes(), VB[0], [8, 0, 0, 0], WB[1]],
+        &DirEntryHeader::new(
+            golden_entry(),
+            golden_cursor(VB[0], VB[1]),
+            EntryType::Regular,
+            W[1],
+        ),
+        &bytes![golden_entry_bytes(), VB[0], VB[1], [8, 0, 0, 0], WB[1]],
     );
+    golden(&golden_cursor(VB[2], VB[3]), &bytes![VB[2], VB[3]]);
     golden(&XattrNameHeader::new(W[0]), &WB[0]);
 }
 
@@ -606,12 +620,12 @@ fn link_and_listing_messages() {
     golden_message(
         &ReaddirplusRequest {
             handle: U64::new(V[0]),
-            cookie: U64::new(V[1]),
+            cookie: golden_cursor(VB[1], VB[2]),
             size: U32::new(W[0]),
             reserved: U32::ZERO,
         },
         values::READDIRPLUS,
-        &bytes![VB[0], VB[1], WB[0], [0, 0, 0, 0]],
+        &bytes![VB[0], VB[1], VB[2], WB[0], [0, 0, 0, 0]],
     );
     golden_message(&ReaddirplusResponse, values::READDIRPLUS, &[]);
 }
@@ -1505,16 +1519,19 @@ fn readdirplus_reply_streams_one_entry_per_piece() {
         [9, 0, 0, 0, 0, 0, 0, 0],
         // status 0; the fixed body is empty
         [0, 0, 0, 0],
-        // one entry per piece: 116 bytes of header and the name
-        (116u32 + 3).to_le_bytes(),
+        // one entry per piece: 124 bytes of header and the name; the cursors
+        // are opaque and need not grow from one entry to the next
+        (124u32 + 3).to_le_bytes(),
         golden_entry_bytes(),
-        [1, 0, 0, 0, 0, 0, 0, 0],
+        VB[3],
+        VB[4],
         [4, 0, 0, 0],
         [3, 0, 0, 0],
         *b"foo",
-        (116u32 + 7).to_le_bytes(),
+        (124u32 + 7).to_le_bytes(),
         golden_entry_bytes(),
-        [2, 0, 0, 0, 0, 0, 0, 0],
+        VB[1],
+        VB[0],
         [8, 0, 0, 0],
         [7, 0, 0, 0],
         *b"bar.txt",
@@ -1523,7 +1540,8 @@ fn readdirplus_reply_streams_one_entry_per_piece() {
         [0, 0, 0, 0],
         [1, 0, 0, 0],
     ];
-    assert_eq!(size_of::<DirEntryHeader>(), 116);
+    assert_eq!(size_of::<DirEntryHeader>(), 124);
+    let (foo, bar) = (golden_cursor(VB[3], VB[4]), golden_cursor(VB[1], VB[0]));
 
     let Parsed::Frame(frame) = Frame::parse_prefix(&expected, &LIMITS).unwrap() else {
         panic!("the head is all there");
@@ -1535,14 +1553,14 @@ fn readdirplus_reply_streams_one_entry_per_piece() {
         .unwrap();
     let (entries, closing) = pieces(&expected[frame.len()..], Stream::DirEntries);
     assert_eq!(closing, Closing::done(true));
-    let walked: Vec<(Vec<u8>, u64, u32)> = entries
+    let walked: Vec<(Vec<u8>, DirCursor, u32)> = entries
         .iter()
         .map(|bytes| {
             let item = piece::entry::<DirEntryHeader>(bytes, LIMITS.name_max).unwrap();
             assert_eq!(item.header.entry, entry);
             (
                 item.tail.to_vec(),
-                item.header.next_cookie.get(),
+                item.header.next_cookie,
                 item.header.entry_type().unwrap() as u32,
             )
         })
@@ -1550,8 +1568,8 @@ fn readdirplus_reply_streams_one_entry_per_piece() {
     assert_eq!(
         walked,
         vec![
-            (b"foo".to_vec(), 1, file_type::DIR),
-            (b"bar.txt".to_vec(), 2, file_type::REG),
+            (b"foo".to_vec(), foo, file_type::DIR),
+            (b"bar.txt".to_vec(), bar, file_type::REG),
         ]
     );
 
@@ -1562,8 +1580,8 @@ fn readdirplus_reply_streams_one_entry_per_piece() {
         .unwrap()
         .to_vec();
     let reencoded: Vec<Vec<u8>> = [
-        (b"foo".as_slice(), 1, EntryType::Directory),
-        (b"bar.txt".as_slice(), 2, EntryType::Regular),
+        (b"foo".as_slice(), foo, EntryType::Directory),
+        (b"bar.txt".as_slice(), bar, EntryType::Regular),
     ]
     .iter()
     .map(|(name, cookie, kind)| {

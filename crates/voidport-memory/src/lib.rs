@@ -188,7 +188,7 @@ impl Attempt<'_> {
             storage: Storage::Heap(bytes),
             offset,
             len,
-            _release: Release(Arc::clone(self.memory)),
+            _release: Some(Release(Arc::clone(self.memory))),
         })
     }
 
@@ -225,7 +225,7 @@ impl Attempt<'_> {
             storage: Storage::Heap(bytes),
             offset: 0,
             len,
-            _release: Release(Arc::clone(self.memory)),
+            _release: Some(Release(Arc::clone(self.memory))),
         })
     }
 
@@ -492,7 +492,9 @@ pub struct Buffer {
     storage: Storage,
     offset: usize,
     len: usize,
-    _release: Release,
+    /// `None` in a buffer made from the empty reservation, which holds no
+    /// memory.
+    _release: Option<Release>,
 }
 
 /// Where the bytes of a buffer are: on the heap of the process, or in a
@@ -564,6 +566,23 @@ impl<T> Reserved<T> {
         }
         self.vec.push(value);
         Ok(())
+    }
+}
+
+/// The bytes of the reservation, as long as its vector and without its spare
+/// room; the memory stays counted until the buffer drops.
+impl From<Reserved<u8>> for Buffer {
+    fn from(reserved: Reserved<u8>) -> Self {
+        let Reserved {
+            vec,
+            _release: release,
+        } = reserved;
+        Self {
+            len: vec.len(),
+            storage: Storage::Heap(vec),
+            offset: 0,
+            _release: release,
+        }
     }
 }
 
@@ -849,6 +868,21 @@ mod tests {
         assert!(pending(asked.as_mut()).await, "the host refuses");
         allowing.store(64, Ordering::SeqCst);
         drop(held);
+        assert_eq!(asked.await.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn a_buffer_from_a_reservation_keeps_its_bytes_and_wakes_a_parked_allocation() {
+        let (memory, allowing) = memory(64);
+        let mut reserved = memory.reserved::<u8>(16).await;
+        reserved.extend_from_slice(b"abc");
+        let buffer = Buffer::from(reserved);
+        assert_eq!(&buffer[..], b"abc", "the spare room is not part of it");
+        allowing.store(0, Ordering::SeqCst);
+        let mut asked = std::pin::pin!(memory.buffer(64, 1));
+        assert!(pending(asked.as_mut()).await, "the host refuses");
+        allowing.store(64, Ordering::SeqCst);
+        drop(buffer);
         assert_eq!(asked.await.len(), 64);
     }
 

@@ -7,9 +7,10 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::OFlags;
-use support::wire::{DirEntry, ROOT, WireClient, setattr_request, status};
+use support::wire::{DirCursor, DirEntry, ROOT, WireClient, setattr_request, status};
 use support::{Dial as _, RunningServer, TempDir, daemon_config};
 use voidport_control::{ErrorCode, NamespaceName, Reply, Request, Rule, ShareMode};
+use voidport_proto::ops::dir::DirEntryHeader;
 use voidport_proto::ops::node::setattr_valid;
 use voidport_rules::{PathError, RulePath, TableError};
 use voidport_test_support::create_directory;
@@ -285,13 +286,54 @@ fn listed_names_are_served_read_only_from_the_host_and_the_rest_from_the_base() 
         .iter()
         .map(DirEntry::name)
         .collect();
-    let mut expected = host_order(&closure.base);
-    expected.extend(["2p8x-glibc", "8m1q-bash", "escape"].map(String::from));
+    let mut expected: Vec<String> = host_order(&closure.base)
+        .into_iter()
+        .filter(|name| name != "shared")
+        .collect();
+    expected.extend(["2p8x-glibc", "8m1q-bash", "escape", "shared"].map(String::from));
     assert_eq!(
         listed, expected,
-        "the base in host order, then the listed names it lacks, each once and none \
+        "unlisted base entries in host order, then listed names, each once and none \
          the host lacks"
     );
+}
+
+/// Each page holds one entry, so the listing resumes at every cursor it hands
+/// out, across the end of the base entries into the listed names.
+#[test]
+fn an_allowlist_over_a_base_read_one_entry_per_page_lists_each_name_once() {
+    let closure = Closure::new("allowlist-paged");
+    let server = closure.serve_written_allowlist();
+    let mut client = server.mount("vm", "/nix/store");
+    let handle = client.open(ROOT, OFlags::RDONLY).expect("the store opens");
+    let one_entry =
+        u32::try_from(size_of::<DirEntryHeader>() + "2p8x-glibc".len()).expect("a small page");
+
+    let mut paged = Vec::new();
+    let mut cursor = DirCursor::START;
+    loop {
+        let (page, exhausted) = client
+            .readdirplus_page(ROOT, handle, cursor, one_entry)
+            .expect("the listing continues");
+        assert!(page.len() <= 1, "a page has room for one entry");
+        assert!(
+            exhausted || !page.is_empty(),
+            "a page that is not the last holds an entry"
+        );
+        if let Some(last) = page.last() {
+            cursor = last.next_cookie;
+        }
+        paged.extend(page.iter().map(DirEntry::name));
+        if exhausted {
+            break;
+        }
+    }
+    let mut expected: Vec<String> = host_order(&closure.base)
+        .into_iter()
+        .filter(|name| name != "shared")
+        .collect();
+    expected.extend(["2p8x-glibc", "8m1q-bash", "escape", "shared"].map(String::from));
+    assert_eq!(paged, expected);
 }
 
 #[test]

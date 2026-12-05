@@ -8,7 +8,7 @@ use std::process::Child;
 
 use rustix::fs::OFlags;
 use rustix::process::{Pid, Resource, Rlimit, Signal, prlimit};
-use support::wire::{DirEntry, ROOT, WireClient, status};
+use support::wire::{DirCursor, DirEntry, ROOT, WireClient, status};
 use support::{ControlClient, TempDir};
 use voidport_control::{NamespaceName, NamespaceSpec, Reply, Request};
 use voidport_spawn::{Program, Stream};
@@ -393,7 +393,7 @@ target = "{elsewhere}"
     let before = nodes_held(&mut control);
     let handle = client.open(ROOT, OFlags::RDONLY).expect("the root opens");
     let listed = client
-        .readdirplus(ROOT, handle, 0, 64 * 1024)
+        .readdirplus(ROOT, handle, DirCursor::START, 64 * 1024)
         .expect("the first request lists everything");
     assert_eq!(
         listed.last().map(DirEntry::name).as_deref(),
@@ -416,7 +416,7 @@ target = "{elsewhere}"
     .expect("the limit of the daemon can be lowered");
     assert_eq!(
         client
-            .readdirplus(ROOT, handle, 0, 64 * 1024)
+            .readdirplus(ROOT, handle, DirCursor::START, 64 * 1024)
             .expect_err("the entry of another graft cannot be opened"),
         status::MFILE
     );

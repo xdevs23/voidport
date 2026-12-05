@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, symlink};
 
 use rustix::fs::OFlags;
 use support::fixture::{Fixture, supports_user_xattrs};
-use support::wire::{ROOT, setattr_request, status};
+use support::wire::{DirCursor, ROOT, setattr_request, status};
 use support::{Dial as _, host_permissions, open_descriptors};
 use voidport_control::{NamespaceName, OwnershipSpec, Request, Rule, ShareMode, UnmappedPolicy};
 use voidport_proto::PROTOCOL_VERSION;
@@ -685,7 +685,7 @@ fn a_listing_keeps_the_order_the_host_returned() {
             .collect()
     };
     let mut expected = host_order(fixture.graft_root());
-    expected.extend(["rule-alpha".to_owned(), "rule-zulu".to_owned()]);
+    expected.extend(["rule-zulu".to_owned(), "rule-alpha".to_owned()]);
     assert_eq!(names(&mut client, ROOT), expected);
 
     let sub = client.lookup(ROOT, "sub").expect("resolves");
@@ -1085,13 +1085,13 @@ fn a_request_naming_a_node_and_a_handle_must_name_one_file() {
     // node would resolve them in a directory they do not belong to.
     assert_eq!(
         client
-            .readdirplus(sub.node_id, root_listing, 0, 64 * 1024)
+            .readdirplus(sub.node_id, root_listing, DirCursor::START, 64 * 1024)
             .expect_err("a listing of another directory"),
         status::BADF
     );
     assert!(
         client
-            .readdirplus(sub.node_id, sub_listing, 0, 64 * 1024)
+            .readdirplus(sub.node_id, sub_listing, DirCursor::START, 64 * 1024)
             .is_ok(),
         "its own listing walks"
     );
@@ -1184,7 +1184,7 @@ fn a_listing_entry_hidden_before_its_reply_gives_its_lookup_back() {
     });
 
     let entries = client
-        .readdirplus(ROOT, handle, 0, 64 * 1024)
+        .readdirplus(ROOT, handle, DirCursor::START, 64 * 1024)
         .expect("the listing walks");
     assert!(entries.is_empty(), "the walk emitted {entries:?}");
 
@@ -1224,7 +1224,7 @@ fn a_listing_entry_names_the_file_its_name_has_when_the_listing_is_read() {
     client.rename(ROOT, "new", ROOT, "a").expect("renames over");
 
     let entries = client
-        .readdirplus(ROOT, listing, 0, 64 * 1024)
+        .readdirplus(ROOT, listing, DirCursor::START, 64 * 1024)
         .expect("the listing walks");
     let listed = entries
         .iter()
@@ -1253,7 +1253,7 @@ fn a_listing_entry_replaced_on_the_host_after_the_listing_was_opened_is_the_new_
     fs::create_dir(fixture.tree("sub")).expect("creatable");
 
     let entries = client
-        .readdirplus(ROOT, listing, 0, 64 * 1024)
+        .readdirplus(ROOT, listing, DirCursor::START, 64 * 1024)
         .expect("the listing walks");
     for name in ["unseen", "sub"] {
         let listed = entries
@@ -1297,7 +1297,7 @@ fn a_listing_entry_is_resolved_under_the_rules_the_namespace_has_when_the_listin
     });
 
     let entries = client
-        .readdirplus(ROOT, listing, 0, 64 * 1024)
+        .readdirplus(ROOT, listing, DirCursor::START, 64 * 1024)
         .expect("the listing walks");
     assert!(
         entries.iter().all(|entry| entry.name() != "foo"),

@@ -44,7 +44,7 @@ pub(crate) static FILE_FILE_OPS: Table<bindings::file_operations> = Table::new(F
 
 pub(crate) static DIR_FILE_OPS: Table<bindings::file_operations> =
     Table::new(bindings::file_operations {
-        open: Some(open),
+        open: Some(open_directory),
         release: Some(release),
         iterate_shared: Some(iterate),
         fsync: Some(fsync),
@@ -89,7 +89,7 @@ unsafe fn open_truncating(inode: *mut bindings::inode, file: *mut bindings::file
     // SAFETY: as above.
     let session_write = unsafe { SessionWrite::start(inode, WriteExtent::WholeFile) };
     // SAFETY: as above, with the invalidate lock held exclusively.
-    unsafe { open_handle(inode, file, Some(&invalidate)) }?;
+    unsafe { open_handle(inode, file, Some(&invalidate), Ok) }?;
     // SAFETY: as above, with both locks held exclusively. The truncation is
     // a write of the mount: the server set the modification time with it.
     unsafe { session_write.resized(0) };
@@ -221,9 +221,26 @@ unsafe extern "C" fn open(inode: *mut bindings::inode, file: *mut bindings::file
     let _scope = NoFsScope::enter();
     // SAFETY: the VFS passes a live, initialised inode of this filesystem and
     // the file being opened, and holds no lock of its page cache.
-    status(unsafe { open_handle(inode, file, None) })
+    status(unsafe { open_handle(inode, file, None, Ok) })
 }
 
+/// The handle of a directory has the table of the positions its listings
+/// hand out ([`crate::dir`]).
+unsafe extern "C" fn open_directory(
+    inode: *mut bindings::inode,
+    file: *mut bindings::file,
+) -> c_int {
+    let scope = NoFsScope::enter();
+    // SAFETY: the VFS passes a live, initialised directory inode of this
+    // filesystem and the file being opened, and holds no lock of its page
+    // cache.
+    let opened = status(unsafe { open_handle(inode, file, None, Handle::listing_directory) });
+    drop(scope);
+    opened
+}
+
+/// `prepare` completes the handle before it is attached to the file.
+///
 /// # Safety
 ///
 /// `inode` is a live, initialised inode of this filesystem, `file` the file
@@ -232,13 +249,14 @@ unsafe fn open_handle(
     inode: *mut bindings::inode,
     file: *mut bindings::file,
     invalidate: Option<&Locked>,
+    prepare: impl FnOnce(Handle) -> Result<Handle>,
 ) -> Result {
     // SAFETY: the promises of the caller hold.
     let ((session, node_id), flags) = unsafe { (session_and_id(inode), (*file).f_flags) };
     let opened = session.open_handle(Caller::current(), node_id, flags)?;
     // The handle goes back when it drops, also when the open fails.
     // SAFETY: as above.
-    let handle = unsafe { Handle::of_file(inode_mount(inode), file, flags, opened) };
+    let handle = prepare(unsafe { Handle::of_file(inode_mount(inode), file, flags, opened) })?;
     // SAFETY: as above.
     unsafe {
         settle_cache(inode, handle.pages(), invalidate)?;
@@ -378,6 +396,16 @@ unsafe extern "C" fn iterate(file: *mut bindings::file, ctx: *mut bindings::dir_
     status(unsafe { enumerate(file, ctx) })
 }
 
+/// The position of the listing names the cursor it resumes at in the table
+/// of the handle ([`crate::dir`]). A position the table never handed out,
+/// which only a seek reaches, lists nothing, as a position past the end of
+/// the directory does.
+///
+/// The server picks its cursors, which follow no order, so an entry makes no
+/// progress only when it hands back the cursor before it, or the start: such
+/// a listing would never end, which `EIO` reports for the whole page before
+/// any entry of it is listed.
+///
 /// # Safety
 ///
 /// `file` is a live directory file this filesystem opened; `ctx` is live.
@@ -388,44 +416,45 @@ unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) 
     if !listing.emit_dots()? {
         return Ok(());
     }
-    // SAFETY: `file` is live; its inode belongs to a live superblock and its
-    // private data holds the directory's handle.
+    // SAFETY: `file` is live for the call; its inode belongs to a live
+    // superblock and its private data holds the handle of the directory.
     let ((session, node_id), handle) =
-        unsafe { (session_and_id((*file).f_inode), handle_of(file).ok_or(EIO)?) };
+        unsafe { (session_and_id((*file).f_inode), file_handle(file).ok_or(EIO)?) };
+    let cursors = handle.dir_cursors().ok_or(EIO)?;
     let caller = Caller::current();
-    // The dots occupy positions 0 and 1; the wire cookies are offset by two so
-    // they never collide with them, and a resume reads the offset back off.
-    let start = listing.position();
-    let mut cookie = u64::try_from(start.saturating_sub(2)).map_err(|_| EINVAL)?;
+    let Some(mut cursor) = cursors.cursor_at(listing.position()) else {
+        return Ok(());
+    };
     loop {
         if kernel::current!().signal_pending() {
             return Err(ERESTARTSYS);
         }
         // The session retains the complete reply for deferred discharge;
         // these copied display entries own no server references.
-        let (batch, exhausted) = session.readdirplus(caller, node_id, handle, cookie)?;
+        let (batch, exhausted) = session.readdirplus(caller, node_id, handle.id(), cursor)?;
         // An empty batch ends the listing only with the exhausted bit, below.
         // Without it the reply made no progress, which EIO reports as it does
-        // for a cookie that does not advance.
+        // for an entry that does not move the cursor.
         if batch.is_empty() && !exhausted {
             return Err(EIO);
+        }
+        let mut before = cursor;
+        for item in &batch {
+            if item.next_cookie == before || item.next_cookie.is_start() {
+                return Err(EIO);
+            }
+            before = item.next_cookie;
         }
         for item in &batch {
             if kernel::current!().signal_pending() {
                 return Err(ERESTARTSYS);
             }
-            // A peer cookie must advance and fit the VFS position including
-            // dot offsets. EIO reports non-progress; EOVERFLOW reports range.
-            if item.next_cookie <= cookie {
-                return Err(EIO);
-            }
-            let position = item.next_cookie.checked_add(2).ok_or(EOVERFLOW)?;
-            let position = bindings::loff_t::try_from(position).map_err(|_| EOVERFLOW)?;
+            let position = cursors.position_of(item.next_cookie)?;
             if !listing.emit(&item.name, item.ino, item.entry_type)? {
                 return Ok(());
             }
             listing.set_position(position);
-            cookie = item.next_cookie;
+            cursor = item.next_cookie;
         }
         // The closing piece says the directory has nothing past this page, so
         // the enumeration ends here and not on a short batch.

@@ -284,6 +284,13 @@ impl<Kind> ReplyListing<Kind> {
         }
     }
 
+    /// The bytes of the size the kernel asked for that the entries added so
+    /// far left. The size came as a `u32`, so what it leaves fits one.
+    #[must_use]
+    pub fn remaining(&self) -> u32 {
+        u32::try_from(self.limit - self.buffer.len()).unwrap_or(u32::MAX)
+    }
+
     /// Returns `true` when the record does not fit, in which case nothing was
     /// added. Records are padded to 8 bytes as the kernel reads them.
     fn push(&mut self, head: &[u8], name: &[u8]) -> bool {
@@ -450,9 +457,13 @@ mod tests {
     fn a_listing_stops_at_the_size_the_kernel_asked_for() {
         let (reply, kernel) = reply();
         let mut listing = ReplyDirectory::new(reply, 72, &Memory::host());
+        assert_eq!(listing.remaining(), 72);
         assert!(!listing.add(3, 1, FileType::Directory, OsStr::new("a")));
+        assert_eq!(listing.remaining(), 40);
         assert!(!listing.add(4, 2, FileType::RegularFile, OsStr::new("abcdefghij")));
+        assert_eq!(listing.remaining(), 0);
         assert!(listing.add(5, 3, FileType::RegularFile, OsStr::new("b")));
+        assert_eq!(listing.remaining(), 0, "a refused entry takes nothing");
         listing.ok();
 
         let (_, payload) = answer(&kernel);

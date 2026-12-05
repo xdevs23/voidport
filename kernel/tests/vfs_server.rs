@@ -18,7 +18,8 @@ use voidport_proto::ops::connection::{
     RetireResponse, outcome_state,
 };
 use voidport_proto::ops::dir::{
-    DirEntryHeader, EntryType, MkdirRequest, MkdirResponse, ReaddirplusRequest, ReaddirplusResponse,
+    DirCursor, DirEntryHeader, EntryType, MkdirRequest, MkdirResponse, ReaddirplusRequest,
+    ReaddirplusResponse,
 };
 use voidport_proto::ops::file::{
     FsyncRequest, FsyncResponse, OpenRequest, OpenResponse, ReadRequest, ReleaseRequest,
@@ -214,7 +215,7 @@ pub(super) trait Behaviour: Send + Sync {
 
     fn entry(&self, _serial: u64, _opcode: Opcode, _index: u64, _entry: &mut EntryOut) {}
 
-    fn listing(&self, _cookie: u64, _listing: &mut Listing) {}
+    fn listing(&self, _cookie: DirCursor, _listing: &mut Listing) {}
 
     fn link(&self, _target: &mut &'static [u8]) {}
 
@@ -274,7 +275,7 @@ pub(super) struct Listing {
 pub(super) struct Listed {
     pub(super) index: u64,
     pub(super) name: &'static [u8],
-    pub(super) next_cookie: u64,
+    pub(super) next_cookie: DirCursor,
     pub(super) entry_type: u32,
 }
 
@@ -283,10 +284,30 @@ impl Listed {
         Self {
             index,
             name,
-            next_cookie: index,
+            next_cookie: cursor_after(index),
             entry_type: EntryType::Regular as u32,
         }
     }
+}
+
+/// The cursor the peer hands out after its entry `index`. The module reads
+/// none of it, so its head has the high bits set and is lower for a later
+/// entry, which no 64-bit position could carry or order.
+pub(super) fn cursor_after(index: u64) -> DirCursor {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&(!index).to_be_bytes());
+    bytes[8..].copy_from_slice(&index.to_le_bytes());
+    DirCursor::from_bytes(bytes)
+}
+
+/// The index of the entry a listing from `cursor` resumes after, `None` for a
+/// cursor the peer never handed out.
+fn resumed_after(cursor: DirCursor) -> Option<u64> {
+    if cursor.is_start() {
+        return Some(0);
+    }
+    let index = u64::from_le_bytes(cursor.to_bytes()[8..].try_into().unwrap());
+    (cursor == cursor_after(index)).then_some(index)
 }
 
 pub(super) struct State {
@@ -1256,17 +1277,17 @@ impl Replying<'_> {
         request: Request<'_, ReaddirplusRequest>,
     ) -> Result<Vec<u8>> {
         assert_eq!(request.head().node_id.get(), 1);
-        let cookie = request.body().cookie.get();
+        let cookie = request.body().cookie;
+        let after = resumed_after(cookie).ok_or("a cursor the peer never handed out")?;
         let mut listing = Listing {
-            entries: if cookie == 0 {
-                vec![Listed::new(1, b"a"), Listed::new(2, b"b")]
-            } else {
-                Vec::new()
-            },
+            entries: [Listed::new(1, b"a"), Listed::new(2, b"b")]
+                .into_iter()
+                .filter(|listed| listed.index > after)
+                .collect(),
             exhausted: true,
         };
         self.state.behaviour.listing(cookie, &mut listing);
-        let type_word = std::mem::offset_of!(DirEntryHeader, next_cookie) + size_of::<U64>();
+        let type_word = std::mem::offset_of!(DirEntryHeader, next_cookie) + size_of::<DirCursor>();
         let mut reply = response(id, &ReaddirplusResponse, &[])?;
         for listed in &listing.entries {
             let entry = self.admit(Opcode::Readdirplus, listed.index);
