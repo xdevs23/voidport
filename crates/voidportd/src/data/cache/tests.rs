@@ -46,7 +46,7 @@ fn uncached_beside_a_host_writer(cache: &Arc<FileCache>, pinned: &NodeFd, path: 
         pinned,
         OFlags::RDONLY,
         &FileLocks::new(&Memory::host()),
-        None,
+        &mut None,
     ));
     drop(writer);
     grant
@@ -69,10 +69,10 @@ async fn a_recall_without_a_reply_closes_once_the_window_has_surely_passed() {
     let cache = FileCache::new(1, identity, &recalls, thread.leases());
     let locks = FileLocks::new(&Memory::host());
     renew_window(&recalls, Duration::from_millis(500)).await;
-    drop(cache.open(&pinned, OFlags::RDONLY, &locks, None));
+    drop(cache.open(&pinned, OFlags::RDONLY, &locks, &mut None));
     assert!(cache.leased(), "the file is leased");
 
-    let Err(Unserved::Postponed(recalling)) = cache.open(&pinned, OFlags::RDWR, &locks, None)
+    let Err(Unserved::Postponed(recalling)) = cache.open(&pinned, OFlags::RDWR, &locks, &mut None)
     else {
         panic!("an open for writing recalls the pages of the read lease first");
     };
@@ -108,7 +108,7 @@ async fn a_read_into_the_page_cache_asks_no_lease_back() {
     let locks = FileLocks::new(&Memory::host());
     let (first, identity) = pinned_file(&scratch, "first");
     let idle = FileCache::new(1, identity, &recalls, thread.leases());
-    drop(idle.open(&first, OFlags::RDONLY, &locks, None));
+    drop(idle.open(&first, OFlags::RDONLY, &locks, &mut None));
     assert!(idle.leased(), "the closed file has the only slot");
 
     let (second, identity) = pinned_file(&scratch, "second");
@@ -136,8 +136,8 @@ async fn a_lease_takes_a_slot_once_its_last_handle_is_closed_or_is_given_up() {
     let first_cache = FileCache::new(1, identity, &recalls, thread.leases());
     let (second, identity) = pinned_file(&scratch, "second");
     let second_cache = FileCache::new(2, identity, &recalls, thread.leases());
-    let first_grant = cached(first_cache.open(&first, OFlags::RDONLY, &locks, None));
-    let second_grant = cached(second_cache.open(&second, OFlags::RDONLY, &locks, None));
+    let first_grant = cached(first_cache.open(&first, OFlags::RDONLY, &locks, &mut None));
+    let second_grant = cached(second_cache.open(&second, OFlags::RDONLY, &locks, &mut None));
 
     drop(first_grant);
     assert!(first_cache.leased(), "the closed file takes the only slot");
@@ -175,7 +175,7 @@ async fn a_lease_settled_by_a_recall_is_given_up_once_its_last_handle_finds_no_s
         &pinned,
         OFlags::RDONLY,
         &FileLocks::new(&Memory::host()),
-        None,
+        &mut None,
     ));
 
     let path = scratch.join("file");
@@ -211,7 +211,7 @@ async fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
         &pinned,
         OFlags::RDONLY,
         &FileLocks::new(&Memory::host()),
-        None,
+        &mut None,
     ));
 
     let waiting = postponed(grant.filling());
@@ -237,7 +237,7 @@ async fn a_read_into_the_page_cache_fails_with_eio_once_the_lease_thread_has_end
         &pinned,
         OFlags::RDONLY,
         &FileLocks::new(&Memory::host()),
-        None,
+        &mut None,
     ));
 
     assert!(
@@ -259,14 +259,15 @@ async fn a_read_into_the_page_cache_waits_for_an_open_that_widens_the_descriptio
     let locks = FileLocks::new(&Memory::host());
     let writer = rustix::fs::open(scratch.join("file"), OFlags::WRONLY, Mode::empty())
         .expect("the host writer opens");
-    let grant = uncached(cache.open(&pinned, OFlags::RDONLY, &locks, None));
+    let grant = uncached(cache.open(&pinned, OFlags::RDONLY, &locks, &mut None));
     drop(writer);
-    let Ok(cached) = cache.open(&pinned, OFlags::RDONLY, &locks, None) else {
+    let Ok(cached) = cache.open(&pinned, OFlags::RDONLY, &locks, &mut None) else {
         panic!("the file opens");
     };
     assert!(cache.leased(), "the read lease is taken");
 
-    let Err(Unserved::Postponed(widening)) = cache.open(&pinned, OFlags::RDWR, &locks, None) else {
+    let Err(Unserved::Postponed(widening)) = cache.open(&pinned, OFlags::RDWR, &locks, &mut None)
+    else {
         panic!("an open for writing recalls the pages of the read lease first");
     };
     let recall = recall_sent(&recalls, &queue).await;
@@ -281,7 +282,7 @@ async fn a_read_into_the_page_cache_waits_for_an_open_that_widens_the_descriptio
     );
 
     widening.ended().await.expect("the recall closed");
-    let Ok(read_write) = cache.open(&pinned, OFlags::RDWR, &locks, None) else {
+    let Ok(read_write) = cache.open(&pinned, OFlags::RDWR, &locks, &mut None) else {
         panic!("the open for writing goes on");
     };
     drop(widening);
@@ -306,8 +307,9 @@ async fn an_open_takes_no_lease_on_the_description_that_a_waiting_open_replaces(
     let cache = FileCache::new(1, identity, &recalls, thread.leases());
     let locks = FileLocks::new(&Memory::host());
     let grant = uncached_beside_a_host_writer(&cache, &pinned, &scratch.join("file"));
-    let reading = cached(cache.open(&pinned, OFlags::RDONLY, &locks, None));
-    let Err(Unserved::Postponed(widening)) = cache.open(&pinned, OFlags::RDWR, &locks, None) else {
+    let reading = cached(cache.open(&pinned, OFlags::RDONLY, &locks, &mut None));
+    let Err(Unserved::Postponed(widening)) = cache.open(&pinned, OFlags::RDWR, &locks, &mut None)
+    else {
         panic!("an open for writing recalls the pages of the read lease first");
     };
     let recall = recall_sent(&recalls, &queue).await;
@@ -315,13 +317,13 @@ async fn an_open_takes_no_lease_on_the_description_that_a_waiting_open_replaces(
     recalls.replied(recall);
     assert!(!cache.leased(), "the read lease is given up");
 
-    let other = uncached(cache.open(&pinned, OFlags::RDONLY, &locks, None));
+    let other = uncached(cache.open(&pinned, OFlags::RDONLY, &locks, &mut None));
     assert!(
         !cache.leased(),
         "the open for writing would recall a lease on the description opened for reading"
     );
     widening.ended().await.expect("the recall closed");
-    let Ok(read_write) = cache.open(&pinned, OFlags::RDWR, &locks, None) else {
+    let Ok(read_write) = cache.open(&pinned, OFlags::RDWR, &locks, &mut None) else {
         panic!("the open for writing goes on");
     };
     drop(widening);
@@ -401,7 +403,7 @@ impl Session {
     }
 
     pub(super) fn open(&self, flags: OFlags) -> Result<Grant, Unserved> {
-        self.cache.open(&self.pinned, flags, &self.locks, None)
+        self.cache.open(&self.pinned, flags, &self.locks, &mut None)
     }
 
     pub(super) async fn answer_recall(&self) {

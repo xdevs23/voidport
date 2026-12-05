@@ -277,7 +277,7 @@ fn truncation(
             node,
             pinned,
             rustix::fs::OFlags::WRONLY,
-            None,
+            &mut None,
             lock_set,
         )?;
         return Ok((file.io()?, Some(file)));

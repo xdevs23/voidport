@@ -210,12 +210,17 @@ impl FileCache {
     /// Every other cache of the file whose lease excludes the open makes way
     /// first. A session with a lease recalls its pages before it opens the file
     /// again, so that its own description does not break its lease.
+    ///
+    /// `created` is the descriptor a create made the file with. It is taken
+    /// only where the cache describes the file with it, so an open delayed
+    /// before that leaves it to the next try: a file made with a mode that
+    /// denies its owner cannot be opened again.
     pub fn open(
         self: &Arc<Self>,
         pinned: &NodeFd,
         flags: OFlags,
         locks: &impl FollowsDescription,
-        created: Option<OwnedFd>,
+        created: &mut Option<OwnedFd>,
     ) -> Result<Grant, Unserved> {
         let transfer = Transfer::of(pinned.as_fd(), flags)?;
         let wanted = Access::wanted(flags);
@@ -251,7 +256,7 @@ impl FileCache {
         pinned: &NodeFd,
         flags: OFlags,
         locks: &impl FollowsDescription,
-        created: Option<OwnedFd>,
+        created: &mut Option<OwnedFd>,
     ) -> Result<Option<Arc<Description>>, Unserved> {
         let wanted = Access::wanted(flags);
         let widens = state
@@ -311,11 +316,11 @@ impl FileCache {
         state: &mut State,
         pinned: &NodeFd,
         wanted: Access,
-        created: Option<OwnedFd>,
+        created: &mut Option<OwnedFd>,
     ) -> Result<Option<Arc<Description>>, Unserved> {
         match &mut state.lease {
             Lease::Closed => {
-                let description = match created {
+                let description = match created.take() {
                     Some(fd) => Description::of(fd, OFlags::RDWR),
                     None => self.open_for(pinned, wanted)?,
                 };

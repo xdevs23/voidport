@@ -64,6 +64,11 @@ pub enum Served {
     /// Nothing ran: the cache of the file delays the request. The caller waits
     /// until it may go ahead and runs it again.
     Postponed(Postponed),
+    /// The create made its host entry and counted its node, and the cache of
+    /// the file delays the open of its handle. The caller waits until it may
+    /// go ahead and finishes it with [`finish_create`], never running the
+    /// request again.
+    CreatePostponed(file::PendingCreate, Postponed),
     /// Nothing ran: the host failed to allocate what the request needs on a
     /// pool thread, which may not wait for it. The caller waits for it and runs
     /// the request again with its room in [`Buffers`].
@@ -173,11 +178,53 @@ pub(in crate::data) fn serve(
     let opcode = frame
         .opcode()
         .map_err(|unknown| FramingError::UnknownOpcode { opcode: unknown.0 })?;
-    match serve_request(session, window, &frame, opcode, buffers)? {
+    let served = serve_request(session, window, &frame, opcode, buffers)?;
+    reply_to_failure(request_id, opcode, served)
+}
+
+/// Finishes the create of request `request_id` that [`Served::CreatePostponed`]
+/// handed back, once its wait has ended, with the places of its handle in
+/// `buffers`.
+pub(in crate::data) fn finish_create(
+    session: &Arc<Session>,
+    window: Option<&ChannelDax>,
+    request_id: u64,
+    pending: file::PendingCreate,
+    mut buffers: Buffers,
+) -> Result<Served, FramingError> {
+    let context = Context {
+        session,
+        window,
+        request_id,
+    };
+    let created = file::finish_create(
+        &context,
+        pending,
+        buffers.handle_place(),
+        buffers.lock_set_place(),
+    );
+    reply_to_failure(request_id, Opcode::Create, created.map(Served::from))
+}
+
+fn reply_to_failure(
+    request_id: u64,
+    opcode: Opcode,
+    served: Result<Served, Errno>,
+) -> Result<Served, FramingError> {
+    match served {
         Ok(served) => Ok(served),
         Err(errno) => Ok(Served::Reply(Reply::Frame(error_reply(
             request_id, opcode, errno,
         )?))),
+    }
+}
+
+impl From<file::Created> for Served {
+    fn from(created: file::Created) -> Self {
+        match created {
+            file::Created::Answered(reply) => Self::Reply(reply),
+            file::Created::Waiting(create, postponed) => Self::CreatePostponed(create, postponed),
+        }
     }
 }
 
@@ -240,14 +287,19 @@ fn serve_request(
         // A link has bookkeeping to finish after its host call.
         return Ok(dir::link(&context, frame.request()?, buffers.node_room()));
     }
+    if opcode == Opcode::Create {
+        let created = file::create(
+            &context,
+            frame.request()?,
+            buffers.node_room(),
+            buffers.handle_place(),
+            buffers.lock_set_place(),
+        );
+        return Ok(created.map(Served::from));
+    }
     if matches!(
         opcode,
-        Opcode::Open
-            | Opcode::Create
-            | Opcode::Setattr
-            | Opcode::Fsync
-            | Opcode::Getlk
-            | Opcode::MapWindow
+        Opcode::Open | Opcode::Setattr | Opcode::Fsync | Opcode::Getlk | Opcode::MapWindow
     ) {
         // Handled before dispatch because the cache of the file may delay the
         // request, which hands back a wait instead of a frame.
@@ -255,13 +307,6 @@ fn serve_request(
             Opcode::Open => file::open(
                 &context,
                 frame.request()?,
-                buffers.handle_place(),
-                buffers.lock_set_place(),
-            ),
-            Opcode::Create => file::create(
-                &context,
-                frame.request()?,
-                buffers.node_room(),
                 buffers.handle_place(),
                 buffers.lock_set_place(),
             ),

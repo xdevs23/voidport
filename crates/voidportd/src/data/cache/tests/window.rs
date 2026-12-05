@@ -33,7 +33,7 @@ async fn a_mapping_fails_at_once_while_the_lease_is_recalled_and_goes_on_once_it
         &pinned,
         OFlags::RDONLY,
         &FileLocks::new(&Memory::host()),
-        None,
+        &mut None,
     ));
     drop(grant.window().expect("the lease is held"));
 

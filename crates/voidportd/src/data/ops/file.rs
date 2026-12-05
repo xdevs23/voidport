@@ -10,31 +10,32 @@ use voidport_proto::fixed::FixedFrame;
 use voidport_proto::message::Request;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::{
-    CreateRequest, CreateResponse, FileLock, FlushRequest, FlushResponse, FsyncRequest,
-    FsyncResponse, GetlkRequest, GetlkResponse, LockDomain, OpenRequest, OpenResponse,
-    ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, fsync_flags, lock_type,
-    open_flags, release_flags, setlk_flags,
+    FileLock, FlushRequest, FlushResponse, FsyncRequest, FsyncResponse, GetlkRequest,
+    GetlkResponse, LockDomain, OpenRequest, OpenResponse, ReleaseRequest, ReleaseResponse,
+    SetlkRequest, SetlkResponse, fsync_flags, lock_type, open_flags, release_flags, setlk_flags,
 };
 use voidport_proto::ops::recall::{
     RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
 };
-use voidport_rules::GuestIds;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
-use super::node::entry_of;
-use super::{Context, OpResult, Reply, name_of};
+use super::{Context, OpResult, Reply};
 use crate::data::cache::{Grant, Pages, Unserved};
 use crate::data::descriptor_budget::AskedBack;
 use crate::data::handle::{Backing, DirHandle, DirectoryFlocks, FileHandle, Handle};
 use crate::data::locks::{
     Blocked, FileFlocks, FileLocks, HostGrant, HostLockWaiters, Leaving, LockRoom, Placed, Wanted,
 };
-use crate::data::node::{Node, NodeRoom};
+use crate::data::node::Node;
 use crate::data::session::{Link, Session};
 use crate::data::unnamed::NodeFd;
 use crate::host::lock::{Conflict, FlockMode, Interrupt, LockKind, LockRange};
-use crate::host::open::{IfExists, Opened, create_or_pin, reopen};
+use crate::host::open::reopen;
 use crate::host::{Description, Io};
+
+mod create;
+
+pub use create::{Created, PendingCreate, create, finish_create};
 
 /// `O_CREAT`, `O_EXCL`, `O_NOFOLLOW`, `O_DIRECTORY` and `O_PATH` are dropped,
 /// because the server has already resolved the node under containment.
@@ -106,7 +107,7 @@ pub fn open(
     }
 
     let pinned = node.descriptor(&namespace)?.ok_or(Errno::STALE)?;
-    let file = handle(session, &node, &pinned, flags, None, &mut lock_set)?;
+    let file = handle(session, &node, &pinned, flags, &mut None, &mut lock_set)?;
     let pages = reply_flags(file.grant());
     let handle = session.handles().insert(
         &mut place,
@@ -124,12 +125,15 @@ pub fn open(
 /// The cache stores the path descriptor while a handle is open, which lets an
 /// open file work through eviction: the budget bounds what the cache stores,
 /// and the reference of a handle is separate.
+///
+/// `created` is the descriptor a create made the file with, which the cache of
+/// the file takes once it describes the file with it.
 pub(super) fn handle(
     session: &Session,
     node: &Node,
     pinned: &NodeFd,
     flags: OFlags,
-    created: Option<OwnedFd>,
+    created: &mut Option<OwnedFd>,
     lock_set: &mut Promise,
 ) -> Result<FileHandle, Unserved> {
     let locks = session
@@ -152,86 +156,6 @@ fn reply_flags(grant: Option<&Grant>) -> u32 {
         Some(Pages::Uncached) => open_flags::UNCACHED,
         Some(Pages::Taken) | None => 0,
     }
-}
-
-/// The new file is opened read-write whatever the guest asked for, which is the
-/// description of it used by the session; the handle reads and writes only as
-/// its flags allow.
-pub fn create(
-    context: &Context<'_>,
-    request: Request<'_, CreateRequest>,
-    mut room: NodeRoom,
-    mut place: Promise,
-    mut lock_set: Promise,
-) -> Result<Reply, Unserved> {
-    let session = context.session;
-    let parent = session.node(request.head().node_id.get())?;
-    let name = name_of(request.name())?;
-    let site = session.site(&parent, &name)?;
-    let body = request.body();
-
-    let flags = open_flags(body.flags.get(), session.namespace().direct_io());
-    let mode = super::dir::permissions(body.mode.get(), body.umask.get());
-    let if_exists = if OFlags::from_bits_truncate(body.flags.get()).contains(OFlags::EXCL) {
-        IfExists::Refuse
-    } else {
-        IfExists::Open
-    };
-    // Whether this call created the entry decides who owns it and what its mode
-    // is. A create over something that already exists opens it as an open does,
-    // without changing its ownership or mode.
-    let Opened { pinned, created } = create_or_pin(
-        site.directory.as_fd(),
-        &site.name,
-        super::dir::host_permissions(mode),
-        if_exists,
-    )?;
-    if let Some(fd) = &created {
-        let caller = GuestIds::new(request.head().uid.get(), request.head().gid.get());
-        session.apply_create_ownership(fd.as_fd(), caller);
-        apply_mode(fd.as_fd(), mode)?;
-        // Before the entry reply is built, because that reply presents the
-        // recorded bits.
-        record_created_mode(session, fd.as_fd(), &site.host_path, mode)?;
-    }
-
-    // The node is built from the `O_PATH` descriptor returned by
-    // `create_or_pin`, so a rename that puts another file at the name in the
-    // meantime changes neither the reply nor the handle.
-    let resolved = session.admit_created(&site, &parent, &name, pinned, &mut room)?;
-    let node_pin = resolved
-        .node
-        .descriptor(&session.namespace())?
-        .ok_or(Errno::STALE)?;
-    if created.is_none() && writes(flags) {
-        resolved.node.require_writable()?;
-    }
-    let file = handle(
-        session,
-        &resolved.node,
-        &node_pin,
-        flags,
-        created,
-        &mut lock_set,
-    )?;
-    let pages = reply_flags(file.grant());
-    // The insert is a separate statement so the lock of the handle table is
-    // released with it. Written inside the reply below, the lock would be held
-    // for the whole reply expression, and holding the handle table across the
-    // node table would give the request path a lock order against
-    // `Session::summary`.
-    let handle = session.handles().insert(
-        &mut place,
-        resolved.node.id,
-        Handle::File(Arc::new(file)),
-        Some(node_pin),
-    );
-    Ok(context.reply(&CreateResponse {
-        entry: entry_of(&resolved),
-        handle: U64::new(handle),
-        flags: U32::new(pages),
-        reserved: U32::ZERO,
-    })?)
 }
 
 pub fn file_of(session: &Session, handle: u64) -> Result<Arc<FileHandle>, Errno> {

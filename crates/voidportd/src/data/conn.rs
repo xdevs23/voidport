@@ -75,6 +75,9 @@ mod listing;
 mod renew;
 mod settle;
 
+#[cfg(test)]
+mod delayed_create_tests;
+
 use ahead::Room;
 pub use ahead::Socket;
 pub(in crate::data) use chain::Channels;
@@ -1379,15 +1382,22 @@ async fn serve_plain<P: Replies>(
     // Kept until the request is served again: an open that waited to widen the
     // description of the session delays the lease until then.
     let mut waited = None;
+    let mut pending_create = None;
     let served = loop {
         let session = Arc::clone(&connection.session);
         let window = connection.window.clone();
         let runtime = connection.runtime.clone();
         let handed = std::mem::take(&mut buffers);
+        let finishing = pending_create.take();
         let served = thread
             .run(move || {
                 let _runtime = runtime.enter();
-                let served = ops::serve(&session, window.as_ref(), &bytes, handed);
+                let served = match finishing {
+                    Some(create) => {
+                        ops::finish_create(&session, window.as_ref(), request_id, create, handed)
+                    }
+                    None => ops::serve(&session, window.as_ref(), &bytes, handed),
+                };
                 (served, bytes)
             })
             .await;
@@ -1411,11 +1421,20 @@ async fn serve_plain<P: Replies>(
         };
         drop(waited.take());
         // Each wait is a future, as a lock wait is: a connection that stops
-        // meanwhile ends it, and the request never started.
+        // meanwhile ends it, and the request never started. A create whose
+        // host entry exists has started, and runs to its end.
         let (ended, postponed) = match served {
             Served::Postponed(postponed) => {
                 let ended = until_again(&connection, &bytes, &postponed, &mut buffers);
                 (ended.await, Some(postponed))
+            }
+            Served::CreatePostponed(create, postponed) => {
+                let ended = until_create_ahead(&connection, request_id, &postponed).await;
+                if ended.is_ok() {
+                    buffers = create_handle_places(&connection).await;
+                    pending_create = Some(create);
+                }
+                (Some(ended), Some(postponed))
             }
             Served::NeedsRoom(room) => (until_room(&connection, &room, &mut buffers).await, None),
             served => break served,
@@ -1428,7 +1447,9 @@ async fn serve_plain<P: Replies>(
         }
         let again = connection.thread_for(opcode).await;
         let (Some(_), Ok(again)) = (ended, again) else {
-            if keeps(opcode) {
+            if pending_create.is_some() {
+                connection.unkept();
+            } else if keeps(opcode) {
                 connection.link.keep(request_id, Kept::NotStarted);
             }
             return;
@@ -1436,11 +1457,20 @@ async fn serve_plain<P: Replies>(
         thread = again;
         waited = postponed;
     };
+    deliver_served(&connection, request_id, opcode, served).await;
+}
+
+async fn deliver_served<P: Replies>(
+    connection: &Arc<Connection<P>>,
+    request_id: u64,
+    opcode: Opcode,
+    served: Served,
+) {
     match served {
-        Served::Reply(reply) => answer_reply(&connection, request_id, opcode, reply).await,
+        Served::Reply(reply) => answer_reply(connection, request_id, opcode, reply).await,
         Served::Rebinding { rebind, reply } => {
             rebind.finish().await;
-            answer_reply(&connection, request_id, opcode, reply).await;
+            answer_reply(connection, request_id, opcode, reply).await;
         }
         Served::Silent => {}
         Served::Subscribed(reply) => {
@@ -1463,7 +1493,9 @@ async fn serve_plain<P: Replies>(
                 connection.stop();
             }
         }
-        Served::Postponed(_) | Served::NeedsRoom(_) => unreachable!("served again above"),
+        Served::Postponed(_) | Served::CreatePostponed(..) | Served::NeedsRoom(_) => {
+            unreachable!("served again above")
+        }
         Served::Waiting(wait) => {
             // Dropping the wait cancels it and ends the host call it sleeps in,
             // which gives back a grant the wait has not recorded. The grant and
@@ -1525,6 +1557,34 @@ async fn until_again<P: Replies>(
         *buffers = buffers_for(connection, &frame).await.ok()?;
     }
     Some(ended)
+}
+
+/// The wait of a create whose host entry exists. It started, so the connection
+/// stopping does not end the wait, as it does not end the run of any request
+/// whose reply is kept ([`Connection::thread_to_end`]): the reply is kept for
+/// a client that asks what became of the create. `EINTR` once a `cancel` for
+/// the request or a drain of the plane arrives first.
+async fn until_create_ahead<P: Replies>(
+    connection: &Connection<P>,
+    request_id: u64,
+    postponed: &Postponed,
+) -> Result<(), Errno> {
+    tokio::select! {
+        biased;
+        () = connection.cancelled(request_id) => Err(Errno::INTR),
+        ended = postponed.ended() => ended,
+    }
+}
+
+/// The places of the handle that a create whose host entry exists opens once
+/// its wait has ended. Its node was counted before the wait, so it takes no
+/// place in the node table. As its wait, they are waited for to the end.
+async fn create_handle_places<P: Replies>(connection: &Connection<P>) -> Buffers {
+    Buffers {
+        handle: Some(connection.session.handle_place().await),
+        lock_set: Some(connection.session.lock_set_place().await),
+        ..Buffers::default()
+    }
 }
 
 /// Puts what a lock change or a directory rekey needs into `buffers` for the
@@ -2612,6 +2672,17 @@ pub(crate) mod tests {
 
         pub fn parsed(bytes: &[u8]) -> Frame<'_> {
             Frame::parse(bytes, &LIMITS).expect("a well-framed reply")
+        }
+
+        /// How many lookups of `node` the session counts, found by forgetting
+        /// one at a time until the node is gone.
+        pub fn lookups_of(session: &Session, node: u64) -> u64 {
+            let mut counted = 0;
+            while session.node(node).is_ok() {
+                session.nodes().forget(node, 1);
+                counted += 1;
+            }
+            counted
         }
 
         pub struct Client {
@@ -3726,157 +3797,6 @@ pub(crate) mod tests {
             assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "mounted");
             assert_eq!(plane.plane.sessions().len(), 1);
             drop(parked);
-            serving.await.expect("the connection ended");
-        }
-
-        fn run_postponed_create_request(
-            mut guest: voidport_test_server::wire::WireClient,
-            node: u64,
-            recall: u64,
-            dispatched: tokio::sync::oneshot::Sender<()>,
-            released: tokio::sync::oneshot::Receiver<()>,
-            recall_answered: tokio::sync::oneshot::Sender<()>,
-        ) -> (
-            voidport_test_server::wire::WireClient,
-            u64,
-            voidport_test_server::wire::Received,
-        ) {
-            use voidport_proto::ops::connection::PingRequest;
-            use voidport_proto::ops::file::CreateRequest;
-            use voidport_test_server::wire::ROOT;
-
-            let create = CreateRequest {
-                flags: U32::new(OFlags::RDWR.bits()),
-                mode: U32::new(0o600),
-                umask: U32::ZERO,
-                name_len: wire_len(3).expect("a short name"),
-            };
-            let request_id = guest.send(ROOT, &create, b"log");
-            drop(
-                guest
-                    .exchange(0, &PingRequest::new(), &[])
-                    .expect("the ping is answered"),
-            );
-            dispatched
-                .send(())
-                .expect("the test waits for the first run");
-            released
-                .blocking_recv()
-                .expect("the test releases the recall");
-            guest
-                .recalled(node, recall)
-                .expect("the recall is answered");
-            recall_answered
-                .send(())
-                .expect("the test waits for the recall reply");
-            let reply = guest
-                .receive_message()
-                .expect("the create request is answered");
-            (guest, request_id, reply)
-        }
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_postponed_create_whose_next_node_place_is_refused_parks_until_a_wake() {
-            use voidport_memory::Promise;
-            use voidport_proto::ops::file::{CreateResponse, open_flags};
-            use voidport_test_server::grants_leases;
-            use voidport_test_server::wire::{ROOT, host_writer, read_reply, recall_of};
-
-            let refusing = Arc::new(AtomicBool::new(false));
-            let memory = Memory::refusing({
-                let refusing = Arc::clone(&refusing);
-                move |ask| {
-                    ask.is::<(crate::data::node::NodeKey, u64)>() && refusing.load(Ordering::SeqCst)
-                }
-            });
-            let plane = Plane::start_with("conn-refused-create-again", memory);
-            let memory = Arc::clone(plane.plane.memory());
-            let log = plane.file("log", b"leased");
-            assert!(grants_leases(log.parent().expect("the tree")));
-            let transport = super::harness::socket_transports()
-                .next()
-                .expect("a transport");
-            let (guest, _writes, serving) = plane.serve_counted(transport);
-            let (guest, node, recall, writer) = tokio::task::spawn_blocking(move || {
-                let mut guest = guest;
-                let _hello = guest.hello("plain", "/tree").expect("the session opens");
-                let node = guest.lookup(ROOT, "log").expect("the file").node_id;
-                guest.lease_files();
-                let flags = read_reply(&mut guest, node);
-                assert_eq!(flags & open_flags::UNCACHED, 0, "the file is leased");
-                let writer = match host_writer(&log) {
-                    Ok(writer) => Some(writer),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
-                    Err(error) => panic!("the host writer starts the recall: {error}"),
-                };
-                let recall = recall_of(&mut guest, node);
-                (guest, node, recall, writer)
-            })
-            .await
-            .expect("the leased file opened");
-
-            let session = plane
-                .plane
-                .sessions()
-                .get(1)
-                .expect("one session is registered");
-            let places = session.nodes().places();
-            let (dispatched, create_dispatched) = tokio::sync::oneshot::channel();
-            let (release, released) = tokio::sync::oneshot::channel();
-            let (recall_answered, recall_was_answered) = tokio::sync::oneshot::channel();
-            let mut making = tokio::task::spawn_blocking(move || {
-                run_postponed_create_request(
-                    guest,
-                    node,
-                    recall,
-                    dispatched,
-                    released,
-                    recall_answered,
-                )
-            });
-            // The reply to a ping sent after the create request shows that the
-            // first run acquired a thread from the pool. The idle wait then ends
-            // after that run frees the unused node place reserved by it when the
-            // recall postpones it. With every free place reserved by the test,
-            // the run through `until_again` must reserve anew.
-            create_dispatched
-                .await
-                .expect("the create request was dispatched");
-            plane.plane.pool().idle().reached().await;
-            let drained: Vec<Promise> = std::iter::from_fn(|| places.take(1)).collect();
-            drop(writer);
-
-            let pressure = memory.pressure();
-            refusing.store(true, Ordering::SeqCst);
-            release.send(()).expect("the create request is waiting");
-            tokio::select! {
-                biased;
-                ended = &mut making => {
-                    let (_guest, request_id, reply) =
-                        ended.expect("the create request did not panic");
-                    panic!(
-                        "the create request finished before parking for the node place promised to it: request id {request_id}, reply id {}, status {:?}",
-                        reply.parsed().request_id(),
-                        reply.parsed().status(),
-                    );
-                }
-                () = pressure => {}
-            }
-            assert_eq!(memory.parked(), 1, "the rerun reserves its node place");
-            recall_was_answered
-                .await
-                .expect("the guest thread read the recall reply");
-            refusing.store(false, Ordering::SeqCst);
-            memory.wake();
-
-            let (guest, request_id, reply) = making.await.expect("the create request ran");
-            assert_eq!(reply.parsed().request_id(), request_id);
-            assert_eq!(reply.parsed().status().expect("a reply"), 0, "created");
-            let _created = reply
-                .parsed()
-                .response::<CreateResponse>()
-                .expect("a create response");
-            drop((drained, guest));
             serving.await.expect("the connection ended");
         }
 
