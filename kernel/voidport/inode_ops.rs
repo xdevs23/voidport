@@ -163,9 +163,21 @@ pub(crate) unsafe fn inode_of(
     )
 }
 
-/// The lock-free walk cannot ask the server, so it fails with `ECHILD` and
-/// the walk comes back in a context that can sleep.
+/// Only the read, write and execute bits of `mask` depend on file attributes:
+/// `generic_permission()` grants a mask without them (such as `MAY_OPEN` for a
+/// newly created file or `MAY_ACCESS` for `F_OK`) regardless of mode, uid, and
+/// gid while `get_inode_acl` returns no ACL (see `acl_permission_check()` in
+/// `fs/namei.c`, Linux 6.18 and 7.3). Skipping the refresh matches
+/// `nfs_permission()`, avoids an extra `GETATTR` after `CREATE`, and prevents
+/// an `SA_RESTART` signal from aborting `open(O_CREAT | O_EXCL)` after the
+/// host file already exists. Any other mask rejects lock-free RCU walks with
+/// `ECHILD` so the VFS retries in a sleepable context.
 unsafe extern "C" fn permission(idmap: Idmap, inode: *mut bindings::inode, mask: c_int) -> c_int {
+    const MODE_RIGHTS: c_int =
+        (bindings::MAY_READ | bindings::MAY_WRITE | bindings::MAY_EXEC) as c_int;
+    if mask & MODE_RIGHTS == 0 {
+        return 0;
+    }
     if mask & bindings::MAY_NOT_BLOCK as c_int != 0 {
         return ECHILD.to_errno();
     }

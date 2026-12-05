@@ -684,6 +684,22 @@ impl Peer {
         assert_eq!(found.unwrap_err().raw_os_error(), Some(libc::ENOENT));
     }
 
+    /// Sends the withheld replies from the calling thread and withholds no
+    /// more, for a case whose caller waits for a reply while it holds the
+    /// lock of the directory that the lookup of [`Self::send_withheld`]
+    /// waits for.
+    pub(super) fn answer_withheld(&self) -> Result {
+        self.withhold(&[]);
+        self.write_withheld()
+    }
+
+    fn write_withheld(&self) -> Result {
+        for (mut connection, reply) in self.take_withheld()? {
+            connection.write_all(&reply)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn send_withheld_and_cut(&self) -> Result {
         self.end_withheld(true)
     }
@@ -809,9 +825,7 @@ impl Behaviour for Peer {
                 .name()
                 .starts_with(FLUSH.as_bytes())
         {
-            for (mut connection, reply) in self.take_withheld()? {
-                connection.write_all(&reply)?;
-            }
+            self.write_withheld()?;
         }
         Ok(Flow::Next)
     }

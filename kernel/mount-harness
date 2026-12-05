@@ -20,7 +20,7 @@ expected_tests=(
   revalidate-size revalidate-mtime
   appeared-name page-recall read-growth host-changes
   revalidate-replace connection-fault busy-unmount unmount namespace-operations lazy-detach
-  record-locks
+  record-locks open-permission
   node-balance module-unload signal-queued signal-partial kill-partial signal-transmitted
   signal-answered
   ownership-reclaim ownership-signal-node ownership-signal-open ownership-signal-dir

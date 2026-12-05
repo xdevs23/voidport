@@ -41,6 +41,8 @@ mod network_reference;
 mod occupation;
 #[path = "vfs_options.rs"]
 mod options;
+#[path = "vfs_permission.rs"]
+mod permission;
 #[path = "vfs_pool.rs"]
 mod pool;
 #[path = "vfs_readahead.rs"]
@@ -80,6 +82,7 @@ pub(super) use mapped_writes::run as mapped_writes;
 pub(super) use metadata::{orphaned_create, setattr};
 pub(super) use network_reference::run as netns_reference;
 pub(super) use options::run;
+pub(super) use permission::run as permission;
 pub(super) use pool::parallel as connections_parallel;
 pub(super) use readahead::run as readahead;
 pub(super) use record_locks::run as record_locks;

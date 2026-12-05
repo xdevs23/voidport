@@ -492,6 +492,8 @@ let
 
     peer_case namespace-orphan --namespace
 
+    peer_case open-permission --permission
+
     peer_case setattr --setattr
 
     peer_case writable-mapping --mapped-writes

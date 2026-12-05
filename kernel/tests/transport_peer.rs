@@ -165,6 +165,7 @@ enum Mode {
     ReadAhead(Transport),
     Setattr,
     OrphanedCreate,
+    Permission,
     RecordLocks,
 }
 
@@ -228,6 +229,7 @@ impl std::str::FromStr for Mode {
             "--readahead-unix" => Self::ReadAhead(Transport::Unix),
             "--setattr" => Self::Setattr,
             "--namespace" => Self::OrphanedCreate,
+            "--permission" => Self::Permission,
             "--record-locks" => Self::RecordLocks,
             _ => return Err(format!("unknown argument {argument}")),
         })
@@ -274,6 +276,7 @@ fn main() -> Result {
         Mode::ReadAhead(transport) => vfs_peer::readahead(transport),
         Mode::Setattr => vfs_peer::setattr(),
         Mode::OrphanedCreate => vfs_peer::orphaned_create(),
+        Mode::Permission => vfs_peer::permission(),
         Mode::RecordLocks => vfs_peer::record_locks(),
     }
 }

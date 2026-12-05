@@ -265,8 +265,19 @@ extern "C" fn count_signal(_: libc::c_int) {
 }
 
 pub(super) fn count_sigusr1() -> bool {
+    count_sigusr1_with(0)
+}
+
+/// As [`count_sigusr1`], with the system call that the signal lands in
+/// restarted once the handler returns, as `SA_RESTART` asks.
+pub(super) fn count_sigusr1_restarting() -> bool {
+    count_sigusr1_with(libc::SA_RESTART)
+}
+
+fn count_sigusr1_with(flags: libc::c_int) -> bool {
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = count_signal as *const () as usize;
+    action.sa_flags = flags;
     unsafe { libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) == 0 }
 }
 
