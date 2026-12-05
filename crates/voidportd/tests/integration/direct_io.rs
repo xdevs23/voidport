@@ -3,7 +3,8 @@
 //! I/O, so it is not a backing open and is filtered out everywhere.
 //!
 //! A filesystem without `O_DIRECT` cannot prove the uncached postures, and the
-//! tests that need it print a skip.
+//! tests that need it print a skip. The transfers also run on an ext4 and a
+//! btrfs image, whose alignments and answers to a misaligned request differ.
 
 #![forbid(unsafe_code)]
 
@@ -11,18 +12,19 @@ use voidport_test_server as support;
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io;
-use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 
 use rustix::fs::OFlags;
 use support::wire::ROOT;
 use support::{Dial as _, RunningServer, TempDir, daemon_config, descriptor_flags};
 use voidport_control::{HostDirectIo, NamespaceName, Reply, Request};
+use voidport_proto::length::wire_len;
+use voidport_test_support::{
+    AlignedBuffer, DirectIoAlignment, create_directory, for_each_filesystem, open_direct,
+    serves_direct_io,
+};
 use voidportd::state::load_document;
-
-const BLOCK_LEN: u32 = 512;
-const BLOCK: usize = BLOCK_LEN as usize;
 
 const CONTENTS: [u8; 4096] = [b'v'; 4096];
 
@@ -32,10 +34,9 @@ const NAMESPACES: [(&str, HostDirectIo); 3] = [
     ("uncached", HostDirectIo::Always),
 ];
 
-/// A server serving one namespace per posture, each grafting its own directory,
-/// so a descriptor census by path is a census of one posture.
-fn start(label: &str) -> (TempDir, RunningServer) {
-    let directory = TempDir::new(label);
+/// A server serving one namespace per posture, each grafting its own directory
+/// under `grafts`, so a descriptor census by path is a census of one posture.
+fn serve(directory: &TempDir, grafts: &Path) -> RunningServer {
     let mut state = String::from(
         r#"
 [[server.listeners]]
@@ -44,7 +45,8 @@ addr = "127.0.0.1:0"
 "#,
     );
     for (namespace, posture) in NAMESPACES {
-        let graft = directory.directory(namespace);
+        let graft = grafts.join(namespace);
+        create_directory(&graft);
         for file in ["data.bin", "other.bin"] {
             fs::write(graft.join(file), CONTENTS).expect("writable");
         }
@@ -66,7 +68,12 @@ target = "{graft}"
     }
     let state_file = directory.write("state.toml", &state);
     let config = daemon_config(&state_file);
-    let server = RunningServer::start(&config, &directory).expect("the server starts");
+    RunningServer::start(&config, directory).expect("the server starts")
+}
+
+fn start(label: &str) -> (TempDir, RunningServer) {
+    let directory = TempDir::new(label);
+    let server = serve(&directory, directory.path());
     (directory, server)
 }
 
@@ -100,35 +107,27 @@ fn only_backing(path: &Path) -> u32 {
     flags[0]
 }
 
-fn aligned(buffer: &mut [u8]) -> &mut [u8] {
-    let start = buffer.as_ptr() as usize;
-    let offset = start.next_multiple_of(BLOCK) - start;
-    &mut buffer[offset..offset + BLOCK]
+/// Whether the graft of `namespace` serves direct I/O, after a line on stderr
+/// naming the proof `label` skips where it does not.
+fn serves_uncached_io(grafts: &Path, namespace: &str, label: &str) -> bool {
+    let graft = grafts.join(namespace);
+    let served = serves_direct_io(&graft);
+    if !served {
+        eprintln!("skipping {label}: {} serves no direct I/O", graft.display());
+    }
+    served
 }
 
-fn open_uncached(path: &Path) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(OFlags::DIRECT.bits().cast_signed())
-        .open(path)
-}
-
-/// Probed the way the server would open it, and read through, because a
-/// filesystem may accept the flag and refuse the transfer.
-fn serves_uncached_io(path: &Path) -> bool {
-    let Ok(file) = open_uncached(path) else {
-        return false;
-    };
-    let mut buffer = vec![0u8; BLOCK * 2];
-    file.read_at(aligned(&mut buffer), 0).is_ok()
-}
-
-fn payload(marker: u8) -> Vec<u8> {
+fn payload(marker: u8, len: usize) -> Vec<u8> {
     (0..=u8::MAX)
         .cycle()
-        .take(BLOCK)
+        .take(len)
         .map(|byte| byte ^ marker)
         .collect()
+}
+
+fn wire_length(len: usize) -> u32 {
+    wire_len(len).expect("an alignment fits a request")
 }
 
 #[test]
@@ -206,14 +205,10 @@ fn the_cached_default_masks_a_guest_handles_direct_io() {
 #[test]
 fn a_posture_change_reaches_the_next_open_and_leaves_open_handles_alone() {
     let (directory, server) = start("posture-live");
-    let path = directory.join("cached").join("data.bin");
-    if !serves_uncached_io(&path) {
-        eprintln!(
-            "skipping the live-posture proof: {} serves no direct I/O",
-            path.display()
-        );
+    if !serves_uncached_io(directory.path(), "cached", "the live-posture proof") {
         return;
     }
+    let path = directory.join("cached").join("data.bin");
 
     let mut guest = server.mount("cached", "/tree");
     let file = guest.lookup(ROOT, "data.bin").expect("the file");
@@ -249,14 +244,10 @@ fn a_posture_change_reaches_the_next_open_and_leaves_open_handles_alone() {
 #[test]
 fn passthrough_puts_o_direct_on_the_backing_open_exactly_where_the_guest_did() {
     let (directory, server) = start("posture-through");
-    let path = directory.join("through").join("data.bin");
-    if !serves_uncached_io(&path) {
-        eprintln!(
-            "skipping the passthrough flag proof: {} serves no direct I/O",
-            path.display()
-        );
+    if !serves_uncached_io(directory.path(), "through", "the passthrough flag proof") {
         return;
     }
+    let path = directory.join("through").join("data.bin");
 
     let mut guest = server.mount("through", "/tree");
     let file = guest.lookup(ROOT, "data.bin").expect("the file");
@@ -283,15 +274,15 @@ fn passthrough_puts_o_direct_on_the_backing_open_exactly_where_the_guest_did() {
 #[test]
 fn passthrough_round_trips_real_data_through_an_uncached_descriptor() {
     let (directory, server) = start("posture-through-data");
-    let path = directory.join("through").join("other.bin");
-    if !serves_uncached_io(&path) {
-        eprintln!(
-            "skipping the passthrough data proof: {} serves no direct I/O",
-            path.display()
-        );
-        return;
+    if serves_uncached_io(directory.path(), "through", "the passthrough data proof") {
+        passthrough_round_trips_real_data(directory.path(), &server);
     }
+}
 
+fn passthrough_round_trips_real_data(grafts: &Path, server: &RunningServer) {
+    let path = grafts.join("through").join("other.bin");
+    let len = DirectIoAlignment::of(&path).offset;
+    let request_len = wire_length(len);
     let mut guest = server.mount("through", "/tree");
     let file = guest.lookup(ROOT, "other.bin").expect("the file");
     let handle = guest
@@ -299,14 +290,14 @@ fn passthrough_round_trips_real_data_through_an_uncached_descriptor() {
         .expect("the file opens");
     assert!(is_uncached(only_backing(&path)));
 
-    let written = payload(0x5A);
-    for offset in [0u64, u64::from(BLOCK_LEN) * 3] {
+    let written = payload(0x5A, len);
+    for offset in [0u64, u64::from(request_len) * 3] {
         assert_eq!(
             guest.write(handle, offset, &written).expect("aligned"),
-            BLOCK_LEN
+            request_len
         );
         assert_eq!(
-            guest.read(handle, offset, BLOCK_LEN).expect("aligned"),
+            guest.read(handle, offset, request_len).expect("aligned"),
             written,
             "an aligned read at {offset} did not return what was written"
         );
@@ -314,29 +305,29 @@ fn passthrough_round_trips_real_data_through_an_uncached_descriptor() {
     guest.release(handle).expect("the handle releases");
 
     let host = fs::read(&path).expect("readable");
-    assert_eq!(&host[..BLOCK], &written[..]);
-    assert_eq!(&host[BLOCK * 3..BLOCK * 4], &written[..]);
+    assert_eq!(&host[..len], &written[..]);
+    assert_eq!(&host[len * 3..len * 4], &written[..]);
 }
 
 #[test]
 fn an_unaligned_request_answers_what_the_backing_filesystem_answers_locally() {
     let (directory, server) = start("posture-align");
-    let path = directory.join("through").join("data.bin");
-    if !serves_uncached_io(&path) {
-        eprintln!(
-            "skipping the alignment proof: {} serves no direct I/O",
-            path.display()
-        );
-        return;
+    if serves_uncached_io(directory.path(), "through", "the alignment proof") {
+        an_unaligned_request_answers_what_the_host_answers(directory.path(), &server);
     }
+}
+
+fn an_unaligned_request_answers_what_the_host_answers(grafts: &Path, server: &RunningServer) {
+    let path = grafts.join("through").join("data.bin");
+    let alignment = DirectIoAlignment::of(&path);
+    let request_len = wire_length(alignment.offset);
 
     // Refusal is the policy of one filesystem: ext4 returns `EINVAL`, btrfs
     // serves the request from its buffered fallback, so the guest gets that
     // same result whichever it is.
-    let local = open_uncached(&path).expect("the host file opens uncached");
-    let mut buffer = vec![0u8; BLOCK * 2];
-    let window = aligned(&mut buffer);
-    let locally = local.read_at(window, 1);
+    let local = open_direct(&path).expect("the host file opens uncached");
+    let mut window = AlignedBuffer::zeroed(alignment.offset, alignment.memory);
+    let locally = local.read_at(&mut window, 1);
 
     let mut guest = server.mount("through", "/tree");
     let file = guest.lookup(ROOT, "data.bin").expect("the file");
@@ -352,7 +343,7 @@ fn an_unaligned_request_answers_what_the_backing_filesystem_answers_locally() {
             let errno = refused.raw_os_error().expect("an errno");
             assert_eq!(
                 guest
-                    .read(handle, 1, BLOCK_LEN)
+                    .read(handle, 1, request_len)
                     .expect_err("the same unaligned request"),
                 -errno
             );
@@ -361,7 +352,7 @@ fn an_unaligned_request_answers_what_the_backing_filesystem_answers_locally() {
             eprintln!("the backing filesystem repairs the misaligned offset");
             assert_eq!(
                 guest
-                    .read(handle, 1, BLOCK_LEN)
+                    .read(handle, 1, request_len)
                     .expect("the same request served")
                     .as_slice(),
                 &window[..bytes_read]
@@ -374,14 +365,10 @@ fn an_unaligned_request_answers_what_the_backing_filesystem_answers_locally() {
 #[test]
 fn under_always_every_backing_open_in_the_namespace_is_uncached() {
     let (directory, server) = start("posture-always");
-    let graft = directory.join("uncached");
-    if !serves_uncached_io(&graft.join("data.bin")) {
-        eprintln!(
-            "skipping the always-posture census: {} serves no direct I/O",
-            graft.display()
-        );
+    if !serves_uncached_io(directory.path(), "uncached", "the always-posture census") {
         return;
     }
+    let graft = directory.join("uncached");
 
     let mut guest = server.mount("uncached", "/tree");
 
@@ -415,16 +402,20 @@ fn under_always_every_backing_open_in_the_namespace_is_uncached() {
 #[test]
 fn under_always_aligned_requests_serve_through_an_aligned_buffer() {
     let (directory, server) = start("posture-always-data");
-    let graft = directory.join("uncached");
-    let path = graft.join("other.bin");
-    if !serves_uncached_io(&path) {
-        eprintln!(
-            "skipping the always-posture data proof: {} serves no direct I/O",
-            graft.display()
-        );
-        return;
+    if serves_uncached_io(
+        directory.path(),
+        "uncached",
+        "the always-posture data proof",
+    ) {
+        under_always_aligned_requests_serve(directory.path(), &server);
     }
+}
 
+fn under_always_aligned_requests_serve(grafts: &Path, server: &RunningServer) {
+    let graft = grafts.join("uncached");
+    let path = graft.join("other.bin");
+    let len = DirectIoAlignment::of(&path).offset;
+    let request_len = wire_length(len);
     let mut guest = server.mount("uncached", "/tree");
     let file = guest.lookup(ROOT, "other.bin").expect("the file");
     let handle = guest
@@ -432,12 +423,15 @@ fn under_always_aligned_requests_serve_through_an_aligned_buffer() {
         .expect("the file opens");
     assert!(is_uncached(only_backing(&path)));
 
-    let written = payload(0xA5);
+    let written = payload(0xA5, len);
     assert_eq!(
         guest.write(handle, 0, &written).expect("aligned"),
-        BLOCK_LEN
+        request_len
     );
-    assert_eq!(guest.read(handle, 0, BLOCK_LEN).expect("aligned"), written);
+    assert_eq!(
+        guest.read(handle, 0, request_len).expect("aligned"),
+        written
+    );
     guest.release(handle).expect("the handle releases");
 
     let (_, created) = guest
@@ -445,9 +439,12 @@ fn under_always_aligned_requests_serve_through_an_aligned_buffer() {
         .expect("the file is created");
     assert_eq!(
         guest.write(created, 0, &written).expect("aligned"),
-        BLOCK_LEN
+        request_len
     );
-    assert_eq!(guest.read(created, 0, BLOCK_LEN).expect("aligned"), written);
+    assert_eq!(
+        guest.read(created, 0, request_len).expect("aligned"),
+        written
+    );
     guest.release(created).expect("the handle releases");
     assert_eq!(
         fs::read(graft.join("fresh.bin")).expect("readable"),
@@ -456,54 +453,30 @@ fn under_always_aligned_requests_serve_through_an_aligned_buffer() {
     );
 }
 
-/// The offset alignment reported by `statx`, or the logical block size for a
-/// filesystem that reports none.
-fn offset_alignment(path: &Path) -> usize {
-    let stat = rustix::fs::statx(
-        rustix::fs::CWD,
-        path,
-        rustix::fs::AtFlags::empty(),
-        rustix::fs::StatxFlags::DIOALIGN,
-    )
-    .expect("statx answers");
-    let filled = rustix::fs::StatxFlags::from_bits_truncate(stat.stx_mask);
-    if filled.contains(rustix::fs::StatxFlags::DIOALIGN) && stat.stx_dio_offset_align > 0 {
-        stat.stx_dio_offset_align as usize
-    } else {
-        BLOCK
-    }
-}
-
 #[test]
 fn a_misaligned_length_serves_its_aligned_pieces() {
     let (directory, server) = start("posture-tail");
-    let graft = directory.join("uncached");
-    let path = graft.join("other.bin");
-    if !serves_uncached_io(&path) {
-        eprintln!(
-            "skipping the misaligned-length proof: {} serves no direct I/O",
-            graft.display()
-        );
-        return;
+    if serves_uncached_io(directory.path(), "uncached", "the misaligned-length proof") {
+        a_misaligned_length_serves_aligned_pieces(directory.path(), &server);
     }
-    let alignment = offset_alignment(&path);
-    let aligned_len = 2 * alignment;
+}
+
+fn a_misaligned_length_serves_aligned_pieces(grafts: &Path, server: &RunningServer) {
+    let path = grafts.join("uncached").join("other.bin");
+    let alignment = DirectIoAlignment::of(&path);
+    let aligned_len = 2 * alignment.offset;
     let len = aligned_len + 100;
     // The file reaches one alignment past the aligned pieces, so the tail lies
     // inside it whatever the offset alignment is.
     fs::OpenOptions::new()
         .write(true)
         .open(&path)
-        .and_then(|file| file.set_len((aligned_len + alignment) as u64))
+        .and_then(|file| file.set_len((aligned_len + alignment.offset) as u64))
         .expect("the host file takes its length");
 
-    let local = open_uncached(&path).expect("the host file opens uncached");
-    let mut buffer = vec![0u8; len + 2 * alignment];
-    let start = buffer.as_ptr() as usize;
-    let skip = start.next_multiple_of(alignment) - start;
-    let refuses = local
-        .read_at(&mut buffer[skip..skip + alignment + 100], 0)
-        .is_err();
+    let local = open_direct(&path).expect("the host file opens uncached");
+    let mut buffer = AlignedBuffer::zeroed(alignment.offset + 100, alignment.memory);
+    let refuses = local.read_at(&mut buffer, 0).is_err();
     eprintln!(
         "the backing filesystem {} a misaligned direct length",
         if refuses { "refuses" } else { "serves" }
@@ -540,4 +513,20 @@ fn a_misaligned_length_serves_its_aligned_pieces() {
         assert_eq!(closing.status, 0);
     }
     guest.release(handle).expect("the handle releases");
+}
+
+/// Every transfer proof on a fresh ext4 and btrfs image, each grafted by a
+/// server of its own, so the alignment and the answer to a misaligned request
+/// come from each of them.
+#[test]
+fn direct_transfers_on_ext4_and_btrfs_answer_what_the_host_answers() {
+    for_each_filesystem("posture-image", |filesystem, image| {
+        let directory = TempDir::new(&format!("posture-{}", filesystem.name()));
+        let grafts = image.root();
+        let server = serve(&directory, grafts);
+        passthrough_round_trips_real_data(grafts, &server);
+        an_unaligned_request_answers_what_the_host_answers(grafts, &server);
+        under_always_aligned_requests_serve(grafts, &server);
+        a_misaligned_length_serves_aligned_pieces(grafts, &server);
+    });
 }

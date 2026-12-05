@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod control;
+mod direct_io;
 mod leases;
 mod loop_mount;
 mod readiness;
@@ -11,8 +12,11 @@ mod wait;
 mod watch;
 
 pub use control::ControlClient;
+pub use direct_io::{AlignedBuffer, DirectIoAlignment, open_direct, serves_direct_io};
 pub use leases::grants_leases;
-pub use loop_mount::{ImageFilesystem, LoopMount, run, stdout_of};
+pub use loop_mount::{
+    ImageFilesystem, LoopMount, LoopMountUnavailable, for_each_filesystem, run, stdout_of,
+};
 pub use readiness::{ReadinessSocket, Startup};
 pub use reported::{bound_vsock_port, vsock_port};
 pub use server::{

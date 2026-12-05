@@ -1,3 +1,5 @@
+use std::error::Error;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -7,13 +9,17 @@ use voidport_spawn::{Program, SpawnError, Stream};
 
 use crate::{TempDir, cleanup_failed};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageFilesystem {
     Ext4,
     Btrfs,
 }
 
 impl ImageFilesystem {
+    /// Every filesystem a policy test runs on: ext4 and btrfs differ in
+    /// `O_DIRECT` alignment, extended attribute sizes and inode reuse.
+    pub const ALL: [Self; 2] = [Self::Ext4, Self::Btrfs];
+
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
@@ -22,10 +28,68 @@ impl ImageFilesystem {
         }
     }
 
-    fn format(self, image: &str) {
+    /// `mkfs.btrfs` refuses a device below the minimum of its default
+    /// profiles, 109 MiB in btrfs-progs 6, and ext4 formats a smaller image.
+    fn image_mib(self) -> u64 {
         match self {
-            Self::Ext4 => run("mkfs.ext4", &["-q", "-F", image]),
-            Self::Btrfs => run("mkfs.btrfs", &["-f", "--nodiscard", image]),
+            Self::Ext4 => 64,
+            Self::Btrfs => 256,
+        }
+    }
+
+    fn formatter(self) -> &'static str {
+        match self {
+            Self::Ext4 => "mkfs.ext4",
+            Self::Btrfs => "mkfs.btrfs",
+        }
+    }
+
+    fn format(self, image: &str) -> Result<(), LoopMountUnavailable> {
+        let program = self.formatter();
+        let arguments = match self {
+            Self::Ext4 => ["-q", "-F", image],
+            Self::Btrfs => ["-f", "--nodiscard", image],
+        };
+        match output_of(program, &arguments) {
+            Ok(output) => {
+                check_success(program, &arguments, &output);
+                Ok(())
+            }
+            Err(SpawnError::Program(error)) if error.kind() == io::ErrorKind::NotFound => {
+                Err(LoopMountUnavailable::FormatterMissing { program, error })
+            }
+            Err(error) => unavailable(program, &error),
+        }
+    }
+}
+
+/// Why this environment cannot loop-mount an image, as an unprivileged build
+/// sandbox cannot. Every other failure of [`LoopMount::create`] panics.
+#[derive(Debug)]
+pub enum LoopMountUnavailable {
+    NotRoot,
+    LoopControlUnusable(io::Error),
+    FormatterMissing {
+        program: &'static str,
+        error: io::Error,
+    },
+}
+
+impl fmt::Display for LoopMountUnavailable {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRoot => formatter.write_str("not root, so nothing can be mounted"),
+            Self::LoopControlUnusable(_) => formatter.write_str("/dev/loop-control is unusable"),
+            Self::FormatterMissing { program, .. } => write!(formatter, "{program} is missing"),
+        }
+    }
+}
+
+impl Error for LoopMountUnavailable {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::NotRoot => None,
+            Self::LoopControlUnusable(error) | Self::FormatterMissing { error, .. } => Some(error),
         }
     }
 }
@@ -43,27 +107,31 @@ pub struct LoopMount {
 impl LoopMount {
     /// # Errors
     ///
-    /// Returns why `/dev/loop-control` does not open, so no loop device can
-    /// hold the image.
+    /// Returns why this environment cannot loop-mount an image: the process is
+    /// not root, `/dev/loop-control` does not open, or the formatter of the
+    /// filesystem is not installed.
     ///
     /// # Panics
     ///
-    /// Panics on the failure of every later step, so a missing tool is never
-    /// reported as a missing loop device.
-    pub fn create(filesystem: ImageFilesystem, label: &str, mib: u64) -> io::Result<Self> {
-        drop(
-            fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/loop-control")?,
-        );
+    /// Panics on every other failure, so a broken step is never reported as an
+    /// environment without loop devices.
+    pub fn create(filesystem: ImageFilesystem, label: &str) -> Result<Self, LoopMountUnavailable> {
+        if !rustix::process::geteuid().is_root() {
+            return Err(LoopMountUnavailable::NotRoot);
+        }
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/loop-control")
+            .map(drop)
+            .map_err(LoopMountUnavailable::LoopControlUnusable)?;
         let directory = TempDir::new(label);
         let image = directory.join("image.bin");
         fs::File::create(&image)
-            .and_then(|file| file.set_len(mib * 1024 * 1024))
+            .and_then(|file| file.set_len(filesystem.image_mib() * 1024 * 1024))
             .expect("the image is creatable");
         let image = image.display().to_string();
-        filesystem.format(&image);
+        filesystem.format(&image)?;
         let mountpoint = directory.directory("mnt");
         // Named, because mount would otherwise read the filesystem type from
         // the udev database. The udev entry can still show the image attached
@@ -83,6 +151,25 @@ impl LoopMount {
             directory: Some(directory),
             mountpoint,
         })
+    }
+
+    /// `None` where this environment cannot loop-mount an image, after a line
+    /// on stderr that names the check `label` left undone on `filesystem`.
+    ///
+    /// # Panics
+    ///
+    /// Panics where [`LoopMount::create`] does.
+    #[must_use]
+    pub fn create_or_skip(filesystem: ImageFilesystem, label: &str) -> Option<Self> {
+        let kind = filesystem.name();
+        Self::create(filesystem, &format!("{label}-{kind}"))
+            .inspect_err(|reason| {
+                let cause = reason
+                    .source()
+                    .map_or_else(String::new, |cause| format!(" ({cause})"));
+                eprintln!("skipping {label} on {kind}: {reason}{cause}; {kind} was not checked");
+            })
+            .ok()
     }
 
     #[must_use]
@@ -113,17 +200,38 @@ impl Drop for LoopMount {
     }
 }
 
+/// Runs `check` on a fresh image of every filesystem of
+/// [`ImageFilesystem::ALL`]. The image is unmounted after `check` returns, so
+/// everything `check` started on it, such as a server grafting it, ends inside
+/// `check`.
+///
 /// # Panics
 ///
-/// Panics where the program cannot be started or exits unsuccessfully.
-pub fn run(program: &str, arguments: &[&str]) {
-    let output = Program::new(program)
+/// Panics where [`LoopMount::create`] does, or where `check` does.
+pub fn for_each_filesystem(label: &str, mut check: impl FnMut(ImageFilesystem, &LoopMount)) {
+    for filesystem in ImageFilesystem::ALL {
+        if let Some(image) = LoopMount::create_or_skip(filesystem, label) {
+            check(filesystem, &image);
+        }
+    }
+}
+
+fn output_of(program: &str, arguments: &[&str]) -> Result<Output, SpawnError> {
+    Program::new(program)
         .args(arguments)
         .stderr(Stream::Piped)
         .spawn()
         .and_then(|child| child.wait_with_output().map_err(SpawnError::Wait))
-        .unwrap_or_else(|error| unavailable(program, &error));
-    check_success(program, arguments, &output);
+}
+
+/// # Panics
+///
+/// Panics where the program cannot be started or exits unsuccessfully.
+pub fn run(program: &str, arguments: &[&str]) {
+    match output_of(program, arguments) {
+        Ok(output) => check_success(program, arguments, &output),
+        Err(error) => unavailable(program, &error),
+    }
 }
 
 /// Returns what the program wrote to its standard output.

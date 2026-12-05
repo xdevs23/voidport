@@ -8,6 +8,7 @@ mod dispatch;
 mod e2e;
 mod faults;
 mod flocks;
+mod fs_policy;
 mod identity;
 mod leases;
 mod loopimage;

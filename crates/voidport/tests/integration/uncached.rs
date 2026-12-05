@@ -5,9 +5,13 @@ use std::io::Write as _;
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
-use support::Fixture;
 use support::relay::Relay;
+use support::{Fixture, Guest};
+use voidport_control::{HostDirectIo, NamespaceName, Request};
 use voidport_proto::opcode::Opcode;
+use voidport_test_support::{
+    AlignedBuffer, DirectIoAlignment, for_each_filesystem, serves_direct_io,
+};
 
 use crate::page_cache::{PAGE, page_at_zero};
 
@@ -119,25 +123,54 @@ fn whole_files_read_to_their_end_through_cached_and_uncached_mounts() {
 fn an_uncached_append_answers_what_a_local_appender_gets() {
     support::preflight();
     let fixture = Fixture::start("uncached-append");
-    let host = fixture.host("tree/appended.bin");
-    fs::write(&host, b"").expect("writable");
+    let host = fixture.host("tree");
+    if !serves_direct_io(&host) {
+        eprintln!(
+            "skipping the uncached append on the scratch filesystem: {} serves no direct I/O",
+            host.display()
+        );
+        return;
+    }
+    let guest = fixture.mount("uncached-append", "uncached", "/tree");
+    an_uncached_append_answers_what_a_local_one_gets(&host, &guest);
+}
+
+/// ext4 refuses an `O_DIRECT` append of a misaligned length and btrfs serves it
+/// buffered, so each image is grafted under a namespace that reads and writes
+/// its host files with `O_DIRECT`.
+#[test]
+fn an_uncached_append_on_ext4_and_btrfs_answers_what_a_local_appender_gets() {
+    support::preflight();
+    for_each_filesystem("uncached-append", |filesystem, image| {
+        let label = format!("uncached-append-{}", filesystem.name());
+        let fixture = Fixture::start_over(&label, "", Some(image.root()));
+        fixture.server.connect().apply(&Request::DirectIoSet {
+            namespace: NamespaceName::new("image").expect("a valid namespace name"),
+            posture: HostDirectIo::Always,
+        });
+        let guest = fixture.mount(&label, "image", "/fs");
+        an_uncached_append_answers_what_a_local_one_gets(image.root(), &guest);
+    });
+}
+
+/// What a local uncached appender in `host` gets back is what the guest is
+/// owed, and `guest` mounts `host` uncached.
+fn an_uncached_append_answers_what_a_local_one_gets(host: &Path, guest: &Guest) {
+    let appended = host.join("appended.bin");
+    fs::write(&appended, b"").expect("writable");
     let record = pattern(1000);
 
-    // What a local uncached appender gets back is what the guest is owed.
-    let probe = fixture.host("tree/probe.bin");
+    let probe = host.join("probe.bin");
     fs::write(&probe, b"").expect("writable");
     let mut local = fs::OpenOptions::new()
         .append(true)
         .custom_flags(libc::O_DIRECT)
         .open(&probe)
-        .expect("the scratch filesystem serves direct I/O");
-    let mut buffer = vec![0u8; record.len() + 8192];
-    let start = buffer.as_ptr() as usize;
-    let skip = start.next_multiple_of(4096) - start;
-    buffer[skip..skip + record.len()].copy_from_slice(&record);
-    let locally = local.write(&buffer[skip..skip + record.len()]);
+        .expect("the probed filesystem serves direct I/O");
+    let mut buffer = AlignedBuffer::zeroed(record.len(), DirectIoAlignment::of(&probe).memory);
+    buffer.copy_from_slice(&record);
+    let locally = local.write(&buffer);
 
-    let guest = fixture.mount("uncached-append", "uncached", "/tree");
     let mut file = fs::OpenOptions::new()
         .append(true)
         .open(guest.path("appended.bin"))
@@ -149,7 +182,7 @@ fn an_uncached_append_answers_what_a_local_appender_gets() {
         "the guest gets what the local appender got"
     );
     assert_eq!(
-        fs::read(&host).expect("host bytes"),
+        fs::read(&appended).expect("host bytes"),
         fs::read(&probe).expect("local bytes"),
         "the file has the content of the local appender's file"
     );

@@ -16,7 +16,9 @@ use crate::removed_names::asking;
 use voidport_control::{NamespaceName, NamespaceSpec, Reply, Request, Rule, ShareMode};
 use voidport_proto::ops::dir::rename_flags::EXCHANGE as RENAME_EXCHANGE;
 use voidport_proto::ops::node::{SetattrRequest, setattr_valid};
-use voidport_test_support::{ControlClient, ImageFilesystem, LoopMount, create_directory};
+use voidport_test_support::{
+    ControlClient, ImageFilesystem, create_directory, for_each_filesystem,
+};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 const BUDGET: usize = 32;
@@ -218,25 +220,23 @@ fn an_externally_recreated_entry_answers_stale_to_the_old_node_id() {
     );
 }
 
-/// On ext4, `(dev, ino)` comes straight back on the first recreate, so only the
+/// ext4 hands `(dev, ino)` straight back on the first recreate, so only the
 /// recorded birth time stands between the old node id and the bytes of the
-/// impostor.
+/// impostor. btrfs never reuses an inode number, so there the recreate is a
+/// different identity outright. Whichever the host does, the old node id is
+/// stale and the name reaches the impostor.
 #[test]
-fn an_ext4_recreate_never_serves_the_impostor() {
-    let image = match LoopMount::create(ImageFilesystem::Ext4, "ext4-identity", 64) {
-        Ok(image) => image,
-        Err(error) => {
-            eprintln!(
-                "skipping ext4-identity: /dev/loop-control is unusable ({error}); NOT PROVEN \
-                 by this run: identity and retire-and-remint on a filesystem that reuses \
-                 (dev, ino) immediately"
-            );
-            return;
-        }
-    };
-    let fixture = Fixture::start_with_graft("ext4-identity", BUDGET_SETTING, image.root());
-    fs::write(image.root().join("victim"), b"original").expect("writable");
-    create_directory(&image.root().join("victim-dir"));
+fn a_recreate_on_ext4_or_btrfs_never_serves_the_impostor() {
+    for_each_filesystem("recreate-identity", |filesystem, image| {
+        recreate_never_serves_the_impostor(filesystem, image.root());
+    });
+}
+
+fn recreate_never_serves_the_impostor(filesystem: ImageFilesystem, root: &Path) {
+    let kind = filesystem.name();
+    let fixture = Fixture::start_with_graft(&format!("{kind}-identity"), BUDGET_SETTING, root);
+    fs::write(root.join("victim"), b"original").expect("writable");
+    create_directory(&root.join("victim-dir"));
 
     let mut client = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
     client
@@ -249,24 +249,28 @@ fn an_ext4_recreate_never_serves_the_impostor() {
 
     evict_everything(&fixture, &mut client, ROOT);
 
-    let host_before = fs::metadata(image.root().join("victim")).expect("stattable");
-    fs::remove_file(image.root().join("victim")).expect("removable");
-    fs::write(image.root().join("victim"), b"impostor!").expect("writable");
-    fs::remove_dir(image.root().join("victim-dir")).expect("removable");
-    create_directory(&image.root().join("victim-dir"));
-    let host_after = fs::metadata(image.root().join("victim")).expect("stattable");
-
-    assert_eq!(
-        (host_before.dev(), host_before.ino()),
-        (host_after.dev(), host_after.ino()),
-        "ext4 was expected to reuse the inode immediately; without that this \
-         test proves nothing"
+    let host_before = fs::metadata(root.join("victim")).expect("stattable");
+    fs::remove_file(root.join("victim")).expect("removable");
+    fs::write(root.join("victim"), b"impostor!").expect("writable");
+    fs::remove_dir(root.join("victim-dir")).expect("removable");
+    create_directory(&root.join("victim-dir"));
+    let host_after = fs::metadata(root.join("victim")).expect("stattable");
+    let reused = (host_before.dev(), host_before.ino()) == (host_after.dev(), host_after.ino());
+    if filesystem == ImageFilesystem::Ext4 {
+        assert!(
+            reused,
+            "ext4 was expected to reuse the inode immediately; without that this test proves nothing"
+        );
+    }
+    println!(
+        "{kind}: the recreated file {} the inode number of the removed one",
+        if reused { "has" } else { "does not have" }
     );
 
     assert_eq!(
         client.getattr(file.node_id).expect_err("a different file"),
         status::STALE,
-        "the old node id served the impostor: identity is (dev, ino) only"
+        "{kind}: the old node id served the impostor"
     );
     assert_eq!(
         client
@@ -280,8 +284,9 @@ fn an_ext4_recreate_never_serves_the_impostor() {
     );
     assert_eq!(recorded.size.get(), 8, "the original was eight bytes");
 
-    // The recreated file has the same `(dev, ino)` as the stale node, so its key is
-    // occupied and only retiring that node can free it.
+    // Where the host reused the inode number, the recreated file has the
+    // `(dev, ino)` of the stale node, so its key is occupied and only retiring
+    // that node can free it.
     let fresh = client.lookup(ROOT, "victim").expect("the name resolves");
     assert_ne!(fresh.node_id, file.node_id);
     let handle = client.open(fresh.node_id, OFlags::RDWR).expect("opens");
@@ -289,6 +294,25 @@ fn an_ext4_recreate_never_serves_the_impostor() {
         client.read(handle, 0, 64).expect("reads"),
         b"impostor!".to_vec()
     );
+    let attr = client
+        .getattr(fresh.node_id)
+        .expect("the fresh node answers");
+    assert_eq!(
+        (
+            attr.size.get(),
+            u64::from(attr.nlink.get()),
+            attr.mode.get()
+        ),
+        (host_after.len(), host_after.nlink(), host_after.mode()),
+        "{kind}: the fresh node reports what the host reports for the recreated file"
+    );
+    if !reused {
+        assert_ne!(
+            attr.ino.get(),
+            recorded.ino.get(),
+            "{kind}: another host inode is another guest inode"
+        );
+    }
     let fresh_directory = client
         .lookup(ROOT, "victim-dir")
         .expect("the directory's name resolves");

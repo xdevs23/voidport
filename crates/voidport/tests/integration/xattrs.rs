@@ -9,7 +9,7 @@ use rustix::io::Errno;
 use support::Fixture;
 use voidport_control::{NamespaceName, NamespaceSpec, Reply, Request, Response, Rule, ShareMode};
 use voidport_spawn::Program;
-use voidport_test_support::create_directory;
+use voidport_test_support::{create_directory, for_each_filesystem};
 
 /// One host tree, shared read-write at `/tree` and read-only at `/readonly`, so
 /// the `EROFS`-before-policy order is observable on the same file.
@@ -501,6 +501,120 @@ fn host_stores_user_xattrs(host: &Path) -> bool {
         rustix::fs::removexattr(host, "user.probe").expect("the probe attribute is removed");
     }
     supported
+}
+
+/// What one extended attribute call answered.
+#[derive(Debug, PartialEq, Eq)]
+enum XattrAnswer {
+    Applied,
+    Value(Vec<u8>),
+    Length(usize),
+    /// The `user.*` names of a listing, sorted.
+    UserNames(Vec<Vec<u8>>),
+}
+
+type Answered = Result<XattrAnswer, Errno>;
+
+/// The defaults let a guest read and write `user.*` attributes, so every call
+/// answers through the mount what the host filesystem answers on a sibling
+/// file of the same image. ext4 and btrfs differ in how large a value they
+/// store, so the value one byte past a block is refused by one and stored by
+/// the other.
+#[test]
+fn user_xattrs_on_ext4_and_btrfs_answer_what_the_host_answers() {
+    support::preflight();
+    for_each_filesystem("xattr-image", |filesystem, image| {
+        let kind = filesystem.name();
+        let label = format!("xattr-{kind}");
+        let fixture = Fixture::start_over(&label, "", Some(image.root()));
+        let guest = fixture.mount(&label, "image", "/fs");
+        let host = image.root().join("host.bin");
+        let through = image.root().join("through.bin");
+        for file in [&host, &through] {
+            fs::write(file, b"contents").expect("the image is writable");
+        }
+        let block = fs::metadata(&host).expect("stattable").blksize();
+        let large = vec![b'x'; usize::try_from(block).expect("a block size") + 1];
+
+        let directly = user_xattr_answers(&host, &large);
+        println!("{kind}: {directly:?}");
+        assert_eq!(
+            user_xattr_answers(&guest.path("through.bin"), &large),
+            directly,
+            "{kind}: the mount answers what the host answers"
+        );
+    });
+}
+
+fn user_xattr_answers(path: &Path, large: &[u8]) -> Vec<(&'static str, Answered)> {
+    let set = |name: &str, value: &[u8], flags: XattrFlags| {
+        rustix::fs::setxattr(path, name, value, flags).map(|()| XattrAnswer::Applied)
+    };
+    vec![
+        ("get of an absent name", value_of(path, "user.a", 64)),
+        ("create", set("user.a", b"one", XattrFlags::CREATE)),
+        (
+            "create of a present name",
+            set("user.a", b"one", XattrFlags::CREATE),
+        ),
+        (
+            "replace of an absent name",
+            set("user.b", b"two", XattrFlags::REPLACE),
+        ),
+        ("replace", set("user.a", b"two", XattrFlags::REPLACE)),
+        ("length of a value", value_length(path, "user.a")),
+        ("get into a short buffer", value_of(path, "user.a", 1)),
+        ("get", value_of(path, "user.a", 64)),
+        (
+            "set of a second name",
+            set("user.b", b"three", XattrFlags::empty()),
+        ),
+        ("list", user_names(path)),
+        ("list into a short buffer", list_length(path, 1)),
+        (
+            "value one byte past a block",
+            set("user.large", large, XattrFlags::empty()),
+        ),
+        (
+            "get of that value",
+            value_of(path, "user.large", large.len()),
+        ),
+        ("remove", removed(path, "user.a")),
+        ("remove of an absent name", removed(path, "user.a")),
+        ("list after the removal", user_names(path)),
+    ]
+}
+
+fn value_of(path: &Path, name: &str, size: usize) -> Answered {
+    let mut value = vec![0u8; size];
+    let read = rustix::fs::getxattr(path, name, &mut value[..])?;
+    value.truncate(read);
+    Ok(XattrAnswer::Value(value))
+}
+
+fn value_length(path: &Path, name: &str) -> Answered {
+    rustix::fs::getxattr(path, name, &mut [][..] as &mut [u8]).map(XattrAnswer::Length)
+}
+
+fn list_length(path: &Path, size: usize) -> Answered {
+    rustix::fs::listxattr(path, &mut vec![0u8; size][..]).map(XattrAnswer::Length)
+}
+
+fn removed(path: &Path, name: &str) -> Answered {
+    rustix::fs::removexattr(path, name).map(|()| XattrAnswer::Applied)
+}
+
+fn user_names(path: &Path) -> Answered {
+    let size = rustix::fs::listxattr(path, &mut [][..] as &mut [u8])?;
+    let mut blob = vec![0u8; size];
+    let read = rustix::fs::listxattr(path, &mut blob[..])?;
+    let mut names: Vec<Vec<u8>> = blob[..read]
+        .split(|byte| *byte == 0)
+        .filter(|name| name.starts_with(b"user."))
+        .map(<[u8]>::to_vec)
+        .collect();
+    names.sort();
+    Ok(XattrAnswer::UserNames(names))
 }
 
 /// A version-2 POSIX ACL with five entries: owning user (0x0001), named user

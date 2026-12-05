@@ -17,27 +17,6 @@ fn payload(len: usize) -> Vec<u8> {
     (1..=251u8).cycle().take(len).collect()
 }
 
-/// `None` where nothing can be loop-mounted. Missing tools fail instead, so a
-/// filesystem is never reported as checked when it was not.
-fn mount_image(filesystem: ImageFilesystem, mib: u64) -> Option<LoopMount> {
-    let kind = filesystem.name();
-    if !rustix::process::geteuid().is_root() {
-        eprintln!(
-            "skipping {kind}: not root, so nothing can be loop-mounted; what one host \
-             write does on {kind} was not checked"
-        );
-        return None;
-    }
-    LoopMount::create(filesystem, &format!("short-write-{kind}"), mib)
-        .inspect_err(|error| {
-            eprintln!(
-                "skipping {kind}: /dev/loop-control is unusable ({error}); what one host \
-                 write does on {kind} was not checked"
-            );
-        })
-        .ok()
-}
-
 fn probe_one_pwrite(root: &Path, len: usize) -> usize {
     let path = root.join("pwrite-probe.bin");
     let file = fs::File::create(&path).expect("the probe file is creatable");
@@ -47,12 +26,12 @@ fn probe_one_pwrite(root: &Path, len: usize) -> usize {
     written
 }
 
-fn short_answers_arm(filesystem: ImageFilesystem, mib: u64) {
+fn short_answers_arm(filesystem: ImageFilesystem) {
     preflight();
     let kind = filesystem.name();
     // Declared before the fixture, so the server that grafts it is gone before
     // the filesystem is unmounted.
-    let Some(image) = mount_image(filesystem, mib) else {
+    let Some(image) = LoopMount::create_or_skip(filesystem, "short-write") else {
         return;
     };
     let probed = probe_one_pwrite(image.root(), WRITE_BLOCK);
@@ -78,10 +57,10 @@ fn short_answers_arm(filesystem: ImageFilesystem, mib: u64) {
 
 #[test]
 fn a_write_places_every_byte_whatever_one_ext4_pwrite_takes() {
-    short_answers_arm(ImageFilesystem::Ext4, 64);
+    short_answers_arm(ImageFilesystem::Ext4);
 }
 
 #[test]
 fn a_write_places_every_byte_whatever_one_btrfs_pwrite_takes() {
-    short_answers_arm(ImageFilesystem::Btrfs, 256);
+    short_answers_arm(ImageFilesystem::Btrfs);
 }

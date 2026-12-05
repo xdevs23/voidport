@@ -26,6 +26,9 @@ use voidport_proto::length::wire_len;
 use voidport_proto::ops::dir::MkdirRequest;
 use voidport_proto::ops::file::open_flags::UNCACHED;
 use voidport_proto::piece::Closing;
+use voidport_test_support::{
+    AlignedBuffer, DirectIoAlignment, for_each_filesystem, open_direct, serves_direct_io,
+};
 use zerocopy::byteorder::little_endian::U32;
 
 const NAME: &str = "ahead.bin";
@@ -119,15 +122,25 @@ fn uncached_on_the_host(fixture: &Fixture) {
     });
 }
 
-/// The file `NAME` in the fixture, opened `O_DIRECT`. The test fails where
-/// the filesystem of the fixture does not open files `O_DIRECT`.
-fn opened_direct(fixture: &Fixture) -> OwnedFd {
-    rustix::fs::open(
-        fixture.tree(NAME),
-        OFlags::RDONLY | OFlags::DIRECT,
-        rustix::fs::Mode::empty(),
-    )
-    .expect("the filesystem of the fixture opens files O_DIRECT")
+/// Runs `check` on a fixture whose namespace reads its host files with
+/// `O_DIRECT`: on the scratch filesystem where it serves `O_DIRECT`, and on an
+/// ext4 and a btrfs image, which differ in what they do with a misaligned
+/// transfer.
+fn under_host_direct_io(label: &str, mut check: impl FnMut(&Fixture)) {
+    let scratch = Fixture::start(label);
+    if serves_direct_io(scratch.graft_root()) {
+        uncached_on_the_host(&scratch);
+        check(&scratch);
+    } else {
+        eprintln!("skipping {label} on the scratch filesystem: it serves no direct I/O");
+    }
+    drop(scratch);
+    for_each_filesystem(label, |filesystem, image| {
+        let kind = filesystem.name();
+        let fixture = Fixture::start_with_graft(&format!("{label}-{kind}"), "", image.root());
+        uncached_on_the_host(&fixture);
+        check(&fixture);
+    });
 }
 
 /// Blocks until `name` is created in the watched directory.
@@ -277,16 +290,15 @@ fn a_host_writer_stops_a_read_ahead_and_waits_for_the_reply_to_the_recall() {
 /// short and ends the file.
 #[test]
 fn a_read_ahead_under_host_direct_io_returns_the_rest_of_the_file() {
-    let fixture = Fixture::start("readahead-direct");
-    uncached_on_the_host(&fixture);
-    let (mut guest, file) = mounted(&fixture, FileEnd::InsideAPiece);
-    drop(opened_direct(&fixture));
-    let handle = leased_handle(&fixture, &mut guest, file.node);
+    under_host_direct_io("readahead-direct", |fixture| {
+        let (mut guest, file) = mounted(fixture, FileEnd::InsideAPiece);
+        let handle = leased_handle(fixture, &mut guest, file.node);
 
-    let read = guest.read_ahead(handle, 0, file.piece);
-    let (data, closing) = replied(&mut guest, read);
-    assert_eq!(data, file.contents);
-    assert_eq!(closing, Closing::done(true));
+        let read = guest.read_ahead(handle, 0, file.piece);
+        let (data, closing) = replied(&mut guest, read);
+        assert_eq!(data, file.contents);
+        assert_eq!(closing, Closing::done(true));
+    });
 }
 
 /// A read of one byte with `O_DIRECT` is misaligned: some filesystems refuse it
@@ -294,27 +306,27 @@ fn a_read_ahead_under_host_direct_io_returns_the_rest_of_the_file() {
 /// the host, and in neither case reads past the byte.
 #[test]
 fn a_read_ahead_under_host_direct_io_with_an_unaligned_end_returns_its_size() {
-    let fixture = Fixture::start("readahead-direct-unaligned");
-    uncached_on_the_host(&fixture);
-    let (mut guest, file) = mounted(&fixture, FileEnd::Full);
-    let host = opened_direct(&fixture);
-    let page = rustix::param::page_size();
-    let mut buffer = vec![0u8; 2 * page];
-    let start = buffer.as_ptr().align_offset(page);
-    let host_read = rustix::io::pread(&host, &mut buffer[start..=start], 0);
-    let handle = leased_handle(&fixture, &mut guest, file.node);
+    under_host_direct_io("readahead-direct-unaligned", |fixture| {
+        let (mut guest, file) = mounted(fixture, FileEnd::Full);
+        let path = fixture.tree(NAME);
+        let host = open_direct(&path).expect("the probed filesystem opens files O_DIRECT");
+        let mut byte = AlignedBuffer::zeroed(1, DirectIoAlignment::of(&path).memory);
+        let host_read = host.read_at(&mut byte, 0);
+        let handle = leased_handle(fixture, &mut guest, file.node);
 
-    let read = guest.read_ahead(handle, 0, 1);
-    match host_read {
-        Ok(_) => {
-            let (data, closing) = replied(&mut guest, read);
-            assert_eq!(data, file.contents[..1]);
-            assert_eq!(closing, Closing::done(false));
+        let read = guest.read_ahead(handle, 0, 1);
+        match host_read {
+            Ok(_) => {
+                let (data, closing) = replied(&mut guest, read);
+                assert_eq!(data, file.contents[..1]);
+                assert_eq!(closing, Closing::done(false));
+            }
+            Err(error) => {
+                let errno = error.raw_os_error().expect("an errno");
+                let received = guest.receive_message().expect("the server replies");
+                assert_eq!(received.parsed().request_id(), read);
+                assert_eq!(received.parsed().status(), Ok(-errno));
+            }
         }
-        Err(errno) => {
-            let received = guest.receive_message().expect("the server replies");
-            assert_eq!(received.parsed().request_id(), read);
-            assert_eq!(received.parsed().status(), Ok(-errno.raw_os_error()));
-        }
-    }
+    });
 }
