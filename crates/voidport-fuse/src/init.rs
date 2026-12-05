@@ -32,25 +32,20 @@ const FIXED_MAX_PAGES: u16 = 256;
 
 const MAX_PAGES_LIMIT: &str = "/proc/sys/fs/fuse/max_pages_limit";
 
+/// The fields of `FUSE_INIT` that announce them are 16 and 32 bits wide
+/// (`fuse_init_out` in `include/uapi/linux/fuse.h`, Linux 7.3), so a host that
+/// allows more is announced the most those fields carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Limits {
     max_pages: u16,
     max_write: u32,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum LimitError {
-    #[error("fs.fuse.max_pages_limit is {0}, more than FUSE_INIT can announce")]
-    MaxPages(u64),
-    #[error("{max_pages} pages of {page_size} bytes are more than FUSE_INIT can announce")]
-    MaxWrite { max_pages: u16, page_size: usize },
-}
-
 impl Limits {
-    pub(crate) fn of_host() -> Result<Self, LimitError> {
+    pub(crate) fn of_host() -> Self {
         let max_pages = match std::fs::read_to_string(MAX_PAGES_LIMIT) {
             Ok(limit) => match limit.trim().parse::<u64>() {
-                Ok(limit) => u16::try_from(limit).map_err(|_| LimitError::MaxPages(limit))?,
+                Ok(limit) => announced_pages(limit),
                 Err(error) => {
                     tracing::warn!(%error, limit = limit.trim(), "fs.fuse.max_pages_limit is not a number; announcing {FIXED_MAX_PAGES} pages");
                     FIXED_MAX_PAGES
@@ -65,18 +60,29 @@ impl Limits {
         Self::new(max_pages, rustix::param::page_size())
     }
 
-    fn new(max_pages: u16, page_size: usize) -> Result<Self, LimitError> {
-        let max_write = u32::try_from(page_size)
-            .ok()
-            .and_then(|page_size| u32::from(max_pages).checked_mul(page_size))
-            .ok_or(LimitError::MaxWrite {
-                max_pages,
-                page_size,
-            })?;
-        Ok(Self {
+    /// As many of `max_pages` as fit `max_write` whole. A page wider than
+    /// `max_write` can carry, which no architecture has, leaves one page of
+    /// the widest `max_write`.
+    fn new(max_pages: u16, page_size: usize) -> Self {
+        let page_size = u32::try_from(page_size).unwrap_or(u32::MAX);
+        let fitting = u32::MAX
+            .checked_div(page_size)
+            .map_or(u16::MAX, |pages| u16::try_from(pages).unwrap_or(u16::MAX));
+        let max_pages = max_pages.min(fitting);
+        Self {
             max_pages,
-            max_write,
-        })
+            max_write: u32::from(max_pages) * page_size,
+        }
+    }
+}
+
+/// The pages one request may contain under a `fs.fuse.max_pages_limit` of
+/// `limit`. A limit of zero leaves no room for the data of a request, so it
+/// is taken as the fixed limit of older kernels.
+fn announced_pages(limit: u64) -> u16 {
+    match limit {
+        0 => FIXED_MAX_PAGES,
+        limit => u16::try_from(limit).unwrap_or(u16::MAX),
     }
 }
 
@@ -102,6 +108,15 @@ impl Init {
         }
         self.asked |= capabilities;
         Ok(())
+    }
+
+    /// Asks for those of `capabilities` that the kernel offers, and returns
+    /// them. A capability the kernel does not offer is left out without an
+    /// error.
+    pub fn request_if_offered(&mut self, capabilities: InitFlags) -> InitFlags {
+        let offered = capabilities.intersection(self.offered);
+        self.asked |= offered;
+        offered
     }
 }
 
@@ -337,6 +352,30 @@ mod tests {
     }
 
     #[test]
+    fn a_capability_asked_for_if_offered_is_asked_for_only_where_the_kernel_offers_it() {
+        let wanted = InitFlags::DIRECT_IO_ALLOW_MMAP | InitFlags::DO_READDIRPLUS;
+        for (offered, granted) in [
+            (KERNEL_OFFERS, InitFlags::DO_READDIRPLUS),
+            (KERNEL_OFFERS | InitFlags::DIRECT_IO_ALLOW_MMAP, wanted),
+        ] {
+            let (device, kernel) = kernel(&[init_request(7, 46, offered)]);
+            let (returned, _) = exchange(&device, LIMITS, &Memory::host(), |init| {
+                Ok(init.request_if_offered(wanted))
+            })
+            .expect("a capability the kernel lacks does not fail the exchange");
+            assert_eq!(returned, granted, "offered {offered:?}");
+            let (header, payload) = reply_of(&kernel);
+            assert_eq!(header.error.get(), 0);
+            let reply = abi::InitOut::read_from_bytes(&payload).expect("a whole answer");
+            assert_eq!(
+                reply_flags(&reply).intersection(wanted),
+                granted,
+                "only what the kernel offers is asked for"
+            );
+        }
+    }
+
+    #[test]
     fn a_first_request_that_is_not_init_fails_the_exchange() {
         let (device, kernel) = kernel(&[request(opcode::LOOKUP, 1, 4, &[b"name\0"])]);
         let refused = exchange(&device, LIMITS, &Memory::host(), |_| Ok(()));
@@ -420,11 +459,37 @@ mod tests {
 
     #[test]
     fn the_largest_write_is_the_pages_of_a_request() {
-        assert_eq!(Limits::new(256, 4096).expect("fits"), LIMITS);
-        assert!(matches!(
-            Limits::new(u16::MAX, 1 << 20),
-            Err(LimitError::MaxWrite { .. })
-        ));
+        assert_eq!(Limits::new(256, 4096), LIMITS);
+    }
+
+    #[test]
+    fn pages_whose_bytes_overflow_the_largest_write_are_cut_to_the_pages_that_fit() {
+        let page_size = 1_usize << 20;
+        let fitting = u32::MAX / u32::try_from(page_size).expect("a page size u32 holds");
+        assert_eq!(
+            Limits::new(u16::MAX, page_size),
+            Limits {
+                max_pages: u16::try_from(fitting).expect("fewer pages than u16 holds"),
+                max_write: fitting << 20,
+            }
+        );
+        assert_eq!(
+            Limits::new(u16::MAX, 4096),
+            Limits {
+                max_pages: u16::MAX,
+                max_write: u32::from(u16::MAX) * 4096,
+            },
+            "every page fits"
+        );
+    }
+
+    #[test]
+    fn a_host_limit_past_what_init_announces_is_announced_as_the_most_it_carries() {
+        assert_eq!(announced_pages(512), 512);
+        assert_eq!(announced_pages(u64::from(u16::MAX)), u16::MAX);
+        assert_eq!(announced_pages(u64::from(u16::MAX) + 1), u16::MAX);
+        assert_eq!(announced_pages(u64::MAX), u16::MAX);
+        assert_eq!(announced_pages(0), FIXED_MAX_PAGES);
     }
 
     #[test]

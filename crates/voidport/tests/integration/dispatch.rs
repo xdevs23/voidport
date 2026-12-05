@@ -2,7 +2,6 @@ use voidport_test_client as support;
 
 use std::fs;
 use std::io::{IsTerminal as _, Read as _};
-use std::num::NonZeroUsize;
 use std::thread;
 
 use rustix::fs::{Mode, OFlags};
@@ -28,14 +27,7 @@ fn a_forget_that_waits_for_a_connection_leaves_the_mount_reading_requests() {
     let label = "forget-waits";
     let ground = Ground::start(label);
     let relay = Relay::start(&ground.socket());
-    let guest = ground.mount_with_url(
-        label,
-        &relay.url("work", ""),
-        &MountOptions {
-            dispatch_threads: NonZeroUsize::MIN,
-            ..MountOptions::default()
-        },
-    );
+    let guest = ground.mount_with_url(label, &relay.url("work", ""), &MountOptions::default());
     let asked = fs::File::open(guest.path("tree/beta")).expect("the file opens");
     let pruned = rustix::fs::open(
         guest.path("tree/alpha"),

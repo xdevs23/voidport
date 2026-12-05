@@ -35,7 +35,6 @@
 mod connection;
 
 use std::io;
-use std::num::NonZeroUsize;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,7 +54,6 @@ use self::connection::{KernelConnection, report_unended};
 use crate::client::{
     Caller, Client, ConnectError, ConnectionLog, PressuredMemory, RemovedNames, Waiter,
 };
-use crate::defaults;
 use crate::fuse::cache::{
     Lapse, MountCache, answer_recalls, drop_removed_names, relinquish, renew_window,
 };
@@ -72,7 +70,6 @@ pub const FSNAME: &str = "voidport";
 pub struct MountOptions {
     pub reach: Reach,
     pub access: Access,
-    pub dispatch_threads: NonZeroUsize,
     pub auto_unmount: AutoUnmount,
     /// Masked, every attribute this mount presents has the bits masked and a
     /// chmod that would set one fails. A chmod through such a mount sends the
@@ -82,6 +79,8 @@ pub struct MountOptions {
     /// Direct, reads and writes through this mount go past the page cache of
     /// the guest. Mappings of a file still use it, and over FUSE so do splice,
     /// sendfile and readahead hints until no handle of the file is left open.
+    /// Over FUSE, a kernel that cannot map a file read past its page cache
+    /// leaves the mount reading as served.
     pub file_io: FileIo,
 }
 
@@ -90,7 +89,6 @@ impl Default for MountOptions {
         Self {
             reach: Reach::MountingUser,
             access: Access::ReadWrite,
-            dispatch_threads: defaults::DISPATCH_THREADS,
             auto_unmount: AutoUnmount::IfPossible,
             privileged_bits: Privileged::Present,
             file_io: FileIo::AsServed,
@@ -184,8 +182,8 @@ pub struct Mount {
 impl Mount {
     /// # Errors
     ///
-    /// A [`MountError`] for a runtime, client, subscription, mount, session
-    /// or guardian that cannot be started.
+    /// A [`MountError`] for a runtime, client, subscription, cache, mount,
+    /// session or guardian that cannot be started.
     pub fn new(
         url: &MountUrl,
         mountpoint: &Path,
@@ -225,7 +223,8 @@ impl Mount {
             options.file_io,
             Arc::clone(&inflight),
             Arc::clone(&feed.feed),
-        );
+        )
+        .map_err(MountError::Drops)?;
         let cache = filesystem.cache();
         if shares.is_some() {
             start_renewing(&runtime, &tasks, &cache, &client);
@@ -245,15 +244,7 @@ impl Mount {
         cache.attach(session.notifier());
         let connection = KernelConnection::of(mountpoint);
         let lost = relinquish(Arc::clone(&cache), Arc::clone(&client));
-        let started = Guardian::start(
-            guardian,
-            session,
-            options.dispatch_threads,
-            feed,
-            runtime.handle(),
-            &tasks,
-            lost,
-        );
+        let started = Guardian::start(guardian, session, feed, runtime.handle(), &tasks, lost);
         let (guardian, session) = match started {
             Ok(started) => started,
             Err(unserved) => {
@@ -434,7 +425,7 @@ impl Mount {
             // still there, so its connection is ended and the mountpoint
             // unmounted here, or by the helper of an auto-unmount once the mount
             // is dropped. Nothing shows that the pages are gone, so the guardian
-            // gets no end, and drops them, since the dispatch threads have
+            // gets no end, and drops them, since the dispatch thread has
             // ended.
             Ending::Session => {
                 drop(task);
@@ -519,10 +510,14 @@ impl Mount {
     }
 
     /// A task of the mount that panicked is reported here, before the runtime
-    /// it ran on goes.
+    /// it ran on goes. The threads that send the drops of the cache are joined
+    /// after the tasks, since a task may still wait for a drop.
     fn end_runtime(&mut self) {
         if let Some(runtime) = self.runtime.take() {
-            runtime.block_on(self.tasks.abort_and_join());
+            runtime.block_on(async {
+                self.tasks.abort_and_join().await;
+                self.cache.close().await;
+            });
         }
     }
 
@@ -570,6 +565,12 @@ impl Mount {
         };
         runtime.block_on(async {
             let gone = cache.shown_gone(nodes, destroyed).await;
+            // The mount is tearing down and any final drops above have already
+            // run. Closing the notification pool before relinquishing or
+            // closing the client ensures late recalls do not write to a
+            // superblock the kernel has already torn down (which returns
+            // EINVAL on /dev/fuse).
+            cache.close().await;
             if gone && let Err(errno) = client.relinquish(Caller::default()).await {
                 tracing::warn!(%errno, "the server was not told that the mount caches no page, so the leases of the session remain until the window has passed");
             }
@@ -952,6 +953,8 @@ pub enum MountError {
     Guardian(#[source] GuardianError),
     #[error("the mount could not subscribe to the recalls of the server")]
     Subscribe(#[source] Errno),
+    #[error("cannot start cache-invalidation worker thread")]
+    Drops(#[source] io::Error),
     #[error("cannot mount on {mountpoint}")]
     Mount {
         mountpoint: String,

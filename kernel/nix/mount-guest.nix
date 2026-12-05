@@ -600,14 +600,6 @@ let
     report url-type "$verdict"
 
     verdict=ok
-    if message=$(voidport mount --dispatch-threads 2 "$url" /url 2>&1); then
-      verdict=FAILED
-      umount /url
-    fi
-    case $message in
-      *"--dispatch-threads shapes only the FUSE client"*) ;;
-      *) verdict=FAILED ;;
-    esac
     if voidport mount "$url" /url; then
       shows_path || verdict=FAILED
       grep -qF "$url /url voidport rw," /proc/mounts || verdict=FAILED

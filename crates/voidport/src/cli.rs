@@ -1,8 +1,7 @@
-//! Compiled by `build.rs` as well, so it cannot use the library. The values it
-//! shares with the library come from the defaults module, which `build.rs`
-//! compiles too.
+//! Compiled by `build.rs` as well, so it cannot use the library. The name of
+//! the hidden guardian command, which it shares with the library, comes from
+//! the defaults module, which `build.rs` compiles too.
 
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -46,12 +45,6 @@ pub enum Command {
         /// to the server's own share modes.
         #[arg(long)]
         read_only: bool,
-        /// How many FUSE event loops read and dispatch kernel requests in
-        /// parallel. Raise it for many concurrent guest processes; one client
-        /// doing one thing at a time cannot use more than one. A mount through
-        /// the kernel module fails with an error when this is given.
-        #[arg(long, value_name = "COUNT", default_value_t = defaults::DISPATCH_THREADS)]
-        dispatch_threads: NonZeroUsize,
         /// Do not ask the kernel to release this mountpoint if the client is
         /// killed. Auto-unmount is opportunistic anyway: it needs the
         /// fusermount helper and --allow-other, and the mount logs which way it
@@ -75,7 +68,9 @@ pub enum Command {
         /// sendfile and a readahead hint use the page cache too, and the pages
         /// of a file are dropped once no descriptor or mapping of the file is
         /// left open. On a mount over FUSE, each new mapping of a file drops
-        /// the cached pages of that file for every process.
+        /// the cached pages of that file for every process. A guest kernel
+        /// that cannot map such a file (before Linux 6.6) keeps the option
+        /// off, and the mount logs a warning.
         #[arg(long)]
         direct_io: bool,
     },

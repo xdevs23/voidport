@@ -3,6 +3,7 @@
 //! ([`voidport_session::window`]), so a lapse of the window drops both.
 
 use std::future::Future;
+use std::io;
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot, watch};
@@ -15,7 +16,7 @@ use voidport_session::window::{Granted, Validity};
 use voidport_tasks::Tasks;
 
 use crate::client::{Caller, Client, EndsStreams, MountState};
-use crate::fuse::invalidate::{Notifications, until_dropped, until_name_dropped_or_refused};
+use crate::fuse::invalidate::{Notifications, until_dropped};
 use crate::fuse::kept::{Epoch, Kept, KeptGrants, KeptLapse};
 use crate::fuse::pages::{self, Held, PageCache};
 use crate::guardian::Feed;
@@ -41,14 +42,17 @@ pub struct Lapse {
 }
 
 impl MountCache {
+    /// # Errors
+    ///
+    /// The refusal of the host to start the first thread that sends the drops.
     pub(crate) fn new(
         feed: Arc<Feed>,
         streams: Arc<dyn EndsStreams>,
         file_io: FileIo,
         memory: Arc<Memory>,
-    ) -> Self {
-        let notifications = Arc::<Notifications>::default();
-        Self {
+    ) -> io::Result<Self> {
+        let notifications = Arc::new(Notifications::new()?);
+        Ok(Self {
             pages: Arc::new(PageCache::new(
                 Arc::clone(&notifications),
                 feed,
@@ -58,11 +62,17 @@ impl MountCache {
             )),
             kept: Arc::new(KeptGrants::new(Arc::clone(&notifications))),
             notifications,
-        }
+        })
     }
 
     pub fn attach(&self, notifier: Notifier) {
         self.notifications.attach(Arc::new(notifier));
+    }
+
+    /// Drops nothing from here on, and returns once every drop in flight has
+    /// returned.
+    pub async fn close(&self) {
+        self.notifications.close().await;
     }
 
     #[must_use]
@@ -112,13 +122,15 @@ impl MountCache {
     pub(crate) async fn drop_removed_name(&self, removed: RemovedName) {
         let RemovedName { parent, name } = removed;
         let name: Arc<[u8]> = name.into();
-        let dropped = until_name_dropped_or_refused(Some(parent), || {
+        let dropped = until_dropped(Some(parent), || {
             let name = Arc::clone(&name);
             self.notifications
                 .notify(move |kernel| kernel.invalidate_entry(parent, &name))
         })
         .await;
-        if let Err(error) = dropped {
+        if let Err(error) = dropped
+            && !error.is_teardown()
+        {
             tracing::warn!(parent, %error, "the kernel refused to drop a removed name it caches");
         }
     }
@@ -131,7 +143,13 @@ impl MountCache {
         let (pages, dropping_pages) = self.pages.lapse().await;
         let grants = Arc::clone(&self.kept);
         let dropping = tokio::spawn(async move {
-            let dropping_grants = until_dropped(None, || grants.try_drop_all());
+            let dropping_grants = async {
+                if let Err(error) = until_dropped(None, || grants.try_drop_all()).await
+                    && !error.is_teardown()
+                {
+                    tracing::error!(%error, "the kernel refused to drop the attributes and names it caches, so the guest may use those of a lapsed window");
+                }
+            };
             tokio::join!(dropping_grants, dropping_pages);
         });
         (

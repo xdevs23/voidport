@@ -25,6 +25,8 @@ pub(crate) struct Dropper {
     name_results: Mutex<VecDeque<Result<(), Errno>>>,
     /// How many of the next drops fail, of pages and of grants alike.
     failing: Mutex<usize>,
+    /// What each of them fails with.
+    failure: Errno,
     pausing: Option<Pausing>,
     ended: mpsc::UnboundedSender<u64>,
     pub(crate) expires_names: bool,
@@ -106,6 +108,10 @@ impl Dropper {
         }
     }
 
+    pub(crate) fn failing_with(self, failure: Errno) -> Self {
+        Self { failure, ..self }
+    }
+
     pub(crate) fn without_name_expiry(self) -> Self {
         Self {
             expires_names: false,
@@ -115,7 +121,7 @@ impl Dropper {
 
     pub(crate) fn attached(self) -> (Arc<Notifications>, Arc<Self>) {
         let dropper = Arc::new(self);
-        let notifications = Arc::<Notifications>::default();
+        let notifications = new_notifications();
         notifications.attach(Arc::clone(&dropper) as Arc<dyn Invalidate>);
         (notifications, dropper)
     }
@@ -131,7 +137,7 @@ impl Dropper {
         let mut failing = self.failing.lock().unwrap();
         if *failing > 0 {
             *failing -= 1;
-            return Err(Errno::BUSY);
+            return Err(self.failure);
         }
         Ok(())
     }
@@ -178,6 +184,10 @@ pub(crate) fn feed() -> (Arc<Feed>, GuardianEnd) {
     )
 }
 
+fn new_notifications() -> Arc<Notifications> {
+    Arc::new(Notifications::new().expect("the first thread that sends drops"))
+}
+
 fn page_cache(notifications: Arc<Notifications>, file_io: FileIo) -> (Arc<PageCache>, GuardianEnd) {
     page_cache_in(notifications, file_io, Memory::host())
 }
@@ -202,6 +212,8 @@ fn pages_with(file_io: FileIo, dropper: Dropper) -> (Arc<PageCache>, Arc<Dropper
     (pages, dropper, guardian)
 }
 
+/// The first `failing` drops fail for a lack of memory, which a later try can
+/// pass.
 pub(crate) fn plain(failing: usize) -> (Dropper, mpsc::UnboundedReceiver<u64>) {
     let (ended, endings) = mpsc::unbounded_channel();
     let dropper = Dropper {
@@ -210,6 +222,7 @@ pub(crate) fn plain(failing: usize) -> (Dropper, mpsc::UnboundedReceiver<u64>) {
         names: Mutex::default(),
         name_results: Mutex::default(),
         failing: Mutex::new(failing),
+        failure: Errno::NOMEM,
         pausing: None,
         ended,
         expires_names: true,
@@ -445,15 +458,32 @@ async fn a_request_waiting_on_a_node_that_is_forgotten_goes_ahead_after_the_laps
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_drop_is_tried_again_before_the_recall_ends() {
+async fn a_drop_the_kernel_lacked_memory_for_is_tried_again_before_the_recall_ends() {
     let (pages, dropper, _guardian) = pages(plain(2).0);
     drop(pages.recall(7).await);
     assert_eq!(dropper.drops(), [(7, 0, None); 3]);
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_drop_the_kernel_refuses_for_good_is_sent_once_and_the_recall_ends() {
+    for refusal in [Errno::NODEV, Errno::INVAL] {
+        let (pages, dropper, _guardian) = pages(plain(1).0.failing_with(refusal));
+        drop(pages.recall(7).await);
+        assert_eq!(dropper.drops(), [(7, 0, None)], "{refusal:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lapse_whose_drop_the_kernel_refuses_for_good_ends_without_trying_again() {
+    let (pages, dropper, _guardian) = pages(plain(1).0.failing_with(Errno::NODEV));
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    lapsed(&pages).await;
+    assert_eq!(dropper.drops(), [(7, 0, None)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_recall_before_the_notifier_is_attached_waits_for_it() {
-    let notifications = Arc::<Notifications>::default();
+    let notifications = new_notifications();
     let (pages, _guardian) = page_cache(Arc::clone(&notifications), FileIo::Direct);
     let recalling = tokio::spawn({
         let pages = Arc::clone(&pages);
@@ -720,6 +750,15 @@ async fn a_drop_cancelled_with_the_runtime_is_no_failed_drop() {
     );
 }
 
+#[tokio::test]
+async fn a_drop_after_the_threads_that_send_drops_closed_is_no_failed_drop() {
+    let notifications = new_notifications();
+    notifications.attach(Arc::new(plain(0).0));
+    notifications.close().await;
+    let unsent = notifications.notify(Invalidate::expire_names).await;
+    assert_eq!(Drops::of(Ok(unsent)), Drops::Cancelled);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_node_is_forgotten_once_the_kernel_gave_every_lookup_back() {
     let (pages, dropper, _guardian) = pages(plain(0).0);
@@ -827,6 +866,21 @@ async fn a_recall_after_a_drop_at_the_last_release_drops_every_page() {
     pages.fill(7, 0, 4096, Access::PageCache).await;
     drop(pages.recall(7).await);
     assert_eq!(dropper.drops(), [(7, 0, None); 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_io_mount_settled_as_served_opens_and_releases_as_a_mount_without_the_option() {
+    let (pages, dropper, _guardian) = pages(plain(0).0);
+    pages.settle_file_io(FileIo::AsServed);
+    assert_eq!(pages.file_io(), FileIo::AsServed);
+    assert_eq!(
+        pages.opened(7, Pages::UntilClose).await,
+        FileIo::AsServed.open_flags(Pages::UntilClose),
+        "the file is opened through the page cache"
+    );
+    pages.fill(7, 0, 4096, Access::PageCache).await;
+    pages.released(7).await.expect("nothing is dropped");
+    assert_eq!(dropper.drops(), Vec::new());
 }
 
 #[tokio::test(start_paused = true)]

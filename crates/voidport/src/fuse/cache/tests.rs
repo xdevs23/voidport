@@ -19,12 +19,8 @@ fn cache(dropper: Dropper) -> (Arc<MountCache>, Arc<Dropper>, GuardianEnd) {
 }
 
 fn cache_with(feed: Arc<Feed>, dropper: Dropper) -> (Arc<MountCache>, Arc<Dropper>) {
-    let cache = Arc::new(MountCache::new(
-        feed,
-        Arc::new(NoStreams),
-        FileIo::Direct,
-        Memory::host(),
-    ));
+    let made = MountCache::new(feed, Arc::new(NoStreams), FileIo::Direct, Memory::host());
+    let cache = Arc::new(made.expect("the first thread that sends drops"));
     let dropper = Arc::new(dropper);
     cache
         .notifications
@@ -95,6 +91,15 @@ async fn a_name_is_dropped_again_only_after_the_kernel_lacked_memory_for_it() {
         "a name refused for another reason is sent once"
     );
     assert!(dropper.grants().is_empty(), "no grant is dropped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recall_whose_drops_the_kernel_refuses_for_good_is_answered_after_one_try_of_each() {
+    let (cache, dropper, _guardian) = cache(plain(2).0.failing_with(Errno::NODEV));
+    let held = cache.recall(7, Grants::ATTRIBUTES | Grants::PAGES).await;
+    assert!(held.is_some(), "the reads wait for the reply");
+    assert_eq!(dropper.grants(), [Grant::Attributes(7)]);
+    assert_eq!(dropper.drops(), [(7, 0, None)]);
 }
 
 #[tokio::test(start_paused = true)]

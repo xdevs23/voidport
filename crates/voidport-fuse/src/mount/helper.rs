@@ -276,7 +276,7 @@ impl MountId {
 fn connection_ended(mountpoint: &Path) -> bool {
     loop {
         match rustix::fs::statfs(mountpoint) {
-            Err(Errno::NOTCONN) => return true,
+            Err(Errno::NOTCONN | Errno::CONNREFUSED) => return true,
             Err(Errno::CONNABORTED | Errno::INTR) => {}
             Ok(_) | Err(_) => return false,
         }

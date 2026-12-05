@@ -23,7 +23,7 @@
 //!   waits for the lock of every page, and a read in flight has its page
 //!   locked until it gets a reply.
 //! * The guardian replies to requests only once the client can no longer
-//!   reply to them, which the lifeline of the mount tells it once every
+//!   reply to them, which the lifeline of the mount tells it once the
 //!   dispatch thread has ended, before the exit of the client closes a file.
 //!   From then on no thread of the client reads a request, so one resend
 //!   covers every request the client had read. Closing a file the client has
@@ -41,11 +41,9 @@ mod lifeline;
 mod release;
 
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io::{self, IoSlice};
-use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
@@ -63,7 +61,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use voidport_fuse::{
-    AutoUnmountCopy, ClonedConnection, Connection, Filesystem, Fusermount, Negotiated, ServeError,
+    AutoUnmountCopy, ClonedConnection, Connection, Filesystem, Fusermount, Negotiated, ReadError,
     Session, Stopper, UnmountError,
 };
 use voidport_memory::{Memory, Reserved};
@@ -78,7 +76,7 @@ pub use self::lifeline::LifelineError;
 use self::lifeline::{Lifeline, Waiting};
 
 /// The program runs [`serve`] in the PID namespace of the mount, since the
-/// lifeline of the mount identifies its dispatch threads by thread ID.
+/// lifeline of the mount identifies its dispatch thread by thread ID.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
     pub program: PathBuf,
@@ -171,10 +169,10 @@ impl From<Wire> for Event {
     }
 }
 
-/// Dropping it stops the dispatch threads and does not wait for them.
+/// Dropping it stops the dispatch thread and does not wait for it.
 #[derive(Debug)]
 pub struct Serving {
-    thread: std::thread::JoinHandle<Result<(), ServeError<Infallible>>>,
+    thread: std::thread::JoinHandle<Result<(), ReadError>>,
     stopper: Stopper,
 }
 
@@ -182,12 +180,12 @@ pub struct Serving {
 pub enum SessionError {
     #[error("the thread of the session could not be started")]
     Spawn(#[source] io::Error),
-    #[error("the pipe that stops the dispatch threads could not be made")]
+    #[error("cannot create stop pipe for dispatch thread")]
     Stop(#[source] io::Error),
-    #[error("the session ended before its dispatch threads read")]
+    #[error("session exited before dispatch thread started reading")]
     Ended,
     #[error(transparent)]
-    Serve(#[from] ServeError<Infallible>),
+    Read(#[from] ReadError),
     #[error("the thread of the session panicked")]
     Panicked,
 }
@@ -206,7 +204,7 @@ pub enum GuardianError {
     Pidfd(#[source] Errno),
     #[error("the exit of the guardian cannot be awaited on the runtime")]
     Runtime(#[source] io::Error),
-    #[error("the guardian exited before it reported that it follows the dispatch threads")]
+    #[error("guardian exited before reporting that it is watching the dispatch thread")]
     NotReady,
     #[error("the path of the mountpoint or of the fusermount3 helper is too long to hand over")]
     PathTooLong,
@@ -230,7 +228,7 @@ pub enum GuardianError {
     ReceiveHandOver(#[source] ChannelError),
     #[error("the standard input of the guardian could not be taken")]
     Stdin(#[source] io::Error),
-    #[error("the watch of the dispatch threads panicked")]
+    #[error("dispatch-thread watch panicked")]
     WatchPanicked,
     #[error("the end of the kernel connection could not be read")]
     Poll(#[source] Errno),
@@ -257,17 +255,11 @@ pub enum Unserved {
 #[derive(Debug)]
 struct Held {
     lifeline: Arc<Lifeline>,
-    threads: Vec<OwnedFd>,
     /// Set once the guardian follows the lifeline, or once the session is stopped
-    /// because the guardian could not be started. The dispatch threads wait for
-    /// it before they read.
+    /// because the guardian could not be started. The dispatch thread waits for
+    /// it before it reads.
     reads: Arc<Once>,
     session: Serving,
-}
-
-enum Start {
-    Held(usize, Result<OwnedFd, LifelineError>),
-    Ended,
 }
 
 #[derive(Debug)]
@@ -276,7 +268,8 @@ struct HandOver {
     device: OwnedFd,
     lifeline: OwnedFd,
     auto_unmount: Option<AutoUnmountCopy>,
-    threads: Vec<OwnedFd>,
+    /// The pidfd of the dispatch thread.
+    dispatch_thread: OwnedFd,
 }
 
 #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout)]
@@ -310,7 +303,7 @@ impl HandOver {
                     .as_ref()
                     .map(|auto_unmount| &auto_unmount.socket),
             )
-            .chain(&self.threads)
+            .chain([&self.dispatch_thread])
             .map(|descriptor| descriptor.as_fd())
             .collect();
         let (mountpoint, helper) = match &self.auto_unmount {
@@ -373,6 +366,12 @@ impl HandOver {
                 helper: Fusermount::new(helper),
             }),
         };
+        let dispatch_thread = descriptors
+            .next()
+            .ok_or(GuardianError::MissingDescriptors)?;
+        if descriptors.next().is_some() {
+            return Err(GuardianError::MalformedHandOver);
+        }
         Ok(Self {
             negotiated: Negotiated {
                 max_write: data.max_write,
@@ -381,15 +380,15 @@ impl HandOver {
             device,
             lifeline,
             auto_unmount,
-            threads: descriptors.collect(),
+            dispatch_thread,
         })
     }
 }
 
 impl Guardian {
-    /// The dispatch threads hold the lifeline of the mount first, then the
+    /// The dispatch thread holds the lifeline of the mount first, then the
     /// guardian starts with a descriptor of the connection and the lifeline, and
-    /// the dispatch threads read only once it reports that it follows them. From
+    /// the dispatch thread reads only once it reports that it follows it. From
     /// then on the writer of the feed runs on `runtime` as one of `tasks`, and a
     /// task that
     /// runs `lost` when the guardian exits without [`Event::End`] or a message
@@ -400,12 +399,11 @@ impl Guardian {
     /// # Errors
     ///
     /// [`Unserved::Session`] for a session that could not start its dispatch
-    /// threads, and [`Unserved::Guardian`] for every other failure to start the
+    /// thread, and [`Unserved::Guardian`] for every other failure to start the
     /// guardian. The session has ended then.
     pub fn start<FS: Filesystem + Send + 'static>(
         launch: &Launch,
         session: Session<FS>,
-        threads: NonZeroUsize,
         unstarted: Unstarted,
         runtime: &Handle,
         tasks: &Tasks,
@@ -420,8 +418,7 @@ impl Guardian {
             .clone_connection()
             .map_err(|error| Unserved::Guardian(GuardianError::Connection(error)))?;
         let negotiated = session.negotiated();
-        let mut held = Held::start(session, threads)?;
-        let threads = std::mem::take(&mut held.threads);
+        let (held, dispatch_thread) = Held::start(session)?;
         let launched = held
             .lifeline
             .memory()
@@ -434,7 +431,7 @@ impl Guardian {
                         device,
                         lifeline,
                         auto_unmount,
-                        threads,
+                        dispatch_thread,
                     },
                     unstarted,
                     runtime,
@@ -550,7 +547,7 @@ impl Serving {
 }
 
 #[derive(Debug)]
-pub(crate) struct SessionThread(std::thread::JoinHandle<Result<(), ServeError<Infallible>>>);
+pub(crate) struct SessionThread(std::thread::JoinHandle<Result<(), ReadError>>);
 
 impl SessionThread {
     pub(crate) fn join(self) -> Result<(), SessionError> {
@@ -559,73 +556,60 @@ impl SessionThread {
 }
 
 fn join_session(
-    thread: std::thread::JoinHandle<Result<(), ServeError<Infallible>>>,
+    thread: std::thread::JoinHandle<Result<(), ReadError>>,
 ) -> Result<(), SessionError> {
     thread.join().map_err(|_| SessionError::Panicked)??;
     Ok(())
 }
 
 impl Held {
+    /// Every callback of the mount hands its work to the runtime of the mount
+    /// and returns ([`crate::fuse`]), so one dispatch thread reads every
+    /// request the kernel sends. A callback holds that thread only to copy the
+    /// name or the data of a request, and a copy the host refuses memory for
+    /// parks the thread until a request in flight releases its memory. Returns
+    /// the pidfd of the dispatch thread with the hold.
     fn start<FS: Filesystem + Send + 'static>(
         session: Session<FS>,
-        threads: NonZeroUsize,
-    ) -> Result<Self, Unserved> {
-        let lifeline =
-            Arc::new(Lifeline::new(threads).map_err(|error| Unserved::Guardian(error.into()))?);
+    ) -> Result<(Self, OwnedFd), Unserved> {
+        let lifeline = Lifeline::new().map_err(|error| Unserved::Guardian(error.into()))?;
+        let lifeline = Arc::new(lifeline);
         let reads = Arc::new(Once::new());
-        let (started, starts) = std::sync::mpsc::channel();
-        let hold_until_reads = {
-            let (lifeline, reads, started) =
-                (Arc::clone(&lifeline), Arc::clone(&reads), started.clone());
-            move |index| {
-                // The start waits for one message of every dispatch thread, and
-                // stops the session before it drops its receiver.
-                let _start_waits = started.send(Start::Held(index, lifeline.hold(index)));
-                reads.wait();
-                Ok::<(), Infallible>(())
-            }
-        };
+        let (held_by, holds) = std::sync::mpsc::channel();
         let (stop, stopper) =
             voidport_fuse::stop().map_err(|error| Unserved::Session(SessionError::Stop(error)))?;
-        // A session that cannot start every dispatch thread ends before any of
-        // them has locked its futex, so the end of the session is told too.
         let thread = std::thread::Builder::new()
             .name("voidport-fuse".to_owned())
-            .spawn(move || {
-                let served = session.serve(threads, &stop, hold_until_reads);
-                // Once the start is over, nothing receives this, and the join of
-                // the session tells its end.
-                let _start_over = started.send(Start::Ended);
-                served
+            .spawn({
+                let (lifeline, reads) = (Arc::clone(&lifeline), Arc::clone(&reads));
+                move || {
+                    // The start waits for the hold, and stops the session
+                    // before it drops its receiver.
+                    let _start_waits = held_by.send(lifeline.hold());
+                    reads.wait();
+                    session.serve(&stop)
+                }
             })
             .map_err(|error| Unserved::Session(SessionError::Spawn(error)))?;
-        let mut held = Self {
+        let held = Self {
             lifeline,
-            threads: Vec::new(),
             reads,
             session: Serving { thread, stopper },
         };
-        let mut pidfds: Vec<Option<OwnedFd>> = std::iter::repeat_with(|| None)
-            .take(threads.get())
-            .collect();
-        for _ in 0..threads.get() {
-            match starts.recv() {
-                Ok(Start::Held(index, Ok(pidfd))) => pidfds[index] = Some(pidfd),
-                Ok(Start::Held(_, Err(error))) => {
-                    held.stop();
-                    return Err(Unserved::Guardian(error.into()));
-                }
-                Ok(Start::Ended) | Err(_) => {
-                    let ended = match held.session.join() {
-                        Ok(()) => SessionError::Ended,
-                        Err(error) => error,
-                    };
-                    return Err(Unserved::Session(ended));
-                }
+        match holds.recv() {
+            Ok(Ok(pidfd)) => Ok((held, pidfd)),
+            Ok(Err(error)) => {
+                held.stop();
+                Err(Unserved::Guardian(error.into()))
+            }
+            Err(_) => {
+                let ended = match held.session.join() {
+                    Ok(()) => SessionError::Ended,
+                    Err(error) => error,
+                };
+                Err(Unserved::Session(ended))
             }
         }
-        held.threads = pidfds.into_iter().flatten().collect();
-        Ok(held)
     }
 
     fn serve(self) -> Serving {
@@ -635,8 +619,8 @@ impl Held {
 
     fn stop(self) {
         let Serving { thread, stopper } = self.session;
-        // Requested before the dispatch threads are let go, so that none of them
-        // reads a request that no guardian follows.
+        // Requested before the dispatch thread is let go, so that it reads no
+        // request that no guardian follows.
         drop(stopper);
         self.reads.call_once(|| ());
         if let Err(error) = join_session(thread) {
@@ -795,7 +779,7 @@ fn serve_over(socket: &OwnedFd) -> Result<(), GuardianError> {
         device,
         lifeline,
         auto_unmount,
-        threads,
+        dispatch_thread,
     } = HandOver::receive(socket)?;
     // The copy of the socket of the helper in `auto_unmount` is closed when this
     // returns, after the descriptor of the connection and the release.
@@ -806,7 +790,7 @@ fn serve_over(socket: &OwnedFd) -> Result<(), GuardianError> {
     let room = Memory::host()
         .optional(|attempt| device.read_room(attempt))
         .ok_or(GuardianError::ReadBuffer)?;
-    let outcome = serve_connection(socket, &device, room, lifeline, threads);
+    let outcome = serve_connection(socket, &device, room, lifeline, dispatch_thread);
     drop(device);
     if let (Outcome::ClientDied(_), Some(auto_unmount)) = (outcome?, &auto_unmount) {
         release::release(auto_unmount)?;
@@ -819,12 +803,12 @@ fn serve_connection(
     device: &Connection,
     room: Reserved<u8>,
     lifeline: OwnedFd,
-    threads: Vec<OwnedFd>,
+    dispatch_thread: OwnedFd,
 ) -> Result<Outcome, GuardianError> {
-    let Waiting { gone, watcher } = lifeline::follow(lifeline, threads)?;
+    let Waiting { gone, watcher } = lifeline::follow(lifeline, dispatch_thread)?;
     let ready = Wire::from(Event::Ready);
     match retry_on_intr(|| send(socket, ready.as_bytes(), SendFlags::NOSIGNAL)) {
-        // The client exited before its dispatch threads read, so the guardian
+        // The client exited before its dispatch thread read, so the guardian
         // takes over at once.
         Ok(_) | Err(Errno::PIPE | Errno::CONNRESET) => {}
         Err(errno) => return Err(GuardianError::Socket(errno)),
@@ -839,7 +823,7 @@ fn serve_connection(
         let take_over = || {
             watcher.join().map_err(|_| GuardianError::WatchPanicked)??;
             // The unmount of a mount that ends cleanly ends the connection before
-            // its dispatch threads end, and the kernel ended every request of the
+            // its dispatch thread ends, and the kernel ended every request of the
             // connection then, so nothing is left to answer.
             if ended(device)? {
                 return Ok(());
@@ -858,7 +842,9 @@ fn serve_connection(
             Ok(())
         };
         let outcome = follow(socket, &gone, take_over)?;
-        if let Outcome::ClientDied(nodes) = &outcome {
+        if let Outcome::ClientDied(nodes) = &outcome
+            && !ended(device)?
+        {
             // A drop the kernel rejects is rejected because the connection is no
             // longer connected, and so is every drop after it.
             if let Err(error) = nodes
@@ -922,7 +908,7 @@ fn follow(
         }
     }
     // What the mount sent before is still in the socket, and so may be an end,
-    // which a mount that ends cleanly sends after its dispatch threads ended. The
+    // which a mount that ends cleanly sends after its dispatch thread ended. The
     // socket of a client that exits ends once the exit has closed its files.
     // Closing a file of the mount waits for the answer to its flush, and a thread
     // of the client may wait for the answer to a request the client had read, so
@@ -1021,7 +1007,7 @@ mod tests {
     fn the_descriptors_arrive_as_themselves() {
         let (mount, guardian) = socket_pair();
         let (device, client) = socket_pair();
-        let (first, last) = socket_pair();
+        let (dispatch_thread, _) = socket_pair();
         let (helper, _) = socket_pair();
         let sent = HandOver {
             negotiated: Negotiated {
@@ -1035,7 +1021,7 @@ mod tests {
                 mountpoint: PathBuf::from("/mnt/a mountpoint"),
                 helper: Fusermount::new("/bin/fusermount3"),
             }),
-            threads: vec![first, last],
+            dispatch_thread,
         };
         sent.send(&mount).expect("handed over");
 
@@ -1058,8 +1044,8 @@ mod tests {
         };
         assert_eq!(auto_unmount(&received), auto_unmount(&sent));
         assert_eq!(
-            received.threads.iter().map(inode).collect::<Vec<_>>(),
-            sent.threads.iter().map(inode).collect::<Vec<_>>(),
+            inode(&received.dispatch_thread),
+            inode(&sent.dispatch_thread)
         );
     }
 
@@ -1067,7 +1053,7 @@ mod tests {
     fn a_path_longer_than_the_kernel_accepts_is_not_handed_over() {
         let (mount, _guardian) = socket_pair();
         let (device, lifeline) = socket_pair();
-        let (socket, _) = socket_pair();
+        let (socket, dispatch_thread) = socket_pair();
         let longest = usize::try_from(longest_path()).expect("a path length fits in memory");
         let hand_over = HandOver {
             negotiated: NEGOTIATED,
@@ -1078,7 +1064,7 @@ mod tests {
                 mountpoint: PathBuf::from(format!("/{}", "a".repeat(longest))),
                 helper: Fusermount::new("/bin/fusermount3"),
             }),
-            threads: Vec::new(),
+            dispatch_thread,
         };
         assert!(matches!(
             hand_over.send(&mount),
@@ -1156,10 +1142,24 @@ mod tests {
             receive(&payload(4, b"/mnt/bin/fusermount3"), &[&device, &lifeline]),
             Err(GuardianError::MissingDescriptors)
         ));
+        assert!(
+            matches!(
+                receive(&payload(4, b"/mnt/bin/fusermount3"), &all),
+                Err(GuardianError::MissingDescriptors)
+            ),
+            "no pidfd of the dispatch thread"
+        );
         assert!(matches!(
             receive(&payload(0, &[]), &[&device]),
             Err(GuardianError::MissingDescriptors)
         ));
+        assert!(
+            matches!(
+                receive(&payload(0, &[]), &[&device, &lifeline, &socket, &device]),
+                Err(GuardianError::MalformedHandOver)
+            ),
+            "a descriptor more than it describes"
+        );
     }
 
     #[test]
@@ -1183,12 +1183,12 @@ mod tests {
     }
 
     #[test]
-    fn a_mount_that_ends_cleanly_after_its_dispatch_threads_ended_leaves_its_guardian_nothing_to_drop()
+    fn a_mount_that_ends_cleanly_after_its_dispatch_thread_ended_leaves_its_guardian_nothing_to_drop()
      {
         let (mount, guardian) = socket_pair();
         let client = client();
         tell(&mount, &[Event::Cached(7)]);
-        // The unmount ended the session, and with it the dispatch threads, before
+        // The unmount ended the session, and with it the dispatch thread, before
         // the mount sends its end.
         die(&client);
 
@@ -1269,10 +1269,10 @@ mod tests {
             None,
         )
         .expect("a socket pair");
-        let lifeline = Lifeline::new(NonZeroUsize::MIN).expect("a lifeline");
-        let thread = std::thread::scope(|scope| {
+        let lifeline = Lifeline::new().expect("a lifeline");
+        let dispatch_thread = std::thread::scope(|scope| {
             scope
-                .spawn(|| lifeline.hold(0))
+                .spawn(|| lifeline.hold())
                 .join()
                 .expect("the dispatch thread ends")
         })
@@ -1282,7 +1282,7 @@ mod tests {
             device,
             lifeline: lifeline.memory().expect("the memory"),
             auto_unmount: None,
-            threads: vec![thread],
+            dispatch_thread,
         }
         .send(&mount)
         .expect("handed over");

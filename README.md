@@ -144,9 +144,8 @@ It needs `/dev/fuse` and runs in the foreground until the mount ends.
 programs see an empty folder, and the client exits once the last program has
 let go. A second `SIGINT` or `SIGTERM` ends the mount at once, and the
 programs still using it get errors. Options: `--read-only`, `--allow-other`,
-`--dispatch-threads`, `--no-auto-unmount`, `--no-privileged-bits` and
-`--direct-io`. Started with `NOTIFY_SOCKET` set, it sends `READY=1` once the
-mount is up.
+`--no-auto-unmount`, `--no-privileged-bits` and `--direct-io`. Started with
+`NOTIFY_SOCKET` set, it sends `READY=1` once the mount is up.
 
 ### Kernel module
 

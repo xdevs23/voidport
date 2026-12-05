@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
 
 use rustix::process::Pid;
+use tokio::sync::watch;
+use voidport_session::backoff::Pauses;
 
 use crate::client::{Interrupt, Raise};
 use crate::signal::Wait;
@@ -26,16 +27,48 @@ struct OwedCallback {
     /// namespace of the connection.
     caller_thread: Option<Pid>,
     wait: Wait,
+    /// Dropped with the callback, which ends every watch of its caller
+    /// thread ([`Answered`]).
+    answered: watch::Sender<()>,
+}
+
+/// What the signals pending for the caller thread of a request do to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Signals {
+    EndTheCall,
+    LeaveItRunning,
+    /// The signals of the thread cannot be read, so none ends the call.
+    Unreadable,
 }
 
 /// What an interrupt did to the request it names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum Delivery {
     /// The callback of the request is not registered.
     Unregistered,
     Raised,
-    /// The signals of the caller thread leave the call running.
+    /// The caller thread is outside the pid namespace of the connection, or
+    /// its signals cannot be read, so the call runs to its answer.
     Declined,
+    /// No signal pending for the caller thread ends the call yet.
+    Postponed(Answered),
+}
+
+/// Ends once the callback of a request is answered or dropped, which is when
+/// a signal of its caller thread no longer matters.
+#[derive(Debug)]
+pub(super) struct Answered {
+    unique: u64,
+    generation: u64,
+    callback: watch::Receiver<()>,
+}
+
+impl Answered {
+    /// The callback never sends a value, so the only change it reports is
+    /// its drop.
+    async fn wait(&mut self) {
+        let _callback_dropped = self.callback.changed().await;
+    }
 }
 
 impl InFlight {
@@ -52,6 +85,9 @@ impl InFlight {
             raise,
             caller_thread,
             wait,
+            // `watch::Sender::new` cannot return an error, so a refusal of its
+            // channel aborts the process.
+            answered: watch::Sender::new(()),
         };
         if self.lock().insert(unique, owed).is_some() {
             tracing::warn!(
@@ -67,39 +103,98 @@ impl InFlight {
         (ticket, interrupt)
     }
 
-    /// `ends_the_call` decides from the caller thread and the wait of the
-    /// request whether the interrupt ends the request. It runs under the same
-    /// lookup that raises it.
+    /// `signals` reads what the signals pending for the caller thread do to
+    /// a call that waits as the request does. It runs without the lock of the
+    /// callbacks, so a slow read holds up no other request, and a callback
+    /// answered or replaced during the read counts as unregistered.
     pub(super) fn interrupt(
         &self,
         unique: u64,
-        ends_the_call: impl FnOnce(Option<Pid>, Wait) -> bool,
+        signals: impl FnOnce(Pid, Wait) -> Signals,
     ) -> Delivery {
-        match self.lock().get(&unique) {
-            None => Delivery::Unregistered,
-            Some(owed) if ends_the_call(owed.caller_thread, owed.wait) => {
+        self.deliver(unique, None, signals)
+    }
+
+    /// Reads the signals of the caller thread of a postponed interrupt again
+    /// after each of `pauses`, and raises the callback once one of them ends
+    /// the call. Returns once the callback is raised, answered or dropped, or
+    /// once the signals cannot be read.
+    ///
+    /// The kernel sends one interrupt for a request and then waits through
+    /// later signals without telling the server, and no system call reports a
+    /// signal sent to another thread when it arrives. So a signal that arrives
+    /// after the interrupt is seen only by reading the signals again, which
+    /// the jittered [`Pauses`] space out: the time a person waits after
+    /// Ctrl-C is the length of the pause drawn then.
+    pub(super) async fn raise_once_signalled(
+        &self,
+        mut answered: Answered,
+        mut pauses: Pauses,
+        signals: impl Fn(Pid, Wait) -> Signals,
+    ) {
+        loop {
+            tokio::select! {
+                biased;
+                () = answered.wait() => return,
+                () = tokio::time::sleep(pauses.draw().pause.duration()) => {}
+            }
+            let generation = Some(answered.generation);
+            match self.deliver(answered.unique, generation, &signals) {
+                Delivery::Postponed(_) => {}
+                Delivery::Unregistered | Delivery::Raised | Delivery::Declined => return,
+            }
+        }
+    }
+
+    /// As [`Self::interrupt`], for the callback of `generation` alone where
+    /// one is given.
+    fn deliver(
+        &self,
+        unique: u64,
+        generation: Option<u64>,
+        signals: impl FnOnce(Pid, Wait) -> Signals,
+    ) -> Delivery {
+        let Some((generation, caller_thread, wait)) = self.with_owed(unique, generation, |owed| {
+            (owed.generation, owed.caller_thread, owed.wait)
+        }) else {
+            return Delivery::Unregistered;
+        };
+        let Some(caller_thread) = caller_thread else {
+            return Delivery::Declined;
+        };
+        let delivered = match signals(caller_thread, wait) {
+            Signals::EndTheCall => self.with_owed(unique, Some(generation), |owed| {
                 owed.raise.raise();
                 Delivery::Raised
-            }
-            Some(_) => Delivery::Declined,
-        }
+            }),
+            Signals::LeaveItRunning => self.with_owed(unique, Some(generation), |owed| {
+                Delivery::Postponed(Answered {
+                    unique,
+                    generation,
+                    callback: owed.answered.subscribe(),
+                })
+            }),
+            Signals::Unreadable => Some(Delivery::Declined),
+        };
+        delivered.unwrap_or(Delivery::Unregistered)
+    }
+
+    /// Runs `act` under the lock on the callback owed for `unique`, if it is
+    /// the one of `generation` where one is given.
+    fn with_owed<T>(
+        &self,
+        unique: u64,
+        generation: Option<u64>,
+        act: impl FnOnce(&OwedCallback) -> T,
+    ) -> Option<T> {
+        self.lock()
+            .get(&unique)
+            .filter(|owed| generation.is_none_or(|watched| watched == owed.generation))
+            .map(act)
     }
 
     pub fn interrupt_all(&self) {
         self.lock().values().for_each(|owed| owed.raise.raise());
-    }
-
-    fn is_owed(&self, unique: u64) -> bool {
-        self.lock().contains_key(&unique)
-    }
-
-    /// Runs `ask_again` after [`ASK_AGAIN_AFTER`] if request `unique` still
-    /// waits for its answer by then.
-    pub(super) async fn ask_again_while_owed(&self, unique: u64, ask_again: impl FnOnce()) {
-        tokio::time::sleep(ASK_AGAIN_AFTER).await;
-        if self.is_owed(unique) {
-            ask_again();
-        }
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<u64, OwedCallback>> {
@@ -108,10 +203,6 @@ impl InFlight {
             .unwrap_or_else(PoisonError::into_inner)
     }
 }
-
-/// A signal that arrives after the declined interrupt of a request ends the
-/// request within this time, short to a person who presses Ctrl-C.
-const ASK_AGAIN_AFTER: Duration = Duration::from_millis(100);
 
 /// Dropping a ticket is how a callback whose task is dropped instead of
 /// finished, as a released runtime does, stops being counted.
@@ -136,7 +227,20 @@ impl Drop for Ticket {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
+
+    fn is_owed(inflight: &InFlight, unique: u64) -> bool {
+        inflight.lock().contains_key(&unique)
+    }
+
+    fn postponed(delivery: Delivery) -> Answered {
+        match delivery {
+            Delivery::Postponed(answered) => answered,
+            other => panic!("the interrupt is postponed, and it was {other:?}"),
+        }
+    }
 
     #[test]
     fn a_dropped_callback_stops_being_owed() {
@@ -144,10 +248,10 @@ mod tests {
         let (first, _) = inflight.owe(1, None, Wait::Killable);
         let (second, _) = inflight.owe(2, None, Wait::Killable);
         drop(first);
-        assert!(!inflight.is_owed(1));
-        assert!(inflight.is_owed(2));
+        assert!(!is_owed(&inflight, 1));
+        assert!(is_owed(&inflight, 2));
         drop(second);
-        assert!(!inflight.is_owed(2));
+        assert!(!is_owed(&inflight, 2));
     }
 
     #[test]
@@ -156,20 +260,26 @@ mod tests {
         let (older, _) = inflight.owe(1, None, Wait::Killable);
         let (newer, _) = inflight.owe(1, None, Wait::Killable);
         drop(older);
-        assert!(inflight.is_owed(1), "the newer request is still owed");
+        assert!(is_owed(&inflight, 1), "the newer request is still owed");
         drop(newer);
-        assert!(!inflight.is_owed(1));
+        assert!(!is_owed(&inflight, 1));
     }
 
     #[test]
     fn an_interrupt_arrives_at_the_callback_of_its_request() {
         let inflight = Arc::<InFlight>::default();
-        let (_first, first) = inflight.owe(1, None, Wait::Killable);
-        let (_second, second) = inflight.owe(2, None, Wait::Killable);
-        assert_eq!(inflight.interrupt(2, |_, _| true), Delivery::Raised);
-        assert_eq!(
-            inflight.interrupt(3, |_, _| true),
-            Delivery::Unregistered,
+        let thread = Pid::from_raw(8);
+        let (_first, first) = inflight.owe(1, thread, Wait::Killable);
+        let (_second, second) = inflight.owe(2, thread, Wait::Killable);
+        assert!(matches!(
+            inflight.interrupt(2, |_, _| Signals::EndTheCall),
+            Delivery::Raised
+        ));
+        assert!(
+            matches!(
+                inflight.interrupt(3, |_, _| Signals::EndTheCall),
+                Delivery::Unregistered
+            ),
             "the callback of request 3 is not registered"
         );
         assert!(!first.raised());
@@ -181,27 +291,124 @@ mod tests {
         let inflight = Arc::<InFlight>::default();
         let thread = Pid::from_raw(8);
         let (_owed, interrupt) = inflight.owe(1, thread, Wait::Interruptible);
-        assert_eq!(inflight.interrupt(1, |_, _| false), Delivery::Declined);
+        let _answered = postponed(inflight.interrupt(1, |_, _| Signals::LeaveItRunning));
         assert!(!interrupt.raised());
-        assert_eq!(
+        assert!(matches!(
             inflight.interrupt(1, |caller_thread, wait| {
-                caller_thread == thread && wait == Wait::Interruptible
+                if Some(caller_thread) == thread && wait == Wait::Interruptible {
+                    Signals::EndTheCall
+                } else {
+                    Signals::LeaveItRunning
+                }
             }),
             Delivery::Raised
-        );
+        ));
         assert!(interrupt.raised());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_declined_interrupt_is_asked_for_again_only_while_its_request_is_owed() {
+    #[test]
+    fn an_interrupt_whose_caller_thread_cannot_be_read_is_declined_without_a_watch() {
         let inflight = Arc::<InFlight>::default();
-        let (owed, _) = inflight.owe(1, None, Wait::Killable);
-        let mut asked = false;
-        inflight.ask_again_while_owed(1, || asked = true).await;
-        assert!(asked);
+        let (_outside, outside) = inflight.owe(1, None, Wait::Killable);
+        assert!(matches!(
+            inflight.interrupt(1, |_, _| Signals::EndTheCall),
+            Delivery::Declined
+        ));
+        let (_unreadable, unreadable) = inflight.owe(2, Pid::from_raw(8), Wait::Killable);
+        assert!(matches!(
+            inflight.interrupt(2, |_, _| Signals::Unreadable),
+            Delivery::Declined
+        ));
+        assert!(!outside.raised());
+        assert!(!unreadable.raised());
+    }
+
+    #[test]
+    fn a_callback_answered_while_its_signals_are_read_without_the_lock_is_not_raised() {
+        let inflight = Arc::<InFlight>::default();
+        let (owed, interrupt) = inflight.owe(1, Pid::from_raw(8), Wait::Killable);
+        assert!(matches!(
+            inflight.interrupt(1, move |_, _| {
+                drop(owed);
+                Signals::EndTheCall
+            }),
+            Delivery::Unregistered
+        ));
+        assert!(!interrupt.raised());
+    }
+
+    #[test]
+    fn a_callback_replaced_while_its_signals_are_read_leaves_the_one_that_replaced_it() {
+        let inflight = Arc::<InFlight>::default();
+        let (older_ticket, older) = inflight.owe(1, Pid::from_raw(8), Wait::Killable);
+        let mut replaced = None;
+        let delivery = inflight.interrupt(1, |_, _| {
+            replaced = Some(inflight.owe(1, Pid::from_raw(9), Wait::Killable));
+            Signals::EndTheCall
+        });
+        assert!(matches!(delivery, Delivery::Unregistered));
+        let (newer_ticket, newer) = replaced.expect("the read replaced the callback");
+        assert!(!older.raised());
+        assert!(!newer.raised(), "the newer request has its own interrupt");
+        drop(older_ticket);
+        assert!(is_owed(&inflight, 1), "the newer callback is still owed");
+        drop(newer_ticket);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_postponed_interrupt_raises_the_callback_once_a_later_signal_ends_the_call() {
+        let inflight = Arc::<InFlight>::default();
+        let (_owed, interrupt) = inflight.owe(1, Pid::from_raw(8), Wait::Killable);
+        let answered = postponed(inflight.interrupt(1, |_, _| Signals::LeaveItRunning));
+        let reads = AtomicUsize::new(0);
+        inflight
+            .raise_once_signalled(answered, Pauses::seeded(1), |_, _| {
+                if reads.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Signals::LeaveItRunning
+                } else {
+                    Signals::EndTheCall
+                }
+            })
+            .await;
+        assert!(interrupt.raised());
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            3,
+            "the signals are read until one ends the call"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_watch_of_a_postponed_interrupt_ends_with_the_answer_of_its_request() {
+        let inflight = Arc::<InFlight>::default();
+        let (owed, interrupt) = inflight.owe(1, Pid::from_raw(8), Wait::Killable);
+        let answered = postponed(inflight.interrupt(1, |_, _| Signals::LeaveItRunning));
         drop(owed);
-        let mut asked = false;
-        inflight.ask_again_while_owed(1, || asked = true).await;
-        assert!(!asked, "an answered request is not interrupted again");
+        let reads = AtomicUsize::new(0);
+        inflight
+            .raise_once_signalled(answered, Pauses::seeded(1), |_, _| {
+                let _earlier = reads.fetch_add(1, Ordering::SeqCst);
+                Signals::EndTheCall
+            })
+            .await;
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "an answered request is not read again"
+        );
+        assert!(!interrupt.raised());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_watch_of_a_replaced_callback_leaves_the_callback_that_replaced_it() {
+        let inflight = Arc::<InFlight>::default();
+        let (older, _) = inflight.owe(1, Pid::from_raw(8), Wait::Killable);
+        let answered = postponed(inflight.interrupt(1, |_, _| Signals::LeaveItRunning));
+        let (_newer, newer) = inflight.owe(1, Pid::from_raw(9), Wait::Killable);
+        drop(older);
+        inflight
+            .raise_once_signalled(answered, Pauses::seeded(1), |_, _| Signals::EndTheCall)
+            .await;
+        assert!(!newer.raised(), "the newer request has its own interrupt");
     }
 }

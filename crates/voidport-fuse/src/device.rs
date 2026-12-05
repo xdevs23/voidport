@@ -132,8 +132,14 @@ impl Device {
 
     pub(crate) fn notify(&self, code: NotifyCode, payload: [&[u8]; 2]) -> Result<(), Errno> {
         // A notification is a message for request 0, with its code in place of
-        // the error.
-        self.write(0, code.wire(), payload)
+        // the error. Linux returns EINVAL when a notification races umount2
+        // clearing `fc->sb` (`fuse_notify_inval_inode` / `fuse_notify_inc_epoch`);
+        // when the device already polls POLLERR, report that as ENODEV so
+        // teardown callers recognize the mount is gone.
+        match self.write(0, code.wire(), payload) {
+            Err(Errno::INVAL) if self.connection_ended() => Err(Errno::NODEV),
+            other => other,
+        }
     }
 
     fn write(&self, unique: u64, error: i32, payload: [&[u8]; 2]) -> Result<(), Errno> {

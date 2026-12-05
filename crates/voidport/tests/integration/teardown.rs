@@ -2,7 +2,6 @@ use voidport_test_client as support;
 
 use std::fs;
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::num::NonZeroUsize;
 use std::os::fd::AsFd as _;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::os::unix::process::ExitStatusExt as _;
@@ -521,7 +520,7 @@ fn an_unmount_once_unused_returns_once_a_file_open_is_closed() {
     preflight();
     let ground = Ground::start("once-unused");
     let mountpoint = ground.directory.directory("mnt-once-unused");
-    let mut mount = mount_in_this_process(&ground.server.url("work", ""), &mountpoint, 1);
+    let mut mount = mount_in_this_process(&ground.server.url("work", ""), &mountpoint);
     let held = hold_a_new_file(&mountpoint);
 
     let (detached, detaching) = mpsc::channel();
@@ -934,7 +933,7 @@ fn a_mount_dropped_with_a_busy_mountpoint_ends_the_kernel_connection() {
     preflight();
     let ground = Ground::start("dropped-busy");
     let mountpoint = ground.directory.directory("mnt-dropped-busy");
-    let mount = mount_in_this_process(&ground.server.url("work", ""), &mountpoint, 1);
+    let mount = mount_in_this_process(&ground.server.url("work", ""), &mountpoint);
     let held = fs::File::open(mountpoint.join("tree/alpha")).expect("the file opens");
 
     drop(mount);
@@ -960,7 +959,7 @@ fn a_mount_dropped_while_a_thread_waits_on_it_lets_the_thread_return() {
     let relay = Relay::start(&ground.socket());
     let truncating = relay.arm(Opcode::Setattr, Cut::HoldRequest(Latch::default()));
     let mountpoint = ground.directory.directory("mnt-dropped-waiting");
-    let mount = mount_in_this_process(&relay.url("work", ""), &mountpoint, 1);
+    let mount = mount_in_this_process(&relay.url("work", ""), &mountpoint);
     drop_a_mount_a_thread_waits_on(mount, &mountpoint, || {
         truncating
             .recv()
@@ -1009,11 +1008,10 @@ fn run_client_of_its_own_mount(
     }
 }
 
-fn mount_in_this_process(url: &str, mountpoint: &Path, dispatch_threads: usize) -> Mount {
+fn mount_in_this_process(url: &str, mountpoint: &Path) -> Mount {
     let parsed = MountUrl::parse(url).expect("a mount URL");
     let options = MountOptions {
         auto_unmount: AutoUnmount::Never,
-        dispatch_threads: NonZeroUsize::new(dispatch_threads).expect("a dispatch thread"),
         ..MountOptions::default()
     };
     Mount::new(
@@ -1081,7 +1079,7 @@ fn a_killed_client_with_a_file_open_on_its_own_mount_exits_and_leaves_no_page_be
 }
 
 fn hold_a_file_of_its_own_mount(url: &str, mountpoint: &Path) {
-    let _mount = mount_in_this_process(url, mountpoint, 1);
+    let _mount = mount_in_this_process(url, mountpoint);
     let held = fs::File::open(mountpoint.join("tree/alpha")).expect("the file opens");
     let mut read = [0; 5];
     held.read_exact_at(&mut read, 0).expect("the file reads");
@@ -1093,9 +1091,8 @@ fn hold_a_file_of_its_own_mount(url: &str, mountpoint: &Path) {
 }
 
 /// The request is the truncate of an open, which a relay delays on its way to
-/// the server for good. The client runs two dispatch threads, so the guardian
-/// takes over only once both have ended, and the request may have been read
-/// through either descriptor.
+/// the server for good, so the guardian takes over a request the dispatch
+/// thread of the client had read.
 #[test]
 fn a_killed_client_waiting_for_a_request_it_read_exits_and_leaves_no_page_behind() {
     if let Some((url, mountpoint)) = client_of_its_own_mount() {
@@ -1121,7 +1118,7 @@ fn a_killed_client_waiting_for_a_request_it_read_exits_and_leaves_no_page_behind
 }
 
 fn truncate_a_file_of_its_own_mount(url: &str, mountpoint: &Path) {
-    let _mount = mount_in_this_process(url, mountpoint, 2);
+    let _mount = mount_in_this_process(url, mountpoint);
     let opened = fs::OpenOptions::new()
         .write(true)
         .truncate(true)
@@ -1133,14 +1130,13 @@ const FUSECTL: &str = "/sys/fs/fuse/connections";
 
 /// `fusectl` does not show the kernel connection of the mount, so the
 /// connection cannot be aborted. The request is the truncate of an open, which
-/// a relay delays on its way to the server for good. The client runs two
-/// dispatch threads in a copy of the mount namespace where it unmounts
-/// `fusectl` first.
+/// a relay delays on its way to the server for good. The client runs in a copy
+/// of the mount namespace where it unmounts `fusectl` first.
 #[test]
 fn a_mount_dropped_without_fusectl_while_a_thread_waits_on_it_ends_and_its_process_exits() {
     if let Some((url, mountpoint)) = client_of_its_own_mount() {
         unmount_fusectl();
-        let mount = mount_in_this_process(&url, &mountpoint, 2);
+        let mount = mount_in_this_process(&url, &mountpoint);
         drop_a_mount_a_thread_waits_on(mount, &mountpoint, || {
             std::io::stdin()
                 .read_line(&mut String::new())

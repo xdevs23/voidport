@@ -1,12 +1,12 @@
-//! Nothing blocks a dispatch loop. A dispatch thread reads and dispatches one
-//! request at a time, so a callback that waited for the server would stall every
-//! other operation of that loop, and a blocking `setlk` would stall it for as
-//! long as another mount holds the lock. Each callback captures what it needs,
-//! hands the work to the async runtime of the mount, and replies from there. A
-//! forget is queued with the client, which sends it from a task. The loops call
-//! into one shared adapter, so the adapter has no state that a callback mutates
-//! in place. `VoidportFs::negotiate` runs during the `FUSE_INIT` exchange,
-//! before any loop exists.
+//! Nothing blocks the dispatch loop. The dispatch thread reads and dispatches
+//! one request at a time, so a callback that waited for the server would stall
+//! every other operation of the mount, and a blocking `setlk` would stall it for
+//! as long as another mount holds the lock. Each callback captures what it
+//! needs, hands the work to the async runtime of the mount, and replies from
+//! there. A forget is queued with the client, which sends it from a task. The
+//! loop calls into one adapter, which has no state that a callback mutates in
+//! place. `VoidportFs::negotiate` runs during the `FUSE_INIT` exchange, before
+//! the loop exists.
 //!
 //! The kernel node id is the server node id.
 //!
@@ -25,6 +25,7 @@ pub use inflight::InFlight;
 
 use std::ffi::OsStr;
 use std::future::Future;
+use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,6 +46,7 @@ use voidport_proto::ops::dir::rename_flags;
 use voidport_proto::ops::file::{LockDomain, ReadInto};
 use voidport_proto::ops::recall::Granted;
 use voidport_proto::ops::xattr::setxattr_flags;
+use voidport_session::backoff::Pauses;
 use voidport_session::metadata::{self, MaskedChmod};
 use voidport_session::write::{self, Next};
 use voidport_tasks::Tasks;
@@ -56,7 +58,7 @@ use crate::client::{
 use crate::fuse::attr::{present_attributes, time_change, timespec};
 use crate::fuse::cache::MountCache;
 use crate::fuse::dir::{DirectoryEntry, DirectoryRead, DirectorySink, read_directory};
-use crate::fuse::inflight::Delivery;
+use crate::fuse::inflight::{Delivery, Signals};
 use crate::fuse::kept::{Epoch, Kept};
 use crate::fuse::pages::PageCache;
 use crate::guardian::Feed;
@@ -65,9 +67,9 @@ use crate::signal::{SignalState, Wait};
 
 /// A leased file caches its pages across opens (`FOPEN_KEEP_CACHE`), because the
 /// server recalls them before anybody else writes it. A file that others may
-/// write unnoticed is read past the page cache (`FOPEN_DIRECT_IO`), and on a
-/// mount that does not negotiate `FUSE_DIRECT_IO_ALLOW_MMAP`, the guest kernel
-/// fails a shared mapping of it with `ENODEV`.
+/// write unnoticed is read past the page cache (`FOPEN_DIRECT_IO`). A shared
+/// mapping of it works where the kernel takes `FUSE_DIRECT_IO_ALLOW_MMAP`
+/// ([`VoidportFs::negotiate`]), and fails with `ENODEV` on a kernel without it.
 #[must_use]
 fn fopen_flags(pages: Pages) -> FopenFlags {
     match pages {
@@ -101,14 +103,15 @@ impl FileIo {
         }
     }
 
-    /// `Direct` opens every file past the page cache. Without
-    /// `FUSE_DIRECT_IO_ALLOW_MMAP`, the guest kernel fails a shared mapping of
-    /// such a file. The server leases the file before a page of such a mapping
-    /// is read.
-    fn capabilities(self) -> InitFlags {
+    /// `Direct` opens every file past the page cache, and the guest kernel
+    /// fails a shared mapping of such a file unless it `granted`
+    /// `FUSE_DIRECT_IO_ALLOW_MMAP`. A mapping has to work, so without that
+    /// flag the mount reads and writes as served. The server leases the file
+    /// before a page of such a mapping is read.
+    fn keeping_mappings(self, granted: InitFlags) -> Self {
         match self {
-            Self::AsServed => InitFlags::empty(),
-            Self::Direct => InitFlags::DIRECT_IO_ALLOW_MMAP,
+            Self::Direct if !granted.contains(InitFlags::DIRECT_IO_ALLOW_MMAP) => Self::AsServed,
+            file_io => file_io,
         }
     }
 }
@@ -167,7 +170,10 @@ pub struct VoidportFs {
 }
 
 impl VoidportFs {
-    #[must_use]
+    /// # Errors
+    ///
+    /// The refusal of the host to start the first thread that sends the drops
+    /// of the cache.
     pub(crate) fn new(
         client: Arc<Client>,
         runtime: tokio::runtime::Handle,
@@ -176,17 +182,17 @@ impl VoidportFs {
         file_io: FileIo,
         inflight: Arc<InFlight>,
         feed: Arc<Feed>,
-    ) -> Self {
+    ) -> io::Result<Self> {
         let streams: Arc<dyn EndsStreams> = Arc::<Client>::clone(&client);
         let memory = Arc::clone(client.memory());
-        Self {
+        Ok(Self {
             client,
             runtime,
             tasks,
             present,
             inflight,
-            cache: Arc::new(MountCache::new(feed, streams, file_io, memory)),
-        }
+            cache: Arc::new(MountCache::new(feed, streams, file_io, memory)?),
+        })
     }
 
     /// Each capability is required: without `FUSE_DO_READDIRPLUS` the kernel
@@ -196,10 +202,16 @@ impl VoidportFs {
     /// without `FUSE_AUTO_INVAL_DATA` a same-size overwrite from
     /// elsewhere stays invisible to a held-open descriptor indefinitely; without
     /// `FUSE_HAS_RESEND` the guardian cannot have the requests a dead client had
-    /// read sent again, so a page it cached could outlive the client; without
-    /// `FUSE_DIRECT_IO_ALLOW_MMAP` a mount that reads past the page cache fails
-    /// every shared mapping (`FileIo::capabilities`). A kernel without them
-    /// fails the mount.
+    /// read sent again, so a page it cached could outlive the client. A kernel
+    /// without them fails the mount.
+    ///
+    /// `FUSE_DIRECT_IO_ALLOW_MMAP` is asked for only on `--direct-io`
+    /// (`FileIo::Direct`), where the server leases a file before a mapping
+    /// reads its pages. On an ordinary mount, a file opened past the page
+    /// cache has no recalls behind it, so a shared mapping of it must stay
+    /// refused with `ENODEV`. Where `--direct-io` is asked for on a kernel
+    /// without `FUSE_DIRECT_IO_ALLOW_MMAP`, the mount falls back to reading as
+    /// served (`FileIo::keeping_mappings`).
     ///
     /// FUSE sends no `flock(2)` lock of a directory (`fuse_dir_operations` in
     /// `fs/fuse/dir.c` has no `flock`), so those stay guest-local per mount.
@@ -209,9 +221,22 @@ impl VoidportFs {
                 | InitFlags::POSIX_LOCKS
                 | InitFlags::FLOCK_LOCKS
                 | InitFlags::AUTO_INVAL_DATA
-                | InitFlags::HAS_RESEND
-                | self.cache.pages().file_io().capabilities(),
+                | InitFlags::HAS_RESEND,
         )?;
+        let pages = self.cache.pages();
+        let asked = pages.file_io();
+        let granted = if asked == FileIo::Direct {
+            init.request_if_offered(InitFlags::DIRECT_IO_ALLOW_MMAP)
+        } else {
+            InitFlags::empty()
+        };
+        let file_io = asked.keeping_mappings(granted);
+        if file_io != asked {
+            tracing::warn!(
+                "kernel lacks FUSE_DIRECT_IO_ALLOW_MMAP; disabling --direct-io so mmap remains available"
+            );
+        }
+        pages.settle_file_io(file_io);
         Ok(self)
     }
 
@@ -337,29 +362,30 @@ impl VoidportFs {
     /// the server is passed to the program as it is, and programs such as
     /// Node.js do not repeat such a read. So an interrupt ends the request only
     /// when a signal pending for that thread ends a call that waits as the
-    /// request does, and every other interrupt is declined.
+    /// request does. A request whose caller thread is outside the pid
+    /// namespace of the connection, or has signals that cannot be read, runs
+    /// to its answer.
     ///
     /// The kernel sends one interrupt for a request and then waits through
-    /// later signals without telling the server. A declined interrupt is
-    /// therefore answered `EAGAIN` a short time later while the request still
-    /// waits for its answer, so the kernel sends it again and a signal that
-    /// arrived meanwhile ends the request.
+    /// later signals without telling the server. So while no pending signal
+    /// ends the call, a task of the mount reads the signals of the caller
+    /// thread again until one does or the request has its answer
+    /// ([`InFlight::raise_once_signalled`]). The interrupt itself is taken,
+    /// so the kernel does not send it again.
     ///
-    /// An interrupt for a request whose callback is not registered yet, because
-    /// another dispatch loop is still handing it over, is answered `EAGAIN` at
-    /// once. Once the request has its reply, the kernel stops sending
-    /// interrupts for it.
+    /// An interrupt for a request whose callback is not registered, because
+    /// the request was answered meanwhile, is answered `EAGAIN` at once. Once
+    /// the request has its reply, the kernel stops sending interrupts for it.
     fn interrupt(&self, interrupt: voidport_fuse::Interrupt, reply: ReplyInterrupt) {
-        let target = interrupt.target;
-        match self.inflight.interrupt(target, signal_ends_the_call) {
+        match self.inflight.interrupt(interrupt.target, signals_of) {
             Delivery::Unregistered => reply.retry(),
-            Delivery::Raised => {}
-            Delivery::Declined => {
+            Delivery::Raised | Delivery::Declined => {}
+            Delivery::Postponed(answered) => {
                 let inflight = Arc::clone(&self.inflight);
                 self.tasks.spawn_on(
                     async move {
                         inflight
-                            .ask_again_while_owed(target, || reply.retry())
+                            .raise_once_signalled(answered, jittered_pauses(), signals_of)
                             .await;
                     },
                     &self.runtime,
@@ -674,7 +700,9 @@ impl VoidportFs {
     fn release(&self, request: Request, release: Release, reply: ReplyEmpty) {
         let (client, caller, pages) = (self.client(), caller_of(request), self.pages());
         self.spawn(request, |_| async move {
-            if let Err(error) = pages.released(release.node).await {
+            if let Err(error) = pages.released(release.node).await
+                && !error.is_teardown()
+            {
                 tracing::warn!(node_id = release.node, %error, "the kernel did not drop the pages of a file whose last handle was released");
             }
             answer(reply, release_handle(&client, caller, release).await);
@@ -1206,23 +1234,29 @@ fn answer(reply: ReplyEmpty, outcome: Result<(), Errno>) {
     }
 }
 
-/// A request from a thread whose signals cannot be read runs to its answer,
-/// as one from a thread outside the pid namespace of the connection does.
-fn signal_ends_the_call(caller_thread: Option<Pid>, wait: Wait) -> bool {
-    let Some(thread) = caller_thread else {
-        return false;
-    };
+fn signals_of(thread: Pid, wait: Wait) -> Signals {
     match SignalState::of(thread) {
-        Ok(state) => state.ends_a_call(wait),
+        Ok(state) if state.ends_a_call(wait) => Signals::EndTheCall,
+        Ok(_) => Signals::LeaveItRunning,
         Err(error) => {
             tracing::debug!(
                 thread = thread.as_raw_pid(),
                 %error,
                 "the signals of the thread are unreadable, so the interrupt is declined"
             );
-            false
+            Signals::Unreadable
         }
     }
+}
+
+/// The pauses between the tries of something the kernel tells no one about
+/// when it changes. The seed only has to differ between two mounts, so that
+/// they do not try in lockstep, and the hash builder the standard library
+/// seeds from the system is that much randomness.
+fn jittered_pauses() -> Pauses {
+    use std::hash::{BuildHasher as _, Hasher as _, RandomState};
+
+    Pauses::seeded(RandomState::new().build_hasher().finish())
 }
 
 fn caller_of(request: Request) -> Caller {
@@ -1431,7 +1465,7 @@ pub(crate) mod tests {
         });
         assert!(
             attributes.await.expect("joined"),
-            "a request on another dispatch thread is answered"
+            "a request from another thread is answered"
         );
         assert_eq!(memory.parked(), 1, "the name copy is still parked");
         let _server = answering.await.expect("joined");
@@ -1509,6 +1543,26 @@ pub(crate) mod tests {
             (Pages::Uncached, FopenFlags::DIRECT_IO),
         ] {
             assert_eq!(FileIo::Direct.open_flags(pages), flags, "{pages:?}");
+        }
+    }
+
+    #[test]
+    fn a_direct_io_mount_reads_as_served_where_the_kernel_cannot_map_a_file_read_past_the_page_cache()
+     {
+        assert_eq!(
+            FileIo::Direct.keeping_mappings(InitFlags::empty()),
+            FileIo::AsServed
+        );
+        assert_eq!(
+            FileIo::Direct.keeping_mappings(InitFlags::DIRECT_IO_ALLOW_MMAP),
+            FileIo::Direct
+        );
+        for granted in [InitFlags::empty(), InitFlags::DIRECT_IO_ALLOW_MMAP] {
+            assert_eq!(
+                FileIo::AsServed.keeping_mappings(granted),
+                FileIo::AsServed,
+                "granted {granted:?}"
+            );
         }
     }
 

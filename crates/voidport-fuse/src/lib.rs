@@ -21,7 +21,7 @@ mod stop;
 pub use abi::ROOT_ID;
 pub use attributes::{Attributes, Entry, Permissions, Timestamp};
 pub use flags::{FopenFlags, InitFlags, PollEvents};
-pub use init::{Init, InitError, LimitError, MissingCapabilities, Negotiated};
+pub use init::{Init, InitError, MissingCapabilities, Negotiated};
 pub use lock::{FileLock, LockType};
 pub use mount::{
     AutoUnmountCopy, Fusermount, InvalidSource, MountError, MountOptions, MountSource, NotReceived,
@@ -40,6 +40,6 @@ pub use request::{
 pub use rustix::fs::{FileType, OFlags, RenameFlags, XattrFlags};
 pub use rustix::io::Errno;
 pub use session::{
-    ClonedConnection, Connection, Filesystem, Notifier, ReadError, ServeError, Session, StartError,
+    ClonedConnection, Connection, Filesystem, Notifier, ReadError, Session, StartError,
 };
 pub use stop::{Stop, Stopper, stop};

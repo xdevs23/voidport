@@ -89,12 +89,25 @@ impl KeptGrants {
         }
     }
 
+    /// A drop the kernel refuses for good is logged, and the recall is
+    /// replied to all the same: no later try can drop the attributes.
     pub async fn drop_attributes(&self, node_id: u64) {
-        until_dropped(Some(node_id), || self.try_drop_attributes(node_id)).await;
+        let dropped = until_dropped(Some(node_id), || self.try_drop_attributes(node_id)).await;
+        if let Err(error) = dropped
+            && !error.is_teardown()
+        {
+            tracing::error!(node_id, %error, "the kernel refused to drop the attributes of a recalled file, so the guest may show stale ones");
+        }
     }
 
+    /// An expiry the kernel refuses for good is logged, as a refused drop of
+    /// attributes is.
     pub async fn expire_names(&self) {
-        until_dropped(None, || self.try_expire_names()).await;
+        if let Err(error) = until_dropped(None, || self.try_expire_names()).await
+            && !error.is_teardown()
+        {
+            tracing::error!(%error, "the kernel refused to expire the names it caches, so the guest may show stale ones");
+        }
     }
 
     /// The kernel has no inode of node `node_id` any more.

@@ -15,7 +15,6 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{DirEntry, File, OpenOptions, read_dir},
     io,
-    num::NonZeroUsize,
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::fs::{DirEntryExt, FileExt, MetadataExt},
@@ -28,9 +27,9 @@ use std::{
 };
 use voidport_fuse::{
     Attributes, Create, Entry, ErrorReply, FileType, Filesystem, FilesystemStats, FopenFlags,
-    MountOptions, MountSource, Operation, Permissions, Read, Rename, RenameFlags, ReplyAttr,
-    ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyWrite, Request,
-    ServeError, Session, Timestamp, Write,
+    MountOptions, MountSource, Operation, Permissions, Read, ReadError, Rename, RenameFlags,
+    ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyWrite, Request,
+    Session, Timestamp, Write,
 };
 
 const MANIFEST: &str = "manifest.json";
@@ -317,7 +316,7 @@ pub struct FaultyFilesystem {
     pub mountpoint: PathBuf,
     plan: Arc<Mutex<Plan>>,
     writes: Arc<Mutex<Writes>>,
-    session: Option<JoinHandle<Result<(), ServeError>>>,
+    session: Option<JoinHandle<Result<(), ReadError>>>,
 }
 
 impl FaultyFilesystem {
@@ -353,7 +352,7 @@ impl FaultyFilesystem {
             // The stopper is dropped only once the session has returned, so
             // that only the end of the connection ends the session.
             let (stop, _running) = voidport_fuse::stop().unwrap();
-            session.serve(NonZeroUsize::MIN, &stop, |_| Ok(()))
+            session.serve(&stop)
         });
         Self {
             mountpoint: mountpoint.to_owned(),

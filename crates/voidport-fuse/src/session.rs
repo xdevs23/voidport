@@ -1,25 +1,22 @@
 use std::io;
-use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
-use std::thread;
+use std::sync::Arc;
 
 use rustix::io::Errno;
-use voidport_memory::{Attempt, Memory, Refused, Reserved, Room};
+use voidport_memory::{Attempt, Memory, Refused, Reserved};
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::native_endian::{I64, U32, U64};
 
 use crate::abi::{self, NotifyCode, opcode};
 use crate::device::Device;
-use crate::init::{self, Init, InitError, LimitError, Limits, MissingCapabilities, Negotiated};
+use crate::init::{self, Init, InitError, Limits, MissingCapabilities, Negotiated};
 use crate::mount::{self, AutoUnmountCopy, MountError, MountOptions, UnmountError};
 use crate::reply::{Reply, ReplyEmpty, ReplyInterrupt};
 use crate::request::{self, Message, Operation, Refusal, Request};
 use crate::stop::Stop;
 
-/// One value answers every dispatch thread, so it is shared between them.
-pub trait Filesystem: Sync {
+pub trait Filesystem {
     /// The dispatch thread reads the next request once this returns, so an
     /// operation that takes time moves its reply to another thread and
     /// answers there. Names and data in the operation borrow from the buffer
@@ -29,10 +26,6 @@ pub trait Filesystem: Sync {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
-    /// The limits of this host on one request do not fit the protocol.
-    /// Nothing was mounted.
-    #[error(transparent)]
-    Limits(#[from] LimitError),
     #[error(transparent)]
     Mount(#[from] MountError),
     /// The `FUSE_INIT` exchange failed, and the mount was unmounted again.
@@ -57,33 +50,6 @@ pub enum ReadError {
     Malformed,
 }
 
-/// Why a session ended with an error. `E` is the error of the code run
-/// before the first read of a dispatch thread.
-#[derive(Debug, thiserror::Error)]
-pub enum ServeError<E = io::Error> {
-    #[error("the connection could not be cloned for a further dispatch thread")]
-    Clone(#[source] io::Error),
-    /// A dispatch thread could not be started. No thread read a request.
-    #[error("a dispatch thread could not be started")]
-    Spawn(#[source] io::Error),
-    /// The code run before the first read of a dispatch thread failed, and
-    /// that thread read nothing.
-    #[error("the code run before dispatch thread {thread} reads failed")]
-    Prepare {
-        thread: usize,
-        #[source]
-        source: E,
-    },
-    #[error("dispatch thread {thread} stopped reading")]
-    Read {
-        thread: usize,
-        #[source]
-        source: ReadError,
-    },
-    #[error("dispatch thread {thread} panicked")]
-    Panicked { thread: usize },
-}
-
 /// The session never unmounts. A mount made with
 /// [`auto_unmount`](MountOptions::auto_unmount) is unmounted by its helper
 /// once the session and every [`Notifier`] of it are dropped, which waits
@@ -94,7 +60,7 @@ pub struct Session<F> {
     device: Arc<Device>,
     negotiated: Negotiated,
     filesystem: F,
-    /// Where the buffers of the dispatch threads come from.
+    /// Where the buffer of the dispatch thread comes from.
     memory: Arc<Memory>,
 }
 
@@ -105,8 +71,7 @@ impl<F> Session<F> {
     ///
     /// # Errors
     ///
-    /// [`StartError::Limits`] when the limits of this host do not fit the
-    /// protocol, [`StartError::Mount`] when the mount failed, and
+    /// [`StartError::Mount`] when the mount failed, and
     /// [`StartError::Init`] when the exchange failed or `negotiate` rejected
     /// what the kernel offers. The mount made for the exchange is unmounted
     /// again then, and [`StartError::Unmount`] says that it could not be.
@@ -116,7 +81,7 @@ impl<F> Session<F> {
         memory: Arc<Memory>,
         negotiate: impl FnOnce(&mut Init) -> Result<F, MissingCapabilities>,
     ) -> Result<Self, StartError> {
-        let limits = Limits::of_host()?;
+        let limits = Limits::of_host();
         let mounted = mount::mount(mountpoint, options)?;
         match init::exchange(&mounted.device, limits, &memory, negotiate) {
             Ok((filesystem, negotiated)) => Ok(Self {
@@ -170,136 +135,32 @@ pub struct ClonedConnection {
 }
 
 impl<F: Filesystem> Session<F> {
-    /// The first thread reads the descriptor of the session, and each
-    /// further one a clone of it. Each thread runs `prepare` with its index,
-    /// from 0, before it reads its first request. A thread whose `prepare`
-    /// fails reads nothing and ends with that error, of a type the caller
-    /// chooses, and the other threads go on.
+    /// Reads the requests of the session and dispatches them on the calling
+    /// thread, which is the one dispatch thread of the session.
     ///
     /// The connection ends when the last mount of it is gone, when it is
-    /// aborted, or when its last descriptor is closed. A stop ends each
-    /// thread before its next read, and the requests the kernel has queued
-    /// are still queued on the connection. This returns once every thread
-    /// has ended, so that nothing uses the filesystem afterwards.
+    /// aborted, or when its last descriptor is closed. A stop ends the
+    /// dispatch before its next read, and the requests the kernel has queued
+    /// are still queued on the connection.
     ///
     /// # Errors
     ///
-    /// The error of the first thread, in the order of their indices, that
-    /// ended with one, or the error that stopped the threads from starting.
-    pub fn serve<P, E>(
-        self,
-        threads: NonZeroUsize,
-        stop: &Stop,
-        prepare: P,
-    ) -> Result<(), ServeError<E>>
-    where
-        P: Fn(usize) -> Result<(), E> + Sync,
-        E: Send + 'static,
-    {
-        let count = threads.get();
-        let mut cloned = self
-            .memory
-            .obtain_blocking(|attempt| attempt.reserved::<Arc<Device>>(count));
-        cloned.push(Arc::clone(&self.device));
-        for _ in 1..count {
-            let clone = self.device.clone_connection().map_err(ServeError::Clone)?;
-            // `Arc::new` cannot return an error, so a refusal of a device
-            // aborts the process.
-            cloned.push(Arc::new(clone));
+    /// The error of the read that ended the dispatch.
+    pub fn serve(self, stop: &Stop) -> Result<(), ReadError> {
+        Dispatcher {
+            filesystem: &self.filesystem,
+            device: Arc::clone(&self.device),
+            stop,
+            read_size: init::read_size(self.negotiated.max_write),
+            memory: &self.memory,
         }
-        // `Arc::from` cannot return an error, so a refusal of the shared
-        // slice aborts the process.
-        let devices: Arc<[_]> = Arc::from(std::mem::take(&mut *cloned));
-        // Set once every thread is started: `true` lets them read, and `false`
-        // ends those already started when one could not be.
-        let start = OnceLock::<bool>::new();
-        thread::scope(|scope| {
-            let mut spawned = Spawned(Vec::new());
-            self.memory
-                .obtain_blocking(|attempt| attempt.reserve(&mut spawned, count));
-            let spawning = devices.iter().enumerate().try_for_each(|(index, device)| {
-                let dispatcher = Dispatcher {
-                    filesystem: &self.filesystem,
-                    device: Arc::clone(device),
-                    devices: Arc::clone(&devices),
-                    stop,
-                    read_size: init::read_size(self.negotiated.max_write),
-                    memory: &self.memory,
-                };
-                let (start, prepare) = (&start, &prepare);
-                // `format!` cannot return an error, so a refusal of the
-                // name aborts the process.
-                let name = format!("fuse-dispatch-{index}");
-                let handle = thread::Builder::new()
-                    .name(name)
-                    .spawn_scoped(scope, move || dispatch(index, start, prepare, &dispatcher))?;
-                // Within the room reserved above, so this cannot allocate again.
-                spawned.0.push(handle);
-                Ok(())
-            });
-            let _decided = start.get_or_init(|| spawning.is_ok());
-            spawning.map_err(ServeError::Spawn)?;
-            join(std::mem::take(&mut spawned.0))
-        })
+        .run()
     }
-}
-
-struct Spawned<'scope, E>(Vec<thread::ScopedJoinHandle<'scope, Result<(), ServeError<E>>>>);
-
-impl<E: 'static> Room for Spawned<'_, E> {
-    // The element has the same layout as the scoped handle. Its longer lifetime
-    // exists only for the allocation kind the memory host selects.
-    type Element = thread::ScopedJoinHandle<'static, Result<(), ServeError<E>>>;
-
-    fn spare(&self) -> usize {
-        self.0.capacity() - self.0.len()
-    }
-
-    fn try_grow(&mut self, additional: usize) -> Result<(), Refused> {
-        self.0.try_reserve(additional).map_err(|_| Refused)
-    }
-}
-
-/// The work of dispatch thread `index` once it is started.
-fn dispatch<F: Filesystem, E>(
-    index: usize,
-    start: &OnceLock<bool>,
-    prepare: &impl Fn(usize) -> Result<(), E>,
-    dispatcher: &Dispatcher<'_, F>,
-) -> Result<(), ServeError<E>> {
-    if !*start.wait() {
-        return Ok(());
-    }
-    prepare(index).map_err(|source| ServeError::Prepare {
-        thread: index,
-        source,
-    })?;
-    dispatcher.run().map_err(|source| ServeError::Read {
-        thread: index,
-        source,
-    })
-}
-
-fn join<E>(
-    handles: Vec<thread::ScopedJoinHandle<'_, Result<(), ServeError<E>>>>,
-) -> Result<(), ServeError<E>> {
-    handles
-        .into_iter()
-        .enumerate()
-        .map(|(thread, handle)| {
-            handle
-                .join()
-                .unwrap_or(Err(ServeError::Panicked { thread }))
-        })
-        .fold(Ok(()), Result::and)
 }
 
 struct Dispatcher<'a, F> {
     filesystem: &'a F,
     device: Arc<Device>,
-    /// Every descriptor of the session, which an interrupt is answered
-    /// through.
-    devices: Arc<[Arc<Device>]>,
     stop: &'a Stop,
     read_size: usize,
     memory: &'a Arc<Memory>,
@@ -336,7 +197,7 @@ impl<F: Filesystem> Dispatcher<'_, F> {
             opcode::BATCH_FORGET => request::batch_forget(message)
                 .map(|forgets| forgets.for_each(|forget| hand_over(Operation::Forget(forget)))),
             opcode::INTERRUPT => request::interrupt(message).map(|interrupt| {
-                let reply = ReplyInterrupt::new(Arc::clone(&self.devices), message.unique());
+                let reply = ReplyInterrupt::new(Arc::clone(&self.device), message.unique());
                 hand_over(Operation::Interrupt(interrupt, reply));
             }),
             opcode::INIT => {
@@ -634,6 +495,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
+    use std::thread;
 
     use zerocopy::FromBytes as _;
 
@@ -696,8 +558,7 @@ mod tests {
         let (stop, _running) = crate::stop().expect("a stop");
         let dispatcher = Dispatcher {
             filesystem: &recorder,
-            device: Arc::clone(&device),
-            devices: Arc::from([device]),
+            device,
             stop: &stop,
             read_size,
             memory,
@@ -1035,37 +896,15 @@ mod tests {
     }
 
     #[test]
-    fn prepare_runs_on_the_thread_that_dispatches() {
-        let (session, handled, _kernel) = session(&[request(opcode::LOOKUP, 1, 2, &[b"a\0"])]);
-        let prepared = Mutex::new(Vec::new());
+    fn the_session_dispatches_on_the_thread_that_serves_it() {
+        let (session, handled, _kernel) = session(&[
+            request(opcode::LOOKUP, 1, 2, &[b"a\0"]),
+            request(opcode::LOOKUP, 1, 4, &[b"b\0"]),
+        ]);
         let (stop, _running) = crate::stop().expect("a stop");
-        session
-            .serve(NonZeroUsize::MIN, &stop, |index| {
-                prepared
-                    .lock()
-                    .expect("not poisoned")
-                    .push((index, thread::current().id()));
-                Ok::<(), io::Error>(())
-            })
-            .expect("served");
-        let prepared = prepared.into_inner().expect("not poisoned");
-        let handled = handled.lock().expect("not poisoned");
-        assert_eq!(prepared.len(), 1);
-        assert_eq!(prepared[0].0, 0);
-        assert_eq!(*handled, [prepared[0].1]);
-    }
-
-    #[test]
-    fn a_thread_whose_prepare_fails_reads_nothing() {
-        let (session, handled, kernel) = session(&[request(opcode::LOOKUP, 1, 2, &[b"a\0"])]);
-        let (stop, _running) = crate::stop().expect("a stop");
-        let served = session.serve(NonZeroUsize::MIN, &stop, |_| {
-            Err(io::Error::from(io::ErrorKind::PermissionDenied))
-        });
-        assert!(matches!(served, Err(ServeError::Prepare { thread: 0, .. })));
-        assert!(handled.lock().expect("not poisoned").is_empty());
-        kernel.set_nonblocking(true).expect("non-blocking");
-        assert!(kernel.recv(&mut [0; 64]).is_err(), "nothing is answered");
+        session.serve(&stop).expect("served");
+        let serving = thread::current().id();
+        assert_eq!(*handled.lock().expect("not poisoned"), [serving, serving]);
     }
 
     #[test]
@@ -1080,45 +919,13 @@ mod tests {
         };
         let (stop, stopper) = crate::stop().expect("a stop");
         thread::scope(|scope| {
-            let serving = scope
-                .spawn(|| session.serve(NonZeroUsize::MIN, &stop, |_| Ok::<(), io::Error>(())));
+            let serving = scope.spawn(|| session.serve(&stop));
             drop(stopper);
             assert!(
                 serving.join().expect("the session does not panic").is_ok(),
                 "a stop ends the session without an error"
             );
         });
-        assert!(handled.lock().expect("not poisoned").is_empty());
-    }
-
-    #[test]
-    fn the_result_of_the_threads_is_the_first_error_in_their_order() {
-        thread::scope(|scope| {
-            let handles = vec![
-                scope.spawn(|| Ok(())),
-                scope.spawn(|| -> Result<(), ServeError> { panic!("a dispatch thread panics") }),
-                scope.spawn(|| {
-                    Err(ServeError::Read {
-                        thread: 2,
-                        source: ReadError::Malformed,
-                    })
-                }),
-            ];
-            assert!(matches!(
-                join(handles),
-                Err(ServeError::Panicked { thread: 1 })
-            ));
-        });
-    }
-
-    #[test]
-    fn a_thread_that_panics_ends_the_session_with_its_index() {
-        let (session, handled, _kernel) = session(&[request(opcode::LOOKUP, 1, 2, &[b"a\0"])]);
-        let (stop, _running) = crate::stop().expect("a stop");
-        let served = session.serve(NonZeroUsize::MIN, &stop, |_| -> Result<(), io::Error> {
-            panic!("the code before the first read panics")
-        });
-        assert!(matches!(served, Err(ServeError::Panicked { thread: 0 })));
         assert!(handled.lock().expect("not poisoned").is_empty());
     }
 }

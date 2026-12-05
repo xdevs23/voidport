@@ -11,8 +11,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
-use clap::parser::ValueSource;
-use clap::{ArgMatches, CommandFactory as _, FromArgMatches as _};
+use clap::Parser as _;
 use voidport::client::{self, Client, Memory, PressuredMemory};
 use voidport::defaults;
 use voidport::guardian::Launch;
@@ -30,11 +29,10 @@ fn main() -> ExitCode {
     }
     // A command line the parser refuses never reaches a log; clap reports it
     // itself.
-    let matches = Cli::command().get_matches();
-    let arguments = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    let arguments = Cli::parse();
     diagnostics::install();
 
-    match run(arguments, &matches) {
+    match run(arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             report::report("voidport", error.as_ref());
@@ -43,14 +41,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
+fn run(arguments: Cli) -> Result<()> {
     match arguments.command {
         Command::Mount {
             url,
             mountpoint,
             allow_other,
             read_only,
-            dispatch_threads,
             no_auto_unmount,
             no_privileged_bits,
             direct_io,
@@ -67,7 +64,6 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
                 } else {
                     Access::ReadWrite
                 },
-                dispatch_threads,
                 auto_unmount: if no_auto_unmount {
                     AutoUnmount::Never
                 } else {
@@ -84,9 +80,8 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
                     FileIo::AsServed
                 },
             };
-            let dispatch_threads_given = given(matches, "dispatch_threads");
             if !client::can_dial(&parsed.endpoint) {
-                return mount_device(&url, &mountpoint, &options, dispatch_threads_given)
+                return mount_device(&url, &mountpoint, &options)
                     .with_context(|| format!("cannot mount {url}"));
             }
             // Of the sockets the module dials only TCP and unix ones, and a
@@ -94,13 +89,8 @@ fn run(arguments: Cli, matches: &ArgMatches) -> Result<()> {
             if kernel::can_dial(&parsed.endpoint) {
                 match kernel::availability().with_context(|| format!("cannot mount {url}"))? {
                     Availability::Usable => {
-                        return mount_through_kernel(
-                            &url,
-                            &mountpoint,
-                            &options,
-                            dispatch_threads_given,
-                        )
-                        .with_context(|| format!("cannot mount {url}"));
+                        return mount_through_kernel(&url, &mountpoint, &options)
+                            .with_context(|| format!("cannot mount {url}"));
                     }
                     unavailable => {
                         tracing::debug!(?unavailable, "the mount goes over FUSE");
@@ -167,28 +157,14 @@ fn subscribe(url: &MountUrl) -> Result<()> {
     })
 }
 
-fn given(matches: &ArgMatches, id: &str) -> bool {
-    matches
-        .subcommand_matches("mount")
-        .and_then(|mount| mount.value_source(id))
-        == Some(ValueSource::CommandLine)
-}
-
-/// `--dispatch-threads` shapes only the FUSE client, so the mount fails when
-/// `dispatch_threads_given` says it was given. `--allow-other` and
-/// `--no-auto-unmount` match what a kernel mount does anyway. No readiness is
-/// reported, because no process remains for a service manager to wait on.
+/// `--allow-other` and `--no-auto-unmount` match what a kernel mount does
+/// anyway. No readiness is reported, because no process remains for a service
+/// manager to wait on.
 fn mount_through_kernel(
     url: &str,
     mountpoint: &Path,
     options: &MountOptions,
-    dispatch_threads_given: bool,
 ) -> Result<(), KernelMountError> {
-    if dispatch_threads_given {
-        return Err(KernelMountError::FuseOnly {
-            flag: "--dispatch-threads",
-        });
-    }
     let options = KernelMountOptions::for_client(options);
     PendingMount::new(url, mountpoint, &options)?.make()?;
     Ok(())
@@ -200,24 +176,17 @@ fn mount_device(
     url: &str,
     mountpoint: &Path,
     options: &MountOptions,
-    dispatch_threads_given: bool,
 ) -> Result<(), KernelMountError> {
-    mount_through_kernel(url, mountpoint, options, dispatch_threads_given).map_err(|error| {
-        match error {
-            KernelMountError::Kernel(
-                source @ (KernelError::NoModule | KernelError::NotPermitted),
-            ) => KernelMountError::DeviceNeedsModule { source },
-            error => error,
+    mount_through_kernel(url, mountpoint, options).map_err(|error| match error {
+        KernelMountError::Kernel(source @ (KernelError::NoModule | KernelError::NotPermitted)) => {
+            KernelMountError::DeviceNeedsModule { source }
         }
+        error => error,
     })
 }
 
 #[derive(Debug, thiserror::Error)]
 enum KernelMountError {
-    #[error(
-        "{flag} shapes only the FUSE client, and this mount goes through the voidport kernel module"
-    )]
-    FuseOnly { flag: &'static str },
     #[error("virtio mounts require the voidport kernel module (FUSE cannot mount a virtio device)")]
     DeviceNeedsModule {
         #[source]
@@ -246,17 +215,6 @@ struct ReadyError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_flag_counts_as_given_only_on_the_command_line() {
-        use clap::CommandFactory as _;
-
-        let matches = |arguments: &[&str]| Cli::command().get_matches_from(arguments);
-        let mount = ["voidport", "mount", "voidport://h:1/@ns", "/mnt"];
-        assert!(!given(&matches(&mount), "dispatch_threads"));
-        let explicit = [&mount[..], &["--dispatch-threads", "1"]].concat();
-        assert!(given(&matches(&explicit), "dispatch_threads"));
-    }
 
     #[test]
     fn a_subscription_to_a_virtio_device_is_refused_before_any_connect() {

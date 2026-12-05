@@ -126,7 +126,7 @@ fn written_on_the_host(fixture: &Fixture, name: &str) -> File {
 }
 
 #[test]
-fn a_mapping_beside_a_host_writer_reads_once_the_writer_has_closed_the_file() {
+fn a_mapping_beside_a_host_writer_reads_once_the_writer_has_closed_it() {
     support::preflight();
     let fixture = Fixture::start("direct-io-mapped-beside");
     require_leases(&fixture);

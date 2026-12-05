@@ -33,10 +33,12 @@
 //! only the next request of a readahead fills. The wait of a writer on the
 //! host is bounded by the recall deadline of the server: the server lets the
 //! writer go on without the reply once the window granted to the mount before
-//! the recall has lapsed. A drop the kernel fails is tried again until it
-//! succeeds, because the recall is replied to only once every page is gone. A
-//! mount that ended does not try again, because the kernel fails every drop
-//! once the connection ended.
+//! the recall has lapsed. A drop the kernel fails for a lack of memory is
+//! tried again until it succeeds, because the recall is replied to only once
+//! every page is gone. Every other failure would fail each later try too, so
+//! it is logged and the recall is replied to all the same. A mount that ended
+//! does not try again, because the kernel fails every drop once the
+//! connection ended.
 //!
 //! The pages are valid only within a window the server grants the mount at
 //! every renewal ([`voidport_session::window`]), because a server that cannot
@@ -48,7 +50,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
@@ -67,7 +69,10 @@ pub struct PageCache {
     /// The bytes read ahead are part of what a drop removes, so the streams of
     /// a node end before its pages are dropped.
     streams: Arc<dyn EndsStreams>,
-    file_io: FileIo,
+    /// How the mount asked to read and write files, which holds until
+    /// `FUSE_INIT` settles how it does ([`Self::settle_file_io`]).
+    asked_file_io: FileIo,
+    settled_file_io: OnceLock<FileIo>,
     /// The nodes, spread over one lock per processor, so that the reads of
     /// different nodes rarely take the same lock.
     shards: Box<[Mutex<Shard>]>,
@@ -155,8 +160,9 @@ struct Lapsed {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Drops {
     Succeeded,
-    /// The runtime shut down before every drop ended, which happens only with
-    /// the teardown of the mount, since nothing else cancels a drop.
+    /// The teardown of the mount ended a drop: the runtime shut down before
+    /// it ended, since nothing else cancels a drop, or the threads that send
+    /// the drops had closed ([`DropError::is_teardown`]).
     Cancelled,
     Failed,
 }
@@ -165,6 +171,7 @@ impl Drops {
     fn of(drop: Result<Result<(), DropError>, JoinError>) -> Self {
         match drop {
             Ok(Ok(())) => Self::Succeeded,
+            Ok(Err(error)) if error.is_teardown() => Self::Cancelled,
             Err(error) if error.is_cancelled() => Self::Cancelled,
             Ok(Err(_)) | Err(_) => Self::Failed,
         }
@@ -180,7 +187,7 @@ enum Pass {
 
 #[derive(Debug)]
 enum Retry {
-    /// Holds the node until the drop succeeded.
+    /// Holds the node until the drop succeeded or failed for good.
     UntilDropped(Held),
     /// Counts the node as one whose pages remain.
     Once,
@@ -300,7 +307,8 @@ impl PageCache {
             notifications,
             feed,
             streams,
-            file_io,
+            asked_file_io: file_io,
+            settled_file_io: OnceLock::new(),
             shards: (0..shards).map(|_| Mutex::default()).collect(),
             page: rustix::param::page_size() as u64,
             memory,
@@ -308,7 +316,18 @@ impl PageCache {
     }
 
     pub(crate) fn file_io(&self) -> FileIo {
-        self.file_io
+        self.settled_file_io
+            .get()
+            .copied()
+            .unwrap_or(self.asked_file_io)
+    }
+
+    /// Settles how the mount reads and writes files once `FUSE_INIT` has
+    /// shown what the kernel takes, before the kernel sends any request.
+    pub(crate) fn settle_file_io(&self, file_io: FileIo) {
+        if self.settled_file_io.set(file_io).is_err() {
+            tracing::error!("file I/O mode was already initialized; ignoring duplicate init");
+        }
     }
 
     /// Lets a request to read or write `len` bytes at `offset` of node
@@ -422,7 +441,11 @@ impl PageCache {
     /// which is when the returned value is dropped.
     pub async fn recall(self: &Arc<Self>, node_id: u64) -> Held {
         let held = self.held(node_id).await;
-        self.drop_pages(node_id).await;
+        if let Err(error) = self.drop_pages(node_id).await
+            && !error.is_teardown()
+        {
+            tracing::error!(node_id, %error, "the kernel refused to drop the pages of a recalled file, so the guest may read stale pages of it");
+        }
         held
     }
 
@@ -435,10 +458,11 @@ impl PageCache {
     /// count reserves its place first and parks while the host fails the
     /// reservation.
     pub async fn opened(&self, node_id: u64, pages: Pages) -> FopenFlags {
-        if self.file_io.drops_pages_at_last_release() {
+        let file_io = self.file_io();
+        if file_io.drops_pages_at_last_release() {
             self.counted(node_id, |shard| &mut shard.handles).await;
         }
-        self.file_io.open_flags(pages)
+        file_io.open_flags(pages)
     }
 
     /// Releases a handle of node `node_id`. On a mount that drops the pages
@@ -448,7 +472,7 @@ impl PageCache {
     /// the last unmap. A release that no open counted, which only an open
     /// path without the count leads to, is logged and treated as the last one.
     pub(crate) async fn released(self: &Arc<Self>, node_id: u64) -> Result<(), DropError> {
-        if !self.file_io.drops_pages_at_last_release() {
+        if !self.file_io().drops_pages_at_last_release() {
             return Ok(());
         }
         let held = {
@@ -473,8 +497,8 @@ impl PageCache {
         dropped
     }
 
-    async fn drop_pages(&self, node_id: u64) {
-        until_dropped(Some(node_id), || self.try_drop_pages(node_id)).await;
+    async fn drop_pages(&self, node_id: u64) -> Result<(), DropError> {
+        until_dropped(Some(node_id), || self.try_drop_pages(node_id)).await
     }
 
     async fn try_drop_pages(&self, node_id: u64) -> Result<(), DropError> {
@@ -575,9 +599,9 @@ impl PageCache {
             drop(drops.spawn(async move {
                 match retry {
                     Retry::UntilDropped(held) => {
-                        pages.drop_pages(node_id).await;
+                        let dropped = pages.drop_pages(node_id).await;
                         drop(held);
-                        Ok(())
+                        dropped
                     }
                     Retry::Once => pages.try_drop_pages(node_id).await,
                 }

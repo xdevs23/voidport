@@ -356,23 +356,22 @@ fn dirent(ino: u64, offset: u64, kind: FileType, name: &[u8]) -> Option<abi::Dir
 /// Dropping it sends nothing, which tells the kernel that the interrupt was
 /// taken. The request it names still needs a separate answer.
 ///
-/// An answer is written through every descriptor of the session, because
-/// the kernel takes it only through the descriptor that read the request the
-/// interrupt names, and rejects it through every other. The kernel reads
-/// these answers in `fuse_dev_do_write` (`fs/fuse/dev.c`, Linux 7.3).
+/// The kernel takes an answer only through the descriptor that read the
+/// request the interrupt names (`fuse_dev_do_write` in `fs/fuse/dev.c`,
+/// Linux 7.3), which is the one descriptor the session reads.
 #[derive(Debug)]
 pub struct ReplyInterrupt {
-    devices: Arc<[Arc<Device>]>,
+    device: Arc<Device>,
     unique: u64,
 }
 
 impl ReplyInterrupt {
-    pub(crate) fn new(devices: Arc<[Arc<Device>]>, unique: u64) -> Self {
-        Self { devices, unique }
+    pub(crate) fn new(device: Arc<Device>, unique: u64) -> Self {
+        Self { device, unique }
     }
 
-    /// Asks the kernel to send the interrupt again, such as while the request
-    /// it names has not been handed to the filesystem yet.
+    /// Asks the kernel to send the interrupt again, which it does while the
+    /// request it names has no answer yet.
     pub fn retry(self) {
         self.answer(Errno::AGAIN);
     }
@@ -383,10 +382,8 @@ impl ReplyInterrupt {
         self.answer(Errno::NOSYS);
     }
 
-    fn answer(&self, error: Errno) {
-        for device in self.devices.iter() {
-            Reply::new(Arc::clone(device), self.unique).error(error);
-        }
+    fn answer(self, error: Errno) {
+        Reply::new(self.device, self.unique).error(error);
     }
 }
 
@@ -494,15 +491,11 @@ mod tests {
     }
 
     #[test]
-    fn an_interrupt_answer_goes_through_every_descriptor() {
-        let (first, first_kernel) = kernel(&[]);
-        let (second, second_kernel) = kernel(&[]);
-        let devices: Arc<[Arc<Device>]> = Arc::from([Arc::new(first), Arc::new(second)]);
-        ReplyInterrupt::new(devices, 9).retry();
-        for kernel in [first_kernel, second_kernel] {
-            let (header, _) = answer(&kernel);
-            assert_eq!(header.unique.get(), 9);
-            assert_eq!(header.error.get(), -Errno::AGAIN.raw_os_error());
-        }
+    fn an_interrupt_answer_names_the_interrupt_and_its_error() {
+        let (device, kernel) = kernel(&[]);
+        ReplyInterrupt::new(Arc::new(device), 9).retry();
+        let (header, _) = answer(&kernel);
+        assert_eq!(header.unique.get(), 9);
+        assert_eq!(header.error.get(), -Errno::AGAIN.raw_os_error());
     }
 }

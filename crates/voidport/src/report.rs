@@ -25,9 +25,6 @@ fn next_step(error: &(dyn Error + 'static)) -> Option<&'static str> {
     }
     if let Some(error) = error.downcast_ref::<KernelMountError>() {
         return Some(match error {
-            KernelMountError::FuseOnly { .. } => {
-                "leave that flag out, because a mount through the kernel module runs no FUSE client"
-            }
             KernelMountError::DeviceNeedsModule { source } | KernelMountError::Kernel(source) => {
                 kernel_step(source)
             }
