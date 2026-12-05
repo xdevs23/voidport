@@ -82,18 +82,24 @@ impl Reader<'_> {
 
     /// A signal before the thread of the connection fills the range leaves
     /// the stream as it was, and one while it fills the range ends the
-    /// stream.
+    /// stream. A stream whose connection the pool reclaimed before the read
+    /// leaves the read plain.
     fn take(&self, offset: u64, range: ReadRange, stream: AheadStream) -> Result<Read> {
         let mut returning = self.returning();
         let next = offset.checked_add(range.remaining());
         match stream.take(range) {
             Taken::Full { range, stream } => {
-                returning.returned = Returned::Stream(next.map(|next| Positioned { next, stream }));
+                returning.returned = Returned::Stream(
+                    stream
+                        .zip(next)
+                        .map(|(stream, next)| Positioned { next, stream }),
+                );
                 Ok(Read {
                     filled: range.filled(),
                     exhausted: false,
                 })
             }
+            Taken::Reclaimed(range) => self.read_plain(offset, range),
             Taken::Ended { range, end } => match Filled::Ended(end).of_read(range.filled()) {
                 ReadEnd::EndOfFile => Ok(Read {
                     filled: range.filled(),

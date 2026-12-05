@@ -24,7 +24,7 @@ use crate::clock::{boottime_now, wait_until};
 use crate::dax::DaxMount;
 use crate::diag::warn_limited;
 use crate::inodes::{Inodes, Scope};
-use crate::node::end_streams;
+use crate::node::drop_contents;
 use crate::session::lease::{LeaseHolder, Recall};
 use crate::session::Session;
 use crate::task::FatalSignalsOnly;
@@ -367,10 +367,6 @@ impl LeaseHolder for MountCache {
         }
         started
     }
-
-    fn end_streams(&self) {
-        end_streams(&self.inodes, Scope::Every);
-    }
 }
 
 /// Drops what `recall` covers of its node, and then replies to it. `pages`
@@ -391,9 +387,7 @@ fn drop_for_recall(session: &Session, cache: &MountCache, recall: Recall, pages:
         kept.expire_names();
     }
     if pages {
-        // SAFETY: `each` passes live inodes of the registry.
-        inodes.each(scope, |inode| unsafe { crate::node::doubt_size(inode) });
-        drop_pages(session, inodes, scope);
+        drop_contents(inodes, scope, || drop_pages(session, inodes, scope));
         if let Some(dax) = dax {
             dax.invalidate_for_recall(recall.node_id);
         }
@@ -427,23 +421,16 @@ fn lapse(session: &Session, cache: &MountCache) {
         }
         kept.drop_attributes(inodes, Scope::Every);
         kept.expire_names();
-        // SAFETY: `each` passes live inodes of the registry.
-        inodes.each(Scope::Every, |inode| unsafe {
-            crate::node::doubt_size(inode)
-        });
-        drop_pages(session, inodes, Scope::Every);
+        drop_contents(inodes, Scope::Every, || drop_pages(session, inodes, Scope::Every));
         gate.lapse_dropped();
     }
 }
 
-/// Drops the pages of every inode of `scope`, and the bytes its streams read
-/// ahead, before and again after, since a read that started a stream
-/// meanwhile may have read bytes from before. A removal of pages that fails
+/// Drops the pages of every inode of `scope`. A removal of pages that fails
 /// is tried again after a pause, with no reference to the inode meanwhile,
 /// until it succeeds or the mount closes. A page pinned by another part of
 /// the kernel fails the removal, and no event announces its unpin.
 fn drop_pages(session: &Session, inodes: &Inodes, scope: Scope) {
-    end_streams(inodes, scope);
     let mut pauses = Pauses::seeded(crate::random::seed());
     let mut from = scope.first();
     while let Some(file) = inodes.grab_from(scope, from) {
@@ -465,5 +452,4 @@ fn drop_pages(session: &Session, inodes: &Inodes, scope: Scope) {
             }
         }
     }
-    end_streams(inodes, scope);
 }

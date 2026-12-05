@@ -8,11 +8,12 @@ use voidport_proto::ops::node::{setattr_valid, SetattrRequest};
 use voidport_session::metadata;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
-use crate::ahead::Change;
 use crate::compat::Idmap;
 use crate::handle::handle_of;
 use crate::mount::Mount;
-use crate::node::{apply_attr, inode_mount, session_and_id, write_back_all, SessionWrite};
+use crate::node::{
+    apply_attr, inode_mount, session_and_id, write_back_all, SessionWrite, WriteExtent,
+};
 use crate::rwsem::{Hold, Locked};
 use crate::task::NoFsScope;
 use crate::vfs::status;
@@ -108,7 +109,7 @@ unsafe fn change(
             unsafe { crate::dax::truncating(inode, request.size.get()) }?;
         }
         // SAFETY: as above.
-        let session_write = unsafe { SessionWrite::start(inode, Change::WholeNode) };
+        let session_write = unsafe { SessionWrite::start(inode, WriteExtent::WholeFile) };
         let reply = session.setattr(caller, node_id, request)?;
         // The reply shows the file after the size change, so it is placed at
         // the count of that change.

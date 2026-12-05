@@ -4,4 +4,4 @@ mod reader;
 mod streams;
 
 pub(crate) use reader::Reader;
-pub(crate) use streams::{Change, Streams};
+pub(crate) use streams::Streams;

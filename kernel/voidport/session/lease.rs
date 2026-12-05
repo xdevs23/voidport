@@ -36,8 +36,6 @@ pub(crate) trait LeaseHolder: Send + Sync {
     /// Starts the work for `recall`, which replies with [`Session::recalled`]
     /// once what the recall covers is dropped.
     fn recalled(&self, session: &Session, recall: Recall) -> Result;
-
-    fn end_streams(&self);
 }
 
 /// The next renewal of the window.
@@ -118,12 +116,6 @@ impl Lease {
     pub(super) fn session_ended(&self, generation: u64) {
         if let Some(holder) = self.holder() {
             holder.session_ended(generation);
-        }
-    }
-
-    pub(super) fn end_streams(&self) {
-        if let Some(holder) = self.holder() {
-            holder.end_streams();
         }
     }
 

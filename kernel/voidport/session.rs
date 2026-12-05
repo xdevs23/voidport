@@ -30,7 +30,7 @@ use crate::handle::Handle;
 use crate::handshake::{Dial, Dialed, Dialer, Server, Token};
 use crate::ops::{Expect, Operation, Request, Unserved};
 use crate::part::fitting;
-use crate::pool::{Joiner, Member, Pool};
+use crate::pool::{Joiner, Member, Pool, StreamConnection};
 use crate::socket::Network;
 use crate::stats;
 use crate::task::{FatalSignalsOnly, Killable};
@@ -703,12 +703,14 @@ impl Session {
                 continue;
             };
             let lost = match self.attempt(lent.connection(), request) {
-                Attempt::Answered(owned, body) => {
+                Attempt::Answered(mut owned, body) => {
                     // The thread of the connection reads the rest of a reply
                     // that went on past its read, and gives the connection
                     // back once the reply ended.
                     if owned.landing.has_stream() {
-                        lent.leave_to_thread();
+                        if let StreamConnection::Reclaimed = lent.leave_to_stream() {
+                            drop(owned.landing.take_stream());
+                        }
                     }
                     return Ok(Some((owned, body)));
                 }
@@ -1253,9 +1255,5 @@ impl Joiner for Session {
             Attempt::Dead => {}
             Attempt::Lost(_loss_is_reported_by_the_connection_thread) => {}
         }
-    }
-
-    fn end_streams(&self) {
-        self.lease.end_streams();
     }
 }

@@ -6,6 +6,7 @@ use kernel::sync::{new_mutex, Mutex};
 use voidport_session::ahead::{Positioned, Read, Reads};
 
 use crate::connection::ahead::AheadStream;
+use crate::node::WriteExtent;
 
 /// The streams of the handles of a node ([`voidport_session::ahead`]), by
 /// handle.
@@ -13,17 +14,6 @@ use crate::connection::ahead::AheadStream;
 pub(crate) struct Streams {
     #[pin]
     handles: Mutex<RBTree<u64, Reads<AheadStream>>>,
-}
-
-/// Which bytes of a node a change through this mount affects.
-#[derive(Clone, Copy)]
-pub(crate) enum Change {
-    /// Its size, or every byte of it.
-    WholeNode,
-    Bytes {
-        offset: u64,
-        len: u64,
-    },
 }
 
 impl Streams {
@@ -48,11 +38,20 @@ impl Streams {
         drop(removed);
     }
 
-    pub(crate) fn end(&self, change: Change) {
+    /// Ends every stream: the bytes of the node may have changed anywhere.
+    pub(crate) fn end(&self) {
         for reads in self.handles.lock().values_mut() {
-            drop(match change {
-                Change::WholeNode => reads.end(),
-                Change::Bytes { offset, len } => reads.write(offset, len),
+            drop(reads.end());
+        }
+    }
+
+    /// Ends every stream that reads ahead of a write of the mount to
+    /// `extent`.
+    pub(crate) fn write(&self, extent: WriteExtent) {
+        for reads in self.handles.lock().values_mut() {
+            drop(match extent {
+                WriteExtent::WholeFile => reads.end(),
+                WriteExtent::Bytes { offset, len } => reads.write(offset, len),
             });
         }
     }

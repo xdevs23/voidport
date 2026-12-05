@@ -75,6 +75,13 @@ struct Shared {
     /// How many connections joined the session whose thread has not taken
     /// their retire yet.
     unretired: usize,
+    /// The connections that joined the session and were not lost yet, with
+    /// room for the one that joins next, so a join never allocates.
+    members: KVec<Arc<Connection>>,
+    /// How many requests wait for a connection of the pool. While one does,
+    /// every stream of a reply on a connection of the pool ends, so the
+    /// connection comes back.
+    reclaiming: usize,
     /// The protocol fault that ended the session. The threads of the other
     /// connections, which that end closed, may report their losses first.
     fault: Option<Death>,
@@ -84,7 +91,19 @@ struct Shared {
 impl Shared {
     fn make_room(&mut self) -> Result {
         let room = (self.unretired + 1).saturating_sub(self.retires.len());
-        Ok(self.retires.reserve(room, GFP_KERNEL)?)
+        self.retires.reserve(room, GFP_KERNEL)?;
+        Ok(self.members.reserve(1, GFP_KERNEL)?)
+    }
+
+    /// Records `connection`, which joined the session, in the room made
+    /// before it joined.
+    fn add_member(
+        &mut self,
+        connection: Arc<Connection>,
+    ) -> core::result::Result<(), InvariantError> {
+        self.members
+            .push_within_capacity(connection)
+            .map_err(|_| InvariantError)
     }
 
     /// Stores `retire` for the thread of its connection, in the room made
@@ -118,10 +137,6 @@ pub(crate) trait Joiner: Send + Sync + Sized + 'static {
     /// Writes a ping on `member`, and returns once it is answered or the
     /// connection ended.
     fn ping(&self, member: &Member);
-
-    /// Ends every stream of the session, whose connections come back once
-    /// their streams ended.
-    fn end_streams(&self);
 }
 
 #[derive(Clone)]
@@ -156,6 +171,17 @@ impl Lent<'_> {
         self.left = true;
     }
 
+    /// Leaves the connection to its thread, which feeds the stream of the
+    /// reply on it and gives it back once the stream ended.
+    pub(crate) fn leave_to_stream(mut self) -> StreamConnection {
+        self.left = true;
+        if self.pool.shared.lock().reclaiming == 0 {
+            StreamConnection::Kept
+        } else {
+            StreamConnection::Reclaimed
+        }
+    }
+
     /// Keeps the connection lent until [`Pool::give_back`] gives `Member`
     /// back.
     pub(crate) fn into_member(mut self) -> Member {
@@ -169,6 +195,40 @@ impl Drop for Lent<'_> {
         if !self.left {
             self.pool.give_back(&self.member);
         }
+    }
+}
+
+/// What becomes of the connection that the stream of a reply holds.
+#[must_use]
+pub(crate) enum StreamConnection {
+    /// The stream keeps it until the stream ends.
+    Kept,
+    /// A request waits for a connection of the pool, so the stream is to end
+    /// at once and give the connection back.
+    Reclaimed,
+}
+
+/// The wait of a request for a connection of the pool. Every stream that
+/// holds a connection of the pool ends when the wait starts, and every stream
+/// that a reply starts while it lasts ends at once
+/// ([`Lent::leave_to_stream`]), so their connections come back.
+struct Reclaim<'a> {
+    pool: &'a Pool,
+}
+
+impl<'a> Reclaim<'a> {
+    fn start(pool: &'a Pool, shared: &mut Shared) -> Self {
+        shared.reclaiming += 1;
+        for member in shared.members.iter() {
+            member.reclaim_stream();
+        }
+        Self { pool }
+    }
+}
+
+impl Drop for Reclaim<'_> {
+    fn drop(&mut self) {
+        self.pool.shared.lock().reclaiming -= 1;
     }
 }
 
@@ -246,6 +306,8 @@ impl Pool {
         let (core, place) = Core::first(Cells(KVec::new()), connection.id(), connection.clone())
             .map_err(|_| ENOMEM)?;
         let retires = KVec::with_capacity(1, GFP_KERNEL)?;
+        let mut members = KVec::new();
+        members.push(connection.clone(), GFP_KERNEL)?;
         let pool = Arc::pin_init(
             pin_init!(Self {
                 generation,
@@ -254,6 +316,8 @@ impl Pool {
                     core,
                     retires,
                     unretired: 1,
+                    members,
+                    reclaiming: 0,
                     fault: None,
                     replied: false,
                 }, "voidport::pool"),
@@ -286,13 +350,12 @@ impl Pool {
     /// Lends a connection to a request: the one given back last, or one
     /// dialed for it, after waiting while the core returns wait. A dial the
     /// kernel refused a thread or memory holds the request back without
-    /// failing it ([`Taking::dial_refused`]). Before the first wait for a
-    /// connection of the pool after each dial, every stream that reads ahead
-    /// ends, so the connections those streams hold come back. `None` once
-    /// the session ended.
+    /// failing it ([`Taking::dial_refused`]). From its first wait for a
+    /// connection of the pool on, the request reclaims the connections that
+    /// the streams of replies hold. `None` once the session ended.
     pub(crate) fn take<J: Joiner>(self: &Arc<Self>, joiner: &J) -> Result<Option<Lent<'_>>> {
         let mut taking = Taking::default();
-        let mut streams_ended = false;
+        let mut reclaim = None;
         loop {
             let mut shared = self.shared.lock();
             let taken = shared.core.take(&taking, now()).map(|take| match take {
@@ -307,17 +370,14 @@ impl Pool {
             match next {
                 Next::Dial => {
                     drop(shared);
-                    streams_ended = false;
                     match self.dial(joiner, &mut taking)? {
                         Outcome::Joined(member) => return Ok(Some(self.lend(member))),
                         Outcome::Again => {}
                         Outcome::Refused => taking.dial_refused(now(), crate::random::seed()),
                     }
                 }
-                Next::Wait | Next::WaitForThePoolUntil(_) if !streams_ended => {
-                    drop(shared);
-                    joiner.end_streams();
-                    streams_ended = true;
+                Next::Wait | Next::WaitForThePoolUntil(_) if reclaim.is_none() => {
+                    reclaim = Some(Reclaim::start(self, &mut shared));
                 }
                 Next::Wait => {
                     if self.changed.wait_interruptible(&mut shared) {
@@ -412,7 +472,11 @@ impl Pool {
             Err(_) => Added::NoRoom,
         };
         match added {
-            Added::Lent(_) => shared.unretired += 1,
+            Added::Lent(_) => {
+                shared.unretired += 1;
+                let recorded = shared.add_member(connection.clone());
+                self.sound(&mut shared, recorded);
+            }
             Added::NoRoom | Added::Ended => connection.bury(Death::Closed),
         }
         added
@@ -517,6 +581,9 @@ impl Pool {
     pub(crate) fn lost(&self, member: &Member, forgets: usize) -> Loss {
         let death = member.connection.death();
         let mut shared = self.shared.lock();
+        shared
+            .members
+            .retain(|joined| !Arc::ptr_eq(joined, &member.connection));
         let loss = if let Some(fault @ Death::Protocol(_)) = death {
             if !shared.core.is_ended() {
                 shared.fault.get_or_insert(fault);
@@ -564,7 +631,7 @@ impl Pool {
         while shared.core.settling(member.place) {
             // The request settling what it had on the connection gives it
             // back.
-            let _ = self.changed.wait_interruptible(&mut shared);
+            let _signalled = self.changed.wait_interruptible(&mut shared);
         }
         // The thread takes the retire of its connection now, and the room for
         // it is the room of the connection that joins next.
@@ -593,6 +660,7 @@ impl Pool {
         while let Some(connection) = shared.core.next_to_close() {
             end(connection);
         }
+        shared.members.truncate(0);
         self.changed.notify_all();
     }
 

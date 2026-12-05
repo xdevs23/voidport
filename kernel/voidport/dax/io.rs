@@ -21,7 +21,6 @@
 //! so no folio from before a store through the slot is read.
 
 use kernel::bindings;
-use kernel::error::to_result;
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
 use voidport_proto::ops::dax::WindowAccess;
@@ -32,8 +31,8 @@ use crate::handle::file_handle;
 use crate::inode::Inode;
 use crate::mapping::{Mapping, Tag};
 use crate::node::{
-    copy_shared, id_of, inode_mount, leave_shared, shared_map_mode, size_doubted, write_back_all,
-    DaxOffer, SharedMapMode,
+    copy_shared, id_of, inode_mount, invalidate_pages, leave_shared, shared_map_mode, size_doubted,
+    write_back_all, DaxOffer, SharedMapMode,
 };
 use crate::rwsem::{Hold, Locked};
 use crate::task::{FatalSignalsOnly, NoFsScope, PagefaultDisabled};
@@ -169,19 +168,13 @@ unsafe fn drop_page_cache(inode: *mut bindings::inode) -> Result {
     }
     // SAFETY: as above.
     let _invalidate = unsafe { Locked::invalidate(inode, Hold::Exclusive) }?;
-    // SAFETY: as above.
-    let streams = unsafe { crate::node::streams(inode) };
-    streams.end(crate::ahead::Change::WholeNode);
     if mapping.is_tagged(Tag::Dirty) {
         // SAFETY: as above. No store dirties a folio while the invalidate
         // lock is held exclusively.
         unsafe { write_back_all(inode) }?;
     }
-    // SAFETY: as above. The invalidate lock is held exclusively, so no fill
-    // of the page cache runs meanwhile.
-    let dropped = to_result(unsafe { bindings::invalidate_inode_pages2(mapping.as_ptr()) });
-    streams.end(crate::ahead::Change::WholeNode);
-    dropped
+    // SAFETY: as above, with the invalidate lock held exclusively.
+    unsafe { invalidate_pages(inode) }
 }
 
 /// How the DAX window is offered to a new shared mapping of `file`: always

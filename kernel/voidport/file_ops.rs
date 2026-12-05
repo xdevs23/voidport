@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::bindings;
-use kernel::error::to_result;
 use kernel::prelude::*;
 use voidport_session::cache::Pages;
 
-use crate::ahead::Change;
 use crate::handle::{attach, detach, file_handle, handle_of, shared_handle, Handle};
 use crate::listing::Listing;
 use crate::mapping::{Mapping, Tag};
 use crate::node::{
-    doubt_size, inode_mount, placed_locks, refresh, session_and_id, shared_map_mode, size_doubted,
-    streams, take_flush, write_back_all, SessionWrite, SharedMapMode,
+    doubt_size, inode_mount, invalidate_pages, placed_locks, refresh, session_and_id,
+    shared_map_mode, size_doubted, take_flush, write_back_all, SessionWrite, SharedMapMode,
+    WriteExtent,
 };
 use crate::ops::{SyncScope, Through};
 use crate::rwsem::{Hold, Locked};
@@ -88,7 +87,7 @@ unsafe fn open_truncating(inode: *mut bindings::inode, file: *mut bindings::file
     // SAFETY: as above.
     unsafe { crate::dax::truncating(inode, 0) }?;
     // SAFETY: as above.
-    let session_write = unsafe { SessionWrite::start(inode, Change::WholeNode) };
+    let session_write = unsafe { SessionWrite::start(inode, WriteExtent::WholeFile) };
     // SAFETY: as above, with the invalidate lock held exclusively.
     unsafe { open_handle(inode, file, Some(&invalidate)) }?;
     // SAFETY: as above, with both locks held exclusively. The truncation is
@@ -252,9 +251,8 @@ unsafe fn open_handle(
 /// server, and so may the size of the inode. So may the pages that a private
 /// mapping of a handle that caches no pages starts from, which the mapping
 /// cannot drop, since it may not wait for the server. The pages are dropped,
-/// with the bytes the streams of the file read ahead before and again after,
-/// since a read that started a stream meanwhile may have read bytes from
-/// before, and the size is asked from the server before the next read.
+/// as [`invalidate_pages`] drops them, and the size is asked from the server
+/// before the next read.
 ///
 /// # Safety
 ///
@@ -275,15 +273,9 @@ unsafe fn settle_cache(
         None => Some(unsafe { Locked::invalidate(inode, Hold::Exclusive) }?),
     };
     // SAFETY: as above.
-    let streams = unsafe { streams(inode) };
-    // SAFETY: as above.
     unsafe { doubt_size(inode) };
-    streams.end(Change::WholeNode);
-    // SAFETY: as above. The invalidate lock is held exclusively, so no fill
-    // of the page cache runs meanwhile.
-    let dropped = to_result(unsafe { bindings::invalidate_inode_pages2((*inode).i_mapping) });
-    streams.end(Change::WholeNode);
-    dropped
+    // SAFETY: as above, with the invalidate lock held exclusively.
+    unsafe { invalidate_pages(inode) }
 }
 
 /// Closing the handle is not forgetting the node: the inode has its lookup

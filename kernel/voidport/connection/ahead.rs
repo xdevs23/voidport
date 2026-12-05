@@ -21,15 +21,19 @@ pub(crate) struct AheadStream {
 }
 
 pub(crate) enum Taken {
-    /// The range is full, and the stream goes on.
+    /// The range is full. The stream goes on, unless the pool reclaimed its
+    /// connection, which ends it.
     Full {
         range: ReadRange,
-        stream: AheadStream,
+        stream: Option<AheadStream>,
     },
     Ended {
         range: ReadRange,
         end: End,
     },
+    /// The pool reclaimed the connection of the stream before the read, so
+    /// the range is left to a read request of its own.
+    Reclaimed(ReadRange),
     /// A signal came before the thread of the connection started to fill the
     /// range, and the stream is as it was.
     Withdrawn(AheadStream),
@@ -55,6 +59,9 @@ struct HandoffState {
     phase: Phase,
     /// The death of the connection.
     buried: Option<Death>,
+    /// Whether the pool reclaimed the connection of the stream for a request
+    /// that waits for one: the stream ends once no read takes from it.
+    reclaimed: bool,
 }
 
 enum Phase {
@@ -88,6 +95,7 @@ impl StreamHandoff {
                 state <- new_mutex!(HandoffState {
                     phase: Phase::Live(Lent::Nothing),
                     buried: None,
+                    reclaimed: false,
                 }, "voidport::stream_handoff"),
                 changed <- new_condvar!("voidport::stream_handoff_changed"),
             }),
@@ -103,6 +111,24 @@ impl StreamHandoff {
 
     fn ending(&self) -> bool {
         matches!(self.state.lock().phase, Phase::Ending)
+    }
+
+    /// Ends the stream for the pool, which takes its connection back: at
+    /// once while no read takes from it, and once the read that takes from
+    /// it is done otherwise. A stream that ends already is left as it is.
+    fn reclaim(&self) {
+        let mut state = self.state.lock();
+        let Phase::Live(lent) = &state.phase else {
+            return;
+        };
+        let idle = matches!(lent, Lent::Nothing);
+        state.reclaimed = true;
+        if !idle {
+            return;
+        }
+        state.phase = Phase::Ending;
+        drop(state);
+        self.changed.notify_all();
     }
 
     /// Waits for a range, the end of the stream or the end of the connection.
@@ -165,6 +191,10 @@ impl AheadStream {
         let _signals =
             matches!(range.pages().interrupt(), Interrupt::Fatal).then(FatalSignalsOnly::enter);
         let mut state = self.handoff.state.lock();
+        if state.reclaimed {
+            drop(state);
+            return Taken::Reclaimed(range);
+        }
         if let Phase::Ended(end) = state.phase {
             drop(state);
             return Taken::Ended { range, end };
@@ -174,10 +204,11 @@ impl AheadStream {
         loop {
             match core::mem::replace(&mut state.phase, Phase::Live(Lent::Nothing)) {
                 Phase::Live(Lent::Back(range, Filled::Full)) => {
+                    let reclaimed = state.reclaimed;
                     drop(state);
                     return Taken::Full {
                         range,
-                        stream: self,
+                        stream: (!reclaimed).then_some(self),
                     };
                 }
                 Phase::Live(Lent::Back(range, Filled::Ended(end))) => {
@@ -193,7 +224,11 @@ impl AheadStream {
             match core::mem::replace(&mut state.phase, Phase::Live(Lent::Nothing)) {
                 // The caller of the read still owns the folio of the range.
                 Phase::Live(Lent::Waiting(_)) => {
+                    if state.reclaimed {
+                        state.phase = Phase::Ending;
+                    }
                     drop(state);
+                    self.handoff.changed.notify_all();
                     return Taken::Withdrawn(self);
                 }
                 Phase::Live(Lent::Filling) => {
@@ -243,6 +278,15 @@ impl Connection {
     /// back.
     pub(crate) fn take_stream(&self) -> bool {
         self.state.lock().stream.take().is_some()
+    }
+
+    /// Ends the stream that the thread of the connection feeds, as
+    /// [`StreamHandoff::reclaim`] does, so that the thread gives the
+    /// connection back to the pool.
+    pub(crate) fn reclaim_stream(&self) {
+        if let Some(handoff) = &self.state.lock().stream {
+            handoff.reclaim();
+        }
     }
 }
 

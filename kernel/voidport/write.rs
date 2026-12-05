@@ -15,7 +15,6 @@ use kernel::prelude::*;
 use voidport_session::cache::{self, CacheChange, Placement};
 use voidport_session::write::{self, Next};
 
-use crate::ahead::Change;
 use crate::buffer::Buffer;
 use crate::connection::Data;
 use crate::diag::warn_limited;
@@ -23,7 +22,7 @@ use crate::folio::Folio;
 use crate::grants::FillGate;
 use crate::handle::{file_handle, Handle};
 use crate::inode::Inode;
-use crate::node::{inode_mount, session_and_id, SessionWrite};
+use crate::node::{inode_mount, session_and_id, SessionWrite, WriteExtent};
 use crate::ops::{Privileged, Through, Unserved};
 use crate::part::{ended, Part, Step};
 use crate::rwsem::{Hold, Locked};
@@ -308,11 +307,11 @@ impl Write<'_> {
             unsafe { self.write_back_stores(mapping, size) }?;
         }
         let affected = match self.placement {
-            Placement::At { offset } | Placement::Direct { offset } => Change::Bytes {
+            Placement::At { offset } | Placement::Direct { offset } => WriteExtent::Bytes {
                 offset,
                 len: self.source.len() as u64,
             },
-            Placement::End => Change::WholeNode,
+            Placement::End => WriteExtent::WholeFile,
         };
         // SAFETY: the promises of the caller hold.
         let session_write = unsafe { SessionWrite::start(inode, affected) };

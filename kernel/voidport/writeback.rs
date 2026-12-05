@@ -14,17 +14,15 @@
 use core::ops::{ControlFlow, Range};
 
 use kernel::bindings;
-use kernel::error::to_result;
 use kernel::prelude::*;
 
-use crate::ahead::Change;
 use crate::connection::Data;
 use crate::folio::{extent, Folio};
 use crate::handle::{file_handle, Handle};
 use crate::inode::Inode;
 use crate::node::{
-    copy_shared, enter_shared_mapping, inode_mount, leave_shared, refresh, session_and_id,
-    size_doubted, streams, writers, SessionWrite, SharedMapMode,
+    copy_shared, enter_shared_mapping, inode_mount, invalidate_page_range, leave_shared, refresh,
+    session_and_id, size_doubted, writers, SessionWrite, SharedMapMode, WriteExtent,
 };
 use crate::ops::Unserved;
 use crate::part::{Part, Step};
@@ -203,8 +201,7 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
 /// page cache, after it sent the folio to the server when it is dirty. The
 /// invalidate lock is held exclusively, before the lock of the folio and the
 /// send lock that the drop takes, so no fill or store of the file runs
-/// meanwhile. The streams of the file end before and after, since a stream
-/// that read meanwhile may have read the page from before.
+/// meanwhile.
 ///
 /// # Safety
 ///
@@ -213,15 +210,8 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
 unsafe fn drop_folio(inode: *mut bindings::inode, pgoff: c_ulong) -> Result {
     // SAFETY: the caller promises a live inode, of which it holds no lock.
     let _invalidate = unsafe { Locked::invalidate(inode, Hold::Exclusive) }?;
-    // SAFETY: as above.
-    let streams = unsafe { streams(inode) };
-    streams.end(Change::WholeNode);
     // SAFETY: as above, with the invalidate lock held exclusively.
-    let dropped = to_result(unsafe {
-        bindings::invalidate_inode_pages2_range((*inode).i_mapping, pgoff, pgoff)
-    });
-    streams.end(Change::WholeNode);
-    dropped
+    unsafe { invalidate_page_range(inode, pgoff, pgoff) }
 }
 
 unsafe extern "C" fn page_mkwrite(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t {
@@ -433,7 +423,7 @@ unsafe fn send_through(
     let session_write = unsafe {
         SessionWrite::start(
             inode,
-            Change::Bytes {
+            WriteExtent::Bytes {
                 offset: range.start,
                 len: length,
             },

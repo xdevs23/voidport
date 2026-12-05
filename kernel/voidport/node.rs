@@ -11,7 +11,7 @@ use voidport_proto::ops::file::SetlkRequest;
 use voidport_session::cache::{self, Attributes, Contents, Presented};
 use voidport_session::metadata;
 
-use crate::ahead::{Change, Streams};
+use crate::ahead::Streams;
 use crate::cleanup::Cleanup;
 use crate::grants::kept::KeptAttributes;
 use crate::handle::Writers;
@@ -165,11 +165,61 @@ pub(crate) unsafe fn streams(inode: *mut bindings::inode) -> &'static Streams {
     unsafe { &node_of(inode).streams }
 }
 
-pub(crate) fn end_streams(inodes: &Inodes, scope: Scope) {
+/// Drops what the mount holds of the bytes of the files of `scope`, which the
+/// host may change behind it from now on: a read through the page cache asks
+/// the server for the size again, and `drop_pages` drops the cached pages.
+/// What the files read ahead is dropped before and again after, since a read
+/// that started reading ahead meanwhile may have read bytes from before.
+pub(crate) fn drop_contents(inodes: &Inodes, scope: Scope, drop_pages: impl FnOnce()) {
     inodes.each(scope, |inode| {
         // SAFETY: `each` passes live inodes of the registry.
-        unsafe { streams(inode) }.end(Change::WholeNode)
+        unsafe {
+            doubt_size(inode);
+            node_of(inode).streams.end();
+        }
     });
+    drop_pages();
+    inodes.each(scope, |inode| {
+        // SAFETY: as above.
+        unsafe { node_of(inode).streams.end() }
+    });
+}
+
+/// Drops every page of the file of `inode` from its page cache, with what
+/// the file read ahead before and again after, since a read that started
+/// reading ahead meanwhile may have read bytes from before. Invalidation
+/// unmaps cached folios before removing them, and a busy page returns a
+/// local error.
+///
+/// # Safety
+///
+/// `inode` is a live, initialised voidport inode, whose invalidate lock the
+/// caller holds exclusively, so no fill of its page cache runs meanwhile.
+pub(crate) unsafe fn invalidate_pages(inode: *mut bindings::inode) -> Result {
+    // SAFETY: the caller upholds the contract of this function.
+    unsafe { invalidate_page_range(inode, 0, c_ulong::MAX) }
+}
+
+/// As [`invalidate_pages`], for the pages from `first` to `last`, both
+/// included.
+///
+/// # Safety
+///
+/// As [`invalidate_pages`].
+pub(crate) unsafe fn invalidate_page_range(
+    inode: *mut bindings::inode,
+    first: c_ulong,
+    last: c_ulong,
+) -> Result {
+    // SAFETY: the caller promises a live, initialised inode.
+    let streams = unsafe { &node_of(inode).streams };
+    streams.end();
+    // SAFETY: as above, and the mapping lives as long as the inode.
+    let dropped = to_result(unsafe {
+        bindings::invalidate_inode_pages2_range((*inode).i_mapping, first, last)
+    });
+    streams.end();
+    dropped
 }
 
 /// # Safety
@@ -487,18 +537,11 @@ unsafe fn show_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> R
             Attributes::Ignore => return Ok(false),
             Attributes::Apply => {}
             Attributes::ApplyAndDrop => {
-                // The streams of the file read ahead bytes from before the
-                // change on the server.
-                node.streams.end(Change::WholeNode);
                 // Generic reads, readahead and filemap faults hold the
                 // shared invalidate lock while filling pages. The exclusive
-                // side waits for those fills and excludes new ones.
-                // Invalidation unmaps cached folios before removing them.
-                // Busy pages return a local error, leaving the attributes
-                // intact.
-                kernel::error::to_result(bindings::invalidate_inode_pages2(
-                    presented_inode.mapping().as_ptr(),
-                ))?;
+                // side waits for those fills and excludes new ones. A busy
+                // page leaves the attributes intact.
+                invalidate_pages(inode)?;
             }
         }
         (*inode).i_ino = displayed;
@@ -690,13 +733,22 @@ pub(crate) unsafe fn refresh(inode: *mut bindings::inode, caller: Caller) -> Res
     Ok(())
 }
 
-/// A write of the mount to an inode. The streams of the inode that the write
-/// affects end when it starts and again when it is dropped, since a read that
-/// started a stream meanwhile may have read the bytes from before the write.
+/// Which bytes of a file a write of the mount reaches.
+#[derive(Clone, Copy)]
+pub(crate) enum WriteExtent {
+    /// Its size, or every byte of it.
+    WholeFile,
+    Bytes { offset: u64, len: u64 },
+}
+
+/// A write of the mount to an inode. What the inode read ahead of the bytes
+/// the write reaches is dropped when it starts and again when it is dropped,
+/// since a read that started reading ahead meanwhile may have read the bytes
+/// from before the write.
 #[must_use]
 pub(crate) struct SessionWrite {
     inode: *mut bindings::inode,
-    change: Change,
+    extent: WriteExtent,
 }
 
 impl SessionWrite {
@@ -704,15 +756,15 @@ impl SessionWrite {
     ///
     /// `inode` is a live, initialised voidport inode for as long as the
     /// value lives.
-    pub(crate) unsafe fn start(inode: *mut bindings::inode, change: Change) -> Self {
-        let write = Self { inode, change };
+    pub(crate) unsafe fn start(inode: *mut bindings::inode, extent: WriteExtent) -> Self {
+        let write = Self { inode, extent };
         write.end_streams();
         write
     }
 
     fn end_streams(&self) {
         // SAFETY: `start` requires a live, initialised inode.
-        unsafe { streams(self.inode) }.end(self.change);
+        unsafe { node_of(self.inode) }.streams.write(self.extent);
     }
 
     /// Counts the write and records on the inode that the mount applied it.
