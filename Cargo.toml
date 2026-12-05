@@ -33,7 +33,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.0-beta8"
+version = "2.0.0-beta9"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/xdevs23/voidport"
