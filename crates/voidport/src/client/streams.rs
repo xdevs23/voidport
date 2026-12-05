@@ -525,9 +525,9 @@ impl Drop for StreamReturn<'_> {
 mod tests {
     use super::*;
 
+    use voidport_linux_limits::LIMITS;
     use voidport_proto::attr::EntryOut;
     use voidport_proto::frame::FrameWriter;
-    use voidport_proto::limits::LIMITS;
     use voidport_proto::ops::file::open_flags::{KEEP_CACHE, UNCACHED};
     use zerocopy::FromZeros as _;
     use zerocopy::byteorder::little_endian::{U32, U64};

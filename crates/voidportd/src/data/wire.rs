@@ -20,11 +20,11 @@ use std::task::Poll;
 
 use rustix::io::{Errno, ReadWriteFlags};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use voidport_linux_limits::LIMITS;
 use voidport_memory::{Attempt, Buffer, Refused, Reserved};
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::FrameWriter;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::message::ResponseBody;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::piece::{self, CLOSING_LEN, Closing, PIECE_LEN_LEN};

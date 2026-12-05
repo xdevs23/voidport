@@ -17,11 +17,12 @@ zerocopy_derive := $(VOIDPORT_PROCMACRO_DIR)/libzerocopy_derive.so
 # request body constructs the byte-order integers of the wire crate by their
 # crate path. A distinct crate name lets the zerocopy of the kernel coexist with
 # the locked version of the workspace.
-voidport-crate-objs := voidport_transport.o voidport_bindings.o voidport_session.o voidport_proto.o voidport_zerocopy.o
+voidport-crate-objs := voidport_transport.o voidport_bindings.o voidport_session.o voidport_proto.o voidport_zerocopy.o voidport_mount_abi.o
 voidport-crate-externs := \
 	--extern voidport_transport=$(obj)/libvoidport_transport.rlib \
 	--extern voidport_proto=$(obj)/libvoidport_proto.rlib \
 	--extern voidport_session=$(obj)/libvoidport_session.rlib \
+	--extern voidport_mount_abi=$(obj)/libvoidport_mount_abi.rlib \
 	--extern wire_zerocopy=$(obj)/libvoidport_zerocopy.rlib \
 	-L$(obj) -L$(procmacro_deps)
 
@@ -62,8 +63,9 @@ $(obj)/voidport_zerocopy.o: $(VOIDPORT_ZEROCOPY_SRC)/src/lib.rs FORCE
 
 # `rust_common_flags` sets `-Dnon_ascii_idents`. The zerocopy derive expands to
 # an enum with a non-ASCII name per field, so the deny fires once per wire
-# struct field and points at an ASCII field name. The wire and session crates
-# are workspace crates, so the kernel's `-Wmissing_docs` does not apply to them.
+# struct field and points at an ASCII field name. The wire, session and mount
+# option crates are workspace crates, so the kernel's `-Wmissing_docs` does not
+# apply to them.
 $(obj)/voidport_proto.o: private crate_flags = \
 	--edition=2024 \
 	-Anon_ascii_idents -Amissing_docs \
@@ -75,6 +77,10 @@ $(obj)/voidport_session.o: private crate_flags = \
 	--edition=2024 -Amissing_docs \
 	--extern voidport_proto=$(obj)/libvoidport_proto.rlib
 $(obj)/voidport_session.o: $(VOIDPORT_SESSION_SRC)/src/lib.rs $(obj)/voidport_proto.o FORCE
+	$(call if_changed,rustc_crate)
+
+$(obj)/voidport_mount_abi.o: private crate_flags = --edition=2024 -Amissing_docs
+$(obj)/voidport_mount_abi.o: $(VOIDPORT_MOUNT_ABI_SRC)/src/lib.rs FORCE
 	$(call if_changed,rustc_crate)
 
 # Supplemental bindings use libclang even when the kernel uses GCC. Exclude the
@@ -153,7 +159,7 @@ $(obj)/voidport_transport.o: private crate_flags = --edition=2021 \
 	--extern voidport_bindings=$(obj)/libvoidport_bindings.rlib \
 	--extern voidport_proto=$(obj)/libvoidport_proto.rlib \
 	--extern voidport_session=$(obj)/libvoidport_session.rlib
-transport-sources := $(addprefix $(src)/../transport/,clock.rs errno.rs \
+transport-sources := $(addprefix $(src)/../transport/,clock.rs dial_failure.rs errno.rs \
 	handshake.rs network.rs pages.rs part.rs socket.rs thread.rs virtio.rs \
 	virtio/chain.rs virtio/queue.rs virtio/shm.rs virtio/shm/free_blocks.rs \
 	virtio/vdev.rs wire.rs \
@@ -162,9 +168,11 @@ transport-sources := $(addprefix $(src)/../transport/,clock.rs errno.rs \
 $(obj)/voidport_transport.o: $(src)/../transport/voidport_transport.rs $(obj)/voidport_session.o $(obj)/voidport_bindings.o $(transport-sources) FORCE
 	$(call if_changed,rustc_crate)
 
-targets += voidport_transport.o voidport_bindings.o voidport_zerocopy.o voidport_proto.o voidport_session.o
+targets += voidport_transport.o voidport_bindings.o voidport_zerocopy.o voidport_proto.o voidport_session.o \
+	   voidport_mount_abi.o
 clean-files += libvoidport_transport.rlib libvoidport_transport.rmeta \
 	       libvoidport_bindings.rlib libvoidport_bindings.rmeta
 clean-files += libvoidport_zerocopy.rlib libvoidport_zerocopy.rmeta \
 	       libvoidport_proto.rlib libvoidport_proto.rmeta \
-	       libvoidport_session.rlib libvoidport_session.rmeta
+	       libvoidport_session.rlib libvoidport_session.rmeta \
+	       libvoidport_mount_abi.rlib libvoidport_mount_abi.rmeta

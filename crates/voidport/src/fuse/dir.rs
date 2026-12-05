@@ -324,11 +324,11 @@ mod tests {
     use std::sync::Arc;
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use voidport_linux_limits::LIMITS;
     use voidport_memory::Ask;
     use voidport_proto::attr::EntryOut;
     use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, Parsed};
     use voidport_proto::length::wire_len;
-    use voidport_proto::limits::LIMITS;
     use voidport_proto::opcode::Opcode;
     use voidport_proto::ops::dir::{
         DirEntryWriter, EntryType, ReaddirplusRequest, ReaddirplusResponse,

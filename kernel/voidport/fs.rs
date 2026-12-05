@@ -15,7 +15,7 @@ use crate::vfs::{
     sb_readonly, Parameter, Parameters,
 };
 use crate::virtio::Tag;
-use voidport_session::options::{MountOption, ValueKind};
+use voidport_mount_abi::{MountOption, ValueKind};
 
 /// The parser returns a negative errno in place of a number when it fails.
 fn parsed_option(parsed: c_int) -> Result<MountOption> {

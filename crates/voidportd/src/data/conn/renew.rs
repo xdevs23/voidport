@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
+use voidport_linux_limits::LIMITS;
 use voidport_memory::Buffer;
 use voidport_proto::frame::Frame;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::recall::{RenewRequest, RenewResponse};
 use voidport_session::Window;

@@ -22,10 +22,10 @@ use support::wire::{ROOT, WireClient, setattr_request, status};
 use support::{RunningServer, TempDir, daemon_config};
 use vm_memory::GuestMemoryMmap;
 use voidport_control::SessionSummary;
+use voidport_linux_limits::LIMITS;
 use voidport_proto::chain::{ChainHead, ChainKind, ChannelNumber};
 use voidport_proto::frame::{Frame, Parsed};
 use voidport_proto::length::wire_len;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::NotificationOpcode;
 use voidport_proto::ops::dax::{MapWindowRequest, UnmapWindowRequest, WindowAccess};
 use voidport_proto::ops::file::{

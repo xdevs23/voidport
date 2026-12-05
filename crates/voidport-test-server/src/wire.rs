@@ -7,13 +7,13 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use rustix::fs::OFlags;
+use voidport_linux_limits::LIMITS;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::attr::{Attr, EntryOut, Timespec};
 use voidport_proto::frame::{
     FLAG_RESPONSE, FRAME_HEADER_LEN, Frame, FrameKind, FrameWriter, Parsed,
 };
 use voidport_proto::length;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::limits::Limits;
 use voidport_proto::message::{
     Follows, RESPONSE_HEAD_LEN, RequestBody, RequestHead, ResponseBody, ResponseOutcome,

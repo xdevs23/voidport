@@ -9,7 +9,8 @@ publish = false
 [dependencies]
 # The census reads the stream toward the server with the parser and the bounds
 # that the server reads it with.
-voidport-proto = { workspace = true, features = ["userspace"] }
+voidport-proto = { workspace = true }
+voidport-linux-limits = { workspace = true }
 
 clap = { workspace = true }
 rustix = { workspace = true }

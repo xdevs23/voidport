@@ -3,15 +3,6 @@ use crate::length::wire_size_of;
 use crate::ops::handshake::TOKEN_LEN_MAX;
 use crate::ops::xattr::XattrNameHeader;
 
-#[cfg(feature = "userspace")]
-pub const LIMITS: Limits = Limits {
-    name_max: linux_raw_sys::general::NAME_MAX,
-    path_max: linux_raw_sys::general::PATH_MAX,
-    xattr_name_max: linux_raw_sys::general::XATTR_NAME_MAX,
-    xattr_size_max: linux_raw_sys::general::XATTR_SIZE_MAX,
-    xattr_list_max: linux_raw_sys::general::XATTR_LIST_MAX,
-};
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     pub name_max: u32,
@@ -118,12 +109,12 @@ impl Regions {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use linux_raw_sys::general as uapi;
 
-    const UAPI: Limits = Limits {
+    pub(crate) const UAPI: Limits = Limits {
         name_max: uapi::NAME_MAX,
         path_max: uapi::PATH_MAX,
         xattr_name_max: uapi::XATTR_NAME_MAX,

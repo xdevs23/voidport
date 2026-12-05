@@ -344,7 +344,7 @@ fn serve(client: &TcpStream, server: &Path, sent: &Arc<Mutex<Vec<Sent>>>) {
 
 fn record(frame: &[u8], sent: &Arc<Mutex<Vec<Sent>>>) {
     // A write's data follows its frame; the frame is what is counted.
-    let Ok(Parsed::Frame(parsed)) = Frame::parse_prefix(frame, &voidport_proto::limits::LIMITS)
+    let Ok(Parsed::Frame(parsed)) = Frame::parse_prefix(frame, &voidport_linux_limits::LIMITS)
     else {
         return;
     };

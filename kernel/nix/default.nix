@@ -63,7 +63,7 @@ let
     in {
       inherit category configuration kernel module;
       style = styleOf kernel;
-      inherit (module) wireCrate sessionCrate linted crateInputs;
+      inherit (module) wireCrate sessionCrate mountAbiCrate linted crateInputs;
       closureGuest = import ./closure-guest.nix {
         inherit pkgs nixpkgsPath system kernel module category configuration;
       };
@@ -157,6 +157,7 @@ in
 
   wireCrate = module.wireCrate;
   sessionCrate = module.sessionCrate;
+  mountAbiCrate = module.mountAbiCrate;
 
   linted = module.linted;
 

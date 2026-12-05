@@ -15,7 +15,7 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{FileType, Mode, OFlags};
-use voidport_proto::limits::LIMITS;
+use voidport_linux_limits::LIMITS;
 use voidport_rules::{HostTarget, Name, NameError};
 
 use crate::host::reopen;

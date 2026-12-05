@@ -320,7 +320,7 @@ fn a_request_behind_more_parked_requests_than_the_old_bound_is_answered() {
 
     let bytes = client.receive().expect("the server answers");
     let frame =
-        Frame::parse(&bytes, &voidport_proto::limits::LIMITS).expect("a well-framed response");
+        Frame::parse(&bytes, &voidport_linux_limits::LIMITS).expect("a well-framed response");
     assert_eq!(
         frame.request_id(),
         behind,
@@ -335,7 +335,7 @@ fn a_request_behind_more_parked_requests_than_the_old_bound_is_answered() {
     for _ in 0..PARKED_PAST_THE_OLD_BOUND {
         let bytes = client.receive().expect("the server answers");
         let frame =
-            Frame::parse(&bytes, &voidport_proto::limits::LIMITS).expect("a well-framed response");
+            Frame::parse(&bytes, &voidport_linux_limits::LIMITS).expect("a well-framed response");
         let id = frame.request_id();
         assert_eq!(
             refusal(id, frame.response::<SetlkResponse>()),

@@ -11,11 +11,11 @@ mod xattr;
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use voidport_linux_limits::LIMITS;
 use voidport_memory::{Buffer, Promise};
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::{Frame, FrameWriter};
-use voidport_proto::limits::LIMITS;
 use voidport_proto::message::ResponseBody;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::subscribe::{

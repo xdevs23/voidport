@@ -5,9 +5,9 @@
 #![forbid(unsafe_code)]
 
 use rustix::fs::OFlags;
+use voidport_linux_limits::LIMITS;
 use voidport_proto::chain::{ChainHead, ChainKind, ChannelNumber};
 use voidport_proto::frame::Frame;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::ops::file::open_flags;
 use voidport_proto::ops::recall::{RenewRequest, RenewResponse};
 use voidport_proto::ops::subscribe::{SubscribeRequest, SubscribeResponse};

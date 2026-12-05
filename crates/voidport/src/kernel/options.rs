@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::os::fd::OwnedFd;
 
 use rustix::mount::{MountAttrFlags, MountFlags, fsconfig_set_flag, fsconfig_set_string};
-use voidport_session::options::MountOption;
+use voidport_mount_abi::MountOption;
 
 use crate::mount::{Access, FileIo, MountOptions, Privileged};
 

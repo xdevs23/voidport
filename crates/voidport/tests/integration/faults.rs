@@ -9,12 +9,12 @@ use std::thread::JoinHandle;
 use rustix::io::Errno;
 use voidport::client::{Client, ConnectError, Memory, Origin};
 use voidport::url::Endpoint;
+use voidport_linux_limits::LIMITS;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::frame::{
     FLAG_RESPONSE, FRAME_HEADER_LEN, Frame, FrameHeader, FrameWriter, Parsed,
 };
 use voidport_proto::length::wire_len;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::message::ResponseHead;
 use voidport_proto::ops::handshake::HelloReply;
 use zerocopy::byteorder::little_endian::{U32, U64};

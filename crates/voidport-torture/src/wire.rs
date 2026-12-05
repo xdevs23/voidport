@@ -11,9 +11,9 @@ use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use voidport::url::{Endpoint, MountUrl};
+use voidport_linux_limits::LIMITS;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameWriter, Parsed};
 use voidport_proto::length::wire_len;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{Follows, RequestBody, RequestHead, ResponseBody, ResponseOutcome};
 use voidport_proto::ops::file::{
     FileLock, OpenRequest, OpenResponse, SetlkRequest, SetlkResponse, lock_type, setlk_flags,

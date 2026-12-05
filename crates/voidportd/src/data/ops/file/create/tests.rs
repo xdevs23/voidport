@@ -4,8 +4,8 @@
 //! before the create opens its handle.
 
 use tokio::task::block_in_place;
+use voidport_linux_limits::LIMITS;
 use voidport_proto::frame::{Frame, FrameWriter};
-use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{RequestHead, ResponseOutcome};
 use voidport_proto::ops::file::open_flags;
 use voidport_test_server::grants_leases;

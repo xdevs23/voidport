@@ -28,13 +28,13 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, In
 use tokio::net::{TcpStream, UnixStream, tcp, unix};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
+use voidport_linux_limits::LIMITS;
 use voidport_memory::{Buffer, Memory, Promise, Reserved};
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, FrameKind, FrameWriter, Parsed};
 use voidport_proto::length::wire_len;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{REQUEST_HEAD_LEN, Request, RequestHead};
 use voidport_proto::opcode::{Opcode, values};
 use voidport_proto::ops::connection::{CancelRequest, PingRequest, PingResponse};

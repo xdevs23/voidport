@@ -8,8 +8,8 @@ use std::thread::JoinHandle;
 use rustix::io::Errno;
 use voidport::subscribe::{ShareEvent, Subscription};
 use voidport::url::Endpoint;
+use voidport_linux_limits::LIMITS;
 use voidport_proto::frame::{Frame, FrameWriter};
-use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
 use voidport_test_support::run;
 

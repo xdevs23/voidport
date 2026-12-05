@@ -61,9 +61,7 @@ impl Pauses {
 }
 
 /// `SplitMix64`, because it is four arithmetic operations of state and needs no
-/// dependency, which matters in the kernel build where every dependency needs
-/// a hand-written build rule, and a jitter spread is not a cryptographic
-/// question.
+/// dependency, and a jitter spread is not a cryptographic question.
 #[derive(Clone, Debug)]
 struct Jitter(u64);
 

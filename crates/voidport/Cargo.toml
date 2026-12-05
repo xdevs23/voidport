@@ -10,8 +10,10 @@ autotests = false
 voidport-control = { workspace = true }
 voidport-fuse = { workspace = true }
 voidport-inotify = { workspace = true }
+voidport-linux-limits = { workspace = true }
 voidport-memory = { workspace = true }
-voidport-proto = { workspace = true, features = ["userspace"] }
+voidport-mount-abi = { workspace = true }
+voidport-proto = { workspace = true }
 voidport-session = { workspace = true }
 voidport-spawn = { workspace = true }
 voidport-tasks = { workspace = true }

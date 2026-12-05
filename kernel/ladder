@@ -72,6 +72,8 @@ crate=$(build wireCrate) || die "the wire crate does not ride kbuild"
 printf 'wire crate object: %s\n' "$crate"
 session_crate=$(build sessionCrate) || die "the session core does not ride kbuild"
 printf 'session crate object: %s\n' "$session_crate"
+mount_abi_crate=$(build mountAbiCrate) || die "mount ABI crate kbuild failed"
+printf 'mount ABI object: %s\n' "$mount_abi_crate"
 
 say "rung 3: the filesystem module"
 module=$(build module) || die "the module does not build"

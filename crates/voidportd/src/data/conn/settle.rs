@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use voidport_linux_limits::LIMITS;
 use voidport_memory::Buffer;
 use voidport_proto::frame::{Frame, FrameWriter};
-use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::{
     OutcomeRequest, OutcomeResponse, RetireRequest, RetireResponse, outcome_state,

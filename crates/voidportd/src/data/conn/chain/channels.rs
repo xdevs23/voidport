@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::watch;
+use voidport_linux_limits::LIMITS;
 use voidport_memory::Buffer;
 use voidport_proto::chain::{ChainHead, ChainKind, ChannelNumber};
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::Frame;
 use voidport_proto::length::wire_len;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::WriteRequest;
 use voidport_tasks::Tasks;

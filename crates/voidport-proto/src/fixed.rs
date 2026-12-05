@@ -3,9 +3,10 @@ use core::ops::Deref;
 
 use crate::error::FramingError;
 use crate::frame::{FRAME_HEADER_LEN, FrameWriter, NOTIFICATION_FIXED_LEN_MAX};
-use crate::limits::LIMITS;
+use crate::limits::Limits;
 use crate::message::{
     NotificationBody, REQUEST_HEAD_LEN, RESPONSE_HEAD_LEN, RequestBody, RequestHead, ResponseBody,
+    WirePayload,
 };
 use crate::opcode::Opcode;
 use crate::table;
@@ -37,18 +38,34 @@ const fn max(one: usize, other: usize) -> usize {
     if one > other { one } else { other }
 }
 
+const NO_REGION_BYTES: Limits = Limits {
+    name_max: 0,
+    path_max: 0,
+    xattr_name_max: 0,
+    xattr_size_max: 0,
+    xattr_list_max: 0,
+};
+
+fn reject_payload(body: &impl WirePayload) -> Result<(), FramingError> {
+    match body.payload_len()? {
+        0 => Ok(()),
+        missing => Err(FramingError::IncompletePayload { missing }),
+    }
+}
+
 impl FixedFrame {
     /// # Errors
     ///
-    /// The errors of [`FrameWriter::request`], and of [`FrameWriter::finish`]
-    /// for a body that declares a payload.
+    /// [`FramingError::IncompletePayload`] for a body that declares a payload,
+    /// and the errors of [`FrameWriter::request`].
     pub fn request<M: RequestBody>(
         request_id: u64,
         head: &RequestHead,
         body: &M,
     ) -> Result<Self, FramingError> {
+        reject_payload(body)?;
         Self::written(|into| {
-            FrameWriter::request(into, &LIMITS, request_id, head, body)?
+            FrameWriter::request(into, &NO_REGION_BYTES, request_id, head, body)?
                 .finish()
                 .map(<[u8]>::len)
         })
@@ -56,11 +73,12 @@ impl FixedFrame {
 
     /// # Errors
     ///
-    /// The errors of [`FrameWriter::response`], and of
-    /// [`FrameWriter::finish`] for a body that declares a payload.
+    /// [`FramingError::IncompletePayload`] for a body that declares a payload,
+    /// and the errors of [`FrameWriter::response`].
     pub fn response<M: ResponseBody>(request_id: u64, body: &M) -> Result<Self, FramingError> {
+        reject_payload(body)?;
         Self::written(|into| {
-            FrameWriter::response(into, &LIMITS, request_id, body)?
+            FrameWriter::response(into, &NO_REGION_BYTES, request_id, body)?
                 .finish()
                 .map(<[u8]>::len)
         })
@@ -68,11 +86,12 @@ impl FixedFrame {
 
     /// # Errors
     ///
-    /// The errors of [`FrameWriter::notification`], and of
-    /// [`FrameWriter::finish`] for a body that declares a payload.
+    /// [`FramingError::IncompletePayload`] for a body that declares a payload,
+    /// and the errors of [`FrameWriter::notification`].
     pub fn notification<M: NotificationBody>(body: &M) -> Result<Self, FramingError> {
+        reject_payload(body)?;
         Self::written(|into| {
-            FrameWriter::notification(into, &LIMITS, body)?
+            FrameWriter::notification(into, &NO_REGION_BYTES, body)?
                 .finish()
                 .map(<[u8]>::len)
         })
@@ -120,19 +139,19 @@ impl fmt::Debug for FixedFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zerocopy::byteorder::little_endian::U32;
+
     use crate::frame::Frame;
+    use crate::limits::tests::UAPI;
     use crate::ops::connection::CancelRequest;
-    use crate::ops::node::LookupResponse;
+    use crate::ops::node::{LookupRequest, LookupResponse};
     use crate::ops::share::ShareEnded;
 
     #[test]
     fn the_longest_fixed_frames_fit() {
         let reply = FixedFrame::response(7, &LookupResponse::default()).expect("fits");
         assert_eq!(reply.len(), FrameWriter::response_len::<LookupResponse>(0));
-        assert_eq!(
-            Frame::parse(&reply, &LIMITS).expect("framed").request_id(),
-            7
-        );
+        assert_eq!(Frame::parse(&reply, &UAPI).expect("framed").request_id(), 7);
         let ended = FixedFrame::notification(&ShareEnded::default()).expect("fits");
         assert_eq!(ended.len(), FrameWriter::notification_len::<ShareEnded>(0));
         let refused = FixedFrame::error_response(7, Opcode::Lookup, -2).expect("fits");
@@ -140,5 +159,17 @@ mod tests {
         let head = RequestHead::new(0, 0, 0, 0);
         let cancel = FixedFrame::request(8, &head, &CancelRequest::default()).expect("fits");
         assert_eq!(cancel.len(), FrameWriter::request_len::<CancelRequest>(0));
+    }
+
+    #[test]
+    fn a_body_that_declares_a_payload_is_refused() {
+        let head = RequestHead::new(1, 0, 0, 0);
+        let lookup = LookupRequest {
+            name_len: U32::new(3),
+        };
+        assert_eq!(
+            FixedFrame::request(8, &head, &lookup).map(|_| ()),
+            Err(FramingError::IncompletePayload { missing: 3 })
+        );
     }
 }

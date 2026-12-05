@@ -9,9 +9,9 @@ use std::thread::{self, ScopedJoinHandle};
 
 use rustix::event::{PollFd, PollFlags, poll};
 use serde::Serialize;
+use voidport_linux_limits::LIMITS;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{Frame, FrameKind, Parsed};
-use voidport_proto::limits::LIMITS;
 use voidport_proto::message::Follows;
 
 const CHUNK_BYTES: usize = 64 * 1024;

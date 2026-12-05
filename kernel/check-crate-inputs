@@ -24,4 +24,5 @@ same_content() {
 
 same_content voidport-proto crates/voidport-proto
 same_content voidport-session crates/voidport-session
+same_content voidport-mount-abi crates/voidport-mount-abi
 same_content lockfile Cargo.lock

@@ -1,6 +1,9 @@
 //! The kernel client reads its mount options under the names defined here, and
 //! the userspace client passes a mount on to it under the same names.
 
+#![forbid(unsafe_code)]
+#![no_std]
+
 use core::ffi::CStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

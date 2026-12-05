@@ -39,14 +39,15 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use rustix::io::Errno;
 use tokio::sync::watch;
+use voidport_linux_limits::LIMITS;
 use voidport_memory::{Attempt, Buffer};
 use voidport_proto::attr::Attr;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::Frame;
-use voidport_proto::limits::{LIMITS, Part};
+use voidport_proto::limits::Part;
 use voidport_proto::message::{RequestBody, RequestHead, ResponseBody, ResponseOutcome};
 use voidport_session::backoff::{Pause, Pauses};
-use voidport_session::handshake::{Failure, HandshakeError, TooLong};
+use voidport_session::handshake::{Failure, HandshakeError, RefusalErrnos, TooLong};
 use voidport_session::owed;
 use voidport_session::probe::{Action as ProbeAction, Driver, Event};
 use voidport_session::reconnect::{Cause, FIRST_GENERATION, Lost, Machine, Phase, Refusals, Serve};
@@ -1011,18 +1012,35 @@ fn connect_failure(error: &ConnectError) -> (Failure, Death) {
 fn failure(error: &ConnectError) -> Failure {
     match error {
         ConnectError::Refused { status } => {
-            Failure::Refused(voidport_session::handshake::Refusal::from_linux_errno(
-                errno_of(*status).raw_os_error(),
-            ))
+            Failure::Refused(REFUSAL_ERRNOS.classify(&errno_of(*status)))
         }
         ConnectError::RootNodeId { .. } | ConnectError::Protocol { .. } => {
             Failure::InvalidHandshake
         }
-        ConnectError::Connect { source, .. } => source
-            .raw_os_error()
-            .map_or(Failure::Transport, Failure::of_connect_errno),
+        ConnectError::Connect { source, .. } => failure_of_connect(source),
         ConnectError::Transport { .. } => Failure::Transport,
         ConnectError::TooLong => Failure::Local,
+    }
+}
+
+const REFUSAL_ERRNOS: RefusalErrnos<Errno> = RefusalErrnos {
+    intr: Errno::INTR,
+    again: Errno::AGAIN,
+    busy: Errno::BUSY,
+    nomem: Errno::NOMEM,
+    mfile: Errno::MFILE,
+    nfile: Errno::NFILE,
+};
+
+/// A TCP connect and one to a stale unix socket file are refused where
+/// nothing listens, a vsock connect is reset, and nothing listens at a unix
+/// socket path that does not exist either.
+fn failure_of_connect(source: &io::Error) -> Failure {
+    match source.kind() {
+        io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::NotFound => Failure::NothingListens,
+        _ => Failure::Transport,
     }
 }
 

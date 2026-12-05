@@ -83,18 +83,35 @@ pub enum Refusal {
     Other,
 }
 
-impl Refusal {
+/// The errno values of the caller's system for each refusal a server may
+/// answer while it can serve the mount later. Their numbers differ between
+/// systems, so the adapter supplies its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefusalErrnos<E> {
+    pub intr: E,
+    pub again: E,
+    pub busy: E,
+    pub nomem: E,
+    pub mfile: E,
+    pub nfile: E,
+}
+
+impl<E: PartialEq> RefusalErrnos<E> {
+    /// Each refusal a server may lift later has a class of its own, and every
+    /// other errno is [`Refusal::Other`].
     #[must_use]
-    pub const fn from_linux_errno(errno: i32) -> Self {
-        match errno {
-            4 => Self::Interrupted,
-            11 => Self::Unavailable,
-            16 => Self::Busy,
-            12 => Self::Memory,
-            24 => Self::ProcessFiles,
-            23 => Self::SystemFiles,
-            _ => Self::Other,
-        }
+    pub fn classify(&self, errno: &E) -> Refusal {
+        [
+            (&self.intr, Refusal::Interrupted),
+            (&self.again, Refusal::Unavailable),
+            (&self.busy, Refusal::Busy),
+            (&self.nomem, Refusal::Memory),
+            (&self.mfile, Refusal::ProcessFiles),
+            (&self.nfile, Refusal::SystemFiles),
+        ]
+        .into_iter()
+        .find_map(|(retryable, class)| (retryable == errno).then_some(class))
+        .unwrap_or(Refusal::Other)
     }
 }
 
@@ -109,20 +126,6 @@ pub enum Failure {
 }
 
 impl Failure {
-    /// The class of a connect that failed with the Linux `errno`. A TCP
-    /// connect and one to a stale unix socket file are refused where nothing
-    /// listens, a vsock connect is reset, and nothing listens at a unix socket
-    /// path that does not exist either. The numbers are those of
-    /// `include/uapi/asm-generic/errno.h` and `errno-base.h` (checked
-    /// 2026-10-28), as in [`Refusal::from_linux_errno`].
-    #[must_use]
-    pub const fn of_connect_errno(errno: i32) -> Self {
-        match errno {
-            111 | 104 | 2 => Self::NothingListens,
-            _ => Self::Transport,
-        }
-    }
-
     #[must_use]
     pub fn disposition(self) -> Disposition {
         match self {
@@ -342,9 +345,16 @@ fn len_of(field: &[u8]) -> Result<u32, TooLong> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use voidport_proto::limits::LIMITS;
     use voidport_proto::opcode::Opcode;
     use zerocopy::byteorder::little_endian::{U32, U64};
+
+    const LIMITS: Limits = Limits {
+        name_max: 255,
+        path_max: 4096,
+        xattr_name_max: 255,
+        xattr_size_max: 65536,
+        xattr_list_max: 65536,
+    };
 
     const TOKEN: &[u8] = b"header.claims.signature";
 
@@ -365,55 +375,6 @@ mod tests {
             FrameWriter::response(&mut buffer, &LIMITS, request_id, reply).expect("encodable");
         writer.payload(token).expect("it fits");
         writer.finish().expect("whole").to_vec()
-    }
-
-    #[test]
-    fn linux_refusal_mapping_covers_every_errno() {
-        let retryable = [
-            (4, Refusal::Interrupted),
-            (11, Refusal::Unavailable),
-            (16, Refusal::Busy),
-            (12, Refusal::Memory),
-            (24, Refusal::ProcessFiles),
-            (23, Refusal::SystemFiles),
-        ];
-        for errno in 1..=4095 {
-            let expected = retryable
-                .iter()
-                .find_map(|&(number, class)| (number == errno).then_some(class))
-                .unwrap_or(Refusal::Other);
-            assert_eq!(Refusal::from_linux_errno(errno), expected, "errno {errno}");
-            assert_eq!(
-                Failure::Refused(expected).disposition(),
-                if expected == Refusal::Other {
-                    Disposition::Unservable
-                } else {
-                    Disposition::Retry
-                },
-            );
-        }
-        for invalid in [i32::MIN, -1, 0, 4096, i32::MAX] {
-            assert_eq!(Refusal::from_linux_errno(invalid), Refusal::Other);
-        }
-    }
-
-    #[test]
-    fn a_connect_finds_nothing_listening_only_when_refused_reset_or_missing() {
-        let nothing_listens = [111, 104, 2];
-        for errno in 1..=4095 {
-            assert_eq!(
-                Failure::of_connect_errno(errno),
-                if nothing_listens.contains(&errno) {
-                    Failure::NothingListens
-                } else {
-                    Failure::Transport
-                },
-                "errno {errno}"
-            );
-        }
-        for invalid in [i32::MIN, -111, 0, 4096, i32::MAX] {
-            assert_eq!(Failure::of_connect_errno(invalid), Failure::Transport);
-        }
     }
 
     #[test]
@@ -479,6 +440,33 @@ mod tests {
                 .disposition(),
             Disposition::Retry,
         );
+    }
+
+    #[test]
+    fn only_a_refusal_the_server_may_lift_later_has_a_class_of_its_own() {
+        let errnos = RefusalErrnos {
+            intr: 7,
+            again: 13,
+            busy: 1000,
+            nomem: 2048,
+            mfile: 3001,
+            nfile: 4095,
+        };
+        let retryable = [
+            (7, Refusal::Interrupted),
+            (13, Refusal::Unavailable),
+            (1000, Refusal::Busy),
+            (2048, Refusal::Memory),
+            (3001, Refusal::ProcessFiles),
+            (4095, Refusal::SystemFiles),
+        ];
+        for errno in 1..4096 {
+            let expected = retryable
+                .iter()
+                .find_map(|&(value, class)| (value == errno).then_some(class))
+                .unwrap_or(Refusal::Other);
+            assert_eq!(errnos.classify(&errno), expected, "errno {errno}");
+        }
     }
 
     #[test]

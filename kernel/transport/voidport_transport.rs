@@ -10,6 +10,7 @@ const __LOG_PREFIX: &[u8] = b"voidport\0";
 
 pub mod clock;
 mod compound_head;
+mod dial_failure;
 pub mod errno;
 pub mod handshake;
 pub mod network;

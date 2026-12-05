@@ -20,7 +20,7 @@
 //! use voidport_proto::ops::node::LookupRequest;
 //! use zerocopy::byteorder::little_endian::U32;
 //!
-//! // The bounds of the kernel, from the uapi bindings used by the build.
+//! // The bounds of the host, from the uapi bindings used by the build.
 //! use linux_raw_sys::general as uapi;
 //! let limits = Limits {
 //!     name_max: uapi::NAME_MAX,
@@ -56,7 +56,6 @@ extern crate std;
 pub mod attr;
 pub mod chain;
 pub mod error;
-#[cfg(feature = "userspace")]
 pub mod fixed;
 pub mod frame;
 pub mod length;

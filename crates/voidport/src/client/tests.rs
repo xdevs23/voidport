@@ -2,22 +2,33 @@ use super::*;
 use std::path::PathBuf;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use voidport_session::handshake::Refusal;
 
 #[test]
 fn refusal_errnos_are_mapped_without_changing_the_shared_disposition() {
-    use voidport_session::handshake::Refusal;
+    let retryable = [
+        (Errno::INTR, Refusal::Interrupted),
+        (Errno::AGAIN, Refusal::Unavailable),
+        (Errno::BUSY, Refusal::Busy),
+        (Errno::NOMEM, Refusal::Memory),
+        (Errno::MFILE, Refusal::ProcessFiles),
+        (Errno::NFILE, Refusal::SystemFiles),
+    ];
     for value in 1..=4095 {
         let errno = Errno::from_raw_os_error(value);
+        let expected = retryable
+            .iter()
+            .find_map(|&(retried, class)| (retried == errno).then_some(class))
+            .unwrap_or(Refusal::Other);
         assert_eq!(
-            failure(&ConnectError::Refused {
-                status: -errno.raw_os_error()
-            }),
-            Failure::Refused(Refusal::from_linux_errno(value)),
+            failure(&ConnectError::Refused { status: -value }),
+            Failure::Refused(expected),
+            "{errno}"
         );
         assert_eq!(
             failure(&ConnectError::Transport {
                 endpoint: "test".to_owned(),
-                source: io::Error::from_raw_os_error(errno.raw_os_error()),
+                source: io::Error::from_raw_os_error(value),
             }),
             Failure::Transport
         );
@@ -25,8 +36,27 @@ fn refusal_errnos_are_mapped_without_changing_the_shared_disposition() {
 }
 
 #[test]
+fn a_connect_finds_nothing_listening_only_when_refused_reset_or_missing() {
+    let nothing_listens = [Errno::CONNREFUSED, Errno::CONNRESET, Errno::NOENT];
+    for value in 1..=4095 {
+        let errno = Errno::from_raw_os_error(value);
+        assert_eq!(
+            failure(&ConnectError::Connect {
+                endpoint: "test".to_owned(),
+                source: io::Error::from_raw_os_error(value),
+            }),
+            if nothing_listens.contains(&errno) {
+                Failure::NothingListens
+            } else {
+                Failure::Transport
+            },
+            "{errno}"
+        );
+    }
+}
+
+#[test]
 fn a_reachable_server_that_says_no_refuses_and_an_unreachable_one_does_not() {
-    use voidport_session::handshake::Refusal;
     assert!(matches!(
         connect_failure(&ConnectError::Refused { status: -2 }),
         (Failure::Refused(Refusal::Other), Death::Refused(_))

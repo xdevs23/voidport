@@ -188,9 +188,9 @@ fn listener_add_list_and_remove_round_trip_through_the_cli() {
 }
 
 fn mount(server: &RunningServer, namespace: &str, subpath: &str) -> TcpStream {
+    use voidport_linux_limits::LIMITS;
     use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameWriter, Parsed};
     use voidport_proto::length::wire_len;
-    use voidport_proto::limits::LIMITS;
     use voidport_proto::message::{RequestHead, ResponseOutcome};
     use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
     use zerocopy::byteorder::little_endian::U32;

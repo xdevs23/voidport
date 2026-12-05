@@ -1448,8 +1448,8 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use voidport_linux_limits::LIMITS;
     use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameWriter, Parsed};
-    use voidport_proto::limits::LIMITS;
     use voidport_proto::ops::file::ReadResponse;
     use voidport_proto::ops::node::GetattrResponse;
     use voidport_proto::piece::{self, Closing};

@@ -17,9 +17,9 @@ use support::{Dial as _, TempDir};
 use voidport_control::{
     NamespaceName, OwnershipSpec, Request, Rule, SessionSummary, ShareMode, UnmappedPolicy,
 };
+use voidport_linux_limits::LIMITS;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame};
 use voidport_proto::length::wire_len;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{REQUEST_HEAD_LEN, ResponseOutcome};
 use voidport_proto::ops::connection::{OutcomeRequest, RetireRequest};
 use voidport_proto::ops::dir::{

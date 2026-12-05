@@ -16,10 +16,10 @@ use event_line::{EndReason, EventKind, EventLine, EventMode, EventShare};
 use support::daemon::Restartable;
 use support::{Lines, temp_dir_for_mounts};
 use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
+use voidport_linux_limits::LIMITS;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, FrameWriter, Parsed};
 use voidport_proto::length::wire_len;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::handshake::HelloReply;
 use voidport_proto::ops::share::{

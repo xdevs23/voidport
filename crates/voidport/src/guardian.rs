@@ -65,9 +65,10 @@ use voidport_fuse::{
     AutoUnmountCopy, ClonedConnection, Connection, Filesystem, Fusermount, Negotiated, ReadError,
     Session, Stopper, UnmountError,
 };
+use voidport_linux_limits::LIMITS;
 use voidport_memory::{Memory, Reserved};
 use voidport_proto::length::wire_len;
-use voidport_proto::limits::{LIMITS, Part};
+use voidport_proto::limits::Part;
 use voidport_spawn::channel::{self, ChannelError, Datagram};
 use voidport_spawn::{Program, SpawnError, Stream};
 use voidport_tasks::Tasks;

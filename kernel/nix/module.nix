@@ -19,6 +19,7 @@ let
   lockFile = ../../Cargo.lock;
   protoSrc = ../../crates/voidport-proto;
   sessionSrc = ../../crates/voidport-session;
+  mountAbiSrc = ../../crates/voidport-mount-abi;
 
   vendor = rustPlatform.importCargoLock { inherit lockFile; };
 
@@ -73,24 +74,40 @@ let
     '';
   };
   # Files whose logic reads no kernel object, each under the name of the test
-  # that includes it by path. The tests are compiled and run on the host.
+  # that includes it by path. The tests are compiled and run on the host, with
+  # the session core built for the host as cargo builds it: the registry crate
+  # with its lints capped, the workspace crates with warnings denied.
   hostTested = {
     device_number = "voidport/device_number";
     parts = "voidport/parts";
     readahead = "voidport/readahead";
     compound_head = "transport/compound_head";
+    dial_failure = "transport/dial_failure";
     trace_record = "tests/vfs_trace_record";
   };
+  hostCrateSearch = "-L host/crates -L ${procMacro}/deps";
   hostTests = stdenv.mkDerivation {
     name = "voidport-kernel-host-tests";
     nativeBuildInputs = [ rustc ];
     dontUnpack = true;
     buildPhase = ''
-      mkdir -p host/tests host/voidport host/transport
+      mkdir -p host/tests host/voidport host/transport host/crates
+      rustc --edition=2021 --crate-type rlib --crate-name zerocopy --cap-lints allow \
+        --cfg 'feature="derive"' \
+        --extern zerocopy_derive=${procMacro}/libzerocopy_derive.so \
+        --out-dir host/crates ${zerocopySrc}/src/lib.rs
+      rustc --edition=2024 --crate-type rlib --crate-name voidport_proto -Dwarnings \
+        ${hostCrateSearch} --extern zerocopy=host/crates/libzerocopy.rlib \
+        --out-dir host/crates ${protoSrc}/src/lib.rs
+      rustc --edition=2024 --crate-type rlib --crate-name voidport_session -Dwarnings \
+        ${hostCrateSearch} --extern voidport_proto=host/crates/libvoidport_proto.rlib \
+        --out-dir host/crates ${sessionSrc}/src/lib.rs
       ${lib.concatStrings (lib.mapAttrsToList (name: path: ''
         cp ${../tests + "/${name}.rs"} host/tests/${name}.rs
         cp ${../. + "/${path}.rs"} host/${path}.rs
-        rustc --edition=2021 --test host/tests/${name}.rs -o ${name}-tests
+        rustc --edition=2021 --test -Dwarnings ${hostCrateSearch} \
+          --extern voidport_session=host/crates/libvoidport_session.rlib \
+          host/tests/${name}.rs -o ${name}-tests
         ./${name}-tests
       '') hostTested)}
     '';
@@ -132,6 +149,7 @@ let
         + lib.optionalString constIdmap " --cfg voidport_const_idmap";
       VOIDPORT_PROTO_SRC = protoSrc;
       VOIDPORT_SESSION_SRC = sessionSrc;
+      VOIDPORT_MOUNT_ABI_SRC = mountAbiSrc;
       VOIDPORT_ZEROCOPY_SRC = zerocopySrc;
       VOIDPORT_PROCMACRO_DIR = procMacro;
 
@@ -166,6 +184,12 @@ let
     suffix = "session-crate";
   };
 
+  mountAbiCrate = kbuild {
+    goal = "mount-abi-crate";
+    products = [ "voidport/voidport_mount_abi.o" ];
+    suffix = "mount-abi-crate";
+  };
+
   # clippy-driver replaces the compiler, so this is a build of its own.
   linted = kbuild {
     goal = "all";
@@ -178,6 +202,7 @@ let
     builtins.toJSON {
       voidport-proto = "${protoSrc}";
       voidport-session = "${sessionSrc}";
+      voidport-mount-abi = "${mountAbiSrc}";
       lockfile = "${lockFile}";
       zerocopy = versionOf "zerocopy";
       zerocopy-derive = versionOf "zerocopy-derive";
@@ -199,6 +224,6 @@ in
       install -Dm444 udev/60-voidport.rules "$out/lib/udev/rules.d/60-voidport.rules"
     '';
     passthru = (previous.passthru or { }) // {
-      inherit wireCrate sessionCrate linted crateInputs hostTests;
+      inherit wireCrate sessionCrate mountAbiCrate linted crateInputs hostTests;
     };
   })

@@ -12,11 +12,12 @@ use kernel::sync::aref::ARef;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use kernel::task::Task;
 
+use crate::dial_failure::DialErrnos;
 use crate::thread::Thread;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{FrameWriter, FRAME_HEADER_LEN};
 use voidport_proto::ops::handshake::{HelloReply, RemovedNames, TOKEN_LEN_MAX};
-use voidport_session::handshake::{self, HandshakeError, Negotiated};
+use voidport_session::handshake::{self, HandshakeError, Negotiated, RefusalErrnos};
 
 use crate::network::{NetworkWatch, WatchError};
 use crate::socket::{Endpoint, Network, Stream, Unconnected};
@@ -76,10 +77,13 @@ impl Dial {
     /// The failure class the session core judges a failed dial by.
     pub fn failure(self) -> handshake::Failure {
         use handshake::Failure;
+        let errnos = dial_errnos();
         match self {
-            Self::Refused(error) => Failure::Refused(refusal(error)),
-            Self::Handshake(error) => error.failure(|status| refusal(Error::from_errno(status))),
-            Self::Connect(error) => Failure::of_connect_errno(-error.to_errno()),
+            Self::Refused(error) => Failure::Refused(errnos.refusal(error)),
+            Self::Handshake(error) => {
+                error.failure(|status| errnos.refusal(Error::from_errno(status)))
+            }
+            Self::Connect(error) => errnos.connect_failure(error),
             // A device may come back, as a server behind an endpoint may.
             Self::Transport(_) | Self::NoDevice => Failure::Transport,
             Self::FamilyUnavailable | Self::TooLong => Failure::Local,
@@ -87,8 +91,20 @@ impl Dial {
     }
 }
 
-fn refusal(error: Error) -> handshake::Refusal {
-    handshake::Refusal::from_linux_errno(-error.to_errno())
+/// The errno codes of this kernel that decide the class of a failed dial.
+fn dial_errnos() -> DialErrnos<Error> {
+    DialErrnos {
+        refusals: RefusalErrnos {
+            intr: EINTR,
+            again: EAGAIN,
+            busy: EBUSY,
+            nomem: ENOMEM,
+            mfile: EMFILE,
+            nfile: ENFILE,
+        },
+        econnrefused: crate::errno::econnrefused(),
+        enoent: ENOENT,
+    }
 }
 
 /// The session token of a session this mount opened, with which every

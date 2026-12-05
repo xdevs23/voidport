@@ -17,8 +17,8 @@ use vhost::vhost_user::{
     VhostUserFrontend as _, VhostUserFrontendReqHandler, VhostUserProtocolFeatures,
 };
 use voidport_keeper::channel::BackendChannel;
+use voidport_linux_limits::LIMITS;
 use voidport_proto::frame::Frame;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::message::RequestBody;
 
 use crate::frontend::{Device, REPLY_LEN, Wait, frame};

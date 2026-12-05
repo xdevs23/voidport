@@ -88,8 +88,6 @@ let
       path = "${../../crates/voidport-proto}/src/lib.rs"
       [dependencies]
       zerocopy = { version = "=0.8.56", features = ["derive"] }
-      [features]
-      userspace = []
       EOF
       cat > session/Cargo.toml <<'EOF'
       [package]

@@ -1,0 +1,13 @@
+[package]
+name = "voidport-linux-limits"
+description = "The voidport wire bounds of Linux, from its uapi headers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+linux-raw-sys = { workspace = true }
+voidport-proto = { workspace = true }
+
+[lints]
+workspace = true

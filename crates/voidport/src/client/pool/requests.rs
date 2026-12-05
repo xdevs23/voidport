@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
+use voidport_linux_limits::LIMITS;
 use voidport_memory::Reserved;
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::Frame;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{RequestBody, ResponseBody, ResponseOutcome};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::{

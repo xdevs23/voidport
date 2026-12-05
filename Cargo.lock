@@ -2830,7 +2830,9 @@ dependencies = [
  "voidport-control",
  "voidport-fuse",
  "voidport-inotify",
+ "voidport-linux-limits",
  "voidport-memory",
+ "voidport-mount-abi",
  "voidport-proto",
  "voidport-rules",
  "voidport-session",
@@ -2881,6 +2883,7 @@ dependencies = [
  "tokio",
  "tracing",
  "voidport-control",
+ "voidport-linux-limits",
  "voidport-proto",
  "voidport-test-support",
  "voidport-tui",
@@ -2935,6 +2938,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "voidport-linux-limits"
+version = "2.0.0-beta8"
+dependencies = [
+ "linux-raw-sys",
+ "voidport-proto",
+]
+
+[[package]]
 name = "voidport-lkml"
 version = "2.0.0-beta8"
 dependencies = [
@@ -2979,6 +2990,10 @@ dependencies = [
  "tokio",
  "tracing",
 ]
+
+[[package]]
+name = "voidport-mount-abi"
+version = "2.0.0-beta8"
 
 [[package]]
 name = "voidport-proto"
@@ -3055,6 +3070,7 @@ dependencies = [
  "tokio",
  "voidport",
  "voidport-control",
+ "voidport-linux-limits",
  "voidport-proto",
  "voidport-spawn",
  "voidport-test-support",
@@ -3078,6 +3094,7 @@ version = "2.0.0-beta8"
 dependencies = [
  "rustix",
  "voidport-control",
+ "voidport-linux-limits",
  "voidport-proto",
  "voidport-test-support",
  "voidportd",
@@ -3113,6 +3130,7 @@ dependencies = [
  "toml",
  "voidport",
  "voidport-control",
+ "voidport-linux-limits",
  "voidport-proto",
  "voidport-spawn",
  "voidport-test-host",
@@ -3165,6 +3183,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+ "voidport-linux-limits",
  "voidport-proto",
  "zerocopy",
 ]
@@ -3203,6 +3222,7 @@ dependencies = [
  "vmm-sys-util",
  "voidport-control",
  "voidport-keeper",
+ "voidport-linux-limits",
  "voidport-memory",
  "voidport-proto",
  "voidport-pty",

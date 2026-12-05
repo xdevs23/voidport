@@ -794,7 +794,8 @@ fn a_consumer_that_stops_reading_converges_on_the_current_set_and_costs_nobody_e
 }
 
 fn path_bound() -> usize {
-    use voidport_proto::limits::{LIMITS, Part};
+    use voidport_linux_limits::LIMITS;
+    use voidport_proto::limits::Part;
 
     LIMITS.bound(Part::Path).expect("a path is bounded") as usize
 }

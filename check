@@ -15,6 +15,7 @@ exec slots/slots.py nix develop path:. -c bash -c '
   # The sysroot of the target without a standard library is set through the
   # flag, so the host build above is unaffected.
   RUSTFLAGS="--sysroot=$VOIDPORT_NO_STD_SYSROOT" \
-    cargo check -p voidport-session -p voidport-rules --target "$VOIDPORT_NO_STD_TARGET"
+    cargo check -p voidport-session -p voidport-mount-abi -p voidport-rules \
+      --target "$VOIDPORT_NO_STD_TARGET"
   cargo test --workspace "$@"
 ' bash "$@"

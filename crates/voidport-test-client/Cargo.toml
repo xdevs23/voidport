@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 voidport = { workspace = true }
 voidport-control = { workspace = true }
+voidport-linux-limits = { workspace = true }
 voidport-proto = { workspace = true }
 voidport-spawn = { workspace = true }
 voidport-test-support = { workspace = true }

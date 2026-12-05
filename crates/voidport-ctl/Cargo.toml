@@ -17,7 +17,8 @@ thiserror = { workspace = true, features = ["std"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
-voidport-proto = { workspace = true, features = ["userspace"] }
+voidport-linux-limits = { workspace = true }
+voidport-proto = { workspace = true }
 voidport-tui = { workspace = true }
 voidport-test-support = { workspace = true }
 tokio = { workspace = true }

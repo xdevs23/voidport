@@ -24,7 +24,7 @@ use rustix::mount::{
     fsconfig_set_binary, fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen, fspick,
     mount_remount, move_mount,
 };
-use voidport_session::options::{MountOption, ValueKind};
+use voidport_mount_abi::{MountOption, ValueKind};
 
 pub use self::log::KernelLog;
 pub use self::options::KernelMountOptions;

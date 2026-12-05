@@ -2,9 +2,11 @@
 resolver = "3"
 members = [
     "crates/voidport-proto",
+    "crates/voidport-linux-limits",
     "crates/voidport-memory",
     "crates/voidport-tasks",
     "crates/voidport-session",
+    "crates/voidport-mount-abi",
     "crates/voidport-control",
     "crates/voidport-rules",
     "crates/voidportd",
@@ -45,8 +47,11 @@ voidport-keeper = { path = "crates/voidport-keeper" }
 voidport-memory = { path = "crates/voidport-memory" }
 voidport-tasks = { path = "crates/voidport-tasks" }
 voidport-proto = { path = "crates/voidport-proto" }
-# no_std and MIT, so the GPL-2.0-only kernel client may link it.
+voidport-linux-limits = { path = "crates/voidport-linux-limits" }
 voidport-session = { path = "crates/voidport-session" }
+# The Linux mount options, no_std and MIT, so the GPL-2.0-only kernel client
+# may link it.
+voidport-mount-abi = { path = "crates/voidport-mount-abi" }
 voidport-pty = { path = "crates/voidport-pty" }
 voidport-rules = { path = "crates/voidport-rules" }
 voidport-test-host = { path = "crates/voidport-test-host" }

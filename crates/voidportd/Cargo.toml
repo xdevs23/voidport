@@ -8,8 +8,9 @@ autotests = false
 
 [dependencies]
 voidport-control = { workspace = true, features = ["client"] }
+voidport-linux-limits = { workspace = true }
 voidport-memory = { workspace = true }
-voidport-proto = { workspace = true, features = ["userspace"] }
+voidport-proto = { workspace = true }
 voidport-rules = { workspace = true }
 voidport-session = { workspace = true }
 voidport-socket = { workspace = true }

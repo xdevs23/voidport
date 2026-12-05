@@ -11,10 +11,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use voidport::client::{Client, Origin};
 use voidport::subscribe::Recall;
 use voidport::url::Endpoint;
+use voidport_linux_limits::LIMITS;
 use voidport_proto::frame::{
     FLAG_RESPONSE, FRAME_HEADER_LEN, Frame, FrameHeader, FrameWriter, Parsed,
 };
-use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{Follows, RequestBody};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::recall::{Grants, Recall as RecallBody};

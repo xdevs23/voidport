@@ -19,11 +19,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Notify, mpsc, oneshot};
+use voidport_linux_limits::LIMITS;
 use voidport_memory::{Attempt, Buffer, Failure, Memory, Refused, Reserved};
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameKind, FrameWriter, Parsed};
-use voidport_proto::limits::LIMITS;
 use voidport_proto::message::{Follows, RequestBody};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::CancelRequest;

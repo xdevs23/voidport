@@ -1,7 +1,6 @@
-//! The decisions of a voidport client session, shared by the userspace client
-//! and the in-kernel client. The crate does no I/O: frames, instants and the
-//! seed enter as arguments, and every outcome leaves as a value. It depends on
-//! [`voidport_proto`] and `core` only.
+//! The decisions of a voidport client session. The crate does no I/O: frames,
+//! instants and the seed enter as arguments, and every outcome leaves as a
+//! value. It depends on [`voidport_proto`] and `core` only.
 //!
 //! One reconnect task makes every transition out of Connected, and every report
 //! of a connection loss goes to that task. A report contains the generation it
@@ -40,7 +39,6 @@ pub mod forgets;
 pub mod handshake;
 pub mod interrupt;
 pub mod metadata;
-pub mod options;
 pub mod owed;
 pub mod pool;
 pub mod probe;

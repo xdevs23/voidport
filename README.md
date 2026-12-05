@@ -351,6 +351,6 @@ SPDX identifier of the license.
 | Component | License |
 |---|---|
 | `voidportd`, `voidport-rules` | AGPL-3.0-only |
-| `voidport-proto`, `voidport-session` | MIT |
+| `voidport-proto`, `voidport-session`, `voidport-mount-abi` | MIT |
 | the kernel module `voidport.ko` and its udev rule, the crates `voidport-kernel-options` and `mapping-test`, and the build, tests and tooling of the module, the kernel ladder included | GPL-2.0-only |
 | every other crate and file | GPL-3.0-only |

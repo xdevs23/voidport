@@ -696,7 +696,7 @@ pub fn read_message(from: &mut impl io::Read) -> io::Result<Vec<u8>> {
     let follows = loop {
         let needed = match voidport_proto::frame::Frame::parse_prefix(
             &bytes,
-            &voidport_proto::limits::LIMITS,
+            &voidport_linux_limits::LIMITS,
         )
         .map_err(io::Error::other)?
         {

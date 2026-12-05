@@ -18,6 +18,11 @@ pub fn econnreset() -> Error {
     of(bindings::ECONNRESET)
 }
 
+/// Nothing listens at the address a connect went to.
+pub fn econnrefused() -> Error {
+    of(bindings::ECONNREFUSED)
+}
+
 /// The peer is not speaking the protocol.
 pub fn eproto() -> Error {
     of(bindings::EPROTO)

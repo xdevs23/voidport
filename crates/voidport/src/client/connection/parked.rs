@@ -344,9 +344,9 @@ mod tests {
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::UnixStream;
+    use voidport_linux_limits::LIMITS;
     use voidport_memory::Refused;
     use voidport_proto::frame::{Frame, FrameWriter};
-    use voidport_proto::limits::LIMITS;
     use voidport_proto::opcode::Opcode;
     use voidport_proto::ops::connection::CancelRequest;
     use voidport_proto::ops::file::ReadResponse;

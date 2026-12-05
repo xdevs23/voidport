@@ -6,8 +6,8 @@
 //! where it starts and fits before the end, so 384 MiB is 256 MiB and then
 //! 128 MiB.
 //!
-//! The caller stores the free blocks, through [`FreeBlocks`], so the kernel
-//! can keep them in storage whose insert fails without a panic. Every change
+//! The caller stores the free blocks, through [`FreeBlocks`], so storage whose
+//! insert can fail without panicking can hold them. Every change
 //! inserts the blocks that replace others before it removes those, and a
 //! refused insert removes what the change inserted before it, so no page is
 //! lost from the record.

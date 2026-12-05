@@ -134,7 +134,7 @@ mod tests {
     use super::*;
     use crate::fixed::FixedFrame;
     use crate::frame::{FRAME_HEADER_LEN, Frame};
-    use crate::limits::LIMITS;
+    use crate::limits::tests::UAPI;
     use crate::message::{REQUEST_HEAD_LEN, RequestHead, ResponseOutcome};
 
     const BODY: usize = FRAME_HEADER_LEN + REQUEST_HEAD_LEN;
@@ -173,7 +173,7 @@ mod tests {
         for access in [WindowAccess::Read, WindowAccess::ReadWrite] {
             let sent = MapWindowRequest::new(7, 1 << 20, 3 << 21, 1 << 21, access);
             let frame = FixedFrame::request(9, &head(), &sent).expect("encodes");
-            let parsed = Frame::parse(&frame, &LIMITS).expect("parses");
+            let parsed = Frame::parse(&frame, &UAPI).expect("parses");
             assert_eq!(parsed.opcode(), Ok(Opcode::MapWindow));
             let request = parsed.request::<MapWindowRequest>().expect("a map request");
             assert_eq!(*request.body(), sent);
@@ -186,18 +186,18 @@ mod tests {
     fn an_unmap_request_and_both_replies_round_trip() {
         let sent = UnmapWindowRequest::new(1 << 21, 1 << 21);
         let frame = FixedFrame::request(4, &head(), &sent).expect("encodes");
-        let parsed = Frame::parse(&frame, &LIMITS).expect("parses");
+        let parsed = Frame::parse(&frame, &UAPI).expect("parses");
         let request = parsed.request::<UnmapWindowRequest>().expect("an unmap");
         assert_eq!(*request.body(), sent);
 
         let mapped = FixedFrame::response(9, &MapWindowResponse).expect("encodes");
-        let parsed = Frame::parse(&mapped, &LIMITS).expect("parses");
+        let parsed = Frame::parse(&mapped, &UAPI).expect("parses");
         assert!(matches!(
             parsed.response::<MapWindowResponse>(),
             Ok(ResponseOutcome::Success(_))
         ));
         let unmapped = FixedFrame::response(4, &UnmapWindowResponse).expect("encodes");
-        let parsed = Frame::parse(&unmapped, &LIMITS).expect("parses");
+        let parsed = Frame::parse(&unmapped, &UAPI).expect("parses");
         assert!(matches!(
             parsed.response::<UnmapWindowResponse>(),
             Ok(ResponseOutcome::Success(_))
@@ -248,7 +248,7 @@ mod tests {
             );
             let bytes = frame_carrying(&valid, &invalid);
             assert_eq!(
-                Frame::parse(&bytes, &LIMITS).map(|_| ()),
+                Frame::parse(&bytes, &UAPI).map(|_| ()),
                 Err(error),
                 "the receiver refuses {invalid:?}"
             );
@@ -289,7 +289,7 @@ mod tests {
             );
             let bytes = frame_carrying(&valid, &invalid);
             assert_eq!(
-                Frame::parse(&bytes, &LIMITS).map(|_| ()),
+                Frame::parse(&bytes, &UAPI).map(|_| ()),
                 Err(error),
                 "the receiver refuses {invalid:?}"
             );

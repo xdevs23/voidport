@@ -2,9 +2,9 @@ use super::*;
 use std::path::PathBuf;
 
 use tokio::io::AsyncWriteExt as _;
+use voidport_linux_limits::LIMITS;
 use voidport_proto::frame::FrameWriter;
 use voidport_proto::length::wire_len;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::{PingRequest, PingResponse};
 use voidport_proto::ops::handshake::Pings;

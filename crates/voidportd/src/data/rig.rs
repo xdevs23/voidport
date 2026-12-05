@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rustix::fs::{Mode, OFlags};
+use voidport_linux_limits::LIMITS;
 use voidport_proto::frame::Frame;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::ops::recall::Recall;
 use voidport_session::Window;
 use voidport_test_host::TempDir;

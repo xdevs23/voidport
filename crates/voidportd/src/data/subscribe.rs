@@ -14,11 +14,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
 use voidport_control::NamespaceName;
+use voidport_linux_limits::LIMITS;
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::FrameWriter;
 use voidport_proto::length::wire_len;
-use voidport_proto::limits::LIMITS;
 use voidport_proto::message::NotificationBody;
 use voidport_proto::ops::recall::{NameRemoved, Recall};
 use voidport_proto::ops::share::{

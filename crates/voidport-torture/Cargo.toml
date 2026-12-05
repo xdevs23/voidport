@@ -17,7 +17,8 @@ voidport = { workspace = true }
 # crate's dependency to enable it.
 voidport-control = { workspace = true, features = ["client"] }
 # The lock-storm class speaks the data plane directly; see `wire`.
-voidport-proto = { workspace = true, features = ["userspace"] }
+voidport-proto = { workspace = true }
+voidport-linux-limits = { workspace = true }
 # The shell that starts the servers comes from a thread whose descriptor table
 # contains no file of a mount of the run; see `server`.
 voidport-spawn = { workspace = true }

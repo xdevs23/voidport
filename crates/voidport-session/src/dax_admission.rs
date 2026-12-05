@@ -66,8 +66,8 @@ impl Measurements {
 }
 
 /// Divides `dividend` by `divisor`, returning `(quotient, remainder)`, without
-/// 128-bit division intrinsics (`__udivti3`/`__umodti3`), which the Linux
-/// kernel does not export.
+/// 128-bit division intrinsics (`__udivti3`/`__umodti3`), which not every
+/// `no_std` target links.
 fn div_rem_u128_by_u64(dividend: u128, divisor: u64) -> Option<(u128, u64)> {
     if divisor == 0 {
         return None;

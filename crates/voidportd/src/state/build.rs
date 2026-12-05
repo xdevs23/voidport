@@ -5,7 +5,8 @@ use voidport_control::{
     HostId, IdSentinel, NamespaceSpec, OwnershipSpec, Rule, ShareMode, UnmappedPolicy, XattrRule,
     XattrVerdict,
 };
-use voidport_proto::limits::{LIMITS, Part};
+use voidport_linux_limits::LIMITS;
+use voidport_proto::limits::Part;
 use voidport_rules::{
     HostTarget, IdMap, IdMapError, IdMapping, Name, NamespacePath, Ownership, OwnershipError,
     OwnershipMode, RulePath, RuleSpec, RuleTable, ServerIdentity, SquashIds, TableError,
