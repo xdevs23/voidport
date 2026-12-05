@@ -924,6 +924,53 @@ fn a_pattern_rule_is_its_own_row_and_is_removed_by_its_own_key() {
 }
 
 #[test]
+fn an_allowlist_rule_is_its_own_row_and_is_removed_by_its_names_file() {
+    let mut model = model();
+    model.screen = Screen::Rules;
+    loaded(&mut model);
+    let selected = model.selected_namespace().expect("a selection");
+    let mut store = spec(selected.as_str());
+    store.rules = vec![
+        Rule::new("/nix/store", ShareMode::Rw).with_target("/srv/vm/nix-store"),
+        Rule::new("/nix/store", ShareMode::Ro)
+            .with_target("/nix/store")
+            .with_names_file("closure/store-paths"),
+    ];
+    apply(
+        &mut model,
+        Event::Fetched {
+            fetch: Fetch::Namespace(selected),
+            result: Ok(Reply::Namespace { namespace: store }),
+        },
+    );
+    assert_eq!(
+        model.rule_keys(),
+        vec![
+            "/nix/store".to_owned(),
+            "/nix/store --names-file 'closure/store-paths'".to_owned(),
+        ]
+    );
+
+    model
+        .rule_selection
+        .select("/nix/store --names-file 'closure/store-paths'");
+    press(&mut model, KeyCode::Char('d'));
+    let effects = press_for_effects(&mut model, KeyCode::Char('y'));
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect,
+            Effect::Mutate {
+                request: Request::RuleRemove { path, r#match, names_file, .. },
+                ..
+            } if path == "/nix/store"
+                && r#match.is_none()
+                && names_file.as_deref() == Some("closure/store-paths")
+        )),
+        "the removal names the names file that keys the selected rule: {effects:?}"
+    );
+}
+
+#[test]
 fn a_rule_row_the_server_no_longer_has_clears_the_selection() {
     let mut model = model();
     model.screen = Screen::Rules;

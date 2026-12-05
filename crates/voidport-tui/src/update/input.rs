@@ -210,20 +210,15 @@ fn add_rule(model: &mut Model) -> Vec<Effect> {
     open(model, Dialog::Form(Form::rule_add(name)))
 }
 
-/// The request contains the path and, for a pattern rule, the match of the
-/// selected rule: the path alone would identify another rule where a directory
-/// has both kinds.
+/// The request contains the path and, for a pattern rule or an allowlist rule,
+/// the match or the names file of the selected rule: the path alone would
+/// identify another rule where a directory has several kinds.
 fn remove_rule(model: &mut Model) -> Vec<Effect> {
     // Read off the rule before the dialog, which borrows the model mutably.
-    let selected = model.selected_rule().map(|rule| {
-        (
-            rule.key().to_string(),
-            rule.path.clone(),
-            rule.r#match.clone(),
-        )
-    });
-    let (Some(namespace), Some((key, path, matches))) = (model.selected_namespace(), selected)
-    else {
+    let selected = model
+        .selected_rule()
+        .map(|rule| (rule.key().to_string(), rule.clone()));
+    let (Some(namespace), Some((key, rule))) = (model.selected_namespace(), selected) else {
         model.status = Status::failure("no rule is selected");
         return Vec::new();
     };
@@ -234,8 +229,9 @@ fn remove_rule(model: &mut Model) -> Vec<Effect> {
             description: format!("remove rule {key}"),
             request: Request::RuleRemove {
                 namespace,
-                path,
-                r#match: matches,
+                path: rule.path,
+                r#match: rule.r#match,
+                names_file: rule.names_file,
             },
         }),
     )

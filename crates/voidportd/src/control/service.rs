@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use voidport_control::{
     AdmittedMode, ControlError, ErrorCode, Listener, ListenerInfo, NamespaceName, NamespaceSpec,
-    NamespaceSummary, PathResolution, Reply, Request, Response, Rule, XattrRule,
+    NamespaceSummary, PathResolution, Reply, Request, Response, Rule, RuleKey, XattrRule,
 };
 use voidport_memory::Memory;
 use voidport_rules::{EffectiveMode, NamespacePath, Resolution, TableError, XattrRulesError};
@@ -278,7 +278,15 @@ impl Service {
                 namespace,
                 path,
                 r#match,
-            } => self.rule_remove(&namespace, &path, r#match.as_deref()),
+                names_file,
+            } => self.rule_remove(
+                &namespace,
+                RuleKey {
+                    path: &path,
+                    matches: r#match.as_deref(),
+                    names_file: names_file.as_deref(),
+                },
+            ),
             Request::XattrAdd { namespace, rule } => self.xattr_add(&namespace, rule),
             Request::XattrRemove { namespace, r#match } => self.xattr_remove(&namespace, &r#match),
             Request::OwnershipSet {
@@ -427,27 +435,15 @@ impl Service {
         })
     }
 
-    /// The key is the path plus, for a pattern rule, its match: a directory can
-    /// carry two pattern rules.
-    fn rule_remove(
-        &self,
-        name: &NamespaceName,
-        path: &str,
-        matches: Option<&str>,
-    ) -> Result<Reply, ControlError> {
+    /// The key is the path plus, for a pattern rule, its match and, for a child
+    /// allowlist, its names file: a directory can carry two pattern rules, and a
+    /// literal rule beside an allowlist.
+    fn rule_remove(&self, name: &NamespaceName, key: RuleKey<'_>) -> Result<Reply, ControlError> {
         self.mutate_namespace(name, |spec| {
-            let Some(index) = spec
-                .rules
-                .iter()
-                .position(|rule| rule.keyed_by(path, matches))
-            else {
-                let rule = match matches {
-                    Some(matches) => format!("{path:?} with match {matches:?}"),
-                    None => format!("{path:?}"),
-                };
+            let Some(index) = spec.rules.iter().position(|rule| rule.keyed_by(key)) else {
                 return Err(ControlError::new(
                     ErrorCode::NotFound,
-                    format!("namespace {:?} has no rule at {rule}", spec.name.as_str()),
+                    format!("namespace {:?} has no rule {key}", spec.name.as_str()),
                 ));
             };
             drop(spec.rules.remove(index));

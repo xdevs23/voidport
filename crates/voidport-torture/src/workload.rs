@@ -766,6 +766,7 @@ fn rules(site: &Site<'_>, state: &mut State) -> io::Result<()> {
                 namespace: namespace.clone(),
                 path: path.clone(),
                 r#match: None,
+                names_file: None,
             },
             &[ErrorCode::NotFound],
         )?);
@@ -783,6 +784,7 @@ fn rules(site: &Site<'_>, state: &mut State) -> io::Result<()> {
         namespace: namespace.clone(),
         path: hidden_path.clone(),
         r#match: None,
+        names_file: None,
     };
 
     drop(site.control_call(Class::Rules, &hide, &[ErrorCode::AlreadyExists])?);
@@ -846,6 +848,7 @@ fn re_mode(site: &Site<'_>, namespace: &NamespaceName, path: &str) -> io::Result
                 namespace: namespace.clone(),
                 path: path.to_owned(),
                 r#match: None,
+                names_file: None,
             },
             &[ErrorCode::NotFound],
         )?);
@@ -1221,6 +1224,7 @@ fn hard_stop(site: &Site<'_>, server: &Supervisor, attempt: u64) -> io::Result<(
             namespace: namespace.clone(),
             path: probe.clone(),
             r#match: None,
+            names_file: None,
         },
     ));
 

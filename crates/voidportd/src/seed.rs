@@ -14,7 +14,7 @@ pub mod shared_path;
 
 use std::path::{Path, PathBuf};
 
-use voidport_control::{NamespaceName, NamespaceSpec, OwnershipSpec, Rule, ShareMode};
+use voidport_control::{NamespaceName, NamespaceSpec, OwnershipSpec, Rule, RuleKey, ShareMode};
 use voidport_rules::{PathError, RulePath};
 
 use crate::state::{Listener, StateDocument};
@@ -127,12 +127,12 @@ impl Seed {
             }
         }
         if let Some(existing) = document.namespace_mut(&self.namespace) {
-            // A pattern rule on the seeded directory coexists with this rule, so
-            // ask by path and no match.
+            // A pattern rule or an allowlist on the seeded directory coexists
+            // with this rule, so ask by path alone.
             if !existing
                 .rules
                 .iter()
-                .any(|rule| rule.keyed_by(self.rule_path(), None))
+                .any(|rule| rule.keyed_by(RuleKey::of_path(self.rule_path())))
             {
                 existing.rules.push(self.rule());
                 changed = true;
@@ -184,10 +184,12 @@ impl Seed {
         }
     }
 
-    /// A pattern rule on the same directory is a different rule, not a collision.
+    /// A pattern rule or an allowlist on the same directory is a different
+    /// rule, not a collision.
     fn check_rule(&self, existing: &NamespaceSpec) -> Result<(), SeedError> {
         let path = self.rule_path();
-        let Some(rule) = existing.rules.iter().find(|rule| rule.keyed_by(path, None)) else {
+        let key = RuleKey::of_path(path);
+        let Some(rule) = existing.rules.iter().find(|rule| rule.keyed_by(key)) else {
             return Ok(());
         };
         let seeded = self.rule();
@@ -213,9 +215,11 @@ fn shared_rule_path(directory: &Path) -> Result<String, SeedError> {
     };
     match RulePath::parse(text) {
         Ok(RulePath::Literal(_)) => Ok(text.to_owned()),
-        Ok(RulePath::Wildcard(_) | RulePath::Pattern(_)) => Err(SeedError::WildcardDirectory {
-            path: directory.to_path_buf(),
-        }),
+        Ok(RulePath::Wildcard(_) | RulePath::Pattern(_) | RulePath::Allowlist(_)) => {
+            Err(SeedError::WildcardDirectory {
+                path: directory.to_path_buf(),
+            })
+        }
         Err(source) => Err(SeedError::UnshareableDirectory {
             path: directory.to_path_buf(),
             source,

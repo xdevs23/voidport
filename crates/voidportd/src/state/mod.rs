@@ -1,6 +1,7 @@
 pub mod build;
 pub mod document;
 pub mod lock;
+pub mod names_file;
 pub mod persist;
 
 mod load;

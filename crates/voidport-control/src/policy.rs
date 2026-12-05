@@ -364,12 +364,19 @@ fn enabled() -> bool {
 }
 
 /// `path` is a rule path (`/a/b`, or `/a/*` for the per-directory fallback),
-/// `match` is a glob over the child names of `path`, and `target` is a host
-/// path, absolute or relative to the directory of the state file. The rule
-/// engine validates all three when it builds.
+/// `match` is a glob over the child names of `path`, `target` is a host path,
+/// and `names_file` is a file listing child names of `path`. Both files are
+/// absolute or relative to the directory of the state file. The rule engine
+/// validates the rule when it builds.
 ///
 /// A rule with a `match` is a pattern rule keyed by `(path, match)`, and takes
 /// no target. A path component containing `*` stays the literal name.
+///
+/// A rule with a `names_file` is a child allowlist keyed by `(path,
+/// names_file)`: it admits the listed children of `path` from `target`, which
+/// it needs, and leaves every other child to the rest of the rules. The server
+/// reads the file whenever it builds the namespace, and the state file keeps
+/// only its path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rule {
@@ -379,6 +386,8 @@ pub struct Rule {
     pub r#match: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names_file: Option<String>,
 }
 
 impl Rule {
@@ -389,6 +398,7 @@ impl Rule {
             mode,
             r#match: None,
             target: None,
+            names_file: None,
         }
     }
 
@@ -405,42 +415,60 @@ impl Rule {
     }
 
     #[must_use]
-    pub fn keyed_by(&self, path: &str, matches: Option<&str>) -> bool {
-        self.path == path && self.r#match.as_deref() == matches
+    pub fn with_names_file(mut self, names_file: impl Into<String>) -> Self {
+        self.names_file = Some(names_file.into());
+        self
+    }
+
+    #[must_use]
+    pub fn keyed_by(&self, key: RuleKey<'_>) -> bool {
+        self.key() == key
     }
 
     #[must_use]
     pub fn key(&self) -> RuleKey<'_> {
-        RuleKey::new(
-            &self.path,
-            self.r#match
-                .as_ref()
-                .map(|matches| matches as &dyn fmt::Display),
-        )
+        RuleKey {
+            path: &self.path,
+            matches: self.r#match.as_deref(),
+            names_file: self.names_file.as_deref(),
+        }
     }
 }
 
-/// The one spelling of the pair of path and match, used by `voidport-ctl`, the
-/// terminal interface and the daemon: the `path --match 'glob'` form that
-/// `rule remove` takes. It borrows whatever spells the two halves.
+/// What tells the rules of one namespace apart: a directory can carry a
+/// literal rule, pattern rules and a child allowlist at once. It is spelled the
+/// way `rule remove` takes it, `path --match 'glob'` or `path --names-file
+/// 'file'`, by `voidport-ctl`, the terminal interface and the daemon alike.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RuleKey<'a> {
-    path: &'a dyn fmt::Display,
-    matches: Option<&'a dyn fmt::Display>,
+    pub path: &'a str,
+    pub matches: Option<&'a str>,
+    pub names_file: Option<&'a str>,
 }
 
 impl<'a> RuleKey<'a> {
+    /// The key of the rule at `path` that selects no children by a match or a
+    /// list: a literal or a wildcard rule.
     #[must_use]
-    pub fn new(path: &'a dyn fmt::Display, matches: Option<&'a dyn fmt::Display>) -> Self {
-        Self { path, matches }
+    pub fn of_path(path: &'a str) -> Self {
+        Self {
+            path,
+            matches: None,
+            names_file: None,
+        }
     }
 }
 
 impl fmt::Display for RuleKey<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.matches {
-            Some(matches) => write!(f, "{} --match '{matches}'", self.path),
-            None => write!(f, "{}", self.path),
+        f.write_str(self.path)?;
+        if let Some(matches) = self.matches {
+            write!(f, " --match '{matches}'")?;
         }
+        if let Some(names_file) = self.names_file {
+            write!(f, " --names-file '{names_file}'")?;
+        }
+        Ok(())
     }
 }
 
@@ -748,10 +776,45 @@ mod tests {
             r#"{"path":"/a","mode":"ro"}"#
         );
 
-        assert!(pattern.keyed_by("/a", Some("project-*")));
-        assert!(!pattern.keyed_by("/a", Some("proj-*")));
-        assert!(!pattern.keyed_by("/a", None));
-        assert!(Rule::new("/a", ShareMode::Ro).keyed_by("/a", None));
+        let matching = |matches| RuleKey {
+            matches: Some(matches),
+            ..RuleKey::of_path("/a")
+        };
+        assert!(pattern.keyed_by(matching("project-*")));
+        assert!(!pattern.keyed_by(matching("proj-*")));
+        assert!(!pattern.keyed_by(RuleKey::of_path("/a")));
+        assert!(Rule::new("/a", ShareMode::Ro).keyed_by(RuleKey::of_path("/a")));
+    }
+
+    #[test]
+    fn an_allowlist_rule_carries_its_names_file_and_is_keyed_apart_from_the_base() {
+        let allowlist = Rule::new("/nix/store", ShareMode::Ro)
+            .with_target("/nix/store")
+            .with_names_file("closure/store-paths");
+        assert_eq!(
+            json(&allowlist),
+            r#"{"path":"/nix/store","mode":"ro","target":"/nix/store","names_file":"closure/store-paths"}"#
+        );
+        assert_eq!(
+            parse::<Rule>(
+                r#"{"path":"/nix/store","mode":"ro","target":"/nix/store","names_file":"closure/store-paths"}"#
+            ),
+            allowlist
+        );
+
+        let listed = RuleKey {
+            names_file: Some("closure/store-paths"),
+            ..RuleKey::of_path("/nix/store")
+        };
+        let base = Rule::new("/nix/store", ShareMode::Rw).with_target("vm/nix-store");
+        assert!(allowlist.keyed_by(listed));
+        assert!(!allowlist.keyed_by(RuleKey::of_path("/nix/store")));
+        assert!(base.keyed_by(RuleKey::of_path("/nix/store")));
+        assert!(!base.keyed_by(listed));
+        assert!(!allowlist.keyed_by(RuleKey {
+            names_file: Some("other/store-paths"),
+            ..listed
+        }));
     }
 
     #[test]
@@ -815,6 +878,19 @@ mod tests {
             "/a --match 'project-*'"
         );
         assert_eq!(Rule::new("/a/*", ShareMode::Ro).key().to_string(), "/a/*");
+        assert_eq!(
+            Rule::new("/nix/store", ShareMode::Ro)
+                .with_target("/nix/store")
+                .with_names_file("/srv/closure/store-paths")
+                .key()
+                .to_string(),
+            "/nix/store --names-file '/srv/closure/store-paths'"
+        );
+        assert_eq!(
+            format!("{:?}", RuleKey::of_path("/a")),
+            "/a",
+            "a key debugs as it displays"
+        );
         assert_ne!(
             Rule::new("/a", ShareMode::Ro)
                 .with_match("docs-*")

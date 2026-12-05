@@ -1,7 +1,10 @@
 //! A pattern or a wildcard is the per-directory default for entries without a
-//! literal rule, so it beats subtree inheritance. A deeper literal rule
-//! overrides the subtree it sits in. `hidden` terminates the walk, because a
-//! nonexistent directory has no context to resolve children against.
+//! literal rule, so it beats subtree inheritance. A child allowlist sits
+//! between the two: it names its children like a literal rule, but only within
+//! one host directory, so a literal rule beats it and it beats the defaults. A
+//! deeper literal rule overrides the subtree it sits in. `hidden` terminates
+//! the walk, because a nonexistent directory has no context to resolve children
+//! against.
 //!
 //! Evaluation is live: nothing is precomputed per host entry, so a host
 //! directory created after a rule was written is covered at its next lookup.
@@ -150,6 +153,13 @@ impl RuleTable {
             };
         }
 
+        if let Some(listed) = self
+            .child_allowlist(directory.path())
+            .and_then(|allowlist| allowlist.resolve(name))
+        {
+            return listed;
+        }
+
         if let Some(pattern) = self.pattern(directory.path(), name) {
             match (pattern.effective(), directory.backing()) {
                 (None, _) => return Resolution::Nonexistent,
@@ -196,13 +206,15 @@ impl RuleTable {
 
     /// A synthesized directory ignores `host_names` and lists its visible
     /// structural children. A host-backed directory returns the union of the host
-    /// names, each resolved, and the literal-rule child names
+    /// names, each resolved, and the literal-rule and allowlisted child names
     /// absent from that listing, so re-targeted grafts agree between lookup and
-    /// readdir.
+    /// readdir. A name is listed once, resolved as a lookup resolves it.
     ///
     /// The result is unsorted: host entries come in the order of `host_names`,
-    /// followed by the children that exist only through a rule, in key order of
-    /// the table.
+    /// followed by the children that exist only through a literal rule, in key
+    /// order of the table, and then the allowlisted ones, in name order. The
+    /// rules cannot know whether an allowlisted entry exists on the host, so the
+    /// caller drops one whose lookup finds nothing.
     ///
     /// `host_names` is consumed lazily, and only the entries the rules admit are
     /// stored.
@@ -226,9 +238,12 @@ impl RuleTable {
                 for name in host_names {
                     listing.offer(self, directory, name);
                 }
-                // A literal rule pointing somewhere else has no host child among those names
-                // and must still be listed.
-                for name in self.literal_child_names(directory.path()) {
+                // A literal rule or an allowlist pointing somewhere else has no host child
+                // among those names and must still be listed.
+                let rule_only = self
+                    .literal_child_names(directory.path())
+                    .chain(self.allowlisted_names(directory.path()));
+                for name in rule_only {
                     if !listing.holds(name) {
                         listing.offer(self, directory, name.clone());
                     }
@@ -268,13 +283,12 @@ struct Listing {
 }
 
 impl Listing {
+    /// Lists `name` once, and only if the rules admit it.
     fn offer(&mut self, table: &RuleTable, directory: &DirContext, name: Name) {
         let resolution = table.resolve(directory, &name);
-        if !resolution.is_admitted() {
-            return;
+        if resolution.is_admitted() && self.kept.insert(name.clone()) {
+            self.entries.push(DirEntry { name, resolution });
         }
-        let _new = self.kept.insert(name.clone());
-        self.entries.push(DirEntry { name, resolution });
     }
 
     fn holds(&self, name: &Name) -> bool {

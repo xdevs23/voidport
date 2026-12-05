@@ -2,15 +2,24 @@
 //! of the session, so it runs under the publish lock without a host syscall. A
 //! host-side `chown` or `mkdir` therefore produces no event.
 //!
+//! A share is a literal rule that admits, or the directory of a child
+//! allowlist that nothing else backs: there the allowlist is what makes the
+//! directory reachable, so adding or removing it is an event. An allowlist on
+//! a directory that a literal rule or an enclosing graft already backs is no
+//! share of its own, because it only changes what some children resolve to.
+//!
 //! A wildcard is never enumerated, because the engine cannot name its children
-//! without a host `readdir`. A hidden rule is dropped first, so it appears
-//! neither as an entry nor as an event. A session mounted inside a share
-//! reports the innermost enclosing share as the entry `/`, see [`root_entry`].
+//! without a host `readdir`. The children an allowlist lists are not entries
+//! either: a closure lists thousands, all reached through the share of their
+//! directory. A hidden rule is dropped first, so it appears neither as an
+//! entry nor as an event. A session mounted inside a share reports the
+//! innermost enclosing share as the entry `/`, see [`root_entry`].
 
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 
-use voidport_rules::{EffectiveMode, HostBacking, NamespacePath};
+use voidport_rules::{
+    ChildAllowlist, EffectiveMode, HostBacking, LiteralRule, NamespacePath, RuleTable,
+};
 
 use crate::host::FileKind;
 use crate::namespace::Namespace;
@@ -47,65 +56,92 @@ pub struct ShareEntry {
 /// ordered maps is a merge.
 pub type ShareSet = BTreeMap<String, ShareEntry>;
 
-/// A `BTreeMap` insert and the `String` of each path cannot return an error,
-/// so a refusal of an entry aborts the process.
+/// Each literal rule names its own path, an allowlist share names a path no
+/// literal rule does, and only the mount root is `/`, so no two entries name
+/// one path.
 #[must_use]
 pub fn share_set(namespace: &Namespace, subpath: &NamespacePath) -> ShareSet {
-    let mut entries = ShareSet::new();
-
-    for (path, rule) in namespace.rules().literal_rules() {
-        let Some(mode) = rule.mode.effective() else {
-            continue;
-        };
-        if path.depth() <= subpath.depth() {
-            // At or above the mount root: the session sees its own root as the
-            // `/` entry.
-            continue;
-        }
-        if path.prefix(subpath.depth()) != *subpath {
-            // Outside the subtree: a session may not learn about rules its scope
-            // excludes.
-            continue;
-        }
+    let rules = namespace.rules();
+    let literal_entries = literal_shares(rules).map(|(path, mode, rule)| {
         let entry = ShareEntry {
             mode,
             kind: kind_of(namespace, rule.backing.as_ref()),
         };
-        add_once(&mut entries, relative(path, subpath.depth()), entry);
-    }
-
-    if let Some(entry) = root_entry(namespace, subpath) {
-        add_once(&mut entries, "/".to_owned(), entry);
-    }
-    entries
+        (path, entry)
+    });
+    let allowlist_entries = allowlist_shares(rules).map(|(path, allowlist)| {
+        let entry = ShareEntry {
+            mode: allowlist.mode(),
+            kind: ShareKind::Directory,
+        };
+        (path, entry)
+    });
+    let below_root = literal_entries
+        .chain(allowlist_entries)
+        .filter(|(path, _)| lies_below(path, subpath))
+        .map(|(path, entry)| (relative(path, subpath.depth()), entry));
+    let root = root_entry(namespace, subpath).map(|entry| ("/".to_owned(), entry));
+    below_root.chain(root).collect()
 }
 
-/// Each literal rule names its own path, and only the mount root is `/`.
-fn add_once(entries: &mut ShareSet, path: String, entry: ShareEntry) {
-    match entries.entry(path) {
-        Entry::Vacant(vacant) => {
-            let _added = vacant.insert(entry);
-        }
-        Entry::Occupied(taken) => {
-            tracing::error!(path = taken.key(), "two share entries name one path");
-        }
-    }
+/// The path of every share of `rules`, whatever subpath a session mounts.
+pub fn shared_paths(rules: &RuleTable) -> impl Iterator<Item = &NamespacePath> {
+    let literal_paths = literal_shares(rules).map(|(path, _, _)| path);
+    let allowlist_paths = allowlist_shares(rules).map(|(path, _)| path);
+    literal_paths.chain(allowlist_paths)
+}
+
+/// Every literal rule that admits, with its mode.
+fn literal_shares(
+    rules: &RuleTable,
+) -> impl Iterator<Item = (&NamespacePath, EffectiveMode, &LiteralRule)> {
+    rules
+        .literal_rules()
+        .filter_map(|(path, rule)| Some((path, rule.mode.effective()?, rule)))
+}
+
+/// Every allowlist on a directory that only the allowlist makes reachable.
+fn allowlist_shares(rules: &RuleTable) -> impl Iterator<Item = (&NamespacePath, &ChildAllowlist)> {
+    rules
+        .child_allowlists()
+        .filter(|(path, _)| is_synthesized(rules, path))
+}
+
+/// A share at or above the mount root is the `/` entry of the session, and
+/// one outside the subtree is a rule its scope excludes, which a session may
+/// not learn about.
+fn lies_below(path: &NamespacePath, subpath: &NamespacePath) -> bool {
+    path.depth() > subpath.depth() && path.prefix(subpath.depth()) == *subpath
 }
 
 /// Resolves the mount root as the data plane does, not through the innermost
 /// enclosing literal rule: a wildcard such as `/tree/*` decides the mode of a
-/// session mounted at `/tree/sub` although no literal rule names that path.
+/// session mounted at `/tree/sub` although no literal rule names that path. A
+/// synthesized mount root that an allowlist lists children of is that
+/// allowlist's share, with its mode, the namespace root included.
 ///
-/// `None` for a mount on the namespace root or on a synthesized directory, and
-/// for a mount root that resolves to nothing. The kind is `Directory` without
-/// host I/O, because a session over anything else was refused with `ENOTDIR`
-/// at the handshake.
+/// `None` for a mount on a synthesized directory no allowlist lists children
+/// of, and for a mount root that resolves to nothing. The kind is `Directory`
+/// without host I/O, because a session over anything else was refused with
+/// `ENOTDIR` at the handshake.
 fn root_entry(namespace: &Namespace, subpath: &NamespacePath) -> Option<ShareEntry> {
-    let mode = namespace.rules().walk(subpath)?.mode()?;
+    let rules = namespace.rules();
+    let mode = rules
+        .walk(subpath)?
+        .mode()
+        .or_else(|| rules.child_allowlist(subpath).map(ChildAllowlist::mode))?;
     Some(ShareEntry {
         mode,
         kind: ShareKind::Directory,
     })
+}
+
+/// Whether no literal rule, enclosing graft or default backs the directory, so
+/// that only the allowlist on it makes it a share.
+fn is_synthesized(rules: &RuleTable, directory: &NamespacePath) -> bool {
+    rules
+        .walk(directory)
+        .is_some_and(|context| context.mode().is_none())
 }
 
 /// A rule that sets a target is a graft root, whose kind was recorded when it
@@ -131,7 +167,7 @@ mod tests {
     use crate::namespace::PolicyModes;
     use voidport_control::NamespaceName;
     use voidport_rules::{
-        Ownership, OwnershipMode, RuleSpec, RuleTable, ServerIdentity, ShareMode, SquashIds,
+        Name, Ownership, OwnershipMode, RuleSpec, ServerIdentity, ShareMode, SquashIds,
     };
     use voidport_test_host::TempDir;
 
@@ -264,6 +300,100 @@ mod tests {
             RuleSpec::new("/tree/sub", ShareMode::Hidden),
         ]);
         assert!(share_set(&namespace, &path("/tree/sub")).is_empty());
+    }
+
+    fn store_allowlist(store: &str) -> RuleSpec {
+        RuleSpec::new("/nix/store", ShareMode::Ro)
+            .with_target(store)
+            .with_names(["bash", "glibc"].map(|raw| Name::new(raw).expect("valid name")))
+    }
+
+    #[test]
+    fn an_allowlist_that_alone_makes_its_directory_reachable_is_a_share() {
+        let scratch = TempDir::new("share-allowlist-only");
+        let store = scratch.directory("store").display().to_string();
+        drop(scratch.directory("store/bash"));
+        let namespace = namespace(vec![store_allowlist(&store)]);
+
+        let directory = vec![("/".to_owned(), EffectiveMode::Ro, ShareKind::Directory)];
+        assert_eq!(
+            described(&share_set(&namespace, &NamespacePath::root())),
+            vec![(
+                "/nix/store".to_owned(),
+                EffectiveMode::Ro,
+                ShareKind::Directory
+            )]
+        );
+        assert_eq!(
+            described(&share_set(&namespace, &path("/nix"))),
+            vec![("/store".to_owned(), EffectiveMode::Ro, ShareKind::Directory)],
+            "a synthesized parent is no share"
+        );
+        assert_eq!(
+            described(&share_set(&namespace, &path("/nix/store"))),
+            directory,
+            "the allowlist decides its synthesized directory as the mount root"
+        );
+        assert_eq!(
+            described(&share_set(&namespace, &path("/nix/store/bash"))),
+            directory,
+            "a listed child takes the mode of the allowlist"
+        );
+    }
+
+    #[test]
+    fn an_allowlist_on_a_directory_something_else_backs_is_no_share_of_its_own() {
+        let scratch = TempDir::new("share-allowlist-backed");
+        let base = scratch.directory("base").display().to_string();
+        drop(scratch.directory("base/store"));
+        let store = scratch.directory("store").display().to_string();
+
+        let literal = namespace(vec![
+            RuleSpec::new("/nix/store", ShareMode::Rw).with_target(base.as_str()),
+            store_allowlist(&store),
+        ]);
+        assert_eq!(
+            described(&share_set(&literal, &NamespacePath::root())),
+            vec![(
+                "/nix/store".to_owned(),
+                EffectiveMode::Rw,
+                ShareKind::Directory
+            )],
+            "the literal rule on the directory is its share"
+        );
+        assert_eq!(
+            described(&share_set(&literal, &path("/nix/store"))),
+            vec![("/".to_owned(), EffectiveMode::Rw, ShareKind::Directory)]
+        );
+
+        let enclosing = namespace(vec![
+            RuleSpec::new("/nix", ShareMode::Rw).with_target(base.as_str()),
+            store_allowlist(&store),
+        ]);
+        assert_eq!(
+            described(&share_set(&enclosing, &NamespacePath::root())),
+            vec![("/nix".to_owned(), EffectiveMode::Rw, ShareKind::Directory)],
+            "the enclosing graft backs the directory"
+        );
+        assert_eq!(
+            described(&share_set(&enclosing, &path("/nix/store"))),
+            vec![("/".to_owned(), EffectiveMode::Rw, ShareKind::Directory)]
+        );
+    }
+
+    #[test]
+    fn an_allowlist_on_the_namespace_root_is_the_root_entry_of_a_root_mount() {
+        let scratch = TempDir::new("share-allowlist-root");
+        let store = scratch.directory("store").display().to_string();
+        let namespace = namespace(vec![
+            RuleSpec::new("/", ShareMode::Ro)
+                .with_target(store.as_str())
+                .with_names([Name::new("bash").expect("valid name")]),
+        ]);
+        assert_eq!(
+            described(&share_set(&namespace, &NamespacePath::root())),
+            vec![("/".to_owned(), EffectiveMode::Ro, ShareKind::Directory)]
+        );
     }
 
     #[test]

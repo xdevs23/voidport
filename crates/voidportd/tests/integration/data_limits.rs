@@ -469,6 +469,7 @@ fn a_rule_added_or_removed_reaches_a_mounted_session_at_its_next_lookup() {
         namespace: project.clone(),
         path: "/project/secret".to_owned(),
         r#match: None,
+        names_file: None,
     });
     assert_eq!(
         client.lookup(ROOT, "secret").expect_err("hidden again"),
@@ -541,6 +542,7 @@ fn a_directory_graft_downgraded_to_read_only_binds_at_the_next_child_operation()
         namespace: plain.clone(),
         path: "/tree".to_owned(),
         r#match: None,
+        names_file: None,
     });
     control.apply(&Request::RuleAdd {
         namespace: plain.clone(),
@@ -599,6 +601,7 @@ fn removing_a_directory_graft_reaches_a_mounted_session_at_its_next_child_lookup
         namespace: plain.clone(),
         path: "/tree".to_owned(),
         r#match: None,
+        names_file: None,
     });
 
     assert_eq!(
@@ -645,6 +648,7 @@ fn re_targeting_a_directory_graft_reaches_a_mounted_session_at_its_next_child_lo
         namespace: plain.clone(),
         path: "/tree".to_owned(),
         r#match: None,
+        names_file: None,
     });
     control.apply(&Request::RuleAdd {
         namespace: plain.clone(),

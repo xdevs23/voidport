@@ -117,9 +117,10 @@ impl fmt::Display for NamespacePath {
     }
 }
 
-/// The three kinds are disjoint keys: a literal rule at `/a`, a wildcard rule
-/// `/a/*` and a pattern rule on `/a` coexist. A pattern is keyed by `(directory,
-/// match)`.
+/// The four kinds are disjoint keys: a literal rule at `/a`, a wildcard rule
+/// `/a/*`, a pattern rule on `/a` and a child allowlist on `/a` coexist. A
+/// pattern is keyed by `(directory, match)`, and a directory has at most one
+/// child allowlist.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RulePath {
     Literal(NamespacePath),
@@ -127,6 +128,8 @@ pub enum RulePath {
     /// Boxed so that a rule key is as wide as a namespace path: keys travel
     /// inside every table error, which is returned by value.
     Pattern(Box<PatternKey>),
+    /// The directory whose listed children a child allowlist admits.
+    Allowlist(NamespacePath),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -184,17 +187,37 @@ impl RulePath {
         Ok(Self::pattern(directory, matches))
     }
 
+    /// The path names the directory whose listed children the allowlist admits.
+    /// The root is allowed, and a `*` component is refused.
+    ///
+    /// # Errors
+    ///
+    /// As [`NamespacePath::parse`], plus [`PathError::WildcardWithNames`] for a
+    /// `*` component.
+    pub fn parse_allowlist(path: &str) -> Result<Self, PathError> {
+        let directory = NamespacePath::parse(path)?;
+        if directory
+            .components()
+            .iter()
+            .any(|component| component.as_bytes() == WILDCARD.as_bytes())
+        {
+            return Err(PathError::WildcardWithNames);
+        }
+        Ok(Self::Allowlist(directory))
+    }
+
     #[must_use]
     pub fn pattern(directory: NamespacePath, matches: Pattern) -> Self {
         Self::Pattern(Box::new(PatternKey { directory, matches }))
     }
 
     /// The namespace path the rule is attached to: the entry itself for a
-    /// literal rule, the parent directory for a wildcard or pattern rule.
+    /// literal rule, the parent directory for a wildcard, pattern or allowlist
+    /// rule.
     #[must_use]
     pub fn path(&self) -> &NamespacePath {
         match self {
-            Self::Literal(path) | Self::Wildcard(path) => path,
+            Self::Literal(path) | Self::Wildcard(path) | Self::Allowlist(path) => path,
             Self::Pattern(key) => &key.directory,
         }
     }
@@ -213,22 +236,25 @@ impl RulePath {
     pub fn matches(&self) -> Option<&Pattern> {
         match self {
             Self::Pattern(key) => Some(&key.matches),
-            Self::Literal(_) | Self::Wildcard(_) => None,
+            Self::Literal(_) | Self::Wildcard(_) | Self::Allowlist(_) => None,
         }
     }
 }
 
 impl fmt::Display for RulePath {
-    /// The path of a literal rule, `<directory>/*` for a wildcard, and
-    /// `<directory> --match '<glob>'` for a pattern. This is a second spelling of
-    /// `voidport_control::RuleKey`. The engine does not depend on the protocol
-    /// crate. The protocol crate cannot depend on this one.
+    /// The path of a literal rule, `<directory>/*` for a wildcard,
+    /// `<directory> --match '<glob>'` for a pattern and `<directory>
+    /// --names-file` for a child allowlist. This is a second spelling of
+    /// `voidport_control::RuleKey`, without the file, which the engine never
+    /// sees. The engine does not depend on the protocol crate. The protocol
+    /// crate cannot depend on this one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Literal(path) => write!(f, "{path}"),
             Self::Wildcard(dir) if dir.is_root() => write!(f, "/{WILDCARD}"),
             Self::Wildcard(dir) => write!(f, "{dir}/{WILDCARD}"),
             Self::Pattern(key) => write!(f, "{} --match '{}'", key.directory, key.matches),
+            Self::Allowlist(dir) => write!(f, "{dir} --names-file"),
         }
     }
 }
@@ -251,6 +277,10 @@ pub enum PathError {
     WildcardWithMatch,
     #[error("invalid match: {source}")]
     InvalidMatch { source: PatternError },
+    #[error("allowlist rule path must name a directory without a `{WILDCARD}` component")]
+    WildcardWithNames,
+    #[error("a rule cannot set both `match` and `names_file`")]
+    MatchWithNames,
 }
 
 #[cfg(test)]
@@ -442,6 +472,48 @@ mod tests {
         assert_eq!(
             RulePath::parse_match("a/b", "x*"),
             Err(PathError::NotAbsolute)
+        );
+    }
+
+    #[test]
+    fn a_child_allowlist_is_keyed_by_its_directory_alone() {
+        let rule = RulePath::parse_allowlist("//nix//store/").unwrap();
+        assert_eq!(
+            rule,
+            RulePath::Allowlist(NamespacePath::parse("/nix/store").unwrap())
+        );
+        assert_eq!(rule.path(), &NamespacePath::parse("/nix/store").unwrap());
+        assert!(!rule.is_pattern());
+        assert!(!rule.is_wildcard());
+        assert_eq!(rule.matches(), None);
+        assert_eq!(rule.to_string(), "/nix/store --names-file");
+        assert_ne!(rule, RulePath::parse("/nix/store").unwrap());
+
+        let root = RulePath::parse_allowlist("/").unwrap();
+        assert_eq!(root.path(), &NamespacePath::root());
+        assert_eq!(root.to_string(), "/ --names-file");
+    }
+
+    #[test]
+    fn a_child_allowlist_is_refused_on_a_wildcard_path() {
+        assert_eq!(
+            RulePath::parse_allowlist("/nix/*"),
+            Err(PathError::WildcardWithNames)
+        );
+        assert_eq!(
+            RulePath::parse_allowlist("/*/store"),
+            Err(PathError::WildcardWithNames)
+        );
+        assert_eq!(
+            RulePath::parse_allowlist("nix/store"),
+            Err(PathError::NotAbsolute)
+        );
+        assert_eq!(
+            RulePath::parse_allowlist("/nix/../store"),
+            Err(PathError::Component {
+                index: 1,
+                source: NameError::ParentDir,
+            })
         );
     }
 

@@ -198,6 +198,7 @@ fn the_command_emits_the_documented_json_lines() {
         namespace: namespace("work"),
         path: "/tree/docs".to_owned(),
         r#match: None,
+        names_file: None,
     });
     assert_eq!(stream.next_removed(), "/tree/docs");
 
@@ -785,6 +786,7 @@ fn the_example_mount_manager_drives_real_mounts() {
         namespace: namespace("work"),
         path: "/docs".to_owned(),
         r#match: None,
+        names_file: None,
     });
     let unmounted = support::eventually(PATIENCE, || !root.join("docs").join("note.txt").exists());
     server.connect().apply(&Request::RuleAdd {

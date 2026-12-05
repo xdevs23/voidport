@@ -229,6 +229,7 @@ fn removing_a_pattern_hides_its_family_at_the_next_lookup_and_spares_an_open_han
         namespace: family(),
         path: "/family".to_owned(),
         r#match: Some("project-*".to_owned()),
+        names_file: None,
     });
     assert!(matches!(response, Response::Ok { .. }), "{response:?}");
 

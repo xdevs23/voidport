@@ -5,7 +5,7 @@ use voidport_test_server as support;
 use support::Dial;
 use support::fixture::Fixture;
 use support::wire::{ShareLine, ShareNotification, WireClient, status};
-use voidport_control::{Reply, Request, Rule, ShareMode};
+use voidport_control::{NamespaceSpec, Reply, Request, Rule, ShareMode};
 
 fn name(raw: &str) -> voidport_control::NamespaceName {
     voidport_control::NamespaceName::new(raw).expect("a valid namespace name")
@@ -25,6 +25,7 @@ fn remove_rule(fixture: &Fixture, namespace: &str, path: &str) {
         namespace: name(namespace),
         path: path.to_owned(),
         r#match: None,
+        names_file: None,
     });
 }
 
@@ -34,6 +35,7 @@ fn remove_pattern(fixture: &Fixture, namespace: &str, path: &str, matches: &str)
         namespace: name(namespace),
         path: path.to_owned(),
         r#match: Some(matches.to_owned()),
+        names_file: None,
     });
 }
 
@@ -336,6 +338,120 @@ fn pattern_churn_is_silent_at_the_share_and_moves_only_the_inner_root_entry() {
         enclosing.share_snapshot(),
         vec![ShareLine::new("/", "rw", "directory")],
         "and its entry set is what it always was"
+    );
+}
+
+/// An allowlist of the fixture's `tree` whose names file lies beside the state
+/// file.
+fn tree_allowlist(fixture: &Fixture, path: &str, names: &str) -> Rule {
+    drop(fixture.directory.write("closure", names));
+    Rule::new(path, ShareMode::Ro)
+        .with_target(fixture.graft_root().display().to_string())
+        .with_names_file("closure")
+}
+
+fn remove_allowlist(fixture: &Fixture, namespace: &str, path: &str) {
+    let mut control = fixture.server.connect();
+    control.apply(&Request::RuleRemove {
+        namespace: name(namespace),
+        path: path.to_owned(),
+        r#match: None,
+        names_file: Some("closure".to_owned()),
+    });
+}
+
+#[test]
+fn an_allowlist_that_alone_makes_its_directory_reachable_is_a_share() {
+    let fixture = Fixture::start("subscribe-allowlist-only");
+    let allowlist = tree_allowlist(&fixture, "/nix/store", "sub\ndata.bin\n");
+    let mut namespace = NamespaceSpec::new(name("store"));
+    namespace.rules = vec![allowlist.clone()];
+    fixture
+        .server
+        .connect()
+        .apply(&Request::NamespaceCreate { namespace });
+
+    let mut whole = fixture.server.mount("store", "");
+    whole.subscribe().expect("subscribed");
+    assert_eq!(
+        whole.share_snapshot(),
+        vec![ShareLine::new("/nix/store", "ro", "directory")],
+        "the allowlist directory is the one share, and the listed names are not entries"
+    );
+    let mut inside = fixture.server.mount("store", "/nix/store");
+    inside.subscribe().expect("subscribed");
+    assert_eq!(
+        inside.share_snapshot(),
+        vec![ShareLine::new("/", "ro", "directory")],
+        "a session mounted on the allowlist directory reports it as `/`"
+    );
+
+    remove_allowlist(&fixture, "store", "/nix/store");
+    assert_eq!(
+        whole.share_event(),
+        ShareNotification::Removed("/nix/store".to_owned())
+    );
+    assert_eq!(
+        inside.share_event(),
+        ShareNotification::Removed("/".to_owned())
+    );
+
+    add_rule(&fixture, "store", allowlist);
+    assert_eq!(
+        whole.share_event(),
+        ShareNotification::Added(ShareLine::new("/nix/store", "ro", "directory"))
+    );
+    assert_eq!(
+        inside.share_event(),
+        ShareNotification::Added(ShareLine::new("/", "ro", "directory"))
+    );
+}
+
+#[test]
+fn an_allowlist_on_a_shared_directory_leaves_the_share_to_the_base_rule() {
+    let fixture = Fixture::start("subscribe-allowlist-base");
+    let mut whole = fixture.server.mount("plain", "");
+    whole.subscribe().expect("subscribed");
+    let before = whole.share_snapshot();
+    assert_eq!(
+        before,
+        vec![
+            ShareLine::new("/readonly", "ro", "directory"),
+            ShareLine::new("/tree", "rw", "directory"),
+        ]
+    );
+    let mut inside = fixture.server.mount("plain", "/tree");
+    inside.subscribe().expect("subscribed");
+    assert_eq!(
+        inside.share_snapshot(),
+        vec![ShareLine::new("/", "rw", "directory")]
+    );
+
+    add_rule(
+        &fixture,
+        "plain",
+        tree_allowlist(&fixture, "/tree", "data.bin\n"),
+    );
+    assert_silent(
+        &fixture,
+        "plain",
+        "/tree",
+        &mut [&mut whole, &mut inside],
+        "the base rule stays the share of the directory, `rw`",
+    );
+    let mut fresh = fixture.server.mount("plain", "");
+    fresh.subscribe().expect("subscribed");
+    assert_eq!(fresh.share_snapshot(), before);
+
+    remove_rule(&fixture, "plain", "/tree");
+    assert_eq!(
+        whole.share_event(),
+        ShareNotification::Changed(ShareLine::new("/tree", "ro", "directory")),
+        "without the base rule the allowlist alone makes the directory reachable"
+    );
+    assert_eq!(
+        inside.share_event(),
+        ShareNotification::Changed(ShareLine::new("/", "ro", "directory"))
     );
 }
 

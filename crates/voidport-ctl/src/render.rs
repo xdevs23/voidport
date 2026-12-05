@@ -419,6 +419,41 @@ mod tests {
     }
 
     #[test]
+    fn an_allowlist_rule_renders_its_names_file_beside_the_base_rule() {
+        let rendered = render(&Response::ok(Reply::Namespace {
+            namespace: NamespaceSpec {
+                rules: vec![
+                    Rule::new("/nix/store", ShareMode::Rw).with_target("vm/nix-store"),
+                    Rule::new("/nix/store", ShareMode::Ro)
+                        .with_target("/nix/store")
+                        .with_names_file("closure/store-paths"),
+                ],
+                ..NamespaceSpec::new(name("vm"))
+            },
+        }));
+        let rules: Vec<Vec<&str>> = rendered
+            .lines()
+            .filter(|line| line.contains("/nix/store"))
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                vec!["rw", "/nix/store", "->", "vm/nix-store"],
+                vec![
+                    "ro",
+                    "/nix/store",
+                    "--names-file",
+                    "'closure/store-paths'",
+                    "->",
+                    "/nix/store",
+                ],
+            ],
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn the_simpler_ownership_modes_render_too() {
         let passthrough = render(&Response::ok(Reply::Namespace {
             namespace: NamespaceSpec::new(name("p")),

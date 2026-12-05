@@ -136,6 +136,7 @@ impl RuleCommand {
                 mode,
                 r#match,
                 target,
+                names_file,
             } => Request::RuleAdd {
                 namespace: namespace_name(namespace)?,
                 rule: Rule {
@@ -143,16 +144,19 @@ impl RuleCommand {
                     mode: (*mode).into(),
                     r#match: r#match.clone(),
                     target: target.clone(),
+                    names_file: names_file.clone(),
                 },
             },
             Self::Remove {
                 namespace,
                 path,
                 r#match,
+                names_file,
             } => Request::RuleRemove {
                 namespace: namespace_name(namespace)?,
                 path: path.clone(),
                 r#match: r#match.clone(),
+                names_file: names_file.clone(),
             },
         })
     }
@@ -586,6 +590,7 @@ mod tests {
                 namespace: NamespaceName::new("p").expect("valid"),
                 path: "/a".to_owned(),
                 r#match: Some("project-*".to_owned()),
+                names_file: None,
             }
         );
 
@@ -599,8 +604,97 @@ mod tests {
                 namespace: NamespaceName::new("p").expect("valid"),
                 path: "/a".to_owned(),
                 r#match: None,
+                names_file: None,
             }
         );
+    }
+
+    #[test]
+    fn an_allowlist_rule_is_a_path_and_a_names_file_on_both_commands() {
+        let added = parse(&[
+            "voidport-ctl",
+            "rule",
+            "add",
+            "vm",
+            "/nix/store",
+            "--mode",
+            "ro",
+            "--target",
+            "/nix/store",
+            "--names-file",
+            "closure/store-paths",
+        ])
+        .command
+        .to_request()
+        .expect("valid request");
+        assert_eq!(
+            added,
+            Request::RuleAdd {
+                namespace: NamespaceName::new("vm").expect("valid"),
+                rule: Rule::new("/nix/store", ShareMode::Ro)
+                    .with_target("/nix/store")
+                    .with_names_file("closure/store-paths"),
+            }
+        );
+
+        let removed = parse(&[
+            "voidport-ctl",
+            "rule",
+            "remove",
+            "vm",
+            "/nix/store",
+            "--names-file",
+            "closure/store-paths",
+        ])
+        .command
+        .to_request()
+        .expect("valid request");
+        assert_eq!(
+            removed,
+            Request::RuleRemove {
+                namespace: NamespaceName::new("vm").expect("valid"),
+                path: "/nix/store".to_owned(),
+                r#match: None,
+                names_file: Some("closure/store-paths".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_names_file_and_a_match_are_refused_together() {
+        for command in [
+            &[
+                "voidport-ctl",
+                "rule",
+                "add",
+                "vm",
+                "/nix/store",
+                "--mode",
+                "ro",
+                "--names-file",
+                "store-paths",
+                "--match",
+                "x-*",
+            ][..],
+            &[
+                "voidport-ctl",
+                "rule",
+                "remove",
+                "vm",
+                "/nix/store",
+                "--names-file",
+                "store-paths",
+                "--match",
+                "x-*",
+            ][..],
+        ] {
+            let refused = Cli::try_parse_from(command).expect_err("the two select children apart");
+            assert_eq!(
+                refused.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{refused}"
+            );
+        }
     }
 
     #[test]

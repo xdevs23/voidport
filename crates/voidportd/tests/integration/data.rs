@@ -639,7 +639,7 @@ fn a_created_symlink_carries_the_ownership_contract_too() {
 
 /// No filesystem promises an order, so the expectation is read from the host
 /// each time.
-fn host_order(directory: &std::path::Path) -> Vec<String> {
+pub(crate) fn host_order(directory: &std::path::Path) -> Vec<String> {
     fs::read_dir(directory)
         .expect("listable")
         .map(|entry| {
@@ -1288,6 +1288,7 @@ fn a_listing_entry_is_resolved_under_the_rules_the_namespace_has_when_the_listin
             namespace: namespace.clone(),
             path: path.to_owned(),
             r#match: None,
+            names_file: None,
         });
     }
     control.apply(&Request::RuleAdd {

@@ -109,6 +109,7 @@ impl Fixture {
             namespace,
             path: marker,
             r#match: None,
+            names_file: None,
         });
         for client in clients {
             let removed = client.share_event();

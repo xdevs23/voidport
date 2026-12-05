@@ -31,6 +31,7 @@
 
 extern crate alloc;
 
+pub mod allowlist;
 mod glob;
 pub mod mode;
 pub mod name;
@@ -46,6 +47,7 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 
+pub use allowlist::ChildAllowlist;
 pub use mode::{EffectiveMode, ShareMode};
 pub use name::{Name, NameError};
 pub use ownership::{

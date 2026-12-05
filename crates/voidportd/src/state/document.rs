@@ -211,6 +211,51 @@ mod tests {
     }
 
     #[test]
+    fn an_allowlist_rule_persists_its_names_file_and_nothing_it_lists() {
+        let text = r#"
+            [[namespaces]]
+            name = "vm"
+
+            [[namespaces.rules]]
+            path = "/nix/store"
+            mode = "rw"
+            target = "vm/nix-store"
+
+            [[namespaces.rules]]
+            path = "/nix/store"
+            mode = "ro"
+            target = "/nix/store"
+            names_file = "closure/store-paths"
+        "#;
+        let document = StateDocument::from_toml(text).expect("parses");
+        let rules = &document
+            .namespace(&name("vm"))
+            .expect("the namespace")
+            .rules;
+        assert_eq!(
+            rules,
+            &[
+                Rule::new("/nix/store", ShareMode::Rw).with_target("vm/nix-store"),
+                Rule::new("/nix/store", ShareMode::Ro)
+                    .with_target("/nix/store")
+                    .with_names_file("closure/store-paths"),
+            ]
+        );
+
+        let written = document.to_toml().expect("serializable");
+        assert_eq!(
+            StateDocument::from_toml(&written).expect("parses"),
+            document,
+            "round trip of:\n{written}"
+        );
+        assert_eq!(
+            written.matches("names_file = ").count(),
+            1,
+            "only the allowlist names a file:\n{written}"
+        );
+    }
+
+    #[test]
     fn an_empty_document_is_a_server_with_nothing_configured() {
         let document = StateDocument::from_toml("").expect("parses");
         assert_eq!(document, StateDocument::default());

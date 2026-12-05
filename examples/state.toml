@@ -83,8 +83,17 @@ guest = 0
 #           run of bytes, and a leading `*` skips names starting with `.`).
 #           Two matches on one directory may not cover the same name. A rule
 #           with `match` has no `target`.
-# The most specific rule wins: a literal path, then a match, then `*`, then
-# the rule of the enclosing directory.
+#   names_file
+#           path to a file listing child names of `path` to serve from
+#           `target`, one per line (either a bare name or a path directly
+#           under `target`, such as a Nix closure `store-paths` file).
+#           Relative paths resolve from the directory of this state file, and
+#           the server reloads the file on startup and whenever the namespace
+#           changes. Listed children get this rule's mode; unlisted children
+#           fall through to the other rules on `path`. Requires `target`,
+#           cannot be combined with `match` or `*`, and at most one allowlist
+#           rule is allowed per directory (alongside a literal rule on `path`).
+# Precedence: literal path > listed child name > `match` > `*` > enclosing directory.
 
 [[namespaces.rules]]
 path = "/project"

@@ -64,10 +64,14 @@ requests! {
     RuleRemove {
         namespace: NamespaceName,
         path: String,
-        /// A rule is keyed by the pair of path and match. Absent removes the
-        /// rule that has no match.
+        /// A rule is keyed by its path, match and names file together. Absent
+        /// removes the rule that has no match.
         #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
         r#match: Option<String>,
+        /// Absent removes the rule that has no names file, so the base rule
+        /// of a directory and its child allowlist are removed one at a time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        names_file: Option<String>,
     } => "rule-remove",
     XattrAdd {
         namespace: NamespaceName,
@@ -198,6 +202,7 @@ mod tests {
                     namespace: name("p"),
                     path: "/a".to_owned(),
                     r#match: None,
+                    names_file: None,
                 },
                 r#"{"op":"rule-remove","namespace":"p","path":"/a"}"#,
             ),
@@ -213,8 +218,27 @@ mod tests {
                     namespace: name("p"),
                     path: "/a".to_owned(),
                     r#match: Some("x-*".to_owned()),
+                    names_file: None,
                 },
                 r#"{"op":"rule-remove","namespace":"p","path":"/a","match":"x-*"}"#,
+            ),
+            (
+                Request::RuleAdd {
+                    namespace: name("p"),
+                    rule: Rule::new("/a", ShareMode::Ro)
+                        .with_target("/srv/a")
+                        .with_names_file("names"),
+                },
+                r#"{"op":"rule-add","namespace":"p","rule":{"path":"/a","mode":"ro","target":"/srv/a","names_file":"names"}}"#,
+            ),
+            (
+                Request::RuleRemove {
+                    namespace: name("p"),
+                    path: "/a".to_owned(),
+                    r#match: None,
+                    names_file: Some("names".to_owned()),
+                },
+                r#"{"op":"rule-remove","namespace":"p","path":"/a","names_file":"names"}"#,
             ),
         ]);
     }
@@ -336,6 +360,7 @@ mod tests {
                 namespace: name("p"),
                 path: "/a".to_owned(),
                 r#match: None,
+                names_file: None,
             },
             Request::XattrAdd {
                 namespace: name("p"),

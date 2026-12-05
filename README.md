@@ -108,6 +108,30 @@ $ voidport-ctl resolve project /docs/index.md
 A rule change applies to new lookups and opens. Open handles still have the
 access they were opened with.
 
+Pass `--names-file` to share only specific children of a directory from
+`--target`. The file lists one entry per line: either a bare child name or a
+full path directly under `--target` (so a Nix closure `store-paths` file works
+directly). Unlisted names fall through to the other rules on that directory.
+For example, to expose host closure paths read-only while sending new VM builds
+to a separate writable directory:
+
+```console
+$ voidport-ctl rule add vm /nix/store --mode rw --target /srv/vms/vm/nix-store
+$ voidport-ctl rule add vm /nix/store --mode ro --target /nix/store \
+    --names-file /srv/vms/vm/closure/store-paths
+$ voidport-ctl rule remove vm /nix/store --names-file /srv/vms/vm/closure/store-paths
+```
+
+`state.toml` stores only the `names_file` path, not the listed names. The
+server reloads the file on startup and whenever the namespace changes. The path
+must resolve to a regular file (symlinks to regular files are followed); empty
+lines are skipped and `\r\n` line endings are accepted.
+
+When no other rule shares the directory, the `--names-file` rule makes the
+directory itself a share with that rule's mode (individual listed children are
+not separate shares). When another rule already shares the directory, such as
+`/nix/store --mode rw` above, that base rule remains the share.
+
 Without `--socket`, `voidport-ctl` and `voidportd --tui` use
 `$XDG_STATE_HOME/voidport/control.sock` and then `/run/voidport/control.sock`.
 

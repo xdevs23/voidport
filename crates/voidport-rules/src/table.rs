@@ -4,6 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 
+use super::allowlist::ChildAllowlist;
 use super::mode::ShareMode;
 use super::name::Name;
 use super::path::{NamespacePath, PathError, RulePath};
@@ -113,6 +114,9 @@ pub struct RuleSpec {
     /// The glob over child names, for a pattern rule, which is mode-only.
     pub matches: Option<String>,
     pub target: Option<HostTarget>,
+    /// The child names a child allowlist admits from its target, which it
+    /// needs. Never given with a match.
+    pub names: Option<BTreeSet<Name>>,
 }
 
 impl RuleSpec {
@@ -123,6 +127,7 @@ impl RuleSpec {
             mode,
             matches: None,
             target: None,
+            names: None,
         }
     }
 
@@ -138,10 +143,24 @@ impl RuleSpec {
         self
     }
 
+    #[must_use]
+    pub fn with_names(mut self, names: impl IntoIterator<Item = Name>) -> Self {
+        self.names = Some(names.into_iter().collect());
+        self
+    }
+
+    /// Path first, so the defect reported for a broken rule set is the one at
+    /// the smallest path whatever order the rules came in.
+    fn inspection_order(&self) -> (&str, Option<&str>, Option<&BTreeSet<Name>>) {
+        (&self.path, self.matches.as_deref(), self.names.as_ref())
+    }
+
     fn key(&self) -> Result<RulePath, PathError> {
-        match &self.matches {
-            Some(matches) => RulePath::parse_match(&self.path, matches),
-            None => RulePath::parse(&self.path),
+        match (&self.matches, &self.names) {
+            (Some(_), Some(_)) => Err(PathError::MatchWithNames),
+            (Some(matches), None) => RulePath::parse_match(&self.path, matches),
+            (None, Some(_)) => RulePath::parse_allowlist(&self.path),
+            (None, None) => RulePath::parse(&self.path),
         }
     }
 }
@@ -151,6 +170,17 @@ type KeyedLiterals = BTreeMap<NamespacePath, (ShareMode, Option<HostTarget>)>;
 type KeyedWildcards = BTreeMap<NamespacePath, ShareMode>;
 
 type KeyedPatterns = BTreeMap<NamespacePath, BTreeMap<Pattern, ShareMode>>;
+
+type KeyedAllowlists = BTreeMap<NamespacePath, ChildAllowlist>;
+
+/// Every rule of a set under its key, before the checks that span rules.
+#[derive(Default)]
+struct KeyedRules {
+    literals: KeyedLiterals,
+    wildcards: KeyedWildcards,
+    patterns: KeyedPatterns,
+    allowlists: KeyedAllowlists,
+}
 
 type LiteralChildIndex = BTreeMap<NamespacePath, BTreeMap<Name, NamespacePath>>;
 
@@ -168,6 +198,7 @@ pub struct RuleTable {
     literals: BTreeMap<NamespacePath, LiteralRule>,
     wildcards: KeyedWildcards,
     patterns: KeyedPatterns,
+    allowlists: KeyedAllowlists,
     literal_children: LiteralChildIndex,
     intermediate_children: ChildIndex,
 }
@@ -180,18 +211,26 @@ impl RuleTable {
     /// Returns the first [`TableError`] found. Rules are examined in path order
     /// within each check, so the error is a function of the rule set.
     pub fn build(rules: impl IntoIterator<Item = RuleSpec>) -> Result<Self, TableError> {
-        let (literals, wildcards, patterns) = Self::key_rules(rules)?;
+        let keyed = Self::key_rules(rules)?;
         // A component decision is only well defined once at most one pattern can cover
         // any name.
-        Self::check_pattern_overlap(&patterns)?;
-        Self::check_reachability(&literals, &wildcards, &patterns)?;
-        Self::check_default_backing(&literals, &wildcards, &patterns)?;
-        let literals = Self::derive_backings(literals)?;
-        let (literal_children, intermediate_children) = Self::index_children(&literals);
+        Self::check_pattern_overlap(&keyed.patterns)?;
+        Self::check_reachability(&keyed)?;
+        Self::check_default_backing(&keyed)?;
+        let KeyedRules {
+            literals,
+            wildcards,
+            patterns,
+            allowlists,
+        } = keyed;
+        let literals = Self::derive_backings(literals, &allowlists)?;
+        let (literal_children, intermediate_children) =
+            Self::index_children(&literals, &allowlists);
         Ok(Self {
             literals,
             wildcards,
             patterns,
+            allowlists,
             literal_children,
             intermediate_children,
         })
@@ -246,6 +285,17 @@ impl RuleTable {
     }
 
     #[must_use]
+    pub fn child_allowlist(&self, directory: &NamespacePath) -> Option<&ChildAllowlist> {
+        self.allowlists.get(directory)
+    }
+
+    /// Each allowlist under the directory it lists children of, in path order.
+    /// The share subscription reports such a directory as a share.
+    pub fn child_allowlists(&self) -> impl Iterator<Item = (&NamespacePath, &ChildAllowlist)> {
+        self.allowlists.iter()
+    }
+
+    #[must_use]
     pub fn is_intermediate_child(&self, directory: &NamespacePath, name: &Name) -> bool {
         self.intermediate_children
             .get(directory)
@@ -264,17 +314,30 @@ impl RuleTable {
         if let Some(children) = self.intermediate_children.get(directory) {
             names.extend(children.iter().cloned());
         }
+        names.extend(self.allowlisted_names(directory).cloned());
         names
     }
 
-    /// The server opens these as `O_PATH` descriptors when it builds a namespace.
+    /// The server opens these as `O_PATH` descriptors when it builds a namespace:
+    /// one per distinct target, however many children an allowlist lists.
     #[must_use]
     pub fn graft_targets(&self) -> BTreeSet<&HostTarget> {
         self.literals
             .values()
             .filter_map(|rule| rule.backing.as_ref())
             .map(HostBacking::graft)
+            .chain(self.allowlists.values().map(ChildAllowlist::graft))
             .collect()
+    }
+
+    pub(crate) fn allowlisted_names(
+        &self,
+        directory: &NamespacePath,
+    ) -> impl Iterator<Item = &Name> {
+        self.allowlists
+            .get(directory)
+            .into_iter()
+            .flat_map(ChildAllowlist::names)
     }
 
     pub(crate) fn literal_child_names(
@@ -289,45 +352,76 @@ impl RuleTable {
 
     /// Rules are sorted by key before inspection, so the defect reported for a
     /// broken rule set does not depend on its order.
-    fn key_rules(
-        rules: impl IntoIterator<Item = RuleSpec>,
-    ) -> Result<(KeyedLiterals, KeyedWildcards, KeyedPatterns), TableError> {
+    fn key_rules(rules: impl IntoIterator<Item = RuleSpec>) -> Result<KeyedRules, TableError> {
         let mut sorted: Vec<RuleSpec> = rules.into_iter().collect();
-        sorted
-            .sort_by(|left, right| (&left.path, &left.matches).cmp(&(&right.path, &right.matches)));
-        let mut literals = KeyedLiterals::new();
-        let mut wildcards = KeyedWildcards::new();
-        let mut patterns = KeyedPatterns::new();
+        sorted.sort_by(|left, right| left.inspection_order().cmp(&right.inspection_order()));
+        let mut keyed = KeyedRules::default();
         for rule in sorted {
             let path = rule.key().map_err(|source| TableError::InvalidPath {
                 path: rule.path.clone(),
                 source,
             })?;
             // A pattern rule is mode-only: the backing of the enclosing rule already
-            // supplies what it refines.
-            if rule.target.is_some()
-                && (path.is_wildcard() || path.is_pattern() || rule.mode == ShareMode::Hidden)
-            {
+            // supplies what it refines. An allowlist needs a target and is checked
+            // apart.
+            let refuses_target = match &path {
+                RulePath::Wildcard(_) | RulePath::Pattern(_) => true,
+                RulePath::Literal(_) => rule.mode == ShareMode::Hidden,
+                RulePath::Allowlist(_) => false,
+            };
+            if rule.target.is_some() && refuses_target {
                 return Err(TableError::UnexpectedTarget { path });
             }
+            let RuleSpec {
+                mode,
+                target,
+                names,
+                ..
+            } = rule;
             let occupied = match &path {
-                RulePath::Literal(entry) => literals
-                    .insert(entry.clone(), (rule.mode, rule.target))
+                RulePath::Literal(entry) => keyed
+                    .literals
+                    .insert(entry.clone(), (mode, target))
                     .is_some(),
                 RulePath::Wildcard(directory) => {
-                    wildcards.insert(directory.clone(), rule.mode).is_some()
+                    keyed.wildcards.insert(directory.clone(), mode).is_some()
                 }
-                RulePath::Pattern(key) => patterns
+                RulePath::Pattern(key) => keyed
+                    .patterns
                     .entry(key.directory.clone())
                     .or_default()
-                    .insert(key.matches.clone(), rule.mode)
+                    .insert(key.matches.clone(), mode)
                     .is_some(),
+                RulePath::Allowlist(directory) => {
+                    let allowlist = Self::key_allowlist(&path, mode, target, names)?;
+                    keyed
+                        .allowlists
+                        .insert(directory.clone(), allowlist)
+                        .is_some()
+                }
             };
             if occupied {
                 return Err(TableError::DuplicatePath { path });
             }
         }
-        Ok((literals, wildcards, patterns))
+        Ok(keyed)
+    }
+
+    /// The mode is checked before the target, so a hidden allowlist is refused
+    /// as hidden whether or not it names a target.
+    fn key_allowlist(
+        path: &RulePath,
+        mode: ShareMode,
+        target: Option<HostTarget>,
+        names: Option<BTreeSet<Name>>,
+    ) -> Result<ChildAllowlist, TableError> {
+        let Some(mode) = mode.effective() else {
+            return Err(TableError::HiddenAllowlist { path: path.clone() });
+        };
+        match (target, names) {
+            (Some(target), Some(names)) => Ok(ChildAllowlist::new(target, mode, names)),
+            _ => Err(TableError::AllowlistWithoutTarget { path: path.clone() }),
+        }
     }
 
     /// Refused at the boundary and never adjudicated at lookup: two rules claiming
@@ -349,17 +443,20 @@ impl RuleTable {
         Ok(())
     }
 
-    /// Each component is decided as resolution decides it (literal, then
-    /// pattern, then wildcard), so an admitting pattern makes a deeper rule
-    /// reachable and a hidden pattern cuts the chain like a hidden wildcard.
-    fn check_reachability(
-        literals: &KeyedLiterals,
-        wildcards: &KeyedWildcards,
-        patterns: &KeyedPatterns,
-    ) -> Result<(), TableError> {
+    /// Each component is decided as resolution decides it (literal, then child
+    /// allowlist, then pattern, then wildcard), so a listed child or an admitting
+    /// pattern makes a deeper rule reachable and a hidden pattern cuts the chain
+    /// like a hidden wildcard.
+    fn check_reachability(keyed: &KeyedRules) -> Result<(), TableError> {
+        let KeyedRules {
+            literals,
+            wildcards,
+            patterns,
+            allowlists,
+        } = keyed;
         // A literal rule governs its own last component, so only its ancestors have
-        // to admit it. A wildcard or pattern rule needs its whole directory path
-        // admitted.
+        // to admit it. A wildcard, pattern or allowlist rule needs its whole
+        // directory path admitted.
         let literal_paths = literals
             .keys()
             .map(|path| (RulePath::Literal(path.clone()), path.depth() - 1));
@@ -371,7 +468,13 @@ impl RuleTable {
                 .keys()
                 .map(move |matches| (pattern_rule(directory, matches), directory.depth()))
         });
-        for (rule, admitted_components) in literal_paths.chain(wildcard_paths).chain(pattern_paths)
+        let allowlist_paths = allowlists
+            .keys()
+            .map(|directory| (RulePath::Allowlist(directory.clone()), directory.depth()));
+        for (rule, admitted_components) in literal_paths
+            .chain(wildcard_paths)
+            .chain(pattern_paths)
+            .chain(allowlist_paths)
         {
             let path = rule.path().clone();
             for depth in 0..admitted_components {
@@ -382,6 +485,8 @@ impl RuleTable {
                     Some((ShareMode::Hidden, _)) => Some(RulePath::Literal(entry)),
                     // A literal rule beats both defaults.
                     Some(_) => None,
+                    // A listed child is admitted whatever the defaults say.
+                    None if listing_allowlist(allowlists, &path, depth + 1).is_some() => None,
                     None => match covering_pattern(patterns, &directory, name) {
                         Some((matches, ShareMode::Hidden)) => {
                             Some(pattern_rule(&directory, matches))
@@ -405,11 +510,15 @@ impl RuleTable {
         Ok(())
     }
 
-    fn check_default_backing(
-        literals: &KeyedLiterals,
-        wildcards: &KeyedWildcards,
-        patterns: &KeyedPatterns,
-    ) -> Result<(), TableError> {
+    /// A directory is host-backed below an admitting literal rule and below a
+    /// listed child of an allowlist.
+    fn check_default_backing(keyed: &KeyedRules) -> Result<(), TableError> {
+        let KeyedRules {
+            literals,
+            wildcards,
+            patterns,
+            allowlists,
+        } = keyed;
         let wildcard_rules = wildcards
             .keys()
             .map(|directory| (directory, RulePath::Wildcard(directory.clone())));
@@ -419,8 +528,11 @@ impl RuleTable {
                 .map(move |matches| (directory, pattern_rule(directory, matches)))
         });
         for (directory, rule) in wildcard_rules.chain(pattern_rules) {
-            let grafted = (0..=directory.depth())
-                .any(|depth| matches!(literals.get(&directory.prefix(depth)), Some((mode, _)) if mode.admits()));
+            let grafted = (0..=directory.depth()).any(|depth| {
+                let entry = directory.prefix(depth);
+                literals.get(&entry).is_some_and(|(mode, _)| mode.admits())
+                    || listing_allowlist(allowlists, directory, depth).is_some()
+            });
             if !grafted {
                 return Err(TableError::NotHostBacked { path: rule });
             }
@@ -432,6 +544,7 @@ impl RuleTable {
     /// graft is known before a rule derives from it.
     fn derive_backings(
         keyed: KeyedLiterals,
+        allowlists: &KeyedAllowlists,
     ) -> Result<BTreeMap<NamespacePath, LiteralRule>, TableError> {
         let mut by_depth: Vec<_> = keyed.into_iter().collect();
         by_depth.sort_by_key(|(path, _)| path.depth());
@@ -440,61 +553,112 @@ impl RuleTable {
             let backing = match (mode.admits(), target) {
                 (false, _) => None,
                 (true, Some(target)) => Some(HostBacking::graft_root(target)),
-                (true, None) => Some(Self::derive_backing(&literals, &path).ok_or_else(|| {
-                    TableError::MissingTarget {
+                (true, None) => {
+                    let derived = Self::derive_backing(&literals, allowlists, &path);
+                    Some(derived.ok_or_else(|| TableError::MissingTarget {
                         path: RulePath::Literal(path.clone()),
-                    }
-                })?),
+                    })?)
+                }
             };
-            let _previous = literals.insert(path, LiteralRule { mode, backing });
+            let earlier = literals.insert(path, LiteralRule { mode, backing });
+            debug_assert!(earlier.is_none(), "keyed literals hold each path once");
         }
         Ok(literals)
     }
 
+    /// The innermost ancestor that resolution re-points decides: a literal rule
+    /// on it, or else an allowlist listing it, as resolution orders the two.
     fn derive_backing(
         resolved: &BTreeMap<NamespacePath, LiteralRule>,
+        allowlists: &KeyedAllowlists,
         path: &NamespacePath,
     ) -> Option<HostBacking> {
         (1..path.depth()).rev().find_map(|depth| {
-            resolved
-                .get(&path.prefix(depth))?
-                .backing
-                .as_ref()
-                .map(|backing| backing.extend(&path.components()[depth..]))
+            let entry = path.prefix(depth);
+            match resolved.get(&entry) {
+                Some(rule) => rule
+                    .backing
+                    .as_ref()
+                    .map(|backing| backing.extend(&path.components()[depth..])),
+                None => listing_allowlist(allowlists, path, depth)
+                    .map(|allowlist| allowlist.backing_below(&path.components()[depth - 1..])),
+            }
         })
     }
 
+    /// An allowlist synthesizes its directory and every ancestor that nothing
+    /// else backs, as a literal rule does.
     fn index_children(
         literals: &BTreeMap<NamespacePath, LiteralRule>,
+        allowlists: &KeyedAllowlists,
     ) -> (LiteralChildIndex, ChildIndex) {
-        let mut literal_children = LiteralChildIndex::new();
-        let mut intermediate_children = ChildIndex::new();
-        for (path, rule) in literals {
-            let (directory, name) = (
-                path.prefix(path.depth() - 1),
-                path.components()[path.depth() - 1].clone(),
-            );
-            let _previous = literal_children
-                .entry(directory)
-                .or_default()
-                .insert(name, path.clone());
-            if !rule.mode.admits() {
-                // Nothing is reachable beneath a hidden rule.
-                continue;
-            }
-            for depth in 0..path.depth() - 1 {
-                let _new = intermediate_children
-                    .entry(path.prefix(depth))
-                    .or_default()
-                    .insert(path.components()[depth].clone());
-            }
-        }
+        let literal_children = group_by_directory(
+            literals
+                .keys()
+                .filter_map(|path| Some((path.parent()?, (path.last()?.clone(), path.clone())))),
+        );
+        // Nothing is reachable beneath a hidden rule.
+        let admitting_literals = literals
+            .iter()
+            .filter(|(_, rule)| rule.mode.admits())
+            .map(|(path, _)| (path, path.depth() - 1));
+        let allowlist_directories = allowlists
+            .keys()
+            .map(|directory| (directory, directory.depth()));
+        let intermediate_children = group_by_directory(
+            admitting_literals
+                .chain(allowlist_directories)
+                .flat_map(|(path, components)| leading_components(path, components)),
+        );
         (literal_children, intermediate_children)
     }
 }
 
+/// The first `components` components of `path`, each with the directory
+/// before it.
+fn leading_components(
+    path: &NamespacePath,
+    components: usize,
+) -> impl Iterator<Item = (NamespacePath, Name)> {
+    (0..components).map(move |depth| (path.prefix(depth), path.components()[depth].clone()))
+}
+
+/// Each directory with the children named under it.
+fn group_by_directory<Child, Children>(
+    entries: impl Iterator<Item = (NamespacePath, Child)>,
+) -> BTreeMap<NamespacePath, Children>
+where
+    Child: Clone,
+    Children: FromIterator<Child>,
+{
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+    entries
+        .chunk_by(|(left, _), (right, _)| left == right)
+        .filter_map(|siblings| {
+            let (directory, _) = siblings.first()?;
+            let children = siblings.iter().map(|(_, child)| child.clone()).collect();
+            Some((directory.clone(), children))
+        })
+        .collect()
+}
+
 fn pattern_rule(directory: &NamespacePath, matches: &Pattern) -> RulePath {
     RulePath::pattern(directory.clone(), matches.clone())
+}
+
+/// The allowlist that lists the entry at `path.prefix(depth)`, from the
+/// directory above it, over the not-yet-built table. `None` for the root,
+/// which no directory lists.
+fn listing_allowlist<'a>(
+    allowlists: &'a KeyedAllowlists,
+    path: &NamespacePath,
+    depth: usize,
+) -> Option<&'a ChildAllowlist> {
+    let parent = depth.checked_sub(1)?;
+    allowlists
+        .get(&path.prefix(parent))
+        .filter(|allowlist| allowlist.covers(&path.components()[parent]))
 }
 
 /// Keyed lookup over the not-yet-built table, so validation resolves a
@@ -528,6 +692,10 @@ pub enum TableError {
     NotHostBacked { path: RulePath },
     #[error("rule {path} needs a host target: no enclosing graft supplies one")]
     MissingTarget { path: RulePath },
+    #[error("rule {path} needs a host target")]
+    AllowlistWithoutTarget { path: RulePath },
+    #[error("allowlist rule {path} cannot use mode `hidden`")]
+    HiddenAllowlist { path: RulePath },
 }
 
 #[cfg(test)]

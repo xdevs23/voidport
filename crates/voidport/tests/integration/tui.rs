@@ -52,6 +52,7 @@ fn a_rule_changed_through_the_interface_binds_at_the_guests_next_lookup() {
             namespace: name("plain"),
             path: "/added".to_owned(),
             r#match: None,
+            names_file: None,
         })
         .expect("the server answers")
         .expect("the server accepts the removal");

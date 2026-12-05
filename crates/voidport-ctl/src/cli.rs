@@ -183,6 +183,15 @@ pub enum RuleCommand {
         /// pattern or hidden rule.
         #[arg(long, value_name = "PATH")]
         target: Option<String>,
+        /// File listing child names of PATH to serve from --target, one per
+        /// line (bare name or full path directly under --target, such as a Nix
+        /// closure `store-paths` file). Unlisted children fall through to the
+        /// other rules on PATH. Requires --target. Empty lines are skipped.
+        /// The server reads the file on startup and whenever the namespace
+        /// changes; state.toml stores only this path (absolute or relative to
+        /// the state file directory).
+        #[arg(long, value_name = "PATH", conflicts_with = "match")]
+        names_file: Option<String>,
     },
     /// Remove the rule at a path.
     Remove {
@@ -194,6 +203,11 @@ pub enum RuleCommand {
         /// a pattern rule is keyed by its path and its match together.
         #[arg(long, value_name = "GLOB")]
         r#match: Option<String>,
+        /// Names file of the allowlist rule to remove, exactly as added.
+        /// Allowlist rules are keyed by (path, `names_file`), leaving any base
+        /// rule on PATH intact.
+        #[arg(long, value_name = "PATH", conflicts_with = "match")]
+        names_file: Option<String>,
     },
 }
 

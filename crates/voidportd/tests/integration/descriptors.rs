@@ -711,6 +711,7 @@ fn remove_rule(control: &mut ControlClient, namespace: NamespaceName) {
         namespace,
         path: "/solo".to_owned(),
         r#match: None,
+        names_file: None,
     });
 }
 

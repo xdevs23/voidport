@@ -11,7 +11,7 @@ use support::{RunningServer, TempDir, daemon_config};
 use voidport_control::{
     AdmittedMode, AuthMode, ErrorCode, HostDirectIo, IdMapping, IdSentinel, NamespaceName,
     NamespaceSpec, OwnershipSpec, PathResolution, PermissionMode, Reply, Request, Response, Rule,
-    ShareMode, UnmappedPolicy, XattrRule, XattrVerdict,
+    RuleKey, ShareMode, UnmappedPolicy, XattrRule, XattrVerdict,
 };
 use voidport_test_support::create_directory;
 use voidportd::control::{CONTROL_SOCKET_MODE, ControlSocket, socket::BindError};
@@ -231,6 +231,7 @@ fn every_operation_works_over_the_socket() {
         namespace: name("scratch"),
         path: "/data/*".to_owned(),
         r#match: None,
+        names_file: None,
     });
     let Reply::Namespace { namespace } = client.expect_ok(&Request::NamespaceShow {
         name: name("scratch"),
@@ -288,6 +289,7 @@ fn operations_naming_absent_things_are_refused() {
             namespace: name("nope"),
             path: "/a".to_owned(),
             r#match: None,
+            names_file: None,
         },
         Request::PermissionSet {
             namespace: name("nope"),
@@ -309,6 +311,7 @@ fn operations_naming_absent_things_are_refused() {
             namespace: name("project"),
             path: "/absent".to_owned(),
             r#match: None,
+            names_file: None,
         },
     ] {
         assert_eq!(client.expect_error(&request).code, ErrorCode::NotFound);
@@ -678,6 +681,7 @@ fn pattern_rules_add_persist_and_remove_by_path_and_match() {
                 namespace: name("project"),
                 path: "/project".to_owned(),
                 r#match: Some("absent-*".to_owned()),
+                names_file: None,
             })
             .code,
         ErrorCode::NotFound
@@ -686,6 +690,7 @@ fn pattern_rules_add_persist_and_remove_by_path_and_match() {
         namespace: name("project"),
         path: "/project".to_owned(),
         r#match: Some("project-*".to_owned()),
+        names_file: None,
     });
     let Reply::Namespace { namespace } = client.expect_ok(&Request::NamespaceShow {
         name: name("project"),
@@ -706,7 +711,7 @@ fn pattern_rules_add_persist_and_remove_by_path_and_match() {
     assert!(
         namespace
             .rule("/project")
-            .is_some_and(|rule| rule.keyed_by("/project", None)),
+            .is_some_and(|rule| rule.keyed_by(RuleKey::of_path("/project"))),
         "the literal rule at that path is untouched: {:?}",
         namespace.rules
     );
