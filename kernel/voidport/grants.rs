@@ -290,7 +290,7 @@ pub(crate) struct MountCache {
     gate: Arc<FillGate>,
     inodes: Arc<Inodes>,
     kept: Arc<Kept>,
-    /// The DAX window of the mount, whose slots of a file a recall takes
+    /// The DAX window of the mount, whose extents of a file a recall takes
     /// back, since the writer it lets go ahead may truncate the file.
     dax: Option<Arc<DaxMount>>,
 }
@@ -342,7 +342,7 @@ impl LeaseHolder for MountCache {
         self.gate.granted(granted, sent);
     }
 
-    /// The slots of the DAX window that the connections of the session
+    /// The extents of the DAX window that the connections of the session
     /// mapped belong to the server again, so their guest mappings go.
     fn session_ended(&self, generation: u64) {
         self.gate.session_ended(generation);
@@ -406,7 +406,7 @@ fn drop_for_recall(session: &Session, cache: &MountCache, recall: Recall, pages:
 }
 
 /// Drops every cached page, and the attributes and names kept, once the
-/// window lapses, and takes back every DAX slot with its guest mappings.
+/// window lapses, and takes back every DAX extent with its guest mappings.
 fn lapse(session: &Session, cache: &MountCache) {
     let _scope = crate::task::NoFsScope::enter();
     let MountCache {

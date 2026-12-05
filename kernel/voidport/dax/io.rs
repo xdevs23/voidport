@@ -2,30 +2,43 @@
 
 //! Reads and shared mappings of the files of a mount through its DAX window.
 //!
-//! A shared mapping maps the page frames of the slots, which show the pages
+//! A shared mapping maps the page frames of the extents, which show the pages
 //! of the host, so a store on either side shows on the other one at once. A
-//! fault that finds its slot ready inserts the page frame under the lock of
+//! fault that finds its extent ready inserts the page frame under the lock of
 //! the mapping and sends no request. One that does not releases that lock,
-//! has the server map the slot, and retries, which then finds it ready.
+//! has the server map an extent, and retries, which then finds it ready. A
+//! fault always maps the range of its byte into the window.
+//!
+//! A read copies from an extent that maps its next byte. At a byte no extent
+//! maps, the admission of the mount ([`super::admission`]) decides whether
+//! the read maps the range of the byte into the window, or the server reads
+//! the rest of it. A read whose map fails has the server read the rest of it
+//! too, since the window failed and not the file, and the file rents its
+//! misses again until it paid the price of another buy. A fault whose map
+//! fails fails.
 //!
 //! The host fails an access past the end of the file, so the guest reaches
-//! no byte of a slot past the size of the inode: a fault there fails, a read
-//! ends there, and a truncation takes the slots past the new size back
-//! before the server truncates the file. A slot maps only the whole pages of
-//! a file, so the server reads the bytes of a last page that is not whole,
-//! and a fault there fails.
+//! no byte of an extent past the size of the inode: a fault there fails, a
+//! read ends there, and a truncation takes the extents past the new size back
+//! before the server truncates the file. An extent maps only whole pages of a
+//! file, so the server reads the bytes of a last page that is not whole, and a
+//! fault there fails.
 //!
 //! Only a handle of a file that the server leases reaches the window, so a
-//! recall takes the slots of the file back before the host changes its size.
-//! Before a slot of a file is mapped, the page cache of the file is dropped,
-//! so no folio from before a store through the slot is read.
+//! recall takes the extents of the file back before the host changes its
+//! size. Before an extent of a file is mapped, the page cache of the file is
+//! dropped, so no folio from before a store through the extent is read.
 
 use kernel::bindings;
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
+use kernel::sync::Arc;
 use voidport_proto::ops::dax::WindowAccess;
+use voidport_session::dax_admission::AdmissionDecision;
 
+use super::admission::{nanos_since, RentedMiss};
 use super::{DaxFile, DaxMount, InodeMapping, Pinned};
+use crate::clock::now;
 use crate::file_ops::refresh_size;
 use crate::handle::file_handle;
 use crate::inode::Inode;
@@ -47,10 +60,10 @@ static DAX_VM_OPS: Table<bindings::vm_operations_struct> =
         ..pin_init::zeroed()
     });
 
-/// The DAX window of the mount of an open file, and what a slot maps of the
-/// file through its handle.
+/// The DAX window of the mount of an open file, and what an extent maps of
+/// the file through its handle.
 struct Target {
-    dax: &'static DaxMount,
+    dax: &'static Arc<DaxMount>,
     file: DaxFile,
     access: WindowAccess,
 }
@@ -90,32 +103,43 @@ impl Target {
     }
 }
 
-/// Whether a read or a fault waits until the server mapped its slot.
+/// Whether a read or a fault waits until the server mapped its extent.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wait {
-    /// It reaches only a slot that is ready.
+    /// It reaches only an extent that is ready.
     Never,
-    /// It has the server map a slot that is not ready.
+    /// It has the server map an extent that is not ready.
     ForMap,
 }
 
 /// What a read or a fault reaches at a byte of a file.
 enum Reached {
-    /// The slot of the byte, pinned.
-    Slot(Pinned<'static>),
+    /// The extent of the byte, pinned.
+    Extent(Pinned<'static>),
     /// The byte lies at or past the end of the file.
     PastEnd,
     /// The byte lies in the last page of the file, which is not whole, so
-    /// no slot maps it.
+    /// no extent maps it.
     Tail,
-    /// The slot of the byte is not ready, and the caller does not wait.
+    /// The extent of the byte is not ready, and the caller does not wait.
     NotReady,
+    /// The pin that waited for the extent of the byte to be mapped failed
+    /// with this error.
+    MapFailed(Error),
 }
 
-/// Pins the slot of the byte at `offset` of the file of `target`, under the
-/// invalidate lock of `inode` held shared, so that no truncation comes
+/// Whether a read whose map failed with `error` reads the rest over the wire,
+/// which still works: the device maps nothing for reading only
+/// (`EOPNOTSUPP`), is being removed (`ENODEV`), the host had no room for the
+/// map (`ENOSPC`, `ENOMEM`), or failed it (`EIO`).
+fn wire_reads_after_map_failure(error: Error) -> bool {
+    [crate::errno::eopnotsupp(), ENODEV, ENOSPC, ENOMEM, EIO].contains(&error)
+}
+
+/// Pins the extent of the byte at `offset` of the file of `target`, under
+/// the invalidate lock of `inode` held shared, so that no truncation comes
 /// between the check of the size and the pin. A truncation then waits until
-/// the pin is dropped. One that may map a slot drops the page cache of the
+/// the pin is dropped. One that may map an extent drops the page cache of the
 /// file first.
 ///
 /// # Safety
@@ -143,9 +167,11 @@ unsafe fn reach(
         return Ok(Reached::Tail);
     }
     Ok(match wait {
-        Wait::ForMap => Reached::Slot(dax.pin(file, offset, end, access)?),
+        Wait::ForMap => dax
+            .pin(file, offset, end, access)
+            .map_or_else(Reached::MapFailed, Reached::Extent),
         Wait::Never => match dax.pin_ready(file, offset, end, access) {
-            Some(pinned) => Reached::Slot(pinned),
+            Some(pinned) => Reached::Extent(pinned),
             None => Reached::NotReady,
         },
     })
@@ -153,7 +179,7 @@ unsafe fn reach(
 
 /// Drops every folio of the file of `inode` from its page cache, after it
 /// sent the dirty ones to the server, under the invalidate lock held
-/// exclusively, so no folio from before a store through a slot is read
+/// exclusively, so no folio from before a store through an extent is read
 /// after it.
 ///
 /// # Safety
@@ -180,13 +206,13 @@ unsafe fn drop_page_cache(inode: *mut bindings::inode) -> Result {
 /// How the DAX window is offered to a new shared mapping of `file`: always
 /// when the mount has a window, the server leases the file, the file has only
 /// whole pages and the window maps a range for the access of the handle; only
-/// to join another shared mapping of the file that maps its slots when the
+/// to join another shared mapping of the file that maps its extents when the
 /// window maps no range for that access, since the server then holds the file
 /// open for writing and maps a range of it for reading also on a device that
 /// maps none for reading only; never otherwise. A file whose last page is
 /// partial is never offered the window, so its shared mappings reach its
 /// bytes through the page cache, which would not show what a mapping of its
-/// slots stores.
+/// extents stores.
 ///
 /// # Safety
 ///
@@ -210,7 +236,7 @@ pub(crate) unsafe fn shared_offer(file: *mut bindings::file) -> DaxOffer {
     }
 }
 
-/// Makes a new shared mapping a mapping of page frames of the slots of its
+/// Makes a new shared mapping a mapping of page frames of the extents of its
 /// file.
 ///
 /// # Safety
@@ -227,15 +253,16 @@ pub(crate) unsafe fn attach_shared_mapping(vma: *mut bindings::vm_area_struct) {
     }
 }
 
-/// A copy of a mapping of page frames of the slots maps them as the mapping
-/// does.
+/// A copy of a mapping of page frames of the extents maps them as the
+/// mapping does.
 unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes a live DAX mapping of a voidport file,
     // whose inode lives as long, and which `mmap` counted.
     unsafe { copy_shared((*(*vma).vm_file).f_inode, SharedMapMode::Dax) };
 }
 
-/// A mapping of page frames of the slots that is closed no longer maps them.
+/// A mapping of page frames of the extents that is closed no longer maps
+/// them.
 unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes a live DAX mapping of a voidport file,
     // whose inode lives as long, and which `mmap` or `open`
@@ -272,9 +299,9 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
         // SAFETY: as above.
         match unsafe { reach(inode, &target, offset, Wait::Never) } {
             // SAFETY: as above.
-            Ok(Reached::Slot(pinned)) => return unsafe { insert(vmf, &pinned, offset) },
+            Ok(Reached::Extent(pinned)) => return unsafe { insert(vmf, &pinned, offset) },
             Ok(Reached::NotReady) => {}
-            Ok(Reached::PastEnd | Reached::Tail) | Err(_) => {
+            Ok(Reached::PastEnd | Reached::Tail | Reached::MapFailed(_)) | Err(_) => {
                 return bindings::vm_fault_reason_VM_FAULT_SIGBUS;
             }
         }
@@ -305,10 +332,9 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
     }
     match reached() {
         // SAFETY: as above.
-        Ok(Reached::Slot(pinned)) => unsafe { insert(vmf, &pinned, offset) },
-        Ok(Reached::PastEnd | Reached::Tail | Reached::NotReady) | Err(_) => {
-            bindings::vm_fault_reason_VM_FAULT_SIGBUS
-        }
+        Ok(Reached::Extent(pinned)) => unsafe { insert(vmf, &pinned, offset) },
+        Ok(Reached::PastEnd | Reached::Tail | Reached::NotReady | Reached::MapFailed(_))
+        | Err(_) => bindings::vm_fault_reason_VM_FAULT_SIGBUS,
     }
 }
 
@@ -328,8 +354,8 @@ unsafe fn insert(
         return bindings::vm_fault_reason_VM_FAULT_SIGBUS;
     };
     // SAFETY: the caller promises a live fault that holds the lock of its
-    // mapping, which is a shared mapping of page frames, and the slot of the
-    // page frame stays mapped while it is pinned.
+    // mapping, which is a shared mapping of page frames, and the extent of
+    // the page frame stays mapped while it is pinned.
     unsafe {
         let fault = &(*vmf).__bindgen_anon_1;
         generated::vmf_insert_pfn(fault.vma, fault.address, pfn)
@@ -344,6 +370,10 @@ pub(crate) enum DaxRead {
     /// It read this many bytes and stopped before a byte that it does not
     /// read through the window, from which the server reads the rest.
     Stopped(usize),
+    /// It read this many bytes and stopped before a byte that no extent
+    /// maps, whose read the admission rents: the server reads the rest, and
+    /// the rent of `miss` is recorded once it did.
+    Rented { copied: usize, miss: RentedMiss },
 }
 
 impl DaxRead {
@@ -351,45 +381,55 @@ impl DaxRead {
     /// after a read that stopped. An error of `read_rest` after some bytes
     /// returns those bytes.
     pub(crate) fn finish(self, read_rest: impl FnOnce() -> Result<isize>) -> Result<isize> {
-        match self {
-            Self::Ended(copied) => isize::try_from(copied).map_err(|_| EOVERFLOW),
-            Self::Stopped(copied) => {
-                let copied = isize::try_from(copied).map_err(|_| EOVERFLOW)?;
-                match read_rest() {
-                    Ok(rest) => copied.checked_add(rest).ok_or(EOVERFLOW),
-                    Err(_after_the_bytes_the_read_returns) if copied > 0 => Ok(copied),
-                    Err(error) => Err(error),
+        let (copied, rest) = match self {
+            Self::Ended(copied) => return isize::try_from(copied).map_err(|_| EOVERFLOW),
+            Self::Stopped(copied) => (copied, read_rest()),
+            Self::Rented { copied, miss } => {
+                let rest = read_rest();
+                let served = rest.as_ref().ok().and_then(|&rest| u64::try_from(rest).ok());
+                if let Some(bytes) = served {
+                    miss.served(bytes);
                 }
+                (copied, rest)
             }
+        };
+        let copied = isize::try_from(copied).map_err(|_| EOVERFLOW)?;
+        match rest {
+            Ok(rest) => copied.checked_add(rest).ok_or(EOVERFLOW),
+            Err(_after_the_bytes_the_read_returns) if copied > 0 => Ok(copied),
+            Err(error) => Err(error),
         }
     }
 }
 
-/// How far a read through one slot got.
-enum SlotRead {
+/// How far a read through one extent got.
+enum ExtentRead {
     Copied(usize),
     /// The position is at or past the end of the file.
     AtEnd,
-    /// No slot maps the byte at the position.
+    /// No extent maps the byte at the position, and none will for this read.
     Unmapped,
+    /// No extent maps the byte at the position, and the admission rents it.
+    Rented(RentedMiss),
     /// The destination was not mapped, and is now: the copy is tried again.
     Retry,
 }
 
 /// Reads into `to` from the position of `iocb` through the DAX window. It
 /// stops at once when the mount has no window or the server maps nothing
-/// of the file, and when the window cannot hold the source and the
-/// destination at once, such as a window of one slot read into a mapping of
-/// its slots, whose fault takes the slot of the source back. It fails only
-/// when it read no byte.
+/// of the file, at a byte no extent maps whose read the admission rents, at a
+/// byte whose map failed as `wire_reads_after_map_failure` tells, and
+/// when the window cannot hold the source and the destination at once, such
+/// as a window whose one extent is read into a mapping of itself, whose fault
+/// takes the extent of the source back. It fails only when it read no byte.
 ///
-/// Each slot is pinned under the invalidate lock held shared, and the bytes
+/// Each extent is pinned under the invalidate lock held shared, and the bytes
 /// are copied with the lock released and faults on the destination failing
-/// at once, so the copy never waits with a slot pinned. A destination that
+/// at once, so the copy never waits with an extent pinned. A destination that
 /// is not mapped, such as a mapping of the same file, is faulted in with
-/// neither the pin nor a lock held, and the slot is pinned again for the
-/// next copy: a truncation that waits for the slot, while holding the
-/// invalidate lock that the fault needs, takes the slot back meanwhile. A
+/// neither the pin nor a lock held, and the extent is pinned again for the
+/// next copy: a truncation that waits for the extent, while holding the
+/// invalidate lock that the fault needs, takes the extent back meanwhile. A
 /// signal ends the read before the destination is faulted in.
 ///
 /// # Safety
@@ -416,17 +456,17 @@ pub(crate) unsafe fn read_iter(
             return Ok(DaxRead::Ended(done));
         }
         // SAFETY: the caller promises a live request, and its inode is live.
-        match unsafe { read_slot(iocb, to, inode, &target, wanted) } {
-            Ok(SlotRead::Copied(copied)) => {
+        match unsafe { read_extent(iocb, to, inode, &target, wanted) } {
+            Ok(ExtentRead::Copied(copied)) => {
                 done += copied;
                 retried = false;
             }
-            Ok(SlotRead::Retry) if retried => return Ok(DaxRead::Stopped(done)),
-            Ok(SlotRead::Retry) => retried = true,
-            Ok(SlotRead::AtEnd) => return Ok(DaxRead::Ended(done)),
-            Ok(SlotRead::Unmapped) => return Ok(DaxRead::Stopped(done)),
-            Err(error) if error == crate::errno::eopnotsupp() || error == ENODEV => {
-                return Ok(DaxRead::Stopped(done));
+            Ok(ExtentRead::Retry) if retried => return Ok(DaxRead::Stopped(done)),
+            Ok(ExtentRead::Retry) => retried = true,
+            Ok(ExtentRead::AtEnd) => return Ok(DaxRead::Ended(done)),
+            Ok(ExtentRead::Unmapped) => return Ok(DaxRead::Stopped(done)),
+            Ok(ExtentRead::Rented(miss)) => {
+                return Ok(DaxRead::Rented { copied: done, miss });
             }
             Err(error) if done == 0 => return Err(error),
             Err(_after_the_bytes_the_read_returns) => return Ok(DaxRead::Ended(done)),
@@ -436,44 +476,73 @@ pub(crate) unsafe fn read_iter(
 
 /// Copies into `to` the bytes of the file from the position of `iocb` on, up
 /// to `wanted` bytes, the end of the file and the end of the range of the
-/// slot, moves the position past them and tells how many it copied. When it
-/// copied none, since the destination is not mapped, it faults the
-/// destination in with the slot unpinned and tells the caller to try again:
-/// `ERESTARTSYS` when a signal is pending, and `EFAULT` when not a byte of
-/// the destination could be faulted in.
+/// extent, moves the position past them and tells how many it copied. At a
+/// byte no extent maps, the admission decides: a buy maps the range of the
+/// byte and copies from it, and a rent tells the caller that the server reads
+/// the rest, as a buy whose map failed as `wire_reads_after_map_failure`
+/// tells does, which starts the rent of the file over. When it copied none,
+/// since the destination is not mapped, it faults the destination in with
+/// the extent unpinned and tells the caller to try again: `ERESTARTSYS`
+/// when a signal is pending, and `EFAULT` when not a byte of the destination
+/// could be faulted in.
 ///
 /// # Safety
 ///
 /// As [`read_iter`], with `inode` the inode of the file of the request.
-unsafe fn read_slot(
+unsafe fn read_extent(
     iocb: *mut bindings::kiocb,
     to: *mut bindings::iov_iter,
     inode: *mut bindings::inode,
     target: &Target,
     wanted: usize,
-) -> Result<SlotRead> {
+) -> Result<ExtentRead> {
     // SAFETY: the caller promises a live request.
     let position = u64::try_from(unsafe { (*iocb).ki_pos }).map_err(|_| EINVAL)?;
     // SAFETY: the caller promises that `inode` is the live inode of the file.
-    let pinned = match unsafe { reach(inode, target, position, Wait::ForMap) }? {
-        Reached::Slot(pinned) => pinned,
-        Reached::PastEnd => return Ok(SlotRead::AtEnd),
-        Reached::Tail | Reached::NotReady => return Ok(SlotRead::Unmapped),
+    let reached = match unsafe { reach(inode, target, position, Wait::Never) }? {
+        Reached::NotReady => {
+            let node_id = target.file.node_id;
+            if target.dax.admit_miss(node_id) == AdmissionDecision::Rent {
+                return Ok(ExtentRead::Rented(target.dax.rent(node_id)));
+            }
+            // SAFETY: as above.
+            let bought = unsafe { reach(inode, target, position, Wait::ForMap) }?;
+            if matches!(bought, Reached::Extent(_)) {
+                target.dax.bought(node_id);
+            }
+            bought
+        }
+        reached => reached,
+    };
+    let mut pinned = match reached {
+        Reached::Extent(pinned) => pinned,
+        Reached::PastEnd => return Ok(ExtentRead::AtEnd),
+        Reached::Tail | Reached::NotReady => return Ok(ExtentRead::Unmapped),
+        Reached::MapFailed(error) if wire_reads_after_map_failure(error) => {
+            target.dax.record_map_fallback(target.file.node_id);
+            return Ok(ExtentRead::Unmapped);
+        }
+        Reached::MapFailed(error) => return Err(error),
     };
     let (bytes, readable) = pinned.bytes_at(position).ok_or(EIO)?;
     let chunk = readable.min(wanted);
     let faults_fail = PagefaultDisabled::enter();
-    // SAFETY: the slot maps `readable` bytes of the file from `bytes` on
+    let started = now();
+    // SAFETY: the extent maps `readable` bytes of the file from `bytes` on
     // while it is pinned, and the caller promises a live destination. A
     // fault on the destination fails the copy of the rest at once.
     let copied = unsafe { bindings::_copy_to_iter(bytes.cast(), chunk, to) };
+    let copy_nanos = nanos_since(started);
     drop(faults_fail);
+    if let Some(copied_bytes) = u64::try_from(copied).ok().filter(|&bytes| bytes > 0) {
+        pinned.record_copy(copied_bytes, copy_nanos);
+    }
     drop(pinned);
     if copied > 0 {
         // SAFETY: the caller promises a live request. A copy is at most
         // `readable` bytes, which the size of a file bounds.
         unsafe { (*iocb).ki_pos += copied as bindings::loff_t };
-        return Ok(SlotRead::Copied(copied));
+        return Ok(ExtentRead::Copied(copied));
     }
     if kernel::current!().signal_pending() {
         return Err(ERESTARTSYS);
@@ -484,5 +553,5 @@ unsafe fn read_slot(
     if not_faulted == chunk {
         return Err(EFAULT);
     }
-    Ok(SlotRead::Retry)
+    Ok(ExtentRead::Retry)
 }

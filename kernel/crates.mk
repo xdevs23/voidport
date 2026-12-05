@@ -155,7 +155,8 @@ $(obj)/voidport_transport.o: private crate_flags = --edition=2021 \
 	--extern voidport_session=$(obj)/libvoidport_session.rlib
 transport-sources := $(addprefix $(src)/../transport/,clock.rs errno.rs \
 	handshake.rs network.rs pages.rs part.rs socket.rs thread.rs virtio.rs \
-	virtio/chain.rs virtio/queue.rs virtio/shm.rs virtio/vdev.rs wire.rs \
+	virtio/chain.rs virtio/queue.rs virtio/shm.rs virtio/shm/free_blocks.rs \
+	virtio/vdev.rs wire.rs \
 	compound_head.rs task.rs) \
 	$(src)/../compat.rs
 $(obj)/voidport_transport.o: $(src)/../transport/voidport_transport.rs $(obj)/voidport_session.o $(obj)/voidport_bindings.o $(transport-sources) FORCE

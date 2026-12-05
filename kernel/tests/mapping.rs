@@ -307,6 +307,9 @@ fn main() -> io::Result<()> {
     if first == "--dax-evict" {
         return transports::dax_evict(&transports::Mount::from_args(args));
     }
+    if first == "--dax-extents" {
+        return transports::dax_extents(&transports::Mount::from_args(args));
+    }
     if first == "--record-locks" {
         let path = args.next().expect("path of the locked file");
         return record_locks::run(std::path::Path::new(&path));

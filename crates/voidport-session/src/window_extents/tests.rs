@@ -353,6 +353,35 @@ fn a_free_refused_part_way_keeps_the_pages_it_freed() {
     assert_eq!(record.snapshot(), [block(0, pages(16))]);
 }
 
+#[test]
+fn a_free_records_at_most_one_block_per_natural_block_of_the_extent() {
+    let (mut allocator, record) = window_of(384 * MIB);
+    let first = allocator.allocate(pages(3)).expect("three pages");
+    let second = allocator.allocate(100 * MIB).expect("100 MiB");
+    let third = allocator.allocate(PAGE).expect("a page");
+    assert_eq!(
+        [&first, &second, &third].map(|extent| AllocatedExtent::blocks_when_freed(extent.length())),
+        [2, 3, 1],
+        "three pages are two pages and one, and 100 MiB are 64, 32 and 4 MiB"
+    );
+    for extent in [second, first, third] {
+        let natural_blocks = NaturalBlocks::new(extent.offset(), extent.end()).count();
+        let most = AllocatedExtent::blocks_when_freed(extent.length());
+        assert_eq!(
+            u32::try_from(natural_blocks).expect("a count"),
+            most,
+            "{extent:?} starts where its natural blocks are the powers of two of its length"
+        );
+        record.refuse_after(u64::from(most));
+        allocator.free(extent).expect("freed within its blocks");
+    }
+    record.accept_all();
+    assert_eq!(
+        record.snapshot(),
+        [block(0, 256 * MIB), block(256 * MIB, 128 * MIB)]
+    );
+}
+
 /// A xorshift sequence, so every run takes the same steps.
 struct Steps(u64);
 

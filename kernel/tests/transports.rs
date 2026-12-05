@@ -2,7 +2,7 @@
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead as _, BufReader, Lines, Read as _};
+use std::io::{self, BufRead as _, BufReader, Lines};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -433,11 +433,11 @@ pub fn dax_coherence(mount: &Mount) -> io::Result<()> {
 /// A shared mapping of a leased file maps the page frames of the DAX window,
 /// and so does a shared mapping of a descriptor open for reading only beside
 /// it. A read of another descriptor, and that mapping, show a store through
-/// it at once. A change
-/// of the file on the host recalls the lease, which takes the slots back
-/// before the host goes ahead, so the mapping shows the bytes the host wrote,
-/// and a truncation on the host leaves the guest the page it kept and fails
-/// an access past it.
+/// it at once. A change of the file on the host recalls the lease, which
+/// takes the one extent of the file back before the host goes ahead, so the
+/// mapping shows the bytes the host wrote through a new extent of the two
+/// pages, and a truncation on the host takes that extent back and leaves the
+/// guest an extent of the page it kept, failing an access past it.
 fn dax_leased(mount: &Mount) -> io::Result<()> {
     let path = mount.file(DAX_LEASED_FILE);
     let file = OpenOptions::new().read(true).write(true).open(&path)?;
@@ -482,17 +482,31 @@ fn dax_leased(mount: &Mount) -> io::Result<()> {
     );
     drop(read_only);
     drop(reader);
-    host("dax-host-check-and-write")?;
-    require_same(
-        mapping.first_bytes(DAX_HOST_BYTES.len()),
-        DAX_HOST_BYTES,
-        "the mapping after the host wrote under a recall",
-    );
-    host("dax-host-truncate")?;
-    require_same(
-        mapping.first_bytes(DAX_HOST_BYTES.len()),
-        DAX_HOST_BYTES,
-        "the page the truncation on the host kept",
+    let recalled = dax_counts_during(|| host("dax-host-check-and-write"))?;
+    assert_eq!(recalled, DaxCounts::one_unmap(), "the recall for the write of the host");
+    let refaulted = dax_counts_during(|| {
+        require_same(
+            mapping.first_bytes(DAX_HOST_BYTES.len()),
+            DAX_HOST_BYTES,
+            "the mapping after the host wrote under a recall",
+        );
+        Ok(())
+    })?;
+    assert_eq!(refaulted, DaxCounts::one_map_of(len), "the fault after the recall");
+    let recalled = dax_counts_during(|| host("dax-host-truncate"))?;
+    assert_eq!(recalled, DaxCounts::one_unmap(), "the recall for the truncation of the host");
+    let refaulted = dax_counts_during(|| {
+        require_same(
+            mapping.first_bytes(DAX_HOST_BYTES.len()),
+            DAX_HOST_BYTES,
+            "the page the truncation on the host kept",
+        );
+        Ok(())
+    })?;
+    assert_eq!(
+        refaulted,
+        DaxCounts::one_map_of(DAX_PAGE),
+        "the fault after the recall for the truncation"
     );
     let error = mapping
         .copy_byte_at(DAX_PAGE)
@@ -535,12 +549,322 @@ fn counting_bytes(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// A shared mapping of a file larger than two slots of a window of 64 MiB,
-/// whose slots are 2 MiB, reads every slot, and a truncation of the file
-/// while it is mapped, to a size in the middle of a slot, takes the slots
-/// past the new end back: the bytes before the end read as before, a fault
-/// past the end fails, and the server keeps the size the guest gave the
-/// file, since no slot maps a byte past the end of the file.
+fn byte_count(len: usize) -> u64 {
+    u64::try_from(len).expect("a length")
+}
+
+/// The directory of the statistics of the module.
+const STATISTICS: &str = "/sys/kernel/debug/voidport";
+
+fn statistic(name: &str) -> io::Result<u64> {
+    fs::read_to_string(Path::new(STATISTICS).join(name))?
+        .trim_end()
+        .parse()
+        .map_err(io::Error::other)
+}
+
+/// The statistics of the module on its DAX windows, or how much each grew.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DaxCounts {
+    maps: u64,
+    mapped_bytes: u64,
+    unmaps: u64,
+    misses_rented: u64,
+    misses_bought: u64,
+    map_fallbacks: u64,
+    rents_unrecorded: u64,
+}
+
+impl DaxCounts {
+    fn read() -> io::Result<Self> {
+        Ok(Self {
+            maps: statistic("dax_maps")?,
+            mapped_bytes: statistic("dax_mapped_bytes")?,
+            unmaps: statistic("dax_unmaps")?,
+            misses_rented: statistic("dax_misses_rented")?,
+            misses_bought: statistic("dax_misses_bought")?,
+            map_fallbacks: statistic("dax_map_fallbacks")?,
+            rents_unrecorded: statistic("dax_rents_unrecorded")?,
+        })
+    }
+
+    /// How much each count grew from `before` to `self`.
+    fn since(self, before: Self) -> Self {
+        let grown =
+            |now: u64, then: u64| now.checked_sub(then).expect("a count that never shrinks");
+        Self {
+            maps: grown(self.maps, before.maps),
+            mapped_bytes: grown(self.mapped_bytes, before.mapped_bytes),
+            unmaps: grown(self.unmaps, before.unmaps),
+            misses_rented: grown(self.misses_rented, before.misses_rented),
+            misses_bought: grown(self.misses_bought, before.misses_bought),
+            map_fallbacks: grown(self.map_fallbacks, before.map_fallbacks),
+            rents_unrecorded: grown(self.rents_unrecorded, before.rents_unrecorded),
+        }
+    }
+
+    /// The growth of one extent of `len` bytes mapped, and nothing else.
+    fn one_map_of(len: usize) -> Self {
+        Self {
+            maps: 1,
+            mapped_bytes: byte_count(len),
+            ..Self::default()
+        }
+    }
+
+    /// The growth of one extent taken back, and nothing else.
+    fn one_unmap() -> Self {
+        Self {
+            unmaps: 1,
+            ..Self::default()
+        }
+    }
+}
+
+/// How the DAX statistics of the module grew while `run` ran. Each case runs
+/// alone in the guest, so only `run` moves them.
+fn dax_counts_during(run: impl FnOnce() -> io::Result<()>) -> io::Result<DaxCounts> {
+    let before = DaxCounts::read()?;
+    run()?;
+    Ok(DaxCounts::read()?.since(before))
+}
+
+/// The extents of the DAX window fit what maps them: a shared mapping of a
+/// small file maps one extent of its whole pages, a file is read over the
+/// wire before a read of it maps an extent, scattered reads of a large file
+/// take no extent back, and a truncation takes back the extent it cuts.
+pub fn dax_extents(mount: &Mount) -> io::Result<()> {
+    dax_small_files(mount)?;
+    dax_read_rents_then_buys(mount)?;
+    dax_scattered_reads(mount)?;
+    dax_truncation_takes_extent_back(mount)
+}
+
+/// A shared mapping of a small file maps it with one extent of its whole
+/// pages: one page, three pages, whose tile of four pages is cut to the file,
+/// and four pages.
+fn dax_small_files(mount: &Mount) -> io::Result<()> {
+    for pages in [1, 3, 4] {
+        let name = format!("dax-small-{pages}.bin");
+        let len = pages * page_size();
+        let content = counting_bytes(len);
+        fs::write(mount.file(&name), &content)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mount.file(&name))?;
+        let grown = dax_counts_during(|| {
+            let mapping = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_SHARED)?;
+            require_same(mapping.bytes(), &content, "a shared mapping of a small file");
+            Ok(())
+        })?;
+        assert_eq!(
+            grown,
+            DaxCounts::one_map_of(len),
+            "a shared mapping of a file of {pages} pages"
+        );
+    }
+    Ok(())
+}
+
+/// A file whose last page is partial, read whole three times through a
+/// separate mount that read nothing before. The first read is served over
+/// the wire, as the file paid no rent yet. Until the mount measured a map,
+/// any rent reaches the price of a buy, so the second read maps the whole
+/// pages of the file in one extent and reads the partial last page from the
+/// server. The third finds that extent and misses nothing. Each read returns
+/// every byte at once. A shared mapping of the file reads every byte through
+/// the page cache, since no extent maps a partial page.
+fn dax_read_rents_then_buys(mount: &Mount) -> io::Result<()> {
+    let name = "dax-tail.bin";
+    let len = (2 << 20) + 137;
+    let whole_pages = len - len % page_size();
+    let content = counting_bytes(len);
+    fs::write(mount.file(name), &content)?;
+
+    let view = mount.view()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(view.file(name))?;
+    let reads = [
+        DaxCounts {
+            misses_rented: 1,
+            ..DaxCounts::default()
+        },
+        DaxCounts {
+            misses_bought: 1,
+            ..DaxCounts::one_map_of(whole_pages)
+        },
+        DaxCounts::default(),
+    ];
+    for (read, expected) in reads.into_iter().enumerate() {
+        let grown = dax_counts_during(|| {
+            let mut bytes = vec![0; len + 1];
+            let returned = file.read_at(&mut bytes, 0)?;
+            require_same(
+                &bytes[..returned],
+                &content,
+                "one read of the whole pages and the partial last page",
+            );
+            Ok(())
+        })?;
+        assert_eq!(grown, expected, "read {read} of the separate mount");
+    }
+    drop(file);
+    drop(view);
+
+    let file = File::open(mount.file(name))?;
+    let mapping = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_SHARED)?;
+    require_same(
+        mapping.bytes(),
+        &content,
+        "a shared mapping of a file whose last page is partial",
+    );
+    Ok(())
+}
+
+/// The length of the file of [`dax_scattered_reads`], several times the
+/// largest unit of a window on x86-64, so a buy maps a part of the file.
+const SCATTERED_FILE_LEN: usize = 8 << 20;
+
+/// How many pages [`dax_scattered_reads`] passes from one read to the next.
+const SCATTERED_STRIDE_PAGES: usize = 16;
+
+fn read_page_once(file: &File, content: &[u8], offset: usize) -> io::Result<()> {
+    let mut read = vec![0; page_size()];
+    file.read_exact_at(&mut read, byte_count(offset))?;
+    require_same(&read, &content[offset..offset + read.len()], "a page read once");
+    Ok(())
+}
+
+/// One-shot reads of single pages scattered over a large file, each measured
+/// alone. The first is served over the wire and maps nothing, as the file
+/// paid no rent yet. Each read misses at most once: it is served over the
+/// wire, maps an extent, or finds one a read mapped. No map fails, so no read
+/// falls back to the wire after a buy, and a read that misses nothing copies
+/// from an extent a read mapped. Each read that maps an extent maps exactly
+/// one, and follows a read served over the wire since the last read that
+/// mapped one. No read takes an extent back, and the reads map no more bytes
+/// than the file has: the window has room for the whole file, as the cases
+/// before map far less than the window.
+fn dax_scattered_reads(mount: &Mount) -> io::Result<()> {
+    let name = "dax-scattered.bin";
+    let content = counting_bytes(SCATTERED_FILE_LEN);
+    fs::write(mount.file(name), &content)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mount.file(name))?;
+    let offsets: Vec<usize> = (0..SCATTERED_FILE_LEN)
+        .step_by(SCATTERED_STRIDE_PAGES * page_size())
+        .collect();
+    let (first, rest) = offsets.split_first().expect("a read");
+
+    let before = DaxCounts::read()?;
+    let first_read = dax_counts_during(|| read_page_once(&file, &content, *first))?;
+    assert_eq!(
+        first_read,
+        DaxCounts {
+            misses_rented: 1,
+            ..DaxCounts::default()
+        },
+        "the first read of the file"
+    );
+    let mut rented_since_last_buy = first_read.misses_rented;
+    for &offset in rest {
+        let read = dax_counts_during(|| read_page_once(&file, &content, offset))?;
+        assert!(
+            read.misses_rented + read.misses_bought <= 1,
+            "the read at {offset} missed more than once: {read:?}"
+        );
+        assert_eq!(
+            read.map_fallbacks, 0,
+            "the read at {offset} fell back to the wire after a failed map: {read:?}"
+        );
+        rented_since_last_buy += read.misses_rented;
+        if read.misses_bought == 1 {
+            assert!(
+                rented_since_last_buy >= 1,
+                "the read at {offset} mapped an extent with no read served over the wire \
+                 since the last read that mapped one: {read:?}"
+            );
+            rented_since_last_buy = 0;
+        }
+        assert_eq!(
+            read.maps, read.misses_bought,
+            "the read at {offset} mapped an extent it did not buy, or bought one it did not \
+             map: {read:?}"
+        );
+    }
+    let total = DaxCounts::read()?.since(before);
+    assert_eq!(total.unmaps, 0, "the reads took an extent back: {total:?}");
+    assert!(
+        total.mapped_bytes <= byte_count(SCATTERED_FILE_LEN),
+        "the reads mapped more bytes than the file has: {total:?}"
+    );
+    assert_eq!(
+        total.map_fallbacks, 0,
+        "a read fell back to the wire after a failed map: {total:?}"
+    );
+    assert_eq!(total.rents_unrecorded, 0, "a rent was not recorded: {total:?}");
+    Ok(())
+}
+
+/// A truncation of a mapped file of four pages to two takes the one extent of
+/// the file back, and the next fault maps an extent of the two pages left:
+/// the bytes before the new end read as before, an access past it fails, and
+/// a read finds the new extent and returns exactly the bytes kept.
+fn dax_truncation_takes_extent_back(mount: &Mount) -> io::Result<()> {
+    let name = "dax-truncated.bin";
+    let (len, kept) = (4 * page_size(), 2 * page_size());
+    let content = counting_bytes(len);
+    fs::write(mount.file(name), &content)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mount.file(name))?;
+    let mapping = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_SHARED)?;
+    let mapped = dax_counts_during(|| {
+        require_same(mapping.bytes(), &content, "the mapping before the truncation");
+        Ok(())
+    })?;
+    assert_eq!(mapped, DaxCounts::one_map_of(len), "the mapping before the truncation");
+
+    let truncated = dax_counts_during(|| file.set_len(byte_count(kept)))?;
+    assert_eq!(truncated, DaxCounts::one_unmap(), "the truncation");
+    let refaulted = dax_counts_during(|| {
+        require_same(
+            mapping.first_bytes(kept),
+            &content[..kept],
+            "the mapping after the truncation",
+        );
+        Ok(())
+    })?;
+    assert_eq!(refaulted, DaxCounts::one_map_of(kept), "the mapping after the truncation");
+    let error = mapping
+        .copy_byte_at(kept)
+        .expect_err("a copy from the mapping past the end of the file");
+    assert_eq!(error.raw_os_error(), Some(libc::EFAULT), "{error}");
+    let read = dax_counts_during(|| {
+        require_same(
+            &fs::read(mount.file(name))?,
+            &content[..kept],
+            "a read after the truncation",
+        );
+        Ok(())
+    })?;
+    assert_eq!(read, DaxCounts::default(), "a read after the truncation");
+    Ok(())
+}
+
+/// A shared mapping of a file of 5 MiB, more than two tiles of the largest
+/// unit of a window on x86-64, reads every extent, and a
+/// truncation of the file while it is mapped, to a size in the middle of an
+/// extent, takes the extents past the new end back: the bytes before the end
+/// read as before, a fault past the end fails, and the server keeps the size
+/// the guest gave the file, since no extent maps a byte past the end of the
+/// file.
 pub fn dax_evict(mount: &Mount) -> io::Result<()> {
     let name = "dax-evict.bin";
     let len = 5 << 20;
@@ -556,8 +880,8 @@ pub fn dax_evict(mount: &Mount) -> io::Result<()> {
         libc::PROT_READ | libc::PROT_WRITE,
         libc::MAP_SHARED,
     )?;
-    require_same(mapping.bytes(), &content, "a shared mapping across slots");
-    require_same(&fs::read(mount.file(name))?, &content, "a read across slots");
+    require_same(mapping.bytes(), &content, "a shared mapping across extents");
+    require_same(&fs::read(mount.file(name))?, &content, "a read across extents");
 
     let kept = (len / 2) & !(page_size() - 1);
     file.set_len(u64::try_from(kept).expect("a length"))?;
@@ -584,16 +908,17 @@ pub fn dax_evict(mount: &Mount) -> io::Result<()> {
         &content[..kept],
         "the truncated file on the server",
     );
-    dax_partial_tail(mount)?;
     dax_private_copy_kept(mount)?;
     dax_read_into_own_mapping(mount)
 }
 
-/// A truncation to a size inside the slot of the file keeps the copy that a
-/// private mapping made of a page before the new end. Taking the slot back
-/// for the truncation zaps the copies of the pages past the new end only, as
-/// a truncation of the page cache does: zapping every copy of the slot made
-/// the mapping show the file again.
+/// A truncation to a size inside the extent of the file keeps the copy that
+/// a private mapping made of a page before the new end. Taking the extent
+/// back for the truncation zaps the copies of the pages past the new end
+/// only, as a truncation of the page cache does: zapping every copy of the
+/// extent made the mapping show the file again. A shared mapping maps the
+/// extent first, since a read of a file is served over the wire until its
+/// rent reaches the price of a map.
 fn dax_private_copy_kept(mount: &Mount) -> io::Result<()> {
     let name = "dax-private.bin";
     let page = page_size();
@@ -603,9 +928,16 @@ fn dax_private_copy_kept(mount: &Mount) -> io::Result<()> {
         .read(true)
         .write(true)
         .open(mount.file(name))?;
-    let mut read = vec![0; content.len()];
-    file.read_exact_at(&mut read, 0)?;
-    require_same(&read, &content, "a read that maps the slot of the file");
+    let mapped = dax_counts_during(|| {
+        let shared = Mapping::new(&file, content.len(), libc::PROT_READ, libc::MAP_SHARED)?;
+        require_same(
+            shared.bytes(),
+            &content,
+            "a shared mapping that maps the extent of the file",
+        );
+        Ok(())
+    })?;
+    assert_eq!(mapped, DaxCounts::one_map_of(content.len()), "the shared mapping");
     let private = Mapping::new(
         &file,
         content.len(),
@@ -615,7 +947,8 @@ fn dax_private_copy_kept(mount: &Mount) -> io::Result<()> {
     let changed = content[0] ^ 0xff;
     // SAFETY: the mapping is writable, and no slice of it is borrowed.
     unsafe { store(&private, &[changed]) };
-    file.set_len(u64::try_from(page).expect("a length"))?;
+    let truncated = dax_counts_during(|| file.set_len(byte_count(page)))?;
+    assert_eq!(truncated, DaxCounts::one_unmap(), "the truncation");
     assert_eq!(
         private.first_bytes(1),
         [changed],
@@ -625,15 +958,17 @@ fn dax_private_copy_kept(mount: &Mount) -> io::Result<()> {
 }
 
 /// How often [`dax_read_into_own_mapping`] lets a truncation run beside the
-/// read, each a new chance for it to come between the pin of the slot and
+/// read, each a new chance for it to come between the pin of the extent and
 /// the copy.
 const OWN_MAPPING_ROUNDS: usize = 16;
 
 /// A read into a shared mapping of the same file that is not faulted in yet
 /// ends beside a truncation of the file. The truncation holds the invalidate
-/// lock exclusively while it waits for the slot the read pins, and the fault
-/// on the destination needs that lock shared: the read faults its
-/// destination in with no slot pinned, so neither waits for the other.
+/// lock exclusively while it waits for the extent the read pins, and the
+/// fault on the destination needs that lock shared: the read faults its
+/// destination in with no extent pinned, so neither waits for the other.
+/// Each round maps the extent of the file through another shared mapping
+/// first, so the read finds and pins it instead of reading over the wire.
 fn dax_read_into_own_mapping(mount: &Mount) -> io::Result<()> {
     let name = "dax-own-mapping.bin";
     let page = page_size();
@@ -644,7 +979,8 @@ fn dax_read_into_own_mapping(mount: &Mount) -> io::Result<()> {
         .write(true)
         .open(mount.file(name))?;
     for round in 0..OWN_MAPPING_ROUNDS {
-        file.set_len(u64::try_from(len).expect("a length"))?;
+        file.set_len(byte_count(len))?;
+        Mapping::new(&file, len, libc::PROT_READ, libc::MAP_SHARED)?.copy_byte_at(0)?;
         let mapping = Mapping::new(
             &file,
             len,
@@ -668,43 +1004,5 @@ fn dax_read_into_own_mapping(mount: &Mount) -> io::Result<()> {
         assert_eq!(read?, page, "round {round}: the read into the own mapping");
         drop(mapping);
     }
-    Ok(())
-}
-
-/// A non-page-aligned file reads its whole pages from the DAX window and its
-/// trailing partial page from the page cache in one read, maps every byte
-/// cleanly through a shared mapping without SIGBUS, and keeps its exact size
-/// on the server.
-fn dax_partial_tail(mount: &Mount) -> io::Result<()> {
-    let name = "dax-tail.bin";
-    let whole_pages = 2 << 20;
-    let len = whole_pages + 137;
-    let content = counting_bytes(len);
-    fs::write(mount.file(name), &content)?;
-
-    let mut rw_file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(mount.file(name))?;
-    let mut read_once = vec![0; len + 1];
-    let read = rw_file.read(&mut read_once)?;
-    require_same(&read_once[..read], &content, "one O_RDWR read of whole pages plus partial tail");
-    require_same(&fs::read(mount.file(name))?, &content, "an O_RDONLY read to the end");
-
-    let mapping = Mapping::new(&rw_file, len, libc::PROT_READ, libc::MAP_SHARED)?;
-    require_same(
-        mapping.bytes(),
-        &content,
-        "a shared mapping of a non-page-aligned file reads every byte",
-    );
-    drop(mapping);
-    drop(rw_file);
-
-    let view = mount.view()?;
-    require_same(
-        &fs::read(view.file(name))?,
-        &content,
-        "the file on the server",
-    );
     Ok(())
 }

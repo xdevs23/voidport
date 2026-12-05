@@ -102,6 +102,22 @@ counters! {
     cleanup_teardown,
     /// Reconnect pauses that a change of the network ended before their end.
     pauses_ended_by_network,
+    /// Ranges of files the server mapped into the DAX window.
+    dax_maps,
+    /// The bytes of those ranges.
+    dax_mapped_bytes,
+    /// Ranges the server took back from the DAX window on request.
+    dax_unmaps,
+    /// Reads at a byte no DAX extent maps that the server served.
+    dax_misses_rented,
+    /// Reads at a byte no DAX extent maps that mapped its range.
+    dax_misses_bought,
+    /// Reads whose map of the range of a byte failed, so the server read the
+    /// rest.
+    dax_map_fallbacks,
+    /// Rents of such reads that found no memory to be recorded, so the next
+    /// such read of the file rents again.
+    dax_rents_unrecorded,
 }
 
 #[derive(Clone, Copy)]
@@ -172,6 +188,14 @@ pub(crate) enum Event {
         count: u64,
         by: Discharge,
     },
+    DaxMapped {
+        bytes: u64,
+    },
+    DaxUnmapped,
+    DaxMissRented,
+    DaxMissBought,
+    DaxMapFallback,
+    DaxRentUnrecorded,
 }
 
 pub(crate) fn record(event: Event) {
@@ -199,6 +223,15 @@ pub(crate) fn record(event: Event) {
                 Discharge::Teardown => STATS.cleanup_teardown.add(count),
             }
         }
+        Event::DaxMapped { bytes } => {
+            STATS.dax_maps.add(1);
+            STATS.dax_mapped_bytes.add(bytes);
+        }
+        Event::DaxUnmapped => STATS.dax_unmaps.add(1),
+        Event::DaxMissRented => STATS.dax_misses_rented.add(1),
+        Event::DaxMissBought => STATS.dax_misses_bought.add(1),
+        Event::DaxMapFallback => STATS.dax_map_fallbacks.add(1),
+        Event::DaxRentUnrecorded => STATS.dax_rents_unrecorded.add(1),
     }
 }
 

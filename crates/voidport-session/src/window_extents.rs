@@ -184,6 +184,16 @@ impl AllocatedExtent {
     pub fn end(&self) -> u64 {
         self.offset + self.len
     }
+
+    /// The most blocks that [`BuddyAllocator::free`] records for an extent of
+    /// `len` bytes that the allocator handed out: one for each natural block
+    /// of its pages, when none merges. Such an extent starts at a block
+    /// aligned to the power of two at or above `len`, so its natural blocks
+    /// are the powers of two that sum to `len`.
+    #[must_use]
+    pub fn blocks_when_freed(len: u64) -> u32 {
+        len.count_ones()
+    }
 }
 
 /// Why an extent was not allocated. The record of the free blocks is as it
@@ -274,6 +284,13 @@ impl<S: FreeBlocks> BuddyAllocator<S> {
     #[must_use]
     pub fn free_bytes(&self) -> u64 {
         self.free_bytes
+    }
+
+    /// The record of the free blocks, for upkeep of its storage that leaves
+    /// every recorded block as it is, such as stocking room for the inserts
+    /// of a free.
+    pub fn free_blocks_mut(&mut self) -> &mut S {
+        &mut self.blocks
     }
 
     #[must_use]

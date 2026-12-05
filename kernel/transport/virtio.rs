@@ -39,7 +39,8 @@ mod vdev;
 pub use chain::{Chain, Reply, Returned};
 pub use queue::Room;
 pub use shm::{
-    ChannelWindow, HolderRegistration, LentSlot, ShmWindow, SlotHolder, SlotSpan, WindowSlot,
+    ChannelWindow, ExtentHolder, ExtentSpan, HolderRegistration, LentExtent, ShmWindow,
+    WindowExtent,
 };
 
 use chain::Mailbox;
@@ -538,18 +539,18 @@ impl Device {
     }
 
     /// The window is revoked after the queues are retired and before the
-    /// reset: every slot a mount mapped or pinned is zapped from every page
+    /// reset: every extent a mount mapped or pinned is zapped from every page
     /// table and given up, and the window is unmapped from kernel memory, so
     /// no mount reaches the memory of the device once the bus removed it.
     ///
     /// A map made available before the queues were retired may still be with
     /// the device, which returns its chain only at the reset, so the
-    /// revocation drops its slot without waiting for it. The reset then
-    /// returns the chain, and the map finds its mount revoked and its slot
-    /// gone, and only gives up the slot, without touching the window. An
+    /// revocation drops its extent without waiting for it. The reset then
+    /// returns the chain, and the map finds its mount revoked and its extent
+    /// gone, and only gives up the extent, without touching the window. An
     /// unmap whose zaps already ended may wait behind such a map, so the
-    /// revocation drops its slot without waiting too, and the unmap finds the
-    /// slot gone once the reset lets it return.
+    /// revocation drops its extent without waiting too, and the unmap finds
+    /// the extent gone once the reset lets it return.
     fn remove(&self) {
         self.retire_queues();
         if let Some(window) = &self.shm {

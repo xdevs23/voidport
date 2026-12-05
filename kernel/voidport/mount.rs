@@ -73,8 +73,8 @@ impl Mount {
 
     /// The DAX window of the mount, or `None` for a server behind no device
     /// with one.
-    pub(crate) fn dax(&self) -> Option<&DaxMount> {
-        self.dax.as_ref().map(|window| &**window.mount())
+    pub(crate) fn dax(&self) -> Option<&Arc<DaxMount>> {
+        self.dax.as_ref().map(DaxWindow::mount)
     }
 
     /// A caller reads it before it sends a request whose reply includes

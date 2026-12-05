@@ -354,6 +354,7 @@ let
       if [ "$VOIDPORT_FOCUS" = dax ]; then
         mapping_case dax-coherence --dax-coherence /virtio "$virtio"
         mapping_case dax-evict --dax-evict /virtio "$virtio"
+        mapping_case dax-extents --dax-extents /virtio "$virtio"
       fi
       mapping_case virtio-restart --restart /virtio "$virtio"
 

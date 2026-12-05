@@ -6,9 +6,8 @@
 //! these requests: the carrier. A channel carries one request at a time, so
 //! the requests on the carrier go one after the other. A range whose carrier
 //! ended belongs to the server again once the channel of the carrier ended,
-//! which [`LentSlot::park`] waits for.
+//! which [`LentExtent::park`] waits for.
 
-use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
 use kernel::sync::{new_mutex, Arc, Mutex};
 use voidport_proto::ops::dax::{MapWindowRequest, UnmapWindowRequest, WindowAccess};
@@ -18,7 +17,7 @@ use crate::connection::{Connection, ConnectionIdentity};
 use crate::ops::{Operation, Request};
 use crate::pool::{Member, Pool};
 use crate::task::{FatalSignalsOnly, NoFsScope};
-use crate::virtio::{ChannelWindow, LentSlot, SlotSpan, WindowSlot};
+use crate::virtio::{ChannelWindow, ExtentSpan, LentExtent, WindowExtent};
 use crate::wire::Caller;
 
 /// The connection that carries the requests of the window, lent by its pool
@@ -35,7 +34,7 @@ impl Carrier {
 }
 
 /// What learns that a carrier of the window ended, so that it gives up the
-/// slots the carrier mapped, which belong to the server again.
+/// extents the carrier mapped, which belong to the server again.
 pub(crate) trait WindowWatcher: Send + Sync {
     fn carrier_ended(&self);
 }
@@ -102,34 +101,28 @@ impl Window {
     }
 }
 
-/// A slot of the window into which the server mapped a range of a file.
+/// An extent of the window into which the server mapped a range of a file of
+/// the same length.
 pub(crate) struct Mapped {
-    slot: LentSlot,
-    /// How many bytes from the start of the slot the range has.
-    len: usize,
+    extent: LentExtent,
     /// The connection that mapped it.
     identity: ConnectionIdentity,
 }
 
 impl Mapped {
-    pub(crate) fn span(&self) -> &SlotSpan {
-        self.slot.span()
+    pub(crate) fn span(&self) -> &ExtentSpan {
+        self.extent.span()
     }
 
-    /// How many bytes from the start of the slot the server mapped.
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Gives the slot up without asking the server, since the connection
-    /// that mapped it ended: the slot is free once the channel of that
+    /// Gives the extent up without asking the server, since the connection
+    /// that mapped it ended: the extent is free once the channel of that
     /// connection ended.
     pub(crate) fn abandon(self) {
-        self.slot.park();
+        self.extent.park();
     }
 }
 
-/// Why the server did not map a range into a slot.
+/// Why the server did not map a range into an extent.
 pub(crate) enum MapFailed {
     /// The server answered the request with this error.
     Refused(Error),
@@ -194,39 +187,39 @@ impl Session {
         })
     }
 
-    /// Maps `len` bytes of the file of `handle`, the file `node_id`, from
-    /// `file_offset` on into the start of `slot`, for reading, and for
-    /// writing as well when `access` grants it. The slot is freed when the
+    /// Maps as many bytes of the file of `handle`, the file `node_id`, from
+    /// `file_offset` on as `extent` has into `extent`, for reading, and for
+    /// writing as well when `access` grants it. The extent is freed when the
     /// server did not map it, and parked when what became of the request is
-    /// unknown. `EINVAL` for a `len` that is not a whole number of pages
-    /// from one page up to the size of the slot, and `ENODEV` when the
-    /// carrier is a channel of a device whose window does not have `slot`.
+    /// unknown. `ENODEV` when the carrier is a channel of a device whose
+    /// window does not have `extent`.
     pub(crate) fn map_window(
         &self,
         node_id: u64,
         handle: u64,
         file_offset: u64,
-        len: usize,
-        slot: WindowSlot,
+        extent: WindowExtent,
         access: WindowAccess,
     ) -> core::result::Result<Mapped, MapFailed> {
-        let span = slot.span();
-        if len == 0 || !len.is_multiple_of(PAGE_SIZE) || len > span.size() {
-            return Err(MapFailed::Unanswered(EINVAL));
-        }
-        let window_offset = span.window_offset();
-        let body = MapWindowRequest::new(handle, file_offset, window_offset, len as u64, access);
+        let span = extent.span();
+        let body = MapWindowRequest::new(
+            handle,
+            file_offset,
+            span.window_offset(),
+            span.length(),
+            access,
+        );
         let request = Request::new(Caller::default(), node_id, body);
         self.sending(|| {
-            let mut slot = slot;
+            let mut extent = extent;
             loop {
-                if slot.span().is_revoked() {
+                if extent.span().is_revoked() {
                     return Err(MapFailed::Unanswered(ENODEV));
                 }
                 let carrying = self
-                    .any_carrier(slot.span())
+                    .any_carrier(extent.span())
                     .map_err(MapFailed::Unanswered)?;
-                let lent = match carrying.channel.lend(slot) {
+                let lent = match carrying.channel.lend(extent) {
                     Ok(lent) => lent,
                     Err(_of_another_device) => {
                         self.carried(&carrying.connection, false);
@@ -234,12 +227,11 @@ impl Session {
                     }
                 };
                 match self.send_on(&carrying.connection, &request) {
-                    Carried::Dead => slot = lent.recall(),
+                    Carried::Dead => extent = lent.recall(),
                     Carried::Reached(Outcome::Known(Ok(()))) => {
                         let identity = carrying.connection.identity();
                         return Ok(Mapped {
-                            slot: lent,
-                            len,
+                            extent: lent,
                             identity,
                         });
                     }
@@ -260,15 +252,12 @@ impl Session {
     }
 
     /// Takes `mapped` back from the server on the connection that mapped it,
-    /// and frees its slot. A slot the server did not unmap is parked: it is
-    /// free once the channel of that connection ended.
+    /// and frees its extent. An extent the server did not unmap is parked: it
+    /// is free once the channel of that connection ended.
     pub(crate) fn unmap_window(&self, mapped: Mapped) {
-        let Mapped {
-            slot,
-            len,
-            identity,
-        } = mapped;
-        let body = UnmapWindowRequest::new(slot.span().window_offset(), len as u64);
+        let Mapped { extent, identity } = mapped;
+        let span = extent.span();
+        let body = UnmapWindowRequest::new(span.window_offset(), span.length());
         let request = Request::new(Caller::default(), 0, body);
         let unmapped = self.sending(|| {
             self.carrier_of(identity).is_some_and(|connection| {
@@ -279,9 +268,9 @@ impl Session {
             })
         });
         if unmapped {
-            drop(slot);
+            drop(extent);
         } else {
-            slot.park();
+            extent.park();
         }
     }
 
@@ -340,8 +329,8 @@ impl Session {
 
     /// The carrier, marked busy, with the window of its channel: the one the
     /// mount has while it lives, or else one the pool lends. `ENODEV` ends
-    /// the wait for a reconnect once the device of `slot` is being removed.
-    fn any_carrier(&self, slot: &SlotSpan) -> Result<Carrying> {
+    /// the wait for a reconnect once the device of `extent` is being removed.
+    fn any_carrier(&self, extent: &ExtentSpan) -> Result<Carrying> {
         let since = self.refusals();
         loop {
             let mut state = self.window.state.lock();
@@ -362,7 +351,7 @@ impl Session {
                 ended.give_back();
             }
             let pool = self.connected_unless(since, || {
-                if slot.is_revoked() {
+                if extent.is_revoked() {
                     Err(ENODEV)
                 } else {
                     Ok(())

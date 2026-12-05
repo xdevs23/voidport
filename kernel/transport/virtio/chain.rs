@@ -12,7 +12,7 @@ use kernel::static_assert;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::chain::{ChainHead, ChainId, ChainKind, ChannelNumber, CHAIN_HEAD_LEN};
 
-use super::shm::{ChannelWindow, ShmWindow, WindowSlot};
+use super::shm::{ChannelWindow, ShmWindow, WindowExtent};
 use super::Wait;
 use crate::pages::PageRef;
 use crate::part::Part;
@@ -526,7 +526,7 @@ impl Mailbox {
 
     /// Hands `flight`, which the device returned, to the channel, and returns
     /// the close chain when it is due now. A returned close chain is dropped
-    /// once it frees the slots of the window parked for the channel, and a
+    /// once it frees the extents of the window parked for the channel, and a
     /// returned reset chain is dropped, since no one reads its pages.
     pub(super) fn deliver(&self, mut flight: KBox<Flight>) -> Option<Chain> {
         if flight.closes() {
@@ -563,19 +563,20 @@ impl Mailbox {
             .map(|_| ChannelWindow::new(self.clone()))
     }
 
-    /// Whether `slot` is a slot of the window of the device of the channel.
-    pub(super) fn window_has(&self, slot: &WindowSlot) -> bool {
-        self.window.as_ref().is_some_and(|window| slot.of(window))
+    /// Whether `extent` is an extent of the window of the device of the
+    /// channel.
+    pub(super) fn window_has(&self, extent: &WindowExtent) -> bool {
+        self.window.as_ref().is_some_and(|window| extent.of(window))
     }
 
-    /// Parks `slot`, a slot of the window of the device of the channel, until
-    /// the device returned the close chain of the channel, or frees it when
-    /// the device returned it already. The lock of the post is held while the
-    /// slot is parked, so the return of the close chain, which frees the
-    /// parked slots under that lock, cannot come in between.
-    pub(super) fn park(&self, slot: WindowSlot) {
+    /// Parks `extent`, an extent of the window of the device of the channel,
+    /// until the device returned the close chain of the channel, or frees it
+    /// when the device returned it already. The lock of the post is held
+    /// while the extent is parked, so the return of the close chain, which
+    /// frees the parked extents under that lock, cannot come in between.
+    pub(super) fn park(&self, extent: WindowExtent) {
         let post = self.post.lock();
-        slot.park(self.number, post.closed);
+        extent.park(self.number, post.closed);
         drop(post);
     }
 

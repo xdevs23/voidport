@@ -58,11 +58,34 @@ impl Measurements {
     /// copy of that many bytes. `None` before any measurement. Neither
     /// product overflows: the mean and `weight` are at most `u64::MAX`.
     fn over(self, weight: u64) -> Option<u128> {
-        let measured_over = u128::from(self.weight);
-        let whole = self.total.checked_div(measured_over)?;
-        let fraction = self.total % measured_over;
-        Some(whole * u128::from(weight) + fraction * u128::from(weight) / measured_over)
+        let (whole, fraction) = div_rem_u128_by_u64(self.total, self.weight)?;
+        let (scaled, _) =
+            div_rem_u128_by_u64(u128::from(fraction) * u128::from(weight), self.weight)?;
+        Some(whole * u128::from(weight) + scaled)
     }
+}
+
+/// Divides `dividend` by `divisor`, returning `(quotient, remainder)`, without
+/// 128-bit division intrinsics (`__udivti3`/`__umodti3`), which the Linux
+/// kernel does not export.
+fn div_rem_u128_by_u64(dividend: u128, divisor: u64) -> Option<(u128, u64)> {
+    if divisor == 0 {
+        return None;
+    }
+    if let Ok(small) = u64::try_from(dividend) {
+        return Some((u128::from(small / divisor), small % divisor));
+    }
+    let d = u128::from(divisor);
+    let mut quotient = 0u128;
+    let mut rem = 0u128;
+    for shift in (0..128).rev() {
+        rem = (rem << 1) | ((dividend >> shift) & 1);
+        if rem >= d {
+            rem -= d;
+            quotient |= 1u128 << shift;
+        }
+    }
+    Some((quotient, u64::try_from(rem).ok()?))
 }
 
 /// What the device measured: the running means of a map and of an unmap of a
