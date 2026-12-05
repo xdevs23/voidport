@@ -119,9 +119,12 @@ impl DaxMount {
             let seen = self.window.changes();
             let neighbors = state.extents.neighbors(file.node_id, offset);
             let geometry = self.window.geometry();
-            let range = self.window.largest_free_block().and_then(|largest_free_block| {
-                geometry.opportunistic_range(offset, file_end, neighbors, largest_free_block)
-            });
+            let range = self
+                .window
+                .largest_free_block()
+                .and_then(|largest_free_block| {
+                    geometry.opportunistic_range(offset, file_end, neighbors, largest_free_block)
+                });
             let Some(range) = range else {
                 state = self.make_room(state, seen)?;
                 continue;

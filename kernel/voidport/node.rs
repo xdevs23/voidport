@@ -738,7 +738,10 @@ pub(crate) unsafe fn refresh(inode: *mut bindings::inode, caller: Caller) -> Res
 pub(crate) enum WriteExtent {
     /// Its size, or every byte of it.
     WholeFile,
-    Bytes { offset: u64, len: u64 },
+    Bytes {
+        offset: u64,
+        len: u64,
+    },
 }
 
 /// A write of the mount to an inode. What the inode read ahead of the bytes

@@ -421,7 +421,9 @@ fn lapse(session: &Session, cache: &MountCache) {
         }
         kept.drop_attributes(inodes, Scope::Every);
         kept.expire_names();
-        drop_contents(inodes, Scope::Every, || drop_pages(session, inodes, Scope::Every));
+        drop_contents(inodes, Scope::Every, || {
+            drop_pages(session, inodes, Scope::Every)
+        });
         gate.lapse_dropped();
     }
 }

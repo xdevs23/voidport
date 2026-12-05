@@ -147,7 +147,9 @@ impl ExtentTable {
     /// The first extent of the file `node_id` that ends past `offset`, with
     /// the end of its range, or `None` when no extent of the file does.
     fn first_ending_past(&mut self, node_id: u64, offset: u64) -> Option<(u64, ExtentId)> {
-        let cursor = self.by_file.cursor_lower_bound(&(node_id, offset.checked_add(1)?))?;
+        let cursor = self
+            .by_file
+            .cursor_lower_bound(&(node_id, offset.checked_add(1)?))?;
         let (&(found, end), &id) = cursor.current();
         (found == node_id).then_some((end, id))
     }

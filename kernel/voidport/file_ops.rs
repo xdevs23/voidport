@@ -418,8 +418,12 @@ unsafe fn enumerate(file: *mut bindings::file, ctx: *mut bindings::dir_context) 
     }
     // SAFETY: `file` is live for the call; its inode belongs to a live
     // superblock and its private data holds the handle of the directory.
-    let ((session, node_id), handle) =
-        unsafe { (session_and_id((*file).f_inode), file_handle(file).ok_or(EIO)?) };
+    let ((session, node_id), handle) = unsafe {
+        (
+            session_and_id((*file).f_inode),
+            file_handle(file).ok_or(EIO)?,
+        )
+    };
     let cursors = handle.dir_cursors().ok_or(EIO)?;
     let caller = Caller::current();
     let Some(mut cursor) = cursors.cursor_at(listing.position()) else {

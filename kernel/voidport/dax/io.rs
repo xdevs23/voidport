@@ -386,7 +386,10 @@ impl DaxRead {
             Self::Stopped(copied) => (copied, read_rest()),
             Self::Rented { copied, miss } => {
                 let rest = read_rest();
-                let served = rest.as_ref().ok().and_then(|&rest| u64::try_from(rest).ok());
+                let served = rest
+                    .as_ref()
+                    .ok()
+                    .and_then(|&rest| u64::try_from(rest).ok());
                 if let Some(bytes) = served {
                     miss.served(bytes);
                 }
