@@ -373,7 +373,7 @@ impl Started {
     /// chains pulled and not handed on, with nothing written.
     fn hand_available_chains(
         self: &Arc<Self>,
-        memory: &Arc<GuestMemoryMmap>,
+        mapped: &Arc<Mapped>,
         channels: &Arc<Channels>,
         chains: &mut Chains,
     ) -> Result<(), virtio_queue::Error> {
@@ -382,10 +382,11 @@ impl Started {
                 let Some(_open) = self.access() else {
                     return Ok(());
                 };
+                let memory = mapped.get();
                 let mut tracked = self.tracked();
-                let pulled = tracked.pull_available(memory, chains);
+                let pulled = tracked.pull_available(&memory, chains);
                 if pulled.is_err() {
-                    match tracked.put_back_unhanded(memory, chains) {
+                    match tracked.put_back_unhanded(&memory, chains) {
                         Ok(true) => self.call.signal(),
                         Ok(false) => {}
                         Err(error) => tracing::warn!(
@@ -397,7 +398,7 @@ impl Started {
                 pulled?
             };
             for chain in chains.drain(..) {
-                channels.serve(Chain::new(Arc::clone(self), Arc::clone(memory), chain));
+                channels.serve(Chain::new(Arc::clone(self), Arc::clone(mapped), chain));
             }
             if !more {
                 return Ok(());
@@ -463,14 +464,14 @@ async fn serve_kicks(
 async fn handle_kicks_until_broken(
     started: &Arc<Started>,
     kick: &AsyncFd<OwnedFd>,
-    mapped: &Mapped,
+    mapped: &Arc<Mapped>,
     channels: &Arc<Channels>,
     memory: &Arc<Memory>,
 ) {
     let mut chains = started.room(memory).await;
     loop {
         if started.switch.enabled()
-            && let Err(error) = started.hand_available_chains(&mapped.get(), channels, &mut chains)
+            && let Err(error) = started.hand_available_chains(mapped, channels, &mut chains)
         {
             tracing::warn!(%error, "a queue the driver broke is not handled any more");
             return;

@@ -1,4 +1,5 @@
-//! Linux pressure stall information reports a stall of any task on the host.
+//! Linux pressure stall information reports a full memory stall of the host,
+//! when all non-idle tasks are simultaneously stalled on memory.
 //! The trigger uses the smallest accepted window at or above the documented
 //! 500 ms minimum. The program finds it by asking the kernel
 //! (Documentation/accounting/psi.rst, "Triggers", checked 2026-10-29).
@@ -20,7 +21,7 @@ use tokio::io::unix::AsyncFd;
 use crate::{Memory, report_outside_pressure};
 
 const PRESSURE_MEMORY: &str = "/proc/pressure/memory";
-const STALL_KIND: &str = "some";
+const STALL_KIND: &str = "full";
 /// The trigger reports one microsecond of stall within its window.
 const ANY_STALL_MICROS: u32 = 1;
 /// The minimum trigger window in Documentation/accounting/psi.rst, "Triggers"
@@ -438,9 +439,9 @@ mod tests {
     #[test]
     fn a_trigger_line_has_the_kernel_format_and_a_zero_byte() {
         let cases: [(u32, &[u8]); 3] = [
-            (0, b"some 1 0\0"),
-            (1, b"some 1 1\0"),
-            (u32::MAX, b"some 1 4294967295\0"),
+            (0, b"full 1 0\0"),
+            (1, b"full 1 1\0"),
+            (u32::MAX, b"full 1 4294967295\0"),
         ];
         for (window, expected) in cases {
             let mut line = [0; TRIGGER_ROOM];

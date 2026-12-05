@@ -74,8 +74,10 @@ impl Areas {
     }
 }
 
-/// A chain refers to the memory it was pulled from, so a mapping the frontend
-/// replaces remains mapped until the last chain in it has finished.
+/// Current guest memory of the device. A chain borrows a snapshot only for the
+/// duration of each guest-memory access so replaced or removed regions (such as
+/// unmapped DAX extents and their file descriptors) are released as soon as no
+/// access is using them, instead of staying pinned by parked chains.
 #[derive(Debug, Default)]
 pub(super) struct Mapped(Mutex<Arc<GuestMemoryMmap>>);
 
@@ -129,7 +131,7 @@ impl<G> Vector<G> {
 #[derive(Debug)]
 pub(crate) struct Chain {
     started: Arc<Started>,
-    memory: Arc<GuestMemoryMmap>,
+    mapped: Arc<Mapped>,
     head: u16,
     readable: Areas,
     writable: Areas,
@@ -140,7 +142,7 @@ pub(crate) struct Chain {
 impl Chain {
     pub(super) fn new(
         started: Arc<Started>,
-        memory: Arc<GuestMemoryMmap>,
+        mapped: Arc<Mapped>,
         chain: DescriptorChain<Arc<GuestMemoryMmap>>,
     ) -> Self {
         let head = chain.head_index();
@@ -156,7 +158,7 @@ impl Chain {
         }
         Self {
             started,
-            memory,
+            mapped,
             head,
             readable,
             writable,
@@ -177,19 +179,21 @@ impl Chain {
 
     #[must_use]
     pub(crate) fn accessible(&self) -> bool {
+        let memory = self.mapped.get();
         self.readable
             .0
             .iter()
             .chain(&self.writable.0)
-            .all(|area| self.memory.check_range(area.start, area.len))
+            .all(|area| memory.check_range(area.start, area.len))
     }
 
     #[must_use]
     pub(crate) fn fits_one_call(&self, areas: &Areas) -> bool {
+        let memory = self.mapped.get();
         let slices: usize = areas
             .0
             .iter()
-            .map(|area| self.memory.get_slices(area.start, area.len).count())
+            .map(|area| memory.get_slices(area.start, area.len).count())
             .sum();
         slices <= VECTOR_MAX
     }
@@ -199,15 +203,15 @@ impl Chain {
     }
 
     pub(crate) fn copy_out(&self, areas: &Areas, into: &mut [u8]) -> Result<(), Unreached> {
-        self.each_stretch(areas, into.len(), |area, range| {
-            self.memory.read_slice(&mut into[range], area.start)
+        self.each_stretch(areas, into.len(), |memory, area, range| {
+            memory.read_slice(&mut into[range], area.start)
         })
     }
 
     pub(crate) fn copy_in(&self, areas: &Areas, bytes: &[u8]) -> Result<(), Unreached> {
-        self.each_stretch(areas, bytes.len(), |area, range| {
+        self.each_stretch(areas, bytes.len(), |memory, area, range| {
             let len = range.len();
-            self.memory.write_slice(&bytes[range], area.start)?;
+            memory.write_slice(&bytes[range], area.start)?;
             let _before = self.written.fetch_add(len, Ordering::AcqRel);
             Ok(())
         })
@@ -217,12 +221,13 @@ impl Chain {
         &self,
         areas: &Areas,
         len: usize,
-        mut visit: impl FnMut(Area, Range<usize>) -> GuestMemoryResult<()>,
+        mut visit: impl FnMut(&GuestMemoryMmap, Area, Range<usize>) -> GuestMemoryResult<()>,
     ) -> Result<(), Unreached> {
         let _open = self.started.access().ok_or(Unreached::Stopped)?;
+        let memory = self.mapped.get();
         let mut at = 0;
         for area in areas.slice(0, len).0 {
-            visit(area, at..at + area.len).map_err(|_| Unreached::Outside)?;
+            visit(&memory, area, at..at + area.len).map_err(|_| Unreached::Outside)?;
             at += area.len;
         }
         if at == len {
@@ -236,7 +241,7 @@ impl Chain {
     /// `UIO_MAXIOV`, so a vector over more stretches has fewer bytes than
     /// `areas`.
     fn vector<G>(
-        &self,
+        memory: &GuestMemoryMmap,
         areas: &Areas,
         map: impl Fn(&VolatileSlice<'_, ()>) -> (G, libc::iovec),
     ) -> Result<Vector<G>, Unreached> {
@@ -245,7 +250,7 @@ impl Chain {
             iovecs: Vec::new(),
         };
         for area in &areas.0 {
-            for slice in self.memory.get_slices(area.start, area.len) {
+            for slice in memory.get_slices(area.start, area.len) {
                 if vector.iovecs.len() == VECTOR_MAX {
                     return Ok(vector);
                 }
@@ -269,23 +274,23 @@ impl Chain {
             .started
             .access()
             .ok_or(Failed::Guest(Unreached::Stopped))?;
-        let vector = self
-            .vector(areas, |slice| {
-                let pointer = slice.ptr_guard_mut();
-                let iovec = libc::iovec {
-                    iov_base: pointer.as_ptr().cast(),
-                    iov_len: pointer.len(),
-                };
-                (pointer, iovec)
-            })
-            .map_err(Failed::Guest)?;
+        let memory = self.mapped.get();
+        let vector = Self::vector(&memory, areas, |slice| {
+            let pointer = slice.ptr_guard_mut();
+            let iovec = libc::iovec {
+                iov_base: pointer.as_ptr().cast(),
+                iov_len: pointer.len(),
+            };
+            (pointer, iovec)
+        })
+        .map_err(Failed::Guest)?;
         // SAFETY: the call is unavoidable, since no safe binding reads into
         // memory another party shares; the safe alternatives are listed in the
         // module documentation. `fd` is an open descriptor for the length of
         // the call, as `BorrowedFd` guarantees. Each element of
         // `vector.iovecs` gives one slice of guest memory, valid for writes of
-        // its length: the slices come from the mapping in `self.memory`,
-        // which this chain refers to until it is dropped, and the `PtrGuard`
+        // its length: the slices come from the mapping in `memory`,
+        // which outlives `vector` and this call, and the `PtrGuard`
         // values in `vector`, which outlive the call, leave each slice mapped.
         // The count is the length of `vector.iovecs`. The kernel writes only
         // within those slices, and the bytes it writes are guest memory, which
@@ -300,6 +305,7 @@ impl Chain {
         };
         let asked = vector.len();
         drop(vector);
+        drop(memory);
         let read = usize::try_from(read).map_err(|_| Failed::Host(last_errno()))?;
         let _before = self.written.fetch_add(read, Ordering::AcqRel);
         Ok((read, asked))
@@ -318,24 +324,24 @@ impl Chain {
             .started
             .access()
             .ok_or(Failed::Guest(Unreached::Stopped))?;
-        let vector = self
-            .vector(areas, |slice| {
-                let pointer = slice.ptr_guard();
-                let iovec = libc::iovec {
-                    iov_base: pointer.as_ptr().cast_mut().cast(),
-                    iov_len: pointer.len(),
-                };
-                (pointer, iovec)
-            })
-            .map_err(Failed::Guest)?;
+        let memory = self.mapped.get();
+        let vector = Self::vector(&memory, areas, |slice| {
+            let pointer = slice.ptr_guard();
+            let iovec = libc::iovec {
+                iov_base: pointer.as_ptr().cast_mut().cast(),
+                iov_len: pointer.len(),
+            };
+            (pointer, iovec)
+        })
+        .map_err(Failed::Guest)?;
         let flags = libc::c_int::try_from(flags.bits()).map_err(|_| Failed::Host(Errno::INVAL))?;
         // SAFETY: the call is unavoidable, since no safe binding writes from
         // memory another party shares; the safe alternatives are listed in the
         // module documentation. `fd` is an open descriptor for the length of
         // the call, as `BorrowedFd` guarantees. Each element of
         // `vector.iovecs` gives one slice of guest memory, valid for reads of
-        // its length: the slices come from the mapping in `self.memory`,
-        // which this chain refers to until it is dropped, and the `PtrGuard`
+        // its length: the slices come from the mapping in `memory`,
+        // which outlives `vector` and this call, and the `PtrGuard`
         // values in `vector`, which outlive the call, leave each slice mapped.
         // The count is the length of `vector.iovecs`. The kernel only reads the
         // slices, so the pointer made mutable for the type of `iovec` is never
@@ -352,6 +358,7 @@ impl Chain {
         };
         let offered = vector.len();
         drop(vector);
+        drop(memory);
         let written = usize::try_from(written).map_err(|_| Failed::Host(last_errno()))?;
         Ok((written, offered))
     }
@@ -371,7 +378,8 @@ impl Drop for Chain {
         } else {
             0
         };
-        self.started.finish(&self.memory, self.head, written);
+        let memory = self.mapped.get();
+        self.started.finish(&memory, self.head, written);
     }
 }
 

@@ -13,9 +13,14 @@ use voidport_memory::Memory;
 
 use crate::data::pool::Idle;
 
-/// Two, not one: one arena serializes every allocation in the process.
+/// Scales the glibc arena cap to the machine's actual parallelism instead of
+/// glibc's 8x-CPU default or a fixed constant, so memory stays compact without
+/// serializing concurrent threads across cores.
 #[cfg(target_env = "gnu")]
-const ARENAS: libc::c_int = 2;
+fn arena_limit() -> Option<libc::c_int> {
+    let cpus = std::thread::available_parallelism().ok()?.get();
+    Some(libc::c_int::try_from(cpus).unwrap_or(libc::c_int::MAX))
+}
 
 /// Made once per data plane for its node tables and its reclaimer.
 #[derive(Debug)]
@@ -97,17 +102,21 @@ pub fn confine_arenas() {
             "cannot count the threads of the process; the arena bound may come too late"
         ),
     }
+    let Some(arenas) = arena_limit() else {
+        tracing::warn!("cannot query available parallelism; leaving glibc arena limit at default");
+        return;
+    };
     // SAFETY: Unavoidable: neither std nor rustix binds the allocator of the C
     // library, so there is no safe form. `mallopt` is thread-safe and takes no
     // pointers.
-    let accepted = unsafe { libc::mallopt(libc::M_ARENA_MAX, ARENAS) };
+    let accepted = unsafe { libc::mallopt(libc::M_ARENA_MAX, arenas) };
     if accepted == 0 {
         tracing::warn!(
             "the allocator refused an arena bound; freed entry memory may not return to the OS"
         );
         return;
     }
-    tracing::debug!(arenas = ARENAS, "confined the allocator's arenas");
+    tracing::debug!(arenas, "confined the allocator's arenas");
 }
 
 #[cfg(target_env = "gnu")]

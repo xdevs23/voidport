@@ -831,13 +831,18 @@ impl DescriptorBudget {
     pub fn shrink_under_pressure(&self) {
         let (kept, asked) = {
             let mut ledger = self.ledger();
+            if ledger.resident == 0 && ledger.leased == 0 {
+                return;
+            }
             let kept = ledger.resident / 2;
             let asked = if ledger.resident == 0 {
                 AskedBack(ledger.oldest_idle(IdleLease::Pages))
             } else {
                 AskedBack::NOTHING
             };
-            ledger.ceiling = self.sizing.lowered(ledger.ceiling, kept + ledger.leased);
+            ledger.ceiling = self
+                .sizing
+                .lowered(ledger.ceiling, (kept + ledger.leased).max(1));
             (kept, asked)
         };
         asked.give_back();
@@ -1962,6 +1967,13 @@ pub(crate) mod tests {
             "the leases keep their slots until given up"
         );
         drop(slots);
+    }
+
+    #[test]
+    fn memory_pressure_on_an_empty_budget_does_not_collapse_the_ceiling_to_zero() {
+        let budget = DescriptorBudget::sized(None, DescriptorLimit::reached(64));
+        budget.shrink_under_pressure();
+        assert_eq!(budget.budget(), 64);
     }
 
     /// A filesystem that records no birth time falls back to the triple.
