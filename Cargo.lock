@@ -2808,7 +2808,7 @@ dependencies = [
 
 [[package]]
 name = "voidport"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "anyhow",
  "clap",
@@ -2848,7 +2848,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-bench"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "anyhow",
  "clap",
@@ -2860,7 +2860,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-control"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "serde",
  "serde_json",
@@ -2870,7 +2870,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-ctl"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "anyhow",
  "clap",
@@ -2889,7 +2889,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-fuse"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "bitflags 2.13.1",
  "linux-raw-sys",
@@ -2903,7 +2903,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-inotify"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "libc",
  "rustix",
@@ -2913,7 +2913,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-keeper"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "anyhow",
  "clap",
@@ -2936,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-lkml"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "clap",
  "clap_mangen",
@@ -2963,14 +2963,14 @@ dependencies = [
 
 [[package]]
 name = "voidport-lkml-cli"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "clap",
 ]
 
 [[package]]
 name = "voidport-memory"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "libc",
  "procfs",
@@ -2982,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-proto"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "linux-raw-sys",
  "zerocopy",
@@ -2990,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-pty"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "rustix",
  "voidport-spawn",
@@ -3000,7 +3000,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-rules"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "memchr",
  "thiserror 2.0.20",
@@ -3008,7 +3008,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-session"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "voidport-proto",
  "zerocopy",
@@ -3016,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-socket"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "rustix",
  "thiserror 2.0.20",
@@ -3027,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-spawn"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "libc",
  "rustix",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-tasks"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "tokio",
  "tracing",
@@ -3044,7 +3044,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-test-client"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "libc",
  "percent-encoding",
@@ -3064,7 +3064,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-test-host"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "libc",
  "procfs",
@@ -3074,7 +3074,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-test-server"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "rustix",
  "voidport-control",
@@ -3087,7 +3087,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-test-support"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "rustix",
  "sd-notify",
@@ -3103,7 +3103,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-torture"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "anyhow",
  "clap",
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-tui"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "crossterm",
  "ratatui",
@@ -3137,7 +3137,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-vhost"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "rustix",
  "thiserror 2.0.20",
@@ -3149,7 +3149,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-vsock"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "rustix",
  "thiserror 2.0.20",
@@ -3158,7 +3158,7 @@ dependencies = [
 
 [[package]]
 name = "voidport-wire-census"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "clap",
  "rustix",
@@ -3171,7 +3171,7 @@ dependencies = [
 
 [[package]]
 name = "voidportd"
-version = "2.0.0"
+version = "2.0.0-beta8"
 dependencies = [
  "anyhow",
  "clap",
