@@ -25,6 +25,8 @@ use voidport_proto::chain::ChannelNumber;
 use voidport_proto::ops::dax::WindowAccess;
 use voidport_vhost::device::FS_CACHE_SHMID;
 
+use crate::data::descriptor_budget::DescriptorBudget;
+
 /// The connection of a channel, which owns the ranges it maps. A range whose
 /// connection has stopped belongs to no channel: a request over it takes it
 /// back first, so a request sent again on another channel never fails on a
@@ -77,12 +79,14 @@ pub(in crate::data) struct FileRange<'fd> {
     pub(in crate::data) access: WindowAccess,
 }
 
-#[derive(Default)]
 pub(in crate::data) struct DaxShmem {
     state: Mutex<State>,
     /// Signalled each time a call to the frontend over a range returns, and
     /// each time the window is emptied.
     settled: Condvar,
+    /// Makes room for the page of a probe where the host has no descriptor
+    /// left.
+    budget: Arc<DescriptorBudget>,
 }
 
 #[derive(Default)]
@@ -186,6 +190,14 @@ impl State {
 }
 
 impl DaxShmem {
+    pub(in crate::data) fn new(budget: &Arc<DescriptorBudget>) -> Self {
+        Self {
+            state: Mutex::default(),
+            settled: Condvar::new(),
+            budget: Arc::clone(budget),
+        }
+    }
+
     /// The flags of the channel follow the protocol features `acked`, which
     /// the frontend agreed on before it could hand the channel over.
     pub(in crate::data) fn attach(&self, frontend: Backend, acked: VhostUserProtocolFeatures) {
@@ -318,13 +330,13 @@ impl DaxShmem {
         take_back(frontend, abandoned).map_err(MapFailure::Failed)?;
         match frontend.shmem_map(request, &file.fd) {
             Ok(_acked_with_zero) => Ok(()),
-            Err(refused) if file.fd_read_only && self.unemptied_since(emptied) => {
-                Err(match maps_writable_page(frontend, request.shm_offset) {
+            Err(refused) if file.fd_read_only && self.unemptied_since(emptied) => Err(
+                match maps_writable_page(&self.budget, frontend, request.shm_offset) {
                     Probe::Unmapped => MapFailure::ReadOnlyRefused,
                     Probe::LeftMapped => MapFailure::ReadOnlyRefusedProbeLeftMapped,
                     Probe::Failed => MapFailure::Failed(refused),
-                })
-            }
+                },
+            ),
             Err(error) => Err(MapFailure::Failed(error)),
         }
     }
@@ -505,13 +517,16 @@ fn take_back(frontend: &Backend, abandoned: &[WindowRange]) -> io::Result<()> {
 }
 
 /// Asks the frontend to map a page of an anonymous file open for reading and
-/// writing at `offset`, and to take it back at once.
-fn maps_writable_page(frontend: &Backend, offset: u64) -> Probe {
+/// writing at `offset`, and to take it back at once. An open that finds no
+/// descriptor left evicts cache slots to make room.
+fn maps_writable_page(budget: &DescriptorBudget, frontend: &Backend, offset: u64) -> Probe {
     let page = page_size();
-    let Ok(probe) = rustix::fs::memfd_create(
-        c"voidport-dax-probe",
-        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
-    ) else {
+    let Ok(probe) = budget.open_making_room(|| {
+        rustix::fs::memfd_create(
+            c"voidport-dax-probe",
+            MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+        )
+    }) else {
         return Probe::Failed;
     };
     if rustix::fs::ftruncate(&probe, page).is_err()
@@ -591,12 +606,17 @@ mod tests {
         }
     }
 
+    /// A window without a frontend.
+    fn unattached() -> DaxShmem {
+        DaxShmem::new(&DescriptorBudget::new(1))
+    }
+
     /// The channel agrees on no answers, so each request is only written to
     /// a frontend that reads nothing. Dropping the returned end breaks the
     /// channel.
     fn attached() -> (DaxShmem, UnixStream) {
         let (ours, frontend) = UnixStream::pair().expect("a socket pair");
-        let shmem = DaxShmem::default();
+        let shmem = unattached();
         shmem.attach(Backend::from_stream(ours), VhostUserProtocolFeatures::SHMEM);
         (shmem, frontend)
     }
@@ -685,7 +705,7 @@ mod tests {
 
     #[test]
     fn without_a_frontend_nothing_is_mapped_or_taken_back() {
-        let shmem = DaxShmem::default();
+        let shmem = unattached();
         let one = StoppableConnection::new(1);
         let file = scratch_file();
         assert_eq!(
@@ -883,7 +903,7 @@ mod tests {
             let (channel, handed) =
                 BackendChannel::serve(Arc::clone(&frontend), true, "test-frontend")
                     .expect("the backend channel is served");
-            let shmem = DaxShmem::default();
+            let shmem = unattached();
             shmem.attach(
                 Backend::from_stream(UnixStream::from(handed)),
                 VhostUserProtocolFeatures::REPLY_ACK | VhostUserProtocolFeatures::SHMEM,

@@ -186,10 +186,12 @@ pub struct Report {
     pub restarts: Restarts,
 }
 
+/// `None` where the server published no budget for its node cache, which
+/// nothing but the host bounds then.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Bounds {
-    pub fds: u64,
-    pub node_descriptors: u64,
+    pub fds: Option<u64>,
+    pub node_descriptors: Option<u64>,
     pub nodes: u64,
     pub handles: u64,
     pub rss_kib: u64,
@@ -199,6 +201,18 @@ impl Report {
     #[must_use]
     pub fn passed(&self) -> bool {
         self.violations.is_empty()
+    }
+}
+
+/// A bound of [`Bounds`], which the host alone sets where it is `None`.
+struct HostBounded(Option<u64>);
+
+impl fmt::Display for HostBounded {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(bound) => write!(out, "{bound}"),
+            None => out.write_str("host"),
+        }
     }
 }
 
@@ -248,8 +262,8 @@ impl fmt::Display for Report {
         writeln!(
             out,
             "bounds: fds<={} node_fds<={} nodes<={} handles<={} rss<={} KiB",
-            self.bounds.fds,
-            self.bounds.node_descriptors,
+            HostBounded(self.bounds.fds),
+            HostBounded(self.bounds.node_descriptors),
             self.bounds.nodes,
             self.bounds.handles,
             self.bounds.rss_kib

@@ -166,7 +166,7 @@ impl Channels {
             }) if whole => (request_id, session, link, pings),
             Ok(Hello::Accepted { session, link, .. }) => {
                 self.abandon(channel, hello);
-                return leave(&self.plane, &session, &link);
+                return leave(&self.plane, &session, &link).await;
             }
             Ok(Hello::Refused { request_id, errno }) => {
                 self.abandon(channel, hello);
@@ -181,7 +181,7 @@ impl Channels {
             hello_reply(self.plane.memory(), request_id, link.id(), &session, pings).await
         else {
             self.abandon(channel, hello);
-            return leave(&self.plane, &session, &link);
+            return leave(&self.plane, &session, &link).await;
         };
         let window = ChannelDax::new(&self.window, Owner::new(channel, link.stopped()));
         let connection = Connection::new(
@@ -207,7 +207,7 @@ impl Channels {
             }
         };
         if !opened {
-            return leave(&self.plane, &session, &link);
+            return leave(&self.plane, &session, &link).await;
         }
         self.tasks
             .spawn(Arc::clone(self).watch(channel, Arc::clone(&connection), gone_sender));
@@ -293,7 +293,7 @@ impl Channels {
         if let Some(window) = connection.window.clone() {
             unmap_all(window).await;
         }
-        leave(&self.plane, &connection.session, &connection.link);
+        leave(&self.plane, &connection.session, &connection.link).await;
         gone.send_modify(|gone| *gone = true);
     }
 

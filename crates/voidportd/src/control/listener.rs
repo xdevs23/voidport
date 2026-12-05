@@ -1,4 +1,5 @@
 use std::io;
+use std::os::fd::AsFd as _;
 use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -10,17 +11,23 @@ use voidport_memory::{Attempt, Failure, Memory, Refused};
 use voidport_tasks::Tasks;
 
 use super::service::{Handled, Service};
+use crate::data::descriptor_budget::ConnectionRoom;
 use crate::socket::HandedUnixSocket;
 
 /// Connections are asked to stop, not aborted: a handler on the blocking pool
 /// still runs when its join handle is dropped, and could persist after the
 /// socket is unlinked and the state file lock is released.
+///
+/// An accept that finds no descriptor left makes room in the node cache, so
+/// the control socket stays reachable while the cache fills the descriptor
+/// table.
 pub async fn serve(
     socket: HandedUnixSocket,
     service: Arc<Service>,
     shutdown: impl Future<Output = ()> + Send,
 ) -> io::Result<()> {
     let listener = tokio::net::UnixListener::from_std(socket.into_listener())?;
+    let mut room = ConnectionRoom::new(&service.descriptor_budget());
     let connections = Tasks::new("the control listener");
     let mut shutdown = std::pin::pin!(shutdown);
     let (stop, stop_signal) = watch::channel(false);
@@ -28,13 +35,13 @@ pub async fn serve(
     loop {
         tokio::select! {
             () = &mut shutdown => break,
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
-                    connections.spawn(serve_connection(
+            accepted = room.accept(listener.as_fd(), || listener.accept()) => match accepted {
+                Ok(((stream, _), connection)) => {
+                    connections.spawn(connection.held_while(serve_connection(
                         stream,
                         Arc::clone(&service),
                         stop_signal.clone(),
-                    ));
+                    )));
                 }
                 Err(error) => {
                     tracing::warn!(%error, "control connection could not be accepted");

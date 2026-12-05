@@ -244,13 +244,15 @@ impl Drop for Registered {
     }
 }
 
-/// Runs on the lease thread, woken by each descriptor handed over.
-pub async fn tell_handed_over(mut handed_over: HandedOver, sessions: Weak<Sessions>) {
-    while let Some(unnamed) = handed_over.recv().await {
+/// Runs on the lease thread, woken by each descriptor handed over, until the
+/// task is aborted or the sessions are gone.
+pub async fn tell_handed_over(handed_over: HandedOver, sessions: Weak<Sessions>) {
+    loop {
+        let unnamed = handed_over.next().await;
         let Some(sessions) = sessions.upgrade() else {
             return;
         };
-        sessions.tell_unnamed(unnamed);
+        sessions.tell_unnamed(Arc::new(unnamed));
     }
 }
 

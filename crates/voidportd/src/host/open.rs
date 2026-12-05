@@ -27,6 +27,13 @@ pub const CONTAINMENT: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::
 
 const PIN_FLAGS: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 
+/// Whether an open failed because no descriptor was left: the process reached
+/// its open-file limit (`EMFILE`), or the host reached its own (`ENFILE`).
+#[must_use]
+pub fn out_of_descriptors(errno: Errno) -> bool {
+    matches!(errno, Errno::MFILE | Errno::NFILE)
+}
+
 /// A symlink comes back as a symlink, never as its target.
 ///
 /// # Errors
@@ -528,6 +535,15 @@ mod tests {
         let mut buffer = [0u8; 8];
         let read = rustix::io::read(&reopened, &mut buffer[..]).expect("readable");
         buffer[..read].to_vec()
+    }
+
+    #[test]
+    fn only_a_full_descriptor_table_is_out_of_descriptors() {
+        assert!(out_of_descriptors(Errno::MFILE));
+        assert!(out_of_descriptors(Errno::NFILE));
+        for other in [Errno::NOENT, Errno::NOMEM, Errno::ACCESS, Errno::XDEV] {
+            assert!(!out_of_descriptors(other), "{other}");
+        }
     }
 
     #[test]

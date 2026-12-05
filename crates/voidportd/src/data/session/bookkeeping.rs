@@ -50,10 +50,6 @@ impl Session {
         self.namespaces.namespace(&self.name).is_none()
     }
 
-    pub fn refresh_subscription(&self) {
-        self.namespaces.refresh_subscription(self.id);
-    }
-
     /// A request already on the blocking pool cannot be cancelled and has its
     /// reference for an unbounded time, so the tables are torn down here, when
     /// the last connection ends, and not whenever the last request unblocks.

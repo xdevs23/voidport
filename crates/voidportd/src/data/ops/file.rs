@@ -1,6 +1,5 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
@@ -25,12 +24,15 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 use super::node::entry_of;
 use super::{Context, OpResult, Reply, name_of};
 use crate::data::cache::{Grant, Pages, Unserved};
+use crate::data::descriptor_budget::AskedBack;
 use crate::data::handle::{Backing, DirHandle, DirectoryFlocks, FileHandle, Handle};
-use crate::data::locks::{FileFlocks, FileLocks, LockRoom, Placed, Wanted};
+use crate::data::locks::{
+    Blocked, FileFlocks, FileLocks, HostGrant, HostLockWaiters, Leaving, LockRoom, Placed, Wanted,
+};
 use crate::data::node::{Node, NodeRoom};
 use crate::data::session::{Link, Session};
 use crate::data::unnamed::NodeFd;
-use crate::host::lock::{Conflict, FlockMode, LockKind, LockRange};
+use crate::host::lock::{Conflict, FlockMode, Interrupt, LockKind, LockRange};
 use crate::host::open::{IfExists, Opened, create_or_pin, reopen};
 use crate::host::{Description, Io};
 
@@ -89,7 +91,7 @@ pub fn open(
     if node.is_directory() {
         let (listing, pinned) = session.materialize(&node)?;
         let flocks = match node.identity() {
-            Some(identity) => DirectoryFlocks::Host(session.locks().join(identity, &mut lock_set)),
+            Some(identity) => DirectoryFlocks::Host(session.locks().join(identity, &mut lock_set)?),
             None => DirectoryFlocks::Synthesized(session.synthesized_flocks().open(node.ino)),
         };
         let directory = Handle::Directory(Arc::new(DirHandle::new(listing, flocks)));
@@ -132,10 +134,14 @@ pub(super) fn handle(
 ) -> Result<FileHandle, Unserved> {
     let locks = session
         .locks()
-        .join(node.identity().ok_or(Errno::STALE)?, lock_set);
+        .join(node.identity().ok_or(Errno::STALE)?, lock_set)?;
     let backing = match node.cache() {
         Some(cache) => Backing::Session(cache.open(pinned, flags, &locks, created)?),
-        None => Backing::Own(Io::reopen(pinned.as_fd(), flags)?),
+        None => Backing::Own(
+            session
+                .descriptor_budget()
+                .open_making_room(|| Io::reopen(pinned.as_fd(), flags))?,
+        ),
     };
     Ok(FileHandle::new(backing, locks, flags))
 }
@@ -328,7 +334,9 @@ fn sync_directory(context: &Context<'_>, handle: u64, datasync: bool) -> Result<
     let Some(pinned) = node.descriptor(&session.namespace())? else {
         return Ok(());
     };
-    let directory = reopen(pinned.as_fd(), OFlags::RDONLY | OFlags::DIRECTORY)?;
+    let directory = session
+        .descriptor_budget()
+        .open_making_room(|| reopen(pinned.as_fd(), OFlags::RDONLY | OFlags::DIRECTORY))?;
     sync(&directory, datasync)
 }
 
@@ -371,9 +379,8 @@ pub enum Locked {
 /// The description exists only while a lock holder has a lock through it or a
 /// blocking request waits.
 ///
-/// A blocking request never blocks a thread: the host call is always the
-/// non-blocking one, and a conflict on a request that asked to wait becomes a
-/// [`LockWait`] the connection polls asynchronously.
+/// A conflict on a request that asked to wait becomes a [`LockWait`], which
+/// waits for the lock in its way to change.
 ///
 /// `room` is the room that an earlier run of the request asked for in
 /// [`Locked::NeedsRoom`].
@@ -414,10 +421,12 @@ fn set_record_lock(
             room,
         )?,
     };
-    locked(context, placed, holder, || WaitedLock::Record {
-        locks: Arc::downgrade(file.locks()),
-        kind,
-        range,
+    locked(context, placed, holder, waits(body), || {
+        WaitedLock::Record {
+            locks: Arc::downgrade(file.locks()),
+            kind,
+            range,
+        }
     })
 }
 
@@ -451,17 +460,56 @@ fn set_flock(
         }
         Handle::Directory(_) => {
             let pinned = directory_descriptor(context.session, body.handle.get())?;
-            let opened = || {
-                let pinned = pinned.ok_or(Errno::NOLCK)?;
-                Description::open(pinned.as_fd(), OFlags::RDONLY | OFlags::DIRECTORY)
-            };
-            flocks.place(holder, mode, wait, opened, room)?
+            place_directory_flock(
+                context.session,
+                flocks,
+                holder,
+                mode,
+                wait,
+                pinned.as_ref(),
+                room,
+            )?
         }
     };
-    locked(context, placed, holder, || WaitedLock::Flock {
+    locked(context, placed, holder, wait, || WaitedLock::Flock {
         flocks: Arc::downgrade(flocks),
         mode,
     })
+}
+
+/// The set opens the directory under its lock, so an open that finds no
+/// descriptor left evicts node slots only. Where none is left, the idle lease
+/// the budget asks back is given back once the set is unlocked, and the lock
+/// is placed again.
+fn place_directory_flock(
+    session: &Session,
+    flocks: &Arc<FileFlocks>,
+    holder: u64,
+    mode: FlockMode,
+    wait: bool,
+    pinned: Option<&NodeFd>,
+    mut room: LockRoom,
+) -> Result<Placed, Errno> {
+    loop {
+        let mut asked = AskedBack::NOTHING;
+        let opened = || {
+            let pinned = pinned.ok_or(Errno::NOLCK)?;
+            session
+                .descriptor_budget()
+                .open_closing_node_slots(|| {
+                    Description::open(pinned.as_fd(), OFlags::RDONLY | OFlags::DIRECTORY)
+                })
+                .map_err(|failed| {
+                    asked = failed.asked;
+                    failed.errno
+                })
+        };
+        let placed = flocks.place(holder, mode, wait, opened, std::mem::take(&mut room));
+        if !asked.asks_a_lease() {
+            return placed;
+        }
+        asked.give_back();
+    }
 }
 
 fn waits(body: &SetlkRequest) -> bool {
@@ -475,47 +523,52 @@ fn directory_descriptor(session: &Session, handle: u64) -> Result<Option<NodeFd>
     session.node(node_id)?.descriptor(&session.namespace())
 }
 
+/// `blocking` is whether the request asked to wait for a lock in its way.
 fn locked(
     context: &Context<'_>,
     placed: Placed,
     holder: u64,
+    blocking: bool,
     waited: impl FnOnce() -> WaitedLock,
 ) -> Result<Locked, Unserved> {
     match placed {
         Placed::Done => Ok(Locked::Answered(context.reply(&SetlkResponse {})?)),
         Placed::NeedsRoom(needed) => Ok(Locked::NeedsRoom(needed)),
-        Placed::Waiting => Ok(Locked::Waiting(LockWait {
+        Placed::Waiting(blocked) => Ok(Locked::Waiting(LockWait {
             lock: waited(),
             holder,
+            blocking,
+            blocked: Some(blocked),
             request_id: context.request_id,
-            attempts: 0,
+            waiters: Arc::clone(context.session.locks().waiters()),
+            interrupt: Arc::default(),
             settled: false,
         })),
     }
 }
 
-/// Small enough that a lock released immediately after a conflict is picked up
-/// in about a millisecond.
-const LOCK_RETRY_START: Duration = Duration::from_millis(1);
-
-/// The acquisition latency a released lock pays in the worst case. It also
-/// bounds the syscall rate of a storm at one `fcntl` per waiter per cap.
-const LOCK_RETRY_CAP: Duration = Duration::from_millis(8);
-
-/// A future and not a thread: `F_OFD_SETLKW` sleeps in one syscall for as long
-/// as the holder holds, which costs one thread of the shared blocking pool per
-/// waiter, and a few hundred stacked waiters would starve every other
-/// operation on the server.
+/// A lock of another holder of the session, or of another open of a
+/// directory the namespace synthesizes, is waited for as a change the server
+/// sends; a lock on the host is waited for in a blocking host call on a thread
+/// of its own ([`HostLockWaiters`]), apart from the request pool. Whichever
+/// request the host or the set grants first takes the range: POSIX guarantees
+/// no order for `F_SETLKW` either.
 ///
-/// Fairness is best-effort: when a holder releases, whichever waiter wakes
-/// first takes the range, and the sleeps are jittered so a storm does not
-/// converge on one instant. POSIX guarantees no order for `F_SETLKW` either.
+/// A request that did not ask to wait becomes a wait only while requests of
+/// the set that its lock would be weakened by sleep in the host, until they
+/// have left; it is answered at its next try.
 #[derive(Debug)]
 pub struct LockWait {
     lock: WaitedLock,
     holder: u64,
+    /// Whether the request asked to wait for a lock in its way.
+    blocking: bool,
+    /// What the first try of the request met, which the wait starts with.
+    blocked: Option<Blocked>,
     request_id: u64,
-    attempts: u32,
+    waiters: Arc<HostLockWaiters>,
+    /// Ends the host call the wait sleeps in once the wait is dropped.
+    interrupt: Arc<Interrupt>,
     /// Tells the drop glue a cancelled wait from a finished one.
     settled: bool,
 }
@@ -523,7 +576,7 @@ pub struct LockWait {
 /// The lock a wait asks for, and the set it waits in. Weak, because the set
 /// lives as long as the handles of the session on the file: a wait does not
 /// preserve its locks.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum WaitedLock {
     Record {
         locks: Weak<FileLocks>,
@@ -543,87 +596,119 @@ impl LockWait {
     /// end.
     ///
     /// Dropping the returned future cancels the wait: the connection is gone, so
-    /// nothing is answered. A close of another descriptor of the lock holder
-    /// releases its locks and leaves this wait waiting, as it does locally. The
-    /// close of the last handle of the session on the file ends it with `EBADF`.
+    /// nothing is answered, and a host call the wait sleeps in ends. A close of
+    /// another descriptor of the lock holder releases its locks and leaves this
+    /// wait waiting, as it does locally. The close of the last handle of the
+    /// session on the file ends it with `EBADF`.
+    ///
+    /// A grant of the host is recorded through `link` as well, so a close
+    /// recorded first gives it back. No wait holds `link`, a thread of the
+    /// request pool, or a lock of the set.
     pub async fn settle(mut self, link: &Link) -> Option<Result<FixedFrame, FramingError>> {
         let mut room = None;
-        tokio::time::sleep(self.backoff()).await;
+        let mut grant = None;
+        let mut queued = None;
+        let mut blocked = self.blocked.take();
         loop {
-            let attempt = link.unless_closed(|| self.retry(room.take()))?;
+            if let Some(waited) = blocked.take()
+                && let Err(error) = self.wait_on(waited, &mut grant, &mut queued).await
+            {
+                return Some(self.finish(Err(error)));
+            }
+            let attempt = link.unless_closed(|| self.retry(room.take(), grant.as_mut()))?;
+            drop(grant.take());
+            drop(queued.take());
             match attempt {
-                Ok(Placed::Done) => {
-                    self.settled = true;
-                    return Some(self.encode(Ok(())));
-                }
-                Ok(Placed::Waiting) => tokio::time::sleep(self.backoff()).await,
+                Ok(Placed::Done) => return Some(self.finish(Ok(()))),
                 // The attempt is made again at once with the room. A set that
                 // is gone ends the wait in that attempt.
                 Ok(Placed::NeedsRoom(wanted)) => room = wanted.obtain().await,
-                Err(error) => {
-                    self.settled = true;
-                    self.abandon();
-                    return Some(self.encode(Err(error)));
-                }
+                Ok(Placed::Waiting(waiting)) => blocked = Some(waiting),
+                Err(error) => return Some(self.finish(Err(error))),
             }
         }
     }
 
-    /// Exponential from [`LOCK_RETRY_START`] to [`LOCK_RETRY_CAP`], jittered down
-    /// by up to a quarter. A thousand waiters that all conflicted at the same
-    /// instant would otherwise wake at the same instant forever, and every wake
-    /// but one is a wasted syscall.
-    fn backoff(&mut self) -> Duration {
-        let step = LOCK_RETRY_START
-            .saturating_mul(1u32 << self.attempts.min(16))
-            .min(LOCK_RETRY_CAP);
-        self.attempts = self.attempts.saturating_add(1);
-        let nanos = u64::from(step.subsec_nanos()) + step.as_secs() * 1_000_000_000;
-        Duration::from_nanos(nanos - nanos / 4 * self.jitter() / 255)
+    /// Waits on what blocked the last try. A grant of the host goes to
+    /// `grant`, and a request queued ahead of sleepers stays queued in
+    /// `queued`, both until the next try. `EBADF` once the set is gone.
+    async fn wait_on(
+        &self,
+        blocked: Blocked,
+        grant: &mut Option<HostGrant>,
+        queued: &mut Option<Leaving>,
+    ) -> Result<(), Errno> {
+        match blocked {
+            Blocked::ServerLock(mut changes) => changes.changed().await.map_err(|_| Errno::BADF),
+            Blocked::Sleepers(mut leaving) => {
+                leaving.left().await.map_err(|_| Errno::BADF)?;
+                *queued = Some(leaving);
+                Ok(())
+            }
+            Blocked::HostLock(place) => {
+                *grant = self.wait_on_host(place).await?;
+                Ok(())
+            }
+        }
     }
 
-    /// Seeded from the request id and the holder, so two waiters of one storm
-    /// diverge without a random-number generator.
-    fn jitter(&self) -> u64 {
-        let mut state = self
-            .request_id
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(self.holder)
-            .wrapping_add(u64::from(self.attempts))
-            | 1;
-        state ^= state >> 33;
-        state = state.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-        state ^= state >> 29;
-        state & 0xFF
+    /// Sleeps in the host call on a thread of its own, on `place` among the
+    /// sleepers of the set.
+    async fn wait_on_host(&self, place: Promise) -> Result<Option<HostGrant>, Errno> {
+        let lock = self.lock.clone();
+        let holder = self.holder;
+        let interrupt = Arc::clone(&self.interrupt);
+        self.waiters
+            .run(&self.interrupt, move || match lock {
+                WaitedLock::Record { locks, kind, range } => locks
+                    .upgrade()
+                    .ok_or(Errno::BADF)?
+                    .wait_on_host(holder, kind, range, &interrupt, place),
+                WaitedLock::Flock { flocks, mode } => flocks
+                    .upgrade()
+                    .ok_or(Errno::BADF)?
+                    .wait_on_host(holder, mode, &interrupt, place),
+            })
+            .await
+            .and_then(std::convert::identity)
     }
 
-    fn encode(&self, outcome: Result<(), Errno>) -> Result<FixedFrame, FramingError> {
+    fn finish(&mut self, outcome: Result<(), Errno>) -> Result<FixedFrame, FramingError> {
+        self.settled = true;
+        if outcome.is_err() {
+            self.abandon();
+        }
         super::encode_outcome(
             self.request_id,
             Opcode::Setlk,
             outcome.map(|()| SetlkResponse {}),
         )
     }
-}
 
-impl LockWait {
     /// A set gone with the last handle of the session on the file returns
     /// `EBADF`, as a waiting lock whose descriptor was closed does.
-    fn retry(&self, room: Option<LockRoom>) -> Result<Placed, Errno> {
+    fn retry(
+        &self,
+        room: Option<LockRoom>,
+        grant: Option<&mut HostGrant>,
+    ) -> Result<Placed, Errno> {
         let room = room.unwrap_or_default();
         match &self.lock {
-            WaitedLock::Record { locks, kind, range } => {
-                locks
-                    .upgrade()
-                    .ok_or(Errno::BADF)?
-                    .retry(self.holder, *kind, *range, room)
-            }
-            WaitedLock::Flock { flocks, mode } => {
-                flocks
-                    .upgrade()
-                    .ok_or(Errno::BADF)?
-                    .retry(self.holder, *mode, room)
-            }
+            WaitedLock::Record { locks, kind, range } => locks.upgrade().ok_or(Errno::BADF)?.retry(
+                self.holder,
+                *kind,
+                *range,
+                self.blocking,
+                room,
+                grant,
+            ),
+            WaitedLock::Flock { flocks, mode } => flocks.upgrade().ok_or(Errno::BADF)?.retry(
+                self.holder,
+                *mode,
+                self.blocking,
+                room,
+                grant,
+            ),
         }
     }
 
@@ -644,9 +729,10 @@ impl LockWait {
 }
 
 impl Drop for LockWait {
-    /// The connection died while this request was parked, which ends the wait
-    /// with no reply.
+    /// The connection died or the request was cancelled while it was parked,
+    /// which ends the wait with no reply and its host call.
     fn drop(&mut self) {
+        self.interrupt.cancel();
         if !self.settled {
             self.abandon();
         }

@@ -63,9 +63,12 @@ impl StateDocument {
 pub struct ServerSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_socket: Option<PathBuf>,
-    /// Absent means the server derives one from the descriptor limit reached
-    /// at startup. Startup-only. An operation holds its descriptors outside the
-    /// budget, which bounds only the cached ones, so any nonzero budget serves.
+    /// Set, the budget never moves. Absent means the budget starts at the
+    /// descriptor limit reached at startup and follows what the host has to
+    /// spare: a shortage of descriptors or memory lowers it, and each eviction
+    /// a full cache makes raises it by one, never past that limit. An
+    /// operation holds its descriptors outside the budget, which bounds only
+    /// the cached ones, so any nonzero budget serves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_descriptor_budget: Option<NonZeroUsize>,
     /// Absent means the server generates a key at startup and has it in

@@ -16,7 +16,7 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 use voidport_proto::ops::recall::Grants;
 
-use crate::data::descriptor_budget::{AskedBack, IdleLease, LeaseHolder};
+use crate::data::descriptor_budget::{AskedBack, IdleLease, LeaseHolder, OpenFailed};
 use crate::data::leases::{Breakable, LeaseFile, Leases, MountChange, Watched, Watcher};
 use crate::data::recall::{Delivery, OpenRecall, RecallHolder, Recalls};
 use crate::host::Description;
@@ -97,15 +97,22 @@ impl Delegation {
         held
     }
 
-    /// Returns the lease that a full budget reclaims for the slot. The caller
-    /// gives it back outside the lock.
+    /// Returns the lease that a full budget reclaims for the slot, or that a
+    /// host out of descriptors asks back for the open. The caller gives it
+    /// back outside the lock. An open that finds no descriptor left evicts
+    /// node slots to make room.
     fn delegate(self: &Arc<Self>, state: &mut State, pinned: BorrowedFd<'_>) -> AskedBack {
         let slot = match self.leases.delegation_slot(self) {
             Ok(slot) => slot,
             Err(asked) => return asked,
         };
-        let Ok(description) = Description::open(pinned, OFlags::RDONLY | OFlags::NONBLOCK) else {
-            return AskedBack::NOTHING;
+        let budget = self.leases.descriptor_budget();
+        let opened = budget.open_closing_node_slots(|| {
+            Description::open(pinned, OFlags::RDONLY | OFlags::NONBLOCK)
+        });
+        let description = match opened {
+            Ok(description) => description,
+            Err(OpenFailed { asked, .. }) => return asked,
         };
         // Nothing waits for a delegation, so the budget may reclaim it at any
         // time.

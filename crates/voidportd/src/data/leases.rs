@@ -272,6 +272,12 @@ impl Leases {
         self.budget.lease_slot(holder, IdleLease::Granted)
     }
 
+    /// The budget whose node slots an open of a lease file evicts where the
+    /// host has no descriptor left.
+    pub fn descriptor_budget(&self) -> &DescriptorBudget {
+        &self.budget
+    }
+
     pub fn join(&self, identity: NodeIdentity, cache: &Arc<FileCache>) {
         self.caches.join(identity, cache);
     }

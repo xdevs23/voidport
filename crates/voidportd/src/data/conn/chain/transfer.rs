@@ -9,7 +9,8 @@ use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::{ReadRequest, ReadResponse, WriteRequest};
 
 use super::super::{
-    Connection, Reading, Source, WRITE_CALL_MAX, ahead, answer_write, go_ahead, refusal, writing,
+    Connection, Reading, Source, ahead, answer_write, exceeds_write_call, go_ahead, refusal,
+    writing,
 };
 use super::reply::{Chains, Framed};
 use crate::data::ops;
@@ -197,7 +198,7 @@ async fn write(
         return;
     };
     if file.appends()
-        && (body.data_len.get() > WRITE_CALL_MAX || !framed.chain.fits_one_call(&data))
+        && (exceeds_write_call(body.data_len.get()) || !framed.chain.fits_one_call(&data))
     {
         tracing::debug!(
             data_len = body.data_len.get(),

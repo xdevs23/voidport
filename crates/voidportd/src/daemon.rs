@@ -145,8 +145,8 @@ impl Daemon {
             registry,
         };
 
-        // The raise comes first: an unconfigured node descriptor budget is
-        // derived from the soft limit it reaches.
+        // The raise comes first: an unconfigured node descriptor budget starts
+        // at the soft limit it reaches.
         let soft = raise_descriptor_limit();
 
         // Read once: a key the server cannot use stops it before it runs.
@@ -277,8 +277,8 @@ const NR_OPEN: &str = "/proc/sys/fs/nr_open";
 
 /// Raises `RLIMIT_NOFILE` to `fs.nr_open`, and the hard limit too where
 /// `CAP_SYS_RESOURCE` allows. A failure only logs, and the limit is never
-/// lowered. Returns the soft limit reached, which sizes the node descriptor
-/// budget.
+/// lowered. Returns the soft limit reached, which an unconfigured node
+/// descriptor budget never passes.
 fn raise_descriptor_limit() -> u64 {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
@@ -333,9 +333,9 @@ fn raise_descriptor_limit() -> u64 {
 
 fn log_descriptor_budget(budget: &crate::data::DescriptorBudget, soft: u64) {
     tracing::info!(
-        node_descriptor_budget = budget.budget() as u64,
+        node_descriptor_budget = budget.budget(),
         soft,
-        "the node descriptor cache is bounded"
+        "the node descriptor cache starts at its budget, and an unconfigured budget moves with the descriptors and memory the host has to spare"
     );
 }
 

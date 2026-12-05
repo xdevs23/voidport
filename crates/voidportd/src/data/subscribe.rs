@@ -1,17 +1,19 @@
-//! The mutation path never blocks on a subscriber: pushing is a short mutex and
-//! a wakeup, and a queue that fills is dropped, never waited on. The consumer
-//! learns of the lapse from an unsolicited snapshot.
+//! The mutation path never blocks on a subscriber and keeps nothing for it but
+//! the latest share set: publishing swaps that set in under a short mutex and
+//! wakes the writer. The writer sends the difference between the set it sent
+//! last and the latest set once the socket takes it, so a consumer that reads
+//! slowly receives fewer, larger differences, and the server holds one set per
+//! subscriber however fast the edits come.
 //!
 //! Registration and publication both run under the write lock of the published
-//! snapshot, so every delta a subscriber receives comes after its snapshot.
+//! snapshot, so every difference a subscriber receives comes after its
+//! snapshot.
 
 use std::collections::BTreeMap;
-use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
 use voidport_control::NamespaceName;
-use voidport_memory::{Attempt, Buffer, Memory, Refused, Reserved};
 use voidport_proto::error::FramingError;
 use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::FrameWriter;
@@ -33,18 +35,6 @@ use crate::namespace::Namespace;
 use crate::registry::Registry;
 use crate::share::{ShareEntry, ShareKind, ShareSet, share_set};
 
-/// A handoff depth: a consumer that drains at all never reaches it. Sized so an
-/// ordinary burst of control-plane edits is absorbed whole.
-pub const NOTIFICATION_QUEUE_DEPTH: usize = 256;
-
-#[derive(Debug)]
-pub enum Notice {
-    /// A notification frame, whole. It bypasses request-id retirement: a
-    /// notification replies to no request.
-    Frame(NoticeFrame),
-    Part(Snapshot),
-}
-
 /// The set the subscriber was registered with, read only through the entries
 /// a receiver accepts.
 #[derive(Debug)]
@@ -61,33 +51,130 @@ impl Snapshot {
     pub fn count(&self) -> usize {
         self.0.len()
     }
+
+    /// The frame that opens the snapshot with the number of its
+    /// [`Self::entries`]. An empty set still brackets itself, with the begin
+    /// and end frames next to each other.
+    #[must_use]
+    pub fn begin(&self) -> Option<FixedFrame> {
+        fixed(wire_len(self.count()).map(|entries| ShareSnapshotBegin {
+            entries,
+            reserved: U32::ZERO,
+        }))
+    }
+
+    #[must_use]
+    pub fn end() -> Option<FixedFrame> {
+        fixed(Ok(ShareSnapshotEnd {
+            reserved: U32::ZERO,
+        }))
+    }
 }
 
+/// What the subscriber has not been sent yet of the shares, as one step.
 #[derive(Debug)]
-pub enum NoticeFrame {
-    Fixed(FixedFrame),
-    Payload(Buffer),
+pub enum ShareUpdate {
+    /// The whole set: the first after a registration.
+    Snapshot(Snapshot),
+    Delta(Delta),
+    /// The stream is over.
+    Ended(FixedFrame),
 }
 
-impl Deref for NoticeFrame {
-    type Target = [u8];
+/// The set the writer sent last and the latest set.
+#[derive(Debug)]
+pub struct Delta {
+    sent: Arc<ShareSet>,
+    latest: Arc<ShareSet>,
+}
 
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::Fixed(frame) => frame,
-            Self::Payload(frame) => frame,
+impl Delta {
+    /// An entry only in the set sent was removed, one only in the latest was
+    /// added, and one in both whose mode or kind differs changed. A
+    /// two-operation re-mode, a remove followed by an add, arrives as the two
+    /// publishes it was, unless the writer took neither before the second.
+    pub fn changes(&self) -> impl Iterator<Item = ShareChange<'_>> {
+        let (sent, latest) = (&*self.sent, &*self.latest);
+        let gone_or_changed = sent
+            .iter()
+            .filter_map(|(path, was)| match latest.get(path) {
+                None => Some(ShareChange::Removed(path)),
+                Some(now) if now != was => Some(ShareChange::Changed(path, *now)),
+                Some(_) => None,
+            });
+        let added = latest
+            .iter()
+            .filter(|(path, _)| !sent.contains_key(*path))
+            .map(|(path, now)| ShareChange::Added(path, *now));
+        gone_or_changed.chain(added)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareChange<'a> {
+    Removed(&'a str),
+    Changed(&'a str, ShareEntry),
+    Added(&'a str, ShareEntry),
+}
+
+/// A path is at most as long as a namespace shares one, so the notification of
+/// any change fits in place.
+pub const SHARE_CHANGE_LONGEST: usize = longer(
+    longer(
+        FrameWriter::notification_len::<ShareAdded>(LIMITS.path_max as usize),
+        FrameWriter::notification_len::<ShareChanged>(LIMITS.path_max as usize),
+    ),
+    FrameWriter::notification_len::<ShareRemoved>(LIMITS.path_max as usize),
+);
+
+const fn longer(one: usize, other: usize) -> usize {
+    if one > other { one } else { other }
+}
+
+impl ShareChange<'_> {
+    /// Writes the notification of the change into `into`, which is
+    /// [`SHARE_CHANGE_LONGEST`] long, and returns its length. `None` for a
+    /// change that cannot be encoded, which is left out with a log, as in
+    /// [`fixed`].
+    #[must_use]
+    pub fn frame(&self, into: &mut [u8]) -> Option<usize> {
+        dropped(self.encode(into))
+    }
+
+    fn encode(&self, into: &mut [u8]) -> Result<usize, FramingError> {
+        match *self {
+            Self::Removed(path) => encode(
+                into,
+                wire_len(path.len()).map(|path_len| ShareRemoved { path_len }),
+                path.as_bytes(),
+            ),
+            Self::Changed(path, entry) => encode(
+                into,
+                wire_len(path.len()).map(|path_len| ShareChanged {
+                    mode: U16::new(wire_mode(entry.mode)),
+                    kind: U16::new(wire_kind(entry.kind)),
+                    path_len,
+                }),
+                path.as_bytes(),
+            ),
+            Self::Added(path, entry) => encode(
+                into,
+                wire_len(path.len()).map(|path_len| ShareAdded {
+                    mode: U16::new(wire_mode(entry.mode)),
+                    kind: U16::new(wire_kind(entry.kind)),
+                    path_len,
+                }),
+                path.as_bytes(),
+            ),
         }
     }
 }
 
 #[derive(Debug)]
 pub enum Wake {
-    Notice(Notice),
-    /// The queue overflowed and was dropped. The task sends the consumer a fresh
-    /// snapshot.
-    Lapsed,
     /// The session has recalls to send to the consumer.
     RecallsOwed,
+    Shares(ShareUpdate),
     /// The session owes the consumer removed names.
     NamesOwed,
 }
@@ -98,66 +185,47 @@ pub struct NotificationQueue {
     ready: Notify,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct QueueState {
     recalls_owed: bool,
-    frames: std::collections::VecDeque<Notice>,
-    lapse: Lapse,
+    shares: Shares,
     names_owed: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Lapse {
-    Current,
-    /// The deltas were dropped, and the lapse notice is not sent yet.
-    Owed,
-    /// The lapse has been handed to the writer, so it is not handed out again
-    /// while the writer computes the resnapshot.
-    Announced,
+/// The shares of the subscriber, as the writer is to send them.
+#[derive(Debug, Default)]
+struct Shares {
+    /// `None` while no subscription is registered through the queue.
+    latest: Option<Arc<ShareSet>>,
+    /// `None` until the writer takes the snapshot of a registration.
+    sent: Option<Arc<ShareSet>>,
+    ended: Option<FixedFrame>,
+}
+
+impl Shares {
+    /// The end of the stream comes first: it supersedes every change the
+    /// writer has not taken.
+    fn take(&mut self) -> Option<ShareUpdate> {
+        if let Some(ended) = self.ended.take() {
+            return Some(ShareUpdate::Ended(ended));
+        }
+        let latest = Arc::clone(self.latest.as_ref()?);
+        let update = match self.sent.replace(Arc::clone(&latest)) {
+            None => ShareUpdate::Snapshot(Snapshot(latest)),
+            Some(sent) if Arc::ptr_eq(&sent, &latest) => return None,
+            Some(sent) => ShareUpdate::Delta(Delta { sent, latest }),
+        };
+        Some(update)
+    }
 }
 
 impl NotificationQueue {
     #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(QueueState {
-                recalls_owed: false,
-                frames: std::collections::VecDeque::new(),
-                lapse: Lapse::Current,
-                names_owed: false,
-            }),
+            state: Mutex::default(),
             ready: Notify::new(),
         })
-    }
-
-    /// Called from the publish path, which holds the write lock of the published
-    /// snapshot, so it never waits: the room for `frames` comes from an attempt
-    /// of the optional form.
-    ///
-    /// # Errors
-    ///
-    /// [`Refused`] when the queue cannot grow by `frames`.
-    pub fn push(&self, attempt: &Attempt<'_>, frames: &mut Vec<Buffer>) -> Result<(), Refused> {
-        let mut state = self.locked();
-        if state.lapse != Lapse::Current {
-            // A delta relative to a set the consumer never received would be
-            // wrong. The pending resnapshot replaces it.
-            return Ok(());
-        }
-        if state.frames.len() + frames.len() > NOTIFICATION_QUEUE_DEPTH {
-            drop(state);
-            self.lapse();
-            return Ok(());
-        }
-        attempt.reserve(&mut state.frames, frames.len())?;
-        state.frames.extend(
-            frames
-                .drain(..)
-                .map(|frame| Notice::Frame(NoticeFrame::Payload(frame))),
-        );
-        drop(state);
-        self.ready.notify_one();
-        Ok(())
     }
 
     /// The recalls are kept in the record of the session until the writer
@@ -174,43 +242,42 @@ impl NotificationQueue {
         self.ready.notify_one();
     }
 
-    /// The deltas queued so far are dropped: the consumer gets a fresh
-    /// snapshot instead.
-    fn lapse(&self) {
-        let mut state = self.locked();
-        state.frames.clear();
-        state.lapse = Lapse::Owed;
-        drop(state);
+    /// Called under the publish lock, so the set the consumer gets as its
+    /// snapshot and the set the registry now records are the same set. The
+    /// changes and the end the writer has not taken are superseded.
+    fn open(&self, entries: Arc<ShareSet>) {
+        self.locked().shares = Shares {
+            latest: Some(entries),
+            sent: None,
+            ended: None,
+        };
         self.ready.notify_one();
     }
 
-    /// A terminal frame is not a delta, so the rule that drops deltas while
-    /// lapsed must not drop it: the only thing that ends a stream is the
-    /// subscriber leaving the registry, which the resnapshot of a lapse is
-    /// computed from, so a dropped `ended` leaves a consumer waiting forever.
-    /// The lapse is cleared with it, because the stream being over supersedes
-    /// everything the lapse dropped.
-    fn finish(&self, frame: Option<FixedFrame>) {
+    /// A set equal to the latest one changes nothing the writer sends, so it
+    /// does not wake the writer.
+    fn publish(&self, entries: Arc<ShareSet>) {
         let mut state = self.locked();
-        if state.lapse != Lapse::Current {
-            state.frames.clear();
-            state.lapse = Lapse::Current;
+        let Some(latest) = &mut state.shares.latest else {
+            return;
+        };
+        if **latest == *entries {
+            return;
         }
-        state
-            .frames
-            .extend(frame.map(|frame| Notice::Frame(NoticeFrame::Fixed(frame))));
+        *latest = entries;
         drop(state);
         self.ready.notify_one();
     }
 
-    /// Called under the publish lock, so the set the notices describe and the
-    /// set the registry now records for this subscriber are the same set.
-    fn resume(&self, frames: impl IntoIterator<Item = Notice>) {
-        let mut state = self.locked();
-        state.frames.clear();
-        state.lapse = Lapse::Current;
-        state.frames.extend(frames);
-        drop(state);
+    /// The end is sent even when the writer never took the snapshot: the only
+    /// thing that ends a stream is the subscriber leaving the registry, and a
+    /// consumer left without the end would wait forever.
+    fn finish(&self, frame: Option<FixedFrame>) {
+        self.locked().shares = Shares {
+            latest: None,
+            sent: None,
+            ended: frame,
+        };
         self.ready.notify_one();
     }
 
@@ -219,20 +286,16 @@ impl NotificationQueue {
     /// queue.
     pub async fn next(&self) -> Wake {
         loop {
-            // Registered before the state is examined, so a push arriving between
-            // the two is not missed.
+            // Registered before the state is examined, so a publish arriving
+            // between the two is not missed.
             let waiting = self.ready.notified();
             {
                 let mut state = self.locked();
                 if std::mem::take(&mut state.recalls_owed) {
                     return Wake::RecallsOwed;
                 }
-                if let Some(notice) = state.frames.pop_front() {
-                    return Wake::Notice(notice);
-                }
-                if state.lapse == Lapse::Owed {
-                    state.lapse = Lapse::Announced;
-                    return Wake::Lapsed;
+                if let Some(update) = state.shares.take() {
+                    return Wake::Shares(update);
                 }
                 if std::mem::take(&mut state.names_owed) {
                     return Wake::NamesOwed;
@@ -251,10 +314,9 @@ impl NotificationQueue {
 /// [`Published`](crate::control::service::Published) by registration and
 /// publication, plus the lock-free [`is_subscribed`](Self::is_subscribed) the
 /// session list reads.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Subscribers {
     state: Mutex<BTreeMap<u64, Subscriber>>,
-    memory: Arc<Memory>,
 }
 
 #[derive(Debug)]
@@ -262,22 +324,16 @@ struct Subscriber {
     name: NamespaceName,
     subpath: NamespacePath,
     queue: Arc<NotificationQueue>,
-    /// A delta is the difference between this and a fresh computation, so an
-    /// event is a function of the session-scoped set, not of the raw table.
-    entries: Arc<ShareSet>,
 }
 
 impl Subscribers {
     #[must_use]
-    pub fn new(memory: Arc<Memory>) -> Self {
-        Self {
-            state: Mutex::default(),
-            memory,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Re-registration is the resync path of the consumer: the stored set is
-    /// replaced by a fresh one and a fresh snapshot is queued.
+    /// Re-registration is the resync path of the consumer: the writer sends a
+    /// fresh snapshot of the current set.
     ///
     /// The caller holds the write lock of the published snapshot, which makes
     /// capturing the table and registering the subscriber one atomic step with
@@ -301,8 +357,7 @@ impl Subscribers {
             queue.finish(ended_frame(SHARE_END_NAMESPACE_REMOVED));
             return;
         };
-        let entries = shared_set(&namespace, subpath);
-        queue.resume(snapshot_frames(&entries));
+        queue.open(shared_set(&namespace, subpath));
         // A BTreeMap insert cannot return an error, so a refusal of its node
         // aborts the process.
         drop(self.locked().insert(
@@ -311,7 +366,6 @@ impl Subscribers {
                 name: name.clone(),
                 subpath: subpath.clone(),
                 queue: Arc::clone(queue),
-                entries,
             },
         ));
     }
@@ -327,44 +381,32 @@ impl Subscribers {
         self.locked().contains_key(&id)
     }
 
-    /// Runs under the publish lock like every other snapshot, so the set the
-    /// consumer receives and the set the registry records for it are the same.
-    pub fn refresh(&self, id: u64, registry: &Registry) {
-        let mut subscribers = self.locked();
-        let Some(subscriber) = subscribers.get_mut(&id) else {
-            return;
-        };
-        // No subscriber outlives its namespace.
-        let Some(namespace) = registry.get(&subscriber.name) else {
-            subscriber
-                .queue
-                .finish(ended_frame(SHARE_END_NAMESPACE_REMOVED));
-            drop(subscribers.remove(&id));
-            return;
-        };
-        let entries = shared_set(&namespace, &subscriber.subpath);
-        subscriber.queue.resume(snapshot_frames(&entries));
-        subscriber.entries = entries;
+    /// Whether the fan-out feeds the subscriber `id` through `queue`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn feeds(&self, id: u64, queue: &Arc<NotificationQueue>) -> bool {
+        self.locked()
+            .get(&id)
+            .is_some_and(|subscriber| Arc::ptr_eq(&subscriber.queue, queue))
     }
 
-    /// The entry set of each subscriber is recomputed and diffed against the set
-    /// last sent to it, so an edit reaches exactly the sessions whose scope it
-    /// changes.
+    /// The entry set of each subscriber is recomputed and handed to its queue,
+    /// whose writer sends the difference to the set it sent last, so an edit
+    /// reaches exactly the sessions whose scope it changes.
     ///
     /// A namespace that has left the registry ends the streams of its subscribers
     /// with a final `ended` event: a frozen tombstone can never change again.
     pub fn republish(&self, registry: &Registry) {
         self.locked().retain(|_, subscriber| {
             let Some(namespace) = registry.get(&subscriber.name) else {
-                // Through `finish`, not `push`: the subscriber is about to leave
-                // the registry, so a lapsed queue that swallowed this frame could
-                // never be resnapshotted either.
                 subscriber
                     .queue
                     .finish(ended_frame(SHARE_END_NAMESPACE_REMOVED));
                 return false;
             };
-            subscriber.publish(&self.memory, shared_set(&namespace, &subscriber.subpath));
+            subscriber
+                .queue
+                .publish(shared_set(&namespace, &subscriber.subpath));
             true
         });
     }
@@ -374,39 +416,13 @@ impl Subscribers {
     }
 }
 
-impl Subscriber {
-    /// The publish path cannot wait for memory, and a delta can be replaced by
-    /// a snapshot, so a refused delta lapses the queue.
-    fn publish(&mut self, memory: &Arc<Memory>, entries: Arc<ShareSet>) {
-        let queued = memory.optional(|attempt| {
-            let mut frames = diff_frames(attempt, &self.entries, &entries)?;
-            self.queue.push(attempt, &mut frames)
-        });
-        if queued.is_none() {
-            self.queue.lapse();
-        }
-        self.entries = entries;
-    }
-}
-
-/// One set for the subscriber and its snapshot, which the snapshot shares
-/// instead of copying, since it is made under the publish lock.
+/// One set for the queue and the snapshot and differences the writer sends
+/// from it, which share it instead of copying, since it is made under the
+/// publish lock.
 fn shared_set(namespace: &Namespace, subpath: &NamespacePath) -> Arc<ShareSet> {
     // `Arc::new` cannot return an error, so a refusal of the set aborts the
     // process.
     Arc::new(share_set(namespace, subpath))
-}
-
-/// The begin frame contains the number of [`Snapshot::entries`] that the parts
-/// send. An empty share set still brackets itself, with the begin and end
-/// frames next to each other.
-fn snapshot_frames(entries: &Arc<ShareSet>) -> impl Iterator<Item = Notice> + use<> {
-    let snapshot = Snapshot(Arc::clone(entries));
-    let count = snapshot.count();
-    let begin = begin_frame(count).map(|begin| Notice::Frame(NoticeFrame::Fixed(begin)));
-    let part = (count > 0).then_some(Notice::Part(snapshot));
-    let end = end_frame().map(|end| Notice::Frame(NoticeFrame::Fixed(end)));
-    [begin, part, end].into_iter().flatten()
 }
 
 #[must_use]
@@ -424,39 +440,6 @@ pub fn encode_entry(path: &str, entry: &ShareEntry, piece: &mut [u8]) -> Option<
     Some(len)
 }
 
-/// An entry only in `previous` was removed, one only in `current` was added,
-/// and one in both whose mode or kind differs changed. A two-operation re-mode,
-/// a remove followed by an add, arrives as the two publishes it was.
-fn diff_frames(
-    attempt: &Attempt<'_>,
-    previous: &ShareSet,
-    current: &ShareSet,
-) -> Result<Reserved<Buffer>, Refused> {
-    let mut frames = attempt.reserved(0)?;
-    for (path, was) in previous {
-        let encoded = match current.get(path) {
-            None => removed_frame(attempt, path)?,
-            Some(now) if now != was => changed_frame(attempt, path, *now)?,
-            Some(_) => continue,
-        };
-        keep(attempt, &mut frames, encoded)?;
-    }
-    for (path, now) in current {
-        if !previous.contains_key(path) {
-            keep(attempt, &mut frames, added_frame(attempt, path, *now)?)?;
-        }
-    }
-    Ok(frames)
-}
-
-fn keep(attempt: &Attempt<'_>, frames: &mut Vec<Buffer>, encoded: Encoded) -> Result<(), Refused> {
-    if let Encoded::Frame(frame) = encoded {
-        attempt.reserve(frames, 1)?;
-        frames.push(frame);
-    }
-    Ok(())
-}
-
 fn wire_mode(mode: EffectiveMode) -> u16 {
     match mode {
         EffectiveMode::Rw => SHARE_MODE_RW,
@@ -470,51 +453,6 @@ fn wire_kind(kind: ShareKind) -> u16 {
         ShareKind::Directory => SHARE_KIND_DIRECTORY,
         ShareKind::File => SHARE_KIND_FILE,
     }
-}
-
-fn begin_frame(entries: usize) -> Option<FixedFrame> {
-    fixed(wire_len(entries).map(|entries| ShareSnapshotBegin {
-        entries,
-        reserved: U32::ZERO,
-    }))
-}
-
-fn end_frame() -> Option<FixedFrame> {
-    fixed(Ok(ShareSnapshotEnd {
-        reserved: U32::ZERO,
-    }))
-}
-
-fn added_frame(attempt: &Attempt<'_>, path: &str, entry: ShareEntry) -> Result<Encoded, Refused> {
-    encode(
-        attempt,
-        wire_len(path.len()).map(|path_len| ShareAdded {
-            mode: U16::new(wire_mode(entry.mode)),
-            kind: U16::new(wire_kind(entry.kind)),
-            path_len,
-        }),
-        path.as_bytes(),
-    )
-}
-
-fn changed_frame(attempt: &Attempt<'_>, path: &str, entry: ShareEntry) -> Result<Encoded, Refused> {
-    encode(
-        attempt,
-        wire_len(path.len()).map(|path_len| ShareChanged {
-            mode: U16::new(wire_mode(entry.mode)),
-            kind: U16::new(wire_kind(entry.kind)),
-            path_len,
-        }),
-        path.as_bytes(),
-    )
-}
-
-fn removed_frame(attempt: &Attempt<'_>, path: &str) -> Result<Encoded, Refused> {
-    encode(
-        attempt,
-        wire_len(path.len()).map(|path_len| ShareRemoved { path_len }),
-        path.as_bytes(),
-    )
 }
 
 /// A name is at most as long as the kernel allows one, so the notification of
@@ -533,13 +471,14 @@ pub fn name_removed_frame(
     name: &Name,
     into: &mut [u8],
 ) -> Result<usize, FramingError> {
-    let body = NameRemoved {
-        parent_node_id: U64::new(parent),
-        name_len: wire_len(name.as_bytes().len())?,
-    };
-    let mut writer = FrameWriter::notification(into, &LIMITS, &body)?;
-    writer.payload(name.as_bytes())?;
-    Ok(writer.finish()?.len())
+    encode(
+        into,
+        wire_len(name.as_bytes().len()).map(|name_len| NameRemoved {
+            parent_node_id: U64::new(parent),
+            name_len,
+        }),
+        name.as_bytes(),
+    )
 }
 
 #[must_use]
@@ -564,32 +503,16 @@ fn fixed<M: NotificationBody>(body: Result<M, FramingError>) -> Option<FixedFram
     dropped(body.and_then(|body| FixedFrame::notification(&body)))
 }
 
-enum Encoded {
-    Frame(Buffer),
-    /// Dropped with a log, as in [`fixed`].
-    Unencodable,
-}
-
-/// The frame is made through an attempt of the optional form, since the
-/// publish path cannot wait for memory.
+/// Writes the notification with `body` and `payload` into `into` and returns
+/// its length.
 fn encode<M: NotificationBody>(
-    attempt: &Attempt<'_>,
+    into: &mut [u8],
     body: Result<M, FramingError>,
     payload: &[u8],
-) -> Result<Encoded, Refused> {
-    let mut frame = attempt.buffer(FrameWriter::notification_len::<M>(payload.len()), 1)?;
-    let written = body.and_then(|body| {
-        let mut writer = FrameWriter::notification(&mut frame, &LIMITS, &body)?;
-        writer.payload(payload)?;
-        writer.finish().map(<[u8]>::len)
-    });
-    Ok(match dropped(written) {
-        Some(len) => {
-            frame.truncate(len);
-            Encoded::Frame(frame)
-        }
-        None => Encoded::Unencodable,
-    })
+) -> Result<usize, FramingError> {
+    let mut writer = FrameWriter::notification(into, &LIMITS, &body?)?;
+    writer.payload(payload)?;
+    Ok(writer.finish()?.len())
 }
 
 fn dropped<T>(encoded: Result<T, FramingError>) -> Option<T> {
@@ -599,299 +522,4 @@ fn dropped<T>(encoded: Result<T, FramingError>) -> Option<T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::data::pending;
-    use crate::share::ShareEntry;
-
-    fn entry(mode: EffectiveMode, kind: ShareKind) -> ShareEntry {
-        ShareEntry { mode, kind }
-    }
-
-    fn set(entries: &[(&str, EffectiveMode, ShareKind)]) -> ShareSet {
-        entries
-            .iter()
-            .map(|(path, mode, kind)| ((*path).to_owned(), entry(*mode, *kind)))
-            .collect()
-    }
-
-    fn opcode(frame: &[u8]) -> u16 {
-        u16::from_le_bytes([frame[0], frame[1]])
-    }
-
-    fn notice_opcode(notice: &Notice) -> u16 {
-        match notice {
-            Notice::Frame(frame) => opcode(frame),
-            Notice::Part(_) => voidport_proto::opcode::notifications::SHARE_SNAPSHOT_PART,
-        }
-    }
-
-    fn frame(byte: u8) -> Buffer {
-        let mut frame = Memory::host().spare(1, 1).expect("one byte");
-        frame[0] = byte;
-        frame
-    }
-
-    fn push(queue: &NotificationQueue, bytes: impl IntoIterator<Item = u8>) {
-        let mut frames: Vec<Buffer> = bytes.into_iter().map(frame).collect();
-        Memory::host()
-            .optional(|attempt| queue.push(attempt, &mut frames))
-            .expect("the host gives the room");
-    }
-
-    fn full_queue() -> Arc<NotificationQueue> {
-        let queue = NotificationQueue::new();
-        push(&queue, std::iter::repeat_n(0, NOTIFICATION_QUEUE_DEPTH));
-        queue
-    }
-
-    fn diff(previous: &ShareSet, current: &ShareSet) -> Reserved<Buffer> {
-        Memory::host()
-            .optional(|attempt| diff_frames(attempt, previous, current))
-            .expect("the host gives the frames")
-    }
-
-    fn lapsed(queue: &NotificationQueue) -> bool {
-        queue.locked().lapse != Lapse::Current
-    }
-
-    fn is_frame(wake: &Wake, expected: &[u8]) -> bool {
-        matches!(wake, Wake::Notice(Notice::Frame(frame)) if **frame == *expected)
-    }
-
-    #[test]
-    fn a_diff_names_exactly_what_changed() {
-        use voidport_proto::opcode::notifications;
-
-        let before = set(&[
-            ("/a", EffectiveMode::Rw, ShareKind::Directory),
-            ("/b", EffectiveMode::Ro, ShareKind::Unknown),
-        ]);
-        let after = set(&[
-            ("/b", EffectiveMode::Rw, ShareKind::Unknown),
-            ("/c", EffectiveMode::Ro, ShareKind::File),
-        ]);
-        let frames: Vec<u16> = diff(&before, &after)
-            .iter()
-            .map(|frame| opcode(frame))
-            .collect();
-        assert_eq!(
-            frames,
-            vec![
-                notifications::SHARE_REMOVED,
-                notifications::SHARE_CHANGED,
-                notifications::SHARE_ADDED,
-            ]
-        );
-        assert!(diff(&after, &after).is_empty());
-    }
-
-    #[test]
-    fn a_snapshot_is_a_begin_some_parts_and_an_end() {
-        use voidport_proto::opcode::notifications;
-
-        let frames = snapshot_frames(&Arc::new(set(&[
-            ("/a", EffectiveMode::Rw, ShareKind::Directory),
-            ("/b", EffectiveMode::Ro, ShareKind::File),
-        ])));
-        let opcodes: Vec<u16> = frames.map(|notice| notice_opcode(&notice)).collect();
-        assert_eq!(
-            opcodes,
-            vec![
-                notifications::SHARE_SNAPSHOT_BEGIN,
-                notifications::SHARE_SNAPSHOT_PART,
-                notifications::SHARE_SNAPSHOT_END,
-            ]
-        );
-
-        let empty: Vec<u16> = snapshot_frames(&Arc::default())
-            .map(|notice| notice_opcode(&notice))
-            .collect();
-        assert_eq!(
-            empty,
-            vec![
-                notifications::SHARE_SNAPSHOT_BEGIN,
-                notifications::SHARE_SNAPSHOT_END,
-            ]
-        );
-    }
-
-    #[test]
-    fn a_large_snapshot_is_one_part_carrying_every_entry() {
-        use voidport_proto::opcode::notifications;
-
-        let long = "b".repeat(3000);
-        let entries: Arc<ShareSet> = (0..2000)
-            .map(|index| {
-                (
-                    format!("/{index:06}{long}"),
-                    entry(EffectiveMode::Rw, ShareKind::Directory),
-                )
-            })
-            .collect::<ShareSet>()
-            .into();
-        let parts: Vec<Snapshot> = snapshot_frames(&entries)
-            .filter_map(|notice| match notice {
-                Notice::Part(snapshot) => Some(snapshot),
-                Notice::Frame(frame) => {
-                    assert_ne!(opcode(&frame), notifications::SHARE_SNAPSHOT_PART);
-                    None
-                }
-            })
-            .collect();
-        assert_eq!(parts.len(), 1, "one part, whatever the size");
-        assert_eq!(parts[0].count(), entries.len());
-        let mut piece = vec![0u8; size_of::<ShareEntryHeader>() + LIMITS.path_max as usize];
-        for (path, entry) in parts[0].entries() {
-            let len = encode_entry(path, entry, &mut piece).expect("an entry fits its piece");
-            assert_eq!(len, size_of::<ShareEntryHeader>() + path.len());
-        }
-    }
-
-    /// A namespace admits a shared path up to the path bound of the wire, so
-    /// a path of exactly that length is framed by every share notification.
-    #[test]
-    fn a_path_at_the_wire_bound_is_framed_by_every_share_notification() {
-        use voidport_proto::limits::Part;
-        use voidport_proto::opcode::notifications;
-
-        let bound = LIMITS.bound(Part::Path).expect("a path is bounded") as usize;
-        let longest = format!("/{}", "c".repeat(bound - 1));
-        let at = |mode| set(&[(longest.as_str(), mode, ShareKind::Directory)]);
-        let frames: Vec<u16> = [
-            diff(&ShareSet::new(), &at(EffectiveMode::Rw)),
-            diff(&at(EffectiveMode::Rw), &at(EffectiveMode::Ro)),
-            diff(&at(EffectiveMode::Ro), &ShareSet::new()),
-        ]
-        .iter()
-        .flat_map(|frames| frames.iter().map(|frame| opcode(frame)))
-        .collect();
-        assert_eq!(
-            frames,
-            vec![
-                notifications::SHARE_ADDED,
-                notifications::SHARE_CHANGED,
-                notifications::SHARE_REMOVED,
-            ]
-        );
-
-        let snapshot = Snapshot(Arc::new(at(EffectiveMode::Rw)));
-        assert_eq!(snapshot.count(), 1);
-        let mut piece = vec![0u8; size_of::<ShareEntryHeader>() + bound];
-        for (path, entry) in snapshot.entries() {
-            assert_eq!(
-                encode_entry(path, entry, &mut piece),
-                Some(size_of::<ShareEntryHeader>() + bound)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn an_overflowing_queue_lapses_instead_of_blocking() {
-        let queue = full_queue();
-        assert!(!lapsed(&queue));
-        push(&queue, [1]);
-        assert!(lapsed(&queue));
-        push(&queue, [2]);
-
-        assert!(matches!(queue.next().await, Wake::Lapsed));
-        let mut next = std::pin::pin!(queue.next());
-        assert!(
-            std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(next.as_mut().poll(cx).is_pending())
-            })
-            .await,
-            "an announced lapse is not repeated"
-        );
-
-        queue.resume([9, 10].map(|byte| Notice::Frame(NoticeFrame::Payload(frame(byte)))));
-        assert!(!lapsed(&queue));
-        assert!(is_frame(&next.await, &[9]));
-        assert!(is_frame(&queue.next().await, &[10]));
-    }
-
-    /// The end of a stream outranks a lapse in both orders the writer can
-    /// observe one: an `ended` swallowed by a lapsed queue would leave the
-    /// consumer waiting forever for a resnapshot nobody is left to compute.
-    #[tokio::test]
-    async fn the_end_of_a_stream_survives_a_lapse() {
-        use voidport_proto::opcode::notifications;
-
-        let queue = full_queue();
-        push(&queue, [1]);
-        assert!(lapsed(&queue));
-        queue.finish(ended_frame(SHARE_END_NAMESPACE_REMOVED));
-        assert!(!lapsed(&queue), "the stream is over, not behind");
-        assert!(
-            matches!(queue.next().await, Wake::Notice(Notice::Frame(frame)) if opcode(&frame) == notifications::SHARE_ENDED)
-        );
-
-        let queue = full_queue();
-        push(&queue, [1]);
-        assert!(matches!(queue.next().await, Wake::Lapsed));
-        queue.finish(ended_frame(SHARE_END_NAMESPACE_REMOVED));
-        assert!(
-            matches!(queue.next().await, Wake::Notice(Notice::Frame(frame)) if opcode(&frame) == notifications::SHARE_ENDED)
-        );
-    }
-
-    #[tokio::test]
-    async fn a_subscribe_that_lost_the_race_to_a_deletion_gets_the_ended_stream() {
-        use voidport_proto::opcode::notifications;
-
-        let queue = NotificationQueue::new();
-        let subscribers = Subscribers::new(Memory::host());
-        let registry = Registry::new();
-        let name = NamespaceName::new("gone").expect("a valid name");
-
-        subscribers.register(7, &name, &NamespacePath::root(), &queue, &registry);
-
-        assert!(
-            !subscribers.is_subscribed(7),
-            "nothing may stay registered against a namespace that is gone"
-        );
-        assert!(
-            matches!(queue.next().await, Wake::Notice(Notice::Frame(frame)) if opcode(&frame) == notifications::SHARE_ENDED),
-            "the consumer is told the stream is over, not left waiting"
-        );
-        let mut next = std::pin::pin!(queue.next());
-        assert!(
-            std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(next.as_mut().poll(cx).is_pending())
-            })
-            .await
-        );
-    }
-
-    #[tokio::test]
-    async fn a_refused_delta_raises_pressure_and_lapses_the_queue() {
-        let memory = Memory::refusing(|_| true);
-        let mut pressure = std::pin::pin!(memory.pressure());
-        let queue = NotificationQueue::new();
-        let mut subscriber = Subscriber {
-            name: NamespaceName::new("shares").expect("a valid name"),
-            subpath: NamespacePath::root(),
-            queue: Arc::clone(&queue),
-            entries: Arc::default(),
-        };
-        let added = Arc::new(set(&[("/a", EffectiveMode::Rw, ShareKind::File)]));
-        subscriber.publish(&memory, Arc::clone(&added));
-        assert!(lapsed(&queue));
-        assert!(!pending(&mut pressure).await, "the refusal raised pressure");
-        assert_eq!(
-            subscriber.entries, added,
-            "the resnapshot starts from the new set"
-        );
-    }
-
-    #[tokio::test]
-    async fn frames_are_delivered_in_the_order_they_were_enqueued() {
-        let queue = NotificationQueue::new();
-        for index in 0..16u8 {
-            push(&queue, [index]);
-        }
-        for index in 0..16u8 {
-            assert!(is_frame(&queue.next().await, &[index]));
-        }
-    }
-}
+mod tests;

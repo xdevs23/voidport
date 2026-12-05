@@ -4,7 +4,7 @@
 //! and [`Acceptor`] hands the descriptor to the reactor later.
 
 use std::io;
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd, BorrowedFd};
 
 use tokio::io::unix::AsyncFd;
 use tokio_vsock::VsockAddr;
@@ -16,6 +16,12 @@ use super::conn::DataStream;
 #[derive(Debug)]
 pub struct Acceptor {
     inner: AsyncFd<vsock::VsockListener>,
+}
+
+impl AsFd for Acceptor {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inner.as_fd()
+    }
 }
 
 impl Acceptor {

@@ -22,7 +22,7 @@ async fn recall_sent(recalls: &Recalls, queue: &Arc<NotificationQueue>) -> u64 {
     sent_recall(recalls, queue).await.recall.get()
 }
 
-fn uncached(grant: Result<Grant, Unserved>) -> Grant {
+pub(super) fn uncached(grant: Result<Grant, Unserved>) -> Grant {
     let Ok(grant) = grant else {
         panic!("the file opens");
     };
@@ -404,19 +404,23 @@ impl Session {
         self.cache.open(&self.pinned, flags, &self.locks, None)
     }
 
-    /// Fails the test once nothing is left that could send the recall, as
-    /// [`ends`] does.
     pub(super) async fn answer_recall(&self) {
-        let recall = tokio::time::timeout(
+        let recall = self.recalled().await;
+        self.reply(recall).await;
+    }
+
+    /// The next recall sent to the guest. Fails the test once nothing is left
+    /// that could send it, as [`ends`] does.
+    pub(super) async fn recalled(&self) -> u64 {
+        tokio::time::timeout(
             window(WINDOW).surely_passed(),
             recall_sent(&self.recalls, &self.queue),
         )
         .await
-        .expect("nothing is left that could send a recall");
-        self.reply(recall).await;
+        .expect("nothing is left that could send a recall")
     }
 
-    async fn reply(&self, recall: u64) {
+    pub(super) async fn reply(&self, recall: u64) {
         let _no_read_in_flight = self.reads.write().await;
         self.recalls.replied(recall);
     }

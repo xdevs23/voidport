@@ -4,6 +4,7 @@ use rustix::io::Errno;
 use voidport_memory::Promise;
 
 use super::Session;
+use crate::data::descriptor_budget::DescriptorBudget;
 use crate::data::handle::HandleTable;
 use crate::data::locks::{LockSets, SynthesizedFlocks};
 use crate::data::node::{Node, NodeRoom, NodeTable};
@@ -28,18 +29,21 @@ impl Session {
             .optional(count, |attempt| self.nodes().promise(attempt, count))
     }
 
-    /// A place in the node table for a request that admits a node, which
-    /// parks while the host fails its reservation.
+    /// A place in the node table for a request that admits a node, and the
+    /// room of its number, which park while the host fails their reservation.
     pub async fn node_room(&self) -> NodeRoom {
-        NodeRoom::new(self.promise_nodes(1).await)
+        let nodes = self.promise_nodes(1).await;
+        NodeRoom::new(nodes, self.ino.room(1).await)
     }
 
     /// One more place in `room`, without waiting. `false` when the host fails
     /// the reservation.
     pub fn widen_node_room(&self, room: &mut NodeRoom) -> bool {
-        self.try_promise_nodes(1)
-            .map(|more| room.widen(more))
-            .is_some()
+        let (Some(nodes), Some(inos)) = (self.try_promise_nodes(1), self.ino.try_room(1)) else {
+            return false;
+        };
+        room.widen(nodes, inos);
+        true
     }
 
     /// A place in the handle table for a request that opens a handle, which
@@ -60,6 +64,14 @@ impl Session {
 
     pub fn handles(&self) -> MutexGuard<'_, HandleTable> {
         self.handles.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// For an operation that opens a host descriptor of its own, which makes
+    /// room in the node cache where the host has none left
+    /// ([`DescriptorBudget::open_making_room`]).
+    #[must_use]
+    pub fn descriptor_budget(&self) -> &DescriptorBudget {
+        &self.budget
     }
 
     pub fn recalls(&self) -> &Arc<Recalls> {

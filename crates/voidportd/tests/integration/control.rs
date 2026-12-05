@@ -96,6 +96,16 @@ fn every_operation_works_over_the_socket() {
     else {
         panic!("expected server info");
     };
+    // The server runs in this process, so the soft limit read here is the
+    // one its startup raised.
+    let reached = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+        .current
+        .and_then(|soft| usize::try_from(soft).ok())
+        .unwrap_or(usize::MAX);
+    assert!(
+        node_descriptor_budget <= reached,
+        "an unconfigured budget of {node_descriptor_budget} never passes the open-file limit {reached}"
+    );
     assert_eq!(version, env!("CARGO_PKG_VERSION"));
     assert_eq!(Path::new(&state_file), directory.join("state.toml"));
     assert_eq!(Path::new(&control_socket), server.socket());
@@ -103,7 +113,6 @@ fn every_operation_works_over_the_socket() {
     assert!(listeners.is_empty(), "{listeners:?}");
     assert_eq!(node_descriptors, 0);
     assert_eq!(unnamed_node_descriptors, 0);
-    assert!(node_descriptor_budget >= 4096, "{node_descriptor_budget}");
     assert_eq!(log_file, None);
 
     client.apply(&Request::NamespaceCreate {

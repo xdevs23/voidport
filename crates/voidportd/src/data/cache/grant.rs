@@ -1,6 +1,4 @@
-use std::os::fd::AsFd;
-use std::panic::resume_unwind;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rustix::io::Errno;
 use tokio::sync::Notify;
@@ -8,7 +6,8 @@ use tokio::sync::Notify;
 use super::contend::{Claim, Need, Presence};
 use super::fill::FillLease;
 use super::lease::{Lease, Pages, Then};
-use super::{Access, FileCache, Locked, State, open_with};
+use super::{Access, FileCache, Locked, State};
+use crate::data::descriptor_budget::AskedBack;
 use crate::data::recall::Delivery;
 use crate::data::unnamed::NodeFd;
 use crate::host::lease::Kind;
@@ -34,11 +33,18 @@ enum Wait {
     Until(Until),
     /// An open of the session for `access` found the file leased by another
     /// opener, and started the break of that lease. The kernel lets an open
-    /// wait until the lease is given up, and the request waits in one.
+    /// wait until the lease is given up, and the request, or the tries for the
+    /// lease ([`super::contend`]), wait in the one that every such wait of the
+    /// cache shares ([`FileCache::break_ended`]).
     Break {
         pinned: NodeFd,
         access: Access,
     },
+    /// An open of the session found the host out of descriptors with no node
+    /// slot left to evict, and the budget asks an idle lease back to make room.
+    /// The request gives it back outside every lock, since giving a lease back
+    /// locks the cache of that lease, and runs again.
+    GiveBack(Mutex<AskedBack>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +131,14 @@ impl FileCache {
                 pinned: pinned.clone(),
                 access,
             },
+            counted: Counted::Nothing,
+        }
+    }
+
+    pub(super) fn give_back_first(self: &Arc<Self>, asked: AskedBack) -> Postponed {
+        Postponed {
+            cache: Arc::clone(self),
+            wait: Wait::GiveBack(Mutex::new(asked)),
             counted: Counted::Nothing,
         }
     }
@@ -305,7 +319,15 @@ impl Postponed {
     pub async fn ended(&self) -> Result<(), Errno> {
         let until = match &self.wait {
             Wait::Until(until) => *until,
-            Wait::Break { pinned, access } => return broken(pinned.clone(), *access).await,
+            Wait::Break { pinned, access } => return self.cache.break_ended(pinned, *access).await,
+            Wait::GiveBack(asked) => {
+                let asked = std::mem::replace(
+                    &mut *asked.lock().unwrap_or_else(PoisonError::into_inner),
+                    AskedBack::NOTHING,
+                );
+                asked.give_back();
+                return Ok(());
+            }
         };
         loop {
             let changed = self.changes(until).notified();
@@ -316,6 +338,11 @@ impl Postponed {
             }
             changed.await;
         }
+    }
+
+    /// The kernel ends this wait, which no change of the file ends sooner.
+    pub(super) fn waits_for_break(&self) -> bool {
+        matches!(self.wait, Wait::Break { .. })
     }
 
     fn changes(&self, until: Until) -> &Notify {
@@ -356,22 +383,6 @@ impl Postponed {
             (Until::Renewed, _) => self.cache.recalls.delivery() == Delivery::Pending,
         };
         (!waits).then_some(Ok(()))
-    }
-}
-
-/// Waits on a thread of its own, which no lock of the server holds. The
-/// description it opens only shows that the break is over: kept open while
-/// the request runs again, it would block the lease that the open of the
-/// request takes on the description of the session.
-async fn broken(pinned: NodeFd, access: Access) -> Result<(), Errno> {
-    let opened = tokio::task::spawn_blocking(move || {
-        open_with(pinned.as_fd(), access, Description::open).map(drop)
-    })
-    .await;
-    match opened {
-        Ok(opened) => opened,
-        Err(failure) if failure.is_panic() => resume_unwind(failure.into_panic()),
-        Err(_runtime_shut_down) => Err(Errno::INTR),
     }
 }
 

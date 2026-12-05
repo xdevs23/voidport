@@ -1,6 +1,7 @@
 //! Serving the listeners of the serving process, and adding and removing them
 //! at runtime.
 
+use std::os::fd::AsFd as _;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tokio::runtime::Handle;
@@ -10,6 +11,7 @@ use voidport_control::{Listener, ListenerInfo};
 use voidport_tasks::Tasks;
 
 use super::super::conn;
+use super::super::descriptor_budget::{ConnectionDescriptor, ConnectionRoom};
 use super::super::server::DataPlane;
 use super::super::session::Peer;
 use super::super::virtio::{self, Conversation};
@@ -22,13 +24,15 @@ use crate::socket::HandedUnixSocket;
 
 impl BoundListener {
     /// A connection belongs to `connections`, not to this listener, since it
-    /// continues after the listener is closed.
+    /// continues after the listener is closed. An accept that finds no
+    /// descriptor left makes room in the node cache ([`ConnectionRoom`]).
     async fn accept(
         self,
         plane: Arc<DataPlane>,
         connections: Arc<Connections>,
         mut stopped: watch::Receiver<bool>,
     ) {
+        let mut room = ConnectionRoom::new(plane.descriptor_budget());
         match self {
             Self::Tcp { listener, .. } => {
                 let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
@@ -39,8 +43,8 @@ impl BoundListener {
                     tokio::select! {
                         biased;
                         _ = stopped.wait_for(|stopped| *stopped) => return,
-                        accepted = listener.accept() => match accepted {
-                            Ok((stream, address)) => {
+                        accepted = room.accept(listener.as_fd(), || listener.accept()) => match accepted {
+                            Ok(((stream, address), connection)) => {
                                 // Nagle would hold back a small reply until the
                                 // peer acknowledges earlier data, so a delayed
                                 // acknowledgement would add a wait to every
@@ -49,7 +53,9 @@ impl BoundListener {
                                     tracing::warn!(%error, "a data connection could not disable Nagle");
                                 }
                                 let peer = Peer::new(Transport::Tcp, address.to_string());
-                                connections.tasks.spawn(conn::serve(stream, Arc::clone(&plane), peer));
+                                connections.tasks.spawn(
+                                    connection.held_while(conn::serve(stream, Arc::clone(&plane), peer)),
+                                );
                             }
                             Err(error) => tracing::warn!(%error, "a data connection was not accepted"),
                         },
@@ -57,19 +63,35 @@ impl BoundListener {
                 }
             }
             Self::Unix(socket) => {
-                accept_unix(socket, Transport::Unix, stopped, |stream, peer| {
-                    connections
-                        .tasks
-                        .spawn(conn::serve(stream, Arc::clone(&plane), peer));
-                })
+                accept_unix(
+                    socket,
+                    Transport::Unix,
+                    stopped,
+                    room,
+                    |stream, peer, connection| {
+                        connections.tasks.spawn(connection.held_while(conn::serve(
+                            stream,
+                            Arc::clone(&plane),
+                            peer,
+                        )));
+                    },
+                )
                 .await;
             }
             Self::VhostUser(socket) => {
-                accept_unix(socket, Transport::VhostUser, stopped, |stream, peer| {
-                    if let Some(conversation) = virtio::serve(stream, Arc::clone(&plane), peer) {
-                        connections.converse(conversation);
-                    }
-                })
+                accept_unix(
+                    socket,
+                    Transport::VhostUser,
+                    stopped,
+                    room,
+                    |stream, peer, connection| {
+                        if let Some(conversation) =
+                            virtio::serve(stream, Arc::clone(&plane), peer, connection)
+                        {
+                            connections.converse(conversation);
+                        }
+                    },
+                )
                 .await;
             }
             Self::Vsock {
@@ -88,13 +110,15 @@ impl BoundListener {
                     tokio::select! {
                         biased;
                         _ = stopped.wait_for(|stopped| *stopped) => return,
-                        accepted = acceptor.accept() => match accepted {
-                            Ok((connection, address)) => {
+                        accepted = room.accept(acceptor.as_fd(), || acceptor.accept()) => match accepted {
+                            Ok(((stream, address), connection)) => {
                                 let peer = Peer::new(
                                     Transport::Vsock,
                                     format!("{}:{}", address.cid(), address.port()),
                                 );
-                                connections.tasks.spawn(conn::serve(connection, Arc::clone(&plane), peer));
+                                connections.tasks.spawn(
+                                    connection.held_while(conn::serve(stream, Arc::clone(&plane), peer)),
+                                );
                             }
                             Err(error) => tracing::warn!(
                                 %error,
@@ -114,7 +138,8 @@ async fn accept_unix(
     socket: HandedUnixSocket,
     transport: Transport,
     mut stopped: watch::Receiver<bool>,
-    serve: impl Fn(tokio::net::UnixStream, Peer),
+    mut room: ConnectionRoom,
+    serve: impl Fn(tokio::net::UnixStream, Peer, ConnectionDescriptor),
 ) {
     let path = socket.path().display().to_string();
     let Ok(listener) = tokio::net::UnixListener::from_std(socket.into_listener()) else {
@@ -125,8 +150,10 @@ async fn accept_unix(
         tokio::select! {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => break,
-            accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => serve(stream, Peer::new(transport, path.clone())),
+            accepted = room.accept(listener.as_fd(), || listener.accept()) => match accepted {
+                Ok(((stream, _), connection)) => {
+                    serve(stream, Peer::new(transport, path.clone()), connection);
+                }
                 Err(error) => tracing::warn!(%error, "a data connection was not accepted"),
             },
         }

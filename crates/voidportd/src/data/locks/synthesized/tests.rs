@@ -4,7 +4,7 @@ use rustix::io::Errno;
 use voidport_memory::Memory;
 
 use super::SynthesizedFlocks;
-use crate::data::locks::{FileFlocks, LockRoom, Placed};
+use crate::data::locks::{Blocked, FileFlocks, LockRoom, Placed};
 use crate::host::lock::FlockMode;
 
 const DIRECTORY: u64 = 7;
@@ -78,7 +78,7 @@ fn a_conversion_refused_by_another_open_loses_the_lock_it_converts() {
     assert!(
         matches!(
             place(&converting, 1, FlockMode::Exclusive, true),
-            Ok(Placed::Waiting)
+            Ok(Placed::Waiting(_))
         ),
         "another open shares"
     );
@@ -88,8 +88,8 @@ fn a_conversion_refused_by_another_open_loses_the_lock_it_converts() {
         "as flock(2) does, the waiting conversion holds no lock",
     );
     assert!(matches!(
-        converting.retry(1, FlockMode::Exclusive, LockRoom::default()),
-        Ok(Placed::Waiting)
+        converting.retry(1, FlockMode::Exclusive, true, LockRoom::default(), None),
+        Ok(Placed::Waiting(_))
     ));
 }
 
@@ -122,18 +122,51 @@ fn a_waiting_request_is_placed_once_the_open_in_its_way_releases() {
     );
     assert!(matches!(
         place(&waiting, 2, FlockMode::Exclusive, true),
-        Ok(Placed::Waiting)
+        Ok(Placed::Waiting(_))
     ));
     assert!(matches!(
-        waiting.retry(2, FlockMode::Exclusive, LockRoom::default()),
-        Ok(Placed::Waiting)
+        waiting.retry(2, FlockMode::Exclusive, true, LockRoom::default(), None),
+        Ok(Placed::Waiting(_))
     ));
     holding.release_holder(1);
     done(
-        waiting.retry(2, FlockMode::Exclusive, LockRoom::default()),
+        waiting.retry(2, FlockMode::Exclusive, true, LockRoom::default(), None),
         "the holder in the way released",
     );
     assert_eq!(waiting.waiting_requests(), 0);
+}
+
+#[test]
+fn a_refused_request_wakes_no_waiter_and_a_release_wakes_it() {
+    let registry = SynthesizedFlocks::new(&Memory::host());
+    let (holding, waiting) = (registry.open(DIRECTORY), registry.open(DIRECTORY));
+    done(
+        place(&holding, 1, FlockMode::Exclusive, false),
+        "the directory is free",
+    );
+    let Ok(Placed::Waiting(Blocked::ServerLock(changes))) =
+        place(&waiting, 2, FlockMode::Exclusive, true)
+    else {
+        panic!("the first open holds the directory");
+    };
+    assert!(
+        !changes.has_changed().expect("the lock lives"),
+        "the refused request changed nothing"
+    );
+    let Ok(Placed::Waiting(Blocked::ServerLock(changes))) =
+        waiting.retry(2, FlockMode::Exclusive, true, LockRoom::default(), None)
+    else {
+        panic!("the first open still holds the directory");
+    };
+    assert!(
+        !changes.has_changed().expect("the lock lives"),
+        "the refused retry changed nothing"
+    );
+    holding.release_holder(1);
+    assert!(
+        changes.has_changed().expect("the lock lives"),
+        "the release wakes the waiting open"
+    );
 }
 
 #[test]

@@ -24,10 +24,28 @@
 //! namespace synthesizes has no host directory: each open of it has a set that
 //! places its strongest lock on the one lock the server keeps for that
 //! directory ([`SynthesizedFlocks`]), which every session of the server meets.
+//!
+//! A blocking request waits for an event, never for time: a lock of another
+//! holder of the set, or of another open of a synthesized directory, wakes it
+//! when that lock changes ([`Blocked::ServerLock`]), and a lock on the host is
+//! waited for in a host call on a thread of its own ([`HostLockWaiters`],
+//! [`FileLocks::wait_on_host`], [`FileFlocks::wait_on_host`]). That call
+//! sleeps on the description the other holders lock through, and the host
+//! converts what they hold on its range once it grants the lock. A grant of a
+//! read lock, or of a shared `flock` lock, weakens a write or exclusive lock
+//! there, so a request that places one first ends such a call and waits,
+//! holding no thread, until it has left the kernel ([`Blocked::Sleepers`]).
+//! New calls it would weaken wait behind it meanwhile, so the calls it ends
+//! cannot keep it waiting. A grant the set cannot record is given back as a
+//! [`HostGrant`] that restores what the other holders hold.
 
+mod sleepers;
 mod synthesized;
+mod waiters;
 
+pub use sleepers::Leaving;
 pub use synthesized::SynthesizedFlocks;
+pub use waiters::HostLockWaiters;
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
@@ -35,12 +53,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
-use voidport_memory::{Attempt, Memory, Places, Promise, Refused, Reserved, Room as _, Spare};
+use tokio::sync::watch;
+use voidport_memory::{
+    Attempt, Memory, Places, Promise, Refused, Reserved, Room as _, Spare, Spent,
+};
+
+use sleepers::{QueuesWriters, Sleepers, WriterQueue};
 
 use crate::host::Description;
 use crate::host::attr::NodeIdentity;
 use crate::host::lock::{
-    Conflict, FlockMode, LockKind, LockRange, is_conflict, remove_flock, set, set_flock, test,
+    Conflict, FlockMode, Interrupt, LockKind, LockRange, is_conflict, remove_flock, set, set_flock,
+    set_flock_waiting, set_waiting, test,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,13 +114,15 @@ impl LockAccess {
 type Records = Reserved<(LockKind, LockRange)>;
 
 /// The room a lock change was given while it parked: a place for its holder
-/// in the set, and an empty reservation for its ranges. A change runs on a
-/// pool thread or in the order of its link, so what it was not given it asks
-/// the host for without waiting.
+/// in the set, an empty reservation for its ranges, and a place among the
+/// sleepers of the set for a request that waits in a host call. A change runs
+/// on a pool thread or in the order of its link, so what it was not given it
+/// asks the host for without waiting.
 #[derive(Debug, Default)]
 pub struct LockRoom {
     place: Option<Promise>,
     ranges: Option<Records>,
+    sleeper: Option<Promise>,
 }
 
 impl LockRoom {
@@ -206,17 +232,138 @@ impl Holder {
 #[derive(Debug)]
 pub enum Placed {
     Done,
-    Waiting,
+    Waiting(Blocked),
     /// Nothing changed: the host failed to allocate a place for the holder in
-    /// the set, or room to record the change.
+    /// the set, room to record the change, or a place among the sleepers for
+    /// a request that waits in a host call.
     NeedsRoom(Wanted),
+}
+
+/// What a request waits on before it is tried again.
+#[derive(Debug)]
+pub enum Blocked {
+    /// A lock the server keeps: of another holder of the set, or of another
+    /// open of a directory the namespace synthesizes. The receiver sees its
+    /// next change, which is also when a request queued ahead of the waiting
+    /// one leaves the queue.
+    ServerLock(watch::Receiver<()>),
+    /// A lock on the host, which the request waits for in a host call, with
+    /// its place among the sleepers of the set.
+    HostLock(Promise),
+    /// Requests of the set that sleep in host calls for a lock whose grant
+    /// would weaken the one asked for, also of a request that did not ask to
+    /// wait.
+    Sleepers(Leaving),
 }
 
 /// Why a change of the set left it as it was.
 #[derive(Clone, Copy, Debug)]
 enum Unchanged {
+    /// Another holder of the set has a lock in the way.
+    Held,
     Host(Errno),
     NeedsRoom,
+    /// A request that waits in a host call has no place among the sleepers.
+    NeedsSleeperRoom,
+}
+
+/// What a request waits on, before the set gives it what that needs.
+enum Wait {
+    /// A change of the set, or of the lock the server keeps for it.
+    Changes(watch::Receiver<()>),
+    Host,
+    /// The receiver sees the next sleeper leave.
+    Sleepers(watch::Receiver<()>),
+}
+
+/// What `wait` needs: a place among the sleepers for a wait in a host call,
+/// and a place in the queue of the set, which `queue` enters, for a wait for
+/// sleepers to leave.
+fn blocked<M: 'static>(
+    wait: Wait,
+    sleepers: &mut Sleepers<M>,
+    room: &mut LockRoom,
+    queue: impl FnOnce(watch::Receiver<()>) -> Leaving,
+) -> Result<Blocked, Unchanged> {
+    match wait {
+        Wait::Changes(changes) => Ok(Blocked::ServerLock(changes)),
+        Wait::Host => sleepers
+            .place(room)
+            .map(Blocked::HostLock)
+            .ok_or(Unchanged::NeedsSleeperRoom),
+        Wait::Sleepers(left) => Ok(Blocked::Sleepers(queue(left))),
+    }
+}
+
+fn announce(changed: &watch::Sender<()>) {
+    changed.send_modify(|()| {});
+}
+
+/// What the host call of a waiting request came to: the grant, or `None`
+/// when another change of the set ended the call or comes first, after which
+/// the request is tried again.
+fn slept(
+    called: Result<(), Errno>,
+    released: bool,
+    interrupt: &Interrupt,
+    grant: impl FnOnce() -> HostGrant,
+) -> Result<Option<HostGrant>, Errno> {
+    match called {
+        Ok(()) if released => {
+            drop(grant());
+            Err(Errno::BADF)
+        }
+        Ok(()) => Ok(Some(grant())),
+        Err(_) if released => Err(Errno::BADF),
+        Err(errno) if errno == Errno::INTR && !interrupt.cancelled() => Ok(None),
+        Err(errno) => Err(errno),
+    }
+}
+
+/// A lock the host granted a waiting request on a description, which its set
+/// has not recorded. Dropped unrecorded, the grant is given back: the host
+/// lock returns to what the holders of the set hold, so a grant on a
+/// description the set no longer locks through is unlocked.
+#[derive(Debug)]
+pub struct HostGrant {
+    set: GrantedIn,
+    description: Arc<Description>,
+    recorded: bool,
+}
+
+#[derive(Debug)]
+enum GrantedIn {
+    /// `range` in the coordinates of the kernel.
+    Records {
+        locks: Weak<FileLocks>,
+        range: LockRange,
+    },
+    Flocks(Weak<FileFlocks>),
+}
+
+impl HostGrant {
+    /// Recorded by a change of the set that placed the lock on `current`.
+    fn record_on(&mut self, current: Option<&Arc<Description>>) {
+        self.recorded = current.is_some_and(|current| Arc::ptr_eq(current, &self.description));
+    }
+}
+
+impl Drop for HostGrant {
+    fn drop(&mut self) {
+        if self.recorded {
+            return;
+        }
+        match &self.set {
+            GrantedIn::Records { locks, range } => match locks.upgrade() {
+                Some(locks) => locks.give_back(&self.description, *range),
+                None => unlock_on_host(&self.description, range.from_held()),
+            },
+            GrantedIn::Flocks(flocks) => match flocks.upgrade() {
+                Some(flocks) => flocks.give_back(&self.description),
+                None => remove_flock_on_host(&self.description),
+            },
+        }
+    }
 }
 
 impl From<Errno> for Unchanged {
@@ -232,6 +379,9 @@ impl From<Errno> for Unchanged {
 pub struct Wanted {
     set: WantedIn,
     holder: u64,
+    /// Whether the change waits in a host call, and needs a place among the
+    /// sleepers of the set too.
+    sleeps: bool,
     memory: Arc<Memory>,
 }
 
@@ -241,12 +391,27 @@ enum WantedIn {
     Flocks(Weak<FileFlocks>),
 }
 
+impl WantedIn {
+    /// A place among the sleepers of the set. `Ok(None)` when the set is gone.
+    fn sleeper_place(&self, attempt: &Attempt<'_>) -> Result<Option<Promise>, Refused> {
+        match self {
+            Self::Records(locks) => locks.upgrade().map_or(Ok(None), |locks| {
+                locks.state().sleepers.promise(attempt).map(Some)
+            }),
+            Self::Flocks(flocks) => flocks.upgrade().map_or(Ok(None), |flocks| {
+                flocks.state().sleepers.promise(attempt).map(Some)
+            }),
+        }
+    }
+}
+
 impl Wanted {
     /// Parks until the host gives the room, for the next run of the change.
-    /// The place is obtained before the ranges, since a place given back when
-    /// the ranges are refused would wake this park again at once. `None` when
-    /// the set is gone, which the next run of the change finds too. A `flock`
-    /// holder records no range.
+    /// The place is obtained before the ranges, and the ranges before the
+    /// place among the sleepers, since a place given back when a later part
+    /// is refused would wake this park again at once. `None` when the set is
+    /// gone, which the next run of the change finds too. A `flock` holder
+    /// records no range.
     pub async fn obtain(&self) -> Option<LockRoom> {
         let place = self
             .memory
@@ -267,36 +432,47 @@ impl Wanted {
                 }),
             })
             .await?;
-        let WantedIn::Records(locks) = &self.set else {
-            return Some(LockRoom {
-                place,
-                ranges: None,
-            });
+        let ranges = match &self.set {
+            WantedIn::Records(locks) => Some(
+                self.memory
+                    .obtain(|attempt| {
+                        locks.upgrade().map_or(Ok(None), |locks| {
+                            let len = locks.state().ranges_after_change(self.holder);
+                            attempt.reserved(len).map(Some)
+                        })
+                    })
+                    .await?,
+            ),
+            WantedIn::Flocks(_) => None,
         };
-        let ranges = self
-            .memory
-            .obtain(|attempt| {
-                locks.upgrade().map_or(Ok(None), |locks| {
-                    let len = locks.state().ranges_after_change(self.holder);
-                    attempt.reserved(len).map(Some)
-                })
-            })
-            .await?;
+        let sleeper = if self.sleeps {
+            Some(
+                self.memory
+                    .obtain(|attempt| self.set.sleeper_place(attempt))
+                    .await?,
+            )
+        } else {
+            None
+        };
         Some(LockRoom {
             place,
-            ranges: Some(ranges),
+            ranges,
+            sleeper,
         })
     }
 }
 
-/// The answer to a change of a set from what the change did.
+/// The answer to a change of a set from what the change did. `wanted` is
+/// told whether the change waits in a host call.
 fn placed_from(
     changed: Result<(), Unchanged>,
-    wanted: impl FnOnce() -> Wanted,
+    wanted: impl FnOnce(bool) -> Wanted,
 ) -> Result<Placed, Errno> {
     match changed {
         Ok(()) => Ok(Placed::Done),
-        Err(Unchanged::NeedsRoom) => Ok(Placed::NeedsRoom(wanted())),
+        Err(Unchanged::NeedsRoom) => Ok(Placed::NeedsRoom(wanted(false))),
+        Err(Unchanged::NeedsSleeperRoom) => Ok(Placed::NeedsRoom(wanted(true))),
+        Err(Unchanged::Held) => Err(Errno::AGAIN),
         Err(Unchanged::Host(errno)) => Err(errno),
     }
 }
@@ -391,6 +567,12 @@ impl<T: Default + 'static> Holders<T> {
 #[derive(Debug)]
 pub struct FileLocks {
     state: Mutex<SetState>,
+    /// Sends whenever a holder places, changes or releases a lock, when a
+    /// write request leaves the queue, and when the set is released.
+    changed: watch::Sender<()>,
+    /// The write requests that wait for the read requests in their way to
+    /// leave the kernel. Locked after `state`, never before.
+    writers: WriterQueue,
 }
 
 #[derive(Debug)]
@@ -398,6 +580,12 @@ struct SetState {
     description: Option<Arc<Description>>,
     holders: Holders<Holder>,
     released: bool,
+    /// What each asked for, in the coordinates of the kernel.
+    sleepers: Sleepers<(LockKind, LockRange)>,
+}
+
+fn overlap(one: LockRange, other: LockRange) -> bool {
+    one.start <= other.end && other.start <= one.end
 }
 
 impl FileLocks {
@@ -408,7 +596,10 @@ impl FileLocks {
                 description: None,
                 holders: Holders::new(memory),
                 released: false,
+                sleepers: Sleepers::new(memory),
             }),
+            changed: watch::Sender::new(()),
+            writers: WriterQueue::default(),
         }
     }
 
@@ -443,17 +634,22 @@ impl FileLocks {
         if kind == LockKind::Unlock {
             return self.unlock(holder, range, room);
         }
+        let held = range.as_held()?;
         let mut state = self.state();
         state.carry(kind, description)?;
-        let placed = match state.lock(holder, kind, range, &mut room) {
-            Err(Unchanged::Host(error)) if is_conflict(error) && wait => {
-                if let Some(waiting) = state.holders.enter(holder, &mut room) {
-                    waiting.waiters += 1;
-                    return Ok(Placed::Waiting);
-                }
-                Err(Unchanged::NeedsRoom)
-            }
-            placed => placed,
+        let placed = match self.try_lock(&mut state, holder, kind, range, wait, &mut room) {
+            Ok(None) => Ok(()),
+            Ok(Some(waits)) => match self.blocked(&mut state, waits, held, &mut room) {
+                Ok(blocked) => match state.holders.enter(holder, &mut room) {
+                    Some(waiting) => {
+                        waiting.waiters += 1;
+                        return Ok(Placed::Waiting(blocked));
+                    }
+                    None => Err(Unchanged::NeedsRoom),
+                },
+                Err(unchanged) => Err(unchanged),
+            },
+            Err(unchanged) => Err(unchanged),
         };
         state.forget_if_idle(holder);
         self.placed(&state, holder, placed)
@@ -468,31 +664,177 @@ impl FileLocks {
     ) -> Result<Placed, Errno> {
         let mut state = self.state();
         let unlocked = state.unlock(holder, range.as_held()?, &mut room);
+        if unlocked.is_ok() {
+            announce(&self.changed);
+        }
         state.forget_if_idle(holder);
         self.placed(&state, holder, unlocked)
     }
 
-    /// Returns [`Placed::Waiting`] while another holder has the range.
+    /// Returns [`Placed::Waiting`] while another holder or a lock on the host
+    /// has the range and the request asked to wait, and while read requests
+    /// in the way sleep in the host. `grant` is what the host call of the
+    /// request was given, which the set records with the lock.
     pub fn retry(
         self: &Arc<Self>,
         holder: u64,
         kind: LockKind,
         range: LockRange,
+        wait: bool,
         mut room: LockRoom,
+        grant: Option<&mut HostGrant>,
     ) -> Result<Placed, Errno> {
+        let held = range.as_held()?;
         let mut state = self.state();
         if state.released {
             return Err(Errno::BADF);
         }
-        match state.lock(holder, kind, range, &mut room) {
-            Ok(()) => {
+        let changed = match self.try_lock(&mut state, holder, kind, range, wait, &mut room) {
+            Ok(None) => {
+                if let Some(grant) = grant {
+                    grant.record_on(state.description.as_ref());
+                }
                 if let Some(waiting) = state.holders.map.get_mut(&holder) {
                     waiting.waiters = waiting.waiters.saturating_sub(1);
                 }
-                Ok(Placed::Done)
+                Ok(())
             }
-            Err(Unchanged::Host(error)) if is_conflict(error) => Ok(Placed::Waiting),
-            retried => self.placed(&state, holder, retried),
+            Ok(Some(waits)) => match self.blocked(&mut state, waits, held, &mut room) {
+                Ok(blocked) => return Ok(Placed::Waiting(blocked)),
+                Err(unchanged) => Err(unchanged),
+            },
+            Err(unchanged) => Err(unchanged),
+        };
+        self.placed(&state, holder, changed)
+    }
+
+    /// Runs on a thread of [`HostLockWaiters`], and sleeps in the host call
+    /// until the host grants the lock or `interrupt` ends the call. `place` is
+    /// the place among the sleepers [`Blocked::HostLock`] gave the request.
+    /// `None` when the call was ended for another change of the set, another
+    /// holder of the set has a lock in the way, or a write request is queued
+    /// ahead of a read request, after which the request is tried again.
+    ///
+    /// # Errors
+    ///
+    /// `EBADF` once the set is released, `EINTR` once the wait is cancelled,
+    /// and otherwise the host errno.
+    pub fn wait_on_host(
+        self: &Arc<Self>,
+        holder: u64,
+        kind: LockKind,
+        range: LockRange,
+        interrupt: &Arc<Interrupt>,
+        mut place: Promise,
+    ) -> Result<Option<HostGrant>, Errno> {
+        let held = range.as_held()?;
+        let description = {
+            let mut state = self.state();
+            if state.released {
+                return Err(Errno::BADF);
+            }
+            if state.conflict(holder, kind, held).is_some()
+                || self.behind_writers(kind, held).is_some()
+            {
+                return Ok(None);
+            }
+            let description = Arc::clone(state.description.as_ref().ok_or(Errno::BADF)?);
+            state
+                .sleepers
+                .enter((kind, held), interrupt, &mut place)
+                .map_err(|Spent| Errno::NOLCK)?;
+            description
+        };
+        let called = set_waiting(description.fd(), kind, range, interrupt);
+        let released = {
+            let mut state = self.state();
+            state.sleepers.leave(interrupt);
+            state.released
+        };
+        slept(called, released, interrupt, || HostGrant {
+            set: GrantedIn::Records {
+                locks: Arc::downgrade(self),
+                range: held,
+            },
+            description,
+            recorded: false,
+        })
+    }
+
+    /// Places `kind` on `range` for `holder`, `Ok(None)`, or finds what the
+    /// request waits on. A grant of a read lock converts the write locks of
+    /// other holders on its range, so a write lock first ends the host calls
+    /// of the read requests that overlap it and waits until they have left,
+    /// also when it did not ask to wait.
+    fn try_lock(
+        &self,
+        state: &mut SetState,
+        holder: u64,
+        kind: LockKind,
+        range: LockRange,
+        wait: bool,
+        room: &mut LockRoom,
+    ) -> Result<Option<Wait>, Unchanged> {
+        let held = range.as_held()?;
+        if kind == LockKind::Write
+            && let Some(left) = state
+                .sleepers
+                .end_weakening(|&(asked, span)| asked == LockKind::Read && overlap(span, held))
+        {
+            return Ok(Some(Wait::Sleepers(left)));
+        }
+        match state.lock(holder, kind, range, room) {
+            Ok(()) => {
+                announce(&self.changed);
+                Ok(None)
+            }
+            Err(Unchanged::Held) if wait => Ok(Some(Wait::Changes(self.changed.subscribe()))),
+            Err(Unchanged::Host(errno)) if wait && is_conflict(errno) => Ok(Some(
+                self.behind_writers(kind, held)
+                    .map_or(Wait::Host, Wait::Changes),
+            )),
+            Err(unchanged) => Err(unchanged),
+        }
+    }
+
+    /// The changes of the set while a write request queued ahead covers part
+    /// of `range`, which a read request waits behind instead of sleeping in
+    /// the host. Subscribed before the queue is read, so a write request that
+    /// leaves it afterwards is seen.
+    fn behind_writers(&self, kind: LockKind, range: LockRange) -> Option<watch::Receiver<()>> {
+        if kind != LockKind::Read {
+            return None;
+        }
+        let changes = self.changed.subscribe();
+        self.writers.ahead_of(range).then_some(changes)
+    }
+
+    /// What `waits` needs from the set; `range` in the coordinates of the
+    /// kernel.
+    fn blocked(
+        self: &Arc<Self>,
+        state: &mut SetState,
+        waits: Wait,
+        range: LockRange,
+        room: &mut LockRoom,
+    ) -> Result<Blocked, Unchanged> {
+        let set = Arc::downgrade(self) as Weak<dyn QueuesWriters>;
+        blocked(waits, &mut state.sleepers, room, |left| {
+            Leaving::queued(left, set, &self.writers, range)
+        })
+    }
+
+    /// `range` in the coordinates of the kernel.
+    fn give_back(&self, description: &Arc<Description>, range: LockRange) {
+        let state = self.state();
+        let locked_through = state
+            .description
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, description));
+        if locked_through {
+            state.restore_on_host(description, range);
+        } else {
+            unlock_on_host(description, range.from_held());
         }
     }
 
@@ -502,9 +844,10 @@ impl FileLocks {
         holder: u64,
         changed: Result<(), Unchanged>,
     ) -> Result<Placed, Errno> {
-        placed_from(changed, || Wanted {
+        placed_from(changed, |sleeps| Wanted {
             set: WantedIn::Records(Arc::downgrade(self)),
             holder,
+            sleeps,
             memory: Arc::clone(state.holders.memory()),
         })
     }
@@ -538,6 +881,7 @@ impl FileLocks {
             released.held = Held::default();
         }
         state.forget_if_idle(holder);
+        announce(&self.changed);
     }
 
     /// The locks are placed on `description` while the one they are on still has
@@ -555,6 +899,8 @@ impl FileLocks {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Ends the host calls of the waiting requests too, whose grants are given
+    /// back, since the set is gone.
     fn release_all(&self) {
         let mut state = self.state();
         state.released = true;
@@ -562,6 +908,15 @@ impl FileLocks {
         if let Some(description) = state.description.take() {
             unlock_all(&description);
         }
+        state.sleepers.cancel_all();
+        announce(&self.changed);
+    }
+}
+
+impl QueuesWriters for FileLocks {
+    fn leave_queue(&self) {
+        self.writers.leave();
+        announce(&self.changed);
     }
 }
 
@@ -629,7 +984,7 @@ impl SetState {
     ) -> Result<(), Unchanged> {
         let held = range.as_held()?;
         if self.conflict(holder, kind, held).is_some() {
-            return Err(Errno::AGAIN.into());
+            return Err(Unchanged::Held);
         }
         if !self.holders.has_place(holder, room) {
             return Err(Unchanged::NeedsRoom);
@@ -712,6 +1067,28 @@ impl SetState {
         }
     }
 
+    /// Returns `range` of `description`, in the coordinates of the kernel, to
+    /// what the holders hold there: unlocked where none holds a lock, and
+    /// their kind where they do. Their write locks overlap no other lock of
+    /// the set, so a piece has one kind.
+    fn restore_on_host(&self, description: &Description, range: LockRange) {
+        let recorded = || {
+            self.holders
+                .map
+                .values()
+                .flat_map(|holder| holder.held.ranges.iter().copied())
+        };
+        for free in uncovered(range, || recorded().map(|(_, span)| span)) {
+            unlock_on_host(description, free.from_held());
+        }
+        for (kind, span) in recorded().filter(|&(_, span)| overlap(span, range)) {
+            let piece = LockRange::new(span.start.max(range.start), span.end.min(range.end));
+            if let Err(errno) = set(description.fd(), kind, piece.from_held()) {
+                tracing::warn!(%errno, "failed to restore host file lock");
+            }
+        }
+    }
+
     fn forget_if_idle(&mut self, holder: u64) {
         if self.holders.map.get(&holder).is_some_and(Holder::idle) {
             self.holders.forget(holder);
@@ -754,6 +1131,13 @@ impl SetState {
 #[derive(Debug)]
 pub struct FileFlocks {
     state: Mutex<FlockState>,
+    /// Sends whenever a holder places, converts or releases its lock, when an
+    /// exclusive request leaves the queue, and when the set is released.
+    changed: watch::Sender<()>,
+    /// The exclusive requests that wait for the shared requests in their way
+    /// to leave the kernel, each for the whole file. Locked after `state`,
+    /// never before.
+    writers: WriterQueue,
 }
 
 #[derive(Debug)]
@@ -761,6 +1145,7 @@ struct FlockState {
     target: FlockTarget,
     holders: Holders<FlockHolder>,
     released: bool,
+    sleepers: Sleepers<FlockMode>,
 }
 
 /// Where a set places the strongest lock of its holders.
@@ -787,6 +1172,22 @@ impl FlockTarget {
             Self::Host(Some(description)) => remove_flock_on_host(description),
             Self::Host(None) => {}
             Self::Server(opener) => opener.remove(),
+        }
+    }
+
+    /// The changes of the lock the server keeps, which a request waits on in
+    /// place of a host lock.
+    fn server_changes(&self) -> Option<watch::Receiver<()>> {
+        match self {
+            Self::Host(_) => None,
+            Self::Server(opener) => Some(opener.changes()),
+        }
+    }
+
+    fn description(&self) -> Option<&Arc<Description>> {
+        match self {
+            Self::Host(description) => description.as_ref(),
+            Self::Server(_) => None,
         }
     }
 
@@ -824,7 +1225,10 @@ impl FileFlocks {
                 target,
                 holders: Holders::new(memory),
                 released: false,
+                sleepers: Sleepers::new(memory),
             }),
+            changed: watch::Sender::new(()),
+            writers: WriterQueue::default(),
         }
     }
 
@@ -848,41 +1252,175 @@ impl FileFlocks {
         {
             *description = Some(open_description()?);
         }
-        let placed = match state.lock(holder, mode, &mut room) {
-            Err(Unchanged::Host(error)) if is_conflict(error) && wait => {
-                if let Some(waiting) = state.holders.enter(holder, &mut room) {
-                    waiting.waiters += 1;
-                    return Ok(Placed::Waiting);
-                }
-                Err(Unchanged::NeedsRoom)
-            }
-            placed => placed,
+        let placed = match self.try_lock(&mut state, holder, mode, wait, &mut room) {
+            Ok(None) => Ok(()),
+            Ok(Some(waits)) => match self.blocked(&mut state, waits, &mut room) {
+                Ok(blocked) => match state.holders.enter(holder, &mut room) {
+                    Some(waiting) => {
+                        waiting.waiters += 1;
+                        return Ok(Placed::Waiting(blocked));
+                    }
+                    None => Err(Unchanged::NeedsRoom),
+                },
+                Err(unchanged) => Err(unchanged),
+            },
+            Err(unchanged) => Err(unchanged),
         };
         state.forget_if_idle(holder);
         self.placed(&state, holder, placed)
     }
 
     /// Returns [`Placed::Waiting`] while another holder or another opener of
-    /// the file has a lock in the way.
+    /// the file has a lock in the way and the request asked to wait, and
+    /// while shared requests sleep in the host. `grant` is what the host call
+    /// of the request was given, which the set records with the lock.
     pub fn retry(
         self: &Arc<Self>,
         holder: u64,
         mode: FlockMode,
+        wait: bool,
         mut room: LockRoom,
+        grant: Option<&mut HostGrant>,
     ) -> Result<Placed, Errno> {
         let mut state = self.state();
         if state.released {
             return Err(Errno::BADF);
         }
-        match state.lock(holder, mode, &mut room) {
-            Ok(()) => {
+        let changed = match self.try_lock(&mut state, holder, mode, wait, &mut room) {
+            Ok(None) => {
+                if let Some(grant) = grant {
+                    grant.record_on(state.target.description());
+                }
                 if let Some(waiting) = state.holders.map.get_mut(&holder) {
                     waiting.waiters = waiting.waiters.saturating_sub(1);
                 }
-                Ok(Placed::Done)
+                Ok(())
             }
-            Err(Unchanged::Host(error)) if is_conflict(error) => Ok(Placed::Waiting),
-            retried => self.placed(&state, holder, retried),
+            Ok(Some(waits)) => match self.blocked(&mut state, waits, &mut room) {
+                Ok(blocked) => return Ok(Placed::Waiting(blocked)),
+                Err(unchanged) => Err(unchanged),
+            },
+            Err(unchanged) => Err(unchanged),
+        };
+        self.placed(&state, holder, changed)
+    }
+
+    /// [`FileLocks::wait_on_host`] for the lock of a host file. A set of a
+    /// directory the namespace synthesizes has no host lock to wait for, and
+    /// returns `None` at once.
+    ///
+    /// # Errors
+    ///
+    /// `EBADF` once the set is released, `EINTR` once the wait is cancelled,
+    /// and otherwise the host errno.
+    pub fn wait_on_host(
+        self: &Arc<Self>,
+        holder: u64,
+        mode: FlockMode,
+        interrupt: &Arc<Interrupt>,
+        mut place: Promise,
+    ) -> Result<Option<HostGrant>, Errno> {
+        let description = {
+            let mut state = self.state();
+            if state.released {
+                return Err(Errno::BADF);
+            }
+            let Some(description) = state.target.description().map(Arc::clone) else {
+                return Ok(None);
+            };
+            if state.in_the_way(holder, mode) || self.behind_writers(mode).is_some() {
+                return Ok(None);
+            }
+            state
+                .sleepers
+                .enter(mode, interrupt, &mut place)
+                .map_err(|Spent| Errno::NOLCK)?;
+            description
+        };
+        let called = set_flock_waiting(description.fd(), mode, interrupt);
+        let released = {
+            let mut state = self.state();
+            state.sleepers.leave(interrupt);
+            state.released
+        };
+        slept(called, released, interrupt, || HostGrant {
+            set: GrantedIn::Flocks(Arc::downgrade(self)),
+            description,
+            recorded: false,
+        })
+    }
+
+    /// [`FileLocks::try_lock`] for `mode`: a grant of a shared lock converts
+    /// the exclusive lock of another holder on the description, so an
+    /// exclusive lock first ends the host calls of the shared requests and
+    /// waits until they have left.
+    fn try_lock(
+        &self,
+        state: &mut FlockState,
+        holder: u64,
+        mode: FlockMode,
+        wait: bool,
+        room: &mut LockRoom,
+    ) -> Result<Option<Wait>, Unchanged> {
+        if mode == FlockMode::Exclusive
+            && let Some(left) = state
+                .sleepers
+                .end_weakening(|&asked| asked == FlockMode::Shared)
+        {
+            return Ok(Some(Wait::Sleepers(left)));
+        }
+        let server = state.target.server_changes();
+        match state.lock(holder, mode, room) {
+            Ok(()) => {
+                announce(&self.changed);
+                Ok(None)
+            }
+            Err(Unchanged::Held) if wait => Ok(Some(Wait::Changes(self.changed.subscribe()))),
+            Err(Unchanged::Host(errno)) if wait && is_conflict(errno) => Ok(Some(match server {
+                Some(changes) => Wait::Changes(changes),
+                None => self.behind_writers(mode).map_or(Wait::Host, Wait::Changes),
+            })),
+            Err(unchanged) => Err(unchanged),
+        }
+    }
+
+    /// [`FileLocks::behind_writers`] for a shared request, which every
+    /// queued exclusive request is ahead of.
+    fn behind_writers(&self, mode: FlockMode) -> Option<watch::Receiver<()>> {
+        if mode != FlockMode::Shared {
+            return None;
+        }
+        let changes = self.changed.subscribe();
+        self.writers
+            .ahead_of(LockRange::whole_file())
+            .then_some(changes)
+    }
+
+    fn blocked(
+        self: &Arc<Self>,
+        state: &mut FlockState,
+        waits: Wait,
+        room: &mut LockRoom,
+    ) -> Result<Blocked, Unchanged> {
+        let set = Arc::downgrade(self) as Weak<dyn QueuesWriters>;
+        blocked(waits, &mut state.sleepers, room, |left| {
+            Leaving::queued(left, set, &self.writers, LockRange::whole_file())
+        })
+    }
+
+    fn give_back(&self, description: &Arc<Description>) {
+        let state = self.state();
+        let locked_through = state
+            .target
+            .description()
+            .is_some_and(|current| Arc::ptr_eq(current, description));
+        match state.strongest() {
+            Some(mode) if locked_through => {
+                if let Err(errno) = set_flock(description.fd(), mode) {
+                    tracing::warn!(%errno, "failed to restore host file lock");
+                }
+            }
+            _ => remove_flock_on_host(description),
         }
     }
 
@@ -892,9 +1430,10 @@ impl FileFlocks {
         holder: u64,
         changed: Result<(), Unchanged>,
     ) -> Result<Placed, Errno> {
-        placed_from(changed, || Wanted {
+        placed_from(changed, |sleeps| Wanted {
             set: WantedIn::Flocks(Arc::downgrade(self)),
             holder,
+            sleeps,
             memory: Arc::clone(state.holders.memory()),
         })
     }
@@ -927,6 +1466,7 @@ impl FileFlocks {
         let mut state = self.state();
         state.release(holder);
         state.forget_if_idle(holder);
+        announce(&self.changed);
     }
 
     /// The lock moves to `description` while the one it is on still has it,
@@ -944,11 +1484,22 @@ impl FileFlocks {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Ends the host calls of the waiting requests too, whose grants are given
+    /// back, since the set is gone.
     fn release_all(&self) {
         let mut state = self.state();
         state.released = true;
         state.holders.clear();
         state.target.let_go();
+        state.sleepers.cancel_all();
+        announce(&self.changed);
+    }
+}
+
+impl QueuesWriters for FileFlocks {
+    fn leave_queue(&self) {
+        self.writers.leave();
+        announce(&self.changed);
     }
 }
 
@@ -974,14 +1525,8 @@ impl FlockState {
         if let Some(converted) = current {
             converted.held = None;
         }
-        let in_the_way = self
-            .holders
-            .map
-            .values()
-            .filter_map(|other| other.held)
-            .any(|held| mode.conflicts_with(held));
-        if in_the_way {
-            return Err(Errno::AGAIN.into());
+        if self.in_the_way(holder, mode) {
+            return Err(Unchanged::Held);
         }
         let strongest = self.strongest();
         let entered = self
@@ -993,6 +1538,17 @@ impl FlockState {
         }
         entered.held = Some(mode);
         Ok(())
+    }
+
+    /// Whether a holder other than `holder` has a lock that `mode` conflicts
+    /// with.
+    fn in_the_way(&self, holder: u64, mode: FlockMode) -> bool {
+        self.holders
+            .map
+            .iter()
+            .filter(|&(&other, _)| other != holder)
+            .filter_map(|(_, other)| other.held)
+            .any(|held| mode.conflicts_with(held))
     }
 
     /// The placed lock stays while another holder shares it.
@@ -1082,6 +1638,8 @@ fn uncovered<I: Iterator<Item = LockRange>>(
 #[derive(Debug)]
 pub struct LockSets {
     files: Mutex<Files>,
+    /// The threads the blocking requests of the sets sleep on in the host.
+    waiters: Arc<HostLockWaiters>,
 }
 
 #[derive(Debug)]
@@ -1107,7 +1665,13 @@ impl LockSets {
                 joined: HashMap::new(),
                 spare: Spare::new(memory),
             }),
+            waiters: Arc::default(),
         }
+    }
+
+    #[must_use]
+    pub fn waiters(&self) -> &Arc<HostLockWaiters> {
+        &self.waiters
     }
 
     /// Hands out the free places of the sets without their lock.
@@ -1134,19 +1698,21 @@ impl LockSets {
     /// share one set, as they do on a local filesystem. A file not joined yet
     /// spends a place of `room`.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// When a file not joined yet finds every place of `room` spent, or `room`
-    /// was promised by other sets.
-    pub fn join(self: &Arc<Self>, identity: NodeIdentity, room: &mut Promise) -> Membership {
+    /// `ENOMEM` when a file not joined yet finds every place of `room` spent,
+    /// or `room` was promised by other sets.
+    pub fn join(
+        self: &Arc<Self>,
+        identity: NodeIdentity,
+        room: &mut Promise,
+    ) -> Result<Membership, Errno> {
         let mut files = self.files();
         let Files { joined, spare } = &mut *files;
         let joined = match joined.entry(identity) {
             Slot::Occupied(occupied) => occupied.into_mut(),
             Slot::Vacant(vacant) => {
-                spare
-                    .spend(room)
-                    .expect("an open reserves the place of its lock set");
+                spare.spend(room).map_err(|Spent| Errno::NOMEM)?;
                 // `Arc::new` cannot return an error, so a refusal of the sets
                 // aborts the process.
                 vacant.insert(Joined {
@@ -1157,12 +1723,12 @@ impl LockSets {
             }
         };
         joined.handles += 1;
-        Membership {
+        Ok(Membership {
             sets: Arc::clone(self),
             identity,
             locks: Arc::clone(&joined.locks),
             flocks: Arc::clone(&joined.flocks),
-        }
+        })
     }
 
     #[must_use]

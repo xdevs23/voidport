@@ -73,8 +73,11 @@ pub enum Reply {
         /// names.
         #[serde(default)]
         unnamed_node_descriptors: usize,
-        /// Startup-only, from `[server] node_descriptor_budget` or derived from
-        /// the descriptor limit the server reached.
+        /// Live. `[server] node_descriptor_budget` where it is set, which never
+        /// moves. Otherwise it starts at the descriptor limit the server
+        /// reached and follows what the host has to spare: a shortage of
+        /// descriptors or memory lowers it, and each eviction a full cache
+        /// makes raises it by one, never past that limit.
         #[serde(default)]
         node_descriptor_budget: usize,
         /// `None` when the server logs to its own stderr. The path is the

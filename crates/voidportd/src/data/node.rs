@@ -24,7 +24,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use rustix::io::Errno;
-use voidport_memory::{Attempt, Memory, Places, Promise, Refused, Room as _, Spare};
+use voidport_memory::{Attempt, Memory, Places, Promise, Refused, Room as _, Spare, Spent};
 use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::{EffectiveMode, HostBacking, NamespacePath};
 
@@ -32,6 +32,7 @@ use crate::data::cache::FileCache;
 use crate::data::delegation::Delegation;
 use crate::data::descriptor_budget::NodePin;
 use crate::data::ids::IdSpace;
+use crate::data::ino::{InoHold, InoRoom};
 use crate::data::leases::{Breakable, Leases};
 use crate::data::recall::Recalls;
 use crate::data::unnamed::NodeFd;
@@ -50,7 +51,8 @@ pub const GENERATION: u64 = 0;
 
 #[derive(Clone, Debug)]
 pub enum NodeBacking {
-    Synthesized,
+    /// The number of the directory, kept while the node lives.
+    Synthesized(Arc<InoHold>),
     Host {
         /// Shared so an operation can take it out of the table and do I/O
         /// without holding the table lock.
@@ -103,7 +105,7 @@ impl Node {
     #[must_use]
     pub fn pin(&self) -> Option<&Arc<NodePin>> {
         match &self.backing {
-            NodeBacking::Synthesized => None,
+            NodeBacking::Synthesized(_) => None,
             NodeBacking::Host { pin, .. } => Some(pin),
         }
     }
@@ -121,7 +123,7 @@ impl Node {
     #[must_use]
     pub fn cache(&self) -> Option<&Arc<FileCache>> {
         match &self.backing {
-            NodeBacking::Synthesized => None,
+            NodeBacking::Synthesized(_) => None,
             NodeBacking::Host { cache, .. } => cache.as_ref(),
         }
     }
@@ -129,7 +131,7 @@ impl Node {
     #[must_use]
     pub fn delegation(&self) -> Option<&Arc<Delegation>> {
         match &self.backing {
-            NodeBacking::Synthesized => None,
+            NodeBacking::Synthesized(_) => None,
             NodeBacking::Host { delegation, .. } => delegation.as_ref(),
         }
     }
@@ -142,7 +144,7 @@ impl Node {
     #[must_use]
     pub fn mode(&self) -> Option<EffectiveMode> {
         match &self.backing {
-            NodeBacking::Synthesized => None,
+            NodeBacking::Synthesized(_) => None,
             NodeBacking::Host { mode, .. } => Some(*mode),
         }
     }
@@ -150,7 +152,7 @@ impl Node {
     #[must_use]
     pub fn kind(&self) -> FileKind {
         match &self.backing {
-            NodeBacking::Synthesized => FileKind::Directory,
+            NodeBacking::Synthesized(_) => FileKind::Directory,
             NodeBacking::Host { kind, .. } => *kind,
         }
     }
@@ -455,27 +457,38 @@ impl TableRoom {
     }
 }
 
-/// Places in a node table for nodes not made yet. An admission runs on a pool
-/// thread under the table lock, where it cannot wait for memory, and after
-/// host calls it cannot undo, so its place is reserved before. A place an
-/// admission does not spend becomes free again when the room is dropped.
+/// Places in a node table for nodes not made yet, and the room of their
+/// numbers. An admission runs on a pool thread under the table lock, where it
+/// cannot wait for memory, and after host calls it cannot undo, so its place
+/// is reserved before. A place an admission does not spend becomes free again
+/// when the room is dropped.
 #[derive(Debug)]
-pub struct NodeRoom(Promise);
+pub struct NodeRoom {
+    nodes: Promise,
+    inos: InoRoom,
+}
 
 impl NodeRoom {
     #[must_use]
-    pub fn new(places: Promise) -> Self {
-        Self(places)
+    pub fn new(nodes: Promise, inos: InoRoom) -> Self {
+        Self { nodes, inos }
     }
 
-    /// Adds the places of `more`, promised by the same table.
-    pub fn widen(&mut self, more: Promise) {
-        self.0.join(more);
+    /// Adds the places of `nodes`, promised by the same table, and of `inos`.
+    pub fn widen(&mut self, nodes: Promise, inos: InoRoom) {
+        self.nodes.join(nodes);
+        self.inos.widen(inos);
     }
 
+    /// Whether the next admission may find no place left, for its node or
+    /// for its number.
     #[must_use]
     pub fn is_spent(&self) -> bool {
-        self.0.is_spent()
+        self.nodes.is_spent() || self.inos.is_spent()
+    }
+
+    pub fn inos(&mut self) -> &mut InoRoom {
+        &mut self.inos
     }
 }
 
@@ -513,9 +526,17 @@ fn spare_of(
         .min(names.map_or(usize::MAX, Names::spare))
 }
 
+/// Removing an entry frees the entry, not the map. Shrinking a map once it is
+/// at most a quarter full keeps it amortized, since the map must then double
+/// twice before another shrink.
+#[must_use]
+pub(crate) fn is_drained<K, V>(map: &HashMap<K, V>) -> bool {
+    map.len() * 4 <= map.capacity()
+}
+
 /// `map` with room for its entries and `keep` more, moved into a smaller
 /// allocation when the host gives one.
-fn shrunk<K: Eq + Hash + 'static, V: 'static>(
+pub(crate) fn shrunk<K: Eq + Hash + 'static, V: 'static>(
     attempt: &Attempt<'_>,
     map: &mut HashMap<K, V>,
     keep: usize,
@@ -634,12 +655,17 @@ impl NodeTable {
     /// same file; see [`Self::revisit`].
     ///
     /// The table has no size limit: the host limits the memory of the process.
-    /// A new node spends a place of `room`.
+    /// A new node spends a place of `room`, or one taken without waiting once
+    /// every place of `room` is spent.
+    ///
+    /// # Errors
+    ///
+    /// `ENOMEM` where every place of `room` is spent and the host refuses the
+    /// room for one more node.
     ///
     /// # Panics
     ///
-    /// When a new node finds every place of `room` spent, or `room` was
-    /// promised by another table.
+    /// When `room` was promised by another table.
     pub fn intern(
         &mut self,
         room: &mut NodeRoom,
@@ -647,17 +673,28 @@ impl NodeTable {
         found: Option<Found<'_>>,
         admitted: u64,
         build: impl FnOnce(u64) -> Node,
-    ) -> (Node, Interned) {
+    ) -> Result<(Node, Interned), Errno> {
         if let Some(node) = self.revisit(&key, found) {
-            return (node, Interned::Existing);
+            return Ok((node, Interned::Existing));
         }
-        self.spare
-            .spend(&mut room.0)
-            .expect("a request reserves the place of each node it admits");
+        self.spend_place(&mut room.nodes)?;
         let id = self.ids.take();
         let node = build(id);
         self.insert(id, key, node.clone(), admitted);
-        (node, Interned::Created)
+        Ok((node, Interned::Created))
+    }
+
+    /// A place of `room`, or one taken without waiting once every place of
+    /// `room` is spent.
+    fn spend_place(&mut self, room: &mut Promise) -> Result<(), Errno> {
+        if self.spare.spend(room).is_ok() {
+            return Ok(());
+        }
+        let memory = Arc::clone(self.memory());
+        memory
+            .optional(|attempt| self.top_up(attempt, 1, room))
+            .ok_or(Errno::NOMEM)?;
+        self.spare.spend(room).map_err(|Spent| Errno::NOMEM)
     }
 
     /// A caller that can name the key of an entry without opening it needs no
@@ -740,14 +777,13 @@ impl NodeTable {
         }
     }
 
-    /// Removing an entry frees the entry, not the table: a hash table sized for
-    /// a walk over a very large tree is tens of megabytes of spine that a drained session
-    /// would otherwise hold until it disconnects. Shrinking at a quarter full
-    /// keeps it amortized, since the table must then double twice before another
-    /// shrink. The smaller maps have room for every promised place. Giving memory back
-    /// is optional work, skipped while the host refuses the smaller maps.
+    /// A hash table sized for a walk over a very large tree is tens of
+    /// megabytes of spine that a drained session would otherwise hold until it
+    /// disconnects ([`is_drained`]). The smaller maps have room for every
+    /// promised place. Giving memory back is optional work, skipped while the
+    /// host refuses the smaller maps.
     fn shrink_if_drained(&mut self) {
-        if self.nodes.len() * 4 <= self.nodes.capacity() {
+        if is_drained(&self.nodes) {
             let keep = self.spare.kept();
             let Self {
                 nodes,
@@ -1097,15 +1133,31 @@ fn still_the_same(held: Option<NodeIdentity>, found: NodeIdentity) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::descriptor_budget::tests::numbered_pin;
     use crate::data::descriptor_budget::{DescriptorBudget, Pinned};
+    use crate::data::ino::Numbered;
+    use crate::data::ino::tests::{allocator as inos, held};
     use crate::host::attr::HostAttr;
     use std::os::fd::AsFd as _;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use voidport_control::NamespaceName;
     use voidport_rules::{HostTarget, Name};
 
     fn path(raw: &str) -> NamespacePath {
         NamespacePath::parse(raw).expect("valid namespace path")
+    }
+
+    /// The number of a synthesized directory at `at`.
+    fn number(at: &str) -> Arc<InoHold> {
+        let namespace = NamespaceName::new("nodes").expect("valid namespace name");
+        let numbered = Numbered::synthesized(&namespace, &path(at));
+        Arc::new(held(&inos(), numbered))
+    }
+
+    /// A room for nodes, whose numbers the tests take elsewhere.
+    fn room_of(nodes: Promise) -> NodeRoom {
+        NodeRoom::new(nodes, inos().try_room(0).expect("no place to take"))
     }
 
     fn backing(name: &str) -> HostBacking {
@@ -1129,7 +1181,7 @@ mod tests {
             NodeKey::Directory(path("/")),
             1,
             path("/"),
-            NodeBacking::Synthesized,
+            NodeBacking::Synthesized(number("/")),
         );
         table
     }
@@ -1145,7 +1197,9 @@ mod tests {
         let promised = memory
             .optional(|attempt| table.promise(attempt, 1))
             .expect("a place");
-        table.intern(&mut NodeRoom::new(promised), key, found, 0, build)
+        table
+            .intern(&mut room_of(promised), key, found, 0, build)
+            .expect("the place of the room")
     }
 
     /// Reserves the keys through the table, as a production caller does.
@@ -1167,7 +1221,7 @@ mod tests {
             id,
             ino: id,
             path: path(at),
-            backing: NodeBacking::Synthesized,
+            backing: NodeBacking::Synthesized(number(at)),
         }
     }
 
@@ -1190,7 +1244,7 @@ mod tests {
         let room = || {
             places
                 .optional(1, |attempt| locked().promise(attempt, 1))
-                .map(NodeRoom::new)
+                .map(room_of)
         };
         let (mut spent, given_back) = (room().expect("a place"), room().expect("a place"));
         refusing.store(true, Ordering::SeqCst);
@@ -1201,7 +1255,7 @@ mod tests {
             let (table, places) = (Arc::clone(&table), places.clone());
             async move {
                 let locked = || table.lock().expect("unpoisoned");
-                NodeRoom::new(
+                room_of(
                     places
                         .promise(1, |attempt| locked().promise(attempt, 1))
                         .await,
@@ -1211,16 +1265,18 @@ mod tests {
         pressure.await;
         assert_eq!(memory.parked(), 1, "the room parks");
         let key = NodeKey::Directory(path("/held"));
-        let (_, interned) =
-            locked().intern(&mut spent, key, None, 0, |id| synthesized(id, "/held"));
+        let (_, interned) = locked()
+            .intern(&mut spent, key, None, 0, |id| synthesized(id, "/held"))
+            .expect("the promised place");
         assert_eq!(interned, Interned::Created, "a promised place is spent");
         assert_eq!(memory.parked(), 1, "a spent place frees nothing");
 
         drop(given_back);
         let mut room = parked.await.expect("the room");
         let key = NodeKey::Directory(path("/woken"));
-        let (_, interned) =
-            locked().intern(&mut room, key, None, 0, |id| synthesized(id, "/woken"));
+        let (_, interned) = locked()
+            .intern(&mut room, key, None, 0, |id| synthesized(id, "/woken"))
+            .expect("the place given back");
         assert_eq!(interned, Interned::Created, "the place given back is spent");
         assert!(room.is_spent());
         assert!(keeps_its_promises(&locked()));
@@ -1235,17 +1291,47 @@ mod tests {
         });
         let places = table.places();
         let memory = Arc::clone(table.spare.memory());
-        let mut room = NodeRoom::new(
+        let mut room = room_of(
             memory
                 .optional(|attempt| table.promise(attempt, 1))
                 .expect("a place"),
         );
         let _free: Vec<Promise> = std::iter::from_fn(|| places.take(1)).collect();
-        let (_, interned) = table.intern(&mut room, key, None, 0, |_| unreachable!("known"));
+        let (_, interned) = table
+            .intern(&mut room, key, None, 0, |_| unreachable!("known"))
+            .expect("known");
         assert_eq!(interned, Interned::Existing);
         assert!(places.take(1).is_none(), "every free place is held");
         drop(room);
         assert!(places.take(1).is_some(), "the unspent place is free again");
+    }
+
+    #[test]
+    fn a_node_past_the_places_of_its_room_takes_one_without_waiting_or_fails_with_enomem() {
+        let (memory, refusing) = refusing();
+        let mut table = table_of(&memory);
+        let promised = memory
+            .optional(|attempt| table.promise(attempt, 1))
+            .expect("a place");
+        let mut room = room_of(promised);
+        let mut intern = |table: &mut NodeTable, at: &str| {
+            table
+                .intern(&mut room, NodeKey::Directory(path(at)), None, 0, |id| {
+                    synthesized(id, at)
+                })
+                .map(|(node, _)| node.id)
+        };
+        assert!(intern(&mut table, "/promised").is_ok());
+        assert!(
+            intern(&mut table, "/taken").is_ok(),
+            "a place taken without waiting"
+        );
+        refusing.store(true, Ordering::SeqCst);
+        let places = table.places();
+        let free: Vec<Promise> = std::iter::from_fn(|| places.take(1)).collect();
+        assert_eq!(intern(&mut table, "/refused"), Err(Errno::NOMEM));
+        assert!(keeps_its_promises(&table));
+        drop(free);
     }
 
     #[test]
@@ -1325,7 +1411,8 @@ mod tests {
         )
         .expect("the working directory pins");
         let identity = HostAttr::of(fd.as_fd()).expect("stattable").node_identity();
-        let pin = DescriptorBudget::new(4096).pin(
+        let pin = numbered_pin(
+            &DescriptorBudget::new(4096),
             Pinned {
                 fd,
                 path: path(&format!("/{name}")),
@@ -1358,7 +1445,8 @@ mod tests {
         )
         .expect("the entry pins");
         let identity = HostAttr::of(fd.as_fd()).expect("stattable").node_identity();
-        let pin = DescriptorBudget::new(4096).pin(
+        let pin = numbered_pin(
+            &DescriptorBudget::new(4096),
             Pinned {
                 fd,
                 path: path("/entry"),

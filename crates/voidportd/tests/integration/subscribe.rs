@@ -605,17 +605,19 @@ fn registration_linearizes_against_publication() {
 }
 
 /// The consumer stops reading its socket, so the notification task of the
-/// server blocks and the queue behind it fills. The control plane and the file
-/// I/O of another session must keep working, and the slow consumer is handed an
-/// unsolicited fresh snapshot, not a stalled or poisoned connection.
+/// server blocks on it while the shares go on changing. The control plane and
+/// the file I/O of another session must keep working, and once the consumer
+/// reads again, the differences it receives turn its opening snapshot into the
+/// current set: no change is lost, none comes twice, and no snapshot is sent
+/// again.
 #[test]
-fn a_consumer_that_lets_its_queue_fill_lapses_and_costs_nobody_else() {
-    let fixture = Fixture::start("subscribe-lapse");
+fn a_consumer_that_stops_reading_converges_on_the_current_set_and_costs_nobody_else() {
+    let fixture = Fixture::start("subscribe-stall");
     let mut laggard = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
     laggard.hello("plain", "").map(drop).expect("mounted");
     laggard.subscribe().expect("subscribed");
-    let opening = laggard.share_snapshot();
-    assert_eq!(opening.len(), 2, "the fixture's two grafts");
+    let mut reconstructed = laggard.share_snapshot();
+    assert_eq!(reconstructed.len(), 2, "the fixture's two grafts");
 
     let mut working = fixture.server.mount("plain", "");
     let tree = working
@@ -626,10 +628,10 @@ fn a_consumer_that_lets_its_queue_fill_lapses_and_costs_nobody_else() {
     // The server writes into its end of the unix socket until the send buffer
     // of that end is full, and that buffer starts at the size of the buffer of
     // this end. Every notification is longer than the path it contains, so this
-    // many fill the socket, one more waits in the blocked writer, and the rest
-    // fill the queue one past its depth.
+    // many fill the socket, and as many again change the shares while the
+    // writer is blocked.
     let in_socket = laggard.send_buffer_size() / format!("/tree/0000{long}").len() + 1;
-    let burst = in_socket + 1 + voidportd::data::subscribe::NOTIFICATION_QUEUE_DEPTH + 1;
+    let burst = 2 * in_socket + 2;
     for index in 0..burst {
         add_rule(
             &fixture,
@@ -652,35 +654,27 @@ fn a_consumer_that_lets_its_queue_fill_lapses_and_costs_nobody_else() {
         }
     }
 
-    let mut lapsed = false;
-    let mut entries = Vec::new();
-    for _ in 0..(burst * 4) {
+    // Each rule adds one path and removes none, so the differences add each
+    // path exactly once, however the writer groups them.
+    for _ in 0..burst {
         match laggard.share_event() {
-            ShareNotification::SnapshotBegin { .. } => {
-                lapsed = true;
-                entries.clear();
-            }
-            ShareNotification::SnapshotPart(part) if lapsed => entries.extend(part),
-            ShareNotification::SnapshotEnd if lapsed => break,
-            ShareNotification::Added(_)
-            | ShareNotification::Changed(_)
-            | ShareNotification::Removed(_) => {}
-            other => panic!("unexpected {other:?} before the lapse"),
+            ShareNotification::Added(entry) => reconstructed.push(entry),
+            other => panic!("only additions follow the snapshot, not {other:?}"),
         }
     }
-    assert!(
-        lapsed,
-        "a queue that filled is dropped, and the resnapshot is how the consumer \
-         learns it"
-    );
+    reconstructed.sort_by(|left, right| left.path.cmp(&right.path));
+
+    let mut fresh = fixture.server.mount("plain", "");
+    fresh.subscribe().expect("subscribed");
+    let mut truth = fresh.share_snapshot();
+    truth.sort_by(|left, right| left.path.cmp(&right.path));
     assert_eq!(
-        entries.len(),
-        burst + 2,
-        "the unsolicited snapshot is the whole, current set"
+        reconstructed, truth,
+        "the opening snapshot plus the differences is the current set"
     );
 
     assert!(laggard.lookup(support::wire::ROOT, "tree").is_ok());
-    assert_eq!(subscribed_flags(&fixture).iter().filter(|s| **s).count(), 1);
+    assert_eq!(subscribed_flags(&fixture).iter().filter(|s| **s).count(), 2);
 }
 
 fn path_bound() -> usize {

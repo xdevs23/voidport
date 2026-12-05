@@ -322,28 +322,6 @@ fn a_missing_state_file_is_created_and_served() {
     assert!(status.success(), "{}", stderr_of(&mut daemon.child));
 }
 
-/// The lowest descriptor number free in the process `pid`. A soft limit of
-/// that number makes the next descriptor the process asks for fail with
-/// `EMFILE`.
-fn lowest_free_descriptor(pid: Pid) -> u64 {
-    let open: std::collections::BTreeSet<u64> = fs::read_dir(format!("/proc/{pid}/fd"))
-        .expect("the descriptors of the daemon are readable")
-        .map(|entry| {
-            let entry = entry.expect("a descriptor entry");
-            entry
-                .file_name()
-                .to_str()
-                .and_then(|number| number.parse().ok())
-                .expect("a descriptor number")
-        })
-        .collect();
-    // `count` numbers cannot fill all of `0..=count`.
-    let count = u64::try_from(open.len()).expect("a plausible descriptor count");
-    (0..=count)
-        .find(|number| !open.contains(number))
-        .expect("a free descriptor number")
-}
-
 fn nodes_held(control: &mut ControlClient) -> usize {
     let Reply::SessionList { sessions } = control.expect_ok(&Request::SessionList {}) else {
         panic!("expected a session list");
@@ -423,16 +401,16 @@ target = "{elsewhere}"
     );
     assert_eq!(listed.len(), 3);
 
-    // Lowered for the rest of the life of the daemon, because raising the
-    // limit again can need a privilege the test does not have. Everything
-    // below uses connections the daemon already has.
-    let limit = lowest_free_descriptor(pid);
+    // Lowered to zero for the rest of the life of the daemon so no new
+    // descriptor can be allocated even after the descriptor budget evicts
+    // every cached node descriptor. Everything below uses connections the
+    // daemon already has.
     let _not_restored = prlimit(
         Some(pid),
         Resource::Nofile,
         Rlimit {
-            current: Some(limit),
-            maximum: Some(limit),
+            current: Some(0),
+            maximum: Some(0),
         },
     )
     .expect("the limit of the daemon can be lowered");

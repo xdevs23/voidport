@@ -118,7 +118,7 @@ pub fn unlink(context: &Context<'_>, request: Request<'_, UnlinkRequest>) -> OpR
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
     let site = session.site(&parent, &name)?;
-    let entry = OpenedEntry::at(&site)?;
+    let entry = session.open_entry(&site)?;
     session.remove_entry(&site, entry, || {
         rustix::fs::unlinkat(
             site.directory.as_fd(),
@@ -134,7 +134,7 @@ pub fn rmdir(context: &Context<'_>, request: Request<'_, RmdirRequest>) -> OpRes
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
     let site = session.site(&parent, &name)?;
-    let entry = OpenedEntry::at(&site)?;
+    let entry = session.open_entry(&site)?;
     session.remove_entry(&site, entry, || {
         rustix::fs::unlinkat(
             site.directory.as_fd(),
@@ -170,7 +170,7 @@ pub fn rename(
     let (replaced, at_target) = if exchange {
         (None, identity_at(&target))
     } else {
-        let replaced = OpenedEntry::at(&target)?;
+        let replaced = session.open_entry(&target)?;
         let at_target = replaced.as_ref().map(OpenedEntry::identity);
         (replaced, at_target)
     };
@@ -289,7 +289,9 @@ pub fn link(
             None,
         )
     });
-    let linked = dup(target_fd.as_fd())?;
+    let linked = session
+        .descriptor_budget()
+        .open_making_room(|| dup(target_fd.as_fd()))?;
     let host = || {
         rustix::fs::linkat(
             CWD,
@@ -492,7 +494,9 @@ fn adopt(
     adoption: &Adoption<'_>,
     room: &mut NodeRoom,
 ) -> Result<Resolved, Errno> {
-    let fd = pin_child(site.directory.as_fd(), &site.name)?;
+    let fd = session
+        .descriptor_budget()
+        .open_making_room(|| pin_child(site.directory.as_fd(), &site.name))?;
     // Everything an operation does to the new entry is done to this descriptor.
     // The descriptor of the node would be a different inode whenever the
     // session already has a node under this name (directory nodes are keyed by

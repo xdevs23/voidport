@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rustix::io::Errno;
+use tokio::sync::watch;
 use voidport_memory::Memory;
 
 use super::{FileFlocks, FlockTarget};
@@ -54,6 +55,7 @@ impl SynthesizedFlocks {
             ino,
             registry: Arc::downgrade(self),
             openers: Mutex::default(),
+            changed: watch::Sender::new(()),
         });
         *kept = Arc::downgrade(&lock);
         lock
@@ -80,6 +82,9 @@ struct DirectoryFlock {
     ino: u64,
     registry: Weak<SynthesizedFlocks>,
     openers: Mutex<Openers>,
+    /// Sends whenever an opener places, converts or removes its lock, which
+    /// an opener that waits for it sees.
+    changed: watch::Sender<()>,
 }
 
 #[derive(Debug, Default)]
@@ -90,23 +95,36 @@ struct Openers {
 
 impl DirectoryFlock {
     /// As `flock(2)` converts the lock of a description, the opener loses the
-    /// mode it held when another opener is in the way of the new one.
+    /// mode it held when another opener is in the way of the new one. A
+    /// refusal that took no lock away changes nothing, so it wakes no waiter:
+    /// the waiter would only be refused again.
     fn set(&self, opener: u64, mode: FlockMode) -> Result<(), Errno> {
         let mut openers = self.openers();
         let in_the_way = openers
             .held
             .iter()
             .any(|(&other, &held)| other != opener && mode.conflicts_with(held));
-        if in_the_way {
-            let _lost = openers.held.remove(&opener);
-            return Err(Errno::AGAIN);
+        let (placed, changed) = if in_the_way {
+            (Err(Errno::AGAIN), openers.held.remove(&opener).is_some())
+        } else {
+            (Ok(()), openers.held.insert(opener, mode) != Some(mode))
+        };
+        drop(openers);
+        if changed {
+            self.announce();
         }
-        let _replaced = openers.held.insert(opener, mode);
-        Ok(())
+        placed
     }
 
     fn remove(&self, opener: u64) {
-        let _released = self.openers().held.remove(&opener);
+        let released = self.openers().held.remove(&opener);
+        if released.is_some() {
+            self.announce();
+        }
+    }
+
+    fn announce(&self) {
+        self.changed.send_modify(|()| {});
     }
 
     /// Ignores poisoning: a panicking caller leaves behind at worst a lock
@@ -151,6 +169,11 @@ impl Opener {
 
     pub(super) fn remove(&self) {
         self.lock.remove(self.id);
+    }
+
+    /// Sees the next change of the lock of the directory.
+    pub(super) fn changes(&self) -> watch::Receiver<()> {
+        self.lock.changed.subscribe()
     }
 }
 

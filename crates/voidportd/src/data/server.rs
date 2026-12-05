@@ -66,6 +66,7 @@ pub struct DataPlane {
     _telling: LeaseTask,
     _reclaiming: LeaseTask,
     _pressing: LeaseTask,
+    _shrinking: LeaseTask,
     draining: watch::Sender<bool>,
     /// `Some` from the drain until every stream connection has ended.
     ended_in_drain: Mutex<Option<Vec<Ended>>>,
@@ -98,6 +99,12 @@ impl DataPlane {
             Arc::clone(&releases),
         ));
         let pressing = leases.leases().spawn(outside);
+        let ino = Arc::new(InoAllocator::new(generations, &memory, &releases));
+        let shrinking = leases.leases().spawn(shrink_under_pressure(
+            Arc::clone(&memory),
+            Arc::clone(&budget),
+            Arc::clone(&ino),
+        ));
         Ok(Arc::new(Self {
             namespaces: service.published(),
             sessions,
@@ -107,8 +114,9 @@ impl DataPlane {
             _telling: telling,
             _reclaiming: reclaiming,
             _pressing: pressing,
+            _shrinking: shrinking,
             identity: Identity {
-                ino: Arc::new(InoAllocator::new(generations)),
+                ino,
                 generations,
                 budget,
                 synthesized_times: SynthesizedTimes::at_startup(),
@@ -187,6 +195,11 @@ impl DataPlane {
         self.identity.clone()
     }
 
+    #[must_use]
+    pub fn descriptor_budget(&self) -> &Arc<DescriptorBudget> {
+        &self.identity.budget
+    }
+
     /// A graceful stop: every stream connection stops receiving, and ends once
     /// it has answered what it received.
     pub fn drain(&self) {
@@ -232,6 +245,33 @@ impl DataPlane {
         self.ended_in_drain
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Runs until the task is aborted. At every memory pressure, the descriptor
+/// cache and the inos nothing holds give back what they hold; a pressure
+/// raised meanwhile is answered once more. The shrink closes descriptors, so
+/// it runs on a blocking thread and never holds up the lease breaks this
+/// task shares its thread with.
+async fn shrink_under_pressure(
+    memory: Arc<Memory>,
+    budget: Arc<DescriptorBudget>,
+    ino: Arc<InoAllocator>,
+) {
+    let mut pressure = std::pin::pin!(memory.pressure());
+    loop {
+        pressure.as_mut().await;
+        pressure.set(memory.pressure());
+        let shrinking = tokio::task::spawn_blocking({
+            let (budget, ino) = (Arc::clone(&budget), Arc::clone(&ino));
+            move || {
+                budget.shrink_under_pressure();
+                ino.reclaim();
+            }
+        });
+        if let Err(error) = shrinking.await {
+            tracing::error!(%error, "descriptor cache shrink under memory pressure failed");
+        }
     }
 }
 

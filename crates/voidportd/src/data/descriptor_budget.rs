@@ -24,11 +24,19 @@
 //! no reopen could find the file again. The nodes of that file store it outside
 //! the budget ([`crate::data::unnamed`]).
 //!
+//! An operator can configure the budget, which then never moves. Otherwise it
+//! starts at the open-file limit of the process and follows what the host has
+//! to spare: a host out of descriptors lowers it below what the cache holds,
+//! memory pressure halves the cache, and each eviction a full budget makes
+//! raises it by one again, never past the limit.
+//!
 //! The ledger lock is never held across a host syscall and never across the
 //! table lock of a session. Eviction takes descriptors out of their slots under
 //! the ledger lock and lets go of them after releasing it. A reopen takes only
 //! the single-flight lock of its node, so a thousand threads meeting the same
 //! evicted node perform one reopen.
+
+mod accept;
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -38,16 +46,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use rustix::io::Errno;
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::{HostBacking, NamespacePath};
 
 use crate::data::host_paths::HostPaths;
+use crate::data::ino::InoHold;
 use crate::data::node::Placement;
-use crate::data::unnamed::{EvictedFd, HandedOver, NodeFd, Unnamed};
+use crate::data::unnamed::{EvictedFd, HandOverQueue, HandedOver, NodeFd, Unnamed};
 use crate::host::attr::{HostAttr, IdentityMatch, NodeIdentity};
-use crate::host::open::pin_relative;
+use crate::host::open::{out_of_descriptors, pin_relative};
 use crate::namespace::Namespace;
+pub use accept::{ConnectionDescriptor, ConnectionRoom};
 
 /// Shared by every clone of the node: a node taken out of the table to be worked
 /// on and the entry left behind must agree about whether the descriptor is still
@@ -71,6 +82,8 @@ pub struct NodePin {
     unnamed: OnceLock<Arc<Unnamed>>,
     /// Single-flight: one reopen per node, however many threads wait for it.
     repin: Mutex<()>,
+    /// The ino of the file, kept while the node lives.
+    _number: InoHold,
 }
 
 /// One struct, because the five belong together and are easy to transpose: two
@@ -312,7 +325,7 @@ impl NodePin {
         path: &HostBacking,
         namespace: &Namespace,
     ) -> Result<Option<OwnedFd>, Errno> {
-        let fd = match walk_to(path, namespace) {
+        let fd = match self.budget.open_making_room(|| walk_to(path, namespace)) {
             Ok(fd) => fd,
             Err(Errno::NOENT | Errno::NOTDIR | Errno::XDEV | Errno::LOOP | Errno::STALE) => {
                 return Ok(None);
@@ -354,15 +367,19 @@ impl Drop for NodePin {
 
 #[derive(Debug)]
 pub struct DescriptorBudget {
-    budget: usize,
+    sizing: Sizing,
     ledger: Mutex<Ledger>,
     unnamed: AtomicUsize,
-    unnamed_sender: mpsc::UnboundedSender<Arc<Unnamed>>,
+    hand_over: Arc<HandOverQueue>,
     /// Taken once, by the task that passes the descriptors to the sessions.
     unnamed_receiver: Mutex<Option<HandedOver>>,
     /// Sharded by inode, so that removals of different files rarely share a
     /// lock.
     removals: Box<[Mutex<InFlight>]>,
+    /// Woken where a descriptor may be had: one closed, or a node slot or an
+    /// idle lease appeared where none was, for
+    /// [`Self::make_room_for_a_descriptor`] to give up.
+    room: Notify,
 }
 
 /// The removals through a mount in flight, each with the entry it opened.
@@ -399,10 +416,50 @@ struct Ledger {
     /// A lease asked back has its slot until its holder has given it up, so
     /// the total may stand above the budget meanwhile.
     leased: usize,
+    /// The descriptors the cache and the leases keep open before the least
+    /// recently used node slot goes.
+    ceiling: usize,
 }
 
-/// No descriptor of a node is resident in the ledger.
-struct NothingResident;
+/// How the ceiling of the budget moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sizing {
+    /// The number the operator configured, which nothing moves.
+    Configured,
+    /// Starts at the open-file limit of the process and never passes it.
+    Adaptive { limit: usize },
+}
+
+impl Sizing {
+    /// After an eviction a full budget made: the cache was short of room.
+    fn grown(self, ceiling: usize) -> usize {
+        match self {
+            Self::Configured => ceiling,
+            Self::Adaptive { limit } => ceiling.saturating_add(1).min(limit),
+        }
+    }
+
+    /// After the host ran short of descriptors or memory while the budget
+    /// held more than `held`.
+    fn lowered(self, ceiling: usize, held: usize) -> usize {
+        match self {
+            Self::Configured => ceiling,
+            Self::Adaptive { .. } => held.min(ceiling),
+        }
+    }
+}
+
+/// What one eviction of the least recently used node slot took.
+#[derive(Debug)]
+enum Evicted {
+    /// No slot was evicted: none is resident, or no more than are kept.
+    Nothing,
+    /// A slot whose node was dropped already, and its descriptor with it.
+    SlotOnly,
+    /// The descriptor of the slot, which the caller lets go of outside the
+    /// ledger lock.
+    Descriptor(NodeFd),
+}
 
 impl Ledger {
     fn next(&mut self) -> u64 {
@@ -410,8 +467,12 @@ impl Ledger {
         self.tick
     }
 
-    fn full(&self, budget: usize) -> bool {
-        self.resident + self.leased >= budget
+    fn held(&self) -> usize {
+        self.resident + self.leased
+    }
+
+    fn full(&self) -> bool {
+        self.held() >= self.ceiling
     }
 
     /// Where leases fill the budget, the last cached descriptor remains and the
@@ -419,28 +480,31 @@ impl Ledger {
     /// outside the lock; the count stands above the budget by that descriptor
     /// until the lease is given up. With no idle lease, the last cached
     /// descriptor goes too.
-    fn trim(&mut self, budget: usize) -> (Vec<NodeFd>, AskedBack) {
+    fn trim(&mut self) -> (Vec<NodeFd>, AskedBack) {
         let mut evicted = Vec::new();
-        while self.resident + self.leased > budget {
+        while self.held() > self.ceiling {
             if self.resident <= 1
                 && let Some(holder) = self.oldest_idle(IdleLease::Pages)
             {
                 return (evicted, AskedBack(Some(holder)));
             }
             match self.evict_pin() {
-                Ok(fd) => evicted.extend(fd),
-                Err(NothingResident) => break,
+                Evicted::Descriptor(fd) => evicted.push(fd),
+                Evicted::SlotOnly => {}
+                Evicted::Nothing => break,
             }
         }
         (evicted, AskedBack::NOTHING)
     }
 
-    /// `Ok(None)` is a slot dropped already, whose descriptor went with its
-    /// node.
-    fn evict_pin(&mut self) -> Result<Option<NodeFd>, NothingResident> {
-        let (_, slot) = self.order.pop_first().ok_or(NothingResident)?;
+    fn evict_pin(&mut self) -> Evicted {
+        let Some((_, slot)) = self.order.pop_first() else {
+            return Evicted::Nothing;
+        };
         self.resident -= 1;
-        Ok(slot.upgrade().and_then(|pin| pin.state().evict()))
+        slot.upgrade()
+            .and_then(|pin| pin.state().evict())
+            .map_or(Evicted::SlotOnly, Evicted::Descriptor)
     }
 
     /// It returns to the order once it is idle again.
@@ -476,11 +540,41 @@ pub struct AskedBack(Option<Arc<dyn LeaseHolder>>);
 impl AskedBack {
     pub const NOTHING: Self = Self(None);
 
+    /// Whether a lease is asked back, whose return makes room.
+    #[must_use]
+    pub fn asks_a_lease(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// The caller holds no lock of its own here, since giving a lease back
     /// locks the cache of that lease.
     pub fn give_back(self) {
         if let Some(holder) = self.0 {
             holder.give_back();
+        }
+    }
+}
+
+/// An open that failed, with the idle lease a host out of descriptors asks
+/// back where the cache has no node slot left to evict.
+#[must_use]
+#[derive(Debug)]
+pub struct OpenFailed {
+    pub errno: Errno,
+    pub asked: AskedBack,
+}
+
+/// Announces the room to an accept waiting for a descriptor as it drops. A
+/// descriptor of the cache keeps it after its own descriptor, which has closed
+/// by then.
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct AnnounceRoomOnDrop(Weak<DescriptorBudget>);
+
+impl Drop for AnnounceRoomOnDrop {
+    fn drop(&mut self) {
+        if let Some(budget) = self.0.upgrade() {
+            budget.announce_room();
         }
     }
 }
@@ -499,6 +593,7 @@ impl LeaseSlot {
         if let Some(filed) = idle.take() {
             drop(ledger.idle.remove(&filed));
         }
+        let first_idle = ledger.idle.is_empty();
         let filed = (covers, ledger.next());
         match ledger.idle.entry(filed) {
             Entry::Vacant(vacant) => {
@@ -509,6 +604,9 @@ impl LeaseSlot {
             }
         }
         *idle = Some(filed);
+        if first_idle {
+            self.budget.announce_room();
+        }
     }
 
     fn filed(&self) -> MutexGuard<'_, Option<(IdleLease, u64)>> {
@@ -523,30 +621,20 @@ impl Drop for LeaseSlot {
             .get_mut()
             .unwrap_or_else(|poison| poison.into_inner())
             .take();
-        let mut ledger = self.budget.ledger();
-        if let Some(filed) = idle {
-            drop(ledger.idle.remove(&filed));
+        {
+            let mut ledger = self.budget.ledger();
+            if let Some(filed) = idle {
+                drop(ledger.idle.remove(&filed));
+            }
+            ledger.leased -= 1;
         }
-        ledger.leased -= 1;
+        self.budget.announce_room();
     }
 }
 
-/// The listeners, the control socket and its connections, the state file, the
-/// open graft targets, and the reopens an operation does while it runs. A
-/// limit, not an allocation: being too generous costs nothing, while being one
-/// too tight costs an `EMFILE` in a place nobody would look.
-pub const DESCRIPTOR_RESERVE: u64 = 1024;
-
-/// A machine with a small descriptor limit still gets a usable cache.
-const DERIVED_FLOOR: usize = 4096;
-
-/// The startup raise can reach `fs.nr_open`, and half of that would be
-/// unswappable slab.
-const DERIVED_CEILING: usize = 262_144;
-
 /// A value, not a `getrlimit` call: startup raises the limit towards the OS
-/// maximum and reports what it reached, and the derived budget is a fraction of
-/// that.
+/// maximum and reports what it reached, and a budget the operator did not
+/// configure starts there and never passes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DescriptorLimit(u64);
 
@@ -563,38 +651,213 @@ impl DescriptorLimit {
 }
 
 impl DescriptorBudget {
+    /// A budget of `budget` descriptors, which never moves.
     #[must_use]
     pub fn new(budget: usize) -> Arc<Self> {
-        let (unnamed_sender, unnamed_receiver) = mpsc::unbounded_channel();
-        let shards = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        Arc::new(Self {
-            budget,
-            ledger: Mutex::new(Ledger::default()),
-            unnamed: AtomicUsize::new(0),
-            unnamed_sender,
-            unnamed_receiver: Mutex::new(Some(unnamed_receiver)),
-            removals: (0..shards).map(|_| Mutex::default()).collect(),
-        })
+        Self::with_sizing(budget, Sizing::Configured)
     }
 
-    /// A configured number is used as written. The derived number is clamped at
-    /// both ends.
+    /// A configured number is used as written. Without one, the budget starts
+    /// at the limit startup reached, and a limit past the range of a `usize`
+    /// is past every count of descriptors as well.
     #[must_use]
     pub fn sized(configured: Option<usize>, limit: DescriptorLimit) -> Arc<Self> {
         if let Some(budget) = configured {
-            return Self::new(budget);
+            Self::new(budget)
+        } else {
+            let limit = usize::try_from(limit.soft()).unwrap_or(usize::MAX);
+            Self::with_sizing(limit, Sizing::Adaptive { limit })
         }
-        let half = (limit.soft() / 2).saturating_sub(DESCRIPTOR_RESERVE);
-        // A number past the range of a usize is past the ceiling as well.
-        let derived = usize::try_from(half).map_or(DERIVED_CEILING, |half| {
-            half.clamp(DERIVED_FLOOR, DERIVED_CEILING)
-        });
-        Self::new(derived)
     }
 
+    fn with_sizing(ceiling: usize, sizing: Sizing) -> Arc<Self> {
+        let hand_over = Arc::new(HandOverQueue::default());
+        let shards = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        Arc::new(Self {
+            sizing,
+            ledger: Mutex::new(Ledger {
+                ceiling,
+                ..Ledger::default()
+            }),
+            unnamed: AtomicUsize::new(0),
+            unnamed_receiver: Mutex::new(Some(HandedOver::of(&hand_over))),
+            hand_over,
+            removals: (0..shards).map(|_| Mutex::default()).collect(),
+            room: Notify::new(),
+        })
+    }
+
+    /// The descriptors the cache and the leases keep open now before the
+    /// least recently used node slot goes.
     #[must_use]
     pub fn budget(&self) -> usize {
-        self.budget
+        self.ledger().ceiling
+    }
+
+    /// Runs `open` once more each time the host has no descriptor left, for
+    /// the process or for the whole host, and the cache closes its least
+    /// recently used descriptor to make room.
+    ///
+    /// # Errors
+    ///
+    /// The errno of `open`, once the cache has no node slot left to evict and
+    /// no idle lease left to ask back.
+    pub fn open_making_room<T>(
+        &self,
+        mut open: impl FnMut() -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        loop {
+            match self.open_closing_node_slots(&mut open) {
+                Ok(opened) => return Ok(opened),
+                Err(OpenFailed {
+                    errno,
+                    asked: AskedBack(None),
+                }) => return Err(errno),
+                Err(OpenFailed { asked, .. }) => asked.give_back(),
+            }
+        }
+    }
+
+    /// Runs `open` once more each time the host has no descriptor left, for
+    /// the process or for the whole host, and the cache closes its least
+    /// recently used node descriptor to make room. For a caller that holds a
+    /// lock, since it gives no idle lease back.
+    ///
+    /// # Errors
+    ///
+    /// The errno of `open`. A shortage of descriptors returns it once the
+    /// cache has no node slot left to evict, with the least recently used
+    /// idle lease, if any, for the caller to give back once it holds no lock.
+    pub fn open_closing_node_slots<T>(
+        &self,
+        mut open: impl FnMut() -> Result<T, Errno>,
+    ) -> Result<T, OpenFailed> {
+        loop {
+            match open() {
+                Err(errno) if out_of_descriptors(errno) => {
+                    if let Err(asked) = self.close_a_node_descriptor() {
+                        return Err(OpenFailed { errno, asked });
+                    }
+                }
+                opened => {
+                    return opened.map_err(|errno| OpenFailed {
+                        errno,
+                        asked: AskedBack::NOTHING,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Run where the host has no descriptor left, for the process or for the
+    /// whole host: evicts the least recently used node slots until one of
+    /// them closes its descriptor, or else asks the least recently used idle
+    /// lease back. Whether a descriptor closed or a lease was asked back.
+    pub fn make_room_for_a_descriptor(&self) -> bool {
+        match self.close_a_node_descriptor() {
+            Ok(()) => true,
+            Err(AskedBack(None)) => false,
+            Err(asked) => {
+                asked.give_back();
+                true
+            }
+        }
+    }
+
+    /// Evicts the least recently used node slots, below which the ceiling
+    /// drops, until one of them closes its descriptor. A descriptor an
+    /// operation, an open handle or a hand-over still uses stays open, and
+    /// the next slot goes too.
+    ///
+    /// # Errors
+    ///
+    /// With no node slot left, the least recently used idle lease, or nothing
+    /// where no lease is idle. The caller gives it back once it holds no lock.
+    fn close_a_node_descriptor(&self) -> Result<(), AskedBack> {
+        loop {
+            let evicted = {
+                let mut ledger = self.ledger();
+                let evicted = ledger.evict_pin();
+                if matches!(evicted, Evicted::Nothing) {
+                    break;
+                }
+                ledger.ceiling = self.sizing.lowered(ledger.ceiling, ledger.held());
+                evicted
+            };
+            if let Evicted::Descriptor(fd) = evicted
+                && Self::close_evicted(fd)
+            {
+                return Ok(());
+            }
+        }
+        Err(AskedBack(self.ledger().oldest_idle(IdleLease::Pages)))
+    }
+
+    /// Lets go of the descriptor of an evicted node slot, outside the ledger
+    /// lock. Whether that closed it, which announced the room: an operation,
+    /// an open handle or a hand-over may still have it, and announces the
+    /// room as the last of them lets go.
+    fn close_evicted(fd: NodeFd) -> bool {
+        let slot = fd.evict();
+        drop(fd);
+        !slot.is_open()
+    }
+
+    /// Completes at the next descriptor that closes, node slot filed into a
+    /// budget that had none resident, or lease that goes idle where none was:
+    /// each a room [`Self::make_room_for_a_descriptor`] can find. Created
+    /// before the try that finds no descriptor left, it misses none announced
+    /// from then on.
+    fn wait_for_room(&self) -> Notified<'_> {
+        self.room.notified()
+    }
+
+    fn announce_room(&self) {
+        self.room.notify_waiters();
+    }
+
+    /// For a descriptor of the cache, which announces the room as it closes.
+    pub(crate) fn announce_room_on_drop(self: &Arc<Self>) -> AnnounceRoomOnDrop {
+        AnnounceRoomOnDrop(Arc::downgrade(self))
+    }
+
+    /// Run at every memory pressure. The cache evicts its least recently used
+    /// half, since the kernel keeps every file and directory a descriptor is
+    /// open on in memory it cannot swap, and the ceiling drops to what is
+    /// left. A cache without a node slot asks its least recently used idle
+    /// lease back instead. The slots go one per hold of the ledger lock, so
+    /// operations go on meanwhile and no list of evicted descriptors is
+    /// allocated under pressure.
+    pub fn shrink_under_pressure(&self) {
+        let (kept, asked) = {
+            let mut ledger = self.ledger();
+            let kept = ledger.resident / 2;
+            let asked = if ledger.resident == 0 {
+                AskedBack(ledger.oldest_idle(IdleLease::Pages))
+            } else {
+                AskedBack::NOTHING
+            };
+            ledger.ceiling = self.sizing.lowered(ledger.ceiling, kept + ledger.leased);
+            (kept, asked)
+        };
+        asked.give_back();
+        loop {
+            match self.evict_above(kept) {
+                Evicted::Nothing => return,
+                Evicted::SlotOnly => {}
+                Evicted::Descriptor(fd) => drop(fd),
+            }
+        }
+    }
+
+    /// The least recently used node slot, while more than `kept` are
+    /// resident.
+    fn evict_above(&self, kept: usize) -> Evicted {
+        let mut ledger = self.ledger();
+        if ledger.resident <= kept {
+            return Evicted::Nothing;
+        }
+        ledger.evict_pin()
     }
 
     /// Published by the control plane: `/proc/self/fd` counts descriptors but
@@ -620,8 +883,8 @@ impl DescriptorBudget {
         let _before = self.unnamed.fetch_sub(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn hand_over(&self, unnamed: Arc<Unnamed>) {
-        let _closed_at_shutdown_once_the_task_is_gone = self.unnamed_sender.send(unnamed);
+    pub(crate) fn hand_over_queue(&self) -> &HandOverQueue {
+        &self.hand_over
     }
 
     /// `None` once taken.
@@ -650,18 +913,30 @@ impl DescriptorBudget {
             .map(|(_, entry)| entry.clone())
     }
 
+    /// The same file always picks the same shard, the first where the count
+    /// of shards or the inode number does not fit the arithmetic.
     fn removals_of(&self, file: &NodeIdentity) -> MutexGuard<'_, InFlight> {
-        let shards = u64::try_from(self.removals.len()).expect("a count of shards");
-        let shard = usize::try_from(file.inode % shards).expect("an index below the count");
+        let shard = u64::try_from(self.removals.len())
+            .ok()
+            .and_then(|shards| file.inode.checked_rem(shards))
+            .and_then(|shard| usize::try_from(shard).ok())
+            .unwrap_or_default();
         self.removals[shard]
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The caller must not hold the node table of a session: admitting one slot
-    /// may evict another, and closing the evicted descriptor is a host syscall.
+    /// The node of `entry`, which keeps `number`, the ino of its file, for as
+    /// long as it lives. The caller must not hold the node table of a
+    /// session: admitting one slot may evict another, and closing the evicted
+    /// descriptor is a host syscall.
     #[must_use]
-    pub fn pin(self: &Arc<Self>, entry: Pinned, removed_names: RemovedNames) -> Arc<NodePin> {
+    pub fn pin(
+        self: &Arc<Self>,
+        entry: Pinned,
+        removed_names: RemovedNames,
+        number: InoHold,
+    ) -> Arc<NodePin> {
         let Pinned {
             fd,
             path,
@@ -681,6 +956,7 @@ impl DescriptorBudget {
             removed_names,
             unnamed: OnceLock::new(),
             repin: Mutex::new(()),
+            _number: number,
         });
         self.admit(&pin);
         pin
@@ -689,6 +965,9 @@ impl DescriptorBudget {
     fn admit(&self, pin: &Arc<NodePin>) {
         let (evicted, asked) = {
             let mut ledger = self.ledger();
+            if ledger.resident == 0 {
+                self.announce_room();
+            }
             let tick = ledger.next();
             {
                 let mut slot = pin.state();
@@ -701,7 +980,12 @@ impl DescriptorBudget {
                 }
                 Entry::Occupied(_) => tracing::error!(tick, "a pin tick was filed twice"),
             }
-            ledger.trim(self.budget)
+            let admitted = ledger.resident;
+            let trimmed = ledger.trim();
+            if ledger.resident < admitted {
+                ledger.ceiling = self.sizing.grown(ledger.ceiling);
+            }
+            trimmed
         };
         // Outside the ledger lock: letting go of a descriptor reads its link
         // count and may close it, and giving a lease back takes the lock of its
@@ -721,12 +1005,15 @@ impl DescriptorBudget {
     ) -> Result<LeaseSlot, AskedBack> {
         let evicted = {
             let mut ledger = self.ledger();
-            let evicted = if ledger.full(self.budget) {
-                ledger
-                    .evict_pin()
-                    .map_err(|NothingResident| AskedBack(ledger.oldest_idle(up_to)))?
+            let evicted = if ledger.full() {
+                let evicted = ledger.evict_pin();
+                if matches!(evicted, Evicted::Nothing) {
+                    return Err(AskedBack(ledger.oldest_idle(up_to)));
+                }
+                ledger.ceiling = self.sizing.grown(ledger.ceiling);
+                evicted
             } else {
-                None
+                Evicted::Nothing
             };
             ledger.leased += 1;
             evicted
@@ -789,12 +1076,13 @@ fn backing_at(namespace: &Namespace, path: &NamespacePath) -> Option<HostBacking
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::data::ino::Numbered;
+    use crate::data::ino::tests::{allocator as inos, held as number_of};
     use crate::host::{FileKind, Grafts};
     use std::os::fd::AsRawFd as _;
     use std::path::Path;
-    use tokio::sync::mpsc::error::TryRecvError;
     use voidport_rules::{
         HostTarget, Name, Ownership, OwnershipMode, RuleSpec, RuleTable, ServerIdentity, ShareMode,
         SquashIds,
@@ -843,7 +1131,7 @@ mod tests {
             .child(&Name::new(name).expect("valid name"))
     }
 
-    fn entry(scratch: &TempDir, name: &str) -> Pinned {
+    pub(crate) fn entry(scratch: &TempDir, name: &str) -> Pinned {
         let path = scratch.join(name);
         Pinned {
             fd: open_path(&path),
@@ -852,6 +1140,17 @@ mod tests {
             identity: identity(&path),
             host_path: backing(scratch.path(), name),
         }
+    }
+
+    /// The node of `entry`, with a number of its own.
+    pub(crate) fn numbered_pin(
+        budget: &Arc<DescriptorBudget>,
+        entry: Pinned,
+        removed_names: RemovedNames,
+    ) -> Arc<NodePin> {
+        let numbered = Numbered::host(entry.identity.host_identity());
+        let number = number_of(&inos(), numbered);
+        budget.pin(entry, removed_names, number)
     }
 
     #[test]
@@ -865,7 +1164,11 @@ mod tests {
         for index in 0..3 {
             let name = format!("file-{index}");
             drop(scratch.write(&name, b"x"));
-            pins.push(budget.pin(entry(&scratch, &name), RemovedNames::Ignored));
+            pins.push(numbered_pin(
+                &budget,
+                entry(&scratch, &name),
+                RemovedNames::Ignored,
+            ));
         }
         assert_eq!(budget.resident(), 2);
         assert!(pins[0].resident().is_none(), "the oldest slot went first");
@@ -889,7 +1192,7 @@ mod tests {
             .iter()
             .map(|name| {
                 drop(scratch.write(name, b"x"));
-                budget.pin(entry(&scratch, name), RemovedNames::Ignored)
+                numbered_pin(&budget, entry(&scratch, name), RemovedNames::Ignored)
             })
             .collect();
         assert!(pins[0].resident().is_none());
@@ -935,7 +1238,7 @@ mod tests {
             .iter()
             .map(|name| {
                 drop(scratch.write(name, b"x"));
-                budget.pin(entry(&scratch, name), RemovedNames::Ignored)
+                numbered_pin(&budget, entry(&scratch, name), RemovedNames::Ignored)
             })
             .collect();
 
@@ -948,7 +1251,7 @@ mod tests {
 
         drop(slot);
         drop(scratch.write("c", b"x"));
-        let _third = budget.pin(entry(&scratch, "c"), RemovedNames::Ignored);
+        let _third = numbered_pin(&budget, entry(&scratch, "c"), RemovedNames::Ignored);
         assert_eq!(budget.resident(), 2, "the lease gave its slot back");
         assert!(pins[1].resident().is_some());
     }
@@ -981,7 +1284,7 @@ mod tests {
 
         let scratch = TempDir::new("pin-lease-full");
         drop(scratch.write("a", b"x"));
-        let pin = budget.pin(entry(&scratch, "a"), RemovedNames::Ignored);
+        let pin = numbered_pin(&budget, entry(&scratch, "a"), RemovedNames::Ignored);
         assert_eq!(first.asked(), 1);
         assert!(
             pin.resident().is_some(),
@@ -1041,11 +1344,11 @@ mod tests {
         let namespace = namespace_grafting(scratch.path());
         let budget = DescriptorBudget::new(1);
         let path = scratch.write("victim", b"original");
-        let pin = budget.pin(entry(&scratch, "victim"), RemovedNames::Ignored);
+        let pin = numbered_pin(&budget, entry(&scratch, "victim"), RemovedNames::Ignored);
         assert!(pin.descriptor(&namespace).is_ok());
 
         drop(scratch.write("other", b"x"));
-        let _filler = budget.pin(entry(&scratch, "other"), RemovedNames::Ignored);
+        let _filler = numbered_pin(&budget, entry(&scratch, "other"), RemovedNames::Ignored);
         assert!(pin.resident().is_none());
         std::fs::remove_file(&path).expect("removable");
         std::fs::write(&path, b"impostor").expect("writable");
@@ -1067,11 +1370,11 @@ mod tests {
         let namespace = namespace_grafting(scratch.path());
         let budget = DescriptorBudget::new(1);
         let path = scratch.write("open", b"contents");
-        let pin = budget.pin(entry(&scratch, "open"), RemovedNames::Ignored);
+        let pin = numbered_pin(&budget, entry(&scratch, "open"), RemovedNames::Ignored);
         let held = pin.descriptor(&namespace).expect("resident");
 
         drop(scratch.write("filler", b"x"));
-        let filler = budget.pin(entry(&scratch, "filler"), RemovedNames::Ignored);
+        let filler = numbered_pin(&budget, entry(&scratch, "filler"), RemovedNames::Ignored);
         assert!(pin.resident().is_none());
         std::fs::remove_file(&path).expect("removable");
         let taken = pin.descriptor(&namespace).expect("the held descriptor");
@@ -1079,7 +1382,7 @@ mod tests {
         assert_eq!(budget.resident(), 1, "it is cached and counted again");
 
         drop((taken, held, filler));
-        let _filler = budget.pin(entry(&scratch, "filler"), RemovedNames::Ignored);
+        let _filler = numbered_pin(&budget, entry(&scratch, "filler"), RemovedNames::Ignored);
         assert_eq!(
             pin.descriptor(&namespace)
                 .expect_err("the descriptor has no reference left"),
@@ -1095,7 +1398,7 @@ mod tests {
         let first = scratch.write("first", b"contents");
         let second = scratch.join("second");
         std::fs::hard_link(&first, &second).expect("linkable");
-        let pin = budget.pin(entry(&scratch, "first"), RemovedNames::Ignored);
+        let pin = numbered_pin(&budget, entry(&scratch, "first"), RemovedNames::Ignored);
         pin.with_host_paths(|paths| paths.put_first(backing(scratch.path(), "second")));
 
         let removing = |path: &Path| NodeFd::removing(open_path(path), &budget);
@@ -1116,7 +1419,7 @@ mod tests {
         let stored = pin
             .descriptor(&namespace)
             .expect("the descriptor the removal opened");
-        let closed = stored.watched();
+        let closed = stored.evict();
         drop((stored, pin, unnamed));
         assert!(!closed.is_open(), "dropping the node closed the descriptor");
         assert_eq!(budget.unnamed(), 0);
@@ -1130,7 +1433,7 @@ mod tests {
         let namespace = namespace_grafting(scratch.path());
         let budget = DescriptorBudget::new(1);
         let path = scratch.write("removed", b"contents");
-        let pin = budget.pin(entry(&scratch, "removed"), RemovedNames::Ignored);
+        let pin = numbered_pin(&budget, entry(&scratch, "removed"), RemovedNames::Ignored);
         let _filler = evict(&budget, &scratch, &pin);
         let opened = NodeFd::removing(open_path(&path), &budget);
         let opened_number = opened.as_raw_fd();
@@ -1169,10 +1472,10 @@ mod tests {
         // second link the guest made.
         let mut pinned = entry(&scratch, "original");
         pinned.host_path = backing(scratch.path(), "copy");
-        let pin = budget.pin(pinned, RemovedNames::Ignored);
+        let pin = numbered_pin(&budget, pinned, RemovedNames::Ignored);
 
         drop(scratch.write("filler", b"x"));
-        let filler = budget.pin(entry(&scratch, "filler"), RemovedNames::Ignored);
+        let filler = numbered_pin(&budget, entry(&scratch, "filler"), RemovedNames::Ignored);
         assert!(pin.resident().is_none());
         std::fs::remove_file(scratch.join("copy")).expect("removable");
 
@@ -1184,7 +1487,7 @@ mod tests {
         );
 
         drop(filler);
-        let _filler = budget.pin(entry(&scratch, "filler"), RemovedNames::Ignored);
+        let _filler = numbered_pin(&budget, entry(&scratch, "filler"), RemovedNames::Ignored);
         std::fs::remove_file(&original).expect("removable");
         assert_eq!(
             pin.descriptor(&namespace).expect_err("both names are gone"),
@@ -1201,12 +1504,12 @@ mod tests {
     ) -> Arc<NodePin> {
         let mut pinned = entry(scratch, name);
         pinned.path = NamespacePath::parse("/g/gone").expect("valid namespace path");
-        budget.pin(pinned, RemovedNames::Ignored)
+        numbered_pin(budget, pinned, RemovedNames::Ignored)
     }
 
     fn evict(budget: &Arc<DescriptorBudget>, scratch: &TempDir, pin: &NodePin) -> Arc<NodePin> {
         drop(scratch.write("filler", b"x"));
-        let filler = budget.pin(entry(scratch, "filler"), RemovedNames::Ignored);
+        let filler = numbered_pin(budget, entry(scratch, "filler"), RemovedNames::Ignored);
         assert!(pin.resident().is_none());
         filler
     }
@@ -1265,7 +1568,7 @@ mod tests {
         let namespace = namespace_grafting(scratch.path());
         let budget = DescriptorBudget::new(1);
         let path = scratch.write("removed", b"contents");
-        let pin = budget.pin(entry(&scratch, "removed"), RemovedNames::Ignored);
+        let pin = numbered_pin(&budget, entry(&scratch, "removed"), RemovedNames::Ignored);
         let _filler = evict(&budget, &scratch, &pin);
         let opened = NodeFd::removing(open_path(&path), &budget);
 
@@ -1291,12 +1594,12 @@ mod tests {
         let without_birth = || {
             let mut pinned = entry(&scratch, "removed");
             pinned.identity.birth = None;
-            budget.pin(pinned, RemovedNames::Ignored)
+            numbered_pin(&budget, pinned, RemovedNames::Ignored)
         };
         let closed = without_birth();
         let open = without_birth();
         drop(scratch.write("filler", b"x"));
-        let _filler = budget.pin(entry(&scratch, "filler"), RemovedNames::Ignored);
+        let _filler = numbered_pin(&budget, entry(&scratch, "filler"), RemovedNames::Ignored);
         assert!(closed.resident().is_none());
 
         let unnamed = NodeFd::removing(open_path(&path), &budget)
@@ -1313,11 +1616,12 @@ mod tests {
         let scratch = TempDir::new("pin-hand-over");
         let namespace = namespace_grafting(scratch.path());
         let budget = DescriptorBudget::new(1);
-        let mut handed_over = budget.take_unnamed_receiver().expect("taken once");
+        let handed_over = budget.take_unnamed_receiver().expect("taken once");
+        assert!(budget.take_unnamed_receiver().is_none());
         let removed = scratch.write("removed", b"contents");
         drop(scratch.write("named", b"contents"));
         let held_past_eviction = |name: &str| {
-            let pin = budget.pin(entry(&scratch, name), RemovedNames::Asked);
+            let pin = numbered_pin(&budget, entry(&scratch, name), RemovedNames::Asked);
             let held = pin.descriptor(&namespace).expect("resident");
             drop(evict(&budget, &scratch, &pin));
             (pin, held)
@@ -1325,12 +1629,12 @@ mod tests {
 
         let (named, held) = held_past_eviction("named");
         drop(held);
-        assert_eq!(handed_over.try_recv().err(), Some(TryRecvError::Empty));
+        assert!(handed_over.take().is_none());
 
         let (pin, held) = held_past_eviction("removed");
         std::fs::remove_file(&removed).expect("removable");
         drop(held);
-        let unnamed = handed_over.try_recv().expect("handed over");
+        let unnamed = handed_over.take().expect("handed over");
         assert!(pin.identity().matches(&unnamed.file()));
         assert_eq!(budget.unnamed(), 1);
         drop(unnamed);
@@ -1338,21 +1642,323 @@ mod tests {
         drop(named);
     }
 
+    /// Each held descriptor of a removed file, evicted and then let go of.
+    fn handed_over_in_order(
+        budget: &Arc<DescriptorBudget>,
+        scratch: &TempDir,
+        namespace: &Namespace,
+        names: &[&str],
+    ) -> Vec<NodeIdentity> {
+        let held: Vec<(Arc<NodePin>, NodeFd)> = names
+            .iter()
+            .map(|name| {
+                let path = scratch.write(name, b"contents");
+                let pin = numbered_pin(budget, entry(scratch, name), RemovedNames::Asked);
+                let held = pin.descriptor(namespace).expect("resident");
+                drop(evict(budget, scratch, &pin));
+                std::fs::remove_file(path).expect("removable");
+                (pin, held)
+            })
+            .collect();
+        held.into_iter()
+            .map(|(pin, held)| {
+                drop(held);
+                pin.identity()
+            })
+            .collect()
+    }
+
     #[test]
-    fn the_budget_is_derived_from_the_limit_startup_reached() {
-        let budget = |configured, soft| {
-            let budget =
-                DescriptorBudget::sized(configured, DescriptorLimit::reached(soft)).budget();
-            u64::try_from(budget).expect("a budget")
-        };
-        assert_eq!(budget(Some(200), 1_048_576), 200, "taken as written");
-        assert_eq!(budget(None, 65_536), 65_536 / 2 - DESCRIPTOR_RESERVE);
-        assert_eq!(budget(None, 1024), DERIVED_FLOOR as u64, "the floor");
+    fn descriptors_are_passed_on_in_the_order_their_holders_let_go_of_them() {
+        let scratch = TempDir::new("pin-hand-over-order");
+        let namespace = namespace_grafting(scratch.path());
+        let budget = DescriptorBudget::new(1);
+        let handed_over = budget.take_unnamed_receiver().expect("taken once");
+        let files = handed_over_in_order(&budget, &scratch, &namespace, &["a", "b", "c"]);
+
+        let passed_on: Vec<NodeIdentity> = std::iter::from_fn(|| handed_over.take())
+            .map(|unnamed| unnamed.file())
+            .collect();
+        assert_eq!(passed_on.len(), files.len());
+        for (passed, file) in passed_on.iter().zip(&files) {
+            assert!(file.matches(passed));
+        }
+        assert_eq!(budget.unnamed(), 0, "every descriptor passed on closed");
+    }
+
+    #[tokio::test]
+    async fn the_receiver_waits_for_a_hand_over_and_wakes_at_it() {
+        let scratch = TempDir::new("pin-hand-over-wait");
+        let namespace = namespace_grafting(scratch.path());
+        let budget = DescriptorBudget::new(1);
+        let handed_over = budget.take_unnamed_receiver().expect("taken once");
+        let mut next = std::pin::pin!(handed_over.next());
+        assert!(crate::data::pending(&mut next).await, "nothing handed over");
+
+        let files = handed_over_in_order(&budget, &scratch, &namespace, &["waited"]);
+        let unnamed = next.await;
+        assert!(files[0].matches(&unnamed.file()));
+    }
+
+    #[test]
+    fn a_queue_dropped_with_descriptors_handed_over_closes_them() {
+        let scratch = TempDir::new("pin-hand-over-dropped");
+        let namespace = namespace_grafting(scratch.path());
+        let budget = DescriptorBudget::new(1);
+        let handed_over = budget.take_unnamed_receiver().expect("taken once");
+        let path = scratch.write("dropped", b"contents");
+        let pin = numbered_pin(&budget, entry(&scratch, "dropped"), RemovedNames::Asked);
+        let held = pin.descriptor(&namespace).expect("resident");
+        drop(evict(&budget, &scratch, &pin));
+        std::fs::remove_file(path).expect("removable");
+        let watched = held.evict();
+        drop(held);
+        assert_eq!(budget.unnamed(), 1, "handed over");
+        assert!(watched.is_open(), "waiting in the queue");
+
+        drop((pin, handed_over, budget));
+        assert!(!watched.is_open());
+    }
+
+    #[test]
+    fn a_descriptor_handed_over_once_the_receiver_is_gone_closes_at_once() {
+        let scratch = TempDir::new("pin-hand-over-closed");
+        let namespace = namespace_grafting(scratch.path());
+        let budget = DescriptorBudget::new(1);
+        drop(budget.take_unnamed_receiver().expect("taken once"));
+        let path = scratch.write("late", b"contents");
+        let pin = numbered_pin(&budget, entry(&scratch, "late"), RemovedNames::Asked);
+        let held = pin.descriptor(&namespace).expect("resident");
+        drop(evict(&budget, &scratch, &pin));
+        std::fs::remove_file(path).expect("removable");
+        let watched = held.evict();
+        drop(held);
+        assert!(!watched.is_open(), "nothing is left to pass it on");
+        assert_eq!(budget.unnamed(), 0);
+        drop(pin);
+    }
+
+    #[test]
+    fn a_configured_budget_is_taken_as_written_and_never_moves() {
+        let scratch = TempDir::new("pin-configured");
+        let budget = DescriptorBudget::sized(Some(2), DescriptorLimit::reached(1_048_576));
+        assert_eq!(budget.budget(), 2);
+        let pins = pinned(&budget, &scratch, &["a", "b", "c"]);
+        assert_eq!(budget.resident(), 2);
+        assert_eq!(budget.budget(), 2, "an eviction does not raise it");
+
+        let mut refused = false;
+        let opened = budget.open_making_room(|| {
+            if refused {
+                return Ok(());
+            }
+            refused = true;
+            Err(Errno::MFILE)
+        });
+        assert_eq!(opened, Ok(()));
+        assert_eq!(budget.resident(), 1);
+        assert_eq!(budget.budget(), 2, "a shortage does not lower it");
+        budget.shrink_under_pressure();
+        assert_eq!(budget.resident(), 0);
+        assert_eq!(budget.budget(), 2, "memory pressure does not lower it");
+        drop(pins);
+    }
+
+    fn pinned(
+        budget: &Arc<DescriptorBudget>,
+        scratch: &TempDir,
+        names: &[&str],
+    ) -> Vec<Arc<NodePin>> {
+        names
+            .iter()
+            .map(|name| {
+                drop(scratch.write(name, b"x"));
+                numbered_pin(budget, entry(scratch, name), RemovedNames::Ignored)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_unconfigured_budget_starts_at_the_limit_startup_reached() {
+        let budget = |soft| DescriptorBudget::sized(None, DescriptorLimit::reached(soft)).budget();
+        assert_eq!(budget(1024), 1024);
         assert_eq!(
-            budget(None, u64::MAX),
-            DERIVED_CEILING as u64,
-            "the ceiling"
+            budget(u64::MAX),
+            usize::MAX,
+            "past every count of descriptors"
         );
+    }
+
+    #[test]
+    fn a_host_out_of_descriptors_evicts_the_least_recently_used_slot_and_lowers_the_ceiling() {
+        let scratch = TempDir::new("pin-room");
+        let budget = DescriptorBudget::sized(None, DescriptorLimit::reached(8));
+        let pins = pinned(&budget, &scratch, &["a", "b", "c"]);
+        let mut shortages = [Errno::MFILE, Errno::NFILE].into_iter();
+        let opened = budget.open_making_room(|| shortages.next().map_or(Ok(()), Err));
+        assert_eq!(opened, Ok(()));
+        assert_eq!(budget.resident(), 1);
+        assert!(pins[0].resident().is_none());
+        assert!(pins[1].resident().is_none());
+        assert!(pins[2].resident().is_some());
+        assert_eq!(
+            budget.budget(),
+            1,
+            "below what the cache held at the shortage"
+        );
+
+        let fourth = pinned(&budget, &scratch, &["d"]);
+        assert_eq!(budget.resident(), 1, "the lowered ceiling evicts");
+        assert!(pins[2].resident().is_none());
+        assert_eq!(budget.budget(), 2, "the eviction raised it by one");
+        let fifth = pinned(&budget, &scratch, &["e"]);
+        assert_eq!(budget.resident(), 2, "room for one more");
+        drop((pins, fourth, fifth));
+    }
+
+    #[test]
+    fn a_host_out_of_descriptors_with_no_slot_left_fails_with_its_errno() {
+        let scratch = TempDir::new("pin-no-room");
+        let budget = DescriptorBudget::sized(None, DescriptorLimit::reached(8));
+        assert_eq!(
+            budget.open_making_room(|| Err::<(), _>(Errno::MFILE)),
+            Err(Errno::MFILE)
+        );
+        let pins = pinned(&budget, &scratch, &["a"]);
+        assert_eq!(
+            budget.open_making_room(|| Err::<(), _>(Errno::NOENT)),
+            Err(Errno::NOENT)
+        );
+        assert_eq!(
+            budget.resident(),
+            1,
+            "only a shortage of descriptors evicts"
+        );
+        assert_eq!(
+            budget.open_making_room(|| Err::<(), _>(Errno::NFILE)),
+            Err(Errno::NFILE)
+        );
+        assert_eq!(budget.resident(), 0, "every slot went before the errno");
+        drop(pins);
+    }
+
+    #[test]
+    fn a_host_out_of_descriptors_with_no_slot_left_asks_the_least_recently_used_idle_lease_back() {
+        let budget = DescriptorBudget::sized(None, DescriptorLimit::reached(8));
+        let (first, second) = (holder(), holder());
+        let slots = [&first, &second].map(|holder| {
+            let slot = budget
+                .lease_slot(weak(holder), IdleLease::Pages)
+                .expect("room");
+            slot.idle(IdleLease::Pages);
+            slot
+        });
+        assert!(budget.make_room_for_a_descriptor());
+        assert_eq!((first.asked(), second.asked()), (1, 0));
+        assert!(budget.make_room_for_a_descriptor());
+        assert_eq!((first.asked(), second.asked()), (1, 1));
+        assert!(
+            !budget.make_room_for_a_descriptor(),
+            "every idle lease was asked back"
+        );
+        drop(slots);
+    }
+
+    #[test]
+    fn an_eviction_that_closes_no_descriptor_makes_no_room_and_the_next_slot_goes() {
+        let scratch = TempDir::new("pin-room-held");
+        let namespace = namespace_grafting(scratch.path());
+        let budget = DescriptorBudget::sized(None, DescriptorLimit::reached(8));
+        let pins = pinned(&budget, &scratch, &["held", "closing"]);
+        let held = pins[0].descriptor(&namespace).expect("resident");
+        drop(pins[1].descriptor(&namespace).expect("resident"));
+
+        assert!(budget.make_room_for_a_descriptor());
+        assert!(
+            pins[0].resident().is_none(),
+            "the least recently used slot went"
+        );
+        assert!(
+            pins[1].resident().is_none(),
+            "its descriptor stayed open, so the next slot went too"
+        );
+
+        {
+            let mut ledger = budget.ledger();
+            let tick = ledger.next();
+            drop(ledger.order.insert(tick, Weak::new()));
+            ledger.resident += 1;
+        }
+        assert!(
+            !budget.make_room_for_a_descriptor(),
+            "a slot whose node is gone closes nothing"
+        );
+        assert_eq!(budget.resident(), 0);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn a_descriptor_evicted_while_held_announces_the_room_once_its_last_holder_lets_go() {
+        let scratch = TempDir::new("pin-room-held-closes");
+        let namespace = namespace_grafting(scratch.path());
+        let budget = DescriptorBudget::new(1);
+        drop(scratch.write("held", b"x"));
+        let pin = numbered_pin(&budget, entry(&scratch, "held"), RemovedNames::Ignored);
+        let held = pin.descriptor(&namespace).expect("resident");
+        let filler = evict(&budget, &scratch, &pin);
+
+        let mut room = std::pin::pin!(budget.wait_for_room());
+        assert!(
+            crate::data::pending(&mut room).await,
+            "the evicted descriptor is still held"
+        );
+        let watched = held.evict();
+        drop(held);
+        assert!(!watched.is_open(), "the last holder closed it");
+        assert!(
+            !crate::data::pending(&mut room).await,
+            "closing it announced the room"
+        );
+        drop((pin, filler));
+    }
+
+    #[test]
+    fn memory_pressure_halves_the_cache_from_its_least_recently_used_end() {
+        let scratch = TempDir::new("pin-pressure");
+        let budget = DescriptorBudget::sized(None, DescriptorLimit::reached(64));
+        let pins = pinned(&budget, &scratch, &["a", "b", "c", "d"]);
+        budget.shrink_under_pressure();
+        assert_eq!(budget.resident(), 2);
+        assert!(pins[0].resident().is_none());
+        assert!(pins[1].resident().is_none());
+        assert!(pins[2].resident().is_some());
+        assert!(pins[3].resident().is_some());
+        assert_eq!(budget.budget(), 2, "the ceiling dropped to what is left");
+        budget.shrink_under_pressure();
+        budget.shrink_under_pressure();
+        assert_eq!(budget.resident(), 0);
+        drop(pins);
+    }
+
+    #[test]
+    fn memory_pressure_on_a_budget_of_leases_asks_the_least_recently_used_idle_one_back() {
+        let budget = DescriptorBudget::sized(None, DescriptorLimit::reached(64));
+        let (first, second) = (holder(), holder());
+        let slots = [&first, &second].map(|holder| {
+            let slot = budget
+                .lease_slot(weak(holder), IdleLease::Pages)
+                .expect("room");
+            slot.idle(IdleLease::Pages);
+            slot
+        });
+        budget.shrink_under_pressure();
+        assert_eq!((first.asked(), second.asked()), (1, 0));
+        assert_eq!(
+            budget.budget(),
+            2,
+            "the leases keep their slots until given up"
+        );
+        drop(slots);
     }
 
     /// A filesystem that records no birth time falls back to the triple.

@@ -21,6 +21,7 @@ use self::dax::DaxShmem;
 use self::device::Device;
 use self::ring::Serving;
 use super::conn::Channels;
+use super::descriptor_budget::ConnectionDescriptor;
 use super::server::DataPlane;
 use super::session::Peer;
 
@@ -54,12 +55,15 @@ impl Conversation {
     }
 }
 
+/// `connection` is freed as the thread closes the socket, which wakes an accept
+/// waiting for a descriptor.
 pub(super) fn serve(
     stream: tokio::net::UnixStream,
     plane: Arc<DataPlane>,
     peer: Peer,
+    connection: ConnectionDescriptor,
 ) -> Option<Conversation> {
-    match start(stream, plane, peer) {
+    match start(stream, plane, peer, connection) {
         Ok(conversation) => Some(conversation),
         Err(error) => {
             tracing::warn!(%error, "a vhost-user connection could not be handled");
@@ -72,6 +76,7 @@ fn start(
     stream: tokio::net::UnixStream,
     plane: Arc<DataPlane>,
     peer: Peer,
+    connection: ConnectionDescriptor,
 ) -> std::io::Result<Conversation> {
     let stream = stream.into_std()?;
     stream.set_nonblocking(false)?;
@@ -79,7 +84,7 @@ fn start(
     let runtime = Handle::current();
     let open = plane.open_connections().open();
     let memory = Arc::clone(plane.memory());
-    let window = Arc::new(DaxShmem::default());
+    let window = Arc::new(DaxShmem::new(plane.descriptor_budget()));
     let channels = Arc::new(Channels::new(plane, peer, Arc::clone(&window)));
     let let_go = Arc::clone(&socket);
     let thread = std::thread::Builder::new()
@@ -87,6 +92,7 @@ fn start(
         .spawn(move || {
             converse(stream, &channels, memory, window, &runtime);
             drop(taken(&let_go));
+            drop(connection);
             runtime.block_on(channels.close());
             drop(open);
         })?;

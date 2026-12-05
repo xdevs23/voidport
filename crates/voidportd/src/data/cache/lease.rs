@@ -4,7 +4,8 @@ use std::sync::{Arc, Weak};
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 
-use crate::data::leases::{LeaseFile, LeaseTask, Watched};
+use super::contend::Tries;
+use crate::data::leases::{LeaseFile, Watched};
 use crate::data::recall::OpenRecall;
 use crate::host::Description;
 use crate::host::lease::{self, Kind};
@@ -37,7 +38,7 @@ pub(super) enum Lease {
         kept: Kept,
         claimed: bool,
         watch: Result<Watched, Errno>,
-        retrying: Option<LeaseTask>,
+        retrying: Option<Tries>,
     },
     /// A read through an uncached handle that fills the page cache of the
     /// guest waits for the lease on `kept`, which another opener blocks.
@@ -48,7 +49,7 @@ pub(super) enum Lease {
         kept: Kept,
         claimed: bool,
         watch: Result<Watched, Errno>,
-        retrying: Option<LeaseTask>,
+        retrying: Option<Tries>,
     },
 }
 

@@ -16,30 +16,32 @@
 //! its recall, and the guest replies to the recall only after they are done.
 //!
 //! A claimant that still finds the lease blocked once every other session gave
-//! way tries again after pauses that double ([`Retry::Blocked`]), and a change
-//! of the file starts them again ([`Watcher::opener_changed`]). Without
-//! waiting requests, a session only tries the lease again that nobody else
-//! holds or claims, and makes no other session give way.
+//! way tries again after pauses that grow ([`Retry::Blocked`]), and a change of
+//! the file starts the tries again at once ([`Watcher::opener_changed`]). Where
+//! the lease of another process blocks the open of its description, the tries
+//! wait until the kernel ends the break of that lease ([`Retry::After`]). No
+//! change of the file ends that wait sooner, such as the writes that the holder
+//! of that lease flushes before it gives the lease up, so a change meanwhile
+//! leaves the tries in it, and they go on at once after it ([`BreakWait`]).
+//! Without waiting requests, a session only tries the lease again that nobody
+//! else holds or claims, and makes no other session give way.
 //!
 //! A known limitation: a description that gave way is closed only once nothing
 //! of the session uses it, and the POSIX locks of the session use it, so two
 //! sessions that both lock the file each wait until the other unlocks.
 
-use std::os::fd::AsFd;
-use std::sync::{Arc, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::io::Errno;
 
-use super::grant::{Postponed, Until};
+use super::grant::{Postponed, Unserved, Until};
 use super::lease::{Kept, Lease, Then};
-use super::{FileCache, State};
-use crate::data::leases::{LeaseFile, Watcher};
+use super::pause::Pause;
+use super::{Access, FileCache, State};
+use crate::data::leases::{LeaseFile, LeaseTask, Watcher};
 use crate::data::recall::Delivery;
 use crate::host::Description;
 use crate::host::lease::{Kind, LeaseError};
-
-const FIRST_PAUSE: Duration = Duration::from_millis(1);
 
 /// What a session has of the file, as the other caches of the file see it
 /// without locking its cache.
@@ -125,12 +127,12 @@ pub(super) enum Retry {
     Never,
     /// An opener the session cannot ask to give way blocks the lease. The
     /// kernel reports the change of the file that ends it before it stops
-    /// counting as one (`__fput` and `vfs_truncate`), and reports no end of a
-    /// lease of another process that blocks the open at all, so the tries go
-    /// on after pauses that double each time. An opener that stays open costs
-    /// one try per doubling.
+    /// counting as one (`__fput` and `vfs_truncate`), so the tries go on after
+    /// pauses that grow ([`Pause`]).
     Blocked,
-    /// Another session gives way or ends its claim first.
+    /// Another session gives way or ends its claim first, or the kernel ends
+    /// the break of the lease of another process that blocks the open of the
+    /// description of the session ([`FileCache::wait_for_break`]).
     After(Postponed),
     /// The claim ended before the lease was taken on it, while requests still
     /// wait for the lease, and the session claims it again.
@@ -160,40 +162,88 @@ impl Retry {
     }
 }
 
+/// The tries under way for the lease the session waits for ([`retry`]).
+#[derive(Debug)]
+pub(super) struct Tries {
+    task: LeaseTask,
+    break_wait: Arc<Mutex<BreakWait>>,
+}
+
+/// Whether the tries wait for the kernel to end the break of the lease of
+/// another process that blocks the open of the description of the session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum BreakWait {
+    /// A change of the file starts the tries again at once.
+    #[default]
+    NotWaiting,
+    /// The tries wait until the kernel ends the break, which no change of the
+    /// file ends sooner.
+    Waiting,
+    /// The tries were started again during the wait, so the try after it
+    /// starts the pauses over also where the wait failed.
+    Restarted,
+}
+
+impl Tries {
+    /// The first try is at once.
+    fn start(cache: &Arc<FileCache>) -> Self {
+        let break_wait = Arc::new(Mutex::new(BreakWait::default()));
+        let tried_cache = Arc::downgrade(cache);
+        let task = cache.leases.spawn(retry(Arc::clone(&break_wait), move || {
+            tried_cache
+                .upgrade()
+                .map_or(Retry::Never, |cache| cache.try_again())
+        }));
+        Self { task, break_wait }
+    }
+
+    fn runs(&self) -> bool {
+        !self.task.is_finished()
+    }
+
+    /// Starts the tries again within the wait for a break that they are in,
+    /// which a change of the file cannot end. False where they wait for no
+    /// break.
+    fn restart_within_break(&self) -> bool {
+        if !self.runs() {
+            return false;
+        }
+        let mut break_wait = locked_break_wait(&self.break_wait);
+        if *break_wait == BreakWait::NotWaiting {
+            return false;
+        }
+        *break_wait = BreakWait::Restarted;
+        true
+    }
+}
+
+/// Ignores poisoning: every holder of the lock replaces the value whole.
+fn locked_break_wait(break_wait: &Mutex<BreakWait>) -> MutexGuard<'_, BreakWait> {
+    break_wait.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl FileCache {
-    /// Starts the tries for the lease the session waits for. `pause` is `None`
-    /// for tries started by a waiting request, whose first try is at once, and
-    /// the first pause of tries started by a change of the file.
-    pub(super) fn try_for_lease(self: &Arc<Self>, state: &mut State, pause: Option<Duration>) {
+    /// Starts the tries for the lease the session waits for, whose first try
+    /// is at once. Tries that wait for the kernel to end a break stay in that
+    /// wait, and go on at once after it ([`BreakWait`]).
+    pub(super) fn try_for_lease(self: &Arc<Self>, state: &mut State) {
         let (Lease::Waiting { retrying, .. } | Lease::Wanted { retrying, .. }) = &mut state.lease
         else {
             return;
         };
-        let cache = Arc::downgrade(self);
+        if retrying.as_ref().is_some_and(Tries::restart_within_break) {
+            return;
+        }
         // The tries under way end with the task that replaces them.
-        *retrying = Some(self.leases.spawn(retry(
-            move || {
-                cache
-                    .upgrade()
-                    .map_or(Retry::Never, |cache| cache.try_again())
-            },
-            pause,
-        )));
+        *retrying = Some(Tries::start(self));
     }
 
     /// Starts the tries unless they run already, and always for the first
-    /// waiting request, which the tries under way may have missed.
+    /// waiting request, which the tries under way may have missed. Tries that
+    /// wait for a break see that request once it ends ([`BreakWait`]).
     pub(super) fn try_for_waiting(self: &Arc<Self>, state: &mut State) {
-        let (Lease::Waiting { retrying, .. } | Lease::Wanted { retrying, .. }) = &state.lease
-        else {
-            return;
-        };
-        if state.waiters == 1
-            || retrying
-                .as_ref()
-                .is_none_or(super::super::leases::LeaseTask::is_finished)
-        {
-            self.try_for_lease(state, None);
+        if state.waiters == 1 || !tries_run(&state.lease) {
+            self.try_for_lease(state);
         }
     }
 
@@ -201,8 +251,10 @@ impl FileCache {
         let kind = {
             let mut state = self.locked();
             if state.waiters == 0 {
-                self.retake(&mut state);
-                return Retry::while_waiting(&state.lease);
+                return match self.take_unasked(&mut state) {
+                    Ok(()) => Retry::while_waiting(&state.lease),
+                    Err(breaking) => Retry::After(breaking),
+                };
             }
             match self.claim_lease(&mut state) {
                 Ok(kind) => kind,
@@ -214,16 +266,29 @@ impl FileCache {
             return Retry::After(giving_way);
         }
         let mut state = self.locked();
-        self.take_claimed(&mut state);
-        Retry::after_take(&state, kind)
+        match self.take_claimed(&mut state) {
+            Ok(()) => Retry::after_take(&state, kind),
+            Err(breaking) => Retry::After(breaking),
+        }
     }
 
     /// Tries the lease without asking any other session to give way: on every
-    /// request, at an open and after a widening open.
+    /// request, at an open and after a widening open. Where the lease of
+    /// another process blocks the open of the description, the tries wait for
+    /// its break, and start for it unless they run already.
     pub(super) fn retake(self: &Arc<Self>, state: &mut State) {
-        if matches!(state.lease, Lease::Waiting { .. }) && self.claim_lease(state).is_ok() {
-            self.take_claimed(state);
+        if self.take_unasked(state).is_err() && !tries_run(&state.lease) {
+            self.try_for_lease(state);
         }
+    }
+
+    /// [`Self::retake`] within the tries. Fails with the break of the lease of
+    /// another process that the tries wait for.
+    fn take_unasked(self: &Arc<Self>, state: &mut State) -> Result<(), Postponed> {
+        if matches!(state.lease, Lease::Waiting { .. }) && self.claim_lease(state).is_ok() {
+            return self.take_claimed(state);
+        }
+        Ok(())
     }
 
     /// The claim of the lease the session waits for. Fails with what the
@@ -272,12 +337,12 @@ impl FileCache {
     /// remains open, and the session keeps its claim: the opener is another
     /// process, and closing the description would be a change that tries
     /// again. An open that the lease of another process blocks starts the
-    /// break of that lease, and the session keeps its claim the same way
-    /// ([`Retry::Blocked`]). Where the file cannot be opened again at all, the
-    /// waiting requests give up the lease, and those through the handles that
-    /// cache the pages fail with the error of that open
-    /// ([`Lease::give_up_waiting`]).
-    fn take_claimed(self: &Arc<Self>, state: &mut State) {
+    /// break of that lease, the session keeps its claim the same way, and the
+    /// take fails with the wait for that break, which the kernel ends. Where
+    /// the file cannot be opened again at all, the waiting requests give up
+    /// the lease, and those through the handles that cache the pages fail with
+    /// the error of that open ([`Lease::give_up_waiting`]).
+    fn take_claimed(self: &Arc<Self>, state: &mut State) -> Result<(), Postponed> {
         let reopened = {
             let State { lease, pin, .. } = &mut *state;
             let (Lease::Waiting {
@@ -291,14 +356,14 @@ impl FileCache {
                 ..
             }) = lease
             else {
-                return;
+                return Ok(());
             };
             let reopened = match kept.description() {
                 Some(description) => Ok(description),
                 None => pin
                     .as_ref()
-                    .ok_or(Errno::BADF)
-                    .and_then(|pin| Description::open_without_waiting(pin.as_fd(), kept.access())),
+                    .ok_or(Unserved::Failed(Errno::BADF))
+                    .and_then(|pin| self.open_for(pin, Access::of(kept.access()))),
             };
             if let Ok(description) = &reopened {
                 *kept = Kept::Open(Arc::clone(description));
@@ -307,11 +372,11 @@ impl FileCache {
         };
         let description = match reopened {
             Ok(description) => description,
-            Err(Errno::WOULDBLOCK) => return,
-            Err(failure) => {
+            Err(Unserved::Postponed(breaking)) => return Err(breaking),
+            Err(Unserved::Failed(failure)) => {
                 state.lease.give_up_waiting(failure);
                 self.changed.notify_waiters();
-                return;
+                return Ok(());
             }
         };
         match std::mem::take(&mut state.lease) {
@@ -329,7 +394,7 @@ impl FileCache {
                         watch,
                         retrying,
                     };
-                    return;
+                    return Ok(());
                 }
                 state.epoch += 1;
                 self.recall_on(state, file, Then::Settle);
@@ -350,17 +415,18 @@ impl FileCache {
                             watch,
                             retrying,
                         };
-                        return;
+                        return Ok(());
                     }
                     Err(LeaseError::Unavailable(_)) => state.lease = Lease::Open(kept),
                 }
             }
             lease => {
                 state.lease = lease;
-                return;
+                return Ok(());
             }
         }
         self.changed.notify_waiters();
+        Ok(())
     }
 
     /// No other cache of the file decides meanwhile, and a claim that succeeds
@@ -411,11 +477,12 @@ impl FileCache {
 }
 
 impl Watcher for FileCache {
-    /// The tries start again from the first pause, since the opener that the
-    /// kernel reports as a change of the file may still count as one after it
-    /// ([`Retry::Blocked`]).
+    /// The tries start again at once, and from the first pause, since the
+    /// opener that the kernel reports as a change of the file may still count
+    /// as one after it ([`Retry::Blocked`]). Tries that wait for the kernel to
+    /// end a break go on at once after it instead ([`BreakWait`]).
     fn opener_changed(self: Arc<Self>) {
-        self.try_for_lease(&mut self.locked(), Some(FIRST_PAUSE));
+        self.try_for_lease(&mut self.locked());
     }
 
     /// The reads that wait for [`Lease::Wanted`] try again, and fail unless
@@ -434,127 +501,144 @@ impl Watcher for FileCache {
     }
 }
 
-/// Tries until `try_again` returns [`Retry::Never`]. With `pause` set, the
-/// first try follows that pause. A try that finds the lease blocked is followed
-/// by a pause twice as long as the one before it, or by [`FIRST_PAUSE`].
-async fn retry(mut try_again: impl FnMut() -> Retry, mut pause: Option<Duration>) {
-    loop {
-        if let Some(pause) = pause {
-            tokio::time::sleep(pause).await;
+/// Whether the tries that [`FileCache::try_for_lease`] started still run.
+fn tries_run(lease: &Lease) -> bool {
+    match lease {
+        Lease::Waiting { retrying, .. } | Lease::Wanted { retrying, .. } => {
+            retrying.as_ref().is_some_and(Tries::runs)
         }
-        match try_again() {
+        _ => false,
+    }
+}
+
+/// Tries until `try_again` returns [`Retry::Never`], the first time at once. A
+/// try that finds the lease blocked is followed by a [`Pause`] longer than the
+/// one before it, and any other try starts the pauses over. A wait that fails
+/// counts as a try that found the lease blocked: the try after it meets the
+/// failure again, such as the error of the open that waited for the break of
+/// a lease, and fails the waiting requests with it. A wait for a break is
+/// recorded in `break_wait` while it lasts, and a wait for a break during
+/// which the tries were started again counts as any other try.
+async fn retry(break_wait: Arc<Mutex<BreakWait>>, mut try_again: impl FnMut() -> Retry) {
+    let mut pause = Pause::default();
+    loop {
+        let blocked = match try_again() {
             Retry::Never => return,
-            Retry::After(first) => {
-                if first.ended().await.is_err() {
-                    return;
-                }
-                pause = pause.map(|_| FIRST_PAUSE);
+            Retry::After(first) if first.waits_for_break() => {
+                *locked_break_wait(&break_wait) = BreakWait::Waiting;
+                let failed = first.ended().await.is_err();
+                let waited = std::mem::take(&mut *locked_break_wait(&break_wait));
+                failed && waited == BreakWait::Waiting
             }
+            Retry::After(first) => first.ended().await.is_err(),
             Retry::Reclaim => {
                 // No tries run in a loop that never lets the other tasks of
                 // the runtime run.
                 tokio::task::yield_now().await;
-                pause = None;
+                false
             }
-            Retry::Blocked => {
-                pause = Some(pause.map_or(FIRST_PAUSE, |pause| pause.saturating_mul(2)));
-            }
+            Retry::Blocked => true,
+        };
+        if blocked {
+            pause.wait().await;
+            pause = pause.longer();
+        } else {
+            pause = Pause::default();
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use rustix::fs::{Mode, OFlags};
+    use tokio::sync::watch;
     use tokio::time::Instant;
     use voidport_test_host::TempDir;
 
-    use super::super::tests::{ServedLeases, Session, ends, postponed};
+    use super::super::breaking::OpenOutcome;
+    use super::super::tests::{ServedLeases, Session, ends, postponed, uncached};
     use super::*;
     use crate::data::descriptor_budget::DescriptorBudget;
+    use crate::data::leases::LeaseThread;
 
     /// The instants of the tries since the start, while each try but the last
     /// returns what `blocked` returns for its number.
-    async fn tries(
-        mut blocked: impl FnMut(usize) -> Retry,
-        last: usize,
-        pause: Option<Duration>,
-    ) -> Vec<Duration> {
+    async fn tries(mut blocked: impl FnMut(usize) -> Retry, last: usize) -> Vec<Duration> {
         let started = Instant::now();
         let mut tried = Vec::new();
-        retry(
-            || {
-                tried.push(Instant::now() - started);
-                if tried.len() < last {
-                    blocked(tried.len())
-                } else {
-                    Retry::Never
-                }
-            },
-            pause,
-        )
+        retry(Arc::default(), || {
+            tried.push(Instant::now() - started);
+            if tried.len() < last {
+                blocked(tried.len())
+            } else {
+                Retry::Never
+            }
+        })
         .await;
         tried
     }
 
-    /// The instants of tries, each after its pause from the one before.
-    fn after(pauses: impl IntoIterator<Item = Duration>) -> Vec<Duration> {
-        pauses
-            .into_iter()
-            .scan(Duration::ZERO, |at, pause| {
-                *at += pause;
-                Some(*at)
-            })
+    /// `count` pauses from the first, each longer than the one before.
+    fn growing(count: usize) -> Vec<Pause> {
+        std::iter::successors(Some(Pause::default()), |pause| Some(pause.longer()))
+            .take(count)
             .collect()
     }
 
-    /// Pauses that double from [`FIRST_PAUSE`].
-    fn doubling(pauses: u32) -> impl Iterator<Item = Duration> {
-        (0..pauses).map(|before| FIRST_PAUSE * (1 << before))
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_pauses_between_the_tries_after_a_change_double_until_nothing_waits_any_more() {
-        let tried = tries(|_| Retry::Blocked, 31, Some(FIRST_PAUSE)).await;
+    /// Asserts that the tries `tried` followed each other after `expected`: a
+    /// yield takes no time on the clock, and a sleep exactly its pause.
+    fn assert_paused(tried: &[Duration], expected: &[Pause]) {
         assert_eq!(
-            tried,
-            after(doubling(31)),
-            "every pause is twice the one before, and the tries end with the first that gains the lease"
+            tried.len(),
+            expected.len() + 1,
+            "a pause comes between each two tries"
         );
+        for ((before, after), pause) in tried.iter().zip(tried.iter().skip(1)).zip(expected) {
+            let waited = (*after)
+                .checked_sub(*before)
+                .expect("try times never move backwards");
+            let fits = match *pause {
+                Pause::Yield => waited.is_zero(),
+                Pause::Sleep(sleep) => waited == sleep,
+            };
+            assert!(fits, "{waited:?} passed for {pause:?}");
+        }
     }
 
-    /// A waiting request restarts the tries started by a change, and the
-    /// opener the change reported may still count: the tries of the request
-    /// would otherwise end, and no other change comes.
     #[tokio::test(start_paused = true)]
-    async fn the_tries_of_a_waiting_request_go_on_after_pauses_that_double_while_an_opener_blocks_the_lease()
-     {
-        let tried = tries(|_| Retry::Blocked, 31, None).await;
+    async fn the_tries_that_find_the_lease_blocked_go_on_after_pauses_that_grow() {
+        let tried = tries(|_| Retry::Blocked, 31).await;
         assert_eq!(
-            tried,
-            after(std::iter::once(Duration::ZERO).chain(doubling(30))),
+            tried.first(),
+            Some(&Duration::ZERO),
             "the first try is at once"
         );
+        assert_paused(&tried, &growing(30));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_claim_that_ended_before_its_lease_was_taken_is_made_again_at_once() {
-        let blocked = 2;
-        let reclaimed = 3;
+    async fn a_claim_made_again_at_once_starts_the_pauses_over() {
+        let reclaimed = 3..=5;
         let tried = tries(
             |tried| {
-                if tried <= blocked {
-                    Retry::Blocked
-                } else {
+                if reclaimed.contains(&tried) {
                     Retry::Reclaim
+                } else {
+                    Retry::Blocked
                 }
             },
-            blocked + reclaimed + 1,
-            Some(FIRST_PAUSE),
+            8,
         )
         .await;
-        let pauses = doubling(3).chain(std::iter::repeat_n(Duration::ZERO, reclaimed));
-        assert_eq!(tried, after(pauses));
+        let first = Pause::default();
+        let second = first.longer();
+        let at_once = Pause::Yield;
+        assert_paused(
+            &tried,
+            &[first, second, at_once, at_once, at_once, first, second],
+        );
     }
 
     /// The host writer, opened without waiting, so that its first open starts
@@ -601,12 +685,107 @@ mod tests {
             .expect("the reading session holds no lease");
         drop(writer);
         let mut state = cache.locked();
-        cache.take_claimed(&mut state);
+        cache
+            .take_claimed(&mut state)
+            .expect("no lease of another process blocks the open");
         assert!(matches!(Retry::after_take(&state, kind), Retry::Never));
         drop(state);
 
         assert!(cache.leased(), "the claim was kept for the take");
         reading.answer_recall().await;
         ends(&waiting).await.expect("the lease is taken");
+    }
+
+    /// The state of the tries of the session for a break.
+    fn tries_for_break(cache: &FileCache) -> Arc<Mutex<BreakWait>> {
+        let state = cache.locked();
+        let (Lease::Waiting {
+            retrying: Some(tries),
+            ..
+        }
+        | Lease::Wanted {
+            retrying: Some(tries),
+            ..
+        }) = &state.lease
+        else {
+            panic!("the session tries for the lease");
+        };
+        Arc::clone(&tries.break_wait)
+    }
+
+    /// The outcome of the open that waits for the break in the session.
+    fn open_for_break(cache: &FileCache) -> watch::Receiver<Option<OpenOutcome>> {
+        let state = cache.locked();
+        let Some(breaking) = &state.breaking else {
+            panic!("an open waits for the break");
+        };
+        breaking.ended.clone()
+    }
+
+    /// The writing session claimed the write lease, and closed its description
+    /// meanwhile, as one that gave way does. The read lease of the other
+    /// server blocks the open of that description again, which starts its
+    /// break, and the tries wait until the kernel ends that break, from the
+    /// run of their task that starts it, so before the recall it sends arrives.
+    /// A change of the file meanwhile, as the reader of the other server
+    /// flushes its writes before it gives the lease up, leaves them in that
+    /// wait, and starts no other open that waits for the break: every wait of
+    /// the session for a break joins the open in flight.
+    #[tokio::test]
+    async fn tries_that_wait_for_the_break_of_the_lease_of_another_server_stay_in_that_wait() {
+        let leases = ServedLeases::start(DescriptorBudget::new(2));
+        let other_server =
+            LeaseThread::start(DescriptorBudget::new(2)).expect("the lease thread starts");
+        let scratch = TempDir::new("tries-blocked");
+        let path = scratch.write("file", b"data");
+        let writing = Session::start(&leases.leases, &path, 1).await;
+        let leasing = Session::start(other_server.leases(), &path, 2).await;
+        let host_writer =
+            rustix::fs::open(&path, OFlags::WRONLY, Mode::empty()).expect("the host writer opens");
+        let written = uncached(writing.open(OFlags::RDWR));
+        let pending = postponed(written.filling());
+        let mut state = writing.cache.locked();
+        let Lease::Wanted { kept, .. } = &mut state.lease else {
+            panic!("the read waits for the write lease that the host writer blocks");
+        };
+        kept.close();
+        drop(state);
+        drop(host_writer);
+        let Ok(leased_open) = leasing.open(OFlags::RDONLY) else {
+            panic!("the file opens");
+        };
+        assert!(leasing.cache.leased(), "the read lease is taken");
+
+        let recall = leasing.recalled().await;
+        let tries = tries_for_break(&writing.cache);
+        let opening = open_for_break(&writing.cache);
+        assert_ne!(
+            *locked_break_wait(&tries),
+            BreakWait::NotWaiting,
+            "the tries wait for the break"
+        );
+        Arc::clone(&writing.cache).opener_changed();
+        tokio::task::yield_now().await;
+        assert!(
+            Arc::ptr_eq(&tries, &tries_for_break(&writing.cache)),
+            "the change leaves the tries under way"
+        );
+        assert_eq!(*locked_break_wait(&tries), BreakWait::Restarted);
+        assert!(
+            opening.same_channel(&open_for_break(&writing.cache)),
+            "one open waits for the break"
+        );
+
+        drop(leased_open);
+        leasing.reply(recall).await;
+        ends(&pending)
+            .await
+            .expect("the write lease is taken once the break ends");
+        assert!(writing.cache.leased());
+        assert!(
+            writing.cache.locked().breaking.is_none(),
+            "the open that waited for the break is done"
+        );
+        drop(written);
     }
 }

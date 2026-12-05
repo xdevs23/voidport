@@ -1,9 +1,12 @@
 //! Memory given back outside this process wakes a parked request through
 //! [`PressuredMemory::host_wide`]. Other memory freed outside does not wake a
 //! parked request. That request waits until [`Memory::wake`] is called.
+//!
+//! The crate maps the pages of its two arenas itself, Arena 1 for bytes that
+//! can be read again ([`Discardable`]) and Arena 2 for bytes a client sent
+//! ([`Attempt::drained`]), which is what its unsafe code is for.
 
-#![forbid(unsafe_code)]
-
+mod arena;
 mod cgroup;
 mod places;
 mod psi;
@@ -24,6 +27,8 @@ use std::thread::{self, Thread};
 
 use tokio::sync::Notify;
 
+use arena::{Arena, Lent};
+pub use arena::{Discardable, Draining};
 pub use places::{Places, Promise, Spare, Spent};
 pub use sources::PressuredMemory;
 
@@ -180,7 +185,7 @@ impl Attempt<'_> {
         let start = bytes.as_ptr() as usize;
         let offset = start.next_multiple_of(alignment) - start;
         Ok(Buffer {
-            bytes,
+            storage: Storage::Heap(bytes),
             offset,
             len,
             _release: Release(Arc::clone(self.memory)),
@@ -217,7 +222,7 @@ impl Attempt<'_> {
             bytes.extend_from_slice(part);
         }
         Ok(Buffer {
-            bytes,
+            storage: Storage::Heap(bytes),
             offset: 0,
             len,
             _release: Release(Arc::clone(self.memory)),
@@ -277,6 +282,7 @@ pub struct Memory {
     released: Notify,
     pressed: Notify,
     parked: AtomicUsize,
+    arena: Arena,
 }
 
 impl fmt::Debug for Memory {
@@ -296,6 +302,7 @@ impl Memory {
             released: Notify::new(),
             pressed: Notify::new(),
             parked: AtomicUsize::new(0),
+            arena: Arena::default(),
         })
     }
 
@@ -429,7 +436,10 @@ impl Memory {
         }
     }
 
+    /// Closes Arena 2 while bytes of it drain, and unmaps the mappings the
+    /// arenas keep, before the listeners of [`Self::pressure`] hear of it.
     pub fn press(&self) {
+        self.arena.press();
         self.pressed.notify_waiters();
     }
 
@@ -479,10 +489,17 @@ impl Drop for Release {
 }
 
 pub struct Buffer {
-    bytes: Vec<u8>,
+    storage: Storage,
     offset: usize,
     len: usize,
     _release: Release,
+}
+
+/// Where the bytes of a buffer are: on the heap of the process, or in a
+/// mapping of an arena.
+enum Storage {
+    Heap(Vec<u8>),
+    Mapped(Lent),
 }
 
 impl Buffer {
@@ -504,13 +521,19 @@ impl Deref for Buffer {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.bytes[self.offset..self.offset + self.len]
+        match &self.storage {
+            Storage::Heap(bytes) => &bytes[self.offset..self.offset + self.len],
+            Storage::Mapped(lent) => lent.bytes(self.offset, self.len),
+        }
     }
 }
 
 impl DerefMut for Buffer {
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.bytes[self.offset..self.offset + self.len]
+        match &mut self.storage {
+            Storage::Heap(bytes) => &mut bytes[self.offset..self.offset + self.len],
+            Storage::Mapped(lent) => lent.bytes_mut(self.offset, self.len),
+        }
     }
 }
 

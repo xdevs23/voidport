@@ -360,17 +360,22 @@ impl Ending {
 /// Generous on purpose: this is a leak check, not an audit.
 const DESCRIPTOR_SLACK: u64 = 2048;
 
-/// Mirrors the ceiling that `voidportd` derives (`DERIVED_CEILING`). A server
-/// configured with something larger has to be read through the control
-/// socket.
-const DERIVED_BUDGET_CEILING: u64 = 262_144;
-
 /// The bounds are computed from the shape of the run, because an absolute
-/// number would mean something different at every intensity.
+/// number would mean something different at every intensity. The budget of
+/// the node descriptor cache moves while the server runs, so each sample is
+/// held to the budget it publishes itself.
 #[derive(Clone, Copy, Debug)]
 pub struct Ceilings {
-    pub fds: u64,
-    pub node_descriptors: u64,
+    /// The bound at the start of the run: [`Self::beside_the_cache`] and the
+    /// budget published then. `None` where the server published none.
+    pub fds: Option<u64>,
+    /// The budget published at the start of the run, for a sample that
+    /// publishes none. `None` where the server published none either: nothing
+    /// but the host bounds that cache then.
+    pub node_descriptors: Option<u64>,
+    /// The descriptors of the server besides its node cache: those of the
+    /// baseline, the handles and [`DESCRIPTOR_SLACK`].
+    pub beside_the_cache: u64,
     pub nodes: u64,
     pub handles: u64,
     pub rss_kib: u64,
@@ -383,20 +388,19 @@ impl Ceilings {
     /// A node per entry per mount, a handle per open file per worker, and a
     /// resident set that may double. The descriptor term does not depend on the
     /// working set: it is the budget of the node cache plus the handles plus
-    /// [`DESCRIPTOR_SLACK`]. A server that goes back to a descriptor per node
-    /// fails this within seconds of the walk starting.
+    /// [`DESCRIPTOR_SLACK`]. A server with a budget below its working set that
+    /// goes back to a descriptor per node fails this within seconds of the
+    /// walk starting.
     #[must_use]
     pub fn for_run(baseline: &Sample, entries: u64, mounts: u64, workers: u64) -> Self {
         let nodes = entries * mounts * 4 + 4096;
         let handles = workers * 64 + 1024;
-        // A server that publishes no budget is held to the largest budget it could
-        // have derived.
-        let node_descriptors = baseline
-            .node_descriptor_budget
-            .unwrap_or(DERIVED_BUDGET_CEILING);
+        let node_descriptors = baseline.node_descriptor_budget;
+        let beside_the_cache = baseline.fds.unwrap_or(0) + handles + DESCRIPTOR_SLACK;
         Self {
-            fds: baseline.fds.unwrap_or(0) + node_descriptors + handles + DESCRIPTOR_SLACK,
+            fds: node_descriptors.map(|budget| beside_the_cache.saturating_add(budget)),
             node_descriptors,
+            beside_the_cache,
             nodes,
             handles,
             rss_kib: baseline.rss_kib.unwrap_or(0).max(65_536) * 4 + 1_048_576,
@@ -552,31 +556,40 @@ impl Watch {
     /// descriptors following names again. The descriptors of nodes whose last
     /// name a guest removed are added to the descriptor bound of the same sample,
     /// since each one belongs to a node the guest still uses.
+    ///
+    /// The node cache is held to the budget the same sample publishes, which
+    /// the server moves while it runs, or else to the one of the baseline.
+    /// Without either, nothing but the host bounds the cache and the
+    /// descriptors of the server.
     fn resources(&self, elapsed_ms: u64, sample: &Sample, created: u64) -> Vec<Violation> {
         let unnamed = sample.unnamed_node_descriptors.unwrap_or(0);
+        let budget = sample
+            .node_descriptor_budget
+            .or(self.ceilings.node_descriptors);
         [
-            ("fds", sample.fds, self.ceilings.fds + unnamed),
+            (
+                "fds",
+                sample.fds,
+                budget.map(|budget| {
+                    self.ceilings
+                        .beside_the_cache
+                        .saturating_add(budget)
+                        .saturating_add(unnamed)
+                }),
+            ),
             (
                 "unnamed_node_descriptors",
                 sample.unnamed_node_descriptors,
-                self.ceilings.nodes + created,
+                Some(self.ceilings.nodes + created),
             ),
-            (
-                "node_descriptors",
-                sample.node_descriptors,
-                // The budget of the same sample, with the baseline as fallback. Both are the
-                // same number, because the budget is set at startup.
-                sample
-                    .node_descriptor_budget
-                    .unwrap_or(self.ceilings.node_descriptors),
-            ),
-            ("nodes", sample.nodes, self.ceilings.nodes + created),
-            ("handles", sample.handles, self.ceilings.handles),
-            ("rss_kib", sample.rss_kib, self.ceilings.rss_kib),
+            ("node_descriptors", sample.node_descriptors, budget),
+            ("nodes", sample.nodes, Some(self.ceilings.nodes + created)),
+            ("handles", sample.handles, Some(self.ceilings.handles)),
+            ("rss_kib", sample.rss_kib, Some(self.ceilings.rss_kib)),
         ]
         .into_iter()
         .filter_map(|(quantity, observed, ceiling)| {
-            let observed = observed?;
+            let (observed, ceiling) = (observed?, ceiling?);
             (observed > ceiling).then_some(Violation::Resource {
                 quantity,
                 observed,
@@ -699,8 +712,9 @@ mod tests {
 
     fn ceilings() -> Ceilings {
         Ceilings {
-            fds: 100,
-            node_descriptors: 100,
+            fds: Some(100),
+            node_descriptors: Some(100),
+            beside_the_cache: 0,
             nodes: 100,
             handles: 100,
             rss_kib: 100,
@@ -823,16 +837,100 @@ mod tests {
             ..Sample::default()
         };
         let ceilings = Ceilings::for_run(&baseline, 1_000, 2, 8);
-        assert_eq!(ceilings.node_descriptors, 512);
-        assert_eq!(ceilings.fds, 64 + 512 + ceilings.handles + DESCRIPTOR_SLACK);
+        assert_eq!(ceilings.node_descriptors, Some(512));
+        assert_eq!(
+            ceilings.beside_the_cache,
+            64 + ceilings.handles + DESCRIPTOR_SLACK
+        );
+        assert_eq!(ceilings.fds, Some(ceilings.beside_the_cache + 512));
         assert!(
-            ceilings.fds < ceilings.nodes,
+            ceilings.fds.is_some_and(|fds| fds < ceilings.nodes),
             "a node does not cost a descriptor, so the descriptor bound must \
              be far below the node bound of a large working set"
         );
+    }
 
-        let unknown = Ceilings::for_run(&Sample::default(), 1_000, 2, 8);
-        assert_eq!(unknown.node_descriptors, DERIVED_BUDGET_CEILING);
+    fn watching(ceilings: Ceilings, metrics: &Metrics) -> Watch {
+        metrics
+            .class(Class::Walk)
+            .record(Duration::from_millis(1), None, Duration::from_secs(20));
+        Watch::new(ceilings, &[Class::Walk], metrics)
+    }
+
+    fn resource_violations(
+        watch: &mut Watch,
+        metrics: &Metrics,
+        sample: &Sample,
+    ) -> Vec<&'static str> {
+        watch
+            .observe(Duration::from_secs(20), metrics, sample, &Outage::default())
+            .into_iter()
+            .filter_map(|violation| match violation {
+                Violation::Resource { quantity, .. } => Some(quantity),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The server lowers its budget under pressure, so a sample past the
+    /// budget it publishes leaks even below the budget the run started with.
+    #[test]
+    fn a_sample_is_held_to_the_budget_it_publishes_and_not_the_one_at_the_start() {
+        let baseline = Sample {
+            fds: Some(64),
+            node_descriptor_budget: Some(512),
+            ..Sample::default()
+        };
+        let ceilings = Ceilings::for_run(&baseline, 1_000, 2, 8);
+        let metrics = Metrics::default();
+        let mut watch = watching(ceilings, &metrics);
+        let shrunk = Sample {
+            elapsed_ms: 20_000,
+            fds: Some(ceilings.beside_the_cache + 64),
+            node_descriptors: Some(64),
+            node_descriptor_budget: Some(64),
+            ..Sample::default()
+        };
+        assert_eq!(
+            resource_violations(&mut watch, &metrics, &shrunk),
+            Vec::<&str>::new()
+        );
+
+        let past = Sample {
+            fds: Some(ceilings.beside_the_cache + 65),
+            node_descriptors: Some(65),
+            ..shrunk
+        };
+        assert_eq!(
+            resource_violations(&mut watch, &metrics, &past),
+            ["fds", "node_descriptors"]
+        );
+    }
+
+    #[test]
+    fn a_server_that_published_no_budget_at_the_start_is_held_to_the_budget_of_each_sample() {
+        let ceilings = Ceilings::for_run(&Sample::default(), 1_000, 2, 8);
+        let metrics = Metrics::default();
+        let mut watch = watching(ceilings, &metrics);
+        let unpublished = Sample {
+            elapsed_ms: 20_000,
+            fds: Some(1_000_000),
+            ..Sample::default()
+        };
+        assert!(
+            resource_violations(&mut watch, &metrics, &unpublished).is_empty(),
+            "nothing but the host bounds a cache whose budget is unknown"
+        );
+
+        let published = Sample {
+            node_descriptors: Some(9),
+            node_descriptor_budget: Some(8),
+            ..unpublished
+        };
+        assert_eq!(
+            resource_violations(&mut watch, &metrics, &published),
+            ["fds", "node_descriptors"]
+        );
     }
 
     #[test]

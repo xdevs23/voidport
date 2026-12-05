@@ -5,21 +5,23 @@
 //! task woken by the hand-over passes it to the sessions that asked for removed
 //! names, and their nodes of the file store it. Each such descriptor is counted
 //! until it closes.
+//!
+//! The descriptors handed over wait in a queue of the budget that links them
+//! through themselves, so a holder that lets go allocates nothing and never
+//! waits.
 
+use std::fmt;
 use std::ops::Deref;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rustix::io::Errno;
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use voidport_proto::ops::handshake::RemovedNames;
 
-use crate::data::descriptor_budget::DescriptorBudget;
+use crate::data::descriptor_budget::{AnnounceRoomOnDrop, DescriptorBudget};
 use crate::host::attr::{HostAttr, NodeIdentity};
-
-/// The descriptors handed over, in the order their holders let go of them.
-pub type HandedOver = mpsc::UnboundedReceiver<Arc<Unnamed>>;
 
 /// What decides when a descriptor closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,12 +41,35 @@ enum Owner {
 #[derive(Debug)]
 struct Descriptor {
     fd: OwnedFd,
+    /// Declared after `fd`, so `fd` has closed when the room is announced.
+    /// `None` for a detached descriptor, which the budget never counted.
+    _room: Option<AnnounceRoomOnDrop>,
     /// A [`Owner`]. Atomic, so a holder that lets go takes no lock.
     owner: AtomicU8,
-    /// Weak, since a descriptor handed over waits in a channel of the budget.
+    /// Weak, since a descriptor handed over waits in a queue of the budget.
     /// Empty for a descriptor that closes once let go of: a detached one, and
     /// a cached one of a session that did not ask for removed names.
     budget: Weak<DescriptorBudget>,
+    /// Set while the descriptor waits in the queue of the budget.
+    queued: Mutex<Option<Queued>>,
+}
+
+/// A descriptor waiting to be handed over: the file it is open on, and the
+/// descriptor handed over after it.
+struct Queued {
+    file: NodeIdentity,
+    next: Option<Arc<Descriptor>>,
+}
+
+/// Leaves out the descriptors queued behind, which would print the rest of
+/// the queue.
+impl fmt::Debug for Queued {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Queued")
+            .field("file", &self.file)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Descriptor {
@@ -67,6 +92,11 @@ impl Descriptor {
         }
         passed
     }
+
+    /// Ignores poisoning: the link is replaced whole.
+    fn queued(&self) -> MutexGuard<'_, Option<Queued>> {
+        self.queued.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Drop for Descriptor {
@@ -76,6 +106,129 @@ impl Drop for Descriptor {
         {
             budget.count_unnamed_closed();
         }
+    }
+}
+
+/// The descriptors handed over and not yet passed on, oldest first.
+#[derive(Debug, Default)]
+pub(crate) struct HandOverQueue {
+    ends: Mutex<Ends>,
+    handed: Notify,
+}
+
+#[derive(Debug, Default)]
+struct Ends {
+    first: Option<Arc<Descriptor>>,
+    last: Option<Arc<Descriptor>>,
+    /// Set once the receiving end is gone: nothing passes a descriptor on
+    /// any more.
+    closed: bool,
+}
+
+impl HandOverQueue {
+    /// Allocates nothing: the descriptor is its own link. Once the receiving
+    /// end is gone, the descriptor is not queued, so it closes as its last
+    /// holder lets go of it.
+    fn push(&self, descriptor: &Arc<Descriptor>, file: NodeIdentity) {
+        let mut ends = self.ends();
+        if ends.closed {
+            return;
+        }
+        *descriptor.queued() = Some(Queued { file, next: None });
+        match ends.last.replace(Arc::clone(descriptor)) {
+            Some(last) => {
+                if let Some(queued) = last.queued().as_mut() {
+                    queued.next = Some(Arc::clone(descriptor));
+                }
+            }
+            None => ends.first = Some(Arc::clone(descriptor)),
+        }
+        drop(ends);
+        self.handed.notify_one();
+    }
+
+    fn pop(&self) -> Option<Unnamed> {
+        let mut ends = self.ends();
+        let first = ends.first.take()?;
+        let (next, file) = match first.queued().take() {
+            Some(Queued { file, next }) => (next, Some(file)),
+            None => (None, None),
+        };
+        ends.first = next;
+        if ends.first.is_none() {
+            ends.last = None;
+        }
+        drop(ends);
+        file.map(|file| Unnamed {
+            fd: NodeFd(first),
+            file,
+        })
+    }
+
+    /// Closes the descriptors queued, outside the lock, and every one handed
+    /// over from then on.
+    fn close(&self) {
+        let queued = std::mem::replace(
+            &mut *self.ends(),
+            Ends {
+                first: None,
+                last: None,
+                closed: true,
+            },
+        );
+        drop(queued);
+    }
+
+    /// Ignores poisoning: both ends are replaced whole.
+    fn ends(&self) -> MutexGuard<'_, Ends> {
+        self.ends.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Ends {
+    /// One descriptor at a time: dropping the first would otherwise drop the
+    /// whole queue behind it recursively, one stack frame per descriptor.
+    fn drop(&mut self) {
+        self.last = None;
+        while let Some(first) = self.first.take() {
+            self.first = first.queued().take().and_then(|queued| queued.next);
+        }
+    }
+}
+
+/// The receiving end of the queue of the descriptors handed over.
+#[derive(Debug)]
+pub struct HandedOver(Arc<HandOverQueue>);
+
+impl HandedOver {
+    pub(crate) fn of(queue: &Arc<HandOverQueue>) -> Self {
+        Self(Arc::clone(queue))
+    }
+
+    /// The next descriptor handed over, in the order the holders let go of
+    /// them. A hand-over that comes between a take that finds the queue empty
+    /// and the wait leaves a permit, which ends the wait at once.
+    pub async fn next(&self) -> Unnamed {
+        loop {
+            if let Some(unnamed) = self.take() {
+                return unnamed;
+            }
+            self.0.handed.notified().await;
+        }
+    }
+
+    /// `None` while no descriptor waits.
+    #[must_use]
+    pub fn take(&self) -> Option<Unnamed> {
+        self.0.pop()
+    }
+}
+
+impl Drop for HandedOver {
+    /// The task that passes the descriptors on has ended, at shutdown or
+    /// with the sessions gone, so none of them reaches a node any more.
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -92,7 +245,7 @@ impl NodeFd {
     /// opened for itself.
     #[must_use]
     pub fn detached(fd: OwnedFd) -> Self {
-        Self::kept(fd, Owner::Cached, Weak::new())
+        Self::kept(fd, None, Owner::Cached, Weak::new())
     }
 
     pub(crate) fn cached(
@@ -100,24 +253,41 @@ impl NodeFd {
         budget: &Arc<DescriptorBudget>,
         removed_names: RemovedNames,
     ) -> Self {
-        let budget = match removed_names {
+        let hand_over_to = match removed_names {
             RemovedNames::Ignored => Weak::new(),
             RemovedNames::Asked => Arc::downgrade(budget),
         };
-        Self::kept(fd, Owner::Cached, budget)
+        Self::kept(
+            fd,
+            Some(budget.announce_room_on_drop()),
+            Owner::Cached,
+            hand_over_to,
+        )
     }
 
     /// The entry a removal through a mount takes a name of, opened before the
     /// removal. Eviction leaves it open until [`Self::remove_name`] returns.
     pub(crate) fn removing(fd: OwnedFd, budget: &Arc<DescriptorBudget>) -> Self {
-        Self::kept(fd, Owner::Removing, Arc::downgrade(budget))
+        Self::kept(
+            fd,
+            Some(budget.announce_room_on_drop()),
+            Owner::Removing,
+            Arc::downgrade(budget),
+        )
     }
 
-    fn kept(fd: OwnedFd, owner: Owner, budget: Weak<DescriptorBudget>) -> Self {
+    fn kept(
+        fd: OwnedFd,
+        room: Option<AnnounceRoomOnDrop>,
+        owner: Owner,
+        budget: Weak<DescriptorBudget>,
+    ) -> Self {
         Self(Arc::new(Descriptor {
             fd,
+            _room: room,
             owner: AtomicU8::new(owner as u8),
             budget,
+            queued: Mutex::new(None),
         }))
     }
 
@@ -153,11 +323,6 @@ impl NodeFd {
     #[must_use]
     pub fn same_as(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn watched(&self) -> EvictedFd {
-        EvictedFd(Arc::downgrade(&self.0))
     }
 }
 
@@ -203,10 +368,7 @@ impl Drop for NodeFd {
         if let Some(file) = unnamed_file(&self.0.fd)
             && self.0.become_unnamed(Owner::Evicted)
         {
-            budget.hand_over(Arc::new(Unnamed {
-                fd: self.clone(),
-                file,
-            }));
+            budget.hand_over_queue().push(&self.0, file);
         }
     }
 }

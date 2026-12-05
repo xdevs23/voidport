@@ -39,10 +39,10 @@ pub struct Published {
 
 impl Published {
     #[must_use]
-    pub fn new(snapshot: Snapshot, memory: Arc<Memory>) -> Arc<Self> {
+    pub fn new(snapshot: Snapshot) -> Arc<Self> {
         Arc::new(Self {
             snapshot: RwLock::new(Arc::new(snapshot)),
-            subscribers: Subscribers::new(memory),
+            subscribers: Subscribers::new(),
         })
     }
 
@@ -105,14 +105,11 @@ impl Published {
         self.subscribers.unregister(session);
     }
 
-    /// Under the write lock like [`Self::subscribe`]: a publish interleaving
-    /// with the resnapshot would diff against a set no consumer has.
-    pub fn refresh_subscription(&self, session: u64) {
-        let published = self
-            .snapshot
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.subscribers.refresh(session, &published.registry);
+    /// Whether the fan-out feeds `session` through `queue`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn feeds(&self, session: u64, queue: &Arc<NotificationQueue>) -> bool {
+        self.subscribers.feeds(session, queue)
     }
 
     #[must_use]
@@ -121,8 +118,8 @@ impl Published {
     }
 
     /// The fan-out runs inside the write lock, which linearizes it against
-    /// registration. It cannot block: the queue of a subscriber accepts a frame
-    /// or lapses.
+    /// registration. It cannot block: the queue of a subscriber only swaps in
+    /// the latest set.
     fn publish(&self, snapshot: Snapshot) {
         let mut published = self
             .snapshot
@@ -188,13 +185,10 @@ impl Service {
             environment,
             records,
             mutations: Mutex::new(()),
-            published: Published::new(
-                Snapshot {
-                    document: loaded.document,
-                    registry: loaded.registry,
-                },
-                Arc::clone(&memory),
-            ),
+            published: Published::new(Snapshot {
+                document: loaded.document,
+                registry: loaded.registry,
+            }),
             sessions: Sessions::new(),
             open_connections: OpenConnections::new(),
             listeners: OnceLock::new(),

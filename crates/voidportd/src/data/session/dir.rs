@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 
 use rustix::fs::{Dir, OFlags};
@@ -24,22 +24,6 @@ pub struct OpenedEntry {
 }
 
 impl OpenedEntry {
-    /// `None` for a missing entry, which the removal reports itself.
-    ///
-    /// # Errors
-    ///
-    /// The host errno of every other failed open or stat, before anything is
-    /// removed.
-    pub fn at(site: &Site) -> Result<Option<Self>, Errno> {
-        let fd = match pin_child(site.directory.as_fd(), &site.name) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let identity = HostAttr::of(fd.as_fd())?.node_identity();
-        Ok(Some(Self { fd, identity }))
-    }
-
     #[must_use]
     pub fn identity(&self) -> NodeIdentity {
         self.identity
@@ -47,6 +31,27 @@ impl OpenedEntry {
 }
 
 impl Session {
+    /// The entry at `site`, opened before a removal takes its name. `None` for
+    /// a missing entry, which the removal reports itself. An open that finds
+    /// no descriptor left evicts cache slots to make room.
+    ///
+    /// # Errors
+    ///
+    /// The host errno of every other failed open or stat, before anything is
+    /// removed.
+    pub fn open_entry(&self, site: &Site) -> Result<Option<OpenedEntry>, Errno> {
+        let opened = self
+            .budget
+            .open_making_room(|| pin_child(site.directory.as_fd(), &site.name));
+        let fd = match opened {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let identity = HostAttr::of(fd.as_fd())?.node_identity();
+        Ok(Some(OpenedEntry { fd, identity }))
+    }
+
     /// A host-backed directory lists the union of its host children and its
     /// literal-rule children, so a re-targeted graft appears in `ls` as well as
     /// in `stat`. Host names are consumed one at a time and only admitted
@@ -55,7 +60,8 @@ impl Session {
     ///
     /// The path descriptor of the node comes back with the listing where the
     /// listing was read through it. A synthesized directory and a re-pointed
-    /// graft have none.
+    /// graft have none. An open that finds no descriptor left evicts cache
+    /// slots to make room.
     pub fn materialize(&self, node: &Node) -> Result<(DirListing, Option<NodeFd>), Errno> {
         let namespace = self.namespace();
         let parent = ParentDir::of(&namespace, node)?;
@@ -75,12 +81,17 @@ impl Session {
                     // The cached descriptor of the node no longer names this
                     // directory: the graft was re-pointed.
                     let graft = namespace.grafts().graft_of(backing).ok_or(Errno::NOENT)?;
-                    repinned = pin_relative(graft, backing.relative())?;
+                    repinned = self
+                        .budget
+                        .open_making_room(|| pin_relative(graft, backing.relative()))?;
                     repinned.as_fd()
                 };
+                let readable = self
+                    .budget
+                    .open_making_room(|| reopen(fd, OFlags::RDONLY | OFlags::DIRECTORY))?;
                 namespace
                     .rules()
-                    .enumerate(&parent.context, host_names(fd, &failure)?)
+                    .enumerate(&parent.context, host_names(readable, &failure)?)
             }
         };
         // A directory the server could not finish reading has not been listed,
@@ -261,18 +272,18 @@ impl Session {
     }
 }
 
-/// The cached descriptor is `O_PATH`, which `getdents` cannot use, so the
-/// directory is reopened through `/proc/self/fd`. `.` and `..` are dropped: the
-/// client kernel synthesizes them.
+/// `readable` is the directory reopened through `/proc/self/fd`, since the
+/// cached descriptor is `O_PATH`, which `getdents` cannot use. `.` and `..`
+/// are dropped: the client kernel synthesizes them.
 ///
 /// A directory that stops being readable part-way ends the stream and records
 /// its errno in `failure`, because an iterator cannot fail, and a quietly short
 /// listing would look like lost files.
 fn host_names(
-    fd: BorrowedFd<'_>,
+    readable: OwnedFd,
     failure: &Cell<Option<Errno>>,
 ) -> Result<impl Iterator<Item = Name>, Errno> {
-    let mut directory = Dir::new(reopen(fd, OFlags::RDONLY | OFlags::DIRECTORY)?)?;
+    let mut directory = Dir::new(readable)?;
     Ok(std::iter::from_fn(move || {
         loop {
             match directory.next()? {

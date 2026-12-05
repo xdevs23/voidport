@@ -56,9 +56,10 @@ use super::handle::FileHandle;
 use super::ops::{self, Buffers, Needed, Reply, Served};
 use super::pool::Thread;
 use super::server::DataPlane;
-use super::session::{Kept, Left, Link, MountTarget, Peer, Session};
+use super::session::{Kept, Left, Link, MountRoom, MountTarget, Peer, Session};
 use super::subscribe::{
-    NAME_REMOVED_LONGEST, Notice, Snapshot, Wake, encode_entry, name_removed_frame, recall_frame,
+    Delta, NAME_REMOVED_LONGEST, SHARE_CHANGE_LONGEST, ShareUpdate, Snapshot, Wake, encode_entry,
+    name_removed_frame, recall_frame,
 };
 use super::token::Refused;
 use super::virtio::dax::ChannelDax;
@@ -109,10 +110,16 @@ impl DataStream for UnixStream {
     }
 }
 
-/// An append the guest declares longer than the most bytes one write call
-/// transfers on Linux, `0x7ffff000`, could not reach the host as one call, so it
-/// is refused as a malformed frame is.
-const WRITE_CALL_MAX: u32 = 0x7fff_f000;
+/// The most bytes one write call transfers on Linux, `MAX_RW_COUNT`: `INT_MAX`
+/// rounded down to whole pages
+/// (<https://github.com/torvalds/linux/blob/master/include/linux/fs.h>, checked
+/// 2026-12-04). An
+/// append the guest declares longer could not reach the host as one call, so
+/// it is refused as a malformed frame is.
+fn exceeds_write_call(data_len: u32) -> bool {
+    let write_call_max = i32::MAX.unsigned_abs() as usize & !(rustix::param::page_size() - 1);
+    data_len as usize > write_call_max
+}
 
 /// A piece of a collected append is made large enough that the whole append
 /// fits in this many pieces, the most one vectored host call accepts.
@@ -173,21 +180,31 @@ async fn converse<S: DataStream>(stream: S, plane: Arc<DataPlane>, peer: Peer) -
         writer,
     )
     .await;
-    leave(&plane, &session, &link);
+    leave(&plane, &session, &link).await;
     result
 }
 
-fn leave(plane: &DataPlane, session: &Arc<Session>, link: &Link) {
+/// The last connection of a session ends the host calls its lock requests
+/// still sleep in and joins their threads: no request of the session is left
+/// to wait for a lock.
+async fn leave(plane: &DataPlane, session: &Arc<Session>, link: &Link) {
     // It leaves the session before its end is recorded, so a request waiting for
     // this connection to end finds the session in its final state.
     let left = session.detach(link);
     link.end();
-    if let Left::Ended(registration) = left {
-        plane.end_session(Arc::clone(session), registration);
-    }
+    let ended = match left {
+        Left::Ended(registration) => {
+            plane.end_session(Arc::clone(session), registration);
+            true
+        }
+        Left::Open => false,
+    };
     // A connection ending is when this process frees memory, so a request
     // another connection has parked on the allocator is tried again.
     plane.memory().wake();
+    if ended {
+        session.locks().waiters().close().await;
+    }
 }
 
 async fn serve_connection<R, W>(
@@ -400,10 +417,12 @@ async fn mount_namespace(
     let id = plane.sessions().next_id()?;
     let token = plane.signer().mint(id)?;
     let removed_names = request.body().removed_names();
-    let room = plane
+    let tables = plane
         .memory()
         .obtain(|attempt| TableRoom::make(attempt, removed_names))
         .await;
+    let identity = plane.identity();
+    let root_ino = identity.ino.room(1).await;
     let session = Arc::new(Session::mount(
         id,
         token,
@@ -415,8 +434,8 @@ async fn mount_namespace(
             subpath,
             removed_names,
         },
-        plane.identity(),
-        room,
+        identity,
+        MountRoom { tables, root_ino },
     )?);
     // Registered before the reply is written, so a client that has its reply
     // finds the session in the registry. The registration is held only once
@@ -1446,12 +1465,12 @@ async fn serve_plain<P: Replies>(
         }
         Served::Postponed(_) | Served::NeedsRoom(_) => unreachable!("served again above"),
         Served::Waiting(wait) => {
-            // Dropping the wait cancels it where a blocking SETLKW would have
-            // held a pool thread until the holder let go. The grant and the close
-            // are ordered by the link of the connection, so a wait still waiting
-            // when the close is recorded never takes the lock and never started,
-            // and a lock granted before it runs to its end. A cancel ends a wait
-            // that has not obtained the lock, with `EINTR`.
+            // Dropping the wait cancels it and ends the host call it sleeps in,
+            // which gives back a grant the wait has not recorded. The grant and
+            // the close are ordered by the link of the connection, so a wait
+            // still waiting when the close is recorded never takes the lock and
+            // never started, and a lock granted before it runs to its end. A
+            // cancel ends a wait that has not obtained the lock, with `EINTR`.
             let mut stopped = connection.stopped();
             let settled = tokio::select! {
                 biased;
@@ -1650,17 +1669,18 @@ where
     let Ok(file) = file else {
         return Ok(false);
     };
+    if file.appends() && exceeds_write_call(data_len) {
+        return Err(io::Error::other(format!(
+            "a write of {data_len} bytes cannot reach the host as one write call"
+        )));
+    }
     let io = match io {
         Ok(Ok(io)) if !file.appends() => io,
         Ok(Ok(io)) => {
-            if data_len > WRITE_CALL_MAX {
-                return Err(io::Error::other(format!(
-                    "a write of {data_len} bytes cannot reach the host as one write call"
-                )));
-            }
             let Some(data) = collect(connection, reader, data_len, io.transfer()).await? else {
                 return Ok(false);
             };
+            let arena_drain = connection.plane.memory().draining();
             let Ok(mut thread) = connection.thread().await else {
                 return Ok(false);
             };
@@ -1670,6 +1690,7 @@ where
                 .await
                 .unwrap_or(Err(Errno::IO));
             drop(thread);
+            drop(arena_drain);
             spawn_answer(
                 connection,
                 request_id,
@@ -1845,6 +1866,9 @@ async fn refusal<P: Replies>(
     }
 }
 
+/// The pieces are bytes of Arena 2, which a pressure stops from growing while
+/// collected bytes drain. Once the pieces are written without a reader, the
+/// write marks them as draining.
 async fn collect<R, P>(
     connection: &Connection<P>,
     reader: &mut R,
@@ -1860,16 +1884,15 @@ where
         .piece_len()
         .max(rest.div_ceil(WRITE_CALL_PIECES))
         .next_multiple_of(transfer.piece_len());
-    let room = connection.plane.memory().reserved(rest.div_ceil(piece));
+    let memory = connection.plane.memory();
+    let room = memory.reserved(rest.div_ceil(piece));
     let Ok(mut pieces) = connection.unless_stopped(room).await else {
         return Ok(None);
     };
     let mut stopped = connection.stopped();
     while rest > 0 {
-        let Ok(mut buffer) = connection
-            .buffer(piece.min(rest), transfer.memory_alignment())
-            .await
-        else {
+        let drained = memory.drained(piece.min(rest), transfer.memory_alignment());
+        let Ok(mut buffer) = connection.unless_stopped(drained).await else {
             return Ok(None);
         };
         tokio::select! {
@@ -1886,6 +1909,10 @@ where
 /// A connection that stops while it waits ends the wait, and the write never
 /// started; a `cancel` for it ends the wait too, and it receives `EINTR`,
 /// nothing written. Once the wait is over, the write runs to its end.
+///
+/// The collected bytes drain only once the wait is over: the wait ends with
+/// the reply to a recall, which a reader parked at a closed Arena 2 would
+/// never read.
 async fn write_postponed<P: Replies>(
     connection: Arc<Connection<P>>,
     request_id: u64,
@@ -1896,6 +1923,7 @@ async fn write_postponed<P: Replies>(
     let Some(io) = go_ahead(&connection, request_id, postponed, || file.writing()).await else {
         return connection.link.keep(request_id, Kept::NotStarted);
     };
+    let arena_drain = connection.plane.memory().draining();
     let Ok(mut thread) = connection.thread_to_end().await else {
         return connection.link.keep(request_id, Kept::NotStarted);
     };
@@ -1905,6 +1933,7 @@ async fn write_postponed<P: Replies>(
         .await
         .unwrap_or(Err(Errno::IO));
     drop(thread);
+    drop(arena_drain);
     spawn_answer(
         &connection,
         request_id,
@@ -2015,16 +2044,6 @@ async fn notify<P: Replies>(connection: Arc<Connection<P>>) {
             wake = queue.next() => wake,
         };
         let written = match wake {
-            Wake::Lapsed => {
-                // The full queue of this consumer was dropped, so the consumer
-                // gets a fresh snapshot once it is drained.
-                tracing::debug!(
-                    session = connection.session.id(),
-                    "a share subscription lapsed; resnapshotting"
-                );
-                connection.session.refresh_subscription();
-                continue;
-            }
             Wake::RecallsOwed => {
                 let recalls = connection.session.recalls();
                 let Some(frame) = recalls
@@ -2049,16 +2068,11 @@ async fn notify<P: Replies>(connection: Arc<Connection<P>>) {
                 };
                 notify_frame(&connection, &frame[..len]).await
             }
-            Wake::Notice(Notice::Frame(bytes)) => notify_frame(&connection, &bytes).await,
-            Wake::Notice(Notice::Part(snapshot)) => {
-                let Ok(mut piece) = connection
-                    .buffer(size_of::<ShareEntryHeader>() + LIMITS.path_max as usize, 1)
-                    .await
-                else {
-                    return;
-                };
-                notify_parts(&connection, &snapshot, &mut piece).await
+            Wake::Shares(ShareUpdate::Snapshot(snapshot)) => {
+                notify_snapshot(&connection, &snapshot).await
             }
+            Wake::Shares(ShareUpdate::Delta(delta)) => notify_delta(&connection, &delta).await,
+            Wake::Shares(ShareUpdate::Ended(frame)) => notify_frame(&connection, &frame).await,
         };
         match written {
             Ok(()) => {}
@@ -2089,6 +2103,46 @@ async fn notify_frame<P: Replies>(connection: &Connection<P>, frame: &[u8]) -> R
     }
     sink.put(frame).await.map_err(Unsent::Failed)?;
     sink.flush().await.map_err(Unsent::Failed)
+}
+
+/// The begin, the parts with the entries, and the end.
+async fn notify_snapshot<P: Replies>(
+    connection: &Connection<P>,
+    snapshot: &Snapshot,
+) -> Result<(), Unsent> {
+    if let Some(begin) = snapshot.begin() {
+        notify_frame(connection, &begin).await?;
+    }
+    if snapshot.count() > 0 {
+        let mut piece = connection
+            .buffer(size_of::<ShareEntryHeader>() + LIMITS.path_max as usize, 1)
+            .await
+            .map_err(|_stopping| Unsent::Stopping)?;
+        notify_parts(connection, snapshot, &mut piece).await?;
+    }
+    match Snapshot::end() {
+        Some(end) => notify_frame(connection, &end).await,
+        None => Ok(()),
+    }
+}
+
+/// One notification per change, each written through one buffer as long as
+/// the longest, which is taken only when there is a change to write.
+async fn notify_delta<P: Replies>(connection: &Connection<P>, delta: &Delta) -> Result<(), Unsent> {
+    let mut changes = delta.changes().peekable();
+    if changes.peek().is_none() {
+        return Ok(());
+    }
+    let mut frame = connection
+        .buffer(SHARE_CHANGE_LONGEST, 1)
+        .await
+        .map_err(|_stopping| Unsent::Stopping)?;
+    for change in changes {
+        if let Some(len) = change.frame(&mut frame) {
+            notify_frame(connection, &frame[..len]).await?;
+        }
+    }
+    Ok(())
 }
 
 /// The bytes of a snapshot part besides its entries: its head and its closing
@@ -2298,6 +2352,21 @@ pub(crate) mod tests {
         );
         assert_eq!(parse_subpath(b"a/b").expect_err("relative"), Errno::INVAL);
         assert_eq!(parse_subpath(b"/a/..").expect_err("escape"), Errno::INVAL);
+    }
+
+    /// Linux transfers up to `INT_MAX` rounded down to whole pages in one
+    /// write call, whatever the page size of the host.
+    #[test]
+    fn one_write_call_carries_whole_pages_up_to_int_max() {
+        let page = u32::try_from(rustix::param::page_size()).expect("a page fits a write");
+        let most = i32::MAX.unsigned_abs() / page * page;
+        assert!(!exceeds_write_call(most));
+        assert!(exceeds_write_call(most + 1));
+        assert!(exceeds_write_call(i32::MAX.unsigned_abs()));
+        assert!(
+            !exceeds_write_call(0x7fff_0000),
+            "64 KiB pages carry this much"
+        );
     }
 
     pub(crate) mod harness {
@@ -2965,16 +3034,13 @@ pub(crate) mod tests {
                 });
 
                 let subscribed = session.summary().subscribed;
-                let _drained = drain(closed.queue()).await;
-                let _drained = drain(open.queue()).await;
-                session.refresh_subscription();
-                assert_eq!(
-                    drain(closed.queue()).await,
-                    0,
+                let namespaces = plane.plane.namespaces();
+                assert!(
+                    !namespaces.feeds(session.id(), closed.queue()),
                     "round {round}: the registry feeds the closed connection"
                 );
                 assert_eq!(
-                    drain(open.queue()).await > 0,
+                    namespaces.feeds(session.id(), open.queue()),
                     subscribed,
                     "round {round}: the registry feeds the living connection"
                 );
@@ -3307,8 +3373,17 @@ pub(crate) mod tests {
             let (_, served) = other.request(ROOT_NODE_ID, &getattr, &[]);
             assert_ne!(bytes(served.len()), ask, "the other request is not refused");
             let reply = other.call_raw(ROOT_NODE_ID, &getattr, &[]).await;
-            let _attr = Client::body::<GetattrResponse>(&reply);
+            assert_root_attributes(&reply);
             assert_eq!(memory.parked(), 1, "still parked");
+        }
+
+        fn assert_root_attributes(reply: &super::harness::Reply) {
+            let root = Client::body::<GetattrResponse>(reply);
+            assert_eq!(
+                rustix::fs::FileType::from_raw_mode(root.attr.mode.get()),
+                rustix::fs::FileType::Directory,
+                "the reply carries the attributes of the shared root"
+            );
         }
 
         /// The node and a handle of the file `log` in the shared tree.
@@ -3470,6 +3545,53 @@ pub(crate) mod tests {
             second_serving.await.expect("the second connection ended");
         }
 
+        /// A pressure while collected bytes drain closes Arena 2: the piece of
+        /// the next append parks there, and the end of the drain serves it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_append_parks_at_a_closed_arena_two_until_the_collected_bytes_drained() {
+            let plane = Plane::start_with("conn-closed-arena", Memory::host());
+            let log = plane.file("log", b"");
+            let (mut first, first_serving) = plane.mount().await;
+            let (mut second, second_serving) = plane.mount().await;
+            let (node, handle) = opened(&mut first, OFlags::WRONLY | OFlags::APPEND).await;
+            let data = b"appended";
+            let write = WriteRequest {
+                handle,
+                offset: U64::ZERO,
+                data_len: U32::new(wire_len(data.len()).expect("a short write")),
+                flags: U32::ZERO,
+                write_flags: U32::ZERO,
+                reserved: U32::ZERO,
+            };
+            let (id, bytes) = first.request(node, &write, data);
+
+            let memory = Arc::clone(plane.plane.memory());
+            let arena_drain = memory.draining();
+            memory.press();
+            let parking = memory.pressure();
+            first.send(&bytes).await;
+            parking.await;
+            assert_eq!(memory.parked(), 1, "the piece parks at the closed arena");
+            let getattr = GetattrRequest {
+                handle: U64::ZERO,
+                flags: U32::ZERO,
+                reserved: U32::ZERO,
+            };
+            let served = second.call_raw(ROOT_NODE_ID, &getattr, &[]).await;
+            assert_root_attributes(&served);
+            assert_eq!(memory.parked(), 1, "still parked");
+            assert_eq!(std::fs::read(&log).expect("the log"), [] as [u8; 0]);
+
+            drop(arena_drain);
+            let reply = first.reply().await;
+            assert_eq!(parsed(&reply.0).request_id(), id);
+            assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "written");
+            assert_eq!(std::fs::read(log).expect("the log"), data);
+            drop((first, second));
+            first_serving.await.expect("the first connection ended");
+            second_serving.await.expect("the second connection ended");
+        }
+
         /// The record of the first lock of a holder has room for two ranges.
         fn first_record() -> Ask {
             Ask::of::<(LockKind, LockRange)>(2).expect("two ranges")
@@ -3490,7 +3612,7 @@ pub(crate) mod tests {
                     && asked.fetch_add(1, Ordering::SeqCst) + 1 >= first
                     && !lifting.load(Ordering::SeqCst);
                 if refused {
-                    failed.send_modify(|count| *count += 1);
+                    failed.send_modify(|failures| *failures += 1);
                 }
                 refused
             });
@@ -3570,8 +3692,13 @@ pub(crate) mod tests {
             let (id, bytes) = client.request(node, &write_lock(handle, setlk_flags::WAIT), &[]);
 
             client.send(&bytes).await;
-            parked_on_its_record(&memory, &mut failures).await;
+            // A second request on the same connection is answered only once
+            // the first run of the lock request has returned and parked on the
+            // host lock.
+            let probe = client.call_raw(ROOT_NODE_ID, &getattr(), &[]).await;
+            assert_root_attributes(&probe);
             drop(theirs);
+            parked_on_its_record(&memory, &mut failures).await;
             lifted.store(true, Ordering::SeqCst);
             memory.wake();
             let reply = client.reply().await;
@@ -3800,7 +3927,8 @@ pub(crate) mod tests {
             let (mut second, second_serving) = plane.mount().await;
             // The map of the other connection is of the refused kind too, so
             // one request served before gives it the room its next one needs.
-            let _attr = second.call_raw(ROOT_NODE_ID, &getattr(), &[]).await;
+            let reply = second.call_raw(ROOT_NODE_ID, &getattr(), &[]).await;
+            assert_root_attributes(&reply);
             let lookup = LookupRequest {
                 name_len: U32::new(4),
             };

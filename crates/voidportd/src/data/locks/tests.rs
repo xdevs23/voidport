@@ -44,7 +44,7 @@ impl FileLocks {
         kind: LockKind,
         range: LockRange,
     ) -> Result<Placed, Errno> {
-        self.retry(holder, kind, range, LockRoom::default())
+        self.retry(holder, kind, range, true, LockRoom::default(), None)
     }
 }
 
@@ -89,7 +89,9 @@ impl Sets {
     }
 
     fn join(&self, pinned: &Arc<OwnedFd>) -> Membership {
-        self.sets.join(identity(pinned), &mut self.place())
+        self.sets
+            .join(identity(pinned), &mut self.place())
+            .expect("the place of the set")
     }
 }
 
@@ -267,7 +269,7 @@ fn waiting(locks: &Arc<FileLocks>, description: &Arc<Description>, holder: u64, 
     assert!(
         matches!(
             locks.place_with_room(holder, LockKind::Write, span, true, description),
-            Ok(Placed::Waiting)
+            Ok(Placed::Waiting(_))
         ),
         "the range is locked, so the request waits"
     );
@@ -283,7 +285,7 @@ fn a_waiting_request_keeps_its_record_until_it_ends() {
     );
     waiting(&locks, &description, 2, range(0, 9));
     let retry = |holder| locks.retry_with_room(holder, LockKind::Write, range(0, 9));
-    assert!(matches!(retry(2), Ok(Placed::Waiting)), "still held");
+    assert!(matches!(retry(2), Ok(Placed::Waiting(_))), "still held");
     locks.release_holder(1);
     placed(retry(2), "placed");
 
@@ -296,7 +298,7 @@ fn a_waiting_request_keeps_its_record_until_it_ends() {
     waiting(&locks, &description, 3, range(0, 9));
     locks.release_holder(3);
     assert!(!taken(&probe, range(20, 29)), "lock holder 3's lock went");
-    assert!(matches!(retry(3), Ok(Placed::Waiting)), "waits on");
+    assert!(matches!(retry(3), Ok(Placed::Waiting(_))), "waits on");
 
     waiting(&locks, &description, 4, range(0, 9));
     assert_eq!(locks.state().holders.map.len(), 3);
@@ -365,7 +367,7 @@ async fn a_conflict_whose_waiting_holder_is_refused_a_place_parks_and_then_waits
     memory.wake();
     let room = obtained.await.expect("the set is still there");
     refusing.store(true, Ordering::SeqCst);
-    assert!(matches!(wait(room), Ok(Placed::Waiting)));
+    assert!(matches!(wait(room), Ok(Placed::Waiting(_))));
     assert_eq!(locks.waiting_requests(), 1);
 }
 
@@ -776,11 +778,36 @@ fn a_file_joined_again_spends_no_place() {
     let pinned = pin(&scratch.write("file", &[0u8; 64]));
     let sets = Sets::new();
     let mut place = sets.place();
-    let first = sets.sets.join(identity(&pinned), &mut place);
+    let first = sets
+        .sets
+        .join(identity(&pinned), &mut place)
+        .expect("the place of the set");
     assert!(place.is_spent());
-    let second = sets.sets.join(identity(&pinned), &mut place);
+    let second = sets
+        .sets
+        .join(identity(&pinned), &mut place)
+        .expect("joined already");
     assert!(Arc::ptr_eq(first.locks(), second.locks()));
     assert!(Arc::ptr_eq(first.flocks(), second.flocks()));
+}
+
+#[test]
+fn a_file_not_joined_yet_with_its_room_spent_fails_with_enomem() {
+    let scratch = TempDir::new("locks");
+    let one = pin(&scratch.write("one", &[0u8; 64]));
+    let two = pin(&scratch.write("two", &[0u8; 64]));
+    let sets = Sets::new();
+    let mut place = sets.place();
+    let joined = sets
+        .sets
+        .join(identity(&one), &mut place)
+        .expect("the place of the set");
+    assert!(place.is_spent());
+    assert_eq!(
+        sets.sets.join(identity(&two), &mut place).err(),
+        Some(Errno::NOMEM)
+    );
+    drop(joined);
 }
 
 /// The calls of the `flock` set with room from the host for the holder, on
@@ -953,16 +980,16 @@ fn a_waiting_flock_request_is_placed_once_the_holder_in_its_way_releases() {
     );
     assert!(matches!(
         flocks.place_with_room(2, FlockMode::Exclusive, true, &description),
-        Ok(Placed::Waiting)
+        Ok(Placed::Waiting(_))
     ));
     assert_eq!(flocks.waiting_requests(), 1);
     assert!(matches!(
-        flocks.retry(2, FlockMode::Exclusive, LockRoom::default()),
-        Ok(Placed::Waiting)
+        flocks.retry(2, FlockMode::Exclusive, true, LockRoom::default(), None),
+        Ok(Placed::Waiting(_))
     ));
     flocks.release_holder(1);
     placed(
-        flocks.retry(2, FlockMode::Exclusive, LockRoom::default()),
+        flocks.retry(2, FlockMode::Exclusive, true, LockRoom::default(), None),
         "the holder in the way released",
     );
     assert_eq!(flocks.waiting_requests(), 0);
@@ -976,7 +1003,7 @@ fn a_flock_request_waits_on_another_opener_and_gives_up_its_wait() {
     set_flock(other.as_fd(), FlockMode::Exclusive).expect("free");
     assert!(matches!(
         flocks.place_with_room(1, FlockMode::Shared, true, &description),
-        Ok(Placed::Waiting)
+        Ok(Placed::Waiting(_))
     ));
     assert_eq!(
         Arc::strong_count(&description),
@@ -1044,7 +1071,7 @@ fn the_last_handle_to_leave_releases_the_flock_locks_and_ends_their_waits() {
         first
             .flocks()
             .place_with_room(2, FlockMode::Shared, true, &description),
-        Ok(Placed::Waiting)
+        Ok(Placed::Waiting(_))
     ));
     assert_eq!(sets.sets.waiting_requests(), 1);
     let flocks = Arc::clone(first.flocks());
@@ -1061,7 +1088,7 @@ fn the_last_handle_to_leave_releases_the_flock_locks_and_ends_their_waits() {
     );
     assert_eq!(
         flocks
-            .retry(2, FlockMode::Shared, LockRoom::default())
+            .retry(2, FlockMode::Shared, true, LockRoom::default(), None)
             .expect_err("the set is released"),
         Errno::BADF
     );
@@ -1222,4 +1249,307 @@ fn the_record_locks_and_the_flock_lock_of_a_session_follow_its_description_toget
     );
     assert!(taken(&file.other, range(0, 9)));
     assert!(flock_refused(&file.other, FlockMode::Exclusive));
+}
+
+/// What a waiting request met, from a [`Placed`] of one.
+#[track_caller]
+fn blocked(placed: Result<Placed, Errno>) -> Blocked {
+    match placed {
+        Ok(Placed::Waiting(blocked)) => blocked,
+        other => panic!("the request waits, not {other:?}"),
+    }
+}
+
+#[test]
+fn a_request_another_holder_is_in_the_way_of_wakes_when_that_holder_releases() {
+    let scratch = TempDir::new("locks");
+    let (locks, description, _probe) = file(&scratch, "file");
+    placed(
+        locks.place_with_room(1, LockKind::Write, range(0, 9), false, &description),
+        "free",
+    );
+    let Blocked::ServerLock(changes) =
+        blocked(locks.place_with_room(2, LockKind::Read, range(5, 6), true, &description))
+    else {
+        panic!("another holder of the set is in the way");
+    };
+    assert!(!changes.has_changed().expect("the set is there"));
+    locks.release_holder(1);
+    assert!(changes.has_changed().expect("the set is there"));
+    placed(
+        locks.retry_with_room(2, LockKind::Read, range(5, 6)),
+        "the holder in the way released",
+    );
+}
+
+/// The place among the sleepers of a request that waits in a host call.
+#[track_caller]
+fn sleeper_place(placed: Result<Placed, Errno>) -> Promise {
+    match blocked(placed) {
+        Blocked::HostLock(place) => place,
+        other => panic!("another opener is in the way, not {other:?}"),
+    }
+}
+
+#[test]
+fn a_request_another_opener_is_in_the_way_of_is_granted_in_its_host_call() {
+    let scratch = TempDir::new("locks");
+    let (locks, description, probe) = file(&scratch, "file");
+    set(probe.as_fd(), LockKind::Write, range(0, 9)).expect("free");
+    let place =
+        sleeper_place(locks.place_with_room(2, LockKind::Write, range(0, 9), true, &description));
+    let interrupt = Arc::new(Interrupt::default());
+    let mut grant = std::thread::scope(|scope| {
+        let waiting =
+            scope.spawn(|| locks.wait_on_host(2, LockKind::Write, range(0, 9), &interrupt, place));
+        set(probe.as_fd(), LockKind::Unlock, range(0, 9)).expect("releasable");
+        waiting.join().expect("the waiter does not panic")
+    })
+    .expect("granted")
+    .expect("nothing else came first");
+    placed(
+        locks.retry(
+            2,
+            LockKind::Write,
+            range(0, 9),
+            true,
+            LockRoom::default(),
+            Some(&mut grant),
+        ),
+        "the grant is recorded",
+    );
+    drop(grant);
+    assert!(taken(&probe, range(0, 9)), "the recorded grant stays");
+    assert_eq!(locks.waiting_requests(), 0);
+}
+
+/// Another holder of the set placed a lock in the range between the grant and
+/// its record: the grant is given back, and only that holder's lock stays.
+#[test]
+fn a_grant_the_set_cannot_record_leaves_the_host_with_what_the_holders_hold() {
+    let scratch = TempDir::new("locks");
+    let (locks, description, probe) = file(&scratch, "file");
+    set(probe.as_fd(), LockKind::Write, range(0, 9)).expect("free");
+    let place =
+        sleeper_place(locks.place_with_room(2, LockKind::Write, range(0, 9), true, &description));
+    set(probe.as_fd(), LockKind::Unlock, range(0, 9)).expect("releasable");
+    let interrupt = Arc::new(Interrupt::default());
+    let mut grant = locks
+        .wait_on_host(2, LockKind::Write, range(0, 9), &interrupt, place)
+        .expect("granted")
+        .expect("nothing else came first");
+    placed(
+        locks.place_with_room(1, LockKind::Read, range(5, 6), false, &description),
+        "the grant is not recorded yet",
+    );
+    let recorded = locks.retry(
+        2,
+        LockKind::Write,
+        range(0, 9),
+        true,
+        LockRoom::default(),
+        Some(&mut grant),
+    );
+    assert!(matches!(blocked(recorded), Blocked::ServerLock(_)));
+    drop(grant);
+    assert!(!taken(&probe, range(0, 4)), "given back");
+    assert!(!taken(&probe, range(7, 9)), "given back");
+    assert!(
+        test(probe.as_fd(), LockKind::Write, range(5, 6))
+            .expect("testable")
+            .is_some_and(|conflict| conflict.kind == LockKind::Read),
+        "the read lock of the other holder stays as it was"
+    );
+}
+
+/// The grant of a read request would turn the write lock into a read lock, so
+/// a write request, also one that does not wait, ends the host call of the
+/// sleeping read request and waits, holding no thread, until it has left.
+/// While the write request is queued, the read request waits behind it
+/// instead of sleeping in the host again.
+///
+/// The read request enters the sleepers as [`FileLocks::wait_on_host`] does
+/// before its call, so the write request finds it there.
+#[tokio::test]
+async fn a_write_lock_ends_the_host_call_of_an_overlapping_read_request_first() {
+    let scratch = TempDir::new("locks");
+    let (locks, description, probe) = file(&scratch, "file");
+    set(probe.as_fd(), LockKind::Write, range(5, 5)).expect("free");
+    let mut place =
+        sleeper_place(locks.place_with_room(2, LockKind::Read, range(0, 9), true, &description));
+    let read = (
+        LockKind::Read,
+        range(0, 9).as_held().expect("a valid range"),
+    );
+    let sleeping = Arc::new(Interrupt::default());
+    locks
+        .state()
+        .sleepers
+        .enter(read, &sleeping, &mut place)
+        .expect("the place is unspent");
+
+    let Blocked::Sleepers(mut leaving) =
+        blocked(locks.place_with_room(1, LockKind::Write, range(0, 2), false, &description))
+    else {
+        panic!("the read request sleeps in the way");
+    };
+    assert_eq!(
+        set_waiting(description.fd(), LockKind::Read, range(0, 9), &sleeping),
+        Err(Errno::INTR),
+        "the call of the read request is ended"
+    );
+    assert!(!sleeping.cancelled(), "the read request is tried again");
+    {
+        let mut left = std::pin::pin!(leaving.left());
+        assert!(crate::data::pending(&mut left).await, "it has not left yet");
+        locks.state().sleepers.leave(&sleeping);
+        left.await.expect("the set is there");
+    }
+
+    let Blocked::ServerLock(mut behind) =
+        blocked(locks.retry_with_room(2, LockKind::Read, range(0, 9)))
+    else {
+        panic!("the read request waits behind the queued write request");
+    };
+    let place = locks
+        .state()
+        .sleepers
+        .place(&mut LockRoom::default())
+        .expect("room for a sleeper");
+    assert!(
+        matches!(
+            locks.wait_on_host(2, LockKind::Read, range(0, 9), &sleeping, place),
+            Ok(None)
+        ),
+        "the read request does not sleep in the host again"
+    );
+    assert_eq!(locks.state().sleepers.len(), 0);
+
+    placed(
+        locks.retry(
+            1,
+            LockKind::Write,
+            range(0, 2),
+            false,
+            LockRoom::default(),
+            None,
+        ),
+        "free of the host lock",
+    );
+    behind.mark_unchanged();
+    drop(leaving);
+    assert!(
+        behind.has_changed().expect("the set is there"),
+        "the read request is told the queue is clear"
+    );
+    assert!(
+        test(probe.as_fd(), LockKind::Read, range(0, 2))
+            .expect("testable")
+            .is_some_and(|conflict| conflict.kind == LockKind::Write),
+        "the write lock is whole"
+    );
+    assert_eq!(locks.waiting_requests(), 1, "only the read request waits");
+}
+
+/// The host refuses the room for the entry of a request among the sleepers:
+/// the request parks on the memory instead of failing, and then sleeps.
+#[tokio::test]
+async fn a_request_refused_a_place_among_the_sleepers_parks_and_then_sleeps() {
+    let scratch = TempDir::new("locks");
+    let refusing = Arc::new(AtomicBool::new(true));
+    let memory = Memory::refusing({
+        let refusing = Arc::clone(&refusing);
+        move |ask| {
+            ask.is::<sleepers::Sleeper<(LockKind, LockRange)>>() && refusing.load(Ordering::SeqCst)
+        }
+    });
+    let (locks, description, probe) = file_in(&memory, &scratch, "file");
+    set(probe.as_fd(), LockKind::Write, range(0, 9)).expect("free");
+    let wait = |room| locks.place(2, LockKind::Write, range(0, 9), true, &description, room);
+    let Ok(Placed::NeedsRoom(wanted)) = wait(LockRoom::default()) else {
+        panic!("the host refuses the request a place among the sleepers");
+    };
+    assert_eq!(locks.waiting_requests(), 0, "nothing waits yet");
+
+    let mut obtained = std::pin::pin!(wanted.obtain());
+    assert!(crate::data::pending(&mut obtained).await, "the room parks");
+    refusing.store(false, Ordering::SeqCst);
+    memory.wake();
+    let room = obtained.await.expect("the set is still there");
+    refusing.store(true, Ordering::SeqCst);
+    let place = sleeper_place(wait(room));
+    assert_eq!(locks.waiting_requests(), 1);
+
+    set(probe.as_fd(), LockKind::Unlock, range(0, 9)).expect("releasable");
+    let interrupt = Arc::new(Interrupt::default());
+    let mut grant = locks
+        .wait_on_host(2, LockKind::Write, range(0, 9), &interrupt, place)
+        .expect("the place lets it sleep while the host refuses")
+        .expect("nothing else came first");
+    placed(
+        locks.retry(
+            2,
+            LockKind::Write,
+            range(0, 9),
+            true,
+            LockRoom::default(),
+            Some(&mut grant),
+        ),
+        "the grant is recorded",
+    );
+}
+
+#[test]
+fn releasing_the_set_ends_a_host_call_with_ebadf() {
+    let scratch = TempDir::new("locks");
+    let (locks, description, probe) = file(&scratch, "file");
+    set(probe.as_fd(), LockKind::Write, range(0, 9)).expect("free");
+    let place =
+        sleeper_place(locks.place_with_room(2, LockKind::Write, range(0, 9), true, &description));
+    let interrupt = Arc::new(Interrupt::default());
+    std::thread::scope(|scope| {
+        let waiting =
+            scope.spawn(|| locks.wait_on_host(2, LockKind::Write, range(0, 9), &interrupt, place));
+        locks.release_all();
+        assert!(matches!(
+            waiting.join().expect("the waiter does not panic"),
+            Err(errno) if errno == Errno::BADF
+        ));
+    });
+    set(probe.as_fd(), LockKind::Unlock, range(0, 9)).expect("releasable");
+    assert!(
+        test(probe.as_fd(), LockKind::Write, range(0, 9))
+            .expect("testable")
+            .is_none(),
+        "the released set took nothing"
+    );
+}
+
+#[test]
+fn a_flock_request_another_opener_is_in_the_way_of_is_granted_in_its_host_call() {
+    let scratch = TempDir::new("flocks");
+    let (flocks, description, other) = flock_file(&scratch, "file");
+    set_flock(other.as_fd(), FlockMode::Exclusive).expect("free");
+    let place = sleeper_place(flocks.place_with_room(1, FlockMode::Shared, true, &description));
+    let interrupt = Arc::new(Interrupt::default());
+    let mut grant = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| flocks.wait_on_host(1, FlockMode::Shared, &interrupt, place));
+        remove_flock(other.as_fd()).expect("releasable");
+        waiting.join().expect("the waiter does not panic")
+    })
+    .expect("granted")
+    .expect("nothing else came first");
+    placed(
+        flocks.retry(
+            1,
+            FlockMode::Shared,
+            true,
+            LockRoom::default(),
+            Some(&mut grant),
+        ),
+        "the grant is recorded",
+    );
+    drop(grant);
+    assert!(flock_refused(&other, FlockMode::Exclusive));
+    assert!(!flock_refused(&other, FlockMode::Shared));
 }

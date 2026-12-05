@@ -27,7 +27,7 @@ use crate::data::descriptor_budget::{DescriptorBudget, Pinned};
 use crate::data::handle::HandleTable;
 use voidport_memory::Places;
 
-use crate::data::ino::InoAllocator;
+use crate::data::ino::{InoAllocator, InoRoom, Numbered};
 use crate::data::leases::Leases;
 use crate::data::listener::Transport;
 use crate::data::locks::{LockSets, SynthesizedFlocks};
@@ -70,6 +70,15 @@ pub struct MountTarget {
     pub records: Arc<RecordStore>,
     pub subpath: NamespacePath,
     pub removed_names: RemovedNames,
+}
+
+/// The memory a mount takes, reserved before it so the mount does not fail for
+/// want of memory.
+#[derive(Debug)]
+pub struct MountRoom {
+    pub tables: TableRoom,
+    /// The place of the number of the mount root.
+    pub root_ino: InoRoom,
 }
 
 /// Produced together: the stat that decides whether ownership policy hides an
@@ -130,6 +139,10 @@ impl Session {
     /// [`crate::data::ids`]). The mount root is the one exemption: it is node
     /// id 1 in every session, so the walk of a reconnecting client from the
     /// root heals instead of aliasing.
+    ///
+    /// The mount root holds its ino as every node does, until the session
+    /// ends. A new number for it spends the place reserved in `room`. An open
+    /// that finds no descriptor left evicts cache slots to make room.
     pub fn mount(
         id: u64,
         token: String,
@@ -137,99 +150,48 @@ impl Session {
         registries: Registries,
         target: MountTarget,
         identity: Identity,
-        room: TableRoom,
+        room: MountRoom,
     ) -> Result<Self, Errno> {
-        let MountTarget {
-            namespace,
-            records,
-            subpath,
-            removed_names,
-        } = target;
-        let Registries {
-            namespaces,
-            peers,
-            leases,
-            synthesized_flocks,
-        } = registries;
-        let Identity {
-            ino,
-            generations,
-            budget,
-            synthesized_times,
-            releases,
-        } = identity;
-        let context = namespace.rules().walk(&subpath).ok_or(Errno::NOENT)?;
+        let MountRoom {
+            tables,
+            mut root_ino,
+        } = room;
+        let context = target
+            .namespace
+            .rules()
+            .walk(&target.subpath)
+            .ok_or(Errno::NOENT)?;
         let recalls = Recalls::new();
-        let handles = HandleTable::new(generations.space(), room.memory());
-        let locks = Arc::new(LockSets::new(room.memory()));
-        let mut nodes = NodeTable::new(room, generations.space(), releases);
-        match context.state() {
-            voidport_rules::DirState::Synthesized => {
-                let root_ino = ino.synthesized(namespace.name(), context.path());
-                nodes.install_root(
-                    NodeKey::Directory(context.path().clone()),
-                    root_ino,
-                    context.path().clone(),
-                    NodeBacking::Synthesized,
-                );
-            }
-            voidport_rules::DirState::HostBacked { backing, mode } => {
-                let graft = namespace.grafts().graft_of(backing).ok_or(Errno::NOENT)?;
-                let fd = pin_relative_no_symlinks(graft, backing.relative())?;
-                let host = HostAttr::of(fd.as_fd())?;
-                if !host.kind().is_directory() {
-                    return Err(Errno::NOTDIR);
-                }
-                let root_ino = ino.host(host.host_identity());
-                // The mount root must be presentable: a root the ownership
-                // policy hides is a namespace the guest cannot see into.
-                let privileged = if namespace.privileged_bits() {
-                    crate::records::Privileged::Recorded(
-                        records.records().bits(&host.node_identity()),
-                    )
-                } else {
-                    crate::records::Privileged::Masked
-                };
-                if host
-                    .present(root_ino, namespace.ownership(), privileged)
-                    .is_none()
-                {
-                    return Err(Errno::NOENT);
-                }
-                // The mount root has no ancestor inside the namespace, so it
-                // reopens by descending from its graft.
-                let pin = budget.pin(
-                    Pinned {
-                        fd,
-                        path: context.path().clone(),
-                        backing: backing.clone(),
-                        identity: host.node_identity(),
-                        host_path: backing.clone(),
-                    },
-                    removed_names,
-                );
-                nodes.install_root(
-                    NodeKey::Directory(context.path().clone()),
-                    root_ino,
-                    context.path().clone(),
-                    NodeBacking::host(ROOT_NODE_ID, pin, *mode, &recalls, &leases),
-                );
-            }
-        }
+        let handles = HandleTable::new(identity.generations.space(), tables.memory());
+        let locks = Arc::new(LockSets::new(tables.memory()));
+        let mut nodes = NodeTable::new(
+            tables,
+            identity.generations.space(),
+            Arc::clone(&identity.releases),
+        );
+        install_mount_root(
+            &mut nodes,
+            &context,
+            &target,
+            &identity,
+            &registries,
+            &recalls,
+            &mut root_ino,
+        )?;
         Ok(Self {
             id,
             token,
             peer,
-            subpath,
-            name: namespace.name().clone(),
-            namespaces,
-            peers,
-            tombstone: namespace,
-            records,
-            ino,
-            synthesized_times,
-            budget,
-            removed_names,
+            subpath: target.subpath,
+            name: target.namespace.name().clone(),
+            namespaces: registries.namespaces,
+            peers: registries.peers,
+            tombstone: target.namespace,
+            records: target.records,
+            ino: identity.ino,
+            synthesized_times: identity.synthesized_times,
+            budget: identity.budget,
+            removed_names: target.removed_names,
             node_places: nodes.places(),
             nodes: Mutex::new(nodes),
             handle_places: handles.places(),
@@ -237,9 +199,85 @@ impl Session {
             connections: Mutex::default(),
             lock_set_places: locks.places(),
             locks,
-            synthesized_flocks,
-            leases,
+            synthesized_flocks: registries.synthesized_flocks,
+            leases: registries.leases,
             recalls,
         })
     }
+}
+
+fn install_mount_root(
+    nodes: &mut NodeTable,
+    context: &voidport_rules::DirContext,
+    target: &MountTarget,
+    identity: &Identity,
+    registries: &Registries,
+    recalls: &Arc<Recalls>,
+    root_ino: &mut InoRoom,
+) -> Result<(), Errno> {
+    match context.state() {
+        voidport_rules::DirState::Synthesized => {
+            let numbered = Numbered::synthesized(target.namespace.name(), context.path());
+            let number = identity.ino.hold(numbered, root_ino)?;
+            nodes.install_root(
+                NodeKey::Directory(context.path().clone()),
+                number.ino(),
+                context.path().clone(),
+                NodeBacking::Synthesized(Arc::new(number)),
+            );
+        }
+        voidport_rules::DirState::HostBacked { backing, mode } => {
+            let graft = target
+                .namespace
+                .grafts()
+                .graft_of(backing)
+                .ok_or(Errno::NOENT)?;
+            let fd = identity
+                .budget
+                .open_making_room(|| pin_relative_no_symlinks(graft, backing.relative()))?;
+            let host = HostAttr::of(fd.as_fd())?;
+            if !host.kind().is_directory() {
+                return Err(Errno::NOTDIR);
+            }
+            let number = identity
+                .ino
+                .hold(Numbered::host(host.host_identity()), root_ino)?;
+            let ino = number.ino();
+            // The mount root must be presentable: a root the ownership
+            // policy hides is a namespace the guest cannot see into.
+            let privileged = if target.namespace.privileged_bits() {
+                crate::records::Privileged::Recorded(
+                    target.records.records().bits(&host.node_identity()),
+                )
+            } else {
+                crate::records::Privileged::Masked
+            };
+            if host
+                .present(ino, target.namespace.ownership(), privileged)
+                .is_none()
+            {
+                return Err(Errno::NOENT);
+            }
+            // The mount root has no ancestor inside the namespace, so it
+            // reopens by descending from its graft.
+            let pin = identity.budget.pin(
+                Pinned {
+                    fd,
+                    path: context.path().clone(),
+                    backing: backing.clone(),
+                    identity: host.node_identity(),
+                    host_path: backing.clone(),
+                },
+                target.removed_names,
+                number,
+            );
+            nodes.install_root(
+                NodeKey::Directory(context.path().clone()),
+                ino,
+                context.path().clone(),
+                NodeBacking::host(ROOT_NODE_ID, pin, *mode, recalls, &registries.leases),
+            );
+        }
+    }
+    Ok(())
 }

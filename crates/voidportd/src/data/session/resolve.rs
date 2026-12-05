@@ -8,6 +8,7 @@ use voidport_rules::{DirContext, EffectiveMode, HostBacking, Name, NamespacePath
 
 use super::{PrivilegedView, Resolved, Session};
 use crate::data::descriptor_budget::{NodePin, Pinned};
+use crate::data::ino::{InoHold, Numbered};
 use crate::data::node::{
     Found, GivenName, GuestName, HostName, Interned, Node, NodeBacking, NodeKey, NodeRoom,
     Placement,
@@ -46,6 +47,28 @@ struct PinnedEntry {
     given: Option<GivenName>,
 }
 
+/// What the stat of a host-backed name shows before anything is opened.
+#[derive(Debug)]
+enum Revisit {
+    /// The node the session has for the file found, its lookup counted.
+    Known(Resolved),
+    /// The session has no node for the file found, so the name is opened and
+    /// its entry admitted.
+    Unseen(Unseen),
+}
+
+/// A host-backed name stat'd and not opened yet.
+#[derive(Debug)]
+struct Unseen {
+    path: NamespacePath,
+    host_path: HostBacking,
+    given: Option<GivenName>,
+    /// The number of the file the stat found, where it is kept, held until
+    /// the node is admitted, so a memory pressure in between cannot renumber
+    /// the entry.
+    kept: Option<InoHold>,
+}
+
 impl Session {
     pub(super) fn lookup(
         &self,
@@ -80,15 +103,30 @@ impl Session {
         } = admission;
         match namespace.rules().resolve(&parent.context, name) {
             Resolution::Nonexistent => Err(Errno::NOENT),
-            Resolution::SynthesizedDir => Ok(self.admit_synthesized(
-                namespace,
-                parent.context.path().child(name),
-                admission.room,
-            )),
+            Resolution::SynthesizedDir => {
+                self.admit_synthesized(namespace, parent.context.path().child(name), admission.room)
+            }
             Resolution::HostBacked { backing, mode } => {
                 self.admit_host(admission, HostBacked { backing, mode })
             }
         }
+    }
+
+    /// No host syscall runs under the node table. Every other operation of the
+    /// session needs it, so the lock is taken only for the table work and
+    /// released before the open. An open that finds no descriptor left evicts
+    /// cache slots to make room.
+    fn admit_host(&self, admission: Admission<'_>, backed: HostBacked) -> Result<Resolved, Errno> {
+        let site =
+            admission
+                .parent
+                .entry_site(admission.namespace, admission.name, &backed.backing)?;
+        let unseen = match self.revisit_by_stat(&admission, &site, &backed)? {
+            Revisit::Known(resolved) => return Ok(resolved),
+            Revisit::Unseen(unseen) => unseen,
+        };
+        let fd = self.budget.open_making_room(|| site.open(admission.name))?;
+        self.admit_opened(admission, fd, unseen, backed)
     }
 
     /// The name is stat'd before anything is opened. An entry hidden by the
@@ -96,71 +134,107 @@ impl Session {
     /// the file found is used, and its lookup counted, without opening the
     /// file.
     ///
-    /// No host syscall runs under the node table. Every other operation of the
-    /// session needs it, so the lock is taken only for the table work and
-    /// released before the open.
-    fn admit_host(
+    /// Every node holds the number of its file, so only a file whose number
+    /// is kept can have one, and the stat takes no place of the room. The
+    /// place goes to the number of the file the open finds, also where the
+    /// name was replaced in between.
+    fn revisit_by_stat(
         &self,
-        admission: Admission<'_>,
-        HostBacked { backing, mode }: HostBacked,
-    ) -> Result<Resolved, Errno> {
+        admission: &Admission<'_>,
+        site: &EntrySite<'_>,
+        backed: &HostBacked,
+    ) -> Result<Revisit, Errno> {
         let Admission {
             namespace,
             privileged,
             parent,
             name,
-            room,
+            ..
         } = admission;
-        let site = parent.entry_site(namespace, name, &backing)?;
-        let host = site.stat(name)?;
+        let host = self.budget.open_making_room(|| site.stat(name))?;
         let identity = host.host_identity();
+        let unseen = Unseen {
+            path: parent.context.path().child(name),
+            host_path: site.host_path(name, &backed.backing),
+            given: self.given_name(|| {
+                self.budget
+                    .open_making_room(|| parent.given_name(namespace, name, &backed.backing))
+            }),
+            kept: self.ino.hold_known(Numbered::host(identity)),
+        };
+        let Some(ino) = unseen.kept.as_ref().map(InoHold::ino) else {
+            return Ok(Revisit::Unseen(unseen));
+        };
         let found = host.node_identity();
         let fresh = host
-            .present(
-                self.ino.host(identity),
-                namespace.ownership(),
-                privileged.of(&found),
-            )
+            .present(ino, namespace.ownership(), privileged.of(&found))
             .ok_or(Errno::NOENT)?;
-        let path = parent.context.path().child(name);
-        let key = NodeKey::of(&path, identity, mode);
-        let host_path = site.host_path(name, &backing);
-        let given = self.given_name(|| parent.given_name(namespace, name, &backing));
+        let key = NodeKey::of(&unseen.path, identity, backed.mode);
         let seen = {
             let mut nodes = self.nodes();
             let seen = nodes.revisit(
                 &key,
                 Some(Found {
                     identity: found,
-                    at: &host_path,
+                    at: &unseen.host_path,
                 }),
             );
-            if let (Some(node), Some(given)) = (&seen, &given) {
+            if let (Some(node), Some(given)) = (&seen, &unseen.given) {
                 nodes.record_name(node.id, given.clone());
             }
             seen
         };
-        if let Some(node) = seen {
-            return self.admit_existing(namespace, privileged, node, fresh, host_path);
+        match seen {
+            Some(node) => self
+                .admit_existing(namespace, privileged, node, fresh, unseen.host_path)
+                .map(Revisit::Known),
+            None => Ok(Revisit::Unseen(unseen)),
         }
+    }
+
+    /// `fd` is the entry opened at the name `unseen` describes.
+    fn admit_opened(
+        &self,
+        admission: Admission<'_>,
+        fd: OwnedFd,
+        unseen: Unseen,
+        HostBacked { backing, mode }: HostBacked,
+    ) -> Result<Resolved, Errno> {
+        let Admission {
+            namespace,
+            privileged,
+            room,
+            ..
+        } = admission;
+        let Unseen {
+            path,
+            host_path,
+            given,
+            kept,
+        } = unseen;
         let entry = PinnedEntry {
             path,
-            fd: site.open(name)?,
+            fd,
             host_path,
             backing,
             mode,
             given,
         };
-        self.admit_pinned_in(namespace, privileged, entry, room)
+        let admitted = self.admit_pinned_in(namespace, privileged, entry, room);
+        drop(kept);
+        admitted
     }
 
+    /// A new number spends the place `room` reserved for it.
     fn admit_synthesized(
         &self,
         namespace: &Namespace,
         path: NamespacePath,
         room: &mut NodeRoom,
-    ) -> Resolved {
-        let ino = self.ino.synthesized(&self.name, &path);
+    ) -> Result<Resolved, Errno> {
+        let number = self
+            .ino
+            .hold(Numbered::synthesized(&self.name, &path), room.inos())?;
         let admitted = self.rebind_position();
         let (node, _) = self.nodes().intern(
             room,
@@ -169,16 +243,16 @@ impl Session {
             admitted,
             |id| Node {
                 id,
-                ino,
+                ino: number.ino(),
                 path,
-                backing: NodeBacking::Synthesized,
+                backing: NodeBacking::Synthesized(Arc::new(number)),
             },
-        );
-        Resolved {
+        )?;
+        Ok(Resolved {
             attr: synthesized_attr(node.ino, namespace.ownership(), self.synthesized_times),
             node,
             kind: FileKind::Directory,
-        }
+        })
     }
 
     /// The host path comes from the site, so the node reopens by the name this
@@ -248,7 +322,8 @@ impl Session {
         } = entry;
         let host = HostAttr::of(fd.as_fd())?;
         let identity = host.host_identity();
-        let ino = self.ino.host(identity);
+        let number = self.ino.hold(Numbered::host(identity), room.inos())?;
+        let ino = number.ino();
         // The ownership filter runs on the entry just opened: an entry hidden
         // by the ownership policy does not exist.
         let found = host.node_identity();
@@ -266,6 +341,7 @@ impl Session {
                 host_path: host_path.clone(),
             },
             self.removed_names,
+            number,
         );
         let found = Found {
             identity: found,
@@ -285,7 +361,7 @@ impl Session {
                     self.recalls(),
                     &self.leases,
                 ),
-            });
+            })?;
             if let Some(given) = given {
                 nodes.record_name(interned.0.id, given);
             }
@@ -383,7 +459,10 @@ impl Session {
         // A re-targeted rule names another graft. Its own root has no parent
         // inside the namespace, so it is not created or removed through the
         // directory that merely shows it.
-        let Some((directory, last)) = grafted_parent(&namespace, &backing)? else {
+        let Some((directory, last)) = self
+            .budget
+            .open_making_room(|| grafted_parent(&namespace, &backing))?
+        else {
             return Err(Errno::PERM);
         };
         Ok(Site {
@@ -411,8 +490,8 @@ enum EntrySite<'a> {
 }
 
 impl EntrySite<'_> {
-    /// A child is stat'd by name, `AT_SYMLINK_NOFOLLOW`, so a name that turns
-    /// out to be hidden or already known costs no descriptor. An entry in
+    /// A child is stat'd by name, `AT_SYMLINK_NOFOLLOW`, so a name already
+    /// known, or hidden with its number kept, costs no descriptor. An entry in
     /// another graft can only be reached by a contained walk, which opens it.
     fn stat(&self, name: &Name) -> Result<HostAttr, Errno> {
         match self {
@@ -670,5 +749,106 @@ impl ParentDir {
         self.child_slot(name, backing)
             .map(|pin| opened(pin, namespace))
             .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use voidport_memory::Memory;
+
+    use super::*;
+    use crate::data::conn::tests::harness::Plane;
+    use crate::data::ino::InoRoom;
+    use crate::data::ino::tests::fill;
+    use crate::data::node::ROOT_NODE_ID;
+
+    fn name(raw: &str) -> Name {
+        Name::new(raw).expect("a valid name")
+    }
+
+    /// The one session mounted on `harness`.
+    fn mounted(harness: &Plane) -> Arc<Session> {
+        let mut sessions = Vec::new();
+        harness
+            .plane
+            .sessions()
+            .walk(|session| sessions.push(Arc::clone(session)));
+        sessions.pop().expect("the mounted session")
+    }
+
+    /// The room has one place for a number, the map of the numbers none
+    /// beyond it, and the host refuses every allocation. The stat of the
+    /// replaced file must not spend that place, or the number of the file the
+    /// open finds would need another.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_name_replaced_between_its_stat_and_its_open_takes_the_one_place_of_its_room() {
+        let refusing = Arc::new(AtomicBool::new(false));
+        let memory = Memory::refusing({
+            let refusing = Arc::clone(&refusing);
+            move |_| refusing.load(Ordering::SeqCst)
+        });
+        let harness = Plane::start_with("resolve-replaced", memory);
+        let (client, serving) = harness.mount().await;
+        let session = mounted(&harness);
+        let namespace = session.namespace();
+        let privileged = session.privileged(&namespace);
+        let root = session.node(ROOT_NODE_ID).expect("the mount root");
+        let mut graft_room = session.node_room().await;
+        let graft = session
+            .lookup(
+                &namespace,
+                &privileged,
+                &root,
+                &name("tree"),
+                &mut graft_room,
+            )
+            .expect("the graft")
+            .node;
+        drop(graft_room);
+        let parent = ParentDir::of(&namespace, &graft).expect("a directory");
+        let victim = name("victim");
+        drop(harness.file("victim", b"first"));
+        let Resolution::HostBacked { backing, mode } =
+            namespace.rules().resolve(&parent.context, &victim)
+        else {
+            panic!("the name is host-backed");
+        };
+        let backed = HostBacked { backing, mode };
+        let site = parent
+            .entry_site(&namespace, &victim, &backed.backing)
+            .expect("a site");
+
+        let numbers = fill(&session.ino);
+        let mut node_room = session.node_room().await;
+        refusing.store(true, Ordering::SeqCst);
+        let surplus: Vec<InoRoom> = std::iter::from_fn(|| session.ino.try_room(1)).collect();
+        let admission = Admission {
+            namespace: &namespace,
+            privileged: &privileged,
+            parent: &parent,
+            name: &victim,
+            room: &mut node_room,
+        };
+        let Revisit::Unseen(unseen) = session
+            .revisit_by_stat(&admission, &site, &backed)
+            .expect("the first file is stat'd")
+        else {
+            panic!("the session has no node for the first file");
+        };
+        let replacement = harness.file("replacement", b"second");
+        std::fs::rename(&replacement, harness.scratch.join("tree/victim")).expect("replaced");
+        let opened = site.open(&victim).expect("the second file opens");
+        let resolved = session
+            .admit_opened(admission, opened, unseen, backed)
+            .expect("the place of the room numbers the second file");
+        assert_eq!(resolved.attr.size.get(), 6, "the second file is admitted");
+        assert!(node_room.is_spent());
+
+        refusing.store(false, Ordering::SeqCst);
+        drop((surplus, numbers, resolved));
+        drop(client);
+        serving.await.expect("the connection ends");
     }
 }

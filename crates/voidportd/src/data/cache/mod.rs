@@ -29,10 +29,12 @@
 //! first gets the lease ([`Grant::filling`]), so no page of the file is cached
 //! without one.
 
+mod breaking;
 mod contend;
 mod fill;
 mod grant;
 mod lease;
+mod pause;
 mod recall;
 #[cfg(test)]
 mod tests;
@@ -45,13 +47,14 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 use tokio::sync::Notify;
 
+use breaking::Breaking;
 use contend::{Need, Presence};
 use grant::Until;
 pub use grant::{Grant, Postponed, Unserved};
 pub use lease::Pages;
 use lease::{Kept, Lease, Then};
 
-use crate::data::descriptor_budget::{AskedBack, IdleLease, LeaseHolder};
+use crate::data::descriptor_budget::{AskedBack, IdleLease, LeaseHolder, OpenFailed};
 use crate::data::leases::{LeaseFile, Leases};
 use crate::data::locks::FollowsDescription;
 use crate::data::recall::{Delivery, Recalls};
@@ -87,6 +90,10 @@ struct State {
     /// [`Lease::Waiting`] to end.
     waiters: usize,
     pin: Option<NodeFd>,
+    /// The open in flight that waits for the kernel to end the break of a
+    /// lease of another process, which every wait of the cache for such a
+    /// break shares ([`FileCache::break_ended`]).
+    breaking: Option<Breaking>,
 }
 
 /// The state of a cache, locked. Its presence is published when the lock is
@@ -403,15 +410,27 @@ impl FileCache {
     /// The open never waits for the lease of another opener to break while it
     /// holds the lock of the cache, since the break of a lease of another
     /// session can need that lock. It starts the break, and the request waits
-    /// for it outside the lock.
+    /// for it outside the lock. An open that finds no descriptor left evicts
+    /// node slots to make room, and where none is left, the request gives the
+    /// idle lease the budget asks back outside the lock, and runs again.
     fn open_for(
         self: &Arc<Self>,
         pinned: &NodeFd,
         access: Access,
     ) -> Result<Arc<Description>, Unserved> {
-        match open_with(pinned.as_fd(), access, Description::open_without_waiting) {
-            Err(Errno::WOULDBLOCK) => Err(self.wait_for_break(pinned, access).into()),
-            opened => Ok(opened?),
+        let opened = self.leases.descriptor_budget().open_closing_node_slots(|| {
+            open_with(pinned.as_fd(), access, Description::open_without_waiting)
+        });
+        match opened {
+            Ok(description) => Ok(description),
+            Err(OpenFailed {
+                errno: Errno::WOULDBLOCK,
+                ..
+            }) => Err(self.wait_for_break(pinned, access).into()),
+            Err(OpenFailed { asked, .. }) if asked.asks_a_lease() => {
+                Err(self.give_back_first(asked).into())
+            }
+            Err(OpenFailed { errno, .. }) => Err(errno.into()),
         }
     }
 

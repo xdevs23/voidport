@@ -432,6 +432,7 @@ mod tests {
             .optional(|attempt| sets.promise(attempt))
             .expect("a place");
         sets.join(identity, &mut place)
+            .expect("the place of the set")
     }
 
     fn handle(scratch: &TempDir) -> FileHandle {
