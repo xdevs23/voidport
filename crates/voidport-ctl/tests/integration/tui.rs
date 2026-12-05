@@ -26,13 +26,13 @@ fn a_mutation_made_through_the_cli_reaches_a_watching_interface() {
 
     interface.focus(Screen::Namespaces);
     assert!(
-        interface.settle(|model| model.namespace_keys() == ["project"]),
+        interface.until(|model| model.namespace_keys() == ["project"]),
         "the interface never read the namespace list"
     );
 
     server.require_ok(&["namespace", "create", "from-the-cli"]);
     assert!(
-        interface.settle(|model| model
+        interface.until(|model| model
             .namespace_keys()
             .iter()
             .any(|key| key == "from-the-cli")),
@@ -42,14 +42,14 @@ fn a_mutation_made_through_the_cli_reaches_a_watching_interface() {
     interface.model.namespace_selection.select("project");
     interface.focus(Screen::Rules);
     assert!(
-        interface.settle(|model| model.rule_keys() == ["/project"]),
+        interface.until(|model| model.rule_keys() == ["/project"]),
         "the interface never read the rule list"
     );
     server.require_ok(&[
         "rule", "add", "project", "/extra", "--mode", "ro", "--target", "extra",
     ]);
     assert!(
-        interface.settle(|model| model.rule_keys().iter().any(|key| key == "/extra")),
+        interface.until(|model| model.rule_keys().iter().any(|key| key == "/extra")),
         "the CLI's rule never reached the interface"
     );
 
@@ -57,7 +57,7 @@ fn a_mutation_made_through_the_cli_reaches_a_watching_interface() {
     interface.model.namespace_selection.select("from-the-cli");
     server.require_ok(&["namespace", "delete", "from-the-cli"]);
     assert!(
-        interface.settle(|model| model.namespace_selection.selected().is_none()),
+        interface.until(|model| model.namespace_selection.selected().is_none()),
         "the deleted namespace kept the selection"
     );
     assert!(

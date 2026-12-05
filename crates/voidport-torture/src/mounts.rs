@@ -36,16 +36,6 @@ impl TortureMount {
         &self.url
     }
 
-    #[cfg(test)]
-    pub(crate) fn unmounted(mountpoint: PathBuf, url: MountUrl) -> Self {
-        Self {
-            mount: None,
-            mountpoint,
-            url,
-            listed: None,
-        }
-    }
-
     /// A worker that still uses the mount when this runs is waited for.
     ///
     /// # Errors
@@ -215,6 +205,17 @@ pub(crate) mod tests {
         Launch {
             program: Program::current_executable().to_path_buf(),
             arguments: vec![GUARDIAN.into()],
+        }
+    }
+
+    /// A mount of `url` that was never made, for code that only reads where a
+    /// mount is and what it serves.
+    pub(crate) fn unmounted_mount(mountpoint: PathBuf, url: MountUrl) -> TortureMount {
+        TortureMount {
+            mount: None,
+            mountpoint,
+            url,
+            listed: None,
         }
     }
 

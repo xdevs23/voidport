@@ -10,17 +10,18 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
+use procfs::ProcError;
+use procfs::process::{Process, Syscall};
 use rustix::io::Errno;
-use rustix::process::Signal;
+use rustix::process::{Pid, Signal};
 use support::daemon::{
-    CONTENTS, Ground, PATIENCE, Restartable, eventually, reconnected_after, runtime, state_file,
+    CONTENTS, Ground, Restartable, reconnected_after, runtime, state_file,
     state_file_hiding_children, state_file_read_only, state_file_retargeted,
     state_file_without_the_namespace, state_file_without_the_tree, state_is,
 };
@@ -28,6 +29,7 @@ use support::{TempDir, errno, preflight, temp_dir_for_mounts};
 use voidport::client::{Caller, Client, Death, Interrupt, MountState, Origin};
 use voidport::mount::{MountOptions, Reach, TeardownError};
 use voidport_spawn::{Program, Stream};
+use voidport_test_support::until;
 
 /// How many reconnect attempts fail while a request waits for the server.
 const ATTEMPTS: usize = 5;
@@ -58,15 +60,30 @@ fn a_restart_heals_paths_and_stales_open_descriptors() {
 
     let stop = Arc::new(AtomicBool::new(false));
     let failures: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let workers: Vec<_> = (0..4)
-        .map(|index| {
+    let rounds: Vec<Arc<AtomicUsize>> = (0..4).map(|_| Arc::default()).collect();
+    let workers: Vec<_> = rounds
+        .iter()
+        .enumerate()
+        .map(|(index, rounds)| {
             let stop = Arc::clone(&stop);
             let failures = Arc::clone(&failures);
+            let rounds = Arc::clone(rounds);
             let root = guest.root().to_path_buf();
-            std::thread::spawn(move || walk(&root, index, &stop, &failures))
+            std::thread::spawn(move || walk(&root, index, &stop, &failures, &rounds))
         })
         .collect();
-    std::thread::sleep(Duration::from_millis(200));
+    let a_worker_ended = || workers.iter().any(JoinHandle::is_finished);
+    let every_worker_reached = |reached: &[usize]| {
+        rounds
+            .iter()
+            .zip(reached)
+            .all(|(rounds, &reached)| rounds.load(Ordering::Acquire) >= reached)
+    };
+    let begun = vec![1; rounds.len()];
+    until(
+        || a_worker_ended() || ground.server.has_exited(),
+        || every_worker_reached(&begun),
+    );
 
     ground.server.kill();
     // Waiting for the mount to notice makes the creates below provably queued:
@@ -74,16 +91,17 @@ fn a_restart_heals_paths_and_stales_open_descriptors() {
     // written before the socket reports its death, and a written mutation is a
     // not sent again, unlike a request that was only queued.
     let client = guest.client();
-    assert!(
-        eventually(PATIENCE, || client.state() != MountState::Connected),
-        "the mount never noticed its server had gone"
-    );
+    state_is(&client, |state| state != MountState::Connected);
 
     // Creates issued while the server is down are queued: they never reached a
     // socket, so they are sent as they are once the handshake is back.
+    let (started, creating) = mpsc::channel();
     let created = {
         let root = guest.root().to_path_buf();
         std::thread::spawn(move || {
+            started
+                .send(rustix::thread::gettid())
+                .expect("the test waits for the creating thread");
             (0..3)
                 .map(|index| {
                     let path = root.join(format!("tree/created-{index}"));
@@ -92,14 +110,23 @@ fn a_restart_heals_paths_and_stales_open_descriptors() {
                 .collect::<Vec<_>>()
         })
     };
-    std::thread::sleep(Duration::from_millis(150));
+    let creator = creating.recv().expect("the creating thread starts");
+    wait_in_open(creator, || created.is_finished());
     ground.server.start_again();
 
     let created = created.join().expect("the create thread finishes");
     for outcome in created {
         outcome.expect("a create that waited across the gap completes");
     }
-    std::thread::sleep(Duration::from_millis(500));
+    // Two more rounds include one whole round that started after the restart.
+    let restarted: Vec<usize> = rounds
+        .iter()
+        .map(|rounds| rounds.load(Ordering::Acquire) + 2)
+        .collect();
+    until(
+        || a_worker_ended() || ground.server.has_exited(),
+        || every_worker_reached(&restarted),
+    );
     stop.store(true, Ordering::Relaxed);
     for worker in workers {
         worker.join().expect("a worker finishes");
@@ -123,16 +150,13 @@ fn a_restart_heals_paths_and_stales_open_descriptors() {
     );
     // The read is the same loss: the attributes revalidated before it belong
     // to a node that is gone.
-    assert!(
-        eventually(PATIENCE, || {
-            let mut after = Vec::new();
-            held.seek(SeekFrom::Start(0)).is_ok()
-                && held
-                    .read_to_end(&mut after)
-                    .is_err_and(|error| stale(&error))
-        }),
-        "a read through the dead session's handle never reported the loss"
-    );
+    ground.server.until(|| {
+        let mut after = Vec::new();
+        held.seek(SeekFrom::Start(0)).is_ok()
+            && held
+                .read_to_end(&mut after)
+                .is_err_and(|error| stale(&error))
+    });
     assert_eq!(
         fs::read(guest.path("tree/data.bin")).expect("reopening works"),
         CONTENTS
@@ -154,8 +178,14 @@ fn stale(error: &std::io::Error) -> bool {
 /// only with the plain stale errno, never with `EIO`.
 ///
 /// Violations are collected instead of asserted so that the test can report all
-/// of them at once.
-fn walk(root: &Path, index: usize, stop: &AtomicBool, failures: &Mutex<Vec<String>>) {
+/// of them at once. `rounds` counts the rounds completed.
+fn walk(
+    root: &Path,
+    index: usize,
+    stop: &AtomicBool,
+    failures: &Mutex<Vec<String>>,
+    rounds: &AtomicUsize,
+) {
     let mut round = 0usize;
     while !stop.load(Ordering::Relaxed) {
         round += 1;
@@ -188,8 +218,28 @@ fn walk(root: &Path, index: usize, stop: &AtomicBool, failures: &Mutex<Vec<Strin
         if let Err(error) = listed {
             bound_to_a_handle("readdir", &error);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        rounds.store(round, Ordering::Release);
+        std::thread::yield_now();
     }
+}
+
+/// Returns once the thread `thread` of this process sleeps in `openat`, as a
+/// create does while it waits for the mount to answer. A thread that is running
+/// does not count, and neither does one that sleeps in another system call.
+///
+/// Fails once `ended` reports that the thread has returned.
+fn wait_in_open(thread: Pid, ended: impl Fn() -> bool) {
+    let thread = Process::new(thread.as_raw_nonzero().get()).expect("the thread is in /proc");
+    until(ended, || match thread.syscall() {
+        Ok(Syscall::Blocked {
+            syscall_number: libc::SYS_openat,
+            ..
+        }) => true,
+        // `procfs` fails on the short line that `/proc/<pid>/syscall` shows
+        // for a thread asleep outside of a system call.
+        Ok(_) | Err(ProcError::InternalError(_)) => false,
+        Err(error) => panic!("the system call of the thread cannot be listed: {error}"),
+    });
 }
 
 /// Polls `request` once. A request that finds no session waits for one before
@@ -506,11 +556,7 @@ fn a_reconnecting_mount_unmounts_without_waiting_for_its_server() {
 
     let client = guest.client();
     ground.server.kill();
-    assert!(
-        eventually(PATIENCE, || client.state() == MountState::Reconnecting),
-        "the mount never noticed its server had gone (it is {:?})",
-        client.state()
-    );
+    state_is(&client, |state| state == MountState::Reconnecting);
 
     guest
         .unmount()
@@ -530,11 +576,7 @@ fn a_mount_comes_up_while_another_mount_of_the_process_waits_with_a_file_open() 
 
     let client = guest.client();
     waiting.server.kill();
-    assert!(
-        eventually(PATIENCE, || client.state() == MountState::Reconnecting),
-        "the mount never noticed its server had gone (it is {:?})",
-        client.state()
-    );
+    state_is(&client, |state| state == MountState::Reconnecting);
 
     let _other = other.mount("other");
     let late = Ground::start("late");
@@ -571,11 +613,7 @@ fn a_child_started_while_the_fusermount_helper_starts_gets_no_copy_of_its_socket
 
     let client = guest.client();
     waiting.server.kill();
-    assert!(
-        eventually(PATIENCE, || client.state() == MountState::Reconnecting),
-        "the mount never noticed its server had gone (it is {:?})",
-        client.state()
-    );
+    state_is(&client, |state| state == MountState::Reconnecting);
 
     let mountpoint = waiting.directory.directory("mnt-helper");
     let options = helper_mount_options(helper);
@@ -799,7 +837,9 @@ fn the_drop_of_a_session_leaves_a_mount_whose_connection_is_still_open() {
 /// Cancelling a task is not synchronous, so the attempt aborted by the failed
 /// teardown may still run when its replacement starts, and the mount must end
 /// up with one recovery it can still cancel. The mount reconnects after the
-/// failure, and the clean unmount that follows still ends it promptly.
+/// failure. It then loses its server again for good, and the unmount that
+/// follows runs against a recovery that can never succeed: it returns only if
+/// the teardown cancels the recovery it was handed back.
 #[test]
 fn an_unmount_the_kernel_refuses_hands_the_recovery_back() {
     preflight();
@@ -811,11 +851,7 @@ fn an_unmount_the_kernel_refuses_hands_the_recovery_back() {
 
     let client = guest.client();
     ground.server.kill();
-    assert!(
-        eventually(PATIENCE, || client.state() == MountState::Reconnecting),
-        "the mount never noticed its server had gone (it is {:?})",
-        client.state()
-    );
+    state_is(&client, |state| state == MountState::Reconnecting);
 
     let TeardownError::Unmount(refused) = guest
         .unmount()
@@ -837,15 +873,15 @@ fn an_unmount_the_kernel_refuses_hands_the_recovery_back() {
         CONTENTS
     );
 
+    ground.server.kill();
+    state_is(&client, |state| state == MountState::Reconnecting);
     drop(held);
-    let started = Instant::now();
     guest
         .unmount_once_unused()
-        .expect("the mountpoint comes down once it is idle");
+        .expect("the mountpoint comes down while its server stays away");
     assert_eq!(client.state(), MountState::Closed);
     assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "the teardown took {:?}, which is a recovery nobody could cancel",
-        started.elapsed()
+        ground.server.has_exited(),
+        "the server stayed away for the whole teardown"
     );
 }

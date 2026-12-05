@@ -1,6 +1,5 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixListener;
-use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use voidport_control::{Listener, OwnershipSpec, Request};
@@ -8,7 +7,7 @@ use voidport_tui::client::Session;
 use voidport_tui::event::Event;
 use voidport_tui::model::{Dialog, Screen, Tone};
 
-use voidport_test_support::tui::{Harness, PATIENCE};
+use voidport_test_support::tui::Harness;
 use voidport_test_support::{RunningServer, daemon_config};
 
 use crate::support::{STATE, TempDir, fixture, fixture_with};
@@ -31,7 +30,7 @@ fn attaching_reads_every_screen_and_quitting_leaves_the_server_serving() {
     // The fixture configures port 0, so the bound endpoint can only come from
     // the server.
     assert!(
-        harness.until(PATIENCE, |model| model.server.ready().is_some()),
+        harness.until(|model| model.server.ready().is_some()),
         "the overview never arrived: {:?}",
         harness.model.status
     );
@@ -53,7 +52,7 @@ fn attaching_reads_every_screen_and_quitting_leaves_the_server_serving() {
     );
 
     press(&mut harness, KeyCode::Char('2'));
-    assert!(harness.until(PATIENCE, |model| model.namespaces.ready().is_some()));
+    assert!(harness.until(|model| model.namespaces.ready().is_some()));
     assert_eq!(harness.model.namespace_keys(), vec!["project"]);
 
     for (key, screen) in [
@@ -64,12 +63,12 @@ fn attaching_reads_every_screen_and_quitting_leaves_the_server_serving() {
         press(&mut harness, key);
         assert_eq!(harness.model.screen, screen);
         assert!(
-            harness.until(PATIENCE, |model| model.namespace_spec().is_some()),
+            harness.until(|model| model.namespace_spec().is_some()),
             "{screen:?} never read its namespace"
         );
     }
     press(&mut harness, KeyCode::Char('6'));
-    assert!(harness.until(PATIENCE, |model| model.sessions.ready().is_some()));
+    assert!(harness.until(|model| model.sessions.ready().is_some()));
     press(&mut harness, KeyCode::Char('1'));
     assert_eq!(harness.model.screen, Screen::Overview);
 
@@ -86,7 +85,7 @@ fn the_overview_follows_a_listener_added_and_removed_while_it_watches() {
     let (directory, server) = fixture("listeners");
     let mut harness = Harness::attach(server.socket()).expect("the control socket accepts");
     assert!(
-        harness.until(PATIENCE, |model| model.server.ready().is_some()),
+        harness.until(|model| model.server.ready().is_some()),
         "the overview never arrived: {:?}",
         harness.model.status
     );
@@ -107,7 +106,7 @@ fn the_overview_follows_a_listener_added_and_removed_while_it_watches() {
         })
     };
     assert!(
-        harness.until(PATIENCE, |model| shows(model, &endpoint)),
+        harness.until(|model| shows(model, &endpoint)),
         "the added listener never appeared: {:?}",
         harness
             .model
@@ -120,7 +119,7 @@ fn the_overview_follows_a_listener_added_and_removed_while_it_watches() {
         endpoint: endpoint.clone(),
     });
     assert!(
-        harness.until(PATIENCE, |model| !shows(model, &endpoint)),
+        harness.until(|model| !shows(model, &endpoint)),
         "the removed listener never went away: {:?}",
         harness
             .model
@@ -137,16 +136,13 @@ fn namespace_create_and_delete_round_trip_behind_a_confirmation() {
     let (_directory, server) = fixture("namespaces");
     let mut harness = Harness::attach(server.socket()).expect("the control socket accepts");
     press(&mut harness, KeyCode::Char('2'));
-    assert!(harness.until(PATIENCE, |model| model.namespaces.ready().is_some()));
+    assert!(harness.until(|model| model.namespaces.ready().is_some()));
 
     press(&mut harness, KeyCode::Char('n'));
     type_text(&mut harness, "fresh");
     press(&mut harness, KeyCode::Enter);
     assert!(
-        harness.until(PATIENCE, |model| model
-            .namespace_keys()
-            .iter()
-            .any(|key| key == "fresh")),
+        harness.until(|model| lists_namespace(model, "fresh")),
         "the created namespace never appeared: {:?}",
         harness.model.status
     );
@@ -164,12 +160,13 @@ fn namespace_create_and_delete_round_trip_behind_a_confirmation() {
     );
     press(&mut harness, KeyCode::Char('y'));
     assert!(
-        harness.until(PATIENCE, |model| !model
-            .namespace_keys()
-            .iter()
-            .any(|key| key == "fresh")),
+        harness.until(|model| !lists_namespace(model, "fresh")),
         "the deleted namespace never went away"
     );
+}
+
+fn lists_namespace(model: &voidport_tui::Model, name: &str) -> bool {
+    model.namespace_keys().iter().any(|key| key == name)
 }
 
 #[test]
@@ -177,14 +174,14 @@ fn a_rejected_creation_renders_the_servers_error_and_changes_nothing() {
     let (_directory, server) = fixture("rejected");
     let mut harness = Harness::attach(server.socket()).expect("the control socket accepts");
     press(&mut harness, KeyCode::Char('2'));
-    assert!(harness.until(PATIENCE, |model| model.namespaces.ready().is_some()));
+    assert!(harness.until(|model| model.namespaces.ready().is_some()));
     let before = harness.model.namespace_keys();
 
     press(&mut harness, KeyCode::Char('n'));
     type_text(&mut harness, "project");
     press(&mut harness, KeyCode::Enter);
     assert!(
-        harness.until(PATIENCE, |model| model.status.tone == Tone::Failure),
+        harness.until(|model| model.status.tone == Tone::Failure),
         "the duplicate was not refused"
     );
     assert!(
@@ -200,7 +197,7 @@ fn rule_add_and_remove_round_trip() {
     let (_directory, server) = fixture("rules");
     let mut harness = Harness::attach(server.socket()).expect("the control socket accepts");
     press(&mut harness, KeyCode::Char('3'));
-    assert!(harness.until(PATIENCE, |model| model.namespace_spec().is_some()));
+    assert!(harness.until(|model| model.namespace_spec().is_some()));
     assert_eq!(harness.model.rule_keys(), vec!["/project"]);
 
     press(&mut harness, KeyCode::Char('a'));
@@ -210,10 +207,7 @@ fn rule_add_and_remove_round_trip() {
     type_text(&mut harness, "data");
     press(&mut harness, KeyCode::Enter);
     assert!(
-        harness.until(PATIENCE, |model| model
-            .rule_keys()
-            .iter()
-            .any(|key| key == "/added")),
+        harness.until(|model| lists_rule(model, "/added")),
         "the added rule never appeared: {:?}",
         harness.model.status
     );
@@ -222,12 +216,13 @@ fn rule_add_and_remove_round_trip() {
     press(&mut harness, KeyCode::Char('d'));
     press(&mut harness, KeyCode::Char('y'));
     assert!(
-        harness.until(PATIENCE, |model| !model
-            .rule_keys()
-            .iter()
-            .any(|key| key == "/added")),
+        harness.until(|model| !lists_rule(model, "/added")),
         "the removed rule never went away"
     );
+}
+
+fn lists_rule(model: &voidport_tui::Model, path: &str) -> bool {
+    model.rule_keys().iter().any(|key| key == path)
 }
 
 #[test]
@@ -235,7 +230,7 @@ fn the_ownership_editor_round_trips_the_whole_policy_including_sentinels() {
     let (_directory, server) = fixture("ownership");
     let mut harness = Harness::attach(server.socket()).expect("the control socket accepts");
     press(&mut harness, KeyCode::Char('4'));
-    assert!(harness.until(PATIENCE, |model| model.namespace_spec().is_some()));
+    assert!(harness.until(|model| model.namespace_spec().is_some()));
 
     press(&mut harness, KeyCode::Char('e'));
     let Some(Dialog::Form(form)) = &mut harness.model.dialog else {
@@ -248,7 +243,7 @@ fn the_ownership_editor_round_trips_the_whole_policy_including_sentinels() {
     press(&mut harness, KeyCode::Enter);
 
     assert!(
-        harness.until(PATIENCE, |model| matches!(
+        harness.until(|model| matches!(
             model.namespace_spec().map(|spec| &spec.ownership),
             Some(OwnershipSpec::Map { .. })
         )),
@@ -281,7 +276,7 @@ fn the_ownership_editor_round_trips_the_whole_policy_including_sentinels() {
     form.fields[4].value = "1001->1000, 1002->1000".to_owned();
     press(&mut harness, KeyCode::Enter);
     assert!(
-        harness.until(PATIENCE, |model| model.status.tone == Tone::Failure),
+        harness.until(|model| model.status.tone == Tone::Failure),
         "a non-injective map was accepted"
     );
     assert!(
@@ -305,11 +300,11 @@ fn the_permission_and_auth_setters_round_trip() {
     let (_directory, server) = fixture("modes");
     let mut harness = Harness::attach(server.socket()).expect("the control socket accepts");
     press(&mut harness, KeyCode::Char('5'));
-    assert!(harness.until(PATIENCE, |model| model.namespace_spec().is_some()));
+    assert!(harness.until(|model| model.namespace_spec().is_some()));
 
     press(&mut harness, KeyCode::Enter);
     assert!(
-        harness.until(PATIENCE, |model| model.status.tone == Tone::Success
+        harness.until(|model| model.status.tone == Tone::Success
             && model.status.message.contains("permission")),
         "the permission setter was not answered: {:?}",
         harness.model.status
@@ -318,8 +313,9 @@ fn the_permission_and_auth_setters_round_trip() {
     press(&mut harness, KeyCode::Char('j'));
     press(&mut harness, KeyCode::Enter);
     assert!(
-        harness.until(PATIENCE, |model| model.status.tone == Tone::Success
-            && model.status.message.contains("auth")),
+        harness.until(
+            |model| model.status.tone == Tone::Success && model.status.message.contains("auth")
+        ),
         "the auth setter was not answered: {:?}",
         harness.model.status
     );
@@ -339,12 +335,12 @@ fn a_restarted_server_is_reconnected_to_and_every_view_is_re_read() {
     let state_file = directory.join("state.toml");
     let mut harness = Harness::attach(server.socket()).expect("the control socket accepts");
     press(&mut harness, KeyCode::Char('2'));
-    assert!(harness.until(PATIENCE, |model| model.namespaces.ready().is_some()));
+    assert!(harness.until(|model| model.namespaces.ready().is_some()));
 
     server.stop();
     drop(server);
     assert!(
-        harness.until(PATIENCE, |model| !model.connection.is_connected()),
+        harness.until(|model| !model.connection.is_connected()),
         "the loss was never noticed"
     );
     assert!(
@@ -364,36 +360,36 @@ fn a_restarted_server_is_reconnected_to_and_every_view_is_re_read() {
         });
     }
     assert!(
-        harness.until(Duration::from_secs(20), |model| model
-            .connection
-            .is_connected()
-            && model
-                .namespace_keys()
-                .iter()
-                .any(|key| key == "after-restart")),
+        harness.until_served(
+            || restarted.has_exited(),
+            |model| model.connection.is_connected() && lists_namespace(model, "after-restart")
+        ),
         "the interface never caught up with the restarted server: {:?}",
         harness.model.status
     );
 }
 
+/// No server ever comes back on the socket, so a quit that waited for the
+/// reconnection, or for the pause of the worker between two attempts to end
+/// in one, would never return: the stop returning at all shows it waited for
+/// neither. The event channel of the worker then closes without a
+/// reconnection, which shows that no attempt outlived the quit.
 #[test]
-fn quitting_stays_instant_while_a_reconnection_is_pending() {
+fn quitting_ends_the_worker_while_a_reconnection_is_pending() {
     let (_directory, mut server) = fixture("quit-while-retrying");
     let mut harness = Harness::attach(server.socket()).expect("the control socket accepts");
-    assert!(harness.until(PATIENCE, |model| model.server.ready().is_some()));
+    assert!(harness.until(|model| model.server.ready().is_some()));
     server.stop();
     drop(server);
-    assert!(harness.until(PATIENCE, |model| !model.connection.is_connected()));
+    assert!(harness.until(|model| !model.connection.is_connected()));
 
-    // The worker sleeps between attempts; quitting must not wait for that.
     press(&mut harness, KeyCode::Char('q'));
     assert!(harness.model.finished);
-    let started = Instant::now();
     harness.stop();
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "quitting waited {:?} for the retry",
-        started.elapsed()
+        !harness.until(|model| model.connection.is_connected()),
+        "the worker reconnected after the quit: {:?}",
+        harness.model.connection
     );
 }
 
@@ -416,9 +412,12 @@ fn quitting_ends_a_request_that_gets_no_response() {
 
     let mut harness = Harness::attach(&socket).expect("the control socket accepts");
     assert!(
-        harness.until(PATIENCE, |_| request_arrived.try_recv().is_ok()),
-        "the interface sent no request"
+        harness.until(|model| model.connection.is_connected()),
+        "the interface never connected"
     );
+    request_arrived
+        .recv()
+        .expect("the interface sends a request");
     press(&mut harness, KeyCode::Char('q'));
     assert!(harness.model.finished);
     harness.stop();
@@ -451,7 +450,7 @@ fn a_reply_the_client_cannot_read_is_reported_without_dropping_the_connection() 
 
     let mut harness = Harness::attach(&socket).expect("the control socket accepts");
     assert!(
-        harness.until(PATIENCE, |model| model.server.failure().is_some()),
+        harness.until(|model| model.server.failure().is_some()),
         "the unreadable answer was never reported: {:?}",
         harness.model.status
     );
@@ -488,10 +487,7 @@ fn attaching_tails_the_log_file_the_server_names() {
     press(&mut harness, KeyCode::Char('7'));
     assert_eq!(harness.model.screen, Screen::Logs);
     assert!(
-        harness.until(PATIENCE, |model| model
-            .logs
-            .lines()
-            .any(|line| line.text.contains("started"))),
+        harness.until(|model| shows_log_line(model, "started")),
         "the log file was never tailed: {:?} {:?}",
         harness.model.log_file(),
         harness.model.logs.trouble
@@ -510,15 +506,16 @@ fn attaching_tails_the_log_file_the_server_names() {
         .expect("the log file writes");
     drop(file);
     assert!(
-        harness.until(PATIENCE, |model| model
-            .logs
-            .lines()
-            .any(|line| line.text.contains("something to say"))),
+        harness.until(|model| shows_log_line(model, "something to say")),
         "the tail did not follow the file"
     );
     assert!(harness.model.logs.following());
     assert_eq!(harness.model.logs.trouble, None);
     harness.stop();
+}
+
+fn shows_log_line(model: &voidport_tui::Model, text: &str) -> bool {
+    model.logs.lines().any(|line| line.text.contains(text))
 }
 
 #[test]
@@ -530,7 +527,7 @@ fn an_unreadable_log_file_is_named_and_the_interface_keeps_working() {
 
     press(&mut harness, KeyCode::Char('7'));
     assert!(
-        harness.until(PATIENCE, |model| model.logs.trouble.is_some()),
+        harness.until(|model| model.logs.trouble.is_some()),
         "an unreadable log file said nothing"
     );
     assert_eq!(
@@ -542,7 +539,7 @@ fn an_unreadable_log_file_is_named_and_the_interface_keeps_working() {
 
     press(&mut harness, KeyCode::Char('2'));
     assert!(
-        harness.until(PATIENCE, |model| model.namespaces.ready().is_some()),
+        harness.until(|model| model.namespaces.ready().is_some()),
         "an unreadable log file took the interface down with it"
     );
     assert_eq!(harness.model.namespace_keys(), vec!["project"]);

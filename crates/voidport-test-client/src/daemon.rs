@@ -4,7 +4,6 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout};
 use std::sync::Arc;
-use std::time::Duration;
 
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
@@ -17,10 +16,7 @@ use voidport_test_support::{
     ControlClient, ReadinessSocket, Startup, bound_vsock_port, kill_with_children, readable, until,
 };
 
-pub use crate::eventually;
 use crate::{Guest, TempDir, daemon_binary, temp_dir_for_mounts};
-
-pub const PATIENCE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub enum DataAddress {
@@ -150,7 +146,8 @@ impl Restartable {
         let state_file = directory.join("state.toml");
         let control = directory.join("control.sock");
         std::fs::write(&state_file, state).expect("a writable state file");
-        let readiness = ReadinessSocket::bind(directory.join("notify.sock"));
+        let readiness = ReadinessSocket::bind(directory.join("notify.sock"))
+            .expect("a bindable readiness socket");
         let mut launcher = Launcher::start(&daemon_binary(), &state_file, &control, readiness);
         launcher.launch();
         let data = address(&control);
@@ -229,11 +226,15 @@ impl Restartable {
         self.launcher.running
     }
 
+    /// Whether no server runs: none was started again since the last stop, or
+    /// the one started has exited by itself.
+    #[must_use]
+    pub fn has_exited(&self) -> bool {
+        self.launcher.running.is_none() || self.launcher.server_exited()
+    }
+
     pub fn until(&self, condition: impl FnMut() -> bool) {
-        until(
-            || self.launcher.running.is_none() || self.launcher.server_exited(),
-            condition,
-        );
+        until(|| self.has_exited(), condition);
     }
 
     /// The socket file is left behind.
@@ -340,7 +341,11 @@ impl Launcher {
         // already read into the buffer, or a pipe that becomes readable, is the
         // exit.
         if !self.started.buffer().is_empty()
-            || self.readiness.wait(self.started.get_ref()) == Startup::Exited
+            || self
+                .readiness
+                .wait(self.started.get_ref())
+                .expect("waiting for the readiness of the server")
+                == Startup::Exited
         {
             self.running = None;
             let event = self.event();

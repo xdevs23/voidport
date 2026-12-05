@@ -6,7 +6,6 @@ use std::fs;
 use std::io::{IsTerminal as _, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{DirEntryExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
-use std::time::Duration;
 
 use procfs::process::Process;
 use rustix::event::{PollFd, PollFlags, Timespec};
@@ -16,7 +15,7 @@ use support::mapping::SharedMapping;
 use support::relay::{Cut, Latch, Relay};
 use support::{
     Fixture, KilledOnDrop, MAPPED_GUEST_ID, MAPPED_HOST_ID, NOBODY_ID, allow_other_options,
-    as_unprivileged, errno, eventually, presented_mode, refuses_writes,
+    as_unprivileged, errno, presented_mode, refuses_writes,
 };
 use voidport::mount::{Access, FileIo, MountOptions, TeardownError};
 use voidport_proto::opcode::Opcode;
@@ -24,8 +23,6 @@ use voidport_spawn::{Program, Stream};
 use voidport_test_support::test_name;
 
 use crate::page_cache::PAGE;
-
-const PATIENCE: Duration = Duration::from_secs(10);
 
 #[test]
 fn the_worked_example_is_what_the_guest_sees() {
@@ -671,12 +668,7 @@ fn two_names_of_one_inode_show_one_number_across_a_forget() {
     fs::hard_link(guest.path("data.bin"), guest.path("data-again")).expect("linkable");
     let first = fs::symlink_metadata(guest.path("data.bin")).expect("stat");
 
-    support::drop_dentry_cache();
-    assert!(
-        eventually(PATIENCE, || session_nodes(&fixture) <= baseline),
-        "the kernel left the session holding {} nodes against a baseline of {baseline}",
-        session_nodes(&fixture)
-    );
+    forget_down_to(&fixture, baseline);
     let second = fs::symlink_metadata(guest.path("data-again")).expect("stat");
     assert_eq!(first.ino(), second.ino(), "one inode, two names");
 }
@@ -943,12 +935,7 @@ fn a_listing_larger_than_the_kernel_buffer_resumes_and_leaves_nothing_behind() {
     assert_eq!(names.len(), ENTRIES, "an entry was listed twice");
     assert_eq!(names, expected, "the walk and the directory disagree");
 
-    support::drop_dentry_cache();
-    assert!(
-        eventually(PATIENCE, || session_nodes(&fixture) <= baseline),
-        "a {ENTRIES}-entry walk left the session holding {} nodes against a baseline of {baseline}",
-        session_nodes(&fixture)
-    );
+    forget_down_to(&fixture, baseline);
 }
 
 #[test]
@@ -978,6 +965,11 @@ fn session_nodes(fixture: &Fixture) -> usize {
     let sessions = fixture.sessions();
     assert_eq!(sessions.len(), 1, "{sessions:?}");
     sessions[0].nodes
+}
+
+fn forget_down_to(fixture: &Fixture, baseline: usize) {
+    let forgotten = support::dropping_the_dentry_cache(|| session_nodes(fixture) <= baseline);
+    fixture.server.until(forgotten);
 }
 
 #[test]
@@ -1068,10 +1060,9 @@ fn a_rule_added_while_mounted_reaches_the_guest() {
         "rule", "add", "plain", "/added", "--mode", "rw", "--target", "added",
     ]));
 
-    assert!(
-        eventually(PATIENCE, || fs::metadata(guest.path("added")).is_ok()),
-        "the added rule never became visible"
-    );
+    fixture
+        .server
+        .until(|| fs::metadata(guest.path("added")).is_ok());
     assert_eq!(
         fs::read(guest.path("added/inside")).expect("readable"),
         b"added"
@@ -1085,16 +1076,13 @@ fn a_rule_added_while_mounted_reaches_the_guest() {
     ]));
 
     let probe = guest.path("tree/downgrade-probe");
-    assert!(
-        eventually(PATIENCE, || {
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&probe)
-                .err()
-                .is_some_and(|error| errno(&error) == libc_errno::ROFS)
-        }),
-        "the downgrade never reached a fresh open"
-    );
+    fixture.server.until(|| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&probe)
+            .err()
+            .is_some_and(|error| errno(&error) == libc_errno::ROFS)
+    });
 }
 
 #[test]
@@ -1115,14 +1103,10 @@ fn unmounting_is_clean_and_the_mountpoint_remounts() {
     guest
         .unmount_once_unused()
         .expect("a quiet mountpoint unmounts");
-    assert!(
-        eventually(PATIENCE, || fixture.sessions().is_empty()),
-        "the server never tore the session down"
-    );
-    assert!(
-        eventually(PATIENCE, || fixture.open_descriptors(&pinned) == baseline),
-        "the session leaked a pinned descriptor"
-    );
+    fixture.server.until(|| fixture.sessions().is_empty());
+    fixture
+        .server
+        .until(|| fixture.open_descriptors(&pinned) == baseline);
 
     let again = fixture.mount_with(
         "unmount",

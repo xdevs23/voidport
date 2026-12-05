@@ -93,65 +93,64 @@ impl<'table> MountTree<'table> {
 }
 
 #[cfg(test)]
-pub(crate) mod fixture {
+pub(crate) mod tests {
     use std::path::Path;
 
-    use procfs::process::MountInfo;
-
-    use super::MountId;
-
-    #[derive(Clone, Copy)]
-    pub(crate) enum Parent {
-        Itself,
-        Unlisted,
-        Mount(MountId),
-    }
-
-    pub(crate) struct TestMount<'path> {
-        pub(crate) parent: Parent,
-        pub(crate) device: &'path str,
-        pub(crate) root: &'path Path,
-        pub(crate) mount_point: &'path Path,
-    }
-
-    /// A mount table in which each mount names its parent by the id returned
-    /// when the parent was added.
-    #[derive(Default)]
-    pub(crate) struct Table(Vec<MountInfo>);
-
-    impl Table {
-        pub(crate) fn mount(&mut self, mount: &TestMount<'_>) -> MountId {
-            let id = MountId(i32::try_from(self.0.len() + 1).expect("a small table"));
-            let parent = match mount.parent {
-                Parent::Itself => id,
-                Parent::Unlisted => MountId(0),
-                Parent::Mount(parent) => parent,
-            };
-            let line = format!(
-                "{} {} {} {} {} rw shared:1 - fuse.voidport voidport rw",
-                id.0,
-                parent.0,
-                mount.device,
-                mount.root.display(),
-                mount.mount_point.display()
-            );
-            self.0
-                .push(MountInfo::from_line(&line).expect("a line of a mount table"));
-            id
-        }
-
-        pub(crate) fn mounts(&self) -> &[MountInfo] {
-            &self.0
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::fixture::{Parent, Table, TestMount};
+    use self::fixture::{Parent, Table, TestMount};
     use super::*;
+
+    pub(crate) mod fixture {
+        use std::path::Path;
+
+        use procfs::process::MountInfo;
+
+        use crate::mount_table::MountId;
+
+        #[derive(Clone, Copy)]
+        pub(crate) enum Parent {
+            Itself,
+            Unlisted,
+            Mount(MountId),
+        }
+
+        pub(crate) struct TestMount<'path> {
+            pub(crate) parent: Parent,
+            pub(crate) device: &'path str,
+            pub(crate) root: &'path Path,
+            pub(crate) mount_point: &'path Path,
+        }
+
+        /// A mount table in which each mount names its parent by the id
+        /// returned when the parent was added.
+        #[derive(Default)]
+        pub(crate) struct Table(Vec<MountInfo>);
+
+        impl Table {
+            pub(crate) fn mount(&mut self, mount: &TestMount<'_>) -> MountId {
+                let id = MountId(i32::try_from(self.0.len() + 1).expect("a small table"));
+                let parent = match mount.parent {
+                    Parent::Itself => id,
+                    Parent::Unlisted => MountId(0),
+                    Parent::Mount(parent) => parent,
+                };
+                let line = format!(
+                    "{} {} {} {} {} rw shared:1 - fuse.voidport voidport rw",
+                    id.0,
+                    parent.0,
+                    mount.device,
+                    mount.root.display(),
+                    mount.mount_point.display()
+                );
+                self.0
+                    .push(MountInfo::from_line(&line).expect("a line of a mount table"));
+                id
+            }
+
+            pub(crate) fn mounts(&self) -> &[MountInfo] {
+                &self.0
+            }
+        }
+    }
 
     fn mount_at(table: &mut Table, parent: Parent, mount_point: &str) -> MountId {
         table.mount(&TestMount {

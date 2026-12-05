@@ -3,36 +3,43 @@ mod silent_peer;
 
 use voidport_test_client as support;
 
+use std::convert::Infallible;
 use std::io::{Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::process::Child;
+use std::process::{Child, ExitStatus};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use event_line::{EndReason, EventKind, EventLine, EventMode, EventShare};
-use support::daemon::Restartable;
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::io::retry_on_intr;
+use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use support::daemon::{Restartable, reconnected_after};
 use support::{Lines, temp_dir_for_mounts};
+use tokio::sync::oneshot;
 use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
 use voidport_linux_limits::LIMITS;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, FrameWriter, Parsed};
 use voidport_proto::length::wire_len;
+use voidport_proto::message::RESPONSE_HEAD_LEN;
 use voidport_proto::opcode::Opcode;
+use voidport_proto::ops::connection::RetireResponse;
 use voidport_proto::ops::handshake::HelloReply;
+use voidport_proto::ops::node::StatfsResponse;
 use voidport_proto::ops::share::{
-    SHARE_KIND_DIRECTORY, SHARE_MODE_RO, ShareEntryHeader, ShareSnapshotBegin, ShareSnapshotEnd,
-    ShareSnapshotPart,
+    SHARE_KIND_DIRECTORY, SHARE_MODE_RO, ShareAdded, ShareEntryHeader, ShareSnapshotBegin,
+    ShareSnapshotEnd, ShareSnapshotPart,
 };
-use voidport_proto::ops::subscribe::SubscribeResponse;
+use voidport_proto::ops::subscribe::{SubscribeResponse, UnsubscribeResponse};
 use voidport_proto::piece::{self, Closing};
 use voidport_spawn::Program;
-use zerocopy::byteorder::little_endian::{U32, U64};
+use voidport_test_support::readable;
+use zerocopy::byteorder::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes as _, IntoBytes as _};
-
-const PATIENCE: Duration = Duration::from_secs(30);
 
 fn state_file(tree: &Path, socket: &Path) -> String {
     format!(
@@ -56,8 +63,8 @@ target = "{tree}"
     )
 }
 
-/// The lines are read with a deadline, so a test that waits for an event the
-/// command never emits fails instead of hanging.
+/// The lines are read until the command ends its output, so a test that waits
+/// for an event the command never emits fails once the command has exited.
 struct Stream {
     child: Child,
     lines: Lines,
@@ -74,13 +81,27 @@ impl Stream {
         Self { child, lines }
     }
 
-    fn next(&mut self) -> EventLine {
-        let line = match self.lines.next_within(PATIENCE) {
-            Ok(line) => line,
-            Err(error) => panic!(
-                "no event in time ({error:?}); child alive={:?}",
-                self.child.try_wait()
-            ),
+    /// The next event while `server` serves. A command whose server has exited
+    /// only tries to reconnect and emits nothing the test waits for, so the
+    /// wait fails then.
+    fn next(&mut self, server: &Restartable) -> EventLine {
+        let line = self.lines.next_unless(|| server.has_exited());
+        self.parse(line)
+    }
+
+    /// The next event while the server is away on purpose, which the command
+    /// itself reports.
+    fn next_while_the_server_is_away(&mut self) -> EventLine {
+        let line = self.lines.next();
+        self.parse(line)
+    }
+
+    fn parse(&mut self, line: Option<String>) -> EventLine {
+        let Some(line) = line else {
+            panic!(
+                "the command ended its output before the event: {:?}",
+                self.child.wait()
+            );
         };
         // Every line is parsed, which also checks the other stream: a diagnostic
         // on stdout instead of stderr fails here instead of quietly breaking the
@@ -89,23 +110,23 @@ impl Stream {
             .unwrap_or_else(|error| panic!("every line is one event object: {error} in {line:?}"))
     }
 
-    fn next_snapshot(&mut self) -> Vec<EventShare> {
+    fn next_snapshot(&mut self, server: &Restartable) -> Vec<EventShare> {
         loop {
-            if let EventLine::Snapshot { v, entries } = self.next() {
+            if let EventLine::Snapshot { v, entries } = self.next(server) {
                 assert_eq!(v, 1);
                 return entries;
             }
         }
     }
 
-    fn next_added(&mut self) -> (String, EventMode, EventKind) {
+    fn next_added(&mut self, server: &Restartable) -> (String, EventMode, EventKind) {
         loop {
             if let EventLine::Added {
                 v,
                 path,
                 mode,
                 kind,
-            } = self.next()
+            } = self.next(server)
             {
                 assert_eq!(v, 1);
                 return (path, mode, kind);
@@ -113,18 +134,18 @@ impl Stream {
         }
     }
 
-    fn next_removed(&mut self) -> String {
+    fn next_removed(&mut self, server: &Restartable) -> String {
         loop {
-            if let EventLine::Removed { v, path } = self.next() {
+            if let EventLine::Removed { v, path } = self.next(server) {
                 assert_eq!(v, 1);
                 return path;
             }
         }
     }
 
-    fn next_resumed(&mut self) {
+    fn next_resumed(&mut self, server: &Restartable) {
         loop {
-            if let EventLine::Resumed { v } = self.next() {
+            if let EventLine::Resumed { v } = self.next(server) {
                 assert_eq!(v, 1);
                 return;
             }
@@ -178,7 +199,7 @@ fn the_command_emits_the_documented_json_lines() {
 
     let mut stream = Stream::open(&server.url("work", ""));
 
-    let snapshot = stream.next_snapshot();
+    let snapshot = stream.next_snapshot(&server);
     assert_eq!(paths(&snapshot), vec!["/tree".to_owned()]);
     let entry = &snapshot[0];
     assert_eq!(entry.path, "/tree");
@@ -189,7 +210,7 @@ fn the_command_emits_the_documented_json_lines() {
         namespace: namespace("work"),
         rule: Rule::new("/tree/docs", ShareMode::Ro),
     });
-    let (path, mode, kind) = stream.next_added();
+    let (path, mode, kind) = stream.next_added(&server);
     assert_eq!(path, "/tree/docs");
     assert_eq!(mode, EventMode::Ro);
     assert_eq!(kind, EventKind::Unknown);
@@ -200,13 +221,13 @@ fn the_command_emits_the_documented_json_lines() {
         r#match: None,
         names_file: None,
     });
-    assert_eq!(stream.next_removed(), "/tree/docs");
+    assert_eq!(stream.next_removed(&server), "/tree/docs");
 
     server.connect().apply(&Request::NamespaceDelete {
         name: namespace("work"),
     });
     assert_eq!(
-        stream.next(),
+        stream.next(&server),
         EventLine::Ended {
             v: 1,
             reason: EndReason::NamespaceRemoved,
@@ -230,7 +251,7 @@ fn a_restart_brackets_the_outage_and_resumes_with_the_correct_set() {
     let mut server = Restartable::start(&directory, &state_file(&tree, &socket));
 
     let mut stream = Stream::open(&server.url("work", ""));
-    assert_eq!(paths(&stream.next_snapshot()), vec!["/tree"]);
+    assert_eq!(paths(&stream.next_snapshot(&server)), vec!["/tree"]);
 
     // The configuration the server comes back with is a different one: a second
     // graft, and the first one downgraded to read-only.
@@ -261,14 +282,20 @@ target = "{other}"
         other = other.display(),
     ));
 
-    assert_eq!(stream.next(), EventLine::Stalled { v: 1 });
-    assert_eq!(stream.next(), EventLine::Disconnected { v: 1 });
+    assert_eq!(
+        stream.next_while_the_server_is_away(),
+        EventLine::Stalled { v: 1 }
+    );
+    assert_eq!(
+        stream.next_while_the_server_is_away(),
+        EventLine::Disconnected { v: 1 }
+    );
 
     server.start_again();
 
-    stream.next_resumed();
+    stream.next_resumed(&server);
 
-    let snapshot = stream.next_snapshot();
+    let snapshot = stream.next_snapshot(&server);
     assert_eq!(
         paths(&snapshot),
         vec!["/other".to_owned(), "/tree".to_owned()]
@@ -286,7 +313,7 @@ target = "{other}"
         namespace: namespace("work"),
         rule: Rule::new("/other/inner", ShareMode::Rw),
     });
-    let (path, _, _) = stream.next_added();
+    let (path, _, _) = stream.next_added(&server);
     assert_eq!(path, "/other/inner");
 }
 
@@ -337,9 +364,7 @@ fn subscribe_and_unsubscribe_replay_idempotently() {
             .expect("a no-op");
     });
 
-    server.restart();
-    assert!(support::eventually(PATIENCE, || client.state()
-        == voidport::client::MountState::Connected));
+    reconnected_after(&client, || server.restart());
     runtime.block_on(async {
         client
             .unsubscribe(Caller::default())
@@ -439,12 +464,22 @@ fn one_subscription_per_mount_and_the_second_is_refused() {
 /// was first written to would re-subscribe on top of it and charge the consumer
 /// a second snapshot, or a `lapsed` line for a lapse that never happened. The
 /// stream records the connection that answered instead.
+///
+/// The server answers a statfs, the fence, with a share added under `/fence`
+/// on the subscribed connection, so every event the reconnect produced comes
+/// before that one.
 #[test]
 fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
-    use voidport::subscribe::ShareEvent;
+    use voidport::client::Origin;
+    use voidport::subscribe::{ShareEntry, ShareEvent};
     use voidport::url::Endpoint;
 
-    let (address, observed, replaying) = replaying_server();
+    let ReplayingServer {
+        address,
+        observed,
+        mut ended,
+        thread: replaying,
+    } = replaying_server();
     let endpoint = Endpoint::Tcp {
         host: address.ip().to_string(),
         port: address.port(),
@@ -452,26 +487,42 @@ fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
     let runtime = support::daemon::runtime();
 
     runtime.block_on(async move {
-        let (_client, mut shares) = mount_and_subscribe(&endpoint).await;
+        let (client, mut shares) =
+            await_while_serving(&mut ended, mount_and_subscribe(&endpoint)).await;
+        let opened = await_while_serving(&mut ended, shares.next()).await;
         assert!(
-            matches!(shares.next().await, Some(ShareEvent::Snapshot { entries }) if entries.is_empty()),
+            matches!(opened, Some(ShareEvent::Snapshot { entries }) if entries.is_empty()),
             "the stream opens with the snapshot the surviving connection sent"
         );
+        let (fenced, next) = await_while_serving(&mut ended, async {
+            tokio::join!(
+                client.statfs(Origin::default(), client.root_node_id()),
+                shares.next()
+            )
+        })
+        .await;
+        fenced.map(drop).expect("the server answers the fence");
         assert!(
-            tokio::time::timeout(Duration::from_millis(500), shares.next())
-                .await
-                .is_err(),
-            "one subscribe, one snapshot"
+            matches!(&next, Some(ShareEvent::Added(ShareEntry { path, .. })) if path == FENCE),
+            "one subscribe, one snapshot, and the fence next, not {next:?}"
+        );
+        assert_eq!(
+            shares.close().await,
+            Ok(()),
+            "the server confirms the unsubscribe"
         );
     });
 
     assert_eq!(
-        observed.recv_timeout(PATIENCE).expect("the server reports"),
+        observed.recv().expect("the server reports"),
         1,
         "the replacement connection was asked to subscribe exactly once"
     );
     replaying.join().expect("the replaying server returns");
 }
+
+/// The path of the share the server adds once it has answered the fence.
+const FENCE: &[u8] = b"/fence";
 
 fn answer_next_subscribe(stream: &mut TcpStream, frames: &[Vec<u8>]) {
     let request_id = read_subscribe(stream);
@@ -555,13 +606,12 @@ fn closing_a_client_ends_its_subscription_without_stalling() {
 #[test]
 fn closing_a_subscription_with_unread_notifications_ends_it() {
     use voidport::url::Endpoint;
-    use voidport_proto::ops::subscribe::UnsubscribeResponse;
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
     let address = listener.local_addr().expect("a bound address");
     let serving = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("the client connects");
-        handshake(&mut stream);
+        handshake(&mut stream, 1);
         let unread: Vec<Vec<u8>> = (0..3).flat_map(|_| snapshot(0, &[])).collect();
         answer_next_subscribe(&mut stream, &unread);
         let unsubscribe = read_frame(&mut stream).expect("an unsubscribe");
@@ -588,8 +638,6 @@ fn closing_a_subscription_with_unread_notifications_ends_it() {
     serving.join().expect("the server returns");
 }
 
-const QUIET: Duration = Duration::from_secs(2);
-
 fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
     let mut bytes = vec![0u8; FRAME_HEADER_LEN];
     stream.read_exact(&mut bytes).ok()?;
@@ -605,7 +653,7 @@ fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
     }
 }
 
-fn handshake(stream: &mut TcpStream) {
+fn handshake(stream: &mut TcpStream, connection_id: u64) {
     let hello = read_frame(stream).expect("a hello");
     let request_id = Frame::parse(&hello, &LIMITS)
         .expect("a well-framed hello")
@@ -622,7 +670,7 @@ fn handshake(stream: &mut TcpStream) {
             root_node_id: U64::new(1),
             protocol_version: U32::new(PROTOCOL_VERSION),
             flags: U32::ZERO,
-            connection_id: U64::new(1),
+            connection_id: U64::new(connection_id),
             token_len: wire_len(token.len()).expect("a token the frame carries"),
             reserved: U32::ZERO,
         },
@@ -641,6 +689,18 @@ fn notification<M: voidport_proto::message::NotificationBody>(body: &M) -> Vec<u
         .to_vec()
 }
 
+fn added(path: &[u8]) -> Vec<u8> {
+    let body = ShareAdded {
+        mode: U16::new(SHARE_MODE_RO),
+        kind: U16::new(SHARE_KIND_DIRECTORY),
+        path_len: wire_len(path.len()).expect("a path the wire carries"),
+    };
+    let mut buffer = vec![0u8; FRAME_HEADER_LEN + size_of::<ShareAdded>() + path.len()];
+    let mut writer = FrameWriter::notification(&mut buffer, &LIMITS, &body).expect("encodable");
+    writer.payload(path).expect("fits");
+    writer.finish().expect("whole").to_vec()
+}
+
 /// The confirm of a subscribe, followed by `frames`.
 fn answer_subscribe(stream: &mut TcpStream, request_id: u64, frames: &[Vec<u8>]) {
     let subscribed = SubscribeResponse {
@@ -657,7 +717,7 @@ fn confirm<R: voidport_proto::message::ResponseBody>(
     request_id: u64,
     body: &R,
 ) {
-    let mut buffer = [0u8; 64];
+    let mut buffer = vec![0u8; FRAME_HEADER_LEN + RESPONSE_HEAD_LEN + size_of::<R>()];
     let confirm = FrameWriter::response(&mut buffer, &LIMITS, request_id, body)
         .and_then(FrameWriter::finish)
         .expect("encodable")
@@ -700,61 +760,185 @@ fn snapshot_server(frames: Vec<Vec<u8>>) -> (SocketAddr, JoinHandle<()>) {
     let address = listener.local_addr().expect("a bound address");
     let serving = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("the client connects");
-        stream
-            .set_read_timeout(Some(PATIENCE))
-            .expect("a settable timeout");
-        handshake(&mut stream);
+        handshake(&mut stream, 1);
         answer_next_subscribe(&mut stream, &frames);
         while read_frame(&mut stream).is_some() {}
     });
     (address, serving)
 }
 
-fn replaying_server() -> (SocketAddr, mpsc::Receiver<usize>, JoinHandle<()>) {
+struct ReplayingServer {
+    address: SocketAddr,
+    /// How many subscribes the replacement connection was asked for, sent
+    /// once the server has served its last request.
+    observed: mpsc::Receiver<usize>,
+    /// Closed once the thread of the server has ended, however it ended.
+    ended: oneshot::Receiver<Infallible>,
+    thread: JoinHandle<()>,
+}
+
+/// `work` waits for answers that only the thread of the replaying server
+/// gives, so it fails once that thread has ended instead of waiting for good
+/// while the client dials a server that is gone.
+async fn await_while_serving<T>(
+    ended: &mut oneshot::Receiver<Infallible>,
+    work: impl Future<Output = T>,
+) -> T {
+    tokio::select! {
+        done = work => done,
+        Err(error) = ended => panic!("the replaying server ended before it answered: {error}"),
+    }
+}
+
+fn replaying_server() -> ReplayingServer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
     let address = listener.local_addr().expect("a bound address");
     let (report, observed) = mpsc::channel();
+    let (serving, ended) = oneshot::channel::<Infallible>();
 
-    let replaying = std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
         // The first connection takes the `Subscribe` and dies holding it: the
         // written-but-unanswered state.
         let (mut first, _) = listener.accept().expect("the client connects");
-        first
-            .set_read_timeout(Some(PATIENCE))
-            .expect("a settable timeout");
-        handshake(&mut first);
+        handshake(&mut first, 1);
         let taken = read_frame(&mut first).expect("a subscribe");
         let (header, _) = FrameHeader::ref_from_prefix(&taken).expect("a header");
         assert_eq!(header.opcode.get(), Opcode::Subscribe.as_u16());
         drop(first);
 
-        let (mut second, _) = listener.accept().expect("the client reconnects");
-        second
-            .set_read_timeout(Some(PATIENCE))
-            .expect("a settable timeout");
-        handshake(&mut second);
-        let mut subscribes = 0;
-        while let Some(request) = read_frame(&mut second) {
-            let (header, _) = FrameHeader::ref_from_prefix(&request).expect("a header");
-            assert_eq!(
-                header.opcode.get(),
-                Opcode::Subscribe.as_u16(),
-                "this server is asked nothing else"
-            );
-            subscribes += 1;
-            answer_subscribe(&mut second, header.request_id.get(), &snapshot(0, &[]));
-            // From here the client owes this server nothing, so a quiet
-            // stretch ends the loop and reports.
-            second
-                .set_read_timeout(Some(QUIET))
-                .expect("a settable timeout");
-        }
+        let reconnected = Reconnected {
+            listener,
+            connections: Vec::new(),
+            subscribed: None,
+            subscribes: 0,
+        };
         report
-            .send(subscribes)
+            .send(reconnected.serve())
             .expect("the test waits for the report");
+        drop(serving);
     });
 
-    (address, observed, replaying)
+    ReplayingServer {
+        address,
+        observed,
+        ended,
+        thread,
+    }
+}
+
+/// The session the client reconnects to, served on every connection the client
+/// dials: the one the `Subscribe` is replayed on, and those of its pool, which
+/// carry the retire of the dead connection and the fence.
+struct Reconnected {
+    listener: TcpListener,
+    /// `None` once the client has closed it. The first connection was id 1,
+    /// so the one at index `i` is id `i + 2`.
+    connections: Vec<Option<TcpStream>>,
+    subscribed: Option<usize>,
+    subscribes: usize,
+}
+
+enum Ready {
+    Dialled,
+    Request(usize),
+}
+
+#[derive(PartialEq, Eq)]
+enum Served {
+    Continues,
+    Ended,
+}
+
+impl Reconnected {
+    /// Serves until the subscribed connection is unsubscribed or closed, and
+    /// returns how many subscribes arrived.
+    fn serve(mut self) -> usize {
+        loop {
+            let served = match self.next_ready() {
+                Ready::Dialled => {
+                    self.accept();
+                    Served::Continues
+                }
+                Ready::Request(index) => self.answer(index),
+            };
+            if served == Served::Ended {
+                return self.subscribes;
+            }
+        }
+    }
+
+    fn next_ready(&self) -> Ready {
+        let (indexes, open): (Vec<usize>, Vec<&TcpStream>) = self
+            .connections
+            .iter()
+            .enumerate()
+            .filter_map(|(index, connection)| Some((index, connection.as_ref()?)))
+            .unzip();
+        let mut descriptors = vec![PollFd::new(&self.listener, PollFlags::IN)];
+        descriptors.extend(
+            open.iter()
+                .map(|connection| PollFd::new(*connection, PollFlags::IN)),
+        );
+        retry_on_intr(|| poll(&mut descriptors, None))
+            .map(drop)
+            .expect("the connections are polled");
+        let ready = descriptors
+            .iter()
+            .position(|descriptor| !descriptor.revents().is_empty())
+            .expect("a poll without a timeout returns once a descriptor is ready");
+        match ready.checked_sub(1) {
+            None => Ready::Dialled,
+            Some(connection) => Ready::Request(indexes[connection]),
+        }
+    }
+
+    fn accept(&mut self) {
+        let mut dialled = self.listener.accept().expect("the client dials").0;
+        let connection_id = u64::try_from(self.connections.len() + 2).expect("a connection id");
+        handshake(&mut dialled, connection_id);
+        self.connections.push(Some(dialled));
+    }
+
+    fn answer(&mut self, index: usize) -> Served {
+        let connection = self.connections[index]
+            .as_mut()
+            .expect("an open connection");
+        let Some(request) = read_frame(connection) else {
+            self.connections[index] = None;
+            return if self.subscribed == Some(index) {
+                Served::Ended
+            } else {
+                Served::Continues
+            };
+        };
+        let frame = Frame::parse(&request, &LIMITS).expect("a well-framed request");
+        let request_id = frame.request_id();
+        match frame.opcode().expect("a known opcode") {
+            Opcode::Subscribe => {
+                self.subscribes += 1;
+                self.subscribed = Some(index);
+                answer_subscribe(connection, request_id, &snapshot(0, &[]));
+            }
+            Opcode::Unsubscribe => {
+                let unsubscribed = UnsubscribeResponse {
+                    reserved: U32::ZERO,
+                };
+                confirm(connection, request_id, &unsubscribed);
+                return Served::Ended;
+            }
+            Opcode::Retire => confirm(connection, request_id, &RetireResponse::default()),
+            Opcode::Statfs => {
+                confirm(connection, request_id, &StatfsResponse::default());
+                self.subscribed
+                    .and_then(|subscribed| self.connections[subscribed].as_mut())
+                    .expect("the fence follows the subscribe")
+                    .write_all(&added(FENCE))
+                    .expect("the client is listening");
+            }
+            unexpected => panic!("the client sent a {unexpected} request"),
+        }
+        Served::Continues
+    }
 }
 
 /// The example mount manager makes and removes real mounts from the stream, end
@@ -793,36 +977,26 @@ fn the_example_mount_manager_drives_real_mounts() {
         .canonicalize()
         .expect("the documented example exists");
 
-    let mut manager = Program::new("bash")
-        .arg(&script)
-        .arg(server.url("work", ""))
-        .arg(&root)
-        .env("PATH", path)
-        .spawn()
-        .expect("the example script runs");
-    let cleanup = |root: &Path| {
-        for point in std::fs::read_dir(root).into_iter().flatten().flatten() {
-            if let Err(error) = voidport::mount::unmount(&point.path()) {
-                eprintln!("{} is not unmounted: {error}", point.path().display());
-            }
-        }
-    };
+    let mut manager = MountManager::adopt(
+        Program::new("bash")
+            .arg(&script)
+            .arg(server.url("work", ""))
+            .arg(&root)
+            .env("PATH", path)
+            .spawn()
+            .expect("the example script runs"),
+        &root,
+    );
 
     let mounted = |name: &str| root.join(name).join("data.bin").exists();
-    let assertion = support::eventually(PATIENCE, || mounted("tree"));
-    if !assertion {
-        if let Err(error) = manager.kill() {
-            eprintln!("the mount manager is not killed: {error}");
-        }
-        cleanup(&root);
-        panic!("the snapshot's share was never mounted");
-    }
+    let note = root.join("docs").join("note.txt");
+    manager.until(&server, "the snapshot is mounted", || mounted("tree"));
 
     server.connect().apply(&Request::RuleAdd {
         namespace: namespace("work"),
         rule: Rule::new("/docs", ShareMode::Rw).with_target(docs.display().to_string()),
     });
-    let appeared = support::eventually(PATIENCE, || root.join("docs").join("note.txt").exists());
+    manager.until(&server, "an added share is mounted", || note.exists());
 
     // The control plane has no modify operation, so a re-mode is a remove
     // followed by an add, and the manager unmounts and remounts accordingly.
@@ -832,35 +1006,78 @@ fn the_example_mount_manager_drives_real_mounts() {
         r#match: None,
         names_file: None,
     });
-    let unmounted = support::eventually(PATIENCE, || !root.join("docs").join("note.txt").exists());
+    manager.until(&server, "a removed share is unmounted", || !note.exists());
     server.connect().apply(&Request::RuleAdd {
         namespace: namespace("work"),
         rule: Rule::new("/docs", ShareMode::Ro).with_target(docs.display().to_string()),
     });
-    let read_only = support::eventually(PATIENCE, || {
-        let note = root.join("docs").join("note.txt");
-        note.exists() && std::fs::write(&note, b"nope").is_err()
-    });
+    let remounted_read_only = || note.exists() && std::fs::write(&note, b"nope").is_err();
+    manager.until(
+        &server,
+        "the share is remounted read-only",
+        remounted_read_only,
+    );
 
+    // The manager exits when the stream ends.
     server.connect().apply(&Request::NamespaceDelete {
         name: namespace("work"),
     });
-    let ended = support::eventually(PATIENCE, || manager.try_wait().ok().flatten().is_some());
-    let torn_down = support::eventually(PATIENCE, || !mounted("tree"));
-
-    manager.kill().expect("the mount manager is killed");
-    manager
-        .wait()
-        .map(drop)
-        .expect("the killed mount manager exits");
-    cleanup(&root);
-
-    assert!(appeared, "a share that appeared was never mounted");
-    assert!(unmounted, "a share that went away was never unmounted");
+    let exited = manager.wait();
     assert!(
-        read_only,
-        "a re-moded share was never remounted with the mode it now has"
+        !mounted("tree"),
+        "the manager unmounts everything on the way out, and it exited with {exited}"
     );
-    assert!(ended, "the manager exits when the stream ends");
-    assert!(torn_down, "the manager unmounts everything on the way out");
+}
+
+/// The example mount manager, killed on drop together with the mounts it made
+/// under its mount root, so a failing test leaves neither behind.
+struct MountManager<'root> {
+    process: Option<Child>,
+    exited: OwnedFd,
+    root: &'root Path,
+}
+
+impl<'root> MountManager<'root> {
+    fn adopt(process: Child, root: &'root Path) -> Self {
+        let exited = pidfd_open(Pid::from_child(&process), PidfdFlags::empty())
+            .expect("a pidfd of the mount manager");
+        Self {
+            process: Some(process),
+            exited,
+            root,
+        }
+    }
+
+    /// Fails once the server or the manager has exited, because nothing is
+    /// left then that could bring `awaited` about.
+    fn until(&self, server: &Restartable, awaited: &str, mut condition: impl FnMut() -> bool) {
+        server.until(|| {
+            assert!(
+                !readable(&self.exited),
+                "the mount manager exited before {awaited}"
+            );
+            condition()
+        });
+    }
+
+    fn wait(&mut self) -> ExitStatus {
+        self.process
+            .take()
+            .expect("the mount manager runs")
+            .wait()
+            .expect("the mount manager exits")
+    }
+}
+
+impl Drop for MountManager<'_> {
+    fn drop(&mut self) {
+        if let Some(mut process) = self.process.take() {
+            support::kill_and_reap(&mut process);
+        }
+        for point in std::fs::read_dir(self.root).into_iter().flatten().flatten() {
+            if let Err(error) = voidport::mount::unmount(&point.path()) {
+                eprintln!("{} is not unmounted: {error}", point.path().display());
+            }
+        }
+    }
 }

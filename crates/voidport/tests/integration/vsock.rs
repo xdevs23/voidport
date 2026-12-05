@@ -16,7 +16,7 @@ use std::process::Child;
 
 use rustix::io::Errno;
 use serde_json::Value;
-use support::daemon::{LOOPBACK_CID, PATIENCE, Restartable, eventually, state_is};
+use support::daemon::{LOOPBACK_CID, Restartable, reconnected_after, state_is};
 use support::{Guest, Lines, TempDir, errno, preflight, temp_dir_for_mounts, vsock_preflight};
 use voidport::client::MountState;
 use voidport::mount::{Mount, MountOptions};
@@ -195,14 +195,12 @@ fn a_vsock_mount_heals_paths_and_stales_descriptors_across_a_restart() {
         .expect("reads before");
     assert_eq!(before, CONTENTS);
 
-    ground.server.kill();
     let client = guest.client();
-    assert!(
-        eventually(PATIENCE, || client.state() != MountState::Connected),
-        "the mount never noticed its server had gone"
-    );
-    ground.server.start_again();
-    state_is(&client, |state| state == MountState::Connected);
+    reconnected_after(&client, || {
+        ground.server.kill();
+        state_is(&client, |state| state != MountState::Connected);
+        ground.server.start_again();
+    });
     assert_eq!(client.state(), MountState::Connected);
 
     // The walk from the mount root is what the kernel's own `ESTALE` retry
@@ -220,16 +218,13 @@ fn a_vsock_mount_heals_paths_and_stales_descriptors_across_a_restart() {
         stale(&refused),
         "a write through the dead session's handle should report the loss: {refused}"
     );
-    assert!(
-        eventually(PATIENCE, || {
-            let mut after = Vec::new();
-            held.seek(SeekFrom::Start(0)).is_ok()
-                && held
-                    .read_to_end(&mut after)
-                    .is_err_and(|error| stale(&error))
-        }),
-        "a read through the dead session's handle never reported the loss"
-    );
+    ground.server.until(|| {
+        let mut after = Vec::new();
+        held.seek(SeekFrom::Start(0)).is_ok()
+            && held
+                .read_to_end(&mut after)
+                .is_err_and(|error| stale(&error))
+    });
 }
 
 #[test]
@@ -243,7 +238,7 @@ fn a_subscription_streams_a_delta_and_ends_cleanly_over_vsock() {
         Restartable::start_on_any_vsock_port(&directory, |listener| state_file(&tree, listener));
 
     let mut stream = Subscription::open(&server.url("work", ""));
-    let snapshot = stream.next_named("snapshot");
+    let snapshot = stream.next_named(&server, "snapshot");
     assert_eq!(snapshot["v"], 1);
     assert_eq!(snapshot["entries"][0]["path"], "/tree");
 
@@ -251,14 +246,14 @@ fn a_subscription_streams_a_delta_and_ends_cleanly_over_vsock() {
         namespace: namespace("work"),
         rule: Rule::new("/tree/docs", ShareMode::Ro),
     });
-    let added = stream.next_named("added");
+    let added = stream.next_named(&server, "added");
     assert_eq!(added["path"], "/tree/docs");
     assert_eq!(added["mode"], "ro");
 
     server.connect().apply(&Request::NamespaceDelete {
         name: namespace("work"),
     });
-    let ended = stream.next_named("ended");
+    let ended = stream.next_named(&server, "ended");
     assert_eq!(ended["reason"], "namespace-removed");
     assert!(
         stream.wait().success(),
@@ -276,7 +271,7 @@ fn namespace(name: &str) -> NamespaceName {
 }
 
 /// The lines are pumped off the pipe by a thread of its own, so a test waiting
-/// for an event that never comes fails instead of hanging.
+/// for an event that never comes fails once the command has exited.
 struct Subscription {
     child: Child,
     lines: Lines,
@@ -293,14 +288,15 @@ impl Subscription {
         Self { child, lines }
     }
 
-    fn next_named(&mut self, event: &str) -> Value {
+    /// A command whose server has exited only tries to reconnect and emits
+    /// nothing the test waits for, so the wait fails once `server` has exited.
+    fn next_named(&mut self, server: &Restartable, event: &str) -> Value {
         loop {
-            let line = match self.lines.next_within(PATIENCE) {
-                Ok(line) => line,
-                Err(error) => panic!(
-                    "no {event} in time ({error:?}); child alive={:?}",
-                    self.child.try_wait()
-                ),
+            let Some(line) = self.lines.next_unless(|| server.has_exited()) else {
+                panic!(
+                    "the command ended its output before {event}: {:?}",
+                    self.child.wait()
+                );
             };
             let parsed: Value = serde_json::from_str(&line)
                 .unwrap_or_else(|error| panic!("every line is one JSON object: {error} in {line}"));

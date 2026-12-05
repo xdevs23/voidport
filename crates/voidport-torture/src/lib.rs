@@ -14,6 +14,6 @@ pub mod workload;
 pub use invariant::{Ceilings, Outage, Violation};
 pub use metrics::Class;
 pub use resource::{Probe, ServerPid};
-pub use run::{Plan, Report, run};
+pub use run::{Length, Plan, Report, run};
 pub use server::{Restarts, Stop, Supervisor};
 pub use workload::Seed;

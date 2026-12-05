@@ -142,11 +142,14 @@ impl RunningServer {
         ControlClient::connect(&self.socket).expect("the control socket accepts connections")
     }
 
+    /// Whether the server has been stopped or its thread has ended by itself.
+    #[must_use]
+    pub fn has_exited(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     pub fn until(&self, condition: impl FnMut() -> bool) {
-        until(
-            || self.thread.as_ref().is_none_or(JoinHandle::is_finished),
-            condition,
-        );
+        until(|| self.has_exited(), condition);
     }
 
     /// # Panics

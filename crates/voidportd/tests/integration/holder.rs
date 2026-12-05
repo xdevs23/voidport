@@ -43,7 +43,9 @@ impl Voidportd {
             log,
         };
         assert_eq!(
-            readiness.wait_for(&voidportd.process.child),
+            readiness
+                .wait_for(&voidportd.process.child)
+                .expect("waiting for the readiness of the daemon"),
             Startup::Ready,
             "{}",
             voidportd.log()
@@ -162,7 +164,8 @@ fn tcp_address(listeners: &[ListenerInfo]) -> SocketAddr {
 #[test]
 fn a_killed_serving_process_is_replaced_on_the_sockets_the_holder_has_open() {
     let case = Case::new("holder-restart");
-    let readiness = ReadinessSocket::bind(case.directory.join("notify.sock"));
+    let readiness = ReadinessSocket::bind(case.directory.join("notify.sock"))
+        .expect("a bindable readiness socket");
     let voidportd = Voidportd::start(&case, &readiness, "voidportd.log");
     let first = voidportd.serving();
     let before = listeners(&mut ControlClient::connect(&case.control).expect("connects"));
@@ -212,7 +215,8 @@ fn add(control: &mut ControlClient, listener: Listener) -> ListenerInfo {
 #[test]
 fn a_listener_added_at_runtime_is_held_across_a_restart_until_it_is_removed() {
     let case = Case::new("holder-runtime-listeners");
-    let readiness = ReadinessSocket::bind(case.directory.join("notify.sock"));
+    let readiness = ReadinessSocket::bind(case.directory.join("notify.sock"))
+        .expect("a bindable readiness socket");
     let voidportd = Voidportd::start(&case, &readiness, "voidportd.log");
     let added = case.directory.join("added.sock");
     let mut control = ControlClient::connect(&case.control).expect("connects");
@@ -278,7 +282,8 @@ fn a_listener_added_at_runtime_is_held_across_a_restart_until_it_is_removed() {
 #[test]
 fn sigint_and_sigterm_at_the_serving_process_alone_change_nothing() {
     let case = Case::new("holder-serving-signals");
-    let readiness = ReadinessSocket::bind(case.directory.join("notify.sock"));
+    let readiness = ReadinessSocket::bind(case.directory.join("notify.sock"))
+        .expect("a bindable readiness socket");
     let voidportd = Voidportd::start(&case, &readiness, "voidportd.log");
     let serving = voidportd.serving();
 
@@ -299,7 +304,8 @@ fn sigint_and_sigterm_at_the_serving_process_alone_change_nothing() {
 #[test]
 fn the_serving_process_ends_by_itself_once_the_holder_is_killed() {
     let case = Case::new("holder-killed");
-    let readiness = ReadinessSocket::bind(case.directory.join("notify.sock"));
+    let readiness = ReadinessSocket::bind(case.directory.join("notify.sock"))
+        .expect("a bindable readiness socket");
     let mut voidportd = Voidportd::start(&case, &readiness, "voidportd.log");
     let serving = voidportd.serving();
 
@@ -317,7 +323,8 @@ fn the_serving_process_ends_by_itself_once_the_holder_is_killed() {
 #[test]
 fn a_serving_process_that_cannot_load_the_state_file_stops_voidportd() {
     let case = Case::new("holder-unloadable");
-    let readiness = ReadinessSocket::bind(case.directory.join("notify.sock"));
+    let readiness = ReadinessSocket::bind(case.directory.join("notify.sock"))
+        .expect("a bindable readiness socket");
     let mut voidportd = Voidportd::start(&case, &readiness, "voidportd.log");
     let address = tcp_address(&listeners(
         &mut ControlClient::connect(&case.control).expect("connects"),

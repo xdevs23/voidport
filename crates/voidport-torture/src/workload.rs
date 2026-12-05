@@ -3,6 +3,8 @@ use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -14,10 +16,11 @@ use voidport_control::{
 };
 
 use crate::connections::Connections;
-use crate::invariant::{Findings, Outage, Violation};
+use crate::invariant::{Ending, Findings, Outage, Violation};
 use crate::metrics::Class;
 use crate::mounts::{Fleet, TortureMount, mount_index};
-use crate::server::{Stop, Supervisor};
+use crate::reference::Reference;
+use crate::server::{Stop, Stopped, Supervisor};
 use crate::wire;
 
 const APPEND_RECORD: usize = 128;
@@ -30,29 +33,13 @@ const STREAM_BLOCKS: u64 = 4;
 
 pub const LOCK_OWNERS_PER_WORKER: u64 = 64;
 
-const LOCK_REPLY_PATIENCE: Duration = Duration::from_secs(30);
-
-/// Policy binds at the next lookup, so the first lookup after a rule change
-/// shows the rule. While another worker restarts the server, a lookup can fail
-/// with an errno that shows nothing about the rule, so the check repeats it.
-/// The bound is wide: past it, the lookup did not show the rule at all.
-const POLICY_PATIENCE: Duration = Duration::from_secs(20);
-
-const POLL: Duration = Duration::from_millis(50);
-
 /// Every add and removal persists the state file, so an unpaced listener
 /// worker would be a `fsync` storm and not listener churn.
 const LISTENER_CADENCE: Duration = Duration::from_millis(200);
 
-const LISTENER_PATIENCE: Duration = Duration::from_secs(10);
-
-/// This is what a restart worker's operation costs when no restart is due, so
-/// it is also how long the teardown waits for that worker.
+/// This is what a restart worker's operation costs in a soak when no restart
+/// is due, so it is also how long the teardown waits for that worker.
 const RESTART_SLICE: Duration = Duration::from_millis(250);
-
-/// A healthy mount heals quickly. This is the bound past which it is not
-/// healing at all.
-pub(crate) const HEAL_PATIENCE: Duration = Duration::from_secs(45);
 
 /// A sample: the ownership policy is a property of the presentation of the
 /// server, not of the individual node.
@@ -200,6 +187,46 @@ pub struct Storm {
     unlocking: Vec<(u64, u64)>,
 }
 
+/// When the restart worker restarts the server, and where its hard stop falls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cadence {
+    /// A soak restarts once per interval, and its kill walks across the
+    /// persist of the server, one offset per hard stop.
+    Every(Duration),
+    /// A run measured in operations restarts at every operation of the
+    /// restart worker, which the run paces, and kills as soon as its mutation
+    /// is on the wire.
+    EachOperation,
+}
+
+impl Cadence {
+    /// A soak waits a slice first, so the operation is short whenever no
+    /// restart is due and the teardown collects the worker as promptly as any
+    /// other.
+    fn restart_due(self, due: &mut Option<Instant>) -> bool {
+        match self {
+            Self::EachOperation => true,
+            Self::Every(interval) => {
+                std::thread::sleep(RESTART_SLICE);
+                Instant::now() >= *due.get_or_insert_with(|| Instant::now() + interval)
+            }
+        }
+    }
+
+    fn restarted(self, due: &mut Option<Instant>) {
+        if let Self::Every(interval) = self {
+            *due = Some(Instant::now() + interval);
+        }
+    }
+
+    fn kill_delay(self, attempt: u64) -> Option<Duration> {
+        match self {
+            Self::Every(_) => Some(kill_offset(attempt)),
+            Self::EachOperation => None,
+        }
+    }
+}
+
 pub struct Site<'a> {
     pub mounts: &'a [TortureMount],
     pub fleet: &'a Fleet,
@@ -210,8 +237,13 @@ pub struct Site<'a> {
     pub findings: &'a Findings,
     pub connections: &'a Arc<Connections>,
     pub outage: &'a Outage,
+    /// Judges a state of the server that never arrives.
+    pub(crate) reference: &'a Reference,
     pub started: Instant,
-    pub restart_interval: Duration,
+    pub cadence: Cadence,
+    /// Set once the load ends. A wait that is still under way then gives up,
+    /// so the worker returns.
+    pub stop: &'a AtomicBool,
 }
 
 impl Site<'_> {
@@ -274,6 +306,63 @@ impl Site<'_> {
         !self.outage.open_now() && self.server_generation() == generation
     }
 
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Looks at `condition` again after every yield until it holds, because no
+    /// descriptor reports the state it waits for. While another worker
+    /// restarts the server, a lookup can fail with an errno that shows nothing
+    /// about the state, so the wait goes on through it.
+    ///
+    /// Fails once the run stops or a server lifetime other than `generation`
+    /// serves: the state arriving after either says nothing about this cycle.
+    /// Files `never_arrived` as a violation of `class` and fails once the
+    /// reference has done as much work again as during the whole run, judged
+    /// as [`Ending`] judges an operation, with the same server serving
+    /// throughout.
+    fn wait_within(
+        &self,
+        class: Class,
+        generation: u64,
+        never_arrived: String,
+        mut condition: impl FnMut() -> bool,
+    ) -> io::Result<()> {
+        let ending = Ending::now(self.reference);
+        while !condition() {
+            if self.stopping() || !self.same_server(generation) {
+                return Err(io::Error::other(
+                    "the run stopped or the server restarted before the cycle saw its state",
+                ));
+            }
+            if ending.stalled(self.reference) {
+                self.prove_wrong(class, never_arrived.clone());
+                return Err(io::Error::other(never_arrived));
+            }
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
+    /// Whether a mount can still heal: only the restart arm stops the server
+    /// on purpose, and it does not while it waits for the mounts.
+    fn healing(&self, server: &Supervisor) -> Healing {
+        if self.stopping() {
+            return Healing::Abandoned;
+        }
+        match server.has_exited() {
+            Ok(false) => Healing::Possible,
+            Ok(true) => Healing::ServerGone,
+            Err(error) => {
+                eprintln!(
+                    "voidport-torture: whether the server still runs is unknown, so the mounts \
+                     are not waited for: {error}"
+                );
+                Healing::Abandoned
+            }
+        }
+    }
+
     /// A connection or transport failure is an ordinary operation failure,
     /// since the server may be going away underneath. A structured refusal is
     /// not: answering "no" to a mutation this class may make is the server-side
@@ -316,19 +405,6 @@ impl Site<'_> {
                 )))
             }
         }
-    }
-}
-
-fn eventually(patience: Duration, mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + patience;
-    loop {
-        if condition() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(POLL);
     }
 }
 
@@ -403,7 +479,7 @@ fn locks(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     let base = site.index * LOCK_OWNERS_PER_WORKER + 1;
     if storm.session.is_none() {
         let mut session =
-            wire::Session::mount(site.url(), LOCK_REPLY_PATIENCE).map_err(io::Error::other)?;
+            wire::Session::mount(site.url(), site.connections).map_err(io::Error::other)?;
         let node = session
             .lookup(names::SHARED)
             .and_then(|shared| {
@@ -426,9 +502,9 @@ fn locks(site: &Site<'_>, state: &mut State) -> io::Result<()> {
 
     let outcome = one_acquisition(storm);
     if outcome.is_err() {
-        // A worker with a timed-out reply or a closed connection starts a fresh
-        // session. Dropping the session releases every lock it held, so a
-        // failure does not wedge every other worker.
+        // A worker whose connection ended starts a fresh session. Dropping the
+        // session releases every lock it held, so a failure does not wedge
+        // every other worker.
         storm.session = None;
     }
     outcome
@@ -719,9 +795,11 @@ fn streamed_write(site: &Site<'_>, state: &mut State) -> io::Result<()> {
 
     // Bytes whose value depends on position and round, so a wrong offset or a
     // stale byte fails the comparison.
-    let round = usize::from(u8::try_from(counter % 251).expect("a remainder below 251"));
-    let block: Vec<u8> = (0..STREAM_BLOCK)
-        .map(|at| u8::try_from((at + round) % 251 + 1).expect("a byte"))
+    let round = u8::try_from(counter % 251).map_err(io::Error::other)?;
+    let block: Vec<u8> = (1..=251)
+        .cycle()
+        .skip(usize::from(round))
+        .take(STREAM_BLOCK)
         .collect();
     let offset = (counter % STREAM_BLOCKS) * STREAM_BLOCK as u64;
     let path = scratch.join("streamed.bin");
@@ -791,37 +869,27 @@ fn rules(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     // `ENOENT` and nothing else: a lookup that fails `EIO` because the transport
     // broke does not show anything about the rule. Any other errno makes the
     // wait continue.
-    let hidden = eventually(
-        POLICY_PATIENCE,
-        || matches!(fs::symlink_metadata(&file), Err(error) if error.kind() == io::ErrorKind::NotFound),
+    let vanished = || matches!(fs::symlink_metadata(&file), Err(error) if error.kind() == io::ErrorKind::NotFound);
+    let hidden = site.wait_within(
+        Class::Rules,
+        generation,
+        format!("{} still resolved after adding hidden rule", file.display()),
+        vanished,
     );
-    if !hidden && site.same_server(generation) {
-        site.prove_wrong(
-            Class::Rules,
-            format!(
-                "{hidden_path} still resolved {} s after a hidden rule landed on it",
-                POLICY_PATIENCE.as_secs()
-            ),
-        );
-    }
-    // The removal runs whatever the assertion found, because a rule left behind
+    // The removal runs whatever the wait found, because a rule left behind
     // would hide the name from every later cycle.
     drop(site.control_call(Class::Rules, &reveal, &[ErrorCode::NotFound])?);
-    if site.same_server(generation)
-        && !eventually(POLICY_PATIENCE, || fs::symlink_metadata(&file).is_ok())
-    {
-        site.prove_wrong(
-            Class::Rules,
-            format!(
-                "{hidden_path} still did not resolve {} s after its hidden rule was removed",
-                POLICY_PATIENCE.as_secs()
-            ),
-        );
-    }
+    hidden?;
+    site.wait_within(
+        Class::Rules,
+        generation,
+        format!(
+            "{} failed to resolve after removing hidden rule",
+            file.display()
+        ),
+        || fs::symlink_metadata(&file).is_ok(),
+    )?;
 
-    if !site.same_server(generation) {
-        return Ok(());
-    }
     re_mode(site, &namespace, &directory)?;
     if !site.same_server(generation) {
         return Ok(());
@@ -906,14 +974,14 @@ fn attribute_rule(
     };
 
     drop(site.control_call(Class::Rules, &deny, &[ErrorCode::AlreadyExists])?);
-    let denied = eventually(POLICY_PATIENCE, denied_read);
+    let denied = site.wait_within(
+        Class::Rules,
+        generation,
+        format!("xattr {attribute} on {target} remained readable under deny-read rule"),
+        denied_read,
+    );
     drop(site.control_call(Class::Rules, &allow, &[ErrorCode::NotFound])?);
-    if !denied && site.same_server(generation) {
-        site.prove_wrong(
-            Class::Rules,
-            format!("{attribute} still read back under a rule denying reads of it"),
-        );
-    }
+    denied?;
 
     tolerating(rustix::fs::removexattr(target.as_str(), &attribute))
 }
@@ -985,7 +1053,7 @@ fn remove_listener(site: &Site<'_>, endpoint: &str) -> Result<(), RemovalFailure
 
 fn one_listener(site: &Site<'_>, generation: u64, endpoint: &str) -> io::Result<()> {
     let url = endpoint_url(site, endpoint)?;
-    let mut session = match wire::Session::mount(&url, LISTENER_PATIENCE) {
+    let mut session = match wire::Session::mount(&url, site.connections) {
         Ok(session) => session,
         Err(error) => {
             if site.same_server(generation) {
@@ -1014,14 +1082,12 @@ fn one_listener(site: &Site<'_>, generation: u64, endpoint: &str) -> io::Result<
     // address: a refused dial proves nothing a closed socket does not give, and a
     // dial that succeeds need not be this listener, since the freed port returns
     // to the ephemeral range.
-    let closed = eventually(LISTENER_PATIENCE, || !still_listed(site, endpoint));
-    if !closed && site.same_server(generation) {
-        site.prove_wrong(
-            Class::Listeners,
-            format!("{endpoint} is still served as a listener after it was removed"),
-        );
-    }
-    Ok(())
+    site.wait_within(
+        Class::Listeners,
+        generation,
+        format!("listener {endpoint} remained listed after removal"),
+        || !still_listed(site, endpoint),
+    )
 }
 
 /// An unreachable server is not "still listed": it is the business of the
@@ -1101,17 +1167,13 @@ fn spare_port() -> io::Result<ReservedPort> {
     ))
 }
 
-/// The waiting is sliced, so the operation is short whenever no restart is
-/// due and the teardown collects this worker as promptly as any other. The
-/// two stops alternate: `SIGTERM`, where the server finishes what it was
+/// The two stops alternate: `SIGTERM`, where the server finishes what it was
 /// doing, and `SIGKILL`, where it does not.
 fn restart(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     let State::Restarts { due, performed } = state else {
         unreachable!("a restart worker carries its own clock");
     };
-    std::thread::sleep(RESTART_SLICE);
-    let deadline = *due.get_or_insert_with(|| Instant::now() + site.restart_interval);
-    if Instant::now() < deadline {
+    if !site.cadence.restart_due(due) {
         return Ok(());
     }
     let server = site
@@ -1133,7 +1195,7 @@ fn restart(site: &Site<'_>, state: &mut State) -> io::Result<()> {
     site.outage.open(opened_ms);
     let outcome = one_restart(site, server, stop, attempt);
     site.outage.close(site.elapsed_ms());
-    *due = Some(Instant::now() + site.restart_interval);
+    site.cadence.restarted(due);
     outcome
 }
 
@@ -1145,7 +1207,7 @@ fn one_restart(site: &Site<'_>, server: &Supervisor, stop: Stop, attempt: u64) -
         Stop::Hard => hard_stop(site, server, attempt)?,
     }
     server.start_again().map_err(io::Error::other)?;
-    heal(site);
+    heal(site, server);
     Ok(())
 }
 
@@ -1153,12 +1215,16 @@ fn one_restart(site: &Site<'_>, server: &Supervisor, stop: Stop, attempt: u64) -
 /// is well-defined: an ordered shutdown publishes nothing new, so the file
 /// after the stop is the file before it, byte for byte.
 fn graceful_stop(site: &Site<'_>, server: &Supervisor) -> io::Result<()> {
-    let before = {
+    let (before, stopped) = {
         let _quiet = server.quiesce();
         let before = fs::read(server.state_file());
-        server.stop(Stop::Graceful).map_err(io::Error::other)?;
-        before
-    }?;
+        let stopped = server.stop(Stop::Graceful).map_err(io::Error::other)?;
+        (before, stopped)
+    };
+    let before = before?;
+    if stopped == Stopped::OnItsOwn {
+        file_server_exited(site);
+    }
 
     let after = fs::read(server.state_file())?;
     if after != before {
@@ -1184,8 +1250,6 @@ fn graceful_stop(site: &Site<'_>, server: &Supervisor) -> io::Result<()> {
 /// on a name that does not exist changes what the server persists and nothing
 /// any other worker can see.
 const CRASH_PROBE: &str = "torture-crash-probe";
-
-const MUTATION_PATIENCE: Duration = Duration::from_secs(5);
 
 const KILL_OFFSETS: u64 = 8;
 
@@ -1233,11 +1297,16 @@ fn hard_stop(site: &Site<'_>, server: &Supervisor, attempt: u64) -> io::Result<(
         namespace,
         rule: Rule::new(&probe, ShareMode::Hidden),
     };
-    let sent = std::sync::atomic::AtomicBool::new(false);
+    // A mutation that fails before its request is on the wire drops the
+    // sender, which ends the wait for it.
+    let (sender, receiver) = sync_channel(0);
+    let report_sent = move || sender.send(()).map_err(io::Error::other);
     let (stopped, inside) = std::thread::scope(|scope| {
-        let mutation = scope.spawn(|| one_call_from(site, socket, &publish, &sent));
-        let on_the_wire = armed(&sent, MUTATION_PATIENCE);
-        std::thread::sleep(kill_offset(attempt));
+        let mutation = scope.spawn(|| one_call_from(site, socket, &publish, report_sent));
+        let on_the_wire = receiver.recv().is_ok();
+        if let Some(delay) = site.cadence.kill_delay(attempt) {
+            std::thread::sleep(delay);
+        }
         let stopped = site.outage.record_hard_kill(|| server.stop(Stop::Hard));
         let answered = mutation
             .join()
@@ -1246,9 +1315,10 @@ fn hard_stop(site: &Site<'_>, server: &Supervisor, attempt: u64) -> io::Result<(
         // them, the only placement that proves anything about a persist.
         (stopped, on_the_wire && answered.is_err())
     });
-    stopped.map_err(io::Error::other)?;
-    if inside {
-        server.note_stop_inside_mutation();
+    match stopped.map_err(io::Error::other)? {
+        Stopped::BySignal if inside => server.note_stop_inside_mutation(),
+        Stopped::BySignal => {}
+        Stopped::OnItsOwn => file_server_exited(site),
     }
 
     let after = fs::read(server.state_file())?;
@@ -1261,39 +1331,25 @@ fn hard_stop(site: &Site<'_>, server: &Supervisor, attempt: u64) -> io::Result<(
     Ok(())
 }
 
-/// The window is well under a millisecond, so a wait that slept in the tens
-/// of milliseconds would put every signal long past the persist.
-fn armed(sent: &std::sync::atomic::AtomicBool, patience: Duration) -> bool {
-    let deadline = Instant::now() + patience;
-    while !sent.load(std::sync::atomic::Ordering::SeqCst) {
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::yield_now();
-    }
-    true
-}
-
 /// The restart arm holds the quiet lock exclusively while it works, so its
 /// calls cannot go through [`Site::control_call`], which would wait for a lock
 /// the caller holds.
 fn one_call(site: &Site<'_>, socket: &Path, request: &Request) -> io::Result<()> {
-    let sent = std::sync::atomic::AtomicBool::new(false);
-    one_call_from(site, socket, request, &sent)
+    one_call_from(site, socket, request, || Ok(()))
 }
 
-/// The restart arm signals on the flag: it means the request is on the wire
-/// and no reply has come.
+/// `on_the_wire` runs once the request is on the wire and before its reply is
+/// read, the interval the restart arm signals in.
 fn one_call_from(
     site: &Site<'_>,
     socket: &Path,
     request: &Request,
-    sent: &std::sync::atomic::AtomicBool,
+    on_the_wire: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let mut control = site.connections.connect_control(socket)?;
     let line = serde_json::to_vec(request).map_err(io::Error::other)?;
     control.client.send_line(&line).map_err(io::Error::other)?;
-    sent.store(true, std::sync::atomic::Ordering::SeqCst);
+    on_the_wire()?;
     drop(
         control
             .client
@@ -1369,32 +1425,77 @@ fn parses_as_state(bytes: &[u8], namespace: &str) -> Result<(), String> {
 /// A path-based operation is what the `ESTALE` retry of the kernel heals, so
 /// a fresh listing and a fresh stat from each mount root show a healed mount.
 /// Descriptors held across the gap are supposed to surface their stale errno.
-fn heal(site: &Site<'_>) {
+///
+/// Only the restart arm stops the server on purpose, so a server found gone
+/// here exited on its own, which is filed against the server and not against
+/// the mounts that waited for it.
+fn heal(site: &Site<'_>, server: &Supervisor) {
+    heal_with(site, || site.healing(server), probe_mount);
+}
+
+fn heal_with<F>(site: &Site<'_>, healing: impl Fn() -> Healing + Sync, probe: F)
+where
+    F: Fn(&Path) -> io::Result<()> + Sync,
+{
     let roots: Vec<&Path> = site.mounts.iter().map(TortureMount::root).collect();
-    heal_all(&roots, HEAL_PATIENCE, site.findings);
+    heal_all_with(&roots, site.findings, site.reference, &healing, probe);
+    if healing() == Healing::ServerGone {
+        file_server_exited(site);
+    }
+}
+
+fn file_server_exited(site: &Site<'_>) {
+    site.findings.file(Violation::ServerExited {
+        elapsed_ms: site.elapsed_ms(),
+    });
+}
+
+/// Whether a mount that does not serve yet can still heal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Healing {
+    Possible,
+    /// The run is ending and judges nothing more.
+    Abandoned,
+    /// The server the mounts wait for has exited, so nothing they could heal
+    /// against serves.
+    ServerGone,
 }
 
 /// All of them together, because mounts waited out one after another would
-/// multiply the healing term of the restart budget by the mount count until
-/// the stop, the start and the healing no longer fit inside the watchdog.
-fn heal_all(roots: &[&Path], patience: Duration, findings: &Findings) {
+/// multiply the healing term of a restart by the mount count. A mount that
+/// still fails once the reference has done as much work again as during the
+/// whole run, judged as [`Ending`] judges an operation, while its server runs,
+/// is filed. One whose heal the end of the run or the exit of the server cut
+/// short is not judged, since such a heal says nothing about the mount.
+///
+/// Each mount is probed again after every yield until it serves, because no
+/// descriptor reports a mount healing.
+fn heal_all_with<F>(
+    roots: &[&Path],
+    findings: &Findings,
+    reference: &Reference,
+    healing: impl Fn() -> Healing + Sync,
+    probe: F,
+) where
+    F: Fn(&Path) -> io::Result<()> + Sync,
+{
+    let ending = Ending::now(reference);
     std::thread::scope(|scope| {
         for root in roots {
+            let (healing, probe) = (&healing, &probe);
             drop(scope.spawn(move || {
-                let mut last = String::from("it was never reached");
-                let healed = eventually(patience, || match probe_mount(root) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        last = error.to_string();
-                        false
+                while let Err(error) = probe(root) {
+                    match healing() {
+                        Healing::Abandoned | Healing::ServerGone => return,
+                        Healing::Possible if ending.stalled(reference) => {
+                            findings.file(Violation::MountUnhealed {
+                                mountpoint: root.display().to_string(),
+                                detail: error.to_string(),
+                            });
+                            return;
+                        }
+                        Healing::Possible => std::thread::yield_now(),
                     }
-                });
-                if !healed {
-                    findings.file(Violation::MountUnhealed {
-                        mountpoint: root.display().to_string(),
-                        patience_ms: u64::try_from(patience.as_millis()).unwrap_or(u64::MAX),
-                        detail: last,
-                    });
                 }
             }));
         }
@@ -1411,8 +1512,11 @@ fn probe_mount(root: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
-    use crate::mounts::tests::guardian;
+    use crate::mounts::tests::{guardian, unmounted_mount};
 
     #[test]
     fn the_state_file_check_accepts_only_a_whole_document() {
@@ -1516,26 +1620,157 @@ mod tests {
         );
     }
 
+    /// Every first probe waits at the barrier for the first probes of all the
+    /// other mounts, so mounts healed one after another would never get past
+    /// the first.
     #[test]
     fn every_mount_heals_at_once_and_not_one_after_another() {
         let findings = Findings::default();
-        let unreachable = [
+        let roots = [
             Path::new("/proc/self/fd/no-mount-here-0"),
             Path::new("/proc/self/fd/no-mount-here-1"),
             Path::new("/proc/self/fd/no-mount-here-2"),
             Path::new("/proc/self/fd/no-mount-here-3"),
         ];
-        let patience = Duration::from_millis(300);
+        let together = Barrier::new(roots.len());
+        let probes = AtomicUsize::new(0);
+        let leaders = AtomicUsize::new(0);
+        let meet_the_others = |_: &Path| -> io::Result<()> {
+            let arrival = probes.fetch_add(1, Ordering::SeqCst);
+            if together.wait().is_leader() {
+                assert_eq!(
+                    leaders.fetch_add(1, Ordering::Relaxed),
+                    0,
+                    "only one leader"
+                );
+            }
+            assert!(arrival < roots.len(), "a mount was probed after it healed");
+            Ok(())
+        };
 
-        let started = Instant::now();
-        heal_all(&unreachable, patience, &findings);
-        let took = started.elapsed();
-
-        assert!(
-            took < patience * 2,
-            "four mounts that never healed took {took:?} against a {patience:?} patience"
+        let idle_reference = Reference::new(PathBuf::new());
+        heal_all_with(
+            &roots,
+            &findings,
+            &idle_reference,
+            || Healing::Possible,
+            meet_the_others,
         );
-        assert_eq!(findings.drain().len(), unreachable.len());
+
+        assert_eq!(
+            probes.into_inner(),
+            roots.len(),
+            "each mount healed at once"
+        );
+        assert_eq!(
+            leaders.into_inner(),
+            1,
+            "one barrier leader released all mounts"
+        );
+        assert_eq!(findings.drain(), Vec::new());
+    }
+
+    /// Every failed probe is one operation of the reference, so a mount that
+    /// never serves fails past the span of [`Ending`]. A heal that the end of
+    /// the run or the exit of the server cut short says nothing about the
+    /// mount, so it is not filed.
+    #[test]
+    fn only_a_mount_still_failing_past_the_stall_span_while_its_server_runs_is_filed() {
+        let findings = Findings::default();
+        let reference = Reference::new(PathBuf::new());
+        for _ in 0..5 {
+            reference.record();
+        }
+        let roots = [Path::new("/proc/self/fd/no-mount-here")];
+        let refused = |root: &Path| -> io::Result<()> {
+            reference.record();
+            Err(io::Error::other(format!(
+                "{} is not mounted",
+                root.display()
+            )))
+        };
+
+        for cut_short in [Healing::Abandoned, Healing::ServerGone] {
+            heal_all_with(&roots, &findings, &reference, || cut_short, refused);
+            assert_eq!(findings.drain(), Vec::new(), "{cut_short:?}");
+        }
+
+        let before_the_heal = reference.completed();
+        let server_runs = || Healing::Possible;
+        heal_all_with(&roots, &findings, &reference, server_runs, refused);
+        assert_eq!(
+            findings.drain(),
+            [Violation::MountUnhealed {
+                mountpoint: "/proc/self/fd/no-mount-here".to_owned(),
+                detail: "/proc/self/fd/no-mount-here is not mounted".to_owned(),
+            }]
+        );
+        assert!(
+            reference.completed() >= 2 * before_the_heal,
+            "the mount was filed before the span of the reference had passed"
+        );
+    }
+
+    /// The server exits while its mount still fails to heal. The mount gives
+    /// up its heal, and the exit is filed once, against the server and not
+    /// against the mount. The reference stays idle, so no heal is judged
+    /// stalled.
+    #[test]
+    fn a_server_that_exits_while_its_mounts_heal_is_filed_as_exited() {
+        let urls = ["voidport://127.0.0.1:9000/@one".to_owned()];
+        let connections = Arc::new(Connections::default());
+        let fleet = Fleet::new(
+            &urls,
+            Path::new("/proc/self/fd"),
+            guardian(),
+            Arc::clone(&connections),
+        )
+        .expect("a parseable URL");
+        let mounts = [unmounted_mount(
+            PathBuf::from("/proc/self/fd/no-mount-here"),
+            fleet.url(0).clone(),
+        )];
+        let findings = Findings::default();
+        let outage = Outage::default();
+        let idle_reference = Reference::new(PathBuf::new());
+        let stop = AtomicBool::new(false);
+        let site = Site {
+            mounts: &mounts,
+            fleet: &fleet,
+            index: 0,
+            seed: Seed::default(),
+            server: None,
+            control: None,
+            findings: &findings,
+            connections: &connections,
+            outage: &outage,
+            reference: &idle_reference,
+            started: Instant::now(),
+            cadence: Cadence::EachOperation,
+            stop: &stop,
+        };
+        let checks = AtomicUsize::new(0);
+        let exits_at_the_second_check = || {
+            if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                Healing::Possible
+            } else {
+                Healing::ServerGone
+            }
+        };
+        let refused = |root: &Path| -> io::Result<()> {
+            Err(io::Error::other(format!(
+                "{} is not mounted",
+                root.display()
+            )))
+        };
+
+        heal_with(&site, exits_at_the_second_check, refused);
+
+        let filed = findings.drain();
+        assert!(
+            matches!(filed.as_slice(), [Violation::ServerExited { .. }]),
+            "{filed:?}"
+        );
     }
 
     /// The two orderings agree only when the mount count and the URL count
@@ -1557,7 +1792,7 @@ mod tests {
         .expect("two parseable URLs");
         let mounts: Vec<TortureMount> = (0..3)
             .map(|index| {
-                TortureMount::unmounted(
+                unmounted_mount(
                     PathBuf::from(format!("/proc/self/fd/mnt-{index}")),
                     fleet.url(index).clone(),
                 )
@@ -1565,6 +1800,8 @@ mod tests {
             .collect();
         let findings = Findings::default();
         let outage = Outage::default();
+        let reference = Reference::new(PathBuf::new());
+        let stop = AtomicBool::new(false);
 
         for index in 0..6 {
             let site = Site {
@@ -1577,8 +1814,10 @@ mod tests {
                 findings: &findings,
                 connections: &connections,
                 outage: &outage,
+                reference: &reference,
                 started: Instant::now(),
-                restart_interval: Duration::from_secs(1),
+                cadence: Cadence::EachOperation,
+                stop: &stop,
             };
             let mine = &mounts[mount_index(index, mounts.len())];
             assert_eq!(site.url(), mine.url(), "worker {index}");
@@ -1591,16 +1830,5 @@ mod tests {
             fleet.url(3),
             "three mounts over two URLs part company at the fourth worker"
         );
-    }
-
-    #[test]
-    fn a_bounded_wait_reports_whether_the_condition_ever_held() {
-        let mut looks = 0;
-        assert!(eventually(Duration::from_secs(5), || {
-            looks += 1;
-            looks == 3
-        }));
-        assert_eq!(looks, 3);
-        assert!(!eventually(Duration::from_millis(1), || false));
     }
 }

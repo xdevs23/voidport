@@ -18,7 +18,6 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Output};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
 
 use rustix::process::Pid;
 use voidport::guardian::Launch;
@@ -66,6 +65,23 @@ pub use voidport_test_support::{KilledOnDrop, TempDir, cleanup_failed, kill_and_
 /// Panics where the dentry cache cannot be dropped, which needs root.
 pub fn drop_dentry_cache() {
     fs::write("/proc/sys/vm/drop_caches", b"2\n").expect("a prunable dentry cache (needs root)");
+}
+
+/// Wraps `condition` for a wait whose state a dentry cache drop brings about.
+/// The cache is dropped before the first check and again each time the count
+/// of checks doubles: the kernel skips a superblock that a parallel test holds
+/// locked during a drop, so one drop can miss the mount, and a drop at every
+/// check would evict the dentries of every parallel test thousands of times a
+/// second.
+pub fn dropping_the_dentry_cache(mut condition: impl FnMut() -> bool) -> impl FnMut() -> bool {
+    let mut checks = 0_u64;
+    move || {
+        checks += 1;
+        if checks.is_power_of_two() {
+            drop_dentry_cache();
+        }
+        condition()
+    }
 }
 
 /// Reads one directory per line until its input ends, which happens once this
@@ -624,19 +640,6 @@ pub fn allow_other_options() -> MountOptions {
     MountOptions {
         reach: Reach::EveryUser,
         ..MountOptions::default()
-    }
-}
-
-pub fn eventually(patience: Duration, mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + patience;
-    loop {
-        if condition() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

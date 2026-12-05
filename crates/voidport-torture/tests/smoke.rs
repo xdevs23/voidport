@@ -3,18 +3,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use voidport::guardian::Launch;
 use voidport::url::{Endpoint, MountUrl};
 use voidport_test_support::{TempDir, create_directory};
 use voidport_torture::metrics::Class;
 use voidport_torture::mounts::GUARDIAN;
-use voidport_torture::{Plan, Probe, Seed, Supervisor};
+use voidport_torture::{Length, Plan, Probe, Seed, Supervisor};
 
-/// Long enough for the warmup to pass, several judged windows to close, and the
-/// restart arm to restart the server several times.
-const SECONDS: u64 = 90;
+/// The restart worker alternates its stops, so this is two graceful and two
+/// hard restarts, each with every other class under load around it.
+const ITERATIONS: u64 = 4;
 
 fn preflight() -> bool {
     match fs::OpenOptions::new()
@@ -114,7 +113,7 @@ fn every_class_runs_briefly_with_the_invariants_on() {
     let plan = Plan {
         urls: vec![url],
         work_dir: directory.path().join("run"),
-        duration: Duration::from_secs(SECONDS),
+        length: Length::Iterations(ITERATIONS),
         intensity: 1,
         classes: Class::ALL.to_vec(),
         mounts: 2,

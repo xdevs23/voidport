@@ -5,16 +5,12 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
 
 use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
 use support::{Fixture, errno};
 use voidport_spawn::{Program, Stream};
-
-const PATIENCE: Duration = Duration::from_secs(30);
 
 fn mknod(path: &Path, kind: FileType, permissions: u32) -> Result<(), Errno> {
     rustix::fs::mknodat(
@@ -86,31 +82,31 @@ fn a_fifo_carries_data_between_two_processes_of_one_guest() {
     mknod(&fifo, FileType::Fifo, 0o644).expect("mkfifo lands");
 
     // The rendezvous happens entirely inside this guest's kernel; the server
-    // sees nothing.
-    let (sender, receiver) = mpsc::channel();
-    let reading = fifo.clone();
-    let reader = thread::spawn(move || {
-        let outcome = fs::File::open(&reading).and_then(|mut file| {
-            let mut text = String::new();
-            file.read_to_string(&mut text).map(|_| text)
-        });
-        sender.send(outcome).expect("the test waits for the reader");
-    });
-
-    let mut writer = Program::new("sh")
+    // sees nothing. The read end is open before the writer starts, and opened
+    // without waiting for a writer, so the open of the writer finds it at once
+    // and neither side ever waits for the other: a writer that fails leaves an
+    // empty pipe behind, not a reader blocked in its open. The pipe holds the
+    // whole text, so the writer exits without waiting for a read.
+    let mut reading = rustix::fs::open(&fifo, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty())
+        .map(fs::File::from)
+        .expect("a read end opens without a writer");
+    let written = Program::new("sh")
         .arg("-c")
         .arg(format!("printf 'through the pipe' > {}", fifo.display()))
         .stdout(Stream::Inherit)
         .stderr(Stream::Inherit)
         .spawn()
-        .expect("a second process starts");
-    let contents = receiver
-        .recv_timeout(PATIENCE)
-        .expect("the rendezvous completes")
+        .expect("a second process starts")
+        .wait()
+        .expect("the writer exits");
+    assert!(written.success(), "the writer failed: {written}");
+    // The writer has closed its end, so the read ends where the text does.
+    let mut contents = String::new();
+    reading
+        .read_to_string(&mut contents)
+        .map(drop)
         .expect("the read succeeds");
-    reader.join().expect("the reader returns");
     assert_eq!(contents, "through the pipe");
-    assert!(writer.wait().expect("the writer exits").success());
 
     assert_eq!(
         fs::symlink_metadata(fixture.host("tree/rendezvous"))

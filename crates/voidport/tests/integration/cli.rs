@@ -30,7 +30,8 @@ struct Mounted {
 
 impl Mounted {
     fn start(url: &str, mountpoint: &Path, probe: &Path) -> Self {
-        let readiness = ReadinessSocket::bind(mountpoint.with_extension("notify"));
+        let readiness = ReadinessSocket::bind(mountpoint.with_extension("notify"))
+            .expect("a bindable readiness socket");
         let child = fuse_client()
             .env("NOTIFY_SOCKET", readiness.path())
             .args(["mount", url])
@@ -44,7 +45,9 @@ impl Mounted {
             mountpoint: mountpoint.to_path_buf(),
         };
         assert_eq!(
-            readiness.wait_for(mounted.child.as_ref().expect("mount process")),
+            readiness
+                .wait_for(mounted.child.as_ref().expect("mount process"))
+                .expect("waiting for the readiness of the mount"),
             Startup::Ready,
             "the mount process exited before it reported readiness"
         );

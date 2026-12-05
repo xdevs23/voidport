@@ -12,7 +12,7 @@ use voidport_spawn::Program;
 use voidport_test_host::TempDir;
 
 use voidport_torture::mounts::GUARDIAN;
-use voidport_torture::{Plan, Probe, Seed, ServerPid, Supervisor};
+use voidport_torture::{Length, Plan, Probe, Seed, ServerPid, Supervisor};
 
 fn main() -> ExitCode {
     let outcome = if cli::runs_the_guardian(std::env::args_os()) {
@@ -69,7 +69,7 @@ fn torture(arguments: &cli::Run) -> anyhow::Result<bool> {
     let plan = Plan {
         urls: arguments.urls.clone(),
         work_dir: arguments.work_dir.clone(),
-        duration: arguments.duration(),
+        length: Length::Lasting(arguments.duration()),
         intensity: arguments.intensity,
         classes: arguments.classes()?,
         mounts: arguments.mounts,

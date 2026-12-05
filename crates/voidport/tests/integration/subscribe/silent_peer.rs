@@ -144,7 +144,7 @@ impl SilentPeerServer {
         let serving = std::thread::spawn(move || {
             let mut peers = Vec::new();
             let (mut first, _) = listener.accept().expect("the client connects");
-            handshake(&mut first);
+            handshake(&mut first, 1);
             answer_next_subscribe(&mut first, &snapshot(1, &[b"/before"]));
             peers.push(first);
 
@@ -159,19 +159,19 @@ impl SilentPeerServer {
             // This session connects and takes the subscribe, then dies before
             // answering it. No earlier disconnect is owed again for this loss.
             let (mut replacement, _) = listener.accept().expect("a replacement session connects");
-            handshake(&mut replacement);
+            handshake(&mut replacement, 1);
             let _request_id_is_not_answered = read_subscribe(&mut replacement);
             drop(replacement);
 
             let (mut recovered, _) = listener.accept().expect("the subscription recovers");
-            handshake(&mut recovered);
+            handshake(&mut recovered, 1);
             answer_next_subscribe(&mut recovered, &snapshot(1, &[b"/after"]));
             peers.push(recovered);
 
             let (mut recovered_again, _) = listener
                 .accept()
                 .expect("the second silent outage recovers");
-            handshake(&mut recovered_again);
+            handshake(&mut recovered_again, 1);
             answer_next_subscribe(&mut recovered_again, &snapshot(1, &[b"/recovered"]));
             peers.push(recovered_again);
 

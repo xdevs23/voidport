@@ -8,15 +8,14 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
 
 use procfs::ProcError;
 use procfs::process::{Process, Syscall};
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{Mode, OFlags};
 use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open};
-use support::daemon::{Ground, PATIENCE, Restartable, eventually, runtime, state_file};
+use support::daemon::{Ground, Restartable, runtime, state_file, state_is};
 use support::mapping::SharedMapping;
 use support::namespace::{NamespaceCopy, spawn_in_copy};
 use support::relay::{Cut, Latch, Relay};
@@ -94,7 +93,8 @@ impl Foreground {
         let log = ground.directory.join(&format!("mnt-{label}.log"));
         let log_file = fs::File::create(&log).expect("a writable log file");
         let readiness =
-            ReadinessSocket::bind(ground.directory.join(&format!("mnt-{label}.notify")));
+            ReadinessSocket::bind(ground.directory.join(&format!("mnt-{label}.notify")))
+                .expect("a bindable readiness socket");
         let child = fuse_client()
             .env("NOTIFY_SOCKET", readiness.path())
             .args(["mount", url])
@@ -109,7 +109,9 @@ impl Foreground {
             mountpoint,
             log,
         };
-        let started = readiness.wait_for(guest.child.as_ref().expect("the mount runs"));
+        let started = readiness
+            .wait_for(guest.child.as_ref().expect("the mount runs"))
+            .expect("waiting for the readiness of the mount");
         (started == Startup::Ready).then_some(guest)
     }
 
@@ -160,11 +162,9 @@ impl Foreground {
         );
     }
 
-    fn signal(&mut self, signal: Signal) -> (bool, Duration) {
-        let started = Instant::now();
+    fn signal(&mut self, signal: Signal) -> bool {
         self.raise(signal);
-        let status = self.wait();
-        (status.success(), started.elapsed())
+        self.wait().success()
     }
 
     fn is_running(&mut self) -> bool {
@@ -224,12 +224,6 @@ fn guardian_of(client: &Child) -> Pidfd {
         .unwrap_or_else(|found| panic!("the client runs one child, its guardian, and runs {found}"))
 }
 
-fn exits(pidfd: &Pidfd, patience: Duration) -> bool {
-    let patience = Timespec::try_from(patience).expect("a timeout");
-    let mut exited = [PollFd::new(pidfd, PollFlags::IN)];
-    poll(&mut exited, Some(&patience)).expect("the process can be waited for") > 0
-}
-
 fn program(name: &str) -> PathBuf {
     let path = std::env::var_os("PATH").expect("a PATH");
     std::env::split_paths(&path)
@@ -242,6 +236,13 @@ fn umount_with_client(mountpoint: &Path) -> Result<ExitStatus, SpawnError> {
     fuse_client().arg("umount").arg(mountpoint).status()
 }
 
+/// A signal ends the mount as an unmount does: the client exits with success,
+/// its guardian and the helper of an auto-unmount have exited by the time it
+/// has, the mountpoint shows the directory under it again, and the log holds no
+/// error. The exit is awaited without a bound, so a teardown that waits on
+/// anything fails this test by never returning; the case of a server that never
+/// answers again is
+/// [`a_signalled_mount_unmounts_itself_while_its_server_is_gone`].
 #[test]
 fn a_signalled_mount_unmounts_itself() {
     preflight();
@@ -272,19 +273,14 @@ fn a_signalled_mount_unmounts_itself() {
             count,
             "{label}: the client runs its guardian, and the helper of an auto-unmount"
         );
-        let (clean, took) = guest.signal(signal);
         assert!(
-            clean,
+            guest.signal(signal),
             "{label}: a signalled mount should exit cleanly, and it said:\n{}",
             guest.said()
         );
         assert!(
-            children.iter().all(|child| exits(child, Duration::ZERO)),
+            children.iter().all(readable),
             "{label}: the guardian and the helper of a signalled mount must have exited"
-        );
-        assert!(
-            took < Duration::from_secs(20),
-            "{label}: the teardown took {took:?}"
         );
         assert_eq!(
             probe(guest.mountpoint()),
@@ -325,7 +321,7 @@ fn a_signalled_mount_ends_a_renewal_in_flight_without_a_warning() {
         .recv()
         .map(drop)
         .expect("the mount renews its window");
-    let (clean, _) = guest.signal(Signal::TERM);
+    let clean = guest.signal(Signal::TERM);
     let said = guest.said();
     assert!(
         clean,
@@ -337,6 +333,10 @@ fn a_signalled_mount_ends_a_renewal_in_flight_without_a_warning() {
     );
 }
 
+/// The server is killed before the signal and never started again, so the
+/// recovery of the mount can never succeed: the client exits only if the
+/// teardown cancels that recovery instead of waiting for it. Its guardian has
+/// exited by then, and the mountpoint shows the directory under it again.
 #[test]
 fn a_signalled_mount_unmounts_itself_while_its_server_is_gone() {
     preflight();
@@ -349,14 +349,23 @@ fn a_signalled_mount_unmounts_itself_while_its_server_is_gone() {
         fs::read(guest.mountpoint().join("tree/alpha")).expect("the mount serves"),
         b"alpha"
     );
+    let children = guest.children();
     ground.server.kill();
-    let (clean, _) = guest.signal(Signal::TERM);
+    let clean = guest.signal(Signal::TERM);
     assert!(
         clean,
         "a reconnecting mount should still exit cleanly, and it said:\n{}",
         guest.said()
     );
+    assert!(
+        children.iter().all(readable),
+        "the guardian of a signalled mount must have exited"
+    );
     assert_eq!(probe(guest.mountpoint()), Mountpoint::Unmounted);
+    assert!(
+        ground.server.has_exited(),
+        "the server stayed away for the whole teardown"
+    );
 }
 
 /// Opens a file not yet on the server, so that a write to it can go to the
@@ -418,7 +427,7 @@ fn a_second_signal_ends_a_mount_with_a_file_open() {
 
     guest.raise(Signal::TERM);
     guest.until_said(DETACHED);
-    let (clean, _) = guest.signal(Signal::TERM);
+    let clean = guest.signal(Signal::TERM);
     let said = guest.said();
     assert!(
         clean,
@@ -463,7 +472,7 @@ fn a_second_signal_ends_a_detached_mount_whose_connection_another_process_aborte
     )
     .expect("the connection is aborted");
     guest.until_the_session_ended();
-    let (clean, _) = guest.signal(Signal::TERM);
+    let clean = guest.signal(Signal::TERM);
     assert!(
         clean,
         "the client exits cleanly while the file is still open, and the log was:\n{}",
@@ -584,7 +593,7 @@ fn a_second_signal_ends_a_lookup_its_server_never_answers() {
 
     guest.raise(Signal::TERM);
     guest.until_said(DETACHED);
-    let (clean, _) = guest.signal(Signal::TERM);
+    let clean = guest.signal(Signal::TERM);
     let looked_up = looking_up
         .join()
         .expect("the thread that waited on the mount returns");
@@ -666,13 +675,10 @@ fn a_death_after_the_teardown_began_leaves_no_request_waiting() {
         "the connection is left in place for the ordered unmount to run against"
     );
 
+    // A death after the teardown began must end the mount instead of leaving
+    // requests to wait for a server.
     ground.server.kill();
-    assert!(
-        eventually(PATIENCE, || client.state() == MountState::Closed),
-        "a death after the teardown began must end the mount instead of leaving \
-         requests to wait for a server (it is {:?})",
-        client.state()
-    );
+    state_is(&client, |state| state == MountState::Closed);
     assert_eq!(
         runtime
             .block_on(client.getattr(origin, root, None))
@@ -814,13 +820,10 @@ fn a_killed_client_leaves_no_page_of_a_leased_file_behind() {
     assert_eq!(echoed, "mapped\n", "the program runs, its pages mapped");
     wait_for_input(&running.child);
 
+    // The guardian exits once it dropped the pages.
     let guardian = guest.guardian();
     guest.kill();
-    assert!(
-        exits(&guardian, PATIENCE),
-        "the guardian exits once it dropped the pages, and the mount said:\n{}",
-        guest.said()
-    );
+    guardian.wait_for_exit();
     assert!(
         held.read_exact_at(&mut read, 0).is_err(),
         "a read fails instead of returning the pages"
@@ -1312,7 +1315,7 @@ fn a_signalled_mount_exits_while_another_namespace_has_a_copy_of_the_mount() {
     };
 
     let mut copy = NamespaceCopy::start(&[ground.directory.path()]);
-    let (clean, _) = guest.signal(Signal::TERM);
+    let clean = guest.signal(Signal::TERM);
     let copy_exists = copy.exists();
     copy.release();
     assert!(

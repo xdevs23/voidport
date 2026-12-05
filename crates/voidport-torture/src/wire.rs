@@ -6,9 +6,9 @@
 //! any number of lock owners.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::sync::Arc;
 
 use voidport::url::{Endpoint, MountUrl};
 use voidport_linux_limits::LIMITS;
@@ -21,6 +21,8 @@ use voidport_proto::ops::file::{
 use voidport_proto::ops::handshake::{HelloReply, HelloRequest, RemovedNames};
 use voidport_proto::ops::node::{LookupRequest, LookupResponse};
 use zerocopy::byteorder::little_endian::{U32, U64};
+
+use crate::connections::{Connection, Connections, Registration};
 
 const ROOT: u64 = 1;
 
@@ -62,12 +64,51 @@ impl Write for Transport {
 }
 
 impl Transport {
-    fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
+    fn dial(endpoint: &Endpoint) -> anyhow::Result<Self> {
+        Ok(match endpoint {
+            Endpoint::Tcp { host, port } => {
+                let stream = TcpStream::connect((host.as_str(), *port))?;
+                stream.set_nodelay(true)?;
+                Self::Tcp(stream)
+            }
+            Endpoint::Unix { path } => Self::Unix(UnixStream::connect(path)?),
+            Endpoint::Vsock { cid, port } => {
+                Self::Vsock(vsock::VsockStream::connect_with_cid_port(*cid, *port)?)
+            }
+            Endpoint::Virtio { tag } => {
+                anyhow::bail!("the virtio device {tag} has no socket for the storm to connect to")
+            }
+        })
+    }
+
+    fn try_clone(&self) -> io::Result<Self> {
         match self {
-            Self::Tcp(stream) => stream.set_read_timeout(Some(timeout)),
-            Self::Unix(stream) => stream.set_read_timeout(Some(timeout)),
-            Self::Vsock(stream) => stream.set_read_timeout(Some(timeout)),
+            Self::Tcp(stream) => stream.try_clone().map(Self::Tcp),
+            Self::Unix(stream) => stream.try_clone().map(Self::Unix),
+            Self::Vsock(stream) => stream.try_clone().map(Self::Vsock),
         }
+    }
+
+    fn shutdown(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.shutdown(Shutdown::Both),
+            Self::Unix(stream) => stream.shutdown(Shutdown::Both),
+            Self::Vsock(stream) => stream.shutdown(Shutdown::Both),
+        }
+    }
+}
+
+/// Ends a session from another thread: a read that waits for a reply on it
+/// returns.
+#[derive(Debug)]
+pub struct Closer(Transport);
+
+impl Closer {
+    /// # Errors
+    ///
+    /// Returns why the connection cannot be shut down.
+    pub fn close(&self) -> io::Result<()> {
+        self.0.shutdown()
     }
 }
 
@@ -75,37 +116,38 @@ impl Transport {
 pub struct Session {
     stream: Transport,
     next_request_id: u64,
+    _listed: Registration,
 }
 
 impl Session {
-    /// `read_timeout` bounds every read, so a storm worker cannot hang for the
-    /// whole run on a server that owes it an answer.
+    /// Every read waits until its reply arrives or the connection ends. A
+    /// server that dies ends the connection, and `connections` lists it, so the
+    /// end of a run that stalled ends it too.
     ///
     /// # Errors
     ///
     /// Returns why the connection or the handshake fails.
-    pub fn mount(url: &MountUrl, read_timeout: Duration) -> anyhow::Result<Self> {
-        let stream = match &url.endpoint {
-            Endpoint::Tcp { host, port } => {
-                let stream = TcpStream::connect((host.as_str(), *port))?;
-                stream.set_nodelay(true)?;
-                Transport::Tcp(stream)
-            }
-            Endpoint::Unix { path } => Transport::Unix(UnixStream::connect(path)?),
-            Endpoint::Vsock { cid, port } => {
-                Transport::Vsock(vsock::VsockStream::connect_with_cid_port(*cid, *port)?)
-            }
-            Endpoint::Virtio { tag } => {
-                anyhow::bail!("the virtio device {tag} has no socket for the storm to connect to")
-            }
-        };
-        stream.set_read_timeout(read_timeout)?;
+    pub fn mount(url: &MountUrl, connections: &Arc<Connections>) -> anyhow::Result<Self> {
+        let stream = Transport::dial(&url.endpoint)?;
+        let listed = connections.register(Connection::Wire(Closer(stream.try_clone()?)));
         let mut session = Self {
             stream,
             next_request_id: 1,
+            _listed: listed,
         };
         session.hello(url.namespace.as_str(), &url.subpath)?;
         Ok(session)
+    }
+
+    /// Completes one hello on `url` and hangs up, which is how a caller asks
+    /// whether a server answers. The hello waits as a session does, so
+    /// `connections` ends it too.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the connection or the handshake fails.
+    pub fn handshake(url: &MountUrl, connections: &Arc<Connections>) -> anyhow::Result<()> {
+        Self::mount(url, connections).map(drop)
     }
 
     fn hello(&mut self, namespace: &str, subpath: &[u8]) -> anyhow::Result<()> {

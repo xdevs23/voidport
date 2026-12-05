@@ -15,7 +15,10 @@ use voidport_spawn::{Program, Stream};
 use voidport_test_support::{KilledOnDrop, ReadinessSocket, Startup, only_child};
 
 fn ready(daemon: &KilledOnDrop, readiness: &ReadinessSocket) -> bool {
-    readiness.wait_for(&daemon.child) == Startup::Ready
+    readiness
+        .wait_for(&daemon.child)
+        .expect("waiting for the readiness of the daemon")
+        == Startup::Ready
 }
 
 /// Graft targets are opened when a namespace is built, so the target is created
@@ -83,7 +86,8 @@ fn the_daemon_serves_a_state_file_and_stops_cleanly_on_each_signal() {
         let directory = TempDir::new("daemon-signal");
         let state_file = directory.write("state.toml", &state(&directory));
         let socket = directory.join("control.sock");
-        let readiness = ReadinessSocket::bind(directory.join("notify.sock"));
+        let readiness = ReadinessSocket::bind(directory.join("notify.sock"))
+            .expect("a bindable readiness socket");
 
         let mut daemon = spawn(&directory, &state_file, &socket, &readiness);
         assert!(
@@ -152,7 +156,8 @@ fn a_control_socket_from_the_state_file_uses_its_configured_spelling() {
         ),
     );
     let elsewhere = directory.directory("cwd");
-    let readiness = ReadinessSocket::bind(directory.join("notify.sock"));
+    let readiness =
+        ReadinessSocket::bind(directory.join("notify.sock")).expect("a bindable readiness socket");
 
     // The control socket is not a host target, so the process interprets its
     // relative spelling where the daemon was started.
@@ -197,7 +202,8 @@ fn a_second_daemon_process_on_the_same_state_file_is_refused() {
     let socket = directory.join("control.sock");
     // Every daemon of this test reports to one socket: the first reports once,
     // and the refused ones exit without a report.
-    let readiness = ReadinessSocket::bind(directory.join("notify.sock"));
+    let readiness =
+        ReadinessSocket::bind(directory.join("notify.sock")).expect("a bindable readiness socket");
 
     let mut first = spawn(&directory, &state_file, &socket, &readiness);
     assert!(ready(&first, &readiness), "the first daemon starts");
@@ -295,7 +301,8 @@ fn a_missing_state_file_is_created_and_served() {
     let directory = TempDir::new("daemon-missing");
     let state_file = directory.join("absent.toml");
     let socket = directory.join("control.sock");
-    let readiness = ReadinessSocket::bind(directory.join("notify.sock"));
+    let readiness =
+        ReadinessSocket::bind(directory.join("notify.sock")).expect("a bindable readiness socket");
 
     let mut daemon = spawn(&directory, &state_file, &socket, &readiness);
     assert!(
@@ -370,7 +377,8 @@ target = "{elsewhere}"
         ),
     );
     let socket = directory.join("control.sock");
-    let readiness = ReadinessSocket::bind(directory.join("notify.sock"));
+    let readiness =
+        ReadinessSocket::bind(directory.join("notify.sock")).expect("a bindable readiness socket");
     let mut daemon = spawn(&directory, &state_file, &socket, &readiness);
     assert!(
         ready(&daemon, &readiness),

@@ -7,11 +7,12 @@
 use voidport_test_client as support;
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal};
+use rustix::io::Errno;
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open};
 use support::daemon::LOOPBACK_CID;
 use support::{
     KilledOnDrop, Lines, TempDir, daemon_binary, fuse_client, preflight, temp_dir_for_mounts,
@@ -19,9 +20,8 @@ use support::{
 };
 use voidport::url::{Endpoint, MountUrl};
 use voidport_spawn::{Program, Stream};
+use voidport_test_support::{ReadinessSocket, Startup, readable, until};
 use voidportd::launch::SECURITY_SECTION;
-
-const PATIENCE: Duration = Duration::from_secs(20);
 
 struct Shared {
     /// Declared before `printed`, whose drop waits for the end of the stdout
@@ -53,22 +53,18 @@ impl Shared {
             .expect("the daemon binary runs");
         let mut daemon = KilledOnDrop::with_children(child, directory);
 
-        // A launch that fails must fail this test by timing out, not by
-        // blocking it forever.
+        // A launch that fails ends the output of the server, which fails this
+        // test instead of blocking it forever.
         let printed = Lines::read(daemon.child.stdout.take().expect("stdout is piped"));
         let mut server = Self {
             daemon,
             printed,
             mounts: Vec::new(),
         };
-        let deadline = Instant::now() + PATIENCE;
         loop {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .expect("the server must print its mount commands");
             let line = server
                 .printed
-                .next_within(remaining)
+                .next()
                 .expect("the server must print its mount commands");
             let trimmed = line.trim();
             if let Some(command) = trimmed.strip_prefix("voidport mount ") {
@@ -135,7 +131,10 @@ struct Guest {
 
 impl Guest {
     fn mount(url: &str, mountpoint: &Path, probe: &Path) -> Self {
+        let readiness = ReadinessSocket::bind(mountpoint.with_extension("notify"))
+            .expect("a bindable readiness socket");
         let child = fuse_client()
+            .env("NOTIFY_SOCKET", readiness.path())
             .args(["mount", url])
             .arg(mountpoint)
             .spawn()
@@ -144,48 +143,46 @@ impl Guest {
             child: Some(child),
             mountpoint: mountpoint.to_path_buf(),
         };
-        let deadline = Instant::now() + PATIENCE;
-        while !probe.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "{} never came up",
-                mountpoint.display()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        assert_eq!(
+            readiness
+                .wait_for(guest.child.as_ref().expect("the mount process"))
+                .expect("waiting for the readiness of the mount"),
+            Startup::Ready,
+            "the mount process exited before it reported readiness"
+        );
+        assert!(
+            probe.exists(),
+            "{} does not show the share",
+            mountpoint.display()
+        );
         guest
     }
 
+    /// Closing a descriptor on a FUSE mount completes asynchronously, so an
+    /// unmount right after a write can transiently report `EBUSY`.
     fn unmount(&mut self) {
-        let deadline = Instant::now() + PATIENCE;
-        loop {
-            let umount = fuse_client()
-                .arg("umount")
-                .arg(&self.mountpoint)
-                .output()
-                .expect("the client binary runs");
-            if umount.status.success() {
-                break;
-            }
-            // Closing a descriptor on a FUSE mount completes asynchronously, so
-            // an unmount right after a write can transiently report EBUSY.
-            assert!(
-                Instant::now() < deadline,
-                "unmounting {} failed: {}",
-                self.mountpoint.display(),
-                String::from_utf8_lossy(&umount.stderr)
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let child = self.child.as_ref().expect("the mount is still running");
+        let exited = pidfd_open(Pid::from_child(child), PidfdFlags::empty())
+            .expect("a pidfd of the mount process");
+        let busy = io::Error::from(Errno::BUSY).to_string();
+        until(
+            || readable(&exited),
+            || {
+                let umount = fuse_client()
+                    .arg("umount")
+                    .arg(&self.mountpoint)
+                    .output()
+                    .expect("the client binary runs");
+                let stderr = String::from_utf8_lossy(&umount.stderr);
+                assert!(
+                    umount.status.success() || stderr.trim_end().ends_with(&busy),
+                    "unmounting {} failed: {stderr}",
+                    self.mountpoint.display()
+                );
+                umount.status.success()
+            },
+        );
         let mut child = self.child.take().expect("the mount is still running");
-        let deadline = Instant::now() + PATIENCE;
-        while child.try_wait().expect("the child is waitable").is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "the mount process did not exit after the unmount"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
         assert!(
             child.wait().expect("the child reports").success(),
             "the foreground mount must exit cleanly"

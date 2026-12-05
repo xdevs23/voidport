@@ -1,16 +1,13 @@
 use voidport_test_client as support;
 
 use std::fs;
-use std::time::Duration;
 
-use support::{Fixture, eventually};
+use support::Fixture;
 use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
 use voidport_test_support::tui::Harness;
 use voidport_tui::client::Session;
 use voidport_tui::event::Event;
 use voidport_tui::model::Screen;
-
-const PATIENCE: Duration = Duration::from_secs(10);
 
 fn name(raw: &str) -> NamespaceName {
     NamespaceName::new(raw).expect("valid namespace name")
@@ -38,10 +35,9 @@ fn a_rule_changed_through_the_interface_binds_at_the_guests_next_lookup() {
         .expect("the server accepts the rule");
     assert_eq!(added, Reply::Done {});
 
-    assert!(
-        eventually(PATIENCE, || fs::metadata(guest.path("added")).is_ok()),
-        "the rule the interface added never reached the guest"
-    );
+    fixture
+        .server
+        .until(|| fs::metadata(guest.path("added")).is_ok());
     assert_eq!(
         fs::read(guest.path("added/inside")).expect("readable"),
         b"added"
@@ -57,10 +53,9 @@ fn a_rule_changed_through_the_interface_binds_at_the_guests_next_lookup() {
         .expect("the server answers")
         .expect("the server accepts the removal");
     assert_eq!(removed, Reply::Done {});
-    assert!(
-        eventually(PATIENCE, || fs::metadata(guest.path("added")).is_err()),
-        "the removed rule stayed visible to the guest"
-    );
+    fixture
+        .server
+        .until(|| fs::metadata(guest.path("added")).is_err());
 }
 
 #[test]
@@ -72,7 +67,7 @@ fn the_sessions_view_shows_a_mount_and_drops_it_after_the_unmount() {
     interface.model.screen = Screen::Sessions;
     interface.feed(Event::Tick);
     assert!(
-        interface.settle(|model| model.sessions.ready().is_some_and(Vec::is_empty)),
+        interface.until(|model| model.sessions.ready().is_some_and(Vec::is_empty)),
         "the interface never read an empty session list"
     );
 
@@ -82,7 +77,7 @@ fn the_sessions_view_shows_a_mount_and_drops_it_after_the_unmount() {
         "the mount serves"
     );
     assert!(
-        interface.settle(|model| model
+        interface.until(|model| model
             .sessions
             .ready()
             .is_some_and(|sessions| sessions.len() == 1)),
@@ -107,7 +102,7 @@ fn the_sessions_view_shows_a_mount_and_drops_it_after_the_unmount() {
     guest.unmount_once_unused().expect("the mount unmounts");
     drop(guest);
     assert!(
-        interface.settle(|model| model.sessions.ready().is_some_and(Vec::is_empty)),
+        interface.until(|model| model.sessions.ready().is_some_and(Vec::is_empty)),
         "the ended session never left the view"
     );
     assert!(

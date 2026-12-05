@@ -12,7 +12,8 @@ use rustix::process::{
     waitid,
 };
 
-use crate::{TempDir, cleanup_failed, until};
+use crate::wait::{assert_reached, until_or_ended};
+use crate::{TempDir, cleanup_failed};
 
 pub fn kill_and_reap(child: &mut Child) {
     if let Err(error) = child.kill().and_then(|()| child.wait()) {
@@ -242,19 +243,23 @@ fn unless_gone<T>(read: ProcResult<T>, failed: impl FnOnce(ProcError)) -> Option
 struct Stopped(Pid);
 
 impl Stopped {
-    /// Returns once every thread of `process` has stopped. No event reports
-    /// the stop of a process that is not a child of the caller.
-    fn stop(process: Pid) -> rustix::io::Result<Self> {
+    /// Returns once every thread of `process` has stopped, or `None` once
+    /// `process` has ended by itself, which leaves nothing to kill. No event
+    /// reports the stop of a process that is not a child of the caller.
+    fn stop(process: Pid) -> rustix::io::Result<Option<Self>> {
         kill_process(process, Signal::STOP)?;
-        let stopped = Self(process);
-        until(
+        let every_thread_stopped = until_or_ended(
             || live_thread_states(process).is_empty(),
             || {
                 let states = live_thread_states(process);
                 !states.is_empty() && states.iter().all(|&state| state == ProcState::Stopped)
             },
         );
-        Ok(stopped)
+        Ok(if every_thread_stopped {
+            Some(Self(process))
+        } else {
+            None
+        })
     }
 
     fn kill(self) -> rustix::io::Result<()> {
@@ -288,11 +293,26 @@ impl Drop for Stopped {
 ///
 /// Panics when `parent` ends by itself before it has stopped.
 pub fn kill_with_children(parent: Pid) -> rustix::io::Result<()> {
-    let stopped = Stopped::stop(parent)?;
+    assert_reached(try_kill_with_children(parent)?);
+    Ok(())
+}
+
+/// [`kill_with_children`] for a parent that may be exiting, as after a crash.
+/// Returns `false`, having signalled nothing after the `SIGSTOP`, where
+/// `parent` ends by itself before it has stopped: its children have passed to
+/// another parent then, and are not found from it any more.
+///
+/// # Errors
+///
+/// An error from a signal sent to `parent`.
+pub fn try_kill_with_children(parent: Pid) -> rustix::io::Result<bool> {
+    let Some(stopped) = Stopped::stop(parent)? else {
+        return Ok(false);
+    };
     for child in children_of(parent) {
         child.kill();
     }
-    stopped.kill()
+    stopped.kill().map(|()| true)
 }
 
 /// # Errors
@@ -360,6 +380,23 @@ mod tests {
         )
         .expect("the exit is read");
         assert_eq!(exited, 1, "the child has exited");
+    }
+
+    /// The parent has exited and is not reaped, so its pid still names it and
+    /// takes the `SIGSTOP`, yet no thread of it ever stops.
+    #[test]
+    fn a_parent_that_ended_before_it_stopped_is_reported_and_not_killed() {
+        let mut parent = Command::new("true").spawn().expect("true starts");
+        let exited = pidfd_open(Pid::from_child(&parent), PidfdFlags::empty()).expect("a pidfd");
+        let readable =
+            poll(&mut [PollFd::new(&exited, PollFlags::IN)], None).expect("the exit is awaited");
+        assert_eq!(readable, 1, "true has exited");
+
+        assert_eq!(try_kill_with_children(Pid::from_child(&parent)), Ok(false));
+        assert!(
+            parent.wait().expect("true is reaped").success(),
+            "true ended by itself, not by a signal"
+        );
     }
 
     #[test]

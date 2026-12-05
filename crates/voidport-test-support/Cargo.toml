@@ -15,7 +15,6 @@ voidport-tui = { workspace = true }
 voidportd = { workspace = true }
 
 rustix = { workspace = true }
-sd-notify = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 

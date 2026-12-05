@@ -56,7 +56,8 @@ impl Fixture {
         let tree = directory.directory("tree");
         let socket = directory.join("vhost-user.sock");
         let _state = directory.write("state.toml", &state_with_vhost_user(&socket, &tree));
-        let readiness = ReadinessSocket::bind(directory.join("notify.sock"));
+        let readiness = ReadinessSocket::bind(directory.join("notify.sock"))
+            .expect("a bindable readiness socket");
         let mut fixture = Self {
             directory,
             readiness,
@@ -88,7 +89,9 @@ impl Fixture {
             .expect("the daemon binary runs");
         let voidportd = KilledOnDrop::with_children(child, &self.directory);
         assert_eq!(
-            self.readiness.wait_for(&voidportd.child),
+            self.readiness
+                .wait_for(&voidportd.child)
+                .expect("waiting for the readiness of the daemon"),
             Startup::Ready,
             "{}",
             fs::read_to_string(self.directory.join("voidportd.log")).unwrap_or_default()

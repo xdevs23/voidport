@@ -59,14 +59,14 @@ pub(super) fn postponed(served: Result<Io, Unserved>) -> Postponed {
     postponed
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_recall_without_a_reply_closes_once_the_window_has_surely_passed() {
-    let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+    let leases = ServedLeases::start(DescriptorBudget::new(1));
     let scratch = TempDir::new("recall-deadline");
     let (pinned, identity) = pinned_file(&scratch, "file");
     let recalls = Recalls::new();
     recalls.route(Some(&NotificationQueue::new()));
-    let cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let cache = FileCache::new(1, identity, &recalls, &leases.leases);
     let locks = FileLocks::new(&Memory::host());
     renew_window(&recalls, Duration::from_millis(500)).await;
     drop(cache.open(&pinned, OFlags::RDONLY, &locks, &mut None));
@@ -575,6 +575,10 @@ async fn a_description_that_gave_way_opens_again_after_the_file_was_unlinked() {
 /// holds the lock of its cache, which a break or a change of the file that the
 /// leases of the server handle meanwhile needs, and here while it holds the
 /// thread of the test, which replies to the recall.
+///
+/// The other server closes its handle while the recall is out, so the lease
+/// it gives up with the reply leaves it nothing to take the lease again for,
+/// and the open after the break runs once.
 #[tokio::test]
 async fn an_open_that_the_lease_of_another_server_blocks_waits_for_its_break_outside_the_cache() {
     let leases = ServedLeases::start(DescriptorBudget::new(2));
@@ -592,18 +596,21 @@ async fn an_open_that_the_lease_of_another_server_blocks_waits_for_its_break_out
     let Err(Unserved::Postponed(breaking)) = opening.open(OFlags::RDWR) else {
         panic!("the open waits for the break of the read lease");
     };
-    leasing.answer_recall().await;
-    ends(&breaking)
+    let recall = recall_sent(&leasing.recalls, &leasing.queue).await;
+    drop(leased_open);
+    leasing.reply(recall).await;
+    breaking
+        .ended()
         .await
         .expect("the other server gives the read lease up");
     let Ok(written) = opening.open(OFlags::RDWR) else {
-        panic!("the open goes on");
+        panic!("the open goes on once the read lease is broken");
     };
     assert!(
         !leasing.cache.leased(),
         "the read lease went with its recall"
     );
-    drop((written, leased_open));
+    drop(written);
 }
 
 /// The open would keep the description of the second session for as long as

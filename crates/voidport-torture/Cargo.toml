@@ -23,7 +23,9 @@ voidport-linux-limits = { workspace = true }
 # contains no file of a mount of the run; see `server`.
 voidport-spawn = { workspace = true }
 # The supervisor shares the directory the server writes into. A test
-# therefore removes it only once the server has stopped.
+# therefore removes it only once the server has stopped. A started server
+# reports readiness on the socket in `NOTIFY_SOCKET`, read the way the suites
+# read it; see `server`.
 voidport-test-host = { workspace = true }
 
 anyhow = { workspace = true }

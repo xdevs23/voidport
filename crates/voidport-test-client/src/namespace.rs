@@ -223,7 +223,7 @@ mod tests {
 
     use super::*;
     use crate::TempDir;
-    use crate::mount_table::fixture::{Parent, Table, TestMount};
+    use crate::mount_table::tests::fixture::{Parent, Table, TestMount};
 
     fn mount_points_to_detach(table: &Table, kept: &[&Path]) -> Vec<PathBuf> {
         mounts_to_detach(table.mounts(), kept)

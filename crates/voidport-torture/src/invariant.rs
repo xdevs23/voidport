@@ -87,8 +87,13 @@ pub enum Violation {
     },
     MountUnhealed {
         mountpoint: String,
-        patience_ms: u64,
         detail: String,
+    },
+    ServerExited {
+        elapsed_ms: u64,
+    },
+    ShutdownStalled {
+        elapsed_ms: u64,
     },
     CrashInconsistent {
         stop: &'static str,
@@ -177,15 +182,27 @@ impl fmt::Display for Violation {
                 "the watcher panicked and checked nothing after {elapsed_ms} ms into the \
                  run: {detail}"
             ),
-            Self::MountUnhealed {
-                mountpoint,
-                patience_ms,
-                detail,
-            } => write!(
+            Self::MountUnhealed { mountpoint, detail } => write!(
                 f,
-                "{mountpoint} did not serve again within {patience_ms} ms of the server \
-                 coming back: {detail}"
+                "{mountpoint} failed to recover after server restart while server remained running: \
+                 {detail}"
             ),
+            Self::ServerExited { elapsed_ms } => write!(
+                f,
+                "server exited unexpectedly at {elapsed_ms} ms into the run"
+            ),
+            Self::ShutdownStalled { elapsed_ms } => write!(
+                f,
+                "server did not exit on SIGTERM at {elapsed_ms} ms into the run and was killed"
+            ),
+            Self::CrashInconsistent { .. } | Self::Contract { .. } => self.fmt_contract(f),
+        }
+    }
+}
+
+impl Violation {
+    fn fmt_contract(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::CrashInconsistent { stop, detail } => write!(
                 f,
                 "after a {stop} stop the state file was not what the last persisted \
@@ -200,6 +217,7 @@ impl fmt::Display for Violation {
                 "{}: {detail}, at {elapsed_ms} ms into the run",
                 class.name()
             ),
+            _ => unreachable!("only CrashInconsistent and Contract dispatch here"),
         }
     }
 }
@@ -517,6 +535,26 @@ impl Watch {
             violations.extend(self.transport(elapsed_ms));
             self.window.clear();
         }
+        violations
+    }
+
+    /// A run measured in operations has no clock to stitch windows from, so it
+    /// is judged once, at the end of its load: by the resource bounds against
+    /// the sample taken then, and by every transport errno met since the watch
+    /// was made. An errno met in an outage counts, as it does in a window.
+    #[must_use]
+    pub fn conclude(
+        mut self,
+        elapsed_ms: u64,
+        metrics: &Metrics,
+        sample: &Sample,
+    ) -> Vec<Violation> {
+        let errnos = transport_errnos(&self.classes, metrics);
+        self.window
+            .add(&errno_deltas(&errnos, &self.last_errnos), 0);
+        let created = created_names(&metrics.snapshot());
+        let mut violations = self.resources(elapsed_ms, sample, created);
+        violations.extend(self.transport(elapsed_ms));
         violations
     }
 
@@ -1070,6 +1108,51 @@ mod tests {
                 }
             )),
             "{found:?}"
+        );
+    }
+
+    /// No grace and no window: the errnos of the first operation count as much
+    /// as those of the last.
+    #[test]
+    fn a_run_measured_in_operations_judges_every_transport_errno_at_its_end() {
+        let metrics = Metrics::default();
+        let watch = Watch::new(ceilings(), &[Class::Churn, Class::Walk], &metrics);
+        let churn = metrics.class(Class::Churn);
+        churn.record(Duration::from_millis(1), Some(2), Duration::ZERO);
+        churn.record(Duration::from_millis(1), Some(5), Duration::ZERO);
+        churn.record_excused_eio(Duration::from_millis(1), Duration::ZERO);
+        metrics
+            .class(Class::Walk)
+            .record(Duration::from_millis(1), None, Duration::ZERO);
+
+        let found = watch.conclude(1, &metrics, &sample());
+        assert_eq!(
+            found,
+            [Violation::Transport {
+                class: Class::Churn,
+                errno: "EIO",
+                count: 1,
+                elapsed_ms: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_run_measured_in_operations_is_held_to_its_bounds_at_its_end() {
+        let metrics = Metrics::default();
+        let watch = Watch::new(ceilings(), &[Class::Walk], &metrics);
+        let leaking = Sample {
+            handles: Some(101),
+            ..Sample::default()
+        };
+        assert_eq!(
+            watch.conclude(1, &metrics, &leaking),
+            [Violation::Resource {
+                quantity: "handles",
+                observed: 101,
+                ceiling: 100,
+                elapsed_ms: 1,
+            }]
         );
     }
 

@@ -56,8 +56,8 @@ fn a_forget_that_waits_for_a_connection_leaves_the_mount_reading_requests() {
 
     let (forgets, refused) = (relay.carried(Opcode::Forget), relay.refused());
     drop(pruned);
-    support::drop_dentry_cache();
-    ground.server.until(|| relay.refused() > refused);
+    let forget_waits = support::dropping_the_dentry_cache(|| relay.refused() > refused);
+    ground.server.until(forget_waits);
     assert!(!asked.is_terminal(), "a shared file is not a terminal");
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),

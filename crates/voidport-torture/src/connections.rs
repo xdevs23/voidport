@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use voidport::mount::AbortHandle;
 use voidport_control::{Client, Closer};
 
+use crate::wire;
+
 #[derive(Debug)]
 pub enum Connection {
     Kernel {
@@ -18,6 +20,8 @@ pub enum Connection {
         abort: AbortHandle,
     },
     Control(Closer),
+    /// A session that speaks the data plane directly; see `wire`.
+    Wire(wire::Closer),
 }
 
 impl Connection {
@@ -36,6 +40,14 @@ impl Connection {
                 if let Err(error) = closer.close() {
                     eprintln!(
                         "!!! voidport-torture: a control connection could not be ended, \
+                         so a worker waiting on it cannot return: {error}"
+                    );
+                }
+            }
+            Self::Wire(closer) => {
+                if let Err(error) = closer.close() {
+                    eprintln!(
+                        "!!! voidport-torture: a data-plane session could not be ended, \
                          so a worker waiting on it cannot return: {error}"
                     );
                 }

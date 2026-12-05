@@ -3085,6 +3085,7 @@ dependencies = [
  "libc",
  "procfs",
  "rustix",
+ "sd-notify",
  "vsock",
 ]
 
@@ -3107,7 +3108,6 @@ name = "voidport-test-support"
 version = "2.0.0-beta9"
 dependencies = [
  "rustix",
- "sd-notify",
  "serde_json",
  "tokio",
  "voidport-control",
