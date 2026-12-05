@@ -19,7 +19,9 @@ tracing = { workspace = true }
 zerocopy = { workspace = true }
 
 [dev-dependencies]
-voidport-memory = { workspace = true, features = ["test-host"] }
+voidport-test-alloc = { workspace = true }
+voidport-test-host = { workspace = true }
+voidport-test-support = { workspace = true }
 
 [lints]
 workspace = true

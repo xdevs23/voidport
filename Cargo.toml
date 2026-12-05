@@ -19,6 +19,7 @@ members = [
     "crates/voidport-torture",
     "crates/voidport-wire-census",
     "crates/voidport-pty",
+    "crates/voidport-test-alloc",
     "crates/voidport-test-host",
     "crates/voidport-test-support",
     "crates/voidport-test-client",
@@ -54,6 +55,7 @@ voidport-session = { path = "crates/voidport-session" }
 voidport-mount-abi = { path = "crates/voidport-mount-abi" }
 voidport-pty = { path = "crates/voidport-pty" }
 voidport-rules = { path = "crates/voidport-rules" }
+voidport-test-alloc = { path = "crates/voidport-test-alloc" }
 voidport-test-host = { path = "crates/voidport-test-host" }
 voidport-test-support = { path = "crates/voidport-test-support" }
 voidport-test-client = { path = "crates/voidport-test-client" }

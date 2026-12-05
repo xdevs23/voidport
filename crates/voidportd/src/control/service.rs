@@ -105,13 +105,6 @@ impl Published {
         self.subscribers.unregister(session);
     }
 
-    /// Whether the fan-out feeds `session` through `queue`.
-    #[cfg(test)]
-    #[must_use]
-    pub fn feeds(&self, session: u64, queue: &Arc<NotificationQueue>) -> bool {
-        self.subscribers.feeds(session, queue)
-    }
-
     #[must_use]
     pub fn is_subscribed(&self, session: u64) -> bool {
         self.subscribers.is_subscribed(session)
@@ -751,10 +744,19 @@ fn internal(message: &str) -> ControlError {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io;
     use voidport_control::NamespaceName;
+
+    /// Whether the fan-out of `published` feeds `session` through `queue`.
+    pub(crate) fn feeds(
+        published: &Published,
+        session: u64,
+        queue: &Arc<NotificationQueue>,
+    ) -> bool {
+        crate::data::subscribe::tests::feeds(&published.subscribers, session, queue)
+    }
 
     pub(in crate::control) fn service() -> Service {
         service_on(Memory::host())

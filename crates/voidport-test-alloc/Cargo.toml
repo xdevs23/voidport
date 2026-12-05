@@ -1,0 +1,10 @@
+[package]
+name = "voidport-test-alloc"
+description = "voidport test scaffolding: a global allocator for test binaries that refuses the allocations a test names. Unpublished, dev-only."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true

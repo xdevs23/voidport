@@ -337,7 +337,8 @@ impl InoAllocator {
 pub(crate) mod tests {
     use super::*;
     use crate::host::FileKind;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use crate::tests::ALLOC;
+    use voidport_test_alloc::{Allocations, Refusal};
 
     fn namespace(raw: &str) -> NamespaceName {
         NamespaceName::new(raw).expect("valid namespace name")
@@ -371,14 +372,14 @@ pub(crate) mod tests {
         allocator_of(&Memory::host())
     }
 
-    /// A memory that refuses every allocation once the flag is set.
-    fn refusing() -> (Arc<Memory>, Arc<AtomicBool>) {
-        let refusing = Arc::new(AtomicBool::new(false));
-        let memory = Memory::refusing({
-            let refusing = Arc::clone(&refusing);
-            move |_| refusing.load(Ordering::SeqCst)
-        });
-        (memory, refusing)
+    /// The tables of the numbers, which every growth of the map asks for.
+    pub(crate) const NUMBER_TABLES: Allocations = Allocations::tables_of::<(Numbered, Number)>();
+
+    /// Refuses every growth of the map of numbers on the thread of the test.
+    fn refusing_numbers() -> Refusal {
+        let refusal = ALLOC.refusal();
+        refusal.refuse(&[NUMBER_TABLES]);
+        refusal
     }
 
     /// The number of `numbered`, with a room reserved for it alone.
@@ -498,91 +499,72 @@ pub(crate) mod tests {
 
     #[test]
     fn a_refused_number_drops_the_unheld_ones_and_tries_again() {
-        let refusals = Arc::new(AtomicUsize::new(0));
-        let memory = Memory::refusing({
-            let refusals = Arc::clone(&refusals);
-            move |_| {
-                refusals
-                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                        left.checked_sub(1)
-                    })
-                    .is_ok()
-            }
-        });
-        let allocator = allocator_of(&memory);
-        let kept = held(&allocator, host(1, 1));
-        let unheld = held(&allocator, host(1, 2)).ino();
-        let fillers = fill(&allocator);
-        refusals.store(1, Ordering::SeqCst);
+        voidport_test_host::alone(|| {
+            let allocator = allocator();
+            let kept = held(&allocator, host(1, 1));
+            let unheld = held(&allocator, host(1, 2)).ino();
+            let fillers = fill(&allocator);
+            let refusal = ALLOC.refusal();
+            refusal.refuse_times(1, &[NUMBER_TABLES]);
 
-        let fresh = held(&allocator, host(1, 4));
-        assert_eq!(
-            refusals.load(Ordering::SeqCst),
-            0,
-            "the first try was refused"
-        );
-        assert_eq!(held(&allocator, host(1, 1)).ino(), kept.ino());
-        assert_ne!(
-            held(&allocator, host(1, 2)).ino(),
-            unheld,
-            "the refusal dropped the number nothing held"
-        );
-        assert_ne!(fresh.ino(), unheld);
-        drop(fillers);
+            let fresh = held(&allocator, host(1, 4));
+            refusal.lift();
+            assert_eq!(refusal.refused(), 1, "the first try was refused");
+            assert_eq!(held(&allocator, host(1, 1)).ino(), kept.ino());
+            assert_ne!(
+                held(&allocator, host(1, 2)).ino(),
+                unheld,
+                "the refusal dropped the number nothing held"
+            );
+            assert_ne!(fresh.ino(), unheld);
+            drop(fillers);
+        });
     }
 
-    #[tokio::test]
-    async fn a_room_refused_with_every_number_held_parks_until_a_reclaim_frees_one() {
-        let (memory, refusing) = refusing();
+    /// Asks for a room while every number of the map is held and every growth
+    /// of the map is refused, frees a number through `free`, and checks the
+    /// room that the parked ask gets then, once the refusal is lifted.
+    async fn room_parks_until_a_number_is_free(free: impl FnOnce(&InoAllocator, InoHold)) {
+        let memory = Memory::host();
         let allocator = allocator_of(&memory);
         let let_go = held(&allocator, host(1, 1));
         let fillers = fill(&allocator);
-        refusing.store(true, Ordering::SeqCst);
+        let refusal = refusing_numbers();
 
-        let pressure = memory.pressure();
         let mut asked = std::pin::pin!(allocator.room(1));
-        assert!(
-            crate::data::pending(&mut asked).await,
-            "every number is held"
-        );
-        pressure.await;
-        assert_eq!(memory.parked(), 1, "the room parks instead of failing");
+        let parks = crate::data::tests::pending(&mut asked).await;
+        let parked = voidport_test_support::until_parked(&memory).await;
 
-        drop(let_go);
-        allocator.reclaim();
+        free(allocator.as_ref(), let_go);
         let mut room = asked.await;
-        let fresh = allocator
-            .hold(host(1, 2), &mut room)
-            .expect("the place of the room");
-        assert!(room.is_spent());
+        let fresh = allocator.hold(host(1, 2), &mut room);
+        let spent = room.is_spent();
+        refusal.lift();
+        assert!(parks, "every number is held");
+        assert_eq!(parked, 1, "the room parks instead of failing");
+        let fresh = fresh.expect("the place of the room");
+        assert!(spent);
         assert!(fillers.iter().all(|filler| filler.ino() != fresh.ino()));
+        assert!(refusal.refused() > 0);
+    }
+
+    #[test]
+    fn a_room_refused_with_every_number_held_parks_until_a_reclaim_frees_one() {
+        voidport_test_host::alone_on_a_runtime(async || {
+            room_parks_until_a_number_is_free(|allocator, let_go| {
+                drop(let_go);
+                allocator.reclaim();
+            })
+            .await;
+        });
     }
 
     /// No reclaim runs: the hold let go of is all that frees the room.
-    #[tokio::test]
-    async fn a_room_refused_with_every_number_held_parks_until_a_hold_lets_go_of_one() {
-        let (memory, refusing) = refusing();
-        let allocator = allocator_of(&memory);
-        let let_go = held(&allocator, host(1, 1));
-        let fillers = fill(&allocator);
-        refusing.store(true, Ordering::SeqCst);
-
-        let pressure = memory.pressure();
-        let mut asked = std::pin::pin!(allocator.room(1));
-        assert!(
-            crate::data::pending(&mut asked).await,
-            "every number is held"
-        );
-        pressure.await;
-        assert_eq!(memory.parked(), 1, "the room parks instead of failing");
-
-        drop(let_go);
-        let mut room = asked.await;
-        let fresh = allocator
-            .hold(host(1, 2), &mut room)
-            .expect("the place of the room");
-        assert!(room.is_spent());
-        assert!(fillers.iter().all(|filler| filler.ino() != fresh.ino()));
+    #[test]
+    fn a_room_refused_with_every_number_held_parks_until_a_hold_lets_go_of_one() {
+        voidport_test_host::alone_on_a_runtime(async || {
+            room_parks_until_a_number_is_free(|_, let_go| drop(let_go)).await;
+        });
     }
 
     #[test]
@@ -624,35 +606,31 @@ pub(crate) mod tests {
     /// A number past the places of its room takes its place without waiting.
     #[test]
     fn a_number_past_its_room_with_every_number_held_fails_with_enomem() {
-        let (memory, refusing) = refusing();
-        let allocator = allocator_of(&memory);
-        let mut spent = allocator.try_room(1).expect("a place");
-        let first = allocator
-            .hold(host(1, 1), &mut spent)
-            .expect("the place of the room");
-        assert!(spent.is_spent());
-        let fillers = fill(&allocator);
-        refusing.store(true, Ordering::SeqCst);
-        assert_eq!(
-            allocator
-                .hold(host(1, 2), &mut spent)
-                .map(|hold| hold.ino()),
-            Err(Errno::NOMEM)
-        );
-        assert_eq!(
-            allocator
-                .hold(synthesized("p", "/a"), &mut spent)
-                .map(|hold| hold.ino()),
-            Err(Errno::NOMEM)
-        );
-        assert_eq!(
-            allocator
+        voidport_test_host::alone(|| {
+            let allocator = allocator();
+            let mut spent = allocator.try_room(1).expect("a place");
+            let first = allocator
                 .hold(host(1, 1), &mut spent)
-                .map(|hold| hold.ino()),
-            Ok(first.ino()),
-            "a held number needs no room"
-        );
-        drop((first, fillers));
+                .expect("the place of the room");
+            assert!(spent.is_spent());
+            let fillers = fill(&allocator);
+            let refusal = refusing_numbers();
+            let new_host = allocator
+                .hold(host(1, 2), &mut spent)
+                .map(|hold| hold.ino());
+            let new_synthesized = allocator
+                .hold(synthesized("p", "/a"), &mut spent)
+                .map(|hold| hold.ino());
+            let known = allocator
+                .hold(host(1, 1), &mut spent)
+                .map(|hold| hold.ino());
+            refusal.lift();
+            assert_eq!(new_host, Err(Errno::NOMEM));
+            assert_eq!(new_synthesized, Err(Errno::NOMEM));
+            assert_eq!(known, Ok(first.ino()), "a held number needs no room");
+            assert_eq!(refusal.refused(), 2, "each new number asked once");
+            drop((first, fillers));
+        });
     }
 
     #[test]

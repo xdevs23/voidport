@@ -504,11 +504,12 @@ async fn handle_kicks_until_broken(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
+    use std::alloc::Layout;
 
-    use voidport_memory::Ask;
+    use voidport_test_alloc::Allocations;
 
     use super::*;
+    use crate::tests::ALLOC;
 
     const SIZE: u16 = 16;
 
@@ -524,16 +525,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_parked_room_keeps_the_record_an_earlier_start_made_meanwhile() {
-        let refusing = Arc::new(AtomicBool::new(true));
-        let record = Ask::of::<bool>(usize::from(SIZE)).expect("a record");
-        let memory = Memory::refusing({
-            let refusing = Arc::clone(&refusing);
-            move |ask| ask == record && refusing.load(Ordering::SeqCst)
-        });
+        let memory = Memory::host();
         let started = started();
+        let record = Layout::array::<bool>(usize::from(SIZE)).expect("a record");
+        let refusal = ALLOC.refusal();
+        refusal.refuse(&[Allocations::Exactly(record)]);
         let mut room = std::pin::pin!(started.room(&memory));
-        assert!(crate::data::pending(&mut room).await, "the record parks");
-        assert_eq!(memory.parked(), 1);
+        let room_pending = crate::data::tests::pending(&mut room).await;
+        let parked = memory.parked();
+        refusal.lift();
+        assert!(room_pending, "the record parks");
+        assert_eq!(parked, 1);
 
         let mut earlier = Memory::host()
             .optional(|attempt| attempt.reserved::<bool>(usize::from(SIZE)))
@@ -541,7 +543,6 @@ mod tests {
         earlier.resize(usize::from(SIZE), false);
         earlier[3] = true;
         started.tracked().pulled = Some(earlier);
-        refusing.store(false, Ordering::SeqCst);
         memory.wake();
         let chains = room.await;
         assert_eq!(chains.capacity(), usize::from(SIZE));

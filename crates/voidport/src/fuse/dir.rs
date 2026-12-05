@@ -325,7 +325,6 @@ mod tests {
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use voidport_linux_limits::LIMITS;
-    use voidport_memory::Ask;
     use voidport_proto::attr::EntryOut;
     use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, Parsed};
     use voidport_proto::length::wire_len;
@@ -337,7 +336,7 @@ mod tests {
     use zerocopy::byteorder::little_endian::U64;
 
     use super::*;
-    use crate::client::{RefusingMemory, closing, entry, head, piece};
+    use crate::client::tests::{RefusingMemory, closing, entry, head, piece};
     use crate::fuse::tests::{mounted_with, next_request};
 
     /// Takes every entry and counts them.
@@ -485,35 +484,41 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_refused_record_of_a_taken_batch_parks_until_a_wake() {
-        let mut refusals = RefusingMemory::of(Ask::of::<Taken>(1).expect("one batch"));
-        let (client, mut server) =
-            mounted_with("parked-listing", Arc::clone(&refusals.memory)).await;
-        let cursors = Arc::new(Mutex::new(DirCursors::default()));
-        let listing = tokio::spawn({
-            let client = Arc::clone(&client);
-            async move {
-                let (sink, outcome) = read_directory(
-                    &client,
-                    Origin::default(),
-                    read_at(0, &cursors),
-                    Privileged::Present,
-                    Counting(0),
-                )
-                .await;
-                (sink.map(|sink| sink.0), outcome)
-            }
-        });
-        let request_id = next_request(&mut server).await;
-        let mut answer = head(request_id, &ReaddirplusResponse);
-        answer.extend(piece(&entry(5, b"name")));
-        answer.extend(closing(0, true));
-        server.write_all(&answer).await.expect("the answer");
+    /// The record of a batch is made once its answer is read, which the
+    /// client does only once the test yields after writing it.
+    #[test]
+    fn a_refused_record_of_a_taken_batch_parks_until_a_wake() {
+        voidport_test_host::alone_on_a_runtime(async || {
+            let refusals = RefusingMemory::first_growth_of_vec::<Taken>();
+            let (client, mut server) =
+                mounted_with("parked-listing", Arc::clone(&refusals.memory)).await;
+            let cursors = Arc::new(Mutex::new(DirCursors::default()));
+            let listing = tokio::spawn({
+                let client = Arc::clone(&client);
+                async move {
+                    let (sink, outcome) = read_directory(
+                        &client,
+                        Origin::default(),
+                        read_at(0, &cursors),
+                        Privileged::Present,
+                        Counting(0),
+                    )
+                    .await;
+                    (sink.map(|sink| sink.0), outcome)
+                }
+            });
+            let request_id = next_request(&mut server).await;
+            let mut answer = head(request_id, &ReaddirplusResponse);
+            answer.extend(piece(&entry(5, b"name")));
+            answer.extend(closing(0, true));
+            server.write_all(&answer).await.expect("the answer");
 
-        refusals.parked().await;
-        refusals.lift();
-        assert_eq!(listing.await.expect("joined"), (Some(1), Ok(())));
+            refusals.refuse();
+            let parked = refusals.until_parked().await;
+            refusals.lift();
+            assert_eq!(parked, 1, "the record parks");
+            assert_eq!(listing.await.expect("joined"), (Some(1), Ok(())));
+        });
     }
 
     /// The cursors fall from one entry to the next and use the high bits, as

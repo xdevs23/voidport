@@ -1479,19 +1479,21 @@ fn write_request<Q: RequestBody>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::alloc::Layout;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use tokio::sync::watch;
-    use voidport_memory::{Ask, Memory};
+    use voidport_memory::Memory;
     use voidport_proto::attr::EntryOut;
     use voidport_proto::length::wire_len;
     use voidport_proto::ops::dir::{DirCursor, DirEntryWriter, EntryType, ReaddirplusResponse};
     use voidport_proto::ops::file::ReadResponse;
+    use voidport_test_alloc::{Allocations, Refusal, Scope};
+    use voidport_test_host::alone_on_a_runtime;
     use voidportd::data::SocketTransport;
     use zerocopy::FromZeros as _;
 
     use crate::client::ops::{Streamed, settle};
+    use crate::tests::ALLOC;
 
     impl ReadVectored for tokio::io::DuplexStream {}
 
@@ -1714,73 +1716,70 @@ pub(crate) mod tests {
         (Arc::new(connection), reader, server)
     }
 
-    /// A memory that refuses every allocation of one kind until it is lifted.
+    /// The memory of a test, and a refusal of one kind of allocation on the
+    /// thread of the test that refuses nothing until [`Self::refuse`]. Its
+    /// layouts are small ones that the runtime and the test harness ask for
+    /// too, so a test that refuses through it runs alone in a child process
+    /// of the test binary.
     pub(crate) struct RefusingMemory {
         pub(crate) memory: Arc<Memory>,
-        refusing: Arc<AtomicBool>,
-        count: watch::Receiver<usize>,
+        refusal: Refusal,
+        refused: Allocations,
     }
 
     impl RefusingMemory {
         pub(crate) fn bytes(len: usize) -> Self {
-            Self::of(Ask::of::<u8>(len).expect("a length within the address space"))
+            Self::of(Allocations::bytes(len).expect("a length within the address space"))
         }
 
-        pub(crate) fn of(refused: Ask) -> Self {
-            Self::selecting(true, move |asked| asked == refused)
+        pub(crate) fn of(refused: Allocations) -> Self {
+            Self::with(ALLOC.refusal(), refused)
         }
 
-        /// Fails every allocation of `T`, but only after [`Self::refuse`].
-        pub(crate) fn idle_kind<T: 'static>() -> Self {
-            Self::selecting(false, |asked| asked.is::<T>())
+        /// Refuses the allocation an empty `Vec<T>` makes for its first
+        /// element.
+        pub(crate) fn first_growth_of_vec<T>() -> Self {
+            let refusal = ALLOC.refusal();
+            let refused = refusal
+                .first_growth_of_vec::<T>()
+                .expect("an element with a size");
+            Self::with(refusal, refused)
         }
 
-        /// Lets the first allocation of `T` through after [`Self::refuse`],
-        /// then fails every later one of that kind.
-        pub(crate) fn after_first_of_kind<T: 'static>() -> Self {
-            let seen = Arc::new(AtomicUsize::new(0));
-            Self::selecting(false, move |asked| {
-                asked.is::<T>() && seen.fetch_add(1, Ordering::SeqCst) > 0
-            })
+        /// Refuses the allocation `allocate` makes first on the thread of the
+        /// test.
+        pub(crate) fn first_of<R>(allocate: impl FnOnce() -> R) -> Self {
+            let refusal = ALLOC.refusal();
+            let refused = refusal.layout_of(allocate).expect("an allocation");
+            Self::with(refusal, Allocations::Exactly(refused))
         }
 
-        fn selecting(refusing: bool, select: impl Fn(Ask) -> bool + Send + Sync + 'static) -> Self {
-            let refusing = Arc::new(AtomicBool::new(refusing));
-            let (counted, count) = watch::channel(0);
-            let memory = Memory::refusing({
-                let refusing = Arc::clone(&refusing);
-                move |asked| {
-                    let refused = refusing.load(Ordering::SeqCst) && select(asked);
-                    if refused {
-                        counted.send_modify(|count| *count += 1);
-                    }
-                    refused
-                }
-            });
+        fn with(refusal: Refusal, refused: Allocations) -> Self {
             Self {
-                memory,
-                refusing,
-                count,
+                memory: Memory::host(),
+                refusal,
+                refused,
             }
         }
 
-        /// A parked allocation was refused twice: once before it parked, and
-        /// once after it registered for a wake.
-        pub(crate) async fn parked(&mut self) {
-            let _refused = self
-                .count
-                .wait_for(|&count| count == 2)
-                .await
-                .expect("the memory lives");
-            assert_eq!(self.memory.parked(), 1);
+        /// The threads the refusal refuses on, for a thread the test starts.
+        pub(crate) fn scope(&self) -> Scope {
+            self.refusal.scope()
+        }
+
+        /// Waits until the refused allocation parked, and returns how many
+        /// allocations of the memory are parked then. The refusal stays in
+        /// place, so a test checks the count after [`Self::lift`].
+        pub(crate) async fn until_parked(&self) -> usize {
+            voidport_test_support::until_parked(&self.memory).await
         }
 
         pub(crate) fn refuse(&self) {
-            self.refusing.store(true, Ordering::SeqCst);
+            self.refusal.refuse(&[self.refused]);
         }
 
         pub(crate) fn lift(&self) {
-            self.refusing.store(false, Ordering::SeqCst);
+            self.refusal.lift();
             self.memory.wake();
         }
     }
@@ -2152,30 +2151,35 @@ pub(crate) mod tests {
         assert_eq!(answered.expect("answered").frame[..], refused);
     }
 
-    #[tokio::test]
-    async fn a_refused_name_copy_parks_the_listing_until_a_wake() {
-        const NAME: &[u8] = b"parked-name";
-        let mut refusals = RefusingMemory::bytes(NAME.len());
-        let (connection, reader, mut server) = pair_with(Arc::clone(&refusals.memory));
-        let piece_buffer = Memory::host().buffer(Entries::piece_len(), 1).await;
-        let destination = Entries::new(piece_buffer);
-        let (id, call) = request(&connection, &mut server, Opcode::Readdirplus, destination).await;
-        let mut stream = head(id, &ReaddirplusResponse);
-        stream.extend(piece(&entry(7, NAME)));
-        stream.extend(closing(0, true));
-        server.write_all(&stream).await.expect("sent");
-        let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader, || {}));
+    #[test]
+    fn a_refused_name_copy_parks_the_listing_until_a_wake() {
+        alone_on_a_runtime(async || {
+            const NAME: &[u8] = b"parked-name";
+            let refusals = RefusingMemory::bytes(NAME.len());
+            let (connection, reader, mut server) = pair_with(Arc::clone(&refusals.memory));
+            let piece_buffer = Memory::host().buffer(Entries::piece_len(), 1).await;
+            let destination = Entries::new(piece_buffer);
+            let (id, call) =
+                request(&connection, &mut server, Opcode::Readdirplus, destination).await;
+            let mut stream = head(id, &ReaddirplusResponse);
+            stream.extend(piece(&entry(7, NAME)));
+            stream.extend(closing(0, true));
+            server.write_all(&stream).await.expect("sent");
+            let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader, || {}));
 
-        refusals.parked().await;
-        refusals.lift();
-        let (entries, answered) = call.await.expect("joined");
-        assert!(answered.is_ok(), "the listing is answered");
-        assert_eq!(entries.listed()[0].name[..], *NAME);
-        drop(server);
-        assert!(matches!(
-            reading.await.expect("joined"),
-            Death::Transport(_)
-        ));
+            refusals.refuse();
+            let parked = refusals.until_parked().await;
+            refusals.lift();
+            assert_eq!(parked, 1, "the refused allocation parks");
+            let (entries, answered) = call.await.expect("joined");
+            assert!(answered.is_ok(), "the listing is answered");
+            assert_eq!(entries.listed()[0].name[..], *NAME);
+            drop(server);
+            assert!(matches!(
+                reading.await.expect("joined"),
+                Death::Transport(_)
+            ));
+        });
     }
 
     fn share_entry(path: &[u8]) -> Vec<u8> {
@@ -2264,145 +2268,167 @@ pub(crate) mod tests {
             ));
         }
     }
-    #[tokio::test]
-    async fn a_refused_frame_parks_the_reader_until_a_wake() {
-        let mut error = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
-        let bytes = FrameWriter::error_response(&mut error, 7, Opcode::Getattr, -2)
-            .expect("encodable")
-            .to_vec();
-        let mut refusals = RefusingMemory::bytes(bytes.len());
-        let reading = tokio::spawn({
-            let memory = Arc::clone(&refusals.memory);
-            let mut stream = std::io::Cursor::new(bytes.clone());
-            async move {
-                let read = read_message(&memory, &mut stream).await;
-                read.expect("a whole message").expect("a message").to_vec()
-            }
-        });
+    #[test]
+    fn a_refused_frame_parks_the_reader_until_a_wake() {
+        alone_on_a_runtime(async || {
+            let mut error = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
+            let bytes = FrameWriter::error_response(&mut error, 7, Opcode::Getattr, -2)
+                .expect("encodable")
+                .to_vec();
+            let refusals = RefusingMemory::bytes(bytes.len());
+            let reading = tokio::spawn({
+                let memory = Arc::clone(&refusals.memory);
+                let mut stream = std::io::Cursor::new(bytes.clone());
+                async move {
+                    let read = read_message(&memory, &mut stream).await;
+                    read.expect("a whole message").expect("a message").to_vec()
+                }
+            });
 
-        refusals.parked().await;
-        refusals.lift();
-        assert_eq!(reading.await.expect("joined"), bytes);
+            refusals.refuse();
+            let parked = refusals.until_parked().await;
+            refusals.lift();
+            assert_eq!(parked, 1, "the refused allocation parks");
+            assert_eq!(reading.await.expect("joined"), bytes);
+        });
     }
 
-    #[tokio::test]
-    async fn a_refused_record_of_a_forget_parks_until_a_wake() {
-        let mut refusals = RefusingMemory::of(Ask::of::<Forgotten>(1).expect("one record"));
-        let (connection, _reader, _server) = pair_with(Arc::clone(&refusals.memory));
-        let forget = Forget {
-            caller: Caller::default(),
-            node_id: 2,
-            nlookup: 1,
-        };
-        let writing = tokio::spawn({
-            let connection = Arc::clone(&connection);
-            async move {
-                connection
-                    .wrote_forget(Forgotten {
-                        request_id: 7,
-                        forget,
-                    })
-                    .await;
-            }
-        });
+    #[test]
+    fn a_refused_record_of_a_forget_parks_until_a_wake() {
+        alone_on_a_runtime(async || {
+            let refusals = RefusingMemory::first_growth_of_vec::<Forgotten>();
+            let (connection, _reader, _server) = pair_with(Arc::clone(&refusals.memory));
+            let forget = Forget {
+                caller: Caller::default(),
+                node_id: 2,
+                nlookup: 1,
+            };
+            let writing = tokio::spawn({
+                let connection = Arc::clone(&connection);
+                async move {
+                    connection
+                        .wrote_forget(Forgotten {
+                            request_id: 7,
+                            forget,
+                        })
+                        .await;
+                }
+            });
 
-        refusals.parked().await;
-        refusals.lift();
-        writing.await.expect("joined");
-        let forgets = connection.take_forgets();
-        assert_eq!(forgets.len(), 1);
-        assert_eq!(forgets[0].request_id, 7);
+            refusals.refuse();
+            let parked = refusals.until_parked().await;
+            refusals.lift();
+            assert_eq!(parked, 1, "the refused allocation parks");
+            writing.await.expect("joined");
+            let forgets = connection.take_forgets();
+            assert_eq!(forgets.len(), 1);
+            assert_eq!(forgets[0].request_id, 7);
+        });
     }
 
-    #[tokio::test]
-    async fn a_refused_request_frame_parks_until_a_wake() {
+    #[test]
+    fn a_refused_request_frame_parks_until_a_wake() {
         use voidport_proto::ops::node::GetattrRequest;
 
-        let mut refusals = RefusingMemory::bytes(FrameWriter::request_len::<GetattrRequest>(0));
-        let (connection, _reader, _server) = pair_with(Arc::clone(&refusals.memory));
-        let composing = tokio::spawn({
-            let connection = Arc::clone(&connection);
-            async move {
-                let body = GetattrRequest::new_zeroed();
-                let composed = connection
-                    .compose(
-                        Opcode::Getattr,
-                        OpenFlags::NONE,
-                        Caller::default(),
-                        1,
-                        &body,
-                        &[],
-                    )
-                    .await;
-                let (ticket, frame) = composed.expect("composed");
-                let request_id = ticket.request_id();
+        alone_on_a_runtime(async || {
+            let refusals = RefusingMemory::bytes(FrameWriter::request_len::<GetattrRequest>(0));
+            let (connection, _reader, _server) = pair_with(Arc::clone(&refusals.memory));
+            let composing = tokio::spawn({
+                let connection = Arc::clone(&connection);
+                async move {
+                    let body = GetattrRequest::new_zeroed();
+                    let composed = connection
+                        .compose(
+                            Opcode::Getattr,
+                            OpenFlags::NONE,
+                            Caller::default(),
+                            1,
+                            &body,
+                            &[],
+                        )
+                        .await;
+                    let (ticket, frame) = composed.expect("composed");
+                    let request_id = ticket.request_id();
+                    connection.release(ticket);
+                    Frame::parse(&frame, &LIMITS).expect("a frame").request_id() == request_id
+                }
+            });
+
+            refusals.refuse();
+            let parked = refusals.until_parked().await;
+            refusals.lift();
+            assert_eq!(parked, 1, "the refused allocation parks");
+            assert!(composing.await.expect("joined"), "the frame carries its id");
+        });
+    }
+
+    #[test]
+    fn a_claim_that_finds_the_table_full_parks_until_a_wake() {
+        alone_on_a_runtime(async || {
+            let refusals = RefusingMemory::of(Allocations::Exactly(
+                Layout::array::<Slot<Waiter>>(2 * INITIAL_SLOTS).expect("a table that fits"),
+            ));
+            let (connection, _reader, _server) = pair_with(Arc::clone(&refusals.memory));
+            let mut held = Vec::new();
+            for _ in 0..INITIAL_SLOTS {
+                let claimed = connection.claim(Opcode::Getattr, OpenFlags::NONE).await;
+                held.push(claimed.expect("a slot"));
+            }
+            refusals.refuse();
+            let claiming = tokio::spawn({
+                let connection = Arc::clone(&connection);
+                async move { connection.claim(Opcode::Getattr, OpenFlags::NONE).await }
+            });
+
+            let parked = refusals.until_parked().await;
+            refusals.lift();
+            assert_eq!(parked, 1, "the claim parks");
+            held.push(claiming.await.expect("joined").expect("a slot"));
+            assert_eq!(connection.lock().requests.storage_len(), 2 * INITIAL_SLOTS);
+            for ticket in held {
                 connection.release(ticket);
-                Frame::parse(&frame, &LIMITS).expect("a frame").request_id() == request_id
             }
         });
-
-        refusals.parked().await;
-        refusals.lift();
-        assert!(composing.await.expect("joined"), "the frame carries its id");
     }
 
-    #[tokio::test]
-    async fn a_claim_that_finds_the_table_full_parks_until_a_wake() {
-        let mut refusals = RefusingMemory::idle_kind::<Slot<Waiter>>();
-        let (connection, _reader, _server) = pair_with(Arc::clone(&refusals.memory));
-        let mut held = Vec::new();
-        for _ in 0..INITIAL_SLOTS {
-            let claimed = connection.claim(Opcode::Getattr, OpenFlags::NONE).await;
-            held.push(claimed.expect("a slot"));
-        }
-        refusals.refuse();
-        let claiming = tokio::spawn({
-            let connection = Arc::clone(&connection);
-            async move { connection.claim(Opcode::Getattr, OpenFlags::NONE).await }
-        });
-
-        refusals.parked().await;
-        refusals.lift();
-        held.push(claiming.await.expect("joined").expect("a slot"));
-        assert_eq!(connection.lock().requests.storage_len(), 2 * INITIAL_SLOTS);
-        for ticket in held {
-            connection.release(ticket);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_refused_notice_copy_parks_the_reader_until_a_wake() {
+    #[test]
+    fn a_refused_notice_copy_parks_the_reader_until_a_wake() {
         use voidport_proto::ops::share::ShareSnapshotPart;
 
-        let entry = share_entry(b"parked/notice");
-        let mut refusals = RefusingMemory::bytes(entry.len());
-        let (connection, reader, mut server) = pair_with(Arc::clone(&refusals.memory));
-        let (sink, mut notices) = mpsc::channel(1);
-        connection.route_notifications(sink);
-        let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader, || {}));
-        let mut buffer = [0u8; 32];
-        let mut sent = FrameWriter::notification(&mut buffer, &LIMITS, &ShareSnapshotPart)
-            .and_then(FrameWriter::finish)
-            .expect("encodable")
-            .to_vec();
-        sent.extend(piece(&entry));
-        sent.extend(closing(0, false));
-        server.write_all(&sent).await.expect("sent");
-        let Some(Notice::Message(_)) = notices.recv().await else {
-            panic!("the part's message comes first");
-        };
-
-        refusals.parked().await;
-        refusals.lift();
-        let Some(Notice::Entry(delivered)) = notices.recv().await else {
-            panic!("the entry is handed on");
-        };
-        assert_eq!(delivered[..], entry);
-        drop(server);
-        assert!(matches!(
-            reading.await.expect("joined"),
-            Death::Transport(_)
-        ));
+        alone_on_a_runtime(async || {
+            let entry = share_entry(b"parked/notice");
+            let refusals = RefusingMemory::bytes(entry.len());
+            let (connection, reader, mut server) = pair_with(Arc::clone(&refusals.memory));
+            let (sink, mut notices) = mpsc::channel(1);
+            connection.route_notifications(sink);
+            let reading = tokio::spawn(read_replies(Arc::clone(&connection), reader, || {}));
+            let mut buffer = [0u8; 32];
+            let mut sent = FrameWriter::notification(&mut buffer, &LIMITS, &ShareSnapshotPart)
+                .and_then(FrameWriter::finish)
+                .expect("encodable")
+                .to_vec();
+            sent.extend(piece(&entry));
+            sent.extend(closing(0, false));
+            refusals.refuse();
+            let written = server.write_all(&sent).await;
+            let first = notices.recv().await;
+            let parked = refusals.until_parked().await;
+            refusals.lift();
+            written.expect("sent");
+            let Some(Notice::Message(_)) = first else {
+                panic!("the part's message comes first");
+            };
+            assert_eq!(parked, 1, "the entry copy parks");
+            let Some(Notice::Entry(delivered)) = notices.recv().await else {
+                panic!("the entry is handed on");
+            };
+            assert_eq!(delivered[..], entry);
+            drop(server);
+            assert!(matches!(
+                reading.await.expect("joined"),
+                Death::Transport(_)
+            ));
+        });
     }
 
     fn name_removed(name: &[u8]) -> Vec<u8> {

@@ -65,3 +65,67 @@ impl WatchFailures {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+    use std::pin::{Pin, pin};
+    use std::task::Poll;
+
+    use voidport_test_support::run;
+
+    use super::*;
+
+    /// Whether `fired` returns at its first poll.
+    async fn fires_at_once<F: Future>(mut fired: Pin<&mut F>) -> bool {
+        std::future::poll_fn(|context| Poll::Ready(fired.as_mut().poll(context).is_ready())).await
+    }
+
+    #[tokio::test]
+    async fn the_socket_file_appearing_fires_the_watch_of_a_unix_endpoint() {
+        let directory = voidport_test_support::TempDir::new("appears");
+        let path = directory.join("data.sock");
+        let wakeup = Wakeup::before_dial(&Endpoint::Unix { path: path.clone() })
+            .expect("a watch of the socket file")
+            .after(Failure::NothingListens);
+        let mut fired = pin!(wakeup.fired());
+        assert!(!fires_at_once(fired.as_mut()).await, "no file appeared yet");
+        let published = voidportd::socket::UnixSocket::bind(&path).expect("the socket binds");
+        fired.await.expect("the watch reports the socket file");
+        drop(published);
+    }
+
+    /// Runs in a network namespace of its own, so the test can take away the
+    /// address of the endpoint.
+    #[test]
+    fn a_network_change_fires_the_watch_of_a_tcp_endpoint() {
+        voidport_test_client::run_in_own_network_namespace(
+            &voidport_test_support::test_name!(a_network_change_fires_the_watch_of_a_tcp_endpoint),
+            || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime")
+                    .block_on(fire_on_a_network_change());
+            },
+        );
+    }
+
+    async fn fire_on_a_network_change() {
+        run("ip", &["link", "set", "lo", "up"]);
+        let endpoint = Endpoint::Tcp {
+            host: Ipv4Addr::LOCALHOST.to_string(),
+            port: 1,
+        };
+        let wakeup = Wakeup::before_dial(&endpoint)
+            .expect("a watch of the network")
+            .after(Failure::Transport);
+        let mut fired = pin!(wakeup.fired());
+        assert!(
+            !fires_at_once(fired.as_mut()).await,
+            "the network did not change yet"
+        );
+        run("ip", &["address", "del", "127.0.0.1/8", "dev", "lo"]);
+        fired.await.expect("the watch reports the change");
+    }
+}

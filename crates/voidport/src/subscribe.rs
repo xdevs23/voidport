@@ -619,52 +619,57 @@ mod tests {
     use voidport_proto::ops::share::SHARE_MODE_RO;
     use zerocopy::byteorder::little_endian::{U16, U32, U64};
 
-    use crate::client::RefusingMemory;
+    use crate::client::tests::RefusingMemory;
     use crate::fuse::tests::mounted_with;
 
-    #[tokio::test]
-    async fn a_refused_path_copy_parks_the_event_until_a_wake() {
-        const PATH: &[u8] = b"/parked/share";
-        let mut refusals = RefusingMemory::bytes(PATH.len());
-        let (client, _server) = mounted_with("parked-share", Arc::clone(&refusals.memory)).await;
-        let (sink, frames) = mpsc::channel(1);
-        let mut subscription = Subscription {
-            changes: client.changes(),
-            client,
-            frames,
-            session: None,
-            subscribed: None,
-            disconnect: Disconnect::NotOwed,
-            building: None,
-            expected: false,
-            finished: false,
-            routing: false,
-            cache: None,
-        };
-        let body = ShareAdded {
-            mode: U16::new(SHARE_MODE_RW),
-            kind: U16::new(SHARE_KIND_FILE),
-            path_len: U32::new(PATH.len().try_into().expect("a short path")),
-        };
-        let mut buffer = [0u8; 64];
-        let mut writer = FrameWriter::notification(&mut buffer, &LIMITS, &body).expect("room");
-        writer.payload(PATH).expect("room");
-        let added = Memory::host()
-            .copied(writer.finish().expect("a frame"))
-            .await;
-        sink.send(Notice::Message(added)).await.expect("a receiver");
-        let next = tokio::spawn(async move { subscription.next().await });
+    #[test]
+    fn a_refused_path_copy_parks_the_event_until_a_wake() {
+        voidport_test_host::alone_on_a_runtime(async || {
+            const PATH: &[u8] = b"/parked/share";
+            let refusals = RefusingMemory::bytes(PATH.len());
+            let (client, _server) =
+                mounted_with("parked-share", Arc::clone(&refusals.memory)).await;
+            let (sink, frames) = mpsc::channel(1);
+            let mut subscription = Subscription {
+                changes: client.changes(),
+                client,
+                frames,
+                session: None,
+                subscribed: None,
+                disconnect: Disconnect::NotOwed,
+                building: None,
+                expected: false,
+                finished: false,
+                routing: false,
+                cache: None,
+            };
+            let body = ShareAdded {
+                mode: U16::new(SHARE_MODE_RW),
+                kind: U16::new(SHARE_KIND_FILE),
+                path_len: U32::new(PATH.len().try_into().expect("a short path")),
+            };
+            let mut buffer = [0u8; 64];
+            let mut writer = FrameWriter::notification(&mut buffer, &LIMITS, &body).expect("room");
+            writer.payload(PATH).expect("room");
+            let added = Memory::host()
+                .copied(writer.finish().expect("a frame"))
+                .await;
+            sink.send(Notice::Message(added)).await.expect("a receiver");
+            refusals.refuse();
+            let next = tokio::spawn(async move { subscription.next().await });
 
-        refusals.parked().await;
-        refusals.lift();
-        assert_eq!(
-            next.await.expect("joined"),
-            Some(ShareEvent::Added(ShareEntry {
-                path: PATH.to_vec(),
-                mode: ShareMode::Rw,
-                kind: ShareKind::File,
-            }))
-        );
+            let parked = refusals.until_parked().await;
+            refusals.lift();
+            assert_eq!(parked, 1, "the path copy parks");
+            assert_eq!(
+                next.await.expect("joined"),
+                Some(ShareEvent::Added(ShareEntry {
+                    path: PATH.to_vec(),
+                    mode: ShareMode::Rw,
+                    kind: ShareKind::File,
+                }))
+            );
+        });
     }
 
     #[test]

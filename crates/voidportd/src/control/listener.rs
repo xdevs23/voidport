@@ -287,8 +287,11 @@ fn write_without_waiting(writer: &OwnedWriteHalf, mut rest: &[u8]) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::tests::ALLOC;
     use tokio::io::AsyncReadExt as _;
+    use voidport_test_alloc::Allocations;
+    use voidport_test_host::alone_on_a_runtime;
+    use voidport_test_support::until_parked;
 
     #[test]
     fn line_endings_are_trimmed_but_content_is_not() {
@@ -303,26 +306,27 @@ mod tests {
         Response::error(ControlError::new(ErrorCode::Internal, "x".repeat(size)))
     }
 
-    #[tokio::test]
-    async fn an_answer_whose_line_allocation_fails_is_written_whole_after_a_wake() {
-        let refusing = Arc::new(AtomicBool::new(true));
-        let refuses = Arc::clone(&refusing);
-        let memory = Memory::refusing(move |ask| ask.is::<u8>() && refuses.load(Ordering::SeqCst));
-        let response = response_of(64);
-        let pressure = memory.pressure();
-        let mut answering = std::pin::pin!(answer_line(&response, &memory));
-        tokio::select! {
-            biased;
-            _ = answering.as_mut() => panic!("the line waits for its room"),
-            () = pressure => {}
-        }
-        assert_eq!(memory.parked(), 1, "the refused line parks");
+    #[test]
+    fn an_answer_whose_line_allocation_fails_is_written_whole_after_a_wake() {
+        alone_on_a_runtime(async || {
+            let memory = Memory::host();
+            let response = response_of(64);
+            let refusal = ALLOC.refusal();
+            refusal.refuse(&[Allocations::arrays_of::<u8>()]);
+            let mut answering = std::pin::pin!(answer_line(&response, &memory));
+            let parked = tokio::select! {
+                biased;
+                _ = answering.as_mut() => None,
+                parked = until_parked(&memory) => Some(parked),
+            };
 
-        refusing.store(false, Ordering::SeqCst);
-        memory.wake();
-        let mut expected = serde_json::to_vec(&response).expect("encodes");
-        expected.push(b'\n');
-        assert_eq!(answering.await.expect("the answer encodes"), expected);
+            refusal.lift();
+            assert_eq!(parked, Some(1), "the refused line parks");
+            memory.wake();
+            let mut expected = serde_json::to_vec(&response).expect("encodes");
+            expected.push(b'\n');
+            assert_eq!(answering.await.expect("the answer encodes"), expected);
+        });
     }
 
     async fn deliver(
@@ -409,7 +413,7 @@ mod tests {
         let (stop, mut stopped) = watch::channel(false);
         let mut answer = std::pin::pin!(session_list_once_disconnected(&service, &mut stopped));
         assert!(
-            crate::data::pending(&mut answer).await,
+            crate::data::tests::pending(&mut answer).await,
             "the answer waits for the open data connection"
         );
         stop.send(true).expect("a receiver exists");
@@ -422,22 +426,24 @@ mod tests {
 
     /// A connection that stays open after a large request keeps nothing of
     /// its line, and an allocation parked meanwhile is told of the room.
-    #[tokio::test]
-    async fn an_answered_request_gives_its_line_back_while_the_connection_stays_open() {
-        let host_full = Arc::new(AtomicBool::new(true));
-        let full = Arc::clone(&host_full);
-        // Only the parked allocation asks for `u16`, so no line is refused.
-        let memory = Memory::refusing(move |ask| ask.is::<u16>() && full.load(Ordering::SeqCst));
+    #[test]
+    fn an_answered_request_gives_its_line_back_while_the_connection_stays_open() {
+        alone_on_a_runtime(answered_request_gives_its_line_back);
+    }
+
+    async fn answered_request_gives_its_line_back() {
+        let memory = Memory::host();
         let mut room: Vec<u16> = Vec::new();
+        let refusal = ALLOC.refusal();
+        refusal.refuse(&[Allocations::arrays_of::<u16>()]);
         let mut parked = std::pin::pin!(memory.obtain(|attempt| attempt.reserve(&mut room, 1)));
-        assert!(
-            crate::data::pending(&mut parked).await,
-            "the allocation parks"
-        );
-        assert_eq!(memory.parked(), 1);
+        let parks = crate::data::tests::pending(&mut parked).await;
+        let parked_count = memory.parked();
         // The host has the room now, but only a release in this process wakes
         // the parked allocation.
-        host_full.store(false, Ordering::SeqCst);
+        drop(refusal);
+        assert!(parks, "the allocation parks");
+        assert_eq!(parked_count, 1);
 
         let service = Arc::new(super::super::service::tests::service_on(Arc::clone(
             &memory,
@@ -455,7 +461,7 @@ mod tests {
         assert!(read > 0, "the request is answered");
 
         assert!(
-            !crate::data::pending(&mut parked).await,
+            !crate::data::tests::pending(&mut parked).await,
             "the line of the answered request was given back"
         );
         drop((reader, writer));

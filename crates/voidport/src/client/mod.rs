@@ -19,7 +19,6 @@ mod pool;
 mod storage;
 mod streams;
 mod transport;
-mod waiter;
 mod wakeup;
 
 pub use connection::{Data, EntrySink, Notice};
@@ -31,7 +30,6 @@ pub use ops::{
     XattrValue,
 };
 pub(crate) use streams::WindowLapse;
-pub(crate) use waiter::Waiter;
 
 use std::fmt;
 use std::io;
@@ -54,14 +52,10 @@ use voidport_session::reconnect::{Cause, FIRST_GENERATION, Lost, Machine, Phase,
 use voidport_session::replay::OpenFlags;
 
 use crate::url::Endpoint;
-#[cfg(test)]
-pub(crate) use connection::tests::{RefusingMemory, closing, entry, head, piece};
 use connection::{Connection, Forget, Nothing, Unread};
 use counts::Counts;
 use exchange::Reply;
 pub use pool::Connections;
-#[cfg(test)]
-pub(crate) use pool::tests::{endpoint_path, join_reply};
 use pool::{Counted, Pool};
 use streams::StreamEvents;
 pub use voidport_memory::{Memory, PressuredMemory};
@@ -155,7 +149,6 @@ pub(crate) struct Target {
 pub struct Client {
     target: Arc<Target>,
     log: ConnectionLog,
-    waiter: Waiter,
     state: Mutex<State>,
     changes: watch::Sender<u64>,
     memory: Arc<Memory>,
@@ -237,7 +230,6 @@ impl Client {
             RemovedNames::Ignored,
             memory,
             ConnectionLog::Plain,
-            Waiter::timer(),
         )
         .await
     }
@@ -258,7 +250,6 @@ impl Client {
         removed_names: RemovedNames,
         memory: Arc<Memory>,
         log: ConnectionLog,
-        waiter: Waiter,
     ) -> Result<Arc<Self>, ConnectError> {
         let target = Arc::new(Target {
             endpoint: endpoint.clone(),
@@ -292,7 +283,6 @@ impl Client {
             Self {
                 target,
                 log,
-                waiter,
                 state: Mutex::new(State {
                     machine: Machine::connected(pool),
                     probe: None,
@@ -948,11 +938,11 @@ async fn wait_out(
     wakeup: Wakeup,
     watch_failures: &mut WatchFailures,
 ) -> Event {
-    let mut waiting = client.waiter.wait(pause);
+    let mut waiting = std::pin::pin!(tokio::time::sleep(pause.duration()));
     let target = Arc::clone(&client.target);
     drop(client);
     tokio::select! {
-        () = &mut waiting => {}
+        () = waiting.as_mut() => {}
         fired = wakeup.fired() => {
             if let Err(error) = fired {
                 watch_failures.report(&target.endpoint, &error);
@@ -1150,4 +1140,4 @@ impl From<TooLong> for ConnectError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

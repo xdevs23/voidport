@@ -493,17 +493,17 @@ impl AsFd for Connection {
 mod tests {
     use std::os::unix::net::UnixDatagram;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc;
     use std::thread;
 
+    use voidport_test_alloc::{Allocations, Scope};
+    use voidport_test_support::until_parked;
     use zerocopy::FromBytes as _;
 
     use super::*;
     use crate::device::tests::{answer, kernel};
     use crate::reply::ErrorReply as _;
     use crate::request::tests::{UNKNOWN_OPCODE, request};
-    use voidport_memory::Ask;
+    use crate::tests::ALLOC;
 
     #[derive(Default)]
     struct Recorder(Mutex<Vec<String>>);
@@ -587,49 +587,50 @@ mod tests {
         );
     }
 
+    /// The refusal is in place only on the parked dispatch thread, so the
+    /// dispatch of the test thread allocates as before. The parked thread is
+    /// joined before any assertion, so a failed one cannot leave it parked.
     #[test]
     fn a_refused_request_buffer_parks_its_dispatch_thread_alone_until_a_wake() {
-        let refused_size = init::read_size(4096);
-        let lifted = Arc::new(AtomicBool::new(false));
-        let (failed, failures) = mpsc::channel();
-        let memory = Memory::refusing({
-            let lifted = Arc::clone(&lifted);
-            move |ask| {
-                let refused =
-                    Ask::of::<u8>(refused_size) == Some(ask) && !lifted.load(Ordering::SeqCst);
-                if refused {
-                    failed.send(()).expect("the test counts the failures");
+        voidport_test_host::alone_on_a_runtime(async || {
+            let refused_size = init::read_size(4096);
+            let memory = Memory::host();
+            let refusal = ALLOC.refusal();
+            let scope = refusal.scope();
+            Scope::leave_current_thread();
+            refusal.refuse(&[Allocations::bytes(refused_size).expect("a buffer length")]);
+            let parked = thread::spawn({
+                let memory = Arc::clone(&memory);
+                move || {
+                    scope.enlist_current_thread();
+                    dispatch_with(
+                        &[request(opcode::LOOKUP, 1, 6, &[b"a\0"])],
+                        &memory,
+                        refused_size,
+                    )
                 }
-                refused
-            }
-        });
-        thread::scope(|scope| {
-            let parked = scope.spawn(|| {
-                dispatch_with(
-                    &[request(opcode::LOOKUP, 1, 6, &[b"a\0"])],
-                    &memory,
-                    refused_size,
-                )
             });
-            // The buffer fails once, and once more after the park counts
-            // itself.
-            for _ in 0..2 {
-                failures.recv().expect("the dispatch thread asks");
-            }
-            assert_eq!(memory.parked(), 1, "the dispatch thread parks");
-
-            let (recorded, ended, _kernel) = dispatch_with(
+            let parked_at_first = until_parked(&memory).await;
+            let (recorded, ended, kernel_meanwhile) = dispatch_with(
                 &[request(opcode::LOOKUP, 1, 8, &[b"b\0"])],
                 &memory,
                 init::read_size(8192),
             );
+            let parked_meanwhile = memory.parked();
+
+            refusal.lift();
+            memory.wake();
+            let woken = parked.join();
+            assert_eq!(parked_at_first, 1, "the dispatch thread parks");
             assert!(ended.is_ok());
             assert_eq!(recorded, ["lookup 1 \"b\" by 1000"], "another thread reads");
-            assert_eq!(memory.parked(), 1, "still parked");
-
-            lifted.store(true, Ordering::SeqCst);
-            memory.wake();
-            let (recorded, ended, kernel) = parked.join().expect("the thread does not panic");
+            assert_eq!(
+                header(&kernel_meanwhile).unique.get(),
+                8,
+                "answered meanwhile"
+            );
+            assert_eq!(parked_meanwhile, 1, "still parked");
+            let (recorded, ended, kernel) = woken.expect("the thread does not panic");
             assert!(ended.is_ok());
             assert_eq!(recorded, ["lookup 1 \"a\" by 1000"]);
             assert_eq!(header(&kernel).unique.get(), 6, "answered after the wake");

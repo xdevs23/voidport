@@ -7,14 +7,16 @@ use std::time::Duration;
 use rustix::io::Errno;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
-use voidport_memory::Ask;
 use voidport_tasks::Tasks;
+use voidport_test_alloc::{Allocations, LARGE};
+use voidport_test_host::alone_on_a_runtime;
 
 use super::*;
-use crate::client::RefusingMemory;
+use crate::client::tests::RefusingMemory;
 use crate::fuse::invalidate::Invalidate;
 use crate::fuse::tests::mounted;
 use crate::guardian::{Event, Unstarted, receive};
+use crate::tests::ALLOC;
 
 #[derive(Debug)]
 pub(crate) struct Dropper {
@@ -586,151 +588,197 @@ fn the_whole_file_takes_in_every_span_and_a_take_leaves_nothing() {
 
 #[test]
 fn a_span_without_room_makes_the_whole_file_cached() {
-    let memory = Memory::refusing(|_| true);
-    let mut cached = Cached::Spans(Vec::new());
-    cached.add(&memory, 0..10);
-    assert_eq!(cached, Cached::Whole);
-
-    let mut cached = Cached::Spans(Vec::new());
-    cached.extend(&memory, Cached::Spans(vec![0..10, 20..30]));
-    assert_eq!(cached, Cached::Whole);
+    voidport_test_host::alone(|| {
+        let memory = Memory::host();
+        let refusal = ALLOC.refusal();
+        let first_room = refusal.first_growth_of_vec::<Span>();
+        let more = Cached::Spans(vec![0..10, 20..30]);
+        refusal.refuse(&[first_room.expect("spans with a size")]);
+        let mut added = Cached::Spans(Vec::new());
+        added.add(&memory, 0..10);
+        let mut extended = Cached::Spans(Vec::new());
+        extended.extend(&memory, more);
+        refusal.lift();
+        assert_eq!(added, Cached::Whole);
+        assert_eq!(extended, Cached::Whole);
+        assert_eq!(refusal.refused(), 2);
+    });
 }
 
-#[tokio::test]
-async fn a_lookup_count_whose_allocation_fails_parks_until_a_wake() {
-    let mut refusals = RefusingMemory::idle_kind::<(u64, u64)>();
-    let (notifications, _dropper) = plain(0).0.attached();
-    let (pages, _guardian) =
-        page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
-    refusals.refuse();
-    let counting = tokio::spawn({
-        let pages = Arc::clone(&pages);
-        async move { pages.looked_up(7).await }
-    });
+#[test]
+fn a_lookup_count_whose_allocation_fails_parks_until_a_wake() {
+    alone_on_a_runtime(async || {
+        let refusals = RefusingMemory::of(Allocations::tables_of::<(u64, u64)>());
+        let (notifications, _dropper) = plain(0).0.attached();
+        let (pages, _guardian) =
+            page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
+        refusals.refuse();
+        let counting = tokio::spawn({
+            let pages = Arc::clone(&pages);
+            async move { pages.looked_up(7).await }
+        });
 
-    refusals.parked().await;
-    assert!(!pages.shard(7).lookups.0.contains_key(&7));
-    refusals.lift();
-    counting.await.expect("joined");
-    assert_eq!(pages.shard(7).lookups.0.get(&7), Some(&1));
+        let parked = refusals.until_parked().await;
+        let counted_while_parked = pages.shard(7).lookups.0.contains_key(&7);
+        refusals.lift();
+        assert_eq!(parked, 1, "the lookup count parks");
+        assert!(!counted_while_parked);
+        counting.await.expect("joined");
+        assert_eq!(pages.shard(7).lookups.0.get(&7), Some(&1));
+    });
 }
 
-#[tokio::test]
-async fn a_hold_whose_node_list_allocation_fails_marks_nothing_until_a_wake() {
-    let mut refusals = RefusingMemory::idle_kind::<u64>();
-    let (notifications, _dropper) = plain(0).0.attached();
-    let (pages, _guardian) =
-        page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
-    pages.fill(7, 0, 4096, Access::PageCache).await;
-    refusals.refuse();
-    let holding = tokio::spawn({
-        let pages = Arc::clone(&pages);
-        async move { pages.hold().await }
-    });
+#[test]
+fn a_hold_whose_node_list_allocation_fails_marks_nothing_until_a_wake() {
+    alone_on_a_runtime(async || {
+        let refusals = RefusingMemory::first_growth_of_vec::<u64>();
+        let (notifications, _dropper) = plain(0).0.attached();
+        let (pages, _guardian) =
+            page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
+        pages.fill(7, 0, 4096, Access::PageCache).await;
+        refusals.refuse();
+        let holding = tokio::spawn({
+            let pages = Arc::clone(&pages);
+            async move { pages.hold().await }
+        });
 
-    refusals.parked().await;
-    assert_eq!(pages.shard(7).lapses, 0);
-    refusals.lift();
-    let (lapse, nodes) = holding.await.expect("joined");
-    assert_eq!(nodes, [7]);
-    assert_eq!(pages.shard(7).lapses, 1);
-    drop(lapse);
-    assert_eq!(pages.shard(7).lapses, 0);
+        let parked = refusals.until_parked().await;
+        let lapses_while_parked = pages.shard(7).lapses;
+        refusals.lift();
+        assert_eq!(parked, 1, "the node list parks");
+        assert_eq!(lapses_while_parked, 0);
+        let (lapse, nodes) = holding.await.expect("joined");
+        assert_eq!(nodes, [7]);
+        assert_eq!(pages.shard(7).lapses, 1);
+        drop(lapse);
+        assert_eq!(pages.shard(7).lapses, 0);
+    });
 }
 
-#[tokio::test]
-async fn an_open_count_whose_allocation_fails_parks_until_a_wake() {
-    let mut refusals = RefusingMemory::idle_kind::<(u64, u64)>();
-    let (notifications, _dropper) = plain(0).0.attached();
-    let (pages, _guardian) =
-        page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
-    refusals.refuse();
-    let opening = tokio::spawn({
-        let pages = Arc::clone(&pages);
-        async move { pages.opened(7, Pages::UntilClose).await }
-    });
+#[test]
+fn an_open_count_whose_allocation_fails_parks_until_a_wake() {
+    alone_on_a_runtime(async || {
+        let refusals = RefusingMemory::of(Allocations::tables_of::<(u64, u64)>());
+        let (notifications, _dropper) = plain(0).0.attached();
+        let (pages, _guardian) =
+            page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
+        refusals.refuse();
+        let opening = tokio::spawn({
+            let pages = Arc::clone(&pages);
+            async move { pages.opened(7, Pages::UntilClose).await }
+        });
 
-    refusals.parked().await;
-    assert!(!pages.shard(7).handles.0.contains_key(&7));
-    refusals.lift();
-    let _flags = opening.await.expect("joined");
-    assert_eq!(pages.shard(7).handles.0.get(&7), Some(&1));
+        let parked = refusals.until_parked().await;
+        let counted_while_parked = pages.shard(7).handles.0.contains_key(&7);
+        refusals.lift();
+        assert_eq!(parked, 1, "the open count parks");
+        assert!(!counted_while_parked);
+        let flags = opening.await.expect("joined");
+        assert!(
+            flags.contains(FopenFlags::DIRECT_IO),
+            "a direct mount opens past the page cache"
+        );
+        assert_eq!(pages.shard(7).handles.0.get(&7), Some(&1));
+    });
 }
 
-#[tokio::test]
-async fn a_lapse_whose_list_allocation_fails_completes_after_a_wake() {
-    let mut refusals = RefusingMemory::idle_kind::<(u64, Retry)>();
-    let (notifications, _dropper) = plain(0).0.attached();
-    let (pages, _guardian) =
-        page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
-    pages.fill(7, 0, 4096, Access::PageCache).await;
-    refusals.refuse();
-    let lapsing = tokio::spawn({
-        let pages = Arc::clone(&pages);
-        async move { pages.lapse().await }
-    });
+#[test]
+fn a_lapse_whose_list_allocation_fails_completes_after_a_wake() {
+    alone_on_a_runtime(async || {
+        let refusals = RefusingMemory::first_growth_of_vec::<(u64, Retry)>();
+        let (notifications, _dropper) = plain(0).0.attached();
+        let (pages, _guardian) =
+            page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
+        pages.fill(7, 0, 4096, Access::PageCache).await;
+        refusals.refuse();
+        let lapsing = tokio::spawn({
+            let pages = Arc::clone(&pages);
+            async move { pages.lapse().await }
+        });
 
-    refusals.parked().await;
-    refusals.lift();
-    let (lapse, dropping) = lapsing.await.expect("joined");
-    dropping.await;
-    drop(lapse);
-    assert_eq!(pages.shard(7).lapses, 0);
+        let parked = refusals.until_parked().await;
+        refusals.lift();
+        assert_eq!(parked, 1, "the lapse list parks");
+        let (lapse, dropping) = lapsing.await.expect("joined");
+        dropping.await;
+        drop(lapse);
+        assert_eq!(pages.shard(7).lapses, 0);
+    });
 }
 
-#[tokio::test]
-async fn cancelling_a_hold_after_a_later_shard_fails_unmarks_every_shard() {
-    let mut refusals = RefusingMemory::after_first_of_kind::<u64>();
-    let (notifications, _dropper) = plain(0).0.attached();
-    let (feed, guardian) = feed();
-    let mut cache = PageCache::new(
-        notifications,
-        feed,
-        FileIo::Direct,
-        Arc::clone(&refusals.memory),
-    );
-    cache.shards = (0..2).map(|_| Mutex::default()).collect();
-    let pages = Arc::new(cache);
-    for node_id in 7..15 {
-        pages.fill(node_id, 0, 4096, Access::PageCache).await;
-    }
-    refusals.refuse();
-    let holding = tokio::spawn({
-        let pages = Arc::clone(&pages);
-        async move { pages.hold().await }
+/// Each of the two shards holds half the nodes of a list of [`LARGE`] bytes,
+/// so the list grows for the later shard into an allocation that no other one
+/// of the test thread has.
+#[test]
+fn cancelling_a_hold_after_a_later_shard_fails_unmarks_every_shard() {
+    alone_on_a_runtime(async || {
+        let per_shard = LARGE / size_of::<u64>() / 2;
+        let mut nodes_of_the_first_shard = vec![0u64; per_shard];
+        let refusals = RefusingMemory::first_of(|| nodes_of_the_first_shard.try_reserve(per_shard));
+        let filled = 7..7 + u64::try_from(2 * per_shard).expect("a node count");
+        let (notifications, _dropper) = plain(0).0.attached();
+        let (feed, guardian) = feed();
+        let mut cache = PageCache::new(
+            notifications,
+            feed,
+            FileIo::Direct,
+            Arc::clone(&refusals.memory),
+        );
+        cache.shards = (0..2).map(|_| Mutex::default()).collect();
+        let pages = Arc::new(cache);
+        for node_id in filled.clone() {
+            pages.fill(node_id, 0, 4096, Access::PageCache).await;
+            assert_eq!(
+                receive(&guardian).expect("a message"),
+                Some(Event::Cached(node_id)),
+                "the guardian is told of each filled node"
+            );
+        }
+        refusals.refuse();
+        let holding = tokio::spawn({
+            let pages = Arc::clone(&pages);
+            async move { pages.hold().await }
+        });
+
+        let parked = refusals.until_parked().await;
+        holding.abort();
+        let ended = holding.await;
+        refusals.lift();
+        assert_eq!(parked, 1, "the hold parks");
+        assert!(ended.expect_err("cancelled").is_cancelled());
+        for shard in &pages.shards {
+            assert_eq!(locked(shard).lapses, 0);
+        }
+
+        let (lapse, mut nodes) = pages.hold().await;
+        nodes.sort_unstable();
+        assert_eq!(nodes, filled.collect::<Vec<_>>());
+        drop(lapse);
+        drop(guardian);
     });
-
-    refusals.parked().await;
-    holding.abort();
-    assert!(holding.await.expect_err("cancelled").is_cancelled());
-    for shard in &pages.shards {
-        assert_eq!(locked(shard).lapses, 0);
-    }
-
-    refusals.lift();
-    let (lapse, mut nodes) = pages.hold().await;
-    nodes.sort_unstable();
-    assert_eq!(nodes, (7..15).collect::<Vec<_>>());
-    drop(lapse);
-    drop(guardian);
 }
 
-#[tokio::test]
-async fn a_fill_whose_node_record_allocation_fails_parks_until_a_wake() {
-    let mut refusals = RefusingMemory::of(Ask::of::<(u64, Fills)>(1).expect("one record"));
-    let (notifications, _dropper) = plain(0).0.attached();
-    let (pages, _guardian) =
-        page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
-    let filling = tokio::spawn({
-        let pages = Arc::clone(&pages);
-        async move { pages.fill(7, 0, 4096, Access::PageCache).await }
-    });
+#[test]
+fn a_fill_whose_node_record_allocation_fails_parks_until_a_wake() {
+    alone_on_a_runtime(async || {
+        let refusals = RefusingMemory::of(Allocations::tables_of::<(u64, Fills)>());
+        let (notifications, _dropper) = plain(0).0.attached();
+        let (pages, _guardian) =
+            page_cache_in(notifications, FileIo::Direct, Arc::clone(&refusals.memory));
+        refusals.refuse();
+        let filling = tokio::spawn({
+            let pages = Arc::clone(&pages);
+            async move { pages.fill(7, 0, 4096, Access::PageCache).await }
+        });
 
-    refusals.parked().await;
-    assert!(!pages.shard(7).nodes.contains_key(&7));
-    refusals.lift();
-    filling.await.expect("joined");
-    assert!(pages.shard(7).nodes.contains_key(&7));
+        let parked = refusals.until_parked().await;
+        let recorded_while_parked = pages.shard(7).nodes.contains_key(&7);
+        refusals.lift();
+        assert_eq!(parked, 1, "the node record parks");
+        assert!(!recorded_while_parked);
+        filling.await.expect("joined");
+        assert!(pages.shard(7).nodes.contains_key(&7));
+    });
 }
 
 #[tokio::test(start_paused = true)]

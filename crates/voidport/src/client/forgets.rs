@@ -148,8 +148,11 @@ pub(super) async fn send_queued(client: Weak<Client>, pending: Arc<PendingForget
 
 #[cfg(test)]
 mod tests {
+    use voidport_test_alloc::Scope;
+    use voidport_test_host::alone_on_a_runtime;
+
     use super::*;
-    use crate::client::RefusingMemory;
+    use crate::client::tests::RefusingMemory;
 
     fn forget(node_id: u64, nlookup: u64) -> Forget {
         Forget {
@@ -194,27 +197,37 @@ mod tests {
         assert!(pending.take().is_none());
     }
 
-    #[tokio::test]
-    async fn a_refused_entry_parks_the_queueing_thread_until_a_wake() {
-        let mut refusing = RefusingMemory::idle_kind::<Forget>();
-        let pending = Arc::new(PendingForgets::new(&refusing.memory));
-        pending.queue(1, forget(5, 1));
-        let sent = pending.take().expect("queued while nothing was refused");
-        refusing.refuse();
-        let queueing = tokio::task::spawn_blocking({
-            let pending = Arc::clone(&pending);
-            move || pending.queue(1, forget(6, 1))
+    #[test]
+    fn a_refused_entry_parks_the_queueing_thread_until_a_wake() {
+        alone_on_a_runtime(async || {
+            let refusing = RefusingMemory::first_growth_of_vec::<Forget>();
+            let pending = Arc::new(PendingForgets::new(&refusing.memory));
+            pending.queue(1, forget(5, 1));
+            let sent = pending.take().expect("queued while nothing was refused");
+            Scope::leave_current_thread();
+            refusing.refuse();
+            let queueing = tokio::task::spawn_blocking({
+                let pending = Arc::clone(&pending);
+                let scope = refusing.scope();
+                move || {
+                    scope.enlist_current_thread();
+                    pending.queue(1, forget(6, 1));
+                }
+            });
+            let parked = refusing.until_parked().await;
+            let queued_while_parked = pending.take();
+            let unlocked_while_parked = pending.table.try_lock().is_ok();
+            drop(sent);
+            refusing.lift();
+            assert_eq!(parked, 1, "the forget parks");
+            assert!(
+                queued_while_parked.is_none(),
+                "the parked forget is not queued"
+            );
+            assert!(unlocked_while_parked, "no lock is held while parked");
+            queueing.await.expect("the queueing thread returns");
+            let queued = pending.take().expect("the forget queued after the wake");
+            assert_eq!(lookups(&queued), [(6, 1)]);
         });
-        refusing.parked().await;
-        assert!(pending.take().is_none(), "the parked forget is not queued");
-        assert!(
-            pending.table.try_lock().is_ok(),
-            "no lock is held while parked"
-        );
-        drop(sent);
-        refusing.lift();
-        queueing.await.expect("the queueing thread returns");
-        let queued = pending.take().expect("the forget queued after the wake");
-        assert_eq!(lookups(&queued), [(6, 1)]);
     }
 }

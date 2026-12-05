@@ -1131,18 +1131,19 @@ fn still_the_same(held: Option<NodeIdentity>, found: NodeIdentity) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::data::descriptor_budget::tests::numbered_pin;
     use crate::data::descriptor_budget::{DescriptorBudget, Pinned};
     use crate::data::ino::Numbered;
     use crate::data::ino::tests::{allocator as inos, held};
     use crate::host::attr::HostAttr;
+    use crate::tests::ALLOC;
     use std::os::fd::AsFd as _;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use voidport_control::NamespaceName;
     use voidport_rules::{HostTarget, Name};
+    use voidport_test_alloc::{Allocations, Refusal};
 
     fn path(raw: &str) -> NamespacePath {
         NamespacePath::parse(raw).expect("valid namespace path")
@@ -1225,19 +1226,42 @@ mod tests {
         }
     }
 
-    /// A memory that refuses every allocation once the flag is set.
-    fn refusing() -> (Arc<Memory>, Arc<AtomicBool>) {
-        let refusing = Arc::new(AtomicBool::new(false));
-        let memory = Memory::refusing({
-            let refusing = Arc::clone(&refusing);
-            move |_| refusing.load(Ordering::SeqCst)
-        });
-        (memory, refusing)
+    /// The room of the maps of `table` keyed by node and by key, which grows
+    /// only for a new place.
+    pub(crate) fn capacities(table: &NodeTable) -> (usize, usize) {
+        (table.nodes.capacity(), table.index.capacity())
     }
 
-    #[tokio::test]
-    async fn a_parked_node_room_is_served_by_a_place_given_back() {
-        let (memory, refusing) = refusing();
+    /// Promises the places that grow the index of `table` to room for
+    /// `entries` keys, the capacity of one size of its tables: the next new
+    /// place then grows the index into the next size. `None` where the table
+    /// already accounts for more, or the host refuses the room.
+    pub(crate) fn promise_room_for(table: &mut NodeTable, entries: usize) -> Option<Promise> {
+        let count = entries
+            .checked_sub(table.index.len())?
+            .checked_sub(table.spare.accounted())?;
+        let memory = Arc::clone(table.memory());
+        memory.optional(|attempt| table.promise(attempt, count))
+    }
+
+    /// Refuses every growth of the maps of a table without names on the
+    /// thread of the test.
+    fn refusing_tables() -> Refusal {
+        let refusal = ALLOC.refusal();
+        refusal.refuse(&[
+            Allocations::tables_of::<(u64, Entry)>(),
+            Allocations::tables_of::<(NodeKey, u64)>(),
+        ]);
+        refusal
+    }
+
+    #[test]
+    fn a_parked_node_room_is_served_by_a_place_given_back() {
+        voidport_test_host::alone_on_a_runtime(parked_node_room_is_served_by_a_place_given_back);
+    }
+
+    async fn parked_node_room_is_served_by_a_place_given_back() {
+        let memory = Memory::host();
         let table = Arc::new(Mutex::new(table_of(&memory)));
         let locked = || table.lock().expect("unpoisoned");
         let places = locked().places();
@@ -1247,10 +1271,9 @@ mod tests {
                 .map(room_of)
         };
         let (mut spent, given_back) = (room().expect("a place"), room().expect("a place"));
-        refusing.store(true, Ordering::SeqCst);
+        let refusal = refusing_tables();
         let _held: Vec<NodeRoom> = std::iter::from_fn(room).collect();
 
-        let pressure = memory.pressure();
         let parked = tokio::spawn({
             let (table, places) = (Arc::clone(&table), places.clone());
             async move {
@@ -1262,24 +1285,40 @@ mod tests {
                 )
             }
         });
-        pressure.await;
-        assert_eq!(memory.parked(), 1, "the room parks");
+        let parked_at_first = voidport_test_support::until_parked(&memory).await;
         let key = NodeKey::Directory(path("/held"));
-        let (_, interned) = locked()
+        let interned_promised = locked()
             .intern(&mut spent, key, None, 0, |id| synthesized(id, "/held"))
-            .expect("the promised place");
-        assert_eq!(interned, Interned::Created, "a promised place is spent");
-        assert_eq!(memory.parked(), 1, "a spent place frees nothing");
+            .map(|(_, interned)| interned);
+        let parked_after_the_spend = memory.parked();
 
         drop(given_back);
-        let mut room = parked.await.expect("the room");
-        let key = NodeKey::Directory(path("/woken"));
-        let (_, interned) = locked()
-            .intern(&mut room, key, None, 0, |id| synthesized(id, "/woken"))
-            .expect("the place given back");
-        assert_eq!(interned, Interned::Created, "the place given back is spent");
-        assert!(room.is_spent());
-        assert!(keeps_its_promises(&locked()));
+        let mut woken = parked.await;
+        let interned_woken = woken.as_mut().ok().map(|room| {
+            let key = NodeKey::Directory(path("/woken"));
+            let interned = locked()
+                .intern(room, key, None, 0, |id| synthesized(id, "/woken"))
+                .map(|(_, interned)| interned);
+            (interned, room.is_spent())
+        });
+        let promises_kept = keeps_its_promises(&locked());
+        refusal.lift();
+        assert_eq!(parked_at_first, 1, "the room parks");
+        assert_eq!(
+            interned_promised.expect("the promised place"),
+            Interned::Created,
+            "a promised place is spent"
+        );
+        assert_eq!(parked_after_the_spend, 1, "a spent place frees nothing");
+        let (interned, spent) = interned_woken.expect("the room");
+        assert_eq!(
+            interned.expect("the place given back"),
+            Interned::Created,
+            "the place given back is spent"
+        );
+        assert!(spent);
+        assert!(promises_kept);
+        assert!(refusal.refused() > 0);
     }
 
     #[test]
@@ -1308,7 +1347,7 @@ mod tests {
 
     #[test]
     fn a_node_past_the_places_of_its_room_takes_one_without_waiting_or_fails_with_enomem() {
-        let (memory, refusing) = refusing();
+        let memory = Memory::host();
         let mut table = table_of(&memory);
         let promised = memory
             .optional(|attempt| table.promise(attempt, 1))
@@ -1326,18 +1365,21 @@ mod tests {
             intern(&mut table, "/taken").is_ok(),
             "a place taken without waiting"
         );
-        refusing.store(true, Ordering::SeqCst);
+        let refusal = refusing_tables();
         let places = table.places();
         let free: Vec<Promise> = std::iter::from_fn(|| places.take(1)).collect();
-        assert_eq!(intern(&mut table, "/refused"), Err(Errno::NOMEM));
-        assert!(keeps_its_promises(&table));
+        let refused_node = intern(&mut table, "/refused");
+        let promises_kept = keeps_its_promises(&table);
+        refusal.lift();
+        assert_eq!(refused_node, Err(Errno::NOMEM));
+        assert!(refusal.refused() > 0, "the place was asked of the host");
+        assert!(promises_kept);
         drop(free);
     }
 
     #[test]
     fn a_drained_table_keeps_its_maps_while_the_host_refuses_smaller_ones() {
-        let (memory, refusing) = refusing();
-        let mut table = table_of(&memory);
+        let mut table = table_of(&Memory::host());
         let ids: Vec<u64> = (0..16)
             .map(|at| {
                 let at = format!("/{at}");
@@ -1348,13 +1390,14 @@ mod tests {
             })
             .collect();
         let capacity = table.nodes.capacity();
-        refusing.store(true, Ordering::SeqCst);
+        let refusal = refusing_tables();
         for id in ids {
             table.forget(id, 1);
         }
+        refusal.lift();
+        assert!(refusal.refused() > 0, "a smaller map was asked of the host");
         assert_eq!(table.nodes.capacity(), capacity, "the shrink is skipped");
         assert!(keeps_its_promises(&table));
-        refusing.store(false, Ordering::SeqCst);
         let key = NodeKey::Directory(path("/again"));
         let _again = intern_promised(&mut table, key, None, |id| synthesized(id, "/again"));
         table.forget(ROOT_NODE_ID, 1);
@@ -1368,12 +1411,12 @@ mod tests {
     #[test]
     fn a_rename_whose_rekey_reservation_fails_preserves_every_moved_key() {
         let scratch = voidport_test_host::TempDir::new("node-placed-refused");
-        let (memory, refusing) = refusing();
+        let memory = Memory::host();
         let mut table = table_of(&memory);
         let working = directory_at(&mut table, &scratch, "/working");
         let sub = directory_at(&mut table, &scratch, "/working/sub");
         let moves = Moves::one(renamed("/working", "/finished"));
-        refusing.store(true, Ordering::SeqCst);
+        let refusal = refusing_tables();
         let places = table.places();
         let _promised: Vec<Promise> =
             std::iter::from_fn(|| places.optional(1, |attempt| table.promise(attempt, 1)))
@@ -1381,6 +1424,7 @@ mod tests {
         let empty = places.take(0).expect("zero places are free");
 
         table.place_moved(&moves, u64::MAX, empty);
+        refusal.lift();
         assert!(keeps_its_promises(&table));
         assert_eq!(keyed(&table, "/working"), None);
         for (id, at) in [(working, "/finished"), (sub, "/finished/sub")] {
@@ -1392,7 +1436,6 @@ mod tests {
             assert_eq!(table.nodes[&id].node.path, path(at));
         }
 
-        refusing.store(false, Ordering::SeqCst);
         let needed = table.moving_keys(u64::MAX);
         let room = memory
             .optional(|attempt| table.promise(attempt, needed))

@@ -261,7 +261,7 @@ mod tests {
 
         let mut accepting = std::pin::pin!(room.accept(listener.as_fd(), short_for(2, &tries)));
         assert!(
-            crate::data::pending(&mut accepting).await,
+            crate::data::tests::pending(&mut accepting).await,
             "nothing makes room"
         );
         assert_eq!(
@@ -300,7 +300,7 @@ mod tests {
 
         let mut accepting = std::pin::pin!(room.accept(listener.as_fd(), freed_while_failing));
         assert!(
-            !crate::data::pending(&mut accepting).await,
+            !crate::data::tests::pending(&mut accepting).await,
             "the room freed while the try failed is not missed"
         );
         assert_eq!(
@@ -321,11 +321,11 @@ mod tests {
         {
             let mut accepting = std::pin::pin!(room.accept(listener.as_fd(), short_for(1, &tries)));
             assert!(
-                crate::data::pending(&mut accepting).await,
+                crate::data::tests::pending(&mut accepting).await,
                 "nothing makes room"
             );
             assert!(
-                crate::data::pending(&mut accepting).await,
+                crate::data::tests::pending(&mut accepting).await,
                 "it stays waiting without an event"
             );
             assert_eq!(tries.load(Ordering::SeqCst), 1, "no spin while it waits");

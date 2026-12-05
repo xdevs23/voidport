@@ -1,10 +1,12 @@
 use super::*;
 use crate::host::attr::HostAttr;
 use crate::host::open::reopen;
+use crate::tests::ALLOC;
+use std::alloc::Layout;
 use std::fs;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
 use voidport_memory::Memory;
+use voidport_test_alloc::{Allocations, Refusal};
 use voidport_test_host::TempDir;
 
 const READ_ONLY: LockAccess = LockAccess {
@@ -124,9 +126,13 @@ fn range(start: u64, end: u64) -> LockRange {
 }
 
 fn taken(probe: &OwnedFd, span: LockRange) -> bool {
-    test(probe.as_fd(), LockKind::Write, span)
-        .expect("testable")
-        .is_some()
+    probe_taken(probe, span).expect("testable")
+}
+
+/// [`taken`] without a panic, for a test that holds a refusal: a panic
+/// allocates its message.
+fn probe_taken(probe: &OwnedFd, span: LockRange) -> Result<bool, Errno> {
+    test(probe.as_fd(), LockKind::Write, span).map(|holder| holder.is_some())
 }
 
 #[test]
@@ -309,83 +315,113 @@ fn a_waiting_request_keeps_its_record_until_it_ends() {
     placed(retry(3), "placed");
 }
 
-fn refusing() -> (Arc<Memory>, Arc<AtomicBool>) {
-    let refusing = Arc::new(AtomicBool::new(true));
-    let memory = Memory::refusing({
-        let refusing = Arc::clone(&refusing);
-        move |_| refusing.load(Ordering::SeqCst)
-    });
-    (memory, refusing)
+/// The room of a record lock holder that enters the set: its place in the
+/// map of the holders, and the record of its ranges once its first one is
+/// placed.
+fn holder_room() -> [Allocations; 2] {
+    [
+        Allocations::tables_of::<(u64, Holder)>(),
+        Allocations::Exactly(
+            Layout::array::<(LockKind, LockRange)>(ranges_after_change(0)).expect("two ranges"),
+        ),
+    ]
+}
+
+/// Refuses the room of a record lock holder on the thread of the test.
+fn refusing_holder_room() -> Refusal {
+    let refusal = ALLOC.refusal();
+    refusal.refuse(&holder_room());
+    refusal
 }
 
 #[tokio::test]
 async fn a_refused_place_for_a_holder_changes_nothing_and_parks_until_a_wake() {
     let scratch = TempDir::new("locks");
-    let (memory, refusing) = refusing();
+    let memory = Memory::host();
     let (locks, description, probe) = file_in(&memory, &scratch, "file");
+    let refusal = refusing_holder_room();
     let place = |room| locks.place(1, LockKind::Write, range(0, 9), false, &description, room);
     let Ok(Placed::NeedsRoom(wanted)) = place(LockRoom::default()) else {
+        refusal.lift();
         panic!("the host refuses a place for the holder");
     };
-    assert!(!taken(&probe, range(0, 9)), "nothing was locked");
-    assert_eq!(locks.state().holders.map.len(), 0);
-
+    let locked_while_refused = probe_taken(&probe, range(0, 9));
+    let holders = locks.state().holders.map.len();
     let mut obtained = std::pin::pin!(wanted.obtain());
-    assert!(crate::data::pending(&mut obtained).await, "the room parks");
-    assert_eq!(memory.parked(), 1);
-    refusing.store(false, Ordering::SeqCst);
+    let room_pending = crate::data::tests::pending(&mut obtained).await;
+    let parked = memory.parked();
+    refusal.lift();
+    assert_eq!(locked_while_refused, Ok(false), "nothing was locked");
+    assert_eq!(holders, 0);
+    assert!(room_pending, "the room parks");
+    assert_eq!(parked, 1);
+
     memory.wake();
     let room = obtained.await.expect("the set is still there");
-    refusing.store(true, Ordering::SeqCst);
-    placed(place(room), "placed with the room it waited for");
+    refusal.refuse(&holder_room());
+    let placed_with_room = place(room);
+    refusal.lift();
+    placed(placed_with_room, "placed with the room it waited for");
     assert!(taken(&probe, range(0, 9)));
+    assert_eq!(refusal.refused(), 0, "the room was enough");
 }
 
 #[tokio::test]
 async fn a_conflict_whose_waiting_holder_is_refused_a_place_parks_and_then_waits() {
     let scratch = TempDir::new("locks");
-    let (memory, refusing) = refusing();
+    let memory = Memory::host();
     let (locks, description, _probe) = file_in(&memory, &scratch, "file");
-    refusing.store(false, Ordering::SeqCst);
     placed(
         locks.place_with_room(1, LockKind::Write, range(0, 9), false, &description),
         "free",
     );
     let places: Vec<Promise> =
         std::iter::from_fn(|| locks.state().holders.spare.places().take(1)).collect();
-    refusing.store(true, Ordering::SeqCst);
+    let refusal = refusing_holder_room();
     let wait = |room| locks.place(2, LockKind::Write, range(0, 9), true, &description, room);
     let Ok(Placed::NeedsRoom(wanted)) = wait(LockRoom::default()) else {
+        refusal.lift();
         panic!("the host refuses a place for the waiting holder");
     };
-    assert_eq!(locks.waiting_requests(), 0, "nothing waits yet");
-
+    let waiting_while_refused = locks.waiting_requests();
     let mut obtained = std::pin::pin!(wanted.obtain());
-    assert!(crate::data::pending(&mut obtained).await, "the room parks");
+    let room_pending = crate::data::tests::pending(&mut obtained).await;
     drop(places);
-    refusing.store(false, Ordering::SeqCst);
+    refusal.lift();
+    assert_eq!(waiting_while_refused, 0, "nothing waits yet");
+    assert!(room_pending, "the room parks");
+
     memory.wake();
     let room = obtained.await.expect("the set is still there");
-    refusing.store(true, Ordering::SeqCst);
-    assert!(matches!(wait(room), Ok(Placed::Waiting(_))));
+    refusal.refuse(&holder_room());
+    let is_waiting = matches!(wait(room), Ok(Placed::Waiting(_)));
+    refusal.lift();
+    assert!(is_waiting);
     assert_eq!(locks.waiting_requests(), 1);
+    assert_eq!(refusal.refused(), 0, "the room was enough");
 }
 
 #[tokio::test]
 async fn a_wait_for_room_ends_when_the_set_is_gone() {
     let scratch = TempDir::new("locks");
-    let (memory, _refusing) = refusing();
+    let memory = Memory::host();
     let (locks, description, probe) = file_in(&memory, &scratch, "file");
+    let refusal = refusing_holder_room();
     let Ok(Placed::NeedsRoom(wanted)) =
         locks.place_with_room(1, LockKind::Write, range(0, 9), false, &description)
     else {
+        refusal.lift();
         panic!("the host refuses a place for the holder");
     };
     let mut obtained = std::pin::pin!(wanted.obtain());
-    assert!(crate::data::pending(&mut obtained).await, "the room parks");
+    let room_pending = crate::data::tests::pending(&mut obtained).await;
     drop(locks);
     memory.wake();
-    assert!(obtained.await.is_none(), "the set is gone");
+    let gone = obtained.await.is_none();
+    refusal.lift();
+    assert!(room_pending, "the room parks");
+    assert!(gone, "the set is gone");
+    assert!(refusal.refused() > 0);
     assert!(!taken(&probe, range(0, 9)));
 }
 
@@ -1127,8 +1163,11 @@ fn a_directory_takes_flock_locks_through_the_one_description_the_set_opens() {
 #[tokio::test]
 async fn a_refused_place_for_a_flock_holder_changes_nothing_and_parks_until_a_wake() {
     let scratch = TempDir::new("flocks");
-    let (memory, refusing) = refusing();
+    let memory = Memory::host();
     let (flocks, description, other) = flock_file_in(&memory, &scratch, "file");
+    let holder_place = [Allocations::tables_of::<(u64, FlockHolder)>()];
+    let refusal = ALLOC.refusal();
+    refusal.refuse(&holder_place);
     let place = |room| {
         flocks.place(
             1,
@@ -1139,21 +1178,26 @@ async fn a_refused_place_for_a_flock_holder_changes_nothing_and_parks_until_a_wa
         )
     };
     let Ok(Placed::NeedsRoom(wanted)) = place(LockRoom::default()) else {
+        refusal.lift();
         panic!("the host refuses a place for the holder");
     };
+    let mut obtained = std::pin::pin!(wanted.obtain());
+    let room_pending = crate::data::tests::pending(&mut obtained).await;
+    refusal.lift();
     assert!(
         !flock_refused(&other, FlockMode::Exclusive),
-        "nothing was locked"
+        "nothing was locked while the room parked"
     );
+    assert!(room_pending, "the room parks");
 
-    let mut obtained = std::pin::pin!(wanted.obtain());
-    assert!(crate::data::pending(&mut obtained).await, "the room parks");
-    refusing.store(false, Ordering::SeqCst);
     memory.wake();
     let room = obtained.await.expect("the set is still there");
-    refusing.store(true, Ordering::SeqCst);
-    placed(place(room), "placed with the room it waited for");
+    refusal.refuse(&holder_place);
+    let placed_with_room = place(room);
+    refusal.lift();
+    placed(placed_with_room, "placed with the room it waited for");
     assert!(flock_refused(&other, FlockMode::Shared));
+    assert_eq!(refusal.refused(), 0, "the room was enough");
 }
 
 /// A file with a description for reading and one for reading and writing, as
@@ -1401,7 +1445,10 @@ async fn a_write_lock_ends_the_host_call_of_an_overlapping_read_request_first() 
     assert!(!sleeping.cancelled(), "the read request is tried again");
     {
         let mut left = std::pin::pin!(leaving.left());
-        assert!(crate::data::pending(&mut left).await, "it has not left yet");
+        assert!(
+            crate::data::tests::pending(&mut left).await,
+            "it has not left yet"
+        );
         locks.state().sleepers.leave(&sleeping);
         left.await.expect("the set is there");
     }
@@ -1456,34 +1503,45 @@ async fn a_write_lock_ends_the_host_call_of_an_overlapping_read_request_first() 
 #[tokio::test]
 async fn a_request_refused_a_place_among_the_sleepers_parks_and_then_sleeps() {
     let scratch = TempDir::new("locks");
-    let refusing = Arc::new(AtomicBool::new(true));
-    let memory = Memory::refusing({
-        let refusing = Arc::clone(&refusing);
-        move |ask| {
-            ask.is::<sleepers::Sleeper<(LockKind, LockRange)>>() && refusing.load(Ordering::SeqCst)
-        }
-    });
+    let memory = Memory::host();
     let (locks, description, probe) = file_in(&memory, &scratch, "file");
     set(probe.as_fd(), LockKind::Write, range(0, 9)).expect("free");
+    let refusal = ALLOC.refusal();
+    let first_sleeper = [refusal
+        .first_growth_of_vec::<sleepers::Sleeper<(LockKind, LockRange)>>()
+        .expect("a sleeper has a size")];
+    refusal.refuse(&first_sleeper);
     let wait = |room| locks.place(2, LockKind::Write, range(0, 9), true, &description, room);
     let Ok(Placed::NeedsRoom(wanted)) = wait(LockRoom::default()) else {
+        refusal.lift();
         panic!("the host refuses the request a place among the sleepers");
     };
-    assert_eq!(locks.waiting_requests(), 0, "nothing waits yet");
-
+    let waiting_while_refused = locks.waiting_requests();
     let mut obtained = std::pin::pin!(wanted.obtain());
-    assert!(crate::data::pending(&mut obtained).await, "the room parks");
-    refusing.store(false, Ordering::SeqCst);
+    let room_pending = crate::data::tests::pending(&mut obtained).await;
+    refusal.lift();
+    assert_eq!(waiting_while_refused, 0, "nothing waits yet");
+    assert!(room_pending, "the room parks");
+
     memory.wake();
     let room = obtained.await.expect("the set is still there");
-    refusing.store(true, Ordering::SeqCst);
-    let place = sleeper_place(wait(room));
-    assert_eq!(locks.waiting_requests(), 1);
-
-    set(probe.as_fd(), LockKind::Unlock, range(0, 9)).expect("releasable");
+    refusal.refuse(&first_sleeper);
+    let outcome = wait(room);
+    let waiting_with_room = locks.waiting_requests();
+    let released = set(probe.as_fd(), LockKind::Unlock, range(0, 9));
     let interrupt = Arc::new(Interrupt::default());
-    let mut grant = locks
-        .wait_on_host(2, LockKind::Write, range(0, 9), &interrupt, place)
+    let slept = match (outcome, released) {
+        (Ok(Placed::Waiting(Blocked::HostLock(place))), Ok(())) => {
+            Ok(locks.wait_on_host(2, LockKind::Write, range(0, 9), &interrupt, place))
+        }
+        other => Err(other),
+    };
+    refusal.lift();
+    assert_eq!(waiting_with_room, 1);
+    let mut grant = slept
+        .unwrap_or_else(|other| {
+            panic!("a request asleep in the host once another opener released, not {other:?}")
+        })
         .expect("the place lets it sleep while the host refuses")
         .expect("nothing else came first");
     placed(
@@ -1497,6 +1555,7 @@ async fn a_request_refused_a_place_among_the_sleepers_parks_and_then_sleeps() {
         ),
         "the grant is recorded",
     );
+    assert_eq!(refusal.refused(), 0, "the place was enough");
 }
 
 #[test]

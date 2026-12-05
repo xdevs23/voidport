@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rustix::param::page_size;
 
 use super::{Lent, Region};
-use crate::{Attempt, Buffer, Refused, Release, Storage};
+use crate::{Attempt, Buffer, Refused, Release, Storage, vec_with_room};
 
 /// Any word but zero, which a dropped page reads back as.
 const MARK: u64 = u64::MAX;
@@ -66,8 +66,7 @@ impl Attempt<'_> {
     /// [`Refused`] when the host refuses the memory.
     pub fn discardable(&self, bytes: &[u8]) -> Result<Discardable, Refused> {
         let pages = bytes.len().div_ceil(page_size()).max(1);
-        self.admit::<u8>(bytes.len())?;
-        let mut first_words = self.room::<u64>(pages)?;
+        let mut first_words = vec_with_room::<u64>(pages)?;
         let mut region = self.memory.arena.region(bytes.len())?;
         region.write(0, bytes);
         first_words.extend(

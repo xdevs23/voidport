@@ -141,7 +141,7 @@ mod tests {
     use voidport_memory::Refused;
 
     use super::*;
-    use crate::data::pending;
+    use crate::data::tests::pending;
 
     #[cfg(target_env = "gnu")]
     #[test]

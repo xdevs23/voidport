@@ -18,6 +18,7 @@
 
 mod discardable;
 
+use std::alloc::Layout;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::ptr::{self, NonNull};
@@ -321,8 +322,8 @@ impl Attempt<'_> {
         }
         let alignment = alignment.max(1);
         let total = len.checked_add(alignment - 1).ok_or(Refused)?;
-        self.admit::<u8>(total)?;
-        let mut region = arena.region(total)?;
+        let fitted = Layout::array::<u8>(total).map_err(|_| Refused)?;
+        let mut region = arena.region(fitted.size())?;
         let offset = region.address().next_multiple_of(alignment) - region.address();
         region.zero(offset, len);
         Ok(Buffer {

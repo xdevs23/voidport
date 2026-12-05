@@ -301,29 +301,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_list_whose_allocation_fails_parks_until_a_wake() {
-        use std::sync::atomic::AtomicBool;
+        use voidport_test_alloc::Allocations;
 
-        let refusing = Arc::new(AtomicBool::new(false));
-        let memory = Memory::refusing({
-            let refusing = Arc::clone(&refusing);
-            move |ask| ask.is::<SessionSummary>() && refusing.load(Ordering::SeqCst)
-        });
-        let plane = crate::data::conn::tests::harness::Plane::start_with(
-            "sessions-list-refused",
-            Arc::clone(&memory),
-        );
+        let plane = crate::data::conn::tests::harness::Plane::start("sessions-list-refused");
+        let memory = Arc::clone(plane.plane.memory());
         let (client, serving) = plane.mount().await;
         let sessions = plane.plane.sessions();
-        refusing.store(true, Ordering::SeqCst);
-        let pressure = memory.pressure();
+        let refusal = crate::tests::ALLOC.refusal();
+        refusal.refuse(&[Allocations::arrays_of::<SessionSummary>()]);
         let listing = tokio::spawn({
             let memory = Arc::clone(&memory);
             async move { sessions.list(&memory).await }
         });
-        pressure.await;
-        assert_eq!(memory.parked(), 1);
+        let parked = voidport_test_support::until_parked(&memory).await;
+        refusal.lift();
+        assert_eq!(parked, 1, "the list parks");
 
-        refusing.store(false, Ordering::SeqCst);
         memory.wake();
         let list = listing.await.expect("joined");
         assert_eq!(list.len(), 1);

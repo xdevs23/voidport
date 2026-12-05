@@ -312,9 +312,9 @@ mod tests {
     use super::*;
     use crate::data::descriptor_budget::DescriptorBudget;
     use crate::data::leases::LeaseThread;
-    use crate::data::pending;
     use crate::data::rig::{pinned_file, renew_window, sent_recall};
     use crate::data::subscribe::NotificationQueue;
+    use crate::data::tests::pending;
     use crate::data::unnamed::NodeFd;
 
     struct Rig {

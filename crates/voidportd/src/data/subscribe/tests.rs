@@ -1,6 +1,14 @@
 use super::*;
 use voidport_proto::opcode::notifications;
 
+/// Whether the fan-out feeds the subscriber `id` through `queue`.
+pub(crate) fn feeds(subscribers: &Subscribers, id: u64, queue: &Arc<NotificationQueue>) -> bool {
+    subscribers
+        .locked()
+        .get(&id)
+        .is_some_and(|subscriber| Arc::ptr_eq(&subscriber.queue, queue))
+}
+
 fn entry(mode: EffectiveMode, kind: ShareKind) -> ShareEntry {
     ShareEntry { mode, kind }
 }

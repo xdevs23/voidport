@@ -39,7 +39,7 @@ impl Drop for OpenConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::pending;
+    use crate::data::tests::pending;
 
     #[tokio::test]
     async fn the_wait_for_no_open_connection_ends_with_the_last_one() {

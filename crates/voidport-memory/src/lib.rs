@@ -12,8 +12,6 @@ mod places;
 mod psi;
 mod sources;
 
-use std::alloc::Layout;
-use std::any::TypeId;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt;
@@ -67,52 +65,10 @@ impl Failure for Refused {
     }
 }
 
-/// What an attempt asks the allocator of the process for: room for elements
-/// of one type.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Ask {
-    pub layout: Layout,
-    pub element: TypeId,
-}
-
-impl Ask {
-    /// `None` when `len` elements of `T` pass the address space.
-    #[must_use]
-    pub fn of<T: 'static>(len: usize) -> Option<Self> {
-        Some(Self {
-            layout: Layout::array::<T>(len).ok()?,
-            element: TypeId::of::<T>(),
-        })
-    }
-
-    #[must_use]
-    pub fn is<T: 'static>(&self) -> bool {
-        self.element == TypeId::of::<T>()
-    }
-}
-
-trait Host: Send + Sync {
-    /// Asked before the allocator of the process is asked for `ask`.
-    fn refuses(&self, ask: Ask) -> bool;
-}
-
-/// Leaves every refusal to the allocator of the process.
-#[derive(Clone, Copy, Debug, Default)]
-struct HostMemory;
-
-impl Host for HostMemory {
-    fn refuses(&self, _ask: Ask) -> bool {
-        false
-    }
-}
-
 /// Room is memory a collection has reserved for elements it does not contain
 /// yet: its capacity beyond its length, which a push or an insert fills without
 /// allocating.
 pub trait Room {
-    /// The type the host is asked for room of.
-    type Element: 'static;
-
     fn spare(&self) -> usize;
 
     /// # Errors
@@ -121,9 +77,7 @@ pub trait Room {
     fn try_grow(&mut self, additional: usize) -> Result<(), Refused>;
 }
 
-impl<T: 'static> Room for Vec<T> {
-    type Element = T;
-
+impl<T> Room for Vec<T> {
     fn spare(&self) -> usize {
         self.capacity() - self.len()
     }
@@ -133,9 +87,7 @@ impl<T: 'static> Room for Vec<T> {
     }
 }
 
-impl<T: 'static> Room for VecDeque<T> {
-    type Element = T;
-
+impl<T> Room for VecDeque<T> {
     fn spare(&self) -> usize {
         self.capacity() - self.len()
     }
@@ -145,9 +97,7 @@ impl<T: 'static> Room for VecDeque<T> {
     }
 }
 
-impl<K: Eq + Hash + 'static, V: 'static, S: BuildHasher> Room for HashMap<K, V, S> {
-    type Element = (K, V);
-
+impl<K: Eq + Hash, V, S: BuildHasher> Room for HashMap<K, V, S> {
     fn spare(&self) -> usize {
         self.capacity() - self.len()
     }
@@ -157,9 +107,7 @@ impl<K: Eq + Hash + 'static, V: 'static, S: BuildHasher> Room for HashMap<K, V, 
     }
 }
 
-impl<T: Eq + Hash + 'static, S: BuildHasher> Room for HashSet<T, S> {
-    type Element = T;
-
+impl<T: Eq + Hash, S: BuildHasher> Room for HashSet<T, S> {
     fn spare(&self) -> usize {
         self.capacity() - self.len()
     }
@@ -169,9 +117,9 @@ impl<T: Eq + Hash + 'static, S: BuildHasher> Room for HashSet<T, S> {
     }
 }
 
-/// Every allocation of an attempt goes through the host of its [`Memory`].
-/// Only [`Memory::obtain`] and [`Memory::optional`] make one, so each refusal
-/// it reports raises the pressure signal there.
+/// Every allocation of an attempt goes to the allocator of the process, which
+/// may refuse it. Only [`Memory::obtain`] and [`Memory::optional`] make one,
+/// so each refusal it reports raises the pressure signal there.
 #[derive(Debug)]
 pub struct Attempt<'a> {
     memory: &'a Arc<Memory>,
@@ -191,7 +139,7 @@ impl Attempt<'_> {
     pub fn buffer(&self, len: usize, alignment: usize) -> Result<Buffer, Refused> {
         let alignment = alignment.max(1);
         let total = len.checked_add(alignment - 1).ok_or(Refused)?;
-        let mut bytes = self.room::<u8>(total)?;
+        let mut bytes = vec_with_room::<u8>(total)?;
         // Within the reservation just made, so this cannot allocate again.
         bytes.resize(total, 0);
         let start = bytes.as_ptr() as usize;
@@ -210,9 +158,9 @@ impl Attempt<'_> {
     ///
     /// [`Refused`] when the host fails to allocate the room, or its bytes
     /// pass the address space.
-    pub fn reserved<T: 'static>(&self, len: usize) -> Result<Reserved<T>, Refused> {
+    pub fn reserved<T>(&self, len: usize) -> Result<Reserved<T>, Refused> {
         Ok(Reserved {
-            vec: self.room(len)?,
+            vec: vec_with_room(len)?,
             _release: Some(Release(Arc::clone(self.memory))),
         })
     }
@@ -228,7 +176,7 @@ impl Attempt<'_> {
             .iter()
             .try_fold(0usize, |len, part| len.checked_add(part.len()))
             .ok_or(Refused)?;
-        let mut bytes = self.room::<u8>(len)?;
+        let mut bytes = vec_with_room::<u8>(len)?;
         for part in parts {
             // Within the reservation just made, so this cannot allocate again.
             bytes.extend_from_slice(part);
@@ -261,39 +209,18 @@ impl Attempt<'_> {
         if room.spare() >= additional {
             return Ok(());
         }
-        self.admit::<R::Element>(additional)?;
         room.try_grow(additional)
-    }
-
-    /// An empty vector with room for `len` elements.
-    fn room<T: 'static>(&self, len: usize) -> Result<Vec<T>, Refused> {
-        self.admit::<T>(len)?;
-        let mut vec = Vec::new();
-        vec.try_reserve_exact(len).map_err(|_| Refused)?;
-        Ok(vec)
-    }
-
-    fn admit<T: 'static>(&self, len: usize) -> Result<(), Refused> {
-        if self.memory.host.refuses(Ask::of::<T>(len).ok_or(Refused)?) {
-            Err(Refused)
-        } else {
-            Ok(())
-        }
     }
 }
 
-#[cfg(feature = "test-host")]
-struct Refusing<F>(F);
-
-#[cfg(feature = "test-host")]
-impl<F: Fn(Ask) -> bool + Send + Sync> Host for Refusing<F> {
-    fn refuses(&self, ask: Ask) -> bool {
-        (self.0)(ask)
-    }
+/// An empty vector with room for `len` elements.
+fn vec_with_room<T>(len: usize) -> Result<Vec<T>, Refused> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(len).map_err(|_| Refused)?;
+    Ok(vec)
 }
 
 pub struct Memory {
-    host: Box<dyn Host>,
     released: Notify,
     pressed: Notify,
     parked: AtomicUsize,
@@ -311,28 +238,13 @@ impl fmt::Debug for Memory {
 
 impl Memory {
     #[must_use]
-    fn new(host: Box<dyn Host>) -> Arc<Self> {
+    pub fn host() -> Arc<Self> {
         Arc::new(Self {
-            host,
             released: Notify::new(),
             pressed: Notify::new(),
             parked: AtomicUsize::new(0),
             arena: Arena::default(),
         })
-    }
-
-    #[must_use]
-    pub fn host() -> Arc<Self> {
-        Self::new(Box::new(HostMemory))
-    }
-
-    /// The memory of the host, except that every allocation for which
-    /// `refuses` returns `true` fails. A buffer asks for bytes, and one
-    /// aligned beyond one byte asks for its slack too.
-    #[cfg(feature = "test-host")]
-    #[must_use]
-    pub fn refusing(refuses: impl Fn(Ask) -> bool + Send + Sync + 'static) -> Arc<Self> {
-        Self::new(Box::new(Refusing(refuses)))
     }
 
     pub async fn buffer(self: &Arc<Self>, len: usize, alignment: usize) -> Buffer {
@@ -668,23 +580,22 @@ impl<T> DerefMut for Reserved<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
+    use voidport_test_alloc::{Allocations, Refusal, TestAlloc};
+    use voidport_test_host::alone_on_a_runtime;
 
-    struct Allowing(Arc<AtomicUsize>);
+    #[global_allocator]
+    pub(crate) static ALLOC: TestAlloc = TestAlloc::new();
 
-    impl Host for Allowing {
-        fn refuses(&self, ask: Ask) -> bool {
-            ask.layout.size() > self.0.load(Ordering::SeqCst)
-        }
+    fn bytes(len: usize) -> Allocations {
+        Allocations::bytes(len).expect("a length within the address space")
     }
 
-    fn memory(allowed: usize) -> (Arc<Memory>, Arc<AtomicUsize>) {
-        let allowing = Arc::new(AtomicUsize::new(allowed));
-        (
-            Memory::new(Box::new(Allowing(Arc::clone(&allowing)))),
-            allowing,
-        )
+    /// Refuses every buffer of `len` bytes on the thread of the test.
+    fn refusing_buffers_of(len: usize) -> Refusal {
+        let refusal = ALLOC.refusal();
+        refusal.refuse(&[bytes(len)]);
+        refusal
     }
 
     pub(crate) async fn pending<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> bool {
@@ -729,111 +640,114 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn shrinking_a_buffer_wakes_a_parked_allocation() {
-        let (memory, allowing) = memory(64);
-        let mut held = memory.spare(64, 1).expect("the host gives the first");
-        allowing.store(0, Ordering::SeqCst);
-        let mut asked = std::pin::pin!(memory.buffer(16, 1));
-        assert!(pending(asked.as_mut()).await, "the host refuses");
-        allowing.store(16, Ordering::SeqCst);
-        held.truncate(8);
-        held.shrink_to_fit();
-        assert!(
-            !pending(asked.as_mut()).await,
-            "the shrink woke the allocation"
-        );
+    #[test]
+    fn shrinking_a_buffer_wakes_a_parked_allocation() {
+        alone_on_a_runtime(async || {
+            let memory = Memory::host();
+            let mut held = memory.spare(64, 1).expect("the host gives the first");
+            let refusal = refusing_buffers_of(16);
+            let mut asked = std::pin::pin!(memory.buffer(16, 1));
+            let refused = pending(asked.as_mut()).await;
+            refusal.lift();
+            assert!(refused, "the host refuses");
+            held.truncate(8);
+            held.shrink_to_fit();
+            assert!(
+                !pending(asked.as_mut()).await,
+                "the shrink woke the allocation"
+            );
+        });
     }
 
     #[test]
     fn a_reservation_asks_the_host_only_beyond_the_spare_room() {
-        let (memory, _allowing) = memory(0);
-        let mut room: Vec<u64> = Vec::with_capacity(4);
-        assert!(
-            memory
-                .optional(|attempt| attempt.reserve(&mut room, 4))
-                .is_some(),
-            "the spare room is enough"
-        );
-        assert!(
-            memory
-                .optional(|attempt| attempt.reserve(&mut room, 5))
-                .is_none(),
-            "the host refuses the growth"
-        );
+        voidport_test_host::alone(|| {
+            let memory = Memory::host();
+            let mut room: Vec<u64> = Vec::with_capacity(4);
+            let refusal = ALLOC.refusal();
+            refusal.refuse(&[Allocations::Every]);
+            let within = memory.optional(|attempt| attempt.reserve(&mut room, 4));
+            let beyond = memory.optional(|attempt| attempt.reserve(&mut room, 5));
+            refusal.lift();
+            assert!(within.is_some(), "the spare room is enough");
+            assert!(beyond.is_none(), "the host refuses the growth");
+            assert_eq!(refusal.refused(), 1, "only the growth asked the host");
+        });
     }
 
-    #[tokio::test]
-    async fn a_refused_request_parks_and_is_served_when_the_refusal_ends() {
-        let (memory, allowing) = memory(0);
-        let mut asked = std::pin::pin!(memory.buffer(64, 1));
-        assert!(pending(asked.as_mut()).await, "the host refuses");
-        assert_eq!(memory.parked(), 1);
-        allowing.store(64, Ordering::SeqCst);
-        memory.wake();
-        assert_eq!(asked.await.len(), 64);
-        assert_eq!(memory.parked(), 0);
+    #[test]
+    fn a_refused_request_parks_and_is_served_when_the_refusal_ends() {
+        alone_on_a_runtime(async || {
+            let memory = Memory::host();
+            let refusal = refusing_buffers_of(64);
+            let mut asked = std::pin::pin!(memory.buffer(64, 1));
+            let refused = pending(asked.as_mut()).await;
+            let parked = memory.parked();
+            refusal.lift();
+            assert!(refused, "the host refuses");
+            assert_eq!(parked, 1);
+            memory.wake();
+            assert_eq!(asked.await.len(), 64);
+            assert_eq!(memory.parked(), 0);
+        });
     }
 
-    #[tokio::test]
-    async fn a_released_buffer_serves_the_small_asker_and_keeps_the_large_one_parked() {
-        let (memory, allowing) = memory(8);
-        let held = memory.spare(8, 1).expect("the host gives the first");
-        allowing.store(0, Ordering::SeqCst);
-        let mut large = std::pin::pin!(memory.buffer(1024, 1));
-        let mut small = std::pin::pin!(memory.buffer(16, 1));
-        assert!(pending(large.as_mut()).await);
-        assert!(pending(small.as_mut()).await);
-        assert_eq!(memory.parked(), 2);
+    #[test]
+    fn a_released_buffer_serves_the_small_asker_and_keeps_the_large_one_parked() {
+        alone_on_a_runtime(async || {
+            let memory = Memory::host();
+            let held = memory.spare(8, 1).expect("the host gives the first");
+            let refusal = ALLOC.refusal();
+            refusal.refuse(&[bytes(1024), bytes(16)]);
+            let mut large = std::pin::pin!(memory.buffer(1024, 1));
+            let mut small = std::pin::pin!(memory.buffer(16, 1));
+            let large_refused = pending(large.as_mut()).await;
+            let small_refused = pending(small.as_mut()).await;
+            let both_parked = memory.parked();
 
-        allowing.store(16, Ordering::SeqCst);
-        drop(held);
-        assert_eq!(small.await.len(), 16);
-        assert!(pending(large.as_mut()).await, "the large one stays parked");
-        assert_eq!(memory.parked(), 1);
+            refusal.refuse(&[bytes(1024)]);
+            drop(held);
+            let small_len = small.await.len();
+            let large_still_refused = pending(large.as_mut()).await;
+            let large_parked = memory.parked();
+            refusal.lift();
+            assert!(large_refused);
+            assert!(small_refused);
+            assert_eq!(both_parked, 2);
+            assert_eq!(small_len, 16);
+            assert!(large_still_refused, "the large one stays parked");
+            assert_eq!(large_parked, 1);
+        });
     }
 
-    #[derive(Default)]
-    struct Releasing {
-        refusals: AtomicUsize,
-        refusing: AtomicBool,
-        held: Mutex<Option<Buffer>>,
-    }
-
-    /// Releases a held buffer on its second refusal, between the refused retry
-    /// of the asker and its wait.
-    struct ReleasingOnRetry(Arc<Releasing>);
-
-    impl Host for ReleasingOnRetry {
-        fn refuses(&self, _ask: Ask) -> bool {
-            let shared = &self.0;
-            if !shared.refusing.load(Ordering::SeqCst) {
-                return false;
-            }
-            if shared.refusals.fetch_add(1, Ordering::SeqCst) == 1 {
-                shared.refusing.store(false, Ordering::SeqCst);
-                let released = shared.held.lock().expect("the held buffer").take();
-                drop(released);
-            }
-            true
-        }
-    }
-
-    #[tokio::test]
-    async fn a_release_between_a_refused_retry_and_the_wait_serves_the_asker() {
-        let shared = Arc::new(Releasing::default());
-        let memory = Memory::new(Box::new(ReleasingOnRetry(Arc::clone(&shared))));
-        *shared.held.lock().expect("the held buffer") = Some(memory.spare(8, 1).expect("given"));
-        shared.refusing.store(true, Ordering::SeqCst);
-
-        let mut asked = std::pin::pin!(memory.buffer(64, 1));
-        assert!(
-            !pending(asked.as_mut()).await,
-            "the wake raised before the wait is not missed"
-        );
-        assert_eq!(shared.refusals.load(Ordering::SeqCst), 2);
-        assert!(shared.held.lock().expect("the held buffer").is_none());
-        assert_eq!(memory.parked(), 0);
+    /// The asker releases a held buffer right after its refused retry, before
+    /// its wait.
+    #[test]
+    fn a_release_between_a_refused_retry_and_the_wait_serves_the_asker() {
+        alone_on_a_runtime(async || {
+            let memory = Memory::host();
+            let mut held = Some(memory.spare(8, 1).expect("given"));
+            let refusal = refusing_buffers_of(64);
+            let mut tries = 0;
+            let served = {
+                let mut asked = std::pin::pin!(memory.obtain(|attempt| {
+                    tries += 1;
+                    let bought = attempt.buffer(64, 1);
+                    if tries == 2 {
+                        refusal.lift();
+                        drop(held.take());
+                    }
+                    bought
+                }));
+                !pending(asked.as_mut()).await
+            };
+            refusal.lift();
+            assert!(served, "the wake raised before the wait is not missed");
+            assert_eq!(refusal.refused(), 2);
+            assert_eq!(tries, 3, "tried, tried again, and served after the wake");
+            assert!(held.is_none());
+            assert_eq!(memory.parked(), 0);
+        });
     }
 
     #[tokio::test]
@@ -858,36 +772,55 @@ mod tests {
         assert_eq!(memory.parked(), 0);
     }
 
-    #[tokio::test]
-    async fn a_refused_optional_allocation_raises_pressure_and_is_skipped() {
-        let (memory, _allowing) = memory(0);
-        let mut pressure = std::pin::pin!(memory.pressure());
-        assert!(pending(pressure.as_mut()).await, "nothing was refused");
-        assert!(memory.spare(64, 1).is_none());
-        assert_eq!(memory.parked(), 0, "a skipped allocation does not park");
-        assert!(
-            !pending(pressure.as_mut()).await,
-            "the refusal raised pressure"
-        );
+    #[test]
+    fn a_refused_optional_allocation_raises_pressure_and_is_skipped() {
+        alone_on_a_runtime(async || {
+            let memory = Memory::host();
+            let refusal = refusing_buffers_of(64);
+            let mut pressure = std::pin::pin!(memory.pressure());
+            let unpressed = pending(pressure.as_mut()).await;
+            let spare = memory.spare(64, 1);
+            refusal.lift();
+            assert!(unpressed, "nothing was refused");
+            assert!(spare.is_none());
+            assert_eq!(refusal.refused(), 1);
+            assert_eq!(memory.parked(), 0, "a skipped allocation does not park");
+            assert!(
+                !pending(pressure.as_mut()).await,
+                "the refusal raised pressure"
+            );
+        });
     }
 
-    #[tokio::test]
-    async fn a_refused_required_allocation_raises_pressure_once_and_remains_parked() {
-        let (memory, _allowing) = memory(0);
-        let mut pressure = std::pin::pin!(memory.pressure());
-        let mut asked = std::pin::pin!(memory.buffer(64, 1));
-        assert!(pending(asked.as_mut()).await, "the host refuses");
-        assert!(!pending(pressure.as_mut()).await, "parking raised pressure");
+    #[test]
+    fn a_refused_required_allocation_raises_pressure_once_and_remains_parked() {
+        alone_on_a_runtime(async || {
+            let memory = Memory::host();
+            let refusal = refusing_buffers_of(64);
+            let mut pressure = std::pin::pin!(memory.pressure());
+            let mut asked = std::pin::pin!(memory.buffer(64, 1));
+            let refused = pending(asked.as_mut()).await;
+            let pressed = !pending(pressure.as_mut()).await;
 
-        let mut again = std::pin::pin!(memory.pressure());
-        assert!(pending(again.as_mut()).await);
-        memory.wake();
-        assert!(pending(asked.as_mut()).await, "the retry is refused");
-        assert_eq!(memory.parked(), 1);
-        assert!(
-            pending(again.as_mut()).await,
-            "a refused retry raises nothing"
-        );
+            let mut again = std::pin::pin!(memory.pressure());
+            let unpressed = pending(again.as_mut()).await;
+            memory.wake();
+            let retry_refused = pending(asked.as_mut()).await;
+            let parked = memory.parked();
+            let pressed_again = !pending(again.as_mut()).await;
+            refusal.lift();
+            assert!(refused, "the host refuses");
+            assert!(pressed, "parking raised pressure");
+            assert!(unpressed);
+            assert!(retry_refused, "the retry is refused");
+            assert_eq!(
+                refusal.refused(),
+                3,
+                "refused, refused before the wait, and after the wake"
+            );
+            assert_eq!(parked, 1);
+            assert!(!pressed_again, "a refused retry raises nothing");
+        });
     }
 
     #[tokio::test]
@@ -916,24 +849,18 @@ mod tests {
 
     #[test]
     fn a_refusal_of_one_element_type_leaves_another_of_the_same_bytes() {
-        struct RefusingWords;
-        impl Host for RefusingWords {
-            fn refuses(&self, ask: Ask) -> bool {
-                ask.is::<u64>()
-            }
-        }
-        let memory = Memory::new(Box::new(RefusingWords));
-        assert!(
-            memory
-                .optional(|attempt| attempt.reserved::<u64>(2))
-                .is_none()
-        );
-        assert!(
-            memory
-                .optional(|attempt| attempt.reserved::<u32>(4))
-                .is_some()
-        );
-        assert!(memory.spare(16, 1).is_some(), "a buffer asks for bytes");
+        voidport_test_host::alone(|| {
+            let memory = Memory::host();
+            let refusal = ALLOC.refusal();
+            refusal.refuse(&[Allocations::arrays_of::<u64>()]);
+            let words = memory.optional(|attempt| attempt.reserved::<u64>(2));
+            let halves = memory.optional(|attempt| attempt.reserved::<u32>(4));
+            let buffer = memory.spare(16, 1);
+            refusal.lift();
+            assert!(words.is_none());
+            assert!(halves.is_some());
+            assert!(buffer.is_some(), "a buffer asks for bytes");
+        });
     }
 
     #[test]
@@ -948,42 +875,54 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_dropped_reservation_wakes_a_parked_allocation() {
-        let (memory, allowing) = memory(64);
-        let held = memory.reserved::<u64>(8).await;
-        allowing.store(0, Ordering::SeqCst);
-        let mut asked = std::pin::pin!(memory.buffer(64, 1));
-        assert!(pending(asked.as_mut()).await, "the host refuses");
-        allowing.store(64, Ordering::SeqCst);
-        drop(held);
-        assert_eq!(asked.await.len(), 64);
-    }
-
-    #[tokio::test]
-    async fn a_buffer_from_a_reservation_keeps_its_bytes_and_wakes_a_parked_allocation() {
-        let (memory, allowing) = memory(64);
-        let mut reserved = memory.reserved::<u8>(16).await;
-        reserved.extend_from_slice(b"abc");
-        let buffer = Buffer::from(reserved);
-        assert_eq!(&buffer[..], b"abc", "the spare room is not part of it");
-        allowing.store(0, Ordering::SeqCst);
-        let mut asked = std::pin::pin!(memory.buffer(64, 1));
-        assert!(pending(asked.as_mut()).await, "the host refuses");
-        allowing.store(64, Ordering::SeqCst);
-        drop(buffer);
-        assert_eq!(asked.await.len(), 64);
-    }
-
-    #[tokio::test]
-    async fn a_dropped_request_is_no_longer_parked() {
-        let (memory, _allowing) = memory(0);
-        {
+    #[test]
+    fn a_dropped_reservation_wakes_a_parked_allocation() {
+        alone_on_a_runtime(async || {
+            let memory = Memory::host();
+            let held = memory.reserved::<u64>(8).await;
+            let refusal = refusing_buffers_of(64);
             let mut asked = std::pin::pin!(memory.buffer(64, 1));
-            assert!(pending(asked.as_mut()).await);
-            assert_eq!(memory.parked(), 1);
-        }
-        assert_eq!(memory.parked(), 0);
+            let refused = pending(asked.as_mut()).await;
+            refusal.lift();
+            assert!(refused, "the host refuses");
+            drop(held);
+            assert_eq!(asked.await.len(), 64);
+        });
+    }
+
+    #[test]
+    fn a_buffer_from_a_reservation_keeps_its_bytes_and_wakes_a_parked_allocation() {
+        alone_on_a_runtime(async || {
+            let memory = Memory::host();
+            let mut reserved = memory.reserved::<u8>(16).await;
+            reserved.extend_from_slice(b"abc");
+            let buffer = Buffer::from(reserved);
+            assert_eq!(&buffer[..], b"abc", "the spare room is not part of it");
+            let refusal = refusing_buffers_of(64);
+            let mut asked = std::pin::pin!(memory.buffer(64, 1));
+            let refused = pending(asked.as_mut()).await;
+            refusal.lift();
+            assert!(refused, "the host refuses");
+            drop(buffer);
+            assert_eq!(asked.await.len(), 64);
+        });
+    }
+
+    #[test]
+    fn a_dropped_request_is_no_longer_parked() {
+        alone_on_a_runtime(async || {
+            let memory = Memory::host();
+            let refusal = refusing_buffers_of(64);
+            let (refused, parked) = {
+                let mut asked = std::pin::pin!(memory.buffer(64, 1));
+                (pending(asked.as_mut()).await, memory.parked())
+            };
+            refusal.lift();
+            assert!(refused);
+            assert_eq!(refusal.refused(), 2);
+            assert_eq!(parked, 1);
+            assert_eq!(memory.parked(), 0);
+        });
     }
 
     #[tokio::test]

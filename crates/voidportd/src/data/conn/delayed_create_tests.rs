@@ -3,23 +3,25 @@
 //! counted its node.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, spawn_blocking};
-use voidport_memory::{Memory, Promise};
+use voidport_memory::Promise;
 use voidport_proto::message::ResponseOutcome;
 use voidport_proto::ops::connection::PingRequest;
 use voidport_proto::ops::file::{CreateRequest, CreateResponse, open_flags};
 use voidport_proto::ops::recall::RecalledRequest;
+use voidport_test_alloc::{LARGE, TableGrowth};
 use voidport_test_server::grants_leases;
 use voidport_test_server::wire::{ROOT, Received, WireClient, host_writer, read_reply, recall_of};
+use voidport_test_support::until_parked;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
-use super::tests::harness::{Plane, lookups_of, socket_transports};
+use super::tests::harness::{Plane, alone_refusing, lookups_of, socket_transports};
 use crate::data::node::NodeKey;
+use crate::data::node::tests::{capacities, promise_room_for};
 use crate::data::session::Session;
 
 /// `log` looked up and leased by the guest of a session that a recall can
@@ -140,53 +142,71 @@ fn created_node(reply: &Received) -> u64 {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_delayed_create_finishes_without_another_node_place() {
-    let refusing = Arc::new(AtomicBool::new(false));
-    let memory = Memory::refusing({
-        let refusing = Arc::clone(&refusing);
-        move |ask| ask.is::<(NodeKey, u64)>() && refusing.load(Ordering::SeqCst)
+/// With every place of the index of the nodes held, a new place grows the
+/// index into its first table of [`LARGE`] bytes, which the host refuses on
+/// every thread: on the threads of the request pool too.
+#[test]
+fn a_delayed_create_finishes_without_another_node_place() {
+    alone_refusing(async |refusal| {
+        let index_growth =
+            TableGrowth::first_reaching::<(NodeKey, u64)>(LARGE).expect("a table that size");
+        let plane = Plane::start("conn-delayed-create");
+        let memory = Arc::clone(plane.plane.memory());
+        let RecallingLog {
+            guest,
+            node,
+            recall,
+            writer,
+            session,
+            serving,
+        } = RecallingLog::start(&plane).await;
+        let places = session.nodes().places();
+        let (dispatched, create_dispatched) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let mut finishing = create_answering_later(guest, node, recall, dispatched, released);
+        let request_id = create_dispatched
+            .await
+            .expect("the create request was dispatched");
+        plane.plane.pool().idle().reached().await;
+        let held_room = promise_room_for(&mut session.nodes(), index_growth.entries_before)
+            .expect("the index of the nodes holds fewer keys than the table below the large one");
+        let every_free_node_place: Vec<Promise> = std::iter::from_fn(|| places.take(1)).collect();
+        assert_eq!(
+            capacities(&session.nodes()).1,
+            index_growth.entries_before,
+            "a new place grows the index into the large table"
+        );
+        drop(writer);
+
+        refusal.refuse(&[index_growth.table]);
+        let sent = release.send(());
+        let finished = tokio::select! {
+            biased;
+            finished = &mut finishing => Ok(finished),
+            parked = until_parked(&memory) => Err(parked),
+        };
+        refusal.lift();
+        sent.expect("the create request is waiting");
+        let (guest, reply) = finished
+            .expect("the delayed create never parks for a node place")
+            .expect("the create request ran");
+
+        assert_eq!(
+            refusal.refused(),
+            0,
+            "the delayed create took no new node place"
+        );
+        assert_eq!(memory.parked(), 0);
+        assert_eq!(reply.parsed().request_id(), request_id);
+        assert_eq!(created_node(&reply), node);
+        assert_eq!(
+            lookups_of(&session, node),
+            2,
+            "the lookup of the guest and the one the create replied with"
+        );
+        drop((held_room, every_free_node_place, guest, session));
+        serving.await.expect("the connection ended");
     });
-    let plane = Plane::start_with("conn-delayed-create", memory);
-    let memory = Arc::clone(plane.plane.memory());
-    let RecallingLog {
-        guest,
-        node,
-        recall,
-        writer,
-        session,
-        serving,
-    } = RecallingLog::start(&plane).await;
-    let places = session.nodes().places();
-    let (dispatched, create_dispatched) = oneshot::channel();
-    let (release, released) = oneshot::channel();
-    let mut finishing = create_answering_later(guest, node, recall, dispatched, released);
-    let request_id = create_dispatched
-        .await
-        .expect("the create request was dispatched");
-    plane.plane.pool().idle().reached().await;
-    let every_free_node_place: Vec<Promise> = std::iter::from_fn(|| places.take(1)).collect();
-    drop(writer);
-
-    let pressure = memory.pressure();
-    refusing.store(true, Ordering::SeqCst);
-    release.send(()).expect("the create request is waiting");
-    let (guest, reply) = tokio::select! {
-        biased;
-        finished = &mut finishing => finished.expect("the create request ran"),
-        () = pressure => panic!("the delayed create parked for a node place"),
-    };
-
-    assert_eq!(memory.parked(), 0);
-    assert_eq!(reply.parsed().request_id(), request_id);
-    assert_eq!(created_node(&reply), node);
-    assert_eq!(
-        lookups_of(&session, node),
-        2,
-        "the lookup of the guest and the one the create replied with"
-    );
-    drop((every_free_node_place, guest, session));
-    serving.await.expect("the connection ended");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

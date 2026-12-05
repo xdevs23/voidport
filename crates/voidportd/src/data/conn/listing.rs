@@ -319,24 +319,24 @@ impl Filling<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::harness::{Plane, socket_transports};
+    use super::super::tests::harness::{Plane, alone_refusing, socket_transports};
     use super::*;
+    use crate::data::node::NodeKey;
+    use crate::tests::ALLOC;
     use std::sync::atomic::Ordering;
 
     use rustix::fs::OFlags;
     use voidport_proto::frame::FrameWriter;
     use voidport_proto::piece::{self, Closing, PIECE_LEN_LEN};
+    use voidport_test_alloc::{Allocations, LARGE, TableGrowth};
     use voidport_test_server::wire::{DirCursor, DirEntry, ROOT};
 
-    /// The host the reply grows through refuses every ask for more than this
-    /// many bytes.
-    const GROWTH_LIMIT: usize = 4096;
+    /// The host refuses every buffer of more than this many bytes.
+    const GROWTH_LIMIT: usize = LARGE;
 
     #[test]
     fn a_reply_grows_by_each_piece_and_always_keeps_the_room_to_close() {
-        let memory = voidport_memory::Memory::refusing(|ask| {
-            ask.is::<u8>() && ask.layout.size() > GROWTH_LIMIT
-        });
+        let memory = Memory::host();
         let head = FrameWriter::response_len::<ReaddirplusResponse>(0);
         let without_pieces = ReplyBuffer::len_without_pieces::<ReaddirplusResponse>();
         let entry = [7u8; 24];
@@ -370,12 +370,14 @@ mod tests {
         let mut next = reply.next_piece().expect("room for the entry");
         next.room()[..entry.len()].copy_from_slice(&entry);
         next.commit(entry.len()).expect("the entry fits");
-        assert!(
-            memory
-                .optional(|attempt| reply.make_room(attempt, 2 * GROWTH_LIMIT))
-                .is_none(),
-            "the host refuses the growth"
-        );
+        let refusal = ALLOC.refusal();
+        refusal.refuse(&[Allocations::BytesOver(GROWTH_LIMIT)]);
+        let grown = memory
+            .optional(|attempt| reply.make_room(attempt, 2 * GROWTH_LIMIT))
+            .is_some();
+        refusal.lift();
+        assert!(!grown, "the host refuses the growth");
+        assert_eq!(refusal.refused(), 1, "the growth is asked of the host once");
 
         let built = reply
             .close(Ended::Exhausted)
@@ -406,95 +408,96 @@ mod tests {
 
     /// A client may ask for the largest size whatever the directory holds,
     /// so the reply takes memory by the entries it lists, never by the size.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_listing_asking_for_the_largest_size_takes_the_memory_of_its_entries_alone() {
-        let refused = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let memory = voidport_memory::Memory::refusing({
-            let refused = Arc::clone(&refused);
-            move |ask| {
-                let too_large = ask.is::<u8>() && ask.layout.size() > GROWTH_LIMIT;
-                if too_large {
-                    refused
-                        .lock()
-                        .expect("the refused asks")
-                        .push(ask.layout.size());
-                }
-                too_large
+    #[test]
+    fn a_listing_asking_for_the_largest_size_takes_the_memory_of_its_entries_alone() {
+        alone_refusing(async |refusal| {
+            let plane = Plane::start("conn-listing-largest-size");
+            let names: Vec<String> = (0..4).map(|at| format!("file-{at}")).collect();
+            for name in &names {
+                drop(plane.file(name, b""));
             }
-        });
-        let plane = Plane::start_with("conn-listing-largest-size", memory);
-        let names: Vec<String> = (0..4).map(|at| format!("file-{at}")).collect();
-        for name in &names {
-            drop(plane.file(name, b""));
-        }
-        let transport = socket_transports().next().expect("a transport");
-        let (mut guest, _writes, serving) = plane.serve_counted(transport);
-        let (listed, exhausted) = tokio::task::spawn_blocking(move || {
-            assert!(guest.hello("plain", "/tree").is_ok(), "the session opens");
-            let handle = guest
-                .open(ROOT, OFlags::RDONLY)
-                .expect("the directory opens");
-            guest
-                .readdirplus_page(ROOT, handle, DirCursor::START, u32::MAX)
-                .expect("the directory lists")
-        })
-        .await
-        .expect("the client ran");
-        serving.await.expect("the connection ended");
+            let transport = socket_transports().next().expect("a transport");
+            let (mut guest, socket_writes, serving) = plane.serve_counted(transport);
+            drop(socket_writes);
+            refusal.refuse(&[Allocations::BytesOver(GROWTH_LIMIT)]);
+            let ran = tokio::task::spawn_blocking(move || {
+                guest
+                    .hello("plain", "/tree")
+                    .and_then(|_| guest.open(ROOT, OFlags::RDONLY))
+                    .and_then(|handle| {
+                        guest.readdirplus_page(ROOT, handle, DirCursor::START, u32::MAX)
+                    })
+            })
+            .await;
+            let served = serving.await;
+            refusal.lift();
 
-        let mut listed: Vec<String> = listed.iter().map(DirEntry::name).collect();
-        listed.sort();
-        assert_eq!(listed, names);
-        assert!(exhausted, "one reply holds the whole directory");
-        assert_eq!(
-            *refused.lock().expect("the refused asks"),
-            Vec::<usize>::new(),
-            "no ask passed the limit"
-        );
+            let (listed, exhausted) = ran
+                .expect("the client ran")
+                .expect("the session opens and the directory lists");
+            served.expect("the connection ended");
+            let mut listed: Vec<String> = listed.iter().map(DirEntry::name).collect();
+            listed.sort();
+            assert_eq!(listed, names);
+            assert!(exhausted, "one reply holds the whole directory");
+            assert_eq!(refusal.refused(), 0, "no buffer passed the limit");
+        });
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_listing_whose_next_place_is_refused_ends_after_the_entries_it_has() {
-        use crate::data::node::NodeKey;
-        use std::sync::atomic::AtomicBool;
-
-        let refusing = Arc::new(AtomicBool::new(false));
-        let memory = voidport_memory::Memory::refusing({
-            let refusing = Arc::clone(&refusing);
-            move |ask| ask.is::<(NodeKey, u64)>() && refusing.load(Ordering::SeqCst)
-        });
-        let plane = Plane::start_with("conn-listing-refused", memory);
-        let names: Vec<String> = (0..32).map(|at| format!("file-{at:02}")).collect();
-        for name in &names {
-            drop(plane.file(name, b""));
-        }
-        let transport = socket_transports().next().expect("a transport");
-        let (mut guest, _writes, serving) = plane.serve_counted(transport);
-        let (cut, rest) = tokio::task::spawn_blocking(move || {
-            let _hello = guest.hello("plain", "/tree").expect("the session opens");
-            let handle = guest
-                .open(ROOT, OFlags::RDONLY)
-                .expect("the directory opens");
-            refusing.store(true, Ordering::SeqCst);
-            let cut = guest
-                .readdirplus_page(ROOT, handle, DirCursor::START, 64 * 1024)
-                .expect("the directory lists");
-            refusing.store(false, Ordering::SeqCst);
+    /// The listing takes a place for each node one after the other, so the
+    /// index of the nodes grows through every size of table, the first one of
+    /// [`LARGE`] bytes included, which the host refuses. The directory has
+    /// half as many files again as the index holds before that table, and
+    /// each page has room for all of them.
+    #[test]
+    fn a_listing_whose_next_place_is_refused_ends_after_the_entries_it_has() {
+        alone_refusing(async |refusal| {
+            let index_growth =
+                TableGrowth::first_reaching::<(NodeKey, u64)>(LARGE).expect("a table that size");
+            let plane = Plane::start("conn-listing-refused");
+            let files = index_growth.entries_before * 3 / 2;
+            let names: Vec<String> = (0..files).map(|at| format!("file-{at:04}")).collect();
+            for name in &names {
+                drop(plane.file(name, b""));
+            }
+            let transport = socket_transports().next().expect("a transport");
+            let (mut guest, socket_writes, serving) = plane.serve_counted(transport);
+            drop(socket_writes);
+            let (mut guest, handle) = tokio::task::spawn_blocking(move || {
+                assert!(guest.hello("plain", "/tree").is_ok(), "the session opens");
+                let handle = guest
+                    .open(ROOT, OFlags::RDONLY)
+                    .expect("the directory opens");
+                (guest, handle)
+            })
+            .await
+            .expect("the client ran");
+            refusal.refuse(&[index_growth.table]);
+            let cutting = tokio::task::spawn_blocking(move || {
+                let cut = guest.readdirplus_page(ROOT, handle, DirCursor::START, u32::MAX);
+                (guest, cut)
+            })
+            .await;
+            refusal.lift();
+            let (mut guest, cut) = cutting.expect("the client ran");
+            let cut = cut.expect("the directory lists");
             let cookie = cut.0.last().expect("an entry is sent").next_cookie;
-            let rest = guest
-                .readdirplus_page(ROOT, handle, cookie, 64 * 1024)
-                .expect("the directory lists");
-            (cut, rest)
-        })
-        .await
-        .expect("the client ran");
-        serving.await.expect("the connection ended");
+            let rest = tokio::task::spawn_blocking(move || {
+                guest
+                    .readdirplus_page(ROOT, handle, cookie, u32::MAX)
+                    .expect("the directory lists")
+            })
+            .await
+            .expect("the client ran");
+            serving.await.expect("the connection ended");
 
-        let ((listed, exhausted), (more, finished)) = (cut, rest);
-        assert!(!listed.is_empty(), "the entries admitted before are sent");
-        assert!(!exhausted, "the reply ends before the directory does");
-        assert!(finished, "the next page lists the rest");
-        assert_eq!(listed.len() + more.len(), names.len());
+            let ((listed, exhausted), (more, finished)) = (cut, rest);
+            assert!(!listed.is_empty(), "the entries admitted before are sent");
+            assert!(!exhausted, "the reply ends before the directory does");
+            assert!(finished, "the next page lists the rest");
+            assert_eq!(listed.len() + more.len(), names.len());
+            assert!(refusal.refused() > 0, "a place for a next node was refused");
+        });
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

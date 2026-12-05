@@ -2,8 +2,11 @@ use rustix::mm::{Advice, madvise};
 use rustix::param::page_size;
 
 use super::Discardable;
-use crate::tests::pending;
-use crate::{Ask, Host, Memory};
+use voidport_test_alloc::Allocations;
+use voidport_test_host::alone_on_a_runtime;
+
+use crate::Memory;
+use crate::tests::{ALLOC, pending};
 
 fn bytes(len: usize) -> Vec<u8> {
     (0..len)
@@ -50,19 +53,18 @@ fn bytes_are_lost_once_the_kernel_drops_one_of_their_pages() {
     );
 }
 
-struct RefusingAll;
-
-impl Host for RefusingAll {
-    fn refuses(&self, _ask: Ask) -> bool {
-        true
-    }
-}
-
-#[tokio::test]
-async fn a_refused_discardable_is_skipped_and_raises_pressure() {
-    let memory = Memory::new(Box::new(RefusingAll));
-    let mut pressure = std::pin::pin!(memory.pressure());
-    assert!(memory.discardable(b"read again").is_none());
-    assert!(!pending(pressure.as_mut()).await, "the refusal pressed");
-    assert!(memory.arena.state().kept.is_empty());
+#[test]
+fn a_refused_discardable_is_skipped_and_raises_pressure() {
+    alone_on_a_runtime(async || {
+        let memory = Memory::host();
+        let mut pressure = std::pin::pin!(memory.pressure());
+        let refusal = ALLOC.refusal();
+        refusal.refuse(&[Allocations::Every]);
+        let kept = memory.discardable(b"read again");
+        refusal.lift();
+        assert!(kept.is_none());
+        assert_eq!(refusal.refused(), 1);
+        assert!(!pending(pressure.as_mut()).await, "the refusal pressed");
+        assert!(memory.arena.state().kept.is_empty());
+    });
 }

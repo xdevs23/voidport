@@ -51,8 +51,8 @@ zerocopy = { workspace = true }
 [dev-dependencies]
 ed25519-dalek = { workspace = true, features = ["pem"] }
 tokio = { workspace = true, features = ["test-util"] }
-voidport-memory = { workspace = true, features = ["test-host"] }
 voidport-pty = { workspace = true }
+voidport-test-alloc = { workspace = true }
 voidport-test-host = { workspace = true }
 voidport-test-support = { workspace = true }
 voidport-test-server = { workspace = true }

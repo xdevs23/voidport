@@ -2,6 +2,7 @@
 //! and its ancestors, and the memory stalls reported by Linux pressure stall
 //! information.
 
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -9,32 +10,41 @@ use std::sync::Arc;
 use crate::{Memory, cgroup, psi};
 
 /// A memory together with the source that raises its pressure when memory
-/// pressure comes from outside the process. Both are built by one
-/// constructor, so the source always raises the pressure in this memory.
+/// pressure comes from outside the process.
 pub struct PressuredMemory {
     memory: Arc<Memory>,
     outside: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
+impl fmt::Debug for PressuredMemory {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PressuredMemory")
+            .field("memory", &self.memory)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PressuredMemory {
     /// A fresh host memory with every source of memory pressure outside the
-    /// process.
+    /// process. The cgroup is resolved and watched at this call.
     #[must_use]
     pub fn host_wide() -> Self {
         let memory = Memory::host();
-        let outside = Box::pin(press_on_outside_pressure(Arc::clone(&memory)));
-        Self { memory, outside }
+        let outside = press_on_outside_pressure(Arc::clone(&memory));
+        Self::with_source(memory, outside)
     }
 
-    /// `memory` with a source that never raises its pressure. A test process
-    /// builds its memory here, so the pressure in it rises only inside the
-    /// test process, and load elsewhere on the host cannot change the outcome
-    /// of a test.
+    /// Pairs `memory` with a caller-supplied outside-pressure source, which
+    /// runs for as long as the memory is in use and raises pressure in it.
     #[must_use]
-    pub fn isolated(memory: Arc<Memory>) -> Self {
+    pub fn with_source(
+        memory: Arc<Memory>,
+        outside: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
         Self {
             memory,
-            outside: Box::pin(std::future::pending()),
+            outside: Box::pin(outside),
         }
     }
 

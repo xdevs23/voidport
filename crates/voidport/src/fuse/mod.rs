@@ -1445,19 +1445,19 @@ impl DirectorySink for PlainSink {
 pub(crate) mod tests {
     use super::*;
 
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use voidport_linux_limits::LIMITS;
     use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameWriter, Parsed};
     use voidport_proto::ops::file::ReadResponse;
     use voidport_proto::ops::node::GetattrResponse;
     use voidport_proto::piece::{self, Closing};
+    use voidport_test_alloc::Scope;
+    use voidport_test_host::alone_on_a_runtime;
     use zerocopy::FromZeros as _;
 
-    use crate::client::{Memory, RefusingMemory, endpoint_path, join_reply};
+    use crate::client::Memory;
+    use crate::client::tests::{RefusingMemory, endpoint_path, join_reply};
     use crate::url::Endpoint;
-    use voidport_memory::Ask;
 
     pub(super) async fn next_request(server: &mut tokio::net::UnixStream) -> u64 {
         let mut bytes = vec![0u8; FRAME_HEADER_LEN];
@@ -1513,88 +1513,103 @@ pub(crate) mod tests {
         (client.expect("the mount"), server)
     }
 
-    #[tokio::test]
-    async fn a_refused_name_copy_parks_its_dispatch_thread_alone() {
-        const NAME: &[u8] = b"held";
-        let refusing = Arc::new(AtomicBool::new(false));
-        let memory = Memory::refusing({
-            let refusing = Arc::clone(&refusing);
-            move |ask| Ask::of::<u8>(NAME.len()) == Some(ask) && refusing.load(Ordering::SeqCst)
-        });
-        let (client, mut server) = mounted_with("parked-name", Arc::clone(&memory)).await;
-        refusing.store(true, Ordering::SeqCst);
-        let parked = memory.pressure();
-        let naming = tokio::task::spawn_blocking({
-            let client = Arc::clone(&client);
-            move || client.copy_of(NAME).to_vec()
-        });
-        parked.await;
+    /// The refusal is in place only on the thread that copies the name, so
+    /// the request of the other thread allocates as before.
+    #[test]
+    fn a_refused_name_copy_parks_its_dispatch_thread_alone() {
+        alone_on_a_runtime(async || {
+            const NAME: &[u8] = b"held";
+            let refusals = RefusingMemory::bytes(NAME.len());
+            let memory = Arc::clone(&refusals.memory);
+            let (client, mut server) = mounted_with("parked-name", Arc::clone(&memory)).await;
+            Scope::leave_current_thread();
+            refusals.refuse();
+            let naming = tokio::task::spawn_blocking({
+                let (client, scope) = (Arc::clone(&client), refusals.scope());
+                move || {
+                    scope.enlist_current_thread();
+                    client.copy_of(NAME).to_vec()
+                }
+            });
+            let parked = refusals.until_parked().await;
 
-        let answering = tokio::spawn(async move {
-            let request_id = next_request(&mut server).await;
-            let mut answer = vec![0u8; FrameWriter::response_len::<GetattrResponse>(0)];
-            let answer = FrameWriter::response(
-                &mut answer,
-                &LIMITS,
-                request_id,
-                &GetattrResponse::new_zeroed(),
-            )
-            .and_then(FrameWriter::finish)
-            .expect("encodable");
-            server.write_all(answer).await.expect("the answer");
-            server
-        });
-        let attributes = tokio::task::spawn_blocking({
-            let (client, runtime) = (Arc::clone(&client), tokio::runtime::Handle::current());
-            move || {
-                let asked = client.getattr(Origin::default(), 1, None);
-                runtime.block_on(asked).is_ok()
-            }
-        });
-        assert!(
-            attributes.await.expect("joined"),
-            "a request from another thread is answered"
-        );
-        assert_eq!(memory.parked(), 1, "the name copy is still parked");
-        let _server = answering.await.expect("joined");
+            let answering = tokio::spawn(async move {
+                let request_id = next_request(&mut server).await;
+                let mut answer = vec![0u8; FrameWriter::response_len::<GetattrResponse>(0)];
+                let answer = FrameWriter::response(
+                    &mut answer,
+                    &LIMITS,
+                    request_id,
+                    &GetattrResponse::new_zeroed(),
+                )
+                .and_then(FrameWriter::finish)
+                .expect("encodable");
+                server.write_all(answer).await.expect("the answer");
+                server
+            });
+            let attributes = tokio::task::spawn_blocking({
+                let (client, runtime) = (Arc::clone(&client), tokio::runtime::Handle::current());
+                move || {
+                    let asked = client.getattr(Origin::default(), 1, None);
+                    runtime.block_on(asked).is_ok()
+                }
+            });
+            let answered = attributes.await;
+            let parked_meanwhile = memory.parked();
+            let server = answering.await;
 
-        refusing.store(false, Ordering::SeqCst);
-        memory.wake();
-        assert_eq!(naming.await.expect("joined"), NAME);
-        assert_eq!(memory.parked(), 0);
+            refusals.lift();
+            assert_eq!(parked, 1, "the name copy parks");
+            assert!(
+                answered.expect("joined"),
+                "a request from another thread is answered"
+            );
+            assert_eq!(parked_meanwhile, 1, "the name copy is still parked");
+            let server = server.expect("joined");
+            assert_eq!(naming.await.expect("joined"), NAME);
+            assert_eq!(memory.parked(), 0);
+            drop(server);
+        });
     }
 
-    #[tokio::test]
-    async fn a_refused_link_target_copy_parks_its_request_until_a_wake() {
+    /// The target is copied once its answer is read, which the client does
+    /// only once the test yields after writing it.
+    #[test]
+    fn a_refused_link_target_copy_parks_its_request_until_a_wake() {
         use voidport_proto::length::wire_len;
         use voidport_proto::ops::node::ReadlinkResponse;
 
-        const TARGET: &[u8] = b"parked/link/target";
-        let mut refusals = RefusingMemory::bytes(TARGET.len());
-        let (client, mut server) = mounted_with("parked-link", Arc::clone(&refusals.memory)).await;
-        let reading = tokio::spawn({
-            let client = Arc::clone(&client);
-            async move {
-                let target = client.readlink(Origin::default(), 1).await;
-                target.expect("a target").to_vec()
-            }
-        });
-        let request_id = next_request(&mut server).await;
-        let body = ReadlinkResponse {
-            target_len: wire_len(TARGET.len()).expect("a short target"),
-        };
-        let mut answer = vec![0u8; FrameWriter::response_len::<ReadlinkResponse>(TARGET.len())];
-        let mut writer =
-            FrameWriter::response(&mut answer, &LIMITS, request_id, &body).expect("room");
-        writer.payload(TARGET).expect("room");
-        server
-            .write_all(writer.finish().expect("a frame"))
-            .await
-            .expect("the answer");
+        alone_on_a_runtime(async || {
+            const TARGET: &[u8] = b"parked/link/target";
+            let refusals = RefusingMemory::bytes(TARGET.len());
+            let (client, mut server) =
+                mounted_with("parked-link", Arc::clone(&refusals.memory)).await;
+            let reading = tokio::spawn({
+                let client = Arc::clone(&client);
+                async move {
+                    let target = client.readlink(Origin::default(), 1).await;
+                    target.expect("a target").to_vec()
+                }
+            });
+            let request_id = next_request(&mut server).await;
+            let body = ReadlinkResponse {
+                target_len: wire_len(TARGET.len()).expect("a short target"),
+            };
+            let mut answer = vec![0u8; FrameWriter::response_len::<ReadlinkResponse>(TARGET.len())];
+            let mut writer =
+                FrameWriter::response(&mut answer, &LIMITS, request_id, &body).expect("room");
+            writer.payload(TARGET).expect("room");
+            server
+                .write_all(writer.finish().expect("a frame"))
+                .await
+                .expect("the answer");
 
-        refusals.parked().await;
-        refusals.lift();
-        assert_eq!(reading.await.expect("joined"), TARGET);
+            refusals.refuse();
+            let parked = refusals.until_parked().await;
+            refusals.lift();
+            assert_eq!(parked, 1, "the target copy parks");
+            assert_eq!(reading.await.expect("joined"), TARGET);
+        });
     }
 
     #[tokio::test]

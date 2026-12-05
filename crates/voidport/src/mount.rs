@@ -50,9 +50,7 @@ use voidport_tasks::Tasks;
 
 pub use self::connection::{AbortError, AbortHandle};
 use self::connection::{KernelConnection, report_unended};
-use crate::client::{
-    Caller, Client, ConnectError, ConnectionLog, PressuredMemory, RemovedNames, Waiter,
-};
+use crate::client::{Caller, Client, ConnectError, ConnectionLog, PressuredMemory, RemovedNames};
 use crate::fuse::cache::{CacheNoticeTasks, Lapse, MountCache, relinquish, renew_window};
 use crate::fuse::{InFlight, Presentation, VoidportFs};
 use crate::guardian::{
@@ -201,7 +199,6 @@ impl Mount {
             RemovedNames::Asked,
             Arc::clone(&memory),
             ConnectionLog::Mount(mountpoint.to_path_buf()),
-            Waiter::timer(),
         ))?;
 
         let inflight = Arc::<InFlight>::default();

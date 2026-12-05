@@ -4,6 +4,7 @@ mod control;
 mod direct_io;
 mod leases;
 mod loop_mount;
+mod parked;
 mod reported;
 mod server;
 pub mod tui;
@@ -16,6 +17,7 @@ pub use leases::grants_leases;
 pub use loop_mount::{
     ImageFilesystem, LoopMount, LoopMountUnavailable, for_each_filesystem, run, stdout_of,
 };
+pub use parked::until_parked;
 pub use reported::{bound_vsock_port, vsock_port};
 pub use server::{
     RunningServer, daemon_config, descriptor_flags, invoking_environment, open_descriptors,

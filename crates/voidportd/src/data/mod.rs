@@ -29,12 +29,14 @@ pub(crate) mod wire;
 pub(crate) use descriptor_budget::DescriptorBudget;
 pub use listener::{Endpoint, SocketTransport, Transport};
 
-/// Whether `future` still waits after it was polled once.
 #[cfg(test)]
-pub(crate) async fn pending(future: &mut (impl Future + Unpin)) -> bool {
-    tokio::select! {
-        biased;
-        _ = future => false,
-        () = std::future::ready(()) => true,
+pub(crate) mod tests {
+    /// Whether `future` still waits after it was polled once.
+    pub(crate) async fn pending(future: &mut (impl Future + Unpin)) -> bool {
+        tokio::select! {
+            biased;
+            _ = future => false,
+            () = std::future::ready(()) => true,
+        }
     }
 }

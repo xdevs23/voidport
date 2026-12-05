@@ -12,9 +12,9 @@ use super::contend::Claim;
 use crate::data::descriptor_budget::DescriptorBudget;
 use crate::data::leases::{LeaseThread, Leases};
 use crate::data::locks::{FileFlocks, FileLocks, LockRoom, Placed};
-use crate::data::pending;
 use crate::data::rig::{pinned_file, pinned_path, renew_window, sent_recall, window};
 use crate::data::subscribe::NotificationQueue;
+use crate::data::tests::pending;
 use crate::host::Io;
 use crate::host::lock::{FlockMode, LockKind, LockRange};
 

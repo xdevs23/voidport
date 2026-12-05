@@ -754,15 +754,12 @@ impl ParentDir {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use voidport_memory::Memory;
-
     use super::*;
     use crate::data::conn::tests::harness::Plane;
     use crate::data::ino::InoRoom;
-    use crate::data::ino::tests::fill;
+    use crate::data::ino::tests::{NUMBER_TABLES, fill};
     use crate::data::node::ROOT_NODE_ID;
+    use crate::tests::ALLOC;
 
     fn name(raw: &str) -> Name {
         Name::new(raw).expect("a valid name")
@@ -779,17 +776,12 @@ mod tests {
     }
 
     /// The room has one place for a number, the map of the numbers none
-    /// beyond it, and the host refuses every allocation. The stat of the
-    /// replaced file must not spend that place, or the number of the file the
-    /// open finds would need another.
+    /// beyond it, and the host refuses every growth of that map. The stat of
+    /// the replaced file must not spend that place, or the number of the file
+    /// the open finds would need another.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_name_replaced_between_its_stat_and_its_open_takes_the_one_place_of_its_room() {
-        let refusing = Arc::new(AtomicBool::new(false));
-        let memory = Memory::refusing({
-            let refusing = Arc::clone(&refusing);
-            move |_| refusing.load(Ordering::SeqCst)
-        });
-        let harness = Plane::start_with("resolve-replaced", memory);
+        let harness = Plane::start("resolve-replaced");
         let (client, serving) = harness.mount().await;
         let session = mounted(&harness);
         let namespace = session.namespace();
@@ -820,9 +812,12 @@ mod tests {
             .entry_site(&namespace, &victim, &backed.backing)
             .expect("a site");
 
+        let replacement = harness.file("replacement", b"second");
+        let victim_path = harness.scratch.join("tree/victim");
         let numbers = fill(&session.ino);
         let mut node_room = session.node_room().await;
-        refusing.store(true, Ordering::SeqCst);
+        let refusal = ALLOC.refusal();
+        refusal.refuse(&[NUMBER_TABLES]);
         let surplus: Vec<InoRoom> = std::iter::from_fn(|| session.ino.try_room(1)).collect();
         let admission = Admission {
             namespace: &namespace,
@@ -833,20 +828,28 @@ mod tests {
         };
         let Revisit::Unseen(unseen) = session
             .revisit_by_stat(&admission, &site, &backed)
+            .inspect_err(|_| refusal.lift())
             .expect("the first file is stat'd")
         else {
+            refusal.lift();
             panic!("the session has no node for the first file");
         };
-        let replacement = harness.file("replacement", b"second");
-        std::fs::rename(&replacement, harness.scratch.join("tree/victim")).expect("replaced");
-        let opened = site.open(&victim).expect("the second file opens");
+        std::fs::rename(&replacement, &victim_path)
+            .inspect_err(|_| refusal.lift())
+            .expect("replaced");
+        let opened = site
+            .open(&victim)
+            .inspect_err(|_| refusal.lift())
+            .expect("the second file opens");
         let resolved = session
             .admit_opened(admission, opened, unseen, backed)
+            .inspect_err(|_| refusal.lift())
             .expect("the place of the room numbers the second file");
+        let spent = node_room.is_spent();
+        refusal.lift();
         assert_eq!(resolved.attr.size.get(), 6, "the second file is admitted");
-        assert!(node_room.is_spent());
-
-        refusing.store(false, Ordering::SeqCst);
+        assert!(spent);
+        assert!(refusal.refused() > 0, "the map of the numbers was full");
         drop((surplus, numbers, resolved));
         drop(client);
         serving.await.expect("the connection ends");

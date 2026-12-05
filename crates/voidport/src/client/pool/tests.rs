@@ -482,23 +482,46 @@ async fn connections_announced_with_the_same_id_are_told_apart() {
     assert!(!pool.is_ended());
 }
 
-#[tokio::test]
-async fn a_join_that_finds_the_pool_full_parks_until_a_wake() {
-    let (first, _first_server) = over_pair(1);
-    let (second, _second_server) = over_pair(2);
-    let mut refusals = RefusingMemory::idle_kind::<Cell<Arc<Connection>>>();
-    let pool = pool_with(&endpoint_path("full"), first, Arc::clone(&refusals.memory)).await;
-    refusals.refuse();
-    let joining = tokio::spawn({
-        let pool = Arc::clone(&pool);
-        async move { join(&pool, &Arc::new(second.connection)).await }
-    });
+/// Refuses the growth a pool of `lone` makes when `joining` joins it.
+async fn refusing_the_growth_for_a_second(
+    lone: Established,
+    joining: &Arc<Connection>,
+) -> RefusingMemory {
+    let memory = Memory::host();
+    let mut probed = First::new(lone, &memory).await;
+    RefusingMemory::first_of(|| {
+        memory.optional(|attempt| {
+            let grow = |storage: &mut Storage, len| storage.grow(attempt, len);
+            let core = &mut probed.core;
+            let joined = core.join_with(joining.id(), Arc::clone(joining), grow);
+            Ok(joined)
+        })
+    })
+}
 
-    refusals.parked().await;
-    refusals.lift();
-    let joined = joining.await.expect("joined");
-    assert_eq!(pool.lock().connections(), 2);
-    assert_eq!(pool.lock().give_back(joined.place), Ok(None));
+#[test]
+fn a_join_that_finds_the_pool_full_parks_until_a_wake() {
+    voidport_test_host::alone_on_a_runtime(async || {
+        let (first, _first_server) = over_pair(1);
+        let (second, _second_server) = over_pair(2);
+        let (probed, probed_server) = over_pair(3);
+        let second = Arc::new(second.connection);
+        let refusals = refusing_the_growth_for_a_second(probed, &second).await;
+        drop(probed_server);
+        let pool = pool_with(&endpoint_path("full"), first, Arc::clone(&refusals.memory)).await;
+        refusals.refuse();
+        let joining = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { join(&pool, &second).await }
+        });
+
+        let parked = refusals.until_parked().await;
+        refusals.lift();
+        assert_eq!(parked, 1, "the join parks");
+        let joined = joining.await.expect("joined");
+        assert_eq!(pool.lock().connections(), 2);
+        assert_eq!(pool.lock().give_back(joined.place), Ok(None));
+    });
 }
 
 #[tokio::test]

@@ -167,9 +167,11 @@ impl Drop for DirectoryTask {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use voidport_test_alloc::Allocations;
+    use voidport_test_support::until_parked;
 
     use super::*;
+    use crate::tests::ALLOC;
 
     fn queue(names: &RemovedNameQueue, parent: u64, name: &[u8]) -> Queued {
         Memory::host()
@@ -250,42 +252,50 @@ mod tests {
 
     #[test]
     fn a_refused_name_leaves_its_directory_without_a_task() {
-        let names = removed_names();
-        let refusing = Memory::refusing(|_| true);
-        assert_eq!(
-            refusing.optional(|attempt| names.queue(4, b"gone", attempt)),
-            None
-        );
-        assert_eq!(queue(&names, 4, b"gone"), Queued::FirstOfDirectory);
+        voidport_test_host::alone(|| {
+            let names = removed_names();
+            let memory = Memory::host();
+            let refusal = ALLOC.refusal();
+            refusal.refuse(&[Allocations::tables_of::<(u64, HashSet<Vec<u8>>)>()]);
+            let queued = memory.optional(|attempt| names.queue(4, b"gone", attempt));
+            refusal.lift();
+            assert_eq!(queued, None);
+            assert_eq!(refusal.refused(), 1);
+            assert_eq!(queue(&names, 4, b"gone"), Queued::FirstOfDirectory);
+        });
     }
 
-    #[tokio::test]
-    async fn a_task_handing_out_names_wakes_a_name_parked_for_room() {
-        let refusing = Arc::new(AtomicBool::new(false));
-        let memory = Memory::refusing({
-            let refusing = Arc::clone(&refusing);
-            move |_| refusing.load(Ordering::SeqCst)
-        });
-        let names = Arc::new(RemovedNameQueue::new(Arc::clone(&memory)));
-        let queued = memory.optional(|attempt| names.queue(4, b"gone", attempt));
-        assert_eq!(queued, Some(Queued::FirstOfDirectory));
-        let mut task = names.task(4);
+    #[test]
+    fn a_task_handing_out_names_wakes_a_name_parked_for_room() {
+        voidport_test_host::alone_on_a_runtime(async || {
+            let memory = Memory::host();
+            let names = Arc::new(RemovedNameQueue::new(Arc::clone(&memory)));
+            let queued = memory.optional(|attempt| names.queue(4, b"gone", attempt));
+            assert_eq!(queued, Some(Queued::FirstOfDirectory));
+            let mut task = names.task(4);
 
-        refusing.store(true, Ordering::SeqCst);
-        let parked = memory.pressure();
-        let queueing = tokio::spawn({
-            let (memory, names) = (Arc::clone(&memory), Arc::clone(&names));
-            async move {
-                let queue = |attempt: &Attempt<'_>| names.queue(4, b"also", attempt);
-                memory.obtain(queue).await
-            }
+            let refusal = ALLOC.refusal();
+            let name_copy = refusal.layout_of(|| {
+                let mut copy = Vec::<u8>::new();
+                copy.try_reserve(b"also".len()).map(|()| copy)
+            });
+            let name_copy = name_copy.expect("a copy with room");
+            refusal.refuse(&[Allocations::Exactly(name_copy)]);
+            let queueing = tokio::spawn({
+                let (memory, names) = (Arc::clone(&memory), Arc::clone(&names));
+                async move {
+                    let queue = |attempt: &Attempt<'_>| names.queue(4, b"also", attempt);
+                    memory.obtain(queue).await
+                }
+            });
+            let parked = until_parked(&memory).await;
+            refusal.lift();
+            assert_eq!(parked, 1);
+            assert_eq!(task.next_name(), Some(b"gone".to_vec()));
+            assert_eq!(task.next_name(), None, "the parked name has not come yet");
+            tokio::task::yield_now().await;
+            assert!(queueing.is_finished(), "the task woke the parked name");
+            assert_eq!(queueing.await.expect("joined"), Queued::FirstOfDirectory);
         });
-        parked.await;
-        refusing.store(false, Ordering::SeqCst);
-        assert_eq!(task.next_name(), Some(b"gone".to_vec()));
-        assert_eq!(task.next_name(), None, "the parked name has not come yet");
-        tokio::task::yield_now().await;
-        assert!(queueing.is_finished(), "the task woke the parked name");
-        assert_eq!(queueing.await.expect("joined"), Queued::FirstOfDirectory);
     }
 }

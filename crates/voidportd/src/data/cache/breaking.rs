@@ -176,9 +176,9 @@ mod tests {
     use super::*;
     use crate::data::descriptor_budget::DescriptorBudget;
     use crate::data::leases::LeaseThread;
-    use crate::data::pending;
     use crate::data::recall::Recalls;
     use crate::data::rig::{pinned_file, pinned_path};
+    use crate::data::tests::pending;
 
     const READING: Access = Access {
         read: true,

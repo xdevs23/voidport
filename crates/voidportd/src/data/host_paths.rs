@@ -74,7 +74,7 @@ impl<P: Hash + Eq> HostPaths<P> {
         put_first: impl IntoIterator<Item = P>,
     ) -> Result<Self, Refused>
     where
-        P: Clone + 'static,
+        P: Clone,
     {
         let mut rewritten = HostPaths(IndexSet::new());
         attempt.reserve(
@@ -94,9 +94,7 @@ impl<P: Hash + Eq> HostPaths<P> {
     }
 }
 
-impl<P: Hash + Eq + 'static> Room for HostPaths<P> {
-    type Element = P;
-
+impl<P: Hash + Eq> Room for HostPaths<P> {
     fn spare(&self) -> usize {
         self.0.capacity() - self.0.len()
     }
@@ -118,8 +116,10 @@ impl<P: Hash + Eq> Eq for HostPaths<P> {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::ALLOC;
     use voidport_memory::Memory;
     use voidport_rules::{HostBacking, HostTarget, Name};
+    use voidport_test_alloc::Allocations;
 
     fn path(name: &str) -> HostBacking {
         HostBacking::graft_root(HostTarget::new("/srv")).child(&Name::new(name).expect("valid"))
@@ -188,19 +188,30 @@ mod tests {
 
     #[test]
     fn a_failed_reservation_leaves_the_original_paths_unchanged() {
-        let mut paths = HostPaths::new(path("a"));
-        paths.put_first(path("b"));
-        let before = listed(&paths);
-        let memory = Memory::refusing(|ask| ask.is::<HostBacking>());
-        let rewritten = memory.optional(|attempt| {
-            paths.followed(
-                attempt,
-                1,
-                |listed| (*listed == path("a")).then(|| path("c")),
-                [path("d")],
-            )
+        voidport_test_host::alone(|| {
+            let mut paths = HostPaths::new(path("a"));
+            paths.put_first(path("b"));
+            let before = listed(&paths);
+            let refusal = ALLOC.refusal();
+            let rewritten_room = refusal
+                .layout_of(|| {
+                    let mut room = IndexSet::<HostBacking>::new();
+                    room.try_reserve(before.len() + 1).map(|()| room)
+                })
+                .expect("the room of the rewritten paths takes memory");
+            refusal.refuse(&[Allocations::Exactly(rewritten_room)]);
+            let rewritten = Memory::host().optional(|attempt| {
+                paths.followed(
+                    attempt,
+                    1,
+                    |listed| (*listed == path("a")).then(|| path("c")),
+                    [path("d")],
+                )
+            });
+            refusal.lift();
+            assert!(rewritten.is_none());
+            assert_eq!(refusal.refused(), 1, "the room of the rewritten paths");
+            assert_eq!(listed(&paths), before);
         });
-        assert!(rewritten.is_none());
-        assert_eq!(listed(&paths), before);
     }
 }

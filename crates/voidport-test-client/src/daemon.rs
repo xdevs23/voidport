@@ -614,7 +614,7 @@ impl Ground {
             &mountpoint,
             options,
             &crate::guardian(),
-            PressuredMemory::isolated(Memory::host()),
+            PressuredMemory::with_source(Memory::host(), std::future::pending()),
         )
         .unwrap_or_else(|error| panic!("mounting {url} failed: {error:?}"));
         Guest::adopt(mount, mountpoint)

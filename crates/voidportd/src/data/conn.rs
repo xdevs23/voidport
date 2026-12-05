@@ -2447,6 +2447,8 @@ pub(crate) mod tests {
         use crate::data::descriptor_budget::DescriptorLimit;
         use crate::data::{SocketTransport, Transport};
         use crate::state::{Environment, load};
+        use voidport_memory::PressuredMemory;
+        use voidport_test_alloc::Refusal;
         use voidport_test_host::TempDir;
         use voidport_test_server::wire::WireClient;
 
@@ -2455,12 +2457,40 @@ pub(crate) mod tests {
             pub plane: Arc<DataPlane>,
         }
 
+        /// Runs `test` alone in a child process of the test binary, on a
+        /// runtime of two workers, with a refusal on every thread of the
+        /// child: the plane serves requests on threads of its own, which no
+        /// test can enlist. The refusal names only allocations of
+        /// [`voidport_test_alloc::LARGE`] bytes or more.
+        pub fn alone_refusing(test: impl AsyncFnOnce(&Refusal)) {
+            voidport_test_host::alone(|| {
+                let refusal = crate::tests::ALLOC.refusal();
+                refusal.refuse_on_every_thread();
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("a runtime")
+                    .block_on(test(&refusal));
+            });
+        }
+
+        /// Runs `test` alone in a child process of the test binary, on a
+        /// runtime on the thread of the test, with a refusal on that thread
+        /// only. The connections of the plane run there, while its pool
+        /// threads and the blocking threads of the runtime allocate as
+        /// before. The refusal names allocations of any size that no other
+        /// code of that thread makes while it is in place.
+        pub fn alone_refusing_on_the_runtime_thread(test: impl AsyncFnOnce(&Refusal)) {
+            voidport_test_host::alone_on_a_runtime(async move || {
+                let refusal = crate::tests::ALLOC.refusal();
+                test(&refusal).await;
+            });
+        }
+
         impl Plane {
             pub fn start(label: &str) -> Self {
-                Self::start_with(label, voidport_memory::Memory::host())
-            }
-
-            pub fn start_with(label: &str, memory: Arc<voidport_memory::Memory>) -> Self {
+                let memory = PressuredMemory::with_source(Memory::host(), std::future::pending());
                 let scratch = TempDir::new(label);
                 let tree = scratch.directory("tree").display().to_string();
                 let state = format!(
@@ -2476,10 +2506,9 @@ pub(crate) mod tests {
                     loaded,
                     DescriptorLimit::reached(u64::MAX),
                     None,
-                    Arc::clone(&memory),
+                    Arc::clone(memory.memory()),
                 ));
                 let signer = crate::data::token::Signer::generated().expect("a signing key");
-                let memory = voidport_memory::PressuredMemory::isolated(memory);
                 let plane = DataPlane::new(&service, signer, memory).expect("the pool starts");
                 Self { scratch, plane }
             }
@@ -2877,6 +2906,7 @@ pub(crate) mod tests {
     mod host {
         use super::harness::Plane;
         use super::*;
+        use crate::control::service::tests::feeds;
         use std::os::unix::fs::MetadataExt as _;
         use voidport_proto::ops::file::{ReadRequest, WriteRequest};
 
@@ -3107,11 +3137,11 @@ pub(crate) mod tests {
                 let subscribed = session.summary().subscribed;
                 let namespaces = plane.plane.namespaces();
                 assert!(
-                    !namespaces.feeds(session.id(), closed.queue()),
+                    !feeds(&namespaces, session.id(), closed.queue()),
                     "round {round}: the registry feeds the closed connection"
                 );
                 assert_eq!(
-                    namespaces.feeds(session.id(), open.queue()),
+                    feeds(&namespaces, session.id(), open.queue()),
                     subscribed,
                     "round {round}: the registry feeds the living connection"
                 );
@@ -3367,16 +3397,23 @@ pub(crate) mod tests {
     }
 
     mod refused {
-        use super::harness::{Client, Plane, parsed};
+        use super::harness::{
+            Client, Plane, alone_refusing, alone_refusing_on_the_runtime_thread, parsed,
+        };
         use super::*;
+        use crate::data::Transport;
+        use crate::data::locks::ranges_after_change;
         use crate::data::node::NodeKey;
+        use crate::data::node::tests::{capacities, promise_room_for};
         use crate::data::session::{Link, Session};
+        use crate::data::sessions::Registered;
         use crate::host::lock::{LockKind, LockRange};
+        use indexmap::IndexSet;
         use rustix::fs::OFlags;
+        use std::alloc::Layout;
         use std::os::fd::AsFd;
-        use std::sync::Mutex;
-        use std::sync::atomic::AtomicBool;
-        use voidport_memory::{Ask, Memory};
+        use std::os::unix::fs::MetadataExt as _;
+        use voidport_memory::Memory;
         use voidport_proto::ops::file::{
             FileLock, OpenResponse, SetlkRequest, WriteRequest, lock_type, setlk_flags,
         };
@@ -3384,68 +3421,130 @@ pub(crate) mod tests {
         use voidport_proto::ops::node::{
             GetattrRequest, GetattrResponse, LookupRequest, LookupResponse,
         };
+        use voidport_proto::ops::xattr::SetxattrRequest;
         use voidport_rules::{HostBacking, HostTarget, Name, NamespacePath};
+        use voidport_test_alloc::{Allocations, LARGE, Refusal, TableGrowth};
+        use voidport_test_support::until_parked;
 
-        /// The plane fails every allocation of the kind in the returned
-        /// slot, and none while it is empty.
-        fn refusing(label: &str) -> (Plane, Arc<Mutex<Option<Ask>>>) {
-            let refused = Arc::new(Mutex::new(None));
-            let refusing = Arc::clone(&refused);
-            let memory = Memory::refusing(move |ask| {
-                *refusing.lock().expect("the test does not panic") == Some(ask)
-            });
-            (Plane::start_with(label, memory), refused)
+        fn bytes(len: usize) -> Allocations {
+            Allocations::bytes(len).expect("a length within the address space")
         }
 
-        fn refuse(refused: &Mutex<Option<Ask>>, ask: Option<Ask>) {
-            *refused.lock().expect("the test does not panic") = ask;
+        /// The room for the host paths of a file that has one and gains
+        /// another: the first allocation of a set of two.
+        fn two_host_paths(refusal: &Refusal) -> Allocations {
+            refusal
+                .layout_of(|| {
+                    let mut paths = IndexSet::<HostBacking>::new();
+                    paths.try_reserve(2).map(|()| paths)
+                })
+                .map(Allocations::Exactly)
+                .expect("the room for two host paths takes memory")
         }
 
-        fn bytes(len: usize) -> Ask {
-            Ask::of::<u8>(len).expect("a length within the address space")
+        /// The table an empty map of `K` to `V` takes for its first entry.
+        fn first_table_of<K: Eq + std::hash::Hash, V>(refusal: &Refusal) -> Allocations {
+            refusal
+                .layout_of(|| {
+                    let mut map = HashMap::<K, V>::new();
+                    map.try_reserve(1).map(|()| map)
+                })
+                .map(Allocations::Exactly)
+                .expect("a map with an entry takes memory")
         }
 
-        fn one<T: 'static>() -> Ask {
-            Ask::of::<T>(1).expect("one element")
+        /// A subpath of four names in the shared tree, each as long as a name
+        /// may be, so that a hello naming it takes a handshake buffer of over
+        /// a KiB: no other allocation of the connection thread has that size
+        /// while the buffer is refused. Its directories exist on the host, so
+        /// the hello mounts once the buffer is given.
+        fn long_subpath(plane: &Plane) -> String {
+            let name = "d".repeat(usize::try_from(LIMITS.name_max).expect("a name length"));
+            let relative = [name.as_str(); 4].join("/");
+            drop(plane.scratch.directory(&format!("tree/{relative}")));
+            format!("/tree/{relative}")
         }
 
-        /// Sends the request `bytes` on `parked` while the plane fails
-        /// allocations of `ask`, waits until the plane parks it, and checks
-        /// that `other` is served meanwhile. Returns the reply of the parked
+        /// [`park_while_another_is_served`], and the reply of the parked
         /// request, read after the refusal ends and the memory wakes.
         async fn parked_while_another_is_served(
             plane: &Plane,
-            refused: &Mutex<Option<Ask>>,
-            ask: Ask,
-            (parked, bytes): (&mut Client, &[u8]),
+            refusal: &Refusal,
+            refused: Allocations,
+            (parked, sent): (&mut Client, &[u8]),
             other: &mut Client,
         ) -> super::harness::Reply {
-            let memory = Arc::clone(plane.plane.memory());
-            let pressure = memory.pressure();
-            refuse(refused, Some(ask));
-            parked.send(bytes).await;
-            pressure.await;
-            assert_eq!(memory.parked(), 1, "the refused allocation parks");
-            served_meanwhile(other, &memory, ask).await;
-
-            refuse(refused, None);
-            memory.wake();
+            park_while_another_is_served(plane, refusal, refused, (&mut *parked, sent), other)
+                .await;
             parked.reply().await
         }
 
-        /// Checks that `other` is served while an allocation of `memory` is
-        /// parked and the plane fails allocations of `ask`.
-        async fn served_meanwhile(other: &mut Client, memory: &Memory, ask: Ask) {
-            let getattr = GetattrRequest {
+        /// Sends `sent` on `parked` while the plane fails allocations of
+        /// `refused`, waits until the plane parks it, and checks that `other`
+        /// is served meanwhile. `other` is served once before, so its
+        /// connection holds the room for the id of its next request, and the
+        /// frames of that request are checked to differ in size from the
+        /// refused allocation. Ends the refusal and wakes the memory.
+        async fn park_while_another_is_served(
+            plane: &Plane,
+            refusal: &Refusal,
+            refused: Allocations,
+            (parked, sent): (&mut Client, &[u8]),
+            other: &mut Client,
+        ) {
+            let memory = Arc::clone(plane.plane.memory());
+            let (id, request) = other.request(ROOT_NODE_ID, &root_getattr(), &[]);
+            other.send(&request).await;
+            let served = other.reply().await;
+            assert_eq!(parsed(&served.0).request_id(), id);
+            assert_root_attributes(&served);
+            for len in [request.len(), served.0.len()] {
+                assert_ne!(bytes(len), refused, "the other request is not refused");
+            }
+            refusal.refuse(&[refused]);
+            parked.send(sent).await;
+            let parked_at_first = until_parked(&memory).await;
+            let refused_count = refusal.refused();
+            let meanwhile = served_meanwhile(other, &memory).await;
+            refusal.lift();
+            assert_eq!(parked_at_first, 1, "the refused allocation parks");
+            assert!(refused_count > 0);
+            meanwhile.check();
+
+            memory.wake();
+        }
+
+        fn root_getattr() -> GetattrRequest {
+            GetattrRequest {
                 handle: U64::ZERO,
                 flags: U32::ZERO,
                 reserved: U32::ZERO,
-            };
-            let (_, served) = other.request(ROOT_NODE_ID, &getattr, &[]);
-            assert_ne!(bytes(served.len()), ask, "the other request is not refused");
-            let reply = other.call_raw(ROOT_NODE_ID, &getattr, &[]).await;
-            assert_root_attributes(&reply);
-            assert_eq!(memory.parked(), 1, "still parked");
+            }
+        }
+
+        /// The reply `other` got while an allocation was parked, and the
+        /// allocations still parked once it arrived.
+        struct ServedMeanwhile {
+            reply: super::harness::Reply,
+            parked: usize,
+        }
+
+        impl ServedMeanwhile {
+            fn check(&self) {
+                assert_root_attributes(&self.reply);
+                assert_eq!(self.parked, 1, "still parked");
+            }
+        }
+
+        /// Serves `other` while an allocation of `memory` is parked. A
+        /// refusal in place stays so: the caller checks the result once it
+        /// lifted it.
+        async fn served_meanwhile(other: &mut Client, memory: &Memory) -> ServedMeanwhile {
+            let reply = other.call_raw(ROOT_NODE_ID, &root_getattr(), &[]).await;
+            ServedMeanwhile {
+                reply,
+                parked: memory.parked(),
+            }
         }
 
         fn assert_root_attributes(reply: &super::harness::Reply) {
@@ -3499,10 +3598,13 @@ pub(crate) mod tests {
             assert_eq!(pin.first_host_path(), Some(host));
         }
 
+        /// Completes once `expected` is moved into `directory`, or with the
+        /// error that ended the watch, which the caller checks once it lifted
+        /// a refusal in place.
         fn moved_in(
             directory: std::path::PathBuf,
             expected: &'static str,
-        ) -> tokio::task::JoinHandle<()> {
+        ) -> tokio::task::JoinHandle<Result<(), Errno>> {
             use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
             use std::mem::MaybeUninit;
 
@@ -3519,95 +3621,143 @@ pub(crate) mod tests {
                                 .file_name()
                                 .is_some_and(|name| name.to_bytes() == expected.as_bytes()) =>
                         {
-                            return;
+                            return Ok(());
                         }
                         Ok(_) | Err(Errno::INTR) => {}
-                        Err(errno) => panic!("the directory event could not be read: {errno}"),
+                        Err(errno) => return Err(errno),
                     }
                 }
             })
         }
 
-        fn mounting(plane: &Plane) -> (Client, tokio::task::JoinHandle<()>, Vec<u8>) {
+        /// The frames of a hello not sent yet, and the id of its request.
+        struct UnsentHello {
+            id: u64,
+            bytes: Vec<u8>,
+        }
+
+        /// A connection to `plane` and the hello that mounts `subpath` of its
+        /// namespace, not sent yet.
+        fn mounting(
+            plane: &Plane,
+            subpath: &str,
+        ) -> (Client, tokio::task::JoinHandle<()>, UnsentHello) {
             let (mut client, serving) = plane.connect();
             let namespace = b"plain";
             let body = HelloRequest::new(
                 wire_len(namespace.len()).expect("a short name"),
-                0,
+                wire_len(subpath.len()).expect("a subpath within the limits"),
                 RemovedNames::Ignored,
             );
-            let (_, hello) = client.request(0, &body, namespace);
-            (client, serving, hello)
+            let regions = [&namespace[..], subpath.as_bytes()].concat();
+            let (id, bytes) = client.request(0, &body, &regions);
+            (client, serving, UnsentHello { id, bytes })
         }
 
-        /// Mounts a session on a fresh connection while the plane fails
-        /// allocations of `ask`, and checks the mount once it is served.
-        async fn mounted_after_a_park(label: &str, ask: impl FnOnce(&Client) -> Ask) {
-            let (plane, refused) = refusing(label);
+        /// Mounts `subpath` on a fresh connection while the plane fails the
+        /// allocations that `refused` names from the connection served
+        /// meanwhile and the hello, and checks the mount once it is served.
+        async fn mounted_after_a_park(
+            plane: &Plane,
+            refusal: &Refusal,
+            subpath: &str,
+            refused: impl FnOnce(&Client, &[u8]) -> Allocations,
+        ) {
             let (mut other, other_serving) = plane.mount().await;
-            let (mut parked, parked_serving, hello) = mounting(&plane);
-            let ask = ask(&other);
+            let (mut parked, parked_serving, hello) = mounting(plane, subpath);
+            let refused = refused(&other, &hello.bytes);
             let reply = parked_while_another_is_served(
-                &plane,
-                &refused,
-                ask,
-                (&mut parked, &hello),
+                plane,
+                refusal,
+                refused,
+                (&mut parked, &hello.bytes),
                 &mut other,
             )
             .await;
+            assert_eq!(parsed(&reply.0).request_id(), hello.id);
             assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "mounted");
             drop((parked, other));
             parked_serving.await.expect("the parked connection ended");
             other_serving.await.expect("the other connection ended");
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_refused_handshake_buffer_parks_while_another_connection_is_served() {
-            mounted_after_a_park("conn-refused-handshake", |_| {
-                bytes(FrameWriter::request_len::<HelloRequest>(b"plain".len()))
-            })
-            .await;
+        /// The handshake buffer holds the whole hello.
+        #[test]
+        fn a_refused_handshake_buffer_parks_while_another_connection_is_served() {
+            alone_refusing_on_the_runtime_thread(async |refusal| {
+                let plane = Plane::start("conn-refused-handshake");
+                let subpath = long_subpath(&plane);
+                mounted_after_a_park(&plane, refusal, &subpath, |_, hello| bytes(hello.len()))
+                    .await;
+            });
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_refused_connection_room_parks_while_another_connection_is_served() {
-            mounted_after_a_park("conn-refused-room", |_| one::<(u64, Arc<Link>)>()).await;
+        #[test]
+        fn a_refused_connection_room_parks_while_another_connection_is_served() {
+            alone_refusing_on_the_runtime_thread(async |refusal| {
+                let plane = Plane::start("conn-refused-room");
+                let room = first_table_of::<u64, Arc<Link>>(refusal);
+                mounted_after_a_park(&plane, refusal, "", |_, _| room).await;
+            });
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_refused_hello_reply_parks_while_another_connection_is_served() {
-            mounted_after_a_park("conn-refused-hello", |other| {
-                bytes(FrameWriter::response_len::<HelloReply>(other.token.len()))
-            })
-            .await;
+        /// The mount is of the namespace root, which has no host path whose
+        /// strings could have the size of the reply.
+        #[test]
+        fn a_refused_hello_reply_parks_while_another_connection_is_served() {
+            alone_refusing_on_the_runtime_thread(async |refusal| {
+                let plane = Plane::start("conn-refused-hello");
+                mounted_after_a_park(&plane, refusal, "", |other, _| {
+                    bytes(FrameWriter::response_len::<HelloReply>(other.token.len()))
+                })
+                .await;
+            });
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_refused_list_of_append_pieces_parks_while_another_connection_is_served() {
-            let (plane, refused) = refusing("conn-refused-append");
+        #[test]
+        fn a_refused_list_of_append_pieces_parks_while_another_connection_is_served() {
+            alone_refusing_on_the_runtime_thread(async |refusal| {
+                refused_append_pieces(refusal).await;
+            });
+        }
+
+        /// The append carries one piece of the size of a block of the log for
+        /// each of the pieces whose list takes [`LARGE`] bytes, so the list is
+        /// an allocation that no other one of the connection thread has. The
+        /// list is made before any byte of the append is read: the bytes are
+        /// sent once the list is given, since the socket holds fewer of them.
+        async fn refused_append_pieces(refusal: &Refusal) {
+            let plane = Plane::start("conn-refused-append");
             let log = plane.file("log", b"");
             let (mut first, first_serving) = plane.mount().await;
             let (mut second, second_serving) = plane.mount().await;
             let (node, handle) = opened(&mut first, OFlags::WRONLY | OFlags::APPEND).await;
-            let data = b"appended";
+            let block = std::fs::metadata(&log).expect("the log").blksize();
+            let block = usize::try_from(block).expect("a block size");
+            let pieces = LARGE.div_ceil(size_of::<Buffer>());
+            let data: Vec<u8> = (0..=250u8).cycle().take(pieces * block).collect();
             let write = WriteRequest {
                 handle,
                 offset: U64::ZERO,
-                data_len: U32::new(wire_len(data.len()).expect("a short write")),
+                data_len: U32::new(wire_len(data.len()).expect("a write of one call")),
                 flags: U32::ZERO,
                 write_flags: U32::ZERO,
                 reserved: U32::ZERO,
             };
-            let (id, bytes) = first.request(node, &write, data);
+            let (id, bytes) = first.request(node, &write, &data);
+            let (head, appended) = bytes.split_at(bytes.len() - data.len());
+            let list = Layout::array::<Buffer>(pieces).expect("a list within the address space");
 
-            let reply = parked_while_another_is_served(
+            park_while_another_is_served(
                 &plane,
-                &refused,
-                one::<Buffer>(),
-                (&mut first, &bytes),
+                refusal,
+                Allocations::Exactly(list),
+                (&mut first, head),
                 &mut second,
             )
             .await;
+            first.send(appended).await;
+            let reply = first.reply().await;
             assert_eq!(parsed(&reply.0).request_id(), id);
             assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "written");
             assert_eq!(std::fs::read(log).expect("the log"), data);
@@ -3620,7 +3770,7 @@ pub(crate) mod tests {
         /// the next append parks there, and the end of the drain serves it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_append_parks_at_a_closed_arena_two_until_the_collected_bytes_drained() {
-            let plane = Plane::start_with("conn-closed-arena", Memory::host());
+            let plane = Plane::start("conn-closed-arena");
             let log = plane.file("log", b"");
             let (mut first, first_serving) = plane.mount().await;
             let (mut second, second_serving) = plane.mount().await;
@@ -3639,10 +3789,12 @@ pub(crate) mod tests {
             let memory = Arc::clone(plane.plane.memory());
             let arena_drain = memory.draining();
             memory.press();
-            let parking = memory.pressure();
             first.send(&bytes).await;
-            parking.await;
-            assert_eq!(memory.parked(), 1, "the piece parks at the closed arena");
+            assert_eq!(
+                until_parked(&memory).await,
+                1,
+                "the piece parks at the closed arena"
+            );
             let getattr = GetattrRequest {
                 handle: U64::ZERO,
                 flags: U32::ZERO,
@@ -3663,50 +3815,37 @@ pub(crate) mod tests {
             second_serving.await.expect("the second connection ended");
         }
 
-        /// The record of the first lock of a holder has room for two ranges.
-        fn first_record() -> Ask {
-            Ask::of::<(LockKind, LockRange)>(2).expect("two ranges")
+        /// The record of the ranges of a lock holder.
+        fn record(len: usize) -> Layout {
+            Layout::array::<(LockKind, LockRange)>(len).expect("a record within the address space")
         }
 
-        /// The plane fails every allocation of a first record from the `first`
-        /// one on, until the returned flag is set, and counts the failures.
-        fn refusing_records(
-            label: &str,
-            first: usize,
-        ) -> (Plane, Arc<AtomicBool>, watch::Receiver<usize>) {
-            let lifted = Arc::new(AtomicBool::new(false));
-            let lifting = Arc::clone(&lifted);
-            let asked = AtomicUsize::new(0);
-            let (failed, failures) = watch::channel(0);
-            let memory = Memory::refusing(move |ask| {
-                let refused = ask == first_record()
-                    && asked.fetch_add(1, Ordering::SeqCst) + 1 >= first
-                    && !lifting.load(Ordering::SeqCst);
-                if refused {
-                    failed.send_modify(|failures| *failures += 1);
-                }
-                refused
-            });
-            (Plane::start_with(label, memory), lifted, failures)
+        /// The fewest ranges a holder holds for the record its next change
+        /// takes to be of [`LARGE`] bytes or more: a record no other
+        /// allocation of the plane, its runtime or the test harness has.
+        fn ranges_before_a_large_record() -> usize {
+            (0..=LARGE)
+                .find(|&held| record(ranges_after_change(held)).size() >= LARGE)
+                .expect("a record that large")
         }
 
-        /// A lock request has parked on its record once it failed it in an
-        /// attempt that does not wait, and then in the park before and after
-        /// the park counts itself.
-        async fn parked_on_its_record(memory: &Memory, failures: &mut watch::Receiver<usize>) {
-            let _three = failures
-                .wait_for(|&failed| failed == 3)
-                .await
-                .expect("the memory has the counter");
-            assert_eq!(memory.parked(), 1, "the record parks");
+        /// Locks `held` disjoint bytes of the file of `handle` for its holder,
+        /// with a gap after each, so that no two of them merge.
+        async fn holding_ranges(client: &mut Client, node: u64, handle: U64, held: usize) {
+            for at in (0..held).map(|range| 2 * range) {
+                let locked = client.call_raw(node, &write_lock(handle, 0, at), &[]).await;
+                assert_eq!(parsed(&locked.0).status().expect("a reply"), 0, "locked");
+            }
         }
 
-        fn write_lock(handle: U64, flags: u32) -> SetlkRequest {
+        /// A write lock of the one byte at offset `at`.
+        fn write_lock(handle: U64, flags: u32, at: usize) -> SetlkRequest {
+            let at = U64::new(u64::try_from(at).expect("an offset of the file"));
             SetlkRequest {
                 handle,
                 lock: FileLock {
-                    start: U64::ZERO,
-                    end: U64::new(9),
+                    start: at,
+                    end: at,
                     owner: U64::new(1),
                     pid: U32::ZERO,
                     lock_type: U32::new(lock_type::WRITE),
@@ -3716,25 +3855,29 @@ pub(crate) mod tests {
             }
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_refused_lock_record_parks_while_another_connection_is_served() {
-            let (plane, lifted, mut failures) = refusing_records("conn-refused-lock", 1);
+        #[test]
+        fn a_refused_lock_record_parks_while_another_connection_is_served() {
+            alone_refusing(async |refusal| refused_lock_record(refusal).await);
+        }
+
+        async fn refused_lock_record(refusal: &Refusal) {
+            let plane = Plane::start("conn-refused-lock");
             let memory = Arc::clone(plane.plane.memory());
-            let _log = plane.file("log", b"");
+            drop(plane.file("log", b""));
             let (mut first, first_serving) = plane.mount().await;
             let (mut second, second_serving) = plane.mount().await;
             let (node, handle) = opened(&mut first, OFlags::RDWR).await;
-            let (id, bytes) = first.request(node, &write_lock(handle, 0), &[]);
-            assert_ne!(
-                self::bytes(bytes.len()),
-                first_record(),
-                "the request frame is not refused"
-            );
+            let held = ranges_before_a_large_record();
+            holding_ranges(&mut first, node, handle, held).await;
+            let (id, bytes) = first.request(node, &write_lock(handle, 0, 2 * held), &[]);
 
+            refusal.refuse(&[Allocations::Exactly(record(ranges_after_change(held)))]);
             first.send(&bytes).await;
-            parked_on_its_record(&memory, &mut failures).await;
-            served_meanwhile(&mut second, &memory, first_record()).await;
-            lifted.store(true, Ordering::SeqCst);
+            let parked = until_parked(&memory).await;
+            let meanwhile = served_meanwhile(&mut second, &memory).await;
+            refusal.lift();
+            assert_eq!(parked, 1, "the record parks");
+            meanwhile.check();
             memory.wake();
             let reply = first.reply().await;
             assert_eq!(parsed(&reply.0).request_id(), id);
@@ -3744,11 +3887,15 @@ pub(crate) mod tests {
             second_serving.await.expect("the second connection ended");
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_waiting_lock_whose_record_is_refused_parks_until_a_wake() {
+        #[test]
+        fn a_waiting_lock_whose_record_is_refused_parks_until_a_wake() {
+            alone_refusing(async |refusal| waiting_lock_refused_its_record(refusal).await);
+        }
+
+        async fn waiting_lock_refused_its_record(refusal: &Refusal) {
             // The first run of the request receives its record, and then finds
             // the lock of another open file description of the log on the host.
-            let (plane, lifted, mut failures) = refusing_records("conn-refused-lock-wait", 2);
+            let plane = Plane::start("conn-refused-lock-wait");
             let memory = Arc::clone(plane.plane.memory());
             let log = plane.file("log", b"");
             let theirs = std::fs::OpenOptions::new()
@@ -3756,21 +3903,34 @@ pub(crate) mod tests {
                 .write(true)
                 .open(&log)
                 .expect("the log");
-            crate::host::lock::set(theirs.as_fd(), LockKind::Write, LockRange::new(0, 9))
-                .expect("free");
+            let held = ranges_before_a_large_record();
+            let wanted = u64::try_from(2 * held).expect("an offset of the file");
+            crate::host::lock::set(
+                theirs.as_fd(),
+                LockKind::Write,
+                LockRange::new(wanted, wanted),
+            )
+            .expect("free");
             let (mut client, serving) = plane.mount().await;
             let (node, handle) = opened(&mut client, OFlags::RDWR).await;
-            let (id, bytes) = client.request(node, &write_lock(handle, setlk_flags::WAIT), &[]);
+            holding_ranges(&mut client, node, handle, held).await;
+            let wait = write_lock(handle, setlk_flags::WAIT, 2 * held);
+            let (id, bytes) = client.request(node, &wait, &[]);
 
+            refusal.refuse_after(
+                1,
+                &[Allocations::Exactly(record(ranges_after_change(held)))],
+            );
             client.send(&bytes).await;
             // A second request on the same connection is answered only once
             // the first run of the lock request has returned and parked on the
             // host lock.
             let probe = client.call_raw(ROOT_NODE_ID, &getattr(), &[]).await;
-            assert_root_attributes(&probe);
             drop(theirs);
-            parked_on_its_record(&memory, &mut failures).await;
-            lifted.store(true, Ordering::SeqCst);
+            let parked = until_parked(&memory).await;
+            refusal.lift();
+            assert_root_attributes(&probe);
+            assert_eq!(parked, 1, "the record parks");
             memory.wake();
             let reply = client.reply().await;
             assert_eq!(parsed(&reply.0).request_id(), id);
@@ -3779,76 +3939,173 @@ pub(crate) mod tests {
             serving.await.expect("the connection ended");
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_refused_place_in_the_registry_parks_the_mount_until_a_wake() {
-            let (plane, refused) = refusing("conn-refused-registry");
-            let memory = Arc::clone(plane.plane.memory());
-            let (mut parked, serving, hello) = mounting(&plane);
-            let pressure = memory.pressure();
-            refuse(&refused, Some(one::<Arc<Session>>()));
-            parked.send(&hello).await;
-            pressure.await;
-            assert_eq!(memory.parked(), 1, "the place in the registry parks");
-            assert!(plane.plane.sessions().is_empty(), "not registered yet");
+        /// A session of the namespace root of `plane`, made as a handshake
+        /// makes one but without a token: signing one would take most of the
+        /// time of the many sessions [`registered_until_a_large_growth`]
+        /// makes.
+        async fn root_session(plane: &DataPlane, peer: &Peer) -> Session {
+            let name = voidport_control::NamespaceName::new("plain").expect("a namespace name");
+            let Some((namespace, Some(records))) = plane.mount_of(&name) else {
+                panic!("the namespace is mounted with its records");
+            };
+            let id = plane.sessions().next_id().expect("a session id");
+            let tables = plane
+                .memory()
+                .obtain(|attempt| TableRoom::make(attempt, RemovedNames::Ignored))
+                .await;
+            let identity = plane.identity();
+            let root_ino = identity.ino.room(1).await;
+            Session::mount(
+                id,
+                String::new(),
+                peer.clone(),
+                plane.registries(),
+                MountTarget {
+                    namespace,
+                    records,
+                    subpath: NamespacePath::root(),
+                    removed_names: RemovedNames::Ignored,
+                },
+                identity,
+                MountRoom { tables, root_ino },
+            )
+            .expect("the namespace root mounts")
+        }
 
-            refuse(&refused, None);
+        /// Registers sessions of the namespace root of `plane` until the place
+        /// the registry takes for one more is of [`LARGE`] bytes or more, and
+        /// returns their registrations with that growth. The registry is a
+        /// vector of its sessions that grows by one at a time, which a vector
+        /// of the same sessions follows here. The sessions hold no descriptor.
+        async fn registered_until_a_large_growth(
+            plane: &DataPlane,
+            refusal: &Refusal,
+        ) -> (Vec<Registered>, Allocations) {
+            let peer = Peer::new(Transport::Unix, "harness");
+            let mut sessions = Vec::<Arc<Session>>::new();
+            let mut registrations = Vec::new();
+            loop {
+                if sessions.len() == sessions.capacity() {
+                    let growth = refusal
+                        .layout_of(|| sessions.try_reserve(1))
+                        .expect("a place for one more session takes memory");
+                    if growth.size() >= LARGE {
+                        return (registrations, Allocations::Exactly(growth));
+                    }
+                }
+                let session = Arc::new(root_session(plane, &peer).await);
+                let registration = plane
+                    .sessions()
+                    .register(Arc::clone(&session), plane.memory())
+                    .await;
+                registrations.push(registration);
+                sessions.push(session);
+            }
+        }
+
+        #[test]
+        fn a_refused_place_in_the_registry_parks_the_mount_until_a_wake() {
+            alone_refusing_on_the_runtime_thread(async |refusal| {
+                refused_registry_place(refusal).await;
+            });
+        }
+
+        async fn refused_registry_place(refusal: &Refusal) {
+            let plane = Plane::start("conn-refused-registry");
+            let memory = Arc::clone(plane.plane.memory());
+            let (mut parked, serving, hello) = mounting(&plane, "");
+            let (registrations, growth) =
+                registered_until_a_large_growth(&plane.plane, refusal).await;
+            refusal.refuse(&[growth]);
+            parked.send(&hello.bytes).await;
+            let parked_count = until_parked(&memory).await;
+            let registered_while_parked = plane.plane.sessions().len();
+            refusal.lift();
+            assert_eq!(parked_count, 1, "the place in the registry parks");
+            assert_eq!(
+                registered_while_parked,
+                registrations.len(),
+                "not registered yet"
+            );
+
             memory.wake();
             let reply = parked.reply().await;
+            assert_eq!(parsed(&reply.0).request_id(), hello.id);
             assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "mounted");
-            assert_eq!(plane.plane.sessions().len(), 1);
-            drop(parked);
+            assert_eq!(plane.plane.sessions().len(), registrations.len() + 1);
+            drop((registrations, parked));
             serving.await.expect("the connection ended");
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_parked_handshake_ends_once_its_client_goes_away() {
-            let (plane, refused) = refusing("conn-refused-gone");
-            let memory = Arc::clone(plane.plane.memory());
-            let (mut parked, serving, hello) = mounting(&plane);
-            let pressure = memory.pressure();
-            refuse(&refused, Some(bytes(hello.len())));
-            parked.send(&hello).await;
-            pressure.await;
-            assert_eq!(memory.parked(), 1, "the handshake buffer parks");
-            drop(parked);
-            serving.await.expect("the connection ended");
-            assert_eq!(memory.parked(), 0, "the park ended with its client");
+        #[test]
+        fn a_parked_handshake_ends_once_its_client_goes_away() {
+            alone_refusing_on_the_runtime_thread(async |refusal| {
+                let plane = Plane::start("conn-refused-gone");
+                let memory = Arc::clone(plane.plane.memory());
+                let subpath = long_subpath(&plane);
+                let (mut parked, serving, hello) = mounting(&plane, &subpath);
+                refusal.refuse(&[bytes(hello.bytes.len())]);
+                parked.send(&hello.bytes).await;
+                let parked_count = until_parked(&memory).await;
+                drop(parked);
+                let served = serving.await;
+                let parked_after = memory.parked();
+                refusal.lift();
+                assert_eq!(parked_count, 1, "the handshake buffer parks");
+                served.expect("the connection ended");
+                assert_eq!(parked_after, 0, "the park ended with its client");
+            });
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_refused_request_frame_parks_while_another_connection_is_served() {
-            let (plane, refused) = refusing("conn-refused-frame");
+        #[test]
+        fn a_refused_request_frame_parks_while_another_connection_is_served() {
+            alone_refusing(async |refusal| refused_request_frame(refusal).await);
+        }
+
+        async fn refused_request_frame(refusal: &Refusal) {
+            let plane = Plane::start("conn-refused-frame");
             let (mut first, first_serving) = plane.mount().await;
             let (mut second, second_serving) = plane.mount().await;
-            let lookup = LookupRequest {
-                name_len: U32::new(4),
+            let name = b"user.large";
+            let value = vec![7u8; LARGE];
+            let setxattr = SetxattrRequest {
+                flags: U32::ZERO,
+                name_len: U32::new(wire_len(name.len()).expect("a short name")),
+                value_len: U32::new(wire_len(value.len()).expect("a value within the limits")),
+                reserved: U32::ZERO,
             };
-            let (id, bytes) = first.request(ROOT_NODE_ID, &lookup, b"tree");
+            let payload = [&name[..], &value].concat();
+            let (id, bytes) = first.request(ROOT_NODE_ID, &setxattr, &payload);
 
             let reply = parked_while_another_is_served(
                 &plane,
-                &refused,
+                refusal,
                 self::bytes(bytes.len()),
                 (&mut first, &bytes),
                 &mut second,
             )
             .await;
-            assert_eq!(parsed(&reply.0).request_id(), id);
-            assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "found");
+            assert_eq!(
+                parsed(&reply.0).request_id(),
+                id,
+                "the frame is served once the memory wakes"
+            );
             drop((first, second));
             first_serving.await.expect("the first connection ended");
             second_serving.await.expect("the second connection ended");
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_refused_place_among_the_outstanding_requests_parks_while_another_is_served() {
-            let (plane, refused) = refusing("conn-refused-outstanding");
+        #[test]
+        fn a_refused_place_among_the_outstanding_requests_parks_while_another_is_served() {
+            alone_refusing_on_the_runtime_thread(async |refusal| {
+                refused_outstanding_place(refusal).await;
+            });
+        }
+
+        async fn refused_outstanding_place(refusal: &Refusal) {
+            let plane = Plane::start("conn-refused-outstanding");
             let (mut first, first_serving) = plane.mount().await;
             let (mut second, second_serving) = plane.mount().await;
-            // The map of the other connection is of the refused kind too, so
-            // one request served before gives it the room its next one needs.
-            let reply = second.call_raw(ROOT_NODE_ID, &getattr(), &[]).await;
-            assert_root_attributes(&reply);
             let lookup = LookupRequest {
                 name_len: U32::new(4),
             };
@@ -3856,8 +4113,8 @@ pub(crate) mod tests {
 
             let reply = parked_while_another_is_served(
                 &plane,
-                &refused,
-                one::<(u64, bool)>(),
+                refusal,
+                first_table_of::<u64, bool>(refusal),
                 (&mut first, &bytes),
                 &mut second,
             )
@@ -3869,22 +4126,30 @@ pub(crate) mod tests {
             second_serving.await.expect("the second connection ended");
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_refused_reply_buffer_parks_while_another_connection_is_served() {
-            let (plane, refused) = refusing("conn-refused-reply");
+        #[test]
+        fn a_refused_reply_buffer_parks_while_another_connection_is_served() {
+            alone_refusing(async |refusal| refused_reply_buffer(refusal).await);
+        }
+
+        async fn refused_reply_buffer(refusal: &Refusal) {
+            let plane = Plane::start("conn-refused-reply");
             let (mut first, first_serving) = plane.mount().await;
             let (mut second, second_serving) = plane.mount().await;
             let name = b"user.absent";
+            let size = voidport_linux_limits::LIMITS.xattr_size_max;
             let getxattr = GetxattrRequest {
-                size: U32::new(64),
+                size: U32::new(size),
                 name_len: U32::new(wire_len(name.len()).expect("a short name")),
             };
             let (id, bytes) = first.request(ROOT_NODE_ID, &getxattr, name);
+            let reply_buffer = FrameWriter::response_len::<GetxattrResponse>(
+                usize::try_from(size).expect("a length within the address space"),
+            );
 
             let reply = parked_while_another_is_served(
                 &plane,
-                &refused,
-                self::bytes(FrameWriter::response_len::<GetxattrResponse>(64)),
+                refusal,
+                self::bytes(reply_buffer),
                 (&mut first, &bytes),
                 &mut second,
             )
@@ -3947,37 +4212,49 @@ pub(crate) mod tests {
             second_serving.await.expect("the second connection ended");
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_rename_whose_rekey_room_is_refused_does_not_touch_the_host() {
-            let (plane, refused) = refusing("conn-refused-rekey");
+        #[test]
+        fn a_rename_whose_rekey_room_is_refused_does_not_touch_the_host() {
+            alone_refusing(async |refusal| refused_rekey_room(refusal).await);
+        }
+
+        async fn refused_rekey_room(refusal: &Refusal) {
+            let plane = Plane::start("conn-refused-rekey");
             let memory = Arc::clone(plane.plane.memory());
             drop(plane.scratch.directory("tree/old"));
             let (mut client, serving) = plane.mount().await;
             let tree = tree(&mut client).await;
-            let _old = looked_up(&mut client, tree, "old").await;
+            assert_ne!(looked_up(&mut client, tree, "old").await, tree);
             let session = plane
                 .plane
                 .sessions()
                 .get(1)
                 .expect("one session is registered");
+            let index_growth =
+                TableGrowth::first_reaching::<(NodeKey, u64)>(LARGE).expect("a table that size");
+            let held_room = promise_room_for(&mut session.nodes(), index_growth.entries_before)
+                .expect("the index holds fewer keys than the table below the large one");
             let places = session.nodes().places();
             let drained: Vec<_> = std::iter::from_fn(|| places.take(1)).collect();
-            let (_id, bytes) = client.request_rename(tree, "old", tree, "new", 0);
+            assert_eq!(
+                capacities(&session.nodes()).1,
+                index_growth.entries_before,
+                "a new key grows the index into the large table"
+            );
+            let (id, bytes) = client.request_rename(tree, "old", tree, "new", 0);
 
-            let pressure = memory.pressure();
-            refuse(&refused, Some(one::<(NodeKey, u64)>()));
+            refusal.refuse(&[index_growth.table]);
             client.send(&bytes).await;
-            pressure.await;
-            while memory.parked() == 0 {
-                memory.pressure().await;
-            }
-            assert_eq!(memory.parked(), 1, "the rekey room parks");
-            assert!(plane.scratch.join("tree/old").is_dir());
-            assert!(!plane.scratch.join("tree/new").exists());
+            let parked = until_parked(&memory).await;
+            let old_kept = plane.scratch.join("tree/old").is_dir();
+            let new_made = plane.scratch.join("tree/new").exists();
+            refusal.lift();
+            assert_eq!(parked, 1, "the rekey room parks");
+            assert!(old_kept);
+            assert!(!new_made);
 
-            refuse(&refused, None);
             memory.wake();
             let reply = client.reply().await;
+            assert_eq!(parsed(&reply.0).request_id(), id);
             assert_eq!(
                 parsed(&reply.0).status().expect("a reply"),
                 0,
@@ -3985,49 +4262,61 @@ pub(crate) mod tests {
             );
             assert!(!plane.scratch.join("tree/old").exists());
             assert!(plane.scratch.join("tree/new").is_dir());
-            drop((drained, client));
+            drop((held_room, drained, client));
             serving.await.expect("the connection ended");
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_later_finish_completes_an_earlier_rename_that_parked() {
-            let (plane, refused) = refusing("conn-rebind-ordered");
+        #[test]
+        fn a_later_finish_completes_an_earlier_rename_that_parked() {
+            alone_refusing_on_the_runtime_thread(async |refusal| {
+                later_finish_completes_parked_rename(refusal).await;
+            });
+        }
+
+        async fn later_finish_completes_parked_rename(refusal: &Refusal) {
+            let plane = Plane::start("conn-rebind-ordered");
             let memory = Arc::clone(plane.plane.memory());
-            let _log = plane.file("log", b"contents");
+            drop(plane.file("log", b"contents"));
             let (mut first, first_serving) = plane.mount().await;
             let (mut second, second_serving) = plane.mount().await;
             let first_tree = tree(&mut first).await;
             let second_tree = tree(&mut second).await;
             let first_node = looked_up(&mut first, first_tree, "log").await;
             let second_node = looked_up(&mut second, second_tree, "log").await;
-            let (_first_id, first_bytes) =
+            let (first_id, first_bytes) =
                 first.request_rename(first_tree, "log", first_tree, "middle", 0);
-            let (_second_id, second_bytes) =
+            let (second_id, second_bytes) =
                 second.request_rename(second_tree, "middle", second_tree, "final", 0);
-            let refused_paths = Ask::of::<HostBacking>(2).expect("two host paths");
-
-            let pressure = memory.pressure();
-            refuse(&refused, Some(refused_paths));
-            first.send(&first_bytes).await;
-            pressure.await;
-            assert_eq!(memory.parked(), 1, "the first finish parks");
-            assert!(plane.scratch.join("tree/middle").is_file());
 
             let final_moved = moved_in(plane.scratch.join("tree"), "final");
-            second.send(&second_bytes).await;
-            final_moved.await.expect("the second host rename ends");
-            assert_eq!(memory.parked(), 1, "the first finish is still parked");
-            assert!(plane.scratch.join("tree/final").is_file());
+            refusal.refuse(&[two_host_paths(refusal)]);
+            first.send(&first_bytes).await;
+            let parked_at_first = until_parked(&memory).await;
+            let middle_made = plane.scratch.join("tree/middle").is_file();
 
-            refuse(&refused, None);
+            second.send(&second_bytes).await;
+            let moved = final_moved.await;
+            let parked_meanwhile = memory.parked();
+            let final_made = plane.scratch.join("tree/final").is_file();
+            refusal.lift();
+            assert_eq!(parked_at_first, 1, "the first finish parks");
+            assert!(middle_made);
+            moved
+                .expect("the watch ran")
+                .expect("the second host rename ends");
+            assert_eq!(parked_meanwhile, 1, "the first finish is still parked");
+            assert!(final_made);
+
             memory.wake();
             let second_reply = second.reply().await;
+            assert_eq!(parsed(&second_reply.0).request_id(), second_id);
             assert_eq!(
                 parsed(&second_reply.0).status().expect("a reply"),
                 0,
                 "the second host rename was not repeated"
             );
             let first_reply = first.reply().await;
+            assert_eq!(parsed(&first_reply.0).request_id(), first_id);
             assert_eq!(
                 parsed(&first_reply.0).status().expect("a reply"),
                 0,
@@ -4051,38 +4340,41 @@ pub(crate) mod tests {
             second_serving.await.expect("the second connection ended");
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_finish_rebinds_peers_after_its_origin_leaves_the_registry() {
-            let (plane, refused) = refusing("conn-rebind-origin-gone");
+        #[test]
+        fn a_finish_rebinds_peers_after_its_origin_leaves_the_registry() {
+            alone_refusing_on_the_runtime_thread(async |refusal| {
+                finish_rebinds_peers_of_gone_origin(refusal).await;
+            });
+        }
+
+        async fn finish_rebinds_peers_of_gone_origin(refusal: &Refusal) {
+            let plane = Plane::start("conn-rebind-origin-gone");
             let memory = Arc::clone(plane.plane.memory());
-            let _log = plane.file("log", b"contents");
+            drop(plane.file("log", b"contents"));
             let (mut first, first_serving) = plane.mount().await;
             let (mut second, second_serving) = plane.mount().await;
             let first_tree = tree(&mut first).await;
             let second_tree = tree(&mut second).await;
             let first_node = looked_up(&mut first, first_tree, "log").await;
             let second_node = looked_up(&mut second, second_tree, "log").await;
-            let (_id, bytes) = first.request_rename(first_tree, "log", first_tree, "new", 0);
+            let (id, bytes) = first.request_rename(first_tree, "log", first_tree, "new", 0);
 
-            let pressure = memory.pressure();
-            refuse(
-                &refused,
-                Some(Ask::of::<HostBacking>(2).expect("two host paths")),
-            );
+            refusal.refuse(&[two_host_paths(refusal)]);
             first.send(&bytes).await;
-            pressure.await;
-            assert_eq!(memory.parked(), 1, "the finish parks");
-            let origin = plane
-                .plane
-                .sessions()
-                .get(1)
-                .expect("the origin is registered");
-            drop(origin.detach(&Link::new(1)));
-            assert!(plane.plane.sessions().get(1).is_none());
+            let parked = until_parked(&memory).await;
+            let origin = plane.plane.sessions().get(1);
+            let left_the_registry = origin.as_ref().map(|origin| {
+                drop(origin.detach(&Link::new(1)));
+                plane.plane.sessions().get(1).is_none()
+            });
+            refusal.lift();
+            assert_eq!(parked, 1, "the finish parks");
+            let origin = origin.expect("the origin is registered");
+            assert_eq!(left_the_registry, Some(true));
 
-            refuse(&refused, None);
             memory.wake();
             let reply = first.reply().await;
+            assert_eq!(parsed(&reply.0).request_id(), id);
             assert_eq!(
                 parsed(&reply.0).status().expect("a reply"),
                 0,

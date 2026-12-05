@@ -43,3 +43,9 @@ pub use session::{
     ClonedConnection, Connection, Filesystem, Notifier, ReadError, Session, StartError,
 };
 pub use stop::{Stop, Stopper, stop};
+
+#[cfg(test)]
+mod tests {
+    #[global_allocator]
+    pub(crate) static ALLOC: voidport_test_alloc::TestAlloc = voidport_test_alloc::TestAlloc::new();
+}

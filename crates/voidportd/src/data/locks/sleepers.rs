@@ -87,11 +87,6 @@ impl<M: 'static> Sleepers<M> {
         self.left.send_modify(|()| {});
     }
 
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.list.len()
-    }
-
     /// Ends the calls of the sleepers `weakens` picks. The receiver sees the
     /// next sleeper leave; `None` when no such sleeper is in the set.
     pub(super) fn end_weakening(
@@ -199,6 +194,17 @@ impl Drop for Leaving {
     fn drop(&mut self) {
         if let Some(set) = self.set.upgrade() {
             set.leave_queue();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Sleepers;
+
+    impl<M> Sleepers<M> {
+        pub(in crate::data::locks) fn len(&self) -> usize {
+            self.list.len()
         }
     }
 }

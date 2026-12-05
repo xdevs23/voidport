@@ -66,8 +66,10 @@ pub(super) async fn retry_with_room<R>(
 #[cfg(test)]
 mod tests {
     use voidport_memory::Memory;
+    use voidport_test_alloc::Allocations;
 
     use super::*;
+    use crate::tests::ALLOC;
 
     fn room(memory: &Arc<Memory>, len: usize) -> Reserved<u8> {
         memory
@@ -98,39 +100,29 @@ mod tests {
 
     #[test]
     fn a_failed_growth_leaves_the_cells_unchanged_after_one_reservation() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        voidport_test_host::alone(|| {
+            let memory = Memory::host();
+            let mut grown = Grown::new(room(&memory, 1), &memory);
+            let initialized = memory.optional(|attempt| {
+                grown
+                    .grow(attempt, 1, || 0)
+                    .map_err(|AllocationRefused| Refused)
+            });
+            assert_eq!(initialized, Some(()));
+            grown.cells_mut()[0] = 7;
 
-        let refusing = Arc::new(AtomicBool::new(false));
-        let reservations = Arc::new(AtomicUsize::new(0));
-        let memory = Memory::refusing({
-            let refusing = Arc::clone(&refusing);
-            let reservations = Arc::clone(&reservations);
-            move |ask| {
-                if !ask.is::<u8>() || !refusing.load(Ordering::SeqCst) {
-                    return false;
-                }
-                let _previous = reservations.fetch_add(1, Ordering::SeqCst);
-                true
-            }
+            let refusal = ALLOC.refusal();
+            refusal.refuse(&[Allocations::arrays_of::<u8>()]);
+            let grown_result = memory.optional(|attempt| {
+                grown
+                    .grow(attempt, 2, || 0)
+                    .map_err(|AllocationRefused| Refused)
+            });
+            refusal.lift();
+            assert_eq!(grown_result, None);
+            assert_eq!(grown.cells(), [7]);
+            assert_eq!(refusal.refused(), 1);
         });
-        let mut grown = Grown::new(room(&memory, 1), &memory);
-        let initialized = memory.optional(|attempt| {
-            grown
-                .grow(attempt, 1, || 0)
-                .map_err(|AllocationRefused| Refused)
-        });
-        assert_eq!(initialized, Some(()));
-        grown.cells_mut()[0] = 7;
-        refusing.store(true, Ordering::SeqCst);
-
-        let grown_result = memory.optional(|attempt| {
-            grown
-                .grow(attempt, 2, || 0)
-                .map_err(|AllocationRefused| Refused)
-        });
-        assert_eq!(grown_result, None);
-        assert_eq!(grown.cells(), [7]);
-        assert_eq!(reservations.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -381,15 +381,6 @@ impl Subscribers {
         self.locked().contains_key(&id)
     }
 
-    /// Whether the fan-out feeds the subscriber `id` through `queue`.
-    #[cfg(test)]
-    #[must_use]
-    pub fn feeds(&self, id: u64, queue: &Arc<NotificationQueue>) -> bool {
-        self.locked()
-            .get(&id)
-            .is_some_and(|subscriber| Arc::ptr_eq(&subscriber.queue, queue))
-    }
-
     /// The entry set of each subscriber is recomputed and handed to its queue,
     /// whose writer sends the difference to the set it sent last, so an edit
     /// reaches exactly the sessions whose scope it changes.
@@ -522,4 +513,4 @@ fn dropped<T>(encoded: Result<T, FramingError>) -> Option<T> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

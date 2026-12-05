@@ -2838,6 +2838,7 @@ dependencies = [
  "voidport-session",
  "voidport-spawn",
  "voidport-tasks",
+ "voidport-test-alloc",
  "voidport-test-client",
  "voidport-test-host",
  "voidport-test-support",
@@ -2901,6 +2902,9 @@ dependencies = [
  "tracing",
  "voidport-memory",
  "voidport-spawn",
+ "voidport-test-alloc",
+ "voidport-test-host",
+ "voidport-test-support",
  "zerocopy",
 ]
 
@@ -2989,6 +2993,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "voidport-test-alloc",
+ "voidport-test-host",
 ]
 
 [[package]]
@@ -3058,6 +3064,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "voidport-test-alloc"
+version = "2.0.0-beta9"
+
+[[package]]
 name = "voidport-test-client"
 version = "2.0.0-beta9"
 dependencies = [
@@ -3086,6 +3096,8 @@ dependencies = [
  "procfs",
  "rustix",
  "sd-notify",
+ "tokio",
+ "voidport-spawn",
  "vsock",
 ]
 
@@ -3231,6 +3243,7 @@ dependencies = [
  "voidport-socket",
  "voidport-spawn",
  "voidport-tasks",
+ "voidport-test-alloc",
  "voidport-test-host",
  "voidport-test-server",
  "voidport-test-support",

@@ -138,7 +138,7 @@ impl LockRoom {
 /// The ranges of a holder with `held` ranges once one range changes. A held
 /// span has at most two parts outside the change, and only the one span that
 /// contains the change has two. The change adds one span.
-fn ranges_after_change(held: usize) -> usize {
+pub(crate) fn ranges_after_change(held: usize) -> usize {
     held + 2
 }
 

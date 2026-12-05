@@ -1693,7 +1693,10 @@ pub(crate) mod tests {
         let budget = DescriptorBudget::new(1);
         let handed_over = budget.take_unnamed_receiver().expect("taken once");
         let mut next = std::pin::pin!(handed_over.next());
-        assert!(crate::data::pending(&mut next).await, "nothing handed over");
+        assert!(
+            crate::data::tests::pending(&mut next).await,
+            "nothing handed over"
+        );
 
         let files = handed_over_in_order(&budget, &scratch, &namespace, &["waited"]);
         let unnamed = next.await;
@@ -1909,14 +1912,14 @@ pub(crate) mod tests {
 
         let mut room = std::pin::pin!(budget.wait_for_room());
         assert!(
-            crate::data::pending(&mut room).await,
+            crate::data::tests::pending(&mut room).await,
             "the evicted descriptor is still held"
         );
         let watched = held.evict();
         drop(held);
         assert!(!watched.is_open(), "the last holder closed it");
         assert!(
-            !crate::data::pending(&mut room).await,
+            !crate::data::tests::pending(&mut room).await,
             "closing it announced the room"
         );
         drop((pin, filler));

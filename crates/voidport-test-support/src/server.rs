@@ -201,7 +201,8 @@ fn hold_and_serve(
                            ready,
                            stopped,
                        }| {
-                    let memory = PressuredMemory::isolated(Memory::host());
+                    let memory =
+                        PressuredMemory::with_source(Memory::host(), std::future::pending());
                     let daemon = match Daemon::start_on(config, handed, holder, memory).await {
                         Ok(daemon) => daemon,
                         Err(error) => {
