@@ -204,6 +204,9 @@ impl Drop for Driver {
         // SAFETY: the driver is registered. Unregistering it removes every
         // device it has.
         unsafe { generated::unregister_virtio_driver(RECORD.0.get()) };
+        // Unregistering removed all devices but left the vector buffer
+        // allocated, which kmemleak reports once the module unloads.
+        drop(core::mem::take(&mut *DEVICES.lock()));
         // SAFETY: the removal reset every device, which ended the queue
         // callbacks, so nothing queues work on the workqueue any more.
         unsafe { bindings::destroy_workqueue(WORKQUEUE.swap(null_mut(), Acquire)) };
