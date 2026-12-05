@@ -212,8 +212,11 @@ impl Device {
         if let Some(features) = self.features {
             frontend.set_features(features)?;
         }
-        if let Some(memory) = &self.memory {
-            frontend.set_mem_table(&memory.regions())?;
+        // voidportd took `CONFIGURE_MEM_SLOTS` with the rest of the common
+        // parts, and adds any number of regions one at a time, past the
+        // regions a single `SET_MEM_TABLE` message carries.
+        for region in self.memory.iter().flat_map(Memory::regions) {
+            frontend.add_mem_region(&region)?;
         }
         let record = self.record.as_ref().map(Record::inflight);
         for (&index, ring) in &mut self.rings {

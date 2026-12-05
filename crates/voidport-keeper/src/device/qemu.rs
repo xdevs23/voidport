@@ -133,6 +133,27 @@ impl Backend for Device {
         Ok(())
     }
 
+    fn add_mem_region(&mut self, region: &VhostUserMemoryRegion, file: File) -> Result<()> {
+        let handed = self
+            .memory
+            .get_or_insert_with(Memory::default)
+            .add(region, file)
+            .map_err(failed)?;
+        let _forwarded = self.forward(|frontend| frontend.add_mem_region(&handed));
+        Ok(())
+    }
+
+    fn remove_mem_region(&mut self, region: &VhostUserMemoryRegion) -> Result<()> {
+        let removed = self
+            .memory
+            .as_mut()
+            .ok_or(Error::InvalidParam)?
+            .remove(region)
+            .map_err(failed)?;
+        let _forwarded = self.forward(|frontend| frontend.remove_mem_region(&removed.info()));
+        Ok(())
+    }
+
     fn set_vring_num(&mut self, index: u8, size: u16) -> Result<()> {
         self.ring(index).set_size(size);
         let _forwarded = self.forward(|frontend| frontend.set_vring_num(usize::from(index), size));

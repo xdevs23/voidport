@@ -85,6 +85,20 @@ impl Backend for Device {
         Ok(())
     }
 
+    fn add_mem_region(&mut self, region: &VhostUserMemoryRegion, file: File) -> Result<()> {
+        let memory = memory::add_region(&self.mapped.get(), &mut self.translations, region, file)
+            .map_err(failed)?;
+        self.mapped.replace(memory);
+        Ok(())
+    }
+
+    fn remove_mem_region(&mut self, region: &VhostUserMemoryRegion) -> Result<()> {
+        let memory = memory::remove_region(&self.mapped.get(), &mut self.translations, region)
+            .map_err(failed)?;
+        self.mapped.replace(memory);
+        Ok(())
+    }
+
     fn set_vring_num(&mut self, index: u8, size: u16) -> Result<()> {
         self.ring(index).set_size(size);
         Ok(())

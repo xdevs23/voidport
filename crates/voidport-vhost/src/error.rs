@@ -15,6 +15,8 @@ pub enum Error {
     RegionPastEnd,
     #[error("the regions of guest memory overlap")]
     CollectRegions(#[source] GuestRegionCollectionError),
+    #[error("guest memory region to remove was not found")]
+    RemoveRegion(#[source] GuestRegionCollectionError),
     #[error("the size or the alignment of a queue is not one virtio allows")]
     Queue(#[source] virtio_queue::Error),
     #[error("a part of a queue lies outside the guest memory")]

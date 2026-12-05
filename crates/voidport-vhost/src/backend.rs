@@ -15,7 +15,7 @@ use vhost::vhost_user::{
     Error, GpuBackend, VhostUserBackendReqHandlerMut, VhostUserProtocolFeatures,
 };
 
-use crate::device::{FEATURES, PROTOCOL_FEATURES};
+use crate::device::{FEATURES, MEMORY_SLOTS, PROTOCOL_FEATURES};
 use crate::memory::Translations;
 use crate::queue::Layout;
 
@@ -72,6 +72,21 @@ pub trait Backend {
     ///
     /// The error the frontend is sent.
     fn set_mem_table(&mut self, regions: &[VhostUserMemoryRegion], files: Vec<File>) -> Result<()>;
+
+    /// Adds `region` to the guest memory, mapped from `file`.
+    ///
+    /// # Errors
+    ///
+    /// The error the frontend is sent.
+    fn add_mem_region(&mut self, region: &VhostUserMemoryRegion, file: File) -> Result<()>;
+
+    /// Removes the region at the guest address and of the size of `region`
+    /// from the guest memory.
+    ///
+    /// # Errors
+    ///
+    /// The error the frontend is sent.
+    fn remove_mem_region(&mut self, region: &VhostUserMemoryRegion) -> Result<()>;
 
     /// # Errors
     ///
@@ -393,15 +408,15 @@ impl<B: Backend> VhostUserBackendReqHandlerMut for Handler<B> {
     }
 
     fn get_max_mem_slots(&mut self) -> Result<u64> {
-        not_offered()
+        Ok(MEMORY_SLOTS)
     }
 
-    fn add_mem_region(&mut self, _region: &VhostUserSingleMemoryRegion, _fd: File) -> Result<()> {
-        not_offered()
+    fn add_mem_region(&mut self, region: &VhostUserSingleMemoryRegion, fd: File) -> Result<()> {
+        self.backend.add_mem_region(region, fd)
     }
 
-    fn remove_mem_region(&mut self, _region: &VhostUserSingleMemoryRegion) -> Result<()> {
-        not_offered()
+    fn remove_mem_region(&mut self, region: &VhostUserSingleMemoryRegion) -> Result<()> {
+        self.backend.remove_mem_region(region)
     }
 
     fn set_device_state_fd(
@@ -429,10 +444,16 @@ impl<B: Backend> VhostUserBackendReqHandlerMut for Handler<B> {
 #[cfg(test)]
 mod tests {
     use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
 
-    use vhost::vhost_user::VhostUserFrontendReqHandler as _;
-    use vhost::vhost_user::message::{BackendReq, VhostUserMMap};
+    use vhost::vhost_user::message::{BackendReq, VhostUserHeaderFlag, VhostUserMMap};
+    use vhost::vhost_user::{
+        BackendReqHandler, Frontend, VhostUserFrontend as _, VhostUserFrontendReqHandler as _,
+        VhostUserVirtioFeatures,
+    };
+    use vhost::{VhostBackend as _, VhostUserMemoryRegionInfo};
 
     use super::*;
 
@@ -448,6 +469,9 @@ mod tests {
         taken: Option<u64>,
         resets: usize,
         channel: Option<vhost::vhost_user::Backend>,
+        /// The guest address and size of each region added and not removed,
+        /// in the order they arrived.
+        memory_regions: Vec<(u64, u64)>,
     }
 
     impl Offering {
@@ -511,10 +535,30 @@ mod tests {
 
     impl Backend for Plain {
         queue_messages_unused!();
+
+        fn add_mem_region(&mut self, _region: &VhostUserMemoryRegion, _file: File) -> Result<()> {
+            Ok(())
+        }
+
+        fn remove_mem_region(&mut self, _region: &VhostUserMemoryRegion) -> Result<()> {
+            Ok(())
+        }
     }
 
     impl Backend for Offering {
         queue_messages_unused!();
+
+        fn add_mem_region(&mut self, region: &VhostUserMemoryRegion, _file: File) -> Result<()> {
+            self.memory_regions
+                .push((region.guest_phys_addr, region.memory_size));
+            Ok(())
+        }
+
+        fn remove_mem_region(&mut self, region: &VhostUserMemoryRegion) -> Result<()> {
+            let removed = (region.guest_phys_addr, region.memory_size);
+            self.memory_regions.retain(|&held| held != removed);
+            Ok(())
+        }
 
         fn protocol_features(&self) -> VhostUserProtocolFeatures {
             Self::OFFER
@@ -611,6 +655,67 @@ mod tests {
         assert_eq!(shmem.memory_sizes[0], 1 << 21);
         assert!(offering.reset_device().is_ok());
         assert_eq!(offering.backend().resets, 1);
+    }
+
+    /// Sixteen regions, twice the eight a `SET_MEM_TABLE` message of QEMU
+    /// carries, each added on its own by a frontend over the socket, and one
+    /// of them removed again.
+    #[test]
+    fn a_frontend_adds_and_removes_regions_one_at_a_time_past_a_memory_table() {
+        const REGIONS: u64 = 16;
+        const REGION_SIZE: u64 = 1 << 21;
+        let region = |index: u64, file: &File| VhostUserMemoryRegionInfo {
+            guest_phys_addr: index * REGION_SIZE,
+            memory_size: REGION_SIZE,
+            userspace_addr: 0x7f00_0000_0000 + index * REGION_SIZE,
+            mmap_offset: 0,
+            mmap_handle: file.as_raw_fd(),
+        };
+        let file = File::open("/dev/null").expect("a file to hand over");
+        let (ours, theirs) = UnixStream::pair().expect("a socket pair");
+        let device = Arc::new(Mutex::new(Handler::new(Offering::default())));
+        std::thread::scope(|scope| {
+            let served = Arc::clone(&device);
+            let backend = scope.spawn(move || {
+                let mut requests = BackendReqHandler::from_stream(theirs, served);
+                while requests.handle_request().is_ok() {}
+            });
+            let mut frontend = Frontend::from_stream(ours, 1);
+            let features = frontend.get_features().expect("the features");
+            assert_ne!(
+                features & VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits(),
+                0
+            );
+            let offered = frontend.get_protocol_features().expect("an offer");
+            assert!(offered.contains(Offer::CONFIGURE_MEM_SLOTS), "{offered:?}");
+            frontend
+                .set_protocol_features(Offer::CONFIGURE_MEM_SLOTS.union(Offer::REPLY_ACK))
+                .expect("the parts are taken");
+            frontend.set_hdr_flags(VhostUserHeaderFlag::NEED_REPLY);
+            assert_eq!(
+                frontend.get_max_mem_slots().expect("a limit"),
+                u64::from(i32::MAX.unsigned_abs()),
+                "the largest count a frontend that keeps it in a C int can hold"
+            );
+            for index in 0..REGIONS {
+                frontend
+                    .add_mem_region(&region(index, &file))
+                    .expect("the region is added");
+            }
+            frontend
+                .remove_mem_region(&region(3, &file))
+                .expect("the region is removed");
+            drop(frontend);
+            backend
+                .join()
+                .expect("the backend serves until the frontend leaves");
+        });
+        let kept: Vec<(u64, u64)> = (0..REGIONS)
+            .filter(|&index| index != 3)
+            .map(|index| (index * REGION_SIZE, REGION_SIZE))
+            .collect();
+        let mut device = device.lock().expect("the device after the frontend left");
+        assert_eq!(device.backend().memory_regions, kept);
     }
 
     #[test]

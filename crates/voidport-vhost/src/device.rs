@@ -16,8 +16,18 @@ pub const FEATURES: u64 = (1 << VIRTIO_F_VERSION_1)
     | (1 << VIRTIO_RING_F_EVENT_IDX)
     | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
 
-pub const PROTOCOL_FEATURES: VhostUserProtocolFeatures =
-    VhostUserProtocolFeatures::REPLY_ACK.union(VhostUserProtocolFeatures::INFLIGHT_SHMFD);
+/// The parts of vhost-user every voidport device offers. A frontend that
+/// takes `CONFIGURE_MEM_SLOTS` adds and removes the regions of guest memory one
+/// at a time, so the regions it maps into the shared memory window of a device
+/// do not count against the regions a single `SET_MEM_TABLE` message carries.
+pub const PROTOCOL_FEATURES: VhostUserProtocolFeatures = VhostUserProtocolFeatures::REPLY_ACK
+    .union(VhostUserProtocolFeatures::INFLIGHT_SHMFD)
+    .union(VhostUserProtocolFeatures::CONFIGURE_MEM_SLOTS);
+
+/// Maximum guest memory regions advertised for `GET_MAX_MEM_SLOTS`: bounded
+/// only by signed 32-bit `int` (which vhost frontends such as QEMU use for
+/// `vhost_backend_memslots_limit`) so the backend adds no cap of its own.
+pub const MEMORY_SLOTS: u64 = 0x7fff_ffff;
 
 /// How many queues a frontend can set up: as many as a kick and a call can be
 /// given for, since their messages give the queue in eight bits.
