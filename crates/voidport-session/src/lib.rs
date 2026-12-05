@@ -35,6 +35,7 @@ pub mod ahead;
 pub mod backoff;
 pub mod cache;
 pub mod cleanup;
+pub mod dax_admission;
 pub mod forgets;
 pub mod handshake;
 pub mod interrupt;
@@ -50,6 +51,7 @@ pub mod settling;
 pub mod table;
 pub mod time;
 pub mod window;
+pub mod window_extents;
 pub mod write;
 
 pub use handshake::{Accepted, HandshakeError, Negotiated};
