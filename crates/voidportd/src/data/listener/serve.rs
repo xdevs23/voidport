@@ -443,6 +443,9 @@ impl DataListeners {
         self.stop_all().await;
     }
 
+    /// Every lease and delegation is recalled while the connections are still
+    /// up, so that no host call is left waiting for the break of one once the
+    /// plane drains and no recall reaches a guest any more.
     async fn stop_all(&self) {
         let listeners = std::mem::take(&mut *self.lock());
         let mut accepting = Vec::new();
@@ -463,6 +466,7 @@ impl DataListeners {
                 tracing::error!(%error, "the accept loop of a data listener failed");
             }
         }
+        self.plane.leases().recall_all().await;
         self.plane.drain();
         self.connections.end().await;
         self.plane.drained();

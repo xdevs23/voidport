@@ -145,6 +145,11 @@ impl DataPlane {
         &self.memory
     }
 
+    #[must_use]
+    pub fn leases(&self) -> &Arc<Leases> {
+        self.leases.leases()
+    }
+
     /// A handshake declaring a longer name can match nothing, so it is refused
     /// before a byte of the name is read.
     #[must_use]

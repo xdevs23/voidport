@@ -21,13 +21,14 @@ use rustix::io::Errno;
 use rustix::process::Pid;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 use voidport_tasks::Tasks;
 
 use crate::data::cache::FileCache;
 use crate::data::delegation::Delegation;
 use crate::data::descriptor_budget::{AskedBack, DescriptorBudget, IdleLease, LeaseSlot};
+use crate::data::recall::Recalls;
 use crate::host::Description;
 use crate::host::attr::NodeIdentity;
 use crate::host::closes::{Closed, Closes, WatchId};
@@ -42,6 +43,21 @@ pub trait Breakable: Send + Sync + fmt::Debug {
     fn broken(self: Arc<Self>);
 
     fn held(&self) -> bool;
+
+    /// The server stops ([`Leases::recall_all`]): what the guest was granted
+    /// under the lease or the delegation is recalled, and the lease or the
+    /// delegation is given up once the guest replied. Returns the recalls of
+    /// the session, whose replies the stop waits for.
+    fn recall_for_stop(self: Arc<Self>) -> Arc<Recalls>;
+}
+
+/// Why [`Leases::take`] or [`Leases::delegate`] placed nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaseNotPlaced {
+    Host(LeaseError),
+    /// The server stops, and places no lease and no delegation any more
+    /// ([`Leases::recall_all`]).
+    Stopping,
 }
 
 type Watchers = Vec<Arc<dyn Watcher>>;
@@ -56,7 +72,9 @@ pub trait Watcher: Send + Sync + fmt::Debug {
 
 #[derive(Debug)]
 pub struct Leases {
-    files: Mutex<HashMap<RawFd, Weak<dyn Breakable>>>,
+    files: Mutex<Files>,
+    /// Signalled when the last open for a break ends ([`BreakOpen`]).
+    break_opens_ended: Notify,
     budget: Arc<DescriptorBudget>,
     runtime: tokio::runtime::Handle,
     closes: Closes,
@@ -74,6 +92,24 @@ pub struct Leases {
     /// ends at the latest.
     lingering: Tasks,
 }
+
+/// The descriptors that hold a lease or a delegation, and what the stop of the
+/// server waits for ([`Leases::recall_all`]).
+#[derive(Debug, Default)]
+struct Files {
+    holders: HashMap<RawFd, Weak<dyn Breakable>>,
+    /// No lease, no delegation and no open for a break starts any more.
+    stopping: bool,
+    /// The opens in flight that wait for the break of a lease ([`BreakOpen`]).
+    break_opens: usize,
+}
+
+/// An open that waits on a thread for the kernel to end the break of a lease
+/// ([`crate::data::cache`]). The stop of the server waits for it: the guest
+/// whose lease it may wait for replies to its recall only while the
+/// connections of the server are up.
+#[derive(Debug)]
+pub struct BreakOpen(Arc<Leases>);
 
 #[derive(Debug)]
 struct Watches {
@@ -231,6 +267,7 @@ impl Leases {
         let mounts = mount_table();
         let leases = Arc::new(Leases {
             files: Mutex::default(),
+            break_opens_ended: Notify::new(),
             budget,
             runtime,
             closes,
@@ -369,19 +406,83 @@ impl Leases {
     }
 
     /// After the lease thread ended, no lease is granted, since none of its
-    /// breaks would arrive.
-    pub fn take(&self, file: BorrowedFd<'_>, kind: Kind) -> Result<(), LeaseError> {
-        host_lease::take(file, kind, self.signalled()?)
+    /// breaks would arrive, and none once the server stops.
+    pub fn take(&self, file: BorrowedFd<'_>, kind: Kind) -> Result<(), LeaseNotPlaced> {
+        let signalled = self.signalled()?;
+        self.unless_stopping(|| host_lease::take(file, kind, signalled))
     }
 
     /// As [`Self::take`], for a read delegation.
-    pub fn delegate(&self, file: BorrowedFd<'_>) -> Result<(), LeaseError> {
-        host_lease::delegate(file, self.signalled()?)
+    pub fn delegate(&self, file: BorrowedFd<'_>) -> Result<(), LeaseNotPlaced> {
+        let signalled = self.signalled()?;
+        self.unless_stopping(|| host_lease::delegate(file, signalled))
     }
 
-    fn signalled(&self) -> Result<Pid, LeaseError> {
+    fn signalled(&self) -> Result<Pid, LeaseNotPlaced> {
         let thread = self.thread.read().unwrap_or_else(PoisonError::into_inner);
-        thread.ok_or(LeaseError::Unavailable(Errno::SRCH))
+        thread.ok_or(LeaseNotPlaced::Host(LeaseError::Unavailable(Errno::SRCH)))
+    }
+
+    /// `place` runs under the lock that [`Self::recall_all`] marks the stop
+    /// under, so a lease or a delegation is placed either before the stop,
+    /// with its descriptor registered already ([`LeaseFile::new`]) and so
+    /// recalled by it, or not at all.
+    fn unless_stopping(
+        &self,
+        place: impl FnOnce() -> Result<(), LeaseError>,
+    ) -> Result<(), LeaseNotPlaced> {
+        let files = self.locked();
+        if files.stopping {
+            return Err(LeaseNotPlaced::Stopping);
+        }
+        let placed = place().map_err(LeaseNotPlaced::Host);
+        drop(files);
+        placed
+    }
+
+    #[must_use]
+    pub fn is_stopping(&self) -> bool {
+        self.locked().stopping
+    }
+
+    /// `None` once the server stops: no open for a break starts any more.
+    #[must_use]
+    pub fn admit_break_open(self: &Arc<Self>) -> Option<BreakOpen> {
+        let mut files = self.locked();
+        if files.stopping {
+            return None;
+        }
+        files.break_opens += 1;
+        Some(BreakOpen(Arc::clone(self)))
+    }
+
+    /// The server stops. From now on no lease, no delegation and no open for
+    /// a break starts, and every lease and delegation is recalled. Returns
+    /// once every guest that can still reply has replied to every recall sent
+    /// to it, and no open for a break is in flight, so no host call waits for
+    /// the break of a lease that a recall could end. The connections stay up
+    /// meanwhile: the recalls reach the guests, their replies come back, and
+    /// the requests they send meanwhile are answered.
+    pub async fn recall_all(&self) {
+        let holders: Vec<Arc<dyn Breakable>> = {
+            let mut files = self.locked();
+            files.stopping = true;
+            files.holders.values().filter_map(Weak::upgrade).collect()
+        };
+        let guests: Vec<Arc<Recalls>> = holders
+            .into_iter()
+            .map(Breakable::recall_for_stop)
+            .collect();
+        for recalls in guests {
+            recalls.answered().await;
+        }
+        loop {
+            let ended = self.break_opens_ended.notified();
+            if self.locked().break_opens == 0 {
+                return;
+            }
+            ended.await;
+        }
     }
 
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> LeaseTask {
@@ -543,18 +644,30 @@ impl Leases {
     }
 
     fn broken(&self, file: RawFd) {
-        let holder = self.locked().get(&file).and_then(Weak::upgrade);
+        let holder = self.locked().holders.get(&file).and_then(Weak::upgrade);
         if let Some(holder) = holder {
             holder.broken();
         }
     }
 
     fn all(&self) -> Vec<RawFd> {
-        self.locked().keys().copied().collect()
+        self.locked().holders.keys().copied().collect()
     }
 
-    fn locked(&self) -> MutexGuard<'_, HashMap<RawFd, Weak<dyn Breakable>>> {
+    fn locked(&self) -> MutexGuard<'_, Files> {
         self.files.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for BreakOpen {
+    fn drop(&mut self) {
+        let mut files = self.0.locked();
+        files.break_opens -= 1;
+        let ended = files.break_opens == 0;
+        drop(files);
+        if ended {
+            self.0.break_opens_ended.notify_waiters();
+        }
     }
 }
 
@@ -662,7 +775,7 @@ impl LeaseFile {
     ) -> Self {
         let fd = description.fd().as_raw_fd();
         let holder: Weak<H> = Arc::downgrade(holder);
-        match leases.locked().entry(fd) {
+        match leases.locked().holders.entry(fd) {
             Entry::Vacant(vacant) => {
                 let _registered = vacant.insert(holder);
             }
@@ -736,7 +849,7 @@ impl Drop for Registered {
     /// later descriptor with the same number is handed to the holder of this
     /// file.
     fn drop(&mut self) {
-        drop(self.leases.locked().remove(&self.fd));
+        drop(self.leases.locked().holders.remove(&self.fd));
     }
 }
 
@@ -759,7 +872,7 @@ mod tests {
         let file = std::fs::File::open(scratch.write("file", b"data")).expect("the file opens");
         assert!(matches!(
             leases.take(file.as_fd(), Kind::Read),
-            Err(LeaseError::Unavailable(Errno::SRCH))
+            Err(LeaseNotPlaced::Host(LeaseError::Unavailable(Errno::SRCH)))
         ));
     }
 }

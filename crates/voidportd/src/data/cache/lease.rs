@@ -32,8 +32,9 @@ pub(super) enum Lease {
     /// the session claims the lease against the other sessions of the file
     /// ([`super::contend`]). `watch` reports the changes of the file, or holds
     /// the error that the requests through the handles that cache the pages
-    /// fail with once nothing would bring the lease, and `retrying` tries the
-    /// lease again since the last change.
+    /// fail with once nothing would bring the lease, until the server stops:
+    /// they then wait until the plane drains and cancels them. `retrying`
+    /// tries the lease again since the last change.
     Waiting {
         kept: Kept,
         claimed: bool,

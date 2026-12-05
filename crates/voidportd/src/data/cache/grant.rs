@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rustix::io::Errno;
 use tokio::sync::Notify;
 
+use super::breaking::BreakEnded;
 use super::contend::{Claim, Need, Presence};
 use super::fill::FillLease;
 use super::lease::{Lease, Pages, Then};
@@ -65,6 +66,9 @@ pub(super) enum Until {
     },
     /// The guest renews its window, or can no longer be recalled.
     Renewed,
+    /// The server stops and takes no lease any more, so nothing but the drain
+    /// of the plane, which cancels the request, ends the wait.
+    Drained,
 }
 
 /// What a waiting request counts in the state of the cache.
@@ -312,14 +316,22 @@ impl Drop for Grant {
 
 impl Postponed {
     /// A request through a handle that caches the pages fails with `EIO` once
-    /// nothing would report that the opener it waits for is done. A request
-    /// through an uncached handle then waits until no handle caches the pages,
-    /// since a page it fills would reach those handles without a lease to recall
-    /// it.
+    /// nothing would report that the opener it waits for is done, unless the
+    /// server stops: the request then waits until the plane drains and cancels
+    /// it, and the guest sends it again after the restart. A request through
+    /// an uncached handle waits until no handle caches the pages, since a page
+    /// it fills would reach those handles without a lease to recall it. A wait
+    /// for the break of a lease that no open shows, as the server stops,
+    /// lasts until the drain as well.
     pub async fn ended(&self) -> Result<(), Errno> {
         let until = match &self.wait {
             Wait::Until(until) => *until,
-            Wait::Break { pinned, access } => return self.cache.break_ended(pinned, *access).await,
+            Wait::Break { pinned, access } => {
+                return match self.cache.break_ended(pinned, *access).await {
+                    BreakEnded::Opened(opened) => opened,
+                    BreakEnded::ServerStops => std::future::pending().await,
+                };
+            }
             Wait::GiveBack(asked) => {
                 let asked = std::mem::replace(
                     &mut *asked.lock().unwrap_or_else(PoisonError::into_inner),
@@ -340,9 +352,15 @@ impl Postponed {
         }
     }
 
-    /// The kernel ends this wait, which no change of the file ends sooner.
-    pub(super) fn waits_for_break(&self) -> bool {
-        matches!(self.wait, Wait::Break { .. })
+    /// The end of the wait for the break of a lease, which the kernel ends and
+    /// no change of the file ends sooner. Unlike [`Self::ended`], it ends with
+    /// [`BreakEnded::ServerStops`] where the server stops and no open shows
+    /// the break. `None` for any other wait.
+    pub(super) fn break_ending(&self) -> Option<impl Future<Output = BreakEnded> + '_> {
+        match &self.wait {
+            Wait::Break { pinned, access } => Some(self.cache.break_ended(pinned, *access)),
+            Wait::Until(_) | Wait::GiveBack(_) => None,
+        }
     }
 
     fn changes(&self, until: Until) -> &Notify {
@@ -351,7 +369,8 @@ impl Postponed {
             | Until::Usable { .. }
             | Until::Widened
             | Until::Leased
-            | Until::Unclaimed { .. } => &self.cache.changed,
+            | Until::Unclaimed { .. }
+            | Until::Drained => &self.cache.changed,
             Until::Renewed => self.cache.recalls.delivery_changes(),
         }
     }
@@ -364,6 +383,7 @@ impl Postponed {
             (Until::Usable { through }, Lease::Waiting { watch, .. }) if state.cached > 0 => {
                 if let Err(failure) = watch
                     && through != Pages::Uncached
+                    && !self.cache.leases.is_stopping()
                 {
                     return Some(Err(*failure));
                 }
@@ -377,10 +397,11 @@ impl Postponed {
                     watch: Err(failure),
                     ..
                 },
-            ) => return Some(Err(*failure)),
+            ) if !self.cache.leases.is_stopping() => return Some(Err(*failure)),
             (Until::Leased, lease) => matches!(lease, Lease::Wanted { .. }),
             (Until::Unclaimed { kind }, _) => Presence::of(&state).stops(kind, Claim::Contending),
             (Until::Renewed, _) => self.cache.recalls.delivery() == Delivery::Pending,
+            (Until::Drained, _) => true,
         };
         (!waits).then_some(Ok(()))
     }

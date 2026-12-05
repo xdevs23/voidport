@@ -17,7 +17,9 @@ use rustix::io::Errno;
 use voidport_proto::ops::recall::Grants;
 
 use crate::data::descriptor_budget::{AskedBack, IdleLease, LeaseHolder, OpenFailed};
-use crate::data::leases::{Breakable, LeaseFile, Leases, MountChange, Watched, Watcher};
+use crate::data::leases::{
+    Breakable, LeaseFile, LeaseNotPlaced, Leases, MountChange, Watched, Watcher,
+};
 use crate::data::recall::{Delivery, OpenRecall, RecallHolder, Recalls};
 use crate::host::Description;
 use crate::host::FileKind;
@@ -78,7 +80,7 @@ impl Delegation {
     /// Takes the delegation of the inode behind `pinned` unless it is held,
     /// and returns whether it is held. A guest whose recalls cannot be
     /// delivered gets none, and neither does a file that a session of the
-    /// server has open for writing.
+    /// server has open for writing, nor any file once the server stops.
     pub fn acquire(self: &Arc<Self>, pinned: BorrowedFd<'_>) -> bool {
         let (held, asked) = {
             let mut state = self.locked();
@@ -87,7 +89,10 @@ impl Delegation {
                 State::Free => {}
                 State::Refused | State::Blocked { .. } | State::Recalling { .. } => return false,
             }
-            if self.recalls.delivery() != Delivery::Possible || self.leases.written(self.identity) {
+            if self.recalls.delivery() != Delivery::Possible
+                || self.leases.is_stopping()
+                || self.leases.written(self.identity)
+            {
                 return false;
             }
             let asked = self.delegate(&mut state, pinned);
@@ -122,7 +127,9 @@ impl Delegation {
         let mut watch = None;
         // A directory is busy while a lookup in it runs, and nothing reports
         // the end of that, so it is tried again at the next request.
-        if placed == Err(LeaseError::Blocked) && self.identity.kind == FileKind::Regular {
+        if placed == Err(LeaseNotPlaced::Host(LeaseError::Blocked))
+            && self.identity.kind == FileKind::Regular
+        {
             // A writer that closes before the watch is set reports nothing,
             // so the delegation is tried once more after.
             watch = self.leases.watch(pinned, self, Kind::Read);
@@ -135,8 +142,15 @@ impl Delegation {
                 file,
                 granted: Grants::NONE,
             },
-            (Err(LeaseError::Blocked), Some(watch)) => State::Blocked { _watch: watch },
-            (Err(LeaseError::Unavailable(errno @ (Errno::ACCESS | Errno::INVAL))), _) => {
+            (Err(LeaseNotPlaced::Host(LeaseError::Blocked)), Some(watch)) => {
+                State::Blocked { _watch: watch }
+            }
+            (
+                Err(LeaseNotPlaced::Host(LeaseError::Unavailable(
+                    errno @ (Errno::ACCESS | Errno::INVAL),
+                ))),
+                _,
+            ) => {
                 tracing::debug!(
                     node_id = self.node_id,
                     %errno,
@@ -262,6 +276,11 @@ impl Breakable for Delegation {
 
     fn held(&self) -> bool {
         matches!(*self.locked(), State::Held { .. } | State::Recalling { .. })
+    }
+
+    fn recall_for_stop(self: Arc<Self>) -> Arc<Recalls> {
+        self.recall();
+        Arc::clone(&self.recalls)
     }
 }
 

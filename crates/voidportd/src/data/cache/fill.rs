@@ -4,7 +4,9 @@
 //! description, until the guest renews its window, and while another opener
 //! blocks the lease ([`Lease::Wanted`]). It fails with `EIO` where the host
 //! fails the lease for good, the changes to the file cannot be watched, or the
-//! guest can no longer be recalled. The lease is placed on the description of
+//! guest can no longer be recalled. Once the server stops, no lease comes, and
+//! the read waits until the plane drains and cancels it, so the guest sends it
+//! again after the restart. The lease is placed on the description of
 //! the handle, so it needs no slot of the descriptor budget while the handle is
 //! open.
 
@@ -14,7 +16,7 @@ use super::contend::Claim;
 use super::grant::{Postponed, Until};
 use super::lease::Lease;
 use super::{FileCache, State};
-use crate::data::leases::{LeaseFile, Watched};
+use crate::data::leases::{LeaseFile, LeaseNotPlaced, Watched};
 use crate::data::recall::Delivery;
 use crate::host::Description;
 use crate::host::lease::{Kind, LeaseError};
@@ -43,6 +45,9 @@ impl FileCache {
         if state.widening_replaces(description) {
             return FillLease::Waits(self.wait_until(Until::Widened));
         }
+        if self.leases.is_stopping() {
+            return FillLease::Waits(self.wait_until(Until::Drained));
+        }
         match self.recalls.delivery() {
             Delivery::Possible => {}
             Delivery::Pending => return FillLease::Waits(self.wait_until(Until::Renewed)),
@@ -62,8 +67,11 @@ impl FileCache {
                 state.lease_taken(file);
                 FillLease::Go
             }
-            Err(LeaseError::Blocked) => self.want(state, file.into_description(), true, watch),
-            Err(LeaseError::Unavailable(_)) => FillLease::Never,
+            Err(LeaseNotPlaced::Host(LeaseError::Blocked)) => {
+                self.want(state, file.into_description(), true, watch)
+            }
+            Err(LeaseNotPlaced::Host(LeaseError::Unavailable(_))) => FillLease::Never,
+            Err(LeaseNotPlaced::Stopping) => FillLease::Waits(self.wait_until(Until::Drained)),
         }
     }
 

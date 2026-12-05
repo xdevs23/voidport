@@ -1,3 +1,4 @@
+use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
 use rustix::io::Errno;
@@ -5,9 +6,9 @@ use voidport_proto::ops::recall::Grants;
 
 use super::lease::{Lease, Then};
 use super::{FileCache, State};
-use crate::data::leases::{Breakable, LeaseFile};
-use crate::data::recall::{OpenRecall, RecallHolder};
-use crate::host::lease as host_lease;
+use crate::data::leases::{Breakable, LeaseFile, Watched};
+use crate::data::recall::{OpenRecall, RecallHolder, Recalls};
+use crate::host::lease::{self as host_lease, Kind};
 
 impl FileCache {
     pub(super) fn recall(self: &Arc<Self>, state: &mut State, then: Then) {
@@ -68,32 +69,47 @@ impl FileCache {
             Lease::Held { .. } | Lease::Recalling { .. }
         )
     }
+
+    /// The watch of the changes of the file that bring a given-up lease back
+    /// to the cached handles. None once the server stops and takes no lease
+    /// any more: the requests through those handles then wait until the plane
+    /// drains and cancels them ([`super::Postponed::ended`]).
+    fn watch_for_retake(self: &Arc<Self>, fd: BorrowedFd<'_>, kind: Kind) -> Option<Watched> {
+        if self.leases.is_stopping() {
+            return None;
+        }
+        self.leases.watch(fd, self, kind)
+    }
 }
 
 impl RecallHolder for FileCache {
+    /// The recall closes only once the lease it ends is given up, so the stop,
+    /// which waits for the recalls to close ([`Recalls::answered`]), finds the
+    /// lease given up.
     fn settle(self: Arc<Self>, recall: u64, replied: bool) -> bool {
         let mut state = self.locked();
-        match std::mem::take(&mut state.lease) {
+        let open = match std::mem::take(&mut state.lease) {
             Lease::Recalling {
                 file,
                 recall: open,
                 then,
             } if open.is(recall) => {
-                drop(open);
                 state.lease = Lease::after(
                     file,
                     then,
                     replied,
                     (state.handles, state.cached),
-                    |fd, kind| self.leases.watch(fd, &self, kind),
+                    |fd, kind| self.watch_for_retake(fd, kind),
                 );
+                open
             }
             lease => {
                 state.lease = lease;
                 return false;
             }
-        }
+        };
         drop(state);
+        drop(open);
         self.changed.notify_waiters();
         true
     }
@@ -120,5 +136,23 @@ impl Breakable for FileCache {
 
     fn held(&self) -> bool {
         self.leased()
+    }
+
+    /// A lease that a recall would settle is given up after it instead. Once
+    /// given up, the cached handles wait for a lease that no longer comes,
+    /// until the plane drains.
+    fn recall_for_stop(self: Arc<Self>) -> Arc<Recalls> {
+        let mut state = self.locked();
+        match &mut state.lease {
+            Lease::Held { .. } => self.recall(&mut state, Then::Release),
+            Lease::Recalling { then, .. } if matches!(then, Then::Settle) => *then = Then::Release,
+            Lease::Closed
+            | Lease::Open(_)
+            | Lease::Recalling { .. }
+            | Lease::Waiting { .. }
+            | Lease::Wanted { .. } => {}
+        }
+        drop(state);
+        Arc::clone(&self.recalls)
     }
 }

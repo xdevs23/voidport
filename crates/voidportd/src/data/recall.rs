@@ -266,6 +266,25 @@ impl Recalls {
         }
     }
 
+    /// Returns once no recall is open, or once none can reach the guest any
+    /// more, since the session has no route.
+    pub async fn answered(&self) {
+        loop {
+            let idle = self.idle.notified();
+            let rerouted = self.delivery.notified();
+            {
+                let state = self.locked();
+                if state.open.is_empty() || state.route.is_none() {
+                    return;
+                }
+            }
+            tokio::select! {
+                () = idle => {}
+                () = rerouted => {}
+            }
+        }
+    }
+
     pub fn relinquish(&self) {
         self.locked().grant = Grant::Relinquished;
         self.delivery.notify_waiters();

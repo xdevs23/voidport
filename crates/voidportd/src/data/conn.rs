@@ -77,6 +77,8 @@ mod settle;
 
 #[cfg(test)]
 mod delayed_create_tests;
+#[cfg(test)]
+mod stop_tests;
 
 use ahead::Room;
 pub use ahead::Socket;

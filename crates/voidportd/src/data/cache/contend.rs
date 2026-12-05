@@ -34,11 +34,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rustix::io::Errno;
 
+use super::breaking::BreakEnded;
 use super::grant::{Postponed, Unserved, Until};
 use super::lease::{Kept, Lease, Then};
 use super::pause::Pause;
 use super::{Access, FileCache, State};
-use crate::data::leases::{LeaseFile, LeaseTask, Watcher};
+use crate::data::leases::{LeaseFile, LeaseNotPlaced, LeaseTask, Watcher};
 use crate::data::recall::Delivery;
 use crate::host::Description;
 use crate::host::lease::{Kind, LeaseError};
@@ -123,7 +124,8 @@ pub(super) enum Need {
 /// What a try for the lease leaves the tries to do.
 #[derive(Debug)]
 pub(super) enum Retry {
-    /// The lease is gained, or nothing waits for it any more.
+    /// The lease is gained, nothing waits for it any more, or the server
+    /// stops and takes no lease any more.
     Never,
     /// An opener the session cannot ask to give way blocks the lease. The
     /// kernel reports the change of the file that ends it before it stops
@@ -248,6 +250,9 @@ impl FileCache {
     }
 
     fn try_again(self: &Arc<Self>) -> Retry {
+        if self.leases.is_stopping() {
+            return Retry::Never;
+        }
         let kind = {
             let mut state = self.locked();
             if state.waiters == 0 {
@@ -408,7 +413,7 @@ impl FileCache {
                 let file = LeaseFile::new(&self.leases, description, None, self);
                 match self.leases.take(file.fd(), file.kind()) {
                     Ok(()) => state.lease_taken(file),
-                    Err(LeaseError::Blocked) => {
+                    Err(LeaseNotPlaced::Host(LeaseError::Blocked)) => {
                         state.lease = Lease::Wanted {
                             kept,
                             claimed: true,
@@ -417,7 +422,9 @@ impl FileCache {
                         };
                         return Ok(());
                     }
-                    Err(LeaseError::Unavailable(_)) => state.lease = Lease::Open(kept),
+                    Err(
+                        LeaseNotPlaced::Host(LeaseError::Unavailable(_)) | LeaseNotPlaced::Stopping,
+                    ) => state.lease = Lease::Open(kept),
                 }
             }
             lease => {
@@ -518,19 +525,28 @@ fn tries_run(lease: &Lease) -> bool {
 /// failure again, such as the error of the open that waited for the break of
 /// a lease, and fails the waiting requests with it. A wait for a break is
 /// recorded in `break_wait` while it lasts, and a wait for a break during
-/// which the tries were started again counts as any other try.
+/// which the tries were started again counts as any other try. A wait for a
+/// break that no open shows, as the server stops, ends the tries, which take
+/// no lease any more.
 async fn retry(break_wait: Arc<Mutex<BreakWait>>, mut try_again: impl FnMut() -> Retry) {
     let mut pause = Pause::default();
     loop {
         let blocked = match try_again() {
             Retry::Never => return,
-            Retry::After(first) if first.waits_for_break() => {
-                *locked_break_wait(&break_wait) = BreakWait::Waiting;
-                let failed = first.ended().await.is_err();
-                let waited = std::mem::take(&mut *locked_break_wait(&break_wait));
-                failed && waited == BreakWait::Waiting
-            }
-            Retry::After(first) => first.ended().await.is_err(),
+            Retry::After(first) => match first.break_ending() {
+                Some(break_ending) => {
+                    *locked_break_wait(&break_wait) = BreakWait::Waiting;
+                    let ended = break_ending.await;
+                    let waited = std::mem::take(&mut *locked_break_wait(&break_wait));
+                    match ended {
+                        BreakEnded::Opened(opened) => {
+                            opened.is_err() && waited == BreakWait::Waiting
+                        }
+                        BreakEnded::ServerStops => return,
+                    }
+                }
+                None => first.ended().await.is_err(),
+            },
             Retry::Reclaim => {
                 // No tries run in a loop that never lets the other tasks of
                 // the runtime run.
@@ -562,6 +578,9 @@ mod tests {
     use super::*;
     use crate::data::descriptor_budget::DescriptorBudget;
     use crate::data::leases::LeaseThread;
+    use crate::data::recall::Recalls;
+    use crate::data::rig::pinned_file;
+    use crate::data::tests::pending;
 
     /// The instants of the tries since the start, while each try but the last
     /// returns what `blocked` returns for its number.
@@ -638,6 +657,35 @@ mod tests {
         assert_paused(
             &tried,
             &[first, second, at_once, at_once, at_once, first, second],
+        );
+    }
+
+    /// Nothing cancels the tries, so a wait for the break that lasted until the
+    /// drain, as the wait of a request does, would keep the cache, and with it
+    /// the description of the session, for as long as the server runs.
+    #[tokio::test]
+    async fn tries_that_wait_for_a_break_end_once_the_server_stops_and_starts_no_open_for_it() {
+        let leases = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+        let scratch = TempDir::new("tries-stopping");
+        let (pinned, identity) = pinned_file(&scratch, "file");
+        let cache = FileCache::new(1, identity, &Recalls::new(), leases.leases());
+        leases.leases().recall_all().await;
+
+        let reading = Access {
+            read: true,
+            write: false,
+        };
+        let mut attempts = 0;
+        let mut tries = Box::pin(retry(Arc::default(), || {
+            attempts += 1;
+            Retry::After(cache.wait_for_break(&pinned, reading))
+        }));
+        assert!(!pending(&mut tries).await, "the tries end");
+        drop(tries);
+        assert_eq!(attempts, 1, "no try follows the stop");
+        assert!(
+            cache.locked().breaking.is_none(),
+            "no open starts once the server stops"
         );
     }
 

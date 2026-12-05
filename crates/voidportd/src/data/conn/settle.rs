@@ -22,7 +22,10 @@ use super::{Connection, Replies};
 /// When the connection this request arrived on closes during the wait, the
 /// request is cancelled and counts as never started, and the client sends it
 /// again. Two requests that name the connections of each other both end that
-/// way, because each closes the connection of the other before it waits.
+/// way, because each closes the connection of the other before it waits. A
+/// drain of the plane leaves the request unanswered too, since a connection
+/// that drains ends only once its requests have: the client sends it again
+/// after the restart.
 pub(super) async fn settle<P: Replies>(
     connection: Arc<Connection<P>>,
     bytes: Buffer,
@@ -51,9 +54,11 @@ pub(super) async fn settle<P: Replies>(
         Ok(link) => {
             link.stop();
             let mut own = connection.stopped();
+            let mut draining = connection.plane.draining();
             tokio::select! {
                 biased;
                 _ = own.wait_for(|stopped| *stopped) => return,
+                _ = draining.wait_for(|draining| *draining) => return,
                 () = link.ended() => {}
             }
         }

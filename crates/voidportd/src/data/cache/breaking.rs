@@ -11,6 +11,7 @@ use rustix::io::Errno;
 use tokio::sync::watch;
 
 use super::{Access, FileCache, open_with};
+use crate::data::leases::BreakOpen;
 use crate::data::unnamed::NodeFd;
 use crate::host::Description;
 
@@ -21,6 +22,17 @@ pub(super) enum OpenOutcome {
     /// The thread panicked in the open, and the panic hook reported the panic
     /// on that thread.
     Panicked,
+}
+
+/// How a wait for the break of a lease ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BreakEnded {
+    /// With the return of the open for the access of the wait, or with
+    /// `EINTR` where the runtime shuts down before the open runs.
+    Opened(Result<(), Errno>),
+    /// No open is in flight, and the server stops, so none starts: nothing
+    /// shows that the break is over.
+    ServerStops,
 }
 
 /// The open for `access` that waits for the break on a thread. `ended` holds
@@ -45,46 +57,53 @@ enum OpenForBreak {
         ended: watch::Receiver<Option<OpenOutcome>>,
         opening: Opening,
     },
+    /// None is in flight, and the server stops, so none starts.
+    Refused,
 }
 
 /// The side of [`Breaking`] that the thread owns. Once the thread is done
 /// with it, also where the open never runs or panics, the cache no longer
 /// has the open in flight, and only then do the waits learn how it ended, so
-/// that a wait for another access that goes on starts the next open.
+/// that a wait for another access that goes on starts the next open. The stop
+/// of the server waits for it to be done ([`BreakOpen`]).
 struct Opening {
     cache: Weak<FileCache>,
     returned: Option<Result<(), Errno>>,
     ended: watch::Sender<Option<OpenOutcome>>,
+    _admitted: BreakOpen,
 }
 
 impl FileCache {
     /// Waits until an open for `access` no longer waits for the break of a
-    /// lease, and fails with the error of that open. An open in flight for
+    /// lease, and ends with the return of that open. An open in flight for
     /// another access is waited for first. The open waits on a thread, which
     /// no lock of the server holds. The description it opens only shows that
     /// the break is over: kept open while the request runs again, it would
     /// block the lease that the open of the request takes on the description
-    /// of the session. Fails with `EINTR` where the runtime shuts down before
-    /// the open runs, and panics where the open panics.
+    /// of the session. Ends with `EINTR` where the runtime shuts down before
+    /// the open runs, and panics where the open panics. Once the server stops,
+    /// no open starts, and the wait ends with [`BreakEnded::ServerStops`].
     pub(super) async fn break_ended(
         self: &Arc<Self>,
         pinned: &NodeFd,
         access: Access,
-    ) -> Result<(), Errno> {
+    ) -> BreakEnded {
         loop {
-            let (mut ended, own) = self.join_break(pinned, access);
+            let Some((mut ended, own)) = self.join_break(pinned, access) else {
+                return BreakEnded::ServerStops;
+            };
             let outcome = ended
                 .wait_for(Option::is_some)
                 .await
                 .ok()
                 .and_then(|outcome| *outcome);
             match outcome {
-                Some(OpenOutcome::Returned(opened)) if own => return opened,
+                Some(OpenOutcome::Returned(opened)) if own => return BreakEnded::Opened(opened),
                 Some(OpenOutcome::Returned(_)) => {}
                 Some(OpenOutcome::Panicked) => {
                     panic!("lease-break open worker panicked")
                 }
-                None => return Err(Errno::INTR),
+                None => return BreakEnded::Opened(Err(Errno::INTR)),
             }
         }
     }
@@ -94,14 +113,15 @@ impl FileCache {
     /// the cache, which the thread takes as it ends. An open that finds no
     /// descriptor left evicts cache slots to make room. The thread is never
     /// joined: the waits learn how it ended, a panic included, through
-    /// [`Breaking::ended`].
+    /// [`Breaking::ended`]. `None` where no open is in flight and the server
+    /// stops.
     fn join_break(
         self: &Arc<Self>,
         pinned: &NodeFd,
         access: Access,
-    ) -> (watch::Receiver<Option<OpenOutcome>>, bool) {
+    ) -> Option<(watch::Receiver<Option<OpenOutcome>>, bool)> {
         match self.break_in_flight(access) {
-            OpenForBreak::InFlight { ended, own } => (ended, own),
+            OpenForBreak::InFlight { ended, own } => Some((ended, own)),
             OpenForBreak::Started { ended, opening } => {
                 let pinned = pinned.clone();
                 let leases = Arc::clone(&self.leases);
@@ -112,13 +132,14 @@ impl FileCache {
                         .map(drop);
                     opening.end(opened);
                 }));
-                (ended, true)
+                Some((ended, true))
             }
+            OpenForBreak::Refused => None,
         }
     }
 
     /// The open in flight, or else a new one for `access`, which the cache has
-    /// in flight once this returns.
+    /// in flight once this returns, unless the server stops.
     fn break_in_flight(self: &Arc<Self>, access: Access) -> OpenForBreak {
         let mut state = self.locked();
         if let Some(breaking) = &state.breaking {
@@ -127,6 +148,9 @@ impl FileCache {
                 own: breaking.access == access,
             };
         }
+        let Some(admitted) = self.leases.admit_break_open() else {
+            return OpenForBreak::Refused;
+        };
         let (sender, ended) = watch::channel(None);
         state.breaking = Some(Breaking {
             access,
@@ -138,6 +162,7 @@ impl FileCache {
                 cache: Arc::downgrade(self),
                 returned: None,
                 ended: sender,
+                _admitted: admitted,
             },
         }
     }
@@ -251,7 +276,7 @@ mod tests {
 
             let writer =
                 rustix::fs::open(&path, OFlags::RDWR, Mode::empty()).expect("the FIFO opens");
-            assert_eq!(read_wait.await, Ok(()));
+            assert_eq!(read_wait.await, BreakEnded::Opened(Ok(())));
             let (release, released) = mpsc::channel::<()>();
             let holding = tokio::task::spawn_blocking(move || released.recv());
             assert!(
@@ -264,13 +289,51 @@ mod tests {
 
             release.send(()).expect("the holding task waits");
             assert_eq!(holding.await.expect("the holding task returns"), Ok(()));
-            assert_eq!(write_wait.await, Ok(()));
+            assert_eq!(write_wait.await, BreakEnded::Opened(Ok(())));
             assert!(
                 cache.locked().breaking.is_none(),
                 "no open is left in flight"
             );
             drop(writer);
         });
+    }
+
+    #[tokio::test]
+    async fn the_stop_waits_for_the_open_for_a_break_in_flight_and_starts_no_other() {
+        let leases = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+        let scratch = TempDir::new("break-open-stop");
+        let path = fifo(&scratch);
+        let (pinned, identity) = pinned_path(&path);
+        let cache = FileCache::new(1, identity, &Recalls::new(), leases.leases());
+        let mut read_wait = Box::pin(cache.break_ended(&pinned, READING));
+        assert!(
+            pending(&mut read_wait).await,
+            "the open for reading waits for a writer"
+        );
+
+        let mut stopping = Box::pin(leases.leases().recall_all());
+        assert!(
+            pending(&mut stopping).await,
+            "the stop waits for the open in flight"
+        );
+        let writer = rustix::fs::open(&path, OFlags::RDWR, Mode::empty()).expect("the FIFO opens");
+        assert_eq!(read_wait.await, BreakEnded::Opened(Ok(())));
+        stopping.await;
+
+        assert_eq!(
+            cache.break_ended(&pinned, WRITING).await,
+            BreakEnded::ServerStops
+        );
+        assert!(
+            cache.locked().breaking.is_none(),
+            "no open starts once the server stops"
+        );
+        let request = cache.wait_for_break(&pinned, WRITING);
+        assert!(
+            pending(&mut Box::pin(request.ended())).await,
+            "the request waits until the drain cancels it"
+        );
+        drop(writer);
     }
 
     /// An open that panics, as a bug of the server in the open would.
