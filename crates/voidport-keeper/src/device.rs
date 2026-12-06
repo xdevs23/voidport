@@ -288,3 +288,6 @@ fn hand_window(window: Option<&mut Window>, server: &mut Server) -> Result<(), H
     server.frontend().set_backend_request_fd(&handed)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

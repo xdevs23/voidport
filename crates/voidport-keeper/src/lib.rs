@@ -38,7 +38,7 @@ use rustix::io::Errno;
 use vhost::vhost_user::{BackendReqHandler, Error as VhostUserError};
 use voidport_inotify::{SocketWatch, SocketWatchError};
 use voidport_session::backoff::Pauses;
-use voidport_vhost::backend::Handler;
+use voidport_vhost::backend::{ConnectionEnd, Handler};
 use voidport_vhost::device::FsConfig;
 use voidport_vhost::eventfd;
 
@@ -60,7 +60,7 @@ pub enum Error {
     #[error("failed to start DAX stale-range unmap thread")]
     UnmapThread(#[source] io::Error),
     #[error("the connection to QEMU failed")]
-    Qemu(#[source] VhostUserError),
+    Qemu(#[source] ConnectionEnd),
 }
 
 /// What the device gives the guest beyond the queues.
@@ -117,7 +117,7 @@ pub fn serve(qemu: UnixStream, server: &Path, config: Config) -> Result<(), Erro
             // A message can change what the connection to voidportd watches.
             Ok(()) => signal(&wake),
             Err(VhostUserError::Disconnected) => break Ok(()),
-            Err(error) => break Err(Error::Qemu(error)),
+            Err(error) => break Err(Error::Qemu(error.into())),
         }
     };
     ending.end();

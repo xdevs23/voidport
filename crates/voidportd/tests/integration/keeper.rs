@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::thread::JoinHandle;
 
 use crate::frontend::{
-    Device, EVENT_INDEX, FEATURES, INDIRECT, REPLY_LEN, Sent, Wait, body, frame, frame_chain,
-    guest_memory, hello, lock, open, state_with_vhost_user,
+    Device, EVENT_INDEX, FEATURES, ForeignRegions, INDIRECT, MEMORY_SLOTS_PROTOCOL, REPLY_LEN,
+    Sent, Wait, body, frame, frame_chain, guest_memory, hello, lock, open, state_with_vhost_user,
 };
 use crate::leasing::{leased_open, leasing_session};
 use crate::window::{
@@ -240,6 +240,44 @@ fn a_restart_of_voidportd_ends_the_sessions_of_the_device_and_new_ones_open_afte
         .frontend
         .get_features()
         .expect("the keeper still answers QEMU");
+    drop(device);
+    fixture.end_keeper();
+}
+
+/// QEMU hands the keeper the regions another device maps, which the keeper
+/// leaves unmapped and never hands on to voidportd, also not to the
+/// voidportd that runs after a restart, and removes them again, while the
+/// device goes on serving.
+#[test]
+fn regions_of_another_device_that_cannot_be_mapped_leave_the_keeper_serving() {
+    let (mut fixture, qemu) = Fixture::start("keeper-foreign-regions");
+    let (memory, file) = guest_memory();
+    let mut device =
+        Device::set_up_taking(qemu, &memory, &file, 1, FEATURES, MEMORY_SLOTS_PROTOCOL);
+    device
+        .frontend
+        .set_hdr_flags(VhostUserHeaderFlag::NEED_REPLY);
+    hello_once_served(&mut device, &fixture, 1);
+    let foreign = ForeignRegions::new();
+
+    for region in &foreign.regions() {
+        device
+            .frontend
+            .add_mem_region(region)
+            .expect("the keeper takes the region");
+    }
+    hello_once_served(&mut device, &fixture, 2);
+    fixture.kill_voidportd();
+    fixture.start_voidportd();
+    hello_once_served(&mut device, &fixture, 3);
+    for region in &foreign.regions() {
+        device
+            .frontend
+            .remove_mem_region(region)
+            .expect("the keeper takes the removal");
+    }
+    hello_once_served(&mut device, &fixture, 4);
+
     drop(device);
     fixture.end_keeper();
 }

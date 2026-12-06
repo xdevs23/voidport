@@ -7,9 +7,9 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 use crate::frontend::{
-    Device, EVENT_INDEX, FEATURES, INDIRECT, QUEUE_SIZE, REPLY_LEN, Sent, Wait, body, frame,
-    frame_chain, guest_memory, hello, lock, open, open_in_session, open_with,
-    state_with_vhost_user,
+    Device, EVENT_INDEX, FEATURES, ForeignRegions, INDIRECT, MEMORY_SLOTS_PROTOCOL, QUEUE_SIZE,
+    REPLY_LEN, Sent, Wait, body, frame, frame_chain, guest_memory, hello, lock, open,
+    open_in_session, open_with, state_with_vhost_user,
 };
 use crate::leasing::{leased_open, leasing_session};
 use crate::window::{
@@ -20,6 +20,8 @@ use rustix::io::Errno;
 use support::fixture::Fixture;
 use support::wire::{ROOT, WireClient, setattr_request, status};
 use support::{RunningServer, TempDir, daemon_config};
+use vhost::vhost_user::VhostUserFrontend as _;
+use vhost::vhost_user::message::VhostUserHeaderFlag;
 use vm_memory::GuestMemoryMmap;
 use voidport_control::SessionSummary;
 use voidport_linux_limits::LIMITS;
@@ -386,6 +388,40 @@ fn a_frontend_that_goes_away_ends_the_sessions_of_its_device() {
 
     device.disconnect();
     server.running.until(|| server.sessions().is_empty());
+}
+
+/// The frontend hands the device the regions another device maps, which the
+/// device leaves unmapped, and removes them again, while the device goes on
+/// serving its queue.
+#[test]
+fn regions_of_another_device_that_cannot_be_mapped_leave_the_device_serving() {
+    let server = Server::start("virtio-foreign-regions");
+    let (memory, file) = guest_memory();
+    let stream = UnixStream::connect(&server.socket).expect("the listener accepts");
+    let mut device =
+        Device::set_up_taking(stream, &memory, &file, 1, FEATURES, MEMORY_SLOTS_PROTOCOL);
+    device
+        .frontend
+        .set_hdr_flags(VhostUserHeaderFlag::NEED_REPLY);
+    let foreign = ForeignRegions::new();
+
+    for region in &foreign.regions() {
+        device
+            .frontend
+            .add_mem_region(region)
+            .expect("the device takes the region");
+    }
+    let reply = device.exchange(&server, 0, 1, &hello(1), &[], &[REPLY_LEN]);
+    assert_eq!(status_of(&reply), 0);
+    for region in &foreign.regions() {
+        device
+            .frontend
+            .remove_mem_region(region)
+            .expect("the device takes the removal");
+    }
+    let reply = device.exchange(&server, 0, 2, &hello(2), &[], &[REPLY_LEN]);
+    assert_eq!(status_of(&reply), 0);
+    assert_eq!(server.sessions().len(), 2);
 }
 
 #[test]

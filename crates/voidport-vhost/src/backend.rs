@@ -233,8 +233,58 @@ pub fn not_offered<T>() -> Result<T> {
     Err(Error::InvalidOperation("not offered by the device"))
 }
 
+/// The error the frontend is sent for a message the backend failed with
+/// `error`, which keeps `error` with its causes for [`ConnectionEnd`].
 pub fn failed(error: impl std::error::Error + Send + Sync + 'static) -> Error {
     Error::ReqHandlerError(std::io::Error::other(error))
+}
+
+/// Why the connection of a frontend ended: the backend failed a message, with
+/// the error it failed with and its causes, a message was invalid or not
+/// supported by the device, or the connection itself ended. The vhost-user library keeps the error of a
+/// failed message without giving it as the source of its own error, so its
+/// causes are lost to a log of that error.
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectionEnd {
+    #[error("the device failed a vhost-user message")]
+    FailedMessage(#[source] std::io::Error),
+    #[error("a vhost-user message was invalid or not supported by the device")]
+    RefusedMessage(#[source] Error),
+    #[error("the vhost-user connection closed or broke")]
+    Connection(#[source] Error),
+}
+
+impl From<Error> for ConnectionEnd {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::ReqHandlerError(cause) => Self::FailedMessage(cause),
+            Error::PartialMessage
+            | Error::Disconnected
+            | Error::SocketConnect(_)
+            | Error::SocketError(_)
+            | Error::SocketBroken(_)
+            | Error::SocketRetry(_)
+            | Error::InvalidSocketFd(_)
+            | Error::NotUnixSocket
+            | Error::NotStreamSocket => Self::Connection(error),
+            Error::InvalidParam
+            | Error::InvalidOperation(_)
+            | Error::InactiveFeature(_)
+            | Error::InactiveOperation(_)
+            | Error::InvalidMessage
+            | Error::OversizedMsg
+            | Error::IncorrectFds
+            | Error::FeatureMismatch
+            // The handling of a message from the frontend never returns these:
+            // they come from the frontend side of the library, the channel of
+            // the backend's own requests, and the making of memory files.
+            | Error::BackendInternalError
+            | Error::FrontendInternalError
+            | Error::MemFdCreateError
+            | Error::FileTruncateError
+            | Error::MemFdSealError => Self::RefusedMessage(error),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -716,6 +766,80 @@ mod tests {
             .collect();
         let mut device = device.lock().expect("the device after the frontend left");
         assert_eq!(device.backend().memory_regions, kept);
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("the outer error")]
+    struct Outer(#[source] Inner);
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("the inner error")]
+    struct Inner;
+
+    /// The message of `end` and of each of its causes, outermost first.
+    fn causes(end: &ConnectionEnd) -> Vec<String> {
+        std::iter::successors(Some(end as &(dyn std::error::Error + 'static)), |&error| {
+            error.source()
+        })
+        .map(ToString::to_string)
+        .collect()
+    }
+
+    #[test]
+    fn the_end_of_a_connection_at_a_failed_message_keeps_every_cause_of_its_error() {
+        let end = ConnectionEnd::from(failed(Outer(Inner)));
+        assert!(matches!(end, ConnectionEnd::FailedMessage(_)));
+        assert_eq!(
+            causes(&end)[1..],
+            [Outer(Inner).to_string(), Inner.to_string()]
+        );
+    }
+
+    #[test]
+    fn the_end_of_a_connection_itself_keeps_the_error_of_the_library() {
+        let end = ConnectionEnd::from(Error::Disconnected);
+        assert!(matches!(
+            end,
+            ConnectionEnd::Connection(Error::Disconnected)
+        ));
+        assert_eq!(causes(&end)[1..], [Error::Disconnected.to_string()]);
+    }
+
+    fn broken_socket() -> std::io::Error {
+        std::io::Error::from(std::io::ErrorKind::BrokenPipe)
+    }
+
+    #[test]
+    fn a_socket_that_closed_or_broke_ends_the_connection_itself() {
+        let ended = [
+            Error::Disconnected,
+            Error::PartialMessage,
+            Error::SocketBroken(broken_socket()),
+            Error::SocketError(broken_socket()),
+            Error::SocketRetry(broken_socket()),
+        ];
+        for error in ended {
+            let shown = error.to_string();
+            let end = ConnectionEnd::from(error);
+            assert!(matches!(end, ConnectionEnd::Connection(_)), "{shown}");
+            assert_eq!(causes(&end)[1..], [shown]);
+        }
+    }
+
+    #[test]
+    fn an_invalid_or_unsupported_message_ends_the_connection_as_a_refused_message() {
+        let refused = [
+            Error::InvalidParam,
+            Error::InvalidOperation("not offered by the device"),
+            Error::InvalidMessage,
+            Error::IncorrectFds,
+        ];
+        for error in refused {
+            let shown = error.to_string();
+            let end = ConnectionEnd::from(error);
+            assert!(matches!(end, ConnectionEnd::RefusedMessage(_)), "{shown}");
+            assert_eq!(causes(&end)[1..], [shown]);
+        }
     }
 
     #[test]

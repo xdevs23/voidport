@@ -128,18 +128,33 @@ impl Backend for Device {
     fn set_mem_table(&mut self, regions: &[VhostUserMemoryRegion], files: Vec<File>) -> Result<()> {
         let memory = Memory::map(regions, files).map_err(failed)?;
         let handed = memory.regions();
-        self.memory = Some(memory);
-        let _forwarded = self.forward(|frontend| frontend.set_mem_table(&handed));
+        let previous = self.memory.replace(memory);
+        if !handed.is_empty() {
+            let _forwarded = self.forward(|frontend| frontend.set_mem_table(&handed));
+            return Ok(());
+        }
+        // The vhost-user library refuses to send a table without regions, so
+        // voidportd drops the regions it was handed one at a time.
+        for region in previous.iter().flat_map(Memory::regions) {
+            if !matches!(
+                self.forward(|frontend| frontend.remove_mem_region(&region)),
+                Forwarded::Replied(())
+            ) {
+                break;
+            }
+        }
         Ok(())
     }
 
     fn add_mem_region(&mut self, region: &VhostUserMemoryRegion, file: File) -> Result<()> {
-        let handed = self
+        let added = self
             .memory
             .get_or_insert_with(Memory::default)
             .add(region, file)
             .map_err(failed)?;
-        let _forwarded = self.forward(|frontend| frontend.add_mem_region(&handed));
+        if let Some(handed) = added {
+            let _forwarded = self.forward(|frontend| frontend.add_mem_region(&handed));
+        }
         Ok(())
     }
 
@@ -150,7 +165,9 @@ impl Backend for Device {
             .ok_or(Error::InvalidParam)?
             .remove(region)
             .map_err(failed)?;
-        let _forwarded = self.forward(|frontend| frontend.remove_mem_region(&removed.info()));
+        if let Some(removed) = removed {
+            let _forwarded = self.forward(|frontend| frontend.remove_mem_region(&removed.info()));
+        }
         Ok(())
     }
 

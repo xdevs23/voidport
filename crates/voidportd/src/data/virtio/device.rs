@@ -7,7 +7,7 @@ use vhost::vhost_user::{Error, VhostUserProtocolFeatures};
 use voidport_vhost::backend::{Address, Backend, Result, failed};
 use voidport_vhost::device::PROTOCOL_FEATURES;
 use voidport_vhost::inflight::Inflight;
-use voidport_vhost::memory::{self, Translations};
+use voidport_vhost::memory::{self, MemoryChange, RegionTable};
 use voidport_vhost::queue::Features;
 
 use super::dax::DaxShmem;
@@ -27,7 +27,7 @@ pub(super) struct Device {
     features: Features,
     protocol: VhostUserProtocolFeatures,
     mapped: Arc<Mapped>,
-    translations: Translations,
+    region_table: RegionTable,
     in_flight: Option<Arc<Inflight>>,
     rings: BTreeMap<u8, Ring>,
     window: Arc<DaxShmem>,
@@ -40,7 +40,7 @@ impl Device {
             features: Features::default(),
             protocol: VhostUserProtocolFeatures::empty(),
             mapped: Arc::default(),
-            translations: Translations::default(),
+            region_table: RegionTable::default(),
             in_flight: None,
             rings: BTreeMap::new(),
             window,
@@ -61,6 +61,13 @@ impl Device {
     fn ring(&mut self, index: u8) -> &mut Ring {
         self.rings.entry(index).or_default()
     }
+
+    /// The guest memory as a region added or removed left it.
+    fn replace_memory(&self, change: MemoryChange) {
+        if let MemoryChange::Mapped(memory) = change {
+            self.mapped.replace(memory);
+        }
+    }
 }
 
 impl Backend for Device {
@@ -79,23 +86,23 @@ impl Backend for Device {
     }
 
     fn set_mem_table(&mut self, regions: &[VhostUserMemoryRegion], files: Vec<File>) -> Result<()> {
-        let (memory, translations) = memory::map(regions, files).map_err(failed)?;
+        let (memory, table) = memory::map(regions, files).map_err(failed)?;
         self.mapped.replace(memory);
-        self.translations = translations;
+        self.region_table = table;
         Ok(())
     }
 
     fn add_mem_region(&mut self, region: &VhostUserMemoryRegion, file: File) -> Result<()> {
-        let memory = memory::add_region(&self.mapped.get(), &mut self.translations, region, file)
+        let added = memory::add_region(&self.mapped.get(), &mut self.region_table, region, file)
             .map_err(failed)?;
-        self.mapped.replace(memory);
+        self.replace_memory(added);
         Ok(())
     }
 
     fn remove_mem_region(&mut self, region: &VhostUserMemoryRegion) -> Result<()> {
-        let memory = memory::remove_region(&self.mapped.get(), &mut self.translations, region)
+        let removed = memory::remove_region(&self.mapped.get(), &mut self.region_table, region)
             .map_err(failed)?;
-        self.mapped.replace(memory);
+        self.replace_memory(removed);
         Ok(())
     }
 
@@ -106,7 +113,7 @@ impl Backend for Device {
 
     fn set_vring_addr(&mut self, index: u8, address: Address) -> Result<()> {
         let layout = address
-            .layout(&self.translations)
+            .layout(self.region_table.translations())
             .ok_or(Error::InvalidParam)?;
         self.ring(index).set_layout(layout);
         Ok(())

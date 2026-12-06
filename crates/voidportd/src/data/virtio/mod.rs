@@ -15,7 +15,7 @@ use std::thread::JoinHandle;
 use tokio::runtime::Handle;
 use vhost::vhost_user::BackendReqHandler;
 use voidport_memory::Memory;
-use voidport_vhost::backend::Handler;
+use voidport_vhost::backend::{ConnectionEnd, Handler};
 
 use self::dax::DaxShmem;
 use self::device::Device;
@@ -122,7 +122,11 @@ fn converse(
             break error;
         }
     };
-    tracing::debug!(error = %ended, "a vhost-user connection ended");
+    let ended = ConnectionEnd::from(ended);
+    tracing::debug!(
+        error = &ended as &(dyn std::error::Error + 'static),
+        "a vhost-user connection ended"
+    );
     device
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

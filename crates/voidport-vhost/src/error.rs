@@ -7,14 +7,12 @@ use vm_memory::mmap::MmapRegionError;
 pub enum Error {
     #[error("{regions} regions of guest memory came with {files} files")]
     UnpairedRegions { regions: usize, files: usize },
-    #[error("the file of a region of guest memory cannot be mapped")]
-    RegionFile(#[source] Unmappable),
-    #[error("a region of guest memory could not be mapped")]
-    MapRegion(#[source] MmapRegionError),
     #[error("a region of guest memory lies past the end of the address space")]
     RegionPastEnd,
     #[error("the regions of guest memory overlap")]
     CollectRegions(#[source] GuestRegionCollectionError),
+    #[error("a region of guest memory overlaps a region whose file cannot be mapped")]
+    UnmappedOverlap,
     #[error("guest memory region to remove was not found")]
     RemoveRegion(#[source] GuestRegionCollectionError),
     #[error("the size or the alignment of a queue is not one virtio allows")]
@@ -59,8 +57,14 @@ pub enum FsConfigError {
 pub enum Unmappable {
     #[error("the size or the seals of the file could not be read")]
     Inspect(#[source] io::Error),
+    #[error("the file is not a regular file, so the device cannot check where the file ends")]
+    NotRegularFile,
     #[error("the part to be mapped runs past the end of the file")]
     PastEnd,
     #[error("the memory file lacks the seal against shrinking")]
     Shrinkable,
+    /// The file passed the checks above, yet `mmap` failed on it, as it does
+    /// on the file of a device that reports a length.
+    #[error("the mmap call on the file failed")]
+    Map(#[source] MmapRegionError),
 }

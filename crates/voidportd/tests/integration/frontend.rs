@@ -92,6 +92,58 @@ pub fn guest_memory() -> (GuestMemoryMmap, File) {
     (memory, file)
 }
 
+/// The protocol features of a frontend that adds and removes the regions of
+/// guest memory one at a time, as QEMU does.
+pub const MEMORY_SLOTS_PROTOCOL: VhostUserProtocolFeatures =
+    VhostUserProtocolFeatures::REPLY_ACK.union(VhostUserProtocolFeatures::CONFIGURE_MEM_SLOTS);
+
+/// The regions another device of the frontend maps into its BAR, which the
+/// frontend hands every device: one from a render node, a character device
+/// that reports a length of zero, and one from a memory file that can still
+/// shrink.
+pub struct ForeignRegions {
+    render_node: File,
+    shrinkable: File,
+}
+
+impl ForeignRegions {
+    const PAGE: u64 = 0x1000;
+
+    pub fn new() -> Self {
+        let shrinkable = File::from(
+            memfd_create(
+                "voidport-foreign",
+                MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+            )
+            .expect("a memfd"),
+        );
+        shrinkable
+            .set_len(Self::PAGE)
+            .expect("the memfd has its length");
+        Self {
+            render_node: File::open("/dev/null").expect("a character device"),
+            shrinkable,
+        }
+    }
+
+    /// The regions, with descriptors that stay open as long as `self`.
+    pub fn regions(&self) -> [VhostUserMemoryRegionInfo; 2] {
+        [
+            (0x1_0000_0000, 0x7f80_0000_0000, &self.render_node),
+            (0x2_0000_0000, 0x7f90_0000_0000, &self.shrinkable),
+        ]
+        .map(
+            |(guest_phys_addr, userspace_addr, file)| VhostUserMemoryRegionInfo {
+                guest_phys_addr,
+                memory_size: Self::PAGE,
+                userspace_addr,
+                mmap_offset: 0,
+                mmap_handle: file.as_raw_fd(),
+            },
+        )
+    }
+}
+
 fn descriptor_flag(flag: u32) -> u16 {
     u16::try_from(flag).expect("a descriptor flag fits the field")
 }
