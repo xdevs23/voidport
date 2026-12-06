@@ -4,11 +4,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::sync::watch;
 use voidport_control::NamespaceName;
 use voidport_memory::{Memory, PressuredMemory};
+use voidport_tasks::Tasks;
 
 use super::descriptor_budget::DescriptorBudget;
 use super::ids::Generations;
 use super::ino::InoAllocator;
-use super::leases::{LeaseTask, LeaseThread, Leases};
+use super::leases::{LeaseThread, Leases};
 use super::locks::SynthesizedFlocks;
 use super::open::OpenConnections;
 use super::pool::Pool;
@@ -59,14 +60,16 @@ pub struct DataPlane {
     open_connections: Arc<OpenConnections>,
     identity: Identity,
     pool: Pool,
+    /// Serves the requests that give leases up, so they never wait behind the
+    /// requests that ask [`Self::pool`] for a thread.
+    recall_pool: Pool,
     memory: Arc<Memory>,
     signer: Signer,
+    /// Declared before [`Self::leases`], so its tasks are aborted before the
+    /// lease thread stops.
+    _tasks: Tasks,
     leases: LeaseThread,
     synthesized_flocks: Arc<SynthesizedFlocks>,
-    _telling: LeaseTask,
-    _reclaiming: LeaseTask,
-    _pressing: LeaseTask,
-    _shrinking: LeaseTask,
     draining: watch::Sender<bool>,
     /// `Some` from the drain until every stream connection has ended.
     ended_in_drain: Mutex<Option<Vec<Ended>>>,
@@ -74,7 +77,11 @@ pub struct DataPlane {
 
 impl DataPlane {
     /// The start time of the server is taken here: every synthesized directory
-    /// presents it.
+    /// presents it. The tasks of the plane run on the runtime of the caller.
+    ///
+    /// # Panics
+    ///
+    /// Outside a Tokio runtime.
     pub fn new(
         service: &Service,
         signer: Signer,
@@ -86,35 +93,35 @@ impl DataPlane {
             .take_unnamed_receiver()
             .ok_or(PlaneError::HandedOverTaken)?;
         let sessions = service.sessions();
-        let leases = LeaseThread::start(Arc::clone(&budget)).map_err(PlaneError::Leases)?;
-        let telling = leases
-            .leases()
-            .spawn(tell_handed_over(handed_over, Arc::downgrade(&sessions)));
+        let requests = tokio::runtime::Handle::current();
+        let leases = LeaseThread::start(Arc::clone(&budget), requests.clone())
+            .map_err(PlaneError::Leases)?;
+        let tasks = Tasks::new("the data plane");
+        tasks.spawn_on(
+            tell_handed_over(handed_over, Arc::downgrade(&sessions)),
+            &requests,
+        );
         let generations = Generations::seeded();
         let pool = Pool::new().map_err(PlaneError::Pool)?;
+        let recall_pool = Pool::new().map_err(PlaneError::Pool)?;
         let releases = Arc::new(Releases::new());
-        let reclaiming = leases.leases().spawn(reclaim::reclaim(
-            pool.idle(),
-            Arc::clone(&memory),
-            Arc::clone(&releases),
-        ));
-        let pressing = leases.leases().spawn(outside);
+        tasks.spawn_on(
+            reclaim::reclaim(pool.idle(), Arc::clone(&memory), Arc::clone(&releases)),
+            &requests,
+        );
+        tasks.spawn_on(outside, &requests);
         let ino = Arc::new(InoAllocator::new(generations, &memory, &releases));
-        let shrinking = leases.leases().spawn(shrink_under_pressure(
-            Arc::clone(&memory),
-            Arc::clone(&budget),
-            Arc::clone(&ino),
-        ));
+        tasks.spawn_on(
+            shrink_under_pressure(Arc::clone(&memory), Arc::clone(&budget), Arc::clone(&ino)),
+            &requests,
+        );
         Ok(Arc::new(Self {
             namespaces: service.published(),
             sessions,
             open_connections: service.open_connections(),
             leases,
             synthesized_flocks: SynthesizedFlocks::new(&memory),
-            _telling: telling,
-            _reclaiming: reclaiming,
-            _pressing: pressing,
-            _shrinking: shrinking,
+            _tasks: tasks,
             identity: Identity {
                 ino,
                 generations,
@@ -123,6 +130,7 @@ impl DataPlane {
                 releases,
             },
             pool,
+            recall_pool,
             memory,
             signer,
             draining: watch::channel(false).0,
@@ -138,6 +146,18 @@ impl DataPlane {
     #[must_use]
     pub fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    #[must_use]
+    pub fn recall_pool(&self) -> &Pool {
+        &self.recall_pool
+    }
+
+    /// Waits for the host calls in flight, so it belongs where the server
+    /// stops, after every request ended.
+    pub async fn close(&self) {
+        self.pool.close().await;
+        self.recall_pool.close().await;
     }
 
     #[must_use]

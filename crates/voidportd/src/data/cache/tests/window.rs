@@ -21,7 +21,8 @@ fn refused_while_recalled(grant: &Grant) -> bool {
 
 #[tokio::test]
 async fn a_mapping_fails_at_once_while_the_lease_is_recalled_and_goes_on_once_it_is_held_again() {
-    let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+    let thread = LeaseThread::start(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+        .expect("the lease thread starts");
     let scratch = TempDir::new("window-recalled");
     let queue = NotificationQueue::new();
     let recalls = Recalls::new();

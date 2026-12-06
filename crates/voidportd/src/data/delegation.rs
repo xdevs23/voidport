@@ -347,7 +347,9 @@ mod tests {
     }
 
     async fn rig(name: &str, renewed: bool) -> Rig {
-        let thread = LeaseThread::start(DescriptorBudget::new(4)).expect("the lease thread starts");
+        let thread =
+            LeaseThread::start(DescriptorBudget::new(4), tokio::runtime::Handle::current())
+                .expect("the lease thread starts");
         let scratch = TempDir::new(name);
         let (pinned, identity) = pinned_file(&scratch, "file");
         let queue = NotificationQueue::new();

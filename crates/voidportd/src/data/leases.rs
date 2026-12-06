@@ -77,6 +77,7 @@ pub struct Leases {
     break_opens_ended: Notify,
     budget: Arc<DescriptorBudget>,
     runtime: tokio::runtime::Handle,
+    requests: tokio::runtime::Handle,
     closes: Closes,
     watches: Mutex<Watches>,
     caches: ByIdentity<FileCache>,
@@ -201,7 +202,12 @@ pub struct LeaseThread {
 }
 
 impl LeaseThread {
-    pub fn start(budget: Arc<DescriptorBudget>) -> io::Result<Self> {
+    /// The tasks of the requests that wait for a lease run on `requests`, and
+    /// the breaks are read on a thread of its own.
+    pub fn start(
+        budget: Arc<DescriptorBudget>,
+        requests: tokio::runtime::Handle,
+    ) -> io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -211,7 +217,7 @@ impl LeaseThread {
             .name("voidportd-leases".into())
             .spawn(move || {
                 runtime.block_on(async {
-                    match Leases::serve_here(budget) {
+                    match Leases::serve_here(budget, requests) {
                         Ok((leases, serving)) => {
                             if started.send(Ok(Arc::clone(&leases))).is_ok() {
                                 tokio::select! {
@@ -260,6 +266,7 @@ impl Leases {
     /// those of the mount table.
     pub fn serve_here(
         budget: Arc<DescriptorBudget>,
+        requests: tokio::runtime::Handle,
     ) -> io::Result<(Arc<Self>, impl Future<Output = ()> + use<>)> {
         let breaks = Breaks::install()?;
         let closes = Closes::new()?;
@@ -270,6 +277,7 @@ impl Leases {
             break_opens_ended: Notify::new(),
             budget,
             runtime,
+            requests,
             closes,
             watches: Mutex::new(Watches {
                 watchers: HashMap::new(),
@@ -487,6 +495,10 @@ impl Leases {
 
     pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> LeaseTask {
         LeaseTask(self.runtime.spawn(task).abort_handle())
+    }
+
+    pub fn spawn_for_requests(&self, task: impl Future<Output = ()> + Send + 'static) -> LeaseTask {
+        LeaseTask(self.requests.spawn(task).abort_handle())
     }
 
     async fn dispatch(&self, breaks: &Breaks) {
@@ -866,7 +878,8 @@ mod tests {
     #[tokio::test]
     async fn no_lease_is_granted_once_the_serving_was_dropped_before_it_ran() {
         let (leases, serving) =
-            Leases::serve_here(DescriptorBudget::new(1)).expect("the leases are served");
+            Leases::serve_here(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+                .expect("the leases are served");
         drop(serving);
         let scratch = TempDir::new("leases-unserved");
         let file = std::fs::File::open(scratch.write("file", b"data")).expect("the file opens");

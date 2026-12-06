@@ -252,7 +252,8 @@ mod tests {
             .expect("the runtime starts");
         runtime.block_on(async {
             let leases =
-                LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+                LeaseThread::start(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+                    .expect("the lease thread starts");
             let scratch = TempDir::new("break-other-access");
             let path = fifo(&scratch);
             let (pinned, identity) = pinned_path(&path);
@@ -300,7 +301,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_stop_waits_for_the_open_for_a_break_in_flight_and_starts_no_other() {
-        let leases = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+        let leases =
+            LeaseThread::start(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+                .expect("the lease thread starts");
         let scratch = TempDir::new("break-open-stop");
         let path = fifo(&scratch);
         let (pinned, identity) = pinned_path(&path);
@@ -345,7 +348,9 @@ mod tests {
     /// down, and the tries for the lease would wait again for the break.
     #[tokio::test]
     async fn a_panic_of_the_open_for_a_break_panics_the_waits_for_it() {
-        let leases = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+        let leases =
+            LeaseThread::start(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+                .expect("the lease thread starts");
         let scratch = TempDir::new("break-open-panics");
         let (pinned, identity) = pinned_file(&scratch, "file");
         let cache = FileCache::new(1, identity, &Recalls::new(), leases.leases());

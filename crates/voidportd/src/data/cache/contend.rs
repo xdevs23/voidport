@@ -191,11 +191,13 @@ impl Tries {
     fn start(cache: &Arc<FileCache>) -> Self {
         let break_wait = Arc::new(Mutex::new(BreakWait::default()));
         let tried_cache = Arc::downgrade(cache);
-        let task = cache.leases.spawn(retry(Arc::clone(&break_wait), move || {
-            tried_cache
-                .upgrade()
-                .map_or(Retry::Never, |cache| cache.try_again())
-        }));
+        let task = cache
+            .leases
+            .spawn_for_requests(retry(Arc::clone(&break_wait), move || {
+                tried_cache
+                    .upgrade()
+                    .map_or(Retry::Never, |cache| cache.try_again())
+            }));
         Self { task, break_wait }
     }
 
@@ -665,7 +667,9 @@ mod tests {
     /// the description of the session, for as long as the server runs.
     #[tokio::test]
     async fn tries_that_wait_for_a_break_end_once_the_server_stops_and_starts_no_open_for_it() {
-        let leases = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+        let leases =
+            LeaseThread::start(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+                .expect("the lease thread starts");
         let scratch = TempDir::new("tries-stopping");
         let (pinned, identity) = pinned_file(&scratch, "file");
         let cache = FileCache::new(1, identity, &Recalls::new(), leases.leases());
@@ -783,7 +787,8 @@ mod tests {
     async fn tries_that_wait_for_the_break_of_the_lease_of_another_server_stay_in_that_wait() {
         let leases = ServedLeases::start(DescriptorBudget::new(2));
         let other_server =
-            LeaseThread::start(DescriptorBudget::new(2)).expect("the lease thread starts");
+            LeaseThread::start(DescriptorBudget::new(2), tokio::runtime::Handle::current())
+                .expect("the lease thread starts");
         let scratch = TempDir::new("tries-blocked");
         let path = scratch.write("file", b"data");
         let writing = Session::start(&leases.leases, &path, 1).await;

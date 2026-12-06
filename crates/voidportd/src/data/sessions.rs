@@ -244,8 +244,8 @@ impl Drop for Registered {
     }
 }
 
-/// Runs on the lease thread, woken by each descriptor handed over, until the
-/// task is aborted or the sessions are gone.
+/// Runs on the runtime of the requests, woken by each descriptor handed over,
+/// until the task is aborted or the sessions are gone.
 pub async fn tell_handed_over(handed_over: HandedOver, sessions: Weak<Sessions>) {
     loop {
         let unnamed = handed_over.next().await;

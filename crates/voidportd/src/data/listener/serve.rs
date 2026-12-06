@@ -470,7 +470,7 @@ impl DataListeners {
         self.plane.drain();
         self.connections.end().await;
         self.plane.drained();
-        self.plane.pool().close().await;
+        self.plane.close().await;
     }
 
     /// Ignores poisoning: a panicking holder leaves the list well-formed.

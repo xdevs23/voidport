@@ -83,7 +83,8 @@ async fn a_recall_without_a_reply_closes_once_the_window_has_surely_passed() {
 
 #[tokio::test]
 async fn a_read_into_the_page_cache_goes_on_while_the_budget_is_full() {
-    let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+    let thread = LeaseThread::start(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+        .expect("the lease thread starts");
     let scratch = TempDir::new("fill-full-budget");
     let recalls = Recalls::new();
     recalls.route(Some(&NotificationQueue::new()));
@@ -100,7 +101,8 @@ async fn a_read_into_the_page_cache_goes_on_while_the_budget_is_full() {
 
 #[tokio::test]
 async fn a_read_into_the_page_cache_asks_no_lease_back() {
-    let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+    let thread = LeaseThread::start(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+        .expect("the lease thread starts");
     let scratch = TempDir::new("fill-asks-nothing");
     let queue = NotificationQueue::new();
     let recalls = Recalls::new();
@@ -126,7 +128,8 @@ async fn a_read_into_the_page_cache_asks_no_lease_back() {
 
 #[tokio::test]
 async fn a_lease_takes_a_slot_once_its_last_handle_is_closed_or_is_given_up() {
-    let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+    let thread = LeaseThread::start(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+        .expect("the lease thread starts");
     let scratch = TempDir::new("lease-slot-on-close");
     let queue = NotificationQueue::new();
     let recalls = Recalls::new();
@@ -163,7 +166,8 @@ async fn a_lease_takes_a_slot_once_its_last_handle_is_closed_or_is_given_up() {
 
 #[tokio::test]
 async fn a_lease_settled_by_a_recall_is_given_up_once_its_last_handle_finds_no_slot() {
-    let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+    let thread = LeaseThread::start(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+        .expect("the lease thread starts");
     let scratch = TempDir::new("settle-without-slot");
     let queue = NotificationQueue::new();
     let recalls = Recalls::new();
@@ -202,7 +206,8 @@ async fn a_lease_settled_by_a_recall_is_given_up_once_its_last_handle_finds_no_s
 
 #[tokio::test]
 async fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
-    let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+    let thread = LeaseThread::start(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+        .expect("the lease thread starts");
     let scratch = TempDir::new("fill-renewal");
     let (pinned, identity) = pinned_file(&scratch, "file");
     let recalls = Recalls::new();
@@ -226,7 +231,8 @@ async fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
 
 #[tokio::test]
 async fn a_read_into_the_page_cache_fails_with_eio_once_the_lease_thread_has_ended() {
-    let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+    let thread = LeaseThread::start(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+        .expect("the lease thread starts");
     let scratch = TempDir::new("fill-unleased");
     let (pinned, identity) = pinned_file(&scratch, "file");
     let recalls = Recalls::new();
@@ -249,7 +255,8 @@ async fn a_read_into_the_page_cache_fails_with_eio_once_the_lease_thread_has_end
 
 #[tokio::test]
 async fn a_read_into_the_page_cache_waits_for_an_open_that_widens_the_description() {
-    let thread = LeaseThread::start(DescriptorBudget::new(2)).expect("the lease thread starts");
+    let thread = LeaseThread::start(DescriptorBudget::new(2), tokio::runtime::Handle::current())
+        .expect("the lease thread starts");
     let scratch = TempDir::new("fill-widening");
     let (pinned, identity) = pinned_file(&scratch, "file");
     let queue = NotificationQueue::new();
@@ -298,7 +305,8 @@ async fn a_read_into_the_page_cache_waits_for_an_open_that_widens_the_descriptio
 
 #[tokio::test]
 async fn an_open_takes_no_lease_on_the_description_that_a_waiting_open_replaces() {
-    let thread = LeaseThread::start(DescriptorBudget::new(1)).expect("the lease thread starts");
+    let thread = LeaseThread::start(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+        .expect("the lease thread starts");
     let scratch = TempDir::new("open-widening");
     let (pinned, identity) = pinned_file(&scratch, "file");
     let queue = NotificationQueue::new();
@@ -349,7 +357,8 @@ pub(super) struct ServedLeases {
 
 impl ServedLeases {
     pub(super) fn start(budget: Arc<DescriptorBudget>) -> Self {
-        let (leases, serving) = Leases::serve_here(budget).expect("the leases are served");
+        let (leases, serving) = Leases::serve_here(budget, tokio::runtime::Handle::current())
+            .expect("the leases are served");
         Self {
             leases,
             serving: tokio::spawn(serving),
@@ -584,7 +593,8 @@ async fn a_description_that_gave_way_opens_again_after_the_file_was_unlinked() {
 async fn an_open_that_the_lease_of_another_server_blocks_waits_for_its_break_outside_the_cache() {
     let leases = ServedLeases::start(DescriptorBudget::new(2));
     let other_server =
-        LeaseThread::start(DescriptorBudget::new(2)).expect("the lease thread starts");
+        LeaseThread::start(DescriptorBudget::new(2), tokio::runtime::Handle::current())
+            .expect("the lease thread starts");
     let scratch = TempDir::new("open-blocked");
     let path = scratch.write("file", b"data");
     let leasing = Session::start(other_server.leases(), &path, 1).await;

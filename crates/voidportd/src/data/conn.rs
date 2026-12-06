@@ -893,11 +893,21 @@ impl<P: Replies> Connection<P> {
     /// A request whose reply is kept runs to its end once read, whether or not
     /// the connection stops meanwhile.
     async fn thread_for(&self, opcode: Opcode) -> Result<Thread, End> {
-        if keeps(opcode) {
+        if releases_leases(opcode) {
+            self.recall_thread().await
+        } else if keeps(opcode) {
             self.thread_to_end().await
         } else {
             self.thread().await
         }
+    }
+
+    /// It is not counted as waiting for a thread, so the reader reads on while
+    /// it waits.
+    async fn recall_thread(&self) -> Result<Thread, End> {
+        self.unless_stopped(self.plane.recall_pool().acquire())
+            .await?
+            .map_err(|_| End::stopping())
     }
 
     /// The connection stopping does not end the wait.
@@ -931,17 +941,24 @@ where
 {
     let mut stopped = connection.stopped();
     loop {
-        connection.servable().await;
-        if *stopped.borrow() {
-            return Ok(());
-        }
-        let message = tokio::select! {
+        let header = tokio::select! {
             biased;
             _ = stopped.wait_for(|stopped| *stopped) => return Ok(()),
-            message = read_request(reader, connection.plane.memory()) => message?,
+            header = read_request_header(reader) => header?,
         };
-        let Some(bytes) = message else {
+        let Some(header) = header else {
             return Ok(());
+        };
+        if !header.opcode.is_some_and(releases_leases) {
+            connection.servable().await;
+            if *stopped.borrow() {
+                return Ok(());
+            }
+        }
+        let bytes = tokio::select! {
+            biased;
+            _ = stopped.wait_for(|stopped| *stopped) => return Ok(()),
+            bytes = read_request_body(reader, &header, connection.plane.memory()) => bytes?,
         };
         if !dispatch(connection, &mut *reader, bytes).await? {
             return Ok(());
@@ -1137,6 +1154,17 @@ where
         connection.link.read(request_id, keeps(opcode));
     }
     match opcode {
+        opcode if releases_leases(opcode) => {
+            let answering = Arc::clone(connection);
+            let task = async move {
+                let Ok(thread) = answering.thread_for(opcode).await else {
+                    return;
+                };
+                let buffers = Buffers::default();
+                serve_plain(answering, bytes, buffers, thread, request_id, opcode).await;
+            };
+            start::<P, S>(connection, task).await;
+        }
         Opcode::Write => return source.write(connection, &bytes).await,
         // A started request is counted as waiting for a thread before its task
         // exists, so a reader that waits until no request does cannot read the
@@ -1222,6 +1250,14 @@ fn keeps(opcode: Opcode) -> bool {
     opcode.has_response() && replay::settle(opcode) == Settle::Ask
 }
 
+/// The requests that give leases up. The reader reads them without waiting
+/// until it may read more ([`Connection::servable`]), and they run on the
+/// recall pool, so a request that waits for a lease to be given up never holds
+/// up the request that gives it up.
+fn releases_leases(opcode: Opcode) -> bool {
+    matches!(opcode, Opcode::Recalled | Opcode::Relinquish)
+}
+
 async fn forget<P: Replies>(
     connection: &Arc<Connection<P>>,
     bytes: Buffer,
@@ -1259,6 +1295,20 @@ async fn read_request<R: AsyncRead + Unpin>(
     reader: &mut R,
     memory: &Arc<Memory>,
 ) -> io::Result<Option<Buffer>> {
+    let Some(header) = read_request_header(reader).await? else {
+        return Ok(None);
+    };
+    read_request_body(reader, &header, memory).await.map(Some)
+}
+
+struct RequestHeader {
+    bytes: [u8; FRAME_HEADER_LEN],
+    opcode: Option<Opcode>,
+}
+
+async fn read_request_header<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Option<RequestHeader>> {
     let mut header = [0u8; FRAME_HEADER_LEN];
     if !read_whole(reader, &mut header).await? {
         return Ok(None);
@@ -1275,15 +1325,28 @@ async fn read_request<R: AsyncRead + Unpin>(
     if parsed.opcode.get() == values::HELLO {
         return Err(framing(FramingError::RepeatedHandshake));
     }
-    let needed = match Frame::parse_prefix(&header, &LIMITS).map_err(framing)? {
+    let opcode = Opcode::try_from(parsed.opcode.get()).ok();
+    Ok(Some(RequestHeader {
+        bytes: header,
+        opcode,
+    }))
+}
+
+async fn read_request_body<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    header: &RequestHeader,
+    memory: &Arc<Memory>,
+) -> io::Result<Buffer> {
+    let header = &header.bytes;
+    let needed = match Frame::parse_prefix(header, &LIMITS).map_err(framing)? {
         Parsed::Frame(_) => FRAME_HEADER_LEN,
         Parsed::Need(needed) => needed,
     };
-    let mut bytes = memory.buffer_from(&header, needed, 1).await;
+    let mut bytes = memory.buffer_from(header, needed, 1).await;
     let _read = reader.read_exact(&mut bytes[FRAME_HEADER_LEN..]).await?;
     loop {
         match Frame::parse_prefix(&bytes, &LIMITS).map_err(framing)? {
-            Parsed::Frame(_) => return Ok(Some(bytes)),
+            Parsed::Frame(_) => return Ok(bytes),
             Parsed::Need(needed) => {
                 let have = bytes.len();
                 bytes = memory.buffer_from(&bytes, needed, 1).await;
@@ -1638,6 +1701,9 @@ async fn read<P: Replies>(connection: Arc<Connection<P>>, bytes: Buffer, reading
     else {
         return;
     };
+    let Ok(first) = connection.acquire(waiting).await else {
+        return;
+    };
     let Ok(mut sink) = connection.sink(request_id).await else {
         return;
     };
@@ -1646,9 +1712,6 @@ async fn read<P: Replies>(connection: Arc<Connection<P>>, bytes: Buffer, reading
         .flatten();
     let Ok(mut reply) = ReplySink::new::<ReadResponse>(&mut sink, request_id) else {
         return connection.stop();
-    };
-    let Ok(first) = connection.acquire(waiting).await else {
-        return;
     };
     let mut source = FileSource::new(&*connection, first, io, offset);
     let carried = wire::carry(&mut source, &mut [], &mut reply, buffer, size, |_, rest| {
@@ -3019,6 +3082,28 @@ pub(crate) mod tests {
             let ping = PingRequest::new();
             let reply = client.call_raw(0, &ping, &[]).await;
             assert_eq!(Client::body::<PingResponse>(&reply), PingResponse::new());
+        }
+
+        /// The closed request pool stands for one whose threads are all held
+        /// by requests that wait for the leases to be given up.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_relinquish_is_answered_while_the_request_pool_is_closed() {
+            use super::harness::Client;
+            use voidport_proto::ops::recall::{RelinquishRequest, RelinquishResponse};
+
+            let plane = Plane::start("conn-relinquish-pool-closed");
+            let (mut client, _serving) = plane.mount().await;
+            plane.plane.pool().close().await;
+            let relinquish = RelinquishRequest {
+                reserved: U32::ZERO,
+            };
+            let reply = client.call_raw(0, &relinquish, &[]).await;
+            assert_eq!(
+                Client::body::<RelinquishResponse>(&reply),
+                RelinquishResponse {
+                    reserved: U32::ZERO
+                }
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
