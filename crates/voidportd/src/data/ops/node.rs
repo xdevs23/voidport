@@ -133,6 +133,7 @@ pub fn setattr(
     } else {
         None
     };
+    let change = session.start_change(node.identity())?;
     // A truncate runs before anything else changes: obtaining its description
     // may wait and serve the request again, a failed truncate leaves the other
     // fields unapplied, and an explicit time set below replaces the one the
@@ -140,7 +141,10 @@ pub fn setattr(
     let _open_until_reply = match size {
         Some(size) => {
             let handle = (valid & setattr_valid::HANDLE != 0).then(|| body.handle.get());
-            let (io, opened) = truncation(session, &node, &fd, handle, &mut lock_set)?;
+            let (io, opened) = match truncation(session, &node, &fd, handle, &mut lock_set) {
+                Ok(truncation) => truncation,
+                Err(unserved) => return Err(change.keep_through(unserved)),
+            };
             rustix::fs::ftruncate(io.fd(), size.get())?;
             Some(opened)
         }
@@ -187,6 +191,7 @@ pub fn setattr(
         };
         rustix::fs::utimensat(CWD, path.as_str(), &times, AtFlags::empty())?;
     }
+    drop(change);
 
     let attr = session.attr(&node)?;
     Ok(context.reply(&SetattrResponse { attr })?)

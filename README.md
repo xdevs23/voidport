@@ -1,9 +1,9 @@
 # voidport
 
 A network filesystem for sharing host directories with virtual machines. A
-namespace starts empty, and rules attach host paths to it, each one `rw`, `ro`
-or `hidden`. The server checks every operation against the rules. Rules can
-change while guests have the namespace mounted.
+namespace starts empty, and rules attach host paths to it, each one `rw`, `ro`,
+`immutable` or `hidden`. The server checks every operation against the rules.
+Rules can change while guests have the namespace mounted.
 
 | Program | What it does |
 |---|---|
@@ -121,6 +121,20 @@ $ voidport-ctl rule add vm /nix/store --mode ro --target /nix/store \
     --names-file /srv/vms/vm/closure/store-paths
 $ voidport-ctl rule remove vm /nix/store --names-file /srv/vms/vm/closure/store-paths
 ```
+
+An `immutable` rule shares a path read-only and states that nothing on the
+host changes it or anything beneath it while it is shared, such as a Nix store
+or a directory of build outputs:
+
+```console
+$ voidport-ctl rule add vm /nix/store --immutable --target /nix/store
+```
+
+A mount keeps the pages, attributes and names it read under an immutable rule
+without a lease or a delegation of the host, also on a host mount without
+`noatime`. The server does not check the promise. A change made on the host
+anyway may stay unseen by mounts. A change made through another rule that
+shares the same host path is still shown to them.
 
 `state.toml` stores only the `names_file` path, not the listed names. The
 server reloads the file on startup and whenever the namespace changes. The path

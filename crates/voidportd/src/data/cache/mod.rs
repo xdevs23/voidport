@@ -52,21 +52,22 @@ use contend::{Need, Presence};
 use grant::Until;
 pub use grant::{Grant, Postponed, Unserved};
 pub use lease::Pages;
-use lease::{Kept, Lease, Then};
+use lease::{Kept, Lease, Remains, Then};
 
 use crate::data::descriptor_budget::{AskedBack, IdleLease, LeaseHolder, OpenFailed};
-use crate::data::leases::{LeaseFile, LeaseNotPlaced, Leases};
+use crate::data::leases::{Coverage, LeaseFile, LeaseNotPlaced, Leases, Writer};
 use crate::data::locks::FollowsDescription;
 use crate::data::recall::{Delivery, Recalls};
 use crate::data::unnamed::NodeFd;
 use crate::host::attr::NodeIdentity;
-use crate::host::lease::Kind;
+use crate::host::lease::{Kind, LeaseError};
 use crate::host::{Description, Transfer};
 
 #[derive(Debug)]
 pub struct FileCache {
     node_id: u64,
     identity: NodeIdentity,
+    coverage: Coverage,
     recalls: Arc<Recalls>,
     leases: Arc<Leases>,
     state: Mutex<State>,
@@ -95,9 +96,13 @@ struct State {
     /// break shares ([`FileCache::break_ended`]).
     breaking: Option<Breaking>,
     /// The host refused the lease in a way it answers every try alike
-    /// ([`crate::host::lease::LeaseError::refuses_the_inode`]), so an open
-    /// does not try again.
+    /// ([`crate::host::lease::LeaseError::refuses_the_inode`]), or no rule
+    /// keeps the immutable file immutable any more, so an open does not try
+    /// again.
     refused: bool,
+    /// What the guest keeps of an immutable file after the lease on the
+    /// description of the session ended without a recall.
+    remains: Option<Remains>,
 }
 
 /// The state of a cache, locked. Its presence is published when the lock is
@@ -122,12 +127,20 @@ impl DerefMut for Locked<'_> {
     }
 }
 
-impl Drop for Locked<'_> {
-    fn drop(&mut self) {
+impl Locked<'_> {
+    /// Publishes the presence of the session as it is now, before the lock is
+    /// released.
+    fn publish(&mut self) {
         let presence = Presence::of(&self.state);
         if std::mem::replace(&mut *self.cache.published_presence(), presence) != presence {
             self.cache.changed.notify_waiters();
         }
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        self.publish();
     }
 }
 
@@ -195,12 +208,14 @@ impl FileCache {
     pub fn new(
         node_id: u64,
         identity: NodeIdentity,
+        coverage: Coverage,
         recalls: &Arc<Recalls>,
         leases: &Arc<Leases>,
     ) -> Arc<Self> {
         let cache = Arc::new(Self {
             node_id,
             identity,
+            coverage,
             recalls: Arc::clone(recalls),
             leases: Arc::clone(leases),
             state: Mutex::default(),
@@ -212,8 +227,9 @@ impl FileCache {
     }
 
     /// Every other cache of the file whose lease excludes the open makes way
-    /// first. A session with a lease recalls its pages before it opens the file
-    /// again, so that its own description does not break its lease.
+    /// first ([`Self::make_way`]). A session with a lease recalls its pages
+    /// before it opens the file again, so that its own description does not
+    /// break its lease.
     ///
     /// `created` is the descriptor a create made the file with. It is taken
     /// only where the cache describes the file with it, so an open delayed
@@ -229,7 +245,7 @@ impl FileCache {
         let transfer = Transfer::of(pinned.as_fd(), flags)?;
         let wanted = Access::wanted(flags);
         let reopened = self.locked().reopens();
-        self.make_way(
+        let writer = self.make_way(
             reopened.map_or(wanted, |access| access.and(wanted)).kind(),
             Need::Open,
         )?;
@@ -250,6 +266,9 @@ impl FileCache {
             }
             opened.map(|()| self.grant(&mut state, transfer))
         };
+        // The presence of the description is published once the lock above
+        // is released, so the writer may stop counting.
+        drop(writer);
         asked.give_back();
         opened
     }
@@ -455,12 +474,29 @@ impl FileCache {
             return;
         }
         let file = LeaseFile::new(&self.leases, Arc::clone(description), None, self);
-        match self.leases.take(file.fd(), file.kind()) {
-            Ok(()) => state.lease_taken(file),
+        match self.place(&file) {
+            Ok(()) => state.lease_taken(file, self.coverage),
             Err(LeaseNotPlaced::Host(refused)) if refused.refuses_the_inode() => {
                 state.refused = true;
             }
             Err(LeaseNotPlaced::Host(_) | LeaseNotPlaced::Stopping) => {}
+        }
+    }
+
+    /// Places the lease of `file` on the host, or nowhere for an immutable
+    /// node, whose pages nothing but the server takes back. As the host does
+    /// for a read lease, the lease of an immutable node is blocked while
+    /// another session of the server writes the file or is about to
+    /// ([`Leases::written_except`]), and none is placed once the server
+    /// stops. It runs under the lock of this cache, which a writer takes to
+    /// recall the lease ([`Self::give_way`]).
+    fn place(&self, file: &LeaseFile) -> Result<(), LeaseNotPlaced> {
+        match self.coverage {
+            Coverage::HostLease => self.leases.take(file.fd(), file.kind()),
+            Coverage::Immutable if self.leases.written_except(self.identity, Some(self)) => {
+                Err(LeaseNotPlaced::Host(LeaseError::Blocked))
+            }
+            Coverage::Immutable => self.leases.place_immutable_lease(),
         }
     }
 
@@ -469,8 +505,18 @@ impl FileCache {
     /// budget. Where the budget refuses it, the lease is given up. A lease that
     /// a recall gives up anyway needs none. Returns the lease that a full budget
     /// asks back, which the caller gives back outside the lock.
+    ///
+    /// The lease of an immutable node needs no description: its description
+    /// is closed without a recall, the pages the guest keeps stay true until a
+    /// writer recalls them ([`Remains`]), and the next open takes the lease
+    /// again with them kept. One in a recall needs no slot either, since it
+    /// is given up once the recall ends.
     fn count_lease_without_handles(self: &Arc<Self>, state: &mut State) -> AskedBack {
         if state.handles > 0 {
+            return AskedBack::NOTHING;
+        }
+        if self.coverage == Coverage::Immutable {
+            self.close_immutable_lease(state);
             return AskedBack::NOTHING;
         }
         let file = match &mut state.lease {
@@ -506,11 +552,46 @@ impl FileCache {
         }
     }
 
-    fn make_way(&self, kind: Kind, need: Need) -> Result<(), Postponed> {
-        for other in self.leases.others(self.identity, self) {
-            other.give_way(kind, need)?;
+    /// Keeps the pages the guest cached under the held immutable lease of a
+    /// session without handles as [`Remains`], unless the server stops: the
+    /// lease is then recalled and given up.
+    fn close_immutable_lease(self: &Arc<Self>, state: &mut State) {
+        if !matches!(state.lease, Lease::Held { .. }) {
+            return;
         }
-        Ok(())
+        let Ok(registered) = self.leases.place_unplaced(self) else {
+            self.recall(state, Then::Release);
+            return;
+        };
+        if let Lease::Held { covered, .. } = std::mem::take(&mut state.lease) {
+            state.remains = Some(Remains::Pages {
+                covered,
+                registered,
+            });
+        }
+    }
+
+    /// Every other cache of the file whose lease excludes `kind` makes way.
+    /// For a description that writes the file, a writer is counted first,
+    /// and the grants under the immutable delegations of the file are
+    /// recalled, which the request waits for before it reaches the host: no
+    /// change of the host breaks them. The caller drops the writer once the
+    /// presence of its description is published.
+    fn make_way(&self, kind: Kind, need: Need) -> Result<Option<Writer>, Postponed> {
+        let writer = (kind == Kind::Write).then(|| self.leases.count_writer(self.identity));
+        let recalling = match &writer {
+            Some(_) => self.leases.recall_immutable_delegations(self.identity),
+            None => Vec::new(),
+        };
+        if !recalling.is_empty() {
+            return Err(Postponed::recalls(recalling, writer.into_iter().collect()));
+        }
+        for other in self.leases.others(self.identity, self) {
+            if let Err(postponed) = other.give_way(kind, need) {
+                return Err(postponed.counting(writer.into_iter().collect()));
+            }
+        }
+        Ok(writer)
     }
 
     /// Called by another session of the file, never under the lock of its own
@@ -519,8 +600,24 @@ impl FileCache {
     /// only a description that no request uses while the session waits for the
     /// lease is closed, so that the opener may take a lease, and the claim
     /// stays.
+    ///
+    /// The pages the guest keeps of an immutable file without a lease
+    /// ([`Remains`]) are recalled for a writer, which waits for the recall.
     fn give_way(self: &Arc<Self>, kind: Kind, need: Need) -> Result<(), Postponed> {
         let mut state = self.locked();
+        if Kind::Read.excludes(kind) {
+            match state.remains.take() {
+                Some(Remains::Pages { registered, .. }) => {
+                    self.recall_remains(&mut state, registered);
+                    return Err(self.wait_until(Until::Settled));
+                }
+                Some(recalling @ Remains::Recalling { .. }) => {
+                    state.remains = Some(recalling);
+                    return Err(self.wait_until(Until::Settled));
+                }
+                remains @ (Some(Remains::Unanswered) | None) => state.remains = remains,
+            }
+        }
         let watch = match &mut state.lease {
             Lease::Held { file, .. } if file.kind().excludes(kind) => {
                 self.leases.watch(file.fd(), self, file.kind())
@@ -639,12 +736,17 @@ impl State {
     }
 
     /// Before the lease, the guest dropped the pages of the file, or did not
-    /// cache any.
-    fn lease_taken(&mut self, file: LeaseFile) {
+    /// cache any. The pages it caches of an immutable node are true whenever
+    /// it read them, so they are covered at once, unless a recall of them may
+    /// have gone unanswered: the guest then drops them at the next open. The
+    /// lease covers what [`Remains`] kept from here on.
+    fn lease_taken(&mut self, file: LeaseFile, coverage: Coverage) {
         self.epoch += 1;
-        self.lease = Lease::Held {
-            file,
-            covered: false,
+        let covered = match self.remains.take() {
+            None => coverage == Coverage::Immutable,
+            Some(Remains::Pages { covered, .. }) => covered,
+            Some(Remains::Recalling { .. } | Remains::Unanswered) => false,
         };
+        self.lease = Lease::Held { file, covered };
     }
 }

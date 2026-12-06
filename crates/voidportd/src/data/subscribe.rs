@@ -434,7 +434,7 @@ pub fn encode_entry(path: &str, entry: &ShareEntry, piece: &mut [u8]) -> Option<
 fn wire_mode(mode: EffectiveMode) -> u16 {
     match mode {
         EffectiveMode::Rw => SHARE_MODE_RW,
-        EffectiveMode::Ro => SHARE_MODE_RO,
+        EffectiveMode::Ro | EffectiveMode::Immutable => SHARE_MODE_RO,
     }
 }
 

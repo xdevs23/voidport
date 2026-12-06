@@ -164,6 +164,7 @@ fn share_mode(mode: ShareMode) -> voidport_rules::ShareMode {
         ShareMode::Rw => voidport_rules::ShareMode::Rw,
         ShareMode::Ro => voidport_rules::ShareMode::Ro,
         ShareMode::Hidden => voidport_rules::ShareMode::Hidden,
+        ShareMode::Immutable => voidport_rules::ShareMode::Immutable,
     }
 }
 

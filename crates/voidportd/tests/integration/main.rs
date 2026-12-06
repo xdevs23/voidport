@@ -12,6 +12,7 @@ mod direct_io;
 mod flocks;
 mod frontend;
 mod holder;
+mod immutable;
 mod inline;
 mod keeper;
 mod leases;

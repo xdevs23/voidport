@@ -6,8 +6,9 @@ use voidport_proto::attr::Attr;
 use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::{DirContext, EffectiveMode, HostBacking, Name, NamespacePath, Resolution};
 
-use super::{PrivilegedView, Resolved, Session};
-use crate::data::delegation::{Delegation, OwnChange};
+use super::{Change, PrivilegedView, Resolved, Session};
+use crate::data::cache::Unserved;
+use crate::data::delegation::OwnChange;
 use crate::data::descriptor_budget::{NodePin, Pinned};
 use crate::data::ino::{InoHold, Numbered};
 use crate::data::node::{
@@ -15,7 +16,7 @@ use crate::data::node::{
     Placement,
 };
 use crate::data::unnamed::NodeFd;
-use crate::host::attr::HostAttr;
+use crate::host::attr::{HostAttr, NodeIdentity};
 use crate::host::open::{pin_child, pin_relative};
 use crate::host::{FileKind, synthesized_attr};
 use crate::namespace::Namespace;
@@ -178,6 +179,7 @@ impl Session {
                 Some(Found {
                     identity: found,
                     at: &unseen.host_path,
+                    mode: backed.mode,
                 }),
             );
             if let (Some(node), Some(given)) = (&seen, &unseen.given) {
@@ -347,6 +349,7 @@ impl Session {
         let found = Found {
             identity: found,
             at: &host_path,
+            mode,
         };
         let (node, interned) = {
             let admitted = self.rebind_position();
@@ -401,8 +404,7 @@ impl Session {
         }
         let attr = if node.is_directory() {
             // A directory is keyed by namespace path alone: the node behind it
-            // may be a synthesized directory, or one admitted under a different
-            // mode, so the reply re-stats.
+            // may be a synthesized directory, so the reply re-stats.
             self.counted_attr(namespace, privileged, &node)?
         } else {
             // Any other node is keyed by the host identity and the effective
@@ -433,55 +435,72 @@ impl Session {
     ///
     /// The session gives up its own delegation of the parent first, where
     /// nothing granted under it turns untrue, so the change does not wait for
-    /// a recall to the guest that asked for it.
-    pub fn site(&self, parent: &Node, name: &Name) -> Result<Site, Errno> {
+    /// a recall to the guest that asked for it. The change breaks no
+    /// immutable delegation of the parent or of the entry, so the site waits
+    /// for their recalls instead ([`Session::start_change`]).
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the change, or the wait for the recalls.
+    pub fn site(&self, parent: &Node, name: &Name) -> Result<Site, Unserved> {
         let namespace = self.namespace();
         parent.require_writable()?;
-        let own_change = parent.delegation().map(Delegation::give_way_to_own_change);
+        let own_delegation = parent.delegation().cloned();
         let guest_name = GuestName {
             parent: parent.id,
             name: name.clone(),
         };
+        let parent_identity = parent.identity();
         let parent = ParentDir::of(&namespace, parent)?;
         let resolution = namespace.rules().resolve(&parent.context, name);
         let Resolution::HostBacked { backing, mode } = resolution else {
-            return Err(Errno::ACCESS);
+            return Err(Errno::ACCESS.into());
         };
         if !mode.is_writable() {
-            return Err(Errno::ROFS);
+            return Err(Errno::ROFS.into());
         }
         let path = parent.context.path().child(name);
-        if let Some((directory, fd)) = parent.child_site(name, &backing, &namespace)? {
-            return Ok(Site {
-                _own_change: own_change,
-                path,
-                host_path: child_host_path(&directory, &backing, name),
-                directory: fd,
-                name: name.clone(),
-                guest_name,
-                backing,
-                mode,
-            });
-        }
-        // A re-targeted rule names another graft. Its own root has no parent
-        // inside the namespace, so it is not created or removed through the
-        // directory that merely shows it.
-        let Some((directory, last)) = self
-            .budget
-            .open_making_room(|| grafted_parent(&namespace, &backing))?
-        else {
-            return Err(Errno::PERM);
-        };
+        let (directory, directory_identity, host_path, name) =
+            if let Some((directory, fd)) = parent.child_site(name, &backing, &namespace)? {
+                let host_path = child_host_path(&directory, &backing, name);
+                (fd, parent_identity, host_path, name.clone())
+            } else {
+                // A re-targeted rule names another graft. Its own root has no
+                // parent inside the namespace, so it is not created or removed
+                // through the directory that merely shows it.
+                let Some((directory, last)) = self
+                    .budget
+                    .open_making_room(|| grafted_parent(&namespace, &backing))?
+                else {
+                    return Err(Errno::PERM.into());
+                };
+                let identity = HostAttr::of(directory.as_fd())?.node_identity();
+                let directory = NodeFd::detached(directory);
+                (directory, Some(identity), backing.clone(), last.clone())
+            };
+        let entry_identity = entry_identity(directory.as_fd(), &name)?;
+        let own_change = own_delegation.map(|delegation| delegation.give_way_to_own_change());
+        let change = self.start_change(directory_identity.into_iter().chain(entry_identity))?;
         Ok(Site {
             _own_change: own_change,
+            change,
             path,
-            directory: NodeFd::detached(directory),
-            host_path: backing.clone(),
-            name: last.clone(),
+            directory,
+            host_path,
+            name,
             guest_name,
             backing,
             mode,
         })
+    }
+}
+
+/// The identity of the entry `name` of `directory`, none where no entry is.
+fn entry_identity(directory: BorrowedFd<'_>, name: &Name) -> Result<Option<NodeIdentity>, Errno> {
+    match HostAttr::of_child(directory, name) {
+        Ok(attr) => Ok(Some(attr.node_identity())),
+        Err(Errno::NOENT) => Ok(None),
+        Err(errno) => Err(errno),
     }
 }
 
@@ -567,9 +586,17 @@ pub struct Site {
     /// The change of the session to the parent directory, during which the
     /// session takes no delegation of it.
     _own_change: Option<OwnChange>,
+    /// The change of the server to the parent and the entry, during which no
+    /// immutable lease or delegation of theirs is placed.
+    change: Change,
 }
 
 impl Site {
+    /// See [`Change::keep_through`].
+    pub fn keep_change_through(self, unserved: Unserved) -> Unserved {
+        self.change.keep_through(unserved)
+    }
+
     #[must_use]
     pub fn placement(&self) -> Placement {
         Placement {

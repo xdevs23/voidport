@@ -1,8 +1,24 @@
 use super::delete_last_character;
 use voidport_control::{
-    AuthMode, HostDirectIo, HostId, IdMapping, IdSentinel, NamespaceName, NamespaceSpec,
-    OwnershipSpec, PermissionMode, Request, Rule, ShareMode, UnmappedPolicy,
+    AuthMode, HostDirectIo, HostId, IdMapping, IdSentinel, NamespaceName, NamespaceNameError,
+    NamespaceSpec, OwnershipSpec, PermissionMode, Request, Rule, ShareMode, UnknownMode,
+    UnmappedPolicy,
 };
+
+/// Why the values of a form make no request.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FormError {
+    #[error(transparent)]
+    Name(#[from] NamespaceNameError),
+    #[error(transparent)]
+    Mode(#[from] UnknownMode),
+    #[error("a rule needs a path")]
+    RuleWithoutPath,
+    #[error("{field}: {value:?} is not a number")]
+    NotANumber { field: &'static str, value: String },
+    #[error("{field}: {entry:?} is not `host->guest`")]
+    NotAMapping { field: &'static str, entry: String },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
@@ -67,7 +83,7 @@ pub enum FormKind {
     Ownership(NamespaceName),
 }
 
-const SHARE_MODES: &[&str] = &["rw", "ro", "hidden"];
+pub const SHARE_MODES: &[&str] = &["rw", "ro", "hidden", "immutable"];
 const OWNERSHIP_MODES: &[&str] = &["passthrough", "map", "static"];
 const UNMAPPED: &[&str] = &["squash", "hide", "passthrough"];
 pub const PERMISSION_MODES: &[&str] = &["passthrough"];
@@ -80,7 +96,7 @@ pub struct Form {
     pub kind: FormKind,
     pub fields: Vec<Field>,
     pub focus: usize,
-    pub error: Option<String>,
+    pub error: Option<FormError>,
 }
 
 impl Form {
@@ -259,10 +275,10 @@ impl Form {
         self.fields[index].value.trim()
     }
 
-    pub(crate) fn request(&self) -> Result<Request, String> {
+    pub(crate) fn request(&self) -> Result<Request, FormError> {
         match &self.kind {
             FormKind::NamespaceCreate => {
-                let name = NamespaceName::new(self.value(0)).map_err(|error| error.to_string())?;
+                let name = NamespaceName::new(self.value(0))?;
                 let ownership = match self.value(3) {
                     "passthrough" => OwnershipSpec::Passthrough {},
                     "static" => OwnershipSpec::Static {
@@ -279,14 +295,8 @@ impl Form {
                 };
                 // Parsed back from what the choice fields show, because a hardcoded variant
                 // would stop matching the screen once a second one is defined.
-                let permission = self
-                    .value(1)
-                    .parse::<PermissionMode>()
-                    .map_err(|error| error.to_string())?;
-                let auth = self
-                    .value(2)
-                    .parse::<AuthMode>()
-                    .map_err(|error| error.to_string())?;
+                let permission = self.value(1).parse::<PermissionMode>()?;
+                let auth = self.value(2).parse::<AuthMode>()?;
                 Ok(Request::NamespaceCreate {
                     namespace: NamespaceSpec {
                         name,
@@ -304,13 +314,9 @@ impl Form {
             FormKind::RuleAdd(namespace) => {
                 let path = self.value(0);
                 if path.is_empty() {
-                    return Err("a rule needs a path".to_owned());
+                    return Err(FormError::RuleWithoutPath);
                 }
-                let mode = match self.value(1) {
-                    "rw" => ShareMode::Rw,
-                    "ro" => ShareMode::Ro,
-                    _ => ShareMode::Hidden,
-                };
+                let mode = self.value(1).parse::<ShareMode>()?;
                 let mut rule = Rule::new(path, mode);
                 let target = self.value(2);
                 if !target.is_empty() {
@@ -349,13 +355,14 @@ impl Form {
     }
 }
 
-fn number(value: &str, field: &str) -> Result<u32, String> {
-    value
-        .parse()
-        .map_err(|_| format!("{field}: {value:?} is not a number"))
+fn number(value: &str, field: &'static str) -> Result<u32, FormError> {
+    value.parse().map_err(|_| FormError::NotANumber {
+        field,
+        value: value.to_owned(),
+    })
 }
 
-fn mappings(value: &str, field: &str) -> Result<Vec<IdMapping>, String> {
+fn mappings(value: &str, field: &'static str) -> Result<Vec<IdMapping>, FormError> {
     value
         .split(',')
         .map(str::trim)
@@ -363,7 +370,10 @@ fn mappings(value: &str, field: &str) -> Result<Vec<IdMapping>, String> {
         .map(|entry| {
             let (host, guest) = entry
                 .split_once("->")
-                .ok_or_else(|| format!("{field}: {entry:?} is not `host->guest`"))?;
+                .ok_or_else(|| FormError::NotAMapping {
+                    field,
+                    entry: entry.to_owned(),
+                })?;
             let host = match host.trim() {
                 "uid" => HostId::Sentinel(IdSentinel::Uid),
                 "gid" => HostId::Sentinel(IdSentinel::Gid),
@@ -405,11 +415,17 @@ mod tests {
         form.cycle(true);
         assert_eq!(form.focused().value, "hidden");
         form.cycle(true);
+        assert_eq!(form.focused().value, "immutable");
+        form.cycle(true);
         assert_eq!(form.focused().value, "rw", "the set wraps");
         form.cycle(false);
-        assert_eq!(form.focused().value, "hidden");
+        assert_eq!(form.focused().value, "immutable");
         form.backspace();
-        assert_eq!(form.focused().value, "hidden", "a choice cannot be erased");
+        assert_eq!(
+            form.focused().value,
+            "immutable",
+            "a choice cannot be erased"
+        );
     }
 
     #[test]
@@ -433,7 +449,7 @@ mod tests {
         let mut form = Form::namespace_create();
         set(&mut form, 0, "a/b");
         let error = form.request().expect_err("a name with a separator");
-        assert!(error.contains("separator"), "{error}");
+        assert!(error.to_string().contains("separator"), "{error}");
 
         set(&mut form, 0, "project");
         let request = form.request().expect("a valid namespace");
@@ -465,7 +481,7 @@ mod tests {
 
         set(&mut form, 4, "root");
         let error = form.request().expect_err("an id that is not a number");
-        assert!(error.contains("static uid"), "{error}");
+        assert!(error.to_string().contains("static uid"), "{error}");
     }
 
     #[test]
@@ -520,11 +536,11 @@ mod tests {
         set(&mut form, 0, "map");
         set(&mut form, 4, "uid=0");
         let error = form.request().expect_err("not a pair");
-        assert!(error.contains("uid map"), "{error}");
+        assert!(error.to_string().contains("uid map"), "{error}");
 
         set(&mut form, 4, "uid->zero");
         let error = form.request().expect_err("not a number");
-        assert!(error.contains("uid map"), "{error}");
+        assert!(error.to_string().contains("uid map"), "{error}");
 
         set(&mut form, 4, "uid->0,");
         assert!(
@@ -582,7 +598,7 @@ mod tests {
 
         set(&mut form, 1, "quantum");
         let error = form.request().expect_err("a mode the protocol has not got");
-        assert!(error.contains("quantum"), "{error}");
+        assert!(error.to_string().contains("quantum"), "{error}");
     }
 
     #[test]

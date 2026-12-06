@@ -280,7 +280,7 @@ async fn an_exclusive_create_of_a_name_that_exists_fails_without_counting_a_node
         lock_set,
     );
 
-    assert_eq!(created.err(), Some(Errno::EXIST));
+    assert!(matches!(created, Err(Unserved::Failed(Errno::EXIST))));
     assert_eq!(mount.session.nodes().len(), nodes);
     assert_eq!(std::fs::read(existing).expect("readable"), b"there");
     mount.end().await;

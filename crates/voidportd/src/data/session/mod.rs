@@ -44,6 +44,7 @@ use crate::records::RecordStore;
 pub use attr::{PrivilegedView, record_locators};
 pub use connections::{Kept, Left, Link, Outcome};
 pub use dir::{HostDirectory, OpenedEntry};
+pub use grants::Change;
 pub(crate) use rebind::RebindQueue;
 pub use rebind::{Rebind, RekeyWanted};
 pub use resolve::{Admission, ParentDir, Site};

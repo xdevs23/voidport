@@ -23,6 +23,7 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
+use voidport_rules::EffectiveMode;
 use voidport_tasks::Tasks;
 
 use crate::data::cache::FileCache;
@@ -33,6 +34,31 @@ use crate::host::Description;
 use crate::host::attr::NodeIdentity;
 use crate::host::closes::{Closed, Closes, WatchId};
 use crate::host::lease::{self as host_lease, Breaks, Kind, LeaseError};
+
+/// What keeps true what a guest caches of a node: the pages of a file, its
+/// attributes, and its names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Coverage {
+    /// A lease or a delegation of the host, which the kernel breaks before
+    /// anyone changes what it covers.
+    HostLease,
+    /// The rule that admitted the node states that the host never changes
+    /// it, so nothing is placed on the host, and only the server recalls what
+    /// it granted: for a writer of the file among its own sessions, at a
+    /// change of the rules, and when the guest can no longer keep it.
+    Immutable,
+}
+
+impl Coverage {
+    #[must_use]
+    pub fn of(mode: EffectiveMode) -> Self {
+        if mode.is_immutable() {
+            Self::Immutable
+        } else {
+            Self::HostLease
+        }
+    }
+}
 
 /// What holds a lease or a delegation, to which the lease thread passes the
 /// breaks.
@@ -80,7 +106,10 @@ pub struct Leases {
     requests: tokio::runtime::Handle,
     closes: Closes,
     watches: Mutex<Watches>,
-    caches: ByIdentity<FileCache>,
+    /// The caches of each file, and the changes of the server to it that run
+    /// ([`Writer`]), which decisions on the immutable leases and delegations
+    /// of the file read under the same lock.
+    caches: ByIdentity<FileCache, Writers>,
     delegations: ByIdentity<Delegation>,
     /// Whether the host kernel delegates at all, asked once at start.
     delegates: bool,
@@ -94,11 +123,13 @@ pub struct Leases {
     lingering: Tasks,
 }
 
-/// The descriptors that hold a lease or a delegation, and what the stop of the
+/// The holders of the leases and the delegations, and what the stop of the
 /// server waits for ([`Leases::recall_all`]).
 #[derive(Debug, Default)]
 struct Files {
-    holders: HashMap<RawFd, Weak<dyn Breakable>>,
+    holders: HashMap<HolderKey, Weak<dyn Breakable>>,
+    /// The holders registered without a descriptor so far.
+    unplaced: u64,
     /// No lease, no delegation and no open for a break starts any more.
     stopping: bool,
     /// The opens in flight that wait for the break of a lease ([`BreakOpen`]).
@@ -125,10 +156,43 @@ pub struct Watched {
     watcher: Weak<dyn Watcher>,
 }
 
-/// The holders of each host file: one per session that looked the file up,
-/// and more where grafts show it under several names.
+/// What a lease or a delegation is registered by, for the breaks of the host
+/// and for the stop of the server.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum HolderKey {
+    /// The descriptor it is placed on.
+    Descriptor(RawFd),
+    /// The number it was registered under: an immutable lease or delegation,
+    /// placed nowhere on the host.
+    Unplaced(u64),
+}
+
+/// The holders of each host file, one per session that looked the file up,
+/// and more where grafts show it under several names, beside what `S`
+/// records of the file under the same lock.
 #[derive(Debug)]
-struct ByIdentity<T>(Mutex<HashMap<NodeIdentity, Vec<Weak<T>>>>);
+struct ByIdentity<T, S = ()>(Mutex<HashMap<NodeIdentity, Joined<T, S>>>);
+
+#[derive(Debug)]
+struct Joined<T, S> {
+    holders: Vec<Weak<T>>,
+    shared: S,
+}
+
+/// How many changes of the server to a file run ([`Writer`]).
+#[derive(Debug, Default, Eq, PartialEq)]
+struct Writers(usize);
+
+/// A change of a session of the server to a host file, counted from before
+/// the immutable leases and delegations of the file are recalled until the
+/// value is dropped, once the change reached the host. No immutable lease or
+/// delegation of the file is placed meanwhile, so none shows the file as it
+/// was before the change.
+#[derive(Debug)]
+pub struct Writer {
+    leases: Arc<Leases>,
+    identity: NodeIdentity,
+}
 
 /// A change of the mount table of the server can change what a granted name
 /// shows without breaking a delegation, so every grant is recalled, and none
@@ -157,10 +221,12 @@ pub struct LeaseFile {
     slot: Option<LeaseSlot>,
 }
 
+/// The registration of a holder of a lease or a delegation, which ends with
+/// the value.
 #[derive(Debug)]
-struct Registered {
+pub struct Registered {
     leases: Arc<Leases>,
-    fd: RawFd,
+    key: HolderKey,
 }
 
 /// Ends the break signals to the thread that served the leases once the
@@ -355,15 +421,54 @@ impl Leases {
         self.caches.deciding(identity, Some(cache), decide)
     }
 
-    /// Whether a cache of the file has a description that an open for reading
-    /// would break the lease of.
+    /// Whether a change of the server to the file runs, or a cache of the
+    /// file has a description that an open for reading would break the lease
+    /// of.
     #[must_use]
     pub fn written(&self, identity: NodeIdentity) -> bool {
-        self.caches.deciding(identity, None, |caches| {
-            caches
+        self.written_except(identity, None)
+    }
+
+    /// [`Self::written`], leaving out the description of `except`.
+    pub fn written_except(&self, identity: NodeIdentity, except: Option<&FileCache>) -> bool {
+        self.caches
+            .deciding_with(identity, except, |caches, writers| {
+                writers.0 > 0
+                    || caches
+                        .iter()
+                        .any(|cache| cache.holds().is_some_and(|held| held.excludes(Kind::Read)))
+            })
+    }
+
+    /// Counts a change of the server to the file, which places no immutable
+    /// lease and no immutable delegation of it until the returned value is
+    /// dropped.
+    pub fn count_writer(self: &Arc<Self>, identity: NodeIdentity) -> Writer {
+        self.caches
+            .deciding_with(identity, None, |_, writers| writers.0 += 1);
+        Writer {
+            leases: Arc::clone(self),
+            identity,
+        }
+    }
+
+    /// Recalls the grants of every session under the immutable delegations of
+    /// the file before a session of the server changes it, since that change
+    /// breaks none of them on the host. Returns the delegations whose recalls
+    /// the change waits for.
+    pub fn recall_immutable_delegations(&self, identity: NodeIdentity) -> Vec<Arc<Delegation>> {
+        let mut delegations = self.delegations.deciding(identity, None, |delegations| {
+            delegations
                 .iter()
-                .any(|cache| cache.holds().is_some_and(|held| held.excludes(Kind::Read)))
-        })
+                .filter(|delegation| delegation.is_immutable())
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        for delegation in &delegations {
+            delegation.recall();
+        }
+        delegations.retain(|delegation| delegation.recalling());
+        delegations
     }
 
     /// Recalls the grants of every session under the delegations of the file.
@@ -424,6 +529,35 @@ impl Leases {
     pub fn delegate(&self, file: BorrowedFd<'_>) -> Result<(), LeaseNotPlaced> {
         let signalled = self.signalled()?;
         self.unless_stopping(|| host_lease::delegate(file, signalled))
+    }
+
+    /// Places an immutable lease or delegation of `holder` nowhere on the
+    /// host, registered so that the stop recalls it, unless the server stops.
+    /// It is placed under the lock the stop is marked under, as
+    /// [`Self::unless_stopping`] describes.
+    pub fn place_unplaced<H: Breakable + 'static>(
+        self: &Arc<Self>,
+        holder: &Arc<H>,
+    ) -> Result<Registered, LeaseNotPlaced> {
+        let mut files = self.locked();
+        if files.stopping {
+            return Err(LeaseNotPlaced::Stopping);
+        }
+        files.unplaced += 1;
+        let key = HolderKey::Unplaced(files.unplaced);
+        let holder: Weak<H> = Arc::downgrade(holder);
+        drop(files.holders.insert(key, holder));
+        drop(files);
+        Ok(Registered {
+            leases: Arc::clone(self),
+            key,
+        })
+    }
+
+    /// As [`Self::unless_stopping`], for a lease of a file whose description
+    /// is registered already, placed nowhere on the host.
+    pub fn place_immutable_lease(&self) -> Result<(), LeaseNotPlaced> {
+        self.unless_stopping(|| Ok(()))
     }
 
     fn signalled(&self) -> Result<Pid, LeaseNotPlaced> {
@@ -656,14 +790,25 @@ impl Leases {
     }
 
     fn broken(&self, file: RawFd) {
-        let holder = self.locked().holders.get(&file).and_then(Weak::upgrade);
+        let holder = self
+            .locked()
+            .holders
+            .get(&HolderKey::Descriptor(file))
+            .and_then(Weak::upgrade);
         if let Some(holder) = holder {
             holder.broken();
         }
     }
 
     fn all(&self) -> Vec<RawFd> {
-        self.locked().holders.keys().copied().collect()
+        self.locked()
+            .holders
+            .keys()
+            .filter_map(|key| match key {
+                HolderKey::Descriptor(fd) => Some(*fd),
+                HolderKey::Unplaced(_) => None,
+            })
+            .collect()
     }
 
     fn locked(&self) -> MutexGuard<'_, Files> {
@@ -697,25 +842,36 @@ fn mount_table() -> Option<AsyncFd<File>> {
         .ok()
 }
 
-impl<T> Default for ByIdentity<T> {
+impl<T, S: Default> Default for ByIdentity<T, S> {
     fn default() -> Self {
         Self(Mutex::default())
     }
 }
 
-impl<T> ByIdentity<T> {
+impl<T, S: Default> Default for Joined<T, S> {
+    fn default() -> Self {
+        Self {
+            holders: Vec::new(),
+            shared: S::default(),
+        }
+    }
+}
+
+impl<T, S: Default + PartialEq> ByIdentity<T, S> {
     fn join(&self, identity: NodeIdentity, holder: &Arc<T>) {
         self.locked()
             .entry(identity)
             .or_default()
+            .holders
             .push(Arc::downgrade(holder));
     }
 
+    /// The record of the file goes once no holder and nothing of `S` is left.
     fn leave(&self, identity: NodeIdentity) {
         let mut registry = self.locked();
-        if let Some(holders) = registry.get_mut(&identity) {
-            holders.retain(|holder| holder.strong_count() > 0);
-            if holders.is_empty() {
+        if let Some(joined) = registry.get_mut(&identity) {
+            joined.holders.retain(|holder| holder.strong_count() > 0);
+            if joined.holders.is_empty() && joined.shared == S::default() {
                 drop(registry.remove(&identity));
             }
         }
@@ -729,18 +885,32 @@ impl<T> ByIdentity<T> {
         except: Option<&T>,
         decide: impl FnOnce(&[Arc<T>]) -> R,
     ) -> R {
-        let registry = self.locked();
-        let holders: Vec<Arc<T>> = registry
-            .get(&identity)
-            .into_iter()
-            .flatten()
+        self.deciding_with(identity, except, |holders, _| decide(holders))
+    }
+
+    /// [`Self::deciding`], with what `S` records of the file.
+    fn deciding_with<R>(
+        &self,
+        identity: NodeIdentity,
+        except: Option<&T>,
+        decide: impl FnOnce(&[Arc<T>], &mut S) -> R,
+    ) -> R {
+        let mut registry = self.locked();
+        let joined = registry.entry(identity).or_default();
+        let holders: Vec<Arc<T>> = joined
+            .holders
+            .iter()
             .filter(|holder| except.is_none_or(|except| !std::ptr::eq(holder.as_ptr(), except)))
             .filter_map(Weak::upgrade)
             .collect();
-        let decided = decide(&holders);
+        let decided = decide(&holders, &mut joined.shared);
+        if joined.holders.is_empty() && joined.shared == S::default() {
+            drop(registry.remove(&identity));
+        }
         // A holder whose last reference goes with `holders` leaves the
         // registry, which needs the registry lock.
         drop(registry);
+        drop(holders);
         decided
     }
 
@@ -749,13 +919,21 @@ impl<T> ByIdentity<T> {
     fn all(&self) -> Vec<Arc<T>> {
         self.locked()
             .values()
-            .flatten()
+            .flat_map(|joined| &joined.holders)
             .filter_map(Weak::upgrade)
             .collect()
     }
 
-    fn locked(&self) -> MutexGuard<'_, HashMap<NodeIdentity, Vec<Weak<T>>>> {
+    fn locked(&self) -> MutexGuard<'_, HashMap<NodeIdentity, Joined<T, S>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.leases
+            .caches
+            .deciding_with(self.identity, None, |_, writers| writers.0 -= 1);
     }
 }
 
@@ -786,8 +964,9 @@ impl LeaseFile {
         holder: &Arc<H>,
     ) -> Self {
         let fd = description.fd().as_raw_fd();
+        let key = HolderKey::Descriptor(fd);
         let holder: Weak<H> = Arc::downgrade(holder);
-        match leases.locked().holders.entry(fd) {
+        match leases.locked().holders.entry(key) {
             Entry::Vacant(vacant) => {
                 let _registered = vacant.insert(holder);
             }
@@ -798,7 +977,7 @@ impl LeaseFile {
         Self {
             _registered: Registered {
                 leases: Arc::clone(leases),
-                fd,
+                key,
             },
             description,
             slot,
@@ -857,11 +1036,11 @@ impl Drop for Watched {
 }
 
 impl Drop for Registered {
-    /// Unregisters the descriptor before it can close, so that no break of a
+    /// Unregisters a descriptor before it can close, so that no break of a
     /// later descriptor with the same number is handed to the holder of this
     /// file.
     fn drop(&mut self) {
-        drop(self.leases.locked().holders.remove(&self.fd));
+        drop(self.leases.locked().holders.remove(&self.key));
     }
 }
 

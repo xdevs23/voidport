@@ -20,7 +20,8 @@ use voidport_proto::ops::xattr::{
 use voidport_rules::XattrRules;
 use zerocopy::byteorder::little_endian::U32;
 
-use super::{Buffers, Context, OpResult};
+use super::{Buffers, Context, OpResult, Reply};
+use crate::data::cache::Unserved;
 use crate::host::xattr;
 
 pub fn getxattr(
@@ -60,7 +61,10 @@ pub fn getxattr(
     )
 }
 
-pub fn setxattr(context: &Context<'_>, request: Request<'_, SetxattrRequest>) -> OpResult {
+pub fn setxattr(
+    context: &Context<'_>,
+    request: Request<'_, SetxattrRequest>,
+) -> Result<Reply, Unserved> {
     let session = context.session;
     let node = session.node(request.head().node_id.get())?;
     // The share mode first: `EROFS` precedes attribute policy, always.
@@ -69,17 +73,22 @@ pub fn setxattr(context: &Context<'_>, request: Request<'_, SetxattrRequest>) ->
     let fd = node.descriptor(&namespace)?.ok_or(Errno::OPNOTSUPP)?;
     let name = request.name();
     require_writable(namespace.xattr(), name)?;
+    let change = session.start_change(node.identity())?;
     xattr::set(
         fd.as_fd(),
         name,
         request.value(),
         flags_of(request.body().flags.get()),
     )?;
-    context.reply(&SetxattrResponse {})
+    drop(change);
+    Ok(context.reply(&SetxattrResponse {})?)
 }
 
 /// Removal takes the write verdict, so readable does not imply removable.
-pub fn removexattr(context: &Context<'_>, request: Request<'_, RemovexattrRequest>) -> OpResult {
+pub fn removexattr(
+    context: &Context<'_>,
+    request: Request<'_, RemovexattrRequest>,
+) -> Result<Reply, Unserved> {
     let session = context.session;
     let node = session.node(request.head().node_id.get())?;
     node.require_writable()?;
@@ -87,8 +96,10 @@ pub fn removexattr(context: &Context<'_>, request: Request<'_, RemovexattrReques
     let fd = node.descriptor(&namespace)?.ok_or(Errno::OPNOTSUPP)?;
     let name = request.name();
     require_removable(namespace.xattr(), name, || xattr::size(fd.as_fd(), name))?;
+    let change = session.start_change(node.identity())?;
     xattr::remove(fd.as_fd(), name)?;
-    context.reply(&RemovexattrResponse {})
+    drop(change);
+    Ok(context.reply(&RemovexattrResponse {})?)
 }
 
 /// The list from the host is read whole, hidden names included, and filtered

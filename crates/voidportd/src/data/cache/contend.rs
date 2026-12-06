@@ -269,14 +269,18 @@ impl FileCache {
                 Err(None) => return Retry::Never,
             }
         };
-        if let Err(giving_way) = self.make_way(kind, Need::Lease) {
-            return Retry::After(giving_way);
-        }
+        let writer = match self.make_way(kind, Need::Lease) {
+            Ok(writer) => writer,
+            Err(giving_way) => return Retry::After(giving_way),
+        };
         let mut state = self.locked();
-        match self.take_claimed(&mut state) {
+        let retry = match self.take_claimed(&mut state) {
             Ok(()) => Retry::after_take(&state, kind),
             Err(breaking) => Retry::After(breaking),
-        }
+        };
+        drop(state);
+        drop(writer);
+        retry
     }
 
     /// Tries the lease without asking any other session to give way: on every
@@ -394,7 +398,7 @@ impl FileCache {
                 ..
             } => {
                 let file = LeaseFile::new(&self.leases, description, None, self);
-                if self.leases.take(file.fd(), file.kind()).is_err() {
+                if self.place(&file).is_err() {
                     state.lease = Lease::Waiting {
                         kept,
                         claimed: true,
@@ -413,8 +417,8 @@ impl FileCache {
                 ..
             } => {
                 let file = LeaseFile::new(&self.leases, description, None, self);
-                match self.leases.take(file.fd(), file.kind()) {
-                    Ok(()) => state.lease_taken(file),
+                match self.place(&file) {
+                    Ok(()) => state.lease_taken(file, self.coverage),
                     Err(LeaseNotPlaced::Host(LeaseError::Blocked)) => {
                         state.lease = Lease::Wanted {
                             kept,
@@ -579,7 +583,7 @@ mod tests {
     use super::super::tests::{ServedLeases, Session, ends, postponed, uncached};
     use super::*;
     use crate::data::descriptor_budget::DescriptorBudget;
-    use crate::data::leases::LeaseThread;
+    use crate::data::leases::{Coverage, LeaseThread};
     use crate::data::recall::Recalls;
     use crate::data::rig::pinned_file;
     use crate::data::tests::pending;
@@ -672,7 +676,13 @@ mod tests {
                 .expect("the lease thread starts");
         let scratch = TempDir::new("tries-stopping");
         let (pinned, identity) = pinned_file(&scratch, "file");
-        let cache = FileCache::new(1, identity, &Recalls::new(), leases.leases());
+        let cache = FileCache::new(
+            1,
+            identity,
+            Coverage::HostLease,
+            &Recalls::new(),
+            leases.leases(),
+        );
         leases.leases().recall_all().await;
 
         let reading = Access {
@@ -728,13 +738,14 @@ mod tests {
         let kind = cache
             .claim_lease(&mut cache.locked())
             .expect("no other session claims the lease");
-        cache
+        let reading_writer = cache
             .make_way(kind, Need::Lease)
             .expect("the other session has nothing to give way with");
-        opening
+        let opening_writer = opening
             .cache
             .make_way(Kind::Write, Need::Open)
             .expect("the reading session holds no lease");
+        drop((reading_writer, opening_writer));
         drop(writer);
         let mut state = cache.locked();
         cache

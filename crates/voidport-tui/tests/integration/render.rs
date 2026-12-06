@@ -5,7 +5,7 @@ use voidport_control::{
     NamespaceSummary, OwnershipMode, OwnershipSpec, PermissionMode, Rule, SessionSummary,
     ShareMode, UnmappedPolicy,
 };
-use voidport_tui::model::form::Form;
+use voidport_tui::model::form::{Form, FormError};
 use voidport_tui::model::view::View;
 use voidport_tui::model::{
     Confirm, Connection, Dialog, LaunchNotes, MIN_HEIGHT, MIN_WIDTH, Mode, Model, Screen,
@@ -468,7 +468,7 @@ fn a_form_shows_its_fields_its_hint_and_its_error() {
     model.screen = Screen::Namespaces;
     namespaces(&mut model);
     let mut form = Form::rule_add(name("project"));
-    form.error = Some("a rule needs a path".to_owned());
+    form.error = Some(FormError::RuleWithoutPath);
     model.dialog = Some(Dialog::Form(form));
     let rendered = drawn(&model);
     assert!(rendered.contains("Add rule to \"project\""), "{rendered}");

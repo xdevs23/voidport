@@ -29,7 +29,7 @@ async fn a_mapping_fails_at_once_while_the_lease_is_recalled_and_goes_on_once_it
     recalls.route(Some(&queue));
     renew_window(&recalls, Duration::from_secs(60)).await;
     let (pinned, identity) = pinned_file(&scratch, "file");
-    let cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let cache = FileCache::new(1, identity, Coverage::HostLease, &recalls, thread.leases());
     let grant = cached(cache.open(
         &pinned,
         OFlags::RDONLY,

@@ -78,9 +78,9 @@ pub fn create(
     mut room: NodeRoom,
     place: Promise,
     lock_set: Promise,
-) -> Result<Created, Errno> {
+) -> Result<Created, Unserved> {
     let pending = create_entry(context, request, &mut room)?;
-    open_handle(context, pending, place, lock_set)
+    Ok(open_handle(context, pending, place, lock_set)?)
 }
 
 /// The reply presents the attributes the file has now, which the wait may have
@@ -100,7 +100,7 @@ fn create_entry(
     context: &Context<'_>,
     request: Request<'_, CreateRequest>,
     room: &mut NodeRoom,
-) -> Result<PendingCreate, Errno> {
+) -> Result<PendingCreate, Unserved> {
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;

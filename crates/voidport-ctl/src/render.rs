@@ -454,6 +454,28 @@ mod tests {
     }
 
     #[test]
+    fn an_immutable_rule_renders_its_mode() {
+        let rendered = render(&Response::ok(Reply::Namespace {
+            namespace: NamespaceSpec {
+                rules: vec![
+                    Rule::new("/nix/store", ShareMode::Immutable).with_target("/nix/store"),
+                ],
+                ..NamespaceSpec::new(name("vm"))
+            },
+        }));
+        let rule: Vec<&str> = rendered
+            .lines()
+            .find(|line| line.contains("/nix/store"))
+            .map(|line| line.split_whitespace().collect())
+            .unwrap_or_default();
+        assert_eq!(
+            rule,
+            ["immutable", "/nix/store", "->", "/nix/store"],
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn the_simpler_ownership_modes_render_too() {
         let passthrough = render(&Response::ok(Reply::Namespace {
             namespace: NamespaceSpec::new(name("p")),

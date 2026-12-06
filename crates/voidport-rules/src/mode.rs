@@ -1,7 +1,8 @@
 //! A rule sets a [`ShareMode`], and an admitted entry has an
 //! [`EffectiveMode`]. `hidden` is a rule mode that never surfaces to a guest, so
 //! it cannot appear in a resolution result, in a directory context or in a node
-//! key.
+//! key. `immutable` is read-only, and also states that nobody changes the
+//! entries beneath it on the host, so writable and immutable cannot both hold.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ShareMode {
@@ -11,6 +12,9 @@ pub enum ShareMode {
     /// Hidden: the entry does not resolve, does not stat, does not appear in
     /// a listing, and nothing beneath it is reachable through it.
     Hidden,
+    /// Read-only, and the host never changes the entry or anything beneath it,
+    /// so a guest may keep its bytes, attributes and names for good.
+    Immutable,
 }
 
 impl ShareMode {
@@ -21,6 +25,7 @@ impl ShareMode {
             Self::Rw => Some(EffectiveMode::Rw),
             Self::Ro => Some(EffectiveMode::Ro),
             Self::Hidden => None,
+            Self::Immutable => Some(EffectiveMode::Immutable),
         }
     }
 
@@ -35,6 +40,7 @@ impl From<EffectiveMode> for ShareMode {
         match mode {
             EffectiveMode::Rw => Self::Rw,
             EffectiveMode::Ro => Self::Ro,
+            EffectiveMode::Immutable => Self::Immutable,
         }
     }
 }
@@ -48,12 +54,23 @@ pub enum EffectiveMode {
     Rw,
     /// Writes are refused by the server, whatever the presented bits say.
     Ro,
+    /// As [`Self::Ro`], and the host never changes the entry.
+    Immutable,
 }
 
 impl EffectiveMode {
+    pub const ALL: [Self; 3] = [Self::Rw, Self::Ro, Self::Immutable];
+
     #[must_use]
     pub fn is_writable(self) -> bool {
         matches!(self, Self::Rw)
+    }
+
+    /// Whether the host never changes the entry, so what a guest was shown
+    /// of it stays true without a lease or a delegation of the host.
+    #[must_use]
+    pub fn is_immutable(self) -> bool {
+        matches!(self, Self::Immutable)
     }
 }
 
@@ -66,7 +83,12 @@ mod tests {
         assert_eq!(ShareMode::Rw.effective(), Some(EffectiveMode::Rw));
         assert_eq!(ShareMode::Ro.effective(), Some(EffectiveMode::Ro));
         assert_eq!(ShareMode::Hidden.effective(), None);
+        assert_eq!(
+            ShareMode::Immutable.effective(),
+            Some(EffectiveMode::Immutable)
+        );
         assert!(ShareMode::Rw.admits());
+        assert!(ShareMode::Immutable.admits());
         assert!(!ShareMode::Hidden.admits());
     }
 
@@ -74,7 +96,14 @@ mod tests {
     fn effective_modes_round_trip_and_report_writability() {
         assert_eq!(ShareMode::from(EffectiveMode::Rw), ShareMode::Rw);
         assert_eq!(ShareMode::from(EffectiveMode::Ro), ShareMode::Ro);
+        assert_eq!(
+            ShareMode::from(EffectiveMode::Immutable),
+            ShareMode::Immutable
+        );
         assert!(EffectiveMode::Rw.is_writable());
         assert!(!EffectiveMode::Ro.is_writable());
+        assert!(!EffectiveMode::Immutable.is_writable());
+        assert!(EffectiveMode::Immutable.is_immutable());
+        assert!(!EffectiveMode::Ro.is_immutable());
     }
 }

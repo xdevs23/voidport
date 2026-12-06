@@ -124,6 +124,7 @@ pub enum PathResolution {
 pub enum AdmittedMode {
     Rw,
     Ro,
+    Immutable,
 }
 
 impl fmt::Display for AdmittedMode {
@@ -131,6 +132,7 @@ impl fmt::Display for AdmittedMode {
         f.pad(match self {
             Self::Rw => "rw",
             Self::Ro => "ro",
+            Self::Immutable => "immutable",
         })
     }
 }

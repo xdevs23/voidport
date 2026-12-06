@@ -5,7 +5,7 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 
 use super::contend::Tries;
-use crate::data::leases::{LeaseFile, Watched};
+use crate::data::leases::{Coverage, LeaseFile, Registered, Watched};
 use crate::data::recall::OpenRecall;
 use crate::host::Description;
 use crate::host::lease::{self, Kind};
@@ -52,6 +52,30 @@ pub(super) enum Lease {
         watch: Result<Watched, Errno>,
         retrying: Option<Tries>,
     },
+}
+
+/// What the guest keeps of an immutable file while the session has no lease
+/// on a description of it: the pages it cached under the last one, which stay
+/// true until a session of the server writes the file, and which only a
+/// recall of the server takes back. Registered so that the stop of the server
+/// recalls them.
+#[derive(Debug)]
+pub(super) enum Remains {
+    /// `covered` as for [`Lease::Held`].
+    Pages {
+        covered: bool,
+        registered: Registered,
+    },
+    /// Registered until the recall ends.
+    Recalling {
+        recall: OpenRecall,
+        _registered: Registered,
+    },
+    /// A recall of the pages went unanswered, and the change it was sent for
+    /// went on. The guest may keep pages from before the change, which the
+    /// next lease does not cover, and which no later recall would reach
+    /// sooner than that.
+    Unanswered,
 }
 
 #[derive(Debug)]
@@ -225,6 +249,7 @@ impl Lease {
 
     pub(super) fn after(
         file: LeaseFile,
+        coverage: Coverage,
         then: Then,
         replied: bool,
         (handles, cached): (usize, usize),
@@ -242,7 +267,9 @@ impl Lease {
             Then::Break(watched) => Some(watched),
             Then::Release => None,
         };
-        lease::give_up(file.fd());
+        if coverage == Coverage::HostLease {
+            lease::give_up(file.fd());
+        }
         if cached == 0 {
             let description = file.into_description();
             return if handles > 0 {

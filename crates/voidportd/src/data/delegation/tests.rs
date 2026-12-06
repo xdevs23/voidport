@@ -6,7 +6,7 @@ use voidport_test_host::TempDir;
 
 use super::*;
 use crate::data::descriptor_budget::DescriptorBudget;
-use crate::data::leases::LeaseThread;
+use crate::data::leases::{Coverage, LeaseThread};
 use crate::data::rig::{pinned_file, pinned_path, renew_window, sent_recall};
 use crate::data::subscribe::NotificationQueue;
 use crate::data::tests::pending;
@@ -14,7 +14,7 @@ use crate::data::unnamed::NodeFd;
 
 struct Rig {
     thread: LeaseThread,
-    _scratch: TempDir,
+    scratch: TempDir,
     queue: Arc<NotificationQueue>,
     recalls: Arc<Recalls>,
     pinned: NodeFd,
@@ -33,10 +33,10 @@ async fn rig(name: &str, renewed: bool) -> Rig {
     if renewed {
         renew_window(&recalls, Duration::from_secs(60)).await;
     }
-    let delegation = Delegation::new(1, identity, &recalls, thread.leases());
+    let delegation = Delegation::new(1, identity, Coverage::HostLease, &recalls, thread.leases());
     Rig {
         thread,
-        _scratch: scratch,
+        scratch,
         queue,
         recalls,
         pinned,
@@ -58,7 +58,7 @@ impl Rig {
         let mut guarded = delegation.locked();
         guarded.takes += 1;
         let holding = Holding(guarded.takes);
-        guarded.state = State::held(file, holding);
+        guarded.state = State::held(Placed::Host(file), holding);
         holding
     }
 
@@ -118,7 +118,13 @@ async fn a_delegation_nothing_was_granted_under_is_given_up_without_a_recall() {
 #[tokio::test]
 async fn a_name_is_granted_under_both_delegations_or_under_neither() {
     let rig = rig("delegation-both", true).await;
-    let directory = Delegation::new(2, rig.identity, &rig.recalls, rig.thread.leases());
+    let directory = Delegation::new(
+        2,
+        rig.identity,
+        Coverage::HostLease,
+        &rig.recalls,
+        rig.thread.leases(),
+    );
     let entry = rig.held(&rig.delegation);
     let names = |directory_held, entry_held| {
         [
@@ -215,7 +221,13 @@ async fn a_guest_whose_recalls_cannot_be_delivered_gets_no_delegation() {
 #[tokio::test]
 async fn a_change_of_the_records_recalls_the_grants_of_the_file_in_every_session() {
     let rig = rig("delegation-records", true).await;
-    let other = Delegation::new(2, rig.identity, &rig.recalls, rig.thread.leases());
+    let other = Delegation::new(
+        2,
+        rig.identity,
+        Coverage::HostLease,
+        &rig.recalls,
+        rig.thread.leases(),
+    );
     for delegation in [&rig.delegation, &other] {
         let held = rig.held(delegation);
         assert!(delegation.record_grant(held, Grant::Attributes, || true));
@@ -329,7 +341,13 @@ impl DirectorySession {
         let recalls = Recalls::new();
         recalls.route(Some(&queue));
         renew_window(&recalls, Duration::from_secs(60)).await;
-        let delegation = Delegation::new(node_id, identity, &recalls, thread.leases());
+        let delegation = Delegation::new(
+            node_id,
+            identity,
+            Coverage::HostLease,
+            &recalls,
+            thread.leases(),
+        );
         Self {
             queue,
             recalls,
@@ -386,4 +404,175 @@ async fn an_own_change_waits_for_no_recall_of_its_session_and_recalls_the_others
         "the session that made the change is not recalled"
     );
     assert!(!own.delegation.held());
+}
+
+#[tokio::test]
+async fn an_immutable_delegation_is_held_beside_a_host_writer_and_never_placed_on_the_host() {
+    let rig = rig("delegation-immutable-held", true).await;
+    let path = rig.scratch.join("file");
+    let writer = rustix::fs::open(&path, OFlags::WRONLY, rustix::fs::Mode::empty())
+        .expect("the host writer opens");
+    assert_eq!(
+        rig.delegation.acquire(rig.pinned.as_fd()),
+        None,
+        "the host delegates nothing beside its writer"
+    );
+    let immutable = Delegation::new(
+        2,
+        rig.identity,
+        Coverage::Immutable,
+        &rig.recalls,
+        rig.thread.leases(),
+    );
+
+    let held = immutable
+        .acquire(rig.pinned.as_fd())
+        .expect("an immutable delegation is held");
+    assert!(immutable.record_grant(held, Grant::Attributes, || true));
+    assert!(immutable.record_grant(held, Grant::OwnName, || true));
+    assert!(
+        matches!(
+            immutable.locked().state,
+            State::Held {
+                placed: Placed::Server(_),
+                ..
+            }
+        ),
+        "nothing is placed on the host"
+    );
+    drop(writer);
+    assert!(rig.sent_nothing().await, "the host writer recalls nothing");
+}
+
+#[tokio::test]
+async fn a_change_of_the_server_recalls_the_grants_under_an_immutable_delegation() {
+    let rig = rig("delegation-immutable-recalled", true).await;
+    let held = rig.held(&rig.delegation);
+    assert!(
+        rig.delegation
+            .record_grant(held, Grant::Attributes, || true)
+    );
+    let immutable = Delegation::new(
+        2,
+        rig.identity,
+        Coverage::Immutable,
+        &rig.recalls,
+        rig.thread.leases(),
+    );
+    let held = immutable
+        .acquire(rig.pinned.as_fd())
+        .expect("an immutable delegation is held");
+    assert!(immutable.record_grant(held, Grant::OwnName, || true));
+
+    let recalling = rig
+        .thread
+        .leases()
+        .recall_immutable_delegations(rig.identity);
+    assert!(
+        matches!(recalling.as_slice(), [only] if Arc::ptr_eq(only, &immutable)),
+        "the change waits for the recall of the immutable one only"
+    );
+    let recall = rig.recall_sent().await;
+    assert_eq!(
+        recall.node_id.get(),
+        2,
+        "only the immutable one is recalled"
+    );
+    assert_eq!(Grants::from_wire(recall.covers), Grants::NAMES);
+    assert!(rig.sent_nothing().await);
+    assert!(
+        rig.delegation.held(),
+        "the host delegation is left to the host to break"
+    );
+    assert_eq!(
+        immutable.acquire(rig.pinned.as_fd()),
+        None,
+        "nothing is granted while the recall runs"
+    );
+    assert!(immutable.recalling());
+    rig.recalls.replied(recall.recall.get());
+    immutable.recall_settled().await;
+    assert!(
+        immutable.acquire(rig.pinned.as_fd()).is_some(),
+        "it is taken again after the reply"
+    );
+}
+
+#[tokio::test]
+async fn a_change_of_the_server_holds_back_an_immutable_delegation_until_it_ends() {
+    let rig = rig("delegation-immutable-held-back", true).await;
+    let immutable = Delegation::new(
+        2,
+        rig.identity,
+        Coverage::Immutable,
+        &rig.recalls,
+        rig.thread.leases(),
+    );
+    let change = rig.thread.leases().count_writer(rig.identity);
+
+    assert_eq!(
+        immutable.acquire(rig.pinned.as_fd()),
+        None,
+        "nothing is granted while the change runs"
+    );
+    drop(change);
+    assert!(
+        immutable.acquire(rig.pinned.as_fd()).is_some(),
+        "it is taken once the change ended"
+    );
+}
+
+#[tokio::test]
+async fn an_immutable_delegation_is_recalled_by_the_stop_of_the_server() {
+    let rig = rig("delegation-immutable-stopped", true).await;
+    let immutable = Delegation::new(
+        2,
+        rig.identity,
+        Coverage::Immutable,
+        &rig.recalls,
+        rig.thread.leases(),
+    );
+    let held = immutable
+        .acquire(rig.pinned.as_fd())
+        .expect("an immutable delegation is held");
+    assert!(immutable.record_grant(held, Grant::OwnName, || true));
+
+    let leases = Arc::clone(rig.thread.leases());
+    let stopped = tokio::spawn(async move { leases.recall_all().await });
+    let recall = rig.recall_sent().await;
+    assert_eq!(recall.node_id.get(), 2);
+    rig.recalls.replied(recall.recall.get());
+    stopped.await.expect("the stop ends");
+    assert_eq!(
+        immutable.acquire(rig.pinned.as_fd()),
+        None,
+        "nothing is granted once the server stops"
+    );
+}
+
+#[tokio::test]
+async fn a_delegation_placed_after_a_change_of_the_server_was_counted_is_given_up() {
+    let rig = rig("delegation-placed-under-change", true).await;
+    let change = rig.thread.leases().count_writer(rig.identity);
+
+    let mut guarded = rig.delegation.locked();
+    let asked = rig
+        .delegation
+        .place(&mut guarded.state, rig.pinned.as_fd(), Holding(1));
+    drop(guarded);
+    asked.give_back();
+    assert!(!rig.delegation.held(), "nothing is held during the change");
+    let writer = rustix::fs::open(
+        rig.scratch.join("file"),
+        OFlags::WRONLY | OFlags::NONBLOCK,
+        rustix::fs::Mode::empty(),
+    )
+    .expect("no delegation is left on the host for the change to break");
+    drop(writer);
+    drop(change);
+    assert!(
+        rig.delegation.acquire(rig.pinned.as_fd()).is_some(),
+        "the host delegates the file once the change ended"
+    );
+    rig.delegation.relinquish();
 }

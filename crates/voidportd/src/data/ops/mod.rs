@@ -281,11 +281,19 @@ fn serve_request(
     if opcode == Opcode::Rename {
         // A rename may need rekey room before its host call and has bookkeeping
         // to finish after it.
-        return Ok(dir::rename(&context, frame.request()?, buffers.rekey));
+        return Ok(unserved(dir::rename(
+            &context,
+            frame.request()?,
+            buffers.rekey,
+        )));
     }
     if opcode == Opcode::Link {
         // A link has bookkeeping to finish after its host call.
-        return Ok(dir::link(&context, frame.request()?, buffers.node_room()));
+        return Ok(unserved(dir::link(
+            &context,
+            frame.request()?,
+            buffers.node_room(),
+        )));
     }
     if opcode == Opcode::Create {
         let created = file::create(
@@ -295,26 +303,14 @@ fn serve_request(
             buffers.handle_place(),
             buffers.lock_set_place(),
         );
-        return Ok(created.map(Served::from));
+        return Ok(unserved(created.map(Served::from)));
     }
-    if matches!(
-        opcode,
-        Opcode::Open | Opcode::Setattr | Opcode::Fsync | Opcode::Getlk | Opcode::MapWindow
-    ) {
-        // Handled before dispatch because the cache of the file may delay the
-        // request, which hands back a wait instead of a frame.
-        let served = match opcode {
-            Opcode::Open => file::open(
-                &context,
-                frame.request()?,
-                buffers.handle_place(),
-                buffers.lock_set_place(),
-            ),
-            Opcode::Fsync => file::fsync(&context, frame.request()?),
-            Opcode::Getlk => file::getlk(&context, frame.request()?),
-            Opcode::MapWindow => dax::map_window(&context, frame.request()?),
-            _ => node::setattr(&context, frame.request()?, buffers.lock_set_place()),
-        };
+    if delays(opcode) {
+        // Handled before dispatch because the cache of the file, or the
+        // recalls of the immutable delegations a change waits for
+        // ([`Session::start_change`]), may delay the request, which hands
+        // back a wait instead of a frame.
+        let served = serve_delayable(&context, opcode, frame, buffers)?;
         return Ok(unserved(served.map(Served::Reply)));
     }
     if opcode == Opcode::Setlk {
@@ -330,6 +326,54 @@ fn serve_request(
         return Ok(unserved(locked));
     }
     Ok(dispatch(&context, opcode, frame, buffers)?.map(Served::Reply))
+}
+
+/// Whether the request may wait before it runs ([`serve_delayable`]).
+fn delays(opcode: Opcode) -> bool {
+    matches!(
+        opcode,
+        Opcode::Open
+            | Opcode::Setattr
+            | Opcode::Fsync
+            | Opcode::Getlk
+            | Opcode::MapWindow
+            | Opcode::Mkdir
+            | Opcode::Mknod
+            | Opcode::Unlink
+            | Opcode::Rmdir
+            | Opcode::Symlink
+            | Opcode::Setxattr
+            | Opcode::Removexattr
+    )
+}
+
+/// Serves a request that [`delays`] lists.
+fn serve_delayable(
+    context: &Context<'_>,
+    opcode: Opcode,
+    frame: &Frame<'_>,
+    mut buffers: Buffers,
+) -> Result<Result<Reply, Unserved>, FramingError> {
+    Ok(match opcode {
+        Opcode::Open => file::open(
+            context,
+            frame.request()?,
+            buffers.handle_place(),
+            buffers.lock_set_place(),
+        ),
+        Opcode::Fsync => file::fsync(context, frame.request()?),
+        Opcode::Getlk => file::getlk(context, frame.request()?),
+        Opcode::MapWindow => dax::map_window(context, frame.request()?),
+        Opcode::Mkdir => dir::mkdir(context, frame.request()?, buffers.node_room()),
+        Opcode::Mknod => dir::mknod(context, frame.request()?, buffers.node_room()),
+        Opcode::Unlink => dir::unlink(context, frame.request()?),
+        Opcode::Rmdir => dir::rmdir(context, frame.request()?),
+        Opcode::Symlink => dir::symlink(context, frame.request()?, buffers.node_room()),
+        Opcode::Setxattr => xattr::setxattr(context, frame.request()?),
+        Opcode::Removexattr => xattr::removexattr(context, frame.request()?),
+        Opcode::Setattr => node::setattr(context, frame.request()?, buffers.lock_set_place()),
+        _ => unreachable!("served only where `delays` lists it"),
+    })
 }
 
 fn dispatch(
@@ -348,6 +392,13 @@ fn dispatch(
         | Opcode::Fsync
         | Opcode::Getlk
         | Opcode::MapWindow
+        | Opcode::Mkdir
+        | Opcode::Mknod
+        | Opcode::Unlink
+        | Opcode::Rmdir
+        | Opcode::Symlink
+        | Opcode::Setxattr
+        | Opcode::Removexattr
         | Opcode::Rename
         | Opcode::Link
         | Opcode::Subscribe
@@ -367,19 +418,12 @@ fn dispatch(
         Opcode::Getattr => node::getattr(context, frame.request()?),
         Opcode::Readlink => node::readlink(context, frame.request()?, buffers.reply),
         Opcode::Statfs => node::statfs(context, frame.request()?),
-        Opcode::Mkdir => dir::mkdir(context, frame.request()?, buffers.node_room()),
-        Opcode::Mknod => dir::mknod(context, frame.request()?, buffers.node_room()),
-        Opcode::Unlink => dir::unlink(context, frame.request()?),
-        Opcode::Rmdir => dir::rmdir(context, frame.request()?),
-        Opcode::Symlink => dir::symlink(context, frame.request()?, buffers.node_room()),
         Opcode::Release => file::release(context, frame.request()?),
         Opcode::Flush => file::flush(context, frame.request()?),
         Opcode::Recalled => file::recalled(context, frame.request()?),
         Opcode::Relinquish => file::relinquish(context, frame.request()?),
         Opcode::Getxattr => xattr::getxattr(context, frame.request()?, buffers.reply),
-        Opcode::Setxattr => xattr::setxattr(context, frame.request()?),
         Opcode::Listxattr => xattr::listxattr(context, frame.request()?, buffers),
-        Opcode::Removexattr => xattr::removexattr(context, frame.request()?),
         Opcode::UnmapWindow => dax::unmap_window(context, frame.request()?),
     })
 }

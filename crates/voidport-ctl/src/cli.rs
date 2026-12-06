@@ -168,8 +168,14 @@ pub enum RuleCommand {
         /// with `--match`, the directory whose children the match covers.
         path: String,
         /// The share mode.
-        #[arg(long, value_enum)]
-        mode: ShareModeArg,
+        #[arg(long, value_enum, required_unless_present = "immutable")]
+        mode: Option<ShareModeArg>,
+        /// Serve PATH read-only and promise that the host never changes it or
+        /// anything beneath it, so guests keep its file contents, attributes
+        /// and names without host leases. Implies --mode ro; never combined
+        /// with --mode rw or --mode hidden.
+        #[arg(long)]
+        immutable: bool,
         /// A glob over the child names of PATH, making this a pattern rule:
         /// `--match 'project-*'` governs every child of PATH whose name it
         /// covers. `*` matches any run of bytes, including none; a leading `*`

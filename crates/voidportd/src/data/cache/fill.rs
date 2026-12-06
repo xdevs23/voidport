@@ -65,9 +65,9 @@ impl FileCache {
             return self.want(state, Arc::clone(description), false, watch);
         }
         let file = LeaseFile::new(&self.leases, Arc::clone(description), None, self);
-        match self.leases.take(file.fd(), kind) {
+        match self.place(&file) {
             Ok(()) => {
-                state.lease_taken(file);
+                state.lease_taken(file, self.coverage);
                 FillLease::Go
             }
             Err(LeaseNotPlaced::Host(LeaseError::Blocked)) => {

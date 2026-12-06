@@ -25,9 +25,9 @@ pub(super) fn key(model: &mut Model, key: KeyEvent) -> Vec<Effect> {
                         let description = describe(&form);
                         return input::submit(model, request, description);
                     }
-                    Err(reason) => {
-                        model.status = Status::failure(reason.clone());
-                        form.error = Some(reason);
+                    Err(error) => {
+                        model.status = Status::failure(error.to_string());
+                        form.error = Some(error);
                     }
                 },
                 Some(Action::Cancel) => {

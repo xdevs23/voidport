@@ -200,7 +200,7 @@ mod tests {
 
     use super::*;
     use crate::data::descriptor_budget::DescriptorBudget;
-    use crate::data::leases::LeaseThread;
+    use crate::data::leases::{Coverage, LeaseThread};
     use crate::data::recall::Recalls;
     use crate::data::rig::{pinned_file, pinned_path};
     use crate::data::tests::pending;
@@ -257,7 +257,13 @@ mod tests {
             let scratch = TempDir::new("break-other-access");
             let path = fifo(&scratch);
             let (pinned, identity) = pinned_path(&path);
-            let cache = FileCache::new(1, identity, &Recalls::new(), leases.leases());
+            let cache = FileCache::new(
+                1,
+                identity,
+                Coverage::HostLease,
+                &Recalls::new(),
+                leases.leases(),
+            );
 
             let mut read_wait = Box::pin(cache.break_ended(&pinned, READING));
             assert!(
@@ -307,7 +313,13 @@ mod tests {
         let scratch = TempDir::new("break-open-stop");
         let path = fifo(&scratch);
         let (pinned, identity) = pinned_path(&path);
-        let cache = FileCache::new(1, identity, &Recalls::new(), leases.leases());
+        let cache = FileCache::new(
+            1,
+            identity,
+            Coverage::HostLease,
+            &Recalls::new(),
+            leases.leases(),
+        );
         let mut read_wait = Box::pin(cache.break_ended(&pinned, READING));
         assert!(
             pending(&mut read_wait).await,
@@ -353,7 +365,13 @@ mod tests {
                 .expect("the lease thread starts");
         let scratch = TempDir::new("break-open-panics");
         let (pinned, identity) = pinned_file(&scratch, "file");
-        let cache = FileCache::new(1, identity, &Recalls::new(), leases.leases());
+        let cache = FileCache::new(
+            1,
+            identity,
+            Coverage::HostLease,
+            &Recalls::new(),
+            leases.leases(),
+        );
         let OpenForBreak::Started { opening, .. } = cache.break_in_flight(READING) else {
             panic!("no open is in flight yet");
         };

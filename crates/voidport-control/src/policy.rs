@@ -84,6 +84,9 @@ pub enum ShareMode {
     Ro,
     /// Hidden: the entry does not resolve, stat or list.
     Hidden,
+    /// Read-only, and the host never changes the entry or anything beneath
+    /// it, so a guest keeps what it read of it without a host lease.
+    Immutable,
 }
 
 impl fmt::Display for ShareMode {
@@ -92,7 +95,25 @@ impl fmt::Display for ShareMode {
             Self::Rw => "rw",
             Self::Ro => "ro",
             Self::Hidden => "hidden",
+            Self::Immutable => "immutable",
         })
+    }
+}
+
+impl std::str::FromStr for ShareMode {
+    type Err = UnknownMode;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "rw" => Ok(Self::Rw),
+            "ro" => Ok(Self::Ro),
+            "hidden" => Ok(Self::Hidden),
+            "immutable" => Ok(Self::Immutable),
+            _ => Err(UnknownMode {
+                kind: "share",
+                value: text.to_owned(),
+            }),
+        }
     }
 }
 
@@ -755,6 +776,28 @@ mod tests {
             parse::<Rule>(r#"{"path":"/a","mode":"ro"}"#),
             Rule::new("/a", ShareMode::Ro)
         );
+    }
+
+    #[test]
+    fn an_immutable_rule_is_spelled_immutable_and_parses_back() {
+        let immutable = Rule::new("/nix/store", ShareMode::Immutable).with_target("/nix/store");
+        assert_eq!(
+            json(&immutable),
+            r#"{"path":"/nix/store","mode":"immutable","target":"/nix/store"}"#
+        );
+        assert_eq!(
+            parse::<Rule>(r#"{"path":"/nix/store","mode":"immutable","target":"/nix/store"}"#),
+            immutable
+        );
+        for mode in [
+            ShareMode::Rw,
+            ShareMode::Ro,
+            ShareMode::Hidden,
+            ShareMode::Immutable,
+        ] {
+            assert_eq!(mode.to_string().parse::<ShareMode>(), Ok(mode));
+        }
+        assert!("frozen".parse::<ShareMode>().is_err());
     }
 
     #[test]

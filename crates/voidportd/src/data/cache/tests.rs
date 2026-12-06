@@ -1,3 +1,4 @@
+mod immutable;
 mod refused;
 mod stop;
 mod window;
@@ -68,7 +69,7 @@ async fn a_recall_without_a_reply_closes_once_the_window_has_surely_passed() {
     let (pinned, identity) = pinned_file(&scratch, "file");
     let recalls = Recalls::new();
     recalls.route(Some(&NotificationQueue::new()));
-    let cache = FileCache::new(1, identity, &recalls, &leases.leases);
+    let cache = FileCache::new(1, identity, Coverage::HostLease, &recalls, &leases.leases);
     let locks = FileLocks::new(&Memory::host());
     renew_window(&recalls, Duration::from_millis(500)).await;
     drop(cache.open(&pinned, OFlags::RDONLY, &locks, &mut None));
@@ -91,7 +92,7 @@ async fn a_read_into_the_page_cache_goes_on_while_the_budget_is_full() {
     recalls.route(Some(&NotificationQueue::new()));
     renew_window(&recalls, Duration::from_secs(60)).await;
     let (pinned, identity) = pinned_file(&scratch, "file");
-    let cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let cache = FileCache::new(1, identity, Coverage::HostLease, &recalls, thread.leases());
     let busy = thread.leases().slot(&cache).expect("the budget has room");
 
     let grant = uncached_beside_a_host_writer(&cache, &pinned, &scratch.join("file"));
@@ -111,12 +112,12 @@ async fn a_read_into_the_page_cache_asks_no_lease_back() {
     renew_window(&recalls, Duration::from_secs(60)).await;
     let locks = FileLocks::new(&Memory::host());
     let (first, identity) = pinned_file(&scratch, "first");
-    let idle = FileCache::new(1, identity, &recalls, thread.leases());
+    let idle = FileCache::new(1, identity, Coverage::HostLease, &recalls, thread.leases());
     drop(idle.open(&first, OFlags::RDONLY, &locks, &mut None));
     assert!(idle.leased(), "the closed file has the only slot");
 
     let (second, identity) = pinned_file(&scratch, "second");
-    let cache = FileCache::new(2, identity, &recalls, thread.leases());
+    let cache = FileCache::new(2, identity, Coverage::HostLease, &recalls, thread.leases());
     let grant = uncached_beside_a_host_writer(&cache, &second, &scratch.join("second"));
     drop(grant.filling().expect("the read goes on"));
     assert!(cache.leased());
@@ -138,9 +139,9 @@ async fn a_lease_takes_a_slot_once_its_last_handle_is_closed_or_is_given_up() {
     renew_window(&recalls, Duration::from_secs(60)).await;
     let locks = FileLocks::new(&Memory::host());
     let (first, identity) = pinned_file(&scratch, "first");
-    let first_cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let first_cache = FileCache::new(1, identity, Coverage::HostLease, &recalls, thread.leases());
     let (second, identity) = pinned_file(&scratch, "second");
-    let second_cache = FileCache::new(2, identity, &recalls, thread.leases());
+    let second_cache = FileCache::new(2, identity, Coverage::HostLease, &recalls, thread.leases());
     let first_grant = cached(first_cache.open(&first, OFlags::RDONLY, &locks, &mut None));
     let second_grant = cached(second_cache.open(&second, OFlags::RDONLY, &locks, &mut None));
 
@@ -175,7 +176,7 @@ async fn a_lease_settled_by_a_recall_is_given_up_once_its_last_handle_finds_no_s
     recalls.route(Some(&queue));
     renew_window(&recalls, Duration::from_secs(60)).await;
     let (pinned, identity) = pinned_file(&scratch, "file");
-    let cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let cache = FileCache::new(1, identity, Coverage::HostLease, &recalls, thread.leases());
     let busy = thread.leases().slot(&cache).expect("the budget has room");
     let grant = cached(cache.open(
         &pinned,
@@ -213,7 +214,7 @@ async fn a_read_into_the_page_cache_waits_for_the_first_renewal() {
     let (pinned, identity) = pinned_file(&scratch, "file");
     let recalls = Recalls::new();
     recalls.route(Some(&NotificationQueue::new()));
-    let cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let cache = FileCache::new(1, identity, Coverage::HostLease, &recalls, thread.leases());
     let grant = uncached(cache.open(
         &pinned,
         OFlags::RDONLY,
@@ -239,7 +240,7 @@ async fn a_read_into_the_page_cache_fails_with_eio_once_the_lease_thread_has_end
     let recalls = Recalls::new();
     recalls.route(Some(&NotificationQueue::new()));
     renew_window(&recalls, Duration::from_secs(60)).await;
-    let cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let cache = FileCache::new(1, identity, Coverage::HostLease, &recalls, thread.leases());
     drop(thread);
     let grant = uncached(cache.open(
         &pinned,
@@ -264,7 +265,7 @@ async fn a_read_into_the_page_cache_waits_for_an_open_that_widens_the_descriptio
     let recalls = Recalls::new();
     recalls.route(Some(&queue));
     renew_window(&recalls, Duration::from_secs(60)).await;
-    let cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let cache = FileCache::new(1, identity, Coverage::HostLease, &recalls, thread.leases());
     let locks = FileLocks::new(&Memory::host());
     let writer = rustix::fs::open(scratch.join("file"), OFlags::WRONLY, Mode::empty())
         .expect("the host writer opens");
@@ -314,7 +315,7 @@ async fn an_open_takes_no_lease_on_the_description_that_a_waiting_open_replaces(
     let recalls = Recalls::new();
     recalls.route(Some(&queue));
     renew_window(&recalls, Duration::from_secs(60)).await;
-    let cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let cache = FileCache::new(1, identity, Coverage::HostLease, &recalls, thread.leases());
     let locks = FileLocks::new(&Memory::host());
     let grant = uncached_beside_a_host_writer(&cache, &pinned, &scratch.join("file"));
     let reading = cached(cache.open(&pinned, OFlags::RDONLY, &locks, &mut None));
@@ -402,7 +403,7 @@ impl Session {
         recalls.route(Some(&queue));
         renew_window(&recalls, WINDOW).await;
         let (pinned, identity) = pinned_path(path);
-        let cache = FileCache::new(node_id, identity, &recalls, leases);
+        let cache = FileCache::new(node_id, identity, Coverage::HostLease, &recalls, leases);
         Self {
             queue,
             recalls,

@@ -6,9 +6,11 @@ use tokio::sync::Notify;
 use super::breaking::BreakEnded;
 use super::contend::{Claim, Need, Presence};
 use super::fill::FillLease;
-use super::lease::{Lease, Pages, Then};
+use super::lease::{Lease, Pages, Remains, Then};
 use super::{Access, FileCache, Locked, State};
+use crate::data::delegation::Delegation;
 use crate::data::descriptor_budget::AskedBack;
+use crate::data::leases::Writer;
 use crate::data::recall::Delivery;
 use crate::data::unnamed::NodeFd;
 use crate::host::lease::Kind;
@@ -22,8 +24,26 @@ pub struct Grant {
     transfer: Transfer,
 }
 
+/// What a request waits for before it runs again.
 #[derive(Debug)]
 pub struct Postponed {
+    delay: Delay,
+    /// The changes of the server the request counts while it waits, so that
+    /// no immutable lease or delegation of their files is placed meanwhile.
+    writers: Vec<Writer>,
+}
+
+#[derive(Debug)]
+enum Delay {
+    Cache(CacheWait),
+    /// The recalls of the immutable delegations of the files that the request
+    /// changes, which end before the change reaches the host.
+    Recalls(Vec<Arc<Delegation>>),
+}
+
+/// The cache of a file delays the request.
+#[derive(Debug)]
+struct CacheWait {
     cache: Arc<FileCache>,
     wait: Wait,
     counted: Counted,
@@ -121,39 +141,39 @@ impl FileCache {
     }
 
     pub(super) fn wait_until(self: &Arc<Self>, until: Until) -> Postponed {
-        Postponed {
+        Postponed::of(CacheWait {
             cache: Arc::clone(self),
             wait: Wait::Until(until),
             counted: Counted::Nothing,
-        }
+        })
     }
 
     pub(super) fn wait_for_break(self: &Arc<Self>, pinned: &NodeFd, access: Access) -> Postponed {
-        Postponed {
+        Postponed::of(CacheWait {
             cache: Arc::clone(self),
             wait: Wait::Break {
                 pinned: pinned.clone(),
                 access,
             },
             counted: Counted::Nothing,
-        }
+        })
     }
 
     pub(super) fn give_back_first(self: &Arc<Self>, asked: AskedBack) -> Postponed {
-        Postponed {
+        Postponed::of(CacheWait {
             cache: Arc::clone(self),
             wait: Wait::GiveBack(Mutex::new(asked)),
             counted: Counted::Nothing,
-        }
+        })
     }
 
     pub(super) fn widening(self: &Arc<Self>, state: &mut State) -> Unserved {
         state.widening += 1;
-        Unserved::Postponed(Postponed {
+        Unserved::Postponed(Postponed::of(CacheWait {
             cache: Arc::clone(self),
             wait: Wait::Until(Until::Settled),
             counted: Counted::Widening,
-        })
+        }))
     }
 
     /// The request makes the session try for the lease. [`Lease::Wanted`] ends
@@ -161,11 +181,11 @@ impl FileCache {
     pub(super) fn wait_for_lease(self: &Arc<Self>, state: &mut State, until: Until) -> Postponed {
         state.waiters += 1;
         self.try_for_waiting(state);
-        Postponed {
+        Postponed::of(CacheWait {
             cache: Arc::clone(self),
             wait: Wait::Until(until),
             counted: Counted::Lease,
-        }
+        })
     }
 }
 
@@ -252,24 +272,30 @@ impl Grant {
     /// lock neither reads nor writes the file, so it never waits for the lease,
     /// also while the requests that do wait for it ([`Lease::Waiting`]).
     pub fn lock_description(&self) -> Result<Arc<Description>, Unserved> {
-        self.make_way_to_reopen(State::reopens_for_locks)?;
-        self.cache.session_description(&mut self.cache.locked())
+        let writer = self.make_way_to_reopen(State::reopens_for_locks)?;
+        let description = self.cache.session_description(&mut self.cache.locked());
+        drop(writer);
+        description
     }
 
     /// The other caches of the file give way for the description of the
-    /// session that `reopens` opens again.
-    fn make_way_to_reopen(&self, reopens: fn(&State) -> Option<Access>) -> Result<(), Postponed> {
+    /// session that `reopens` opens again, as [`FileCache::make_way`]
+    /// describes.
+    fn make_way_to_reopen(
+        &self,
+        reopens: fn(&State) -> Option<Access>,
+    ) -> Result<Option<Writer>, Postponed> {
         let reopened = reopens(&self.cache.locked());
         match reopened {
             Some(access) => self.cache.make_way(access.kind(), Need::Open),
-            None => Ok(()),
+            None => Ok(None),
         }
     }
 
     /// The state, locked once the lease lets a request through this grant read
     /// or write the file, and the description the request uses.
     fn usable(&self) -> Result<(Locked<'_>, Arc<Description>), Unserved> {
-        self.make_way_to_reopen(State::reopens)?;
+        let writer = self.make_way_to_reopen(State::reopens)?;
         let mut state = self.cache.locked();
         if let Lease::Waiting { .. } = state.lease {
             return Err(self
@@ -283,6 +309,8 @@ impl Grant {
                 .into());
         }
         let description = self.cache.session_description(&mut state)?;
+        state.publish();
+        drop(writer);
         Ok((state, description))
     }
 }
@@ -315,6 +343,53 @@ impl Drop for Grant {
 }
 
 impl Postponed {
+    fn of(wait: CacheWait) -> Self {
+        Self {
+            delay: Delay::Cache(wait),
+            writers: Vec::new(),
+        }
+    }
+
+    /// The request waits for the recalls of `delegations` to end before its
+    /// change reaches the host, with `writers` counted meanwhile.
+    #[must_use]
+    pub fn recalls(delegations: Vec<Arc<Delegation>>, writers: Vec<Writer>) -> Self {
+        Self {
+            delay: Delay::Recalls(delegations),
+            writers,
+        }
+    }
+
+    /// The request counts `writers` too while it waits.
+    #[must_use]
+    pub fn counting(mut self, writers: Vec<Writer>) -> Self {
+        self.writers.extend(writers);
+        self
+    }
+
+    /// See [`CacheWait::ended`]. A wait for recalls ends once each ended.
+    pub async fn ended(&self) -> Result<(), Errno> {
+        match &self.delay {
+            Delay::Cache(wait) => wait.ended().await,
+            Delay::Recalls(delegations) => {
+                for delegation in delegations {
+                    delegation.recall_settled().await;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// See [`CacheWait::break_ending`].
+    pub(super) fn break_ending(&self) -> Option<impl Future<Output = BreakEnded> + '_> {
+        match &self.delay {
+            Delay::Cache(wait) => wait.break_ending(),
+            Delay::Recalls(_) => None,
+        }
+    }
+}
+
+impl CacheWait {
     /// A request through a handle that caches the pages fails with `EIO` once
     /// nothing would report that the opener it waits for is done, unless the
     /// server stops: the request then waits until the plane drains and cancels
@@ -379,7 +454,10 @@ impl Postponed {
     fn ended_now(&self, until: Until) -> Option<Result<(), Errno>> {
         let state = self.cache.locked();
         let waits = match (until, &state.lease) {
-            (Until::Settled, lease) => matches!(lease, Lease::Recalling { .. }),
+            (Until::Settled, lease) => {
+                matches!(lease, Lease::Recalling { .. })
+                    || matches!(state.remains, Some(Remains::Recalling { .. }))
+            }
             (Until::Usable { through }, Lease::Waiting { watch, .. }) if state.cached > 0 => {
                 if let Err(failure) = watch
                     && through != Pages::Uncached
@@ -407,7 +485,7 @@ impl Postponed {
     }
 }
 
-impl Drop for Postponed {
+impl Drop for CacheWait {
     fn drop(&mut self) {
         match self.counted {
             Counted::Nothing => {}

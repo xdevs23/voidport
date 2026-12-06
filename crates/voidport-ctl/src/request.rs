@@ -4,13 +4,13 @@
 
 use anyhow::{Result, bail};
 use voidport_control::{
-    Listener, NamespaceName, NamespaceSpec, OwnershipSpec, Request, Rule, XattrRule,
+    Listener, NamespaceName, NamespaceSpec, OwnershipSpec, Request, Rule, ShareMode, XattrRule,
 };
 
 use crate::cli::{
     AuthCommand, Command, DirectIoCommand, ListenerArgs, ListenerCommand, NamespaceCommand,
     OwnershipArgs, OwnershipCommand, OwnershipModeArg, PermissionCommand, PrivilegedBitsCommand,
-    RuleCommand, SessionCommand, XattrCommand,
+    RuleCommand, SessionCommand, ShareModeArg, XattrCommand,
 };
 
 impl ListenerArgs {
@@ -134,6 +134,7 @@ impl RuleCommand {
                 namespace,
                 path,
                 mode,
+                immutable,
                 r#match,
                 target,
                 names_file,
@@ -141,7 +142,7 @@ impl RuleCommand {
                 namespace: namespace_name(namespace)?,
                 rule: Rule {
                     path: path.clone(),
-                    mode: (*mode).into(),
+                    mode: rule_mode(*mode, *immutable)?,
                     r#match: r#match.clone(),
                     target: target.clone(),
                     names_file: names_file.clone(),
@@ -159,6 +160,19 @@ impl RuleCommand {
                 names_file: names_file.clone(),
             },
         })
+    }
+}
+
+/// The mode of a rule added with `--mode` and `--immutable`: an immutable rule
+/// is read-only, so `--mode ro` is the only mode it takes.
+fn rule_mode(mode: Option<ShareModeArg>, immutable: bool) -> Result<ShareMode> {
+    match (mode, immutable) {
+        (Some(mode), false) => Ok(mode.into()),
+        (None | Some(ShareModeArg::Ro), true) => Ok(ShareMode::Immutable),
+        (Some(ShareModeArg::Rw | ShareModeArg::Hidden), true) => {
+            bail!("--immutable serves the path read-only: combine it with --mode ro or no --mode")
+        }
+        (None, false) => bail!("rule add requires --mode or --immutable"),
     }
 }
 
@@ -658,6 +672,55 @@ mod tests {
                 names_file: Some("closure/store-paths".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn an_immutable_rule_is_read_only_with_or_without_mode_ro() {
+        for mode in [&[][..], &["--mode", "ro"][..]] {
+            let arguments = [
+                &["voidport-ctl", "rule", "add", "vm", "/nix/store"][..],
+                mode,
+                &["--immutable", "--target", "/nix/store"][..],
+            ]
+            .concat();
+            let added = parse(&arguments)
+                .command
+                .to_request()
+                .expect("valid request");
+            assert_eq!(
+                added,
+                Request::RuleAdd {
+                    namespace: NamespaceName::new("vm").expect("valid"),
+                    rule: Rule::new("/nix/store", ShareMode::Immutable).with_target("/nix/store"),
+                },
+                "{arguments:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_immutable_rule_refuses_a_writable_or_hidden_mode() {
+        for mode in ["rw", "hidden"] {
+            let refused = parse(&[
+                "voidport-ctl",
+                "rule",
+                "add",
+                "vm",
+                "/nix/store",
+                "--mode",
+                mode,
+                "--immutable",
+            ])
+            .command
+            .to_request();
+            assert!(refused.is_err(), "--mode {mode} --immutable");
+        }
+    }
+
+    #[test]
+    fn a_rule_without_a_mode_is_refused_unless_immutable() {
+        let parsed = Cli::try_parse_from(["voidport-ctl", "rule", "add", "vm", "/a"]);
+        assert!(parsed.is_err(), "a rule states its mode");
     }
 
     #[test]

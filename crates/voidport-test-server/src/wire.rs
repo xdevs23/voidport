@@ -499,11 +499,20 @@ impl WireClient {
     ///
     /// Returns the negated errno of an error reply.
     pub fn lookup(&mut self, parent: u64, name: &str) -> Result<Entry, i32> {
+        self.lookup_granted(parent, name).map(|(entry, _)| entry)
+    }
+
+    /// [`Self::lookup`], with what the reply grants the guest to cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns the negated errno of an error reply.
+    pub fn lookup_granted(&mut self, parent: u64, name: &str) -> Result<(Entry, Grants), i32> {
         let body = LookupRequest {
             name_len: wire_len(name.len()),
         };
         self.call::<_, LookupResponse, _>(parent, &body, name.as_bytes(), |body, _| {
-            Entry::of(&body.entry)
+            (Entry::of(&body.entry), Grants::from_wire(body.grants))
         })
     }
 
@@ -537,7 +546,18 @@ impl WireClient {
     ///
     /// Returns the negated errno of an error reply.
     pub fn getattr(&mut self, node: u64) -> Result<Attr, i32> {
-        self.call::<_, GetattrResponse, _>(node, &getattr_request(None), &[], |body, _| body.attr)
+        self.getattr_granted(node).map(|(attr, _)| attr)
+    }
+
+    /// [`Self::getattr`], with what the reply grants the guest to cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns the negated errno of an error reply.
+    pub fn getattr_granted(&mut self, node: u64) -> Result<(Attr, Grants), i32> {
+        self.call::<_, GetattrResponse, _>(node, &getattr_request(None), &[], |body, _| {
+            (body.attr, Grants::from_wire(body.grants))
+        })
     }
 
     /// The getattr of an `fstat`, flagged with the handle it is made through.

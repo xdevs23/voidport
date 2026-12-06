@@ -33,7 +33,7 @@ use crate::data::delegation::Delegation;
 use crate::data::descriptor_budget::NodePin;
 use crate::data::ids::IdSpace;
 use crate::data::ino::{InoHold, InoRoom};
-use crate::data::leases::{Breakable, Leases};
+use crate::data::leases::{Breakable, Coverage, Leases};
 use crate::data::recall::Recalls;
 use crate::data::unnamed::NodeFd;
 use crate::host::attr::NodeIdentity;
@@ -69,7 +69,8 @@ pub enum NodeBacking {
 
 impl NodeBacking {
     /// The guest caches the pages of a file, and the attributes of a file or
-    /// a directory where the host delegates.
+    /// a directory where the host delegates, or where the rule that admitted
+    /// it is immutable.
     #[must_use]
     pub fn host(
         id: u64,
@@ -80,12 +81,13 @@ impl NodeBacking {
     ) -> Self {
         let identity = pin.identity();
         let kind = identity.kind;
+        let coverage = Coverage::of(mode);
         Self::Host {
             cache: (kind == FileKind::Regular)
-                .then(|| FileCache::new(id, identity, recalls, leases)),
+                .then(|| FileCache::new(id, identity, coverage, recalls, leases)),
             delegation: (matches!(kind, FileKind::Regular | FileKind::Directory)
-                && leases.delegates())
-            .then(|| Delegation::new(id, identity, recalls, leases)),
+                && (coverage == Coverage::Immutable || leases.delegates()))
+            .then(|| Delegation::new(id, identity, coverage, recalls, leases)),
             pin,
             mode,
             kind,
@@ -399,11 +401,13 @@ fn follow_moves(pin: &NodePin, moves: &[Move], attempt: &Attempt<'_>) -> Result<
     })
 }
 
-/// What a resolution found under a key, and the host path it found it at.
+/// What a resolution found under a key, the host path it found it at, and
+/// the mode the rules give it there.
 #[derive(Clone, Copy, Debug)]
 pub struct Found<'a> {
     pub identity: NodeIdentity,
     pub at: &'a HostBacking,
+    pub mode: EffectiveMode,
 }
 
 #[derive(Debug)]
@@ -713,9 +717,21 @@ impl NodeTable {
     ///   a removal through this mount took its last name. The node gives the
     ///   key up and remains until its `forget`, so the calls of a guest that
     ///   uses it, such as through an open directory, still apply to the file.
+    ///
+    /// A directory is keyed by its path alone, so the rules may give the
+    /// directory there another mode than the node was admitted under. The
+    /// node gives the key up as well, so that the fresh node is changed and
+    /// cached as the rules now say.
     pub fn revisit(&mut self, key: &NodeKey, found: Option<Found<'_>>) -> Option<Node> {
         let id = *self.index.get(key)?;
         let entry = self.nodes.get_mut(&id).expect("the index names a node");
+        if let Some(found) = found
+            && entry.node.mode().is_some_and(|mode| mode != found.mode)
+        {
+            entry.key = Keyed::GivenUp;
+            unindex(&mut self.index, id, key);
+            return None;
+        }
         if let Some(found) = found
             && !still_the_same(entry.node.identity(), found.identity)
         {
@@ -731,6 +747,23 @@ impl NodeTable {
         }
         entry.lookups += 1;
         Some(entry.node.clone())
+    }
+
+    /// Gives up the key of every node admitted under an immutable rule, so
+    /// that a lookup under the rules now makes a fresh node, and returns
+    /// those nodes. Each remains until its `forget`.
+    pub fn give_up_immutable_keys(&mut self) -> Vec<Node> {
+        let mut given_up = Vec::new();
+        for (id, entry) in &mut self.nodes {
+            if !entry.node.mode().is_some_and(EffectiveMode::is_immutable) {
+                continue;
+            }
+            if let Keyed::Indexed(key) = std::mem::replace(&mut entry.key, Keyed::GivenUp) {
+                unindex(&mut self.index, *id, &key);
+            }
+            given_up.push(entry.node.clone());
+        }
+        given_up
     }
 
     /// The node under `key`, while it refers to the file `found`.
@@ -936,7 +969,11 @@ impl NodeTable {
             ids.extend(self.nodes.keys().filter(|id| eligible(id)).copied());
             return Ok(());
         }
-        let count = moves.as_slice().len().checked_mul(2).ok_or(Refused)?;
+        let count = moves
+            .as_slice()
+            .len()
+            .checked_mul(EffectiveMode::ALL.len())
+            .ok_or(Refused)?;
         attempt.reserve(ids, count)?;
         for moved in moves.as_slice() {
             ids.extend(self.ids_of(moved.entry).filter(|id| eligible(id)));
@@ -966,17 +1003,15 @@ impl NodeTable {
 
     /// One node per share mode, through the index: a file is keyed by inode.
     fn ids_of(&self, entry: HostIdentity) -> impl Iterator<Item = u64> {
-        [EffectiveMode::Ro, EffectiveMode::Rw]
-            .into_iter()
-            .filter_map(move |mode| {
-                self.index
-                    .get(&NodeKey::Inode {
-                        device: entry.device,
-                        inode: entry.inode,
-                        mode,
-                    })
-                    .copied()
-            })
+        EffectiveMode::ALL.into_iter().filter_map(move |mode| {
+            self.index
+                .get(&NodeKey::Inode {
+                    device: entry.device,
+                    inode: entry.inode,
+                    mode,
+                })
+                .copied()
+        })
     }
 
     /// How many directory keys the first placement and insertion need. File
@@ -1625,6 +1660,7 @@ pub(crate) mod tests {
         Found {
             identity: identity_of(entry).expect("host-backed"),
             at,
+            mode: EffectiveMode::Rw,
         }
     }
 
@@ -1696,6 +1732,67 @@ pub(crate) mod tests {
                 unreachable!("the key still belongs to the fresh node")
             });
         assert_eq!((again.id, interned), (fresh.id, Interned::Existing));
+    }
+
+    #[test]
+    fn a_directory_the_rules_now_give_another_mode_gives_its_key_up_to_a_fresh_node() {
+        let scratch = voidport_test_host::TempDir::new("node-mode-changed");
+        let entry = scratch.directory("entry");
+        let mut table = table();
+        let key = NodeKey::Directory(path("/entry"));
+        let at = backing("entry");
+        let (old, _) = intern_promised(&mut table, key.clone(), Some(found(&entry, &at)), |id| {
+            node_of(id, &entry, EffectiveMode::Rw)
+        });
+
+        let immutable = Found {
+            mode: EffectiveMode::Immutable,
+            ..found(&entry, &at)
+        };
+        let (fresh, interned) = intern_promised(&mut table, key, Some(immutable), |id| {
+            node_of(id, &entry, EffectiveMode::Immutable)
+        });
+        assert_eq!(interned, Interned::Created);
+        assert_eq!(fresh.mode(), Some(EffectiveMode::Immutable));
+        assert!(
+            table.get(old.id).is_some(),
+            "the old node remains until its forget"
+        );
+    }
+
+    #[test]
+    fn replaced_rules_take_the_keys_of_the_immutable_nodes_only() {
+        let scratch = voidport_test_host::TempDir::new("node-immutable-keys");
+        let (writable, immutable) = (scratch.directory("rw"), scratch.directory("immutable"));
+        let mut table = table();
+        let keys = [
+            NodeKey::Directory(path("/rw")),
+            NodeKey::Directory(path("/immutable")),
+        ];
+        let [kept, given_up] = [
+            (&keys[0], &writable, EffectiveMode::Rw),
+            (&keys[1], &immutable, EffectiveMode::Immutable),
+        ]
+        .map(|(key, entry, mode)| {
+            intern_promised(&mut table, key.clone(), None, |id| node_of(id, entry, mode)).0
+        });
+
+        let retired = table.give_up_immutable_keys();
+        assert_eq!(
+            retired.iter().map(|node| node.id).collect::<Vec<_>>(),
+            [given_up.id]
+        );
+        let [(again, kept_interned), (_, fresh_interned)] = keys.map(|key| {
+            intern_promised(&mut table, key, None, |id| {
+                node_of(id, &immutable, EffectiveMode::Immutable)
+            })
+        });
+        assert_eq!((again.id, kept_interned), (kept.id, Interned::Existing));
+        assert_eq!(fresh_interned, Interned::Created);
+        assert!(
+            table.get(given_up.id).is_some(),
+            "it remains until its forget"
+        );
     }
 
     fn placement(at: &str) -> Placement {

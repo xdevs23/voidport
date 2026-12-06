@@ -654,7 +654,9 @@ impl Service {
     }
 
     /// The grants made under a namespace the snapshot replaced are recalled
-    /// once it is published, so that a grant made meanwhile is recalled too.
+    /// once it is published, so that a grant made meanwhile is recalled too,
+    /// and so are the pages of the files that were immutable
+    /// ([`crate::data::session::Session::rules_replaced`]).
     fn publish(&self, document: StateDocument, registry: Registry) {
         let before = self.published.snapshot();
         self.published.publish(Snapshot { document, registry });
@@ -665,7 +667,7 @@ impl Service {
                 (before, now) => before.is_some() != now.is_some(),
             };
             if replaced {
-                session.recall_grants();
+                session.rules_replaced();
             }
         });
     }
@@ -720,6 +722,7 @@ fn admitted_mode(mode: EffectiveMode) -> AdmittedMode {
     match mode {
         EffectiveMode::Rw => AdmittedMode::Rw,
         EffectiveMode::Ro => AdmittedMode::Ro,
+        EffectiveMode::Immutable => AdmittedMode::Immutable,
     }
 }
 

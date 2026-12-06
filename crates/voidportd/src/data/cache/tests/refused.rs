@@ -24,7 +24,7 @@ async fn a_file_whose_filesystem_has_no_leases_is_not_tried_for_one_again() {
     renew_window(&recalls, Duration::from_secs(60)).await;
     // procfs has no leases.
     let (pinned, identity) = pinned_path(Path::new("/proc/version"));
-    let cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let cache = FileCache::new(1, identity, Coverage::HostLease, &recalls, thread.leases());
     let locks = FileLocks::new(&Memory::host());
     assert!(!cache.locked().refused);
 
@@ -48,7 +48,7 @@ async fn a_cache_that_recorded_a_refusal_tries_no_lease_at_the_next_open() {
     renew_window(&recalls, Duration::from_secs(60)).await;
     let scratch = TempDir::new("refused-not-tried");
     let (pinned, identity) = pinned_file(&scratch, "file");
-    let cache = FileCache::new(1, identity, &recalls, thread.leases());
+    let cache = FileCache::new(1, identity, Coverage::HostLease, &recalls, thread.leases());
     let locks = FileLocks::new(&Memory::host());
     cache.locked().refused = true;
 

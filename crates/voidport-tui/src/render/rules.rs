@@ -5,6 +5,7 @@ use ratatui::widgets::Paragraph;
 
 use super::{filter_line, header, panel, placeholder, row, selected};
 use crate::model::Model;
+use crate::model::form::SHARE_MODES;
 use crate::model::list::window;
 
 pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
@@ -17,7 +18,12 @@ pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
         }
     }
     if let Some(spec) = model.namespace_spec() {
-        lines.push(header(row(&[("MODE", 8), ("RULE", 32), ("TARGET", 24)])));
+        let mode_width = SHARE_MODES.iter().map(|mode| mode.len()).max().unwrap_or(0);
+        lines.push(header(row(&[
+            ("MODE", mode_width),
+            ("RULE", 32),
+            ("TARGET", 24),
+        ])));
         let keys = model.rule_keys();
         let visible = model.rule_selection.visible(&keys);
         let index = model.rule_selection.index(&visible);
@@ -40,7 +46,7 @@ pub(super) fn draw(frame: &mut Frame, model: &Model, area: Rect) {
                 continue;
             };
             let text = row(&[
-                (&rule.mode.to_string(), 8),
+                (&rule.mode.to_string(), mode_width),
                 (key.as_str(), 32),
                 (rule.target.as_deref().unwrap_or("—"), 24),
             ]);

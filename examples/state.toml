@@ -76,7 +76,9 @@ guest = 0
 # A rule shares one path of the namespace.
 #   path    a namespace path, or `/dir/*` for the default of every child of
 #           `/dir`
-#   mode    "rw", "ro" or "hidden"
+#   mode    "rw", "ro", "immutable" or "hidden". "immutable" is read-only
+#           and states that the host never changes the path or anything
+#           beneath it, so mounts keep what they read without host leases.
 #   target  the host path, absolute or relative to the directory of this file.
 #           Required on the topmost rule of a host tree, and must exist.
 #   match   a glob over the names of the children of `path` (`*` matches any

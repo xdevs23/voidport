@@ -10,11 +10,13 @@ use rustix::fs::StatVfsMountFlags;
 use rustix::io::Errno;
 use voidport_proto::attr::Attr;
 use voidport_proto::ops::recall::{Granted, Grants};
-use voidport_rules::Name;
+use voidport_rules::{EffectiveMode, Name};
 
 use super::{PrivilegedView, Resolved, Session};
+use crate::data::cache::{Postponed, Unserved};
 use crate::data::delegation::{Delegation, Grant, Holding, Under, grant_under};
 use crate::data::host_paths::HostPaths;
+use crate::data::leases::Writer;
 use crate::data::node::{Node, NodeRoom};
 use crate::data::unnamed::NodeFd;
 use crate::host::attr::{HostAttr, NodeIdentity};
@@ -23,7 +25,9 @@ use crate::records::{HostLocator, PrivilegedBits};
 
 impl Session {
     /// A host read changes the access time without breaking a delegation, so
-    /// attributes are granted only where the host mount updates none.
+    /// attributes are granted only where the host mount updates none, or where
+    /// the rule that admitted the node is immutable and the access time the
+    /// guest keeps is the one it was shown.
     pub fn granted_attr(&self, node: &Node) -> Result<Granted<Attr>, Errno> {
         let namespace = self.namespace();
         let held = self.take_delegation(&namespace, node);
@@ -32,12 +36,17 @@ impl Session {
         let privileged = self.privileged(&namespace);
         let attr = self.attr_in(&namespace, &privileged, node)?;
         let grants = match held {
-            Some(held) if updates_no_access_times(held.pinned.as_fd()) => self.grant(
-                Grants::ATTRIBUTES,
-                &namespace,
-                held.mounts,
-                &[held.under(Grant::Attributes)],
-            ),
+            Some(held)
+                if node.mode().is_some_and(EffectiveMode::is_immutable)
+                    || updates_no_access_times(held.pinned.as_fd()) =>
+            {
+                self.grant(
+                    Grants::ATTRIBUTES,
+                    &namespace,
+                    held.mounts,
+                    &[held.under(Grant::Attributes)],
+                )
+            }
             _ => Grants::NONE,
         };
         Ok(Granted {
@@ -112,12 +121,57 @@ impl Session {
         if granted { grants } else { Grants::NONE }
     }
 
+    /// The rules of the namespace were replaced, which may change what the
+    /// guest was shown under a grant, and which files are immutable. Every
+    /// node admitted under an immutable rule gives up its key, so a lookup
+    /// makes a node under the rules now, and its pages and grants are
+    /// recalled, since nothing on the host would recall them once a rule lets
+    /// the file change.
+    pub fn rules_replaced(&self) {
+        let given_up = self.nodes().give_up_immutable_keys();
+        for node in given_up {
+            if let Some(cache) = node.cache() {
+                cache.retire();
+            }
+            if let Some(delegation) = node.delegation() {
+                delegation.retire();
+            }
+        }
+        self.recall_grants();
+    }
+
     /// A change of the rules, the ownership or the grafts may change what the
     /// guest was shown under a grant.
     pub fn recall_grants(&self) {
         let delegations = self.nodes().delegations();
         for delegation in delegations {
             delegation.recall();
+        }
+    }
+
+    /// Starts a change of the server to the host files of `identities`. The
+    /// change breaks no immutable delegation of theirs, so the grants of every
+    /// session under those are recalled first, and the change reaches the host
+    /// once the recalls ended. No immutable lease or delegation of the files
+    /// is placed until the returned change is dropped.
+    ///
+    /// # Errors
+    ///
+    /// The wait for the recalls, which counts the change meanwhile.
+    pub fn start_change(
+        &self,
+        identities: impl IntoIterator<Item = NodeIdentity>,
+    ) -> Result<Change, Postponed> {
+        let mut writers = Vec::new();
+        let mut recalling = Vec::new();
+        for identity in identities {
+            writers.push(self.leases.count_writer(identity));
+            recalling.extend(self.leases.recall_immutable_delegations(identity));
+        }
+        if recalling.is_empty() {
+            Ok(Change { writers })
+        } else {
+            Err(Postponed::recalls(recalling, writers))
         }
     }
 
@@ -213,5 +267,25 @@ mod tests {
             !names(directory.as_fd(), &name, grafted),
             "the entry of another graft is not in this directory"
         );
+    }
+}
+
+/// A change of the server to host files, which no immutable lease or
+/// delegation of theirs shows from before while it runs
+/// ([`Session::start_change`]).
+#[derive(Debug)]
+#[must_use = "the change ends once dropped"]
+pub struct Change {
+    writers: Vec<Writer>,
+}
+
+impl Change {
+    /// A request that waits keeps the change counted meanwhile, so that it
+    /// runs again with no immutable lease or delegation placed since.
+    pub fn keep_through(self, unserved: Unserved) -> Unserved {
+        match unserved {
+            Unserved::Postponed(postponed) => Unserved::Postponed(postponed.counting(self.writers)),
+            failed @ Unserved::Failed(_) => failed,
+        }
     }
 }

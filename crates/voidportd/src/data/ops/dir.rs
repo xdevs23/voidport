@@ -15,7 +15,8 @@ use voidport_proto::ops::dir::{
 use voidport_rules::{GuestIds, Name, RuleChild};
 
 use super::node::entry_of;
-use super::{Context, Needed, OpResult, Served, name_of};
+use super::{Context, Needed, Reply, Served, name_of};
+use crate::data::cache::Unserved;
 use crate::data::handle::{DirHandle, ListedDirectory};
 use crate::data::node::{Move, Moves, NodeRoom};
 use crate::data::session::{
@@ -34,7 +35,7 @@ pub fn mkdir(
     context: &Context<'_>,
     request: Request<'_, MkdirRequest>,
     mut room: NodeRoom,
-) -> OpResult {
+) -> Result<Reply, Unserved> {
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
@@ -58,9 +59,9 @@ pub fn mkdir(
         },
         &mut room,
     )?;
-    context.reply(&MkdirResponse {
+    Ok(context.reply(&MkdirResponse {
         entry: entry_of(&resolved),
-    })
+    })?)
 }
 
 /// Only FIFOs and sockets: a device node is refused with `EPERM` here as well
@@ -74,7 +75,7 @@ pub fn mknod(
     context: &Context<'_>,
     request: Request<'_, MknodRequest>,
     mut room: NodeRoom,
-) -> OpResult {
+) -> Result<Reply, Unserved> {
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
@@ -102,9 +103,9 @@ pub fn mknod(
         },
         &mut room,
     )?;
-    context.reply(&MknodResponse {
+    Ok(context.reply(&MknodResponse {
         entry: entry_of(&resolved),
-    })
+    })?)
 }
 
 /// Device nodes are refused with `EPERM`, and so is every other kind the
@@ -117,7 +118,10 @@ fn special_kind(mode: u32) -> Result<MadeEntry<'static>, Errno> {
     }
 }
 
-pub fn unlink(context: &Context<'_>, request: Request<'_, UnlinkRequest>) -> OpResult {
+pub fn unlink(
+    context: &Context<'_>,
+    request: Request<'_, UnlinkRequest>,
+) -> Result<Reply, Unserved> {
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
@@ -130,10 +134,10 @@ pub fn unlink(context: &Context<'_>, request: Request<'_, UnlinkRequest>) -> OpR
             AtFlags::empty(),
         )
     })?;
-    context.reply(&UnlinkResponse {})
+    Ok(context.reply(&UnlinkResponse {})?)
 }
 
-pub fn rmdir(context: &Context<'_>, request: Request<'_, RmdirRequest>) -> OpResult {
+pub fn rmdir(context: &Context<'_>, request: Request<'_, RmdirRequest>) -> Result<Reply, Unserved> {
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
@@ -146,7 +150,7 @@ pub fn rmdir(context: &Context<'_>, request: Request<'_, RmdirRequest>) -> OpRes
             AtFlags::REMOVEDIR,
         )
     })?;
-    context.reply(&RmdirResponse {})
+    Ok(context.reply(&RmdirResponse {})?)
 }
 
 /// An evicted node slot is reopened by walking a host path it recorded. Every
@@ -160,14 +164,17 @@ pub fn rename(
     context: &Context<'_>,
     request: Request<'_, RenameRequest>,
     rekey: Option<Promise>,
-) -> Result<Served, Errno> {
+) -> Result<Served, Unserved> {
     let session = context.session;
     let source_parent = session.node(request.head().node_id.get())?;
     let target_parent = session.node(request.body().new_parent_node_id.get())?;
     let old = name_of(request.old_name())?;
     let new = name_of(request.new_name())?;
     let source = session.site(&source_parent, &old)?;
-    let target = session.site(&target_parent, &new)?;
+    let target = match session.site(&target_parent, &new) {
+        Ok(target) => target,
+        Err(unserved) => return Err(source.keep_change_through(unserved)),
+    };
     let flags = rename_flags_of(request.body().flags.get());
     let exchange = flags.contains(RenameFlags::EXCHANGE);
     // An exchange leaves its target a name, so the target is only stat'd.
@@ -274,7 +281,7 @@ pub fn link(
     context: &Context<'_>,
     request: Request<'_, LinkRequest>,
     mut room: NodeRoom,
-) -> Result<Served, Errno> {
+) -> Result<Served, Unserved> {
     let session = context.session;
     let target = session.node(request.body().target_node_id.get())?;
     target.require_writable()?;
@@ -283,7 +290,11 @@ pub fn link(
     let target_fd = target
         .descriptor(&session.namespace())?
         .ok_or(Errno::PERM)?;
-    let site = session.site(&parent, &name)?;
+    let linked_change = session.start_change(target.identity())?;
+    let site = match session.site(&parent, &name) {
+        Ok(site) => site,
+        Err(unserved) => return Err(linked_change.keep_through(unserved)),
+    };
     let rebind = target.identity().map(|identity| {
         session.rebind(
             Moves::one(Move::linked(
@@ -325,7 +336,7 @@ pub fn symlink(
     context: &Context<'_>,
     request: Request<'_, SymlinkRequest>,
     mut room: NodeRoom,
-) -> OpResult {
+) -> Result<Reply, Unserved> {
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
@@ -347,9 +358,9 @@ pub fn symlink(
         },
         &mut room,
     )?;
-    context.reply(&SymlinkResponse {
+    Ok(context.reply(&SymlinkResponse {
         entry: entry_of(&resolved),
-    })
+    })?)
 }
 
 /// A reply of a listing that resumes at the position its cursor names: the
