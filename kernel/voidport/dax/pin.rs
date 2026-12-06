@@ -48,10 +48,17 @@ impl DaxMount {
         self.pin_at(&mut state, id, file, file_end)
     }
 
+    /// How many truncations of the files of the mount began to take extents
+    /// back, which [`Self::pin`] compares.
+    pub(crate) fn truncations(&self) -> u64 {
+        self.state.lock().truncations
+    }
+
     /// Pins the extent that maps the byte at `offset` of `file`, whose size
-    /// is `file_end`, mapped for `access`: the one the mount has, or one the
-    /// server maps now. An extent mapped for reading only, and one whose
-    /// connection ended, is taken back first. While no free block of the
+    /// is `file_end` when [`Self::truncations`] returned `truncations`, mapped
+    /// for `access`: the one the mount has, or one the server maps now. An
+    /// extent mapped for reading only, and one whose connection ended, is
+    /// taken back first. While no free block of the
     /// window holds a page, an idle extent is taken back: the one of the
     /// mount the clock picks, or else one of another mount on the device.
     /// Without an idle extent, the pin waits until an extent of the window is
@@ -73,14 +80,17 @@ impl DaxMount {
     /// maps again after `ENOSPC` or `ENOMEM` with `ERESTARTSYS`. `EINVAL`
     /// for a byte past the last whole page of the file, `EOPNOTSUPP` for
     /// `access` for reading only once the server answered a map for reading
-    /// only with it, and `ENODEV` once the device is being removed or the
-    /// server maps nothing for the session.
+    /// only with it, `ENODEV` once the device is being removed or the server
+    /// maps nothing for the session, and `EAGAIN` before it adds an extent
+    /// once a truncation began after `truncations`, whose take-back may have
+    /// passed the extent, and which `file_end` may no longer bound.
     pub(crate) fn pin<'a>(
         self: &'a Arc<Self>,
         file: &DaxFile,
         offset: u64,
         file_end: u64,
         access: WindowAccess,
+        truncations: u64,
     ) -> Result<Pinned<'a>> {
         let _scope = NoFsScope::enter();
         if !self.maps(offset, file_end) {
@@ -112,6 +122,9 @@ impl DaxMount {
                     self.wait_to_fill(state, file.node_id)?
                 };
                 continue;
+            }
+            if state.truncations != truncations {
+                return Err(EAGAIN);
             }
             if probes_read_only_maps && state.read_only_maps == ReadOnlyMaps::Unsupported {
                 return Err(crate::errno::eopnotsupp());

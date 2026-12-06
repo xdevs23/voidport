@@ -281,6 +281,19 @@ impl Buffer {
         }))
     }
 
+    /// Copies the first `len` bytes into the start of `page`. The bytes fit a
+    /// page, and no reply streams into them.
+    pub(crate) fn copy_to_page(&self, len: usize, page: &Page) -> Result {
+        let mut at = 0;
+        ended(self.parts(0, len, &mut |part| {
+            // SAFETY: `map` maps the part for the call, the write checks that
+            // the bytes fit the page, and only the caller holds the page.
+            let copied = part.map(|bytes| unsafe { page.write_raw(bytes, at, part.len()) });
+            at += part.len();
+            step(copied)
+        }))
+    }
+
     /// Copies the bytes `at..at + len` into `to`, and returns how many it
     /// copied.
     ///

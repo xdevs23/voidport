@@ -160,26 +160,58 @@ pub(crate) unsafe fn vma_maps_shared(vma: *const bindings::vm_area_struct) -> bo
 /// linked into the address space, so nothing else reads its flags.
 pub(crate) unsafe fn vma_set_pfnmap_flags(vma: *mut bindings::vm_area_struct) {
     #[cfg(voidport_legacy_kernel)]
+    let flags =
+        (bindings::VM_PFNMAP | bindings::VM_IO | bindings::VM_DONTEXPAND | bindings::VM_DONTDUMP)
+            as c_ulong;
+    #[cfg(not(voidport_legacy_kernel))]
+    let flags = [
+        bindings::VMA_PFNMAP_BIT,
+        bindings::VMA_IO_BIT,
+        bindings::VMA_DONTEXPAND_BIT,
+        bindings::VMA_DONTDUMP_BIT,
+    ]
+    .into_iter()
+    .fold(0, |flags: c_ulong, bit| flags | (1 << bit));
+    // SAFETY: the caller upholds the contract of this function.
+    unsafe { vma_set_first_flag_word(vma, flags) };
+}
+
+/// Keeps transparent huge pages out of a new mapping, as `MADV_NOHUGEPAGE`
+/// does: neither khugepaged nor `MADV_COLLAPSE` collapses a range for the
+/// mapping until `MADV_HUGEPAGE` allows it.
+///
+/// # Safety
+///
+/// `vma` is a new mapping that `f_op->mmap` is setting up, which is not yet
+/// linked into the address space, so nothing else reads its flags.
+pub(crate) unsafe fn vma_set_nohugepage(vma: *mut bindings::vm_area_struct) {
+    #[cfg(voidport_legacy_kernel)]
+    let flags = bindings::VM_NOHUGEPAGE as c_ulong;
+    #[cfg(not(voidport_legacy_kernel))]
+    let flags: c_ulong = 1 << bindings::VMA_NOHUGEPAGE_BIT;
+    // SAFETY: the caller upholds the contract of this function.
+    unsafe { vma_set_first_flag_word(vma, flags) };
+}
+
+/// Sets the bits of `flags` in the flags of a new mapping. The bindings of
+/// the `VM_` flags of the kernels from 7.0 on do not have their values, so
+/// their callers build `flags` from the numbers of the bits. The first word
+/// of the flag bitmap of those kernels has the bits of the one flag word of
+/// the older kernels.
+///
+/// # Safety
+///
+/// `vma` is a new mapping that `f_op->mmap` is setting up, which is not yet
+/// linked into the address space, so nothing else reads its flags.
+unsafe fn vma_set_first_flag_word(vma: *mut bindings::vm_area_struct, flags: c_ulong) {
+    #[cfg(voidport_legacy_kernel)]
     {
-        let flags =
-            bindings::VM_PFNMAP | bindings::VM_IO | bindings::VM_DONTEXPAND | bindings::VM_DONTDUMP;
         // SAFETY: the caller upholds the contract of this function. The
         // writable member of the union is the one `vm_flags_set` writes.
-        unsafe { (*vma).__bindgen_anon_2.__vm_flags |= flags as bindings::vm_flags_t };
+        unsafe { (*vma).__bindgen_anon_2.__vm_flags |= flags };
     }
-    // The bindings of the `VM_` flags of these kernels do not have their
-    // values, so the bits are set by their numbers. The first word of the
-    // flag bitmap has the bits of the one flag word of the older kernels.
     #[cfg(not(voidport_legacy_kernel))]
     {
-        let flags = [
-            bindings::VMA_PFNMAP_BIT,
-            bindings::VMA_IO_BIT,
-            bindings::VMA_DONTEXPAND_BIT,
-            bindings::VMA_DONTDUMP_BIT,
-        ]
-        .into_iter()
-        .fold(0, |flags: c_ulong, bit| flags | (1 << bit));
         // SAFETY: the caller upholds the contract of this function.
         unsafe { (*vma).__bindgen_anon_2.flags.__vma_flags[0] |= flags };
     }

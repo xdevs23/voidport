@@ -86,6 +86,9 @@ struct Shared {
     /// connections, which that end closed, may report their losses first.
     fault: Option<Death>,
     replied: bool,
+    /// The death of the connections that an end of the session under the
+    /// lock leaves open, which are buried once the lock is released.
+    closing: Option<Death>,
 }
 
 impl Shared {
@@ -112,6 +115,53 @@ impl Shared {
         self.retires
             .push_within_capacity(retire)
             .map_err(|_| InvariantError)
+    }
+}
+
+/// The lock of the record of a pool. The connections that an end of the
+/// session under the lock leaves open are buried once the lock is released:
+/// a burial may wait until the queue of the channel of its connection has
+/// room for the close chain, while a request that ends on another connection
+/// waits for this lock to give that connection back.
+struct PoolGuard<'a> {
+    guard: MutexGuard<'a, Shared>,
+    /// Dropped after `guard`, so it buries with the lock released.
+    burial: Burial<'a>,
+}
+
+impl core::ops::Deref for PoolGuard<'_> {
+    type Target = Shared;
+
+    fn deref(&self) -> &Shared {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for PoolGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Shared {
+        &mut self.guard
+    }
+}
+
+impl Drop for PoolGuard<'_> {
+    fn drop(&mut self) {
+        self.burial.death = self.guard.closing.take();
+    }
+}
+
+/// Buries every connection that the end of the session left open with
+/// `death`, once it is set, when it is dropped.
+struct Burial<'a> {
+    pool: &'a Pool,
+    death: Option<Death>,
+}
+
+impl Drop for Burial<'_> {
+    fn drop(&mut self) {
+        if let Some(death) = self.death {
+            self.pool
+                .end_open_connections(|connection| connection.bury(death));
+        }
     }
 }
 
@@ -320,6 +370,7 @@ impl Pool {
                     reclaiming: 0,
                     fault: None,
                     replied: false,
+                    closing: None,
                 }, "voidport::pool"),
                 changed <- new_condvar!("voidport::pool_changed"),
             }),
@@ -357,7 +408,7 @@ impl Pool {
         let mut taking = Taking::default();
         let mut reclaim = None;
         loop {
-            let mut shared = self.shared.lock();
+            let mut shared = self.lock();
             let taken = shared.core.take(&taking, now()).map(|take| match take {
                 Take::Idle(open) => Ok(open.into()),
                 Take::Next(next) => Err(next),
@@ -380,7 +431,7 @@ impl Pool {
                     reclaim = Some(Reclaim::start(self, &mut shared));
                 }
                 Next::Wait => {
-                    if self.changed.wait_interruptible(&mut shared) {
+                    if self.changed.wait_interruptible(&mut shared.guard) {
                         return Err(ERESTARTSYS);
                     }
                 }
@@ -388,7 +439,7 @@ impl Pool {
                     if let DeadlineVerdict::Wait(remaining) = deadline_verdict(at, now()) {
                         let woke = self
                             .changed
-                            .wait_interruptible_timeout(&mut shared, timeout_of(remaining));
+                            .wait_interruptible_timeout(&mut shared.guard, timeout_of(remaining));
                         if matches!(woke, CondVarTimeoutResult::Signal { .. }) {
                             return Err(ERESTARTSYS);
                         }
@@ -459,7 +510,7 @@ impl Pool {
     /// Adds `connection`, which joined the session, lent to the request that
     /// dialed it. A connection the pool does not store is closed.
     fn add(&self, connection: &Arc<Connection>) -> Added {
-        let mut shared = self.shared.lock();
+        let mut shared = self.lock();
         let added = match shared.make_room() {
             Ok(()) => {
                 let joined = shared.core.join(connection.id(), connection.clone());
@@ -476,8 +527,12 @@ impl Pool {
                 shared.unretired += 1;
                 let recorded = shared.add_member(connection.clone());
                 self.sound(&mut shared, recorded);
+                drop(shared);
             }
-            Added::NoRoom | Added::Ended => connection.bury(Death::Closed),
+            Added::NoRoom | Added::Ended => {
+                drop(shared);
+                connection.bury(Death::Closed);
+            }
         }
         added
     }
@@ -486,7 +541,7 @@ impl Pool {
     /// join ends the session when the core returns that it does. Returns the
     /// subscribed connection to ping when the core returns one.
     fn dial_failed(&self, taking: &mut Taking, failure: Failure) -> Option<Member> {
-        let mut shared = self.shared.lock();
+        let mut shared = self.lock();
         let failed = shared
             .core
             .dial_failed(taking, failure, now(), crate::random::seed());
@@ -494,7 +549,7 @@ impl Pool {
             Ok(DialFailed::TakeAgain) => Ok(None),
             Ok(DialFailed::Ping(open)) => Ok(Some(Member::from(open))),
             Ok(DialFailed::SessionEnds) => {
-                self.close(&mut shared, |connection| connection.bury(Death::Closed));
+                self.close(&mut shared, Death::Closed);
                 Ok(None)
             }
             Err(broken) => Err(broken),
@@ -504,7 +559,7 @@ impl Pool {
 
     /// The ping written on `member` ended, with an answer or without one.
     fn pinged(&self, member: &Member) {
-        let mut shared = self.shared.lock();
+        let mut shared = self.lock();
         let pinged = shared.core.pinged(member.place);
         if let Some(retire) = self.sound(&mut shared, pinged).flatten() {
             let stored = shared.store(retire);
@@ -521,12 +576,12 @@ impl Pool {
     /// session ended.
     pub(crate) fn subscription<J: Joiner>(self: &Arc<Self>, joiner: &J) -> Result<Option<Member>> {
         loop {
-            let mut shared = self.shared.lock();
+            let mut shared = self.lock();
             loop {
                 match shared.core.subscription() {
                     Subscription::Held(open) => return Ok(Some(open.into())),
                     Subscription::Dead(_) => {
-                        if self.changed.wait_interruptible(&mut shared) {
+                        if self.changed.wait_interruptible(&mut shared.guard) {
                             return Err(ERESTARTSYS);
                         }
                     }
@@ -537,7 +592,7 @@ impl Pool {
             let Some(lent) = self.take(joiner)? else {
                 return Ok(None);
             };
-            let mut shared = self.shared.lock();
+            let mut shared = self.lock();
             let installed = shared.core.install(lent.member.place);
             let installed = self.sound(&mut shared, installed);
             drop(shared);
@@ -552,7 +607,7 @@ impl Pool {
     /// The subscription was not made on `member`, which goes back to the
     /// pool.
     pub(crate) fn unsubscribed(&self, member: &Member) {
-        let mut shared = self.shared.lock();
+        let mut shared = self.lock();
         let unsubscribed = shared.core.unsubscribed(member.place);
         if let Some(Unsubscribed::Returned | Unsubscribed::Leaving) =
             self.sound(&mut shared, unsubscribed)
@@ -563,7 +618,7 @@ impl Pool {
     }
 
     pub(crate) fn give_back(&self, member: &Member) {
-        let mut shared = self.shared.lock();
+        let mut shared = self.lock();
         let retire = shared.core.give_back(member.place);
         if let Some(retire) = self.sound(&mut shared, retire).flatten() {
             let stored = shared.store(retire);
@@ -580,7 +635,7 @@ impl Pool {
     /// and the connection of the subscription would keep the session alive.
     pub(crate) fn lost(&self, member: &Member, forgets: usize) -> Loss {
         let death = member.connection.death();
-        let mut shared = self.shared.lock();
+        let mut shared = self.lock();
         shared
             .members
             .retain(|joined| !Arc::ptr_eq(joined, &member.connection));
@@ -594,9 +649,7 @@ impl Pool {
             self.sound(&mut shared, loss).unwrap_or(Loss::Handled)
         };
         match loss {
-            Loss::SessionEnds => {
-                self.close(&mut shared, |connection| connection.bury(Death::Closed))
-            }
+            Loss::SessionEnds => self.close(&mut shared, Death::Closed),
             Loss::Left { remaining } | Loss::SubscriptionEnded { remaining } => {
                 if let Remaining::Retire(retire) = remaining {
                     let stored = shared.store(retire);
@@ -610,7 +663,7 @@ impl Pool {
     }
 
     pub(crate) fn forgets_settled(&self, member: &Member) {
-        let mut shared = self.shared.lock();
+        let mut shared = self.lock();
         let retire = shared.core.forgets_settled(member.place);
         if let Some(retire) = self.sound(&mut shared, retire).flatten() {
             let stored = shared.store(retire);
@@ -649,34 +702,62 @@ impl Pool {
         retire
     }
 
+    /// Ends the session, unless it ended already, and hands every open
+    /// connection left to `end`, with the lock of the pool released.
     pub(crate) fn end(&self, end: impl FnMut(Arc<Connection>)) {
-        self.close(&mut self.shared.lock(), end);
+        self.stop(&mut self.shared.lock());
+        self.end_open_connections(end);
     }
 
-    /// Ends the session, unless it ended already, hands every open connection
-    /// left to `end`, and wakes every wait for the pool.
-    fn close(&self, shared: &mut MutexGuard<'_, Shared>, mut end: impl FnMut(Arc<Connection>)) {
+    /// Ends the session, unless it ended already, and buries every open
+    /// connection left with `death` once the lock of the pool is released.
+    fn close(&self, shared: &mut Shared, death: Death) {
+        self.stop(shared);
+        shared.closing.get_or_insert(death);
+    }
+
+    /// Ends the session, unless it ended already, and wakes every wait for
+    /// the pool.
+    fn stop(&self, shared: &mut Shared) {
         shared.core.end();
-        while let Some(connection) = shared.core.next_to_close() {
-            end(connection);
-        }
         shared.members.truncate(0);
         self.changed.notify_all();
+    }
+
+    /// Hands every open connection left of the ended session to `end`, each
+    /// once, and each with the lock of the pool released.
+    fn end_open_connections(&self, mut end: impl FnMut(Arc<Connection>)) {
+        loop {
+            let next = self.shared.lock().core.next_to_close();
+            let Some(connection) = next else {
+                return;
+            };
+            end(connection);
+        }
+    }
+
+    /// The lock of the record of the pool.
+    fn lock(&self) -> PoolGuard<'_> {
+        PoolGuard {
+            guard: self.shared.lock(),
+            burial: Burial {
+                pool: self,
+                death: None,
+            },
+        }
     }
 
     /// The value of `result`, a call into the core. A record of the pool
     /// that no report produces ends the session, and is `None`.
     fn sound<T>(
         &self,
-        shared: &mut MutexGuard<'_, Shared>,
+        shared: &mut Shared,
         result: core::result::Result<T, InvariantError>,
     ) -> Option<T> {
         match result {
             Ok(value) => Some(value),
             Err(InvariantError) => {
-                self.close(shared, |connection| {
-                    connection.bury(Death::Local("inconsistent connection pool"))
-                });
+                self.close(shared, Death::Local("inconsistent connection pool"));
                 None
             }
         }

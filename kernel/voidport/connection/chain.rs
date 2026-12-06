@@ -96,12 +96,19 @@ impl Flights {
 
 /// A channel of a virtio device, and the chains of the connection on it.
 ///
-/// Every chain is made available under the lock of `flights`, which the end
-/// of the connection acquires too, so a chain is made available only on a
-/// connection that lives. The lock of a queue is acquired before the lock of
-/// `flights`, and the lock of `flights` before the lock of the state of the
-/// connection. The shut of the channel ends every wait for room of a chain
-/// of the connection.
+/// Every chain is recorded in `flights` before it is made available, under
+/// the lock of `flights`, which the end of the connection acquires too, so a
+/// chain is recorded only on a connection that lives, and the reader finds
+/// the record of every chain the device returns. The chain is made available
+/// once the lock of `flights` is released, since the queue may wait for room
+/// for it, and the end of the connection acquires the lock of `flights`
+/// before the shut of the channel ends that wait. The queue takes no chain of
+/// a channel that is shut, and a chain it took between the end and the shut
+/// returns as any chain of a connection that ended does. A chain the queue
+/// did not take is removed from `flights` again. The lock of a queue is
+/// acquired before the lock of `flights`, and the lock of `flights` before
+/// the lock of the state of the connection. The shut of the channel ends
+/// every wait for room of a chain of the connection.
 ///
 /// A subscribe makes [`LISTENING`] listen chains available first, in which
 /// the notifications of the subscription arrive, and each listen chain the
@@ -154,10 +161,14 @@ impl ChannelLink {
         Ok(chain)
     }
 
-    /// Arms `reply` with `ticket`, hands its landing to the reader and makes
-    /// `chain` available in `room`, all under the locks of the flights and of
-    /// the state of `connection`, which the death of the connection
-    /// acquires too.
+    /// Arms `reply` with `ticket` and hands its landing to the reader, under
+    /// the locks of the flights and of the state of `connection`, which the
+    /// death of the connection acquires too, and then makes `chain`
+    /// available in `room` with neither lock held. A chain the queue does not
+    /// take is removed from the flights again. When the connection ended
+    /// meanwhile, its death removed the request from the table and left the
+    /// reply to the holder of the chain, which settles it as the reader
+    /// settles a reply it took out of the table.
     fn carry(
         &self,
         connection: &Connection,
@@ -194,15 +205,8 @@ impl ChannelLink {
             return Carried::Lost;
         };
         state.carried = true;
-        let id = chain.id();
-        if let Err(error) = room.make_available(chain) {
-            drop(state);
-            reply.abort_fill(Some(landing));
-            drop(flights);
-            connection.bury(Death::Transport(error));
-            return Carried::Lost;
-        }
         drop(state);
+        let id = chain.id();
         flights.request = Some(Carrying {
             chain: id,
             request_id: ticket.request_id(),
@@ -210,13 +214,35 @@ impl ChannelLink {
             reply: reply.clone(),
             landing,
         });
-        Carried::Available
+        drop(flights);
+        let Err(error) = room.make_available(chain) else {
+            return Carried::Available;
+        };
+        let mut flights = self.flights.lock();
+        let ours = flights
+            .request
+            .as_ref()
+            .is_some_and(|carrying| carrying.chain == id);
+        let carrying = if ours { flights.request.take() } else { None };
+        let ended = flights.ended.is_some();
+        drop(flights);
+        match carrying {
+            Some(carrying) if ended => connection.settle_removed(carrying.into_removed()),
+            Some(carrying) => {
+                carrying.reply.abort_fill(Some(carrying.landing));
+                connection.bury(Death::Transport(error));
+            }
+            None => connection.bury(Death::Local(
+                "the record of a chain the device never got went missing",
+            )),
+        }
+        Carried::Lost
     }
 
     /// Makes listen chains available until the device has [`LISTENING`] of
-    /// them, with the wait for room given by `wait`. Each is made available
-    /// under the lock of the flights, so none is made available on a
-    /// connection that ended, which is `EIO`.
+    /// them, with the wait for room given by `wait`. Each is counted under
+    /// the lock of the flights before it is made available, so none is
+    /// counted on a connection that ended, which is `EIO`.
     fn listen(&self, wait: Wait) -> core::result::Result<(), Unlistened> {
         loop {
             if self.flights.lock().listening >= LISTENING {
@@ -234,8 +260,12 @@ impl ChannelLink {
             if flights.listening >= LISTENING {
                 return Ok(());
             }
-            room.make_available(chain).map_err(Unlistened::Queued)?;
             flights.listening += 1;
+            drop(flights);
+            if let Err(error) = room.make_available(chain) {
+                self.flights.lock().listening -= 1;
+                return Err(Unlistened::Queued(error));
+            }
         }
     }
 
@@ -507,11 +537,17 @@ impl Link for ChannelLink {
             drop(room);
             return connection.withdraw_unsent_forget(request_id, EIO);
         }
+        flights.forget = Some(ForgetChain::Awaited(id));
+        drop(flights);
         if let Err(error) = room.make_available(chain) {
+            let mut flights = self.flights.lock();
+            if flights.forget == Some(ForgetChain::Awaited(id)) {
+                flights.forget = None;
+            }
             drop(flights);
             return connection.withdraw_forget_and_bury(request_id, Death::Transport(error));
         }
-        flights.forget = Some(ForgetChain::Awaited(id));
+        let mut flights = self.flights.lock();
         // A death leaves the forget to the settling of the loss.
         while flights.forget == Some(ForgetChain::Awaited(id)) && flights.ended.is_none() {
             self.returned.wait(&mut flights);

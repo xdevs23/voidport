@@ -138,10 +138,12 @@ impl DaxMount {
 
     /// Takes back every extent of the file `node_id` that maps a byte at or
     /// after `from`, waiting until nothing pins it, with its guest mappings
-    /// zapped as `zap` says. A signal ends the waits.
+    /// zapped as `zap` says, for a truncation, which it counts first. A
+    /// signal ends the waits.
     pub(crate) fn invalidate(&self, node_id: u64, from: u64, zap: Zap) -> Result {
         let _scope = NoFsScope::enter();
         let mut state = self.state.lock();
+        state.truncations += 1;
         loop {
             let Some(id) = state.extents.first_reaching_past(node_id, from) else {
                 return Ok(());

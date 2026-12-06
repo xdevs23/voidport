@@ -17,6 +17,7 @@ use kernel::bindings;
 use kernel::prelude::*;
 
 use crate::connection::Data;
+use crate::fault::{retry_with_lock_released, FaultWait};
 use crate::folio::{extent, Folio};
 use crate::handle::{file_handle, Handle};
 use crate::inode::Inode;
@@ -49,9 +50,12 @@ static FILE_VM_OPS: Table<bindings::vm_operations_struct> =
 /// offers it. Any other shared mapping shows and changes the cached pages of
 /// its file, so it fails for a file the server opened without a lease, and
 /// while a shared mapping of the file maps the pages of the host. A private
-/// mapping of such a file starts from the pages cached since the open, which
-/// dropped the pages cached before it, since the mapping lock held here
-/// leaves no room to wait for the server.
+/// mapping of a file the server opened without a lease reads each page from
+/// the server as it faults, past the page cache, as
+/// [`crate::uncached_mapping`] describes, on a kernel whose collapse of
+/// cached pages into huge pages spares its page tables. On any other kernel
+/// it starts from the pages cached since the open, which dropped the pages
+/// cached before it.
 pub(crate) unsafe extern "C" fn mmap(
     file: *mut bindings::file,
     vma: *mut bindings::vm_area_struct,
@@ -67,9 +71,11 @@ pub(crate) unsafe extern "C" fn mmap(
 /// `f_op->mmap` is setting up.
 unsafe fn set_up_mapping(file: *mut bindings::file, vma: *mut bindings::vm_area_struct) -> Result {
     // SAFETY: the caller upholds the contract of this function.
+    let handle = unsafe { file_handle(file) };
+    // SAFETY: as above.
     if unsafe { crate::compat::vma_maps_shared(vma) } {
         // SAFETY: as above.
-        let (offer, handle) = unsafe { (crate::dax::shared_offer(file), file_handle(file)) };
+        let offer = unsafe { crate::dax::shared_offer(file) };
         let allows_pagecache = handle.is_none_or(|handle| handle.pages().allows_shared_mapping());
         // SAFETY: as above. The inode of an open file lives as long. Nothing
         // fails after the count, and the close of the mapping undoes it.
@@ -80,6 +86,11 @@ unsafe fn set_up_mapping(file: *mut bindings::file, vma: *mut bindings::vm_area_
             unsafe { crate::dax::attach_shared_mapping(vma) };
             return Ok(());
         }
+    } else if crate::uncached_mapping::SPARED_BY_COLLAPSE
+        && handle.is_some_and(|handle| !handle.leased())
+    {
+        // SAFETY: as above, and the mapping is private.
+        return unsafe { crate::uncached_mapping::attach(vma) };
     }
     // SAFETY: as above.
     unsafe { (*vma).vm_ops = FILE_VM_OPS.get() };
@@ -154,7 +165,8 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
         // SAFETY: as above.
         return unsafe { bindings::filemap_fault(vmf) };
     }
-    if flags & bindings::fault_flag_FAULT_FLAG_RETRY_NOWAIT != 0 {
+    let wait = FaultWait::of(flags);
+    if wait == FaultWait::Refused {
         return bindings::vm_fault_reason_VM_FAULT_RETRY;
     }
     let _scope = NoFsScope::enter();
@@ -173,22 +185,11 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
         // file.
         unsafe { drop_folio(inode, pgoff) }
     };
-    let may_release = flags & bindings::fault_flag_FAULT_FLAG_ALLOW_RETRY != 0
-        && flags & bindings::fault_flag_FAULT_FLAG_TRIED == 0;
-    if may_release {
-        // SAFETY: as above. The reference keeps the file open once the lock,
-        // and with it the mapping, is released, and the fault returns
-        // `VM_FAULT_RETRY` once it released the lock.
-        unsafe {
-            bindings::get_file(file);
-            crate::vfs::release_fault_lock(vmf);
-        }
-        // The retry, which keeps its lock, refreshes and drops again what
-        // this did not, and fails the fault when that fails.
-        let _retry_does_it_again_on_failure = fresh();
-        // SAFETY: the reference taken above.
-        unsafe { bindings::fput(file) };
-        return bindings::vm_fault_reason_VM_FAULT_RETRY;
+    if wait == FaultWait::LockReleased {
+        // SAFETY: as above, and the fault may release its lock. The retry,
+        // which keeps its lock, refreshes and drops again what this did not,
+        // and fails the fault when that fails.
+        return unsafe { retry_with_lock_released(vmf, file, || fresh().unwrap_or(())) };
     }
     match fresh() {
         // SAFETY: as above.

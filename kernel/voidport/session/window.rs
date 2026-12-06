@@ -4,7 +4,10 @@
 //! the window to the channel that mapped it, and only that channel can unmap
 //! it, so the mount keeps one connection of its session out of the pool for
 //! these requests: the carrier. A channel carries one request at a time, so
-//! the requests on the carrier go one after the other. A range whose carrier
+//! the requests on the carrier go one after the other, an unmap before any
+//! map that waits with it. Nothing waits for the carrier while it holds a lock
+//! of the window: a map that waits for a new carrier holds up no unmap, and an
+//! unmap whose carrier ended parks its range at once. A range whose carrier
 //! ended belongs to the server again once the channel of the carrier ended,
 //! which [`LentExtent::park`] waits for.
 
@@ -14,6 +17,7 @@ use voidport_proto::ops::dax::{MapWindowRequest, UnmapWindowRequest, WindowAcces
 
 use super::{Attempt, Session};
 use crate::connection::{Connection, ConnectionIdentity};
+use crate::killable_condvar::KillableCondVar;
 use crate::ops::{Operation, Request};
 use crate::pool::{Member, Pool};
 use crate::task::{FatalSignalsOnly, NoFsScope};
@@ -44,6 +48,9 @@ struct State {
     /// Whether a request is in flight on the carrier. The end of that
     /// request gives the carrier back if the carrier ended meanwhile.
     busy: bool,
+    /// How many unmaps wait for the request in flight on the carrier, which
+    /// go before any map.
+    unmaps_waiting: usize,
     /// The watcher of the window, until its [`WindowWatch`] is dropped.
     watcher: Option<Arc<dyn WindowWatcher>>,
 }
@@ -70,22 +77,29 @@ impl State {
 
 #[pin_data]
 pub(crate) struct Window {
-    /// Held while a request of the window is sent and answered.
-    #[pin]
-    sending: Mutex<()>,
     #[pin]
     state: Mutex<State>,
+    /// Notified when the carrier is no longer busy, and when no unmap waits
+    /// for it any more. An unmap waits until then whatever signal comes, so
+    /// that it never gives up a range that the server could still unmap, and
+    /// a map waits until then or until a fatal signal.
+    #[pin]
+    idle: KillableCondVar,
 }
 
 impl Window {
     pub(crate) fn new() -> impl PinInit<Self> {
         pin_init!(Self {
-            sending <- new_mutex!((), "voidport::window_sending"),
             state <- new_mutex!(State {
                 carrier: None,
                 busy: false,
+                unmaps_waiting: 0,
                 watcher: None,
             }, "voidport::window"),
+            idle <- KillableCondVar::new(
+                kernel::optional_name!("voidport::window_idle"),
+                kernel::static_lock_class!(),
+            ),
         })
     }
 
@@ -210,45 +224,45 @@ impl Session {
             access,
         );
         let request = Request::new(Caller::default(), node_id, body);
-        self.sending(|| {
-            let mut extent = extent;
-            loop {
-                if extent.span().is_revoked() {
+        let _scope = NoFsScope::enter();
+        let _signals = FatalSignalsOnly::enter();
+        let mut extent = extent;
+        loop {
+            if extent.span().is_revoked() {
+                return Err(MapFailed::Unanswered(ENODEV));
+            }
+            let carrying = self
+                .any_carrier(extent.span())
+                .map_err(MapFailed::Unanswered)?;
+            let lent = match carrying.channel.lend(extent) {
+                Ok(lent) => lent,
+                Err(_of_another_device) => {
+                    self.carried(&carrying.connection, false);
                     return Err(MapFailed::Unanswered(ENODEV));
                 }
-                let carrying = self
-                    .any_carrier(extent.span())
-                    .map_err(MapFailed::Unanswered)?;
-                let lent = match carrying.channel.lend(extent) {
-                    Ok(lent) => lent,
-                    Err(_of_another_device) => {
-                        self.carried(&carrying.connection, false);
-                        return Err(MapFailed::Unanswered(ENODEV));
-                    }
-                };
-                match self.send_on(&carrying.connection, &request) {
-                    Carried::Dead => extent = lent.recall(),
-                    Carried::Reached(Outcome::Known(Ok(()))) => {
-                        let identity = carrying.connection.identity();
-                        return Ok(Mapped {
-                            extent: lent,
-                            identity,
-                        });
-                    }
-                    Carried::Reached(Outcome::Known(Err(error))) => {
-                        return Err(MapFailed::Refused(error));
-                    }
-                    Carried::Reached(Outcome::Lost) => {
-                        lent.park();
-                        return Err(MapFailed::Unanswered(EIO));
-                    }
-                    Carried::Reached(Outcome::Left(error)) => {
-                        lent.park();
-                        return Err(MapFailed::Unanswered(error));
-                    }
+            };
+            match self.send_on(&carrying.connection, &request) {
+                Carried::Dead => extent = lent.recall(),
+                Carried::Reached(Outcome::Known(Ok(()))) => {
+                    let identity = carrying.connection.identity();
+                    return Ok(Mapped {
+                        extent: lent,
+                        identity,
+                    });
+                }
+                Carried::Reached(Outcome::Known(Err(error))) => {
+                    return Err(MapFailed::Refused(error));
+                }
+                Carried::Reached(Outcome::Lost) => {
+                    lent.park();
+                    return Err(MapFailed::Unanswered(EIO));
+                }
+                Carried::Reached(Outcome::Left(error)) => {
+                    lent.park();
+                    return Err(MapFailed::Unanswered(error));
                 }
             }
-        })
+        }
     }
 
     /// Takes `mapped` back from the server on the connection that mapped it,
@@ -259,13 +273,13 @@ impl Session {
         let span = extent.span();
         let body = UnmapWindowRequest::new(span.window_offset(), span.length());
         let request = Request::new(Caller::default(), 0, body);
-        let unmapped = self.sending(|| {
-            self.carrier_of(identity).is_some_and(|connection| {
-                matches!(
-                    self.send_on(&connection, &request),
-                    Carried::Reached(Outcome::Known(Ok(())))
-                )
-            })
+        let _scope = NoFsScope::enter();
+        let _signals = FatalSignalsOnly::enter();
+        let unmapped = self.carrier_of(identity).is_some_and(|connection| {
+            matches!(
+                self.send_on(&connection, &request),
+                Carried::Reached(Outcome::Known(Ok(())))
+            )
         });
         if unmapped {
             drop(extent);
@@ -283,15 +297,6 @@ impl Session {
             let connection = &carrier.member.connection;
             connection.identity() == mapped.identity && connection.death().is_none()
         })
-    }
-
-    /// Runs `send` once the requests of the window sent before it were
-    /// answered. Only a fatal signal ends the waits of `send`.
-    fn sending<T>(&self, send: impl FnOnce() -> T) -> T {
-        let _scope = NoFsScope::enter();
-        let _signals = FatalSignalsOnly::enter();
-        let _sending = self.window.sending.lock();
-        send()
     }
 
     /// Sends `request` on `connection`, the carrier, and ends the request
@@ -316,24 +321,50 @@ impl Session {
     }
 
     /// The carrier, marked busy, when it is the connection `identity` and
-    /// lives.
+    /// lives, once the request in flight on it ended, which no signal cuts
+    /// short. `None` for a carrier that ended or was replaced.
     fn carrier_of(&self, identity: ConnectionIdentity) -> Option<Arc<Connection>> {
         let mut state = self.window.state.lock();
-        let connection = state.carrier.as_ref()?.member.connection.clone();
-        if connection.identity() != identity || connection.death().is_some() {
-            return None;
+        state.unmaps_waiting += 1;
+        let carrier = loop {
+            let Some(connection) = state
+                .carrier
+                .as_ref()
+                .map(|carrier| carrier.member.connection.clone())
+                .filter(|connection| {
+                    connection.identity() == identity && connection.death().is_none()
+                })
+            else {
+                break None;
+            };
+            if !state.busy {
+                state.busy = true;
+                break Some(connection);
+            }
+            state = self.window.idle.wait(state);
+        };
+        state.unmaps_waiting -= 1;
+        let maps_may_go = state.unmaps_waiting == 0;
+        drop(state);
+        if maps_may_go {
+            self.window.idle.notify_all();
         }
-        state.busy = true;
-        Some(connection)
+        carrier
     }
 
     /// The carrier, marked busy, with the window of its channel: the one the
-    /// mount has while it lives, or else one the pool lends. `ENODEV` ends
-    /// the wait for a reconnect once the device of `extent` is being removed.
+    /// mount has while it lives, once the request in flight on it ended and
+    /// no unmap waits for it, or else one the pool lends. A carrier that
+    /// ended goes back to its pool once no request is in flight on it.
+    /// `ENODEV` ends the wait for a reconnect once the device of `extent` is
+    /// being removed, and `ERESTARTSYS` a wait that a fatal signal ended.
     fn any_carrier(&self, extent: &ExtentSpan) -> Result<Carrying> {
         let since = self.refusals();
         loop {
             let mut state = self.window.state.lock();
+            while state.carrier.is_some() && (state.busy || state.unmaps_waiting > 0) {
+                state = self.window.idle.wait_killable(state)?;
+            }
             if let Some(carrier) = &state.carrier {
                 let connection = carrier.member.connection.clone();
                 if connection.death().is_none() {
@@ -362,7 +393,18 @@ impl Session {
                 continue;
             };
             let member = lent.into_member();
-            self.window.state.lock().carrier = Some(Carrier { pool, member });
+            let mut state = self.window.state.lock();
+            let spare = match state.carrier {
+                None => {
+                    state.carrier = Some(Carrier { pool, member });
+                    None
+                }
+                Some(_) => Some(Carrier { pool, member }),
+            };
+            drop(state);
+            if let Some(spare) = spare {
+                spare.give_back();
+            }
         }
     }
 
@@ -378,6 +420,7 @@ impl Session {
         });
         let watcher = state.watcher_of(ended.as_ref());
         drop(state);
+        self.window.idle.notify_all();
         if let Some(ended) = ended.filter(|_| !left) {
             ended.give_back();
         }

@@ -2,12 +2,14 @@
 
 use kernel::bindings;
 use kernel::error::to_result;
-use kernel::page::PAGE_SIZE;
+use kernel::page::{Page, PAGE_SIZE};
 use kernel::prelude::*;
 use kernel::sync::Arc;
+use voidport_transport::compat::page_folio;
 
 use crate::ahead::Reader;
 use crate::buffer::Buffer;
+use crate::compat::flush_dcache_folio;
 use crate::connection::{ReadPages, ReadRange};
 use crate::handle::{file_handle, handle_of};
 use crate::node::inode_mount;
@@ -160,6 +162,72 @@ unsafe fn read_bounced(
         }
     }
     Ok((total, failure))
+}
+
+/// Why a page of a file could not be read past the page cache.
+pub(crate) enum PageUnreadable {
+    /// No memory was left for the page or for the buffer of its read.
+    OutOfMemory,
+    /// The write-back of the dirty cached pages of its bytes, or their read
+    /// from the server, failed.
+    ReadFailed,
+}
+
+/// The page of `file` that starts at `offset`, read from the server past the
+/// page cache, with the bytes past the end of the file zero, or `None` when
+/// the file ends before the page. The dirty cached pages of its bytes are
+/// written back first, so the read returns the bytes written through them, as
+/// [`read`] does.
+///
+/// The page belongs to the caller alone. It is charged to the memory group
+/// of the task as kernel memory, it is on no list that reclaim scans, and
+/// nothing can move it, so it stays in memory until its last reference is
+/// dropped.
+///
+/// # Safety
+///
+/// `file` is a live voidport file, and the caller holds no folio of it.
+pub(crate) unsafe fn read_page(
+    file: *mut bindings::file,
+    offset: u64,
+) -> core::result::Result<Option<Page>, PageUnreadable> {
+    let page = Page::alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO)
+        .map_err(|_| PageUnreadable::OutOfMemory)?;
+    let buffer = Buffer::bounce(PAGE_SIZE).map_err(|_| PageUnreadable::OutOfMemory)?;
+    let buffer = Arc::new(buffer, GFP_KERNEL).map_err(|_| PageUnreadable::OutOfMemory)?;
+    let position =
+        |offset: u64| bindings::loff_t::try_from(offset).map_err(|_| PageUnreadable::ReadFailed);
+    let last = offset
+        .checked_add(PAGE_SIZE as u64 - 1)
+        .ok_or(PageUnreadable::ReadFailed)?;
+    let (start, end) = (position(offset)?, position(last)?);
+    // SAFETY: the caller promises a live voidport file, whose mapping lives
+    // as long, and holds no folio that the write-back could wait for.
+    to_result(unsafe { bindings::filemap_write_and_wait_range((*file).f_mapping, start, end) })
+        .map_err(|_| PageUnreadable::ReadFailed)?;
+    // SAFETY: as above. The inode of a live voidport file belongs to a live
+    // voidport superblock.
+    let reader = unsafe {
+        Reader::new(
+            (*file).f_inode,
+            Caller::of_file(file),
+            handle_of(file).ok_or(PageUnreadable::ReadFailed)?,
+        )
+    };
+    let fill = fill_buffer(&reader, &buffer, 0, offset);
+    match fill.end {
+        FillEnd::Failed(_) => return Err(PageUnreadable::ReadFailed),
+        FillEnd::EndOfFile if fill.done == 0 => return Ok(None),
+        FillEnd::Full | FillEnd::EndOfFile => {}
+    }
+    buffer
+        .copy_to_page(fill.done, &page)
+        .map_err(|_| PageUnreadable::ReadFailed)?;
+    // SAFETY: the page was just written, which architectures whose
+    // instruction and data caches are not unified need flushed, and a page
+    // from the allocator is its own folio.
+    unsafe { flush_dcache_folio(page_folio(page.as_ptr())) };
+    Ok(Some(page))
 }
 
 /// The bytes a fill of a buffer read, and what ended it.

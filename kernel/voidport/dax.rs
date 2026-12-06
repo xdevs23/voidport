@@ -216,6 +216,10 @@ struct State {
     revoked: bool,
     /// Set by the end of the mount: no extent is taken back ahead any more.
     unmounted: bool,
+    /// Counts the truncations that began to take extents back, so a pin
+    /// that read the size of its file before one adds no extent that the
+    /// take-back of the truncation may have passed.
+    truncations: u64,
     /// What the maps, unmaps and copies of the mount measured.
     price: Price,
     rents: RentLedger,
@@ -323,6 +327,7 @@ impl DaxWindow {
                     sessions_ended: 0,
                     revoked: false,
                     unmounted: false,
+                    truncations: 0,
                     price: Price::default(),
                     rents: RentLedger::new(),
                 }, "voidport::dax"),

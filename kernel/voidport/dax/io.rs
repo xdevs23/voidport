@@ -39,6 +39,7 @@ use voidport_session::dax_admission::AdmissionDecision;
 use super::admission::{nanos_since, RentedMiss};
 use super::{DaxFile, DaxMount, InodeMapping, Pinned};
 use crate::clock::now;
+use crate::fault::{offset_of_page, retry_with_lock_released, FaultWait};
 use crate::file_ops::refresh_size;
 use crate::handle::file_handle;
 use crate::inode::Inode;
@@ -103,11 +104,16 @@ impl Target {
     }
 }
 
-/// Whether a read or a fault waits until the server mapped its extent.
+/// What a read or a fault waits for to reach its extent.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wait {
-    /// It reaches only an extent that is ready.
+    /// It reaches only an extent that is ready, and none while a task holds
+    /// the invalidate lock of the file exclusively or waits to, for a fault
+    /// that holds the lock of its mapping.
     Never,
+    /// It reaches only an extent that is ready, once it holds the invalidate
+    /// lock of the file.
+    ForLock,
     /// It has the server map an extent that is not ready.
     ForMap,
 }
@@ -136,11 +142,16 @@ fn wire_reads_after_map_failure(error: Error) -> bool {
     [crate::errno::eopnotsupp(), ENODEV, ENOSPC, ENOMEM, EIO].contains(&error)
 }
 
-/// Pins the extent of the byte at `offset` of the file of `target`, under
-/// the invalidate lock of `inode` held shared, so that no truncation comes
-/// between the check of the size and the pin. A truncation then waits until
-/// the pin is dropped. One that may map an extent drops the page cache of the
-/// file first.
+/// Pins the extent of the byte at `offset` of the file of `target`. The size
+/// is read and a ready extent is pinned under the invalidate lock of `inode`
+/// held shared, so that no truncation comes between the check of the size
+/// and the pin. A truncation then waits until the pin is dropped. One that
+/// maps an extent drops the page cache of the file first, and waits for the
+/// server with the invalidate lock released, so that a truncation or a write
+/// waiting for the lock holds up no other read or fault meanwhile. A
+/// truncation that began since the size was read makes it read the size
+/// again, since the take-back of that truncation may have passed the extent
+/// the map adds.
 ///
 /// # Safety
 ///
@@ -151,30 +162,46 @@ unsafe fn reach(
     offset: u64,
     wait: Wait,
 ) -> Result<Reached> {
-    if wait == Wait::ForMap {
-        // SAFETY: the caller promises a live inode.
-        unsafe { drop_page_cache(inode) }?;
-    }
-    // SAFETY: the caller promises a live inode.
-    let _invalidate = unsafe { Locked::invalidate(inode, Hold::Shared) }?;
-    // SAFETY: as above.
-    let end = u64::try_from(unsafe { Inode::from_raw(inode) }.size()).map_err(|_| EIO)?;
-    if offset >= end {
-        return Ok(Reached::PastEnd);
-    }
     let (dax, file, access) = (target.dax, &target.file, target.access);
-    if !dax.maps(offset, end) {
-        return Ok(Reached::Tail);
+    loop {
+        let invalidate = match wait {
+            // SAFETY: the caller promises a live inode.
+            Wait::Never => unsafe { Locked::try_invalidate_shared(inode) },
+            Wait::ForLock | Wait::ForMap => {
+                // SAFETY: as above.
+                Some(unsafe { Locked::invalidate(inode, Hold::Shared) }?)
+            }
+        };
+        let Some(invalidate) = invalidate else {
+            return Ok(Reached::NotReady);
+        };
+        // SAFETY: as above.
+        let end = u64::try_from(unsafe { Inode::from_raw(inode) }.size()).map_err(|_| EIO)?;
+        if offset >= end {
+            return Ok(Reached::PastEnd);
+        }
+        if !dax.maps(offset, end) {
+            return Ok(Reached::Tail);
+        }
+        if let Some(pinned) = dax.pin_ready(file, offset, end, access) {
+            return Ok(Reached::Extent(pinned));
+        }
+        if wait != Wait::ForMap {
+            return Ok(Reached::NotReady);
+        }
+        let truncations = dax.truncations();
+        drop(invalidate);
+        // SAFETY: as above, and this task holds no lock of the page cache.
+        unsafe { drop_page_cache(inode) }?;
+        match dax.pin(file, offset, end, access, truncations) {
+            Ok(pinned) => return Ok(Reached::Extent(pinned)),
+            Err(error) => {
+                if dax.truncations() == truncations {
+                    return Ok(Reached::MapFailed(error));
+                }
+            }
+        }
     }
-    Ok(match wait {
-        Wait::ForMap => dax
-            .pin(file, offset, end, access)
-            .map_or_else(Reached::MapFailed, Reached::Extent),
-        Wait::Never => match dax.pin_ready(file, offset, end, access) {
-            Some(pinned) => Reached::Extent(pinned),
-            None => Reached::NotReady,
-        },
-    })
 }
 
 /// Drops every folio of the file of `inode` from its page cache, after it
@@ -270,14 +297,11 @@ unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     unsafe { leave_shared((*(*vma).vm_file).f_inode, SharedMapMode::Dax) };
 }
 
-/// The byte offset in the file of the page at `pgoff`.
-fn offset_of_page(pgoff: c_ulong) -> Option<u64> {
-    u64::try_from(pgoff).ok()?.checked_mul(PAGE_SIZE as u64)
-}
-
 /// A fault past the end of the file fails. The size is asked from the server
 /// first when a recall or a lapse let the host change it; a retry asks again
-/// only while it is still doubted.
+/// only while it is still doubted. A fault whose extent is not ready, or
+/// whose file has its invalidate lock held exclusively or awaited, releases
+/// the lock of its mapping before it waits, when it may release it.
 unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t {
     // SAFETY: the fault code passes a live fault in a DAX mapping of a
     // voidport file, which the mapping has open, and holds the lock of the
@@ -306,7 +330,8 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
             }
         }
     }
-    if flags & bindings::fault_flag_FAULT_FLAG_RETRY_NOWAIT != 0 {
+    let wait = FaultWait::of(flags);
+    if wait == FaultWait::Refused {
         return bindings::vm_fault_reason_VM_FAULT_RETRY;
     }
     let _scope = NoFsScope::enter();
@@ -315,20 +340,10 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
     let reached = || unsafe {
         refresh_size(file, false).and_then(|()| reach(inode, &target, offset, Wait::ForMap))
     };
-    let retried = flags & bindings::fault_flag_FAULT_FLAG_TRIED != 0;
-    if flags & bindings::fault_flag_FAULT_FLAG_ALLOW_RETRY != 0 && !retried {
-        // SAFETY: as above. The reference keeps the file open once the lock,
-        // and with it the mapping, is released, and the fault returns
-        // `VM_FAULT_RETRY` once it released the lock.
-        unsafe {
-            bindings::get_file(file);
-            crate::vfs::release_fault_lock(vmf);
-        }
-        let retry_asks_again_on_failure = reached();
-        drop(retry_asks_again_on_failure);
-        // SAFETY: the reference taken above.
-        unsafe { bindings::fput(file) };
-        return bindings::vm_fault_reason_VM_FAULT_RETRY;
+    if wait == FaultWait::LockReleased {
+        // SAFETY: as above, and the fault may release its lock. The retry,
+        // which keeps its lock, asks again for what this did not reach.
+        return unsafe { retry_with_lock_released(vmf, file, || drop(reached())) };
     }
     match reached() {
         // SAFETY: as above.
@@ -502,7 +517,7 @@ unsafe fn read_extent(
     // SAFETY: the caller promises a live request.
     let position = u64::try_from(unsafe { (*iocb).ki_pos }).map_err(|_| EINVAL)?;
     // SAFETY: the caller promises that `inode` is the live inode of the file.
-    let reached = match unsafe { reach(inode, target, position, Wait::Never) }? {
+    let reached = match unsafe { reach(inode, target, position, Wait::ForLock) }? {
         Reached::NotReady => {
             let node_id = target.file.node_id;
             if target.dax.admit_miss(node_id) == AdmissionDecision::Rent {

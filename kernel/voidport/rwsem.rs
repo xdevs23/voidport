@@ -51,6 +51,24 @@ impl Locked {
         // long.
         unsafe { Self::take(&raw mut (*(*inode).i_mapping).invalidate_lock, hold) }
     }
+
+    /// The invalidate lock of the mapping of `inode` held shared, or `None`
+    /// while a task holds it exclusively or waits to. Never waits.
+    ///
+    /// # Safety
+    ///
+    /// `inode` is live for as long as the value.
+    pub(crate) unsafe fn try_invalidate_shared(inode: *mut bindings::inode) -> Option<Self> {
+        // SAFETY: the caller promises a live inode, whose mapping lives as
+        // long.
+        let semaphore = unsafe { &raw mut (*(*inode).i_mapping).invalidate_lock };
+        // SAFETY: as above.
+        (unsafe { bindings::down_read_trylock(semaphore) } != 0).then_some(Self {
+            semaphore,
+            hold: Hold::Shared,
+            _task: NotThreadSafe,
+        })
+    }
 }
 
 impl Drop for Locked {
