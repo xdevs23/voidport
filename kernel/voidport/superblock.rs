@@ -4,7 +4,7 @@ use kernel::bindings;
 use kernel::error::to_result;
 use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
-use voidport_proto::ops::recall::Granted;
+use voidport_proto::ops::recall::{Granted, Grants};
 
 use crate::grants::kept::{keep_no_name, stamp_name};
 use crate::mount::Mount;
@@ -262,7 +262,7 @@ unsafe extern "C" fn d_revalidate(
     let sent_at = mount.writes();
     match session.lookup(caller, parent, bytes) {
         Ok(Granted {
-            value: entry,
+            value: Some(entry),
             grants,
         }) => {
             // The revalidation counted a lookup on the server, and it admits no
@@ -285,16 +285,23 @@ unsafe extern "C" fn d_revalidate(
                 }
             }
         }
-        Err(error) if error == ENOENT => {
-            if inode.is_null() {
-                // Still absent: the negative entry is valid.
-                1
-            } else {
-                // Was positive, now gone: invalid.
-                0
-            }
+        // Still absent: the negative entry is valid, and the absence is kept
+        // where it is granted.
+        Ok(Granted {
+            value: None,
+            grants,
+        }) if inode.is_null() => {
+            // SAFETY: `dentry` is live, and negative.
+            unsafe { stamp_name(dentry, grants, epoch) };
+            1
         }
-        // Any other failure invalidates safely; the walk re-resolves.
-        Err(_) => 0,
+        Err(error) if error == ENOENT && inode.is_null() => {
+            // SAFETY: `dentry` is live, and negative.
+            unsafe { stamp_name(dentry, Grants::NONE, epoch) };
+            1
+        }
+        // A positive entry now gone, or any failure: invalid, so the walk
+        // re-resolves.
+        Ok(Granted { value: None, .. }) | Err(_) => 0,
     }
 }

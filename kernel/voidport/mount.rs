@@ -17,6 +17,11 @@ pub(crate) struct Options {
     pub(crate) mask_privileged: bool,
     /// Every read and write goes past the page cache, as with `O_DIRECT`.
     pub(crate) direct_io: bool,
+    /// The server confirmed that nothing beneath the mount changes while
+    /// its delegations are held, so the session grants the names, absences
+    /// and attributes it can, and the mount keeps extended attributes under
+    /// those grants.
+    pub(crate) immutable: bool,
 }
 
 pub(crate) struct Mount {
@@ -43,7 +48,7 @@ impl Mount {
             .transpose()?;
         let dax_mount = dax.as_ref().map(|window| window.mount().clone());
         Ok(Self {
-            grants: MountCache::new(gate, inodes.clone(), dax_mount)?,
+            grants: MountCache::new(gate, inodes.clone(), dax_mount, options.immutable)?,
             session,
             inodes,
             dax,
@@ -69,6 +74,12 @@ impl Mount {
 
     pub(crate) fn direct_io(&self) -> bool {
         self.options.direct_io
+    }
+
+    /// Whether the mount keeps the extended attributes of the nodes whose
+    /// names are granted.
+    pub(crate) fn keeps_xattrs(&self) -> bool {
+        self.options.immutable
     }
 
     /// The DAX window of the mount, or `None` for a server behind no device

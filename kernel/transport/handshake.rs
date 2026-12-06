@@ -16,7 +16,7 @@ use crate::dial_failure::DialErrnos;
 use crate::thread::Thread;
 use voidport_proto::error::FramingError;
 use voidport_proto::frame::{FrameWriter, FRAME_HEADER_LEN};
-use voidport_proto::ops::handshake::{HelloReply, RemovedNames, TOKEN_LEN_MAX};
+use voidport_proto::ops::handshake::{HelloReply, Mutability, RemovedNames, TOKEN_LEN_MAX};
 use voidport_session::handshake::{self, HandshakeError, Negotiated, RefusalErrnos};
 
 use crate::network::{NetworkWatch, WatchError};
@@ -128,25 +128,45 @@ type Outcome<Kept = Token> = core::result::Result<Dialed<Kept>, Dial>;
 /// The hello a dial sends.
 #[derive(Clone, Copy)]
 enum Hello<'a> {
-    Open { namespace: &'a [u8], path: &'a [u8] },
-    Join(&'a [u8]),
+    Open {
+        namespace: &'a [u8],
+        path: &'a [u8],
+        mutability: Mutability,
+    },
+    /// A join of the session with the token, which was opened as
+    /// `mutability`.
+    Join {
+        token: &'a [u8],
+        mutability: Mutability,
+    },
 }
 
 impl Hello<'_> {
     fn len(self) -> usize {
         match self {
-            Self::Open { namespace, path } => handshake::request_len(namespace, path),
-            Self::Join(token) => handshake::join_request_len(token),
+            Self::Open {
+                namespace, path, ..
+            } => handshake::request_len(namespace, path),
+            Self::Join { token, .. } => handshake::join_request_len(token),
         }
     }
 
     /// Encodes the frame into `buffer`, sized by [`Hello::len`].
     fn encode(self, buffer: &mut [u8]) -> core::result::Result<&[u8], handshake::TooLong> {
         match self {
-            Self::Open { namespace, path } => {
-                handshake::request(buffer, &LIMITS, namespace, path, RemovedNames::Ignored)
-            }
-            Self::Join(token) => handshake::join_request(buffer, &LIMITS, token),
+            Self::Open {
+                namespace,
+                path,
+                mutability,
+            } => handshake::request(
+                buffer,
+                &LIMITS,
+                namespace,
+                path,
+                RemovedNames::Ignored,
+                mutability,
+            ),
+            Self::Join { token, .. } => handshake::join_request(buffer, &LIMITS, token),
         }
     }
 
@@ -156,9 +176,18 @@ impl Hello<'_> {
     fn reply_len(self) -> usize {
         let token_len = match self {
             Self::Open { .. } => TOKEN_LEN_MAX,
-            Self::Join(token) => token.len(),
+            Self::Join { token, .. } => token.len(),
         };
         FrameWriter::response_len::<HelloReply>(token_len)
+    }
+
+    /// What the session the hello opens or joins must be. The reply to a
+    /// join tells what the session was opened as, so a reconnect of an
+    /// immutable mount requires it again.
+    fn mutability(self) -> Mutability {
+        match self {
+            Self::Open { mutability, .. } | Self::Join { mutability, .. } => mutability,
+        }
     }
 
     /// The frame, encoded into memory the size of what it contains.
@@ -377,18 +406,21 @@ pub struct Dialer {
     server: Server,
     namespace: KVec<u8>,
     path: KVec<u8>,
+    mutability: Mutability,
     attempt: Arc<Attempt<Token>>,
 }
 
 impl Dialer {
     /// Reserve a cancellable handshake attempt for this server and for
     /// `path` inside `namespace`, an empty path being its root, dialled from
-    /// the network namespace `network`.
+    /// the network namespace `network`. Every session it opens must be
+    /// confirmed with `mutability`.
     pub fn new(
         network: Network,
         server: Server,
         namespace: KVec<u8>,
         path: KVec<u8>,
+        mutability: Mutability,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(
             Self {
@@ -396,6 +428,7 @@ impl Dialer {
                 server,
                 namespace,
                 path,
+                mutability,
                 attempt: Attempt::new()?,
             },
             GFP_KERNEL,
@@ -453,6 +486,7 @@ impl Dialer {
                 Hello::Open {
                     namespace: &owner.namespace,
                     path: &owner.path,
+                    mutability: owner.mutability,
                 },
                 |token| {
                     let mut kept = KVec::new();
@@ -468,9 +502,15 @@ impl Dialer {
     pub fn join(self: &Arc<Self>, token: &Token) -> Outcome<()> {
         let (owner, token) = (self.clone(), token.clone());
         Attempt::new().map_err(Dial::Transport)?.run(move || {
-            dial(&owner.network, &owner.server, Hello::Join(&token), |_| {
-                Ok(())
-            })
+            dial(
+                &owner.network,
+                &owner.server,
+                Hello::Join {
+                    token: &token,
+                    mutability: owner.mutability,
+                },
+                |_| Ok(()),
+            )
         })
     }
 }
@@ -512,7 +552,7 @@ fn dial_stream<Kept>(
     stream
         .send_interruptibly(&hello.frame()?)
         .map_err(Dial::Transport)?;
-    let (negotiated, token) = accept(&stream, keep)?;
+    let (negotiated, token) = accept(&stream, hello.mutability(), keep)?;
     Ok(Dialed {
         link: Link::Stream(stream),
         negotiated,
@@ -546,7 +586,7 @@ fn dial_device<Kept>(
         .map_err(Dial::Transport)?
         .ok_or(Dial::Transport(crate::errno::econnreset()))?;
     let reply = returned.reply();
-    let (negotiated, token) = accept(&reply, keep)?;
+    let (negotiated, token) = accept(&reply, hello.mutability(), keep)?;
     // The chain contains the reply and nothing after it.
     let extra = returned.written() - reply.consumed();
     if extra != 0 {
@@ -561,7 +601,8 @@ fn dial_device<Kept>(
 }
 
 /// Reads the reply to a hello from `source` and opens the session on it: what
-/// the session negotiated, and what `keep` makes of its token.
+/// the session negotiated, and what `keep` makes of its token. The reply must
+/// confirm the mutability `asked` of the session.
 ///
 /// The reply is read header first, then into memory the kernel gives for the
 /// rest the parser asks for, so no constant sizes either. The parser refuses a
@@ -569,6 +610,7 @@ fn dial_device<Kept>(
 /// for any of it.
 fn accept<Kept>(
     source: &impl Source,
+    asked: Mutability,
     keep: impl FnOnce(&[u8]) -> Result<Kept>,
 ) -> core::result::Result<(Negotiated, Kept), Dial> {
     let mut header = [0u8; FRAME_HEADER_LEN];
@@ -597,7 +639,7 @@ fn accept<Kept>(
     };
     // Every judgement about the reply is the session core's, including the
     // version and the flag bits it answers with.
-    let accepted = match handshake::session(&reply[..len], &LIMITS) {
+    let accepted = match handshake::session(&reply[..len], &LIMITS, asked) {
         Ok(accepted) => accepted,
         Err(HandshakeError::Refused { status }) => {
             return Err(Dial::Refused(Error::from_errno(status)))

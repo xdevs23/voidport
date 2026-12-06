@@ -13,6 +13,7 @@ mod flocks;
 mod frontend;
 mod holder;
 mod immutable;
+mod immutable_session;
 mod inline;
 mod keeper;
 mod leases;

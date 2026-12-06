@@ -5,7 +5,7 @@ use rustix::mount::{MountAttrFlags, MountFlags};
 use super::log::Logged;
 use super::options::Given;
 use super::*;
-use crate::mount::{Access, FileIo, MountOptions, Privileged};
+use crate::mount::{Access, FileIo, MountOptions, Mutability, Privileged};
 
 fn url(raw: &str) -> MountUrl {
     MountUrl::parse(raw).unwrap_or_else(|error| panic!("{raw} should parse: {error}"))
@@ -325,11 +325,12 @@ fn the_client_options_are_the_modules_own() {
         privileged_bits: Privileged::Masked,
         file_io: FileIo::Direct,
         access: Access::ReadOnly,
+        mutability: Mutability::Immutable,
         ..MountOptions::default()
     });
     assert_eq!(
         options.given.iter().map(Given::name).collect::<Vec<_>>(),
-        ["no_privileged_bits", "direct_io"]
+        ["no_privileged_bits", "direct_io", "immutable"]
     );
     assert!(
         KernelMountOptions::for_client(&MountOptions::default())

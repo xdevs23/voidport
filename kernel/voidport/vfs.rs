@@ -371,6 +371,28 @@ pub(crate) unsafe fn fc_readonly(fc: *const bindings::fs_context) -> bool {
     let flags = unsafe { (*fc.cast::<generated::fs_context>()).sb_flags };
     flags & generated::SB_RDONLY != 0
 }
+/// Whether the reconfiguration `fc` makes a read-only superblock writable:
+/// it changes the read-only flag, and clears it. A remount that leaves the
+/// flag alone changes it in neither way.
+///
+/// # Safety
+/// `fc` is live for this access.
+pub(crate) unsafe fn fc_unsets_readonly(fc: *const bindings::fs_context) -> bool {
+    // SAFETY: the VFS owns the context throughout this access.
+    let (flags, mask) = unsafe {
+        let fc = &*fc.cast::<generated::fs_context>();
+        (fc.sb_flags, fc.sb_flags_mask)
+    };
+    mask & generated::SB_RDONLY != 0 && flags & generated::SB_RDONLY == 0
+}
+/// Makes the superblock that `fc` creates read-only.
+///
+/// # Safety
+/// `fc` is live for this access, and creates a superblock.
+pub(crate) unsafe fn fc_force_readonly(fc: *mut bindings::fs_context) {
+    // SAFETY: the VFS owns the context throughout this access.
+    unsafe { (*fc.cast::<generated::fs_context>()).sb_flags |= generated::SB_RDONLY };
+}
 /// # Safety
 /// `sb` is live for this access.
 pub(crate) unsafe fn sb_readonly(sb: *const bindings::super_block) -> bool {

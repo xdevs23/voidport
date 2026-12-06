@@ -23,10 +23,14 @@ pub enum MountOption {
     /// guest, apart from mappings.
     DirectIo,
     Tag,
+    /// Asks the server to confirm that nothing beneath the mount changes
+    /// during a session, and keeps every name, absence and attribute the
+    /// session answered. The mount is read-only.
+    Immutable,
 }
 
 impl MountOption {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Source,
         Self::Namespace,
         Self::Addr,
@@ -36,6 +40,7 @@ impl MountOption {
         Self::NoPrivilegedBits,
         Self::DirectIo,
         Self::Tag,
+        Self::Immutable,
     ];
 
     #[must_use]
@@ -50,6 +55,7 @@ impl MountOption {
             Self::NoPrivilegedBits => c"no_privileged_bits",
             Self::DirectIo => c"direct_io",
             Self::Tag => c"tag",
+            Self::Immutable => c"immutable",
         }
     }
 
@@ -66,7 +72,7 @@ impl MountOption {
             Self::Source | Self::Namespace | Self::Path => ValueKind::Bytes,
             Self::Port => ValueKind::U32,
             Self::Addr | Self::Unix | Self::Tag => ValueKind::String,
-            Self::NoPrivilegedBits | Self::DirectIo => ValueKind::Flag,
+            Self::NoPrivilegedBits | Self::DirectIo | Self::Immutable => ValueKind::Flag,
         }
     }
 

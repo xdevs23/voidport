@@ -9,6 +9,7 @@ use voidport_proto::message::{NotificationBody, ResponseOutcome};
 use voidport_proto::opcode::NotificationOpcode;
 use voidport_proto::ops::connection::PingRequest;
 use voidport_proto::ops::file::ReadRequest;
+use voidport_proto::ops::handshake::Mutability;
 use voidport_session::backoff::Pauses;
 use voidport_session::cleanup::Disposition;
 use voidport_session::reconnect::{Cause, Lost, Machine, Phase, Refusals, Serve};
@@ -388,7 +389,9 @@ impl OpenError {
 impl Session {
     /// Every socket, the first and each reconnect, is dialled from the
     /// network namespace `network`, which the session has until it is
-    /// dropped.
+    /// dropped. Each session the server opens for it must confirm
+    /// `mutability`, the first and each one after a reconnect, or the mount
+    /// is not served.
     ///
     /// That first attempt ends when the handshake completes, when the
     /// connection fails, or when a signal interrupts the mounting task, which
@@ -397,11 +400,12 @@ impl Session {
         server: Server,
         namespace: KVec<u8>,
         path: KVec<u8>,
+        mutability: Mutability,
         network: Network,
     ) -> core::result::Result<Arc<Self>, OpenError> {
         let _scope = crate::task::NoFsScope::enter();
-        let dialer =
-            Dialer::new(network, server, namespace, path).map_err(|_| OpenError::Allocation)?;
+        let dialer = Dialer::new(network, server, namespace, path, mutability)
+            .map_err(|_| OpenError::Allocation)?;
         let dialed = dialer.dial().map_err(OpenError::Dial)?;
         let (pool, first) = Pool::open(voidport_session::reconnect::FIRST_GENERATION, dialed)
             .map_err(|_| OpenError::Allocation)?;

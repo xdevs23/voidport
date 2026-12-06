@@ -33,6 +33,9 @@ class Totals:
     requests: int
     bytes_received: int
     bytes_sent: int
+    # The requests of each opcode, by its name. Records written before the
+    # census counted them have none.
+    requests_by_opcode: dict[str, int] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass(frozen=True)

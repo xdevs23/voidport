@@ -5,7 +5,7 @@ use kernel::prelude::c_char;
 use kernel::bindings;
 use kernel::error::from_err_ptr;
 use kernel::prelude::*;
-use voidport_proto::ops::recall::Grants;
+use voidport_proto::ops::recall::{Granted, Grants};
 
 use crate::compat::Idmap;
 use crate::grants::kept::stamp_name;
@@ -93,7 +93,8 @@ pub(crate) unsafe extern "C" fn lookup(
             // The name is granted to the dentry that the splice attached.
             let named = if alias.is_null() { dentry } else { alias };
             if from_err_ptr(named).is_ok() {
-                // SAFETY: the attached dentry is live.
+                // SAFETY: the attached dentry is live, and its inode, where it
+                // has one, initialised.
                 unsafe { stamp_name(named, grants, epoch) };
             }
             alias
@@ -123,13 +124,25 @@ unsafe fn resolve(dir: *mut bindings::inode, dentry: *mut bindings::dentry) -> R
     let sent_at = mount.writes();
     // SAFETY: `dentry` is live, and its name is stable while it is resolved.
     match session.lookup(caller, parent, unsafe { dentry_bytes(dentry) }) {
-        Ok(entry) => Ok(Resolved {
+        Ok(Granted {
+            value: Some(entry),
+            grants,
+        }) => Ok(Resolved {
             // SAFETY: `dir` is a live inode of a live voidport superblock.
-            inode: unsafe { inode_of(dir, &entry.value, sent_at, caller) }?,
-            grants: entry.grants,
+            inode: unsafe { inode_of(dir, &entry, sent_at, caller) }?,
+            grants,
             epoch,
         }),
-        // A name that does not exist is a negative dentry, not an error.
+        // A name that does not exist is a negative dentry, not an error. An
+        // immutable session grants the absence, any other answers `ENOENT`.
+        Ok(Granted {
+            value: None,
+            grants,
+        }) => Ok(Resolved {
+            inode: core::ptr::null_mut(),
+            grants,
+            epoch,
+        }),
         Err(error) if error == ENOENT => Ok(Resolved {
             inode: core::ptr::null_mut(),
             grants: Grants::NONE,

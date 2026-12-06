@@ -7,6 +7,7 @@ use voidport_control::{
     NamespaceSummary, PathResolution, Reply, Request, Response, Rule, RuleKey, XattrRule,
 };
 use voidport_memory::Memory;
+use voidport_proto::ops::handshake::Mutability;
 use voidport_rules::{EffectiveMode, NamespacePath, Resolution, TableError, XattrRulesError};
 
 use crate::data::descriptor_budget::{DescriptorBudget, DescriptorLimit};
@@ -657,6 +658,9 @@ impl Service {
     /// once it is published, so that a grant made meanwhile is recalled too,
     /// and so are the pages of the files that were immutable
     /// ([`crate::data::session::Session::rules_replaced`]).
+    /// A session that was opened as immutable ends instead, since its client
+    /// keeps what it was shown without grants: it opens the session again,
+    /// and the server checks the new rules then.
     fn publish(&self, document: StateDocument, registry: Registry) {
         let before = self.published.snapshot();
         self.published.publish(Snapshot { document, registry });
@@ -666,8 +670,12 @@ impl Service {
                 (Some(before), Some(now)) => !Arc::ptr_eq(&before, &now),
                 (before, now) => before.is_some() != now.is_some(),
             };
-            if replaced {
-                session.rules_replaced();
+            if !replaced {
+                return;
+            }
+            match session.mutability() {
+                Mutability::Mutable => session.rules_replaced(),
+                Mutability::Immutable => session.end(),
             }
         });
     }

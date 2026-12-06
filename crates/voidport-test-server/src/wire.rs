@@ -34,11 +34,11 @@ use voidport_proto::ops::file::{
     ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest, WriteResponse,
     read_flags, release_flags, setlk_flags,
 };
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest, RemovedNames};
+use voidport_proto::ops::handshake::{HelloReply, HelloRequest, Mutability, RemovedNames};
 use voidport_proto::ops::node::{
-    ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
-    ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
-    getattr_flags,
+    ForgetRequest, GetattrRequest, GetattrResponse, LookedUp, LookupRequest, LookupResponse,
+    ReadlinkRequest, ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest,
+    StatfsResponse, getattr_flags,
 };
 use voidport_proto::ops::recall::{
     Grants, NameRemoved, Recall, RecalledRequest, RecalledResponse, RelinquishRequest,
@@ -473,6 +473,41 @@ impl WireClient {
         auth: &[u8],
         removed_names: RemovedNames,
     ) -> Result<HelloReply, i32> {
+        self.hello_asking(
+            namespace,
+            subpath,
+            version,
+            auth,
+            removed_names,
+            Mutability::Mutable,
+        )
+    }
+
+    /// A hello that asks for a session beneath which nothing changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the negated errno of an error reply.
+    pub fn hello_immutable(&mut self, namespace: &str, subpath: &str) -> Result<HelloReply, i32> {
+        self.hello_asking(
+            namespace,
+            subpath,
+            PROTOCOL_VERSION,
+            &[],
+            RemovedNames::Ignored,
+            Mutability::Immutable,
+        )
+    }
+
+    fn hello_asking(
+        &mut self,
+        namespace: &str,
+        subpath: &str,
+        version: u32,
+        auth: &[u8],
+        removed_names: RemovedNames,
+        mutability: Mutability,
+    ) -> Result<HelloReply, i32> {
         let namespace = namespace.as_bytes();
         let subpath = subpath.as_bytes();
         let body = HelloRequest {
@@ -482,6 +517,7 @@ impl WireClient {
                 wire_len(namespace.len()),
                 wire_len(subpath.len()),
                 removed_names,
+                mutability,
             )
         };
         let mut payload = Vec::new();
@@ -508,11 +544,28 @@ impl WireClient {
     ///
     /// Returns the negated errno of an error reply.
     pub fn lookup_granted(&mut self, parent: u64, name: &str) -> Result<(Entry, Grants), i32> {
+        match self.looked_up(parent, name)? {
+            (Some(entry), grants) => Ok((entry, grants)),
+            (None, _) => Err(status::NOENT),
+        }
+    }
+
+    /// The entry of the name, none where an immutable session answered that
+    /// it has none, with what the reply grants the guest to cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns the negated errno of an error reply.
+    pub fn looked_up(&mut self, parent: u64, name: &str) -> Result<(Option<Entry>, Grants), i32> {
         let body = LookupRequest {
             name_len: wire_len(name.len()),
         };
         self.call::<_, LookupResponse, _>(parent, &body, name.as_bytes(), |body, _| {
-            (Entry::of(&body.entry), Grants::from_wire(body.grants))
+            let entry = match body.looked_up() {
+                LookedUp::Entry(entry) => Some(Entry::of(entry)),
+                LookedUp::Absent => None,
+            };
+            (entry, Grants::from_wire(body.grants))
         })
     }
 

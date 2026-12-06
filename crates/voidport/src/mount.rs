@@ -46,6 +46,7 @@ use rustix::io::Errno;
 use rustix::mount::UnmountFlags;
 use tokio::runtime::Handle;
 use voidport_fuse::{Fusermount, Session, StartError, Stopper};
+pub use voidport_proto::ops::handshake::Mutability;
 use voidport_tasks::Tasks;
 
 pub use self::connection::{AbortError, AbortHandle};
@@ -77,6 +78,11 @@ pub struct MountOptions {
     /// Over FUSE, a kernel that cannot map a file read past its page cache
     /// leaves the mount reading as served.
     pub file_io: FileIo,
+    /// Immutable, the mount asks the server for a session beneath which
+    /// nothing changes, and the kernel keeps every name, attribute and
+    /// extended attribute it read for as long as the session lasts. Only the
+    /// kernel module mounts so, and the mount is read-only.
+    pub mutability: Mutability,
 }
 
 impl Default for MountOptions {
@@ -87,6 +93,7 @@ impl Default for MountOptions {
             auto_unmount: AutoUnmount::IfPossible,
             privileged_bits: Privileged::Present,
             file_io: FileIo::AsServed,
+            mutability: Mutability::Mutable,
         }
     }
 }
@@ -186,6 +193,9 @@ impl Mount {
         guardian: &Launch,
         memory: PressuredMemory,
     ) -> Result<Self, MountError> {
+        if options.mutability == Mutability::Immutable {
+            return Err(MountError::ImmutableOverFuse);
+        }
         let (memory, outside) = memory.into_parts();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -943,6 +953,13 @@ pub enum MountError {
     /// helper of an auto-unmount where the mount has one.
     #[error("the FUSE session could not be started")]
     Serve(#[source] SessionError),
+    #[error(
+        "an immutable mount needs the voidport kernel module, which connects only over \
+         TCP and unix sockets. For a vsock URL, use a TCP or unix socket URL or a virtio \
+         device instead. Otherwise, load the module and mount as a user allowed to mount. \
+         Without --immutable, the FUSE client can mount this URL."
+    )]
+    ImmutableOverFuse,
 }
 
 /// Only a server that does not send recalls on the transport of the mount fails

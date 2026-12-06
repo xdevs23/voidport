@@ -1126,11 +1126,7 @@ fn node_and_directory_response_samples() -> Vec<Sample> {
     vec![
         response_sample(
             "lookup response",
-            &LookupResponse {
-                entry: sample_entry(),
-                grants: Grants::NAMES.to_wire(),
-                reserved: U32::ZERO,
-            },
+            &LookupResponse::entry(sample_entry(), Grants::NAMES),
             &[],
         ),
         response_sample(

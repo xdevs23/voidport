@@ -98,6 +98,12 @@ impl NamespacePath {
         }
     }
 
+    /// Whether this path is `ancestor` or lies beneath it.
+    #[must_use]
+    pub fn is_within(&self, ancestor: &Self) -> bool {
+        self.0.starts_with(&ancestor.0)
+    }
+
     /// A larger `depth` is clamped to the whole path.
     #[must_use]
     pub fn prefix(&self, depth: usize) -> Self {

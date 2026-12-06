@@ -46,6 +46,7 @@ nf_defrag_ipv6          0  0
 nfnetlink               0  0
 nf_tables               0  0
 nft_compat              0  0
+overlay                 0  0
 parport                 0  0
 parport_pc              0  0
 polyval_clmulni         0  0

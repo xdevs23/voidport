@@ -40,7 +40,7 @@ use voidport_proto::opcode::{Opcode, values};
 use voidport_proto::ops::connection::{CancelRequest, PingRequest, PingResponse};
 use voidport_proto::ops::dir::ReaddirplusRequest;
 use voidport_proto::ops::file::{ReadInto, ReadRequest, ReadResponse, WriteRequest, WriteResponse};
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest, Pings};
+use voidport_proto::ops::handshake::{HelloReply, HelloRequest, Mutability, Pings};
 use voidport_proto::ops::node::ReadlinkResponse;
 use voidport_proto::ops::share::{ShareEntryHeader, ShareSnapshotPart};
 use voidport_proto::ops::xattr::{
@@ -419,6 +419,8 @@ async fn mount_namespace(
         return Err(Errno::NOENT);
     };
     let subpath = parse_subpath(request.subpath())?;
+    let mutability = request.body().mutability();
+    let checked = Arc::clone(&namespace);
     let id = plane.sessions().next_id()?;
     let token = plane.signer().mint(id)?;
     let removed_names = request.body().removed_names();
@@ -438,6 +440,7 @@ async fn mount_namespace(
             records,
             subpath,
             removed_names,
+            mutability,
         },
         identity,
         MountRoom { tables, root_ino },
@@ -450,6 +453,15 @@ async fn mount_namespace(
         .sessions()
         .register(Arc::clone(&session), plane.memory())
         .await;
+    // A change of the rules ends the immutable sessions registered when it is
+    // published, so one published since the check ends this one here.
+    if mutability == Mutability::Immutable
+        && !plane
+            .mount_of(&name)
+            .is_some_and(|(now, _)| Arc::ptr_eq(&now, &checked))
+    {
+        return Err(Errno::AGAIN);
+    }
     let link = session.attach(plane.memory()).await?;
     session.hold(registration);
     Ok((session, link))
@@ -473,7 +485,9 @@ async fn hello_reply(
         &HelloReply {
             root_node_id: U64::new(ROOT_NODE_ID),
             protocol_version: U32::new(PROTOCOL_VERSION),
-            flags: U32::new(session.removed_names().flags() | pings.flags()),
+            flags: U32::new(
+                session.removed_names().flags() | session.mutability().flags() | pings.flags(),
+            ),
             connection_id: U64::new(connection_id),
             token_len: U32::new(wire_len(token.len())?),
             reserved: U32::ZERO,
@@ -2504,7 +2518,7 @@ pub(crate) mod tests {
         use voidport_proto::message::{Follows, ResponseBody};
         use voidport_proto::ops::dir::RenameRequest;
         use voidport_proto::ops::file::{OpenRequest, OpenResponse};
-        use voidport_proto::ops::handshake::{HelloReply, HelloRequest, RemovedNames};
+        use voidport_proto::ops::handshake::{HelloReply, HelloRequest, Mutability, RemovedNames};
         use voidport_proto::ops::node::{LookupRequest, LookupResponse};
         use voidport_proto::piece::ClosingBody;
 
@@ -2589,6 +2603,7 @@ pub(crate) mod tests {
                     wire_len(namespace.len()).expect("a short name"),
                     0,
                     RemovedNames::Ignored,
+                    Mutability::Mutable,
                 );
                 let reply = client.call_raw(0, &body, namespace).await;
                 assert_eq!(parsed(&reply.0).status().expect("a reply"), 0, "mounted");
@@ -3141,13 +3156,13 @@ pub(crate) mod tests {
         async fn every_hello_reply_sets_the_ping_flag_of_its_request() {
             use super::harness::Client;
             use voidport_proto::ops::handshake::{
-                HelloReply, HelloRequest, Pings, RemovedNames, hello_flags,
+                HelloReply, HelloRequest, Mutability, Pings, RemovedNames, hello_flags,
             };
 
             let plane = Plane::start("conn-pings");
             for pings in [Pings::Unanswered, Pings::Answered] {
                 let (mut opening, _opened) = plane.connect();
-                let mut hello = HelloRequest::new(5, 0, RemovedNames::Ignored);
+                let mut hello = HelloRequest::new(5, 0, RemovedNames::Ignored, Mutability::Mutable);
                 hello.flags = U32::new(pings.flags());
                 let reply = opening.call_raw(0, &hello, b"plain").await;
                 assert_eq!(Client::body::<HelloReply>(&reply).pings(), pings);
@@ -3504,7 +3519,7 @@ pub(crate) mod tests {
         use voidport_proto::ops::file::{
             FileLock, OpenResponse, SetlkRequest, WriteRequest, lock_type, setlk_flags,
         };
-        use voidport_proto::ops::handshake::RemovedNames;
+        use voidport_proto::ops::handshake::{Mutability, RemovedNames};
         use voidport_proto::ops::node::{
             GetattrRequest, GetattrResponse, LookupRequest, LookupResponse,
         };
@@ -3735,6 +3750,7 @@ pub(crate) mod tests {
                 wire_len(namespace.len()).expect("a short name"),
                 wire_len(subpath.len()).expect("a subpath within the limits"),
                 RemovedNames::Ignored,
+                Mutability::Mutable,
             );
             let regions = [&namespace[..], subpath.as_bytes()].concat();
             let (id, bytes) = client.request(0, &body, &regions);
@@ -4052,6 +4068,7 @@ pub(crate) mod tests {
                     records,
                     subpath: NamespacePath::root(),
                     removed_names: RemovedNames::Ignored,
+                    mutability: Mutability::Mutable,
                 },
                 identity,
                 MountRoom { tables, root_ino },

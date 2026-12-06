@@ -43,10 +43,9 @@ pub fn lookup(
     let parent = context.session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
     let granted = context.session.granted_lookup(&parent, &name, &mut room)?;
-    context.reply(&LookupResponse {
-        entry: entry_of(&granted.value),
-        grants: granted.grants.to_wire(),
-        reserved: U32::ZERO,
+    context.reply(&match &granted.value {
+        Some(resolved) => LookupResponse::entry(entry_of(resolved), granted.grants),
+        None => LookupResponse::absent(granted.grants),
     })
 }
 

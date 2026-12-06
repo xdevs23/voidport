@@ -125,6 +125,7 @@ let
     packages = [
       "voidport"
       "voidportd"
+      "voidport-ctl"
       "voidport-wire-census"
     ];
   };
@@ -132,6 +133,7 @@ let
     root = ../tests;
     fileset = lib.fileset.unions [
       ../tests/grants-guest.py
+      ../tests/immutable-guest.py
       ../tests/speed-guest.py
       ../tests/speed-records.py
       ../tests/guest-events.py
@@ -197,6 +199,8 @@ let
   outputChain = [ "virtio_console" ];
   # The FUSE client of the grant cases mounts through `/dev/fuse`.
   fuseChain = [ "fuse" ];
+  # The immutable cases mount an overlay on top of the module.
+  overlayChain = [ "overlay" ];
   copyModules = import ./guest-modules.nix { inherit lib kernel; };
   output = import ./guest-output.nix;
   packImage = import ./guest-image.nix {
@@ -353,6 +357,7 @@ let
         mapping_case dax-coherence --dax-coherence /virtio "$virtio"
         mapping_case dax-evict --dax-evict /virtio "$virtio"
         mapping_case dax-extents --dax-extents /virtio "$virtio"
+        mapping_case dax-immutable --dax-immutable /virtio "$virtio"
       fi
       mapping_case virtio-restart --restart /virtio "$virtio"
 
@@ -404,6 +409,18 @@ let
         grant_cases --module /voidport.ko || done_now
       fi
     ''}
+
+    # An immutable mount of the module against a server in this guest, as
+    # the lower layer of an overlay. The run unloads the module again.
+    if [ "$VOIDPORT_FOCUS" = full ]; then
+      ${python3Minimal}/bin/python3 ${grantScripts}/immutable-guest.py \
+        --server ${programs}/bin/voidportd \
+        --ctl ${programs}/bin/voidport-ctl \
+        --module /voidport.ko \
+        --census ${programs}/bin/voidport-wire-census \
+        --unshare ${util-linuxMinimal}/bin/unshare \
+        --findmnt ${util-linuxMinimal}/bin/findmnt || done_now
+    fi
 
     load
     mkdir -p /mnt
@@ -883,7 +900,7 @@ runCommand "voidport-mount-guest-${kernel.modDirVersion}"
     ''} root/init
 
     ${copyModules {
-      load = transportChain ++ outputChain ++ fuseChain;
+      load = transportChain ++ outputChain ++ fuseChain ++ overlayChain;
       installed = transportChain ++ deviceChain;
     }}
 

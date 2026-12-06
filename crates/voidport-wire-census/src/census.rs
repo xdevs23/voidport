@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::num::TryFromIntError;
@@ -40,21 +41,28 @@ pub enum CensusError {
     Print(#[source] io::Error),
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Totals {
     pub requests: u64,
     pub bytes_received: u64,
     pub bytes_sent: u64,
+    /// The requests of each opcode, by its name. A request of an opcode the
+    /// census does not know counts only in `requests`.
+    pub requests_by_opcode: BTreeMap<&'static str, u64>,
 }
 
 impl Add for Totals {
     type Output = Self;
 
-    fn add(self, other: Self) -> Self {
+    fn add(mut self, other: Self) -> Self {
+        for (opcode, requests) in other.requests_by_opcode {
+            *self.requests_by_opcode.entry(opcode).or_default() += requests;
+        }
         Self {
             requests: self.requests + other.requests,
             bytes_received: self.bytes_received + other.bytes_received,
             bytes_sent: self.bytes_sent + other.bytes_sent,
+            requests_by_opcode: self.requests_by_opcode,
         }
     }
 }
@@ -65,11 +73,14 @@ struct Running(Mutex<Totals>);
 impl Running {
     fn add(&self, more: Totals) {
         let mut totals = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        *totals = *totals + more;
+        *totals = std::mem::take(&mut *totals) + more;
     }
 
     fn totals(&self) -> Totals {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -168,11 +179,7 @@ fn forward(client: &TcpStream, server: SocketAddr, running: &Running) -> Result<
                 client,
                 &server,
                 |bytes| {
-                    let requests = frames.count(bytes)?;
-                    running.add(Totals {
-                        requests,
-                        ..Totals::default()
-                    });
+                    running.add(frames.count(bytes)?);
                     Ok(())
                 },
                 |bytes_received| {
@@ -270,8 +277,9 @@ struct Frames {
 }
 
 impl Frames {
-    fn count(&mut self, mut bytes: &[u8]) -> Result<u64, CensusError> {
-        let mut requests = 0;
+    /// The requests that end in `bytes`, counted in total and by opcode.
+    fn count(&mut self, mut bytes: &[u8]) -> Result<Totals, CensusError> {
+        let mut requests = Totals::default();
         loop {
             if self.data > 0 {
                 if bytes.is_empty() {
@@ -285,7 +293,13 @@ impl Frames {
             match Frame::parse_prefix(&self.frame, &LIMITS).map_err(CensusError::Frame)? {
                 Parsed::Frame(frame) => {
                     if frame.kind() == FrameKind::Request {
-                        requests += 1;
+                        requests.requests += 1;
+                        if let Ok(opcode) = frame.opcode() {
+                            *requests
+                                .requests_by_opcode
+                                .entry(opcode.name())
+                                .or_default() += 1;
+                        }
                     }
                     self.data = match frame.follows() {
                         Follows::Nothing => 0,
@@ -342,6 +356,10 @@ mod tests {
         [lookup.as_slice(), write, &data[..100], &lookup].concat()
     }
 
+    fn three_requests_by_opcode() -> BTreeMap<&'static str, u64> {
+        BTreeMap::from([("lookup", 2), ("write", 1)])
+    }
+
     #[test]
     fn requests_are_counted_at_every_split_and_never_inside_write_data() {
         let stream = three_requests();
@@ -349,7 +367,12 @@ mod tests {
             let mut frames = Frames::default();
             let requests = frames.count(&stream[..split]).expect("the first part")
                 + frames.count(&stream[split..]).expect("the second part");
-            assert_eq!(requests, 3, "split at {split}");
+            assert_eq!(requests.requests, 3, "split at {split}");
+            assert_eq!(
+                requests.requests_by_opcode,
+                three_requests_by_opcode(),
+                "split at {split}"
+            );
         }
     }
 
@@ -407,6 +430,7 @@ mod tests {
                 requests: 3,
                 bytes_received: length(&request),
                 bytes_sent: length(reply),
+                requests_by_opcode: three_requests_by_opcode(),
             }
         );
     }

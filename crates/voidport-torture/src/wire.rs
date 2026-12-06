@@ -18,8 +18,8 @@ use voidport_proto::message::{Follows, RequestBody, RequestHead, ResponseBody, R
 use voidport_proto::ops::file::{
     FileLock, OpenRequest, OpenResponse, SetlkRequest, SetlkResponse, lock_type, setlk_flags,
 };
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest, RemovedNames};
-use voidport_proto::ops::node::{LookupRequest, LookupResponse};
+use voidport_proto::ops::handshake::{HelloReply, HelloRequest, Mutability, RemovedNames};
+use voidport_proto::ops::node::{LookedUp, LookupRequest, LookupResponse};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::connections::{Connection, Connections, Registration};
@@ -156,6 +156,7 @@ impl Session {
             wire_len(namespace.len())?,
             wire_len(subpath.len())?,
             RemovedNames::Ignored,
+            Mutability::Mutable,
         );
         let mut payload = Vec::with_capacity(namespace.len() + subpath.len());
         payload.extend_from_slice(namespace);
@@ -179,7 +180,10 @@ impl Session {
             name_len: wire_len(name.len())?,
         };
         let reply = self.call::<_, LookupResponse>(parent, &body, name.as_bytes())?;
-        Ok(reply.entry.node_id.get())
+        match reply.looked_up() {
+            LookedUp::Entry(entry) => Ok(entry.node_id.get()),
+            LookedUp::Absent => anyhow::bail!("{name:?} has no entry"),
+        }
     }
 
     /// # Errors

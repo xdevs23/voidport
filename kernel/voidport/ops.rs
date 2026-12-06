@@ -12,7 +12,7 @@ use voidport_proto::ops::dir::{
 };
 use voidport_proto::ops::file::{OpenRequest, OpenResponse, ReadInto, ReadRequest, ReadResponse};
 use voidport_proto::ops::node::{
-    GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
+    GetattrRequest, GetattrResponse, LookedUp, LookupRequest, LookupResponse, ReadlinkRequest,
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
 };
 use voidport_proto::ops::recall::{Granted, Grants};
@@ -300,19 +300,30 @@ macro_rules! entry_operations {
 
 pub(crate) use entry_operations;
 
+/// A lookup answered with the absence of the name gives no node.
 impl Operation for LookupRequest {
     type Response = LookupResponse;
-    type Output = Granted<Entry>;
-    const NODE: Option<DecodeId> = decode_on_success!(LookupResponse, entry.node_id);
+    type Output = Granted<Option<Entry>>;
+    const NODE: Option<DecodeId> = Some(|frame| match frame.response::<LookupResponse>()? {
+        ResponseOutcome::Success(reply) => Ok(match reply.body().looked_up() {
+            LookedUp::Entry(entry) => Some(entry.node_id.get()),
+            LookedUp::Absent => None,
+        }),
+        ResponseOutcome::Error(_) => Ok(None),
+    });
 
     fn extract(
         &self,
         response: &LookupResponse,
         _: &[u8],
         _: &Landing,
-    ) -> core::result::Result<Granted<Entry>, ExtractError> {
+    ) -> core::result::Result<Granted<Option<Entry>>, ExtractError> {
+        let value = match response.looked_up() {
+            LookedUp::Entry(entry) => Some(Entry::of(entry)?),
+            LookedUp::Absent => None,
+        };
         Ok(Granted {
-            value: Entry::of(&response.entry)?,
+            value,
             grants: Grants::from_wire(response.grants),
         })
     }
@@ -614,13 +625,15 @@ impl Operation for ReaddirplusRequest {
 }
 
 impl Session {
-    /// A successful lookup transfers one admission to the caller.
+    /// A lookup that finds an entry transfers one admission to the caller.
+    /// An immutable session answers a name without one with none, and the
+    /// grants of the absence.
     pub(crate) fn lookup(
         &self,
         caller: Caller,
         parent: u64,
         name: &[u8],
-    ) -> Result<Granted<Entry>> {
+    ) -> Result<Granted<Option<Entry>>> {
         let body = LookupRequest {
             name_len: U32::new(len_of(name)?),
         };

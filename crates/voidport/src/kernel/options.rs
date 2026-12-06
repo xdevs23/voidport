@@ -4,7 +4,7 @@ use std::os::fd::OwnedFd;
 use rustix::mount::{MountAttrFlags, MountFlags, fsconfig_set_flag, fsconfig_set_string};
 use voidport_mount_abi::MountOption;
 
-use crate::mount::{Access, FileIo, MountOptions, Privileged};
+use crate::mount::{Access, FileIo, MountOptions, Mutability, Privileged};
 
 const READ_ONLY: &str = "ro";
 
@@ -85,6 +85,9 @@ impl KernelMountOptions {
         }
         if options.file_io == FileIo::Direct {
             given.push(Given::flag(MountOption::DirectIo));
+        }
+        if options.mutability == Mutability::Immutable {
+            given.push(Given::flag(MountOption::Immutable));
         }
         let mut flags = GenericFlags::default();
         flags.set(

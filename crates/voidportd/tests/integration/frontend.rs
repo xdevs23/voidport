@@ -30,7 +30,7 @@ use voidport_proto::frame::{Frame, FrameWriter};
 use voidport_proto::length::wire_len;
 use voidport_proto::message::{Follows, RequestBody, RequestHead, ResponseBody, ResponseOutcome};
 use voidport_proto::ops::file::{FileLock, OpenResponse, SetlkRequest, lock_type, setlk_flags};
-use voidport_proto::ops::handshake::{HelloRequest, RemovedNames};
+use voidport_proto::ops::handshake::{HelloRequest, Mutability, RemovedNames};
 use voidport_proto::ops::node::{LookupRequest, LookupResponse};
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
@@ -531,7 +531,7 @@ pub fn hello(request_id: u64) -> Vec<u8> {
     frame(
         request_id,
         0,
-        &HelloRequest::new(5, 0, RemovedNames::Ignored),
+        &HelloRequest::new(5, 0, RemovedNames::Ignored, Mutability::Mutable),
         b"plain",
     )
 }

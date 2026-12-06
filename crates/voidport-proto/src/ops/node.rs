@@ -1,9 +1,11 @@
+use zerocopy::FromZeros as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::attr::{Attr, EntryOut, Timespec};
 use crate::macros::{wire_body, wire_struct};
 use crate::message::{Request, Response};
 use crate::opcode::Opcode;
+use crate::ops::recall::Grants;
 
 wire_struct! {
     pub struct LookupRequest {
@@ -22,15 +24,60 @@ impl<'a> Request<'a, LookupRequest> {
 
 wire_struct! {
     pub struct LookupResponse {
+        /// Zeroed where `flags` has [`lookup_flags::ABSENT`].
         pub entry: EntryOut,
-        /// [`Grants::NAMES`](crate::ops::recall::Grants::NAMES) lets the guest
-        /// cache the name until the server recalls it.
+        /// [`Grants::NAMES`] lets the guest cache the name, or its absence,
+        /// until the server recalls it.
         pub grants: U32,
-        pub reserved: U32,
+        pub flags: U32,
     }
 }
 
 wire_body!(response LookupResponse => Opcode::Lookup);
+
+pub mod lookup_flags {
+    /// The directory has no entry of the name. A server answers so in place
+    /// of `ENOENT` only in a session opened as immutable
+    /// ([`hello_flags::IMMUTABLE`](crate::ops::handshake::hello_flags::IMMUTABLE)),
+    /// so that the absence carries its grants.
+    pub const ABSENT: u32 = 1 << 0;
+}
+
+/// What a lookup reply found under the name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookedUp<'a> {
+    Entry(&'a EntryOut),
+    Absent,
+}
+
+impl LookupResponse {
+    #[must_use]
+    pub fn entry(entry: EntryOut, grants: Grants) -> Self {
+        Self {
+            entry,
+            grants: grants.to_wire(),
+            flags: U32::ZERO,
+        }
+    }
+
+    #[must_use]
+    pub fn absent(grants: Grants) -> Self {
+        Self {
+            entry: EntryOut::new_zeroed(),
+            grants: grants.to_wire(),
+            flags: U32::new(lookup_flags::ABSENT),
+        }
+    }
+
+    #[must_use]
+    pub fn looked_up(&self) -> LookedUp<'_> {
+        if self.flags.get() & lookup_flags::ABSENT == 0 {
+            LookedUp::Entry(&self.entry)
+        } else {
+            LookedUp::Absent
+        }
+    }
+}
 
 wire_struct! {
     pub struct ForgetRequest {

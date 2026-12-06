@@ -122,19 +122,19 @@ $ voidport-ctl rule add vm /nix/store --mode ro --target /nix/store \
 $ voidport-ctl rule remove vm /nix/store --names-file /srv/vms/vm/closure/store-paths
 ```
 
-An `immutable` rule shares a path read-only and states that nothing on the
-host changes it or anything beneath it while it is shared, such as a Nix store
-or a directory of build outputs:
+An `immutable` rule exposes a path read-only under the assumption that host
+processes will not modify the backing tree while shared (for example, a Nix
+store or fixed build outputs):
 
 ```console
 $ voidport-ctl rule add vm /nix/store --immutable --target /nix/store
 ```
 
-A mount keeps the pages, attributes and names it read under an immutable rule
-without a lease or a delegation of the host, also on a host mount without
-`noatime`. The server does not check the promise. A change made on the host
-anyway may stay unseen by mounts. A change made through another rule that
-shares the same host path is still shown to them.
+Guests cache pages, attributes, and directory entries under an immutable rule
+without requiring host leases, delegations, or a `noatime` host mount. The
+server trusts this guarantee and does not verify it against direct host edits,
+though writes made through another writable voidport rule targeting the same
+inode still recall cached state.
 
 `state.toml` stores only the `names_file` path, not the listed names. The
 server reloads the file on startup and whenever the namespace changes. The path
@@ -207,8 +207,24 @@ $ grep voidport /etc/fstab
 voidport+virtio://voidport-0/@project/src /mnt/src voidport _netdev 0 0
 ```
 
-The generic mount options work, and the module accepts `no_privileged_bits`
-and `direct_io`.
+The generic mount options work, and the module accepts `no_privileged_bits`,
+`direct_io` and `immutable`.
+
+An `immutable` mount (`voidport mount --immutable`) forces read-only mode and
+succeeds only when every rule at and beneath the mounted path is `immutable`.
+For the lifetime of the session, the guest caches resolved names, missing-name
+lookups, and extended attributes without re-querying the server. Updating
+namespace rules terminates the session; the guest reconnects and fails closed
+if any rule beneath the mount is no longer `immutable`. This makes an
+immutable mount suitable as an `overlayfs` lower layer:
+
+```console
+# mount -t voidport voidport+virtio://voidport-0/@vm/nix/store /nix/.ro-store -o immutable
+# mount -t overlay overlay /nix/store \
+    -o lowerdir=/nix/.ro-store,upperdir=/nix/.rw-store/store,workdir=/nix/.rw-store/work
+```
+
+The FUSE client does not support `--immutable`.
 Busybox mount does not pass the generic options, such as `ro`, to the helper.
 
 On NixOS guests (with a kernel built with `CONFIG_RUST=y`, such as Linux 7.3),
@@ -279,12 +295,13 @@ even for read-only maps, so files opened only read-only fall back cleanly to
 direct RPC reads while writable handles (and read-only handles sharing an open
 writable file) use DAX directly.
 
-`vhost-user-test-device-pci` has one interrupt vector, so the guest drives it
-with a legacy INTx interrupt. On a machine whose IO-APIC QEMU emulates in user
-space, such as `microvm` with its default `kernel-irqchip=split`, QEMU 11.1.2
-can lose such an interrupt, and requests through the device stall until
-another interrupt reaches the guest. `q35` with the default in-kernel IO-APIC
-is not affected.
+Stock QEMU 11.1.2 hardcodes `nvectors = 1` on `vhost-user-test-device-pci`,
+forcing Linux to fall back to legacy PCI INTx. On machine types with a
+userspace IO-APIC (such as `microvm` under default `kernel-irqchip=split`),
+QEMU 11.1.2 has an unlocked `KVM_EXIT_IOAPIC_EOI` race that can strand
+level-triggered interrupts and stall virtio requests until another interrupt
+services the IO-APIC. `q35` (in-kernel IO-APIC) and MSI-X-capable devices
+such as `vhost-user-fs-pci` do not hit this race.
 
 ## Follow a namespace
 

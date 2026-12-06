@@ -296,12 +296,15 @@ pub(crate) struct MountCache {
 }
 
 impl MountCache {
+    /// `keeps_by_node_name` is whether the mount keeps what it read of a node
+    /// under the grant of the name of the node ([`Kept::names_node_at`]).
     pub(crate) fn new(
         gate: Arc<FillGate>,
         inodes: Arc<Inodes>,
         dax: Option<Arc<DaxMount>>,
+        keeps_by_node_name: bool,
     ) -> Result<Arc<Self>> {
-        let kept = Arc::new(Kept::new(gate.clone()), GFP_KERNEL)?;
+        let kept = Arc::new(Kept::new(gate.clone(), keeps_by_node_name), GFP_KERNEL)?;
         Ok(Arc::new(
             Self {
                 gate,
@@ -343,8 +346,10 @@ impl LeaseHolder for MountCache {
     }
 
     /// The extents of the DAX window that the connections of the session
-    /// mapped belong to the server again, so their guest mappings go.
+    /// mapped belong to the server again, so their guest mappings go, and
+    /// nothing the session granted is kept.
     fn session_ended(&self, generation: u64) {
+        self.kept.session_ended();
         self.gate.session_ended(generation);
         if let Some(dax) = &self.dax {
             dax.session_ended();
@@ -383,7 +388,7 @@ fn drop_for_recall(session: &Session, cache: &MountCache, recall: Recall, pages:
     if recall.covers.contains(Grants::ATTRIBUTES) {
         kept.drop_attributes(inodes, scope);
     }
-    if recall.covers.contains(Grants::NAMES) {
+    if recall.covers.contains(Grants::NAMES) || kept.keeps_by_node_name() {
         kept.expire_names();
     }
     if pages {

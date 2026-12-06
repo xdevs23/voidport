@@ -28,7 +28,7 @@ use voidport_proto::message::{Follows, RequestBody};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::CancelRequest;
 use voidport_proto::ops::dir::DirEntryHeader;
-use voidport_proto::ops::handshake::Pings;
+use voidport_proto::ops::handshake::{Mutability, Pings};
 use voidport_proto::piece::{self, CLOSING_LEN, Closing, ClosingBody, PIECE_LEN_LEN, Stream};
 use voidport_session::handshake;
 use voidport_session::pool::Pooled;
@@ -616,6 +616,7 @@ impl Connection {
             namespace,
             &target.subpath,
             target.removed_names,
+            Mutability::Mutable,
         )?;
         Self::handshake(target, hello, generation, memory, async |token: &[u8]| {
             memory.copied(token).await
@@ -679,8 +680,9 @@ impl Connection {
                 ))
             })?;
         // The session core judges the reply, including the version and the flag
-        // bits.
-        let accepted = handshake::session(&bytes, &LIMITS)?;
+        // bits. Only the kernel module mounts a session beneath which nothing
+        // changes.
+        let accepted = handshake::session(&bytes, &LIMITS, Mutability::Mutable)?;
         let token = keep(accepted.token).await;
         let slots = memory.obtain(vacant_slots).await;
 

@@ -11,11 +11,12 @@ use crate::mount::{Mount, Options};
 use crate::session::Session;
 use crate::socket::{Address, Endpoint, Network, UnixPath};
 use crate::vfs::{
-    fc_error, fc_net, fc_private, fc_readonly, fc_set_private, fc_source, fs_parse, get_tree_nodev,
-    sb_readonly, Parameter, Parameters,
+    fc_error, fc_force_readonly, fc_net, fc_private, fc_readonly, fc_set_private, fc_source,
+    fc_unsets_readonly, fs_parse, get_tree_nodev, sb_readonly, Parameter, Parameters,
 };
 use crate::virtio::Tag;
 use voidport_mount_abi::{MountOption, ValueKind};
+use voidport_proto::ops::handshake::Mutability;
 
 /// The parser returns a negative errno in place of a number when it fails.
 fn parsed_option(parsed: c_int) -> Result<MountOption> {
@@ -47,6 +48,7 @@ static PARAMETERS: Parameters<{ MountOption::ALL.len() }> = Parameters::new([
     parameter(MountOption::NoPrivilegedBits),
     parameter(MountOption::DirectIo),
     parameter(MountOption::Tag),
+    parameter(MountOption::Immutable),
 ]);
 
 #[derive(Clone, Copy)]
@@ -112,6 +114,7 @@ pub(crate) struct Context {
     namespace: Option<KVec<u8>>,
     mask_privileged: bool,
     direct_io: bool,
+    immutable: bool,
     tree_attempted: bool,
     /// The mount whose session `get_tree` opened, moved into the superblock
     /// by `fill_super`.
@@ -126,6 +129,7 @@ impl Context {
             namespace: None,
             mask_privileged: false,
             direct_io: false,
+            immutable: false,
             tree_attempted: false,
             mount: None,
         }
@@ -319,6 +323,10 @@ pub(crate) unsafe extern "C" fn voidport_rs_parse_param(
             context.direct_io = true;
             0
         }
+        MountOption::Immutable => {
+            context.immutable = true;
+            0
+        }
     }
 }
 
@@ -367,6 +375,7 @@ pub(crate) unsafe extern "C" fn voidport_rs_get_tree(fc: *mut bindings::fs_conte
         server,
         mask_privileged: context.mask_privileged,
         direct_io: context.direct_io,
+        immutable: context.immutable,
     };
     // Copies, because a failed connection attempt leaves the context
     // retryable.
@@ -381,7 +390,12 @@ pub(crate) unsafe extern "C" fn voidport_rs_get_tree(fc: *mut bindings::fs_conte
     // context carries, as the kernel's own network filesystems do.
     // SAFETY: `fc` is live and has a reference to its namespace.
     let network = unsafe { Network::get(fc_net(fc)) };
-    let session = match Session::open(options.server, namespace, path, network) {
+    let mutability = if options.immutable {
+        Mutability::Immutable
+    } else {
+        Mutability::Mutable
+    };
+    let session = match Session::open(options.server, namespace, path, mutability, network) {
         Ok(session) => session,
         Err(error) => {
             diag(fc, error.diagnostic());
@@ -401,6 +415,10 @@ pub(crate) unsafe extern "C" fn voidport_rs_get_tree(fc: *mut bindings::fs_conte
     // A dial failure leaves the context retryable. Once the VFS starts tree
     // construction, fill_super may consume the session even on an error.
     context.tree_attempted = true;
+    if options.immutable {
+        // SAFETY: `fc` is live, and `get_tree_nodev` creates its superblock.
+        unsafe { fc_force_readonly(fc) };
+    }
 
     // SAFETY: `fc` is live; `fill_super` is this module's filler with the
     // matching signature.
@@ -434,9 +452,15 @@ pub(crate) unsafe extern "C" fn voidport_rs_reconfigure(fc: *mut bindings::fs_co
             .as_deref()
             .is_some_and(|path| path != mount.session.path())
         || (context.mask_privileged && !options.mask_privileged)
-        || (context.direct_io && !options.direct_io);
+        || (context.direct_io && !options.direct_io)
+        || (context.immutable && !options.immutable);
     if changed {
         diag(fc, c"filesystem option changes require a new mount");
+        return EINVAL.to_errno();
+    }
+    // SAFETY: the context is live for the whole reconfiguration.
+    if options.immutable && unsafe { fc_unsets_readonly(fc) } {
+        diag(fc, c"an immutable mount stays read-only");
         return EINVAL.to_errno();
     }
     // SAFETY: the context and the superblock are live for the whole

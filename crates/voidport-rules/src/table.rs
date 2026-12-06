@@ -11,6 +11,8 @@ use super::name::Name;
 use super::path::{NamespacePath, PathError, RulePath};
 use super::pattern::Pattern;
 
+mod immutable;
+
 /// The engine treats it as opaque: it never resolves, canonicalizes or opens it.
 /// A relative target is resolved against the directory of the state file at
 /// load and opened as an `O_PATH` descriptor at graft time.

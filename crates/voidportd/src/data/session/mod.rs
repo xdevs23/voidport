@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, Weak};
 use rustix::io::Errno;
 use voidport_control::NamespaceName;
 use voidport_proto::attr::Attr;
-use voidport_proto::ops::handshake::RemovedNames;
+use voidport_proto::ops::handshake::{Mutability, RemovedNames};
 use voidport_rules::NamespacePath;
 
 use crate::control::service::Published;
@@ -71,6 +71,9 @@ pub struct MountTarget {
     pub records: Arc<RecordStore>,
     pub subpath: NamespacePath,
     pub removed_names: RemovedNames,
+    /// Immutable only where every rule at and beneath the subpath is
+    /// immutable ([`Session::mount`]).
+    pub mutability: Mutability,
 }
 
 /// The memory a mount takes, reserved before it so the mount does not fail for
@@ -114,6 +117,9 @@ pub struct Session {
     synthesized_times: SynthesizedTimes,
     budget: Arc<DescriptorBudget>,
     removed_names: RemovedNames,
+    /// An immutable session ends when the rules of its namespace change, so
+    /// that the client opens it again under the new ones.
+    mutability: Mutability,
     nodes: Mutex<NodeTable>,
     /// The free places of the node table.
     node_places: Places,
@@ -144,6 +150,13 @@ impl Session {
     /// The mount root holds its ino as every node does, until the session
     /// ends. A new number for it spends the place reserved in `room`. An open
     /// that finds no descriptor left evicts cache slots to make room.
+    ///
+    /// A session beneath which nothing changes is opened only where the
+    /// subpath exists and every rule that reaches beneath it says so
+    /// (`EINVAL` otherwise),
+    /// and only while the mount table is watched (`EOPNOTSUPP` otherwise),
+    /// since a mount on the host changes what the guest keeps without
+    /// breaking anything.
     pub fn mount(
         id: u64,
         token: String,
@@ -179,6 +192,14 @@ impl Session {
             &recalls,
             &mut root_ino,
         )?;
+        if target.mutability == Mutability::Immutable {
+            if !target.namespace.rules().is_immutable_at(&target.subpath) {
+                return Err(Errno::INVAL);
+            }
+            if !registries.leases.mounts_watched() {
+                return Err(Errno::OPNOTSUPP);
+            }
+        }
         Ok(Self {
             id,
             token,
@@ -193,6 +214,7 @@ impl Session {
             synthesized_times: identity.synthesized_times,
             budget: identity.budget,
             removed_names: target.removed_names,
+            mutability: target.mutability,
             node_places: nodes.places(),
             nodes: Mutex::new(nodes),
             handle_places: handles.places(),

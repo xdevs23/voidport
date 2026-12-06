@@ -9,7 +9,9 @@ use voidport_proto::frame::{Frame, FrameWriter};
 use voidport_proto::length::wire_len;
 use voidport_proto::limits::Limits;
 use voidport_proto::message::{RequestHead, ResponseOutcome};
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest, Pings, RemovedNames, hello_flags};
+use voidport_proto::ops::handshake::{
+    HelloReply, HelloRequest, Mutability, Pings, RemovedNames, hello_flags,
+};
 
 /// The first id of every connection. The data-request counter starts after
 /// it, so request ids are allocated monotonically and never reused across the
@@ -63,6 +65,12 @@ pub enum HandshakeError {
         fault: FramingError,
     },
     MissingToken,
+    /// The reply confirms another mutability of the session than the hello
+    /// asked for: a server of an earlier version ignores the request for an
+    /// immutable session.
+    Mutability {
+        asked: Mutability,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,7 +189,8 @@ impl HandshakeError {
             | Self::RootNodeId { .. }
             | Self::AnsweredAnother { .. }
             | Self::Malformed { .. }
-            | Self::MissingToken => Failure::InvalidHandshake,
+            | Self::MissingToken
+            | Self::Mutability { .. } => Failure::InvalidHandshake,
         }
     }
 }
@@ -216,6 +225,12 @@ impl fmt::Display for HandshakeError {
             ),
             Self::Malformed { fault } => write!(f, "{fault}"),
             Self::MissingToken => f.write_str("it answers without a session token"),
+            Self::Mutability {
+                asked: Mutability::Immutable,
+            } => f.write_str("it does not confirm that nothing beneath the mount changes"),
+            Self::Mutability {
+                asked: Mutability::Mutable,
+            } => f.write_str("it answers an immutable session that was not asked for"),
         }
     }
 }
@@ -244,8 +259,14 @@ pub fn request<'a>(
     namespace: &[u8],
     subpath: &[u8],
     removed_names: RemovedNames,
+    mutability: Mutability,
 ) -> Result<&'a [u8], TooLong> {
-    let body = HelloRequest::new(len_of(namespace)?, len_of(subpath)?, removed_names);
+    let body = HelloRequest::new(
+        len_of(namespace)?,
+        len_of(subpath)?,
+        removed_names,
+        mutability,
+    );
     // The handshake sends a zeroed request head, because it addresses no node
     // and no caller.
     let head = RequestHead::new(0, 0, 0, 0);
@@ -286,8 +307,13 @@ pub fn join_request<'a>(
 /// When the frame is malformed, which includes a token longer than
 /// [`TOKEN_LEN_MAX`](voidport_proto::ops::handshake::TOKEN_LEN_MAX), when it
 /// answers another request, refuses the handshake, announces another protocol
-/// version, reserved flags or another root, or carries no token.
-pub fn session<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Accepted<'a>, HandshakeError> {
+/// version, reserved flags or another root, carries no token, or confirms
+/// another mutability than `asked`, which a join never asks for.
+pub fn session<'a>(
+    bytes: &'a [u8],
+    limits: &Limits,
+    asked: Mutability,
+) -> Result<Accepted<'a>, HandshakeError> {
     let frame = Frame::parse(bytes, limits).map_err(|fault| HandshakeError::Malformed { fault })?;
     if frame.request_id() != HELLO_REQUEST_ID {
         return Err(HandshakeError::AnsweredAnother {
@@ -303,6 +329,9 @@ pub fn session<'a>(bytes: &'a [u8], limits: &Limits) -> Result<Accepted<'a>, Han
         ResponseOutcome::Error(status) => return Err(HandshakeError::Refused { status }),
     };
     let negotiated = accept(reply.body())?;
+    if reply.body().mutability() != asked {
+        return Err(HandshakeError::Mutability { asked });
+    }
     if reply.token().is_empty() {
         return Err(HandshakeError::MissingToken);
     }
@@ -487,7 +516,7 @@ mod tests {
     fn the_session_token_travels_from_the_reply_to_a_joining_hello() {
         let bytes = framed(&conforming(), TOKEN, HELLO_REQUEST_ID);
         assert_eq!(
-            session(&bytes, &LIMITS),
+            session(&bytes, &LIMITS, Mutability::Mutable),
             Ok(Accepted {
                 negotiated: Negotiated {
                     root_node_id: ROOT_NODE_ID,
@@ -519,8 +548,15 @@ mod tests {
         let (namespace, subpath) = (b"namespace".as_slice(), b"/sub".as_slice());
         for removed_names in [RemovedNames::Ignored, RemovedNames::Asked] {
             let mut buffer = std::vec![0u8; request_len(namespace, subpath)];
-            let bytes =
-                request(&mut buffer, &LIMITS, namespace, subpath, removed_names).expect("it fits");
+            let bytes = request(
+                &mut buffer,
+                &LIMITS,
+                namespace,
+                subpath,
+                removed_names,
+                Mutability::Mutable,
+            )
+            .expect("it fits");
             assert_eq!(bytes.len(), request_len(namespace, subpath));
             let frame = Frame::parse(bytes, &LIMITS).expect("a well-framed hello");
             assert_eq!(frame.request_id(), HELLO_REQUEST_ID);
@@ -542,7 +578,60 @@ mod tests {
             flags: U32::new(RemovedNames::Asked.flags()),
             ..conforming()
         };
-        assert!(session(&framed(&reply, TOKEN, HELLO_REQUEST_ID), &LIMITS).is_ok());
+        assert!(
+            session(
+                &framed(&reply, TOKEN, HELLO_REQUEST_ID),
+                &LIMITS,
+                Mutability::Mutable
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_immutable_session_is_asked_for_and_must_be_confirmed() {
+        let mut buffer = std::vec![0u8; request_len(b"ns", b"")];
+        let bytes = request(
+            &mut buffer,
+            &LIMITS,
+            b"ns",
+            b"",
+            RemovedNames::Ignored,
+            Mutability::Immutable,
+        )
+        .expect("it fits");
+        let frame = Frame::parse(bytes, &LIMITS).expect("a well-framed hello");
+        let hello = frame.request::<HelloRequest>().expect("a hello");
+        assert_eq!(hello.body().mutability(), Mutability::Immutable);
+
+        let confirmed = HelloReply {
+            flags: U32::new(Mutability::Immutable.flags()),
+            ..conforming()
+        };
+        let confirmed = framed(&confirmed, TOKEN, HELLO_REQUEST_ID);
+        assert!(session(&confirmed, &LIMITS, Mutability::Immutable).is_ok());
+        let unconfirmed = framed(&conforming(), TOKEN, HELLO_REQUEST_ID);
+        let refused = session(&unconfirmed, &LIMITS, Mutability::Immutable);
+        assert_eq!(
+            refused,
+            Err(HandshakeError::Mutability {
+                asked: Mutability::Immutable
+            }),
+            "a server of an earlier version ignores the request"
+        );
+        assert_eq!(
+            refused
+                .map(drop)
+                .map_err(|error| error.failure(|_| Refusal::Other)),
+            Err(Failure::InvalidHandshake),
+            "the mount ends instead of serving what may change"
+        );
+        assert_eq!(
+            session(&confirmed, &LIMITS, Mutability::Mutable),
+            Err(HandshakeError::Mutability {
+                asked: Mutability::Mutable
+            })
+        );
     }
 
     #[test]
@@ -552,7 +641,7 @@ mod tests {
             ..conforming()
         };
         let bytes = framed(&reply, TOKEN, HELLO_REQUEST_ID);
-        let accepted = session(&bytes, &LIMITS).expect("an accepted reply");
+        let accepted = session(&bytes, &LIMITS, Mutability::Mutable).expect("an accepted reply");
         assert_eq!(accepted.negotiated.pings, Pings::Answered);
     }
 
@@ -561,18 +650,42 @@ mod tests {
         let namespace = std::vec![b'n'; 3 * LIMITS.path_max as usize];
         let mut buffer = std::vec![0u8; request_len(&namespace, b"")];
         let removed_names = RemovedNames::Ignored;
-        assert!(request(&mut buffer, &LIMITS, &namespace, b"", removed_names).is_ok());
+        assert!(
+            request(
+                &mut buffer,
+                &LIMITS,
+                &namespace,
+                b"",
+                removed_names,
+                Mutability::Mutable
+            )
+            .is_ok()
+        );
 
         let subpath = std::vec![b's'; LIMITS.path_max as usize];
         let mut buffer = std::vec![0u8; request_len(b"ns", &subpath)];
         assert_eq!(
-            request(&mut buffer, &LIMITS, b"ns", &subpath, removed_names),
+            request(
+                &mut buffer,
+                &LIMITS,
+                b"ns",
+                &subpath,
+                removed_names,
+                Mutability::Mutable
+            ),
             Err(TooLong)
         );
 
         let mut short = [0u8; 8];
         assert_eq!(
-            request(&mut short, &LIMITS, b"ns", b"", removed_names),
+            request(
+                &mut short,
+                &LIMITS,
+                b"ns",
+                b"",
+                removed_names,
+                Mutability::Mutable
+            ),
             Err(TooLong)
         );
     }
@@ -582,7 +695,11 @@ mod tests {
         let mut wrong_version = conforming();
         wrong_version.protocol_version = U32::new(PROTOCOL_VERSION + 1);
         assert_eq!(
-            session(&framed(&wrong_version, TOKEN, HELLO_REQUEST_ID), &LIMITS),
+            session(
+                &framed(&wrong_version, TOKEN, HELLO_REQUEST_ID),
+                &LIMITS,
+                Mutability::Mutable
+            ),
             Err(HandshakeError::ProtocolVersion {
                 announced: PROTOCOL_VERSION + 1,
                 expected: PROTOCOL_VERSION,
@@ -596,7 +713,7 @@ mod tests {
         let flags = body_offset() + core::mem::offset_of!(HelloReply, flags);
         bytes[flags..flags + 4].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(
-            session(&bytes, &LIMITS),
+            session(&bytes, &LIMITS, Mutability::Mutable),
             Err(HandshakeError::ReservedFlags { flags: 1 })
         );
 
@@ -606,14 +723,18 @@ mod tests {
         let reserved = body_offset() + core::mem::offset_of!(HelloReply, reserved);
         bytes[reserved..reserved + 4].copy_from_slice(&7u32.to_le_bytes());
         assert!(matches!(
-            session(&bytes, &LIMITS),
+            session(&bytes, &LIMITS, Mutability::Mutable),
             Err(HandshakeError::Malformed { .. })
         ));
 
         let mut elsewhere = conforming();
         elsewhere.root_node_id = U64::new(7);
         assert_eq!(
-            session(&framed(&elsewhere, TOKEN, HELLO_REQUEST_ID), &LIMITS),
+            session(
+                &framed(&elsewhere, TOKEN, HELLO_REQUEST_ID),
+                &LIMITS,
+                Mutability::Mutable
+            ),
             Err(HandshakeError::RootNodeId {
                 announced: 7,
                 expected: ROOT_NODE_ID,
@@ -623,7 +744,11 @@ mod tests {
         let mut tokenless = conforming();
         tokenless.token_len = U32::ZERO;
         assert_eq!(
-            session(&framed(&tokenless, b"", HELLO_REQUEST_ID), &LIMITS),
+            session(
+                &framed(&tokenless, b"", HELLO_REQUEST_ID),
+                &LIMITS,
+                Mutability::Mutable
+            ),
             Err(HandshakeError::MissingToken)
         );
 
@@ -632,12 +757,16 @@ mod tests {
             FrameWriter::error_response(&mut refused, HELLO_REQUEST_ID, Opcode::Hello, -2)
                 .expect("encodable");
         assert_eq!(
-            session(refusal, &LIMITS),
+            session(refusal, &LIMITS, Mutability::Mutable),
             Err(HandshakeError::Refused { status: -2 })
         );
 
         assert_eq!(
-            session(&framed(&conforming(), TOKEN, 99), &LIMITS),
+            session(
+                &framed(&conforming(), TOKEN, 99),
+                &LIMITS,
+                Mutability::Mutable
+            ),
             Err(HandshakeError::AnsweredAnother {
                 request_id: 99,
                 expected: HELLO_REQUEST_ID,
@@ -645,7 +774,7 @@ mod tests {
         );
 
         assert!(matches!(
-            session(b"not a frame at all", &LIMITS),
+            session(b"not a frame at all", &LIMITS, Mutability::Mutable),
             Err(HandshakeError::Malformed { .. })
         ));
         // A well-framed answer to another operation is malformed as a
@@ -655,7 +784,7 @@ mod tests {
             FrameWriter::error_response(&mut other, HELLO_REQUEST_ID, Opcode::Lookup, -2)
                 .expect("encodable");
         assert!(matches!(
-            session(wrong_opcode, &LIMITS),
+            session(wrong_opcode, &LIMITS, Mutability::Mutable),
             Err(HandshakeError::Malformed { .. })
         ));
     }

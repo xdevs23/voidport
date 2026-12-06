@@ -50,15 +50,21 @@ impl Mount {
     }
 }
 
-/// The namespace mounted at [`VIEW`], and unmounted when this is dropped. A
-/// separate mount has a separate session and nothing cached, so it reads
-/// what the server has.
-struct View;
+/// The namespace mounted at [`VIEW`], or at another point, and unmounted when
+/// this is dropped. A separate mount has a separate session and nothing
+/// cached, so it reads what the server has.
+struct View {
+    point: &'static str,
+}
 
 impl View {
     fn mount(options: &str) -> io::Result<Self> {
-        fs::create_dir_all(VIEW)?;
-        let target = CString::new(VIEW)?;
+        Self::mount_at(VIEW, options)
+    }
+
+    fn mount_at(point: &'static str, options: &str) -> io::Result<Self> {
+        fs::create_dir_all(point)?;
+        let target = CString::new(point)?;
         let options = CString::new(options)?;
         // SAFETY: every argument is a NUL-terminated string that lives
         // across the call.
@@ -72,20 +78,20 @@ impl View {
             )
         };
         if mounted == 0 {
-            Ok(Self)
+            Ok(Self { point })
         } else {
             Err(io::Error::last_os_error())
         }
     }
 
     fn file(&self, name: &str) -> PathBuf {
-        in_tree(Path::new(VIEW), name)
+        in_tree(Path::new(self.point), name)
     }
 }
 
 impl Drop for View {
     fn drop(&mut self) {
-        let target = CString::new(VIEW).expect("a path without NUL");
+        let target = CString::new(self.point).expect("a path without NUL");
         // SAFETY: the target is a NUL-terminated string that lives across the
         // call.
         assert_eq!(unsafe { libc::umount(target.as_ptr()) }, 0);
@@ -394,6 +400,12 @@ const DAX_UNLEASED_FILE: &str = "dax-unleased.bin";
 const DAX_GUEST_BYTES: &[u8] = b"from-guest-dax";
 const DAX_HOST_BYTES: &[u8] = b"from-host-new";
 const DAX_HELD_BYTES: &[u8] = b"from-host-held";
+/// The namespace path of the directory an immutable rule shares, and the file
+/// of two pages of [`counting_bytes`] in it.
+const DAX_IMMUTABLE_PATH: &str = "/frozen";
+const DAX_IMMUTABLE_FILE: &str = "dax-immutable.bin";
+/// Where the case mounts [`DAX_IMMUTABLE_PATH`].
+const DAX_IMMUTABLE_POINT: &str = "/frozen";
 
 /// Copies `bytes` to the start of `mapping`.
 ///
@@ -550,6 +562,44 @@ fn dax_unleased(mount: &Mount) -> io::Result<()> {
     let mut expected = vec![0; DAX_PAGE];
     expected[..DAX_HELD_BYTES.len()].copy_from_slice(DAX_HELD_BYTES);
     require_same(&fs::read(&path)?, &expected, "the file after the host truncated it");
+    Ok(())
+}
+
+/// An immutable mount of a directory that an immutable rule shares, on a
+/// mount with a DAX window, refuses to open a file for writing, and maps it
+/// read-only. A handle for reading only reaches the window once the device
+/// mapped a range for reading only, which nothing on the new mount tried, so
+/// the shared mapping maps the page cache instead of page frames of the
+/// window.
+pub fn dax_immutable(mount: &Mount) -> io::Result<()> {
+    let immutable = View::mount_at(
+        DAX_IMMUTABLE_POINT,
+        &format!("{},immutable,path={DAX_IMMUTABLE_PATH}", mount.options),
+    )?;
+    let path = Path::new(immutable.point).join(DAX_IMMUTABLE_FILE);
+    let error = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map(drop)
+        .expect_err("an open for writing on an immutable mount");
+    assert_eq!(error.raw_os_error(), Some(libc::EROFS), "{error}");
+    let file = File::open(&path)?;
+    let len = 2 * DAX_PAGE;
+    let mapping = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_SHARED)?;
+    let flags = vm_flags(&mapping)?;
+    assert!(
+        !flags.iter().any(|flag| flag == "pf"),
+        "a read-only shared mapping of an immutable file maps the page cache: {flags:?}"
+    );
+    require_same(
+        mapping.bytes(),
+        &counting_bytes(len),
+        "a read-only shared mapping of an immutable file",
+    );
+    drop(mapping);
+    drop(file);
+    drop(immutable);
     Ok(())
 }
 

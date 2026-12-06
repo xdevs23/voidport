@@ -4,8 +4,12 @@ use kernel::bindings;
 use kernel::error::to_result;
 use kernel::prelude::*;
 
+pub(crate) mod kept;
+
 use crate::compat::Idmap;
-use crate::node::session_and_id;
+use crate::grants::kept::{Kept, KeptName};
+use crate::mount::Mount;
+use crate::node::{inode_mount, kept_xattrs, session_and_id};
 use crate::ops::xattr::Xattr;
 use crate::task::NoFsScope;
 use crate::vfs::{
@@ -14,6 +18,7 @@ use crate::vfs::{
 };
 use crate::vtable::Table;
 use crate::wire::{Caller, LIMITS};
+use kept::{accounted, Found, KeptXattrs, Listed};
 
 /// The handler of every name: its prefix is empty, so the VFS hands it each
 /// name whole.
@@ -37,19 +42,134 @@ unsafe extern "C" fn get(
 ) -> c_int {
     // SAFETY: the VFS passes a live inode of this filesystem and a
     // NUL-terminated name.
-    let ((session, node_id), name) = unsafe {
+    let (mount, name) = unsafe {
         (
-            session_and_id(inode),
-            core::ffi::CStr::from_ptr(name.cast()),
+            inode_mount(inode),
+            core::ffi::CStr::from_ptr(name.cast()).to_bytes(),
         )
     };
-    u32::try_from(size)
-        .map_err(|_| E2BIG)
-        .and_then(|asked| session.getxattr(Caller::current(), node_id, name.to_bytes(), asked))
-        // SAFETY: the VFS passes a buffer of `size` writable bytes.
-        .and_then(|reply| unsafe { answer(reply, buffer.cast(), size) })
+    let answered = if mount.keeps_xattrs() {
+        // SAFETY: the VFS passes a live, initialised inode, and a buffer of
+        // `size` writable bytes.
+        unsafe { get_kept(mount, inode, name, buffer.cast(), size) }
+    } else {
+        // SAFETY: as above.
+        unsafe { get_asked(inode, name, buffer.cast(), size) }
+    };
+    answered
         .and_then(|len| c_int::try_from(len).map_err(|_| EOVERFLOW))
         .unwrap_or_else(|error| error.to_errno())
+}
+
+/// The attribute `name` of `inode`, read of the session in the size the
+/// caller asks for.
+///
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode, and `buffer` must have
+/// `size` writable bytes.
+unsafe fn get_asked(
+    inode: *mut bindings::inode,
+    name: &[u8],
+    buffer: *mut u8,
+    size: usize,
+) -> Result<usize> {
+    // SAFETY: the caller promises a live, initialised inode.
+    let (session, node_id) = unsafe { session_and_id(inode) };
+    let asked = u32::try_from(size).map_err(|_| E2BIG)?;
+    let reply = session.getxattr(Caller::current(), node_id, name, asked)?;
+    // SAFETY: the caller promises `size` writable bytes at `buffer`.
+    unsafe { answer(reply, buffer, size) }
+}
+
+/// The attribute `name` of `inode` on a mount that keeps the attributes of a
+/// node whose name is granted: a name the kept list does not have is absent
+/// without a request, and a listed one is read of the session once.
+///
+/// # Safety
+///
+/// As [`get_asked`].
+unsafe fn get_kept(
+    mount: &Mount,
+    inode: *mut bindings::inode,
+    name: &[u8],
+    buffer: *mut u8,
+    size: usize,
+) -> Result<usize> {
+    let _scope = NoFsScope::enter();
+    // SAFETY: the caller promises a live, initialised inode.
+    let (node_id, named, xattrs) = unsafe { kept_xattrs(inode) };
+    let kept = mount.grants.kept();
+    // SAFETY: the caller promises `size` writable bytes at `buffer`.
+    let copy = |value: &[u8]| unsafe { copy_value(value, buffer, size) };
+    let found = match xattrs.find(kept, named, name, copy) {
+        Found::Unlisted => {
+            let epoch = kept.names_epoch();
+            if kept.names_node_at(named, epoch) {
+                let listed = list_whole(mount, node_id)?;
+                keep_list(xattrs, kept, named, epoch, &listed.bytes);
+            }
+            xattrs.find(kept, named, name, copy)
+        }
+        found => found,
+    };
+    match found {
+        Found::Value(answered) => answered,
+        Found::Absent => Err(crate::errno::enodata()),
+        Found::Unread { epoch } => {
+            let reply =
+                mount
+                    .session
+                    .getxattr(Caller::current(), node_id, name, LIMITS.xattr_size_max)?;
+            let answered = copy(&reply.bytes);
+            match accounted(&reply.bytes) {
+                Ok(value) => xattrs.keep_value(kept, named, epoch, name, value),
+                Err(error) => warn_not_kept(error),
+            }
+            answered
+        }
+        // SAFETY: as the caller promises.
+        Found::Unlisted => unsafe { get_asked(inode, name, buffer, size) },
+    }
+}
+
+/// The names of every attribute of the node `node_id`, each followed by a NUL.
+fn list_whole(mount: &Mount, node_id: u64) -> Result<Xattr> {
+    mount
+        .session
+        .listxattr(Caller::current(), node_id, LIMITS.xattr_list_max)
+}
+
+/// Keeps `names`, listed at the names epoch `epoch`, as the list of the node
+/// `named`.
+fn keep_list(xattrs: &KeptXattrs, kept: &Kept, named: &KeptName, epoch: c_ulong, names: &[u8]) {
+    match Listed::new(epoch, names) {
+        Ok(listed) => xattrs.keep_list(kept, named, listed),
+        Err(error) => warn_not_kept(error),
+    }
+}
+
+/// What is not kept is asked of the session again at the next read.
+fn warn_not_kept(error: Error) {
+    crate::diag::warn_limited!(Cache, "extended attributes were not kept: {error:?}");
+}
+
+/// Copies a kept value or list into `buffer` as [`answer`] does a reply.
+///
+/// # Safety
+///
+/// `buffer` must have `size` writable bytes.
+unsafe fn copy_value(value: &[u8], buffer: *mut u8, size: usize) -> Result<usize> {
+    if size == 0 {
+        return Ok(value.len());
+    }
+    if value.len() > size {
+        return Err(ERANGE);
+    }
+    // SAFETY: the value is an allocation apart from the buffer, and the caller
+    // promises `size` writable bytes, which is at least its length.
+    unsafe { core::ptr::copy_nonoverlapping(value.as_ptr(), buffer, value.len()) };
+    Ok(value.len())
 }
 
 unsafe extern "C" fn set(
@@ -81,15 +201,65 @@ pub(crate) unsafe extern "C" fn listxattr(
 ) -> isize {
     // SAFETY: the VFS passes a live dentry of a live inode of this
     // filesystem.
-    let (session, node_id) = unsafe { session_and_id((*dentry).d_inode) };
-    length(
-        u32::try_from(size)
-            .map_err(|_| E2BIG)
-            .and_then(|asked| session.listxattr(Caller::current(), node_id, asked))
-            // SAFETY: the VFS passes a list buffer of `size` writable bytes.
-            .and_then(|reply| unsafe { answer(reply, list.cast(), size) })
-            .and_then(|len| isize::try_from(len).map_err(|_| EOVERFLOW)),
-    )
+    let inode = unsafe { (*dentry).d_inode };
+    // SAFETY: as above.
+    let mount = unsafe { inode_mount(inode) };
+    let listed = if mount.keeps_xattrs() {
+        // SAFETY: as above, and the VFS passes a list buffer of `size`
+        // writable bytes.
+        unsafe { list_kept(mount, inode, list.cast(), size) }
+    } else {
+        // SAFETY: as above.
+        unsafe { list_asked(inode, list.cast(), size) }
+    };
+    length(listed.and_then(|len| isize::try_from(len).map_err(|_| EOVERFLOW)))
+}
+
+/// The names of the attributes of `inode`, listed by the session in the size
+/// the caller asks for.
+///
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode, and `list` must have
+/// `size` writable bytes.
+unsafe fn list_asked(inode: *mut bindings::inode, list: *mut u8, size: usize) -> Result<usize> {
+    // SAFETY: the caller promises a live, initialised inode.
+    let (session, node_id) = unsafe { session_and_id(inode) };
+    let asked = u32::try_from(size).map_err(|_| E2BIG)?;
+    let reply = session.listxattr(Caller::current(), node_id, asked)?;
+    // SAFETY: the caller promises `size` writable bytes at `list`.
+    unsafe { answer(reply, list, size) }
+}
+
+/// The names of the attributes of `inode`, from the list kept of it, which a
+/// mount that keeps the attributes of a node whose name is granted lists once.
+///
+/// # Safety
+///
+/// As [`list_asked`].
+unsafe fn list_kept(
+    mount: &Mount,
+    inode: *mut bindings::inode,
+    list: *mut u8,
+    size: usize,
+) -> Result<usize> {
+    let _scope = NoFsScope::enter();
+    // SAFETY: the caller promises a live, initialised inode.
+    let (node_id, named, xattrs) = unsafe { kept_xattrs(inode) };
+    let kept = mount.grants.kept();
+    // SAFETY: the caller promises `size` writable bytes at `list`.
+    let copy = |names: &[u8]| unsafe { copy_value(names, list, size) };
+    if let Some(answered) = xattrs.with_names(kept, named, copy) {
+        return answered;
+    }
+    let epoch = kept.names_epoch();
+    if !kept.names_node_at(named, epoch) {
+        // SAFETY: as the caller promises.
+        return unsafe { list_asked(inode, list, size) };
+    }
+    let listed = list_whole(mount, node_id)?;
+    keep_list(xattrs, kept, named, epoch, &listed.bytes);
+    copy(&listed.bytes)
 }
 
 /// Returns no ACL to the permission checks of the VFS, so they use the mode

@@ -1199,11 +1199,7 @@ impl Replying<'_> {
         let Some(index) = self.named(name) else {
             return error_reply(id, Opcode::Lookup, libc::ENOENT);
         };
-        let reply = LookupResponse {
-            entry: self.admit(Opcode::Lookup, index),
-            grants: Grants::NONE.to_wire(),
-            reserved: U32::ZERO,
-        };
+        let reply = LookupResponse::entry(self.admit(Opcode::Lookup, index), Grants::NONE);
         response(id, &reply, &[])
     }
 

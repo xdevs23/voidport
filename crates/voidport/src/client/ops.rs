@@ -17,7 +17,7 @@ use voidport_proto::ops::file::{
     WriteRequest, WriteResponse, fsync_flags, lock_type, release_flags, setlk_flags, write_flags,
 };
 use voidport_proto::ops::node::{
-    GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
+    GetattrRequest, GetattrResponse, LookedUp, LookupRequest, LookupResponse, ReadlinkRequest,
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
     getattr_flags, setattr_valid,
 };
@@ -381,11 +381,14 @@ impl Client {
             parent,
             &body,
             name,
-            |body, _, _| {
-                Ok(recall::Granted {
-                    value: Entry::of(&body.entry),
+            |body, _, _| match body.looked_up() {
+                LookedUp::Entry(entry) => Ok(recall::Granted {
+                    value: Entry::of(entry),
                     grants: Grants::from_wire(body.grants),
-                })
+                }),
+                // Only an immutable session, which this client never opens,
+                // is answered with an absence, whose entry names node 0.
+                LookedUp::Absent => Err(Unread::Framing(FramingError::InvalidEntryNodeId)),
             },
         )
         .await

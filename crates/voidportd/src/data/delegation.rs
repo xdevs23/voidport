@@ -78,13 +78,16 @@ pub enum Grant {
     EntryName { of_a_directory: bool },
     /// The name of the node in its directory.
     OwnName,
+    /// That the directory has no entry of a name, which an entry made under
+    /// the name breaks the delegation of the directory for.
+    Absence,
 }
 
 impl Grant {
     fn grants(self) -> Grants {
         match self {
             Self::Attributes => Grants::ATTRIBUTES,
-            Self::EntryName { .. } | Self::OwnName => Grants::NAMES,
+            Self::EntryName { .. } | Self::OwnName | Self::Absence => Grants::NAMES,
         }
     }
 }

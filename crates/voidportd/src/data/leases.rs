@@ -492,6 +492,12 @@ impl Leases {
         self.mounted().changes
     }
 
+    /// Whether the changes of the mount table are seen at all.
+    #[must_use]
+    pub fn mounts_watched(&self) -> bool {
+        self.mounted().watched
+    }
+
     /// Whether the mount table is watched and has not changed since
     /// [`Self::mount_changes`] returned `seen`, and no recall of a change is
     /// open.

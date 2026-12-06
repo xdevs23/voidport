@@ -73,6 +73,14 @@ pub enum Command {
         /// off, and the mount logs a warning.
         #[arg(long)]
         direct_io: bool,
+        /// Mount a tree that nothing changes while it is mounted, such as a
+        /// store of build outputs or the lower layer of an overlay. The server
+        /// accepts it only where every rule at and beneath the mounted path is
+        /// immutable, and ends the session when such a rule changes. The guest
+        /// keeps every name, attribute and extended attribute it read without
+        /// asking again, and the mount is read-only. Needs the kernel module.
+        #[arg(long)]
+        immutable: bool,
     },
     /// Unmount a voidport mountpoint, made through the kernel module or over
     /// FUSE. A busy mountpoint remains mounted.

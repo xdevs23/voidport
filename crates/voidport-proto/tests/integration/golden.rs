@@ -31,7 +31,9 @@ use voidport_proto::ops::file::{
     ReadResponse, ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest,
     WriteResponse,
 };
-use voidport_proto::ops::handshake::{HelloReply, HelloRequest, Pings, RemovedNames, hello_flags};
+use voidport_proto::ops::handshake::{
+    HelloReply, HelloRequest, Mutability, Pings, RemovedNames, hello_flags,
+};
 use voidport_proto::ops::node::{
     ForgetRequest, GetattrRequest, GetattrResponse, LookupRequest, LookupResponse, ReadlinkRequest,
     ReadlinkResponse, SetattrRequest, SetattrResponse, StatfsRequest, StatfsResponse,
@@ -401,10 +403,10 @@ fn node_messages() {
         &LookupResponse {
             entry: golden_entry(),
             grants: U32::new(W[0]),
-            reserved: U32::ZERO,
+            flags: U32::new(W[1]),
         },
         values::LOOKUP,
-        &bytes![golden_entry_bytes(), WB[0], [0, 0, 0, 0]],
+        &bytes![golden_entry_bytes(), WB[0], WB[1]],
     );
     golden_message(
         &ForgetRequest {
@@ -1142,7 +1144,7 @@ fn hello_frame_is_pinned() {
     writer.payload(request.subpath()).unwrap();
     assert_eq!(writer.finish().unwrap(), expected.as_slice());
     assert_eq!(
-        HelloRequest::new(2, 5, RemovedNames::Ignored),
+        HelloRequest::new(2, 5, RemovedNames::Ignored, Mutability::Mutable),
         *request.body(),
         "the builder a client opens a session with"
     );
@@ -1151,7 +1153,7 @@ fn hello_frame_is_pinned() {
 
 #[test]
 fn a_hello_asking_for_removed_names_sets_the_second_flag() {
-    let hello = HelloRequest::new(2, 5, RemovedNames::Asked);
+    let hello = HelloRequest::new(2, 5, RemovedNames::Asked, Mutability::Mutable);
     assert_eq!(hello_flags::REMOVED_NAMES, 2);
     assert_eq!(
         hello.flags.get(),
@@ -1163,13 +1165,13 @@ fn a_hello_asking_for_removed_names_sets_the_second_flag() {
             flags: U32::new(hello_flags::PING),
             ..hello
         },
-        HelloRequest::new(2, 5, RemovedNames::Ignored)
+        HelloRequest::new(2, 5, RemovedNames::Ignored, Mutability::Mutable)
     );
 }
 
 #[test]
 fn a_hello_sets_the_ping_flag_in_its_encoded_bytes() {
-    let hello = HelloRequest::new(2, 5, RemovedNames::Ignored);
+    let hello = HelloRequest::new(2, 5, RemovedNames::Ignored, Mutability::Mutable);
     golden_message(
         &hello,
         values::HELLO,
@@ -1191,6 +1193,49 @@ fn a_hello_sets_the_ping_flag_in_its_encoded_bytes() {
         .pings(),
         Pings::Unanswered
     );
+}
+
+#[test]
+fn a_hello_asking_for_an_immutable_session_sets_the_fourth_flag() {
+    let hello = HelloRequest::new(2, 5, RemovedNames::Ignored, Mutability::Immutable);
+    golden_message(
+        &hello,
+        values::HELLO,
+        &bytes![
+            PROTOCOL_VERSION.to_le_bytes(),
+            [12, 0, 0, 0],
+            [2, 0, 0, 0],
+            [5, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ],
+    );
+    assert_eq!(hello.mutability(), Mutability::Immutable);
+    let reply = HelloReply {
+        flags: U32::new(8),
+        ..HelloReply::default()
+    };
+    assert_eq!(reply.mutability(), Mutability::Immutable);
+}
+
+#[test]
+fn an_absent_lookup_reply_is_a_zeroed_entry_with_the_first_flag() {
+    use voidport_proto::ops::node::LookedUp;
+    use voidport_proto::ops::recall::Grants;
+
+    let absent = LookupResponse::absent(Grants::NAMES);
+    golden_message(
+        &absent,
+        values::LOOKUP,
+        &bytes![
+            vec![0; golden_entry_bytes().len()],
+            [4, 0, 0, 0],
+            [1, 0, 0, 0]
+        ],
+    );
+    assert_eq!(absent.looked_up(), LookedUp::Absent);
+    let found = LookupResponse::entry(golden_entry(), Grants::NAMES);
+    assert_eq!(found.looked_up(), LookedUp::Entry(&golden_entry()));
 }
 
 #[test]

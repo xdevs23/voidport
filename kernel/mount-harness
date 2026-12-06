@@ -25,6 +25,8 @@ expected_tests=(
   signal-answered
   ownership-reclaim ownership-signal-node ownership-signal-open ownership-signal-dir
   ownership-cleanup-forget ownership-cleanup-release
+  immutable-mount immutable-cache immutable-xattr-names immutable-overlay immutable-shared-inode
+  immutable-reconnect immutable-downgrade immutable-downgrade-unwindowed
 )
 case "${VOIDPORT_FOCUS:-full}" in
   full) ;;
@@ -47,7 +49,7 @@ case "${VOIDPORT_FOCUS:-full}" in
   dax)
     expected_tests=(virtio-handover virtio-absent-tag
       virtio-mount virtio-read-write virtio-mapping
-      dax-coherence dax-evict dax-extents
+      dax-coherence dax-evict dax-extents dax-immutable
       virtio-restart module-unload)
     ;;
   *) printf 'unknown focused suite\n' >&2; exit 1 ;;

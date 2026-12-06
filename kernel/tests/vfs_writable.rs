@@ -991,7 +991,7 @@ fn reply(
                     let reply = LookupResponse {
                         entry,
                         grants: files.ask(node, Grants::NAMES),
-                        reserved: U32::ZERO,
+                        flags: U32::ZERO,
                     };
                     response(id, &reply, &[])?
                 }

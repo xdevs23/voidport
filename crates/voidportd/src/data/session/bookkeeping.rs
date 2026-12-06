@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use voidport_control::{NamespaceName, SessionSummary};
-use voidport_proto::ops::handshake::RemovedNames;
+use voidport_proto::ops::handshake::{Mutability, RemovedNames};
 
 use super::{Peer, Session};
 use crate::namespace::Namespace;
@@ -25,6 +25,11 @@ impl Session {
     #[must_use]
     pub fn removed_names(&self) -> RemovedNames {
         self.removed_names
+    }
+
+    #[must_use]
+    pub fn mutability(&self) -> Mutability {
+        self.mutability
     }
 
     /// One operation takes this once and works from the result, so it cannot

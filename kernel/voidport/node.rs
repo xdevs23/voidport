@@ -13,7 +13,7 @@ use voidport_session::metadata;
 
 use crate::ahead::Streams;
 use crate::cleanup::Cleanup;
-use crate::grants::kept::KeptAttributes;
+use crate::grants::kept::{KeptAttributes, KeptName};
 use crate::handle::Writers;
 use crate::inode::{Inode, Timestamp};
 use crate::inode_kind::SupportedKind;
@@ -24,6 +24,7 @@ use crate::ops::file::unlock_of;
 use crate::rwsem::{Hold, Locked};
 use crate::session::Session;
 use crate::wire::Caller;
+use crate::xattr::kept::KeptXattrs;
 use crate::{aops, file_ops, inode_ops};
 
 pub(crate) const ROOT_NODE_ID: u64 = voidport_session::handshake::ROOT_NODE_ID;
@@ -49,6 +50,12 @@ pub(crate) struct Node {
     #[pin]
     shared_maps: Mutex<SharedMaps>,
     attributes: KeptAttributes,
+    /// The names epoch at which a lookup reply last granted the name of the
+    /// node.
+    named: KeptName,
+    /// The extended attributes an immutable mount keeps of the node.
+    #[pin]
+    xattrs: KeptXattrs,
     /// The Flush each lock owner owes the file once it placed a record lock
     /// on it, by the wire lock owner. The close of a descriptor by that owner
     /// releases its locks with the Flush, and the cleanup worker sends the
@@ -82,6 +89,8 @@ impl Node {
                 "voidport::shared_maps"
             ),
             attributes: KeptAttributes::new(),
+            named: KeptName::new(),
+            xattrs <- KeptXattrs::new(),
             flushes <- new_mutex!(RBTree::new(), "voidport::flushes"),
             flock_unlocks <- new_mutex!(RBTree::new(), "voidport::flock_unlocks"),
             writers <- Writers::new(),
@@ -236,6 +245,26 @@ pub(crate) unsafe fn kind_of(inode: *mut bindings::inode) -> SupportedKind {
 pub(crate) unsafe fn kept_attributes(inode: *mut bindings::inode) -> &'static KeptAttributes {
     // SAFETY: the caller promises initialized private state.
     unsafe { &node_of(inode).attributes }
+}
+
+/// # Safety
+/// `inode` must carry initialized voidport private state.
+pub(crate) unsafe fn kept_name(inode: *mut bindings::inode) -> &'static KeptName {
+    // SAFETY: the caller promises initialized private state.
+    unsafe { &node_of(inode).named }
+}
+
+/// The node of `inode`, its name as kept and its extended attributes as an
+/// immutable mount keeps them.
+///
+/// # Safety
+/// `inode` must carry initialized voidport private state.
+pub(crate) unsafe fn kept_xattrs(
+    inode: *mut bindings::inode,
+) -> (u64, &'static KeptName, &'static KeptXattrs) {
+    // SAFETY: the caller promises initialized private state.
+    let node = unsafe { node_of(inode) };
+    (node.node_id, &node.named, &node.xattrs)
 }
 
 /// # Safety

@@ -112,6 +112,10 @@ DAX_UNLEASED_FILE = "dax-unleased.bin"
 DAX_GUEST_BYTES = b"from-guest-dax"
 DAX_HOST_BYTES = b"from-host-new"
 DAX_HELD_BYTES = b"from-host-held"
+# The dax focus shares FROZEN under an immutable rule of its own, with a file
+# of two pages whose bytes count up modulo 251.
+FROZEN = "frozen"
+DAX_IMMUTABLE_FILE = "dax-immutable.bin"
 # The file to which the virtio console of every guest is written. Init sends
 # its standard output and standard error and those of every program it runs
 # there, so the serial console contains the records of the kernel log only. The
@@ -355,6 +359,13 @@ async def run(args, work):
             ]}
         virtio = args.focus in DEVICE_FOCUSES
         dax = args.focus == DAX_FOCUS
+        if dax:
+            frozen = work / FROZEN
+            frozen.mkdir()
+            (frozen / DAX_IMMUTABLE_FILE).write_bytes(
+                bytes(index % 251 for index in range(2 * DAX_PAGE)))
+            namespace["rules"].append(
+                {"path": f"/{FROZEN}", "mode": "immutable", "target": str(frozen)})
         device_listeners = [VHOST_USER_LISTENER] if virtio else []
         state = state_of([LISTENER, *device_listeners], namespace)
         if closure:

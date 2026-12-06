@@ -9,6 +9,7 @@ use std::sync::Arc;
 use rustix::fs::StatVfsMountFlags;
 use rustix::io::Errno;
 use voidport_proto::attr::Attr;
+use voidport_proto::ops::handshake::Mutability;
 use voidport_proto::ops::recall::{Granted, Grants};
 use voidport_rules::{EffectiveMode, Name};
 
@@ -55,23 +56,45 @@ impl Session {
         })
     }
 
+    /// The entry of `name` in `parent`, none for a name without one in an
+    /// immutable session, which is answered with the grant of the absence
+    /// under the delegation of the directory. A session that is not
+    /// immutable fails with `ENOENT` for it.
     pub fn granted_lookup(
         &self,
         parent: &Node,
         name: &Name,
         room: &mut NodeRoom,
-    ) -> Result<Granted<Resolved>, Errno> {
+    ) -> Result<Granted<Option<Resolved>>, Errno> {
         let namespace = self.namespace();
         let directory = self.take_delegation(&namespace, parent);
         let privileged = self.privileged(&namespace);
-        let resolved = self.lookup(&namespace, &privileged, parent, name, room)?;
-        let grants = directory.map_or(Grants::NONE, |directory| {
-            self.name_grant(&namespace, &privileged, &directory, name, &resolved.node)
-        });
-        Ok(Granted {
-            value: resolved,
-            grants,
-        })
+        match self.lookup(&namespace, &privileged, parent, name, room) {
+            Ok(resolved) => {
+                let grants = directory.map_or(Grants::NONE, |directory| {
+                    self.name_grant(&namespace, &privileged, &directory, name, &resolved.node)
+                });
+                Ok(Granted {
+                    value: Some(resolved),
+                    grants,
+                })
+            }
+            Err(Errno::NOENT) if self.mutability() == Mutability::Immutable => {
+                let grants = directory.map_or(Grants::NONE, |directory| {
+                    self.grant(
+                        Grants::NAMES,
+                        &namespace,
+                        directory.mounts,
+                        &[directory.under(Grant::Absence)],
+                    )
+                });
+                Ok(Granted {
+                    value: None,
+                    grants,
+                })
+            }
+            Err(errno) => Err(errno),
+        }
     }
 
     /// The delegation of the entry covers the account that owns it, which the

@@ -16,7 +16,9 @@ use voidport::client::{self, Client, Memory, PressuredMemory};
 use voidport::defaults;
 use voidport::guardian::Launch;
 use voidport::kernel::{self, Availability, KernelError, KernelMountOptions, PendingMount};
-use voidport::mount::{Access, AutoUnmount, FileIo, Mount, MountOptions, Privileged, Reach};
+use voidport::mount::{
+    Access, AutoUnmount, FileIo, Mount, MountOptions, Mutability, Privileged, Reach,
+};
 use voidport::subscribe::Subscription;
 use voidport::url::{MountUrl, VIRTIO_SCHEME};
 use voidport_spawn::Program;
@@ -51,6 +53,7 @@ fn run(arguments: Cli) -> Result<()> {
             no_auto_unmount,
             no_privileged_bits,
             direct_io,
+            immutable,
         } => {
             let parsed = MountUrl::parse(&url).with_context(|| format!("cannot mount {url}"))?;
             let options = MountOptions {
@@ -78,6 +81,11 @@ fn run(arguments: Cli) -> Result<()> {
                     FileIo::Direct
                 } else {
                     FileIo::AsServed
+                },
+                mutability: if immutable {
+                    Mutability::Immutable
+                } else {
+                    Mutability::Mutable
                 },
             };
             if !client::can_dial(&parsed.endpoint) {

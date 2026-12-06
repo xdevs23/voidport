@@ -14,6 +14,12 @@
 //! that sends them has the same flag, so a client can tell it from a server of
 //! an earlier version, which ignores the flag.
 //!
+//! A `Hello` that opens a session with [`hello_flags::IMMUTABLE`] asks the
+//! server to confirm that nothing beneath the mounted path changes during the
+//! session. A server that confirms it sets the same flag in the reply. One
+//! that cannot refuses the `Hello`, and one of an earlier version ignores the
+//! flag, so a client that asked fails the mount on a reply without it.
+//!
 //! A `Hello` with [`hello_flags::PING`] sets the flag. The reply of a server
 //! that handles [`PingRequest`](crate::ops::connection::PingRequest) sets the
 //! same flag. A server that runs an earlier version ignores the flag. A client
@@ -76,8 +82,9 @@ pub mod hello_flags {
     pub const JOIN: u32 = 1 << 0;
     pub const REMOVED_NAMES: u32 = 1 << 1;
     pub const PING: u32 = 1 << 2;
-    pub const ASSIGNED: u32 = JOIN | REMOVED_NAMES | PING;
-    pub const REPLY_ASSIGNED: u32 = REMOVED_NAMES | PING;
+    pub const IMMUTABLE: u32 = 1 << 3;
+    pub const ASSIGNED: u32 = JOIN | REMOVED_NAMES | PING | IMMUTABLE;
+    pub const REPLY_ASSIGNED: u32 = REMOVED_NAMES | PING | IMMUTABLE;
 }
 
 wire_struct! {
@@ -102,10 +109,15 @@ impl HelloRequest {
     /// Builds the handshake that opens a session. Together with [`Self::join`],
     /// the one place a client states which protocol it speaks.
     #[must_use]
-    pub fn new(namespace_len: u32, subpath_len: u32, removed_names: RemovedNames) -> Self {
+    pub fn new(
+        namespace_len: u32,
+        subpath_len: u32,
+        removed_names: RemovedNames,
+        mutability: Mutability,
+    ) -> Self {
         Self {
             protocol_version: U32::new(crate::PROTOCOL_VERSION),
-            flags: U32::new(removed_names.flags() | hello_flags::PING),
+            flags: U32::new(removed_names.flags() | mutability.flags() | hello_flags::PING),
             namespace_len: U32::new(namespace_len),
             subpath_len: U32::new(subpath_len),
             auth_len: U32::ZERO,
@@ -118,7 +130,7 @@ impl HelloRequest {
         Self {
             flags: U32::new(hello_flags::JOIN | hello_flags::PING),
             token_len: U32::new(token_len),
-            ..Self::new(0, 0, RemovedNames::Ignored)
+            ..Self::new(0, 0, RemovedNames::Ignored, Mutability::Mutable)
         }
     }
 
@@ -136,6 +148,12 @@ impl HelloRequest {
     #[must_use]
     pub fn pings(&self) -> Pings {
         Pings::of(self.flags.get())
+    }
+
+    /// Whether the client asks for a session beneath which nothing changes.
+    #[must_use]
+    pub fn mutability(&self) -> Mutability {
+        Mutability::of(self.flags.get())
     }
 }
 
@@ -161,6 +179,32 @@ impl RemovedNames {
             Self::Ignored
         } else {
             Self::Asked
+        }
+    }
+}
+
+/// Whether nothing beneath the mounted path of a session changes while the
+/// session lasts: every rule that the path reaches is immutable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mutability {
+    Mutable,
+    Immutable,
+}
+
+impl Mutability {
+    #[must_use]
+    pub const fn flags(self) -> u32 {
+        match self {
+            Self::Mutable => 0,
+            Self::Immutable => hello_flags::IMMUTABLE,
+        }
+    }
+
+    const fn of(flags: u32) -> Self {
+        if flags & hello_flags::IMMUTABLE == 0 {
+            Self::Mutable
+        } else {
+            Self::Immutable
         }
     }
 }
@@ -281,6 +325,13 @@ impl HelloReply {
     #[must_use]
     pub fn pings(&self) -> Pings {
         Pings::of(self.flags.get())
+    }
+
+    /// Whether the server confirms that nothing beneath the mounted path
+    /// changes during the session.
+    #[must_use]
+    pub fn mutability(&self) -> Mutability {
+        Mutability::of(self.flags.get())
     }
 }
 
