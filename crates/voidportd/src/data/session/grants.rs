@@ -13,7 +13,7 @@ use voidport_proto::ops::recall::{Granted, Grants};
 use voidport_rules::Name;
 
 use super::{PrivilegedView, Resolved, Session};
-use crate::data::delegation::{Delegation, grant_under};
+use crate::data::delegation::{Delegation, Grant, Holding, Under, grant_under};
 use crate::data::host_paths::HostPaths;
 use crate::data::node::{Node, NodeRoom};
 use crate::data::unnamed::NodeFd;
@@ -36,7 +36,7 @@ impl Session {
                 Grants::ATTRIBUTES,
                 &namespace,
                 held.mounts,
-                &[&held.delegation],
+                &[held.under(Grant::Attributes)],
             ),
             _ => Grants::NONE,
         };
@@ -86,24 +86,30 @@ impl Session {
         if !(named && shown) {
             return Grants::NONE;
         }
+        let entry_name = Grant::EntryName {
+            of_a_directory: entry.is_directory(),
+        };
         self.grant(
             Grants::NAMES,
             namespace,
             directory.mounts,
-            &[&directory.delegation, &child.delegation],
+            &[directory.under(entry_name), child.under(Grant::OwnName)],
         )
     }
 
+    /// `grants` as the reply grants them, when every one of `under` is
+    /// recorded.
     fn grant(
         &self,
         grants: Grants,
         namespace: &Arc<Namespace>,
         mounts: u64,
-        delegations: &[&Arc<Delegation>],
+        under: &[Under<'_>],
     ) -> Grants {
-        grant_under(delegations, grants, || {
+        let granted = grant_under(under, || {
             self.unchanged(namespace) && self.leases.mounts_settled(mounts)
-        })
+        });
+        if granted { grants } else { Grants::NONE }
     }
 
     /// A change of the rules, the ownership or the grafts may change what the
@@ -132,8 +138,10 @@ impl Session {
     fn take_delegation(&self, namespace: &Namespace, node: &Node) -> Option<Held> {
         let delegation = node.delegation()?;
         let pinned = node.descriptor(namespace).ok()??;
-        delegation.acquire(pinned.as_fd()).then(|| Held {
+        let holding = delegation.acquire(pinned.as_fd())?;
+        Some(Held {
             delegation: Arc::clone(delegation),
+            holding,
             pinned,
             mounts: self.leases.mount_changes(),
         })
@@ -146,12 +154,23 @@ impl Session {
     }
 }
 
-/// A delegation held for a request, the descriptor it was taken on, and the
-/// changes of the mount table seen once it was held.
+/// A delegation held for a request in `holding`, the descriptor it was taken
+/// on, and the changes of the mount table seen once it was held.
 struct Held {
     delegation: Arc<Delegation>,
+    holding: Holding,
     pinned: NodeFd,
     mounts: u64,
+}
+
+impl Held {
+    fn under(&self, grant: Grant) -> Under<'_> {
+        Under {
+            delegation: &self.delegation,
+            holding: self.holding,
+            grant,
+        }
+    }
 }
 
 /// Whether `name` in `directory` is the entry `identity`. An entry that

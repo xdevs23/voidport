@@ -8,6 +8,7 @@
 use core::ops::Add;
 use core::time::Duration;
 
+use crate::pool::Renewal;
 use crate::time::{DeadlineVerdict, Instant, deadline_verdict};
 
 /// A validity window, and how often it is renewed. The period is never zero
@@ -84,6 +85,18 @@ impl Window {
 pub struct Granted {
     pub window: Option<Window>,
     pub generation: u64,
+}
+
+impl Granted {
+    /// The renewal as the pool of the session counts it ([`Renewal`]).
+    #[must_use]
+    pub fn renewal(&self) -> Renewal {
+        if self.window.is_some() {
+            Renewal::Window
+        } else {
+            Renewal::NoWindow
+        }
+    }
 }
 
 /// Records the replies to the renewals of the window of a guest, and returns

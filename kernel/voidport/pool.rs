@@ -9,7 +9,7 @@ use voidport_proto::ops::handshake::Pings;
 use voidport_session::handshake::Failure;
 use voidport_session::pool::{
     self, Cell, DialFailed, GrowCells, Install, Joined, Loss, Next, Open, Place, Pooled, Remaining,
-    Retire, Subscription, Take, Taking, Unsubscribed,
+    Renewal, Retire, Subscription, Take, Taking, Unsubscribed,
 };
 use voidport_session::settling::AfterLoss;
 use voidport_session::table::{AllocationRefused, InvariantError};
@@ -248,6 +248,22 @@ impl Drop for Lent<'_> {
     }
 }
 
+/// A request that takes a connection of the pool. Once it ends, with a
+/// connection or without, the core no longer counts it among the requests
+/// that wait for one.
+struct Taker<'a> {
+    pool: &'a Pool,
+    taking: Taking,
+}
+
+impl Drop for Taker<'_> {
+    fn drop(&mut self) {
+        let mut shared = self.pool.lock();
+        let stopped = shared.core.stop_taking(&mut self.taking);
+        self.pool.sound(&mut shared, stopped);
+    }
+}
+
 /// What becomes of the connection that the stream of a reply holds.
 #[must_use]
 pub(crate) enum StreamConnection {
@@ -405,14 +421,20 @@ impl Pool {
     /// connection of the pool on, the request reclaims the connections that
     /// the streams of replies hold. `None` once the session ended.
     pub(crate) fn take<J: Joiner>(self: &Arc<Self>, joiner: &J) -> Result<Option<Lent<'_>>> {
-        let mut taking = Taking::default();
+        let mut taker = Taker {
+            pool: self,
+            taking: Taking::default(),
+        };
         let mut reclaim = None;
         loop {
             let mut shared = self.lock();
-            let taken = shared.core.take(&taking, now()).map(|take| match take {
-                Take::Idle(open) => Ok(open.into()),
-                Take::Next(next) => Err(next),
-            });
+            let taken = shared
+                .core
+                .take(&mut taker.taking, now())
+                .map(|take| match take {
+                    Take::Idle(open) => Ok(open.into()),
+                    Take::Next(next) => Err(next),
+                });
             let next = match self.sound(&mut shared, taken) {
                 Some(Ok(member)) => return Ok(Some(self.lend(member))),
                 Some(Err(next)) => next,
@@ -421,10 +443,12 @@ impl Pool {
             match next {
                 Next::Dial => {
                     drop(shared);
-                    match self.dial(joiner, &mut taking)? {
+                    match self.dial(joiner, &mut taker.taking)? {
                         Outcome::Joined(member) => return Ok(Some(self.lend(member))),
                         Outcome::Again => {}
-                        Outcome::Refused => taking.dial_refused(now(), crate::random::seed()),
+                        Outcome::Refused => {
+                            taker.taking.dial_refused(now(), crate::random::seed());
+                        }
                     }
                 }
                 Next::Wait | Next::WaitForThePoolUntil(_) if reclaim.is_none() => {
@@ -460,14 +484,17 @@ impl Pool {
 
     /// Starts the thread that dials a connection for the request `taking`,
     /// and waits until it joined, a signal ends the wait, or teardown
-    /// cancels the dial. A dial that cannot start is returned as
-    /// [`unstarted`] decides.
+    /// cancels the dial. A dial that cannot start ends here and is returned
+    /// as [`unstarted`] decides. A dial that started ends in its thread
+    /// ([`join`]), also when the request no longer waits for it.
+    ///
+    /// `taking` moves to the thread while the request waits for it, and back
+    /// on every way out, so the pool counts the request as waiting once.
     fn dial<J: Joiner>(self: &Arc<Self>, joiner: &J, taking: &mut Taking) -> Result<Outcome> {
-        let starting = taking.clone();
         let dialing = Arc::pin_init(
             pin_init!(Dialing {
                 state <- new_mutex!(DialState {
-                    taking: starting,
+                    taking: Taking::default(),
                     task: None,
                     outcome: None,
                     left: false,
@@ -478,14 +505,20 @@ impl Pool {
         );
         let dialing = match dialing {
             Ok(dialing) => dialing,
-            Err(error) => return unstarted(error),
+            Err(error) => {
+                self.dial_ended();
+                return unstarted(error);
+            }
         };
+        dialing.state.lock().taking = core::mem::take(taking);
         let (pool, joining, cancelling) = (self.clone(), dialing.clone(), dialing.clone());
         let started = joiner.spawn_dial(
             move |joiner| join(joiner, pool, joining),
             move || cancelling.cancel(),
         );
         if let Err(error) = started {
+            *taking = core::mem::take(&mut dialing.state.lock().taking);
+            self.dial_ended();
             return unstarted(error);
         }
         let mut state = dialing.state.lock();
@@ -502,6 +535,7 @@ impl Pool {
             }
             if dialing.done.wait_interruptible(&mut state) && state.outcome.is_none() {
                 state.left = true;
+                *taking = core::mem::take(&mut state.taking);
                 return Err(ERESTARTSYS);
             }
         }
@@ -555,6 +589,42 @@ impl Pool {
             Err(broken) => Err(broken),
         };
         self.sound(&mut shared, failed).flatten()
+    }
+
+    /// A dial that [`Pool::take`] started ended, whatever became of it, so a
+    /// request that waits for the pool may dial now.
+    fn dial_ended(&self) {
+        let mut shared = self.lock();
+        let ended = shared.core.dial_ended();
+        self.sound(&mut shared, ended);
+        drop(shared);
+        self.changed.notify_all();
+    }
+
+    /// The window of the leases of the session was renewed as `renewal`
+    /// answered, which may end the period that an idle connection stayed
+    /// idle for.
+    pub(crate) fn renewed(&self, renewal: Renewal) {
+        self.lock().core.renewed(renewal);
+        self.close_idle();
+    }
+
+    /// Closes every connection that the core finds no request needed for a
+    /// while, with the lock of the pool released, and its thread reports its
+    /// loss as that of any other.
+    fn close_idle(&self) {
+        loop {
+            let mut shared = self.lock();
+            let idle = shared
+                .core
+                .idle_to_close()
+                .map(|open| open.map(|open| open.connection.clone()));
+            let Some(Some(connection)) = self.sound(&mut shared, idle) else {
+                return;
+            };
+            drop(shared);
+            connection.bury(Death::Closed);
+        }
     }
 
     /// The ping written on `member` ended, with an answer or without one.
@@ -626,6 +696,7 @@ impl Pool {
         }
         drop(shared);
         self.changed.notify_all();
+        self.close_idle();
     }
 
     /// Reports the loss of `member`, with `forgets` forgets written on it
@@ -796,6 +867,8 @@ fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
     {
         let mut state = dialing.state.lock();
         if state.left {
+            drop(state);
+            pool.dial_ended();
             return;
         }
         state.task = Some(ARef::from(&**kernel::current!()));
@@ -827,6 +900,7 @@ fn join<J: Joiner>(joiner: Arc<J>, pool: Arc<Pool>, dialing: Arc<Dialing>) {
         pool.give_back(member);
     }
     drop(state);
+    pool.dial_ended();
     dialing.done.notify_all();
     match afterwards {
         Afterwards::Serve(member) => {

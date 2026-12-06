@@ -42,6 +42,9 @@ impl FileCache {
         if matches!(state.lease, Lease::Wanted { .. }) {
             return FillLease::Waits(self.wait_for_lease(state, Until::Leased));
         }
+        if state.refused {
+            return FillLease::Never;
+        }
         if state.widening_replaces(description) {
             return FillLease::Waits(self.wait_until(Until::Widened));
         }
@@ -70,7 +73,10 @@ impl FileCache {
             Err(LeaseNotPlaced::Host(LeaseError::Blocked)) => {
                 self.want(state, file.into_description(), true, watch)
             }
-            Err(LeaseNotPlaced::Host(LeaseError::Unavailable(_))) => FillLease::Never,
+            Err(LeaseNotPlaced::Host(refused @ LeaseError::Unavailable(_))) => {
+                state.refused = refused.refuses_the_inode();
+                FillLease::Never
+            }
             Err(LeaseNotPlaced::Stopping) => FillLease::Waits(self.wait_until(Until::Drained)),
         }
     }

@@ -109,6 +109,36 @@ impl Queue {
         })
     }
 
+    /// Room for a chain as [`Queue::room`] gives it, when the queue has the
+    /// free descriptors for it now, and `None` without a wait otherwise. The
+    /// lock of the queue is released before `None` returns, so a caller that
+    /// tries several queues holds the lock of one at a time.
+    pub(super) fn free_room<'a>(
+        &'a self,
+        mailbox: &'a Arc<Mailbox>,
+        kind: ChainKind,
+        slots: usize,
+        wait: Wait,
+    ) -> Result<Option<Room<'a>>> {
+        let held = self.access.lock();
+        if held.removed {
+            return Err(ENODEV);
+        }
+        mailbox.admit(kind)?;
+        // SAFETY: the lock is held, and the queue exists until the device is
+        // removed.
+        let free = unsafe { (*self.vq).num_free } as usize;
+        if !(Need::Room { slots }).met(&held, free) {
+            return Ok(None);
+        }
+        Ok(Some(Room {
+            queue: self,
+            mailbox,
+            held,
+            wait,
+        }))
+    }
+
     /// Waits with `wait` until the queue meets `need` for a chain of `kind`
     /// of the channel of `mailbox`. `ENODEV` once the device is being
     /// removed, and `ENOTCONN` once the channel no longer takes a chain of

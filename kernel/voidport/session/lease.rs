@@ -231,6 +231,9 @@ impl Session {
                 if let Some(holder) = self.lease.holder() {
                     holder.granted(granted, sent);
                 }
+                if let Some(pool) = self.serving(granted.generation) {
+                    pool.renewed(granted.renewal());
+                }
                 pauses.restart();
                 granted.window.map(|window| Renewal {
                     next: window.next_renewal(sent),

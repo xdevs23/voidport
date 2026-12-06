@@ -1,4 +1,5 @@
 use crate::backoff::Pauses;
+use crate::table::InvariantError;
 use crate::time::{DeadlineVerdict, Instant, deadline_verdict};
 
 /// What a request without an idle connection does.
@@ -15,8 +16,61 @@ pub enum Next {
     Ended,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct Taking(Dials);
+/// A request that takes a connection of the pool: how its dials went so far,
+/// and whether the pool counts it among the requests that wait for a
+/// connection ([`Demand`]).
+#[derive(Debug, Default)]
+pub struct Taking {
+    dials: Dials,
+    waiting: bool,
+}
+
+/// The requests of a pool without a connection: those that wait for one
+/// without dialing, and the dials in progress. A request dials only while the
+/// waiting ones, itself included, outnumber the dials in progress, so a burst
+/// of requests does not dial a connection for each of them: a connection given
+/// back or dialed serves the requests that wait meanwhile.
+#[derive(Debug, Default)]
+pub(super) struct Demand {
+    waiting: usize,
+    dialing: usize,
+}
+
+impl Demand {
+    /// What `taking`, which found no idle connection, does once the pool
+    /// counts it as waiting, when its dials so far call for `next`. A dial
+    /// the waiting requests do not outnumber the dials in progress for waits
+    /// for the pool instead, until a dial ends or a connection comes back.
+    pub(super) fn next(&mut self, taking: &mut Taking, next: Next) -> Next {
+        if !taking.waiting {
+            taking.waiting = true;
+            self.waiting += 1;
+        }
+        if next != Next::Dial {
+            return next;
+        }
+        if self.waiting <= self.dialing {
+            return Next::Wait;
+        }
+        taking.waiting = false;
+        self.waiting -= 1;
+        self.dialing += 1;
+        Next::Dial
+    }
+
+    /// `taking` no longer waits for a connection: it took one, or left.
+    pub(super) fn stopped(&mut self, taking: &mut Taking) -> Result<(), InvariantError> {
+        if core::mem::take(&mut taking.waiting) {
+            self.waiting = self.waiting.checked_sub(1).ok_or(InvariantError)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn dial_ended(&mut self) -> Result<(), InvariantError> {
+        self.dialing = self.dialing.checked_sub(1).ok_or(InvariantError)?;
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 enum Dials {
@@ -68,7 +122,7 @@ impl Taking {
     /// waits out the pause of that refusal whatever the pool has, for a
     /// connection of the pool while it has any, and then dials again.
     pub(super) fn next(&self, pooled: usize, now: Instant) -> Next {
-        match &self.0 {
+        match &self.dials {
             Dials::Undialed => Next::Dial,
             Dials::Refused(spacing) if pooled != 0 => spacing.next(now, Next::WaitForThePoolUntil),
             Dials::Refused(spacing) => spacing.next(now, Next::WaitUntil),
@@ -79,11 +133,11 @@ impl Taking {
     }
 
     pub(super) fn wait_for_the_pool(&mut self) {
-        self.0 = Dials::Failed;
+        self.dials = Dials::Failed;
     }
 
     pub(super) fn space(&mut self, now: Instant, seed: u64) {
-        self.0 = Dials::Spaced(Spacing::after(core::mem::take(&mut self.0), now, seed));
+        self.dials = Dials::Spaced(Spacing::after(core::mem::take(&mut self.dials), now, seed));
     }
 
     /// The kernel refused the dial of the request, at `now`, a thread or
@@ -92,6 +146,6 @@ impl Taking {
     /// busy connection may carry a request that waits for this one, so the
     /// request does not wait for a busy connection alone.
     pub fn dial_refused(&mut self, now: Instant, seed: u64) {
-        self.0 = Dials::Refused(Spacing::after(core::mem::take(&mut self.0), now, seed));
+        self.dials = Dials::Refused(Spacing::after(core::mem::take(&mut self.dials), now, seed));
     }
 }

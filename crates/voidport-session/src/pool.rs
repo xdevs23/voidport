@@ -17,6 +17,13 @@
 //! busy, one at a time ([`DialFailed::Ping`]). The loss of that connection ends
 //! the session, including every request waiting on a busy connection.
 //!
+//! A request without an idle connection dials only while the requests that
+//! wait for one outnumber the dials in progress ([`Pool::take`]). After a
+//! connection is given back, and at each renewal of the window of the leases,
+//! a connection that no request needed for a while rests and is handed to
+//! the adapter to close ([`Pool::idle_to_close`]), as long as another idle
+//! connection stays.
+//!
 //! A [`Place`] leads to the cell of a connection without a search. The id that
 //! the session gave a connection is only sent in the retire request. A record
 //! that no sequence of reports produces is returned as [`InvariantError`], and
@@ -36,11 +43,14 @@ use crate::time::Instant;
 mod cells;
 mod dials;
 mod pings;
+mod retire;
 
 pub use cells::{Cell, Cells, GrowCells, Open, Place};
 pub use dials::{Next, Taking};
+pub use retire::Renewal;
 
-use cells::{Content, Idle, Outstanding, Role, Storage, Unplaced};
+use cells::{Content, Counted, Idle, Outstanding, Role, Storage, Unplaced};
+use dials::Demand;
 use pings::Subscribed;
 
 pub trait Pooled {
@@ -74,6 +84,10 @@ struct Live {
     idle: Idle,
     pooled: usize,
     subscribed: Option<Subscribed>,
+    demand: Demand,
+    counted: Counted,
+    /// What the server answered to the last renewal, none before the first.
+    renewal: Option<Renewal>,
 }
 
 impl Live {
@@ -221,6 +235,7 @@ where
         let idle = Role::Idle {
             above: None,
             below: None,
+            since: Counted::default(),
         };
         let place = storage
             .put_with(id, connection, idle, grow)
@@ -229,6 +244,9 @@ where
             idle: Idle::only(place.index),
             pooled: 1,
             subscribed: None,
+            demand: Demand::default(),
+            counted: Counted::default(),
+            renewal: None,
         };
         let pool = Self {
             storage,
@@ -271,21 +289,60 @@ where
         }
     }
 
-    /// An idle connection is taken while one is. Otherwise the request dials
-    /// or waits as its dials so far call for ([`Taking`]).
+    /// An idle connection is taken while one is. Otherwise the request waits,
+    /// counted among the requests that wait for a connection, or dials, as
+    /// its dials so far call for ([`Taking`]), and only while the waiting
+    /// requests outnumber the dials in progress. A [`Next::Dial`] is a dial
+    /// in progress until the adapter reports its end ([`Pool::dial_ended`]),
+    /// and a request that leaves without a connection is reported too
+    /// ([`Pool::stop_taking`]).
     ///
     /// # Errors
     ///
     /// [`InvariantError`] when the record of the pool is damaged.
-    pub fn take(&mut self, taking: &Taking, now: Instant) -> Result<Take<'_, C>, InvariantError> {
+    pub fn take(
+        &mut self,
+        taking: &mut Taking,
+        now: Instant,
+    ) -> Result<Take<'_, C>, InvariantError> {
         let State::Live(live) = &mut self.state else {
             return Ok(Take::Next(Next::Ended));
         };
         let Some(index) = live.idle.pop(&mut self.storage)? else {
-            return Ok(Take::Next(taking.next(live.pooled, now)));
+            let next = taking.next(live.pooled, now);
+            return Ok(Take::Next(live.demand.next(taking, next)));
         };
+        live.demand.stopped(taking)?;
+        live.counted.idle_takes = live.counted.idle_takes.saturating_add(1);
         let open = self.storage.open(index).ok_or(InvariantError)?;
         Ok(Take::Idle(open))
+    }
+
+    /// `taking` waits for a connection no more: it left, or its own dial
+    /// lent it one.
+    ///
+    /// # Errors
+    ///
+    /// [`InvariantError`] when the record of the pool is damaged.
+    pub fn stop_taking(&mut self, taking: &mut Taking) -> Result<(), InvariantError> {
+        match &mut self.state {
+            State::Live(live) => live.demand.stopped(taking),
+            State::Ended { .. } => Ok(()),
+        }
+    }
+
+    /// A dial that [`Pool::take`] returned ended, whatever became of it. The
+    /// adapter wakes the requests that wait for the pool, since one of them
+    /// may dial now.
+    ///
+    /// # Errors
+    ///
+    /// [`InvariantError`] when the record of the pool is damaged.
+    pub fn dial_ended(&mut self) -> Result<(), InvariantError> {
+        match &mut self.state {
+            State::Live(live) => live.demand.dial_ended(),
+            State::Ended { .. } => Ok(()),
+        }
     }
 
     /// A refused join ends the session ([`Failure::join`]). A dial that could
@@ -405,7 +462,7 @@ where
             _ => return Ok(Loss::Handled),
         };
         match role {
-            Role::Idle { above, below } => {
+            Role::Idle { above, below, .. } => {
                 live.idle.unlink(&mut self.storage, index, above, below)?;
                 live.leave()?;
             }
@@ -543,7 +600,7 @@ where
             // another request until `pinged` gives it back.
             *role = Role::Busy;
         } else {
-            live.idle.push(&mut self.storage, index)?;
+            live.idle.push(&mut self.storage, index, live.counted)?;
         }
         Ok(Unsubscribed::Returned)
     }
@@ -590,7 +647,7 @@ where
             }
             _ => return Ok(None),
         }
-        live.idle.push(&mut self.storage, index)?;
+        live.idle.push(&mut self.storage, index, live.counted)?;
         Ok(None)
     }
 

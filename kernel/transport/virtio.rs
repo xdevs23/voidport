@@ -384,10 +384,18 @@ impl Device {
 
     /// The queue of requests of the CPU of the current task.
     fn queue_here(&self) -> &Queue {
+        self.request_queues_from_here().0
+    }
+
+    /// The queue of requests of the CPU of the current task, and every queue
+    /// of requests from it on, in the order of the queues.
+    fn request_queues_from_here(&self) -> (&Queue, impl Iterator<Item = &Queue>) {
         // SAFETY: reads the number of the CPU of the current task.
         let cpu = unsafe { bindings::raw_smp_processor_id() } as usize;
-        let first = self.queues.len() - self.request_queues.get();
-        &self.queues[first + cpu % self.request_queues]
+        let count = self.request_queues.get();
+        let first = self.queues.len() - count;
+        let at = move |step: usize| &*self.queues[first + (cpu + step) % count];
+        (at(0), (0..count).map(at))
     }
 
     /// The queue of the listen chains and of the reset chain.
@@ -609,13 +617,22 @@ impl Channel {
     /// the queue has enough free descriptors for it, with the wait given by
     /// `wait`. `EIO` for more descriptors than a chain of the device can use,
     /// and `ENOTCONN` once the channel is shut, also during the wait.
+    ///
+    /// A queue of this CPU without room is not waited for while the queue of
+    /// another CPU has room: the chain goes there, since the device returns
+    /// each chain to its channel whatever queue carried it.
     pub fn room(&self, descriptors: usize, wait: Wait) -> Result<Room<'_>> {
-        self.room_on(
-            self.device.queue_here(),
-            ChainKind::Frame,
-            descriptors,
-            wait,
-        )
+        if descriptors > self.device.longest {
+            return Err(EIO);
+        }
+        let slots = self.device.slots(descriptors);
+        let (here, queues) = self.device.request_queues_from_here();
+        for queue in queues {
+            if let Some(room) = queue.free_room(&self.mailbox, ChainKind::Frame, slots, wait)? {
+                return Ok(room);
+            }
+        }
+        here.room(&self.mailbox, ChainKind::Frame, slots, wait)
     }
 
     /// Room on the high-priority queue for a listen chain of `descriptors`,

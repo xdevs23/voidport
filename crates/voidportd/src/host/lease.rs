@@ -120,6 +120,16 @@ pub enum LeaseError {
     Unavailable(#[source] Errno),
 }
 
+impl LeaseError {
+    /// Whether the host never leases nor delegates the inode to this server:
+    /// it belongs to another account and the server lacks `CAP_LEASE`
+    /// (`EACCES`), or its filesystem has no leases (`EINVAL`).
+    #[must_use]
+    pub fn refuses_the_inode(self) -> bool {
+        matches!(self, Self::Unavailable(Errno::ACCESS | Errno::INVAL))
+    }
+}
+
 /// A read lease needs a descriptor open for reading. The break signal goes to
 /// the thread `signalled`.
 ///

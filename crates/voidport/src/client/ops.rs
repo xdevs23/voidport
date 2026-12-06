@@ -998,7 +998,9 @@ impl Client {
             .await
     }
 
-    /// The window counts from the moment this was called.
+    /// The window counts from the moment this was called. A renewal ends a
+    /// renewal period of the pool of the session that granted it, which
+    /// closes the connections that stayed idle for the whole period.
     ///
     /// # Errors
     ///
@@ -1021,13 +1023,18 @@ impl Client {
             data: &[],
             overflow: Overflow::Fault,
         };
-        self.call_on::<_, RenewResponse, _, counts::Nothing>(
-            Origin::detached(caller),
-            &request,
-            window,
-        )
-        .await
-        .map(|(window, generation)| Granted { window, generation })
+        let (window, generation) = self
+            .call_on::<_, RenewResponse, _, counts::Nothing>(
+                Origin::detached(caller),
+                &request,
+                window,
+            )
+            .await?;
+        let granted = Granted { window, generation };
+        if let Some(pool) = self.serving(generation) {
+            pool.renewed(granted.renewal());
+        }
+        Ok(granted)
     }
 
     /// A flush whose connection died is moot, as a release is: the record

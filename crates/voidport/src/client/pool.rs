@@ -8,7 +8,7 @@ use voidport_memory::{Attempt, Buffer, Memory, Refused};
 use voidport_session::Instant;
 use voidport_session::handshake::Failure;
 use voidport_session::pool::{
-    Cell, Cells, DialFailed, Install, Joined, Loss, Next, Open, Place, Remaining, Retire,
+    Cell, Cells, DialFailed, Install, Joined, Loss, Next, Open, Place, Remaining, Renewal, Retire,
     Subscription, Take, Taking, Unsubscribed,
 };
 use voidport_session::settling::AfterLoss;
@@ -275,42 +275,48 @@ impl Pool {
     }
 
     pub async fn take(self: &Arc<Self>) -> Result<Checkout, Ended> {
-        let mut taking = Taking::default();
+        let mut taker = Taker {
+            pool: self,
+            taking: Taking::default(),
+        };
         loop {
             let changed = self.changed.notified();
             let now = self.now();
-            let next = match self.lock().take(&taking, now) {
+            let next = match self.lock().take(&mut taker.taking, now) {
                 Ok(Take::Idle(open)) => return Ok(self.checkout(open.into())),
                 Ok(Take::Next(next)) => Ok(next),
                 Err(broken) => Err(broken),
             };
             match next {
-                Ok(Next::Dial) => match self.dial().await {
-                    Ok(checkout) => return Ok(checkout),
-                    Err(Dialed::Ended) => return Err(Ended),
-                    Err(Dialed::Failed(failure, reason)) => {
-                        let (now, seed) = (self.now(), super::seed());
-                        let mut core = self.lock();
-                        let ping = match core.dial_failed(&mut taking, failure, now, seed) {
-                            Ok(DialFailed::TakeAgain) => None,
-                            Ok(DialFailed::Ping(subscribed)) => Some(Placed::from(subscribed)),
-                            Ok(DialFailed::SessionEnds) => {
-                                drop(core);
-                                self.end(reason);
-                                return Err(Ended);
-                            }
-                            Err(InvariantError) => {
-                                drop(core);
-                                self.inconsistent();
-                                return Err(Ended);
-                            }
-                        };
-                        drop(core);
-                        if let Some(subscribed) = ping {
-                            self.spawn_ping(subscribed);
+                Ok(Next::Dial) => {
+                    let dial = DialInProgress { pool: self };
+                    let (failure, reason) = match self.dial().await {
+                        Ok(checkout) => return Ok(checkout),
+                        Err(Dialed::Ended) => return Err(Ended),
+                        Err(Dialed::Failed(failure, reason)) => (failure, reason),
+                    };
+                    let (now, seed) = (self.now(), super::seed());
+                    let mut core = self.lock();
+                    let ping = match core.dial_failed(&mut taker.taking, failure, now, seed) {
+                        Ok(DialFailed::TakeAgain) => None,
+                        Ok(DialFailed::Ping(subscribed)) => Some(Placed::from(subscribed)),
+                        Ok(DialFailed::SessionEnds) => {
+                            drop(core);
+                            self.end(reason);
+                            return Err(Ended);
                         }
+                        Err(InvariantError) => {
+                            drop(core);
+                            self.inconsistent();
+                            return Err(Ended);
+                        }
+                    };
+                    drop(core);
+                    drop(dial);
+                    if let Some(subscribed) = ping {
+                        self.spawn_ping(subscribed);
                     }
-                },
+                }
                 Ok(Next::Wait) => changed.await,
                 Ok(Next::WaitForThePoolUntil(at) | Next::WaitUntil(at)) => {
                     let at = self.origin + at.as_duration();
@@ -372,6 +378,31 @@ impl Pool {
         Ok(self.checkout(placed))
     }
 
+    /// The window of the leases of the session was renewed as `renewal`
+    /// answered, which may end the period that an idle connection stayed
+    /// idle for.
+    pub(crate) fn renewed(&self, renewal: Renewal) {
+        self.lock().renewed(renewal);
+        self.close_idle();
+    }
+
+    /// Closes every connection that the core finds no request needed for a
+    /// while ([`voidport_session::pool::Pool::idle_to_close`]), and its reader
+    /// reports its loss as that of any other.
+    fn close_idle(&self) {
+        loop {
+            let idle = self
+                .lock()
+                .idle_to_close()
+                .map(|open| open.map(|open| Arc::clone(open.connection)));
+            match idle {
+                Ok(Some(connection)) => connection.bury(Death::Closed),
+                Ok(None) => return,
+                Err(InvariantError) => return self.inconsistent(),
+            }
+        }
+    }
+
     fn checkout(self: &Arc<Self>, placed: Placed) -> Checkout {
         Checkout {
             pool: Arc::clone(self),
@@ -384,6 +415,7 @@ impl Pool {
         let given = self.lock().give_back(placed.place);
         self.retire_if(given);
         self.changed.notify_waiters();
+        self.close_idle();
     }
 
     /// No connection becomes idle, so nothing a waiting request waits for
@@ -577,4 +609,38 @@ impl Pool {
 enum Dialed {
     Failed(Failure, Death),
     Ended,
+}
+
+/// A request that takes a connection of the pool. Once it ends, with a
+/// connection or without, also when its future is dropped, the core no
+/// longer counts it among the requests that wait for one.
+struct Taker<'a> {
+    pool: &'a Pool,
+    taking: Taking,
+}
+
+impl Drop for Taker<'_> {
+    fn drop(&mut self) {
+        let stopped = self.pool.lock().stop_taking(&mut self.taking);
+        if stopped.is_err() {
+            self.pool.inconsistent();
+        }
+    }
+}
+
+/// A dial that [`Pool::take`] started, which the core counts until it is
+/// dropped, also when the future of the request is dropped mid-dial. Its
+/// end lets a request that waits for the pool dial.
+struct DialInProgress<'a> {
+    pool: &'a Pool,
+}
+
+impl Drop for DialInProgress<'_> {
+    fn drop(&mut self) {
+        let ended = self.pool.lock().dial_ended();
+        if ended.is_err() {
+            self.pool.inconsistent();
+        }
+        self.pool.changed.notify_waiters();
+    }
 }

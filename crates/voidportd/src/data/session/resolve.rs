@@ -7,6 +7,7 @@ use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::{DirContext, EffectiveMode, HostBacking, Name, NamespacePath, Resolution};
 
 use super::{PrivilegedView, Resolved, Session};
+use crate::data::delegation::{Delegation, OwnChange};
 use crate::data::descriptor_budget::{NodePin, Pinned};
 use crate::data::ino::{InoHold, Numbered};
 use crate::data::node::{
@@ -429,9 +430,14 @@ impl Session {
     /// The site is always a directory descriptor plus a single component, which
     /// confines the entry-modifying syscalls, that take no resolution flags,
     /// contained.
+    ///
+    /// The session gives up its own delegation of the parent first, where
+    /// nothing granted under it turns untrue, so the change does not wait for
+    /// a recall to the guest that asked for it.
     pub fn site(&self, parent: &Node, name: &Name) -> Result<Site, Errno> {
         let namespace = self.namespace();
         parent.require_writable()?;
+        let own_change = parent.delegation().map(Delegation::give_way_to_own_change);
         let guest_name = GuestName {
             parent: parent.id,
             name: name.clone(),
@@ -447,6 +453,7 @@ impl Session {
         let path = parent.context.path().child(name);
         if let Some((directory, fd)) = parent.child_site(name, &backing, &namespace)? {
             return Ok(Site {
+                _own_change: own_change,
                 path,
                 host_path: child_host_path(&directory, &backing, name),
                 directory: fd,
@@ -466,6 +473,7 @@ impl Session {
             return Err(Errno::PERM);
         };
         Ok(Site {
+            _own_change: own_change,
             path,
             directory: NodeFd::detached(directory),
             host_path: backing.clone(),
@@ -556,6 +564,9 @@ pub struct Site {
     /// this mount resolved it.
     pub host_path: HostBacking,
     pub mode: EffectiveMode,
+    /// The change of the session to the parent directory, during which the
+    /// session takes no delegation of it.
+    _own_change: Option<OwnChange>,
 }
 
 impl Site {

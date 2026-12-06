@@ -81,15 +81,26 @@ pub struct Open<'a, C> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Role {
     /// Idle, between the idle connection given back after it (`above`) and
-    /// the one given back before it (`below`).
+    /// the one given back before it (`below`), since the pool had counted
+    /// `since`.
     Idle {
         above: Option<usize>,
         below: Option<usize>,
+        since: Counted,
     },
     Busy,
     Resting,
     Subscribed,
     Leaving,
+}
+
+/// What a pool counted at one moment: the renewals of the window of the
+/// leases that the adapter reported, and the requests that took an idle
+/// connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Counted {
+    pub(super) renewals: u64,
+    pub(super) idle_takes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,26 +263,40 @@ impl<C, S: Cells<C>> Storage<C, S> {
     }
 }
 
+/// The idle connections, from the one given back last (`top`) to the one
+/// given back first (`bottom`).
 #[derive(Debug, Default)]
 pub(super) struct Idle {
     pub(super) top: Option<usize>,
+    pub(super) bottom: Option<usize>,
 }
 
 impl Idle {
     pub(super) fn only(index: usize) -> Self {
-        Self { top: Some(index) }
+        Self {
+            top: Some(index),
+            bottom: Some(index),
+        }
     }
 
+    /// Puts the connection at `index` on top, idle since the pool had counted
+    /// `since`.
     pub(super) fn push<C, S: Cells<C>>(
         &mut self,
         storage: &mut Storage<C, S>,
         index: usize,
+        since: Counted,
     ) -> Result<(), InvariantError> {
         let below = self.top;
-        if let Some(below) = below {
-            set_above(storage, below, Some(index))?;
+        match below {
+            Some(below) => set_above(storage, below, Some(index))?,
+            None => self.bottom = Some(index),
         }
-        *storage.role_mut(index)? = Role::Idle { above: None, below };
+        *storage.role_mut(index)? = Role::Idle {
+            above: None,
+            below,
+            since,
+        };
         self.top = Some(index);
         Ok(())
     }
@@ -284,7 +309,10 @@ impl Idle {
             return Ok(None);
         };
         let role = storage.role_mut(top)?;
-        let Role::Idle { above: None, below } = *role else {
+        let Role::Idle {
+            above: None, below, ..
+        } = *role
+        else {
             return Err(InvariantError);
         };
         *role = Role::Busy;
@@ -304,8 +332,10 @@ impl Idle {
             None if self.top == Some(index) => self.top = below,
             None => return Err(InvariantError),
         }
-        if let Some(below) = below {
-            set_above(storage, below, above)?;
+        match below {
+            Some(below) => set_above(storage, below, above)?,
+            None if self.bottom == Some(index) => self.bottom = above,
+            None => return Err(InvariantError),
         }
         Ok(())
     }

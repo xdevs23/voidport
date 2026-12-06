@@ -265,6 +265,13 @@ even for read-only maps, so files opened only read-only fall back cleanly to
 direct RPC reads while writable handles (and read-only handles sharing an open
 writable file) use DAX directly.
 
+`vhost-user-test-device-pci` has one interrupt vector, so the guest drives it
+with a legacy INTx interrupt. On a machine whose IO-APIC QEMU emulates in user
+space, such as `microvm` with its default `kernel-irqchip=split`, QEMU 11.1.2
+can lose such an interrupt, and requests through the device stall until
+another interrupt reaches the guest. `q35` with the default in-kernel IO-APIC
+is not affected.
+
 ## Follow a namespace
 
 `voidport subscribe URL` prints one JSON object per line: a `snapshot` of

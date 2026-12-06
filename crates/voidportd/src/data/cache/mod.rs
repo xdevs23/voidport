@@ -55,7 +55,7 @@ pub use lease::Pages;
 use lease::{Kept, Lease, Then};
 
 use crate::data::descriptor_budget::{AskedBack, IdleLease, LeaseHolder, OpenFailed};
-use crate::data::leases::{LeaseFile, Leases};
+use crate::data::leases::{LeaseFile, LeaseNotPlaced, Leases};
 use crate::data::locks::FollowsDescription;
 use crate::data::recall::{Delivery, Recalls};
 use crate::data::unnamed::NodeFd;
@@ -94,6 +94,10 @@ struct State {
     /// lease of another process, which every wait of the cache for such a
     /// break shares ([`FileCache::break_ended`]).
     breaking: Option<Breaking>,
+    /// The host refused the lease in a way it answers every try alike
+    /// ([`crate::host::lease::LeaseError::refuses_the_inode`]), so an open
+    /// does not try again.
+    refused: bool,
 }
 
 /// The state of a cache, locked. Its presence is published when the lock is
@@ -447,12 +451,16 @@ impl FileCache {
             self.retake(state);
             return;
         };
-        if state.widening_replaces(description) {
+        if state.refused || state.widening_replaces(description) {
             return;
         }
         let file = LeaseFile::new(&self.leases, Arc::clone(description), None, self);
-        if self.leases.take(file.fd(), file.kind()).is_ok() {
-            state.lease_taken(file);
+        match self.leases.take(file.fd(), file.kind()) {
+            Ok(()) => state.lease_taken(file),
+            Err(LeaseNotPlaced::Host(refused)) if refused.refuses_the_inode() => {
+                state.refused = true;
+            }
+            Err(LeaseNotPlaced::Host(_) | LeaseNotPlaced::Stopping) => {}
         }
     }
 
