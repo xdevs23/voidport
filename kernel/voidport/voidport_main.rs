@@ -25,6 +25,7 @@ mod diag;
 mod dir;
 mod direct;
 mod fault;
+mod file_mapping;
 mod file_ops;
 mod folio;
 mod fs;

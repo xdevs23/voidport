@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use super::server::{SHORT_WINDOW_NS, WINDOW_NS};
+use super::server::page;
 use super::writable::{
     FIRST_FILE, Held, Mapping, Peer, Received, mount, path, pattern, reads_of, unmount,
 };
+use crate::supervision::{Supervision, fork_child};
 use crate::{Result, load_module, unload_module};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
@@ -18,6 +20,8 @@ const UNTIL_CLOSE: u64 = FIRST_FILE + 3;
 const WRITTEN: u64 = FIRST_FILE + 4;
 const GRANTED: u64 = FIRST_FILE + 5;
 const CROSSED: u64 = FIRST_FILE + 6;
+const FORKED: u64 = FIRST_FILE + 7;
+const THREADED: u64 = FIRST_FILE + 8;
 const SIZE: u64 = 10_000;
 
 fn read(name: &str) -> Result<Vec<u8>> {
@@ -30,7 +34,9 @@ fn file(name: &str, held: impl FnOnce(Held) -> Held) -> Held {
 
 /// A mount caches the pages of a file while the peer leases the file to it,
 /// drops them when the peer recalls the lease or stops granting a window, and
-/// reads a file opened without a lease by the peer every time.
+/// reads a file opened without a lease by the peer every time, also to lock
+/// a private mapping of it in memory. A page a fault read with the lock of
+/// its mapping released goes only to the retry of that fault.
 pub(crate) fn run() -> Result {
     load_module()?;
     let peer = Peer::new(vec![
@@ -41,10 +47,14 @@ pub(crate) fn run() -> Result {
         file("written", |held| held),
         file("granted", Held::granted),
         file("crossed", Held::granted),
+        file("forked", Held::uncached),
+        file("threaded", Held::uncached),
     ]);
     let session = mount(&peer, "")?;
     recall_drops_cached_pages(&peer)?;
     uncached_file_is_read_from_the_peer(&peer)?;
+    killed_fork_leaves_its_parent_no_failure(&peer)?;
+    page_of_another_thread_is_not_mapped_after_a_discard(&peer)?;
     subscription_is_made_again(&peer)?;
     recall_waits_for_a_read_in_flight(&peer)?;
     open_for_the_handle_drops_cached_pages(&peer)?;
@@ -93,6 +103,72 @@ fn uncached_file_is_read_from_the_peer(peer: &Peer) -> Result {
     );
     let private = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_PRIVATE)?;
     assert_eq!(private.bytes(), pattern(0, 0..SIZE));
+    drop(private);
+    // The population of the range runs each retry of a fault as a first
+    // fault, which finds the page that the fault before it read.
+    let locked = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_PRIVATE)?;
+    peer.take();
+    locked.lock()?;
+    let mut offsets: Vec<u64> = reads_of(UNCACHED, &peer.take())
+        .iter()
+        .map(|read| read.offset)
+        .collect();
+    offsets.sort_unstable();
+    assert_eq!(offsets, page_offsets()?);
+    assert_eq!(locked.bytes(), pattern(0, 0..SIZE));
+    Ok(())
+}
+
+/// The offset of each page of a file of `SIZE` bytes.
+fn page_offsets() -> Result<Vec<u64>> {
+    let page = page()?;
+    Ok((0..SIZE.div_ceil(page)).map(|index| index * page).collect())
+}
+
+/// A child that a fork made is killed while its fault of a private mapping
+/// of an unleased file waits for the peer. The failure of that fault belongs
+/// to the child, so the parent's own fault of the page reads it.
+fn killed_fork_leaves_its_parent_no_failure(peer: &Peer) -> Result {
+    let file = File::open(path("forked"))?;
+    let mapping = Mapping::new(&file, SIZE as usize, libc::PROT_READ, libc::MAP_PRIVATE)?;
+    peer.take();
+    peer.withhold(&[Opcode::Read]);
+    let supervision = Supervision::new();
+    let child = fork_child(|| libc::c_int::from(mapping.byte(0)));
+    peer.wait(|fresh| !reads_of(FORKED, fresh).is_empty())?;
+    supervision.kill_and_reap(child, "the fault of the forked child")?;
+    peer.send_withheld();
+    peer.take();
+    assert_eq!(mapping.bytes(), pattern(0, 0..SIZE));
+    assert!(reads_of(FORKED, &peer.take()).iter().any(|read| read.offset == 0));
+    Ok(())
+}
+
+/// Two threads fault one page of a private mapping of an unleased file, and
+/// the second one's read is answered only after the first one mapped the
+/// page, so the retry of the second finds the page mapped and leaves its read
+/// untaken. After the page is discarded and the peer changed the file, the
+/// next fault reads the new bytes instead of that old read.
+fn page_of_another_thread_is_not_mapped_after_a_discard(peer: &Peer) -> Result {
+    let file = File::open(path("threaded"))?;
+    let mapping = Mapping::new(&file, SIZE as usize, libc::PROT_READ, libc::MAP_PRIVATE)?;
+    peer.take();
+    peer.withhold(&[Opcode::Read]);
+    std::thread::scope(|threads| -> Result {
+        let first = threads.spawn(|| mapping.byte(0));
+        peer.wait(|fresh| reads_of(THREADED, fresh).len() == 1)?;
+        let second = threads.spawn(|| mapping.byte(0));
+        peer.wait(|fresh| reads_of(THREADED, fresh).len() == 2)?;
+        peer.answer_oldest_withheld()?;
+        let first = first.join().map_err(|_| "the first thread panicked")?;
+        peer.send_withheld();
+        let second = second.join().map_err(|_| "the second thread panicked")?;
+        assert_eq!([first, second], [pattern(0, 0..1)[0]; 2]);
+        Ok(())
+    })?;
+    peer.replace_content(THREADED, pattern(1, 0..SIZE))?;
+    mapping.discard()?;
+    assert_eq!(mapping.bytes(), pattern(1, 0..SIZE));
     Ok(())
 }
 

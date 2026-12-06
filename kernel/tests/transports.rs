@@ -432,12 +432,13 @@ pub fn dax_coherence(mount: &Mount) -> io::Result<()> {
 
 /// A shared mapping of a leased file maps the page frames of the DAX window,
 /// and so does a shared mapping of a descriptor open for reading only beside
-/// it. A read of another descriptor, and that mapping, show a store through
-/// it at once. A change of the file on the host recalls the lease, which
-/// takes the one extent of the file back before the host goes ahead, so the
-/// mapping shows the bytes the host wrote through a new extent of the two
-/// pages, and a truncation on the host takes that extent back and leaves the
-/// guest an extent of the page it kept, failing an access past it.
+/// it. A read of another descriptor, that mapping, and a private mapping
+/// locked in memory show a store through it at once. A change of the file on
+/// the host recalls the lease, which takes the one extent of the file back
+/// before the host goes ahead, so the mapping shows the bytes the host wrote
+/// through a new extent of the two pages, and a truncation on the host takes
+/// that extent back and leaves the guest an extent of the page it kept,
+/// failing an access past it.
 fn dax_leased(mount: &Mount) -> io::Result<()> {
     let path = mount.file(DAX_LEASED_FILE);
     let file = OpenOptions::new().read(true).write(true).open(&path)?;
@@ -480,6 +481,17 @@ fn dax_leased(mount: &Mount) -> io::Result<()> {
         DAX_GUEST_BYTES,
         "the read-only shared mapping after a store through the writable one",
     );
+    let private = Mapping::new(&reader, len, libc::PROT_READ, libc::MAP_PRIVATE)?;
+    // The population of the range runs each retry of a fault as a first
+    // fault, and each fault of a page that a store through the window may
+    // have changed behind the page cache drops its folio.
+    private.lock()?;
+    require_same(
+        private.first_bytes(DAX_GUEST_BYTES.len()),
+        DAX_GUEST_BYTES,
+        "a locked private mapping beside the DAX mapping",
+    );
+    drop(private);
     drop(read_only);
     drop(reader);
     let recalled = dax_counts_during(|| host("dax-host-check-and-write"))?;

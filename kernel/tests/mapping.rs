@@ -63,6 +63,17 @@ impl Mapping {
         }
     }
 
+    /// Locks the pages of the mapping in memory, which faults each of them
+    /// in first, as `mlock` does.
+    fn lock(&self) -> io::Result<()> {
+        // SAFETY: the range is the whole live mapping this object owns.
+        if unsafe { libc::mlock(self.address, self.len) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     /// Copies the byte at `offset` of the mapping into a pipe. A fault the
     /// module fails ends that copy with EFAULT, where a load would raise
     /// SIGBUS.

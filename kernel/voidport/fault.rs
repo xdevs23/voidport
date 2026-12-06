@@ -2,9 +2,13 @@
 
 //! The waits of a fault of a mapping of a voidport file for the server.
 
+pub(crate) mod pending;
+
 use kernel::bindings;
 use kernel::page::PAGE_SIZE;
 use kernel::prelude::*;
+
+use crate::direct::PageUnreadable;
 
 /// How a fault that waits for the server holds the lock of its mapping.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,4 +71,34 @@ pub(crate) unsafe fn retry_with_lock_released(
 /// The byte offset in the file of the page at `pgoff` of a mapping.
 pub(crate) fn offset_of_page(pgoff: c_ulong) -> Option<u64> {
     u64::try_from(pgoff).ok()?.checked_mul(PAGE_SIZE as u64)
+}
+
+/// Why a fault maps no page.
+#[derive(Clone, Copy)]
+pub(crate) enum FaultFailure {
+    /// The fault found no memory for what it allocates itself.
+    OutOfMemory,
+    /// The page could not be refreshed or read. A status of the server,
+    /// `ENOMEM` among them, ends here, so it never makes the kernel reclaim
+    /// memory and run the fault again.
+    Unserved,
+}
+
+impl FaultFailure {
+    /// The reason the fault returns.
+    pub(crate) fn reason(self) -> bindings::vm_fault_t {
+        match self {
+            Self::OutOfMemory => bindings::vm_fault_reason_VM_FAULT_OOM,
+            Self::Unserved => bindings::vm_fault_reason_VM_FAULT_SIGBUS,
+        }
+    }
+}
+
+impl From<PageUnreadable> for FaultFailure {
+    fn from(unreadable: PageUnreadable) -> Self {
+        match unreadable {
+            PageUnreadable::OutOfMemory => Self::OutOfMemory,
+            PageUnreadable::ReadFailed => Self::Unserved,
+        }
+    }
 }

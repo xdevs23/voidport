@@ -96,6 +96,10 @@ pub(super) struct Mapping {
     len: usize,
 }
 
+// SAFETY: the mapping is memory of the process, which every thread of it may
+// read, and the object only owns its unmapping, which needs exclusive access.
+unsafe impl Sync for Mapping {}
+
 impl Mapping {
     /// A mapping of the first `len` bytes of `file` with `protection` and
     /// `flags`, as `mmap` takes them.
@@ -144,6 +148,27 @@ impl Mapping {
         unsafe { std::slice::from_raw_parts(self.address, self.len) }.to_vec()
     }
 
+    /// The byte at `offset` of a mapping created with `PROT_READ`, read with
+    /// one load.
+    pub(super) fn byte(&self, offset: usize) -> u8 {
+        assert!(offset < self.len);
+        // SAFETY: the offset is inside the live mapping, which the caller
+        // created readable.
+        unsafe { self.address.add(offset).read_volatile() }
+    }
+
+    /// Discards the pages the mapping maps, so the next access of each page
+    /// faults again, as `MADV_DONTNEED` does.
+    pub(super) fn discard(&self) -> std::io::Result<()> {
+        // SAFETY: the range is the whole live mapping, whose private pages
+        // the process gives up.
+        if unsafe { libc::madvise(self.address.cast(), self.len, libc::MADV_DONTNEED) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
     pub(super) fn store(&self, seed: u8, range: Range<u64>) {
         let bytes = pattern(seed, range.clone());
         assert!(range.end as usize <= self.len);
@@ -156,6 +181,17 @@ impl Mapping {
                 bytes.len(),
             )
         };
+    }
+
+    /// Locks the pages of the mapping in memory, which faults each of them
+    /// in first, as `mlock` does.
+    pub(super) fn lock(&self) -> std::io::Result<()> {
+        // SAFETY: the range is the whole live mapping.
+        if unsafe { libc::mlock(self.address.cast(), self.len) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 
     /// Whether a page of the mapped range of the file is in the page cache.
@@ -691,6 +727,19 @@ impl Peer {
     pub(super) fn answer_withheld(&self) -> Result {
         self.withhold(&[]);
         self.write_withheld()
+    }
+
+    /// Answers the oldest withheld reply and goes on withholding the others
+    /// and the replies to come.
+    pub(super) fn answer_oldest_withheld(&self) -> Result {
+        self.log.wait(|log| log.withholding.is_empty())?;
+        let oldest = {
+            let mut withheld = self.withheld.lock().unwrap();
+            (!withheld.is_empty()).then(|| withheld.remove(0))
+        };
+        let (mut connection, reply) = oldest.ok_or("the peer withholds no reply")?;
+        connection.write_all(&reply)?;
+        Ok(())
     }
 
     fn write_withheld(&self) -> Result {

@@ -146,6 +146,41 @@ impl Drop for Folio {
     }
 }
 
+/// An uptodate folio of a page cache, which the value keeps from being freed
+/// until it is dropped.
+pub(crate) struct ReadCached(*mut bindings::folio);
+
+// SAFETY: the value holds only a reference to the folio, which any task may
+// give back.
+unsafe impl Send for ReadCached {}
+
+impl ReadCached {
+    /// The folio of the page at `index` of `file`, read into its page cache
+    /// when the cache does not hold it.
+    ///
+    /// # Safety
+    ///
+    /// `file` is a live voidport file, whose invalidate lock the caller holds
+    /// shared, and the caller holds no folio of it.
+    pub(crate) unsafe fn read(file: *mut bindings::file, index: c_ulong) -> Result<Self> {
+        // SAFETY: the caller promises a live file, whose mapping lives as
+        // long, under the invalidate lock that the read expects. The read
+        // fills a missing folio with `read_folio` of the mapping.
+        let folio = from_err_ptr(unsafe {
+            bindings::read_cache_folio((*file).f_mapping, index, None, file)
+        })?;
+        Ok(Self(folio))
+    }
+}
+
+impl Drop for ReadCached {
+    fn drop(&mut self) {
+        // SAFETY: this value has a reference to the folio, which it gives
+        // back.
+        unsafe { put_folio(self.0) };
+    }
+}
+
 /// A locked folio whose read the holder of this value ends. A value dropped
 /// before its read ends ends the read as failed.
 pub(crate) struct ReadFolio(*mut bindings::folio);

@@ -33,7 +33,7 @@ const FILE_OPERATIONS: bindings::file_operations = bindings::file_operations {
     fsync: Some(fsync),
     lock: Some(crate::lock::lock),
     flock: Some(crate::lock::flock),
-    mmap: Some(crate::writeback::mmap),
+    mmap: Some(crate::file_mapping::mmap),
     llseek: Some(llseek),
     ..pin_init::zeroed()
 };
