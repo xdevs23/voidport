@@ -18,7 +18,7 @@ use voidport_proto::ops::file::{
 };
 use voidport_session::cleanup::{
     forget_discharge, AfterPass, Backlog, Charge, Discharge, Disposition, Forgot, List, Listing,
-    ReferenceCount, Retirement, SessionState, WorkerStep, Written,
+    PassList, ReferenceCount, Retirement, SessionState, WorkerStep, Written,
 };
 use voidport_session::forgets::Count;
 use voidport_session::time::Instant;
@@ -391,6 +391,15 @@ impl Cleanup {
         }
     }
 
+    /// Whether a pass attempts the record before the forgets of lookups: a
+    /// record that gives back a handle, a lock or the locks of a process.
+    fn goes_ahead(&self) -> bool {
+        match self.ownership {
+            Ownership::Handle { .. } | Ownership::Lock { .. } | Ownership::Flush { .. } => true,
+            Ownership::Node { .. } | Ownership::Directory { .. } => false,
+        }
+    }
+
     fn key(&self) -> Option<(Kind, u64)> {
         match &self.ownership {
             Ownership::Node { scalar, .. } => Some((Kind::Node, scalar.id?)),
@@ -683,6 +692,12 @@ impl Records {
         self.backlog.step(now)
     }
 
+    /// The records that arrived during the pass in progress and go ahead of
+    /// the forgets left in it.
+    pub(crate) fn take_ahead(&mut self) -> ArrivedAhead {
+        self.backlog.take_ahead()
+    }
+
     /// The refused records are attempted at the next step of the worker:
     /// those of a session that ended end with it, and the others may be
     /// written on a session or connection that started.
@@ -911,46 +926,131 @@ impl Records {
     }
 }
 
-/// An exclusively owned list with iterative removal and destruction.
+/// Records linked through [`Cleanup::next`], taken from the front. A chain
+/// drops one record at a time, so a long chain never recurses.
 #[derive(Default)]
-pub(crate) struct Batch(References);
+struct RecordChain(References);
 
-impl Batch {
-    /// Order a detached batch outside the records mutex without allocating.
-    pub(crate) fn oldest_first(self) -> Self {
-        let mut ordered = Self::default();
-        for cleanup in self {
-            ordered.push(cleanup);
-        }
-        ordered
-    }
-}
-
-impl List for Batch {
-    type Record = KBox<Cleanup>;
-
-    fn push(&mut self, mut cleanup: KBox<Cleanup>) {
+impl RecordChain {
+    fn push_front(&mut self, mut cleanup: KBox<Cleanup>) {
         cleanup.next = self.0.take();
         self.0 = Some(cleanup);
+    }
+
+    fn pop_front(&mut self) -> Option<KBox<Cleanup>> {
+        let mut cleanup = self.0.take()?;
+        self.0 = cleanup.next.take();
+        Some(cleanup)
     }
 
     fn is_empty(&self) -> bool {
         self.0.is_none()
     }
-}
 
-impl Iterator for Batch {
-    type Item = KBox<Cleanup>;
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut cleanup = self.0.take()?;
-        self.0 = cleanup.next.take();
-        Some(cleanup)
+    /// The records of `older` and then those of `newer`, given newest first,
+    /// oldest first. Orders detached chains outside the records mutex without
+    /// allocating.
+    fn oldest_first(older: Self, newer: Self) -> Self {
+        let mut ordered = Self::default();
+        for mut chain in [newer, older] {
+            while let Some(cleanup) = chain.pop_front() {
+                ordered.push_front(cleanup);
+            }
+        }
+        ordered
     }
 }
 
-impl Drop for Batch {
+impl Drop for RecordChain {
     fn drop(&mut self) {
-        while self.next().is_some() {}
+        while self.pop_front().is_some() {}
+    }
+}
+
+/// The records that arrive in the backlog, newest first. The records that
+/// give back a handle, a lock or the locks of a process go ahead of the
+/// forgets of lookups ([`Pass`](voidport_session::cleanup::Pass)).
+#[derive(Default)]
+pub(crate) struct Batch {
+    ahead: RecordChain,
+    forgets: RecordChain,
+}
+
+impl Batch {
+    /// The records of `refused` and then those of `arrived`, in the order of
+    /// a pass.
+    pub(crate) fn into_pass(refused: Self, arrived: Self) -> PassBatch {
+        PassBatch {
+            ahead: RecordChain::oldest_first(refused.ahead, arrived.ahead),
+            forgets: RecordChain::oldest_first(refused.forgets, arrived.forgets),
+        }
+    }
+
+    fn chain_for(&mut self, cleanup: &Cleanup) -> &mut RecordChain {
+        if cleanup.goes_ahead() {
+            &mut self.ahead
+        } else {
+            &mut self.forgets
+        }
+    }
+}
+
+impl List for Batch {
+    type Record = KBox<Cleanup>;
+    type Ahead = ArrivedAhead;
+
+    fn push(&mut self, cleanup: KBox<Cleanup>) {
+        self.chain_for(&cleanup).push_front(cleanup);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ahead.is_empty() && self.forgets.is_empty()
+    }
+
+    fn take_ahead(&mut self) -> ArrivedAhead {
+        ArrivedAhead(core::mem::take(&mut self.ahead))
+    }
+}
+
+/// The records that arrived during a pass to go ahead of the forgets left in
+/// it, newest first.
+pub(crate) struct ArrivedAhead(RecordChain);
+
+impl ArrivedAhead {
+    pub(crate) fn into_oldest_first(self) -> AheadBatch {
+        AheadBatch(RecordChain::oldest_first(RecordChain::default(), self.0))
+    }
+}
+
+/// The records of one pass, each kind oldest first.
+pub(crate) struct PassBatch {
+    ahead: RecordChain,
+    forgets: RecordChain,
+}
+
+impl PassList for PassBatch {
+    type Record = KBox<Cleanup>;
+    type Ahead = AheadBatch;
+
+    fn next_ahead(&mut self) -> Option<KBox<Cleanup>> {
+        self.ahead.pop_front()
+    }
+
+    fn next_forget(&mut self) -> Option<KBox<Cleanup>> {
+        self.forgets.pop_front()
+    }
+}
+
+/// The records that arrived during a pass to go ahead of the forgets left in
+/// it, oldest first.
+#[derive(Default)]
+pub(crate) struct AheadBatch(RecordChain);
+
+impl Iterator for AheadBatch {
+    type Item = KBox<Cleanup>;
+
+    fn next(&mut self) -> Option<KBox<Cleanup>> {
+        self.0.pop_front()
     }
 }
 

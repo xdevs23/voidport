@@ -527,6 +527,7 @@ let
 
     peer_case lock-wait --record-locks
     peer_case closed-locks --closed-locks
+    peer_case cleanup-order --cleanup-order
 
     ${lib.optionalString (configuration == "debug") ''
       peer_case allocation-faults --allocation-faults

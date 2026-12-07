@@ -5,6 +5,10 @@
 //! the session that admitted the reference
 //! ([`Machine::serving`](crate::reconnect::Machine::serving)).
 
+mod pass;
+
+pub use pass::{Pass, PassList};
+
 use crate::backoff::Pauses;
 use crate::time::{DeadlineVerdict, Instant, deadline_verdict};
 
@@ -281,8 +285,16 @@ impl Listing {
 
 pub trait List: Default {
     type Record;
+    /// The records that a pass attempts before the others, in the form that
+    /// [`List::take_ahead`] returns.
+    type Ahead;
     fn push(&mut self, record: Self::Record);
     fn is_empty(&self) -> bool;
+
+    /// Takes the records that a pass attempts before the others, and leaves
+    /// the others.
+    #[must_use]
+    fn take_ahead(&mut self) -> Self::Ahead;
 }
 
 /// A refused attempt leaves the references owed, and no event tells when an
@@ -334,6 +346,14 @@ impl<L: List> Backlog<L> {
 
     pub fn arrive(&mut self, record: L::Record) {
         self.arrived.push(record);
+    }
+
+    /// The records that arrived during the pass in progress and join that
+    /// pass ([`List::take_ahead`]) between the forgets of the pass
+    /// ([`Pass::next`]). The other records wait for the next pass.
+    #[must_use]
+    pub fn take_ahead(&mut self) -> L::Ahead {
+        self.arrived.take_ahead()
     }
 
     /// Whether the record of admitted references waits in the records until
@@ -439,6 +459,7 @@ mod tests {
 
     impl List for Vec<u32> {
         type Record = u32;
+        type Ahead = Vec<u32>;
 
         fn push(&mut self, record: u32) {
             Vec::push(self, record);
@@ -446,6 +467,15 @@ mod tests {
 
         fn is_empty(&self) -> bool {
             <[u32]>::is_empty(self)
+        }
+
+        /// The records below 100 go ahead.
+        fn take_ahead(&mut self) -> Self {
+            let (ahead, others) = core::mem::take(self)
+                .into_iter()
+                .partition(|&record| record < 100);
+            *self = others;
+            ahead
         }
     }
 
@@ -638,6 +668,29 @@ mod tests {
             }
         );
         assert_eq!(backlog.step(now), WorkerStep::Sleep);
+    }
+
+    #[test]
+    fn records_that_go_ahead_join_the_pass_in_progress_and_the_others_wait_for_the_next() {
+        let now = Instant::from_nanos(7);
+        let mut backlog = backlog();
+        backlog.arrive(100);
+        let WorkerStep::Pass { arrived, .. } = backlog.step(now) else {
+            panic!("an arrival runs a pass");
+        };
+        assert_eq!(arrived, [100]);
+        for record in [101, 1, 102, 2] {
+            backlog.arrive(record);
+        }
+        assert_eq!(backlog.take_ahead(), [1, 2], "in the order they arrived");
+        assert_eq!(backlog.take_ahead(), [], "each record is taken once");
+        assert_eq!(
+            backlog.step(now),
+            WorkerStep::Pass {
+                refused: vec![],
+                arrived: vec![101, 102],
+            }
+        );
     }
 
     #[test]

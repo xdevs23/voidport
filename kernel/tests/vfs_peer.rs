@@ -17,6 +17,8 @@ use voidport_proto::opcode::Opcode;
 mod allocation;
 #[path = "vfs_answered.rs"]
 mod answered;
+#[path = "vfs_cleanup_order.rs"]
+mod cleanup_order;
 #[path = "vfs_closed_locks.rs"]
 mod closed_locks;
 #[path = "vfs_concurrency.rs"]
@@ -80,6 +82,7 @@ mod writes;
 
 pub(super) use allocation::run as allocation_faults;
 pub(super) use answered::run as signal_answered;
+pub(super) use cleanup_order::run as cleanup_order;
 pub(super) use closed_locks::run as closed_locks;
 pub(super) use concurrency::run as concurrency;
 pub(super) use cuts::{Cleanup, cleanup_send_failure, connection_threads, flaps, shared_node};

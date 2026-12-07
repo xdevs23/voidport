@@ -5,11 +5,11 @@ use core::time::Duration;
 use kernel::prelude::*;
 use kernel::sync::lock::{Backend, Guard};
 use kernel::sync::{Arc, CondVar, CondVarTimeoutResult};
-use voidport_session::cleanup::{WorkerStep, Written};
+use voidport_session::cleanup::{Pass, WorkerStep, Written};
 use voidport_session::time::{deadline_verdict, DeadlineVerdict};
 
 use super::Session;
-use crate::cleanup::Connections;
+use crate::cleanup::{Batch, Connections};
 use crate::clock::{now, timeout_of};
 use crate::connection::{Connection, Death};
 use crate::thread::Thread;
@@ -55,7 +55,15 @@ impl Session {
 }
 
 /// The one teardown-owned cleanup worker. A detached batch is reversed to
-/// process oldest first; arrivals cannot indefinitely postpone an older batch.
+/// process oldest first, with Releases, unlocks and Flushes ahead of forgets.
+/// Once the pass arrives at the forgets, each forget record is followed by one
+/// Release, unlock or Flush that arrived during the pass, oldest first. Such
+/// an arrival waits for at most one forget record beyond the arrivals before
+/// it, where the record of the forgets of a directory listing counts as one,
+/// and at least every other attempt is a forget record of the pass, so
+/// arrivals at any rate leave every other attempt to the forgets. Forgets that
+/// arrive wait for the next pass, and so do the Releases, unlocks and Flushes
+/// that arrive once the forgets of the pass ran out.
 fn cleanup(session: &Session) {
     let _scope = crate::task::NoFsScope::enter();
     let mut sleeps = Sleeps::Interruptible;
@@ -76,7 +84,12 @@ fn cleanup(session: &Session) {
             WorkerStep::Exit => return,
         };
         drop(records);
-        for cleanup in Iterator::chain(refused.oldest_first(), arrived.oldest_first()) {
+        let mut pass = Pass::new(Batch::into_pass(refused, arrived));
+        let take_arrived = || {
+            let arrived = session.records.lock().take_ahead();
+            arrived.into_oldest_first()
+        };
+        while let Some(cleanup) = pass.next(take_arrived) {
             if let Some(cleanup) = crate::cleanup::discharge(cleanup, session) {
                 session.records.lock().finish_cleanup(cleanup);
             }

@@ -170,6 +170,7 @@ enum Mode {
     Permission,
     RecordLocks,
     ClosedLocks,
+    CleanupOrder,
 }
 
 impl std::str::FromStr for Mode {
@@ -237,6 +238,7 @@ impl std::str::FromStr for Mode {
             "--permission" => Self::Permission,
             "--record-locks" => Self::RecordLocks,
             "--closed-locks" => Self::ClosedLocks,
+            "--cleanup-order" => Self::CleanupOrder,
             _ => return Err(format!("unknown argument {argument}")),
         })
     }
@@ -287,5 +289,6 @@ fn main() -> Result {
         Mode::Permission => vfs_peer::permission(),
         Mode::RecordLocks => vfs_peer::record_locks(),
         Mode::ClosedLocks => vfs_peer::closed_locks(),
+        Mode::CleanupOrder => vfs_peer::cleanup_order(),
     }
 }
