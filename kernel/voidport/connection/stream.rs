@@ -16,7 +16,7 @@ use super::{
 use crate::part::Part;
 use crate::socket::{Continued, Stream};
 use crate::task::FatalSignalsOnly;
-use crate::wire::{encode, read_header, read_message, request_len, Caller, Message};
+use crate::wire::{encode, read_header, read_message, request_len, Caller, Message, PieceReader};
 
 const CANCEL_LEN: usize = request_len::<CancelRequest>(0);
 
@@ -119,13 +119,14 @@ impl StreamLink {
     }
 
     /// Feeds the stream of the rest of the reply to the read `request_id`
-    /// through `handoff` until the stream ends, and returns what the reply
-    /// still owes. `rest` is what is left of the piece read last. The
-    /// connection goes back once the stream ended.
+    /// from `source` through `handoff` until the stream ends, and returns
+    /// what the reply still owes. `rest` is what is left of the piece read
+    /// last. The connection goes back once the stream ended.
     fn feed_stream(
         &self,
         connection: &Connection,
         request_id: u64,
+        source: &PieceReader<'_>,
         (handoff, rest): (Arc<StreamHandoff>, u32),
         received: Received,
     ) -> core::result::Result<Received, Death> {
@@ -134,9 +135,23 @@ impl StreamLink {
             Received::Taken | Received::Dropped | Received::Notification(_) => None,
         };
         let cancel = || self.cancel(connection, request_id);
-        ahead::feed(&self.stream, cancel, rest, &handoff)?;
+        ahead::feed(source, cancel, rest, &handoff)?;
+        caught_up(source)?;
         connection.unpark();
         Ok(Received::Callerless(cleanup))
+    }
+}
+
+/// Ends the connection when `source`, the reader of a reply whose closing
+/// piece was read, holds bytes it took in ahead and never read: they belong
+/// to no message, and the next message would start without them.
+fn caught_up(source: &PieceReader<'_>) -> core::result::Result<(), Death> {
+    if source.is_caught_up() {
+        Ok(())
+    } else {
+        Err(Death::Local(
+            "reply ended with unread lookahead bytes buffered",
+        ))
     }
 }
 
@@ -329,7 +344,10 @@ impl Link for StreamLink {
             reply: reply.clone(),
             landing: Some(landing),
         };
-        if let Err(death) = fill(stream, &header, &mut landing, &mut Arrival::Inline) {
+        // The reply is read through one reader, which reads every length
+        // word it takes in ahead before the closing piece of the reply.
+        let source = PieceReader::new(stream);
+        if let Err(death) = fill(&source, &header, &mut landing, &mut Arrival::Inline) {
             return Err(connection.lose(death, removed(landing)));
         }
         if let Err(error) = reply.validate(landing.bytes()) {
@@ -337,13 +355,16 @@ impl Link for StreamLink {
             return Err(connection.lose(death, removed(landing)));
         }
         let Some(streaming) = landing.stream_rest() else {
+            if let Err(death) = caught_up(&source) {
+                return Err(connection.lose(death, removed(landing)));
+            }
             return Ok(reply.end_fill(landing));
         };
         // The rest of the reply is the stream of the read, which this thread
         // feeds before it reads anything else on the connection.
         connection.park(&streaming.0);
         let received = reply.end_fill(landing);
-        self.feed_stream(connection, request_id, streaming, received)
+        self.feed_stream(connection, request_id, &source, streaming, received)
     }
 
     fn drain(&self, _connection: &Connection) -> Result {

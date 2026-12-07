@@ -158,6 +158,108 @@ pub trait Source {
 
     /// Reads and drops `len` bytes.
     fn discard(&self, len: usize) -> Result;
+
+    /// Fills `buf` whole, as [`Source::receive_exact`] does, with bytes that
+    /// `behind` follows in the source.
+    fn receive_exact_before(&self, buf: &mut [u8], _behind: Behind) -> Result {
+        self.receive_exact(buf)
+    }
+}
+
+/// What a source has right behind bytes that a reader receives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Behind {
+    /// Bytes of any kind, more of the same piece among them.
+    Anything,
+    /// The length word of a piece, which follows the last byte of every
+    /// piece.
+    LengthWord,
+}
+
+impl Behind {
+    /// What follows a part of a run of bytes, when `self` follows the run
+    /// and `rest` more bytes of the run follow the part.
+    pub fn after_part(self, rest: usize) -> Self {
+        if rest == 0 {
+            self
+        } else {
+            Self::Anything
+        }
+    }
+}
+
+/// The stream of a connection, read by the one reader of the connection,
+/// which takes in the length word behind a piece in the same receive as the
+/// piece when the word has arrived already, and reads it from there next.
+/// Every length word it takes in is read before the reply of its piece ends,
+/// so the reader reads every message of the stream through the same value.
+pub struct PieceReader<'a> {
+    stream: &'a Stream,
+    word: core::cell::Cell<WordAhead>,
+}
+
+/// The first `len` bytes of `bytes` arrived, and `at` of them were read.
+#[derive(Clone, Copy, Default)]
+struct WordAhead {
+    bytes: [u8; PIECE_LEN_LEN],
+    at: usize,
+    len: usize,
+}
+
+impl<'a> PieceReader<'a> {
+    /// A reader of `stream`, which has no byte taken in ahead.
+    pub fn new(stream: &'a Stream) -> Self {
+        Self {
+            stream,
+            word: core::cell::Cell::new(WordAhead::default()),
+        }
+    }
+
+    /// Whether every byte taken in ahead was read.
+    pub fn is_caught_up(&self) -> bool {
+        let word = self.word.get();
+        word.at == word.len
+    }
+
+    /// Moves up to `len` bytes taken in ahead into `into`, when given, and
+    /// returns how many there were.
+    fn take_ahead(&self, len: usize, into: Option<&mut [u8]>) -> usize {
+        let mut word = self.word.get();
+        let taken = (word.len - word.at).min(len);
+        if let Some(into) = into {
+            into[..taken].copy_from_slice(&word.bytes[word.at..word.at + taken]);
+        }
+        word.at += taken;
+        self.word.set(word);
+        taken
+    }
+}
+
+impl Source for PieceReader<'_> {
+    fn receive_exact(&self, buf: &mut [u8]) -> Result {
+        let taken = self.take_ahead(buf.len(), Some(&mut *buf));
+        self.stream.receive_exact(&mut buf[taken..])
+    }
+
+    fn discard(&self, len: usize) -> Result {
+        let taken = self.take_ahead(len, None);
+        self.stream.discard(len - taken)
+    }
+
+    fn receive_exact_before(&self, buf: &mut [u8], behind: Behind) -> Result {
+        let taken = self.take_ahead(buf.len(), Some(&mut *buf));
+        let rest = &mut buf[taken..];
+        if behind == Behind::Anything || rest.is_empty() {
+            return self.stream.receive_exact(rest);
+        }
+        // Every byte taken in ahead was read, since `rest` is not empty.
+        let mut word = WordAhead::default();
+        word.len = self
+            .stream
+            .receive_exact_and_arrived(rest, &mut word.bytes)?;
+        self.word.set(word);
+        Ok(())
+    }
 }
 
 impl Source for Stream {
@@ -272,15 +374,15 @@ pub fn read_piece(source: &impl Source) -> core::result::Result<Piece, ReadError
 }
 
 /// Reads and drops the pieces of a streamed message up to and including its
-/// closing piece, each through [`Stream::discard`]. `bound` is the most one
+/// closing piece, each through [`Source::discard`]. `bound` is the most one
 /// piece may declare; nothing is sized by what a piece declares.
-pub fn drain_pieces(stream: &Stream, bound: u64) -> core::result::Result<Closing, ReadError> {
+pub fn drain_pieces(source: &impl Source, bound: u64) -> core::result::Result<Closing, ReadError> {
     loop {
-        match read_piece(stream)? {
+        match read_piece(source)? {
             Piece::Closing(closing) => return Ok(closing),
             Piece::Of(len) => {
                 piece::check(len, bound).map_err(ReadError::Framing)?;
-                stream.discard(len as usize).map_err(ReadError::Transport)?;
+                source.discard(len as usize).map_err(ReadError::Transport)?;
             }
         }
     }

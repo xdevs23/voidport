@@ -9,7 +9,6 @@ use super::{
     death_of, fill_range, Connection, Death, End, Filled, Interrupt, PastRange, Pieces, ReadRange,
     Tail,
 };
-use crate::socket::Stream;
 use crate::task::FatalSignalsOnly;
 use crate::wire::{drain_pieces, read_piece, Piece, Source};
 
@@ -324,13 +323,13 @@ impl Drop for Feeding<'_> {
     }
 }
 
-/// Feeds each read that lends its range to the stream on `stream`, in turn,
+/// Feeds each read that lends its range to the stream from `source`, in turn,
 /// until the reply closes or the stream ends, which `cancel` asks the server
 /// to do. `rest` is what is left of the piece read last. Between two ranges
 /// the length of the next piece is read, so a reply that closes there ends
 /// without a read.
 pub(super) fn feed(
-    stream: &Stream,
+    source: &impl Source,
     cancel: impl FnOnce() -> core::result::Result<(), Death>,
     mut rest: u32,
     handoff: &StreamHandoff,
@@ -341,7 +340,7 @@ pub(super) fn feed(
     };
     loop {
         if rest == 0 && !handoff.ending() {
-            match read_piece(stream).map_err(death_of)? {
+            match read_piece(source).map_err(death_of)? {
                 Piece::Closing(closing) => {
                     feeding.end = End::Closed(closing);
                     return Ok(());
@@ -352,7 +351,7 @@ pub(super) fn feed(
         match handoff.next() {
             Next::Buried(death) => return Err(death),
             Next::Lend(mut range) => {
-                match fill_range(stream, &mut range, &mut rest, PastRange::Waits) {
+                match fill_range(source, &mut range, &mut rest, PastRange::Waits) {
                     Ok(None) => handoff.give_back(range, Filled::Full),
                     Ok(Some(closing)) => {
                         feeding.end = End::Closed(closing);
@@ -367,8 +366,8 @@ pub(super) fn feed(
             }
             Next::End => {
                 cancel()?;
-                stream.discard(rest as usize).map_err(Death::Transport)?;
-                let closing = drain_pieces(stream, u64::MAX).map_err(death_of)?;
+                source.discard(rest as usize).map_err(Death::Transport)?;
+                let closing = drain_pieces(source, u64::MAX).map_err(death_of)?;
                 feeding.end = End::Closed(closing);
                 return Ok(());
             }

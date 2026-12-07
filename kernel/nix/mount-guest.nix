@@ -519,6 +519,7 @@ let
     peer_case readahead --readahead
     peer_case readahead-unix --readahead-unix
     peer_case folio-runs --folio-runs
+    peer_case split-replies --split-replies
 
     peer_case direct-io --direct
 

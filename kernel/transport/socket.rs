@@ -583,21 +583,47 @@ impl Stream {
         Ok(())
     }
 
+    /// Fills `buf` whole, and `after` with the bytes that arrived behind
+    /// those of `buf` already, as many as fit, without waiting for any of
+    /// them. Returns how many bytes of `after` it filled. The stream ending
+    /// before `buf` is full is `EPIPE`, as for [`Stream::receive_exact`].
+    pub fn receive_exact_and_arrived(&self, buf: &mut [u8], after: &mut [u8]) -> Result<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            // Without `MSG_WAITALL` a receive returns once it took in what
+            // has arrived, so it waits only while `buf` is not full.
+            match self.receive_vectored(&mut [&mut buf[filled..], after], 0)? {
+                Received::Bytes(received) => filled += received.get(),
+                Received::EndOfStream => return Err(EPIPE),
+            }
+        }
+        Ok(filled - buf.len())
+    }
+
     fn receive(&self, buf: &mut [u8], flags: c_int) -> Result<Received> {
-        let room = buf.len();
-        let mut vector = bindings::kvec {
+        self.receive_vectored(&mut [buf], flags)
+    }
+
+    /// One receive into the buffers of `bufs`, filled in order.
+    fn receive_vectored<const N: usize>(
+        &self,
+        bufs: &mut [&mut [u8]; N],
+        flags: c_int,
+    ) -> Result<Received> {
+        let room = bufs.iter().map(|buf| buf.len()).sum();
+        let mut vectors = bufs.each_mut().map(|buf| bindings::kvec {
             iov_base: buf.as_mut_ptr().cast::<c_void>(),
-            iov_len: room,
-        };
+            iov_len: buf.len(),
+        });
         let mut message = bindings::msghdr::default();
-        // SAFETY: the socket is valid and the writable kernel buffer is
+        // SAFETY: the socket is valid and the writable kernel buffers are
         // exclusively borrowed for the call's entire duration.
         let received = unsafe {
             bindings::kernel_recvmsg(
                 self.sock.as_ptr(),
                 &mut message,
-                &mut vector,
-                1,
+                vectors.as_mut_ptr(),
+                N,
                 room,
                 flags,
             )

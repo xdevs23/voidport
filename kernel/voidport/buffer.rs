@@ -9,7 +9,7 @@ use kernel::prelude::*;
 
 use crate::part::{ended, step, Part};
 use crate::parts::within_pages;
-use crate::wire::Source;
+use crate::wire::{Behind, Source};
 
 /// The extraction holds the pages of a program, and the buffer owns the pages
 /// allocated for it, until the buffer is dropped, so any task can map them,
@@ -270,13 +270,22 @@ impl Buffer {
         ControlFlow::Continue(())
     }
 
-    pub(crate) fn receive(&self, source: &impl Source, at: usize, len: usize) -> Result {
+    /// `behind` follows the bytes in `source`.
+    pub(crate) fn receive(
+        &self,
+        source: &impl Source,
+        at: usize,
+        len: usize,
+        behind: Behind,
+    ) -> Result {
+        let mut left = len;
         ended(self.parts(at, len, &mut |part| {
+            left -= part.len();
             step(part.map(|bytes| {
                 // SAFETY: `map` maps the part for the call, and only the
                 // reader that the reply streams through writes it.
                 let bytes = unsafe { core::slice::from_raw_parts_mut(bytes, part.len()) };
-                source.receive_exact(bytes)
+                source.receive_exact_before(bytes, behind.after_part(left))
             }))
         }))
     }

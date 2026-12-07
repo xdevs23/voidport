@@ -36,8 +36,8 @@ use crate::part::{ended, for_first_bytes, Part, Step};
 use crate::stats::{self, Counted, Event, Gauge, Reference};
 use crate::virtio::ChannelWindow;
 use crate::wire::{
-    encode, read_header, read_piece, read_rest, request_len, Caller, Kept, Piece, ReadError,
-    ReadFrame, Source, LIMITS,
+    encode, read_header, read_piece, read_rest, request_len, Behind, Caller, Kept, Piece,
+    ReadError, ReadFrame, Source, LIMITS,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,11 +241,12 @@ impl ReadRange {
         (self.len() - self.at) as u64
     }
 
-    /// The caller has checked `len` against [`Self::remaining`].
-    fn receive(&mut self, source: &impl Source, len: usize) -> Result {
+    /// The caller has checked `len` against [`Self::remaining`], and
+    /// `behind` follows the bytes in `source`.
+    fn receive(&mut self, source: &impl Source, len: usize, behind: Behind) -> Result {
         match &mut self.pages {
-            ReadPages::Folio(folio) => folio.receive(source, self.at, len),
-            ReadPages::Buffer(buffer) => buffer.receive(source, self.at, len),
+            ReadPages::Folio(folio) => folio.receive(source, self.at, len, behind),
+            ReadPages::Buffer(buffer) => buffer.receive(source, self.at, len, behind),
         }?;
         self.at += len;
         Ok(())
@@ -1871,10 +1872,12 @@ fn fill_range(
             return Ok(None);
         }
         let step = u32::try_from(range.remaining()).map_or(*rest, |left| left.min(*rest));
-        range
-            .receive(source, step as usize)
-            .map_err(Death::Transport)?;
         *rest -= step;
+        // A length word follows the last byte of every piece.
+        let behind = Behind::LengthWord.after_part(*rest as usize);
+        range
+            .receive(source, step as usize, behind)
+            .map_err(Death::Transport)?;
     }
 }
 
@@ -1908,7 +1911,7 @@ fn stream_pieces(
                 piece::check(len, room.min(bound)).map_err(framing)?;
                 let end = *have + len as usize;
                 source
-                    .receive_exact(&mut buffer[*have..end])
+                    .receive_exact_before(&mut buffer[*have..end], Behind::LengthWord)
                     .map_err(Death::Transport)?;
                 // One piece is exactly one entry.
                 piece::entry::<DirEntryHeader>(&buffer[*have..end], LIMITS.name_max)
@@ -1919,7 +1922,7 @@ fn stream_pieces(
                 piece::check(len, (buffer.len() - *have) as u64).map_err(framing)?;
                 let end = *have + len as usize;
                 source
-                    .receive_exact(&mut buffer[*have..end])
+                    .receive_exact_before(&mut buffer[*have..end], Behind::LengthWord)
                     .map_err(Death::Transport)?;
                 *have = end;
             }

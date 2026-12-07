@@ -243,6 +243,8 @@ pub(super) struct Held {
     /// Whether a getattr reply grants the attributes of the file, and a lookup
     /// reply its name, until the peer recalls them.
     granted: bool,
+    /// The bytes of file data in each piece of a reply to a read of the file.
+    piece: usize,
 }
 
 impl Held {
@@ -254,7 +256,14 @@ impl Held {
             mtime: 1,
             open_flags: open_flags::KEEP_CACHE,
             granted: false,
+            piece: PIECE,
         }
+    }
+
+    /// The replies to reads of the file carry its bytes in pieces of `len`
+    /// bytes.
+    pub(super) fn in_pieces(self, len: usize) -> Self {
+        Self { piece: len, ..self }
     }
 
     /// The peer grants the attributes and the name of the file.
@@ -1124,7 +1133,8 @@ fn reply(
                 ),
                 None => (end, Closing::done(end == content.len())),
             };
-            let pieces: Vec<&[u8]> = content[start..end].chunks(PIECE).collect();
+            let piece = file.piece;
+            let pieces: Vec<&[u8]> = content[start..end].chunks(piece).collect();
             let reply = read_reply(id, &pieces, closing.status, closing.exhausted)?;
             let request = (session, stream.connection(), id);
             let mut stopped = None;
@@ -1138,7 +1148,7 @@ fn reply(
                 let before = content
                     .get(start..usize::try_from(at)?)
                     .ok_or("a stream stops outside its reply")?;
-                let pieces: usize = before.chunks(PIECE).map(|part| piece_of(part).len()).sum();
+                let pieces: usize = before.chunks(piece).map(|part| piece_of(part).len()).sum();
                 let first = response(id, &ReadResponse, &[])?.len() + pieces;
                 peer.log
                     .update(|log| log.stopped_reply = Some((request, first)));

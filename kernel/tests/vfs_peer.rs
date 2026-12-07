@@ -59,6 +59,8 @@ mod settle;
 mod signals;
 #[path = "vfs_sockets.rs"]
 mod sockets;
+#[path = "vfs_split_replies.rs"]
+mod split_replies;
 #[path = "vfs_stopped_peer.rs"]
 mod stopped_peer;
 #[path = "vfs_tasks.rs"]
@@ -92,6 +94,7 @@ pub(super) use record_locks::run as record_locks;
 pub(super) use settle::{Case as SettleCase, run as settle};
 pub(super) use signals::{Case as SignalCase, Operation as SignalOperation, run as signals};
 pub(super) use sockets::{netns, peer_failure, unix, unix_chroot, unmount_wait};
+pub(super) use split_replies::run as split_replies;
 pub(super) use stopped_peer::{Case as StoppedPeerCase, run as stopped_peer};
 pub(super) use tasks::exiting_task_unlisted;
 pub(super) use transitions::{

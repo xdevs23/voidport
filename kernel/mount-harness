@@ -16,7 +16,7 @@ expected_tests=(
   settle-departed-lookup settle-signalled-outcome settle-signalled-mkdir
   join-silent join-teardown join-refused join-ping
   write-through namespace-orphan setattr writable-mapping page-grants readahead readahead-unix
-  folio-runs
+  folio-runs split-replies
   direct-io direct-io-mount lock-wait
   revalidate-size revalidate-mtime
   appeared-name page-recall read-growth host-changes

@@ -15,7 +15,7 @@ use crate::part::Part;
 use crate::session::handed;
 use crate::task::NoFsScope;
 use crate::vtable::Table;
-use crate::wire::{Caller, Source};
+use crate::wire::{Behind, Caller, Source};
 
 pub(crate) static DATA_AOPS: Table<bindings::address_space_operations> =
     Table::new(bindings::address_space_operations {
@@ -189,14 +189,23 @@ impl FolioPages {
         self.0.len()
     }
 
-    /// The bytes lie within the run.
-    pub(crate) fn receive(&mut self, source: &impl Source, at: usize, len: usize) -> Result {
+    /// The bytes lie within the run, and `behind` follows them in `source`.
+    pub(crate) fn receive(
+        &mut self,
+        source: &impl Source,
+        at: usize,
+        len: usize,
+        behind: Behind,
+    ) -> Result {
+        let mut left = len;
         // SAFETY: the folios are locked and handed to this reader, and the
         // caller checked that the bytes lie within them. `each_page` maps
         // each part for the call.
         unsafe {
             self.0.each_page(at, len, |map, step| {
-                source.receive_exact(core::slice::from_raw_parts_mut(map, step))
+                left -= step;
+                let bytes = core::slice::from_raw_parts_mut(map, step);
+                source.receive_exact_before(bytes, behind.after_part(left))
             })
         }
     }
