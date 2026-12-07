@@ -53,7 +53,7 @@ impl Field {
     }
 
     #[must_use]
-    pub fn is_choice(&self) -> bool {
+    pub(crate) fn is_choice(&self) -> bool {
         !self.choices.is_empty()
     }
 
@@ -77,23 +77,23 @@ impl Field {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FormKind {
+pub(crate) enum FormKind {
     NamespaceCreate,
     RuleAdd(NamespaceName),
     Ownership(NamespaceName),
 }
 
-pub const SHARE_MODES: &[&str] = &["rw", "ro", "hidden", "immutable"];
+pub(crate) const SHARE_MODES: &[&str] = &["rw", "ro", "hidden", "immutable"];
 const OWNERSHIP_MODES: &[&str] = &["passthrough", "map", "static"];
 const UNMAPPED: &[&str] = &["squash", "hide", "passthrough"];
-pub const PERMISSION_MODES: &[&str] = &["passthrough"];
-pub const AUTH_MODES: &[&str] = &["none"];
+pub(crate) const PERMISSION_MODES: &[&str] = &["passthrough"];
+pub(crate) const AUTH_MODES: &[&str] = &["none"];
 
 /// A form in progress survives a reconnect. Its eventual submit is judged by
 /// the server like any mutation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Form {
-    pub kind: FormKind,
+    pub(crate) kind: FormKind,
     pub fields: Vec<Field>,
     pub focus: usize,
     pub error: Option<FormError>,
@@ -101,7 +101,7 @@ pub struct Form {
 
 impl Form {
     #[must_use]
-    pub fn namespace_create() -> Self {
+    pub(crate) fn namespace_create() -> Self {
         Self::new(
             FormKind::NamespaceCreate,
             vec![
@@ -148,7 +148,7 @@ impl Form {
     /// Pre-filled with the policy of the server: the operation replaces the
     /// policy whole, so the operator must see what is replaced.
     #[must_use]
-    pub fn ownership(namespace: NamespaceName, current: &OwnershipSpec) -> Self {
+    pub(crate) fn ownership(namespace: NamespaceName, current: &OwnershipSpec) -> Self {
         let (unmapped, squash_user, squash_group, uid_map, gid_map) = match current {
             OwnershipSpec::Map {
                 unmapped,
@@ -226,7 +226,7 @@ impl Form {
     }
 
     #[must_use]
-    pub fn title(&self) -> String {
+    pub(crate) fn title(&self) -> String {
         match &self.kind {
             FormKind::NamespaceCreate => "Create namespace".to_owned(),
             FormKind::RuleAdd(namespace) => format!("Add rule to \"{namespace}\""),
@@ -234,7 +234,7 @@ impl Form {
         }
     }
 
-    pub fn focus_next(&mut self, forward: bool) {
+    pub(crate) fn focus_next(&mut self, forward: bool) {
         let len = self.fields.len();
         if len == 0 {
             return;
@@ -247,11 +247,11 @@ impl Form {
     }
 
     #[must_use]
-    pub fn focused(&self) -> &Field {
+    pub(crate) fn focused(&self) -> &Field {
         &self.fields[self.focus]
     }
 
-    pub fn type_character(&mut self, character: char) {
+    pub(crate) fn type_character(&mut self, character: char) {
         let field = &mut self.fields[self.focus];
         if field.is_choice() {
             field.cycle(true);
@@ -260,14 +260,14 @@ impl Form {
         }
     }
 
-    pub fn backspace(&mut self) {
+    pub(crate) fn backspace(&mut self) {
         let field = &mut self.fields[self.focus];
         if !field.is_choice() {
             delete_last_character(&mut field.value);
         }
     }
 
-    pub fn cycle(&mut self, forward: bool) {
+    pub(crate) fn cycle(&mut self, forward: bool) {
         self.fields[self.focus].cycle(forward);
     }
 

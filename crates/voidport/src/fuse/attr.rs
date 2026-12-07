@@ -7,7 +7,7 @@ use crate::mount::Privileged;
 
 impl Privileged {
     #[must_use]
-    pub fn apply(self, mode: u32) -> u32 {
+    pub(crate) fn apply(self, mode: u32) -> u32 {
         match self {
             Self::Present => mode,
             Self::Masked => mode & !PRIVILEGED,
@@ -15,7 +15,7 @@ impl Privileged {
     }
 
     #[must_use]
-    pub fn is_masked(self) -> bool {
+    pub(crate) fn is_masked(self) -> bool {
         self == Self::Masked
     }
 }
@@ -24,7 +24,7 @@ impl Privileged {
 /// forgets an inode and looks it up again, so the names of one inode could show
 /// different numbers.
 #[must_use]
-pub fn present_attributes(attr: &Attr, privileged: Privileged) -> Attributes {
+pub(crate) fn present_attributes(attr: &Attr, privileged: Privileged) -> Attributes {
     Attributes {
         ino: attr.ino.get(),
         size: attr.size.get(),
@@ -45,7 +45,7 @@ pub fn present_attributes(attr: &Attr, privileged: Privileged) -> Attributes {
 /// An unknown type presents as a regular file, so that nothing is followed or
 /// enumerated by mistake.
 #[must_use]
-pub fn mode_kind(mode: u32) -> FileType {
+pub(crate) fn mode_kind(mode: u32) -> FileType {
     match FileType::from_raw_mode(mode) {
         FileType::Unknown => FileType::RegularFile,
         kind => kind,
@@ -55,7 +55,7 @@ pub fn mode_kind(mode: u32) -> FileType {
 /// The attributes are the fallback for a host filesystem that reports
 /// `DT_UNKNOWN`.
 #[must_use]
-pub fn dirent_kind(entry_type: u32, mode: u32) -> FileType {
+pub(crate) fn dirent_kind(entry_type: u32, mode: u32) -> FileType {
     match entry_type {
         file_type::FIFO => FileType::Fifo,
         file_type::CHR => FileType::CharacterDevice,
@@ -69,7 +69,7 @@ pub fn dirent_kind(entry_type: u32, mode: u32) -> FileType {
 }
 
 #[must_use]
-pub fn timestamp(time: Timespec) -> Timestamp {
+pub(crate) fn timestamp(time: Timespec) -> Timestamp {
     Timestamp {
         seconds: time.sec.get(),
         nanoseconds: time.nsec.get(),
@@ -77,12 +77,12 @@ pub fn timestamp(time: Timespec) -> Timestamp {
 }
 
 #[must_use]
-pub fn timespec(time: Timestamp) -> Timespec {
+pub(crate) fn timespec(time: Timestamp) -> Timespec {
     Timespec::new(time.seconds, time.nanoseconds)
 }
 
 #[must_use]
-pub fn time_change(time: SetTime) -> TimeChange {
+pub(crate) fn time_change(time: SetTime) -> TimeChange {
     match time {
         SetTime::Now => TimeChange::Now,
         SetTime::At(time) => TimeChange::At(timespec(time)),

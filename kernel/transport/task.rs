@@ -19,7 +19,7 @@ const SIGKILL_MASK: c_ulong = 1 << (bindings::SIGKILL - 1);
 const SIG_KTHREAD_KERNEL: usize = 3;
 
 /// Enables kernel-originated cancellation signals for the current I/O worker.
-pub fn allow_worker_cancel() {
+pub(crate) fn allow_worker_cancel() {
     // SAFETY: a function pointer is valid at any address but zero, and the
     // signal code never calls this one.
     let handler =

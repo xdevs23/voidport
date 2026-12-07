@@ -7,8 +7,10 @@ use voidport_control::{
     ListenerInfo, NamespaceName, NamespaceSpec, NamespaceSummary, Rule, SessionSummary,
 };
 
-pub use form::{Form, FormKind};
-pub use list::{Reconciled, Selection};
+pub use form::Form;
+pub(crate) use form::FormKind;
+pub(crate) use list::Reconciled;
+pub use list::Selection;
 pub use logs::Logs;
 pub use view::View;
 
@@ -27,7 +29,7 @@ pub const MIN_WIDTH: u16 = 64;
 
 pub const MIN_HEIGHT: u16 = 16;
 
-pub const SCREENS: &[Screen] = &[
+pub(crate) const SCREENS: &[Screen] = &[
     Screen::Overview,
     Screen::Namespaces,
     Screen::Rules,
@@ -51,7 +53,7 @@ pub enum Screen {
 
 impl Screen {
     #[must_use]
-    pub fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
             Self::Namespaces => "Namespaces",
@@ -64,12 +66,12 @@ impl Screen {
     }
 
     #[must_use]
-    pub fn is_list(self) -> bool {
+    pub(crate) fn is_list(self) -> bool {
         matches!(self, Self::Namespaces | Self::Rules | Self::Sessions)
     }
 
     #[must_use]
-    pub fn step(self, forward: bool) -> Self {
+    pub(crate) fn step(self, forward: bool) -> Self {
         let index = SCREENS
             .iter()
             .position(|screen| *screen == self)
@@ -138,12 +140,12 @@ impl Status {
     }
 
     #[must_use]
-    pub fn info(message: impl Into<String>) -> Self {
+    pub(crate) fn info(message: impl Into<String>) -> Self {
         Self::new(Tone::Info, message)
     }
 
     #[must_use]
-    pub fn success(message: impl Into<String>) -> Self {
+    pub(crate) fn success(message: impl Into<String>) -> Self {
         Self::new(Tone::Success, message)
     }
 
@@ -153,13 +155,13 @@ impl Status {
     }
 
     #[must_use]
-    pub fn pending(message: impl Into<String>) -> Self {
+    pub(crate) fn pending(message: impl Into<String>) -> Self {
         Self::new(Tone::Pending, message)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Pending {
+pub(crate) struct Pending {
     pub correlation: Correlation,
     pub description: String,
     pub origin: Screen,
@@ -244,7 +246,7 @@ pub struct Model {
     /// instead of replacing one answer of the server.
     pub logs: Logs,
     pub dialog: Option<Dialog>,
-    pub pending: Option<Pending>,
+    pub(crate) pending: Option<Pending>,
     pub next_correlation: u64,
 }
 
@@ -293,7 +295,7 @@ impl Model {
     /// [`render`](crate::render) asks this instead of measuring the frame, so the
     /// size that is reasoned about and the size decided by are the same value.
     #[must_use]
-    pub fn fits(&self) -> bool {
+    pub(crate) fn fits(&self) -> bool {
         self.size.0 >= MIN_WIDTH && self.size.1 >= MIN_HEIGHT
     }
 
@@ -311,7 +313,7 @@ impl Model {
     }
 
     #[must_use]
-    pub fn selected_namespace(&self) -> Option<NamespaceName> {
+    pub(crate) fn selected_namespace(&self) -> Option<NamespaceName> {
         NamespaceName::new(self.namespace_selection.selected()?).ok()
     }
 
@@ -349,7 +351,7 @@ impl Model {
     }
 
     #[must_use]
-    pub fn selected_rule(&self) -> Option<&Rule> {
+    pub(crate) fn selected_rule(&self) -> Option<&Rule> {
         let key = self.rule_selection.selected()?;
         self.namespace_spec()?
             .rules
@@ -358,7 +360,7 @@ impl Model {
     }
 
     #[must_use]
-    pub fn session_keys(&self) -> Vec<String> {
+    pub(crate) fn session_keys(&self) -> Vec<String> {
         self.sessions
             .ready()
             .map(|sessions| {
@@ -371,7 +373,7 @@ impl Model {
     }
 
     #[must_use]
-    pub fn keys(&self) -> Vec<String> {
+    pub(crate) fn keys(&self) -> Vec<String> {
         match self.screen {
             Screen::Namespaces => self.namespace_keys(),
             Screen::Rules => self.rule_keys(),
@@ -381,7 +383,7 @@ impl Model {
     }
 
     #[must_use]
-    pub fn selection(&self) -> Option<&Selection> {
+    pub(crate) fn selection(&self) -> Option<&Selection> {
         match self.screen {
             Screen::Namespaces => Some(&self.namespace_selection),
             Screen::Rules => Some(&self.rule_selection),
@@ -390,7 +392,7 @@ impl Model {
         }
     }
 
-    pub fn selection_mut(&mut self) -> Option<&mut Selection> {
+    pub(crate) fn selection_mut(&mut self) -> Option<&mut Selection> {
         match self.screen {
             Screen::Namespaces => Some(&mut self.namespace_selection),
             Screen::Rules => Some(&mut self.rule_selection),

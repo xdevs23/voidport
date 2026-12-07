@@ -20,7 +20,7 @@ pub enum Fetch {
 
 impl Fetch {
     #[must_use]
-    pub fn request(&self) -> Request {
+    pub(crate) fn request(&self) -> Request {
         match self {
             Self::ServerInfo => Request::ServerInfo {},
             Self::Namespaces => Request::NamespaceList {},

@@ -125,7 +125,7 @@ impl Pending {
 }
 
 #[derive(Debug)]
-pub struct Feed {
+pub(crate) struct Feed {
     pending: Mutex<Pending>,
     places: Places,
     queued: Notify,
@@ -136,7 +136,7 @@ pub struct Feed {
 /// Room for one node in the feed, reserved by [`Feed::place`] and spent by
 /// [`Feed::cached`].
 #[derive(Debug)]
-pub struct Place(Promise);
+pub(crate) struct Place(Promise);
 
 /// The messages one pass of the writer sends.
 #[derive(Debug)]
@@ -167,7 +167,7 @@ impl Feed {
     }
 
     /// Parks while the host refuses the room, and holds no lock meanwhile.
-    pub async fn place(&self) -> Place {
+    pub(crate) async fn place(&self) -> Place {
         let promise = self
             .places
             .promise(1, |attempt| self.lock().promise(attempt))
@@ -178,7 +178,7 @@ impl Feed {
     /// Queues that node `node_id` is cached, and returns the round
     /// [`Self::written`] waits for until the guardian has the node: 0 once
     /// the feed is closed.
-    pub fn cached(&self, node_id: u64, place: Place) -> u64 {
+    pub(crate) fn cached(&self, node_id: u64, place: Place) -> u64 {
         let Place(mut promise) = place;
         let mut pending = self.lock();
         if pending.closed {
@@ -214,7 +214,7 @@ impl Feed {
 
     /// Queues that node `node_id` is forgotten. A cached message of the node
     /// still unsent is taken back instead, and its room freed.
-    pub fn forgot(&self, node_id: u64) {
+    pub(crate) fn forgot(&self, node_id: u64) {
         let mut pending = self.lock();
         if pending.closed {
             return;
@@ -248,7 +248,7 @@ impl Feed {
         self.queued.notify_one();
     }
 
-    pub async fn written(&self, round: u64) {
+    pub(crate) async fn written(&self, round: u64) {
         let mut written = self.written.clone();
         if written.wait_for(|written| *written >= round).await.is_err() {
             tracing::debug!("the writer of the feed stopped before the message was sent");

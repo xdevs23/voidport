@@ -116,7 +116,7 @@ impl Client {
     /// # Errors
     ///
     /// Propagates the write failure.
-    pub fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), ClientError> {
+    pub(crate) fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), ClientError> {
         (&*self.stream)
             .write_all(bytes)
             .map_err(|source| ClientError::Io {

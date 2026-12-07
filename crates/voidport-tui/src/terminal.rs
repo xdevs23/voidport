@@ -119,14 +119,14 @@ fn install_panic_hook() {
 }
 
 #[derive(Debug)]
-pub struct Input {
+pub(crate) struct Input {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Input {
     #[must_use]
-    pub fn spawn(events: Sender<Event>) -> Self {
+    pub(crate) fn spawn(events: Sender<Event>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let thread = std::thread::spawn({
             let stop = Arc::clone(&stop);
@@ -141,7 +141,7 @@ impl Input {
     /// # Errors
     ///
     /// The panic of the input thread, whose message the panic hook printed.
-    pub fn stop(&mut self) -> std::thread::Result<()> {
+    pub(crate) fn stop(&mut self) -> std::thread::Result<()> {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.take().map_or(Ok(()), JoinHandle::join)
     }

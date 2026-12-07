@@ -21,7 +21,7 @@ mod invalidate;
 mod kept;
 pub mod pages;
 
-pub use inflight::InFlight;
+pub(crate) use inflight::InFlight;
 
 use std::ffi::OsStr;
 use std::future::Future;
@@ -161,7 +161,7 @@ impl Presentation {
 }
 
 #[derive(Debug)]
-pub struct VoidportFs {
+pub(crate) struct VoidportFs {
     client: Arc<Client>,
     runtime: tokio::runtime::Handle,
     /// The tasks of the requests, which belong to the mount.
@@ -244,7 +244,7 @@ impl VoidportFs {
     }
 
     #[must_use]
-    pub fn cache(&self) -> Arc<MountCache> {
+    pub(crate) fn cache(&self) -> Arc<MountCache> {
         Arc::clone(&self.cache)
     }
 
@@ -253,7 +253,7 @@ impl VoidportFs {
     }
 
     #[must_use]
-    pub fn client(&self) -> Arc<Client> {
+    pub(crate) fn client(&self) -> Arc<Client> {
         Arc::clone(&self.client)
     }
 

@@ -12,7 +12,7 @@ use crate::opcode::Opcode;
 pub mod map_window_flags {
     /// The guest may store into the mapped range. Without it, the range is
     /// mapped for reading only.
-    pub const WRITE: u32 = 1 << 0;
+    pub(crate) const WRITE: u32 = 1 << 0;
 }
 
 /// What the guest may do with the bytes of a mapped range.

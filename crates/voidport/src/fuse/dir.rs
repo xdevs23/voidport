@@ -114,7 +114,7 @@ fn lock(cursors: &Mutex<DirCursors>) -> MutexGuard<'_, DirCursors> {
 /// The cursor tables of the open directories of the mount, under their
 /// handles: made at `opendir` and dropped at `releasedir`.
 #[derive(Debug, Default)]
-pub struct OpenDirectories {
+pub(crate) struct OpenDirectories {
     open: Mutex<HashMap<u64, Arc<Mutex<DirCursors>>>>,
 }
 
@@ -127,7 +127,7 @@ impl OpenDirectories {
     /// server handed it out twice. That directory keeps its table, and no
     /// release goes to the server, since the handle there is the one of that
     /// directory, which its own `releasedir` releases.
-    pub async fn open(&self, memory: &Arc<Memory>, handle: u64) -> Result<(), Errno> {
+    pub(crate) async fn open(&self, memory: &Arc<Memory>, handle: u64) -> Result<(), Errno> {
         let cursors = Arc::new(Mutex::new(DirCursors::default()));
         let made = memory
             .obtain(|attempt| {
@@ -149,11 +149,11 @@ impl OpenDirectories {
     }
 
     #[must_use]
-    pub fn cursors(&self, handle: u64) -> Option<Arc<Mutex<DirCursors>>> {
+    pub(crate) fn cursors(&self, handle: u64) -> Option<Arc<Mutex<DirCursors>>> {
         self.lock().get(&handle).map(Arc::clone)
     }
 
-    pub fn close(&self, handle: u64) {
+    pub(crate) fn close(&self, handle: u64) {
         let closed = self.lock().remove(&handle);
         drop(closed);
     }

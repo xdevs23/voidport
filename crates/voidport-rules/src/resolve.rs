@@ -34,7 +34,7 @@ pub struct DirContext {
 
 impl DirContext {
     #[must_use]
-    pub fn root() -> Self {
+    pub(crate) fn root() -> Self {
         Self {
             path: NamespacePath::root(),
             state: DirState::Synthesized,
@@ -70,7 +70,7 @@ impl DirContext {
     /// Returns `None` when the entry does not exist, which is also how a hidden
     /// entry terminates a walk.
     #[must_use]
-    pub fn child(&self, name: &Name, resolution: &Resolution) -> Option<Self> {
+    pub(crate) fn child(&self, name: &Name, resolution: &Resolution) -> Option<Self> {
         Some(Self {
             path: self.path.child(name),
             state: resolution.dir_state()?,
@@ -100,7 +100,7 @@ impl Resolution {
     }
 
     #[must_use]
-    pub fn dir_state(&self) -> Option<DirState> {
+    pub(crate) fn dir_state(&self) -> Option<DirState> {
         match self {
             Self::HostBacked { backing, mode } => Some(DirState::HostBacked {
                 backing: backing.clone(),
@@ -185,7 +185,7 @@ impl RuleTable {
     /// somewhere else may have no host child and must still be listed. The
     /// caller resolves each name, which filters hidden entries.
     #[must_use]
-    pub fn rule_children(&self, directory: &DirContext) -> &[RuleChild] {
+    pub(crate) fn rule_children(&self, directory: &DirContext) -> &[RuleChild] {
         match directory.state() {
             DirState::Synthesized => self.structural_children(directory.path()),
             DirState::HostBacked { .. } => self.children_after_host_entries(directory.path()),

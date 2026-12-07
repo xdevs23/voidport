@@ -104,7 +104,7 @@ pub struct FreeBlock {
 
 impl FreeBlock {
     #[must_use]
-    pub fn end(self) -> u64 {
+    pub(crate) fn end(self) -> u64 {
         self.offset + self.len
     }
 
@@ -176,7 +176,7 @@ impl AllocatedExtent {
     }
 
     #[must_use]
-    pub fn end(&self) -> u64 {
+    pub(crate) fn end(&self) -> u64 {
         self.offset + self.len
     }
 

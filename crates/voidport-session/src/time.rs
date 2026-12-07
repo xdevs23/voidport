@@ -9,7 +9,7 @@ use core::time::Duration;
 pub struct Instant(u64);
 
 impl Instant {
-    pub const ORIGIN: Self = Self(0);
+    pub(crate) const ORIGIN: Self = Self(0);
 
     #[must_use]
     pub const fn from_nanos(nanos: u64) -> Self {
@@ -37,7 +37,7 @@ impl Instant {
     }
 
     #[must_use]
-    pub fn saturating_duration_since(self, earlier: Self) -> Duration {
+    pub(crate) fn saturating_duration_since(self, earlier: Self) -> Duration {
         Duration::from_nanos(self.0.saturating_sub(earlier.0))
     }
 }

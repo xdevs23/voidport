@@ -45,7 +45,7 @@ impl Caller {
     /// # Safety
     ///
     /// `cred` must point at a live `struct cred`.
-    pub unsafe fn of_cred(cred: *const bindings::cred) -> Self {
+    pub(crate) unsafe fn of_cred(cred: *const bindings::cred) -> Self {
         // SAFETY: the caller promises `cred` is live; its id fields are stable
         // for reads while it is held.
         unsafe {
@@ -436,7 +436,7 @@ pub fn read_message<'a, const N: usize>(
 
 /// A bounded wait for one transfer, as a jiffies count the wait primitives
 /// take.
-pub fn jiffies_of(delta: Delta) -> kernel::time::Jiffies {
+pub(crate) fn jiffies_of(delta: Delta) -> kernel::time::Jiffies {
     let millis = delta.as_millis().max(1);
     kernel::time::msecs_to_jiffies(u32::try_from(millis).unwrap_or(u32::MAX))
 }

@@ -88,7 +88,7 @@ impl FrameHeader {
     /// # Errors
     ///
     /// [`UnknownOpcode`] when the opcode names no notification.
-    pub fn notification_opcode(&self) -> Result<NotificationOpcode, UnknownOpcode> {
+    pub(crate) fn notification_opcode(&self) -> Result<NotificationOpcode, UnknownOpcode> {
         NotificationOpcode::try_from(self.opcode.get())
     }
 

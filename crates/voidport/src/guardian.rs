@@ -74,8 +74,8 @@ use voidport_spawn::{Program, SpawnError, Stream};
 use voidport_tasks::Tasks;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
+pub(crate) use self::feed::Feed;
 use self::feed::Round;
-pub use self::feed::{Feed, Place};
 pub use self::lifeline::LifelineError;
 use self::lifeline::{Lifeline, Waiting};
 
@@ -91,14 +91,14 @@ pub struct Launch {
 /// the guardian, which then drops the pages once the client can no longer
 /// answer.
 #[derive(Debug)]
-pub struct Guardian {
+pub(crate) struct Guardian {
     process: Child,
     feed: Arc<Feed>,
     watch: JoinHandle<()>,
 }
 
 #[derive(Debug)]
-pub struct Unstarted {
+pub(crate) struct Unstarted {
     pub feed: Arc<Feed>,
     pub(crate) writer: Writer,
     pub(crate) theirs: OwnedFd,
@@ -114,7 +114,7 @@ pub(crate) struct Writer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Event {
+pub(crate) enum Event {
     Cached(u64),
     Forgot(u64),
     End,
@@ -163,7 +163,7 @@ impl From<Wire> for Event {
 
 /// Dropping it stops the dispatch thread and does not wait for it.
 #[derive(Debug)]
-pub struct Serving {
+pub(crate) struct Serving {
     thread: std::thread::JoinHandle<Result<(), ReadError>>,
     stopper: Stopper,
 }
@@ -237,7 +237,7 @@ pub enum GuardianError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum Unserved {
+pub(crate) enum Unserved {
     #[error(transparent)]
     Session(SessionError),
     #[error(transparent)]
@@ -393,7 +393,7 @@ impl Guardian {
     /// [`Unserved::Session`] for a session that could not start its dispatch
     /// thread, and [`Unserved::Guardian`] for every other failure to start the
     /// guardian. The session has ended then.
-    pub fn start<FS: Filesystem + Send + 'static>(
+    pub(crate) fn start<FS: Filesystem + Send + 'static>(
         launch: &Launch,
         session: Session<FS>,
         unstarted: Unstarted,
@@ -504,7 +504,7 @@ impl Guardian {
 
     /// Ends the guardian of a mount whose pages are shown gone, and returns
     /// once it has exited, which it does without dropping anything.
-    pub fn end(mut self) {
+    pub(crate) fn end(mut self) {
         self.watch.abort();
         self.feed.end();
         if let Err(error) = self.process.wait() {

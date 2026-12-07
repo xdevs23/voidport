@@ -30,7 +30,7 @@ use removed_names::{DirectoryTask, Queued, RemovedNameQueue};
 /// What the guest kernel caches of the mount under the server: the pages of
 /// leased files, and the attributes and names the server granted.
 #[derive(Debug)]
-pub struct MountCache {
+pub(crate) struct MountCache {
     notifications: Arc<Notifications>,
     pages: Arc<PageCache>,
     kept: Arc<KeptGrants>,
@@ -41,7 +41,7 @@ pub struct MountCache {
 /// request made during a pass of a drop of the node named by the request: it
 /// goes ahead, and a later pass removes the pages added by it.
 #[derive(Debug)]
-pub struct Lapse {
+pub(crate) struct Lapse {
     _pages: pages::Lapse,
     _kept: KeptLapse,
 }
@@ -65,29 +65,29 @@ impl MountCache {
         })
     }
 
-    pub fn attach(&self, notifier: Notifier) {
+    pub(crate) fn attach(&self, notifier: Notifier) {
         self.notifications.attach(Arc::new(notifier));
     }
 
     /// Drops nothing from here on, and returns once every drop in flight has
     /// returned.
-    pub async fn close(&self) {
+    pub(crate) async fn close(&self) {
         self.notifications.close().await;
     }
 
     #[must_use]
-    pub fn pages(&self) -> &Arc<PageCache> {
+    pub(crate) fn pages(&self) -> &Arc<PageCache> {
         &self.pages
     }
 
     #[must_use]
-    pub fn kept(&self) -> &KeptGrants {
+    pub(crate) fn kept(&self) -> &KeptGrants {
         &self.kept
     }
 
     /// The guardian is told of node `node_id` first, so that it drops the
     /// attributes if this client dies.
-    pub async fn keep_attributes(&self, node_id: u64, epoch: Epoch, grants: Grants) -> Kept {
+    pub(crate) async fn keep_attributes(&self, node_id: u64, epoch: Epoch, grants: Grants) -> Kept {
         if !grants.contains(Grants::ATTRIBUTES) {
             return Kept::Asked;
         }
@@ -95,7 +95,7 @@ impl MountCache {
         self.kept.keep_attributes(node_id, epoch)
     }
 
-    pub fn forget(&self, node_id: u64, nlookup: u64) {
+    pub(crate) fn forget(&self, node_id: u64, nlookup: u64) {
         if self.pages.forget(node_id, nlookup) {
             self.kept.forget(node_id);
         }
@@ -104,7 +104,7 @@ impl MountCache {
     /// Drops what `covers` lists for node `node_id`. The reads and writes of a
     /// recall of pages are held until the server has received the reply, which
     /// is when the returned value is dropped.
-    pub async fn recall(&self, node_id: u64, covers: Grants) -> Option<Held> {
+    pub(crate) async fn recall(&self, node_id: u64, covers: Grants) -> Option<Held> {
         if covers.contains(Grants::ATTRIBUTES) {
             self.kept.drop_attributes(node_id).await;
         }
@@ -206,7 +206,7 @@ impl MountCache {
     /// are blocked: `destroyed` says that the kernel destroyed the connection,
     /// which removes everything with the superblock, and otherwise every drop
     /// is tried once.
-    pub async fn shown_gone(&self, nodes: Vec<u64>, destroyed: bool) -> bool {
+    pub(crate) async fn shown_gone(&self, nodes: Vec<u64>, destroyed: bool) -> bool {
         let grants_gone = destroyed || self.kept.try_drop_all().await.is_ok();
         let pages_gone = self.pages.shown_gone(nodes, destroyed).await;
         grants_gone && pages_gone
@@ -263,7 +263,7 @@ async fn answer_recall(cache: Arc<MountCache>, client: Arc<Client>, recall: Reca
 /// renewals end. They also end once the client is closed, which fails every
 /// request, and the close starts no lapse ([`until_ended`]). Each lapse calls
 /// `lapse_alongside`, and holds what it returns until the reads go on.
-pub async fn renew_window<Alongside>(
+pub(crate) async fn renew_window<Alongside>(
     cache: Arc<MountCache>,
     client: Arc<Client>,
     lapse_alongside: impl Fn() -> Alongside,
@@ -366,7 +366,7 @@ async fn served_after(client: &Client, generation: u64) {
 /// way a renewal that grants no window does. The server leases the session no
 /// file after that, so the requests through cached handles fail, and the others
 /// go on.
-pub async fn relinquish(cache: Arc<MountCache>, client: Arc<Client>) {
+pub(crate) async fn relinquish(cache: Arc<MountCache>, client: Arc<Client>) {
     let (lapse, dropping) = cache.lapse().await;
     match dropping.await {
         Ok(()) => {}

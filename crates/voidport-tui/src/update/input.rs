@@ -145,7 +145,7 @@ fn jump(model: &mut Model, to_end: bool) -> Vec<Effect> {
         if to_end {
             model.logs.follow();
         } else {
-            model.logs.to_oldest();
+            model.logs.scroll_to_oldest();
         }
         return Vec::new();
     }

@@ -24,18 +24,18 @@ impl Selection {
 
     /// The next fetched list adopts its first row, unlike [`Self::reconcile`],
     /// which leaves the list unselected after a deletion.
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.selected = None;
         self.vacated = false;
     }
 
     #[must_use]
-    pub fn filter(&self) -> Option<&str> {
+    pub(crate) fn filter(&self) -> Option<&str> {
         self.filter.as_deref()
     }
 
     #[must_use]
-    pub fn is_filtering(&self) -> bool {
+    pub(crate) fn is_filtering(&self) -> bool {
         self.editing
     }
 
@@ -46,11 +46,11 @@ impl Selection {
         self.editing = true;
     }
 
-    pub fn accept_filter(&mut self) {
+    pub(crate) fn accept_filter(&mut self) {
         self.editing = false;
     }
 
-    pub fn stop_filter(&mut self) {
+    pub(crate) fn stop_filter(&mut self) {
         self.filter = None;
         self.editing = false;
     }
@@ -61,14 +61,14 @@ impl Selection {
         }
     }
 
-    pub fn pop_filter(&mut self) {
+    pub(crate) fn pop_filter(&mut self) {
         if let Some(filter) = &mut self.filter {
             delete_last_character(filter);
         }
     }
 
     #[must_use]
-    pub fn visible<'a>(&self, keys: &'a [String]) -> Vec<&'a String> {
+    pub(crate) fn visible<'a>(&self, keys: &'a [String]) -> Vec<&'a String> {
         match self.filter.as_deref().filter(|filter| !filter.is_empty()) {
             None => keys.iter().collect(),
             Some(filter) => {
@@ -83,7 +83,7 @@ impl Selection {
     /// Returns [`Reconciled::Dropped`] when the selected item is gone. The
     /// selection then stays empty until the operator moves it, because adopting
     /// the neighbour would point the next `d` at something nobody chose.
-    pub fn reconcile(&mut self, keys: &[String]) -> Reconciled {
+    pub(crate) fn reconcile(&mut self, keys: &[String]) -> Reconciled {
         let visible = self.visible(keys);
         match &self.selected {
             // Against the whole list, not the filtered rows: a filter hides an
@@ -105,7 +105,7 @@ impl Selection {
 
     /// Narrowing a filter is not a deletion, so the selection follows the filter
     /// instead of clearing.
-    pub fn follow_filter(&mut self, keys: &[String]) {
+    pub(crate) fn follow_filter(&mut self, keys: &[String]) {
         let visible = self.visible(keys);
         if self.index(&visible).is_none() {
             self.selected = visible.first().map(|key| (*key).clone());
@@ -113,7 +113,7 @@ impl Selection {
         }
     }
 
-    pub fn step(&mut self, keys: &[String], delta: isize) {
+    pub(crate) fn step(&mut self, keys: &[String], delta: isize) {
         let visible = self.visible(keys);
         let Some(last) = visible.len().checked_sub(1) else {
             self.selected = None;
@@ -130,7 +130,7 @@ impl Selection {
         self.vacated = false;
     }
 
-    pub fn jump(&mut self, keys: &[String], to_end: bool) {
+    pub(crate) fn jump(&mut self, keys: &[String], to_end: bool) {
         let visible = self.visible(keys);
         self.selected = if to_end {
             visible.last().map(|key| (*key).clone())
@@ -141,20 +141,20 @@ impl Selection {
     }
 
     #[must_use]
-    pub fn index(&self, visible: &[&String]) -> Option<usize> {
+    pub(crate) fn index(&self, visible: &[&String]) -> Option<usize> {
         let selected = self.selected.as_ref()?;
         visible.iter().position(|key| *key == selected)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Reconciled {
+pub(crate) enum Reconciled {
     Kept,
     Dropped(String),
 }
 
 #[must_use]
-pub fn window(len: usize, selected: Option<usize>, height: usize) -> std::ops::Range<usize> {
+pub(crate) fn window(len: usize, selected: Option<usize>, height: usize) -> std::ops::Range<usize> {
     if height == 0 || len == 0 {
         return 0..0;
     }

@@ -40,7 +40,7 @@ pub mod lookup_flags {
     /// of `ENOENT` only in a session opened as immutable
     /// ([`hello_flags::IMMUTABLE`](crate::ops::handshake::hello_flags::IMMUTABLE)),
     /// so that the absence carries its grants.
-    pub const ABSENT: u32 = 1 << 0;
+    pub(crate) const ABSENT: u32 = 1 << 0;
 }
 
 /// What a lookup reply found under the name.

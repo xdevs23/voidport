@@ -61,7 +61,7 @@ wire_struct! {
 }
 
 impl ResponseHead {
-    pub const SUCCESS: Self = Self { status: I32::ZERO };
+    pub(crate) const SUCCESS: Self = Self { status: I32::ZERO };
 
     #[must_use]
     pub fn new(status: i32) -> Self {

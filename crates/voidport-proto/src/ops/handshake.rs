@@ -82,7 +82,7 @@ pub mod hello_flags {
     pub const JOIN: u32 = 1 << 0;
     pub const REMOVED_NAMES: u32 = 1 << 1;
     pub const PING: u32 = 1 << 2;
-    pub const IMMUTABLE: u32 = 1 << 3;
+    pub(crate) const IMMUTABLE: u32 = 1 << 3;
     pub const ASSIGNED: u32 = JOIN | REMOVED_NAMES | PING | IMMUTABLE;
     pub const REPLY_ASSIGNED: u32 = REMOVED_NAMES | PING | IMMUTABLE;
 }

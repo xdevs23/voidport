@@ -59,7 +59,7 @@ impl BackendChannel {
     /// reply the backend waits for reads the end of the channel, and the
     /// thread serves no request after the one it serves. [`Self::stop`] waits
     /// for the thread.
-    pub fn disconnect_peer(&self) {
+    pub(crate) fn disconnect_peer(&self) {
         shut_down(&self.reading, Shutdown::Both);
     }
 

@@ -12,7 +12,7 @@ use crate::signal::Wait;
 /// The callbacks the kernel is owed, so that an interrupt is delivered to the
 /// callback for the same request.
 #[derive(Debug, Default)]
-pub struct InFlight {
+pub(crate) struct InFlight {
     callbacks: Mutex<HashMap<u64, OwedCallback>>,
     /// Tells the callbacks owed for one `unique` apart, so the ticket of a
     /// replaced callback leaves the callback that replaced it.
@@ -193,7 +193,7 @@ impl InFlight {
             .map(act)
     }
 
-    pub fn interrupt_all(&self) {
+    pub(crate) fn interrupt_all(&self) {
         self.lock().values().for_each(|owed| owed.raise.raise());
     }
 

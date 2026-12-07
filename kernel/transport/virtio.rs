@@ -95,7 +95,7 @@ impl Tag {
     }
 
     /// The bytes of the tag.
-    pub fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
 
@@ -292,7 +292,7 @@ unsafe extern "C" fn returned(vq: *mut generated::virtqueue) {
 }
 
 /// A virtio filesystem device of this driver.
-pub struct Device {
+pub(crate) struct Device {
     /// The device that the bus has bound to this driver, until it removes
     /// it.
     vdev: NonNull<VirtioDevice>,
@@ -335,7 +335,7 @@ impl Device {
     }
 
     /// The device with `tag`, if the driver has one.
-    pub fn find(tag: &Tag) -> Option<Arc<Self>> {
+    pub(crate) fn find(tag: &Tag) -> Option<Arc<Self>> {
         DEVICES
             .lock()
             .iter()
@@ -346,19 +346,19 @@ impl Device {
     /// Waits until the device has returned the reset chain: until then a
     /// hello may arrive on a channel that an earlier driver left open. A
     /// signal ends the wait.
-    pub fn wait_reset(&self) -> Result {
+    pub(crate) fn wait_reset(&self) -> Result {
         self.reset.wait_idle()
     }
 
     /// The DAX window of the device, which every mount on it shares, or
     /// `None` on a device without one.
-    pub fn shm_window(&self) -> Option<Arc<ShmWindow>> {
+    pub(crate) fn shm_window(&self) -> Option<Arc<ShmWindow>> {
         self.shm.clone()
     }
 
     /// Opens a channel with a number no channel of this driver had on the
     /// device.
-    pub fn open(self: &Arc<Self>) -> Result<Channel> {
+    pub(crate) fn open(self: &Arc<Self>) -> Result<Channel> {
         let number = ChannelNumber(self.channels.fetch_add(1, Relaxed) + 1);
         let channel = Channel {
             device: self.clone(),

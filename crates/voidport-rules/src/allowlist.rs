@@ -41,7 +41,7 @@ impl ChildAllowlist {
     }
 
     #[must_use]
-    pub fn covers(&self, name: &Name) -> bool {
+    pub(crate) fn covers(&self, name: &Name) -> bool {
         self.names.contains(name)
     }
 

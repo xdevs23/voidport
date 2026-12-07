@@ -6,7 +6,7 @@ use core::fmt;
 use super::name::{Name, NameError};
 use super::pattern::{Pattern, PatternError};
 
-pub const WILDCARD: &str = "*";
+pub(crate) const WILDCARD: &str = "*";
 
 /// The empty component list is the namespace root. A clone shares the
 /// components.
@@ -57,7 +57,7 @@ impl NamespacePath {
     }
 
     #[must_use]
-    pub fn is_root(&self) -> bool {
+    pub(crate) fn is_root(&self) -> bool {
         self.0.is_empty()
     }
 
@@ -80,7 +80,7 @@ impl NamespacePath {
     }
 
     #[must_use]
-    pub fn last(&self) -> Option<&Name> {
+    pub(crate) fn last(&self) -> Option<&Name> {
         self.0.last()
     }
 
@@ -90,7 +90,7 @@ impl NamespacePath {
     }
 
     #[must_use]
-    pub fn parent(&self) -> Option<Self> {
+    pub(crate) fn parent(&self) -> Option<Self> {
         if self.is_root() {
             None
         } else {
@@ -100,7 +100,7 @@ impl NamespacePath {
 
     /// Whether this path is `ancestor` or lies beneath it.
     #[must_use]
-    pub fn is_within(&self, ancestor: &Self) -> bool {
+    pub(crate) fn is_within(&self, ancestor: &Self) -> bool {
         self.0.starts_with(&ancestor.0)
     }
 
@@ -179,7 +179,7 @@ impl RulePath {
     /// As [`Self::parse`], plus [`PathError::WildcardWithMatch`] for a `*`
     /// component and [`PathError::InvalidMatch`] for a match the pattern syntax
     /// rejects.
-    pub fn parse_match(path: &str, matches: &str) -> Result<Self, PathError> {
+    pub(crate) fn parse_match(path: &str, matches: &str) -> Result<Self, PathError> {
         let directory = NamespacePath::parse(path)?;
         if directory
             .components()
@@ -213,7 +213,7 @@ impl RulePath {
     }
 
     #[must_use]
-    pub fn pattern(directory: NamespacePath, matches: Pattern) -> Self {
+    pub(crate) fn pattern(directory: NamespacePath, matches: Pattern) -> Self {
         Self::Pattern(Box::new(PatternKey { directory, matches }))
     }
 

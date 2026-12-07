@@ -113,20 +113,20 @@ impl Price {
 
     /// The mean map, or `None` before a map is measured.
     #[must_use]
-    pub fn map_ns(&self) -> Option<u128> {
+    pub(crate) fn map_ns(&self) -> Option<u128> {
         self.map.over(1)
     }
 
     /// The mean unmap, or `None` before an unmap is measured.
     #[must_use]
-    pub fn unmap_ns(&self) -> Option<u128> {
+    pub(crate) fn unmap_ns(&self) -> Option<u128> {
         self.unmap.over(1)
     }
 
     /// A copy of `bytes` bytes from the window at the mean rate, or `None`
     /// before a copy is measured.
     #[must_use]
-    pub fn copy_ns(&self, bytes: u64) -> Option<u128> {
+    pub(crate) fn copy_ns(&self, bytes: u64) -> Option<u128> {
         self.copy.over(bytes)
     }
 
@@ -134,7 +134,7 @@ impl Price {
     /// measured. An unmap not measured yet adds nothing, so until the first
     /// eviction the price is the map alone.
     #[must_use]
-    pub fn buy_ns(&self) -> Option<u128> {
+    pub(crate) fn buy_ns(&self) -> Option<u128> {
         Some(self.map_ns()? + self.unmap_ns().unwrap_or(0))
     }
 }
@@ -304,7 +304,7 @@ impl TileGeometry {
     /// The natural tile of a file of `file_len` bytes, or `None` for a file
     /// shorter than one page.
     #[must_use]
-    pub fn natural_tile(self, file_len: u64) -> Option<u64> {
+    pub(crate) fn natural_tile(self, file_len: u64) -> Option<u64> {
         let whole_pages = self.layout.round_down_to_page(file_len);
         (whole_pages != 0).then(|| {
             whole_pages

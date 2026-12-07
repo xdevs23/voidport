@@ -63,7 +63,7 @@ use crate::guardian::Feed;
 use crate::mount::FileIo;
 
 #[derive(Debug)]
-pub struct PageCache {
+pub(crate) struct PageCache {
     notifications: Arc<Notifications>,
     feed: Arc<Feed>,
     /// How the mount asked to read and write files, which holds until
@@ -131,13 +131,13 @@ struct Fills {
 }
 
 #[derive(Debug)]
-pub struct Held {
+pub(crate) struct Held {
     pages: Arc<PageCache>,
     node_id: u64,
 }
 
 #[derive(Debug)]
-pub struct Lapse {
+pub(crate) struct Lapse {
     lapsed: Lapsed,
 }
 
@@ -399,7 +399,7 @@ impl PageCache {
     /// Counts a lookup of node `node_id` that the kernel takes from a reply,
     /// before the reply is sent. A new count reserves its place first and
     /// parks while the host fails the reservation.
-    pub async fn looked_up(&self, node_id: u64) {
+    pub(crate) async fn looked_up(&self, node_id: u64) {
         self.counted(node_id, |shard| &mut shard.lookups).await;
     }
 
@@ -425,7 +425,7 @@ impl PageCache {
     /// guardian is told in the order of the messages of the node. Returns
     /// whether the node is forgotten.
     #[must_use]
-    pub fn forget(&self, node_id: u64, nlookup: u64) -> bool {
+    pub(crate) fn forget(&self, node_id: u64, nlookup: u64) -> bool {
         let mut shard = self.shard(node_id);
         if shard.lookups.give_back(node_id, nlookup) != Remaining::Zero {
             return false;
@@ -444,7 +444,7 @@ impl PageCache {
 
     /// The reads and writes are held until the server has received the reply,
     /// which is when the returned value is dropped.
-    pub async fn recall(self: &Arc<Self>, node_id: u64) -> Held {
+    pub(crate) async fn recall(self: &Arc<Self>, node_id: u64) -> Held {
         let held = self.held(node_id).await;
         if let Err(error) = self.drop_pages(node_id).await
             && !error.is_teardown()
@@ -462,7 +462,7 @@ impl PageCache {
     /// before the reply is sent, and returns the flags of that reply. A new
     /// count reserves its place first and parks while the host fails the
     /// reservation.
-    pub async fn opened(&self, node_id: u64, pages: Pages) -> FopenFlags {
+    pub(crate) async fn opened(&self, node_id: u64, pages: Pages) -> FopenFlags {
         let file_io = self.file_io();
         if file_io.drops_pages_at_last_release() {
             self.counted(node_id, |shard| &mut shard.handles).await;
@@ -580,7 +580,7 @@ impl PageCache {
     /// `nodes` are blocked: `destroyed` says that the kernel destroyed the
     /// connection, which removes every page with the superblock, and
     /// otherwise every node is dropped once.
-    pub async fn shown_gone(self: &Arc<Self>, nodes: Vec<u64>, destroyed: bool) -> bool {
+    pub(crate) async fn shown_gone(self: &Arc<Self>, nodes: Vec<u64>, destroyed: bool) -> bool {
         destroyed
             || self
                 .drop_every_node(
@@ -631,7 +631,7 @@ impl PageCache {
     /// Marks every node held and returns its ids. A failed reservation at a
     /// later shard drops the partial lapse before the call parks, and the whole
     /// walk starts again after a wake.
-    pub async fn hold(self: &Arc<Self>) -> (Lapse, Vec<u64>) {
+    pub(crate) async fn hold(self: &Arc<Self>) -> (Lapse, Vec<u64>) {
         self.memory
             .obtain(|attempt| {
                 let (mut lapse, mut nodes) = self.start_hold();
@@ -645,7 +645,7 @@ impl PageCache {
 
     /// [`Self::hold`] for a thread that runs without an async runtime.
     #[must_use]
-    pub fn hold_blocking(self: &Arc<Self>) -> (Lapse, Vec<u64>) {
+    pub(crate) fn hold_blocking(self: &Arc<Self>) -> (Lapse, Vec<u64>) {
         self.memory.obtain_blocking(|attempt| {
             let (mut lapse, mut nodes) = self.start_hold();
             for shard in &self.shards {

@@ -21,14 +21,13 @@ mod streams;
 mod transport;
 mod wakeup;
 
-pub use connection::{Data, EntrySink, Notice};
+pub(crate) use connection::Notice;
+pub use connection::{Data, EntrySink};
 pub(crate) use connection_log::ConnectionLog;
 pub use exchange::Interrupted;
 pub use interrupt::{Interrupt, Origin, Raise};
-pub use ops::{
-    AttrChange, Listing, Lock, LockKind, NewFile, Placement, Streamed, TimeChange, XattrNames,
-    XattrValue,
-};
+pub(crate) use ops::{AttrChange, NewFile, TimeChange};
+pub use ops::{Listing, Lock, LockKind, Placement, Streamed};
 pub(crate) use streams::WindowLapse;
 
 use std::fmt;
@@ -364,12 +363,12 @@ impl Client {
     /// callback, which is not one of the runtime: a refusal parks that call until
     /// a buffer of this mount is released.
     #[must_use]
-    pub fn copy_of(&self, data: &[u8]) -> Buffer {
+    pub(crate) fn copy_of(&self, data: &[u8]) -> Buffer {
         self.memory.obtain_blocking(|attempt| attempt.copied(data))
     }
 
     /// A refusal parks the asking request, as [`Self::buffer`] does.
-    pub async fn copy(&self, data: &[u8]) -> Buffer {
+    pub(crate) async fn copy(&self, data: &[u8]) -> Buffer {
         self.memory.copied(data).await
     }
 
@@ -424,14 +423,14 @@ impl Client {
     /// mid-unmount cannot start a probe either, and an attempt already past its
     /// last await cannot install itself. The phase is left as it was, because the
     /// kernel may yet refuse the unmount (see [`Self::resume_recovery`]).
-    pub fn pause_recovery(&self) {
+    pub(crate) fn pause_recovery(&self) {
         let mut state = self.lock();
         state.machine.pause_recovery();
         state.cancel_probe();
     }
 
     /// A recovery that ended is never resumed: only a pause is lifted here.
-    pub fn resume_recovery(&self) {
+    pub(crate) fn resume_recovery(&self) {
         // Taken before the core is asked for an attempt, so that a client that
         // cannot spawn one never leaves the machine holding a token for a task
         // nobody started.

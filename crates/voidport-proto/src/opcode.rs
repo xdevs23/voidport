@@ -1,6 +1,6 @@
 use core::fmt;
 
-pub const NOTIFICATION_OPCODE_MIN: u16 = 0x8000;
+pub(crate) const NOTIFICATION_OPCODE_MIN: u16 = 0x8000;
 
 #[must_use]
 pub const fn is_notification_opcode(raw: u16) -> bool {
@@ -45,8 +45,8 @@ pub mod values {
     pub const CANCEL: u16 = 0x0023;
     pub const RELINQUISH: u16 = 0x0024;
     pub const PING: u16 = 0x0025;
-    pub const MAP_WINDOW: u16 = 0x0026;
-    pub const UNMAP_WINDOW: u16 = 0x0027;
+    pub(crate) const MAP_WINDOW: u16 = 0x0026;
+    pub(crate) const UNMAP_WINDOW: u16 = 0x0027;
 }
 
 pub mod notifications {
@@ -304,7 +304,7 @@ pub enum NotificationOpcode {
 }
 
 impl NotificationOpcode {
-    pub const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::ShareSnapshotBegin,
         Self::ShareSnapshotPart,
         Self::ShareSnapshotEnd,
@@ -322,7 +322,7 @@ impl NotificationOpcode {
     }
 
     #[must_use]
-    pub const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::ShareSnapshotBegin => "share-snapshot-begin",
             Self::ShareSnapshotPart => "share-snapshot-part",

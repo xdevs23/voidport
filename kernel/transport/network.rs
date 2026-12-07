@@ -47,7 +47,7 @@ pub struct NetworkWatch<'a, F: Fn() + Sync + 'static> {
 
 impl<'a, F: Fn() + Sync + 'static> NetworkWatch<'a, F> {
     /// Registers the watch at a fixed address.
-    pub fn new(network: &'a Network, changed: F) -> impl PinInit<Self, WatchError> {
+    pub(crate) fn new(network: &'a Network, changed: F) -> impl PinInit<Self, WatchError> {
         let watch = Self {
             network,
             devices: block(devices_changed::<F>),

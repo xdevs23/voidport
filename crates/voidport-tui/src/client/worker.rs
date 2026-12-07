@@ -10,9 +10,9 @@ use voidport_control::client::{ClientError, Closer};
 use super::Session;
 use crate::event::{Correlation, Event, Failure, Fetch};
 
-pub const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+pub(crate) const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 
-pub const MAX_BACKOFF: Duration = Duration::from_secs(5);
+pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Backoff {

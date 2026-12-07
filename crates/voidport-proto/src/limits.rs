@@ -60,7 +60,7 @@ impl Limits {
     }
 }
 
-pub const MAX_REGIONS: usize = 4;
+pub(crate) const MAX_REGIONS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Regions {
@@ -69,7 +69,7 @@ pub struct Regions {
 }
 
 impl Regions {
-    pub const NONE: Self = Self {
+    pub(crate) const NONE: Self = Self {
         parts: [(0, Part::Name); MAX_REGIONS],
         count: 0,
     };
@@ -86,7 +86,7 @@ impl Regions {
     }
 
     #[must_use]
-    pub fn parts(&self) -> &[(u32, Part)] {
+    pub(crate) fn parts(&self) -> &[(u32, Part)] {
         &self.parts[..self.count]
     }
 

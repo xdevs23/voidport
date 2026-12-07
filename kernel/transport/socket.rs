@@ -65,7 +65,7 @@ impl Network {
     }
 
     /// The namespace, live while this value is.
-    pub fn as_ptr(&self) -> *mut bindings::net {
+    pub(crate) fn as_ptr(&self) -> *mut bindings::net {
         self.net.as_ptr()
     }
 }
@@ -95,7 +95,7 @@ impl Drop for Network {
 }
 
 /// The longest unix socket path an address can store, in bytes.
-pub const UNIX_PATH_MAX: usize = generated::UNIX_PATH_MAX as usize;
+pub(crate) const UNIX_PATH_MAX: usize = generated::UNIX_PATH_MAX as usize;
 
 /// Storage the size of every socket address, as the kernel's own system calls
 /// hand an address to a socket family.
@@ -177,7 +177,7 @@ impl UnixPath {
     }
 
     /// The path as given.
-    pub fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
 }
@@ -288,7 +288,7 @@ impl EndpointAddress {
 /// Connecting it is the only way to a [`Stream`], and it connects to the
 /// endpoint it was created for, so a socket never meets an address of
 /// another family.
-pub struct Unconnected<'a> {
+pub(crate) struct Unconnected<'a> {
     stream: Stream,
     endpoint: &'a Endpoint,
 }
@@ -296,7 +296,7 @@ pub struct Unconnected<'a> {
 impl<'a> Unconnected<'a> {
     /// A socket in the endpoint's family, in the network namespace `network`.
     /// EAFNOSUPPORT identifies a family this kernel does not offer.
-    pub fn open(network: &Network, endpoint: &'a Endpoint) -> Result<Self> {
+    pub(crate) fn open(network: &Network, endpoint: &'a Endpoint) -> Result<Self> {
         let mut sock: *mut bindings::socket = core::ptr::null_mut();
         // SAFETY: the namespace is referenced by `network`; sock_create_kern
         // initializes the output pointer on success.
@@ -330,7 +330,7 @@ impl<'a> Unconnected<'a> {
     /// Connect in interruptible task context. An attempt that can be cancelled
     /// needs another task that can interrupt this one: shutdown alone does not
     /// terminate a connect that is still waiting for the peer.
-    pub fn connect(self) -> Result<Stream> {
+    pub(crate) fn connect(self) -> Result<Stream> {
         let mut address = EndpointAddress::of(self.endpoint);
         let len = c_int::try_from(address.len).map_err(|_| EINVAL)?;
         let sock = self.stream.sock.as_ptr();
@@ -436,7 +436,7 @@ impl Stream {
     /// Read and drop `len` bytes the reader will not keep. The bytes go
     /// through a stack buffer in turns, so a declared length does not size an
     /// allocation. An end of the stream before the last of them is `EPIPE`.
-    pub fn discard(&self, mut len: usize) -> Result {
+    pub(crate) fn discard(&self, mut len: usize) -> Result {
         while len > 0 {
             match self.receive_dropped(len, bindings::MSG_WAITALL as c_int)? {
                 Received::Bytes(received) => len -= received.get(),
@@ -572,7 +572,7 @@ impl Stream {
     /// Fill a frame region completely or return a transport error. No part
     /// of the buffer may be released before this call returns. Closure returns
     /// EPIPE whether zero or some bytes arrived; partial progress is not exposed.
-    pub fn receive_exact(&self, buf: &mut [u8]) -> Result {
+    pub(crate) fn receive_exact(&self, buf: &mut [u8]) -> Result {
         let mut filled = 0;
         while filled < buf.len() {
             match self.receive(&mut buf[filled..], bindings::MSG_WAITALL as c_int)? {
@@ -587,7 +587,11 @@ impl Stream {
     /// those of `buf` already, as many as fit, without waiting for any of
     /// them. Returns how many bytes of `after` it filled. The stream ending
     /// before `buf` is full is `EPIPE`, as for [`Stream::receive_exact`].
-    pub fn receive_exact_and_arrived(&self, buf: &mut [u8], after: &mut [u8]) -> Result<usize> {
+    pub(crate) fn receive_exact_and_arrived(
+        &self,
+        buf: &mut [u8],
+        after: &mut [u8],
+    ) -> Result<usize> {
         let mut filled = 0;
         while filled < buf.len() {
             // Without `MSG_WAITALL` a receive returns once it took in what

@@ -30,7 +30,7 @@ impl ShareMode {
     }
 
     #[must_use]
-    pub fn admits(self) -> bool {
+    pub(crate) fn admits(self) -> bool {
         self.effective().is_some()
     }
 }

@@ -23,9 +23,9 @@ use crate::stream::{StreamEntry, StreamItem};
 
 /// A directory with no more entries, or a file whose host gave zero bytes
 /// before the request was filled.
-pub const CLOSING_EXHAUSTED: u32 = 1 << 0;
+pub(crate) const CLOSING_EXHAUSTED: u32 = 1 << 0;
 
-pub const CLOSING_RESERVED_MASK: u32 = !CLOSING_EXHAUSTED;
+pub(crate) const CLOSING_RESERVED_MASK: u32 = !CLOSING_EXHAUSTED;
 
 pub const PIECE_LEN_LEN: usize = 4;
 
@@ -71,7 +71,7 @@ impl ClosingBody {
     ///
     /// When the status is neither 0 nor an error status, or a reserved flag is
     /// set.
-    pub fn closing(&self) -> Result<Closing, FramingError> {
+    pub(crate) fn closing(self) -> Result<Closing, FramingError> {
         let status = self.status.get();
         if status != 0 && !is_error_status(status) {
             return Err(FramingError::InvalidStatus { status });

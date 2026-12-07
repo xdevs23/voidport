@@ -27,17 +27,17 @@ use voidport_control::{ANY_PORT, NamespaceName, NamespaceNameError};
 // explicitly.
 use ::url::{Host, Url};
 
-pub const TCP_SCHEME: &str = "voidport";
+pub(crate) const TCP_SCHEME: &str = "voidport";
 
-pub const UNIX_SCHEME: &str = "voidport+unix";
+pub(crate) const UNIX_SCHEME: &str = "voidport+unix";
 
-pub const VSOCK_SCHEME: &str = "voidport+vsock";
+pub(crate) const VSOCK_SCHEME: &str = "voidport+vsock";
 
 pub const VIRTIO_SCHEME: &str = "voidport+virtio";
 
 /// The tag of every virtio filesystem device that voidport drives starts with
 /// it, which is how the guest tells such a device from one of virtiofs.
-pub const VIRTIO_TAG_PREFIX: &str = "voidport-";
+pub(crate) const VIRTIO_TAG_PREFIX: &str = "voidport-";
 
 /// The size of `tag` in `struct virtio_fs_config`, from
 /// <https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/uapi/linux/virtio_fs.h?h=v6.18.56>,

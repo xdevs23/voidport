@@ -49,7 +49,7 @@ impl Context {
     }
 
     #[must_use]
-    pub fn of(screen: Screen) -> Self {
+    pub(crate) fn of(screen: Screen) -> Self {
         match screen {
             Screen::Overview => Self::Global,
             Screen::Namespaces => Self::Namespaces,
@@ -137,14 +137,14 @@ impl Action {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Chord {
+pub(crate) struct Chord {
     pub code: KeyCode,
     pub modifiers: KeyModifiers,
 }
 
 impl Chord {
     #[must_use]
-    pub const fn plain(code: KeyCode) -> Self {
+    pub(crate) const fn plain(code: KeyCode) -> Self {
         Self {
             code,
             modifiers: KeyModifiers::NONE,
@@ -152,7 +152,7 @@ impl Chord {
     }
 
     #[must_use]
-    pub const fn control(code: KeyCode) -> Self {
+    pub(crate) const fn control(code: KeyCode) -> Self {
         Self {
             code,
             modifiers: KeyModifiers::CONTROL,
@@ -161,7 +161,7 @@ impl Chord {
 
     /// Shift is ignored: a terminal reports `G` as `Char('G')` with shift.
     #[must_use]
-    pub fn matches(self, event: KeyEvent) -> bool {
+    pub(crate) fn matches(self, event: KeyEvent) -> bool {
         let significant = KeyModifiers::CONTROL | KeyModifiers::ALT;
         self.code == event.code && (self.modifiers & significant) == (event.modifiers & significant)
     }
@@ -204,7 +204,7 @@ impl fmt::Display for Chord {
 #[derive(Clone, Copy, Debug)]
 pub struct Binding {
     pub context: Context,
-    pub keys: &'static [Chord],
+    pub(crate) keys: &'static [Chord],
     pub action: Action,
 }
 
@@ -555,7 +555,7 @@ pub const BINDINGS: &[Binding] = &[
 /// [`Action::TypeText`] is never returned here: the reducer recognizes text
 /// entry from the key itself.
 #[must_use]
-pub fn action(context: Context, key: KeyEvent) -> Option<Action> {
+pub(crate) fn action(context: Context, key: KeyEvent) -> Option<Action> {
     BINDINGS
         .iter()
         .filter(|binding| binding.context == context)

@@ -40,7 +40,7 @@ pub enum Decision {
 
 impl Replay {
     #[must_use]
-    pub fn decide(self, sent: Sent) -> Decision {
+    pub(crate) fn decide(self, sent: Sent) -> Decision {
         match (self, sent) {
             (Self::Moot, _) => Decision::Moot,
             (_, Sent::Queued) | (Self::Idempotent, Sent::Written) => Decision::Resend,
@@ -67,7 +67,7 @@ impl OpenFlags {
     /// A plain open may be repeated after a reconnect. One that creates, fails
     /// on an existing file, or truncates cannot, because a second application
     /// would see or make a different state.
-    pub const MUTATING: Self = Self(Self::CREATE.0 | Self::EXCLUSIVE.0 | Self::TRUNCATE.0);
+    pub(crate) const MUTATING: Self = Self(Self::CREATE.0 | Self::EXCLUSIVE.0 | Self::TRUNCATE.0);
 
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
@@ -75,7 +75,7 @@ impl OpenFlags {
     }
 
     #[must_use]
-    pub const fn intersects(self, other: Self) -> bool {
+    pub(crate) const fn intersects(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
 }

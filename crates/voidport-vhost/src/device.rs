@@ -11,7 +11,7 @@ use virtio_bindings::virtio_ring::{VIRTIO_RING_F_EVENT_IDX, VIRTIO_RING_F_INDIRE
 use crate::backend::Result;
 use crate::error::FsConfigError;
 
-pub const FEATURES: u64 = (1 << VIRTIO_F_VERSION_1)
+pub(crate) const FEATURES: u64 = (1 << VIRTIO_F_VERSION_1)
     | (1 << VIRTIO_RING_F_INDIRECT_DESC)
     | (1 << VIRTIO_RING_F_EVENT_IDX)
     | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
@@ -27,7 +27,7 @@ pub const PROTOCOL_FEATURES: VhostUserProtocolFeatures = VhostUserProtocolFeatur
 /// Maximum guest memory regions advertised for `GET_MAX_MEM_SLOTS`: bounded
 /// only by signed 32-bit `int` (which vhost frontends such as QEMU use for
 /// `vhost_backend_memslots_limit`) so the backend adds no cap of its own.
-pub const MEMORY_SLOTS: u64 = 0x7fff_ffff;
+pub(crate) const MEMORY_SLOTS: u64 = 0x7fff_ffff;
 
 /// How many queues a frontend can set up: as many as a kick and a call can be
 /// given for, since their messages give the queue in eight bits.
@@ -35,7 +35,7 @@ pub const QUEUES: u16 = 1 << u8::BITS;
 
 /// The length of the tag in `struct virtio_fs_config`, from
 /// `include/uapi/linux/virtio_fs.h` of Linux 7.2.10, checked 2026-12-03.
-pub const FS_TAG_LEN: usize = 36;
+pub(crate) const FS_TAG_LEN: usize = 36;
 
 /// The shared memory region a virtio-fs device maps file ranges into,
 /// `VIRTIO_FS_SHMCAP_ID_CACHE` of `include/uapi/linux/virtio_fs.h` of Linux

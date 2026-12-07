@@ -22,7 +22,7 @@ use super::glob::covers_bytes;
 
 const STAR: u8 = b'*';
 
-pub const USER_PREFIX: &[u8] = b"user.";
+pub(crate) const USER_PREFIX: &[u8] = b"user.";
 
 const ACL_PREFIX: &[u8] = b"system.posix_acl_";
 
@@ -35,7 +35,7 @@ pub enum XattrVerdict {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum XattrAccess {
+pub(crate) enum XattrAccess {
     Read,
     Write,
 }
@@ -43,14 +43,14 @@ pub enum XattrAccess {
 /// Stored as the operator wrote it, because the state file contains that form and
 /// errors name it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct XattrGlob(String);
+pub(crate) struct XattrGlob(String);
 
 impl XattrGlob {
     /// # Errors
     ///
     /// Returns [`XattrGlobError`] for an empty glob or one carrying a NUL, which
     /// could never cover a name.
-    pub fn parse(raw: &str) -> Result<Self, XattrGlobError> {
+    pub(crate) fn parse(raw: &str) -> Result<Self, XattrGlobError> {
         if raw.is_empty() {
             return Err(XattrGlobError::Empty);
         }
@@ -61,14 +61,14 @@ impl XattrGlob {
     }
 
     #[must_use]
-    pub fn covers(&self, name: &[u8]) -> bool {
+    pub(crate) fn covers(&self, name: &[u8]) -> bool {
         covers_bytes(self.0.as_bytes(), name)
     }
 
     /// `user.selinux` (12) beats `user.*` (5), and a bare `*` (0) is the least
     /// specific.
     #[must_use]
-    pub fn specificity(&self) -> usize {
+    pub(crate) fn specificity(&self) -> usize {
         self.0
             .as_bytes()
             .iter()
@@ -185,7 +185,7 @@ impl XattrRules {
     /// axis covering the name decides, as the axis is ordered most specific first.
     /// Nothing covering leaves the defaults.
     #[must_use]
-    pub fn verdict(&self, name: &[u8], access: XattrAccess) -> XattrVerdict {
+    pub(crate) fn verdict(&self, name: &[u8], access: XattrAccess) -> XattrVerdict {
         if access == XattrAccess::Write && name.starts_with(ACL_PREFIX) {
             return XattrVerdict::Deny;
         }

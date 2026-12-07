@@ -17,13 +17,13 @@ impl<T> View<T> {
         }
     }
 
-    pub fn requested(&mut self) {
+    pub(crate) fn requested(&mut self) {
         if !matches!(self, Self::Ready(_)) {
             *self = Self::Loading;
         }
     }
 
-    pub fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         *self = Self::Idle;
     }
 }

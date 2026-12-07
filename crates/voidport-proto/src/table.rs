@@ -47,13 +47,13 @@ use crate::ops::xattr::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Declared {
+pub(crate) struct Declared {
     pub regions: u32,
     pub follows: Follows,
 }
 
 #[derive(Clone, Copy)]
-pub struct Layout {
+pub(crate) struct Layout {
     pub name: &'static str,
     pub fixed: usize,
     declare: fn(&[u8], &Limits) -> Result<Declared, FramingError>,
@@ -101,7 +101,7 @@ macro_rules! layout {
 }
 
 #[must_use]
-pub const fn request(op: Opcode) -> Layout {
+pub(crate) const fn request(op: Opcode) -> Layout {
     match op {
         Opcode::Hello => layout!(HelloRequest),
         Opcode::Lookup => layout!(LookupRequest),
@@ -146,7 +146,7 @@ pub const fn request(op: Opcode) -> Layout {
 }
 
 #[must_use]
-pub const fn response(op: Opcode) -> Option<Layout> {
+pub(crate) const fn response(op: Opcode) -> Option<Layout> {
     Some(match op {
         Opcode::Forget | Opcode::Cancel => return None,
         Opcode::Hello => layout!(HelloReply),
@@ -190,7 +190,7 @@ pub const fn response(op: Opcode) -> Option<Layout> {
 }
 
 #[must_use]
-pub const fn notification(op: NotificationOpcode) -> Layout {
+pub(crate) const fn notification(op: NotificationOpcode) -> Layout {
     match op {
         NotificationOpcode::ShareSnapshotBegin => layout!(ShareSnapshotBegin),
         NotificationOpcode::ShareSnapshotPart => layout!(ShareSnapshotPart),
@@ -205,7 +205,7 @@ pub const fn notification(op: NotificationOpcode) -> Layout {
 }
 
 #[must_use]
-pub const fn names(table: &str, declared: &str) -> bool {
+pub(crate) const fn names(table: &str, declared: &str) -> bool {
     let (table, declared) = (table.as_bytes(), declared.as_bytes());
     if table.len() != declared.len() {
         return false;

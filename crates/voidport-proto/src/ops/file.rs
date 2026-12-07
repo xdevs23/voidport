@@ -111,7 +111,7 @@ pub mod read_flags {
     /// The bytes go into the page cache of the guest ([`ReadInto::PageCache`]).
     ///
     /// [`ReadInto::PageCache`]: super::ReadInto::PageCache
-    pub const FILL: u32 = 1 << 1;
+    pub(crate) const FILL: u32 = 1 << 1;
 }
 
 wire_struct! {

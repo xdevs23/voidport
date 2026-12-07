@@ -118,7 +118,7 @@ impl ReadReply {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NewFile<'a> {
+pub(crate) struct NewFile<'a> {
     pub parent: u64,
     pub name: &'a [u8],
     pub flags: u32,
@@ -241,13 +241,13 @@ pub(super) fn read_outcome(answered: Result<Reply, Errno>) -> Result<ReadReply, 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TimeChange {
+pub(crate) enum TimeChange {
     Now,
     At(Timespec),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AttrChange {
+pub(crate) struct AttrChange {
     pub mode: Option<u32>,
     pub uid: Option<u32>,
     pub gid: Option<u32>,
@@ -267,7 +267,7 @@ pub enum LockKind {
 
 impl LockKind {
     #[must_use]
-    pub fn from_raw(raw: u32) -> Option<Self> {
+    pub(crate) fn from_raw(raw: u32) -> Option<Self> {
         match raw {
             lock_type::READ => Some(Self::Read),
             lock_type::WRITE => Some(Self::Write),
@@ -277,7 +277,7 @@ impl LockKind {
     }
 
     #[must_use]
-    pub fn as_raw(self) -> u32 {
+    pub(crate) fn as_raw(self) -> u32 {
         match self {
             Self::Read => lock_type::READ,
             Self::Write => lock_type::WRITE,
@@ -319,13 +319,13 @@ impl Lock {
 }
 
 #[derive(Debug)]
-pub struct XattrValue {
+pub(crate) struct XattrValue {
     pub size: u32,
     pub value: Buffer,
 }
 
 #[derive(Debug)]
-pub struct XattrNames {
+pub(crate) struct XattrNames {
     /// The size of the NUL-separated list of the guest, which is not the length
     /// of the wire stream.
     pub size: u32,
@@ -420,7 +420,7 @@ impl Client {
     }
 
     /// One lookup of each node, sent as [`Self::forget_on`] sends it.
-    pub async fn forget_each_on(&self, caller: Caller, generation: u64, nodes: &[u64]) {
+    pub(crate) async fn forget_each_on(&self, caller: Caller, generation: u64, nodes: &[u64]) {
         if let Some(pool) = self.serving(generation) {
             pool.forget_each(caller, nodes).await;
         }
@@ -466,7 +466,7 @@ impl Client {
     /// # Errors
     ///
     /// `EINTR` for a change ended by the interrupt.
-    pub async fn setattr(
+    pub(crate) async fn setattr(
         &self,
         origin: Origin<'_>,
         node_id: u64,
@@ -763,7 +763,7 @@ impl Client {
     /// # Errors
     ///
     /// `EINTR` for a create ended by the interrupt.
-    pub async fn create(
+    pub(crate) async fn create(
         &self,
         origin: Origin<'_>,
         file: NewFile<'_>,
@@ -993,7 +993,7 @@ impl Client {
     /// # Errors
     ///
     /// The errno of the server, when the server replied at all.
-    pub async fn relinquish(&self, caller: Caller) -> Result<(), Errno> {
+    pub(crate) async fn relinquish(&self, caller: Caller) -> Result<(), Errno> {
         let body = RelinquishRequest {
             reserved: U32::ZERO,
         };
@@ -1067,7 +1067,7 @@ impl Client {
     /// # Errors
     ///
     /// `EINTR` for a sync ended by the interrupt.
-    pub async fn fsync(
+    pub(crate) async fn fsync(
         &self,
         origin: Origin<'_>,
         node_id: u64,
@@ -1232,7 +1232,7 @@ impl Client {
     /// # Errors
     ///
     /// `EIO` for a malformed name stream, which poisons the connection.
-    pub async fn listxattr(
+    pub(crate) async fn listxattr(
         &self,
         origin: Origin<'_>,
         node_id: u64,

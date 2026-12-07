@@ -16,7 +16,7 @@ use crate::model::logs::RING;
 /// A server that logs faster than this per tick is read at this rate and
 /// catches up over the following ticks, because the ring evicts the surplus
 /// anyway.
-pub const CHUNK: usize = 64 * 1024;
+pub(crate) const CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LogRead {

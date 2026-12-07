@@ -168,7 +168,7 @@ impl Data {
     }
 
     #[must_use]
-    pub fn remaining(&self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         self.buffer.len() - self.filled
     }
 
@@ -178,7 +178,7 @@ impl Data {
 
     /// Gives the room past the bytes received back to the memory, so a read
     /// answered short holds only what it received, and takes no more.
-    pub fn shrink_to_filled(&mut self) {
+    pub(crate) fn shrink_to_filled(&mut self) {
         self.buffer.truncate(self.filled);
         self.buffer.shrink_to_fit();
     }
@@ -485,7 +485,7 @@ impl<D> Pending<D> {
 }
 
 #[derive(Debug)]
-pub enum Notice {
+pub(crate) enum Notice {
     Message(Buffer),
     Entry(Buffer),
 }

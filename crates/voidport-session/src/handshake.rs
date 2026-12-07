@@ -166,7 +166,7 @@ impl Failure {
     /// What a failed join of one more connection into a session means for
     /// that session. Only a transport failure leaves the session in place.
     #[must_use]
-    pub fn join(self) -> Join {
+    pub(crate) fn join(self) -> Join {
         match self {
             Self::NothingListens | Self::Transport => Join::Unreachable,
             Self::Local | Self::InvalidHandshake | Self::Refused(_) => Join::Refused,
@@ -175,7 +175,7 @@ impl Failure {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Join {
+pub(crate) enum Join {
     Unreachable,
     Refused,
 }

@@ -19,7 +19,7 @@ pub enum Phase {
 /// it. Anything but [`Recovery::Running`] means nothing dials and nothing is
 /// installed, whatever the phase is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Recovery {
+pub(crate) enum Recovery {
     Running,
     /// A teardown is under way and may yet be refused. Nothing dials, but a
     /// death still leaves the mount reconnecting, for the probe that
@@ -216,7 +216,7 @@ impl<C> Machine<C> {
     ///
     /// Only the current probe may fail them this way. The outcome of an old
     /// attempt is discarded like the frames of an old connection.
-    pub fn refuse(&mut self, probe: u64) -> bool {
+    pub(crate) fn refuse(&mut self, probe: u64) -> bool {
         if !self.owns(probe) {
             return false;
         }
@@ -256,11 +256,11 @@ impl<C> Machine<C> {
     }
 
     #[must_use]
-    pub fn last_session_replied(&self) -> bool {
+    pub(crate) fn last_session_replied(&self) -> bool {
         self.replied
     }
 
-    pub fn take_generation(&mut self) -> u64 {
+    pub(crate) fn take_generation(&mut self) -> u64 {
         let generation = self.next_generation;
         self.next_generation += 1;
         generation

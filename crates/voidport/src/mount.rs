@@ -60,7 +60,7 @@ use crate::guardian::{
 use crate::subscribe::{CacheNotices, Subscription};
 use crate::url::MountUrl;
 
-pub const FSNAME: &str = "voidport";
+pub(crate) const FSNAME: &str = "voidport";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountOptions {

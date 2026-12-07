@@ -122,12 +122,12 @@ impl IdMap {
     }
 
     #[must_use]
-    pub fn forward(&self, host_id: u32) -> Option<u32> {
+    pub(crate) fn forward(&self, host_id: u32) -> Option<u32> {
         self.forward.get(&host_id).copied()
     }
 
     #[must_use]
-    pub fn reverse(&self, guest_id: u32) -> Option<u32> {
+    pub(crate) fn reverse(&self, guest_id: u32) -> Option<u32> {
         self.reverse.get(&guest_id).copied()
     }
 }

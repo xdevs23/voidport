@@ -2,12 +2,12 @@ use std::collections::VecDeque;
 
 /// Small enough that the tail of a log nobody reads cannot grow the memory
 /// without bound.
-pub const RING: usize = 2000;
+pub(crate) const RING: usize = 2000;
 
 /// The order is the filter: the screen shows every line at or above the
 /// selected level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Level {
+pub(crate) enum Level {
     Trace,
     Debug,
     Info,
@@ -15,7 +15,7 @@ pub enum Level {
     Error,
 }
 
-pub const LEVELS: &[Level] = &[
+pub(crate) const LEVELS: &[Level] = &[
     Level::Trace,
     Level::Debug,
     Level::Info,
@@ -25,7 +25,7 @@ pub const LEVELS: &[Level] = &[
 
 impl Level {
     #[must_use]
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Trace => "trace",
             Self::Debug => "debug",
@@ -47,7 +47,7 @@ impl Level {
     }
 
     #[must_use]
-    pub fn next(self) -> Self {
+    pub(crate) fn next(self) -> Self {
         let index = LEVELS.iter().position(|level| *level == self).unwrap_or(0);
         LEVELS[(index + 1) % LEVELS.len()]
     }
@@ -63,7 +63,7 @@ impl Level {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogLine {
     pub text: String,
-    pub level: Level,
+    pub(crate) level: Level,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -79,7 +79,7 @@ pub struct Logs {
 
 impl Logs {
     #[must_use]
-    pub fn level(&self) -> Level {
+    pub(crate) fn level(&self) -> Level {
         self.level.unwrap_or(Level::Trace)
     }
 
@@ -89,7 +89,7 @@ impl Logs {
     }
 
     #[must_use]
-    pub fn offset(&self) -> usize {
+    pub(crate) fn offset(&self) -> usize {
         self.offset
     }
 
@@ -97,12 +97,12 @@ impl Logs {
         self.lines.iter()
     }
 
-    pub fn shown(&self) -> impl Iterator<Item = &LogLine> {
+    pub(crate) fn shown(&self) -> impl Iterator<Item = &LogLine> {
         let level = self.level();
         self.lines.iter().filter(move |line| line.level >= level)
     }
 
-    pub fn restart(&mut self, source: String) {
+    pub(crate) fn restart(&mut self, source: String) {
         self.lines.clear();
         self.offset = 0;
         self.trouble = None;
@@ -142,24 +142,24 @@ impl Logs {
         self.clamp();
     }
 
-    pub fn follow(&mut self) {
+    pub(crate) fn follow(&mut self) {
         self.offset = 0;
     }
 
-    pub fn to_oldest(&mut self) {
+    pub(crate) fn scroll_to_oldest(&mut self) {
         self.offset = usize::MAX;
         self.clamp();
     }
 
     /// The offset is in shown lines, so a filter can leave it past the end. It is
     /// clamped, not reset.
-    pub fn cycle_level(&mut self) {
+    pub(crate) fn cycle_level(&mut self) {
         self.level = Some(self.level().next());
         self.clamp();
     }
 
     #[must_use]
-    pub fn window(&self, height: usize) -> Vec<&LogLine> {
+    pub(crate) fn window(&self, height: usize) -> Vec<&LogLine> {
         let shown: Vec<&LogLine> = self.shown().collect();
         let end = shown.len().saturating_sub(self.offset);
         let start = end.saturating_sub(height);
@@ -288,7 +288,7 @@ mod tests {
         assert!(logs.following());
         assert_eq!(logs.window(1)[0].text, record("INFO", "5"));
 
-        logs.to_oldest();
+        logs.scroll_to_oldest();
         assert_eq!(logs.window(1)[0].text, record("INFO", "1"));
         logs.scroll(100);
         assert_eq!(logs.window(1)[0].text, record("INFO", "1"));

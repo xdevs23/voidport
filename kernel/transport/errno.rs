@@ -9,7 +9,7 @@ fn of(errno: u32) -> Error {
 }
 
 /// The transport is absent, or a socket has been shut down.
-pub fn enotconn() -> Error {
+pub(crate) fn enotconn() -> Error {
     of(bindings::ENOTCONN)
 }
 
@@ -19,7 +19,7 @@ pub fn econnreset() -> Error {
 }
 
 /// Nothing listens at the address a connect went to.
-pub fn econnrefused() -> Error {
+pub(crate) fn econnrefused() -> Error {
     of(bindings::ECONNREFUSED)
 }
 
@@ -49,7 +49,7 @@ pub fn enametoolong() -> Error {
 }
 
 /// The address family is not supported by this kernel.
-pub fn eafnosupport() -> Error {
+pub(crate) fn eafnosupport() -> Error {
     of(bindings::EAFNOSUPPORT)
 }
 

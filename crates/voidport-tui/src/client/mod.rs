@@ -36,7 +36,7 @@ impl Session {
     }
 
     #[must_use]
-    pub fn socket(&self) -> &Path {
+    pub(crate) fn socket(&self) -> &Path {
         self.client.socket()
     }
 

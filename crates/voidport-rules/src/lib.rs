@@ -64,7 +64,4 @@ pub use path::{NamespacePath, PathError, PatternKey, RulePath};
 pub use pattern::{Pattern, PatternError};
 pub use resolve::{DirContext, DirState, Resolution};
 pub use table::{HostBacking, HostTarget, LiteralRule, RuleSpec, RuleTable, TableError};
-pub use xattr::{
-    USER_PREFIX, XattrAccess, XattrGlob, XattrGlobError, XattrRules, XattrRulesError, XattrSpec,
-    XattrVerdict,
-};
+pub use xattr::{XattrGlobError, XattrRules, XattrRulesError, XattrSpec, XattrVerdict};

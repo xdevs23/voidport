@@ -13,7 +13,7 @@ pub struct Errno(NonZeroI32);
 
 impl Errno {
     #[must_use]
-    pub fn of_status(status: i32) -> Option<Self> {
+    pub(crate) fn of_status(status: i32) -> Option<Self> {
         if !is_error_status(status) {
             return None;
         }
@@ -38,7 +38,7 @@ impl ServerErrno {
     /// # Errors
     ///
     /// [`FramingError::InvalidStatus`] when `status` is not an error status.
-    pub fn of_status(status: i32, estale: i32) -> Result<Self, FramingError> {
+    pub(crate) fn of_status(status: i32, estale: i32) -> Result<Self, FramingError> {
         let errno = Errno::of_status(status).ok_or(FramingError::InvalidStatus { status })?;
         Ok(if errno.get() == estale {
             Self::Stale

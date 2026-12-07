@@ -156,7 +156,7 @@ impl Part {
 
     /// Whether the kernel counts the references to the page that contains the
     /// part, so that a reference prevents freeing the page.
-    pub fn counted(&self) -> bool {
+    pub(crate) fn counted(&self) -> bool {
         !matches!(self.place, Place::Kernel { .. })
     }
 

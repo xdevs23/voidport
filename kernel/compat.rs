@@ -8,7 +8,7 @@ use crate::compound_head::tail_head;
 
 /// The older duration API constructs microseconds only. Round upward so the
 /// attempt never expires prematurely.
-pub fn delta_from_nanos(nanos: i64) -> kernel::time::Delta {
+pub(crate) fn delta_from_nanos(nanos: i64) -> kernel::time::Delta {
     #[cfg(voidport_legacy_kernel)]
     {
         kernel::time::Delta::from_micros(nanos / 1000 + i64::from(nanos % 1000 != 0))
@@ -54,7 +54,7 @@ pub fn smp_write_barrier() {
 /// Kernel 7.3 starts kernel threads in an empty root and lends them the root
 /// of init with its `scoped_with_init_fs` scope. On older kernels, kernel
 /// threads share the root of init.
-pub fn with_init_root<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_init_root<T>(f: impl FnOnce() -> T) -> T {
     #[cfg(voidport_userspace_init_fs)]
     let _scope = InitFsScope::enter();
     f()
@@ -103,10 +103,10 @@ fn filesystem_context() -> *mut *mut kernel::bindings::fs_struct {
 
 #[cfg(voidport_legacy_kernel)]
 /// Socket address argument type accepted by kernel_connect.
-pub type SocketAddress = kernel::bindings::sockaddr;
+pub(crate) type SocketAddress = kernel::bindings::sockaddr;
 #[cfg(not(voidport_legacy_kernel))]
 /// Socket address argument type accepted by kernel_connect.
-pub type SocketAddress = kernel::bindings::sockaddr_unsized;
+pub(crate) type SocketAddress = kernel::bindings::sockaddr_unsized;
 
 /// The word of a tail page that leads to its head page, which longterm names
 /// `compound_head`.

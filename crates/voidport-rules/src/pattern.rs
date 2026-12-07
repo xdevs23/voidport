@@ -41,7 +41,7 @@ impl Pattern {
     ///
     /// Returns [`PatternError`] for an empty match, a match of only `*`s, and a
     /// match carrying a `/` or a NUL.
-    pub fn parse(raw: &str) -> Result<Self, PatternError> {
+    pub(crate) fn parse(raw: &str) -> Result<Self, PatternError> {
         if raw.is_empty() {
             return Err(PatternError::Empty);
         }
@@ -58,7 +58,7 @@ impl Pattern {
     }
 
     #[must_use]
-    pub fn covers(&self, name: &Name) -> bool {
+    pub(crate) fn covers(&self, name: &Name) -> bool {
         covers_bytes(self.0.as_bytes(), name.as_bytes())
     }
 
@@ -66,7 +66,7 @@ impl Pattern {
     /// decides it. The empty string is not a witness, because a host name is
     /// never empty.
     #[must_use]
-    pub fn overlaps(&self, other: &Self) -> bool {
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
         let (left, right) = (self.0.as_bytes(), other.0.as_bytes());
         let width = right.len() + 1;
         let mut seen = vec![false; (left.len() + 1) * width];

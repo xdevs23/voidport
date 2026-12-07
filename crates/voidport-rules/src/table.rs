@@ -281,7 +281,7 @@ impl RuleTable {
             .map(|(_, mode)| mode)
     }
 
-    pub fn patterns_at(
+    pub(crate) fn patterns_at(
         &self,
         directory: &NamespacePath,
     ) -> impl Iterator<Item = (&Pattern, ShareMode)> {
@@ -303,7 +303,7 @@ impl RuleTable {
     }
 
     #[must_use]
-    pub fn is_intermediate_child(&self, directory: &NamespacePath, name: &Name) -> bool {
+    pub(crate) fn is_intermediate_child(&self, directory: &NamespacePath, name: &Name) -> bool {
         self.intermediate_children
             .get(directory)
             .is_some_and(|names| names.contains(name))
