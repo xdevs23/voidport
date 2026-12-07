@@ -12,7 +12,7 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 use super::{acknowledged_operations, Operation, Paged, Request, Unserved};
 use crate::cleanup::Cleanup;
 use crate::connection::{Data, Landing};
-use crate::session::{ExtractError, Session};
+use crate::session::{CallError, ExtractError, Session};
 use crate::wire::Caller;
 
 #[derive(Clone, Copy)]
@@ -49,6 +49,31 @@ pub(crate) fn unlock_of(placing: &SetlkRequest) -> SetlkRequest {
         flags: U32::new(placing.domain().flags()),
         ..*placing
     }
+}
+
+/// The Setlk that gives back every lock of the owner of `placing` in the lock
+/// domain of `placing`: an unlock of the whole file through the same handle.
+pub(crate) fn whole_file_unlock_of(placing: &SetlkRequest) -> SetlkRequest {
+    unlock_of(&SetlkRequest {
+        lock: FileLock {
+            start: U64::ZERO,
+            end: U64::new(u64::MAX),
+            ..placing.lock
+        },
+        ..*placing
+    })
+}
+
+/// What became of an unlock sent in one session.
+#[derive(Clone, Copy)]
+pub(crate) enum UnlockSent {
+    /// The server answered the unlock, with a success or with an error.
+    Answered,
+    /// The session ended, and the server ended the locks with it.
+    SessionEnded,
+    /// No answer arrived while the session lasted: a fatal signal ended the
+    /// wait, the connection was lost, or the request failed locally.
+    Unanswered,
 }
 
 /// Whether a write keeps the setuid and setgid bits of its file, or has the
@@ -204,5 +229,33 @@ impl Session {
     /// Sends `body`, which [`Through::setlk`] made for `through`.
     pub(crate) fn setlk(&self, through: Through, body: SetlkRequest) -> Result {
         self.call(Request::new(through.caller, through.node_id, body))
+    }
+
+    /// As [`Self::setlk`], telling a Setlk that the server answered with an
+    /// error, which placed nothing, apart from one that may have placed a
+    /// lock.
+    pub(crate) fn setlk_telling(
+        &self,
+        through: Through,
+        body: SetlkRequest,
+    ) -> core::result::Result<(), CallError> {
+        self.call_telling(Request::new(through.caller, through.node_id, body))
+            .map(|(output, _)| output)
+    }
+
+    /// Sends `unlock`, an unlock of locks placed through `through`, in the
+    /// session of `generation` only.
+    pub(crate) fn unlock_in(
+        &self,
+        generation: u64,
+        through: Through,
+        unlock: SetlkRequest,
+    ) -> UnlockSent {
+        let request = Request::new(through.caller, through.node_id, unlock);
+        match self.call_in(generation, request) {
+            Ok(Some(())) | Err(CallError::Unchanged(_)) => UnlockSent::Answered,
+            Ok(None) => UnlockSent::SessionEnded,
+            Err(CallError::Unknown(_)) => UnlockSent::Unanswered,
+        }
     }
 }

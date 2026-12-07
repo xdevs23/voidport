@@ -7,7 +7,7 @@ use crate::supervision::{Supervision, fork_child};
 use crate::{Result, load_module, unload_module};
 use std::ffi::CString;
 use voidport_proto::opcode::Opcode;
-use voidport_proto::ops::file::{FileLock, lock_type};
+use voidport_proto::ops::file::{FileLock, LockDomain, lock_type};
 use zerocopy::byteorder::little_endian::U32;
 
 const FILE: u64 = FIRST_FILE;
@@ -34,7 +34,7 @@ fn waiting(received: &[Received]) -> Option<(u64, FileLock)> {
             handle,
             lock,
             wait: true,
-            flock: false,
+            domain: LockDomain::Record,
         } if lock.lock_type.get() == lock_type::WRITE => Some((handle, lock)),
         _ => None,
     })
@@ -73,7 +73,7 @@ fn unlock_of(node: u64, placed: SentLock) -> Received {
         handle: placed.handle,
         lock: unlock,
         wait: false,
-        flock: placed.flock,
+        domain: placed.domain,
     }
 }
 
@@ -85,7 +85,7 @@ fn kill_waiter(peer: &Peer, path: &CString, supervision: &Supervision) -> Result
         handle,
         lock,
         wait: true,
-        flock: false,
+        domain: LockDomain::Record,
     };
     let sent = [
         unlock_of(FILE, waited),
@@ -106,7 +106,7 @@ struct SentLock {
     handle: u64,
     lock: FileLock,
     wait: bool,
-    flock: bool,
+    domain: LockDomain,
 }
 
 /// The one Setlk of `node` that a lock call of the test sent, whose reply
@@ -119,12 +119,12 @@ fn sent_lock(peer: &Peer, node: u64) -> Result<SentLock> {
             handle,
             lock,
             wait,
-            flock,
+            domain,
         } if target == node => Some(SentLock {
             handle,
             lock,
             wait,
-            flock,
+            domain,
         }),
         _ => None,
     });
@@ -143,9 +143,10 @@ fn released_locks_of(peer: &Peer, node: u64, owner: u64) -> bool {
 }
 
 /// `flock(2)` reaches the server as a flock lock through a descriptor opened
-/// only for reading, with the open file description as its owner, which the
-/// copy of a descriptor shares and whose last close ends it without a Flush
-/// and without a `LOCK_UN`. `F_OFD_SETLK` has the same owner and stays a
+/// only for reading, with the open file description as owner. The copy of a
+/// descriptor shares the description, and the last close of the description
+/// ends the lock without a Flush: the release sends an unlock of the whole
+/// file ahead of the Release. `F_OFD_SETLK` has the same owner and stays a
 /// record lock.
 fn flock_reaches_the_server(peer: &Peer) -> Result {
     let name = CString::new(path("flock"))?;
@@ -153,9 +154,16 @@ fn flock_reaches_the_server(peer: &Peer) -> Result {
     assert!(file >= 0, "the file opens");
     peer.take();
 
-    assert_eq!(unsafe { libc::flock(file, libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    assert_eq!(
+        unsafe { libc::flock(file, libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
     let exclusive = sent_lock(peer, FLOCKED)?;
-    assert!(exclusive.flock, "flock(2) sends a flock lock");
+    assert_eq!(
+        exclusive.domain,
+        LockDomain::Flock,
+        "flock(2) sends a flock lock"
+    );
     assert_eq!(exclusive.lock.lock_type.get(), lock_type::WRITE);
     assert_eq!(
         (exclusive.lock.start.get(), exclusive.lock.end.get()),
@@ -166,7 +174,7 @@ fn flock_reaches_the_server(peer: &Peer) -> Result {
 
     assert_eq!(unsafe { libc::flock(file, libc::LOCK_SH) }, 0);
     let shared = sent_lock(peer, FLOCKED)?;
-    assert!(shared.flock);
+    assert_eq!(shared.domain, LockDomain::Flock);
     assert_eq!(shared.lock.lock_type.get(), lock_type::READ);
     assert!(shared.wait, "a flock without LOCK_NB waits");
     assert_eq!(shared.lock.owner, owner, "one open file description");
@@ -179,7 +187,11 @@ fn flock_reaches_the_server(peer: &Peer) -> Result {
         0
     );
     let described = sent_lock(peer, FLOCKED)?;
-    assert!(!described.flock, "an F_OFD_SETLK lock is a record lock");
+    assert_eq!(
+        described.domain,
+        LockDomain::Record,
+        "an F_OFD_SETLK lock is a record lock"
+    );
     assert_eq!(
         described.lock.owner, owner,
         "the owner of a flock lock is the open file description"
@@ -190,13 +202,13 @@ fn flock_reaches_the_server(peer: &Peer) -> Result {
     assert_eq!(unsafe { libc::close(copy) }, 0);
     assert_eq!(unsafe { libc::flock(file, libc::LOCK_UN) }, 0);
     let unlocked = sent_lock(peer, FLOCKED)?;
-    assert!(unlocked.flock);
+    assert_eq!(unlocked.domain, LockDomain::Flock);
     assert_eq!(unlocked.lock.lock_type.get(), lock_type::UNLOCK);
     assert!(!unlocked.wait);
     assert_eq!(unlocked.lock.owner, owner);
 
     assert_eq!(unsafe { libc::flock(file, libc::LOCK_EX) }, 0);
-    assert!(sent_lock(peer, FLOCKED)?.flock);
+    assert_eq!(sent_lock(peer, FLOCKED)?.domain, LockDomain::Flock);
     assert_eq!(unsafe { libc::close(file) }, 0);
     peer.wait_for(&Received::Release { node: FLOCKED })?;
     assert!(
@@ -238,7 +250,11 @@ fn flock_on_a_directory(peer: &Peer, supervision: &Supervision) -> Result {
 
     assert_eq!(unsafe { libc::flock(directory, libc::LOCK_EX) }, 0);
     let placed = sent_lock(peer, DIRECTORY)?;
-    assert!(placed.flock, "flock(2) on a directory sends a flock lock");
+    assert_eq!(
+        placed.domain,
+        LockDomain::Flock,
+        "flock(2) on a directory sends a flock lock"
+    );
     assert_eq!(placed.lock.lock_type.get(), lock_type::WRITE);
 
     let copy = unsafe { libc::dup(directory) };
@@ -266,7 +282,7 @@ fn flock_on_a_directory(peer: &Peer, supervision: &Supervision) -> Result {
         .position(|request| {
             matches!(
                 request,
-                Received::Setlk { node: DIRECTORY, handle, lock, flock: true, .. }
+                Received::Setlk { node: DIRECTORY, handle, lock, domain: LockDomain::Flock, .. }
                     if *handle == placed.handle
                         && lock.owner == placed.lock.owner
                         && lock.lock_type.get() == lock_type::READ
@@ -352,7 +368,11 @@ fn dirty_close_unlocks_the_flock_lock(
             .any(|request| matches!(request, Received::Write { node: DIRTY, .. }))
     })?;
     let placed = sent_lock(peer, DIRTY)?;
-    assert!(placed.flock, "flock(2) sends a flock lock");
+    assert_eq!(
+        placed.domain,
+        LockDomain::Flock,
+        "flock(2) sends a flock lock"
+    );
     assert_eq!(placed.lock.lock_type.get(), lock_type::WRITE);
 
     supervision.kill_and_reap(closer, "the closer")?;
@@ -479,7 +499,7 @@ pub(crate) fn run() -> Result {
         "record lock acceptance: F_SETLKW returns at the grant, the close releases the locks, a lock granted after a kill goes back once on a connection that comes back, and a killed holder's locks are flushed"
     );
     println!(
-        "flock acceptance: flock(2) reaches the server as a flock lock, through a directory too, with the open file description as its owner, LOCK_NB alone does not wait, the last close of the description, after a copy or a fork kept it, releases it without a Flush or a LOCK_UN, and a close that leaves its handle for dirty pages unlocks it before that handle's Release"
+        "flock acceptance: flock(2) reaches the server as a flock lock, through a directory too, with the open file description as owner, LOCK_NB alone does not wait, the last close of the description, after a copy or a fork kept the description open, sends an unlock ahead of the Release and no Flush, and a close that leaves the handle for dirty pages unlocks before the Release of that handle"
     );
     unload_module()
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use std::ffi::CString;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -46,6 +46,58 @@ fn reap(pid: libc::pid_t) -> io::Result<libc::c_int> {
     Ok(status)
 }
 
+/// The kinds of lock that an open file description owns.
+#[derive(Clone, Copy, Debug)]
+enum DescriptionLock {
+    Flock,
+    /// A write lock over the whole file placed with `F_OFD_SETLK`.
+    Record,
+}
+
+impl DescriptionLock {
+    /// Places the lock through `file` without waiting. Returns the errno of a
+    /// failed placement.
+    fn try_place(self, file: &File) -> Result<(), Option<i32>> {
+        let placed = match self {
+            // SAFETY: the descriptor is open.
+            Self::Flock => unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            // SAFETY: the descriptor is open, and the lock is writable storage.
+            Self::Record => unsafe {
+                libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &mut whole_file())
+            },
+        };
+        if placed == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error().raw_os_error())
+        }
+    }
+}
+
+/// The locks of an open file description end with the close of the
+/// description: another description, which got `EAGAIN` while the first owned
+/// the lock, places the lock at the first attempt once `close` returned.
+fn close_ends_description_locks(path: &Path) -> io::Result<()> {
+    for kind in [DescriptionLock::Flock, DescriptionLock::Record] {
+        let open = || OpenOptions::new().read(true).write(true).open(path);
+        let first = open()?;
+        assert_eq!(kind.try_place(&first), Ok(()));
+        let second = open()?;
+        assert_eq!(
+            kind.try_place(&second),
+            Err(Some(libc::EAGAIN)),
+            "the {kind:?} lock of the first description is in the way"
+        );
+        drop(first);
+        assert_eq!(
+            kind.try_place(&second),
+            Ok(()),
+            "the close of the first description ended the {kind:?} lock"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn run(path: &Path) -> io::Result<()> {
     host("lock-hold")?;
 
@@ -76,6 +128,10 @@ pub(super) fn run(path: &Path) -> io::Result<()> {
     assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
 
     host("lock-free")?;
+    close_ends_description_locks(path)?;
     println!("record locks: the host's lock was reported, refused, and waited for");
+    println!(
+        "description locks: a close ends the flock and OFD locks of the open file description"
+    );
     Ok(())
 }

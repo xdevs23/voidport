@@ -44,6 +44,15 @@ pub fn current_killable() -> Option<Killable> {
     killable.then_some(Killable(NotThreadSafe))
 }
 
+/// Whether the current task is a kernel thread, such as a worker of a
+/// workqueue, which a signal never wakes from a wait.
+pub fn current_is_kernel_thread() -> bool {
+    // SAFETY: the current task is live while it runs, and the flags of the
+    // task change only on the task itself.
+    let flags = unsafe { (*Task::current_raw()).flags };
+    flags & bindings::PF_KTHREAD != 0
+}
+
 /// Whether a fatal signal is pending for the current task.
 pub fn fatal_signal_pending() -> bool {
     let task = Task::current_raw();

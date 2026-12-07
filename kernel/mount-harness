@@ -17,7 +17,7 @@ expected_tests=(
   join-silent join-teardown join-refused join-ping
   write-through namespace-orphan setattr writable-mapping page-grants readahead readahead-unix
   folio-runs split-replies
-  direct-io direct-io-mount lock-wait
+  direct-io direct-io-mount lock-wait closed-locks
   revalidate-size revalidate-mtime
   appeared-name page-recall read-growth host-changes
   revalidate-replace connection-fault busy-unmount unmount namespace-operations lazy-detach

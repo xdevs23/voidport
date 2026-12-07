@@ -24,7 +24,7 @@ use voidport_proto::ops::connection::CancelRequest;
 use voidport_proto::ops::dir::{MknodRequest, MknodResponse};
 use voidport_proto::ops::file::{
     CreateRequest, CreateResponse, FileLock, FlushRequest, FlushResponse, FsyncRequest,
-    FsyncResponse, GetlkRequest, GetlkResponse, OpenRequest, OpenResponse, ReadRequest,
+    FsyncResponse, GetlkRequest, GetlkResponse, LockDomain, OpenRequest, OpenResponse, ReadRequest,
     ReadResponse, ReleaseRequest, ReleaseResponse, SetlkRequest, SetlkResponse, WriteRequest,
     WriteResponse, fsync_flags, lock_type, open_flags, read_flags, release_flags, setlk_flags,
 };
@@ -43,6 +43,8 @@ const UNIX_SOCKET: &str = "/vfs-unix/writable.sock";
 
 const ROOT: u64 = 1;
 pub(super) const FIRST_FILE: u64 = 2;
+/// The handle that the first open of a session returns.
+const FIRST_HANDLE: u64 = 1;
 
 const FLUSH: &str = "flush-withheld-";
 
@@ -245,6 +247,9 @@ pub(super) struct Held {
     granted: bool,
     /// The bytes of file data in each piece of a reply to a read of the file.
     piece: usize,
+    /// Whether the peer records the locks placed on the file and answers a
+    /// lock that conflicts with a lock of another holder with `EAGAIN`.
+    refuses_conflicts: bool,
 }
 
 impl Held {
@@ -257,6 +262,19 @@ impl Held {
             open_flags: open_flags::KEEP_CACHE,
             granted: false,
             piece: PIECE,
+            refuses_conflicts: false,
+        }
+    }
+
+    /// The peer records the locks placed on the file, as a server does, and
+    /// answers a lock that conflicts with a lock of another holder with
+    /// `EAGAIN`. The holder of a `flock(2)` lock is the handle, the holder of
+    /// a record lock is the lock owner, and the Release of a handle ends the
+    /// locks of both.
+    pub(super) fn refusing_conflicts(self) -> Self {
+        Self {
+            refuses_conflicts: true,
+            ..self
         }
     }
 
@@ -347,13 +365,47 @@ pub(super) enum Received {
         handle: u64,
         lock: FileLock,
         wait: bool,
-        /// True for a `flock(2)` lock, false for a record lock.
-        flock: bool,
+        domain: LockDomain,
     },
     Recalled {
         node: u64,
         recall: u64,
     },
+    /// A connection asked to join the session, and the peer delays the reply
+    /// to the join ([`Peer::hold_next_join`]).
+    JoinHeld,
+    /// A connection asked to open a session, and the peer delays the reply to
+    /// the hello ([`Peer::hold_next_hello`]).
+    HelloHeld,
+}
+
+/// The handshakes of a connection whose reply the peer can delay.
+#[derive(Clone, Copy)]
+enum Handshake {
+    /// The hello of a connection that opens a session.
+    Hello,
+    /// The join of a connection to the session.
+    Join,
+}
+
+impl Handshake {
+    fn held(self) -> Received {
+        match self {
+            Self::Hello => Received::HelloHeld,
+            Self::Join => Received::JoinHeld,
+        }
+    }
+}
+
+/// The handshakes of one kind whose reply the peer delays.
+#[derive(Default)]
+struct HeldHandshakes {
+    /// Whether the peer delays the reply to the next one.
+    hold_next: bool,
+    /// How many replies the peer delayed, and how many of those went out,
+    /// oldest first.
+    held: usize,
+    released: usize,
 }
 
 /// A Release of a handle of `node`, which ends the locks of
@@ -425,6 +477,38 @@ struct Log {
     stopped_reply: Option<((u64, u64, u64), usize)>,
     /// Whether the reply of a stream stopped, until the case resumes it.
     stream_paused: bool,
+    joins: HeldHandshakes,
+    hellos: HeldHandshakes,
+    /// The connections of each session that completed their handshake and
+    /// did not end, by the serial of the session.
+    connections: HashMap<u64, usize>,
+    /// The serial of the latest session that opened.
+    session: u64,
+}
+
+impl Log {
+    /// The connections of the latest session that completed their handshake
+    /// and did not end.
+    fn session_connections(&self) -> usize {
+        self.connections
+            .get(&self.session)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn held(&self, handshake: Handshake) -> &HeldHandshakes {
+        match handshake {
+            Handshake::Hello => &self.hellos,
+            Handshake::Join => &self.joins,
+        }
+    }
+
+    fn held_mut(&mut self, handshake: Handshake) -> &mut HeldHandshakes {
+        match handshake {
+            Handshake::Hello => &mut self.hellos,
+            Handshake::Join => &mut self.joins,
+        }
+    }
 }
 
 struct Files {
@@ -444,6 +528,55 @@ struct Files {
     /// The node that a create of each name opens, which a lookup does not
     /// find.
     linked_at_create: HashMap<Vec<u8>, u64>,
+    /// The locks placed on the files that answer conflicts with `EAGAIN`.
+    locks: Vec<PlacedLock>,
+}
+
+/// What a Setlk asks for the range it names.
+#[derive(Clone, Copy)]
+enum LockChange {
+    Place(LockAccess),
+    Unlock,
+}
+
+impl LockChange {
+    fn of(lock_type: u32) -> Result<Self> {
+        match lock_type {
+            lock_type::READ => Ok(Self::Place(LockAccess::Read)),
+            lock_type::WRITE => Ok(Self::Place(LockAccess::Write)),
+            lock_type::UNLOCK => Ok(Self::Unlock),
+            unknown => Err(format!("a Setlk of the unknown lock type {unknown}").into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockAccess {
+    Read,
+    Write,
+}
+
+/// A lock placed on a file that answers conflicts with `EAGAIN`.
+#[derive(Clone, Copy)]
+struct PlacedLock {
+    node: u64,
+    domain: LockDomain,
+    /// The handle of a `flock(2)` lock, the lock owner of a record lock.
+    holder: u64,
+    access: LockAccess,
+    start: u64,
+    end: u64,
+}
+
+impl PlacedLock {
+    fn overlaps(&self, node: u64, domain: LockDomain, start: u64, end: u64) -> bool {
+        self.node == node && self.domain == domain && self.start <= end && start <= self.end
+    }
+
+    /// Whether `self` conflicts with a lock with `access` by another holder.
+    fn excludes(&self, access: LockAccess) -> bool {
+        access == LockAccess::Write || self.access == LockAccess::Write
+    }
 }
 
 impl Files {
@@ -512,6 +645,66 @@ impl Files {
             .ok_or_else(|| format!("unknown handle {handle}").into())
     }
 
+    /// Places or ends the lock of `body` on `node`, when the file answers
+    /// conflicts with `EAGAIN`. Returns the errno of a conflict.
+    fn set_lock(&mut self, node: u64, body: &SetlkRequest) -> Result<Option<i32>> {
+        if !self.held(node)?.refuses_conflicts {
+            return Ok(None);
+        }
+        let domain = body.domain();
+        let holder = match domain {
+            LockDomain::Flock => body.handle.get(),
+            LockDomain::Record => body.lock.owner.get(),
+        };
+        let (start, end) = (body.lock.start.get(), body.lock.end.get());
+        let change = LockChange::of(body.lock.lock_type.get())?;
+        if let LockChange::Place(access) = change {
+            let conflicts = self.locks.iter().any(|placed| {
+                placed.overlaps(node, domain, start, end)
+                    && placed.holder != holder
+                    && placed.excludes(access)
+            });
+            if conflicts {
+                if body.flags.get() & setlk_flags::WAIT != 0 {
+                    return Err("a waiting lock conflicts on a file that refuses conflicts".into());
+                }
+                return Ok(Some(libc::EAGAIN));
+            }
+        }
+        self.locks
+            .retain(|placed| placed.holder != holder || !placed.overlaps(node, domain, start, end));
+        if let LockChange::Place(access) = change {
+            self.locks.push(PlacedLock {
+                node,
+                domain,
+                holder,
+                access,
+                start,
+                end,
+            });
+        }
+        Ok(None)
+    }
+
+    /// Ends the locks of the session, and numbers the handles of the next
+    /// session from the first again.
+    fn end_session(&mut self) {
+        self.locks.clear();
+        self.next_handle = FIRST_HANDLE;
+    }
+
+    /// Ends the record locks of `owner` on `node`, and the `flock(2)` locks
+    /// of `handle` when one is given.
+    fn end_locks(&mut self, node: u64, owner: Option<u64>, handle: Option<u64>) {
+        self.locks.retain(|placed| {
+            let holder = match placed.domain {
+                LockDomain::Flock => handle,
+                LockDomain::Record => owner,
+            };
+            placed.node != node || holder != Some(placed.holder)
+        });
+    }
+
     /// Changes the bytes of `node` as a writer on the host does, with the
     /// size and the modification time the mount saw before.
     fn replace(&mut self, node: u64, content: Vec<u8>) -> Result {
@@ -573,11 +766,12 @@ impl Peer {
             held: HashMap::new(),
             next_node: FIRST_FILE,
             handles: HashMap::new(),
-            next_handle: 1,
+            next_handle: FIRST_HANDLE,
             writes_at_reply: HashMap::new(),
             asked: HashMap::new(),
             ahead: HashMap::new(),
             linked_at_create: HashMap::new(),
+            locks: Vec::new(),
         };
         for file in files {
             held.add(file);
@@ -599,10 +793,17 @@ impl Peer {
     }
 
     /// Ends the session of the mount, as a server that restarts does, so the
-    /// mount goes on in the next session.
+    /// mount goes on in the next session. The locks of the session end with
+    /// the session, and the next session numbers handles from the first
+    /// again. A request through a handle of the ended session finds the file
+    /// of that handle, unless an open in the next session got the same
+    /// number.
     pub(super) fn restart(&self) -> Result {
         match self.cut.lock().unwrap().take() {
-            Some((serial, cut)) if serial < self.sessions => cut(),
+            Some((serial, cut)) if serial < self.sessions => {
+                self.files.lock().unwrap().end_session();
+                cut()
+            }
             _ => Err("the peer did not open a later session".into()),
         }
     }
@@ -706,6 +907,94 @@ impl Peer {
 
     pub(super) fn withhold(&self, opcodes: &[Opcode]) {
         self.log.update(|log| log.withheld = opcodes.to_vec());
+    }
+
+    /// Delays the reply to the join of the next connection that asks to join
+    /// the session, which [`Received::JoinHeld`] records, until
+    /// [`Self::release_held_join`]. The request that dialed the connection
+    /// waits for the connection meanwhile.
+    pub(super) fn hold_next_join(&self) {
+        self.log.update(|log| log.joins.hold_next = true);
+    }
+
+    /// Sends the reply to the oldest join that the peer delays.
+    pub(super) fn release_held_join(&self) {
+        self.log.update(|log| log.joins.released += 1);
+    }
+
+    /// Delays the reply to the hello of the next connection that asks to open
+    /// a session, which [`Received::HelloHeld`] records, until
+    /// [`Self::release_held_hello`]. The mount has no session meanwhile.
+    pub(super) fn hold_next_hello(&self) {
+        self.log.update(|log| log.hellos.hold_next = true);
+    }
+
+    /// Sends the reply to the oldest hello that the peer delays.
+    pub(super) fn release_held_hello(&self) {
+        self.log.update(|log| log.hellos.released += 1);
+    }
+
+    /// Sends `reply` to the handshake of a connection of the session `serial`,
+    /// once the case released the reply when the peer was asked to delay it.
+    fn complete_handshake(
+        &self,
+        handshake: Handshake,
+        serial: u64,
+        reply: &[u8],
+        stream: &mut dyn Stream,
+    ) -> Result<Flow> {
+        let mut held = None;
+        self.log.update(|log| {
+            let handshakes = log.held_mut(handshake);
+            if std::mem::take(&mut handshakes.hold_next) {
+                handshakes.held += 1;
+                held = Some(handshakes.held);
+                log.received.push(handshake.held());
+            }
+        });
+        if let Some(held) = held {
+            self.log.wait(|log| log.held(handshake).released >= held)?;
+        }
+        self.log.update(|log| {
+            if let Handshake::Hello = handshake {
+                log.session = serial;
+            }
+            *log.connections.entry(serial).or_default() += 1;
+        });
+        send(stream, reply)
+    }
+
+    /// Leaves the cleanup worker of the mount waiting for a connection, with
+    /// a record taken. Opens the file `spare` once more than the session has
+    /// connections, and closes those opens one at a time while the peer
+    /// withholds the reply to each Release. Each withheld reply leaves a
+    /// connection busy, until the worker dials a connection for a Release and
+    /// the peer delays the reply to that join. The peer goes on withholding
+    /// the replies to Releases. Returns the opens of `spare` left open.
+    pub(super) fn hold_cleanup_worker(&self, spare: &str) -> Result<Vec<File>> {
+        let node = self
+            .files
+            .lock()
+            .unwrap()
+            .node_named(spare.as_bytes())
+            .ok_or("the peer serves no spare file of that name")?;
+        let opens = self.log.read(Log::session_connections) + 1;
+        let mut spares = (0..opens)
+            .map(|_| File::open(path(spare)))
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter();
+        self.take();
+        self.withhold(&[Opcode::Release]);
+        self.hold_next_join();
+        let release = Received::Release { node };
+        for spare in spares.by_ref() {
+            drop(spare);
+            self.wait(|fresh| fresh.contains(&release) || fresh.contains(&Received::JoinHeld))?;
+            if self.take().contains(&Received::JoinHeld) {
+                return Ok(spares.collect());
+            }
+        }
+        Err("every Release found a connection, and the cleanup worker dialed none".into())
     }
 
     pub(super) fn withholds_a_reply(&self) -> bool {
@@ -907,6 +1196,27 @@ impl Behaviour for Peer {
         NAMESPACE.to_bytes()
     }
 
+    fn hello(
+        &self,
+        _state: &State,
+        serial: u64,
+        reply: &[u8],
+        stream: &mut dyn Stream,
+    ) -> Result<Flow> {
+        self.complete_handshake(Handshake::Hello, serial, reply, stream)
+    }
+
+    fn join(
+        &self,
+        _state: &State,
+        serial: u64,
+        _id: u64,
+        reply: &[u8],
+        stream: &mut dyn Stream,
+    ) -> Result<Flow> {
+        self.complete_handshake(Handshake::Join, serial, reply, stream)
+    }
+
     fn arrived(&self, _state: &State, _serial: u64, frame: &Frame<'_>) -> Result<Flow> {
         if frame.opcode()? == Opcode::Lookup
             && frame
@@ -979,6 +1289,11 @@ impl Behaviour for Peer {
     /// The mount waits until both ends of a connection are closed, so the
     /// subscription is dropped with its connection.
     fn end(&self, _state: &State, serial: u64, stream: &mut dyn Stream) -> Result {
+        self.log.update(|log| {
+            if let Some(connections) = log.connections.get_mut(&serial) {
+                *connections -= 1;
+            }
+        });
         let mut subscription = self.subscription.lock().unwrap();
         if subscription
             .as_ref()
@@ -1248,6 +1563,7 @@ fn reply(
             let body = *frame.request::<FlushRequest>()?.body();
             let (node, _) = files.handle(body.handle.get())?;
             let owner = body.lock_owner.get();
+            files.end_locks(node, Some(owner), None);
             peer.record(Received::Flush { node, owner });
             response(id, &FlushResponse {}, &[])?
         }
@@ -1273,9 +1589,12 @@ fn reply(
                 handle: body.handle.get(),
                 lock: body.lock,
                 wait: body.flags.get() & setlk_flags::WAIT != 0,
-                flock: body.flags.get() & setlk_flags::FLOCK != 0,
+                domain: body.domain(),
             });
-            response(id, &SetlkResponse {}, &[])?
+            match files.set_lock(node, &body)? {
+                Some(errno) => error_reply(id, opcode, errno)?,
+                None => response(id, &SetlkResponse {}, &[])?,
+            }
         }
         Opcode::Release => {
             let body = *frame.request::<ReleaseRequest>()?.body();
@@ -1284,6 +1603,11 @@ fn reply(
                 .remove(&body.handle.get())
                 .ok_or("a release of an unknown handle")?;
             let unlocks = body.release_flags.get() & release_flags::UNLOCK != 0;
+            files.end_locks(
+                node,
+                unlocks.then_some(body.lock_owner.get()),
+                Some(body.handle.get()),
+            );
             peer.record_release(Released {
                 node,
                 unlocks_owner: unlocks.then_some(body.lock_owner.get()),

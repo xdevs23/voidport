@@ -24,7 +24,7 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 use crate::aops::Read;
 use crate::cleanup::{Cleanup, Closing, DecodeId, Retiring};
 use crate::connection::ahead::{AheadStream, StreamHandoff};
-use crate::connection::{Data, Landing, PageData, ReadEnd, ReadPages, ReadRange};
+use crate::connection::{Connection, Data, Landing, PageData, ReadEnd, ReadPages, ReadRange};
 use crate::session::{peer_error, ExtractError, Session};
 use crate::task::NoFsScope;
 use crate::wire::{reply_capacity, Caller, LIMITS};
@@ -465,15 +465,15 @@ pub(crate) fn statfs_is_consistent(stat: &StatfsResponse) -> bool {
         && stat.bavail.get() <= stat.bfree.get()
 }
 
-/// The handle that the reply to an open returns, and how long the handle
-/// caches the pages of the file.
+/// The handle that the reply to an open returns, and how long the server
+/// lets the handle cache the pages of the file.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Opened {
-    pub(crate) handle: u64,
-    pub(crate) pages: Pages,
+pub(crate) struct OpenReply {
+    handle: u64,
+    pages: Pages,
 }
 
-impl Opened {
+impl OpenReply {
     pub(crate) fn of(handle: u64, flags: u32) -> Self {
         Self {
             handle,
@@ -482,9 +482,30 @@ impl Opened {
     }
 }
 
+/// A handle that the server opened in the session of `generation`, and how
+/// long the handle caches the pages of the file.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Opened {
+    pub(crate) handle: u64,
+    pub(crate) pages: Pages,
+    pub(crate) generation: u64,
+}
+
+impl Session {
+    /// The handle of `reply`, which arrived on `source`. The handle caches
+    /// pages only while the session has a lease subscription.
+    pub(crate) fn opened(&self, reply: OpenReply, source: &Connection) -> Opened {
+        Opened {
+            handle: reply.handle,
+            pages: self.lease.pages(reply.pages),
+            generation: source.generation(),
+        }
+    }
+}
+
 impl Operation for OpenRequest {
     type Response = OpenResponse;
-    type Output = Opened;
+    type Output = OpenReply;
     const HANDLE: Option<DecodeId> = decode_on_success!(OpenResponse, handle);
 
     fn open_flags(&self) -> OpenFlags {
@@ -496,8 +517,8 @@ impl Operation for OpenRequest {
         response: &OpenResponse,
         _: &[u8],
         _: &Landing,
-    ) -> core::result::Result<Opened, ExtractError> {
-        Ok(Opened::of(response.handle.get(), response.flags.get()))
+    ) -> core::result::Result<OpenReply, ExtractError> {
+        Ok(OpenReply::of(response.handle.get(), response.flags.get()))
     }
 }
 
@@ -681,11 +702,8 @@ impl Session {
             flags: U32::new(flags),
             reserved: U32::ZERO,
         };
-        let opened = self.call(Request::new(caller, node_id, body))?;
-        Ok(Opened {
-            pages: self.lease.pages(opened.pages),
-            ..opened
-        })
+        let (reply, source) = self.call_from(Request::new(caller, node_id, body))?;
+        Ok(self.opened(reply, &source))
     }
 
     /// # Errors

@@ -169,6 +169,7 @@ enum Mode {
     OrphanedCreate,
     Permission,
     RecordLocks,
+    ClosedLocks,
 }
 
 impl std::str::FromStr for Mode {
@@ -235,6 +236,7 @@ impl std::str::FromStr for Mode {
             "--namespace" => Self::OrphanedCreate,
             "--permission" => Self::Permission,
             "--record-locks" => Self::RecordLocks,
+            "--closed-locks" => Self::ClosedLocks,
             _ => return Err(format!("unknown argument {argument}")),
         })
     }
@@ -284,5 +286,6 @@ fn main() -> Result {
         Mode::OrphanedCreate => vfs_peer::orphaned_create(),
         Mode::Permission => vfs_peer::permission(),
         Mode::RecordLocks => vfs_peer::record_locks(),
+        Mode::ClosedLocks => vfs_peer::closed_locks(),
     }
 }

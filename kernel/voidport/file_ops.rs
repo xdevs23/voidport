@@ -4,7 +4,7 @@ use kernel::bindings;
 use kernel::prelude::*;
 use voidport_session::cache::Pages;
 
-use crate::handle::{attach, detach, file_handle, handle_of, shared_handle, Handle};
+use crate::handle::{attach, detach, file_handle, handle_of, shared_handle, ServerHandle};
 use crate::listing::Listing;
 use crate::mapping::{Mapping, Tag};
 use crate::node::{
@@ -234,7 +234,7 @@ unsafe extern "C" fn open_directory(
     // SAFETY: the VFS passes a live, initialised directory inode of this
     // filesystem and the file being opened, and holds no lock of its page
     // cache.
-    let opened = status(unsafe { open_handle(inode, file, None, Handle::listing_directory) });
+    let opened = status(unsafe { open_handle(inode, file, None, ServerHandle::listing_directory) });
     drop(scope);
     opened
 }
@@ -249,14 +249,15 @@ unsafe fn open_handle(
     inode: *mut bindings::inode,
     file: *mut bindings::file,
     invalidate: Option<&Locked>,
-    prepare: impl FnOnce(Handle) -> Result<Handle>,
+    prepare: impl FnOnce(ServerHandle) -> Result<ServerHandle>,
 ) -> Result {
     // SAFETY: the promises of the caller hold.
     let ((session, node_id), flags) = unsafe { (session_and_id(inode), (*file).f_flags) };
     let opened = session.open_handle(Caller::current(), node_id, flags)?;
     // The handle goes back when it drops, also when the open fails.
     // SAFETY: as above.
-    let handle = prepare(unsafe { Handle::of_file(inode_mount(inode), file, flags, opened) })?;
+    let handle =
+        prepare(unsafe { ServerHandle::of_file(inode_mount(inode), file, flags, opened) })?;
     // SAFETY: as above.
     unsafe {
         settle_cache(inode, handle.pages(), invalidate)?;

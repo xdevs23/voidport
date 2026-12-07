@@ -2,7 +2,7 @@
 
 use kernel::bindings;
 use kernel::prelude::*;
-use kernel::sync::atomic::{Acquire, Atomic, Release};
+use kernel::sync::atomic::{Acquire, Atomic, Relaxed, Release};
 use kernel::sync::Arc;
 
 use crate::dax::{DaxMount, DaxWindow};
@@ -36,6 +36,20 @@ pub(crate) struct Mount {
     /// replies with attributes by.
     writes: Atomic<u64>,
     lock_key: bindings::siphash_key_t,
+    /// How many lock owners [`Mount::description_lock_owner`] made.
+    description_lock_owners: Atomic<u64>,
+}
+
+/// What a wire lock owner stands for. The hash of a lock owner covers the
+/// kind, so a process and an open file description never share an owner.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+enum LockOwnerKind {
+    /// A process, by the address of the `files_struct` of the process.
+    Process = 0,
+    /// An open file description, by the order of the call to
+    /// [`Mount::description_lock_owner`] that made the owner.
+    Description = 1,
 }
 
 impl Mount {
@@ -54,6 +68,7 @@ impl Mount {
             dax,
             options,
             writes: Atomic::new(0),
+            description_lock_owners: Atomic::new(0),
             // SAFETY: calls into the kernel's random source, which needs no
             // context.
             lock_key: unsafe {
@@ -105,10 +120,23 @@ impl Mount {
         self.count_write()
     }
 
+    /// The wire lock owner of the process whose `files_struct` is `owner`.
+    pub(crate) fn lock_owner(&self, owner: bindings::fl_owner_t) -> u64 {
+        self.hash_lock_owner(LockOwnerKind::Process, owner as usize as u64)
+    }
+
+    /// A wire lock owner for a new open file description, unlike the owner of
+    /// any other description of the mount, also of one that reuses the memory
+    /// of a closed `struct file`.
+    pub(crate) fn description_lock_owner(&self) -> u64 {
+        let order = self.description_lock_owners.fetch_add(1, Relaxed);
+        self.hash_lock_owner(LockOwnerKind::Description, order)
+    }
+
     /// A hash keyed for this mount, so no kernel address is sent to the
     /// server.
-    pub(crate) fn lock_owner(&self, owner: bindings::fl_owner_t) -> u64 {
-        // SAFETY: hashing reads only the key and the value.
-        unsafe { bindings::siphash_1u64(owner as usize as u64, &self.lock_key) }
+    fn hash_lock_owner(&self, kind: LockOwnerKind, value: u64) -> u64 {
+        // SAFETY: hashing reads only the key and the values.
+        unsafe { bindings::siphash_2u64(kind as u64, value, &self.lock_key) }
     }
 }

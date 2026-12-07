@@ -578,16 +578,19 @@ impl Session {
     }
 
     /// Hands the cleanup worker `record`, which a close of a descriptor of
-    /// `handle` leaves to it: the record of a Flush that the process closing
-    /// the descriptor could not send as it died, or of the unlock of the
-    /// `flock(2)` lock of an open file description whose handle stays after
-    /// its close. Once the session of the handle ended, the locks ended with
-    /// it, and the record drops.
+    /// `handle` leaves to the worker in the session that opened the handle:
+    /// the record of a Flush that the process closing the descriptor could not
+    /// send as it died, or of an unlock of locks of an open file description
+    /// that the release of the description did not send. Once that session
+    /// ended, the server ended the locks with it, and the record drops.
     pub(crate) fn after_close(&self, record: KBox<Cleanup>, handle: &Arc<Handle>) {
         let record = record.through(handle.clone());
         // An unsent record drops after the lock: the handle it holds may be
         // the last, and its release takes the lock.
-        let unsent = self.records.lock().after_close(record, handle.id());
+        let unsent = self
+            .records
+            .lock()
+            .after_close(record, handle.id(), handle.generation());
         drop(unsent);
         self.cleanup_ready.notify_one();
     }
@@ -752,9 +755,15 @@ impl Session {
                 }
             };
             drop(lent);
+            // A request bound to one session is moot once that session
+            // ended, since the server ended what the request changes with it.
+            let ended = match generation {
+                Some(_) => Decision::Moot,
+                None => lost.decision,
+            };
             // Every attempt lands in storage of its own, so a request can
             // always be sent again.
-            match conclude(settled(fate), lost.decision, true) {
+            match conclude(settled(fate), ended, true) {
                 Concluded::Answer(kept) => return self.kept(&kept, lost, &source).map(Some),
                 Concluded::SendAgain => {}
                 Concluded::Fail => return Err(EIO),
@@ -885,11 +894,40 @@ impl Session {
         request: Request<'_, Q>,
     ) -> core::result::Result<(Q::Output, Arc<Connection>), CallError> {
         let _scope = crate::task::NoFsScope::enter();
-        let (mut owned, body) = self
+        let (owned, body) = self
             .exchange(&request)
             .map_err(CallError::Unknown)?
             .ok_or(CallError::Unknown(EIO))?;
-        let result = self.outcome(&owned, &body);
+        self.settle(owned, &body)
+    }
+
+    /// As [`Self::call_telling`], in the session of `generation` only: it
+    /// never waits for a later session, and ends with `None` once that session
+    /// ended.
+    pub(crate) fn call_in<Q: Operation>(
+        &self,
+        generation: u64,
+        request: Request<'_, Q>,
+    ) -> core::result::Result<Option<Q::Output>, CallError> {
+        let _scope = crate::task::NoFsScope::enter();
+        let exchanged = self
+            .exchange_in(Some(generation), &request)
+            .map_err(CallError::Unknown)?;
+        let Some((owned, body)) = exchanged else {
+            return Ok(None);
+        };
+        self.settle(owned, &body).map(|(output, _)| Some(output))
+    }
+
+    /// The outcome of the answer `owned` to the request `body`, with the
+    /// connection that carried it. What the reply leaves to clean up goes to
+    /// the records.
+    fn settle<Q: Operation>(
+        &self,
+        mut owned: Owned,
+        body: &Q,
+    ) -> core::result::Result<(Q::Output, Arc<Connection>), CallError> {
+        let result = self.outcome(&owned, body);
         let source = owned.source.clone();
         if let Some(mut cleanup) = owned.orphan.take() {
             let disposition = if result.is_ok() {

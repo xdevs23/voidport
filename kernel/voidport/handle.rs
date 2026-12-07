@@ -3,33 +3,41 @@
 use kernel::bindings;
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
-use kernel::sync::{new_spinlock, Arc, ArcBorrow, SpinLock};
+use kernel::sync::{new_mutex, new_spinlock, Arc, ArcBorrow, Mutex, SpinLock};
 use voidport_proto::ops::dax::WindowAccess;
+use voidport_proto::ops::file::{LockDomain, SetlkRequest};
 use voidport_session::cache::Pages;
 
-use crate::cleanup::Closing;
+use crate::cleanup::{Cleanup, Closing};
 use crate::connection::Data;
 use crate::dir::DirCursors;
 use crate::mount::Mount;
+use crate::ops::file::{whole_file_unlock_of, UnlockSent};
 use crate::ops::{Opened, Privileged, Through, Unserved};
 use crate::session::Session;
+use crate::task::{current_is_kernel_thread, FatalSignalsOnly};
 use crate::wire::Caller;
 
-pub(crate) struct Handle {
+/// A handle that the server opened for a file. A Release gives it back once
+/// it drops.
+pub(crate) struct ServerHandle {
     session: &'static Session,
     caller: Caller,
     id: u64,
     flags: u32,
     pages: Pages,
-    /// The lock owner of the open file description, whose `flock(2)` lock and
-    /// record locks on the file end with the release of the handle.
+    /// The session in which the server opened the handle.
+    generation: u64,
+    /// The wire lock owner of the open file description: the owner of the
+    /// `flock(2)` lock and the `F_OFD_SETLK` locks of the description, unique
+    /// within the mount.
     lock_owner: u64,
     /// The positions of the listings through an open directory, `None` for
     /// any other file.
     dir_cursors: Option<Pin<KBox<DirCursors>>>,
 }
 
-impl Handle {
+impl ServerHandle {
     /// # Safety
     ///
     /// `file` is the file being opened.
@@ -46,9 +54,8 @@ impl Handle {
             id: opened.handle,
             flags,
             pages: opened.pages,
-            // A lock placed for an open file description has the file as its
-            // owner.
-            lock_owner: mount.lock_owner(file.cast()),
+            generation: opened.generation,
+            lock_owner: mount.description_lock_owner(),
             dir_cursors: None,
         }
     }
@@ -60,17 +67,45 @@ impl Handle {
         Ok(self)
     }
 
+    pub(crate) fn pages(&self) -> Pages {
+        self.pages
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        self.session.release(
+            self.caller,
+            self.id,
+            Closing {
+                flags: self.flags,
+                lock_owner: Some(self.lock_owner),
+            },
+        );
+    }
+}
+
+/// The handle of an open file description.
+#[pin_data]
+pub(crate) struct Handle {
+    server: ServerHandle,
+    /// The unlocks reserved for the locks that the description places.
+    #[pin]
+    description_unlocks: Mutex<DescriptionUnlocks>,
+}
+
+impl Handle {
     pub(crate) fn dir_cursors(&self) -> Option<&DirCursors> {
-        self.dir_cursors.as_deref()
+        self.server.dir_cursors.as_deref()
     }
 
     pub(crate) fn appends(&self) -> bool {
-        self.flags & bindings::O_APPEND != 0
+        self.server.flags & bindings::O_APPEND != 0
     }
 
     pub(crate) fn writes_in_place(&self) -> bool {
         matches!(
-            self.flags & bindings::O_ACCMODE,
+            self.server.flags & bindings::O_ACCMODE,
             bindings::O_WRONLY | bindings::O_RDWR
         ) && !self.appends()
     }
@@ -83,16 +118,27 @@ impl Handle {
         unserved: Unserved,
     ) -> Result<u32> {
         let through = Through {
-            caller: self.caller,
+            caller: self.server.caller,
             node_id,
-            handle: self.id,
+            handle: self.server.id,
         };
-        self.session
+        self.server
+            .session
             .write(through, offset, data, Privileged::Keep, unserved)
     }
 
     pub(crate) fn id(&self) -> u64 {
-        self.id
+        self.server.id
+    }
+
+    /// The session in which the server opened the handle.
+    pub(crate) fn generation(&self) -> u64 {
+        self.server.generation
+    }
+
+    /// The wire lock owner of the open file description.
+    pub(crate) fn lock_owner(&self) -> u64 {
+        self.server.lock_owner
     }
 
     /// What the server maps of the file into the DAX window through the
@@ -100,7 +146,7 @@ impl Handle {
     /// as well through one that may also write. `None` for a handle that may
     /// not read, through which the server maps nothing.
     pub(crate) fn window_access(&self) -> Option<WindowAccess> {
-        match self.flags & bindings::O_ACCMODE {
+        match self.server.flags & bindings::O_ACCMODE {
             bindings::O_RDONLY => Some(WindowAccess::Read),
             bindings::O_RDWR => Some(WindowAccess::ReadWrite),
             _ => None,
@@ -108,25 +154,78 @@ impl Handle {
     }
 
     pub(crate) fn pages(&self) -> Pages {
-        self.pages
+        self.server.pages
     }
 
     /// Whether the server leases the file, so the mount caches its pages.
     pub(crate) fn leased(&self) -> bool {
-        !self.pages.bypasses_page_cache()
+        !self.server.pages.bypasses_page_cache()
+    }
+
+    /// Reserves the unlock of every lock of the description in the lock
+    /// domain of `placing`, a Setlk through `through`, unless that domain has
+    /// one. The release of the description sends the unlock once a Setlk in
+    /// that domain may have placed a lock
+    /// ([`Handle::mark_description_lock_placed`]).
+    pub(crate) fn reserve_description_unlock(
+        &self,
+        through: Through,
+        placing: &SetlkRequest,
+    ) -> Result {
+        let domain = placing.domain();
+        if self.description_unlocks.lock().of(domain).is_some() {
+            return Ok(());
+        }
+        let unlock = Cleanup::lock(
+            through.caller,
+            through.node_id,
+            whole_file_unlock_of(placing),
+        )?;
+        let mut unlocks = self.description_unlocks.lock();
+        let reserved = unlocks.of(domain);
+        if reserved.is_none() {
+            *reserved = Some(unlock);
+        }
+        Ok(())
+    }
+
+    /// Records that a Setlk in `domain`, which the server did not answer with
+    /// an error, may have placed a lock of the description, so that the
+    /// release of the description sends the unlock reserved for `domain`.
+    pub(crate) fn mark_description_lock_placed(&self, domain: LockDomain) {
+        if let Some(unlock) = self.description_unlocks.lock().of(domain) {
+            unlock.mark_placed();
+        }
+    }
+
+    fn take_description_unlocks(&self) -> DescriptionUnlocks {
+        core::mem::take(&mut *self.description_unlocks.lock())
     }
 }
 
-impl Drop for Handle {
-    fn drop(&mut self) {
-        self.session.release(
-            self.caller,
-            self.id,
-            Closing {
-                flags: self.flags,
-                lock_owner: Some(self.lock_owner),
-            },
-        );
+/// The reserved unlocks of the locks of an open file description, one for
+/// each lock domain that the description placed a lock in.
+#[derive(Default)]
+struct DescriptionUnlocks {
+    flock: Option<KBox<Cleanup>>,
+    record: Option<KBox<Cleanup>>,
+}
+
+impl DescriptionUnlocks {
+    fn of(&mut self, domain: LockDomain) -> &mut Option<KBox<Cleanup>> {
+        match domain {
+            LockDomain::Flock => &mut self.flock,
+            LockDomain::Record => &mut self.record,
+        }
+    }
+}
+
+impl IntoIterator for DescriptionUnlocks {
+    type Item = KBox<Cleanup>;
+    type IntoIter = core::iter::Flatten<core::array::IntoIter<Option<KBox<Cleanup>>, 2>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        [self.flock, self.record].into_iter().flatten()
     }
 }
 
@@ -160,18 +259,20 @@ impl Writers {
 
     /// The last handle stays while the mapping is `dirty`: a writeback that a
     /// fatal signal ended leaves dirty folios for a later writeback, and the
-    /// eviction of the inode gives the handle back. Returns whether it stays.
-    fn remove(&self, id: u64, dirty: bool) -> bool {
-        let (stays, removed) = {
+    /// eviction of the inode gives the handle back.
+    fn remove(&self, id: u64, dirty: bool) {
+        let removed = {
             let mut handles = self.handles.lock();
             let stays = dirty && handles.keys().nth(1).is_none();
-            let removed = if stays { None } else { handles.remove(&id) };
-            (stays, removed)
+            if stays {
+                None
+            } else {
+                handles.remove(&id)
+            }
         };
         // Giving the handle back acquires a lock that sleeps, so it waits until
         // the spinlock is released.
         drop(removed);
-        stays
     }
 
     pub(crate) fn clear(&self) {
@@ -189,9 +290,18 @@ impl Writers {
 pub(crate) unsafe fn attach(
     inode: *mut bindings::inode,
     file: *mut bindings::file,
-    handle: Handle,
+    server: ServerHandle,
 ) -> Result {
-    let handle = Arc::new(handle, GFP_KERNEL)?;
+    let handle = Arc::pin_init(
+        pin_init!(Handle {
+            server,
+            description_unlocks <- new_mutex!(
+                DescriptionUnlocks::default(),
+                "voidport::description_unlocks"
+            ),
+        }),
+        GFP_KERNEL,
+    )?;
     if handle.writes_in_place() {
         // SAFETY: the caller promises a live, initialised inode.
         unsafe { crate::node::writers(inode) }.add(&handle)?;
@@ -206,6 +316,10 @@ pub(crate) unsafe fn attach(
     Ok(())
 }
 
+/// The locks of the open file description end at the release of the
+/// description, before the Release of the handle, which may wait for the
+/// cleanup worker or for the eviction of the inode.
+///
 /// # Safety
 ///
 /// `file` is a file of the live, initialised `inode` that nothing uses any
@@ -221,33 +335,54 @@ pub(crate) unsafe fn detach(inode: *mut bindings::inode, file: *mut bindings::fi
         (*file).private_data = core::ptr::null_mut();
         Arc::from_raw(private.cast::<Handle>())
     };
+    let unlocks = handle.take_description_unlocks();
     // SAFETY: the inode of the file being released is live and initialised.
-    let flock_unlock = unsafe {
-        crate::node::streams(inode).remove_handle(handle.id);
-        crate::node::take_flock_unlock(inode, handle.lock_owner)
+    unsafe { crate::node::streams(inode) }.remove_handle(handle.id());
+    if handle.writes_in_place() {
+        // A failed writeback leaves its error on the mapping, for the next
+        // fsync of the file.
+        // SAFETY: the inode of the file being released is live and
+        // initialised.
+        unsafe {
+            let mapping = crate::inode::Inode::from_raw(inode).mapping();
+            bindings::filemap_fdatawrite(mapping.as_ptr());
+            let dirty = mapping.is_tagged(crate::mapping::Tag::Dirty);
+            crate::node::writers(inode).remove(handle.id(), dirty);
+        }
+    }
+    for unlock in unlocks {
+        send_unlock(&handle, unlock);
+    }
+}
+
+/// Sends `unlock`, a reserved unlock of locks of the open file description of
+/// `handle`, from the task that releases the description, in the session that
+/// opened the handle. Once that session ended, the server ended the locks with
+/// it, so the unlock never goes to a later session and never waits for one.
+///
+/// Only a fatal signal ends the wait for the reply of a task that a signal can
+/// wake. A task that a signal cannot wake, such as an exiting one, waits until
+/// the reply arrives, the connection is lost or the session ends. A kernel
+/// thread, such as the worker of delayed file releases, never waits for the
+/// server: it hands the unlock to the cleanup worker, as does a task whose
+/// unlock got no answer while the session lasts. The cleanup worker sends the
+/// unlock ahead of the Release of the handle.
+fn send_unlock(handle: &Arc<Handle>, unlock: KBox<Cleanup>) {
+    let Some((through, body)) = unlock.unlock_request() else {
+        return;
     };
-    if !handle.writes_in_place() {
+    let session = handle.server.session;
+    if current_is_kernel_thread() {
+        session.after_close(unlock, handle);
         return;
     }
-    // A failed writeback leaves its error on the mapping, for the next fsync
-    // of the file.
-    // SAFETY: the inode of the file being released is live and initialised.
-    let stays = unsafe {
-        let mapping = crate::inode::Inode::from_raw(inode).mapping();
-        bindings::filemap_fdatawrite(mapping.as_ptr());
-        let dirty = mapping.is_tagged(crate::mapping::Tag::Dirty);
-        crate::node::writers(inode).remove(handle.id, dirty)
+    let sent = {
+        let _signals = FatalSignalsOnly::enter();
+        session.unlock_in(handle.generation(), through, body)
     };
-    if !stays {
-        return;
-    }
-    // The Release of a handle that stays waits for the eviction of the inode,
-    // while the `flock(2)` lock of the open file description ends with its
-    // close: the cleanup worker sends its reserved unlock, also when a fatal
-    // signal ends the closing task. The record locks of the description wait
-    // for the Release.
-    if let Some(unlock) = flock_unlock {
-        handle.session.after_close(unlock, &handle);
+    match sent {
+        UnlockSent::Answered | UnlockSent::SessionEnded => {}
+        UnlockSent::Unanswered => session.after_close(unlock, handle),
     }
 }
 

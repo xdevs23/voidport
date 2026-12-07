@@ -7,7 +7,6 @@ use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::atomic::{Atomic, Relaxed};
 use kernel::sync::{new_mutex, Mutex};
 use voidport_proto::attr::{Attr, Timespec};
-use voidport_proto::ops::file::SetlkRequest;
 use voidport_session::cache::{self, Attributes, Contents, Presented};
 use voidport_session::metadata;
 
@@ -20,7 +19,6 @@ use crate::inode_kind::SupportedKind;
 use crate::inodes::{Inodes, Scope};
 use crate::mapping::Tag;
 use crate::mount::Mount;
-use crate::ops::file::unlock_of;
 use crate::rwsem::{Hold, Locked};
 use crate::session::Session;
 use crate::wire::Caller;
@@ -62,12 +60,6 @@ pub(crate) struct Node {
     /// Flush of an owner that died while it closed.
     #[pin]
     flushes: Mutex<RBTree<u64, KBox<Cleanup>>>,
-    /// The unlock of the `flock(2)` lock of each open file description that
-    /// placed one on the file, by the wire lock owner. The close of the
-    /// description takes it out, and hands it to the cleanup worker when the
-    /// Release of its handle waits for the eviction of the inode.
-    #[pin]
-    flock_unlocks: Mutex<RBTree<u64, KBox<Cleanup>>>,
     #[pin]
     writers: Writers,
     #[pin]
@@ -92,7 +84,6 @@ impl Node {
             named: KeptName::new(),
             xattrs <- KeptXattrs::new(),
             flushes <- new_mutex!(RBTree::new(), "voidport::flushes"),
-            flock_unlocks <- new_mutex!(RBTree::new(), "voidport::flock_unlocks"),
             writers <- Writers::new(),
             streams <- Streams::new(),
         })
@@ -881,41 +872,6 @@ pub(crate) unsafe fn reserve_flush(
     reserve_once(&node.flushes, lock_owner, || {
         Cleanup::flush(caller, node.node_id, lock_owner)
     })
-}
-
-/// Reserves the unlock of the `flock(2)` lock that `placing` places on an
-/// inode for its open file description, unless the description has one.
-///
-/// # Safety
-///
-/// `inode` must be a live, initialised voidport inode.
-pub(crate) unsafe fn reserve_flock_unlock(
-    inode: *mut bindings::inode,
-    caller: Caller,
-    placing: &SetlkRequest,
-) -> Result {
-    // SAFETY: the caller promises a live, initialised inode.
-    let node = unsafe { node_of(inode) };
-    reserve_once(&node.flock_unlocks, placing.lock.owner.get(), || {
-        Cleanup::flock_unlock(caller, node.node_id, unlock_of(placing))
-    })
-}
-
-/// Takes the unlock of the `flock(2)` lock of the open file description of
-/// the wire lock owner `lock_owner` out of an inode.
-///
-/// # Safety
-///
-/// `inode` must be a live, initialised voidport inode.
-pub(crate) unsafe fn take_flock_unlock(
-    inode: *mut bindings::inode,
-    lock_owner: u64,
-) -> Option<KBox<Cleanup>> {
-    // SAFETY: the caller promises a live, initialised inode.
-    unsafe { node_of(inode) }
-        .flock_unlocks
-        .lock()
-        .remove(&lock_owner)
 }
 
 /// Puts the record `reserve` makes into `records` for the wire lock owner

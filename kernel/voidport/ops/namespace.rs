@@ -11,8 +11,8 @@ use voidport_proto::ops::file::{CreateRequest, CreateResponse};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::{
-    acknowledged_operations, decode_on_success, entry_operations, joined, len_of, Entry, Opened,
-    Operation, Request,
+    acknowledged_operations, decode_on_success, entry_operations, joined, len_of, Entry, OpenReply,
+    Opened, Operation, Request,
 };
 use crate::cleanup::DecodeId;
 use crate::connection::Landing;
@@ -33,6 +33,14 @@ acknowledged_operations!(
     RenameRequest => RenameResponse,
 );
 
+/// The entry that the reply to a create returns, and the handle that the
+/// create opened.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CreateReply {
+    entry: Entry,
+    opened: OpenReply,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Created {
     pub(crate) entry: Entry,
@@ -41,7 +49,7 @@ pub(crate) struct Created {
 
 impl Operation for CreateRequest {
     type Response = CreateResponse;
-    type Output = Created;
+    type Output = CreateReply;
     const NODE: Option<DecodeId> = decode_on_success!(CreateResponse, entry.node_id);
     const HANDLE: Option<DecodeId> = decode_on_success!(CreateResponse, handle);
 
@@ -50,10 +58,10 @@ impl Operation for CreateRequest {
         response: &CreateResponse,
         _: &[u8],
         _: &Landing,
-    ) -> core::result::Result<Created, ExtractError> {
-        Ok(Created {
+    ) -> core::result::Result<CreateReply, ExtractError> {
+        Ok(CreateReply {
             entry: Entry::of(&response.entry)?,
-            opened: Opened::of(response.handle.get(), response.flags.get()),
+            opened: OpenReply::of(response.handle.get(), response.flags.get()),
         })
     }
 }
@@ -92,13 +100,11 @@ impl Session {
             umask: U32::new(current_umask()),
             name_len: U32::new(len_of(name).map_err(CallError::Unchanged)?),
         };
-        let (created, _) = self.call_telling(Request::new(caller, parent, body).payload(name))?;
+        let (created, source) =
+            self.call_telling(Request::new(caller, parent, body).payload(name))?;
         Ok(Created {
-            opened: Opened {
-                pages: self.lease.pages(created.opened.pages),
-                ..created.opened
-            },
-            ..created
+            entry: created.entry,
+            opened: self.opened(created.opened, &source),
         })
     }
 

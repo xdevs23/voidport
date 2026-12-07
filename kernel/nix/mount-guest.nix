@@ -526,6 +526,7 @@ let
     peer_case direct-io-mount --direct-mount
 
     peer_case lock-wait --record-locks
+    peer_case closed-locks --closed-locks
 
     ${lib.optionalString (configuration == "debug") ''
       peer_case allocation-faults --allocation-faults

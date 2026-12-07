@@ -9,7 +9,7 @@ use voidport_session::metadata;
 
 use crate::cleanup::Closing;
 use crate::compat::Idmap;
-use crate::handle::{attach, detach, Handle};
+use crate::handle::{attach, detach, ServerHandle};
 use crate::inode_kind::SupportedKind;
 use crate::inode_ops::{inode_of, lookup};
 use crate::node::{id_of, inode_mount, kind_of, session_and_id};
@@ -173,7 +173,8 @@ unsafe fn create_open(
     )?;
     // The handle goes back when it drops, also when no file uses it.
     // SAFETY: the open owns the file being opened.
-    let handle = unsafe { Handle::of_file(inode_mount(dir.inode), file, flags, created.opened) };
+    let handle =
+        unsafe { ServerHandle::of_file(inode_mount(dir.inode), file, flags, created.opened) };
     // SAFETY: as above.
     unsafe { dir.instantiate_name(dentry, &created.entry, SupportedKind::Regular) }?;
     // SAFETY: the open owns the file until it returns, and the dentry is

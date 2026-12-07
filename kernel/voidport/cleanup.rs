@@ -8,6 +8,7 @@ use voidport_proto::frame::Frame;
 
 use crate::connection::{record_owed, Connection, Landing, Pieces, Reply};
 use crate::handle::Handle;
+use crate::ops::Through;
 use crate::stats::{self, Event, Reference};
 use crate::wire::Caller;
 use voidport_proto::message::{ResponseBody, ResponseOutcome};
@@ -196,8 +197,10 @@ enum Ownership {
     },
     /// A lock that a Setlk on the node `node_id` places, which `unlock` gives
     /// back with `reply` when the reply placed it after its caller left, or
-    /// the `flock(2)` lock of an open file description, which `unlock` gives
-    /// back through the handle `through` once the description closed.
+    /// the locks of an open file description in one lock domain, which
+    /// `unlock` gives back through the handle `through` when the release of
+    /// the description could not. Only a lock that is `placed` may be on the
+    /// server.
     Lock {
         node_id: u64,
         unlock: SetlkRequest,
@@ -277,37 +280,28 @@ impl Cleanup {
         )
     }
 
+    /// The unlock `unlock` of a lock on the node `node_id`, reserved before
+    /// a Setlk may place the lock: the lock of that Setlk, or the locks in one
+    /// lock domain of the open file description that places them.
     pub(crate) fn lock(caller: Caller, node_id: u64, unlock: SetlkRequest) -> Result<KBox<Self>> {
-        Self::unlock(caller, node_id, unlock, false)
-    }
-
-    /// The unlock of the `flock(2)` lock that an open file description may
-    /// hold on the node `node_id`, which the worker sends once the
-    /// description closed while its handle stays.
-    pub(crate) fn flock_unlock(
-        caller: Caller,
-        node_id: u64,
-        unlock: SetlkRequest,
-    ) -> Result<KBox<Self>> {
-        Self::unlock(caller, node_id, unlock, true)
-    }
-
-    fn unlock(
-        caller: Caller,
-        node_id: u64,
-        unlock: SetlkRequest,
-        placed: bool,
-    ) -> Result<KBox<Self>> {
         Self::new(
             caller,
             Ownership::Lock {
                 node_id,
                 unlock,
-                placed,
+                placed: false,
                 through: None,
                 reply: Some(callerless_reply::<SetlkResponse>()?),
             },
         )
+    }
+
+    /// Records that a lock of the record may be on the server: the server did
+    /// not answer a Setlk that may have placed one with an error.
+    pub(crate) fn mark_placed(&mut self) {
+        if let Ownership::Lock { placed, .. } = &mut self.ownership {
+            *placed = true;
+        }
     }
 
     pub(crate) fn flush(caller: Caller, node_id: u64, lock_owner: u64) -> Result<KBox<Self>> {
@@ -323,6 +317,27 @@ impl Cleanup {
                 reply: Some(callerless_reply::<FlushResponse>()?),
             },
         )
+    }
+
+    /// The Setlk of the unlock of a lock that may be on the server, through
+    /// the handle that the unlock names, for the caller and the node of the
+    /// record. `None` for any other record.
+    pub(crate) fn unlock_request(&self) -> Option<(Through, SetlkRequest)> {
+        let Ownership::Lock {
+            node_id,
+            unlock,
+            placed: true,
+            ..
+        } = self.ownership
+        else {
+            return None;
+        };
+        let through = Through {
+            caller: self.caller,
+            node_id,
+            handle: unlock.handle.get(),
+        };
+        Some((through, unlock))
     }
 
     pub(crate) fn through(mut self: KBox<Self>, handle: Arc<Handle>) -> KBox<Self> {
@@ -579,7 +594,7 @@ pub(crate) struct Notice {
 enum NoticeBody {
     Release(ReleaseRequest),
     /// The unlock of a lock that a Setlk placed after its caller left, or of
-    /// the `flock(2)` lock of an open file description that closed.
+    /// the locks of an open file description that closed.
     Unlock(SetlkRequest),
     /// The Flush of a descriptor that a process closed as it died.
     Flush(FlushRequest),
@@ -602,9 +617,9 @@ impl Notice {
 /// or when its session ends.
 pub(crate) struct Callerless {
     notice: Notice,
-    /// The handle a Flush or the unlock of a `flock(2)` lock goes through. It
-    /// is given back once the request ended, so that the release of the
-    /// handle comes after it.
+    /// The handle a Flush or the unlock of an open file description goes
+    /// through. It is given back once the request ended, so that the release
+    /// of the handle comes after it.
     through: Option<Arc<Handle>>,
 }
 
@@ -637,7 +652,8 @@ impl Callerless {
                 },
             });
         }
-        // The release of the handle a Flush went through can follow now.
+        // The Release of the handle that the Flush or the unlock went through
+        // follows the request from here on.
         drop(self.through);
     }
 }
@@ -840,22 +856,23 @@ impl Records {
         }
     }
 
-    /// Hands the worker `record`, the record of a Flush or of a `flock(2)`
-    /// unlock through the handle `handle`, in the latest session in which
-    /// that handle is live. Returns the record when the handle is live in
-    /// none.
+    /// Hands the worker `record`, the record of a Flush or of an unlock of
+    /// locks of an open file description through the handle `handle`, in the
+    /// session of `generation`. Returns the record once that session ended or
+    /// the handle went back in it.
     pub(crate) fn after_close(
         &mut self,
         mut record: KBox<Cleanup>,
         handle: u64,
+        generation: u64,
     ) -> Option<KBox<Cleanup>> {
-        let latest = self
-            .live
-            .get(&(Kind::Handle, handle))
-            .and_then(|sessions| sessions.iter().map(|(generation, _)| *generation).last());
-        let Some(generation) = latest else {
+        let live = self
+            .sessions
+            .get(&generation)
+            .is_some_and(|identities| identities.get(&(Kind::Handle, handle)).is_some());
+        if !live {
             return Some(record);
-        };
+        }
         record.admission = Admission::Admitted(generation);
         self.backlog.arrive(record);
         None
@@ -1067,8 +1084,8 @@ fn discharge_handle(
 }
 
 /// Sends the unlock of a lock that a Setlk placed after its caller left, with
-/// the same owner, range and handle, the unlock of the `flock(2)` lock of an
-/// open file description that closed while its handle stays, or the Flush of
+/// the same owner, range and handle, the unlock of the locks of an open file
+/// description whose release could not send it, or the Flush of
 /// a descriptor that a process closed as it died, on a connection of the
 /// session of the record. Once that session ended, the lock ended with it on
 /// the server.
