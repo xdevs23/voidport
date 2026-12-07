@@ -99,12 +99,11 @@ impl OpenRecall {
         node_id: u64,
         covers: Grants,
     ) -> Self {
-        let passed = tokio::time::Instant::from_std(recalls.window_passed());
         let holder: Weak<H> = Arc::downgrade(holder);
-        let id = recalls.send(node_id, covers, holder);
+        let (id, passed) = recalls.send(node_id, covers, holder);
         let expiring = Arc::clone(recalls);
         let deadline = leases.spawn(async move {
-            tokio::time::sleep_until(passed).await;
+            tokio::time::sleep_until(tokio::time::Instant::from_std(passed)).await;
             expiring.expired(id);
         });
         Self {
@@ -142,7 +141,11 @@ impl Recalls {
         Arc::default()
     }
 
-    fn send(&self, node_id: u64, covers: Grants, holder: Weak<dyn RecallHolder>) -> u64 {
+    /// Returns the id of the recall and the instant by which the window
+    /// granted to the guest has surely passed. One lock acquisition reads
+    /// both and records the open recall, and `Self::renew` grants zero
+    /// windows while a recall is open.
+    fn send(&self, node_id: u64, covers: Grants, holder: Weak<dyn RecallHolder>) -> (u64, Instant) {
         let mut state = self.locked();
         state.last += 1;
         let notice = RecallNotice {
@@ -163,7 +166,7 @@ impl Recalls {
         if let Some(route) = &state.route {
             route.queue.owe_recalls();
         }
-        notice.recall
+        (notice.recall, state.window_passed())
     }
 
     /// The next open recall the writer of `queue` has not yet read, in the order
@@ -330,16 +333,22 @@ impl Recalls {
 
     #[must_use]
     pub fn window_passed(&self) -> Instant {
-        match self.locked().grant {
+        self.locked().window_passed()
+    }
+
+    fn locked(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl State {
+    fn window_passed(&self) -> Instant {
+        match self.grant {
             Grant::Window(renewed) | Grant::Withheld(renewed) => {
                 renewed.window.surely_passed_from(renewed.at)
             }
             Grant::Never | Grant::Relinquished => Instant::now(),
         }
-    }
-
-    fn locked(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -348,7 +357,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::data::rig::renew_window;
     use crate::data::subscribe::Wake;
+    use crate::data::tests::pending;
 
     #[derive(Debug)]
     struct Nobody;
@@ -363,7 +374,7 @@ mod tests {
     async fn the_writer_of_the_route_reads_the_open_recalls_in_their_order() {
         let recalls = Recalls::new();
         let queue = NotificationQueue::new();
-        let send = |node_id| recalls.send(node_id, Grants::NONE, Weak::<Nobody>::new());
+        let send = |node_id| recalls.send(node_id, Grants::NONE, Weak::<Nobody>::new()).0;
         let taken = |queue| recalls.take_owed(queue).map(|notice| notice.node_id);
         let _first = send(1);
         recalls.route(Some(&queue));
@@ -416,5 +427,51 @@ mod tests {
         );
         recalls.relinquish();
         assert_eq!(recalls.delivery(), Delivery::Impossible);
+    }
+
+    fn send(recalls: &Recalls, node_id: u64) -> (u64, Instant) {
+        recalls.send(node_id, Grants::PAGES, Weak::<Nobody>::new())
+    }
+
+    const LENGTH: Duration = Duration::from_secs(60);
+
+    /// A session that renewed a window of [`LENGTH`].
+    async fn renewed() -> Arc<Recalls> {
+        let recalls = Recalls::new();
+        recalls.route(Some(&NotificationQueue::new()));
+        renew_window(&recalls, LENGTH).await;
+        recalls
+    }
+
+    /// A renewal woken by the close of a recall runs only once the closing
+    /// task yields, and that task may open the next recall first. This checks
+    /// the deadline a recall opens with, not the interleaving of two threads
+    /// between reading the deadline and recording the recall, which the one
+    /// lock acquisition rules out.
+    #[tokio::test]
+    async fn a_woken_renewal_does_not_move_the_deadline_of_a_recall_opened_before_it_runs() {
+        let recalls = renewed().await;
+        let held = recalls.window_passed();
+        let (first, due) = send(&recalls, 1);
+        assert_eq!(due, held);
+        let mut renewal = Box::pin(renew_window(&recalls, LENGTH));
+        assert!(
+            pending(&mut renewal).await,
+            "`renew` waits while a recall is open"
+        );
+
+        recalls.close(first);
+        let (second, due) = send(&recalls, 2);
+        assert_eq!(
+            due, held,
+            "the window granted before still bounds the guest"
+        );
+        assert!(
+            pending(&mut renewal).await,
+            "the renewal woken by the close waits for the recall opened before the renewal ran"
+        );
+        assert_eq!(recalls.window_passed(), held);
+        recalls.close(second);
+        renewal.await;
     }
 }
