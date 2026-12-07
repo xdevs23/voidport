@@ -151,11 +151,6 @@ impl<C> Machine<C> {
     }
 
     #[must_use]
-    pub fn recovery(&self) -> Recovery {
-        self.recovery
-    }
-
-    #[must_use]
     pub fn installed(&self) -> Option<&C> {
         match &self.state {
             State::Connected { connection, .. } => Some(connection),
@@ -358,6 +353,12 @@ impl<C> Machine<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl<C> Machine<C> {
+        fn recovery(&self) -> Recovery {
+            self.recovery
+        }
+    }
 
     const FIRST: &str = "the first connection";
     const NEXT: &str = "the replacement connection";

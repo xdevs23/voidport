@@ -58,11 +58,6 @@ impl Pattern {
     }
 
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
     pub fn covers(&self, name: &Name) -> bool {
         covers_bytes(self.0.as_bytes(), name.as_bytes())
     }
@@ -191,6 +186,12 @@ mod tests {
     use alloc::string::ToString;
 
     use super::*;
+
+    impl Pattern {
+        pub(crate) fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
 
     fn pattern(raw: &str) -> Pattern {
         Pattern::parse(raw).expect("valid match")

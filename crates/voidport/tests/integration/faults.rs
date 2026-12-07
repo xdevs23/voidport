@@ -7,7 +7,7 @@ use std::pin::pin;
 use std::thread::JoinHandle;
 
 use rustix::io::Errno;
-use voidport::client::{Client, ConnectError, Memory, Origin};
+use voidport::client::{Client, ConnectError, Memory, Origin, ROOT_NODE_ID};
 use voidport::url::Endpoint;
 use voidport_linux_limits::LIMITS;
 use voidport_proto::PROTOCOL_VERSION;
@@ -174,7 +174,7 @@ fn assert_poisons(fault: Fault) {
         // The request outstanding when the fault arrives. The connection was
         // the session's only one, so its loss is the session's.
         let lookup = client
-            .lookup(Origin::default(), client.root_node_id(), b"anything")
+            .lookup(Origin::default(), ROOT_NODE_ID, b"anything")
             .await;
         assert_eq!(
             lookup.err(),
@@ -183,7 +183,7 @@ fn assert_poisons(fault: Fault) {
         );
         assert!(client.death().is_some(), "{fault:?}: the session ended");
 
-        let mut later = pin!(client.getattr(Origin::default(), client.root_node_id(), None));
+        let mut later = pin!(client.getattr(Origin::default(), ROOT_NODE_ID, None));
         assert!(
             poll_once(later.as_mut()).await.is_pending(),
             "{fault:?}: a request after the fault waits for the next session"
@@ -227,7 +227,7 @@ fn a_reply_cut_off_half_way_is_answered_by_the_next_session() {
             .await
             .expect("the handshake succeeds");
         let lookup = client
-            .lookup(Origin::default(), client.root_node_id(), b"anything")
+            .lookup(Origin::default(), ROOT_NODE_ID, b"anything")
             .await;
         assert_eq!(
             lookup.err(),

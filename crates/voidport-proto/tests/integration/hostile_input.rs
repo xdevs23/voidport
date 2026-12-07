@@ -50,12 +50,14 @@ use voidport_proto::ops::subscribe::{
 };
 use voidport_proto::ops::xattr::{
     GetxattrRequest, GetxattrResponse, ListxattrRequest, ListxattrResponse, RemovexattrRequest,
-    RemovexattrResponse, SetxattrRequest, SetxattrResponse, XattrNameHeader, XattrNameWriter,
-    guest_list_size,
+    RemovexattrResponse, SetxattrRequest, SetxattrResponse, XattrNameHeader, XattrNameIter,
+    XattrNameWriter,
 };
 use voidport_proto::piece::Stream;
 use voidport_proto::stream::{StreamEntry, StreamIter};
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
+
+use crate::outcome::Success as _;
 
 const LIMITS: Limits = Limits {
     name_max: linux_raw_sys::general::NAME_MAX,
@@ -236,7 +238,7 @@ fn check_frame(buf: &[u8], frame: &Frame<'_>, tail: &[u8], case: Case) {
         "{case}: the frame and its tail do not account for the buffer"
     );
     assert_eq!(
-        frame.header().validate(),
+        FrameHeader::parse(buf).and_then(FrameHeader::validate),
         Ok(()),
         "{case}: an accepted frame carries a header that does not validate"
     );
@@ -478,9 +480,7 @@ fn check_node_bodies(buf: &[u8], frame: &Frame<'_>, case: Case) {
     check_request::<SetattrRequest>(buf, frame, case);
     check_response::<SetattrResponse>(buf, frame, case);
     check_request::<ReadlinkRequest>(buf, frame, case);
-    if let Some(response) = checked_response::<ReadlinkResponse>(buf, frame, case) {
-        check_regions(buf, response.payload(), &[response.target()], case);
-    }
+    check_response::<ReadlinkResponse>(buf, frame, case);
     check_request::<StatfsRequest>(buf, frame, case);
     check_response::<StatfsResponse>(buf, frame, case);
 }
@@ -569,16 +569,13 @@ fn check_xattr_bodies(buf: &[u8], frame: &Frame<'_>, case: Case) {
     if let Some(request) = checked_request::<GetxattrRequest>(buf, frame, case) {
         check_regions(buf, request.payload(), &[request.name()], case);
     }
-    if let Some(response) = checked_response::<GetxattrResponse>(buf, frame, case) {
-        check_regions(buf, response.payload(), &[response.value()], case);
-    }
+    check_response::<GetxattrResponse>(buf, frame, case);
     check_request::<ListxattrRequest>(buf, frame, case);
     if let Some(response) = checked_response::<ListxattrResponse>(buf, frame, case) {
-        check_stream(response.payload(), response.names(), case);
-        assert_eq!(
-            guest_list_size(response.names()).is_ok(),
-            response.names().all(|name| name.is_ok()),
-            "{case}: the guest list size disagrees with the walk of the names"
+        check_stream(
+            response.payload(),
+            XattrNameIter::new(response.payload()),
+            case,
         );
     }
     if let Some(request) = checked_request::<RemovexattrRequest>(buf, frame, case) {
@@ -1234,7 +1231,8 @@ fn xattr_response_samples() -> Vec<Sample> {
     names
         .push(&XattrNameHeader::new(10), b"user.other")
         .expect("the name buffer holds two names");
-    let names = names.finish().to_vec();
+    let written = names.written();
+    let names = name_buf[..written].to_vec();
 
     vec![
         response_sample("setxattr response", &SetxattrResponse, &[]),

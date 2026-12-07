@@ -311,14 +311,6 @@ impl Client {
         Ok(client)
     }
 
-    /// Always 1: every handshake refuses a server that announces anything else,
-    /// and the allocator of the server never hands that number to anything but a
-    /// mount root, which makes it the one id that survives a reconnect.
-    #[must_use]
-    pub fn root_node_id(&self) -> u64 {
-        ROOT_NODE_ID
-    }
-
     #[must_use]
     pub fn state(&self) -> MountState {
         MountState::of(self.lock().machine.phase())

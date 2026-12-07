@@ -8,7 +8,7 @@ use std::thread;
 
 use rustix::io::Errno;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use voidport::client::{Client, Origin};
+use voidport::client::{Client, Origin, ROOT_NODE_ID};
 use voidport::subscribe::Recall;
 use voidport::url::Endpoint;
 use voidport_linux_limits::LIMITS;
@@ -307,7 +307,7 @@ impl Relay {
             }
             latch.release();
         });
-        let root = client.root_node_id();
+        let root = ROOT_NODE_ID;
         runtime.block_on(async {
             let mut asking = tokio::task::JoinSet::new();
             for _ in 0..pool {

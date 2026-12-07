@@ -61,11 +61,6 @@ impl XattrGlob {
     }
 
     #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
     pub fn covers(&self, name: &[u8]) -> bool {
         covers_bytes(self.0.as_bytes(), name)
     }
@@ -269,6 +264,12 @@ mod tests {
     use super::XattrAccess::{Read, Write};
     use super::XattrVerdict::{Allow, Deny};
     use super::*;
+
+    impl XattrGlob {
+        fn as_str(&self) -> &str {
+            &self.0
+        }
+    }
 
     fn rules(specs: impl IntoIterator<Item = XattrSpec>) -> XattrRules {
         XattrRules::build(specs).expect("valid rules")

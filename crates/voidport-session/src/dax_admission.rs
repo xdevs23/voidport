@@ -171,11 +171,6 @@ pub struct Rent {
 }
 
 impl Rent {
-    #[must_use]
-    pub fn paid_ns(&self) -> u128 {
-        self.paid_ns
-    }
-
     /// Adds the net rent of `miss`, and buys once the rent paid reaches the
     /// price of buying, which starts the rent over. A miss with net rent buys
     /// while no map is measured, so the buy measures one.
@@ -204,12 +199,6 @@ pub struct FileExtent {
 }
 
 impl FileExtent {
-    /// `None` when `len` is zero or the range ends past `u64::MAX`.
-    #[must_use]
-    pub fn new(offset: u64, len: u64) -> Option<Self> {
-        (len != 0 && offset.checked_add(len).is_some()).then_some(Self { offset, len })
-    }
-
     #[must_use]
     pub fn offset(self) -> u64 {
         self.offset
@@ -312,11 +301,6 @@ impl TileGeometry {
         self.layout
     }
 
-    #[must_use]
-    pub fn largest_unit(self) -> u64 {
-        self.largest_unit
-    }
-
     /// The natural tile of a file of `file_len` bytes, or `None` for a file
     /// shorter than one page.
     #[must_use]
@@ -330,24 +314,12 @@ impl TileGeometry {
     }
 
     /// The range that a buy for a read at `offset` maps: the natural tile
-    /// around it, clamped to the whole pages of the file and to the gap
-    /// between `neighbors`. `None` when `offset` is mapped already, past the
-    /// whole pages of the file, or in a file shorter than one page.
-    #[must_use]
-    pub fn candidate_range(
-        self,
-        offset: u64,
-        file_len: u64,
-        neighbors: Neighbors,
-    ) -> Option<FileExtent> {
-        let tile = self.natural_tile(file_len)?;
-        self.range_around(offset, file_len, neighbors, tile)
-    }
-
-    /// The candidate range for a read at `offset`, with its tile capped to
-    /// `largest_free_block` rounded down to a power of two, so it fits the
-    /// window without an eviction. `None` also when that block is shorter
-    /// than a page.
+    /// around it, capped to `largest_free_block` rounded down to a power of
+    /// two so it fits the window without an eviction, and clamped to the
+    /// whole pages of the file and to the gap between `neighbors`. `None`
+    /// when `offset` is mapped already, past the whole pages of the file, in
+    /// a file shorter than one page, or when that block is shorter than a
+    /// page.
     #[must_use]
     pub fn opportunistic_range(
         self,

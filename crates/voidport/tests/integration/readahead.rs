@@ -19,7 +19,7 @@ use support::relay::{Carried, Cut, Latch, Relay};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 use voidport::client::{
-    Caller, Client, Data, Interrupt, Interrupted, Memory, Origin, Pages, Placement,
+    Caller, Client, Data, Interrupt, Interrupted, Memory, Origin, Pages, Placement, ROOT_NODE_ID,
 };
 use voidport::subscribe::Recall;
 use voidport_proto::opcode::Opcode;
@@ -259,7 +259,7 @@ impl Rig {
                 .map(drop)
                 .expect("the window renews");
             let file = client
-                .lookup(Origin::default(), client.root_node_id(), NAME.as_bytes())
+                .lookup(Origin::default(), ROOT_NODE_ID, NAME.as_bytes())
                 .await
                 .expect("the file is found")
                 .value;

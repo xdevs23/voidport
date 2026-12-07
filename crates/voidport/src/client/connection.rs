@@ -182,12 +182,6 @@ impl Data {
         self.buffer.truncate(self.filled);
         self.buffer.shrink_to_fit();
     }
-
-    /// The bytes of the memory the buffer holds.
-    #[must_use]
-    pub fn held(&self) -> usize {
-        self.buffer.held()
-    }
 }
 
 impl Destination for Data {
@@ -1498,6 +1492,13 @@ pub(crate) mod tests {
     use crate::tests::ALLOC;
 
     impl ReadVectored for tokio::io::DuplexStream {}
+
+    impl Data {
+        /// The bytes of the memory the buffer holds.
+        pub(crate) fn held(&self) -> usize {
+            self.buffer.held()
+        }
+    }
 
     pub(super) struct CountedReads<R> {
         pub(super) reader: R,

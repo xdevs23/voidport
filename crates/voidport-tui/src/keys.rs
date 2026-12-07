@@ -552,46 +552,6 @@ pub const BINDINGS: &[Binding] = &[
     },
 ];
 
-pub const ACTIONS: &[Action] = &[
-    Action::Quit,
-    Action::ToggleHelp,
-    Action::NextScreen,
-    Action::PreviousScreen,
-    Action::Focus(Screen::Overview),
-    Action::Focus(Screen::Namespaces),
-    Action::Focus(Screen::Rules),
-    Action::Focus(Screen::Ownership),
-    Action::Focus(Screen::Modes),
-    Action::Focus(Screen::Sessions),
-    Action::Focus(Screen::Logs),
-    Action::Refresh,
-    Action::Suspend,
-    Action::SelectNext,
-    Action::SelectPrevious,
-    Action::SelectFirst,
-    Action::SelectLast,
-    Action::PageDown,
-    Action::PageUp,
-    Action::StartFilter,
-    Action::OpenNamespace,
-    Action::CreateNamespace,
-    Action::DeleteNamespace,
-    Action::AddRule,
-    Action::RemoveRule,
-    Action::EditOwnership,
-    Action::CycleValue,
-    Action::ApplyMode,
-    Action::Follow,
-    Action::CycleLevel,
-    Action::Confirm,
-    Action::Cancel,
-    Action::NextField,
-    Action::PreviousField,
-    Action::Submit,
-    Action::Backspace,
-    Action::TypeText,
-];
-
 /// [`Action::TypeText`] is never returned here: the reducer recognizes text
 /// entry from the key itself.
 #[must_use]
@@ -636,8 +596,48 @@ pub const HELP_ORDER: &[Context] = &[
 ];
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) const ACTIONS: &[Action] = &[
+        Action::Quit,
+        Action::ToggleHelp,
+        Action::NextScreen,
+        Action::PreviousScreen,
+        Action::Focus(Screen::Overview),
+        Action::Focus(Screen::Namespaces),
+        Action::Focus(Screen::Rules),
+        Action::Focus(Screen::Ownership),
+        Action::Focus(Screen::Modes),
+        Action::Focus(Screen::Sessions),
+        Action::Focus(Screen::Logs),
+        Action::Refresh,
+        Action::Suspend,
+        Action::SelectNext,
+        Action::SelectPrevious,
+        Action::SelectFirst,
+        Action::SelectLast,
+        Action::PageDown,
+        Action::PageUp,
+        Action::StartFilter,
+        Action::OpenNamespace,
+        Action::CreateNamespace,
+        Action::DeleteNamespace,
+        Action::AddRule,
+        Action::RemoveRule,
+        Action::EditOwnership,
+        Action::CycleValue,
+        Action::ApplyMode,
+        Action::Follow,
+        Action::CycleLevel,
+        Action::Confirm,
+        Action::Cancel,
+        Action::NextField,
+        Action::PreviousField,
+        Action::Submit,
+        Action::Backspace,
+        Action::TypeText,
+    ];
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)

@@ -77,7 +77,7 @@ mod tests {
     use crate::path::{PathError, RulePath};
     use crate::resolve::DirContext;
     use crate::table::{RuleSpec, RuleTable, TableError};
-    use crate::test_support::{describe, describe_backing, dir, listing, name, path, table};
+    use crate::test_support::{describe, describe_backing, dir, list, listing, name, path, table};
 
     fn names(raw: &[&str]) -> Vec<crate::name::Name> {
         raw.iter().copied().map(name).collect()
@@ -217,7 +217,7 @@ mod tests {
             names(&["bash", "glibc", "shared"])
         );
         assert_eq!(
-            listing(&table.enumerate(&dir(&table, "/nix/store"), [name("ignored")])),
+            listing(&list(&table, &dir(&table, "/nix/store"), [name("ignored")])),
             [
                 r#"bash Ro graft="/nix/store" relative="bash""#.to_owned(),
                 r#"glibc Ro graft="/nix/store" relative="glibc""#.to_owned(),
@@ -225,7 +225,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            listing(&table.enumerate(&DirContext::root(), [])),
+            listing(&list(&table, &DirContext::root(), [])),
             ["nix SynthesizedDir".to_owned()]
         );
     }
@@ -235,7 +235,8 @@ mod tests {
     #[test]
     fn a_listing_keeps_the_host_order_of_unlisted_names_then_lists_every_allowlisted_one() {
         let table = store_table();
-        let listed = table.enumerate(
+        let listed = list(
+            &table,
             &dir(&table, "/nix/store"),
             names(&["new-build", "shared", ".lock"]),
         );
@@ -261,7 +262,7 @@ mod tests {
             RuleSpec::new("/nix/store/also-pinned", ShareMode::Rw).with_target("/srv/pinned"),
         ]);
         assert_eq!(
-            listing(&table.enumerate(&dir(&table, "/nix/store"), [])),
+            listing(&list(&table, &dir(&table, "/nix/store"), [])),
             [
                 r#"also-pinned Rw graft="/srv/pinned" relative="""#.to_owned(),
                 r#"listed Ro graft="/nix/store" relative="listed""#.to_owned(),

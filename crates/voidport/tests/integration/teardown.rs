@@ -20,7 +20,7 @@ use support::mapping::SharedMapping;
 use support::namespace::{NamespaceCopy, spawn_in_copy};
 use support::relay::{Cut, Latch, Relay};
 use support::{KilledOnDrop, TempDir, cleanup_failed, fuse_client, kill_and_reap, preflight};
-use voidport::client::{MountState, Origin};
+use voidport::client::{MountState, Origin, ROOT_NODE_ID};
 use voidport::guardian::Launch;
 use voidport::mount::{AutoUnmount, Mount, MountError, MountOptions, Reach};
 use voidport::url::MountUrl;
@@ -662,7 +662,7 @@ fn a_death_after_the_teardown_began_leaves_no_request_waiting() {
     let runtime = runtime();
     let client = ground.connect(&runtime);
     let origin = Origin::default();
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
     runtime
         .block_on(client.lookup(origin, root, b"tree"))
         .map(drop)

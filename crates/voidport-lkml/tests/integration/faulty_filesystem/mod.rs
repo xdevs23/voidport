@@ -33,6 +33,8 @@ use voidport_fuse::{
 };
 
 const MANIFEST: &str = "manifest.json";
+/// The node id the kernel gives the root of a FUSE mount.
+const ROOT_ID: u64 = 1;
 /// The kernel asks again for every attribute and name, so it never shows a
 /// state the directory no longer has.
 const TTL: Duration = Duration::ZERO;
@@ -327,10 +329,7 @@ impl FaultyFilesystem {
         let plan = Arc::default();
         let writes = Arc::default();
         let filesystem = Passthrough {
-            nodes: Mutex::new(HashMap::from([(
-                voidport_fuse::ROOT_ID,
-                Arc::new(File::from(root)),
-            )])),
+            nodes: Mutex::new(HashMap::from([(ROOT_ID, Arc::new(File::from(root)))])),
             plan: Arc::clone(&plan),
             writes: Arc::clone(&writes),
         };

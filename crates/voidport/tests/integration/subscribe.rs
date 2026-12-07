@@ -470,7 +470,7 @@ fn one_subscription_per_mount_and_the_second_is_refused() {
 /// before that one.
 #[test]
 fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
-    use voidport::client::Origin;
+    use voidport::client::{Origin, ROOT_NODE_ID};
     use voidport::subscribe::{ShareEntry, ShareEvent};
     use voidport::url::Endpoint;
 
@@ -496,7 +496,7 @@ fn a_subscribe_replayed_across_a_reconnect_subscribes_once() {
         );
         let (fenced, next) = await_while_serving(&mut ended, async {
             tokio::join!(
-                client.statfs(Origin::default(), client.root_node_id()),
+                client.statfs(Origin::default(), ROOT_NODE_ID),
                 shares.next()
             )
         })

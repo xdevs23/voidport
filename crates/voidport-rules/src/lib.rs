@@ -16,7 +16,10 @@
 //!
 //! let project = table.walk(&NamespacePath::parse("/project")?).expect("reachable");
 //! let notes = table.resolve(&project, &Name::new("notes.txt")?);
-//! assert_eq!(notes.mode(), Some(EffectiveMode::Ro));
+//! assert!(matches!(
+//!     notes,
+//!     Resolution::HostBacked { mode: EffectiveMode::Ro, .. }
+//! ));
 //! let backing = notes.backing().unwrap();
 //! assert_eq!(backing.graft().as_str(), "/srv/project");
 //! assert_eq!(backing.relative()[0].as_bytes(), b"notes.txt");
@@ -59,7 +62,7 @@ pub use ownership::{
 };
 pub use path::{NamespacePath, PathError, PatternKey, RulePath};
 pub use pattern::{Pattern, PatternError};
-pub use resolve::{DirContext, DirEntry, DirState, Resolution};
+pub use resolve::{DirContext, DirState, Resolution};
 pub use table::{HostBacking, HostTarget, LiteralRule, RuleSpec, RuleTable, TableError};
 pub use xattr::{
     USER_PREFIX, XattrAccess, XattrGlob, XattrGlobError, XattrRules, XattrRulesError, XattrSpec,

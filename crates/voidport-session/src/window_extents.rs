@@ -80,11 +80,6 @@ impl WindowLayout {
         self.page_size
     }
 
-    #[must_use]
-    pub fn window_len(self) -> u64 {
-        self.window_len
-    }
-
     /// The largest power of two within the window, the length of its largest
     /// block.
     #[must_use]
@@ -276,16 +271,6 @@ impl<S: FreeBlocks> BuddyAllocator<S> {
         })
     }
 
-    #[must_use]
-    pub fn layout(&self) -> WindowLayout {
-        self.layout
-    }
-
-    #[must_use]
-    pub fn free_bytes(&self) -> u64 {
-        self.free_bytes
-    }
-
     /// The record of the free blocks, for upkeep of its storage that leaves
     /// every recorded block as it is, such as stocking room for the inserts
     /// of a free.
@@ -337,28 +322,6 @@ impl<S: FreeBlocks> BuddyAllocator<S> {
         self.blocks.remove(block);
         self.free_bytes -= len;
         Ok(extent)
-    }
-
-    /// Allocates the most whole pages up to `max_len` bytes that one free
-    /// block holds.
-    ///
-    /// # Errors
-    ///
-    /// When `max_len` is shorter than a page, when the window is full, or
-    /// when the record of the free blocks refuses a block. The record is as
-    /// it was before the call.
-    pub fn allocate_up_to(
-        &mut self,
-        max_len: u64,
-    ) -> Result<AllocatedExtent, AllocationRefused<S::Error>> {
-        let whole_pages = self.layout.round_down_to_page(max_len);
-        if whole_pages == 0 {
-            return Err(AllocationRefused::LengthNotWholePages { len: max_len });
-        }
-        let largest = self
-            .largest_free_block()
-            .ok_or(AllocationRefused::NoBlockFits { len: whole_pages })?;
-        self.allocate(whole_pages.min(largest))
     }
 
     /// Frees `extent`, merging each of its blocks with every free buddy.

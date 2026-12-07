@@ -56,11 +56,6 @@ impl Window {
     }
 
     #[must_use]
-    pub fn period(self) -> Duration {
-        self.period
-    }
-
-    #[must_use]
     pub fn surely_passed(self) -> Duration {
         self.length + self.period
     }
@@ -264,6 +259,12 @@ fn ended(ends: Instant, now: Instant) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Window {
+        fn period(self) -> Duration {
+            self.period
+        }
+    }
 
     #[test]
     fn the_window_and_its_period_end_before_the_lease_break_time() {

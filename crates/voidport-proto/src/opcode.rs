@@ -1,9 +1,6 @@
 use core::fmt;
 
-pub const REQUEST_OPCODE_MIN: u16 = 0x0001;
-pub const REQUEST_OPCODE_MAX: u16 = 0x7FFF;
 pub const NOTIFICATION_OPCODE_MIN: u16 = 0x8000;
-pub const NOTIFICATION_OPCODE_MAX: u16 = 0xFFFF;
 
 #[must_use]
 pub const fn is_notification_opcode(raw: u16) -> bool {
@@ -391,6 +388,10 @@ impl core::error::Error for UnknownOpcode {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REQUEST_OPCODE_MIN: u16 = 0x0001;
+    const REQUEST_OPCODE_MAX: u16 = 0x7FFF;
+    const NOTIFICATION_OPCODE_MAX: u16 = 0xFFFF;
 
     #[test]
     fn assignments_are_unique_and_in_the_request_range() {

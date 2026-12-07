@@ -9,8 +9,6 @@
 //! Evaluation is live: nothing is precomputed per host entry, so a host
 //! directory created after a rule was written is covered at its next lookup.
 
-use alloc::vec::Vec;
-
 use super::children::{RuleChild, RuleChildId, resumed_after};
 use super::mode::EffectiveMode;
 use super::name::Name;
@@ -41,11 +39,6 @@ impl DirContext {
             path: NamespacePath::root(),
             state: DirState::Synthesized,
         }
-    }
-
-    #[must_use]
-    pub fn new(path: NamespacePath, state: DirState) -> Self {
-        Self { path, state }
     }
 
     #[must_use]
@@ -99,19 +92,6 @@ pub enum Resolution {
 
 impl Resolution {
     #[must_use]
-    pub fn is_admitted(&self) -> bool {
-        !matches!(self, Self::Nonexistent)
-    }
-
-    #[must_use]
-    pub fn mode(&self) -> Option<EffectiveMode> {
-        match self {
-            Self::HostBacked { mode, .. } => Some(*mode),
-            Self::SynthesizedDir | Self::Nonexistent => None,
-        }
-    }
-
-    #[must_use]
     pub fn backing(&self) -> Option<&HostBacking> {
         match self {
             Self::HostBacked { backing, .. } => Some(backing),
@@ -130,12 +110,6 @@ impl Resolution {
             Self::Nonexistent => None,
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DirEntry {
-    pub name: Name,
-    pub resolution: Resolution,
 }
 
 impl RuleTable {
@@ -202,51 +176,6 @@ impl RuleTable {
         }
 
         Resolution::Nonexistent
-    }
-
-    /// A synthesized directory ignores `host_names` and lists its visible
-    /// structural children. A host-backed directory lists the host names no
-    /// literal or allowlist rule gives it, then every literal and allowlisted
-    /// child, so re-targeted grafts agree between lookup and readdir. Which
-    /// part lists a name is decided by the rules alone, never by what the host
-    /// directory has, so a name the host adds or removes while a listing runs
-    /// is never listed twice or dropped. Each name is resolved as a lookup
-    /// resolves it.
-    ///
-    /// The host entries come in the order of `host_names`, the rule children
-    /// in the order of their ids ([`Self::rule_children`]). The rules cannot
-    /// know whether an allowlisted entry exists on the host, so the caller
-    /// drops one whose lookup finds nothing.
-    ///
-    /// `host_names` is consumed lazily, and only the entries the rules admit are
-    /// stored. A listing that cannot hold a whole directory streams the same
-    /// entries: each host name [`Self::lists_from_rules`] leaves to the host,
-    /// resolved, then [`Self::rule_children`].
-    #[must_use]
-    pub fn enumerate(
-        &self,
-        directory: &DirContext,
-        host_names: impl IntoIterator<Item = Name>,
-    ) -> Vec<DirEntry> {
-        let host = directory
-            .backing()
-            .is_some()
-            .then_some(host_names)
-            .into_iter()
-            .flatten()
-            .filter(|name| !self.lists_from_rules(directory, name));
-        let rules = self
-            .rule_children(directory)
-            .iter()
-            .map(|child| child.name().clone());
-        host.chain(rules)
-            .filter_map(|name| {
-                let resolution = self.resolve(directory, &name);
-                resolution
-                    .is_admitted()
-                    .then_some(DirEntry { name, resolution })
-            })
-            .collect()
     }
 
     /// The children a listing of `directory` takes from the rules, in the
@@ -316,11 +245,21 @@ mod tests {
     use alloc::format;
     use alloc::string::{String, ToString};
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use super::*;
     use crate::mode::ShareMode;
     use crate::table::RuleSpec;
-    use crate::test_support::{describe, describe_backing, dir, listing, name, path, table};
+    use crate::test_support::{
+        DirEntry, describe, describe_backing, dir, list, listing, name, path, rule_child_entries,
+        table,
+    };
+
+    impl DirContext {
+        fn new(path: NamespacePath, state: DirState) -> Self {
+            Self { path, state }
+        }
+    }
 
     fn resolve(table: &RuleTable, directory: &str, entry: &str) -> String {
         describe(&table.resolve(&dir(table, directory), &name(entry)))
@@ -421,7 +360,11 @@ mod tests {
         assert_eq!(table.walk(&path("/a/.git")), None);
         assert_eq!(table.walk(&path("/a/.git/config")), None);
         assert_eq!(
-            listing(&table.enumerate(&dir(&table, "/a"), [name(".git"), name("src")])),
+            listing(&list(
+                &table,
+                &dir(&table, "/a"),
+                [name(".git"), name("src")]
+            )),
             [r#"src Rw graft="/srv/a" relative="src""#.to_owned()]
         );
     }
@@ -618,7 +561,7 @@ mod tests {
     }
 
     #[test]
-    fn enumerating_a_synthesized_directory_lists_exactly_its_visible_children() {
+    fn a_synthesized_directory_lists_exactly_its_visible_children() {
         let table = table([
             RuleSpec::new("/deep/graft", ShareMode::Rw).with_target("/srv/graft"),
             RuleSpec::new("/other", ShareMode::Ro).with_target("/srv/other"),
@@ -626,31 +569,31 @@ mod tests {
         ]);
         let root = DirContext::root();
         assert_eq!(
-            listing(&table.enumerate(&root, [])),
+            listing(&list(&table, &root, [])),
             [
                 "deep SynthesizedDir".to_owned(),
                 r#"other Ro graft="/srv/other" relative="""#.to_owned(),
             ]
         );
         assert_eq!(
-            listing(&table.enumerate(&dir(&table, "/deep"), [])),
+            listing(&list(&table, &dir(&table, "/deep"), [])),
             [r#"graft Rw graft="/srv/graft" relative="""#.to_owned()]
         );
     }
 
     #[test]
-    fn enumerating_a_host_backed_directory_decides_per_entry() {
+    fn a_host_backed_directory_lists_per_entry() {
         let table = project_table();
         let project = dir(&table, "/project");
         let names = [name("notes.txt"), name("secret"), name("build")];
         assert_eq!(
-            listing(&table.enumerate(&project, names)),
+            listing(&list(&table, &project, names)),
             [r#"notes.txt Ro graft="/srv/project" relative="notes.txt""#.to_owned()]
         );
     }
 
     #[test]
-    fn host_backed_enumeration_includes_a_retargeted_literal_absent_from_host() {
+    fn a_host_backed_listing_includes_a_retargeted_literal_absent_from_host() {
         let table = table([
             RuleSpec::new("/project", ShareMode::Rw).with_target("/srv/project"),
             RuleSpec::new("/project/*", ShareMode::Hidden),
@@ -659,7 +602,7 @@ mod tests {
         let project = dir(&table, "/project");
 
         assert_eq!(
-            listing(&table.enumerate(&project, [name("unlisted-host-child")])),
+            listing(&list(&table, &project, [name("unlisted-host-child")])),
             [r#"external Ro graft="/srv/external" relative="""#.to_owned()]
         );
     }
@@ -673,7 +616,7 @@ mod tests {
             .collect();
         names.push(name("notes.txt"));
 
-        let listed = table.enumerate(&directory, names);
+        let listed = list(&table, &directory, names);
         assert_eq!(
             listing(&listed),
             [r#"notes.txt Ro graft="/srv/project" relative="notes.txt""#.to_owned()]
@@ -705,12 +648,12 @@ mod tests {
                 ["zulu", "alpha", "beta", "ro", "zeta"],
             ),
         ] {
-            let listed = table.enumerate(&directory, host.into_iter().map(name));
+            let listed = list(&table, &directory, host.into_iter().map(name));
             assert_eq!(names(&listed), expected);
         }
-        let listed = table.enumerate(&directory, ["zeta", "alpha"].map(name));
+        let listed = list(&table, &directory, ["zeta", "alpha"].map(name));
         assert_eq!(names(&listed), ["alpha", "beta", "ro", "zeta"]);
-        let listed = table.enumerate(&directory, []);
+        let listed = list(&table, &directory, []);
         assert_eq!(
             names(&listed),
             ["beta", "ro", "zeta"],
@@ -725,7 +668,7 @@ mod tests {
             RuleSpec::new("/mid/inner", ShareMode::Rw).with_target("/srv/inner"),
             RuleSpec::new("/alpha", ShareMode::Rw).with_target("/srv/alpha"),
         ]);
-        let listed = table.enumerate(&dir(&table, "/"), [name("ignored")]);
+        let listed = list(&table, &dir(&table, "/"), [name("ignored")]);
         let expected = ["alpha", "mid", "zulu"].map(name);
         assert_eq!(
             listed
@@ -734,45 +677,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected
         );
-    }
-
-    /// The entries a listing that never holds its host directory sends from
-    /// the rules, resumed after the rule child with the id `after`: each
-    /// one, resolved, whatever the host directory has.
-    fn streamed_rule_children(
-        table: &RuleTable,
-        directory: &DirContext,
-        after: Option<RuleChildId>,
-    ) -> Vec<DirEntry> {
-        table
-            .rule_children_after(directory, after)
-            .iter()
-            .map(|child| DirEntry {
-                name: child.name().clone(),
-                resolution: table.resolve(directory, child.name()),
-            })
-            .filter(|entry| entry.resolution.is_admitted())
-            .collect()
-    }
-
-    /// Each host name the rules admit and leave to the host, as a listing
-    /// reads them one at a time.
-    fn streamed_host_entries(
-        table: &RuleTable,
-        directory: &DirContext,
-        host: &[Name],
-    ) -> Vec<DirEntry> {
-        if directory.backing().is_none() {
-            return Vec::new();
-        }
-        host.iter()
-            .filter(|name| !table.lists_from_rules(directory, name))
-            .map(|name| DirEntry {
-                name: name.clone(),
-                resolution: table.resolve(directory, name),
-            })
-            .filter(|entry| entry.resolution.is_admitted())
-            .collect()
     }
 
     fn store_base() -> RuleSpec {
@@ -786,14 +690,10 @@ mod tests {
     }
 
     /// Tables with literal, intermediate, allowlisted and hidden children, and
-    /// each directory with the host names it has.
-    fn listed_directories() -> Vec<(RuleTable, &'static str, Vec<&'static str>)> {
+    /// a listed directory of each.
+    fn listed_directories() -> Vec<(RuleTable, &'static str)> {
         vec![
-            (
-                project_table(),
-                "/project",
-                vec!["notes.txt", "secret", "build"],
-            ),
+            (project_table(), "/project"),
             (
                 table([
                     RuleSpec::new("/a", ShareMode::Rw).with_target("/srv/a"),
@@ -802,12 +702,10 @@ mod tests {
                     RuleSpec::new("/a/beta", ShareMode::Ro).with_target("/srv/beta"),
                 ]),
                 "/a",
-                vec!["zeta", "alpha"],
             ),
             (
                 table([store_base(), store_allowlist(&["glibc", "bash", "shared"])]),
                 "/nix/store",
-                vec!["new-build", "shared", ".lock"],
             ),
             (
                 table([
@@ -818,13 +716,8 @@ mod tests {
                     RuleSpec::new("/nix/store/secret", ShareMode::Hidden),
                 ]),
                 "/nix/store",
-                vec!["secret", "listed", "other"],
             ),
-            (
-                table([store_allowlist(&["glibc", "bash"])]),
-                "/nix/store",
-                vec!["ignored"],
-            ),
+            (table([store_allowlist(&["glibc", "bash"])]), "/nix/store"),
             (
                 table([
                     store_allowlist(&["glibc"]),
@@ -832,32 +725,15 @@ mod tests {
                     RuleSpec::new("/nope", ShareMode::Hidden),
                 ]),
                 "/",
-                vec!["ignored"],
             ),
         ]
     }
 
     #[test]
-    fn a_streamed_listing_lists_what_enumerate_lists_in_the_same_order() {
-        for (table, at, host) in listed_directories() {
+    fn a_listing_resumed_after_any_rule_child_lists_the_rest_of_the_rule_children() {
+        for (table, at) in listed_directories() {
             let directory = dir(&table, at);
-            let host: Vec<Name> = host.into_iter().map(name).collect();
-            let mut streamed = streamed_host_entries(&table, &directory, &host);
-            streamed.extend(streamed_rule_children(&table, &directory, None));
-            assert_eq!(
-                listing(&streamed),
-                listing(&table.enumerate(&directory, host.iter().cloned())),
-                "{at}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_streamed_listing_resumed_after_any_rule_child_lists_the_rest_of_enumerate() {
-        for (table, at, host) in listed_directories() {
-            let directory = dir(&table, at);
-            let host: Vec<Name> = host.into_iter().map(name).collect();
-            let whole = table.enumerate(&directory, host.iter().cloned());
+            let whole = rule_child_entries(&table, &directory, None);
             let children = table.rule_children(&directory);
             for (consumed, last) in children.iter().enumerate() {
                 let rest: Vec<DirEntry> = whole
@@ -870,7 +746,7 @@ mod tests {
                     .cloned()
                     .collect();
                 assert_eq!(
-                    listing(&streamed_rule_children(&table, &directory, Some(last.id()))),
+                    listing(&rule_child_entries(&table, &directory, Some(last.id()))),
                     listing(&rest),
                     "{at} after {}",
                     last.name()

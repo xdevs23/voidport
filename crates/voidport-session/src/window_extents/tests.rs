@@ -5,6 +5,22 @@ use std::vec::Vec;
 
 use super::*;
 
+impl WindowLayout {
+    fn window_len(self) -> u64 {
+        self.window_len
+    }
+}
+
+impl<S: FreeBlocks> BuddyAllocator<S> {
+    fn layout(&self) -> WindowLayout {
+        self.layout
+    }
+
+    fn free_bytes(&self) -> u64 {
+        self.free_bytes
+    }
+}
+
 const PAGE: u64 = 4096;
 const MIB: u64 = 1 << 20;
 
@@ -228,7 +244,7 @@ fn freeing_merges_with_every_free_buddy() {
 #[test]
 fn an_allocation_needs_whole_pages_and_a_block_that_holds_them() {
     let (mut allocator, record) = window_of(384 * MIB);
-    for len in [0, PAGE + 1] {
+    for len in [0, PAGE - 1, PAGE + 1] {
         assert_eq!(
             allocator.allocate(len),
             Err(AllocationRefused::LengthNotWholePages { len })
@@ -239,36 +255,33 @@ fn an_allocation_needs_whole_pages_and_a_block_that_holds_them() {
         Err(AllocationRefused::NoBlockFits { len: 257 * MIB })
     );
     assert_eq!(
-        allocator.allocate_up_to(PAGE - 1),
-        Err(AllocationRefused::LengthNotWholePages { len: PAGE - 1 })
-    );
-    assert_eq!(
         record.snapshot(),
         [block(0, 256 * MIB), block(256 * MIB, 128 * MIB)]
     );
 }
 
 #[test]
-fn allocating_up_to_a_length_takes_the_largest_free_block_that_fits() {
+fn the_largest_free_block_shrinks_as_allocations_take_it() {
     let (mut allocator, record) = window_of(384 * MIB);
-    let first = allocator.allocate_up_to(300 * MIB).expect("a block");
+    assert_eq!(allocator.largest_free_block(), Some(256 * MIB));
+    let first = allocator.allocate(256 * MIB).expect("a block");
     assert_eq!((first.offset(), first.length()), (0, 256 * MIB));
-    let second = allocator.allocate_up_to(300 * MIB).expect("a block");
+    assert_eq!(allocator.largest_free_block(), Some(128 * MIB));
+    let second = allocator.allocate(128 * MIB).expect("a block");
     assert_eq!((second.offset(), second.length()), (256 * MIB, 128 * MIB));
     assert!(allocator.is_full());
     assert_eq!(record.snapshot(), Vec::new());
     assert_eq!(allocator.largest_free_block(), None);
     assert_eq!(
-        allocator.allocate_up_to(300 * MIB),
-        Err(AllocationRefused::NoBlockFits { len: 300 * MIB })
+        allocator.allocate(PAGE),
+        Err(AllocationRefused::NoBlockFits { len: PAGE })
     );
 
     allocator.free(second).expect("freed");
-    let whole_pages = allocator.allocate_up_to(40 * MIB + 5).expect("whole pages");
-    assert_eq!(
-        (whole_pages.offset(), whole_pages.length()),
-        (256 * MIB, 40 * MIB)
-    );
+    assert_eq!(allocator.largest_free_block(), Some(128 * MIB));
+    let part = allocator.allocate(40 * MIB).expect("a part of a block");
+    assert_eq!((part.offset(), part.length()), (256 * MIB, 40 * MIB));
+    assert_eq!(allocator.largest_free_block(), Some(64 * MIB));
     assert_eq!(
         record.snapshot(),
         [
@@ -446,12 +459,12 @@ fn interleaved_allocations_and_frees_neither_overlap_nor_lose_a_page() {
         if live.is_empty() || steps.below(2) == 0 {
             let before = record.snapshot();
             let free_before = allocator.free_bytes();
-            let allocated = if steps.below(4) == 0 {
-                allocator.allocate_up_to(steps.below(pages(64)) + 1)
+            let len = if steps.below(4) == 0 {
+                allocator.largest_free_block().unwrap_or(PAGE)
             } else {
-                allocator.allocate(pages(steps.below(48) + 1))
+                pages(steps.below(48) + 1)
             };
-            match allocated {
+            match allocator.allocate(len) {
                 Ok(extent) => live.push(extent),
                 Err(refusal) => {
                     if matches!(refusal, AllocationRefused::StorageRefused(StorageFull)) {

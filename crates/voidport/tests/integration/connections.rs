@@ -11,13 +11,14 @@ use support::relay::{Cut, Latch, Relay};
 use tokio::task::JoinHandle;
 use voidport::client::{
     Caller, Client, Connections, Data, DirEntry, EntrySink, Interrupt, Interrupted, Lock, LockKind,
-    MountState, Origin, Placement,
+    MountState, Origin, Placement, ROOT_NODE_ID,
 };
 use voidport::subscribe::{ShareEvent, Subscription};
 use voidport_control::{NamespaceName, Reply, Request, Response, Rule, SessionSummary, ShareMode};
 use voidport_proto::length::wire_len;
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::dir::DirCursor;
+use voidport_proto::ops::file::LockDomain;
 use voidport_proto::ops::file::ReadInto;
 use voidport_test_support::create_directory;
 
@@ -42,7 +43,7 @@ fn rig_with(label: &str, prepare: impl FnOnce(&std::path::Path)) -> Rig {
     let runtime = runtime();
     let client = ground.connect_to(&runtime, &relay.endpoint());
     let tree = runtime
-        .block_on(client.lookup(Origin::default(), client.root_node_id(), b"tree"))
+        .block_on(client.lookup(Origin::default(), ROOT_NODE_ID, b"tree"))
         .expect("the graft resolves")
         .value
         .node_id;
@@ -68,7 +69,7 @@ impl Rig {
             .relay
             .arm(Opcode::Getattr, Cut::HoldReply(latch.clone()));
         let client = Arc::clone(&self.client);
-        let root = client.root_node_id();
+        let root = ROOT_NODE_ID;
         let first = self
             .runtime
             .spawn(async move { client.getattr(Origin::default(), root, None).await });
@@ -366,7 +367,7 @@ fn a_write_lost_where_the_server_read_nothing_is_sent_again_once() {
         .relay
         .arm(Opcode::Getattr, Cut::HoldReply(latch.clone()));
     let client = Arc::clone(&rig.client);
-    let root = rig.client.root_node_id();
+    let root = ROOT_NODE_ID;
     let first = rig
         .runtime
         .spawn(async move { client.getattr(Origin::default(), root, None).await });
@@ -640,7 +641,7 @@ fn a_forget_lost_with_its_connection_is_applied_once() {
 fn a_queued_forget_of_an_ended_session_never_reaches_the_newer_one() {
     let rig = rig("connections-queued-forget");
     let other = Ground::start("connections-queued-forget-other");
-    let (caller, root) = (Caller::default(), rig.client.root_node_id());
+    let (caller, root) = (Caller::default(), ROOT_NODE_ID);
     let forgets = rig.relay.carried(Opcode::Forget);
     let latch = Latch::default();
     let held = rig
@@ -801,24 +802,26 @@ fn a_waiting_lock_whose_connection_closes_is_sent_again() {
         kind,
     };
     rig.runtime
-        .block_on(rig.client.setlk(
+        .block_on(rig.client.place_lock(
             Origin::default(),
             node,
             handle,
             lock(1, LockKind::Write),
             false,
+            LockDomain::Record,
         ))
         .expect("the first lock holder acquires the lock");
     let cut = rig.relay.arm(Opcode::Setlk, Cut::AfterRequest);
     let client = Arc::clone(&rig.client);
     let waiting = rig.runtime.spawn(async move {
         client
-            .setlk(
+            .place_lock(
                 Origin::default(),
                 node,
                 handle,
                 lock(2, LockKind::Write),
                 true,
+                LockDomain::Record,
             )
             .await
     });
@@ -832,12 +835,13 @@ fn a_waiting_lock_whose_connection_closes_is_sent_again() {
         .until(|| rig.relay.carried(Opcode::Setlk) >= 3);
     assert!(!waiting.is_finished(), "it waits again");
     rig.runtime
-        .block_on(rig.client.setlk(
+        .block_on(rig.client.place_lock(
             Origin::default(),
             node,
             handle,
             lock(1, LockKind::Unlock),
             false,
+            LockDomain::Record,
         ))
         .expect("the first lock holder lets go");
     assert_eq!(rig.runtime.block_on(waiting).expect("joined"), Ok(()));
@@ -858,12 +862,13 @@ fn an_interrupted_lock_wait_ends_with_eintr_and_takes_nothing() {
     let rig = rig("connections-interrupted-lock");
     let (node, handle) = rig.open(b"alpha", O_RDWR);
     let setlk = |owner, kind| {
-        rig.runtime.block_on(rig.client.setlk(
+        rig.runtime.block_on(rig.client.place_lock(
             Origin::default(),
             node,
             handle,
             whole_file(owner, kind),
             false,
+            LockDomain::Record,
         ))
     };
     setlk(1, LockKind::Write).expect("the first lock holder acquires the lock");
@@ -876,7 +881,14 @@ fn an_interrupted_lock_wait_ends_with_eintr_and_takes_nothing() {
     let waiting = rig.runtime.spawn(async move {
         let lock = whole_file(2, LockKind::Write);
         client
-            .setlk(raised_by(&interrupt), node, handle, lock, true)
+            .place_lock(
+                raised_by(&interrupt),
+                node,
+                handle,
+                lock,
+                true,
+                LockDomain::Record,
+            )
             .await
     });
     reaching
@@ -905,10 +917,14 @@ fn a_raised_interrupt_ends_a_lock_request_and_never_an_unlock() {
     raise.raise();
     let setlk = |interrupt: &Interrupt, owner, kind| {
         let origin = raised_by(interrupt);
-        rig.runtime.block_on(
-            rig.client
-                .setlk(origin, node, handle, whole_file(owner, kind), false),
-        )
+        rig.runtime.block_on(rig.client.place_lock(
+            origin,
+            node,
+            handle,
+            whole_file(owner, kind),
+            false,
+            LockDomain::Record,
+        ))
     };
     let never = Interrupt::new().1;
     setlk(&never, 1, LockKind::Write).expect("the first lock holder acquires it");
@@ -1125,7 +1141,7 @@ fn a_request_cancelled_before_its_connection_is_lost_is_retired_once() {
     let rig = rig("connections-cancel-before-loss");
     rig.widen();
     let before = rig.session();
-    let root = rig.client.root_node_id();
+    let root = ROOT_NODE_ID;
     let latch = Latch::default();
     let held = rig.relay.arm(Opcode::Statfs, Cut::HoldReply(latch.clone()));
     let client = Arc::clone(&rig.client);
@@ -1373,7 +1389,7 @@ fn a_refused_join_ends_the_session_and_the_mount_reconnects() {
     let other = Ground::start("connections-refused-join-other");
     rig.relay.redirect(other.server.data_socket());
     let hellos = rig.relay.carried(Opcode::Hello);
-    let root = rig.client.root_node_id();
+    let root = ROOT_NODE_ID;
 
     reconnected_after(&rig.client, || {
         // One request holds the session's one connection, so the next one joins

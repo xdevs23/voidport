@@ -832,7 +832,7 @@ fn entry_streams_reject_malformed_entries() {
         })
     );
     let stream_len = writer.written();
-    let stream = writer.finish().to_vec();
+    let stream = buf[..stream_len].to_vec();
 
     let items: Vec<_> = DirEntryIter::new(&stream[..stream_len - 3]).collect();
     assert_eq!(items.len(), 1);

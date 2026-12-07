@@ -197,11 +197,6 @@ impl Ownership {
     }
 
     #[must_use]
-    pub fn mode(&self) -> &OwnershipMode {
-        &self.mode
-    }
-
-    #[must_use]
     pub fn identity(&self) -> ServerIdentity {
         self.identity
     }
@@ -317,6 +312,12 @@ fn forward_component(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Ownership {
+        fn mode(&self) -> &OwnershipMode {
+            &self.mode
+        }
+    }
 
     const SERVER: ServerIdentity = ServerIdentity {
         uid: 1000,

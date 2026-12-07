@@ -42,8 +42,6 @@ pub(crate) const MIN_READ_BUFFER: usize = 8192;
 /// The size of the oldest `fuse_init_out`: the major and the minor version.
 pub(crate) const COMPAT_INIT_OUT_SIZE: usize = 8;
 
-pub const ROOT_ID: u64 = 1;
-
 pub(crate) mod opcode {
     pub(crate) const LOOKUP: u32 = 1;
     pub(crate) const FORGET: u32 = 2;

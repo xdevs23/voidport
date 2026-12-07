@@ -141,12 +141,6 @@ impl RuleSpec {
     }
 
     #[must_use]
-    pub fn with_match(mut self, matches: impl Into<String>) -> Self {
-        self.matches = Some(matches.into());
-        self
-    }
-
-    #[must_use]
     pub fn with_names(mut self, names: impl IntoIterator<Item = Name>) -> Self {
         self.names = Some(names.into_iter().collect());
         self

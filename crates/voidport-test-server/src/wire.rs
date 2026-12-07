@@ -11,7 +11,7 @@ use voidport_linux_limits::LIMITS;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::attr::{Attr, EntryOut, Timespec};
 use voidport_proto::frame::{
-    FLAG_RESPONSE, FRAME_HEADER_LEN, Frame, FrameKind, FrameWriter, Parsed,
+    FLAG_RESPONSE, FRAME_HEADER_LEN, Frame, FrameHeader, FrameKind, FrameWriter, Parsed,
 };
 use voidport_proto::length;
 use voidport_proto::limits::Limits;
@@ -1617,6 +1617,7 @@ pub enum ShareNotification {
 #[must_use]
 pub fn decode_notification(received: &Received) -> ShareNotification {
     let frame = received.parsed();
+    let header = FrameHeader::parse(&received.frame).expect("a well-framed message");
     assert_eq!(
         frame.kind(),
         FrameKind::Notification,
@@ -1629,7 +1630,7 @@ pub fn decode_notification(received: &Received) -> ShareNotification {
         "a notification carries no request id"
     );
     assert_eq!(
-        frame.header().flags.get() & FLAG_RESPONSE,
+        header.flags.get() & FLAG_RESPONSE,
         0,
         "a notification is not a response"
     );

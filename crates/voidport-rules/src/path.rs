@@ -227,24 +227,6 @@ impl RulePath {
             Self::Pattern(key) => &key.directory,
         }
     }
-
-    #[must_use]
-    pub fn is_wildcard(&self) -> bool {
-        matches!(self, Self::Wildcard(_))
-    }
-
-    #[must_use]
-    pub fn is_pattern(&self) -> bool {
-        matches!(self, Self::Pattern(_))
-    }
-
-    #[must_use]
-    pub fn matches(&self) -> Option<&Pattern> {
-        match self {
-            Self::Pattern(key) => Some(&key.matches),
-            Self::Literal(_) | Self::Wildcard(_) | Self::Allowlist(_) => None,
-        }
-    }
 }
 
 impl fmt::Display for RulePath {
@@ -295,6 +277,23 @@ mod tests {
     use alloc::string::ToString;
 
     use super::*;
+
+    impl RulePath {
+        fn is_wildcard(&self) -> bool {
+            matches!(self, Self::Wildcard(_))
+        }
+
+        fn is_pattern(&self) -> bool {
+            matches!(self, Self::Pattern(_))
+        }
+
+        fn matches(&self) -> Option<&Pattern> {
+            match self {
+                Self::Pattern(key) => Some(&key.matches),
+                Self::Literal(_) | Self::Wildcard(_) | Self::Allowlist(_) => None,
+            }
+        }
+    }
 
     fn name(raw: &str) -> Name {
         Name::new(raw).expect("valid name")

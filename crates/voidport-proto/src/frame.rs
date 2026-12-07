@@ -261,11 +261,6 @@ impl<'a> Frame<'a> {
     }
 
     #[must_use]
-    pub fn header(&self) -> &'a FrameHeader {
-        self.header
-    }
-
-    #[must_use]
     pub fn body(&self) -> &'a [u8] {
         self.body
     }

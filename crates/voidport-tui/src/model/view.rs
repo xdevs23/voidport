@@ -17,13 +17,6 @@ impl<T> View<T> {
         }
     }
 
-    pub fn failure(&self) -> Option<&str> {
-        match self {
-            Self::Failed(message) => Some(message),
-            _ => None,
-        }
-    }
-
     pub fn requested(&mut self) {
         if !matches!(self, Self::Ready(_)) {
             *self = Self::Loading;
@@ -38,6 +31,15 @@ impl<T> View<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl<T> View<T> {
+        pub(crate) fn failure(&self) -> Option<&str> {
+            match self {
+                Self::Failed(message) => Some(message),
+                _ => None,
+            }
+        }
+    }
 
     #[test]
     fn a_view_reports_the_state_it_is_in() {

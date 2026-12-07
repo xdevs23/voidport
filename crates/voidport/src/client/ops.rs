@@ -1300,6 +1300,9 @@ impl Client {
         .ok_or(Errno::IO)
     }
 
+    /// Places a lock of `domain`. A `flock(2)` lock belongs to the open file
+    /// description of `handle`, and ends with the release of that handle.
+    ///
     /// The interrupt of `origin` ends a request that places a lock and waits in
     /// the server, for the lock or for another opener of the file. It never ends
     /// a release, so a program interrupted while it releases a lock leaves no
@@ -1310,25 +1313,6 @@ impl Client {
     /// `EAGAIN` for a conflict that was not waited for, `EBADF` for a handle that
     /// did not survive a reconnect, and `EINTR` for a request ended by the
     /// interrupt.
-    pub async fn setlk(
-        &self,
-        origin: Origin<'_>,
-        node_id: u64,
-        handle: u64,
-        lock: Lock,
-        wait: bool,
-    ) -> Result<(), Errno> {
-        self.place_lock(origin, node_id, handle, lock, wait, LockDomain::Record)
-            .await
-    }
-
-    /// As [`Self::setlk`], for a lock of `domain`. A `flock(2)` lock belongs to
-    /// the open file description of `handle`, and ends with the release of
-    /// that handle.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::setlk`].
     pub async fn place_lock(
         &self,
         origin: Origin<'_>,

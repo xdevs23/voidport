@@ -113,10 +113,4 @@ impl<'a, H: StreamEntry + 'a> StreamWriter<'a, H> {
         self.written = needed;
         Ok(())
     }
-
-    #[must_use]
-    pub fn finish(self) -> &'a [u8] {
-        let Self { buf, written, .. } = self;
-        &buf[..written]
-    }
 }

@@ -17,7 +17,7 @@ use std::thread;
 use rustix::io::Errno;
 use support::LoopbackListener;
 use support::daemon::{Ground, reconnected_after, runtime, state_is};
-use voidport::client::{Caller, MountState, Origin};
+use voidport::client::{Caller, MountState, Origin, ROOT_NODE_ID};
 use voidport::fuse::dir::{
     DirCursors, DirectoryEntry, DirectoryRead, DirectorySink, read_directory,
 };
@@ -199,7 +199,7 @@ fn a_written_mutation_that_lost_its_answer_fails_and_is_not_applied_twice() {
     let runtime = runtime();
     let client = ground.connect_to(&runtime, &relay.endpoint());
     let origin = Origin::default();
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
@@ -243,7 +243,7 @@ fn a_written_idempotent_request_that_lost_its_answer_is_resent_and_completes() {
     let runtime = runtime();
     let client = ground.connect_to(&runtime, &relay.endpoint());
     let origin = Origin::default();
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
     runtime
         .block_on(client.getattr(origin, root, None))
         .map(drop)
@@ -292,7 +292,7 @@ fn a_written_flush_that_lost_its_answer_fails_and_is_not_resent() {
     let client = ground.connect_to(&runtime, &relay.endpoint());
     let caller = Caller::default();
     let origin = Origin::default();
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
@@ -339,7 +339,7 @@ fn a_release_with_no_connection_is_moot_at_once() {
     let client = ground.connect_to(&runtime, &endpoint);
     let caller = Caller::default();
     let origin = Origin::default();
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
@@ -377,7 +377,7 @@ fn a_queued_request_is_sent_after_the_re_handshake() {
     let endpoint = ground.server.endpoint();
     let client = ground.connect_to(&runtime, &endpoint);
     let origin = Origin::default();
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
     runtime
         .block_on(client.lookup(origin, root, b"tree"))
         .map(drop)
@@ -464,7 +464,7 @@ fn a_listing_that_fails_after_a_reconnect_forgets_nothing_of_the_ended_connectio
     let runtime = runtime();
     let client = ground.connect_to(&runtime, &relay.endpoint());
     let origin = Origin::default();
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
@@ -528,7 +528,7 @@ fn a_forget_of_an_ended_generation_never_reaches_the_newer_connection() {
     let client = ground.connect_to(&runtime, &relay.endpoint());
     let caller = Caller::default();
     let origin = Origin::default();
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))

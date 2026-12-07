@@ -222,15 +222,7 @@ pub enum ResponseOutcome<'a, M: ResponseBody> {
     Error(i32),
 }
 
-impl<'a, M: ResponseBody> ResponseOutcome<'a, M> {
-    #[must_use]
-    pub fn success(self) -> Option<Response<'a, M>> {
-        match self {
-            Self::Success(response) => Some(response),
-            Self::Error(_) => None,
-        }
-    }
-
+impl<M: ResponseBody> ResponseOutcome<'_, M> {
     #[must_use]
     pub fn error(self) -> Option<i32> {
         match self {

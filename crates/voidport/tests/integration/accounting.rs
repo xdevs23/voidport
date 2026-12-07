@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use support::Fixture;
 use support::relay::{Cut, Latch, Relay};
-use voidport::client::{Caller, Client, Memory, Origin};
+use voidport::client::{Caller, Client, Memory, Origin, ROOT_NODE_ID};
 use voidport::fuse::dir::{
     DirCursors, DirectoryEntry, DirectoryRead, DirectorySink, read_directory,
 };
@@ -125,7 +125,7 @@ fn nodes(fixture: &Fixture, runtime: &tokio::runtime::Runtime, client: &Client) 
     // applied, when the pool has no other connection.
     assert_eq!(client.connections().expect("a session").pooled, 1);
     runtime
-        .block_on(client.getattr(Origin::default(), client.root_node_id(), None))
+        .block_on(client.getattr(Origin::default(), ROOT_NODE_ID, None))
         .map(drop)
         .expect("the stream fence replies");
     let sessions = fixture.sessions();
@@ -151,7 +151,7 @@ fn repeated_lookups_and_forgets_leave_nothing_behind() {
     runtime.block_on(async {
         for round in 0..320 {
             let entry = client
-                .lookup(origin, client.root_node_id(), b"data.bin")
+                .lookup(origin, ROOT_NODE_ID, b"data.bin")
                 .await
                 .unwrap_or_else(|error| panic!("lookup {round} failed: {error:?}"))
                 .value;
@@ -178,7 +178,7 @@ fn a_plain_directory_read_gives_every_counted_lookup_back() {
     let origin = Origin::default();
 
     let listed = runtime.block_on(async {
-        let root = client.root_node_id();
+        let root = ROOT_NODE_ID;
         let mut listed = 0;
         // The kernel does no accounting for this path, so every entry the
         // server counted must come straight back.
@@ -225,7 +225,7 @@ fn entries_a_full_buffer_refuses_are_given_back() {
     let origin = Origin::default();
 
     let delivered = runtime.block_on(async {
-        let root = client.root_node_id();
+        let root = ROOT_NODE_ID;
         let handle = client.open(origin, root, 0).await.expect("opendir");
         // A buffer with room for exactly one entry: the client asks the wire for
         // a page of entries and the "kernel" refuses all but one of them.
@@ -288,7 +288,7 @@ fn two_reads_of_one_handle_at_once_leave_nothing_behind() {
         });
 
         runtime.block_on(async {
-            let root = client.root_node_id();
+            let root = ROOT_NODE_ID;
             let handle = client.open(origin, root, 0).await.expect("opendir");
             let cursors = cursor_table();
             // Two reads of one handle at the same offset, in flight together.
@@ -345,7 +345,7 @@ fn a_one_entry_at_a_time_walk_counts_every_entry_exactly_once() {
     let origin = Origin::default();
 
     let names = runtime.block_on(async {
-        let root = client.root_node_id();
+        let root = ROOT_NODE_ID;
         let mut names: Vec<Vec<u8>> = Vec::new();
         for round in 0..64 {
             let handle = client

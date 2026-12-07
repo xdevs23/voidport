@@ -26,7 +26,7 @@ use support::daemon::{
     state_file_without_the_namespace, state_file_without_the_tree, state_is,
 };
 use support::{TempDir, errno, preflight, temp_dir_for_mounts};
-use voidport::client::{Caller, Client, Death, Interrupt, MountState, Origin};
+use voidport::client::{Caller, Client, Death, Interrupt, MountState, Origin, ROOT_NODE_ID};
 use voidport::mount::{MountOptions, Reach, TeardownError};
 use voidport_spawn::{Program, Stream};
 use voidport_test_support::until;
@@ -252,7 +252,7 @@ pub(crate) async fn poll_once<F: Future>(request: Pin<&mut F>) -> Poll<F::Output
 
 fn serves(runtime: &tokio::runtime::Runtime, client: &Client) {
     runtime
-        .block_on(client.lookup(Origin::default(), client.root_node_id(), b"tree"))
+        .block_on(client.lookup(Origin::default(), ROOT_NODE_ID, b"tree"))
         .map(drop)
         .expect("the mount serves");
 }
@@ -323,7 +323,7 @@ fn a_request_made_while_the_server_is_away_completes_once_it_is_back() {
     let (mut ground, runtime, client) = away("away");
     let stand_in = StandIn::on(&ground.socket());
     runtime.block_on(async {
-        let mut request = pin!(client.getattr(Origin::default(), client.root_node_id(), None));
+        let mut request = pin!(client.getattr(Origin::default(), ROOT_NODE_ID, None));
         assert!(
             poll_once(request.as_mut()).await.is_pending(),
             "the request waits for the server"
@@ -349,7 +349,7 @@ fn an_interrupt_ends_a_waiting_request_and_the_mount_serves_on() {
         interrupt: &interrupt,
     };
     runtime.block_on(async {
-        let mut request = pin!(client.getattr(origin, client.root_node_id(), None));
+        let mut request = pin!(client.getattr(origin, ROOT_NODE_ID, None));
         assert!(
             poll_once(request.as_mut()).await.is_pending(),
             "the request waits for the server"
@@ -367,7 +367,7 @@ fn an_interrupt_ends_a_waiting_request_and_the_mount_serves_on() {
 fn stopping_the_recovery_answers_a_waiting_request() {
     let (_ground, runtime, client) = away("stopped");
     runtime.block_on(async {
-        let mut request = pin!(client.getattr(Origin::default(), client.root_node_id(), None));
+        let mut request = pin!(client.getattr(Origin::default(), ROOT_NODE_ID, None));
         assert!(
             poll_once(request.as_mut()).await.is_pending(),
             "the request waits for the server"
@@ -385,7 +385,7 @@ fn a_flush_while_the_server_is_away_is_answered_at_once() {
     let mut ground = Ground::start("flushed");
     let runtime = runtime();
     let client = ground.connect(&runtime);
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
     let handle = runtime
         .block_on(client.open(Origin::default(), root, 0))
         .expect("the root opens while the server serves");
@@ -405,7 +405,7 @@ fn a_refusal_reaches_the_requests_waiting_for_the_server() {
         .server
         .rewrite_state(&state_file_without_the_namespace(&socket));
     runtime.block_on(async {
-        let mut request = pin!(client.getattr(Origin::default(), client.root_node_id(), None));
+        let mut request = pin!(client.getattr(Origin::default(), ROOT_NODE_ID, None));
         assert!(
             poll_once(request.as_mut()).await.is_pending(),
             "the request waits for the server"
@@ -444,7 +444,7 @@ fn assert_a_retargeted_graft_shows_its_new_target(
     // Re-targeted: the mount path is unchanged and what stands behind it is
     // not. A name that only existed in the old target is gone.
     let (caller, origin) = (Caller::default(), Origin::default());
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
     let elsewhere = ground.directory.directory("elsewhere");
     fs::write(elsewhere.join("moved"), b"moved").expect("a writable tree");
     reconnected_after(client, || {
@@ -485,7 +485,7 @@ fn configuration_changed_across_the_gap_surfaces_per_request() {
     let runtime = runtime();
     let client = ground.connect(&runtime);
     let origin = Origin::default();
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
     serves(&runtime, &client);
 
     reconnected_after(&client, || {

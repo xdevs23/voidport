@@ -18,7 +18,6 @@ mod request;
 mod session;
 mod stop;
 
-pub use abi::ROOT_ID;
 pub use attributes::{Attributes, Entry, Permissions, Timestamp};
 pub use flags::{FopenFlags, InitFlags, PollEvents};
 pub use init::{Init, InitError, MissingCapabilities, Negotiated};

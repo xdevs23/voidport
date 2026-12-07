@@ -10,7 +10,8 @@ use std::fs;
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 use support::daemon::{Ground, reconnected_after, runtime};
-use voidport::client::{Caller, Lock, LockKind, MountState, Origin};
+use voidport::client::{Caller, Lock, LockKind, MountState, Origin, ROOT_NODE_ID};
+use voidport_proto::ops::file::LockDomain;
 
 /// Session one resolves `alpha` first, session two (after a real restart)
 /// resolves `beta` first. With per-session counters both take the same first
@@ -22,7 +23,7 @@ fn a_stale_node_id_never_aliases_another_file() {
     let runtime = runtime();
     let client = ground.connect(&runtime);
     let origin = Origin::default();
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
@@ -77,7 +78,7 @@ fn no_id_from_the_old_session_is_accepted_by_the_new_one() {
     let client = ground.connect(&runtime);
     let caller = Caller::default();
     let origin = Origin::default();
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
 
     let tree = runtime
         .block_on(client.lookup(origin, root, b"tree"))
@@ -168,7 +169,7 @@ fn a_lock_lost_with_its_server_surfaces_as_ebadf_and_is_reacquirable() {
     let client = ground.connect(&runtime);
     let caller = Caller::default();
     let origin = Origin::default();
-    let root = client.root_node_id();
+    let root = ROOT_NODE_ID;
     let owner = 0x5ba7_efc0;
 
     let tree = runtime
@@ -190,12 +191,13 @@ fn a_lock_lost_with_its_server_surfaces_as_ebadf_and_is_reacquirable() {
         kind: LockKind::Write,
     };
     runtime
-        .block_on(client.setlk(
+        .block_on(client.place_lock(
             Origin::detached(caller),
             alpha.node_id,
             handle,
             exclusive,
             false,
+            LockDomain::Record,
         ))
         .expect("the range is free");
 
@@ -209,12 +211,13 @@ fn a_lock_lost_with_its_server_surfaces_as_ebadf_and_is_reacquirable() {
     );
     assert_eq!(
         runtime
-            .block_on(client.setlk(
+            .block_on(client.place_lock(
                 Origin::detached(caller),
                 alpha.node_id,
                 handle,
                 exclusive,
-                false
+                false,
+                LockDomain::Record
             ))
             .expect_err("the handle died with the session"),
         Errno::BADF
@@ -232,12 +235,13 @@ fn a_lock_lost_with_its_server_surfaces_as_ebadf_and_is_reacquirable() {
         .block_on(client.open(origin, alpha.node_id, OFlags::RDWR.bits()))
         .expect("reopens");
     runtime
-        .block_on(client.setlk(
+        .block_on(client.place_lock(
             Origin::detached(caller),
             alpha.node_id,
             reopened,
             exclusive,
             false,
+            LockDomain::Record,
         ))
         .expect("the lock is free again, because it died with its server");
 

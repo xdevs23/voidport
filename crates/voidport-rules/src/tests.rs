@@ -10,7 +10,7 @@ use super::mode::{EffectiveMode, ShareMode};
 use super::name::Name;
 use super::resolve::DirContext;
 use super::table::{RuleSpec, RuleTable, TableError};
-use super::test_support::{describe, dir, listing, name, path, table};
+use super::test_support::{describe, dir, list, listing, name, path, table};
 
 fn worked_example() -> RuleTable {
     table([
@@ -58,7 +58,7 @@ fn the_worked_example_lists_as_documented() {
     let table = worked_example();
     let project = dir(&table, "/path/to/project");
     assert_eq!(
-        listing(&table.enumerate(&project, host_listing())),
+        listing(&list(&table, &project, host_listing())),
         // Every name the host has is a literal child or hidden, so the
         // listing is the literal children, in the order of their ids and not
         // the order the host listing came in.
@@ -75,13 +75,13 @@ fn the_worked_example_hides_secret_from_every_direction() {
     let table = worked_example();
     assert_eq!(table.walk(&path("/path/to/project/secret")), None);
     assert_eq!(table.walk(&path("/path/to/project/secret/inner")), None);
-    // The host-backed enumerator filters it from the supplied listing. Passing
-    // no host names exercises the same state-dispatched entry point and still
-    // cannot surface the hidden literal.
+    // A host-backed listing filters it from the supplied host names. Passing
+    // no host names leaves only the rule children, which still cannot surface
+    // the hidden literal.
     let project = dir(&table, "/path/to/project");
     for listed in [
-        table.enumerate(&project, host_listing()),
-        table.enumerate(&project, []),
+        list(&table, &project, host_listing()),
+        list(&table, &project, []),
     ] {
         assert!(listed.iter().all(|entry| entry.name != name("secret")));
     }
@@ -122,15 +122,15 @@ fn mounting_the_example_subpath_walks_synthesized_directories() {
     );
 
     assert_eq!(
-        listing(&table.enumerate(&DirContext::root(), [])),
+        listing(&list(&table, &DirContext::root(), [])),
         ["path SynthesizedDir".to_owned()]
     );
     assert_eq!(
-        listing(&table.enumerate(&dir(&table, "/path"), [])),
+        listing(&list(&table, &dir(&table, "/path"), [])),
         ["to SynthesizedDir".to_owned()]
     );
     assert_eq!(
-        listing(&table.enumerate(&dir(&table, "/path/to"), [])),
+        listing(&list(&table, &dir(&table, "/path/to"), [])),
         [r#"project Rw graft="/path/to/project" relative="""#.to_owned()]
     );
 }
@@ -173,7 +173,7 @@ fn aliased_grafts_resolve_independently_per_namespace_path() {
 
     let names = [name("data"), name("secret"), name("notes")];
     assert_eq!(
-        listing(&table.enumerate(&writable, names.clone())),
+        listing(&list(&table, &writable, names.clone())),
         [
             r#"data Rw graft="/srv/shared" relative="data""#.to_owned(),
             r#"secret Rw graft="/srv/shared" relative="secret""#.to_owned(),
@@ -181,7 +181,7 @@ fn aliased_grafts_resolve_independently_per_namespace_path() {
         ]
     );
     assert_eq!(
-        listing(&table.enumerate(&readable, names)),
+        listing(&list(&table, &readable, names)),
         [
             r#"data Ro graft="/srv/shared" relative="data""#.to_owned(),
             r#"notes Ro graft="/srv/shared" relative="notes""#.to_owned(),
@@ -247,12 +247,12 @@ fn decisions(table: &RuleTable) -> Vec<String> {
         }
         rendered.push(format!(
             "{raw} synthesized {:?}",
-            listing(&table.enumerate(&directory, []))
+            listing(&list(table, &directory, []))
         ));
         let host_names: Vec<Name> = names.iter().copied().map(name).collect();
         rendered.push(format!(
             "{raw} host {:?}",
-            listing(&table.enumerate(&directory, host_names))
+            listing(&list(table, &directory, host_names))
         ));
     }
     rendered

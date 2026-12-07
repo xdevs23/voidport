@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use voidport_control::{Listener, OwnershipSpec, Request};
 use voidport_tui::client::Session;
 use voidport_tui::event::Event;
-use voidport_tui::model::{Dialog, Screen, Tone};
+use voidport_tui::model::{Dialog, Screen, Tone, View};
 
 use voidport_test_support::tui::Harness;
 use voidport_test_support::{RunningServer, daemon_config};
@@ -450,7 +450,7 @@ fn a_reply_the_client_cannot_read_is_reported_without_dropping_the_connection() 
 
     let mut harness = Harness::attach(&socket).expect("the control socket accepts");
     assert!(
-        harness.until(|model| model.server.failure().is_some()),
+        harness.until(|model| matches!(model.server, View::Failed(_))),
         "the unreadable answer was never reported: {:?}",
         harness.model.status
     );

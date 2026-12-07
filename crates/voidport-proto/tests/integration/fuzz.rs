@@ -41,7 +41,7 @@ use voidport_proto::ops::subscribe::{
 };
 use voidport_proto::ops::xattr::{
     GetxattrRequest, GetxattrResponse, ListxattrRequest, ListxattrResponse, RemovexattrRequest,
-    RemovexattrResponse, SetxattrRequest, SetxattrResponse, guest_list_size,
+    RemovexattrResponse, SetxattrRequest, SetxattrResponse, XattrNameIter,
 };
 use voidport_proto::piece::{self, ClosingBody, PIECE_LEN_LEN, Stream};
 use zerocopy::IntoBytes;
@@ -124,7 +124,7 @@ fn exercise_operation(frame: &Frame<'_>, opcode: Opcode) {
         Opcode::Readlink => {
             let _request = frame.request::<ReadlinkRequest>();
             if let Ok(ResponseOutcome::Success(response)) = frame.response::<ReadlinkResponse>() {
-                let _target = response.target();
+                let _target = response.payload();
             }
         }
         Opcode::Symlink => {
@@ -152,7 +152,7 @@ fn exercise_operation(frame: &Frame<'_>, opcode: Opcode) {
                 .request::<GetxattrRequest>()
                 .map(|request| request.name());
             if let Ok(ResponseOutcome::Success(response)) = frame.response::<GetxattrResponse>() {
-                let _value = response.value();
+                let _value = response.payload();
             }
         }
         Opcode::Listxattr => exercise_listxattr(frame),
@@ -197,8 +197,7 @@ fn exercise_hello(frame: &Frame<'_>) {
 fn exercise_listxattr(frame: &Frame<'_>) {
     let _request = frame.request::<ListxattrRequest>();
     if let Ok(ResponseOutcome::Success(response)) = frame.response::<ListxattrResponse>() {
-        for _name in response.names() {}
-        let _size = guest_list_size(response.names());
+        for _name in XattrNameIter::new(response.payload()) {}
     }
 }
 

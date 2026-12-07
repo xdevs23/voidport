@@ -53,11 +53,13 @@ use voidport_proto::ops::subscribe::{
 use voidport_proto::ops::xattr::{
     GetxattrRequest, GetxattrResponse, ListxattrRequest, ListxattrResponse, RemovexattrRequest,
     RemovexattrResponse, SetxattrRequest, SetxattrResponse, XattrNameHeader, XattrNameIter,
-    XattrNameWriter, guest_list_size,
+    XattrNameWriter,
 };
 use voidport_proto::piece::{self, Closing, ClosingBody, PIECE_LEN_LEN, Stream};
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::{I32, I64, U16, U32, U64};
+
+use crate::outcome::Success as _;
 
 const LIMITS: Limits = Limits {
     name_max: linux_raw_sys::general::NAME_MAX,
@@ -1472,7 +1474,10 @@ fn error_response_frame_is_pinned() {
     ];
 
     let frame = parsed(&expected);
-    assert_eq!(frame.header().flags.get(), FLAG_RESPONSE);
+    assert_eq!(
+        FrameHeader::parse(&expected).unwrap().flags.get(),
+        FLAG_RESPONSE
+    );
     assert_eq!(
         frame.response::<LookupResponse>().unwrap(),
         ResponseOutcome::Error(-2)
@@ -1638,7 +1643,8 @@ fn readdirplus_reply_streams_one_entry_per_piece() {
                 name,
             )
             .unwrap();
-        stream.finish().to_vec()
+        let written = stream.written();
+        stream_buf[..written].to_vec()
     })
     .collect();
     encoded.extend_from_slice(&encode_pieces(&reencoded, closing));
@@ -1700,7 +1706,8 @@ fn listxattr_frame_round_trips() {
     stream
         .push(&XattrNameHeader::new(10), b"user.other")
         .unwrap();
-    let list = stream.finish();
+    let written = stream.written();
+    let list = &stream_buf[..written];
 
     let expected_list: Vec<u8> = bytes![[8, 0, 0, 0], *b"user.foo", [10, 0, 0, 0], *b"user.other",];
     assert_eq!(list, expected_list.as_slice());
@@ -1708,12 +1715,10 @@ fn listxattr_frame_round_trips() {
     // `size` is the guest-visible NUL-separated list (8+1 + 10+1 = 20 bytes),
     // `list_len` the wire stream (4+8 + 4+10 = 26). They differ whenever the
     // list is nonempty, and a guest buffer of 20 bytes is sufficient.
-    let size = guest_list_size(XattrNameIter::new(list)).unwrap();
-    assert_eq!(size, 20);
     assert_eq!(list.len(), 26);
 
     let body = ListxattrResponse {
-        size: U32::new(size),
+        size: U32::new(20),
         list_len: wire_len(list.len()).unwrap(),
     };
     let mut buf = [0u8; 256];
@@ -1729,9 +1734,7 @@ fn listxattr_frame_round_trips() {
         .unwrap();
     assert_eq!(response.body().size.get(), 20);
     assert_eq!(response.body().list_len.get(), 26);
-    assert_eq!(guest_list_size(response.names()), Ok(20));
-    let names: Vec<Vec<u8>> = response
-        .names()
+    let names: Vec<Vec<u8>> = XattrNameIter::new(response.payload())
         .map(|item| item.unwrap().tail.to_vec())
         .collect();
     assert_eq!(names, vec![b"user.foo".to_vec(), b"user.other".to_vec()]);
@@ -1809,7 +1812,7 @@ fn payload_can_be_filled_in_place() {
         .unwrap()
         .success()
         .unwrap();
-    assert_eq!(response.target(), b"data");
+    assert_eq!(response.payload(), b"data");
 }
 
 #[test]

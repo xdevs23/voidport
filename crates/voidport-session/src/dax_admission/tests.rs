@@ -1,5 +1,24 @@
 use super::*;
 
+impl Rent {
+    fn paid_ns(&self) -> u128 {
+        self.paid_ns
+    }
+}
+
+impl FileExtent {
+    /// `None` when `len` is zero or the range ends past `u64::MAX`.
+    fn new(offset: u64, len: u64) -> Option<Self> {
+        (len != 0 && offset.checked_add(len).is_some()).then_some(Self { offset, len })
+    }
+}
+
+impl TileGeometry {
+    fn largest_unit(self) -> u64 {
+        self.largest_unit
+    }
+}
+
 const PAGE: u64 = 4096;
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
@@ -286,9 +305,10 @@ fn the_natural_tile_is_the_whole_pages_rounded_up_within_the_largest_unit() {
 }
 
 #[test]
-fn a_candidate_range_is_the_aligned_tile_within_the_whole_pages() {
+fn a_range_in_an_empty_window_is_the_aligned_tile_within_the_whole_pages() {
     let unclamped = Neighbors::default();
     let large = geometry(GIB, 2 * GIB);
+    let empty = large.layout().largest_block();
     let cases = [
         (12 * KIB, 9000, Some(extent(0, 12 * KIB))),
         (12 * KIB + 100, 100, Some(extent(0, 12 * KIB))),
@@ -298,54 +318,59 @@ fn a_candidate_range_is_the_aligned_tile_within_the_whole_pages() {
     ];
     for (file_len, offset, range) in cases {
         assert_eq!(
-            large.candidate_range(offset, file_len, unclamped),
+            large.opportunistic_range(offset, file_len, unclamped, empty),
             range,
             "a read at {offset} of a file of {file_len}"
         );
     }
 
     let huge_pages = geometry(2 * MIB, 384 * MIB);
+    let empty = huge_pages.layout().largest_block();
     assert_eq!(
-        huge_pages.candidate_range(5 * MIB / 2, 3 * MIB, unclamped),
+        huge_pages.opportunistic_range(5 * MIB / 2, 3 * MIB, unclamped, empty),
         Some(extent(2 * MIB, MIB))
     );
     assert_eq!(
-        huge_pages.candidate_range(MIB, 3 * MIB, unclamped),
+        huge_pages.opportunistic_range(MIB, 3 * MIB, unclamped, empty),
         Some(extent(0, 2 * MIB))
     );
 }
 
 #[test]
-fn a_candidate_range_stays_in_the_gap_between_mapped_neighbors() {
+fn a_range_stays_in_the_gap_between_mapped_neighbors() {
     let geometry = geometry(2 * MIB, 384 * MIB);
+    let empty = geometry.layout().largest_block();
     let file_len = 3 * MIB;
     let between = Neighbors {
         left: Some(extent(0, 256 * KIB)),
         right: Some(extent(3 * MIB / 2, 64 * KIB)),
     };
     assert_eq!(
-        geometry.candidate_range(MIB, file_len, between),
+        geometry.opportunistic_range(MIB, file_len, between, empty),
         Some(extent(256 * KIB, 5 * MIB / 4))
     );
-    assert_eq!(geometry.candidate_range(100, file_len, between), None);
     assert_eq!(
-        geometry.candidate_range(3 * MIB / 2 + 100, file_len, between),
+        geometry.opportunistic_range(100, file_len, between, empty),
+        None
+    );
+    assert_eq!(
+        geometry.opportunistic_range(3 * MIB / 2 + 100, file_len, between, empty),
         None
     );
 
     let unaligned_left = left(extent(0, 5000));
     assert_eq!(
-        geometry.candidate_range(6000, file_len, unaligned_left),
+        geometry.opportunistic_range(6000, file_len, unaligned_left, empty),
         None
     );
     assert_eq!(
-        geometry.candidate_range(9000, file_len, unaligned_left),
+        geometry.opportunistic_range(9000, file_len, unaligned_left, empty),
         Some(extent(8 * KIB, 2 * MIB - 8 * KIB))
     );
 
     let unaligned_right = right(extent(MIB + 100, PAGE));
     assert_eq!(
-        geometry.candidate_range(512 * KIB, file_len, unaligned_right),
+        geometry.opportunistic_range(512 * KIB, file_len, unaligned_right, empty),
         Some(extent(0, MIB))
     );
 }
@@ -360,7 +385,7 @@ fn an_opportunistic_range_fits_the_largest_free_block() {
     );
     assert_eq!(
         window_384m.opportunistic_range(100 * MIB, 2 * GIB, unclamped, 256 * MIB),
-        window_384m.candidate_range(100 * MIB, 2 * GIB, unclamped)
+        Some(extent(0, 256 * MIB))
     );
     assert_eq!(
         window_384m.opportunistic_range(100 * MIB, 2 * GIB, left(extent(0, 80 * MIB)), 64 * MIB),

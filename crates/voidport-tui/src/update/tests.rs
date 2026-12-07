@@ -9,7 +9,8 @@ use voidport_control::{
 use std::path::PathBuf;
 
 use crate::event::{Correlation, Effect, Event, Failure, Fetch};
-use crate::keys::{self, ACTIONS, Action, BINDINGS, Context};
+use crate::keys::tests::ACTIONS;
+use crate::keys::{self, Action, BINDINGS, Context};
 use crate::model::logs::Level;
 use crate::model::{Dialog, Mode, Model, SCREENS, Screen, Tone};
 use crate::tail::LogRead;

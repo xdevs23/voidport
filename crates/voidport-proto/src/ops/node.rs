@@ -3,7 +3,7 @@ use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::attr::{Attr, EntryOut, Timespec};
 use crate::macros::{wire_body, wire_struct};
-use crate::message::{Request, Response};
+use crate::message::Request;
 use crate::opcode::Opcode;
 use crate::ops::recall::Grants;
 
@@ -181,13 +181,6 @@ wire_struct! {
 }
 
 wire_body!(response ReadlinkResponse => Opcode::Readlink, regions = [target_len: Path]);
-
-impl<'a> Response<'a, ReadlinkResponse> {
-    #[must_use]
-    pub fn target(&self) -> &'a [u8] {
-        self.payload()
-    }
-}
 
 wire_struct! {
     pub struct StatfsRequest;
