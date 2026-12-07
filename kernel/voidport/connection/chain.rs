@@ -668,7 +668,6 @@ fn notification_in(
     message[..FRAME_HEADER_LEN].copy_from_slice(&header);
     let (len, follows) = match read_rest(&source, &mut message, FRAME_HEADER_LEN) {
         Ok(ReadFrame::Whole(len, follows)) => (len, follows),
-        Ok(ReadFrame::HeaderClosed) => return Err(Death::Transport(crate::errno::econnreset())),
         Ok(ReadFrame::BufferTooSmall { .. }) => return Ok(Received::Dropped),
         Err(error) => return Err(death_of(error)),
     };

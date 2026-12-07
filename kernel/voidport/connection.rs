@@ -1819,9 +1819,6 @@ fn fill(
         ReadFrame::BufferTooSmall { declared, .. } => {
             return Err(Death::Protocol(Fault::ReplyTooLong { declared, allowed }));
         }
-        ReadFrame::HeaderClosed => {
-            return Err(Death::Transport(crate::errno::econnreset()));
-        }
     };
     if let Follows::Pieces(kind) = follows {
         let handoff = landing.pieces.handoff().cloned();

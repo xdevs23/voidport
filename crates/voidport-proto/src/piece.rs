@@ -32,12 +32,6 @@ pub const PIECE_LEN_LEN: usize = 4;
 pub const CLOSING_LEN: usize = 8;
 
 wire_struct! {
-    pub struct PieceLength {
-        pub len: U32,
-    }
-}
-
-wire_struct! {
     pub struct ClosingBody {
         pub status: I32,
         pub flags: U32,

@@ -625,7 +625,6 @@ fn accept<Kept>(
     let len = loop {
         match read_rest(source, &mut reply, have).map_err(read_failure)? {
             ReadFrame::Whole(len, _) => break len,
-            ReadFrame::HeaderClosed => return Err(Dial::Transport(crate::errno::econnreset())),
             ReadFrame::BufferTooSmall {
                 declared,
                 have: read,

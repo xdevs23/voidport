@@ -128,10 +128,6 @@ pub enum ReadFrame {
     /// The length of the message, whose bytes are at the front of the buffer,
     /// and what follows it on the stream.
     Whole(usize, Follows),
-    /// The stream closed before a complete header arrived. The transport
-    /// intentionally unifies zero-byte and partial-header closure: neither
-    /// supplies a usable message, and both end this connection.
-    HeaderClosed,
     /// The message needs more bytes than the caller's buffer holds. What was
     /// read is in the buffer; nothing more was read.
     BufferTooSmall {
@@ -413,7 +409,6 @@ pub fn read_message<'a, const N: usize>(
     buffer[..FRAME_HEADER_LEN].copy_from_slice(header);
     let (whole, follows) = match read_rest(stream, buffer, FRAME_HEADER_LEN)? {
         ReadFrame::Whole(len, follows) => (Some(len), follows),
-        ReadFrame::HeaderClosed => (None, Follows::Nothing),
         // A fixed part the buffer cannot hold is one no notification has,
         // and the stream cannot be read past it.
         ReadFrame::BufferTooSmall { have, .. } if have == FRAME_HEADER_LEN => {

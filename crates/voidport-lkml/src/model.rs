@@ -140,7 +140,6 @@ pub enum MaildirFolder {
     Cur,
 }
 impl MaildirFolder {
-    pub const ALL: [Self; 2] = [Self::New, Self::Cur];
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::New => "new",

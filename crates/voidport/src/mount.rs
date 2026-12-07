@@ -299,11 +299,6 @@ impl Mount {
     }
 
     #[must_use]
-    pub fn mountpoint(&self) -> &Path {
-        &self.mountpoint
-    }
-
-    #[must_use]
     pub fn abort_handle(&self) -> AbortHandle {
         self.connection.abort_handle()
     }

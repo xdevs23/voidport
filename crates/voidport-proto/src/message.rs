@@ -69,11 +69,6 @@ impl ResponseHead {
             status: I32::new(status),
         }
     }
-
-    #[must_use]
-    pub fn is_success(&self) -> bool {
-        self.status.get() == 0
-    }
 }
 
 pub trait WireValidate {

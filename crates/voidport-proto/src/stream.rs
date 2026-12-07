@@ -31,11 +31,6 @@ impl<'a, H: StreamEntry + 'a> StreamIter<'a, H> {
             entry: PhantomData,
         }
     }
-
-    #[must_use]
-    pub fn remaining(&self) -> &'a [u8] {
-        self.rest
-    }
 }
 
 impl<'a, H: StreamEntry + 'a> Iterator for StreamIter<'a, H> {
