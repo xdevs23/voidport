@@ -437,7 +437,14 @@ impl Session {
     /// nothing granted under it turns untrue, so the change does not wait for
     /// a recall to the guest that asked for it. The change breaks no
     /// immutable delegation of the parent or of the entry, so the site waits
-    /// for their recalls instead ([`Session::start_change`]).
+    /// for their recalls instead ([`Session::start_change`]). The parent is
+    /// counted before the entry at the name is read. While it is counted, no
+    /// delegation of the parent is placed, and no lookup in it places one of
+    /// the entry it finds
+    /// ([`Delegation::acquire`](crate::data::delegation::Delegation::acquire)),
+    /// so an entry that another mount or a host process puts at the name
+    /// after the read gets none placed through a lookup while the operation
+    /// breaks it.
     ///
     /// # Errors
     ///
@@ -478,12 +485,17 @@ impl Session {
                 let directory = NodeFd::detached(directory);
                 (directory, Some(identity), backing.clone(), last.clone())
             };
-        let entry_identity = entry_identity(directory.as_fd(), &name)?;
         let own_change = own_delegation.map(|delegation| delegation.give_way_to_own_change());
-        let change = self.start_change(directory_identity.into_iter().chain(entry_identity))?;
+        let mut change = self.start_change(directory_identity)?;
+        let entry = entry_identity(directory.as_fd(), &name)?;
+        match self.start_change(entry) {
+            Ok(counted) => change.join(counted),
+            Err(postponed) => return Err(change.keep_through(postponed.into())),
+        }
         Ok(Site {
             _own_change: own_change,
             change,
+            entry,
             path,
             directory,
             host_path,
@@ -492,6 +504,22 @@ impl Session {
             backing,
             mode,
         })
+    }
+
+    /// Counts `entry` into the change of `site`, unless it is the entry the
+    /// site counted at its name. The operation of the site found `entry` at
+    /// the name after the site read it, or made it there, and breaks a
+    /// delegation of it in its syscall, or in the change of ownership and
+    /// mode of an entry it made. No delegation of `entry` is placed from now
+    /// on while the site lasts, so none is placed while that break waits in
+    /// `__break_lease` (`fs/locks.c`), which would never break it and so wait
+    /// for it forever. A delegation placed before is broken as any other.
+    /// Unlike [`Session::start_change`], it recalls no immutable delegation
+    /// of the entry: it only keeps new delegations from being placed.
+    pub fn count_entry(&self, site: &mut Site, entry: NodeIdentity) {
+        if site.entry != Some(entry) {
+            site.change.count(self.leases.count_writer(entry));
+        }
     }
 }
 
@@ -586,9 +614,13 @@ pub struct Site {
     /// The change of the session to the parent directory, during which the
     /// session takes no delegation of it.
     _own_change: Option<OwnChange>,
-    /// The change of the server to the parent and the entry, during which no
-    /// immutable lease or delegation of theirs is placed.
+    /// The change of the server to the parent and the entry, and to the
+    /// entries its operation found or made at the name since
+    /// ([`Session::count_entry`]), during which no immutable lease or
+    /// delegation of theirs is placed.
     change: Change,
+    /// The entry at the name when the site was made, which its change counts.
+    entry: Option<NodeIdentity>,
 }
 
 impl Site {
@@ -792,10 +824,18 @@ impl ParentDir {
 
 #[cfg(test)]
 mod tests {
+    use voidport_proto::frame::FrameKind;
+    use voidport_proto::ops::recall::{
+        RelinquishRequest, RelinquishResponse, RenewRequest, RenewResponse,
+    };
+    use voidport_proto::ops::subscribe::{SubscribeRequest, SubscribeResponse};
+    use zerocopy::byteorder::little_endian::U32;
+
     use super::*;
-    use crate::data::conn::tests::harness::Plane;
+    use crate::data::conn::tests::harness::{Client, Plane, Reply, parsed};
     use crate::data::ino::InoRoom;
     use crate::data::ino::tests::{NUMBER_TABLES, fill};
+    use crate::data::leases::Breakable;
     use crate::data::node::ROOT_NODE_ID;
     use crate::tests::ALLOC;
 
@@ -803,14 +843,130 @@ mod tests {
         Name::new(raw).expect("a valid name")
     }
 
-    /// The one session mounted on `harness`.
-    fn mounted(harness: &Plane) -> Arc<Session> {
+    /// The reply to `body`, sent by `client`, read past the notifications of
+    /// a subscribed connection.
+    async fn answered<M: voidport_proto::message::RequestBody>(
+        client: &mut Client,
+        body: &M,
+    ) -> Reply {
+        let (request_id, request) = client.request(0, body, &[]);
+        client.send(&request).await;
+        loop {
+            let reply = client.reply().await;
+            let frame = parsed(&reply.0);
+            if frame.kind() == FrameKind::Response && frame.request_id() == request_id {
+                return reply;
+            }
+            assert_eq!(frame.kind(), FrameKind::Notification);
+        }
+    }
+
+    /// A change in a directory counts a writer on the directory before its
+    /// syscall breaks the delegation of the entry at its name, and that entry
+    /// may be one that another mount or a host process put there after the
+    /// site counted what was at the name. Another mount that held the
+    /// delegation of the directory from before then looks the entry up, and
+    /// the delegation it would place on it could be placed while the syscall
+    /// waits in `__break_lease`, which never breaks it. So no lookup in the
+    /// directory places a delegation of its entry while the change runs, and
+    /// one does once the change ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lookup_places_no_delegation_of_an_entry_while_a_change_runs_in_its_directory() {
+        let harness = Plane::start("site-parent-written");
+        // Made before the delegation of the directory is placed, whose
+        // break it would be otherwise.
+        let entry_path = harness.file("swapped-in", b"data");
+        let (changing_client, changing_serving) = harness.mount().await;
+        let changing = harness.session();
+        let (mut looking_client, looking_serving) = harness.mount().await;
         let mut sessions = Vec::new();
         harness
             .plane
             .sessions()
             .walk(|session| sessions.push(Arc::clone(session)));
-        sessions.pop().expect("the mounted session")
+        let looking = sessions
+            .into_iter()
+            .find(|session| !Arc::ptr_eq(session, &changing))
+            .expect("the second session");
+        let subscribed = answered(
+            &mut looking_client,
+            &SubscribeRequest {
+                reserved: U32::ZERO,
+            },
+        )
+        .await;
+        assert_eq!(
+            Client::body::<SubscribeResponse>(&subscribed).reserved,
+            U32::ZERO
+        );
+        let renewed = answered(&mut looking_client, &RenewRequest::default()).await;
+        assert!(
+            Client::body::<RenewResponse>(&renewed).window_ns.get() > 0,
+            "the guest is granted a window"
+        );
+        let looking_tree = harness.tree(&looking).await;
+        assert!(looking.granted_attr(&looking_tree).is_ok());
+        assert!(
+            looking_tree
+                .delegation()
+                .is_some_and(|delegation| delegation.held()),
+            "the second mount holds the delegation of the directory"
+        );
+        let changing_tree = harness.tree(&changing).await;
+        let lookup = async || {
+            let mut room = looking.node_room().await;
+            looking
+                .granted_lookup(&looking_tree, &name("swapped-in"), &mut room)
+                .expect("the entry is looked up")
+                .value
+                .expect("the entry is there")
+                .node
+        };
+
+        let site = changing
+            .site(&changing_tree, &name("removed"))
+            .expect("a site");
+        let pinned = rustix::fs::open(
+            &entry_path,
+            rustix::fs::OFlags::PATH,
+            rustix::fs::Mode::empty(),
+        )
+        .expect("the entry opens by path");
+        let identity = HostAttr::of(pinned.as_fd())
+            .expect("the entry is stat'd")
+            .node_identity();
+        assert!(
+            !harness.plane.leases().written(identity),
+            "the site counted no writer on the entry"
+        );
+        let entry = lookup().await;
+        let delegation = entry.delegation().expect("a file has a delegation");
+        assert!(
+            !delegation.held(),
+            "no delegation of the entry is placed while the change runs"
+        );
+        drop(site);
+        assert_eq!(lookup().await.id, entry.id, "the node of the entry");
+        assert!(
+            delegation.held(),
+            "the delegation of the entry is placed once the change ended"
+        );
+        // The guest drops what it cached, so the stop of the plane recalls
+        // nothing and waits for no window to pass.
+        let relinquished = answered(
+            &mut looking_client,
+            &RelinquishRequest {
+                reserved: U32::ZERO,
+            },
+        )
+        .await;
+        assert_eq!(
+            Client::body::<RelinquishResponse>(&relinquished).reserved,
+            U32::ZERO
+        );
+        drop((changing_client, looking_client));
+        changing_serving.await.expect("the first connection ends");
+        looking_serving.await.expect("the second connection ends");
     }
 
     /// The room has one place for a number, the map of the numbers none
@@ -821,7 +977,7 @@ mod tests {
     async fn a_name_replaced_between_its_stat_and_its_open_takes_the_one_place_of_its_room() {
         let harness = Plane::start("resolve-replaced");
         let (client, serving) = harness.mount().await;
-        let session = mounted(&harness);
+        let session = harness.session();
         let namespace = session.namespace();
         let privileged = session.privileged(&namespace);
         let root = session.node(ROOT_NODE_ID).expect("the mount root");

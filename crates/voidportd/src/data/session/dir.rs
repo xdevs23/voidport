@@ -52,15 +52,16 @@ impl HostDirectory {
 }
 
 impl Session {
-    /// The entry at `site`, opened before a removal takes its name. `None` for
-    /// a missing entry, which the removal reports itself. An open that finds
-    /// no descriptor left evicts cache slots to make room.
+    /// The entry at `site`, opened before a removal takes its name, and
+    /// counted into the change of the site ([`Session::count_entry`]). `None`
+    /// for a missing entry, which the removal reports itself. An open that
+    /// finds no descriptor left evicts cache slots to make room.
     ///
     /// # Errors
     ///
     /// The host errno of every other failed open or stat, before anything is
     /// removed.
-    pub fn open_entry(&self, site: &Site) -> Result<Option<OpenedEntry>, Errno> {
+    pub fn open_entry(&self, site: &mut Site) -> Result<Option<OpenedEntry>, Errno> {
         let opened = self
             .budget
             .open_making_room(|| pin_child(site.directory.as_fd(), &site.name));
@@ -70,6 +71,7 @@ impl Session {
             Err(error) => return Err(error),
         };
         let identity = HostAttr::of(fd.as_fd())?.node_identity();
+        self.count_entry(site, identity);
         Ok(Some(OpenedEntry { fd, identity }))
     }
 

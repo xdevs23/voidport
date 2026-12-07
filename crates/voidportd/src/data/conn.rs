@@ -2524,9 +2524,11 @@ pub(crate) mod tests {
 
         use crate::control::Service;
         use crate::data::descriptor_budget::DescriptorLimit;
+        use crate::data::node::Node;
         use crate::data::{SocketTransport, Transport};
         use crate::state::{Environment, load};
         use voidport_memory::PressuredMemory;
+        use voidport_rules::Name;
         use voidport_test_alloc::Refusal;
         use voidport_test_host::TempDir;
         use voidport_test_server::wire::WireClient;
@@ -2594,6 +2596,28 @@ pub(crate) mod tests {
 
             pub fn file(&self, name: &str, contents: &[u8]) -> PathBuf {
                 self.scratch.write(&format!("tree/{name}"), contents)
+            }
+
+            /// The one session mounted on the plane.
+            pub fn session(&self) -> Arc<Session> {
+                let mut sessions = Vec::new();
+                self.plane
+                    .sessions()
+                    .walk(|session| sessions.push(Arc::clone(session)));
+                sessions.pop().expect("the mounted session")
+            }
+
+            /// The node of the graft `/tree` in `session`, its lookup counted.
+            pub async fn tree(&self, session: &Session) -> Node {
+                let root = session.node(ROOT_NODE_ID).expect("the mount root");
+                let mut node_room = session.node_room().await;
+                let tree = Name::new("tree").expect("a valid name");
+                session
+                    .granted_lookup(&root, &tree, &mut node_room)
+                    .expect("the graft is looked up")
+                    .value
+                    .expect("the graft is there")
+                    .node
             }
 
             pub async fn mount(&self) -> (Client, tokio::task::JoinHandle<()>) {

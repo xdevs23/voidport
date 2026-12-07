@@ -39,7 +39,7 @@ pub fn mkdir(
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
-    let site = session.site(&parent, &name)?;
+    let mut site = session.site(&parent, &name)?;
     let body = request.body();
     let mode = permissions(body.mode.get(), body.umask.get());
     rustix::fs::mkdirat(
@@ -49,7 +49,7 @@ pub fn mkdir(
     )?;
     let resolved = adopt(
         session,
-        &site,
+        &mut site,
         &parent,
         &name,
         &Adoption {
@@ -81,7 +81,7 @@ pub fn mknod(
     let name = name_of(request.name())?;
     let body = request.body();
     let kind = special_kind(body.mode.get())?;
-    let site = session.site(&parent, &name)?;
+    let mut site = session.site(&parent, &name)?;
     let mode = permissions(body.mode.get(), body.umask.get());
     // The device number is never passed on: the only kinds served take none.
     rustix::fs::mknodat(
@@ -93,7 +93,7 @@ pub fn mknod(
     )?;
     let resolved = adopt(
         session,
-        &site,
+        &mut site,
         &parent,
         &name,
         &Adoption {
@@ -125,8 +125,8 @@ pub fn unlink(
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
-    let site = session.site(&parent, &name)?;
-    let entry = session.open_entry(&site)?;
+    let mut site = session.site(&parent, &name)?;
+    let entry = session.open_entry(&mut site)?;
     session.remove_entry(&site, entry, || {
         rustix::fs::unlinkat(
             site.directory.as_fd(),
@@ -141,8 +141,8 @@ pub fn rmdir(context: &Context<'_>, request: Request<'_, RmdirRequest>) -> Resul
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
-    let site = session.site(&parent, &name)?;
-    let entry = session.open_entry(&site)?;
+    let mut site = session.site(&parent, &name)?;
+    let entry = session.open_entry(&mut site)?;
     session.remove_entry(&site, entry, || {
         rustix::fs::unlinkat(
             site.directory.as_fd(),
@@ -159,7 +159,9 @@ pub fn rmdir(context: &Context<'_>, request: Request<'_, RmdirRequest>) -> Resul
 /// reopen would fail with `ESTALE` for a move the guest asked for. The entries
 /// are identified before the syscall, because afterwards the old names are
 /// gone. A target the rename may replace is opened then and identified through
-/// that descriptor, which [`Session::remove_entry`] needs.
+/// that descriptor, which [`Session::remove_entry`] needs. Each entry found is
+/// counted into the change of its site ([`Session::count_entry`]), since the
+/// rename breaks its delegation.
 pub fn rename(
     context: &Context<'_>,
     request: Request<'_, RenameRequest>,
@@ -170,8 +172,8 @@ pub fn rename(
     let target_parent = session.node(request.body().new_parent_node_id.get())?;
     let old = name_of(request.old_name())?;
     let new = name_of(request.new_name())?;
-    let source = session.site(&source_parent, &old)?;
-    let target = match session.site(&target_parent, &new) {
+    let mut source = session.site(&source_parent, &old)?;
+    let mut target = match session.site(&target_parent, &new) {
         Ok(target) => target,
         Err(unserved) => return Err(source.keep_change_through(unserved)),
     };
@@ -179,13 +181,13 @@ pub fn rename(
     let exchange = flags.contains(RenameFlags::EXCHANGE);
     // An exchange leaves its target a name, so the target is only stat'd.
     let (replaced, at_target) = if exchange {
-        (None, identity_at(&target))
+        (None, identity_at(session, &mut target))
     } else {
-        let replaced = session.open_entry(&target)?;
+        let replaced = session.open_entry(&mut target)?;
         let at_target = replaced.as_ref().map(OpenedEntry::identity);
         (replaced, at_target)
     };
-    let (moved, at_target, replaced) = match (identity_at(&source), at_target) {
+    let (moved, at_target, replaced) = match (identity_at(session, &mut source), at_target) {
         // The host leaves both names of one file in place.
         (Some(moving), Some(there)) if moving == there => (None, None, None),
         (moving, there) => (moving, there, replaced),
@@ -253,12 +255,16 @@ fn renamed(entry: HostIdentity, from: &Site, to: &Site) -> Move {
     }
 }
 
-/// `None` where the entry cannot be stat'd: the rename below then fails on the
-/// same entry and returns the errno, or the target name is free.
-fn identity_at(site: &Site) -> Option<NodeIdentity> {
-    HostAttr::of_child(site.directory.as_fd(), &site.name)
-        .ok()
-        .map(|host| host.node_identity())
+/// The identity of the entry at the name of `site`, counted into the change of
+/// the site ([`Session::count_entry`]). `None` where the entry cannot be
+/// stat'd: the rename below then fails on the same entry and returns the
+/// errno, or the target name is free.
+fn identity_at(session: &Session, site: &mut Site) -> Option<NodeIdentity> {
+    let identity = HostAttr::of_child(site.directory.as_fd(), &site.name)
+        .ok()?
+        .node_identity();
+    session.count_entry(site, identity);
+    Some(identity)
 }
 
 /// The link is made from the `/proc/self/fd` entry of the target with
@@ -340,7 +346,7 @@ pub fn symlink(
     let session = context.session;
     let parent = session.node(request.head().node_id.get())?;
     let name = name_of(request.name())?;
-    let site = session.site(&parent, &name)?;
+    let mut site = session.site(&parent, &name)?;
     rustix::fs::symlinkat(
         request.target(),
         site.directory.as_fd(),
@@ -348,7 +354,7 @@ pub fn symlink(
     )?;
     let resolved = adopt(
         session,
-        &site,
+        &mut site,
         &parent,
         &name,
         &Adoption {
@@ -545,12 +551,14 @@ impl Listing {
 /// The entry is opened by name right after the syscall that made it, because
 /// `mkdirat`, `mknodat` and `symlinkat` return no descriptor. Ownership, mode
 /// and the record of privileged bits are applied through that descriptor, and
-/// only when [`MadeEntry::matches`] shows it refers to the entry made.
+/// only when [`MadeEntry::matches`] shows it refers to the entry made, which
+/// is first counted into the change of the site ([`Session::count_entry`]),
+/// so no delegation of it is placed while its ownership and mode change.
 /// Otherwise nothing is applied, and the reply describes whatever is at the
 /// name.
 fn adopt(
     session: &Session,
-    site: &Site,
+    site: &mut Site,
     parent: &crate::data::node::Node,
     name: &voidport_rules::Name,
     adoption: &Adoption<'_>,
@@ -567,6 +575,7 @@ fn adopt(
     let found = HostAttr::of(fd.as_fd())?;
     let made_by = rustix::process::geteuid().as_raw();
     if adoption.made.matches(fd.as_fd(), &found, made_by)? {
+        session.count_entry(site, found.node_identity());
         session.apply_create_ownership(fd.as_fd(), adoption.caller);
         // `mkdirat` and `mknodat` are both subject to the umask of the server,
         // while the umask of the guest has already been subtracted.
@@ -633,6 +642,50 @@ fn rename_flags_of(flags: u32) -> RenameFlags {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::conn::tests::harness::Plane;
+
+    /// The entry a mkdir made did not exist when its site counted the entry
+    /// at the name, so its adoption counts it into the change of the site
+    /// before changing its ownership and mode, and the count ends with the
+    /// site.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_adopted_directory_is_counted_with_the_change_of_its_site() {
+        let harness = Plane::start("adopt-counted");
+        let (client, serving) = harness.mount().await;
+        let session = harness.session();
+        let tree = harness.tree(&session).await;
+        let name = voidport_rules::Name::new("made").expect("a valid name");
+        let mut site = session.site(&tree, &name).expect("a site");
+        let mode = permissions(0o750, 0);
+        rustix::fs::mkdirat(
+            site.directory.as_fd(),
+            name.as_bytes(),
+            host_permissions(mode),
+        )
+        .expect("the directory is made");
+        let mut room = session.node_room().await;
+        let adoption = Adoption {
+            made: MadeEntry::Directory,
+            caller: GuestIds::new(
+                rustix::process::geteuid().as_raw(),
+                rustix::process::getegid().as_raw(),
+            ),
+            mode: Some(mode),
+        };
+        let resolved = adopt(&session, &mut site, &tree, &name, &adoption, &mut room)
+            .expect("the directory is adopted");
+        let entry = resolved
+            .node
+            .identity()
+            .expect("the directory is host-backed");
+        let leases = harness.plane.leases();
+
+        assert!(leases.written(entry), "the directory made is counted");
+        drop(site);
+        assert!(!leases.written(entry), "the count ended with the site");
+        drop(client);
+        serving.await.expect("the connection ends");
+    }
 
     #[test]
     fn a_umask_takes_bits_away_and_never_adds_any() {

@@ -211,7 +211,7 @@ async fn a_relinquished_delegation_is_given_up_and_its_recall_closed() {
 #[tokio::test]
 async fn a_guest_whose_recalls_cannot_be_delivered_gets_no_delegation() {
     let rig = rig("delegation-unrenewed", false).await;
-    assert_eq!(rig.delegation.acquire(rig.pinned.as_fd()), None);
+    assert_eq!(rig.delegation.acquire(rig.pinned.as_fd(), None), None);
     assert!(
         matches!(rig.delegation.locked().state, State::Free),
         "no delegation is tried before the first renewal"
@@ -275,7 +275,7 @@ async fn an_own_change_gives_up_a_delegation_that_granted_only_names_of_files_wi
     assert!(!rig.delegation.held(), "the delegation is given up");
     assert!(rig.sent_nothing().await, "no recall is sent");
     assert_eq!(
-        rig.delegation.acquire(rig.pinned.as_fd()),
+        rig.delegation.acquire(rig.pinned.as_fd(), None),
         None,
         "the delegation is not taken again while the change runs"
     );
@@ -367,9 +367,9 @@ async fn an_own_change_waits_for_no_recall_of_its_session_and_recalls_the_others
     let (pinned, identity) = pinned_path(&scratch.join(""));
     let own = DirectorySession::new(1, identity, &thread).await;
     let other = DirectorySession::new(2, identity, &thread).await;
-    let Some(own_held) = own.delegation.acquire(pinned.as_fd()) else {
+    let Some(own_held) = own.delegation.acquire(pinned.as_fd(), None) else {
         assert_eq!(
-            other.delegation.acquire(pinned.as_fd()),
+            other.delegation.acquire(pinned.as_fd(), None),
             None,
             "the host delegates the directory to no session"
         );
@@ -377,7 +377,7 @@ async fn an_own_change_waits_for_no_recall_of_its_session_and_recalls_the_others
     };
     let other_held = other
         .delegation
-        .acquire(pinned.as_fd())
+        .acquire(pinned.as_fd(), None)
         .expect("the host delegates the directory to the other session too");
     let file_name = Grant::EntryName {
         of_a_directory: false,
@@ -413,7 +413,7 @@ async fn an_immutable_delegation_is_held_beside_a_host_writer_and_never_placed_o
     let writer = rustix::fs::open(&path, OFlags::WRONLY, rustix::fs::Mode::empty())
         .expect("the host writer opens");
     assert_eq!(
-        rig.delegation.acquire(rig.pinned.as_fd()),
+        rig.delegation.acquire(rig.pinned.as_fd(), None),
         None,
         "the host delegates nothing beside its writer"
     );
@@ -426,7 +426,7 @@ async fn an_immutable_delegation_is_held_beside_a_host_writer_and_never_placed_o
     );
 
     let held = immutable
-        .acquire(rig.pinned.as_fd())
+        .acquire(rig.pinned.as_fd(), None)
         .expect("an immutable delegation is held");
     assert!(immutable.record_grant(held, Grant::Attributes, || true));
     assert!(immutable.record_grant(held, Grant::OwnName, || true));
@@ -460,7 +460,7 @@ async fn a_change_of_the_server_recalls_the_grants_under_an_immutable_delegation
         rig.thread.leases(),
     );
     let held = immutable
-        .acquire(rig.pinned.as_fd())
+        .acquire(rig.pinned.as_fd(), None)
         .expect("an immutable delegation is held");
     assert!(immutable.record_grant(held, Grant::OwnName, || true));
 
@@ -485,7 +485,7 @@ async fn a_change_of_the_server_recalls_the_grants_under_an_immutable_delegation
         "the host delegation is left to the host to break"
     );
     assert_eq!(
-        immutable.acquire(rig.pinned.as_fd()),
+        immutable.acquire(rig.pinned.as_fd(), None),
         None,
         "nothing is granted while the recall runs"
     );
@@ -493,7 +493,7 @@ async fn a_change_of_the_server_recalls_the_grants_under_an_immutable_delegation
     rig.recalls.replied(recall.recall.get());
     immutable.recall_settled().await;
     assert!(
-        immutable.acquire(rig.pinned.as_fd()).is_some(),
+        immutable.acquire(rig.pinned.as_fd(), None).is_some(),
         "it is taken again after the reply"
     );
 }
@@ -511,13 +511,13 @@ async fn a_change_of_the_server_holds_back_an_immutable_delegation_until_it_ends
     let change = rig.thread.leases().count_writer(rig.identity);
 
     assert_eq!(
-        immutable.acquire(rig.pinned.as_fd()),
+        immutable.acquire(rig.pinned.as_fd(), None),
         None,
         "nothing is granted while the change runs"
     );
     drop(change);
     assert!(
-        immutable.acquire(rig.pinned.as_fd()).is_some(),
+        immutable.acquire(rig.pinned.as_fd(), None).is_some(),
         "it is taken once the change ended"
     );
 }
@@ -533,7 +533,7 @@ async fn an_immutable_delegation_is_recalled_by_the_stop_of_the_server() {
         rig.thread.leases(),
     );
     let held = immutable
-        .acquire(rig.pinned.as_fd())
+        .acquire(rig.pinned.as_fd(), None)
         .expect("an immutable delegation is held");
     assert!(immutable.record_grant(held, Grant::OwnName, || true));
 
@@ -544,7 +544,7 @@ async fn an_immutable_delegation_is_recalled_by_the_stop_of_the_server() {
     rig.recalls.replied(recall.recall.get());
     stopped.await.expect("the stop ends");
     assert_eq!(
-        immutable.acquire(rig.pinned.as_fd()),
+        immutable.acquire(rig.pinned.as_fd(), None),
         None,
         "nothing is granted once the server stops"
     );
@@ -558,7 +558,7 @@ async fn a_delegation_placed_after_a_change_of_the_server_was_counted_is_given_u
     let mut guarded = rig.delegation.locked();
     let asked = rig
         .delegation
-        .place(&mut guarded.state, rig.pinned.as_fd(), Holding(1));
+        .place(&mut guarded.state, rig.pinned.as_fd(), Holding(1), None);
     drop(guarded);
     asked.give_back();
     assert!(!rig.delegation.held(), "nothing is held during the change");
@@ -571,7 +571,7 @@ async fn a_delegation_placed_after_a_change_of_the_server_was_counted_is_given_u
     drop(writer);
     drop(change);
     assert!(
-        rig.delegation.acquire(rig.pinned.as_fd()).is_some(),
+        rig.delegation.acquire(rig.pinned.as_fd(), None).is_some(),
         "the host delegates the file once the change ended"
     );
     rig.delegation.relinquish();

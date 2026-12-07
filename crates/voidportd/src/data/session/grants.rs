@@ -31,7 +31,7 @@ impl Session {
     /// guest keeps is the one it was shown.
     pub fn granted_attr(&self, node: &Node) -> Result<Granted<Attr>, Errno> {
         let namespace = self.namespace();
-        let held = self.take_delegation(&namespace, node);
+        let held = self.take_delegation(&namespace, node, None);
         // Read after the delegation is held: a change of the records after
         // this read recalls the grant.
         let privileged = self.privileged(&namespace);
@@ -67,12 +67,19 @@ impl Session {
         room: &mut NodeRoom,
     ) -> Result<Granted<Option<Resolved>>, Errno> {
         let namespace = self.namespace();
-        let directory = self.take_delegation(&namespace, parent);
+        let directory = self.take_delegation(&namespace, parent, None);
         let privileged = self.privileged(&namespace);
         match self.lookup(&namespace, &privileged, parent, name, room) {
             Ok(resolved) => {
                 let grants = directory.map_or(Grants::NONE, |directory| {
-                    self.name_grant(&namespace, &privileged, &directory, name, &resolved.node)
+                    self.name_grant(
+                        &namespace,
+                        &privileged,
+                        parent,
+                        &directory,
+                        name,
+                        &resolved.node,
+                    )
                 });
                 Ok(Granted {
                     value: Some(resolved),
@@ -99,16 +106,18 @@ impl Session {
 
     /// The delegation of the entry covers the account that owns it, which the
     /// ownership policy may hide the entry by, so the entry is read again
-    /// once its delegation is held.
+    /// once its delegation is held. It is not taken while a change of the
+    /// server runs in `parent` ([`Delegation::acquire`]).
     fn name_grant(
         &self,
         namespace: &Arc<Namespace>,
         privileged: &PrivilegedView,
+        parent: &Node,
         directory: &Held,
         name: &Name,
         entry: &Node,
     ) -> Grants {
-        let Some(child) = self.take_delegation(namespace, entry) else {
+        let Some(child) = self.take_delegation(namespace, entry, parent.identity()) else {
             return Grants::NONE;
         };
         let named = entry
@@ -212,10 +221,17 @@ impl Session {
         }
     }
 
-    fn take_delegation(&self, namespace: &Namespace, node: &Node) -> Option<Held> {
+    /// The delegation of `node`, looked up in the directory `parent` where
+    /// that is known ([`Delegation::acquire`]).
+    fn take_delegation(
+        &self,
+        namespace: &Namespace,
+        node: &Node,
+        parent: Option<NodeIdentity>,
+    ) -> Option<Held> {
         let delegation = node.delegation()?;
         let pinned = node.descriptor(namespace).ok()??;
-        let holding = delegation.acquire(pinned.as_fd())?;
+        let holding = delegation.acquire(pinned.as_fd(), parent)?;
         Some(Held {
             delegation: Arc::clone(delegation),
             holding,
@@ -303,6 +319,16 @@ pub struct Change {
 }
 
 impl Change {
+    /// The change goes on to the files of `other` as well.
+    pub(super) fn join(&mut self, other: Self) {
+        self.writers.extend(other.writers);
+    }
+
+    /// The change goes on to the file `writer` counts.
+    pub(super) fn count(&mut self, writer: Writer) {
+        self.writers.push(writer);
+    }
+
     /// A request that waits keeps the change counted meanwhile, so that it
     /// runs again with no immutable lease or delegation placed since.
     pub fn keep_through(self, unserved: Unserved) -> Unserved {

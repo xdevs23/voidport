@@ -164,9 +164,21 @@ impl Delegation {
     /// and returns the holding it is held in. A guest whose recalls cannot be
     /// delivered gets none, and neither does a file that a session of the
     /// server has open for writing, nor any file once the server stops, nor a
-    /// directory the session is changing. An immutable delegation is placed
-    /// under the same rules, nowhere on the host.
-    pub fn acquire(self: &Arc<Self>, pinned: BorrowedFd<'_>) -> Option<Holding> {
+    /// directory the session is changing, nor an entry looked up in the
+    /// directory `parent` while a change of the server runs in it. An
+    /// immutable delegation is placed under the same rules, nowhere on the
+    /// host.
+    ///
+    /// A change in a directory counts a writer on the directory and on the
+    /// entry it found at its name, but another mount or a host process may
+    /// put another entry there before the syscall of the change breaks the
+    /// delegation of whatever entry is there. The writer on `parent` keeps
+    /// such an entry from getting a delegation placed during that break.
+    pub fn acquire(
+        self: &Arc<Self>,
+        pinned: BorrowedFd<'_>,
+        parent: Option<NodeIdentity>,
+    ) -> Option<Holding> {
         let (held, asked) = {
             let mut guarded = self.locked();
             match guarded.state {
@@ -178,13 +190,13 @@ impl Delegation {
                 || guarded.retired
                 || self.recalls.delivery() != Delivery::Possible
                 || self.leases.is_stopping()
-                || self.leases.written(self.identity)
+                || self.changed(parent)
             {
                 return None;
             }
             guarded.takes += 1;
             let holding = Holding(guarded.takes);
-            let asked = self.place(&mut guarded.state, pinned, holding);
+            let asked = self.place(&mut guarded.state, pinned, holding, parent);
             let held = matches!(guarded.state, State::Held { .. }).then_some(holding);
             (held, asked)
         };
@@ -193,13 +205,14 @@ impl Delegation {
     }
 
     /// Places the delegation in `holding` after [`Self::acquire`] found no
-    /// change of the server to the file, and gives it up again where one was
-    /// counted since. Returns what [`Self::delegate`] returns.
+    /// change of the server to the file or in `parent`, and gives it up again
+    /// where one was counted since. Returns what [`Self::delegate`] returns.
     fn place(
         self: &Arc<Self>,
         state: &mut State,
         pinned: BorrowedFd<'_>,
         holding: Holding,
+        parent: Option<NodeIdentity>,
     ) -> AskedBack {
         let asked = match self.coverage {
             Coverage::HostLease => self.delegate(state, pinned, holding),
@@ -215,18 +228,28 @@ impl Delegation {
         // `__break_lease` (`fs/locks.c`) for an earlier delegation of the
         // inode. That wait never breaks a delegation placed after it began,
         // nor times it out, so the change would wait for this one forever.
-        // The count is read again under the lock the change is counted under:
-        // a delegation placed before the change was counted is broken by it
-        // as any other, and one placed after is given up here, which wakes
-        // the change. An immutable delegation is given up the same way, so
+        // The counts are read again under the locks the change is counted
+        // under: a delegation placed before the change was counted is broken
+        // by it as any other, and one placed after is given up here, which
+        // wakes the change. A change in `parent` counts its writer on `parent`
+        // and may break this delegation where it reaches an entry that took
+        // the name of the one it counted, so its count gives the delegation
+        // up as well. An immutable delegation is given up the same way, so
         // none is held while a change of the server runs.
         if matches!(state, State::Held { .. })
-            && self.leases.written(self.identity)
+            && self.changed(parent)
             && let State::Held { placed, .. } = std::mem::take(state)
         {
             undelegate(placed);
         }
         asked
+    }
+
+    /// Whether a change of the server to the file, or in its directory
+    /// `parent`, is counted.
+    fn changed(&self, parent: Option<NodeIdentity>) -> bool {
+        self.leases.written(self.identity)
+            || parent.is_some_and(|parent| self.leases.written(parent))
     }
 
     /// Returns the lease that a full budget reclaims for the slot, or that a
