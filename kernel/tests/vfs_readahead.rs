@@ -130,8 +130,9 @@ pub(crate) fn run(transport: Transport) -> Result {
     unmount(session)?;
     lapse_ends_the_stream(transport)?;
     lost_connection_ends_the_stream(transport)?;
+    lost_stream_leaves_no_bytes_in_a_read(transport)?;
     println!(
-        "read-ahead over {transport:?}: a sequential read of a leased file returns its bytes from one stream, a read from the stream sends no request, a signal before the fill of a read leaves the stream open, and a read elsewhere, a release, a recall, a lapse, a signal during a fill, a write at the stream, a size change, a truncating open or create and a lost connection end it; a file without a lease is read as asked"
+        "read-ahead over {transport:?}: a sequential read of a leased file returns its bytes from one stream, a read from the stream sends no request, a signal before the fill of a read leaves the stream open, and a read elsewhere, a release, a recall, a lapse, a signal during a fill, a write at the stream, a size change, a truncating open or create and a lost connection end it, and a read of a page that a lost stream filled in part asks for the whole page again; a file without a lease is read as asked"
     );
     unload_module()
 }
@@ -459,6 +460,75 @@ fn lost_connection_ends_the_stream(transport: Transport) -> Result {
     peer.resume_stream();
     read_page(&file, boundary / page)?;
     assert_eq!(reads_of(FIRST_FILE, &peer.take()), [plain(boundary, size)]);
+    drop(file);
+    unmount(session)
+}
+
+/// Reads the page at `index` of `file` in a child, which exits with 0 when it
+/// read the bytes of `seed` there.
+fn read_in_child(file: &File, index: u64, seed: u8) -> Result<libc::pid_t> {
+    let page = page()?;
+    let range = index * page..(index + 1) * page;
+    let offset = libc::off_t::try_from(range.start)?;
+    let expected = pattern(seed, range);
+    // The child allocates nothing: another thread of the case may hold the
+    // lock of the allocator as the child is forked.
+    let mut bytes = vec![0; expected.len()];
+    let descriptor = file.as_raw_fd();
+    Ok(fork_child(move || {
+        // SAFETY: the buffer is live and as long as the length passed.
+        let read =
+            unsafe { libc::pread(descriptor, bytes.as_mut_ptr().cast(), bytes.len(), offset) };
+        if usize::try_from(read).is_ok_and(|read| read == bytes.len()) && bytes == expected {
+            0
+        } else {
+            1
+        }
+    }))
+}
+
+/// The bytes that a stream put into the page of a read before its
+/// connection was lost count for nothing: the read asks for the whole page
+/// in the next session, and returns the bytes the host has by then.
+fn lost_stream_leaves_no_bytes_in_a_read(transport: Transport) -> Result {
+    let page = page()?;
+    let size = u32::try_from(page)?;
+    // A read takes in the bytes of a piece that lie in its range at once, so
+    // pieces of half a page let the stream fill half of a page whole.
+    let half = file("half-lost").in_pieces(usize::try_from(page / 2)?);
+    let peer = Peer::restarting(vec![half], WINDOW_NS);
+    let session = mount_over(&peer, transport, "")?;
+    // The reply stops after the piece that fills the first half of the page
+    // of the read after the pages that start the stream and the one after
+    // them, before the length of the next piece.
+    peer.pause_stream(FIRST_FILE, 3 * page + page / 2);
+    let file = open_by_page("half-lost")?;
+    start_stream(&peer, &file, FIRST_FILE)?;
+    let stream_thread = thread_handing_back(|| read_page(&file, 2))?;
+    peer.wait_stream_paused()?;
+    // The host changes the file after the stream sent its first half page,
+    // so a page made of the bytes of the stream and of a later read shows.
+    peer.replace_content(FIRST_FILE, pattern(1, 0..SIZE))?;
+    let mut socket_reads =
+        ProbeHits::record_of("vfs_options/stream_fill", "kernel_recvmsg", stream_thread)?;
+    let child = read_in_child(&file, 3, 1)?;
+    // Between two reads, the thread of the stream reads its socket only to
+    // fill the page of a read, and the piece of the first half of the page
+    // waits in the socket whole.
+    socket_reads.next_hit_while_running(child)?;
+    drop(socket_reads);
+    peer.restart()?;
+    peer.resume_stream();
+    assert_eq!(
+        Supervision::new().reap(child)?,
+        0,
+        "the read of page 3 failed or did not return the bytes of the changed file, for example half a page from the lost stream"
+    );
+    assert_eq!(
+        reads_of(FIRST_FILE, &peer.take()),
+        [plain(3 * page, size)],
+        "the read of page 3 sent requests other than one for the whole page, for example one for its second half only"
+    );
     drop(file);
     unmount(session)
 }

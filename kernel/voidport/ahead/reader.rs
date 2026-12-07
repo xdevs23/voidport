@@ -105,6 +105,9 @@ impl Reader<'_> {
                     filled: range.filled(),
                     exhausted: true,
                 }),
+                // The bytes of a stream lost before its closing piece count
+                // for nothing, as for a read lost on its own.
+                ReadEnd::Lost => self.read_plain(offset, range.taken_back()),
                 _ if range.filled() == 0 => self.read_plain(offset, range),
                 _ => Ok(Read {
                     filled: range.filled(),

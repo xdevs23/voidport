@@ -237,6 +237,15 @@ impl ReadRange {
         self.at - self.start
     }
 
+    /// The range without the bytes this reply put into it, to be filled
+    /// again from where it started.
+    pub(crate) fn taken_back(self) -> Self {
+        Self {
+            at: self.start,
+            ..self
+        }
+    }
+
     pub(crate) fn remaining(&self) -> u64 {
         (self.len() - self.at) as u64
     }
