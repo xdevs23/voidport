@@ -14,7 +14,7 @@ use voidport_test_host::TempDir;
 use super::contend::Claim;
 use crate::data::descriptor_budget::DescriptorBudget;
 use crate::data::leases::{LeaseThread, Leases};
-use crate::data::locks::{FileFlocks, FileLocks, LockRoom, Placed};
+use crate::data::locks::{FileFlocks, FileLocks, HandleRelease, LockRoom, Placed};
 use crate::data::rig::{pinned_file, pinned_path, renew_window, sent_recall, window};
 use crate::data::subscribe::NotificationQueue;
 use crate::data::tests::pending;
@@ -713,7 +713,7 @@ fn lock_record(
 ) -> Result<Placed, Errno> {
     let waits = false;
     session.locks.place(
-        LOCK_OWNER,
+        HandleRelease::default().lock_requester(LOCK_OWNER),
         kind,
         LockRange::whole_file(),
         waits,
@@ -725,7 +725,11 @@ fn lock_record(
 fn unlock(session: &Session) {
     let unlocked = session
         .locks
-        .unlock(LOCK_OWNER, LockRange::whole_file(), LockRoom::default())
+        .unlock(
+            HandleRelease::default().lock_requester(LOCK_OWNER),
+            LockRange::whole_file(),
+            LockRoom::default(),
+        )
         .expect("the file unlocks");
     assert!(matches!(unlocked, Placed::Done));
 }
@@ -813,7 +817,7 @@ async fn a_lock_through_a_handle_whose_session_waits_for_the_lease_is_placed_wit
     let flocks = Arc::new(FileFlocks::new(&Memory::host()));
     let waits = false;
     let flocked = flocks.place(
-        LOCK_OWNER,
+        HandleRelease::default().lock_requester(LOCK_OWNER),
         FlockMode::Shared,
         waits,
         || Ok(description),

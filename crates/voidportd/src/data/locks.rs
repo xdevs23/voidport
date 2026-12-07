@@ -38,14 +38,20 @@
 //! New calls it would weaken wait behind it meanwhile, so the calls it ends
 //! cannot keep it waiting. A grant the set cannot record is given back as a
 //! [`HostGrant`] that restores what the other holders hold.
+//!
+//! Each request carries a [`LockRequester`], which identifies the handle that
+//! carried the request. A set fails the request with `EBADF` when the guest
+//! released that handle ([`HandleRelease`]).
 
+mod release;
 mod sleepers;
 mod synthesized;
 mod waiters;
 
+pub use release::{HandleRelease, LockRequester, Released};
 pub use sleepers::Leaving;
 pub use synthesized::SynthesizedFlocks;
-pub use waiters::HostLockWaiters;
+pub use waiters::{HostLockWaiters, WaitingThread};
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
@@ -383,6 +389,9 @@ pub struct Wanted {
     /// sleepers of the set too.
     sleeps: bool,
     memory: Arc<Memory>,
+    /// Reports whether the guest released the handle that carried the lock
+    /// change.
+    released: Released,
 }
 
 #[derive(Debug)]
@@ -407,12 +416,22 @@ impl WantedIn {
 
 impl Wanted {
     /// Parks until the host gives the room, for the next run of the change.
-    /// The place is obtained before the ranges, and the ranges before the
-    /// place among the sleepers, since a place given back when a later part
-    /// is refused would wake this park again at once. `None` when the set is
-    /// gone, which the next run of the change finds too. A `flock` holder
-    /// records no range.
+    /// Returns `None` when the set is gone or the guest released the handle
+    /// that carried the change. The next run of the change then fails with
+    /// `EBADF`.
     pub async fn obtain(&self) -> Option<LockRoom> {
+        tokio::select! {
+            biased;
+            () = self.released.released() => None,
+            room = self.room() => room,
+        }
+    }
+
+    /// Obtains the place before the ranges, and the ranges before the place
+    /// among the sleepers: a place given back after the host denies a later
+    /// part would wake this park again at once. A `flock` holder does not
+    /// record a range.
+    async fn room(&self) -> Option<LockRoom> {
         let place = self
             .memory
             .obtain(|attempt| match &self.set {
@@ -619,20 +638,26 @@ impl FileLocks {
         test(probe.fd(), kind, range)
     }
 
+    /// Fails with `EBADF` when the guest released the handle that carried the
+    /// request.
     pub fn place(
         self: &Arc<Self>,
-        holder: u64,
+        requester: LockRequester<'_>,
         kind: LockKind,
         range: LockRange,
         wait: bool,
         description: &Arc<Description>,
         mut room: LockRoom,
     ) -> Result<Placed, Errno> {
+        let holder = requester.holder;
         if kind == LockKind::Unlock {
-            return self.unlock(holder, range, room);
+            return self.unlock(requester, range, room);
         }
         let held = range.as_held()?;
         let mut state = self.state();
+        if requester.released.is_released() {
+            return Err(Errno::BADF);
+        }
         state.carry(kind, description)?;
         let placed = match self.try_lock(&mut state, holder, kind, range, wait, &mut room) {
             Ok(None) => Ok(()),
@@ -649,41 +674,49 @@ impl FileLocks {
             Err(unchanged) => Err(unchanged),
         };
         state.forget_if_idle(holder);
-        self.placed(&state, holder, placed)
+        self.placed(&state, requester, placed)
     }
 
-    /// Returns [`Placed::Done`] or [`Placed::NeedsRoom`].
+    /// Returns [`Placed::Done`] or [`Placed::NeedsRoom`]. Fails with `EBADF`
+    /// when the guest released the handle that carried the request.
     pub fn unlock(
         self: &Arc<Self>,
-        holder: u64,
+        requester: LockRequester<'_>,
         range: LockRange,
         mut room: LockRoom,
     ) -> Result<Placed, Errno> {
+        let holder = requester.holder;
         let mut state = self.state();
+        if requester.released.is_released() {
+            return Err(Errno::BADF);
+        }
         let unlocked = state.unlock(holder, range.as_held()?, &mut room);
         if unlocked.is_ok() {
             announce(&self.changed);
         }
         state.forget_if_idle(holder);
-        self.placed(&state, holder, unlocked)
+        self.placed(&state, requester, unlocked)
     }
 
     /// Returns [`Placed::Waiting`] while another holder or a lock on the host
     /// has the range and the request asked to wait, and while read requests
     /// in the way sleep in the host. `grant` is what the host call of the
-    /// request was given, which the set records with the lock.
+    /// request was given, which the set records with the lock. Fails with
+    /// `EBADF` after the last handle of the session on the file closes or after
+    /// the guest released the handle that carried the request.
     pub fn retry(
         self: &Arc<Self>,
-        holder: u64,
+        requester: LockRequester<'_>,
         kind: LockKind,
         range: LockRange,
         wait: bool,
         mut room: LockRoom,
         grant: Option<&mut HostGrant>,
     ) -> Result<Placed, Errno> {
+        let holder = requester.holder;
         let held = range.as_held()?;
         let mut state = self.state();
-        if state.released {
+        if state.released || requester.released.is_released() {
             return Err(Errno::BADF);
         }
         let changed = match self.try_lock(&mut state, holder, kind, range, wait, &mut room) {
@@ -702,7 +735,7 @@ impl FileLocks {
             },
             Err(unchanged) => Err(unchanged),
         };
-        self.placed(&state, holder, changed)
+        self.placed(&state, requester, changed)
     }
 
     /// Runs on a thread of [`HostLockWaiters`], and sleeps in the host call
@@ -838,14 +871,15 @@ impl FileLocks {
     fn placed(
         self: &Arc<Self>,
         state: &SetState,
-        holder: u64,
+        requester: LockRequester<'_>,
         changed: Result<(), Unchanged>,
     ) -> Result<Placed, Errno> {
         placed_from(changed, |sleeps| Wanted {
             set: WantedIn::Records(Arc::downgrade(self)),
-            holder,
+            holder: requester.holder,
             sleeps,
             memory: Arc::clone(state.holders.memory()),
+            released: requester.released.clone(),
         })
     }
 
@@ -870,7 +904,10 @@ impl FileLocks {
             .sum()
     }
 
-    /// Uses no memory: the holder does not record a range.
+    /// Allocates nothing: the holder does not record a range. Leaves waiting
+    /// requests of the holder waiting, as a local file does when a process
+    /// closes another descriptor. `Release` of the handle that carried a
+    /// waiting request ends that request with `EBADF`.
     pub fn release_holder(&self, holder: u64) {
         let mut state = self.state();
         state.release_on_host(holder, LockRange::whole_file());
@@ -1234,16 +1271,21 @@ impl FileFlocks {
     /// namespace synthesizes never calls it.
     ///
     /// As `flock(2)` does, a holder that converts its lock to the other mode
-    /// loses the lock it had when the new one cannot be placed.
+    /// loses the lock it had when the new one cannot be placed. Fails with
+    /// `EBADF` when the guest released the handle that carried the request.
     pub fn place(
         self: &Arc<Self>,
-        holder: u64,
+        requester: LockRequester<'_>,
         mode: FlockMode,
         wait: bool,
         open_description: impl FnOnce() -> Result<Arc<Description>, Errno>,
         mut room: LockRoom,
     ) -> Result<Placed, Errno> {
+        let holder = requester.holder;
         let mut state = self.state();
+        if requester.released.is_released() {
+            return Err(Errno::BADF);
+        }
         if let FlockTarget::Host(description) = &mut state.target
             && description.is_none()
         {
@@ -1264,23 +1306,26 @@ impl FileFlocks {
             Err(unchanged) => Err(unchanged),
         };
         state.forget_if_idle(holder);
-        self.placed(&state, holder, placed)
+        self.placed(&state, requester, placed)
     }
 
     /// Returns [`Placed::Waiting`] while another holder or another opener of
     /// the file has a lock in the way and the request asked to wait, and
     /// while shared requests sleep in the host. `grant` is what the host call
-    /// of the request was given, which the set records with the lock.
+    /// of the request was given, which the set records with the lock. Fails
+    /// with `EBADF` after the last handle of the session on the file closes or
+    /// after the guest released the handle that carried the request.
     pub fn retry(
         self: &Arc<Self>,
-        holder: u64,
+        requester: LockRequester<'_>,
         mode: FlockMode,
         wait: bool,
         mut room: LockRoom,
         grant: Option<&mut HostGrant>,
     ) -> Result<Placed, Errno> {
+        let holder = requester.holder;
         let mut state = self.state();
-        if state.released {
+        if state.released || requester.released.is_released() {
             return Err(Errno::BADF);
         }
         let changed = match self.try_lock(&mut state, holder, mode, wait, &mut room) {
@@ -1299,7 +1344,7 @@ impl FileFlocks {
             },
             Err(unchanged) => Err(unchanged),
         };
-        self.placed(&state, holder, changed)
+        self.placed(&state, requester, changed)
     }
 
     /// [`FileLocks::wait_on_host`] for the lock of a host file. A set of a
@@ -1424,14 +1469,15 @@ impl FileFlocks {
     fn placed(
         self: &Arc<Self>,
         state: &FlockState,
-        holder: u64,
+        requester: LockRequester<'_>,
         changed: Result<(), Unchanged>,
     ) -> Result<Placed, Errno> {
         placed_from(changed, |sleeps| Wanted {
             set: WantedIn::Flocks(Arc::downgrade(self)),
-            holder,
+            holder: requester.holder,
             sleeps,
             memory: Arc::clone(state.holders.memory()),
+            released: requester.released.clone(),
         })
     }
 
@@ -1456,11 +1502,29 @@ impl FileFlocks {
             .sum()
     }
 
-    /// The unlock of a `flock(2)` lock, and the close of the open file
-    /// description that holds it. Uses no memory, and leaves the requests of
-    /// the holder that wait alone.
+    /// Unlocks the `flock(2)` lock of the holder of `requester`, as `LOCK_UN`
+    /// does. Allocates nothing. Leaves waiting requests of the holder waiting,
+    /// as a local file does when another thread unlocks it. Fails with `EBADF`
+    /// when the guest released the handle that carried the request, whose
+    /// lock `Release` unlocks.
+    pub fn unlock(&self, requester: LockRequester<'_>) -> Result<(), Errno> {
+        let state = self.state();
+        if requester.released.is_released() {
+            return Err(Errno::BADF);
+        }
+        self.unlock_in(state, requester.holder);
+        Ok(())
+    }
+
+    /// Unlocks the `flock(2)` lock of `holder`, as a close of the open file
+    /// description does. Allocates nothing. Leaves waiting requests of the
+    /// holder waiting. `Release` of the handle that carried a waiting request
+    /// ends that request with `EBADF`.
     pub fn release_holder(&self, holder: u64) {
-        let mut state = self.state();
+        self.unlock_in(self.state(), holder);
+    }
+
+    fn unlock_in(&self, mut state: MutexGuard<'_, FlockState>, holder: u64) {
         state.release(holder);
         state.forget_if_idle(holder);
         announce(&self.changed);

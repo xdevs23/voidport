@@ -4,7 +4,10 @@
 //! ([`crate::data::locks`]), and a directory handle joins it for its
 //! `flock(2)` locks, or has a set of its own on a directory the namespace
 //! synthesizes. The handle decides whether a request through it may place
-//! a record lock of its kind, from the access it was opened with.
+//! a record lock of that kind, from the access the handle was opened with.
+//! After the guest releases the handle, a lock request that waits through the
+//! handle ends with `EBADF`, and a later request fails with `EBADF`
+//! ([`HandleRelease`]).
 //!
 //! A directory handle holds no listing and no readable descriptor: each
 //! readdirplus opens the host directory, reads it from the position its
@@ -22,7 +25,9 @@ use voidport_proto::ops::file::ReadInto;
 
 use crate::data::cache::{Grant, Unserved};
 use crate::data::ids::IdSpace;
-use crate::data::locks::{FileFlocks, FileLocks, LockAccess, Membership};
+use crate::data::locks::{
+    FileFlocks, FileLocks, HandleRelease, LockAccess, LockRequester, Membership,
+};
 use crate::data::unnamed::NodeFd;
 use crate::host::lock::LockKind;
 use crate::host::{Description, Io, Transfer};
@@ -31,6 +36,7 @@ use crate::host::{Description, Io, Transfer};
 pub struct FileHandle {
     backing: Backing,
     locks: Membership,
+    release: HandleRelease,
     access: LockAccess,
     /// A description shared with other handles does not include the `O_APPEND`,
     /// `O_SYNC` and `O_DSYNC` this handle was opened with.
@@ -60,6 +66,7 @@ impl FileHandle {
         Self {
             backing,
             locks,
+            release: HandleRelease::default(),
             access: LockAccess::of(flags),
             write_flags,
         }
@@ -154,6 +161,12 @@ impl FileHandle {
         self.locks.flocks()
     }
 
+    /// A lock request for `holder` through this handle.
+    #[must_use]
+    pub fn lock_requester(&self, holder: u64) -> LockRequester<'_> {
+        self.release.lock_requester(holder)
+    }
+
     #[must_use]
     pub fn access(&self) -> LockAccess {
         self.access
@@ -173,6 +186,7 @@ impl FileHandle {
 pub struct DirHandle {
     listed: ListedDirectory,
     flocks: DirectoryFlocks,
+    release: HandleRelease,
 }
 
 /// What the listings of a directory handle read, as found at its open.
@@ -198,7 +212,11 @@ pub enum DirectoryFlocks {
 impl DirHandle {
     #[must_use]
     pub fn new(listed: ListedDirectory, flocks: DirectoryFlocks) -> Self {
-        Self { listed, flocks }
+        Self {
+            listed,
+            flocks,
+            release: HandleRelease::default(),
+        }
     }
 
     #[must_use]
@@ -230,11 +248,28 @@ impl Handle {
         }
     }
 
-    /// Ends the locks of the open file description that this handle, `id`,
-    /// is for, as its release does: its `flock(2)` lock, which nothing could
-    /// unlock once the handle is gone, and the record locks of `lock_owner`
-    /// when the release names it.
-    pub fn release_locks(&self, id: u64, lock_owner: Option<u64>) {
+    fn handle_release(&self) -> &HandleRelease {
+        match self {
+            Self::File(file) => &file.release,
+            Self::Directory(directory) => &directory.release,
+        }
+    }
+
+    /// A lock request for `holder` through this handle.
+    #[must_use]
+    pub fn lock_requester(&self, holder: u64) -> LockRequester<'_> {
+        self.handle_release().lock_requester(holder)
+    }
+
+    /// Unlocks the locks placed through this handle, `id`: the `flock(2)` lock
+    /// of the handle, which nobody could unlock after the handle closes, and
+    /// the record locks of `lock_owner` when `Release` carries one.
+    ///
+    /// Calls [`HandleRelease::release`] first. A later lock request through
+    /// the handle then fails with `EBADF`, and a request that waits through
+    /// the handle ends with `EBADF`.
+    pub fn release(&self, id: u64, lock_owner: Option<u64>) {
+        self.handle_release().release();
         if let (Self::File(file), Some(owner)) = (self, lock_owner) {
             file.locks().release_holder(owner);
         }
@@ -365,8 +400,8 @@ impl HandleTable {
         }
     }
 
-    pub fn remove(&mut self, id: u64) -> bool {
-        let removed = self.handles.remove(&id).is_some();
+    pub fn remove(&mut self, id: u64) -> Option<Handle> {
+        let removed = self.handles.remove(&id).map(|entry| entry.handle);
         self.spare.credit(self.handles.spare());
         removed
     }
@@ -473,7 +508,7 @@ mod tests {
         let other = synthesized_directory(registry.open(2));
         let flock = |handle: &Handle, id: u64| {
             handle.flocks().place(
-                id,
+                handle.lock_requester(id),
                 FlockMode::Exclusive,
                 false,
                 || panic!("a synthesized directory has no host directory to open"),
@@ -485,10 +520,14 @@ mod tests {
             flock(&other, 8).expect_err("the first handle has the directory"),
             Errno::AGAIN
         );
-        released.release_locks(7, None);
+        released.release(7, None);
         assert!(
             matches!(flock(&other, 8), Ok(Placed::Done)),
             "the flock lock of the released handle is gone"
+        );
+        assert_eq!(
+            flock(&released, 7).expect_err("the handle is released"),
+            Errno::BADF
         );
     }
 
@@ -498,9 +537,10 @@ mod tests {
         let opened = Arc::new(handle(&scratch));
         let file = Handle::File(Arc::clone(&opened));
         let description = Arc::clone(opened.io().expect("its own").description());
+        let unreleased = HandleRelease::default();
         let record = |owner: u64, start: u64| {
             opened.locks().place(
-                owner,
+                unreleased.lock_requester(owner),
                 LockKind::Write,
                 LockRange::new(start, start + 9),
                 false,
@@ -510,7 +550,7 @@ mod tests {
         };
         let flock = |id: u64| {
             opened.flocks().place(
-                id,
+                unreleased.lock_requester(id),
                 FlockMode::Exclusive,
                 false,
                 || Ok(Arc::clone(&description)),
@@ -522,7 +562,7 @@ mod tests {
         assert!(matches!(record(8, 20), Ok(Placed::Done)));
         assert!(matches!(flock(handle_id), Ok(Placed::Done)));
 
-        file.release_locks(handle_id, Some(7));
+        file.release(handle_id, Some(7));
         assert!(
             matches!(record(9, 0), Ok(Placed::Done)),
             "the record locks of the released owner are gone"
@@ -535,6 +575,57 @@ mod tests {
             matches!(flock(9), Ok(Placed::Done)),
             "the flock lock of the released handle is gone"
         );
+    }
+
+    /// A lock request looks up the handle before `Release` removes the handle
+    /// from the table, and calls the lock sets after `Release` unlocked the
+    /// locks.
+    #[test]
+    fn a_lock_request_that_found_the_handle_before_release_fails_with_ebadf_after_release() {
+        let scratch = TempDir::new("handle");
+        let opened = Arc::new(handle(&scratch));
+        let found = Arc::clone(&opened);
+        let description = found
+            .lock_description()
+            .expect("the handle has a description");
+        let (handle_id, description_owner) = (3, 7);
+
+        Handle::File(opened).release(handle_id, Some(description_owner));
+        let flocked = found.flocks().place(
+            found.lock_requester(handle_id),
+            FlockMode::Exclusive,
+            false,
+            || Ok(Arc::clone(&description)),
+            LockRoom::default(),
+        );
+        assert_eq!(flocked.expect_err("the handle is released"), Errno::BADF);
+        let recorded = found.locks().place(
+            found.lock_requester(description_owner),
+            LockKind::Write,
+            LockRange::whole_file(),
+            false,
+            &description,
+            LockRoom::default(),
+        );
+        assert_eq!(recorded.expect_err("the handle is released"), Errno::BADF);
+
+        let other_opener = rustix::fs::open(
+            scratch.join("file"),
+            OFlags::RDWR,
+            rustix::fs::Mode::empty(),
+        )
+        .expect("the file opens");
+        assert_eq!(
+            crate::host::lock::test(
+                other_opener.as_fd(),
+                LockKind::Write,
+                LockRange::whole_file()
+            ),
+            Ok(None),
+            "the host file is free of record locks"
+        );
+        crate::host::lock::set_flock(other_opener.as_fd(), FlockMode::Exclusive)
+            .expect("the host file is free to `flock`");
     }
 
     #[test]
@@ -605,8 +696,8 @@ mod tests {
         );
         assert_eq!(table.owned_by(99, 1).expect_err("unknown"), Errno::BADF);
 
-        assert!(table.remove(file));
-        assert!(!table.remove(file));
+        assert!(table.remove(file).is_some());
+        assert!(table.remove(file).is_none());
         let mut third = place(&mut table);
         let _id = table.insert(
             &mut third,

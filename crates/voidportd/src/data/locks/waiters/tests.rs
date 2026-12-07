@@ -1,16 +1,51 @@
+use std::alloc::Layout;
 use std::fs;
 use std::os::fd::AsFd;
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvError};
 use std::task::{Context, Waker};
 
 use rustix::io::Errno;
+use voidport_test_alloc::Allocations;
 use voidport_test_host::TempDir;
 
 use super::{HostLockWaiters, Leaving, Start, Waiter};
 use crate::host::lock::{Interrupt, LockKind, LockRange, set, set_waiting};
+
+impl HostLockWaiters {
+    /// Counts the started threads that [`Threads::join_left`] has not joined.
+    pub(crate) fn started_threads(&self) -> usize {
+        self.threads().running.len()
+    }
+
+    /// Counts the started threads that have left, each after it gave the
+    /// answer of its call, and that [`Threads::join_left`] has not joined.
+    pub(crate) fn left_threads(&self) -> usize {
+        self.threads()
+            .running
+            .iter()
+            .filter(|waiter| waiter.left.load(Ordering::Acquire))
+            .count()
+    }
+
+    /// Records one running thread, which returns once the sender of `leave`
+    /// drops, in a list with zero spare capacity. Returns the allocations
+    /// that a test denies so that the list fails to grow, and
+    /// [`HostLockWaiters::acquire`] then waits for that thread to leave.
+    pub(crate) fn record_running_thread(&self, leave: mpsc::Receiver<()>) -> Allocations {
+        let thread = std::thread::spawn(move || {
+            assert_eq!(leave.recv(), Err(RecvError), "the test lets it return");
+        });
+        self.threads().running = vec![Waiter {
+            thread,
+            left: Arc::new(AtomicBool::new(false)),
+            interrupt: Arc::new(Interrupt::default()),
+        }];
+        Allocations::ArraysOf(Layout::new::<Waiter>())
+    }
+}
 
 /// A thread marks itself left before it returns, so its handle can still
 /// report it unfinished when the refused wait it woke tries again.
@@ -83,9 +118,12 @@ async fn a_wait_runs_on_a_thread_of_its_own() {
     let waiters = HostLockWaiters::default();
     let interrupt = Arc::new(Interrupt::default());
     let ran_on = waiters
-        .run(&interrupt, || std::thread::current().id())
+        .acquire(&interrupt)
         .await
-        .expect("the host gives a thread");
+        .expect("the host gives a thread")
+        .run(|| std::thread::current().id())
+        .await
+        .expect("the call returns");
     assert_ne!(ran_on, std::thread::current().id());
     waiters.close().await;
 }
@@ -111,7 +149,9 @@ async fn closing_ends_a_sleeping_wait_and_joins_its_thread() {
         tokio::spawn(async move {
             let ended = Arc::clone(&interrupt);
             waiters
-                .run(&interrupt, move || {
+                .acquire(&interrupt)
+                .await?
+                .run(move || {
                     entered.send(()).expect("the test waits for it");
                     set_waiting(
                         waiting.as_fd(),
@@ -142,5 +182,9 @@ async fn a_wait_after_the_close_starts_no_thread() {
     let waiters = HostLockWaiters::default();
     waiters.close().await;
     let interrupt = Arc::new(Interrupt::default());
-    assert_eq!(waiters.run(&interrupt, || ()).await, Err(Errno::NOLCK));
+    assert!(matches!(
+        waiters.acquire(&interrupt).await,
+        Err(errno) if errno == Errno::NOLCK
+    ));
+    assert_eq!(waiters.started_threads(), 0);
 }

@@ -4,6 +4,7 @@ use rustix::io::Errno;
 use voidport_memory::Memory;
 
 use super::SynthesizedFlocks;
+use crate::data::locks::tests::unreleased;
 use crate::data::locks::{Blocked, FileFlocks, LockRoom, Placed};
 use crate::host::lock::FlockMode;
 
@@ -18,7 +19,7 @@ fn place(
     wait: bool,
 ) -> Result<Placed, Errno> {
     flocks.place(
-        holder,
+        unreleased(holder),
         mode,
         wait,
         || panic!("a synthesized directory has no host directory to open"),
@@ -88,7 +89,13 @@ fn a_conversion_refused_by_another_open_loses_the_lock_it_converts() {
         "as flock(2) does, the waiting conversion holds no lock",
     );
     assert!(matches!(
-        converting.retry(1, FlockMode::Exclusive, true, LockRoom::default(), None),
+        converting.retry(
+            unreleased(1),
+            FlockMode::Exclusive,
+            true,
+            LockRoom::default(),
+            None
+        ),
         Ok(Placed::Waiting(_))
     ));
 }
@@ -125,12 +132,24 @@ fn a_waiting_request_is_placed_once_the_open_in_its_way_releases() {
         Ok(Placed::Waiting(_))
     ));
     assert!(matches!(
-        waiting.retry(2, FlockMode::Exclusive, true, LockRoom::default(), None),
+        waiting.retry(
+            unreleased(2),
+            FlockMode::Exclusive,
+            true,
+            LockRoom::default(),
+            None
+        ),
         Ok(Placed::Waiting(_))
     ));
     holding.release_holder(1);
     done(
-        waiting.retry(2, FlockMode::Exclusive, true, LockRoom::default(), None),
+        waiting.retry(
+            unreleased(2),
+            FlockMode::Exclusive,
+            true,
+            LockRoom::default(),
+            None,
+        ),
         "the holder in the way released",
     );
     assert_eq!(waiting.waiting_requests(), 0);
@@ -153,9 +172,13 @@ fn a_refused_request_wakes_no_waiter_and_a_release_wakes_it() {
         !changes.has_changed().expect("the lock lives"),
         "the refused request changed nothing"
     );
-    let Ok(Placed::Waiting(Blocked::ServerLock(changes))) =
-        waiting.retry(2, FlockMode::Exclusive, true, LockRoom::default(), None)
-    else {
+    let Ok(Placed::Waiting(Blocked::ServerLock(changes))) = waiting.retry(
+        unreleased(2),
+        FlockMode::Exclusive,
+        true,
+        LockRoom::default(),
+        None,
+    ) else {
         panic!("the first open still holds the directory");
     };
     assert!(

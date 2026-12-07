@@ -5,6 +5,7 @@ use crate::tests::ALLOC;
 use std::alloc::Layout;
 use std::fs;
 use std::os::fd::{AsFd, OwnedFd};
+use std::sync::LazyLock;
 use voidport_memory::Memory;
 use voidport_test_alloc::{Allocations, Refusal};
 use voidport_test_host::TempDir;
@@ -17,6 +18,14 @@ const READ_WRITE: LockAccess = LockAccess {
     read: true,
     write: true,
 };
+
+/// The [`HandleRelease`] of a handle that the guest never releases.
+static UNRELEASED: LazyLock<HandleRelease> = LazyLock::new(HandleRelease::default);
+
+/// A request for `holder` through a handle that the guest never releases.
+pub(super) fn unreleased(holder: u64) -> LockRequester<'static> {
+    UNRELEASED.lock_requester(holder)
+}
 
 /// A lock asked for without waiting is placed at once or refused.
 #[track_caller]
@@ -37,7 +46,14 @@ impl FileLocks {
         wait: bool,
         description: &Arc<Description>,
     ) -> Result<Placed, Errno> {
-        self.place(holder, kind, range, wait, description, LockRoom::default())
+        self.place(
+            unreleased(holder),
+            kind,
+            range,
+            wait,
+            description,
+            LockRoom::default(),
+        )
     }
 
     fn retry_with_room(
@@ -46,7 +62,35 @@ impl FileLocks {
         kind: LockKind,
         range: LockRange,
     ) -> Result<Placed, Errno> {
-        self.retry(holder, kind, range, true, LockRoom::default(), None)
+        self.retry(
+            unreleased(holder),
+            kind,
+            range,
+            true,
+            LockRoom::default(),
+            None,
+        )
+    }
+}
+
+/// The steps of [`FileLocks::wait_on_host`] around the host call, for a test
+/// that leaves a read request among the sleepers.
+impl FileLocks {
+    pub(crate) fn enter_sleeping_read(
+        &self,
+        range: LockRange,
+        interrupt: &Arc<Interrupt>,
+        place: &mut Promise,
+    ) {
+        let read = (LockKind::Read, range.as_held().expect("a valid range"));
+        self.state()
+            .sleepers
+            .enter(read, interrupt, place)
+            .expect("the place is unspent");
+    }
+
+    pub(crate) fn leave_sleepers(&self, interrupt: &Arc<Interrupt>) {
+        self.state().sleepers.leave(interrupt);
     }
 }
 
@@ -340,7 +384,16 @@ async fn a_refused_place_for_a_holder_changes_nothing_and_parks_until_a_wake() {
     let memory = Memory::host();
     let (locks, description, probe) = file_in(&memory, &scratch, "file");
     let refusal = refusing_holder_room();
-    let place = |room| locks.place(1, LockKind::Write, range(0, 9), false, &description, room);
+    let place = |room| {
+        locks.place(
+            unreleased(1),
+            LockKind::Write,
+            range(0, 9),
+            false,
+            &description,
+            room,
+        )
+    };
     let Ok(Placed::NeedsRoom(wanted)) = place(LockRoom::default()) else {
         refusal.lift();
         panic!("the host refuses a place for the holder");
@@ -378,7 +431,16 @@ async fn a_conflict_whose_waiting_holder_is_refused_a_place_parks_and_then_waits
     let places: Vec<Promise> =
         std::iter::from_fn(|| locks.state().holders.spare.places().take(1)).collect();
     let refusal = refusing_holder_room();
-    let wait = |room| locks.place(2, LockKind::Write, range(0, 9), true, &description, room);
+    let wait = |room| {
+        locks.place(
+            unreleased(2),
+            LockKind::Write,
+            range(0, 9),
+            true,
+            &description,
+            room,
+        )
+    };
     let Ok(Placed::NeedsRoom(wanted)) = wait(LockRoom::default()) else {
         refusal.lift();
         panic!("the host refuses a place for the waiting holder");
@@ -857,7 +919,7 @@ impl FileFlocks {
         description: &Arc<Description>,
     ) -> Result<Placed, Errno> {
         self.place(
-            holder,
+            unreleased(holder),
             mode,
             wait,
             || Ok(Arc::clone(description)),
@@ -1020,12 +1082,24 @@ fn a_waiting_flock_request_is_placed_once_the_holder_in_its_way_releases() {
     ));
     assert_eq!(flocks.waiting_requests(), 1);
     assert!(matches!(
-        flocks.retry(2, FlockMode::Exclusive, true, LockRoom::default(), None),
+        flocks.retry(
+            unreleased(2),
+            FlockMode::Exclusive,
+            true,
+            LockRoom::default(),
+            None
+        ),
         Ok(Placed::Waiting(_))
     ));
     flocks.release_holder(1);
     placed(
-        flocks.retry(2, FlockMode::Exclusive, true, LockRoom::default(), None),
+        flocks.retry(
+            unreleased(2),
+            FlockMode::Exclusive,
+            true,
+            LockRoom::default(),
+            None,
+        ),
         "the holder in the way released",
     );
     assert_eq!(flocks.waiting_requests(), 0);
@@ -1124,7 +1198,13 @@ fn the_last_handle_to_leave_releases_the_flock_locks_and_ends_their_waits() {
     );
     assert_eq!(
         flocks
-            .retry(2, FlockMode::Shared, true, LockRoom::default(), None)
+            .retry(
+                unreleased(2),
+                FlockMode::Shared,
+                true,
+                LockRoom::default(),
+                None
+            )
             .expect_err("the set is released"),
         Errno::BADF
     );
@@ -1141,12 +1221,18 @@ fn a_directory_takes_flock_locks_through_the_one_description_the_set_opens() {
     let flocks = Arc::new(FileFlocks::new(&Memory::host()));
     let opened = || Description::open(pinned.as_fd(), directory);
     placed(
-        flocks.place(1, FlockMode::Shared, false, opened, LockRoom::default()),
+        flocks.place(
+            unreleased(1),
+            FlockMode::Shared,
+            false,
+            opened,
+            LockRoom::default(),
+        ),
         "free",
     );
     placed(
         flocks.place(
-            2,
+            unreleased(2),
             FlockMode::Shared,
             false,
             || panic!("the set opens its description once"),
@@ -1170,7 +1256,7 @@ async fn a_refused_place_for_a_flock_holder_changes_nothing_and_parks_until_a_wa
     refusal.refuse(&holder_place);
     let place = |room| {
         flocks.place(
-            1,
+            unreleased(1),
             FlockMode::Exclusive,
             false,
             || Ok(Arc::clone(&description)),
@@ -1353,7 +1439,7 @@ fn a_request_another_opener_is_in_the_way_of_is_granted_in_its_host_call() {
     .expect("nothing else came first");
     placed(
         locks.retry(
-            2,
+            unreleased(2),
             LockKind::Write,
             range(0, 9),
             true,
@@ -1387,7 +1473,7 @@ fn a_grant_the_set_cannot_record_leaves_the_host_with_what_the_holders_hold() {
         "the grant is not recorded yet",
     );
     let recorded = locks.retry(
-        2,
+        unreleased(2),
         LockKind::Write,
         range(0, 9),
         true,
@@ -1474,7 +1560,7 @@ async fn a_write_lock_ends_the_host_call_of_an_overlapping_read_request_first() 
 
     placed(
         locks.retry(
-            1,
+            unreleased(1),
             LockKind::Write,
             range(0, 2),
             false,
@@ -1511,7 +1597,16 @@ async fn a_request_refused_a_place_among_the_sleepers_parks_and_then_sleeps() {
         .first_growth_of_vec::<sleepers::Sleeper<(LockKind, LockRange)>>()
         .expect("a sleeper has a size")];
     refusal.refuse(&first_sleeper);
-    let wait = |room| locks.place(2, LockKind::Write, range(0, 9), true, &description, room);
+    let wait = |room| {
+        locks.place(
+            unreleased(2),
+            LockKind::Write,
+            range(0, 9),
+            true,
+            &description,
+            room,
+        )
+    };
     let Ok(Placed::NeedsRoom(wanted)) = wait(LockRoom::default()) else {
         refusal.lift();
         panic!("the host refuses the request a place among the sleepers");
@@ -1546,7 +1641,7 @@ async fn a_request_refused_a_place_among_the_sleepers_parks_and_then_sleeps() {
         .expect("nothing else came first");
     placed(
         locks.retry(
-            2,
+            unreleased(2),
             LockKind::Write,
             range(0, 9),
             true,
@@ -1600,7 +1695,7 @@ fn a_flock_request_another_opener_is_in_the_way_of_is_granted_in_its_host_call()
     .expect("nothing else came first");
     placed(
         flocks.retry(
-            1,
+            unreleased(1),
             FlockMode::Shared,
             true,
             LockRoom::default(),
@@ -1611,4 +1706,283 @@ fn a_flock_request_another_opener_is_in_the_way_of_is_granted_in_its_host_call()
     drop(grant);
     assert!(flock_refused(&other, FlockMode::Exclusive));
     assert!(!flock_refused(&other, FlockMode::Shared));
+}
+
+/// [`FileFlocks::retry`] fails with `EBADF` after the guest released the handle
+/// that carried the request, also after the blocking holder unlocks.
+#[test]
+fn a_waiting_flock_request_through_a_released_handle_never_takes_the_lock() {
+    let scratch = TempDir::new("flocks");
+    let (flocks, description, other) = flock_file(&scratch, "file");
+    placed(
+        flocks.place_with_room(1, FlockMode::Exclusive, false, &description),
+        "free",
+    );
+    let handle_release = HandleRelease::default();
+    let waiting = handle_release.lock_requester(2);
+    let retry = || {
+        flocks.retry(
+            waiting,
+            FlockMode::Exclusive,
+            true,
+            LockRoom::default(),
+            None,
+        )
+    };
+    assert!(matches!(
+        flocks.place(
+            waiting,
+            FlockMode::Exclusive,
+            true,
+            || Ok(Arc::clone(&description)),
+            LockRoom::default(),
+        ),
+        Ok(Placed::Waiting(_))
+    ));
+
+    handle_release.release();
+    assert_eq!(retry().expect_err("the handle is released"), Errno::BADF);
+    flocks.release_holder(1);
+    assert_eq!(
+        retry().expect_err("the handle is released"),
+        Errno::BADF,
+        "the blocking holder unlocked, and the request still fails"
+    );
+    flocks.abandon(waiting.holder);
+    assert!(flocks.state().holders.map.is_empty());
+    assert!(
+        !flock_refused(&other, FlockMode::Exclusive),
+        "the host file is free to `flock`"
+    );
+}
+
+/// [`a_waiting_flock_request_through_a_released_handle_never_takes_the_lock`]
+/// for a record lock that an open file description owns.
+#[test]
+fn a_waiting_record_request_through_a_released_handle_never_takes_the_lock() {
+    let scratch = TempDir::new("locks");
+    let (locks, description, probe) = file(&scratch, "file");
+    placed(
+        locks.place_with_room(1, LockKind::Write, range(0, 9), false, &description),
+        "free",
+    );
+    let handle_release = HandleRelease::default();
+    let waiting = handle_release.lock_requester(2);
+    let retry = || {
+        locks.retry(
+            waiting,
+            LockKind::Write,
+            range(0, 9),
+            true,
+            LockRoom::default(),
+            None,
+        )
+    };
+    assert!(matches!(
+        locks.place(
+            waiting,
+            LockKind::Write,
+            range(0, 9),
+            true,
+            &description,
+            LockRoom::default(),
+        ),
+        Ok(Placed::Waiting(_))
+    ));
+
+    handle_release.release();
+    assert_eq!(retry().expect_err("the handle is released"), Errno::BADF);
+    locks.release_holder(1);
+    assert_eq!(
+        retry().expect_err("the handle is released"),
+        Errno::BADF,
+        "the blocking holder unlocked, and the request still fails"
+    );
+    locks.abandon(waiting.holder);
+    assert!(locks.state().holders.map.is_empty());
+    assert!(!taken(&probe, range(0, 9)), "the range is free on the host");
+}
+
+/// [`FileLocks::unlock`], also through [`FileLocks::place`], fails with
+/// `EBADF` after the guest released the handle that carried the request, and
+/// leaves the record lock that the lock owner placed through another handle.
+#[test]
+fn a_record_unlock_through_a_released_handle_fails_with_ebadf_and_unlocks_nothing() {
+    let scratch = TempDir::new("locks");
+    let (locks, description, probe) = file(&scratch, "file");
+    let owner = 7;
+    placed(
+        locks.place_with_room(owner, LockKind::Write, range(0, 9), false, &description),
+        "free",
+    );
+    let handle_release = HandleRelease::default();
+    let released = handle_release.lock_requester(owner);
+    handle_release.release();
+
+    let unlocked = locks.unlock(released, range(0, 9), LockRoom::default());
+    assert_eq!(unlocked.expect_err("the handle is released"), Errno::BADF);
+    let placed_unlock = locks.place(
+        released,
+        LockKind::Unlock,
+        range(0, 9),
+        false,
+        &description,
+        LockRoom::default(),
+    );
+    assert_eq!(
+        placed_unlock.expect_err("the handle is released"),
+        Errno::BADF
+    );
+    assert!(
+        taken(&probe, range(0, 9)),
+        "the owner keeps its lock on the host"
+    );
+    assert_eq!(
+        locks
+            .place_with_room(2, LockKind::Write, range(0, 9), false, &description)
+            .expect_err("the owner keeps its lock in the set"),
+        Errno::AGAIN
+    );
+    placed(
+        locks.place_with_room(owner, LockKind::Unlock, range(0, 9), false, &description),
+        "the owner unlocks through the handle it locked through",
+    );
+    assert!(!taken(&probe, range(0, 9)), "the range is free on the host");
+}
+
+/// [`FileFlocks::unlock`] fails with `EBADF` after the guest released the
+/// handle that carried the request. The lock of the handle stays until
+/// [`FileFlocks::release_holder`] unlocks it, as `Release` does.
+#[test]
+fn a_flock_unlock_through_a_released_handle_fails_with_ebadf_and_unlocks_nothing() {
+    let scratch = TempDir::new("flocks");
+    let (flocks, description, other) = flock_file(&scratch, "file");
+    let handle_release = HandleRelease::default();
+    let holding = handle_release.lock_requester(2);
+    placed(
+        flocks.place(
+            holding,
+            FlockMode::Exclusive,
+            false,
+            || Ok(Arc::clone(&description)),
+            LockRoom::default(),
+        ),
+        "free",
+    );
+    handle_release.release();
+
+    assert_eq!(
+        flocks.unlock(holding).expect_err("the handle is released"),
+        Errno::BADF
+    );
+    assert!(
+        flock_refused(&other, FlockMode::Shared),
+        "the handle keeps its lock on the host"
+    );
+    assert_eq!(
+        flocks
+            .place_with_room(1, FlockMode::Shared, false, &description)
+            .expect_err("the handle keeps its lock in the set"),
+        Errno::AGAIN
+    );
+    flocks.release_holder(holding.holder);
+    assert!(
+        !flock_refused(&other, FlockMode::Exclusive),
+        "the host file is free to `flock`"
+    );
+}
+
+/// The host call grants the record lock, and the guest releases the handle
+/// before [`FileLocks::retry`] records the lock. The retry fails with `EBADF`,
+/// and dropping the [`HostGrant`] unlocks the range on the host.
+#[test]
+fn a_record_retry_with_a_host_grant_through_a_released_handle_unlocks_the_host() {
+    let scratch = TempDir::new("locks");
+    let (locks, description, probe) = file(&scratch, "file");
+    set(probe.as_fd(), LockKind::Write, range(0, 9)).expect("free");
+    let handle_release = HandleRelease::default();
+    let waiting = handle_release.lock_requester(2);
+    let place = sleeper_place(locks.place(
+        waiting,
+        LockKind::Write,
+        range(0, 9),
+        true,
+        &description,
+        LockRoom::default(),
+    ));
+    set(probe.as_fd(), LockKind::Unlock, range(0, 9)).expect("releasable");
+    let interrupt = Arc::new(Interrupt::default());
+    let mut grant = locks
+        .wait_on_host(
+            waiting.holder,
+            LockKind::Write,
+            range(0, 9),
+            &interrupt,
+            place,
+        )
+        .expect("the host call succeeds")
+        .expect("the host call returns a `HostGrant`");
+    assert!(taken(&probe, range(0, 9)), "the host call placed the lock");
+
+    handle_release.release();
+    let retried = locks.retry(
+        waiting,
+        LockKind::Write,
+        range(0, 9),
+        true,
+        LockRoom::default(),
+        Some(&mut grant),
+    );
+    assert_eq!(retried.expect_err("the handle is released"), Errno::BADF);
+    drop(grant);
+    assert!(!taken(&probe, range(0, 9)), "the range is free on the host");
+    locks.abandon(waiting.holder);
+    assert_eq!(locks.waiting_requests(), 0);
+    assert!(locks.state().holders.map.is_empty());
+}
+
+/// [`a_record_retry_with_a_host_grant_through_a_released_handle_unlocks_the_host`]
+/// for a `flock(2)` lock and [`FileFlocks::retry`].
+#[test]
+fn a_flock_retry_with_a_host_grant_through_a_released_handle_unlocks_the_host() {
+    let scratch = TempDir::new("flocks");
+    let (flocks, description, other) = flock_file(&scratch, "file");
+    set_flock(other.as_fd(), FlockMode::Exclusive).expect("free");
+    let handle_release = HandleRelease::default();
+    let waiting = handle_release.lock_requester(2);
+    let place = sleeper_place(flocks.place(
+        waiting,
+        FlockMode::Exclusive,
+        true,
+        || Ok(Arc::clone(&description)),
+        LockRoom::default(),
+    ));
+    remove_flock(other.as_fd()).expect("releasable");
+    let interrupt = Arc::new(Interrupt::default());
+    let mut grant = flocks
+        .wait_on_host(waiting.holder, FlockMode::Exclusive, &interrupt, place)
+        .expect("the host call succeeds")
+        .expect("the host call returns a `HostGrant`");
+    assert!(
+        flock_refused(&other, FlockMode::Shared),
+        "the host call placed the lock"
+    );
+
+    handle_release.release();
+    let retried = flocks.retry(
+        waiting,
+        FlockMode::Exclusive,
+        true,
+        LockRoom::default(),
+        Some(&mut grant),
+    );
+    assert_eq!(retried.expect_err("the handle is released"), Errno::BADF);
+    drop(grant);
+    assert!(
+        !flock_refused(&other, FlockMode::Exclusive),
+        "the host file is free to `flock`"
+    );
+    flocks.abandon(waiting.holder);
+    assert_eq!(flocks.waiting_requests(), 0);
+    assert!(flocks.state().holders.map.is_empty());
 }

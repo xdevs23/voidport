@@ -23,6 +23,7 @@ mod listing;
 mod privileged_bits;
 mod readahead;
 mod reclaim;
+mod released_lock_waits;
 mod removed_names;
 mod startup;
 mod state;

@@ -24,7 +24,8 @@ use crate::data::cache::{Grant, Pages, Unserved};
 use crate::data::descriptor_budget::AskedBack;
 use crate::data::handle::{Backing, DirHandle, DirectoryFlocks, FileHandle, Handle};
 use crate::data::locks::{
-    Blocked, FileFlocks, FileLocks, HostGrant, HostLockWaiters, Leaving, LockRoom, Placed, Wanted,
+    Blocked, FileFlocks, FileLocks, HostGrant, HostLockWaiters, Leaving, LockRequester, LockRoom,
+    Placed, Released, WaitingThread, Wanted,
 };
 use crate::data::node::Node;
 use crate::data::session::{Link, Session};
@@ -200,15 +201,22 @@ pub fn relinquish(context: &Context<'_>, _request: Request<'_, RelinquishRequest
 /// The lock set of the file outlives the handle while another handle on the
 /// file is open, because a lock belongs to its holder for the whole file. Once
 /// the last handle goes, every lock in the set is released.
+///
+/// `Release` removes the handle from the table before it unlocks the locks
+/// placed through the handle, so a later lock request does not find the
+/// handle. A request that found the handle earlier fails with `EBADF` after
+/// [`Handle::release`] calls [`crate::data::locks::HandleRelease::release`],
+/// unless the set recorded the lock before that call. `Release` then unlocks
+/// that lock when it is the `flock(2)` lock of the handle or a record lock of
+/// `lock_owner`.
 pub fn release(context: &Context<'_>, request: Request<'_, ReleaseRequest>) -> OpResult {
     let body = request.body();
     let handle = body.handle.get();
-    let released = context.session.handles().get(handle);
+    let released = context.session.handles().remove(handle);
     if let Some(released) = released {
         let unlocks = body.release_flags.get() & release_flags::UNLOCK != 0;
-        released.release_locks(handle, unlocks.then_some(body.lock_owner.get()));
+        released.release(handle, unlocks.then_some(body.lock_owner.get()));
     }
-    let _known = context.session.handles().remove(handle);
     context.reply(&ReleaseResponse {})
 }
 
@@ -334,10 +342,11 @@ fn set_record_lock(
     let (kind, range) = lock_request(&body.lock)?;
     file.permits(kind)?;
     let holder = body.lock.owner.get();
+    let requester = file.lock_requester(holder);
     let placed = match kind {
-        LockKind::Unlock => file.locks().unlock(holder, range, room)?,
+        LockKind::Unlock => file.locks().unlock(requester, range, room)?,
         LockKind::Read | LockKind::Write => file.locks().place(
-            holder,
+            requester,
             kind,
             range,
             waits(body),
@@ -345,7 +354,7 @@ fn set_record_lock(
             room,
         )?,
     };
-    locked(context, placed, holder, waits(body), || {
+    locked(context, placed, requester, waits(body), || {
         WaitedLock::Record {
             locks: Arc::downgrade(file.locks()),
             kind,
@@ -360,7 +369,7 @@ fn set_record_lock(
 /// A regular file lends the `flock` set the description of its handle. A
 /// directory handle has none, so the set opens the directory, through the path
 /// descriptor of its node: that is looked up before the set is locked, since
-/// the handle table drops the sets of the handles it removes while it is
+/// the handle table drops the sets of the handles it clears while it is
 /// locked. A directory the namespace synthesizes has no path descriptor, and
 /// its set opens nothing.
 fn set_flock(
@@ -372,22 +381,23 @@ fn set_flock(
     let handle = context.session.handles().get(holder);
     let handle = handle.ok_or(Errno::BADF)?;
     let flocks = handle.flocks();
+    let requester = handle.lock_requester(holder);
     let Some(mode) = FlockMode::of(lock_kind(&body.lock)?) else {
-        flocks.release_holder(holder);
+        flocks.unlock(requester)?;
         return Ok(Locked::Answered(context.reply(&SetlkResponse {})?));
     };
     let wait = waits(body);
     let placed = match &handle {
         Handle::File(file) => {
             let lent = file.lock_description()?;
-            flocks.place(holder, mode, wait, || Ok(lent), room)?
+            flocks.place(requester, mode, wait, || Ok(lent), room)?
         }
         Handle::Directory(_) => {
             let pinned = directory_descriptor(context.session, body.handle.get())?;
             place_directory_flock(
                 context.session,
                 flocks,
-                holder,
+                requester,
                 mode,
                 wait,
                 pinned.as_ref(),
@@ -395,7 +405,7 @@ fn set_flock(
             )?
         }
     };
-    locked(context, placed, holder, wait, || WaitedLock::Flock {
+    locked(context, placed, requester, wait, || WaitedLock::Flock {
         flocks: Arc::downgrade(flocks),
         mode,
     })
@@ -408,7 +418,7 @@ fn set_flock(
 fn place_directory_flock(
     session: &Session,
     flocks: &Arc<FileFlocks>,
-    holder: u64,
+    requester: LockRequester<'_>,
     mode: FlockMode,
     wait: bool,
     pinned: Option<&NodeFd>,
@@ -428,7 +438,7 @@ fn place_directory_flock(
                     failed.errno
                 })
         };
-        let placed = flocks.place(holder, mode, wait, opened, std::mem::take(&mut room));
+        let placed = flocks.place(requester, mode, wait, opened, std::mem::take(&mut room));
         if !asked.asks_a_lease() {
             return placed;
         }
@@ -451,7 +461,7 @@ fn directory_descriptor(session: &Session, handle: u64) -> Result<Option<NodeFd>
 fn locked(
     context: &Context<'_>,
     placed: Placed,
-    holder: u64,
+    requester: LockRequester<'_>,
     blocking: bool,
     waited: impl FnOnce() -> WaitedLock,
 ) -> Result<Locked, Unserved> {
@@ -460,7 +470,8 @@ fn locked(
         Placed::NeedsRoom(needed) => Ok(Locked::NeedsRoom(needed)),
         Placed::Waiting(blocked) => Ok(Locked::Waiting(LockWait {
             lock: waited(),
-            holder,
+            holder: requester.holder,
+            released: requester.released.clone(),
             blocking,
             blocked: Some(blocked),
             request_id: context.request_id,
@@ -485,6 +496,7 @@ fn locked(
 pub struct LockWait {
     lock: WaitedLock,
     holder: u64,
+    released: Released,
     /// Whether the request asked to wait for a lock in its way.
     blocking: bool,
     /// What the first try of the request met, which the wait starts with.
@@ -522,8 +534,9 @@ impl LockWait {
     /// Dropping the returned future cancels the wait: the connection is gone, so
     /// nothing is answered, and a host call the wait sleeps in ends. A close of
     /// another descriptor of the lock holder releases its locks and leaves this
-    /// wait waiting, as it does locally. The close of the last handle of the
-    /// session on the file ends it with `EBADF`.
+    /// wait waiting, as it does locally. The request ends with `EBADF` when the
+    /// guest releases the handle that carried the request, and when the session
+    /// closes the last handle on the file.
     ///
     /// A grant of the host is recorded through `link` as well, so a close
     /// recorded first gives it back. No wait holds `link`, a thread of the
@@ -544,8 +557,8 @@ impl LockWait {
             drop(queued.take());
             match attempt {
                 Ok(Placed::Done) => return Some(self.finish(Ok(()))),
-                // The attempt is made again at once with the room. A set that
-                // is gone ends the wait in that attempt.
+                // The loop retries at once with the room. A set that is gone
+                // or a released handle fails that retry with `EBADF`.
                 Ok(Placed::NeedsRoom(wanted)) => room = wanted.obtain().await,
                 Ok(Placed::Waiting(waiting)) => blocked = Some(waiting),
                 Err(error) => return Some(self.finish(Err(error))),
@@ -555,7 +568,14 @@ impl LockWait {
 
     /// Waits on what blocked the last try. A grant of the host goes to
     /// `grant`, and a request queued ahead of sleepers stays queued in
-    /// `queued`, both until the next try. `EBADF` once the set is gone.
+    /// `queued`, both until the next try. Fails with `EBADF` once the set is
+    /// gone or the guest released the handle that carried the request.
+    ///
+    /// `Release` before [`HostLockWaiters::acquire`] returns a thread fails the
+    /// request with `EBADF` without starting a thread. `Release` after the
+    /// thread received the host call interrupts that call and awaits the
+    /// return, so dropping the returned [`HostGrant`] unlocks what the call
+    /// placed before the reply and before the request leaves the set.
     async fn wait_on(
         &self,
         blocked: Blocked,
@@ -563,38 +583,68 @@ impl LockWait {
         queued: &mut Option<Leaving>,
     ) -> Result<(), Errno> {
         match blocked {
-            Blocked::ServerLock(mut changes) => changes.changed().await.map_err(|_| Errno::BADF),
+            Blocked::ServerLock(mut changes) => self
+                .unless_released(changes.changed())
+                .await?
+                .map_err(|_| Errno::BADF),
             Blocked::Sleepers(mut leaving) => {
-                leaving.left().await.map_err(|_| Errno::BADF)?;
+                self.unless_released(leaving.left())
+                    .await?
+                    .map_err(|_| Errno::BADF)?;
                 *queued = Some(leaving);
                 Ok(())
             }
             Blocked::HostLock(place) => {
-                *grant = self.wait_on_host(place).await?;
-                Ok(())
+                let thread = self
+                    .unless_released(self.waiters.acquire(&self.interrupt))
+                    .await??;
+                let mut sleeping = std::pin::pin!(self.sleep_on_host(thread, place));
+                tokio::select! {
+                    biased;
+                    () = self.released.released() => {}
+                    slept = &mut sleeping => {
+                        *grant = slept?;
+                        return Ok(());
+                    }
+                }
+                self.interrupt.cancel();
+                drop(sleeping.await);
+                Err(Errno::BADF)
             }
         }
     }
 
-    /// Sleeps in the host call on a thread of its own, on `place` among the
-    /// sleepers of the set.
-    async fn wait_on_host(&self, place: Promise) -> Result<Option<HostGrant>, Errno> {
+    /// Returns the output of `wait`, or `EBADF` after the guest released the
+    /// handle that carried the request. Drops `wait` on `EBADF`.
+    async fn unless_released<T>(&self, wait: impl Future<Output = T>) -> Result<T, Errno> {
+        tokio::select! {
+            biased;
+            () = self.released.released() => Err(Errno::BADF),
+            done = wait => Ok(done),
+        }
+    }
+
+    /// Sends the host call to `thread` before `sleep_on_host` returns, to
+    /// sleep on `place` among the sleepers of the set.
+    fn sleep_on_host(
+        &self,
+        thread: WaitingThread,
+        place: Promise,
+    ) -> impl Future<Output = Result<Option<HostGrant>, Errno>> {
         let lock = self.lock.clone();
         let holder = self.holder;
         let interrupt = Arc::clone(&self.interrupt);
-        self.waiters
-            .run(&self.interrupt, move || match lock {
-                WaitedLock::Record { locks, kind, range } => locks
-                    .upgrade()
-                    .ok_or(Errno::BADF)?
-                    .wait_on_host(holder, kind, range, &interrupt, place),
-                WaitedLock::Flock { flocks, mode } => flocks
-                    .upgrade()
-                    .ok_or(Errno::BADF)?
-                    .wait_on_host(holder, mode, &interrupt, place),
-            })
-            .await
-            .and_then(std::convert::identity)
+        let answered = thread.run(move || match lock {
+            WaitedLock::Record { locks, kind, range } => locks
+                .upgrade()
+                .ok_or(Errno::BADF)?
+                .wait_on_host(holder, kind, range, &interrupt, place),
+            WaitedLock::Flock { flocks, mode } => flocks
+                .upgrade()
+                .ok_or(Errno::BADF)?
+                .wait_on_host(holder, mode, &interrupt, place),
+        });
+        async move { answered.await.and_then(std::convert::identity) }
     }
 
     fn finish(&mut self, outcome: Result<(), Errno>) -> Result<FixedFrame, FramingError> {
@@ -617,9 +667,13 @@ impl LockWait {
         grant: Option<&mut HostGrant>,
     ) -> Result<Placed, Errno> {
         let room = room.unwrap_or_default();
+        let requester = LockRequester {
+            holder: self.holder,
+            released: &self.released,
+        };
         match &self.lock {
             WaitedLock::Record { locks, kind, range } => locks.upgrade().ok_or(Errno::BADF)?.retry(
-                self.holder,
+                requester,
                 *kind,
                 *range,
                 self.blocking,
@@ -627,7 +681,7 @@ impl LockWait {
                 grant,
             ),
             WaitedLock::Flock { flocks, mode } => flocks.upgrade().ok_or(Errno::BADF)?.retry(
-                self.holder,
+                requester,
                 *mode,
                 self.blocking,
                 room,
@@ -745,7 +799,9 @@ fn conflict_reply(request: &FileLock, conflict: Option<Conflict>) -> FileLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::locks::HandleRelease;
     use rustix::fs::Mode;
+    use std::task::Poll;
 
     fn cached_flags(raw: u32) -> OFlags {
         open_flags(raw, HostDirectIo::Cached)
@@ -863,6 +919,458 @@ mod tests {
         assert_eq!(held.lock_type.get(), lock_type::READ);
         assert_eq!((held.start.get(), held.end.get()), (0, 3));
         assert_eq!(held.pid.get().cast_signed(), -1);
+    }
+
+    /// A host file, with the description the session locks through and the
+    /// description of another opener.
+    fn lockable(scratch: &voidport_test_host::TempDir) -> (Arc<Description>, OwnedFd) {
+        let path = scratch.write("file", &[0u8; 64]);
+        let pinned =
+            rustix::fs::open(&path, OFlags::PATH, Mode::empty()).expect("the file opens by path");
+        let description =
+            Description::open(pinned.as_fd(), OFlags::RDWR).expect("the file reopens");
+        let other_opener =
+            rustix::fs::open(&path, OFlags::RDWR, Mode::empty()).expect("the file opens");
+        (description, other_opener)
+    }
+
+    /// The [`LockWait`] that a waiting `Setlk` returns.
+    fn lock_wait(lock: WaitedLock, requester: LockRequester<'_>, blocked: Blocked) -> LockWait {
+        LockWait {
+            lock,
+            holder: requester.holder,
+            released: requester.released.clone(),
+            blocking: true,
+            blocked: Some(blocked),
+            request_id: 9,
+            waiters: Arc::default(),
+            interrupt: Arc::default(),
+            settled: false,
+        }
+    }
+
+    /// The status of the reply that [`LockWait::settle`] returns.
+    #[track_caller]
+    fn status(settled: Option<Result<FixedFrame, FramingError>>) -> i32 {
+        let reply = settled
+            .expect("the server replies to the request")
+            .expect("the reply encodes");
+        voidport_proto::frame::Frame::parse(&reply, &voidport_linux_limits::LIMITS)
+            .expect("a well-framed reply")
+            .status()
+            .expect("a reply")
+    }
+
+    const BADF: i32 = -Errno::BADF.raw_os_error();
+
+    /// A `flock` set of the file of `description`, where holder 1 has the
+    /// exclusive lock, and the [`LockWait`] of an exclusive request of
+    /// `requester`.
+    fn waiting_behind_another_holder(
+        description: &Arc<Description>,
+        requester: LockRequester<'_>,
+    ) -> (Arc<FileFlocks>, LockWait) {
+        let flocks = Arc::new(FileFlocks::new(&voidport_memory::Memory::host()));
+        let place = |requester, wait| {
+            flocks.place(
+                requester,
+                FlockMode::Exclusive,
+                wait,
+                || Ok(Arc::clone(description)),
+                LockRoom::default(),
+            )
+        };
+        let holding = HandleRelease::default();
+        assert!(
+            matches!(place(holding.lock_requester(1), false), Ok(Placed::Done)),
+            "free"
+        );
+        let Ok(Placed::Waiting(blocked)) = place(requester, true) else {
+            panic!("holder 1 blocks the request");
+        };
+        let wait = lock_wait(
+            WaitedLock::Flock {
+                flocks: Arc::downgrade(&flocks),
+                mode: FlockMode::Exclusive,
+            },
+            requester,
+            blocked,
+        );
+        (flocks, wait)
+    }
+
+    /// A `flock` set of the file of `description`, where `other_opener` has the
+    /// exclusive lock on the host, and the [`LockWait`] of an exclusive request
+    /// of `requester` blocked by that host lock.
+    fn waiting_on_the_host(
+        description: &Arc<Description>,
+        other_opener: &OwnedFd,
+        requester: LockRequester<'_>,
+    ) -> (Arc<FileFlocks>, LockWait) {
+        crate::host::lock::set_flock(other_opener.as_fd(), FlockMode::Exclusive).expect("free");
+        let flocks = Arc::new(FileFlocks::new(&voidport_memory::Memory::host()));
+        let placed = flocks.place(
+            requester,
+            FlockMode::Exclusive,
+            true,
+            || Ok(Arc::clone(description)),
+            LockRoom::default(),
+        );
+        let Ok(Placed::Waiting(blocked @ Blocked::HostLock(_))) = placed else {
+            panic!("the host lock of another opener blocks the request, not {placed:?}");
+        };
+        let wait = lock_wait(
+            WaitedLock::Flock {
+                flocks: Arc::downgrade(&flocks),
+                mode: FlockMode::Exclusive,
+            },
+            requester,
+            blocked,
+        );
+        (flocks, wait)
+    }
+
+    /// [`Handle::release`] calls [`HandleRelease::release`] and then
+    /// [`FileFlocks::release_holder`] for the handle.
+    fn release_handle(handle_release: &HandleRelease, flocks: &FileFlocks, holder: u64) {
+        handle_release.release();
+        flocks.release_holder(holder);
+    }
+
+    /// `Release` ends a `flock` request that waits for another holder of the
+    /// set while that holder still has the lock.
+    #[tokio::test]
+    async fn release_ends_a_flock_request_waiting_on_another_holder_with_ebadf() {
+        let scratch = voidport_test_host::TempDir::new("lock-wait");
+        let (description, other_opener) = lockable(&scratch);
+        let handle_release = HandleRelease::default();
+        let waiting = handle_release.lock_requester(2);
+        let (flocks, wait) = waiting_behind_another_holder(&description, waiting);
+        let link = Link::new(1);
+        let mut settled = std::pin::pin!(wait.settle(&link));
+        assert!(crate::data::tests::pending(&mut settled).await, "it waits");
+
+        release_handle(&handle_release, &flocks, waiting.holder);
+        assert_eq!(status(settled.await), BADF);
+        assert_eq!(flocks.waiting_requests(), 0, "the request left the set");
+        flocks.release_holder(1);
+        crate::host::lock::set_flock(other_opener.as_fd(), FlockMode::Exclusive)
+            .expect("the host file is free to `flock`");
+    }
+
+    /// `Release` interrupts the host call of a `flock` request while the host
+    /// lock of another opener still blocks the request.
+    #[tokio::test]
+    async fn release_ends_a_flock_request_sleeping_on_the_host_with_ebadf() {
+        let scratch = voidport_test_host::TempDir::new("lock-wait-host");
+        let (description, other_opener) = lockable(&scratch);
+        let handle_release = HandleRelease::default();
+        let waiting = handle_release.lock_requester(2);
+        let (flocks, wait) = waiting_on_the_host(&description, &other_opener, waiting);
+        let waiters = Arc::clone(&wait.waiters);
+        let link = Link::new(1);
+        let mut settled = std::pin::pin!(wait.settle(&link));
+        assert!(crate::data::tests::pending(&mut settled).await, "it waits");
+        assert_eq!(waiters.started_threads(), 1, "the host call has a thread");
+
+        release_handle(&handle_release, &flocks, waiting.holder);
+        assert_eq!(status(settled.await), BADF);
+        assert_eq!(flocks.waiting_requests(), 0, "the request left the set");
+        crate::host::lock::remove_flock(other_opener.as_fd()).expect("unlocks");
+        crate::host::lock::set_flock(other_opener.as_fd(), FlockMode::Exclusive)
+            .expect("the host file is free to `flock`");
+    }
+
+    /// The host grants a record lock request that waits on the host lock of
+    /// another opener, and the thread gives that [`HostGrant`] to the request
+    /// while [`LockWait::settle`] is not polled. `Release` then still ends the
+    /// request with `EBADF`, and the dropped grant unlocks the range on the
+    /// host before the reply. Holder 1 keeps a lock elsewhere in the file, so
+    /// the set keeps its description locked and only the grant can unlock the
+    /// range.
+    #[tokio::test]
+    async fn release_after_the_host_granted_a_waiting_request_unlocks_the_grant() {
+        let scratch = voidport_test_host::TempDir::new("lock-wait-host-granted");
+        let (description, other_opener) = lockable(&scratch);
+        let (requested, kept) = (LockRange::new(0, 9), LockRange::new(20, 29));
+        let locks = Arc::new(FileLocks::new(&voidport_memory::Memory::host()));
+        let place = |requester, range, wait| {
+            locks.place(
+                requester,
+                LockKind::Write,
+                range,
+                wait,
+                &description,
+                LockRoom::default(),
+            )
+        };
+        let holding = HandleRelease::default();
+        assert!(
+            matches!(
+                place(holding.lock_requester(1), kept, false),
+                Ok(Placed::Done)
+            ),
+            "free"
+        );
+        crate::host::lock::set(other_opener.as_fd(), LockKind::Write, requested).expect("free");
+        let handle_release = HandleRelease::default();
+        let waiting = handle_release.lock_requester(2);
+        let placed = place(waiting, requested, true);
+        let Ok(Placed::Waiting(blocked @ Blocked::HostLock(_))) = placed else {
+            panic!("the host lock of another opener blocks the request, not {placed:?}");
+        };
+        let wait = lock_wait(
+            WaitedLock::Record {
+                locks: Arc::downgrade(&locks),
+                kind: LockKind::Write,
+                range: requested,
+            },
+            waiting,
+            blocked,
+        );
+        let waiters = Arc::clone(&wait.waiters);
+        let link = Link::new(1);
+        let mut settled = std::pin::pin!(wait.settle(&link));
+        assert!(crate::data::tests::pending(&mut settled).await, "it waits");
+        assert_eq!(waiters.started_threads(), 1, "the host call has a thread");
+        let taken = |range| crate::host::lock::test(other_opener.as_fd(), LockKind::Write, range);
+
+        crate::host::lock::set(other_opener.as_fd(), LockKind::Unlock, requested).expect("unlocks");
+        // The thread leaves after it gave its answer, and its host call either
+        // placed the lock or ended, so the wait ends without the runtime.
+        while waiters.left_threads() == 0 {
+            std::thread::yield_now();
+        }
+        assert!(
+            matches!(taken(requested), Ok(Some(_))),
+            "the host call placed the lock"
+        );
+        handle_release.release();
+        assert_eq!(status(settled.await), BADF);
+        assert_eq!(taken(requested), Ok(None), "the grant was unlocked");
+        assert!(
+            matches!(taken(kept), Ok(Some(_))),
+            "holder 1 keeps its lock"
+        );
+        assert_eq!(locks.waiting_requests(), 0, "the request left the set");
+        locks.release_holder(1);
+    }
+
+    /// `Release` before the first poll of [`LockWait::settle`] ends a request
+    /// that the host lock of another opener blocks, without starting a thread.
+    #[tokio::test]
+    async fn release_before_the_first_poll_ends_a_host_lock_request_without_starting_a_thread() {
+        let scratch = voidport_test_host::TempDir::new("lock-wait-host-released");
+        let (description, other_opener) = lockable(&scratch);
+        let handle_release = HandleRelease::default();
+        let waiting = handle_release.lock_requester(2);
+        let (flocks, wait) = waiting_on_the_host(&description, &other_opener, waiting);
+        let waiters = Arc::clone(&wait.waiters);
+
+        release_handle(&handle_release, &flocks, waiting.holder);
+        assert_eq!(status(wait.settle(&Link::new(1)).await), BADF);
+        assert_eq!(waiters.started_threads(), 0);
+        assert_eq!(flocks.waiting_requests(), 0, "the request left the set");
+        crate::host::lock::remove_flock(other_opener.as_fd()).expect("unlocks");
+    }
+
+    /// Starting a thread fails while another thread runs, so
+    /// [`HostLockWaiters::acquire`] waits for that thread to leave. `Release`
+    /// ends the request with `EBADF` before that thread leaves.
+    #[tokio::test]
+    async fn release_ends_a_host_lock_request_waiting_for_a_thread_with_ebadf() {
+        let scratch = voidport_test_host::TempDir::new("lock-wait-host-thread");
+        let (description, other_opener) = lockable(&scratch);
+        let handle_release = HandleRelease::default();
+        let waiting = handle_release.lock_requester(2);
+        let (flocks, wait) = waiting_on_the_host(&description, &other_opener, waiting);
+        let waiters = Arc::clone(&wait.waiters);
+        let (leave, leaves) = std::sync::mpsc::channel();
+        let thread_list_growth = waiters.record_running_thread(leaves);
+        let link = Link::new(1);
+        let mut settled = std::pin::pin!(wait.settle(&link));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let refusal = crate::tests::ALLOC.refusal();
+        refusal.refuse(&[thread_list_growth]);
+        let first_poll = settled.as_mut().poll(&mut context);
+        refusal.lift();
+        assert!(first_poll.is_pending(), "it waits for the running thread");
+        assert!(refusal.refused() > 0, "growing the thread list failed");
+
+        release_handle(&handle_release, &flocks, waiting.holder);
+        let Poll::Ready(settled) = settled.as_mut().poll(&mut context) else {
+            panic!("`Release` ends the request");
+        };
+        assert_eq!(status(settled), BADF);
+        assert_eq!(
+            waiters.started_threads(),
+            1,
+            "only the recorded thread runs"
+        );
+        assert_eq!(flocks.waiting_requests(), 0, "the request left the set");
+        drop(leave);
+        waiters.close().await;
+        crate::host::lock::remove_flock(other_opener.as_fd()).expect("unlocks");
+    }
+
+    /// A write request queues ahead of a read request among the sleepers and
+    /// waits for that sleeper to leave ([`Blocked::Sleepers`]). `Release` ends
+    /// the write request with `EBADF`, and dropping [`Leaving`] wakes the read
+    /// request that waits behind the write request.
+    #[tokio::test]
+    async fn release_ends_a_record_request_waiting_for_sleepers_and_wakes_the_queued_read() {
+        let scratch = voidport_test_host::TempDir::new("lock-wait-sleepers");
+        let (description, other_opener) = lockable(&scratch);
+        let host_lock = LockRange::new(5, 5);
+        crate::host::lock::set(other_opener.as_fd(), LockKind::Write, host_lock).expect("free");
+        let locks = Arc::new(FileLocks::new(&voidport_memory::Memory::host()));
+        let reading = HandleRelease::default();
+        let read = |room| {
+            locks.retry(
+                reading.lock_requester(2),
+                LockKind::Read,
+                LockRange::new(0, 9),
+                true,
+                room,
+                None,
+            )
+        };
+        let placed_read = locks.place(
+            reading.lock_requester(2),
+            LockKind::Read,
+            LockRange::new(0, 9),
+            true,
+            &description,
+            LockRoom::default(),
+        );
+        let Ok(Placed::Waiting(Blocked::HostLock(mut place))) = placed_read else {
+            panic!("the host lock blocks the read request, not {placed_read:?}");
+        };
+        let sleeping = Arc::new(Interrupt::default());
+        locks.enter_sleeping_read(LockRange::new(0, 9), &sleeping, &mut place);
+        let handle_release = HandleRelease::default();
+        let writing = handle_release.lock_requester(1);
+        let placed_write = locks.place(
+            writing,
+            LockKind::Write,
+            LockRange::new(0, 2),
+            true,
+            &description,
+            LockRoom::default(),
+        );
+        let Ok(Placed::Waiting(blocked @ Blocked::Sleepers(_))) = placed_write else {
+            panic!("the sleeping read request blocks the write request, not {placed_write:?}");
+        };
+        let wait = lock_wait(
+            WaitedLock::Record {
+                locks: Arc::downgrade(&locks),
+                kind: LockKind::Write,
+                range: LockRange::new(0, 2),
+            },
+            writing,
+            blocked,
+        );
+        let link = Link::new(1);
+        let mut settled = std::pin::pin!(wait.settle(&link));
+        assert!(crate::data::tests::pending(&mut settled).await, "it waits");
+        locks.leave_sleepers(&sleeping);
+        let Ok(Placed::Waiting(Blocked::ServerLock(mut behind))) = read(LockRoom::default()) else {
+            panic!("the read request waits behind the queued write request");
+        };
+        behind.mark_unchanged();
+
+        handle_release.release();
+        assert_eq!(status(settled.await), BADF);
+        assert!(
+            behind.has_changed().expect("the set is there"),
+            "dropping `Leaving` wakes the read request"
+        );
+        assert_eq!(locks.waiting_requests(), 1, "only the read request waits");
+        assert!(
+            matches!(
+                read(LockRoom::default()),
+                Ok(Placed::Waiting(Blocked::HostLock(_)))
+            ),
+            "the read request sleeps on the host again"
+        );
+        locks.abandon(2);
+        assert_eq!(locks.waiting_requests(), 0);
+        assert_eq!(
+            crate::host::lock::test(other_opener.as_fd(), LockKind::Write, LockRange::new(0, 2)),
+            Ok(None),
+            "the write request placed nothing on the host"
+        );
+    }
+
+    /// Holder 1 unlocks the range of a waiting record lock request, and the
+    /// retry of the request waits for the room of the record
+    /// ([`Wanted::obtain`]). `Release` ends that request with `EBADF`, and the
+    /// request places nothing.
+    #[test]
+    fn release_ends_a_record_request_waiting_for_room_with_ebadf() {
+        let scratch = voidport_test_host::TempDir::new("lock-wait-room");
+        let (description, other_opener) = lockable(&scratch);
+        let locks = Arc::new(FileLocks::new(&voidport_memory::Memory::host()));
+        let place = |requester, wait| {
+            locks.place(
+                requester,
+                LockKind::Write,
+                LockRange::whole_file(),
+                wait,
+                &description,
+                LockRoom::default(),
+            )
+        };
+        let holding = HandleRelease::default();
+        assert!(
+            matches!(place(holding.lock_requester(1), false), Ok(Placed::Done)),
+            "free"
+        );
+        let handle_release = HandleRelease::default();
+        let waiting = handle_release.lock_requester(2);
+        let Ok(Placed::Waiting(blocked)) = place(waiting, true) else {
+            panic!("holder 1 blocks the request");
+        };
+        let wait = lock_wait(
+            WaitedLock::Record {
+                locks: Arc::downgrade(&locks),
+                kind: LockKind::Write,
+                range: LockRange::whole_file(),
+            },
+            waiting,
+            blocked,
+        );
+        let link = Link::new(1);
+        let mut settled = std::pin::pin!(wait.settle(&link));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(settled.as_mut().poll(&mut context).is_pending(), "it waits");
+        let record = std::alloc::Layout::array::<(LockKind, LockRange)>(
+            crate::data::locks::ranges_after_change(0),
+        )
+        .expect("a record within the address space");
+        let refusal = crate::tests::ALLOC.refusal();
+        refusal.refuse(&[voidport_test_alloc::Allocations::Exactly(record)]);
+        locks.release_holder(1);
+        let retried = settled.as_mut().poll(&mut context);
+        refusal.lift();
+        assert!(retried.is_pending(), "the record parks");
+        assert!(refusal.refused() > 0, "the allocation of the record failed");
+
+        handle_release.release();
+        let Poll::Ready(settled) = settled.as_mut().poll(&mut context) else {
+            panic!("`Release` ends the request");
+        };
+        assert_eq!(status(settled), BADF);
+        assert_eq!(locks.waiting_requests(), 0, "the request left the set");
+        assert_eq!(
+            crate::host::lock::test(
+                other_opener.as_fd(),
+                LockKind::Write,
+                LockRange::whole_file()
+            ),
+            Ok(None),
+            "the range is free on the host"
+        );
     }
 
     #[test]

@@ -53,35 +53,43 @@ enum Start {
     Closed,
 }
 
-impl HostLockWaiters {
-    /// Runs `wait` on a thread of its own and returns what it returned.
-    /// `interrupt` ends the host call `wait` sleeps in, and [`Self::close`]
-    /// ends it too.
+/// A started thread that waits for the call to run.
+pub struct WaitingThread(oneshot::Sender<Call>);
+
+impl WaitingThread {
+    /// Sends `wait` to the thread before `run` returns, and returns a future
+    /// of what `wait` returned. The interrupt passed to
+    /// [`HostLockWaiters::acquire`] ends the host call that `wait` sleeps in,
+    /// and [`HostLockWaiters::close`] ends it too.
     ///
-    /// Dropping the future leaves the thread to end on its own, once
-    /// `interrupt` ends its call; what `wait` returned then is dropped there.
+    /// Dropping the future lets the thread end once the interrupt ends the host
+    /// call. The thread then drops what `wait` returned.
     ///
     /// # Errors
     ///
-    /// `ENOLCK` once the waiters are closed, or when the host refuses a thread
-    /// while no other wait has one, and `EIO` when `wait` panics.
-    pub async fn run<R: Send + 'static>(
-        &self,
-        interrupt: &Arc<Interrupt>,
+    /// The future fails with `EIO` when `wait` panics.
+    pub fn run<R: Send + 'static>(
+        self,
         wait: impl FnOnce() -> R + Send + 'static,
-    ) -> Result<R, Errno> {
-        let thread = self.thread_for(interrupt).await?;
+    ) -> impl Future<Output = Result<R, Errno>> + Send + 'static {
         let (answer, answered) = oneshot::channel();
         let call: Call = Box::new(move || give(answer, wait()));
         // A thread that is gone drops the call, and with it the answer.
-        if let Err(unsent) = thread.send(call) {
+        if let Err(unsent) = self.0.send(call) {
             drop(unsent);
         }
-        answered.await.map_err(|_| Errno::IO)
+        async move { answered.await.map_err(|_| Errno::IO) }
     }
+}
 
-    /// A thread that waits for its call, recorded with `interrupt`.
-    async fn thread_for(&self, interrupt: &Arc<Interrupt>) -> Result<oneshot::Sender<Call>, Errno> {
+impl HostLockWaiters {
+    /// Starts a thread that waits for a call, recorded with `interrupt`.
+    ///
+    /// # Errors
+    ///
+    /// `ENOLCK` once the waiters are closed, or when starting a thread fails
+    /// while zero other threads run.
+    pub async fn acquire(&self, interrupt: &Arc<Interrupt>) -> Result<WaitingThread, Errno> {
         loop {
             // Registered before the host is asked, so a thread that leaves in
             // between still wakes this wait.
@@ -89,7 +97,7 @@ impl HostLockWaiters {
             tokio::pin!(another_left);
             let notified_before_try = another_left.as_mut().enable();
             match self.start(interrupt) {
-                Start::Running(thread) => return Ok(thread),
+                Start::Running(thread) => return Ok(WaitingThread(thread)),
                 Start::Refused {
                     others_running: true,
                 } => {
