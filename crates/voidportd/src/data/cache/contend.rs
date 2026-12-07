@@ -258,6 +258,10 @@ impl FileCache {
         let kind = {
             let mut state = self.locked();
             if state.waiters == 0 {
+                if self.recalls.delivery() != Delivery::Possible {
+                    state.lease.stop_retrying();
+                    return Retry::Never;
+                }
                 return match self.take_unasked(&mut state) {
                     Ok(()) => Retry::while_waiting(&state.lease),
                     Err(breaking) => Retry::After(breaking),
@@ -302,19 +306,25 @@ impl FileCache {
         Ok(())
     }
 
-    /// The claim of the lease the session waits for. Fails with what the
-    /// waiting requests wait for before they claim it again, if anything.
+    /// The claim of the lease the session waits for. On failure, clears
+    /// `claimed` and returns the wait the waiting requests need before the
+    /// next claim, if any.
     fn claim_lease(self: &Arc<Self>, state: &mut State) -> Result<Kind, Option<Postponed>> {
         let claim = Claim::of(state.waiters);
+        let delivery = self.recalls.delivery();
         let (kept, claimed) = match &mut state.lease {
-            Lease::Waiting { .. } if state.widening > 0 => {
+            Lease::Waiting { claimed, .. } if state.widening > 0 => {
+                *claimed = false;
                 // The new lease would be on the description that the widening
                 // open replaces.
                 return Err(Some(self.wait_until(Until::Widened)));
             }
-            Lease::Waiting { .. } if !self.recalls.granted() => return Err(None),
+            Lease::Waiting { claimed, .. } if delivery != Delivery::Possible => {
+                *claimed = false;
+                return Err(self.wait_for_delivery(delivery, claim));
+            }
             Lease::Wanted { watch: Err(_), .. } => return Err(None),
-            Lease::Wanted { .. } if self.recalls.delivery() != Delivery::Possible => {
+            Lease::Wanted { .. } if delivery != Delivery::Possible => {
                 // The reads that wait try again, and fail unless the guest can
                 // be recalled.
                 state.lease.unwant();
@@ -343,6 +353,21 @@ impl FileCache {
         }
     }
 
+    /// Returns the wait for the requests in `Lease::Waiting` while
+    /// `Recalls::delivery` returns anything but `Delivery::Possible`. Returns
+    /// `None` when zero requests wait or `Recalls::delivery_lost` returns true,
+    /// which ends the tries. A lapsed session waits for `Until::Deliverable`,
+    /// and a session with a stale window waits for `Until::Renewed`, so the
+    /// next recall gets a full window.
+    fn wait_for_delivery(self: &Arc<Self>, delivery: Delivery, claim: Claim) -> Option<Postponed> {
+        match (claim, delivery) {
+            (Claim::Yielding, _) | (_, Delivery::Possible) => None,
+            (Claim::Contending, Delivery::Pending) => Some(self.wait_until(Until::Renewed)),
+            (Claim::Contending, Delivery::Impossible) if self.recalls.delivery_lost() => None,
+            (Claim::Contending, Delivery::Impossible) => Some(self.wait_until(Until::Deliverable)),
+        }
+    }
+
     /// Takes the lease claimed on the description of the session, which is
     /// opened again if it was closed. A description that the lease fails on
     /// remains open, and the session keeps its claim: the opener is another
@@ -352,23 +377,29 @@ impl FileCache {
     /// take fails with the wait for that break, which the kernel ends. Where
     /// the file cannot be opened again at all, the waiting requests give up
     /// the lease, and those through the handles that cache the pages fail with
-    /// the error of that open ([`Lease::give_up_waiting`]).
+    /// the error of that open ([`Lease::give_up_waiting`]). When
+    /// `Recalls::delivery` stopped returning `Delivery::Possible` after the
+    /// claim, `take_claimed` clears `claimed` and places zero leases.
     fn take_claimed(self: &Arc<Self>, state: &mut State) -> Result<(), Postponed> {
         let reopened = {
             let State { lease, pin, .. } = &mut *state;
             let (Lease::Waiting {
                 kept,
-                claimed: true,
+                claimed: claimed @ true,
                 ..
             }
             | Lease::Wanted {
                 kept,
-                claimed: true,
+                claimed: claimed @ true,
                 ..
             }) = lease
             else {
                 return Ok(());
             };
+            if self.recalls.delivery() != Delivery::Possible {
+                *claimed = false;
+                return Ok(());
+            }
             let reopened = match kept.description() {
                 Some(description) => Ok(description),
                 None => pin
@@ -757,6 +788,37 @@ mod tests {
         assert!(cache.leased(), "the claim was kept for the take");
         reading.answer_recall().await;
         ends(&waiting).await.expect("the lease is taken");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_claim_made_before_delivery_stopped_places_no_lease() {
+        let leases = ServedLeases::start(DescriptorBudget::new(2));
+        let scratch = TempDir::new("claim-undeliverable");
+        let path = scratch.write("file", b"data");
+        let reading = Session::start(&leases.leases, &path, 1).await;
+        let Ok(cached) = reading.open(OFlags::RDONLY) else {
+            panic!("the file opens");
+        };
+        assert_eq!(
+            host_writer(&path).err(),
+            Some(Errno::WOULDBLOCK),
+            "the read lease blocks the host writer"
+        );
+        reading.answer_recall().await;
+        drop(host_writer(&path).expect("the host writer opens after the recall"));
+        let cache = &reading.cache;
+        let kind = cache
+            .claim_lease(&mut cache.locked())
+            .expect("zero other sessions claim the lease");
+        assert_eq!(cache.locked().lease.claimed(), Some(kind));
+
+        reading.recalls.withhold();
+        cache
+            .take_claimed(&mut cache.locked())
+            .expect("`take_claimed` finishes without a break wait");
+        assert!(!cache.leased());
+        assert_eq!(cache.locked().lease.claimed(), None);
+        drop(cached);
     }
 
     /// The state of the tries of the session for a break.

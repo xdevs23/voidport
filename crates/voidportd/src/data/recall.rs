@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::fmt;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -15,6 +14,8 @@ use crate::data::subscribe::NotificationQueue;
 #[derive(Debug, Default)]
 pub struct Recalls {
     state: Mutex<State>,
+    /// `Recalls` locks this only while `state` is unlocked.
+    lapsables: Mutex<Lapsables>,
     idle: Notify,
     delivery: Notify,
 }
@@ -24,7 +25,14 @@ struct State {
     last: u64,
     route: Option<Route>,
     open: BTreeMap<u64, Open>,
+    /// Counts the `Lapse` guards alive.
+    giving_up: usize,
     grant: Grant,
+    /// `Recalls::expired` sets this when a recall expires unanswered, and
+    /// `Recalls::give_up_lapsed` then gives up every lease and delegation of
+    /// the session. The server grants the session zero leases and zero
+    /// delegations until the guest replies to a recall or subscribes again.
+    lapsed: bool,
 }
 
 /// The queue the recalls of the session are written through.
@@ -44,7 +52,9 @@ impl Route {
 #[derive(Debug)]
 struct Open {
     notice: RecallNotice,
-    holder: Weak<dyn RecallHolder>,
+    /// The first of `Recalls::replied` and `Recalls::expired` removes this to
+    /// settle the recall.
+    holder: Option<Weak<dyn RecallHolder>>,
 }
 
 /// A recall as the guest gets it, again after a later subscription.
@@ -77,8 +87,33 @@ enum Grant {
 /// What a recall was sent for, which ends it once the guest replied or the
 /// window granted to the guest has surely passed.
 pub trait RecallHolder: Send + Sync + fmt::Debug {
-    /// Returns whether `recall` was the open recall of the holder.
-    fn settle(self: Arc<Self>, recall: u64, replied: bool) -> bool;
+    fn settle(self: Arc<Self>, recall: u64, replied: bool);
+}
+
+/// A cache or a delegation of a session, which gives up the lease or the
+/// delegation without a recall when the session lapses.
+pub trait Lapsable: Send + Sync + fmt::Debug {
+    fn lapsed(self: Arc<Self>);
+}
+
+/// The live caches and delegations of a session, by registration key.
+#[derive(Debug, Default)]
+struct Lapsables {
+    last: u64,
+    live: BTreeMap<u64, Weak<dyn Lapsable>>,
+}
+
+/// Removes a cache or a delegation from the `Recalls` of the session on drop.
+#[derive(Debug)]
+pub struct LapseRegistration {
+    recalls: Arc<Recalls>,
+    key: u64,
+}
+
+impl Drop for LapseRegistration {
+    fn drop(&mut self) {
+        drop(self.recalls.locked_lapsables().live.remove(&self.key));
+    }
 }
 
 /// A recall the guest has not replied to. It closes, and its deadline ends,
@@ -104,7 +139,10 @@ impl OpenRecall {
         let expiring = Arc::clone(recalls);
         let deadline = leases.spawn(async move {
             tokio::time::sleep_until(tokio::time::Instant::from_std(passed)).await;
-            expiring.expired(id);
+            if let Some(lapse) = expiring.expired(id) {
+                expiring.give_up_lapsed();
+                drop(lapse);
+            }
         });
         Self {
             recalls: Arc::clone(recalls),
@@ -125,6 +163,22 @@ impl Drop for OpenRecall {
     }
 }
 
+/// Blocks renewals while the server gives up every lease and delegation of a
+/// lapsed session, as an open recall does. A window granted later then covers
+/// only pages the guest caches after the give-up.
+#[must_use]
+struct Lapse<'a>(&'a Recalls);
+
+impl Drop for Lapse<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.locked();
+        state.giving_up -= 1;
+        if state.idle() {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
 /// Whether a recall can be delivered to the guest within a window, which a
 /// lease needs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,6 +195,19 @@ impl Recalls {
         Arc::default()
     }
 
+    /// Registers `lapsable` until the returned registration drops.
+    #[must_use]
+    pub fn register(self: &Arc<Self>, lapsable: Weak<dyn Lapsable>) -> LapseRegistration {
+        let mut lapsables = self.locked_lapsables();
+        lapsables.last += 1;
+        let key = lapsables.last;
+        drop(lapsables.live.insert(key, lapsable));
+        LapseRegistration {
+            recalls: Arc::clone(self),
+            key,
+        }
+    }
+
     /// Returns the id of the recall and the instant by which the window
     /// granted to the guest has surely passed. One lock acquisition reads
     /// both and records the open recall, and `Self::renew` grants zero
@@ -155,13 +222,17 @@ impl Recalls {
         };
         // A BTreeMap insert cannot return an error, so a refusal of its node
         // aborts the process.
-        match state.open.entry(notice.recall) {
-            Entry::Vacant(vacant) => {
-                let _open = vacant.insert(Open { notice, holder });
-            }
-            Entry::Occupied(_) => {
-                tracing::error!(recall = notice.recall, "a recall id was sent twice");
-            }
+        if let Some(replaced) = state.open.insert(
+            notice.recall,
+            Open {
+                notice,
+                holder: Some(holder),
+            },
+        ) {
+            tracing::error!(
+                recall = replaced.notice.recall,
+                "a recall id was sent twice"
+            );
         }
         if let Some(route) = &state.route {
             route.queue.owe_recalls();
@@ -187,49 +258,80 @@ impl Recalls {
     }
 
     /// A reply to a recall that is closed already is no error: a guest replies
-    /// again to a recall sent again after a resubscription.
+    /// again to a recall sent again after a resubscription, and late to one
+    /// that expired. A reply to any recall the session sent ends a lapse.
     pub fn replied(&self, recall: u64) {
-        if let Some((_, holder)) = self.holder(recall) {
-            let _was_open = holder.settle(recall, true);
+        let holder = {
+            let mut state = self.locked();
+            if (1..=state.last).contains(&recall) {
+                self.recover(&mut state);
+            }
+            state.take_holder(recall)
+        };
+        if let Some((_, holder)) = holder {
+            holder.settle(recall, true);
         }
     }
 
-    fn expired(&self, recall: u64) {
-        if let Some((node_id, holder)) = self.holder(recall)
-            && holder.settle(recall, false)
-        {
-            tracing::warn!(
-                node_id,
-                "the guest did not reply to a recall within the window granted to it, so the change on the host went on without it"
-            );
+    /// Lapses the session unless a reply or a close settled `recall` first.
+    fn expired(&self, recall: u64) -> Option<Lapse<'_>> {
+        let (node_id, holder, lapse) = {
+            let mut state = self.locked();
+            let (node_id, holder) = state.take_holder(recall)?;
+            state.giving_up += 1;
+            state.lapsed = true;
+            self.delivery.notify_waiters();
+            (node_id, holder, Lapse(self))
+        };
+        tracing::warn!(
+            node_id,
+            "the guest did not reply to a recall within the window granted to it, so the change on the host went on without it"
+        );
+        holder.settle(recall, false);
+        Some(lapse)
+    }
+
+    /// Calls `Lapsable::lapsed` on every live cache and delegation of the
+    /// session.
+    fn give_up_lapsed(&self) {
+        let lapsables: Vec<_> = self
+            .locked_lapsables()
+            .live
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for lapsable in lapsables {
+            lapsable.lapsed();
         }
     }
 
-    fn holder(&self, recall: u64) -> Option<(u64, Arc<dyn RecallHolder>)> {
-        let state = self.locked();
-        let open = state.open.get(&recall)?;
-        Some((open.notice.node_id, open.holder.upgrade()?))
+    fn recover(&self, state: &mut State) {
+        if std::mem::take(&mut state.lapsed) {
+            self.delivery.notify_waiters();
+        }
     }
 
     fn close(&self, recall: u64) {
         let mut state = self.locked();
         drop(state.open.remove(&recall));
-        if state.open.is_empty() {
+        if state.idle() {
             self.idle.notify_waiters();
         }
     }
 
-    /// Every open recall is sent again through a new route.
+    /// Every open recall is sent again through a new route, which ends a
+    /// lapse.
     pub fn route(&self, queue: Option<&Arc<NotificationQueue>>) {
         let mut state = self.locked();
         state.route = queue.map(|queue| Route {
             queue: Arc::clone(queue),
             read: 0,
         });
-        if let Some(queue) = queue
-            && !state.open.is_empty()
-        {
-            queue.owe_recalls();
+        if let Some(queue) = queue {
+            self.recover(&mut state);
+            if !state.open.is_empty() {
+                queue.owe_recalls();
+            }
         }
         self.delivery.notify_waiters();
     }
@@ -250,6 +352,10 @@ impl Recalls {
             .is_some_and(|route| route.goes_through(queue))
     }
 
+    /// Grants `window` once zero recalls are open, unless the guest
+    /// relinquished the pages. A renewal grants the window also while the session is
+    /// lapsed, and leaves the lapse in place: the guest stops renewing after a
+    /// renewal without a window.
     pub async fn renew(&self, window: Window) -> Option<Window> {
         loop {
             let idle = self.idle.notified();
@@ -258,7 +364,7 @@ impl Recalls {
                 if matches!(state.grant, Grant::Relinquished) {
                     return None;
                 }
-                if state.open.is_empty() {
+                if state.idle() {
                     let at = Instant::now();
                     state.grant = Grant::Window(Renewed { at, window });
                     self.delivery.notify_waiters();
@@ -305,24 +411,27 @@ impl Recalls {
 
     #[must_use]
     pub fn granted(&self) -> bool {
-        matches!(self.locked().grant, Grant::Window(_))
+        let state = self.locked();
+        !state.lapsed && matches!(state.grant, Grant::Window(_))
     }
 
-    /// A session that never subscribed, one that relinquished its pages, and
-    /// one whose window was withheld never renews its window.
+    /// `Delivery::Impossible` also while the session is lapsed, since the
+    /// last recall the server sent expired unanswered.
     #[must_use]
     pub fn delivery(&self) -> Delivery {
         let state = self.locked();
-        let routed = state.route.is_some();
-        match (routed, state.grant) {
-            (_, Grant::Relinquished | Grant::Withheld(_)) | (false, Grant::Never) => {
-                Delivery::Impossible
-            }
-            (true, Grant::Window(renewed)) if renewed.at.elapsed() < renewed.window.length() => {
-                Delivery::Possible
-            }
-            (true, Grant::Never) | (_, Grant::Window(_)) => Delivery::Pending,
+        if state.lapsed {
+            Delivery::Impossible
+        } else {
+            state.delivery_without_lapse()
         }
+    }
+
+    /// Returns whether `Self::delivery` returns `Delivery::Impossible` also
+    /// after the end of a lapse.
+    #[must_use]
+    pub fn delivery_lost(&self) -> bool {
+        self.locked().delivery_without_lapse() == Delivery::Impossible
     }
 
     /// Signalled whenever [`Self::delivery`] may return another value.
@@ -339,9 +448,35 @@ impl Recalls {
     fn locked(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn locked_lapsables(&self) -> MutexGuard<'_, Lapsables> {
+        self.lapsables
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl State {
+    /// Zero recalls are open and zero `Lapse` guards are alive, so a renewal
+    /// may grant a window.
+    fn idle(&self) -> bool {
+        self.open.is_empty() && self.giving_up == 0
+    }
+
+    /// A session that never subscribed, a session that relinquished the pages,
+    /// and a session with a withheld window never renew a window again.
+    fn delivery_without_lapse(&self) -> Delivery {
+        match (self.route.is_some(), self.grant) {
+            (_, Grant::Relinquished | Grant::Withheld(_)) | (false, Grant::Never) => {
+                Delivery::Impossible
+            }
+            (true, Grant::Window(renewed)) if renewed.at.elapsed() < renewed.window.length() => {
+                Delivery::Possible
+            }
+            (true, Grant::Never) | (_, Grant::Window(_)) => Delivery::Pending,
+        }
+    }
+
     fn window_passed(&self) -> Instant {
         match self.grant {
             Grant::Window(renewed) | Grant::Withheld(renewed) => {
@@ -350,6 +485,13 @@ impl State {
             Grant::Never | Grant::Relinquished => Instant::now(),
         }
     }
+
+    /// Removes the holder of `recall` while the recall is open and the holder
+    /// lives, and returns it with the node of the recall.
+    fn take_holder(&mut self, recall: u64) -> Option<(u64, Arc<dyn RecallHolder>)> {
+        let open = self.open.get_mut(&recall)?;
+        Some((open.notice.node_id, open.holder.take()?.upgrade()?))
+    }
 }
 
 #[cfg(test)]
@@ -357,7 +499,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::data::rig::renew_window;
+    use crate::data::rig::{renew_window, window};
     use crate::data::subscribe::Wake;
     use crate::data::tests::pending;
 
@@ -365,8 +507,45 @@ mod tests {
     struct Nobody;
 
     impl RecallHolder for Nobody {
-        fn settle(self: Arc<Self>, _recall: u64, _replied: bool) -> bool {
-            false
+        fn settle(self: Arc<Self>, _recall: u64, _replied: bool) {}
+    }
+
+    /// Records every settle call as the recall id and whether the guest
+    /// replied.
+    #[derive(Debug, Default)]
+    struct Settles(Mutex<Vec<(u64, bool)>>);
+
+    impl Settles {
+        fn calls(&self) -> Vec<(u64, bool)> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl RecallHolder for Settles {
+        fn settle(self: Arc<Self>, recall: u64, replied: bool) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((recall, replied));
+        }
+    }
+
+    /// Counts every `Lapsable::lapsed` call.
+    #[derive(Debug, Default)]
+    struct Lapses(Mutex<usize>);
+
+    impl Lapses {
+        fn count(&self) -> usize {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+
+    impl Lapsable for Lapses {
+        fn lapsed(self: Arc<Self>) {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         }
     }
 
@@ -433,6 +612,12 @@ mod tests {
         recalls.send(node_id, Grants::PAGES, Weak::<Nobody>::new())
     }
 
+    /// Opens a recall that `holder` settles.
+    fn open(recalls: &Recalls, holder: &Arc<Settles>, node_id: u64) -> u64 {
+        let holder: Weak<Settles> = Arc::downgrade(holder);
+        recalls.send(node_id, Grants::PAGES, holder).0
+    }
+
     const LENGTH: Duration = Duration::from_secs(60);
 
     /// A session that renewed a window of [`LENGTH`].
@@ -473,5 +658,203 @@ mod tests {
         assert_eq!(recalls.window_passed(), held);
         recalls.close(second);
         renewal.await;
+    }
+
+    #[tokio::test]
+    async fn a_recall_answered_in_time_does_not_lapse_the_session() {
+        let recalls = renewed().await;
+        let recall = open(&recalls, &Arc::default(), 1);
+        recalls.close(recall);
+
+        assert!(
+            recalls.expired(recall).is_none(),
+            "a closed recall is not due"
+        );
+        assert_eq!(recalls.delivery(), Delivery::Possible);
+    }
+
+    /// Lets `recall` go unanswered until the window has surely passed.
+    fn expire(recalls: &Recalls, recall: u64) {
+        drop(
+            recalls
+                .expired(recall)
+                .expect("the open recall lapses the session"),
+        );
+        recalls.close(recall);
+    }
+
+    /// A recall of the session goes unanswered until the window has surely
+    /// passed.
+    fn lapse(recalls: &Recalls) {
+        let holder = Arc::default();
+        expire(recalls, open(recalls, &holder, 1));
+    }
+
+    #[tokio::test]
+    async fn a_lapsed_session_keeps_renewing_its_window_and_takes_nothing_under_it() {
+        let recalls = renewed().await;
+        lapse(&recalls);
+        assert_eq!(
+            recalls.renew(window(LENGTH)).await,
+            Some(window(LENGTH)),
+            "the server grants the renewals"
+        );
+        assert_eq!(recalls.delivery(), Delivery::Impossible);
+        assert!(!recalls.granted());
+
+        recalls.replied(u64::MAX);
+        assert_eq!(
+            recalls.delivery(),
+            Delivery::Impossible,
+            "a reply to a recall the session never sent does not end the lapse"
+        );
+        recalls.route(None);
+        assert_eq!(
+            recalls.delivery(),
+            Delivery::Impossible,
+            "nor does the end of the subscription"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_renewal_is_granted_while_a_lapse_gives_up_the_leases_of_the_session() {
+        let recalls = renewed().await;
+        let holder = Arc::default();
+        let recall = open(&recalls, &holder, 1);
+        let mut renewal = Box::pin(renew_window(&recalls, LENGTH));
+        assert!(pending(&mut renewal).await);
+
+        let giving_up = recalls.expired(recall);
+        recalls.close(recall);
+        assert!(
+            pending(&mut renewal).await,
+            "the renewal waits for the give-up"
+        );
+        drop(giving_up);
+        renewal.await;
+    }
+
+    #[tokio::test]
+    async fn a_renewal_that_granted_no_window_neither_ends_a_lapse_nor_keeps_one_from_starting() {
+        let lapsed = renewed().await;
+        lapse(&lapsed);
+        lapsed.withhold();
+        renew_window(&lapsed, LENGTH).await;
+        assert_eq!(lapsed.delivery(), Delivery::Impossible);
+
+        let withheld = renewed().await;
+        withheld.withhold();
+        lapse(&withheld);
+        renew_window(&withheld, LENGTH).await;
+        assert_eq!(withheld.delivery(), Delivery::Impossible);
+    }
+
+    /// Ends a lapse with a reply to `recall` or a new subscription.
+    type Recover = fn(&Recalls, u64);
+
+    const RECOVERIES: [(&str, Recover); 2] = [
+        ("a late reply", |recalls, recall| recalls.replied(recall)),
+        ("a new subscription", |recalls, _| {
+            recalls.route(Some(&NotificationQueue::new()));
+        }),
+    ];
+
+    #[tokio::test]
+    async fn the_end_of_a_lapse_leaves_a_withheld_window_withheld() {
+        for (recovery, recover) in RECOVERIES {
+            let holder = Arc::default();
+            let withheld_first = renewed().await;
+            withheld_first.withhold();
+            let recall = open(&withheld_first, &holder, 1);
+            expire(&withheld_first, recall);
+            recover(&withheld_first, recall);
+            assert_eq!(
+                withheld_first.delivery(),
+                Delivery::Impossible,
+                "withhold, lapse, then {recovery}"
+            );
+            assert!(
+                !withheld_first.granted(),
+                "withhold, lapse, then {recovery}"
+            );
+
+            let lapsed_first = renewed().await;
+            let recall = open(&lapsed_first, &holder, 1);
+            expire(&lapsed_first, recall);
+            lapsed_first.withhold();
+            recover(&lapsed_first, recall);
+            assert_eq!(
+                lapsed_first.delivery(),
+                Delivery::Impossible,
+                "lapse, withhold, then {recovery}"
+            );
+            assert!(!lapsed_first.granted(), "lapse, withhold, then {recovery}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_lapse_restores_a_window_renewed_meanwhile() {
+        for (recovery, recover) in RECOVERIES {
+            let holder = Arc::default();
+            let recalls = renewed().await;
+            let recall = open(&recalls, &holder, 1);
+            expire(&recalls, recall);
+            renew_window(&recalls, LENGTH).await;
+            assert!(!recalls.granted());
+            recover(&recalls, recall);
+            assert_eq!(recalls.delivery(), Delivery::Possible, "after {recovery}");
+            assert!(recalls.granted(), "after {recovery}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_before_the_deadline_settles_the_recall_once_and_lapses_nothing() {
+        let recalls = renewed().await;
+        let holder = Arc::default();
+        let recall = open(&recalls, &holder, 1);
+        recalls.replied(recall);
+        assert!(recalls.expired(recall).is_none());
+        recalls.replied(recall);
+        assert_eq!(holder.calls(), [(recall, true)]);
+        assert_eq!(recalls.delivery(), Delivery::Possible);
+    }
+
+    #[tokio::test]
+    async fn an_expired_recall_settles_once_and_a_late_reply_only_ends_the_lapse() {
+        let recalls = renewed().await;
+        let holder = Arc::default();
+        let recall = open(&recalls, &holder, 1);
+        let lapse = recalls.expired(recall).expect("the recall expires");
+        assert!(
+            recalls.expired(recall).is_none(),
+            "the first expiry removed the holder"
+        );
+        drop(lapse);
+        recalls.replied(recall);
+        assert_eq!(holder.calls(), [(recall, false)]);
+        assert_eq!(recalls.delivery(), Delivery::Possible);
+    }
+
+    #[tokio::test]
+    async fn a_recall_whose_holder_dropped_lapses_nothing() {
+        let recalls = renewed().await;
+        let recall = open(&recalls, &Arc::default(), 1);
+        assert!(recalls.expired(recall).is_none());
+        assert_eq!(recalls.delivery(), Delivery::Possible);
+    }
+
+    #[tokio::test]
+    async fn a_lapse_visits_every_live_registration_of_the_session_only() {
+        let recalls = renewed().await;
+        let other = renewed().await;
+        let lapsables: [Arc<Lapses>; 3] = Default::default();
+        let [registered, unregistered, elsewhere] = lapsables.each_ref();
+        let registration = recalls.register(Arc::downgrade(registered) as Weak<dyn Lapsable>);
+        drop(recalls.register(Arc::downgrade(unregistered) as Weak<dyn Lapsable>));
+        let other_registration = other.register(Arc::downgrade(elsewhere) as Weak<dyn Lapsable>);
+
+        recalls.give_up_lapsed();
+        assert_eq!(lapsables.each_ref().map(|lapses| lapses.count()), [1, 0, 0]);
+        drop((registration, other_registration));
     }
 }

@@ -18,7 +18,7 @@
 //! again may show what changed in between.
 
 use std::os::fd::BorrowedFd;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rustix::fs::OFlags;
 use tokio::sync::Notify;
@@ -29,7 +29,9 @@ use crate::data::leases::{
     Breakable, Coverage, LeaseFile, LeaseNotPlaced, Leases, MountChange, Registered, Watched,
     Watcher,
 };
-use crate::data::recall::{Delivery, OpenRecall, RecallHolder, Recalls};
+use crate::data::recall::{
+    Delivery, Lapsable, LapseRegistration, OpenRecall, RecallHolder, Recalls,
+};
 use crate::host::Description;
 use crate::host::FileKind;
 use crate::host::attr::NodeIdentity;
@@ -45,6 +47,7 @@ pub struct Delegation {
     guarded: Mutex<Guarded>,
     /// Signalled when a recall of the delegation ends.
     recall_ended: Notify,
+    _lapse: LapseRegistration,
 }
 
 #[derive(Debug, Default)]
@@ -147,7 +150,7 @@ impl Delegation {
         recalls: &Arc<Recalls>,
         leases: &Arc<Leases>,
     ) -> Arc<Self> {
-        let delegation = Arc::new(Self {
+        let delegation = Arc::new_cyclic(|delegation: &Weak<Self>| Self {
             node_id,
             identity,
             coverage,
@@ -155,6 +158,7 @@ impl Delegation {
             leases: Arc::clone(leases),
             guarded: Mutex::default(),
             recall_ended: Notify::new(),
+            _lapse: recalls.register(delegation.clone()),
         });
         leases.join_delegations(identity, &delegation);
         delegation
@@ -484,7 +488,7 @@ impl State {
 }
 
 impl RecallHolder for Delegation {
-    fn settle(self: Arc<Self>, recall: u64, _replied: bool) -> bool {
+    fn settle(self: Arc<Self>, recall: u64, _replied: bool) {
         let mut guarded = self.locked();
         match std::mem::take(&mut guarded.state) {
             State::Recalling {
@@ -494,12 +498,8 @@ impl RecallHolder for Delegation {
             } if open.is(recall) => {
                 undelegate(placed);
                 self.recall_ended.notify_waiters();
-                true
             }
-            other => {
-                guarded.state = other;
-                false
-            }
+            other => guarded.state = other,
         }
     }
 }
@@ -527,6 +527,12 @@ impl Breakable for Delegation {
     fn recall_for_stop(self: Arc<Self>) -> Arc<Recalls> {
         self.recall();
         Arc::clone(&self.recalls)
+    }
+}
+
+impl Lapsable for Delegation {
+    fn lapsed(self: Arc<Self>) {
+        self.relinquish();
     }
 }
 

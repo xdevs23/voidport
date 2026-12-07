@@ -86,6 +86,9 @@ pub(super) enum Until {
     },
     /// The guest renews its window, or can no longer be recalled.
     Renewed,
+    /// `crate::data::recall::Recalls::delivery` returns `Delivery::Possible`,
+    /// or `crate::data::recall::Recalls::delivery_lost` returns true.
+    Deliverable,
     /// The server stops and takes no lease any more, so nothing but the drain
     /// of the plane, which cancels the request, ends the wait.
     Drained,
@@ -397,7 +400,9 @@ impl CacheWait {
     /// an uncached handle waits until no handle caches the pages, since a page
     /// it fills would reach those handles without a lease to recall it. A wait
     /// for the break of a lease that no open shows, as the server stops,
-    /// lasts until the drain as well.
+    /// lasts until the drain as well. A request through a cached handle also
+    /// fails with `EIO` while `crate::data::recall::Recalls::granted` returns
+    /// false, unless the server stops.
     pub async fn ended(&self) -> Result<(), Errno> {
         let until = match &self.wait {
             Wait::Until(until) => *until,
@@ -446,7 +451,7 @@ impl CacheWait {
             | Until::Leased
             | Until::Unclaimed { .. }
             | Until::Drained => &self.cache.changed,
-            Until::Renewed => self.cache.recalls.delivery_changes(),
+            Until::Renewed | Until::Deliverable => self.cache.recalls.delivery_changes(),
         }
     }
 
@@ -459,11 +464,16 @@ impl CacheWait {
                     || matches!(state.remains, Some(Remains::Recalling { .. }))
             }
             (Until::Usable { through }, Lease::Waiting { watch, .. }) if state.cached > 0 => {
-                if let Err(failure) = watch
+                let failure = match watch {
+                    Err(failure) => Some(*failure),
+                    Ok(_) if !self.cache.recalls.granted() => Some(Errno::IO),
+                    Ok(_) => None,
+                };
+                if let Some(failure) = failure
                     && through != Pages::Uncached
                     && !self.cache.leases.is_stopping()
                 {
-                    return Some(Err(*failure));
+                    return Some(Err(failure));
                 }
                 true
             }
@@ -479,6 +489,10 @@ impl CacheWait {
             (Until::Leased, lease) => matches!(lease, Lease::Wanted { .. }),
             (Until::Unclaimed { kind }, _) => Presence::of(&state).stops(kind, Claim::Contending),
             (Until::Renewed, _) => self.cache.recalls.delivery() == Delivery::Pending,
+            (Until::Deliverable, _) => {
+                self.cache.recalls.delivery() != Delivery::Possible
+                    && !self.cache.recalls.delivery_lost()
+            }
             (Until::Drained, _) => true,
         };
         (!waits).then_some(Ok(()))
@@ -501,6 +515,9 @@ impl Drop for CacheWait {
                 state.waiters -= 1;
                 if state.waiters == 0 {
                     state.lease.unwant();
+                    if self.cache.recalls.delivery() != Delivery::Possible {
+                        state.lease.stop_retrying();
+                    }
                 }
             }
         }

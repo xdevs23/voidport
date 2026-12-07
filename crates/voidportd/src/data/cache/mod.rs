@@ -41,7 +41,7 @@ mod tests;
 
 use std::ops::{Deref, DerefMut};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rustix::fs::OFlags;
 use rustix::io::Errno;
@@ -57,7 +57,7 @@ use lease::{Kept, Lease, Remains, Then};
 use crate::data::descriptor_budget::{AskedBack, IdleLease, LeaseHolder, OpenFailed};
 use crate::data::leases::{Coverage, LeaseFile, LeaseNotPlaced, Leases, Writer};
 use crate::data::locks::FollowsDescription;
-use crate::data::recall::{Delivery, Recalls};
+use crate::data::recall::{Delivery, LapseRegistration, Recalls};
 use crate::data::unnamed::NodeFd;
 use crate::host::attr::NodeIdentity;
 use crate::host::lease::{Kind, LeaseError};
@@ -75,6 +75,7 @@ pub struct FileCache {
     /// it last claimed the lease.
     presence: Mutex<Presence>,
     changed: Notify,
+    _lapse: LapseRegistration,
 }
 
 #[derive(Debug, Default)]
@@ -212,7 +213,7 @@ impl FileCache {
         recalls: &Arc<Recalls>,
         leases: &Arc<Leases>,
     ) -> Arc<Self> {
-        let cache = Arc::new(Self {
+        let cache = Arc::new_cyclic(|cache: &Weak<Self>| Self {
             node_id,
             identity,
             coverage,
@@ -221,6 +222,7 @@ impl FileCache {
             state: Mutex::default(),
             presence: Mutex::default(),
             changed: Notify::new(),
+            _lapse: recalls.register(cache.clone()),
         });
         leases.join(identity, &cache);
         cache

@@ -6,7 +6,7 @@ use voidport_test_host::TempDir;
 
 use super::*;
 use crate::data::descriptor_budget::DescriptorBudget;
-use crate::data::leases::{Coverage, LeaseThread};
+use crate::data::leases::{Coverage, LeaseThread, Leases};
 use crate::data::rig::{pinned_file, pinned_path, renew_window, sent_recall};
 use crate::data::subscribe::NotificationQueue;
 use crate::data::tests::pending;
@@ -206,6 +206,48 @@ async fn a_relinquished_delegation_is_given_up_and_its_recall_closed() {
         !pending(&mut renewal).await,
         "a renewal waits for no open recall"
     );
+}
+
+/// The leases run on the test runtime with a paused clock, so the recall
+/// deadline passes once every other task waits.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_recall_gives_up_every_delegation_of_the_session_without_a_recall() {
+    let rig = rig("delegation-lapse", true).await;
+    let (leases, serving) =
+        Leases::serve_here(DescriptorBudget::new(4), tokio::runtime::Handle::current())
+            .expect("the leases start");
+    let serving = tokio::spawn(serving);
+    let (other_pinned, other_identity) = pinned_file(&rig.scratch, "other");
+    let delegate = |node_id, identity| {
+        Delegation::new(
+            node_id,
+            identity,
+            Coverage::HostLease,
+            &rig.recalls,
+            &leases,
+        )
+    };
+    let (recalled, other) = (delegate(1, rig.identity), delegate(2, other_identity));
+    for delegation in [&recalled, &other] {
+        let held = rig.held(delegation);
+        assert!(delegation.record_grant(held, Grant::Attributes, || true));
+    }
+
+    recalled.recall();
+    assert_eq!(rig.recall_sent().await.node_id.get(), 1);
+    recalled.recall_settled().await;
+    assert!(!recalled.held());
+    assert!(
+        !other.held(),
+        "the server gives up the other delegation as well"
+    );
+    assert!(rig.sent_nothing().await, "without a recall");
+    assert_eq!(
+        other.acquire(other_pinned.as_fd(), None),
+        None,
+        "the server grants the lapsed session zero delegations"
+    );
+    serving.abort();
 }
 
 #[tokio::test]

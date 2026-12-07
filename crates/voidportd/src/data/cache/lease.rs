@@ -238,6 +238,18 @@ impl Lease {
         }
     }
 
+    /// Aborts the tries that `retrying` in `Self::Waiting` records, and ends
+    /// the claim that they made.
+    pub(super) fn stop_retrying(&mut self) {
+        if let Self::Waiting {
+            retrying, claimed, ..
+        } = self
+        {
+            *retrying = None;
+            *claimed = false;
+        }
+    }
+
     /// No handle caches the pages any more, so the requests of the session go
     /// on through `kept`.
     pub(super) fn stop_waiting(&mut self) {
@@ -256,16 +268,14 @@ impl Lease {
         watch: impl FnOnce(BorrowedFd<'_>, Kind) -> Option<Watched>,
     ) -> Self {
         let watched = match then {
-            // A recall without a reply may leave pages in place, which the
-            // next open that gets no flags drops.
-            Then::Settle => {
+            Then::Settle if replied => {
                 return Self::Held {
                     file,
-                    covered: replied,
+                    covered: true,
                 };
             }
             Then::Break(watched) => Some(watched),
-            Then::Release => None,
+            Then::Settle | Then::Release => None,
         };
         if coverage == Coverage::HostLease {
             lease::give_up(file.fd());

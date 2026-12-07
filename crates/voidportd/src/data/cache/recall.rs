@@ -7,7 +7,7 @@ use voidport_proto::ops::recall::Grants;
 use super::lease::{Lease, Remains, Then};
 use super::{FileCache, State};
 use crate::data::leases::{Breakable, Coverage, LeaseFile, Registered, Watched};
-use crate::data::recall::{OpenRecall, RecallHolder, Recalls};
+use crate::data::recall::{Lapsable, OpenRecall, RecallHolder, Recalls};
 use crate::host::lease::{self as host_lease, Kind};
 
 impl FileCache {
@@ -121,6 +121,29 @@ impl FileCache {
         ) || matches!(state.lease, Lease::Held { .. } | Lease::Recalling { .. })
     }
 
+    /// Ends the lease on `file` after a recall, as `then` directs. For an
+    /// immutable file, an unanswered recall records `Remains::Unanswered`, so
+    /// the next open drops the pages.
+    fn end_recalled(
+        self: &Arc<Self>,
+        state: &mut State,
+        file: LeaseFile,
+        then: Then,
+        replied: bool,
+    ) {
+        if self.coverage == Coverage::Immutable && !replied {
+            state.remains = Some(Remains::Unanswered);
+        }
+        state.lease = Lease::after(
+            file,
+            self.coverage,
+            then,
+            replied,
+            (state.handles, state.cached),
+            |fd, kind| self.watch_for_retake(fd, kind),
+        );
+    }
+
     /// The watch of the changes of the file that bring a given-up lease back
     /// to the cached handles. None once the server stops and takes no lease
     /// any more: the requests through those handles then wait until the plane
@@ -137,7 +160,7 @@ impl RecallHolder for FileCache {
     /// The recall closes only once the lease it ends is given up, so the stop,
     /// which waits for the recalls to close ([`Recalls::answered`]), finds the
     /// lease given up.
-    fn settle(self: Arc<Self>, recall: u64, replied: bool) -> bool {
+    fn settle(self: Arc<Self>, recall: u64, replied: bool) {
         let mut state = self.locked();
         if let Some(Remains::Recalling { recall: open, .. }) = &state.remains
             && open.is(recall)
@@ -147,7 +170,7 @@ impl RecallHolder for FileCache {
             state.remains = (!replied).then_some(Remains::Unanswered);
             drop(state);
             self.changed.notify_waiters();
-            return true;
+            return;
         }
         let open = match std::mem::take(&mut state.lease) {
             Lease::Recalling {
@@ -155,31 +178,17 @@ impl RecallHolder for FileCache {
                 recall: open,
                 then,
             } if open.is(recall) => {
-                let unanswered = self.coverage == Coverage::Immutable
-                    && !replied
-                    && !matches!(then, Then::Settle);
-                state.lease = Lease::after(
-                    file,
-                    self.coverage,
-                    then,
-                    replied,
-                    (state.handles, state.cached),
-                    |fd, kind| self.watch_for_retake(fd, kind),
-                );
-                if unanswered {
-                    state.remains = Some(Remains::Unanswered);
-                }
+                self.end_recalled(&mut state, file, then, replied);
                 open
             }
             lease => {
                 state.lease = lease;
-                return false;
+                return;
             }
         };
         drop(state);
         drop(open);
         self.changed.notify_waiters();
-        true
     }
 }
 
@@ -227,5 +236,44 @@ impl Breakable for FileCache {
         }
         drop(state);
         Arc::clone(&self.recalls)
+    }
+}
+
+impl Lapsable for FileCache {
+    /// Ends the lease and `Remains` as an unanswered recall ends them. Clears
+    /// the claim, closes the description and aborts the tries in
+    /// `Lease::Waiting`, and ends `Lease::Wanted`, which fails the waiting
+    /// reads. `super::grant::CacheWait::ended` fails the requests through
+    /// cached handles while the session is lapsed. For requests through
+    /// uncached handles, the tries restart and wait for `Until::Deliverable`.
+    fn lapsed(self: Arc<Self>) {
+        let mut state = self.locked();
+        if state.remains.take().is_some() {
+            state.remains = Some(Remains::Unanswered);
+        }
+        match std::mem::take(&mut state.lease) {
+            Lease::Held { file, .. } => self.end_recalled(&mut state, file, Then::Release, false),
+            Lease::Recalling { file, then, .. } => self.end_recalled(&mut state, file, then, false),
+            Lease::Waiting {
+                mut kept, watch, ..
+            } => {
+                kept.close();
+                state.lease = Lease::Waiting {
+                    kept,
+                    claimed: false,
+                    watch,
+                    retrying: None,
+                };
+            }
+            mut lease => {
+                lease.unwant();
+                state.lease = lease;
+            }
+        }
+        if state.waiters > 0 {
+            self.try_for_lease(&mut state);
+        }
+        drop(state);
+        self.changed.notify_waiters();
     }
 }

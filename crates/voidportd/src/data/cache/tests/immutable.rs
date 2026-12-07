@@ -215,6 +215,7 @@ async fn pages_whose_recall_went_unanswered_are_dropped_at_the_next_open() {
         .unwrap_or_else(|_| panic!("the writer opens once the recall closed"));
     drop(writer);
 
+    recalls.route(Some(&NotificationQueue::new()));
     renew_window(&recalls, Duration::from_millis(500)).await;
     let grant = cached(immutable.open(&pinned, OFlags::RDONLY, &locks, &mut None));
     assert_eq!(

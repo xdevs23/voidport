@@ -1,4 +1,5 @@
 mod immutable;
+mod lapse;
 mod refused;
 mod stop;
 mod window;
@@ -348,7 +349,7 @@ async fn an_open_takes_no_lease_on_the_description_that_a_waiting_open_replaces(
 }
 
 /// The window the sessions of the tests below grant their guests.
-const WINDOW: Duration = Duration::from_secs(60);
+pub(super) const WINDOW: Duration = Duration::from_secs(60);
 
 /// The leases, served on the runtime of the test, whose clock is paused: it
 /// runs ahead only while every task waits, and then to the next timer.
@@ -389,7 +390,7 @@ pub(super) async fn ends(postponed: &Postponed) -> Result<(), Errno> {
 /// whose drop of the pages waits for the pages those reads fill.
 pub(super) struct Session {
     queue: Arc<NotificationQueue>,
-    recalls: Arc<Recalls>,
+    pub(super) recalls: Arc<Recalls>,
     pub(super) cache: Arc<FileCache>,
     pinned: NodeFd,
     locks: Arc<FileLocks>,
