@@ -28,6 +28,8 @@ records = helper("speed-records")
 
 SCENARIOS = [
     ["seq-write", "--size-mib", "40", "--chunk-kib", "40960"],
+    ["seq-read", "--size-mib", "64", "--chunk-kib", "128"],
+    ["open-close-loop"],
     ["build-tree"],
 ]
 COUNTED = ["--warmup", "0", "--reps", "1"]
