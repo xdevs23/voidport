@@ -41,6 +41,17 @@ impl TraceRecord {
         &self.line
     }
 
+    /// The name of the event of the record, such as `sched_waking`, which
+    /// follows the time of the record.
+    pub(crate) fn event(&self) -> Result<&str, RecordError> {
+        self.line
+            .split_once(" [")
+            .and_then(|(_, after_task)| after_task.split(": ").nth(1))
+            .ok_or_else(|| RecordError::WithoutEvent {
+                record: self.line.clone(),
+            })
+    }
+
     /// The value of the field `name`, without its quotes.
     pub(crate) fn field(&self, name: &str) -> Result<&str, RecordError> {
         let (_, value) = self.line.split_once(&format!(" {name}=")).ok_or_else(|| {
@@ -133,6 +144,9 @@ pub(crate) enum RecordError {
         record: String,
         source: ParseIntError,
     },
+    WithoutEvent {
+        record: String,
+    },
     WithoutField {
         record: String,
         name: String,
@@ -155,6 +169,9 @@ impl fmt::Display for RecordError {
                 formatter,
                 "the task of the record is not a number ({source}): {record}"
             ),
+            Self::WithoutEvent { record } => {
+                write!(formatter, "the record does not show its event: {record}")
+            }
             Self::WithoutField { record, name } => {
                 write!(formatter, "the record does not show {name}: {record}")
             }

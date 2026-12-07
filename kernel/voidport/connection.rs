@@ -272,7 +272,7 @@ impl ReadRange {
     /// when the range is in one, as [`FolioPages::complete`] describes.
     fn end_folio_read(self, filled: Filled) {
         if let ReadPages::Folio(folio) = self.pages {
-            folio.complete(self.at, filled.of_read(self.filled()));
+            folio.complete(self.start, self.at, filled.of_read(self.filled()));
         }
     }
 }

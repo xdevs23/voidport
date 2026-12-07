@@ -60,7 +60,7 @@ fn open_direct(name: &str) -> Result<File> {
 
 /// Opens `name` to be read through the page cache one page per read, with
 /// no readahead of the guest kernel past it.
-fn open_by_page(name: &str) -> Result<File> {
+pub(super) fn open_by_page(name: &str) -> Result<File> {
     let file = File::open(path(name))?;
     // SAFETY: the descriptor is open, and posix_fadvise does not read through
     // a pointer.

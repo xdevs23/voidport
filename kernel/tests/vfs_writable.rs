@@ -34,6 +34,7 @@ use voidport_proto::ops::node::{
 };
 use voidport_proto::ops::recall::{Grants, Recall, RecalledRequest, RecalledResponse};
 use voidport_proto::ops::xattr::GetxattrRequest;
+use voidport_proto::piece::Closing;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 pub(super) const MOUNT: &str = "/vfs-writable";
@@ -372,6 +373,15 @@ pub(super) enum Answer {
     Failed(i32),
 }
 
+/// How the peer answers a read: with the bytes of the file from where the
+/// read starts up to `end`, as far as the read asks for them, and then with
+/// `closing`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReadAnswer {
+    pub(super) end: u64,
+    pub(super) closing: Closing,
+}
+
 #[derive(Default)]
 struct Log {
     received: Vec<Received>,
@@ -385,6 +395,9 @@ struct Log {
     /// every request a case has seen withheld is among them.
     withholding: HashSet<u64>,
     answers: VecDeque<Answer>,
+    /// How the peer answers the next reads of a node, by the node, in the
+    /// order of the reads.
+    read_answers: VecDeque<(u64, ReadAnswer)>,
     stop_at_data: bool,
     stopped: bool,
     /// The window granted by the reply to a renewal, none when it is zero.
@@ -694,6 +707,14 @@ impl Peer {
         self.log.update(|log| log.answers.extend(answers));
     }
 
+    /// Answers the next reads of `node` with `answers`, one each, in order.
+    pub(super) fn answer_reads(&self, node: u64, answers: &[ReadAnswer]) {
+        self.log.update(|log| {
+            log.read_answers
+                .extend(answers.iter().map(|answer| (node, *answer)));
+        });
+    }
+
     pub(super) fn stop_at_data(&self) {
         self.log.update(|log| log.stop_at_data = true);
     }
@@ -732,14 +753,24 @@ impl Peer {
     /// Answers the oldest withheld reply and goes on withholding the others
     /// and the replies to come.
     pub(super) fn answer_oldest_withheld(&self) -> Result {
-        self.log.wait(|log| log.withholding.is_empty())?;
-        let oldest = {
-            let mut withheld = self.withheld.lock().unwrap();
-            (!withheld.is_empty()).then(|| withheld.remove(0))
-        };
-        let (mut connection, reply) = oldest.ok_or("the peer withholds no reply")?;
+        let (mut connection, reply) = self.take_oldest_withheld()?;
         connection.write_all(&reply)?;
         Ok(())
+    }
+
+    /// Takes the oldest withheld reply, and the connection it is owed on,
+    /// for the case to send, and goes on withholding the others and the
+    /// replies to come.
+    pub(super) fn take_oldest_withheld(&self) -> Result<(Box<dyn Handle>, Vec<u8>)> {
+        self.log.wait(|log| log.withholding.is_empty())?;
+        let mut withheld = self
+            .withheld
+            .lock()
+            .map_err(|_| "a thread of the peer panicked while it withheld a reply")?;
+        if withheld.is_empty() {
+            return Err("the peer withholds no reply".into());
+        }
+        Ok(withheld.remove(0))
     }
 
     fn write_withheld(&self) -> Result {
@@ -1078,8 +1109,23 @@ fn reply(
             } else {
                 (start + size as usize).min(content.len())
             };
+            let mut answer = None;
+            peer.log.update(|log| {
+                answer = log
+                    .read_answers
+                    .iter()
+                    .position(|(answered, _)| *answered == node)
+                    .and_then(|at| log.read_answers.remove(at));
+            });
+            let (end, closing) = match answer {
+                Some((_, answer)) => (
+                    usize::try_from(answer.end)?.clamp(start, end),
+                    answer.closing,
+                ),
+                None => (end, Closing::done(end == content.len())),
+            };
             let pieces: Vec<&[u8]> = content[start..end].chunks(PIECE).collect();
-            let reply = read_reply(id, &pieces, 0, end == content.len())?;
+            let reply = read_reply(id, &pieces, closing.status, closing.exhausted)?;
             let request = (session, stream.connection(), id);
             let mut stopped = None;
             peer.log.update(|log| {

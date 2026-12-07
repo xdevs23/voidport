@@ -4,7 +4,7 @@
 mod trace_record;
 
 use std::collections::BTreeMap;
-use trace_record::{TraceRecord, find_task_named_in, records};
+use trace_record::{RecordError, TraceRecord, find_task_named_in, records};
 
 /// A wakeup record as the kernel prints it, after the name `name` and the
 /// pid `task`.
@@ -51,6 +51,31 @@ fn a_head_without_a_dash_fails_with_the_line() {
         error.to_string(),
         "the record does not show its task: 14026 [001] d..2."
     );
+}
+
+#[test]
+fn the_event_follows_the_time_of_the_record() -> Result<(), RecordError> {
+    let line = wakeup("voidport-conn", 14026);
+    assert_eq!(TraceRecord::parse(&line)?.event()?, "sched_waking");
+    Ok(())
+}
+
+#[test]
+fn a_colon_inside_the_name_is_no_event() -> Result<(), RecordError> {
+    let line = wakeup("a: b", 14026);
+    assert_eq!(TraceRecord::parse(&line)?.event()?, "sched_waking");
+    Ok(())
+}
+
+#[test]
+fn a_record_without_an_event_fails_with_the_line() -> Result<(), RecordError> {
+    let line = "voidport-conn-14026 [001] d..2.";
+    let event = TraceRecord::parse(line)?.event().map(str::to_owned);
+    assert_eq!(
+        event.map_err(|error| error.to_string()),
+        Err(format!("the record does not show its event: {line}"))
+    );
+    Ok(())
 }
 
 #[test]

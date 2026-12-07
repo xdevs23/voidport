@@ -194,41 +194,19 @@ impl ReadFolio {
         Self(folio)
     }
 
-    pub(crate) fn as_ptr(&self) -> *mut bindings::folio {
-        self.0
-    }
-
-    /// The position of the first byte of the folio in its file.
-    pub(crate) fn position(&self) -> u64 {
-        // SAFETY: the folio is locked.
-        unsafe { file_position(self.0) }
-    }
-
-    /// The number of bytes of the folio.
-    pub(crate) fn length(&self) -> usize {
-        // SAFETY: the folio is locked.
-        unsafe { byte_length(self.0) }
-    }
-
-    /// Ends the read, which marks the folio as showing the file when
-    /// `success` is set, and unlocks it.
-    pub(crate) fn end_read(self, success: bool) {
-        let folio = ManuallyDrop::new(self);
-        // SAFETY: the folio is locked, and this value ends its read once.
-        unsafe { bindings::folio_end_read(folio.0, success) };
-    }
-
-    /// Unlocks the folio without ending its read, which a later read of the
-    /// folio ends.
-    pub(crate) fn unlock(self) {
-        let folio = ManuallyDrop::new(self);
-        // SAFETY: the folio is locked, and this value unlocks it once.
-        unsafe { bindings::folio_unlock(folio.0) };
-    }
-
-    /// Leaves the end of the read to the reader the folio was handed to.
-    pub(crate) fn hand_over(self) {
-        core::mem::forget(self);
+    /// The run of the folio alone, whose read the holder of the run ends in
+    /// the place of this value.
+    fn into_run(self) -> FolioRun {
+        let folio = ManuallyDrop::new(self).0;
+        // SAFETY: the folio is locked, so it stays in the page cache of its
+        // mapping, at its index, and its size does not change.
+        unsafe {
+            FolioRun {
+                mapping: (*folio).__bindgen_anon_1.__bindgen_anon_1.mapping,
+                first: index(folio),
+                len: byte_length(folio),
+            }
+        }
     }
 }
 
@@ -236,6 +214,182 @@ impl Drop for ReadFolio {
     fn drop(&mut self) {
         // SAFETY: the folio is locked, and its read ends here, once.
         unsafe { bindings::folio_end_read(self.0, false) };
+    }
+}
+
+/// Folios of a page cache that follow each other, `len` bytes from the page
+/// `first` on, each locked while a value of this type refers to it.
+#[derive(Clone, Copy)]
+pub(crate) struct FolioRun {
+    mapping: *mut bindings::address_space,
+    first: c_ulong,
+    len: usize,
+}
+
+impl FolioRun {
+    /// The position of the first byte of the run in its file.
+    pub(crate) fn position(&self) -> u64 {
+        (self.first as u64) << PAGE_SHIFT
+    }
+
+    /// The number of bytes of the run.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The folio that holds the byte `at` of the run, and the offset of that
+    /// byte in it.
+    ///
+    /// # Safety
+    ///
+    /// The folios of the run are locked, and `at` lies within the run.
+    unsafe fn folio_at(&self, at: usize) -> (*mut bindings::folio, usize) {
+        let page = self.first + (at / PAGE_SIZE) as c_ulong;
+        // SAFETY: the mapping has a locked folio at every page of the run, as
+        // the caller ensures, and the lock keeps the folio in the page cache.
+        let folio = unsafe { bindings::xa_load(&raw mut (*self.mapping).i_pages, page) }
+            .cast::<bindings::folio>();
+        // SAFETY: the folio is locked.
+        let pages_before = (page - unsafe { index(folio) }) as usize;
+        (folio, pages_before * PAGE_SIZE + at % PAGE_SIZE)
+    }
+
+    /// Calls `visit` with each part of the bytes `at..at + len` of the run
+    /// that lies in one page, in order, until it stops.
+    ///
+    /// # Safety
+    ///
+    /// The folios of the run are locked while a part that `visit` is given
+    /// exists, and the bytes lie within the run.
+    pub(crate) unsafe fn parts<B>(
+        &self,
+        at: usize,
+        len: usize,
+        visit: &mut dyn FnMut(Part) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
+        within_pages(at, len, PAGE_SIZE).try_for_each(|(position, len)| {
+            // SAFETY: the folios are locked and the byte lies within the run,
+            // as the caller ensures.
+            let (folio, offset) = unsafe { self.folio_at(position) };
+            // SAFETY: the lock stops the folio from being freed while the
+            // part exists, and the part lies within one page of it.
+            visit(unsafe { Part::folio(folio, offset, len) })
+        })
+    }
+
+    /// Calls `visit` with the address and the length of each part of the
+    /// bytes `at..at + len` of the run that lies in one page, mapped for the
+    /// call, and stops at the first error.
+    ///
+    /// # Safety
+    ///
+    /// The folios of the run are locked, and the bytes lie within the run.
+    pub(crate) unsafe fn each_page<E>(
+        &self,
+        at: usize,
+        len: usize,
+        mut visit: impl FnMut(*mut u8, usize) -> core::result::Result<(), E>,
+    ) -> core::result::Result<(), E> {
+        for (position, step) in within_pages(at, len, PAGE_SIZE) {
+            // SAFETY: the folios are locked and the byte lies within the run,
+            // as the caller ensures.
+            let (folio, offset) = unsafe { self.folio_at(position) };
+            // SAFETY: the folio stays in the page cache while it is locked,
+            // and the part lies within one page of it.
+            unsafe { each_page(folio, offset, step, &mut visit) }?;
+        }
+        Ok(())
+    }
+
+    /// Ends the read of every folio of the run: a folio all of whose bytes
+    /// are among the first `filled` of the run shows the file, and the read
+    /// of any other one failed.
+    ///
+    /// # Safety
+    ///
+    /// The folios of the run are locked, and the caller ends their reads,
+    /// once.
+    pub(crate) unsafe fn end_reads(self, filled: usize) {
+        let mut at = 0;
+        while at < self.len {
+            // SAFETY: the folio is locked until its read ends below, and a
+            // folio of the run starts at `at`, the end of the one before.
+            let (folio, _) = unsafe { self.folio_at(at) };
+            // SAFETY: as above. The length is read before the read ends,
+            // after which the folio may leave the page cache.
+            let end = at + unsafe { byte_length(folio) };
+            let whole = end <= filled;
+            if whole {
+                // SAFETY: the folio's pages were written on architectures
+                // whose instruction and data caches are not unified.
+                unsafe { compat::flush_dcache_folio(folio) };
+            }
+            // SAFETY: the folio is locked, and its read ends here, once.
+            unsafe { bindings::folio_end_read(folio, whole) };
+            at = end;
+        }
+    }
+
+    /// Unlocks every folio of the run without ending its read.
+    ///
+    /// # Safety
+    ///
+    /// The folios of the run are locked by the caller, which unlocks them
+    /// once.
+    unsafe fn unlock(self) {
+        let mut at = 0;
+        while at < self.len {
+            // SAFETY: as in `end_reads`, for the unlock.
+            let (folio, _) = unsafe { self.folio_at(at) };
+            // SAFETY: as above.
+            let end = at + unsafe { byte_length(folio) };
+            // SAFETY: the folio is locked, and it is unlocked here, once.
+            unsafe { bindings::folio_unlock(folio) };
+            at = end;
+        }
+    }
+}
+
+/// The folios of a [`FolioRun`], whose reads the holder of this value ends.
+/// A value dropped before the reads end ends them as failed.
+pub(crate) struct ReadFolios(FolioRun);
+
+impl ReadFolios {
+    /// The run of the one folio of `folio`, whose read the value ends in its
+    /// place.
+    pub(crate) fn of_folio(folio: ReadFolio) -> Self {
+        Self(folio.into_run())
+    }
+
+    pub(crate) fn run(&self) -> FolioRun {
+        self.0
+    }
+
+    /// Ends the reads, as [`FolioRun::end_reads`] describes.
+    pub(crate) fn end_reads(self, filled: usize) {
+        let run = ManuallyDrop::new(self).0;
+        // SAFETY: the folios are locked, and this value ends their reads once.
+        unsafe { run.end_reads(filled) };
+    }
+
+    /// Unlocks the folios without ending their reads, which later reads of
+    /// the folios end.
+    pub(crate) fn unlock(self) {
+        let run = ManuallyDrop::new(self).0;
+        // SAFETY: the folios are locked, and this value unlocks them once.
+        unsafe { run.unlock() };
+    }
+
+    /// Leaves the end of the reads to the reader the folios were handed to.
+    pub(crate) fn hand_over(self) {
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for ReadFolios {
+    fn drop(&mut self) {
+        // SAFETY: the folios are locked, and their reads end here, once.
+        unsafe { self.0.end_reads(0) };
     }
 }
 
@@ -307,16 +461,25 @@ pub(crate) unsafe fn extent(folio: *mut bindings::folio) -> Range<u64> {
 ///
 /// `folio` is a folio of a page cache that is locked or under writeback.
 unsafe fn file_position(folio: *mut bindings::folio) -> u64 {
+    // SAFETY: the caller upholds the contract of `index`.
+    (unsafe { index(folio) } as u64) << PAGE_SHIFT
+}
+
+/// The index of the first page of `folio` in its file.
+///
+/// # Safety
+///
+/// `folio` is a folio of a page cache that is locked or under writeback.
+unsafe fn index(folio: *mut bindings::folio) -> c_ulong {
     // SAFETY: the folio is locked or under writeback, as the caller ensures,
     // so its index is stable.
-    let index = unsafe {
+    unsafe {
         (*folio)
             .__bindgen_anon_1
             .__bindgen_anon_1
             .__bindgen_anon_2
             .index
-    };
-    (index as u64) << PAGE_SHIFT
+    }
 }
 
 /// The number of bytes of `folio`.
@@ -358,6 +521,19 @@ impl Readahead<'_> {
         // SAFETY: `rac` is live and used only through this value, as the
         // caller ensures.
         Readahead(unsafe { &mut *rac })
+    }
+
+    /// Takes every folio the request asks to read as one run, whose reads
+    /// the run ends, or `None` for a request without a folio. The request
+    /// covers pages that follow each other, and each folio starts at the page
+    /// after the last one of the folio before it.
+    pub(crate) fn into_folios(self) -> Option<ReadFolios> {
+        self.map(ReadFolio::into_run)
+            .reduce(|run, next| FolioRun {
+                len: run.len + next.len,
+                ..run
+            })
+            .map(ReadFolios)
     }
 }
 
