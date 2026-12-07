@@ -524,9 +524,6 @@ impl<T: Default + 'static> Holders<T> {
 
     /// A free place in the map, or one with room reserved for it now.
     fn promise(&mut self, attempt: &Attempt<'_>) -> Result<Promise, Refused> {
-        if let Some(free) = self.spare.places().take(1) {
-            return Ok(free);
-        }
         let Self { map, spare } = self;
         spare.promise(attempt, 1, |attempt, places| {
             attempt.reserve(map, places)?;

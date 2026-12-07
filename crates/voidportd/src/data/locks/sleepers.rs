@@ -53,9 +53,6 @@ impl<M: 'static> Sleepers<M> {
 
     /// A free place in the list, or one with room reserved for it now.
     pub(super) fn promise(&mut self, attempt: &Attempt<'_>) -> Result<Promise, Refused> {
-        if let Some(free) = self.spare.places().take(1) {
-            return Ok(free);
-        }
         let Self { list, spare, .. } = self;
         spare.promise(attempt, 1, |attempt, places| {
             attempt.reserve(list, places)?;

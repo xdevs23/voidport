@@ -8,7 +8,6 @@ use rustix::fs::OFlags;
 use rustix::io::Errno;
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, spawn_blocking};
-use voidport_memory::Promise;
 use voidport_proto::message::ResponseOutcome;
 use voidport_proto::ops::connection::PingRequest;
 use voidport_proto::ops::file::{CreateRequest, CreateResponse, open_flags};
@@ -170,7 +169,10 @@ fn a_delayed_create_finishes_without_another_node_place() {
         plane.plane.pool().idle().reached().await;
         let held_room = promise_room_for(&mut session.nodes(), index_growth.entries_before)
             .expect("the index of the nodes holds fewer keys than the table below the large one");
-        let every_free_node_place: Vec<Promise> = std::iter::from_fn(|| places.take(1)).collect();
+        assert!(
+            places.take(1).is_none(),
+            "the room for the entries includes every free place"
+        );
         assert_eq!(
             capacities(&session.nodes()).1,
             index_growth.entries_before,
@@ -204,7 +206,7 @@ fn a_delayed_create_finishes_without_another_node_place() {
             2,
             "the lookup of the guest and the one the create replied with"
         );
-        drop((held_room, every_free_node_place, guest, session));
+        drop((held_room, guest, session));
         serving.await.expect("the connection ended");
     });
 }

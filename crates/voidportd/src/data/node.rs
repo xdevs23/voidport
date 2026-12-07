@@ -614,12 +614,7 @@ impl NodeTable {
         if missing == 0 {
             return Ok(());
         }
-        if let Some(more) = self.spare.places().take(missing) {
-            room.join(more);
-            return Ok(());
-        }
-        let more = self.promise(attempt, missing)?;
-        room.join(more);
+        room.join(self.promise(attempt, missing)?);
         Ok(())
     }
 
@@ -1268,15 +1263,23 @@ pub(crate) mod tests {
     }
 
     /// Promises the places that grow the index of `table` to room for
-    /// `entries` keys, the capacity of one size of its tables: the next new
-    /// place then grows the index into the next size. `None` where the table
-    /// already accounts for more, or the host refuses the room.
+    /// `entries` keys, which is the capacity at one hash table size, so the
+    /// next new place grows the index to the next size. The promise includes
+    /// every free place, because a free place would otherwise cover part of
+    /// the growth and the next new place. `None` when `table` already accounts
+    /// for more places, or when the growth fails.
     pub(crate) fn promise_room_for(table: &mut NodeTable, entries: usize) -> Option<Promise> {
         let count = entries
             .checked_sub(table.index.len())?
             .checked_sub(table.spare.accounted())?;
+        let places = table.places();
+        let mut room = places.take(0).expect("zero places are free");
+        while let Some(free) = places.take(1) {
+            room.join(free);
+        }
         let memory = Arc::clone(table.memory());
-        memory.optional(|attempt| table.promise(attempt, count))
+        room.join(memory.optional(|attempt| table.promise(attempt, count))?);
+        Some(room)
     }
 
     /// Refuses every growth of the maps of a table without names on the
@@ -1354,6 +1357,30 @@ pub(crate) mod tests {
         assert!(spent);
         assert!(promises_kept);
         assert!(refusal.refused() > 0);
+    }
+
+    #[test]
+    fn room_for_entries_promises_the_free_places_and_grows_the_index_to_fit_them() {
+        let mut table = table();
+        let memory = Arc::clone(table.memory());
+        drop(
+            memory
+                .optional(|attempt| table.promise(attempt, 1))
+                .expect("a place"),
+        );
+        assert!(table.spare.accounted() > 0, "the table has free places");
+        let entries = HashMap::<NodeKey, u64>::with_capacity(table.index.capacity() + 1).capacity();
+        let room = promise_room_for(&mut table, entries).expect("room for the entries");
+        assert_eq!(capacities(&table).1, entries);
+        assert_eq!(
+            room.places(),
+            entries - table.index.len(),
+            "the free places are part of the room"
+        );
+        assert!(
+            table.places().take(1).is_none(),
+            "the next new place grows the index"
+        );
     }
 
     #[test]

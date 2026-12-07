@@ -4362,7 +4362,10 @@ pub(crate) mod tests {
             let held_room = promise_room_for(&mut session.nodes(), index_growth.entries_before)
                 .expect("the index holds fewer keys than the table below the large one");
             let places = session.nodes().places();
-            let drained: Vec<_> = std::iter::from_fn(|| places.take(1)).collect();
+            assert!(
+                places.take(1).is_none(),
+                "the room for the entries includes every free place"
+            );
             assert_eq!(
                 capacities(&session.nodes()).1,
                 index_growth.entries_before,
@@ -4390,7 +4393,7 @@ pub(crate) mod tests {
             );
             assert!(!plane.scratch.join("tree/old").exists());
             assert!(plane.scratch.join("tree/new").is_dir());
-            drop((held_room, drained, client));
+            drop((held_room, client));
             serving.await.expect("the connection ended");
         }
 

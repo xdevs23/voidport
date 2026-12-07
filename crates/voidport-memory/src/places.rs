@@ -14,6 +14,22 @@ struct Ledger {
     memory: Arc<Memory>,
 }
 
+impl Ledger {
+    /// Takes `count` free places, or returns `None` when fewer are free.
+    fn take(self: &Arc<Self>, count: usize) -> Option<Promise> {
+        let _earlier = self
+            .free
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |free| {
+                free.checked_sub(count)
+            })
+            .ok()?;
+        Some(Promise {
+            ledger: Arc::clone(self),
+            places: count,
+        })
+    }
+}
+
 /// Hands out free places without the lock of their collections.
 #[derive(Clone, Debug)]
 pub struct Places(Arc<Ledger>);
@@ -49,17 +65,7 @@ impl Places {
     /// `count` free places, or `None` while fewer are free.
     #[must_use]
     pub fn take(&self, count: usize) -> Option<Promise> {
-        let _earlier = self
-            .0
-            .free
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |free| {
-                free.checked_sub(count)
-            })
-            .ok()?;
-        Some(Promise {
-            ledger: Arc::clone(&self.0),
-            places: count,
-        })
+        self.0.take(count)
     }
 }
 
@@ -101,19 +107,21 @@ impl Spare {
         self.accounted
     }
 
-    /// `count` places. `reserve` gives every collection spare room for the
-    /// number of places it is called with, and returns the spare room all of
-    /// them have.
+    /// `count` places, free ones first. When fewer places are free than
+    /// `count`, `reserve` grows every collection to spare room for the number
+    /// of places it gets: every promised place plus `count`. `reserve` returns
+    /// the spare room that every collection has after the growth. The free
+    /// places are spare room already, so the growth counts them once.
     ///
     /// # Errors
     ///
-    /// [`Refused`] when `reserve` is refused, which leaves the places as they
-    /// were.
+    /// [`Refused`] when `reserve` returns [`Refused`], or when every promised
+    /// place plus `count` overflows `usize`. Both leave the places unchanged.
     ///
     /// # Panics
     ///
-    /// When `attempt` is of another memory, or `reserve` returns less spare
-    /// room than it was called with.
+    /// When `attempt` comes from another memory, more places are free than
+    /// accounted, or `reserve` returns less spare room than it gets.
     pub fn promise(
         &mut self,
         attempt: &Attempt<'_>,
@@ -124,12 +132,27 @@ impl Spare {
             Arc::ptr_eq(attempt.memory, &self.ledger.memory),
             "places are reserved through the memory they wake"
         );
-        let wanted = self.accounted.checked_add(count).ok_or(Refused)?;
+        if let Some(free) = self.ledger.take(count) {
+            return Ok(free);
+        }
+        let mut taken = Taken::all(&self.ledger.free);
+        if let Some(left) = taken.places.checked_sub(count) {
+            taken.places = left;
+            return Ok(Promise {
+                ledger: Arc::clone(&self.ledger),
+                places: count,
+            });
+        }
+        let promised = self
+            .accounted
+            .checked_sub(taken.places)
+            .expect("the free places are accounted");
+        let wanted = promised.checked_add(count).ok_or(Refused)?;
         let spare = reserve(attempt, wanted)?;
         let surplus = spare
             .checked_sub(wanted)
             .expect("the collections have the spare room just reserved");
-        let _earlier = self.ledger.free.fetch_add(surplus, Ordering::SeqCst);
+        taken.places = surplus;
         self.accounted = spare;
         Ok(Promise {
             ledger: Arc::clone(&self.ledger),
@@ -205,6 +228,31 @@ impl Spare {
         if surplus > 0 {
             let _earlier = self.ledger.free.fetch_add(surplus, Ordering::SeqCst);
             self.ledger.memory.wake();
+        }
+    }
+}
+
+/// Free places that [`Spare::promise`] takes out of the ledger under the lock.
+/// `drop` gives the places left in `places` back to the free places, also when
+/// `reserve` returns [`Refused`] or unwinds.
+struct Taken<'a> {
+    free: &'a AtomicUsize,
+    places: usize,
+}
+
+impl<'a> Taken<'a> {
+    fn all(free: &'a AtomicUsize) -> Self {
+        Self {
+            free,
+            places: free.swap(0, Ordering::SeqCst),
+        }
+    }
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        if self.places > 0 {
+            let _earlier = self.free.fetch_add(self.places, Ordering::SeqCst);
         }
     }
 }
@@ -285,6 +333,76 @@ mod tests {
             assert_eq!(self.items.spare(), spare - 1, "the push did not grow");
             Ok(())
         }
+    }
+
+    /// Test collections that at least double `room` on every growth, as a hash
+    /// map or a vector does, and record in `reserved` the room that every call
+    /// of `reserve` asks for.
+    struct Doubling {
+        room: usize,
+        reserved: Vec<usize>,
+        spare: Spare,
+    }
+
+    impl Doubling {
+        fn with_room(memory: &Arc<Memory>, room: usize) -> Self {
+            let mut spare = Spare::new(memory);
+            spare.credit(room);
+            Self {
+                room,
+                reserved: Vec::new(),
+                spare,
+            }
+        }
+
+        fn promise(&mut self, attempt: &Attempt<'_>, count: usize) -> Result<Promise, Refused> {
+            self.promise_calling_during_growth(attempt, count, || {})
+        }
+
+        /// [`Self::promise`], calling `during` inside `reserve`.
+        fn promise_calling_during_growth(
+            &mut self,
+            attempt: &Attempt<'_>,
+            count: usize,
+            during: impl FnOnce(),
+        ) -> Result<Promise, Refused> {
+            let Self {
+                room,
+                reserved,
+                spare,
+            } = self;
+            spare.promise(attempt, count, |_, wanted| {
+                during();
+                reserved.push(wanted);
+                if *room < wanted {
+                    *room = wanted.max(room.saturating_mul(2));
+                }
+                Ok(*room)
+            })
+        }
+
+        fn promised(&mut self, count: usize) -> Promise {
+            let memory = Arc::clone(self.spare.memory());
+            memory
+                .optional(|attempt| self.promise(attempt, count))
+                .expect("places")
+        }
+    }
+
+    /// Collections with four accounted places: two promised to the returned
+    /// promise and two free.
+    fn two_promised_two_free(memory: &Arc<Memory>) -> (Doubling, Promise) {
+        let mut table = Doubling::with_room(memory, 0);
+        let held = table.promised(2);
+        drop(table.promised(2));
+        assert_eq!(table.reserved, [2, 4]);
+        (table, held)
+    }
+
+    /// Counts the free places by taking each one and giving every one back.
+    fn free_places(places: &Places) -> usize {
+        let taken: Vec<Promise> = std::iter::from_fn(|| places.take(1)).collect();
+        taken.len()
     }
 
     fn guarded(memory: &Arc<Memory>) -> Guarded {
@@ -388,5 +506,170 @@ mod tests {
         drop(surplus);
         drop(held);
         assert!(!asked.as_mut().await.is_spent());
+    }
+
+    #[test]
+    fn a_promise_takes_free_places_before_growing_the_collections() {
+        let memory = Memory::host();
+        let mut table = Doubling::with_room(&memory, 8);
+        let promises: Vec<Promise> = (0..8).map(|_| table.promised(1)).collect();
+        assert_eq!(promises.len(), 8);
+        assert_eq!(
+            table.reserved,
+            [],
+            "every promise came from the free places"
+        );
+        assert_eq!(table.room, 8);
+        assert_eq!(table.spare.accounted(), 8);
+    }
+
+    #[test]
+    fn contenders_queued_behind_the_lock_grow_the_collections_once() {
+        const ROOM: usize = 64;
+        const CONTENDERS: usize = 16;
+        let memory = Memory::host();
+        let table = std::sync::Mutex::new(Doubling::with_room(&memory, ROOM));
+        let places = table.lock().expect("unpoisoned").spare.places();
+        let held = places.take(ROOM).expect("every free place");
+        let (report_miss, misses) = std::sync::mpsc::channel();
+        let promises = std::thread::scope(|scope| {
+            let locked = table.lock().expect("unpoisoned");
+            let contenders: Vec<_> = (0..CONTENDERS)
+                .map(|_| {
+                    let (report_miss, places, table) = (report_miss.clone(), &places, &table);
+                    scope.spawn(move || {
+                        places.optional(1, |attempt| {
+                            report_miss.send(()).expect("the test counts the misses");
+                            table.lock().expect("unpoisoned").promise(attempt, 1)
+                        })
+                    })
+                })
+                .collect();
+            drop(report_miss);
+            for _ in 0..CONTENDERS {
+                misses.recv().expect("every contender reports a miss");
+            }
+            drop(locked);
+            contenders
+                .into_iter()
+                .map(|contender| contender.join().expect("the contender returns"))
+                .collect::<Option<Vec<Promise>>>()
+        })
+        .expect("a place for every contender");
+        let table = table.into_inner().expect("unpoisoned");
+        assert_eq!(promises.len(), CONTENDERS);
+        assert_eq!(
+            table.reserved,
+            [ROOM + 1],
+            "the first contender grew the collections and the others took the surplus"
+        );
+        assert_eq!(table.spare.accounted(), table.room);
+        assert_eq!(
+            free_places(&places),
+            table.room - held.places() - CONTENDERS
+        );
+    }
+
+    #[test]
+    fn a_growth_reserves_only_the_places_the_free_ones_lack() {
+        let memory = Memory::host();
+        let (mut table, held) = two_promised_two_free(&memory);
+        let promise = table.promised(3);
+        assert_eq!(
+            table.reserved,
+            [2, 4, held.places() + 3],
+            "the room asked for counts the two free places once"
+        );
+        assert_eq!(table.spare.accounted(), table.room);
+        assert_eq!(
+            free_places(&table.spare.places()),
+            table.room - held.places() - promise.places()
+        );
+    }
+
+    #[test]
+    fn a_refused_growth_gives_the_taken_free_places_back() {
+        let memory = Memory::host();
+        let (mut table, held) = two_promised_two_free(&memory);
+        let refused =
+            memory.optional(|attempt| table.spare.promise(attempt, 3, |_, _| Err(Refused)));
+        assert!(refused.is_none());
+        assert_eq!(table.spare.accounted(), 4);
+        assert_eq!(free_places(&table.spare.places()), 2);
+        drop(table.promised(3));
+        assert_eq!(table.reserved, [2, 4, held.places() + 3]);
+    }
+
+    #[test]
+    fn places_dropped_during_a_growth_stay_free_with_the_surplus() {
+        let memory = Memory::host();
+        let (mut table, held) = two_promised_two_free(&memory);
+        let dropped = held.places();
+        let mut held = Some(held);
+        let promise = memory
+            .optional(|attempt| {
+                table.promise_calling_during_growth(attempt, 3, || drop(held.take()))
+            })
+            .expect("three places");
+        assert!(held.is_none(), "the growth dropped the held places");
+        let wanted = dropped + promise.places();
+        assert_eq!(table.reserved, [2, 4, wanted]);
+        assert_eq!(table.spare.accounted(), table.room);
+        let surplus = table.room - wanted;
+        assert_eq!(
+            free_places(&table.spare.places()),
+            dropped + surplus,
+            "the dropped places and the surplus are free"
+        );
+    }
+
+    #[test]
+    fn places_dropped_during_a_refused_growth_stay_free_with_the_taken_ones() {
+        let memory = Memory::host();
+        let (mut table, held) = two_promised_two_free(&memory);
+        let mut held = Some(held);
+        let refused = memory.optional(|attempt| {
+            table.spare.promise(attempt, 3, |_, _| {
+                drop(held.take());
+                Err(Refused)
+            })
+        });
+        assert!(refused.is_none());
+        assert!(held.is_none(), "the growth dropped the held places");
+        assert_eq!(table.spare.accounted(), 4);
+        assert_eq!(
+            free_places(&table.spare.places()),
+            4,
+            "the two taken places and the two dropped places are free"
+        );
+    }
+
+    #[test]
+    fn a_promise_past_the_address_space_gives_the_taken_free_places_back() {
+        let memory = Memory::host();
+        let (mut table, held) = two_promised_two_free(&memory);
+        let refused = memory.optional(|attempt| table.promise(attempt, usize::MAX));
+        assert!(refused.is_none());
+        assert_eq!(table.reserved, [2, 4], "nothing was reserved");
+        assert_eq!(table.spare.accounted(), 4);
+        assert_eq!(free_places(&table.spare.places()), 2);
+        assert_eq!(held.places(), 2);
+    }
+
+    #[test]
+    fn a_growth_that_unwinds_gives_the_taken_free_places_back() {
+        let memory = Memory::host();
+        let (mut table, held) = two_promised_two_free(&memory);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            memory.optional(|attempt| {
+                table
+                    .spare
+                    .promise(attempt, 3, |_, _| panic!("the growth unwinds"))
+            })
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(table.spare.accounted(), 4);
+        assert_eq!(free_places(&table.spare.places()), 2);
+        assert_eq!(held.places(), 2);
     }
 }
