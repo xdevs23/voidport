@@ -363,6 +363,26 @@ enum Received {
     EndOfStream,
 }
 
+/// Whether more bytes of the same frame follow the bytes of a send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Continued {
+    /// The bytes end the frame, and the socket sends what it holds at once.
+    Ends,
+    /// More bytes of the frame follow, and the socket may hold these to send
+    /// them together with those, in fewer and fuller segments.
+    Follows,
+}
+
+impl Continued {
+    /// The message flags of a send of bytes that this continues.
+    fn flags(self) -> c_uint {
+        match self {
+            Self::Ends => 0,
+            Self::Follows => bindings::MSG_MORE,
+        }
+    }
+}
+
 /// A kernel-owned stream socket.
 ///
 /// # Invariants
@@ -458,13 +478,15 @@ impl Stream {
     /// frame whole and the connection lives on. A fatal signal or an error of
     /// the socket, its shutdown among them, ends the send early, and the
     /// caller then closes the connection, whose frame cannot be completed.
-    pub fn send_killably(&self, bytes: &[u8]) -> Result {
+    /// `continued` tells whether more bytes of the frame follow these.
+    pub fn send_killably(&self, bytes: &[u8], continued: Continued) -> Result {
+        let flags = continued.flags();
         let mut sent = 0;
         while sent < bytes.len() {
-            match self.send(&bytes[sent..], 0) {
+            match self.send(&bytes[sent..], flags) {
                 Ok(count) => sent += count,
                 Err(error) if error == ERESTARTSYS || error == EINTR => {
-                    return self.send_through_signals(&bytes[sent..]);
+                    return self.send_through_signals(&bytes[sent..], flags);
                 }
                 Err(error) => return Err(error),
             }
@@ -476,8 +498,9 @@ impl Stream {
     /// between them on the wait queue of the socket. The task is on that
     /// queue before each send, so the wakeup of room that frees up after a
     /// send that found none ends the next wait. A fatal signal ends the wait
-    /// and the send with `ERESTARTSYS`.
-    fn send_through_signals(&self, bytes: &[u8]) -> Result {
+    /// and the send with `ERESTARTSYS`. Each send has the message flags
+    /// `flags` besides.
+    fn send_through_signals(&self, bytes: &[u8], flags: c_uint) -> Result {
         let mut wait = MaybeUninit::<bindings::wait_queue_entry>::uninit();
         // The sock of a socket made by `sock_create_kern` waits on the queue
         // of the socket, the one `sk_sleep` returns.
@@ -496,7 +519,7 @@ impl Stream {
             if sent == bytes.len() {
                 break Ok(());
             }
-            match self.send(&bytes[sent..], bindings::MSG_DONTWAIT) {
+            match self.send(&bytes[sent..], bindings::MSG_DONTWAIT | flags) {
                 Ok(count) => sent += count,
                 Err(error) if error == EAGAIN => {
                     // The wait ends without a time limit, so the time left

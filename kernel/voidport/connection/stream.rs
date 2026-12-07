@@ -14,7 +14,7 @@ use super::{
     Outbound, PageData, Received, Removed, Reply, Transmit, FORGET_LEN, NOTIFICATION_LEN,
 };
 use crate::part::Part;
-use crate::socket::Stream;
+use crate::socket::{Continued, Stream};
 use crate::task::FatalSignalsOnly;
 use crate::wire::{encode, read_header, read_message, request_len, Caller, Message};
 
@@ -185,12 +185,19 @@ impl Link for StreamLink {
             }
             state.carried = true;
         }
+        // The data of a read arrives in the pieces of its reply.
+        let mut data_left = match request.data {
+            PageData::Write(_) => request.data_len,
+            PageData::None | PageData::Read(_) => 0,
+        };
         let written = self
             .stream
-            .send_killably(request.frame)
+            .send_killably(request.frame, continued(data_left))
             .and_then(|()| match request.data {
-                PageData::Write(_) => request.parts(|part| send_part(&self.stream, part)),
-                // The data of a read arrives in the pieces of its reply.
+                PageData::Write(_) => request.parts(|part| {
+                    data_left = data_left.saturating_sub(part.len());
+                    send_part(&self.stream, part, continued(data_left))
+                }),
                 PageData::None | PageData::Read(_) => Ok(()),
             });
         if let Err(error) = written {
@@ -392,14 +399,24 @@ impl Link for StreamLink {
     }
 }
 
+/// Whether more bytes of a frame follow, while `left` bytes of its data are
+/// still to be sent.
+fn continued(left: usize) -> Continued {
+    if left > 0 {
+        Continued::Follows
+    } else {
+        Continued::Ends
+    }
+}
+
 /// Sends the bytes of `part` on `stream`, which no signal but a fatal one
-/// ends.
-fn send_part(stream: &Stream, part: &Part) -> Result {
+/// ends. `continued` tells whether more bytes of the frame follow the part.
+fn send_part(stream: &Stream, part: &Part, continued: Continued) -> Result {
     part.map(|bytes| {
         // SAFETY: `map` maps the `part.len()` bytes of the part for the call.
         // The mapping ends when the call returns, so `map` gives an address
         // and no slice, and the slice is made here for the call alone.
         let bytes = unsafe { core::slice::from_raw_parts(bytes, part.len()) };
-        stream.send_killably(bytes)
+        stream.send_killably(bytes, continued)
     })
 }
