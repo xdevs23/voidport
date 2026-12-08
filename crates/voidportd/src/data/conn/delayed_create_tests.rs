@@ -166,7 +166,7 @@ fn a_delayed_create_finishes_without_another_node_place() {
         let request_id = create_dispatched
             .await
             .expect("the create request was dispatched");
-        plane.plane.pool().idle().reached().await;
+        plane.plane.pool().idle().passed().await;
         let held_room = promise_room_for(&mut session.nodes(), index_growth.entries_before)
             .expect("the index of the nodes holds fewer keys than the table below the large one");
         assert!(
@@ -229,7 +229,7 @@ async fn a_delayed_create_that_is_cancelled_forgets_the_lookup_it_counted() {
     })
     .await
     .expect("the create request was dispatched");
-    plane.plane.pool().idle().reached().await;
+    plane.plane.pool().idle().passed().await;
 
     let (guest, reply) = spawn_blocking(move || {
         let mut guest = guest;

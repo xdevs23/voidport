@@ -2,9 +2,11 @@
 //! memory back to the host without help. The binary confines the allocation
 //! arenas through [`confine_arenas`] before it starts any thread, because
 //! entries scattered across many arenas leave live fragments that keep whole
-//! heaps in use. [`reclaim`] calls `malloc_trim` when the request pool goes
-//! idle after a node was released, and at each memory pressure. It never runs
-//! on the request path or once per FORGET.
+//! heaps in use. [`reclaim`] calls `malloc_trim` once the requests that engaged
+//! the request pool when a node was released have ended, without waiting for
+//! later requests, and at each memory pressure. It also unmaps the buffer
+//! mappings kept since before the previous trim. It never runs on the request
+//! path or once per `FORGET`.
 
 use std::sync::Arc;
 
@@ -47,10 +49,15 @@ impl Releases {
 pub(crate) async fn reclaim(idle: Idle, memory: Arc<Memory>, releases: Arc<Releases>) {
     trim_on_events(
         &releases,
-        || idle.reached(),
+        || idle.passed(),
         &memory,
         || async {
-            if let Err(error) = tokio::task::spawn_blocking(trim).await {
+            let unmapping = Arc::clone(&memory);
+            let trimmed = tokio::task::spawn_blocking(move || {
+                unmapping.release_unused_mappings();
+                trim();
+            });
+            if let Err(error) = trimmed.await {
                 tracing::error!(
                     %error,
                     "Returning unused memory to the operating system failed. The memory remains \
@@ -65,7 +72,7 @@ pub(crate) async fn reclaim(idle: Idle, memory: Arc<Memory>, releases: Arc<Relea
 
 async fn trim_on_events<I: Future<Output = ()>, T: Future<Output = ()>>(
     releases: &Releases,
-    idle: impl Fn() -> I,
+    settled: impl Fn() -> I,
     memory: &Memory,
     mut trim: impl FnMut() -> T,
 ) {
@@ -76,7 +83,7 @@ async fn trim_on_events<I: Future<Output = ()>, T: Future<Output = ()>>(
             () = &mut pressure => {}
             () = async {
                 let _sender_borrowed_with_releases = freed.changed().await;
-                idle().await;
+                settled().await;
             } => {}
         }
         // Both before the trim: a pressure or a release during it owes one

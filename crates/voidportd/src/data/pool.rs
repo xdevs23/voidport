@@ -6,9 +6,10 @@
 //! data of a request. The refusal of the host is the only limit on the number
 //! of threads.
 //!
-//! The pool is idle while no request holds a thread or asks for one, and
-//! while no call a request left behind still runs ([`Idle`]).
+//! A request engages the pool while it has a thread or waits for one, and so
+//! does a call the request left running ([`Idle`]).
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,16 +17,76 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::Notify;
 use voidport_tasks::{BlockingPool, Closed, Failed, PooledThread};
 
-/// How many requests hold a thread, ask for one, or left a call running.
+/// The requests that have a thread, wait for one, or left a call running,
+/// counted by the epoch in which they engaged the pool. Each call of
+/// [`Idle::passed`] ends the current epoch.
 #[derive(Debug, Default)]
 struct Engaged {
-    count: Mutex<usize>,
-    all_idle: Notify,
+    epochs: Mutex<Epochs>,
+    /// Notified each time the last engagement ends in the earliest epoch that
+    /// has engagements left.
+    earliest_ended: Notify,
+}
+
+#[derive(Debug, Default)]
+struct Epochs {
+    current: u64,
+    /// The count of engagements per epoch that has engagements left, earliest
+    /// first. An epoch without engagements has no entry, so a long-running
+    /// request has one entry however many epochs end meanwhile.
+    engaged: VecDeque<(u64, usize)>,
+}
+
+impl Epochs {
+    /// Every engagement of an epoch before the one returned has ended.
+    fn earliest(&self) -> u64 {
+        self.engaged
+            .front()
+            .map_or(self.current, |&(epoch, _)| epoch)
+    }
+
+    /// Counts one more engagement in the current epoch and returns it.
+    fn engage(&mut self) -> u64 {
+        match self.engaged.back_mut() {
+            Some((epoch, count)) if *epoch == self.current => *count += 1,
+            _ => self.engaged.push_back((self.current, 1)),
+        }
+        self.current
+    }
+
+    /// Counts one engagement of `epoch` less. Returns whether that ended the
+    /// earliest epoch with engagements left.
+    fn release(&mut self, epoch: u64) -> bool {
+        let index = self
+            .engaged
+            .partition_point(|&(engaged, _)| engaged < epoch);
+        match self.engaged.get_mut(index) {
+            Some((engaged, count)) if *engaged == epoch && *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some((engaged, _)) if *engaged == epoch => {
+                self.engaged.remove(index).is_some() && index == 0
+            }
+            _ => false,
+        }
+    }
+
+    /// Ends the current epoch and returns it, or `None` where no request is
+    /// engaged, so there is nothing to wait for.
+    fn end(&mut self) -> Option<u64> {
+        if self.engaged.is_empty() {
+            return None;
+        }
+        let ended = self.current;
+        self.current += 1;
+        Some(ended)
+    }
 }
 
 impl Engaged {
-    fn lock(&self) -> MutexGuard<'_, usize> {
-        self.count.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Epochs> {
+        self.epochs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -33,23 +94,26 @@ impl Engaged {
 /// one from its ask until it gives its thread back, and every call it runs
 /// holds one until the call has returned.
 #[derive(Debug)]
-struct Engagement(Arc<Engaged>);
+struct Engagement {
+    engaged: Arc<Engaged>,
+    epoch: u64,
+}
 
 impl Engagement {
     fn new(engaged: &Arc<Engaged>) -> Arc<Self> {
-        *engaged.lock() += 1;
-        Arc::new(Self(Arc::clone(engaged)))
+        let epoch = engaged.lock().engage();
+        Arc::new(Self {
+            engaged: Arc::clone(engaged),
+            epoch,
+        })
     }
 }
 
 impl Drop for Engagement {
     fn drop(&mut self) {
-        let mut count = self.0.lock();
-        *count -= 1;
-        let all_idle = *count == 0;
-        drop(count);
-        if all_idle {
-            self.0.all_idle.notify_waiters();
+        let earliest_ended = self.engaged.lock().release(self.epoch);
+        if earliest_ended {
+            self.engaged.earliest_ended.notify_waiters();
         }
     }
 }
@@ -94,14 +158,27 @@ impl Thread {
 pub struct Idle(Arc<Engaged>);
 
 impl Idle {
-    /// Completes at once while the pool is idle, and otherwise when the last
-    /// request that engaged it lets go.
-    pub async fn reached(&self) {
-        let all_idle = self.0.all_idle.notified();
-        if *self.0.lock() == 0 {
+    /// Completes once every request that engaged the pool before the call has
+    /// ended the engagement, without waiting for the requests that engage the
+    /// pool later. Completes at once where no request is engaged. Any number
+    /// of calls may wait at once, and a call dropped before it completes does
+    /// not leave a registration behind.
+    pub async fn passed(&self) {
+        let Some(ended) = self.0.lock().end() else {
             return;
+        };
+        loop {
+            let mut notified = std::pin::pin!(self.0.earliest_ended.notified());
+            // Enabled before the check of `earliest`, so an end between the
+            // two is not missed.
+            let notified_already = notified.as_mut().enable();
+            if self.0.lock().earliest() > ended {
+                return;
+            }
+            if !notified_already {
+                notified.await;
+            }
         }
-        all_idle.await;
     }
 }
 
@@ -115,8 +192,7 @@ impl fmt::Debug for Pool {
         formatter
             .debug_struct("Pool")
             .field("threads", &self.threads)
-            .field("engaged", &*self.engaged.lock())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -183,12 +259,12 @@ mod tests {
         let pool = pool();
         let idle = pool.idle();
         assert!(
-            !pending(std::pin::pin!(idle.reached())).await,
+            !pending(std::pin::pin!(idle.passed())).await,
             "nothing is held"
         );
         let first = pool.acquire().await.expect("open");
         let second = pool.acquire().await.expect("a second thread");
-        let mut reached = std::pin::pin!(idle.reached());
+        let mut reached = std::pin::pin!(idle.passed());
         assert!(pending(reached.as_mut()).await, "two threads are held");
         drop(first);
         assert!(pending(reached.as_mut()).await, "one thread is still held");
@@ -197,6 +273,76 @@ mod tests {
             !pending(reached.as_mut()).await,
             "the last thread came back"
         );
+    }
+
+    /// Requests of other guests engage the pool throughout, yet the wait ends
+    /// once the requests engaged when the wait started have ended.
+    #[tokio::test]
+    async fn a_request_that_engages_the_pool_during_the_wait_does_not_hold_it() {
+        let pool = pool();
+        let idle = pool.idle();
+        let earlier = pool.acquire().await.expect("open");
+        let mut passed = std::pin::pin!(idle.passed());
+        assert!(pending(passed.as_mut()).await, "the earlier request runs");
+        let later = pool.acquire().await.expect("a second thread");
+        drop(earlier);
+        assert!(
+            !pending(passed.as_mut()).await,
+            "the earlier request ended while the later one runs"
+        );
+        let mut next = std::pin::pin!(idle.passed());
+        assert!(pending(next.as_mut()).await, "the next wait waits for it");
+        drop(later);
+        assert!(!pending(next.as_mut()).await);
+    }
+
+    /// The second wait starts while a request engaged before the first wait
+    /// still runs, and ends only after that request, although every request
+    /// that engaged the pool since the first wait has ended before.
+    #[tokio::test]
+    async fn two_waits_at_once_each_wait_for_every_request_engaged_before_their_call() {
+        let pool = pool();
+        let (first_idle, second_idle) = (pool.idle(), pool.idle());
+        let earlier = pool.acquire().await.expect("open");
+        let mut first = std::pin::pin!(first_idle.passed());
+        assert!(pending(first.as_mut()).await, "the earlier request runs");
+        let later = pool.acquire().await.expect("a second thread");
+        let mut second = std::pin::pin!(second_idle.passed());
+        assert!(pending(second.as_mut()).await, "both requests run");
+
+        drop(later);
+        assert!(
+            pending(second.as_mut()).await,
+            "the earlier request still runs"
+        );
+        assert!(
+            pending(first.as_mut()).await,
+            "the earlier request still runs"
+        );
+        drop(earlier);
+        assert!(!pending(first.as_mut()).await, "every request has ended");
+        assert!(!pending(second.as_mut()).await, "every request has ended");
+    }
+
+    /// While a long-running request engages the pool and other requests start
+    /// and end, the waits that the reclaimer drops at each memory pressure
+    /// leave one entry: the count for the epoch of the long-running request.
+    #[tokio::test]
+    async fn dropped_waits_behind_a_long_request_leave_nothing_behind() {
+        let pool = pool();
+        let idle = pool.idle();
+        let earlier = pool.acquire().await.expect("open");
+        for _ in 0..1000 {
+            let later = pool.acquire().await.expect("a second thread");
+            assert!(pending(std::pin::pin!(idle.passed())).await);
+            drop(later);
+        }
+        assert_eq!(pool.engaged.lock().engaged.len(), 1, "the earlier request");
+        let mut last = std::pin::pin!(idle.passed());
+        assert!(pending(last.as_mut()).await, "the earlier request runs");
+        drop(earlier);
+        assert!(!pending(last.as_mut()).await);
+        assert!(pool.engaged.lock().engaged.is_empty());
     }
 
     async fn ran_on(thread: &mut Thread) -> std::thread::ThreadId {
@@ -221,7 +367,7 @@ mod tests {
             ran_on(&mut handed).await,
             "each request runs on a thread of its own"
         );
-        let mut reached = std::pin::pin!(idle.reached());
+        let mut reached = std::pin::pin!(idle.passed());
         drop(held);
         assert!(
             pending(reached.as_mut()).await,
@@ -238,7 +384,7 @@ mod tests {
         let mut held = pool.acquire().await.expect("open");
         drop(pool);
         assert_eq!(held.run(|| 7).await, Ok(7), "the held thread still runs");
-        let mut reached = std::pin::pin!(idle.reached());
+        let mut reached = std::pin::pin!(idle.passed());
         assert!(pending(reached.as_mut()).await, "the thread is still held");
         drop(held);
         assert!(!pending(reached.as_mut()).await, "then it came back");
@@ -258,7 +404,7 @@ mod tests {
             "a closed pool grants no thread"
         );
         assert!(
-            !pending(std::pin::pin!(idle.reached())).await,
+            !pending(std::pin::pin!(idle.passed())).await,
             "the refused ask engages the pool no longer"
         );
     }
@@ -282,7 +428,7 @@ mod tests {
             inside.recv().expect("the thread took the call");
         }
         drop(held);
-        let mut reached = std::pin::pin!(idle.reached());
+        let mut reached = std::pin::pin!(idle.passed());
         assert!(
             pending(reached.as_mut()).await,
             "the call the request left still runs"
