@@ -40,7 +40,7 @@ use voidport_proto::ops::node::{
 };
 use voidport_proto::ops::recall::{
     NameRemoved, Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
-    RenewRequest, RenewResponse,
+    RenewRequest, RenewResponse, WindowRecall,
 };
 use voidport_proto::ops::share::{
     SHARE_KIND_DIRECTORY, SHARE_KIND_FILE, SHARE_MODE_RO, SHARE_MODE_RW, ShareAdded, ShareChanged,
@@ -952,6 +952,15 @@ fn share_notification_messages() {
         },
         notifications::RECALL,
         &bytes![VB[0], VB[1], WB[0], [0, 0, 0, 0]],
+    );
+    golden_notification(
+        &WindowRecall {
+            node_id: U64::new(V[0]),
+            recall: U64::new(V[1]),
+            from: U64::new(V[2]),
+        },
+        notifications::WINDOW_RECALL,
+        &bytes![VB[0], VB[1], VB[2]],
     );
     golden_notification(
         &NameRemoved {

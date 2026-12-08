@@ -59,6 +59,7 @@ pub mod notifications {
     pub const SHARE_ENDED: u16 = 0x8007;
     pub const RECALL: u16 = 0x8008;
     pub const NAME_REMOVED: u16 = 0x8009;
+    pub const WINDOW_RECALL: u16 = 0x800A;
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -301,10 +302,13 @@ pub enum NotificationOpcode {
     Recall = notifications::RECALL,
     /// Drop a cached name, without a reply.
     NameRemoved = notifications::NAME_REMOVED,
+    /// Take back the ranges of a file mapped into the window from an offset
+    /// on, then reply.
+    WindowRecall = notifications::WINDOW_RECALL,
 }
 
 impl NotificationOpcode {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::ShareSnapshotBegin,
         Self::ShareSnapshotPart,
         Self::ShareSnapshotEnd,
@@ -314,6 +318,7 @@ impl NotificationOpcode {
         Self::ShareEnded,
         Self::Recall,
         Self::NameRemoved,
+        Self::WindowRecall,
     ];
 
     #[must_use]
@@ -333,6 +338,7 @@ impl NotificationOpcode {
             Self::ShareEnded => "share-ended",
             Self::Recall => "recall",
             Self::NameRemoved => "name-removed",
+            Self::WindowRecall => "window-recall",
         }
     }
 }
@@ -357,6 +363,7 @@ impl TryFrom<u16> for NotificationOpcode {
             notifications::SHARE_ENDED => Ok(Self::ShareEnded),
             notifications::RECALL => Ok(Self::Recall),
             notifications::NAME_REMOVED => Ok(Self::NameRemoved),
+            notifications::WINDOW_RECALL => Ok(Self::WindowRecall),
             other => Err(UnknownOpcode(other)),
         }
     }

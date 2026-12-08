@@ -5,6 +5,13 @@
 //! reply is sent again on the connection of a later subscription, and a second
 //! `Recalled` of one recall gets the same reply.
 //!
+//! The server sends `WindowRecall` before a change of the server cuts a file
+//! that a guest maps into the window of its device without a lease: the guest
+//! takes back every range of the file it maps from the offset in the recall on,
+//! and replies with `Recalled`, as to a `Recall`. A range the guest still maps
+//! once it replied, or once the window granted to it has surely passed, the
+//! server takes back itself.
+//!
 //! A guest that asked for it in its `Hello` is sent `NameRemoved` for a name it
 //! was given that is gone. The guest drops the name from its cache and sends no
 //! reply.
@@ -91,6 +98,18 @@ wire_struct! {
 }
 
 wire_body!(notification Recall => NotificationOpcode::Recall);
+
+wire_struct! {
+    pub struct WindowRecall {
+        pub node_id: U64,
+        pub recall: U64,
+        /// The guest takes back every range of the file that maps a byte at or
+        /// past this offset.
+        pub from: U64,
+    }
+}
+
+wire_body!(notification WindowRecall => NotificationOpcode::WindowRecall);
 
 wire_struct! {
     /// The name in the payload, in the directory `parent_node_id`.

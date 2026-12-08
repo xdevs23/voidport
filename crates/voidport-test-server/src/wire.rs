@@ -42,7 +42,7 @@ use voidport_proto::ops::node::{
 };
 use voidport_proto::ops::recall::{
     Grants, NameRemoved, Recall, RecalledRequest, RecalledResponse, RelinquishRequest,
-    RelinquishResponse, RenewRequest, RenewResponse,
+    RelinquishResponse, RenewRequest, RenewResponse, WindowRecall,
 };
 use voidport_proto::ops::share::{
     SHARE_KIND_DIRECTORY, SHARE_KIND_FILE, SHARE_KIND_UNKNOWN, SHARE_MODE_RO, SHARE_MODE_RW,
@@ -1604,6 +1604,11 @@ pub enum ShareNotification {
         recall: u64,
         covers: Grants,
     },
+    WindowRecall {
+        node_id: u64,
+        recall: u64,
+        from: u64,
+    },
     NameRemoved {
         parent: u64,
         name: String,
@@ -1704,15 +1709,29 @@ pub fn decode_notification(received: &Received) -> ShareNotification {
                 .reason
                 .get(),
         ),
-        NotificationOpcode::Recall => {
-            let recall = frame.notification::<Recall>().expect("a recall");
-            ShareNotification::Recall {
-                node_id: recall.body().node_id.get(),
-                recall: recall.body().recall.get(),
-                covers: Grants::from_wire(recall.body().covers),
-            }
-        }
+        NotificationOpcode::Recall => decode_recall(&frame),
+        NotificationOpcode::WindowRecall => decode_window_recall(&frame),
         NotificationOpcode::NameRemoved => decode_removed_name(&frame),
+    }
+}
+
+fn decode_recall(frame: &Frame<'_>) -> ShareNotification {
+    let recall = frame.notification::<Recall>().expect("a recall");
+    ShareNotification::Recall {
+        node_id: recall.body().node_id.get(),
+        recall: recall.body().recall.get(),
+        covers: Grants::from_wire(recall.body().covers),
+    }
+}
+
+fn decode_window_recall(frame: &Frame<'_>) -> ShareNotification {
+    let recall = frame
+        .notification::<WindowRecall>()
+        .expect("a window recall");
+    ShareNotification::WindowRecall {
+        node_id: recall.body().node_id.get(),
+        recall: recall.body().recall.get(),
+        from: recall.body().from.get(),
     }
 }
 

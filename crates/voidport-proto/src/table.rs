@@ -32,7 +32,7 @@ use crate::ops::node::{
 };
 use crate::ops::recall::{
     NameRemoved, Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
-    RenewRequest, RenewResponse,
+    RenewRequest, RenewResponse, WindowRecall,
 };
 use crate::ops::share::{
     ShareAdded, ShareChanged, ShareEnded, ShareRemoved, ShareSnapshotBegin, ShareSnapshotEnd,
@@ -201,6 +201,7 @@ pub(crate) const fn notification(op: NotificationOpcode) -> Layout {
         NotificationOpcode::ShareEnded => layout!(ShareEnded),
         NotificationOpcode::Recall => layout!(Recall),
         NotificationOpcode::NameRemoved => layout!(NameRemoved),
+        NotificationOpcode::WindowRecall => layout!(WindowRecall),
     }
 }
 

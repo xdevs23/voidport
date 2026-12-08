@@ -70,4 +70,4 @@ pub mod table;
 
 /// A server accepts exactly this version in the handshake. Any change to an
 /// opcode, a struct layout or the meaning of a field requires a bump.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;

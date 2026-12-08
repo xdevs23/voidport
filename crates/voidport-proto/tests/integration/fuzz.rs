@@ -29,7 +29,7 @@ use voidport_proto::ops::node::{
 };
 use voidport_proto::ops::recall::{
     NameRemoved, Recall, RecalledRequest, RecalledResponse, RelinquishRequest, RelinquishResponse,
-    RenewRequest, RenewResponse,
+    RenewRequest, RenewResponse, WindowRecall,
 };
 use voidport_proto::ops::share::ShareEntryHeader;
 use voidport_proto::ops::share::{
@@ -267,6 +267,9 @@ fn exercise_notification(frame: &Frame<'_>) {
             let _name = frame
                 .notification::<NameRemoved>()
                 .map(|notice| notice.name());
+        }
+        NotificationOpcode::WindowRecall => {
+            let _notification = frame.notification::<WindowRecall>();
         }
     }
 }

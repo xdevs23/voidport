@@ -37,7 +37,7 @@ use voidport_proto::frame::{Frame, FrameKind};
 use voidport_proto::limits::Part;
 use voidport_proto::message::Notification;
 use voidport_proto::opcode::NotificationOpcode;
-use voidport_proto::ops::recall::{Grants, NameRemoved, Recall as RecallBody};
+use voidport_proto::ops::recall::{Grants, NameRemoved, Recall as RecallBody, WindowRecall};
 use voidport_proto::ops::share::{
     SHARE_END_NAMESPACE_REMOVED, SHARE_KIND_DIRECTORY, SHARE_KIND_FILE, SHARE_MODE_RW, ShareAdded,
     ShareChanged, ShareEnded, ShareEntryHeader, ShareRemoved, ShareSnapshotBegin, ShareSnapshotEnd,
@@ -556,6 +556,15 @@ impl Subscription {
                     node_id: recall.body().node_id.get(),
                     recall: recall.body().recall.get(),
                     covers: Grants::from_wire(recall.body().covers),
+                });
+                None
+            }
+            NotificationOpcode::WindowRecall => {
+                let recall = frame.notification::<WindowRecall>().ok()?;
+                self.cache.as_ref()?.recalled(Recall {
+                    node_id: recall.body().node_id.get(),
+                    recall: recall.body().recall.get(),
+                    covers: Grants::NONE,
                 });
                 None
             }
