@@ -8,6 +8,7 @@
 
 mod arena;
 mod cgroup;
+mod fallible_box;
 mod places;
 mod psi;
 mod sources;
@@ -27,6 +28,7 @@ use tokio::sync::Notify;
 
 use arena::{Arena, Lent};
 pub use arena::{Discardable, Draining};
+pub use fallible_box::FallibleBox;
 pub use places::{Places, Promise, Spare, Spent};
 pub use sources::PressuredMemory;
 
