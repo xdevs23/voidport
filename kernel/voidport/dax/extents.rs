@@ -11,7 +11,7 @@ use kernel::rbtree::{RBTree, RBTreeNode};
 use voidport_proto::ops::dax::WindowAccess;
 use voidport_session::dax_admission::{FileExtent, Neighbors};
 
-use super::InodeMapping;
+use super::{Cover, InodeMapping};
 use crate::session::window::Mapped;
 
 /// Tells an extent apart from one that took its place while the lock of the
@@ -37,6 +37,9 @@ pub(super) struct Extent {
     /// The mapping of the inode of the file while the inode lives.
     pub(super) mapping: Option<InodeMapping>,
     pub(super) access: WindowAccess,
+    /// A pin through a handle whose extents a lease covers covers the extent
+    /// by the lease from then on.
+    pub(super) cover: Cover,
     pub(super) phase: Phase,
     /// The extent of the window, once the server mapped the range into it.
     pub(super) mapped: Option<Mapped>,

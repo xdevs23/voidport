@@ -715,16 +715,21 @@ pub(crate) unsafe fn copy_shared(inode: *mut bindings::inode, mode: SharedMapMod
 }
 
 /// Stops counting a shared mapping of the file of `inode` that reached its
-/// bytes as `mode` says, which is closed.
+/// bytes as `mode` says, which is closed, and returns whether that mapping
+/// was the last one counted with `mode`. Both happen under one lock, so a
+/// shared mapping that a later `mmap` counts the other way does not change
+/// the result.
 ///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode, and the mapping was
 /// counted with `mode`.
-pub(crate) unsafe fn leave_shared(inode: *mut bindings::inode, mode: SharedMapMode) {
+pub(crate) unsafe fn leave_shared(inode: *mut bindings::inode, mode: SharedMapMode) -> bool {
     // SAFETY: the caller promises a live, initialised inode.
     let mut maps = unsafe { node_of(inode) }.shared_maps.lock();
-    *maps.count(mode) -= 1;
+    let count = maps.count(mode);
+    *count -= 1;
+    *count == 0
 }
 
 /// Asks the server for the attributes of `inode`, unless a grant covers them.

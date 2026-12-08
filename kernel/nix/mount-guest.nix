@@ -355,6 +355,7 @@ let
       mapping_case virtio-mapping --mapping /virtio "$virtio"
       if [ "$VOIDPORT_FOCUS" = dax ]; then
         mapping_case dax-coherence --dax-coherence /virtio "$virtio"
+        mapping_case dax-sessions --dax-sessions /virtio "$virtio"
         mapping_case dax-evict --dax-evict /virtio "$virtio"
         mapping_case dax-extents --dax-extents /virtio "$virtio"
         mapping_case dax-immutable --dax-immutable /virtio "$virtio"

@@ -400,6 +400,12 @@ const DAX_UNLEASED_FILE: &str = "dax-unleased.bin";
 const DAX_GUEST_BYTES: &[u8] = b"from-guest-dax";
 const DAX_HOST_BYTES: &[u8] = b"from-host-new";
 const DAX_HELD_BYTES: &[u8] = b"from-host-held";
+/// The fixture of eight pages of zeros that two sessions map at once, which
+/// the host holds open for writing meanwhile, so neither leases it.
+const DAX_SESSIONS_FILE: &str = "dax-sessions.bin";
+const DAX_SESSIONS_LEN: usize = 8 * DAX_PAGE;
+/// Where [`dax_sessions`] mounts its second session.
+const OTHER_VIEW: &str = "/view-other";
 /// The namespace path of the directory an immutable rule shares, and the file
 /// of two pages of [`counting_bytes`] in it.
 const DAX_IMMUTABLE_PATH: &str = "/frozen";
@@ -413,12 +419,41 @@ const DAX_IMMUTABLE_POINT: &str = "/frozen";
 ///
 /// `mapping` is writable, and no slice of it is borrowed.
 unsafe fn store(mapping: &Mapping, bytes: &[u8]) {
-    assert!(bytes.len() <= mapping.len, "bytes that fit the mapping");
+    // SAFETY: as the caller promises.
+    unsafe { store_at(mapping, 0, bytes) };
+}
+
+/// Copies `bytes` to `offset` of `mapping`.
+///
+/// # Safety
+///
+/// `mapping` is writable, no slice of it is borrowed, and the bytes lie
+/// before the end of the file.
+unsafe fn store_at(mapping: &Mapping, offset: usize, bytes: &[u8]) {
+    assert!(
+        offset + bytes.len() <= mapping.len,
+        "bytes that fit the mapping"
+    );
     // SAFETY: the caller promises a writable mapping of which no slice is
     // borrowed, and the bytes fit it.
     unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapping.address.cast::<u8>(), bytes.len());
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            mapping.address.cast::<u8>().add(offset),
+            bytes.len(),
+        );
     }
+}
+
+/// The `len` bytes of `mapping` at `offset`, all of which lie before the end
+/// of the file.
+fn bytes_at(mapping: &Mapping, offset: usize, len: usize) -> &[u8] {
+    &mapping.first_bytes(offset + len)[offset..]
+}
+
+/// Whether `mapping` maps page frames of the DAX window.
+fn maps_page_frames(mapping: &Mapping) -> io::Result<bool> {
+    Ok(vm_flags(mapping)?.iter().any(|flag| flag == "pf"))
 }
 
 /// The flags that `/proc/self/smaps` shows for `mapping`.
@@ -434,8 +469,7 @@ fn vm_flags(mapping: &Mapping) -> io::Result<Vec<String>> {
     Ok(flags.split_whitespace().map(str::to_owned).collect())
 }
 
-/// A file the server leases maps through the DAX window, and one it does not
-/// lease never does.
+/// A file maps through the DAX window, whether the server leases it or not.
 pub fn dax_coherence(mount: &Mount) -> io::Result<()> {
     assert_eq!(page_size(), DAX_PAGE, "the page size of the fixtures");
     dax_leased(mount)?;
@@ -539,29 +573,245 @@ fn dax_leased(mount: &Mount) -> io::Result<()> {
     Ok(())
 }
 
-/// A file the host holds open for writing is not leased: a shared mapping of
-/// it fails with ENODEV, a read shows the bytes of the host, and a
-/// truncation on the host shows in the next read.
+/// A file the host holds open for writing is not leased, and a shared
+/// writable mapping of it maps page frames of the DAX window all the same: it
+/// shows the bytes of the host, and a read shows a store through it at once.
+/// Once the mapping and the descriptor are closed, a truncation on the host
+/// shows in the next read.
 fn dax_unleased(mount: &Mount) -> io::Result<()> {
     host("dax-host-hold")?;
     let path = mount.file(DAX_UNLEASED_FILE);
     let file = OpenOptions::new().read(true).write(true).open(&path)?;
-    let error = Mapping::new(
+    let mapping = Mapping::new(
         &file,
         2 * DAX_PAGE,
         libc::PROT_READ | libc::PROT_WRITE,
         libc::MAP_SHARED,
-    )
-    .map(drop)
-    .expect_err("a shared mapping of a file the server does not lease");
-    assert_eq!(error.raw_os_error(), Some(libc::ENODEV), "{error}");
-    let mut held = vec![0; DAX_HELD_BYTES.len()];
-    file.read_exact_at(&mut held, 0)?;
-    require_same(&held, DAX_HELD_BYTES, "a read of a file the server does not lease");
+    )?;
+    assert!(
+        maps_page_frames(&mapping)?,
+        "a shared mapping of a file the server does not lease maps page frames of the DAX \
+         window: {:?}",
+        vm_flags(&mapping)?
+    );
+    require_same(
+        mapping.first_bytes(DAX_HELD_BYTES.len()),
+        DAX_HELD_BYTES,
+        "a shared mapping of a file the server does not lease",
+    );
+    // SAFETY: the mapping is writable, and no slice of it is borrowed.
+    unsafe { store(&mapping, DAX_GUEST_BYTES) };
+    let mut read = vec![0; DAX_GUEST_BYTES.len()];
+    file.read_exact_at(&mut read, 0)?;
+    require_same(
+        &read,
+        DAX_GUEST_BYTES,
+        "a read after a store through the mapping of a file the server does not lease",
+    );
+    drop(mapping);
+    drop(file);
     host("dax-host-truncate-held")?;
     let mut expected = vec![0; DAX_PAGE];
-    expected[..DAX_HELD_BYTES.len()].copy_from_slice(DAX_HELD_BYTES);
+    expected[..DAX_GUEST_BYTES.len()].copy_from_slice(DAX_GUEST_BYTES);
     require_same(&fs::read(&path)?, &expected, "the file after the host truncated it");
+    Ok(())
+}
+
+/// Opens `name` in `view` for reading and writing.
+fn open_writable(view: &View, name: &str) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(view.file(name))
+}
+
+/// A shared writable mapping of the first `len` bytes of `file`, which maps
+/// page frames of the DAX window.
+fn window_mapping(file: &File, len: usize) -> io::Result<Mapping> {
+    let mapping = Mapping::new(
+        file,
+        len,
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_SHARED,
+    )?;
+    assert!(
+        maps_page_frames(&mapping)?,
+        "the shared mapping maps page frames of the DAX window: {:?}",
+        vm_flags(&mapping)?
+    );
+    Ok(mapping)
+}
+
+/// Reads `len` bytes of `file` at `offset`.
+fn read_at(file: &File, offset: usize, len: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; len];
+    file.read_exact_at(&mut bytes, byte_count(offset))?;
+    Ok(bytes)
+}
+
+/// Two sessions of the namespace map a file of whole pages shared and
+/// writable through the DAX window, while a host process holds it open for
+/// writing, so neither session leases it. A store through either mapping,
+/// and a write through either descriptor, shows at once in the mapping and in
+/// a read of the other session. The file grows through one session, and a
+/// mapping of the other one reaches the new pages. A truncation to three
+/// bytes through one session has the other one take its extents back before
+/// the server cuts the file: an access of any mapping fails while the last
+/// page is partial, and maps again once the file grew back, with the bytes
+/// the truncation kept. Each session takes every extent of the file back
+/// with an unmap once its mappings closed, by the time its mount ends, which
+/// gives up the extents left without an unmap.
+/// Once the host lets go of the file too, a session that opens the file alone
+/// leases it again, and a read of it goes through the window.
+pub fn dax_sessions(mount: &Mount) -> io::Result<()> {
+    let len = DAX_SESSIONS_LEN;
+    host("dax-host-hold-sessions")?;
+    let started = DaxCounts::read()?;
+    let one = mount.view()?;
+    let other = View::mount_at(OTHER_VIEW, &mount.options)?;
+    let one_file = open_writable(&one, DAX_SESSIONS_FILE)?;
+    let other_file = open_writable(&other, DAX_SESSIONS_FILE)?;
+    let one_map = window_mapping(&one_file, len)?;
+    let other_map = window_mapping(&other_file, len)?;
+
+    let one_bytes: &[u8] = b"one-session";
+    // SAFETY: the mapping is writable, and no slice of it is borrowed.
+    unsafe { store(&one_map, one_bytes) };
+    require_same(
+        other_map.first_bytes(one_bytes.len()),
+        one_bytes,
+        "the mapping of the other session after a store through the first",
+    );
+    require_same(
+        &read_at(&other_file, 0, one_bytes.len())?,
+        one_bytes,
+        "a read of the other session after a store through the first",
+    );
+    let other_bytes: &[u8] = b"other-session";
+    // SAFETY: as above.
+    unsafe { store_at(&other_map, DAX_PAGE, other_bytes) };
+    require_same(
+        bytes_at(&one_map, DAX_PAGE, other_bytes.len()),
+        other_bytes,
+        "the mapping of the first session after a store through the other",
+    );
+    require_same(
+        &read_at(&one_file, DAX_PAGE, other_bytes.len())?,
+        other_bytes,
+        "a read of the first session after a store through the other",
+    );
+    let written: &[u8] = b"written-by-one";
+    one_file.write_all_at(written, byte_count(2 * DAX_PAGE))?;
+    require_same(
+        bytes_at(&other_map, 2 * DAX_PAGE, written.len()),
+        written,
+        "the mapping of the other session after a write of the first",
+    );
+
+    let grown = 2 * len;
+    other_file.set_len(byte_count(grown))?;
+    let one_grown = window_mapping(&one_file, grown)?;
+    let other_grown = window_mapping(&other_file, grown)?;
+    let grown_bytes: &[u8] = b"grown-by-one";
+    // SAFETY: as above, and the bytes lie before the new end of the file.
+    unsafe { store_at(&one_grown, len + DAX_PAGE, grown_bytes) };
+    require_same(
+        bytes_at(&other_grown, len + DAX_PAGE, grown_bytes.len()),
+        grown_bytes,
+        "the grown mapping of the other session after a store through the first",
+    );
+    require_same(
+        &read_at(&other_file, len + DAX_PAGE, grown_bytes.len())?,
+        grown_bytes,
+        "a read of the other session past the old end of the file",
+    );
+
+    let mapped = DaxCounts::read()?.since(started);
+    let mapped_before = mapped.maps - mapped.unmaps;
+    assert!(
+        mapped_before >= 4,
+        "each session maps extents before and past the old end of the file: {mapped:?}"
+    );
+    let cut = dax_counts_during(|| one_file.set_len(3))?;
+    assert!(
+        cut.unmaps == mapped_before && cut.maps == 0,
+        "the truncation takes back each of the {mapped_before} extents of both sessions: {cut:?}"
+    );
+    for (mapping, what) in [
+        (&one_map, "the mapping of the first session"),
+        (&other_map, "the mapping of the other session"),
+        (&one_grown, "the grown mapping of the first session"),
+        (&other_grown, "the grown mapping of the other session"),
+    ] {
+        let error = mapping
+            .copy_byte_at(0)
+            .expect_err("a copy from a mapping of a file whose only page is partial");
+        assert_eq!(error.raw_os_error(), Some(libc::EFAULT), "{what}: {error}");
+    }
+    require_same(
+        &fs::read(other.file(DAX_SESSIONS_FILE))?,
+        &one_bytes[..3],
+        "a read of the other session after the truncation",
+    );
+
+    let regrowing = DaxCounts::read()?;
+    other_file.set_len(byte_count(len))?;
+    let mut kept = vec![0; len];
+    kept[..3].copy_from_slice(&one_bytes[..3]);
+    require_same(
+        one_map.bytes(),
+        &kept,
+        "the mapping of the first session after the growth",
+    );
+    require_same(
+        other_map.bytes(),
+        &kept,
+        "the mapping of the other session after the growth",
+    );
+
+    let regrown = DaxCounts::read()?.since(regrowing);
+    let mapped_again = regrown.maps - regrown.unmaps;
+    assert!(
+        mapped_again >= 2,
+        "each session maps the file again: {regrown:?}"
+    );
+
+    // The work that takes back the extents the closed mappings left runs off
+    // the close, and the end of each mount waits for it, so the counts are
+    // read once both mounts ended.
+    let unmapped = dax_counts_during(|| {
+        drop((one_map, other_map, one_grown, other_grown));
+        drop((one_file, other_file));
+        drop((one, other));
+        Ok(())
+    })?;
+    assert_eq!(
+        (unmapped.unmaps, unmapped.maps),
+        (mapped_again, 0),
+        "each session takes back the extents once the mappings closed: {unmapped:?}"
+    );
+
+    host("dax-host-release-sessions")?;
+    let alone = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mount.file(DAX_SESSIONS_FILE))?;
+    let read = dax_counts_during(|| {
+        require_same(
+            &read_at(&alone, 0, len)?,
+            &kept,
+            "a read of the session alone",
+        );
+        Ok(())
+    })?;
+    assert_eq!(
+        read,
+        DaxCounts {
+            misses_rented: 1,
+            ..DaxCounts::default()
+        },
+        "the read of a session that opened the file alone, which leases it"
+    );
     Ok(())
 }
 

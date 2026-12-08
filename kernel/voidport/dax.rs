@@ -15,12 +15,30 @@
 //! no longer maps. No lock of the mount is held across a request, a zap or a
 //! copy.
 //!
-//! A pin waits, as a fill of the page cache does, while a recall of its file
-//! is in progress and while the window of the grants of the mount lapses: an
-//! extent is either mapped before the recall takes the extents of the file
-//! back, or it is mapped once the reply to the recall was answered. A lapse of
-//! that window, and the removal of the device, take every extent back and
-//! wait until none is in use.
+//! A lease of the session covers an extent mapped through a handle of a file
+//! the server leases ([`Cover::Lease`]). [`DaxMount::pin`] waits for such an
+//! extent, as a fill of the page cache does, while a recall of the file is in
+//! progress: the extent is either mapped before the recall takes the extents
+//! of the file back, or mapped once the server answered the reply to the
+//! recall.
+//!
+//! The window recalls of the server cover an extent mapped by a fault of a
+//! shared mapping through a handle of a file the server does not lease, such
+//! as a file another session opens too ([`Cover::WindowRecall`]): before the
+//! server cuts the file, the server has every session take back the extents
+//! of the file past the new size, and waits for the reply. [`DaxMount::pin`]
+//! does not wait for a recall of a lease for such an extent. The frontend
+//! maps such a range writable for every session of the file alike, which
+//! keeps the host from leasing the file to any session, so the mount takes
+//! the extent back as soon as the last shared mapping of the file that maps
+//! the extents of the mount closes.
+//!
+//! [`DaxMount::pin`] waits for an extent of either cover while the window of
+//! the grants of the mount lapses: past the window, the server takes back the
+//! ranges a session still maps after a window recall. A lapse and the
+//! removal of the device take every extent back, and a recall of a file
+//! takes every extent of the file back, of either cover, each once the
+//! extents are idle.
 
 mod admission;
 mod extents;
@@ -53,6 +71,8 @@ use extents::{ExtentId, ExtentTable, Scope, Walk};
 /// Takes back the extents of the file of `inode` that map a byte at or past
 /// `size`, the size a truncation is about to give the file, before the
 /// server truncates it: the host fails an access past the end of the file.
+/// The size the inode shows does not matter: for a file the server does not
+/// lease, another session may have grown the file behind it.
 ///
 /// # Safety
 ///
@@ -145,6 +165,29 @@ impl InodeMapping {
         // the file.
         unsafe { generated::unmap_mapping_range(self.0.as_ptr(), start, len, copies.even_cows()) };
     }
+
+    /// Whether a shared mapping of the file maps the extents of the mount.
+    ///
+    /// # Safety
+    ///
+    /// The inode of the mapping is live and initialised.
+    unsafe fn shared_through_window(self) -> bool {
+        // SAFETY: the caller promises a live, initialised inode, which owns
+        // the mapping.
+        unsafe { shared_map_mode((*self.0.as_ptr()).host) == Some(SharedMapMode::Dax) }
+    }
+}
+
+/// What keeps the host from cutting a file below an extent of it while the
+/// guest reaches the bytes of the extent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cover {
+    /// The lease of the session on the file, whose recall, or a lapse of the
+    /// window of the grants, takes the extent back first.
+    Lease,
+    /// The server, which sends a window recall of the extents of the file
+    /// past the new size before it cuts the file, and waits for the reply.
+    WindowRecall,
 }
 
 /// The file of a range that an extent maps.
@@ -153,6 +196,8 @@ pub(crate) struct DaxFile {
     pub(crate) node_id: u64,
     /// The handle the server maps the range through.
     pub(crate) handle: u64,
+    /// The cover of the extents the handle maps.
+    pub(crate) cover: Cover,
     pub(crate) mapping: InodeMapping,
     /// Whether the handle maps for reading only while a shared mapping of
     /// the file maps its extents: the server then holds the file open for
@@ -239,10 +284,11 @@ pub(crate) struct DaxMount {
     /// pinned.
     #[pin]
     changed: CondVar,
-    /// Takes back an idle extent once the window is full, so that the next
-    /// map finds room without waiting for an unmap.
+    /// Takes back the idle extents covered by window recalls that no shared
+    /// mapping needs any more, and an idle extent once the window is full,
+    /// so that the next map finds room without waiting for an unmap.
     #[pin]
-    unmap_ahead: Work<DaxMount>,
+    take_back_idle: Work<DaxMount>,
 }
 
 /// A copy from the window that a pin measured.
@@ -332,7 +378,7 @@ impl DaxWindow {
                     rents: RentLedger::new(),
                 }, "voidport::dax"),
                 changed <- new_condvar!("voidport::dax_changed"),
-                unmap_ahead <- new_work!("voidport::dax_unmap_ahead"),
+                take_back_idle <- new_work!("voidport::dax_take_back_idle"),
             }),
             GFP_KERNEL,
         )?;
@@ -371,7 +417,7 @@ impl ExtentHolder for DaxMount {
         let mut state = self.state.lock();
         state.revoked = true;
         self.changed.notify_all();
-        self.take_back_every(state, Scope::Every);
+        self.take_back_every(state, Scope::Every, |_| true);
     }
 }
 
@@ -423,14 +469,16 @@ impl DaxMount {
 
     /// Gives up every extent for the end of the mount, which no file uses
     /// any more: each is free once the channel of the connection that mapped
-    /// it ended, which the close of the session ends. The take-back ahead
-    /// under way ends before, and none starts after it.
+    /// it ended, which the close of the session ends. The take-back of idle
+    /// extents under way ends before, with the extents covered by window
+    /// recalls that the last shared mappings of their files left taken back,
+    /// and none starts after it.
     pub(crate) fn unmount(&self) {
         self.state.lock().unmounted = true;
         // SAFETY: the work is a field of the mount, which lives for the
         // call. Once it ran, no other is queued: the mount is marked
         // unmounted, and no file of it maps an extent any more.
-        unsafe { bindings::flush_work(Work::raw_get(&self.unmap_ahead)) };
+        unsafe { bindings::flush_work(Work::raw_get(&self.take_back_idle)) };
         let mut extents = core::mem::replace(&mut self.state.lock().extents, ExtentTable::new());
         while let Some(extent) = extents.pop_first() {
             if let Some(mapped) = extent.mapped {

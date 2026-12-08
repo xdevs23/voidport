@@ -12,7 +12,7 @@ use voidport_proto::ops::dax::WindowAccess;
 
 use super::admission::nanos_since;
 use super::extents::{Extent, ExtentId, Phase};
-use super::{CopyMeasured, DaxFile, DaxMount, Pinned, ReadOnlyMaps, State, Zap};
+use super::{CopyMeasured, Cover, DaxFile, DaxMount, Pinned, ReadOnlyMaps, State, Zap};
 use crate::clock::now;
 use crate::session::window::MapFailed;
 use crate::stats::{self, Event};
@@ -21,7 +21,8 @@ use crate::task::NoFsScope;
 impl DaxMount {
     /// Pins the extent that maps the byte at `offset` of `file`, whose size
     /// is `file_end`, mapped for `access`, only when the mount has it ready
-    /// and the fills of the file go ahead. Never waits.
+    /// and the fills of the file go ahead as [`Self::fills`] tells. Never
+    /// waits.
     pub(crate) fn pin_ready(
         &self,
         file: &DaxFile,
@@ -41,11 +42,24 @@ impl DaxMount {
         if extent.phase != Phase::Ready
             || !extent.grants(access)
             || !self.lives(extent)
-            || !self.gate.may_fill(file.node_id)
+            || !self.fills(file)
         {
             return None;
         }
         self.pin_at(&mut state, id, file, file_end)
+    }
+
+    /// Whether the fills of `file` go ahead, which [`Self::pin`] waits for.
+    /// [`Self::pin`] waits for every file while the window of the grants
+    /// lapses, since the server then takes back the ranges a session still
+    /// maps after a window recall. Only for a file whose extents a lease
+    /// covers ([`Cover::Lease`]) does it wait for the recalls of the file
+    /// too: the window recalls of the server cover the other extents.
+    fn fills(&self, file: &DaxFile) -> bool {
+        match file.cover {
+            Cover::Lease => self.gate.may_fill(file.node_id),
+            Cover::WindowRecall => self.gate.window_lets_fill(),
+        }
     }
 
     /// How many truncations of the files of the mount began to take extents
@@ -72,7 +86,8 @@ impl DaxMount {
     /// which frees the one host mapping that a full host lacked, and the pin
     /// fails with `EIO` once a map is refused with `EIO` again. Once the map
     /// left the window full, an idle extent is taken back ahead, off the path
-    /// of the pin. While the fills of the file wait, the pin waits with them.
+    /// of the pin. While the fills of the file wait as [`Self::fills`] tells,
+    /// the call waits with them.
     /// A map that the server refuses with `EAGAIN`, since it recalls the
     /// file, waits until the recall it sent first arrived, and the fills of
     /// the file go on. A map whose extent a lapse took back meanwhile is
@@ -116,10 +131,10 @@ impl DaxMount {
                     self.wait(state)?
                 } else if !usable {
                     self.take_back(state, id, Zap::FilePages)
-                } else if self.gate.may_fill(file.node_id) {
+                } else if self.fills(file) {
                     return self.pin_at(&mut state, id, file, file_end).ok_or(EIO);
                 } else {
-                    self.wait_to_fill(state, file.node_id)?
+                    self.wait_to_fill(state, file)?
                 };
                 continue;
             }
@@ -146,13 +161,14 @@ impl DaxMount {
                 continue;
             };
             if self.window.is_full() {
-                self.queue_unmap_ahead();
+                self.queue_take_back_idle();
             }
             let id = state.extents.insert(Extent {
                 node_id: file.node_id,
                 file: range,
                 mapping: Some(file.mapping),
                 access,
+                cover: file.cover,
                 phase: Phase::Mapping,
                 mapped: None,
                 active_io: 0,
@@ -165,12 +181,12 @@ impl DaxMount {
             // until the server mapped it, and one that arrived before stops
             // the map.
             let epoch = self.gate.epoch();
-            if !self.gate.may_fill(file.node_id) {
+            if !self.fills(file) {
                 state = self.state.lock();
                 drop(state.extents.remove(id));
                 drop(window_extent);
                 self.changed.notify_all();
-                state = self.wait_to_fill(state, file.node_id)?;
+                state = self.wait_to_fill(state, file)?;
                 continue;
             }
             let started = now();
@@ -295,6 +311,9 @@ impl DaxMount {
         extent.active_io += 1;
         extent.referenced = true;
         extent.mapping = Some(file.mapping);
+        if file.cover == Cover::Lease {
+            extent.cover = Cover::Lease;
+        }
         Some(Pinned {
             dax: self,
             id,
@@ -308,7 +327,9 @@ impl DaxMount {
     /// Ends a pin of the extent `id`, which copied as `copy` measured. The
     /// last pin of an extent that the server no longer maps for the mount,
     /// since its connection ended or the device is being removed, takes it
-    /// back at once.
+    /// back at once, as it takes back one covered by window recalls whose
+    /// file no shared mapping maps through the window any more, such as one a
+    /// fault mapped with the lock of its mapping released.
     pub(super) fn unpin(&self, id: ExtentId, copy: Option<CopyMeasured>) {
         let mut guard = self.state.lock();
         let state = &mut *guard;
@@ -323,7 +344,8 @@ impl DaxMount {
         if extent.active_io != 0 {
             return;
         }
-        if extent.phase == Phase::Ready && (revoked || !self.lives(extent)) {
+        if extent.phase == Phase::Ready && (revoked || !self.lives(extent) || self.unshared(extent))
+        {
             let _scope = NoFsScope::enter();
             guard = self.take_back(guard, id, Zap::FilePages);
         }
@@ -350,15 +372,18 @@ impl DaxMount {
         Ok(state)
     }
 
-    /// Waits, with the lock released, until the fills of the file `node_id`
-    /// go ahead, and returns the lock.
+    /// Waits, with the lock released, until the fills of `file` go ahead as
+    /// [`Self::fills`] tells, and returns the lock.
     fn wait_to_fill<'a>(
         &'a self,
         state: MutexGuard<'a, State>,
-        node_id: u64,
+        file: &DaxFile,
     ) -> Result<MutexGuard<'a, State>> {
         drop(state);
-        self.gate.wait_to_fill(&self.session, node_id)?;
+        match file.cover {
+            Cover::Lease => self.gate.wait_to_fill(&self.session, file.node_id),
+            Cover::WindowRecall => self.gate.wait_for_window(&self.session),
+        }?;
         Ok(self.state.lock())
     }
 

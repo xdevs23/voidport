@@ -289,7 +289,21 @@ $ qemu-system-x86_64 ... -m 4G \
     -device vhost-user-test-device-pci,chardev=voidport,virtio-id=26,config_size=40,num_vqs=3,vq_size=128
 ```
 
-Leased handles use DAX automatically when the device advertises a window.
+When the device advertises a window, reads and `MAP_SHARED` mappings of a
+file the server leases to the guest use DAX automatically. A `MAP_SHARED`
+mapping of a file the server does not lease, such as a file another guest or
+a host process has open for writing, uses DAX too, while reads of that file go
+over the wire. Before the server shrinks such a file for a guest, it tells
+every guest to unmap the pages past the new size and waits for the replies.
+A mount whose transport does not deliver these notifications refuses DAX for
+`MAP_SHARED` mappings of files it does not lease: `mmap` falls back to the
+page cache, or fails with `ENODEV` where the page cache is unavailable.
+
+A host process that shrinks such a file directly, bypassing `voidportd`, is
+not covered: a guest access past the new end of the file then fails in QEMU.
+Leases do not prevent this either, since the file stays open for writing
+elsewhere.
+
 Stock QEMU 11.1.2 opens `SHMEM_MAP` backing mappings `PROT_READ | PROT_WRITE`
 even for read-only maps, so files opened only read-only fall back cleanly to
 direct RPC reads while writable handles (and read-only handles sharing an open

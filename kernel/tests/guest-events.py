@@ -23,6 +23,8 @@ class Operation(enum.Enum):
     DAX_HOST_TRUNCATE = "dax-host-truncate"
     DAX_HOST_HOLD = "dax-host-hold"
     DAX_HOST_TRUNCATE_HELD = "dax-host-truncate-held"
+    DAX_HOST_HOLD_SESSIONS = "dax-host-hold-sessions"
+    DAX_HOST_RELEASE_SESSIONS = "dax-host-release-sessions"
     VERDICT = "verdict"
     RECORD = "record"
     SPEED_FAILED = "speed-failed"

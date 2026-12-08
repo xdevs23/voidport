@@ -24,10 +24,16 @@
 //! file, so the server reads the bytes of a last page that is not whole, and a
 //! fault there fails.
 //!
-//! Only a handle of a file that the server leases reaches the window, so a
-//! recall takes the extents of the file back before the host changes its
-//! size. Before an extent of a file is mapped, the page cache of the file is
-//! dropped, so no folio from before a store through the extent is read.
+//! A read reaches the window only through a handle of a file that the server
+//! leases, so a recall takes the extents of the file back before the host
+//! changes its size. A shared mapping reaches it through any handle: through
+//! one of a file the server does not lease, such as one another session opens
+//! too, the server sends a window recall before it cuts the file
+//! ([`super::Cover::WindowRecall`]), and since another session may change the
+//! size meanwhile, the size is asked from the server before the window is
+//! offered and before a fault past the end of the file fails. Before an
+//! extent of a file is mapped, the page cache of the file is dropped, so no
+//! folio from before a store through the extent is read.
 
 use kernel::bindings;
 use kernel::page::PAGE_SIZE;
@@ -37,7 +43,7 @@ use voidport_proto::ops::dax::WindowAccess;
 use voidport_session::dax_admission::AdmissionDecision;
 
 use super::admission::{nanos_since, RentedMiss};
-use super::{DaxFile, DaxMount, InodeMapping, Pinned};
+use super::{Cover, DaxFile, DaxMount, InodeMapping, Pinned};
 use crate::clock::now;
 use crate::fault::{offset_of_page, retry_with_lock_released, FaultWait};
 use crate::file_ops::refresh_size;
@@ -70,9 +76,8 @@ struct Target {
 }
 
 impl Target {
-    /// `None` when the mount has no DAX window, for a handle of a file the
-    /// server does not lease, and for a handle through which the server maps
-    /// nothing.
+    /// `None` when the mount has no DAX window, and for a handle through
+    /// which the server maps nothing.
     ///
     /// # Safety
     ///
@@ -84,7 +89,7 @@ impl Target {
         // SAFETY: as above.
         let dax = unsafe { inode_mount(inode) }.dax()?;
         // SAFETY: as above.
-        let handle = unsafe { file_handle(file) }.filter(|handle| handle.leased())?;
+        let handle = unsafe { file_handle(file) }?;
         // SAFETY: as above.
         let (node_id, mapping) = unsafe { (id_of(inode), InodeMapping::of(inode)?) };
         let access = handle.window_access()?;
@@ -96,11 +101,22 @@ impl Target {
             file: DaxFile {
                 node_id,
                 handle: handle.id(),
+                cover: if handle.leased() {
+                    Cover::Lease
+                } else {
+                    Cover::WindowRecall
+                },
                 mapping,
                 window_shared,
             },
             access,
         })
+    }
+
+    /// Whether the size of the file may change behind the inode, since the
+    /// server does not lease the file to the session.
+    fn size_unleased(&self) -> bool {
+        self.file.cover == Cover::WindowRecall
     }
 }
 
@@ -151,18 +167,27 @@ fn wire_reads_after_map_failure(error: Error) -> bool {
 /// waiting for the lock holds up no other read or fault meanwhile. A
 /// truncation that began since the size was read makes it read the size
 /// again, since the take-back of that truncation may have passed the extent
-/// the map adds.
+/// the map adds. For a file the server does not lease, another session may
+/// cut the file behind the inode, so the size is asked from the server again
+/// after a truncation began, and after the server refused the map with
+/// `EINVAL`, which the server returns for a range past the end of the file.
+/// The call then tries the byte again when the size changed, and once also
+/// when it did not, since the file may have been cut and grown back to the
+/// same size between the map and the read of the size.
 ///
 /// # Safety
 ///
-/// `inode` is the live inode of the file of `target`.
+/// `file` is the live file of `target`.
 unsafe fn reach(
-    inode: *mut bindings::inode,
+    file: *mut bindings::file,
     target: &Target,
     offset: u64,
     wait: Wait,
 ) -> Result<Reached> {
-    let (dax, file, access) = (target.dax, &target.file, target.access);
+    // SAFETY: the caller promises a live file, whose inode lives as long.
+    let inode = unsafe { (*file).f_inode };
+    let (dax, dax_file, access) = (target.dax, &target.file, target.access);
+    let mut retried_einval = false;
     loop {
         let invalidate = match wait {
             // SAFETY: the caller promises a live inode.
@@ -176,14 +201,14 @@ unsafe fn reach(
             return Ok(Reached::NotReady);
         };
         // SAFETY: as above.
-        let end = u64::try_from(unsafe { Inode::from_raw(inode) }.size()).map_err(|_| EIO)?;
+        let end = unsafe { size_of(inode) }?;
         if offset >= end {
             return Ok(Reached::PastEnd);
         }
         if !dax.maps(offset, end) {
             return Ok(Reached::Tail);
         }
-        if let Some(pinned) = dax.pin_ready(file, offset, end, access) {
+        if let Some(pinned) = dax.pin_ready(dax_file, offset, end, access) {
             return Ok(Reached::Extent(pinned));
         }
         if wait != Wait::ForMap {
@@ -193,15 +218,37 @@ unsafe fn reach(
         drop(invalidate);
         // SAFETY: as above, and this task holds no lock of the page cache.
         unsafe { drop_page_cache(inode) }?;
-        match dax.pin(file, offset, end, access, truncations) {
+        let error = match dax.pin(dax_file, offset, end, access, truncations) {
             Ok(pinned) => return Ok(Reached::Extent(pinned)),
-            Err(error) => {
-                if dax.truncations() == truncations {
-                    return Ok(Reached::MapFailed(error));
-                }
+            Err(error) => error,
+        };
+        let truncated = dax.truncations() != truncations;
+        if target.size_unleased() && (truncated || error == EINVAL) {
+            // SAFETY: as above.
+            unsafe { refresh_size(file, true) }?;
+            // SAFETY: as above.
+            if truncated || unsafe { size_of(inode) }? != end {
+                continue;
             }
+            if error == EINVAL && !retried_einval {
+                retried_einval = true;
+                continue;
+            }
+        } else if truncated {
+            continue;
         }
+        return Ok(Reached::MapFailed(error));
     }
+}
+
+/// The size `inode` shows.
+///
+/// # Safety
+///
+/// `inode` is a live voidport inode.
+unsafe fn size_of(inode: *mut bindings::inode) -> Result<u64> {
+    // SAFETY: the caller promises a live inode.
+    u64::try_from(unsafe { Inode::from_raw(inode) }.size()).map_err(|_| EIO)
 }
 
 /// Drops every folio of the file of `inode` from its page cache, after it
@@ -231,15 +278,18 @@ unsafe fn drop_page_cache(inode: *mut bindings::inode) -> Result {
 }
 
 /// How the DAX window is offered to a new shared mapping of `file`: always
-/// when the mount has a window, the server leases the file, the file has only
-/// whole pages and the window maps a range for the access of the handle; only
+/// when the mount has a window, the file has only whole pages and the window
+/// maps a range for the access of the handle; only
 /// to join another shared mapping of the file that maps its extents when the
 /// window maps no range for that access, since the server then holds the file
 /// open for writing and maps a range of it for reading also on a device that
 /// maps none for reading only; never otherwise. A file whose last page is
 /// partial is never offered the window, so its shared mappings reach its
 /// bytes through the page cache, which would not show what a mapping of its
-/// extents stores.
+/// extents stores. A file the server does not lease is offered the window
+/// only on a mount the server sends recalls to, since the server takes back
+/// the ranges of a session it cannot recall before it cuts the file, and
+/// only once the server told the size of the file.
 ///
 /// # Safety
 ///
@@ -249,6 +299,17 @@ pub(crate) unsafe fn shared_offer(file: *mut bindings::file) -> DaxOffer {
     let Some(target) = (unsafe { Target::of(file) }) else {
         return DaxOffer::Never;
     };
+    if target.size_unleased() {
+        // SAFETY: as above. The inode of an open file lives as long.
+        let recalled = unsafe { inode_mount((*file).f_inode) }
+            .session
+            .lease
+            .receives_recalls();
+        // SAFETY: as above.
+        if !recalled || unsafe { refresh_size(file, true) }.is_err() {
+            return DaxOffer::Never;
+        }
+    }
     // SAFETY: as above. The inode of an open file lives as long.
     let size = unsafe { Inode::from_raw((*file).f_inode) }.size();
     let page_aligned = u64::try_from(size).is_ok_and(|end| {
@@ -289,17 +350,26 @@ unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
 }
 
 /// A mapping of page frames of the extents that is closed no longer maps
-/// them.
+/// them. Once no shared mapping of the file maps them, the extents of the
+/// file covered by window recalls are taken back, off the path of the close.
 unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes a live DAX mapping of a voidport file,
     // whose inode lives as long, and which `mmap` or `open`
     // counted.
-    unsafe { leave_shared((*(*vma).vm_file).f_inode, SharedMapMode::Dax) };
+    let inode = unsafe { (*(*vma).vm_file).f_inode };
+    // SAFETY: as above.
+    if unsafe { leave_shared(inode, SharedMapMode::Dax) } {
+        // SAFETY: as above.
+        if let Some(dax) = unsafe { inode_mount(inode) }.dax() {
+            dax.queue_take_back_idle();
+        }
+    }
 }
 
 /// A fault past the end of the file fails. The size is asked from the server
-/// first when a recall or a lapse let the host change it; a retry asks again
-/// only while it is still doubted. A fault whose extent is not ready, or
+/// first when a recall or a lapse let the host change it, or, for a file the
+/// server does not lease, when the fault reaches no ready extent; a retry asks
+/// again only while it is still doubted. A fault whose extent is not ready, or
 /// whose file has its invalidate lock held exclusively or awaited, releases
 /// the lock of its mapping before it waits, when it may release it.
 unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t {
@@ -321,10 +391,11 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
     // SAFETY: as above.
     if !unsafe { size_doubted(inode) } {
         // SAFETY: as above.
-        match unsafe { reach(inode, &target, offset, Wait::Never) } {
+        match unsafe { reach(file, &target, offset, Wait::Never) } {
             // SAFETY: as above.
             Ok(Reached::Extent(pinned)) => return unsafe { insert(vmf, &pinned, offset) },
             Ok(Reached::NotReady) => {}
+            Ok(Reached::PastEnd | Reached::Tail) if target.size_unleased() => {}
             Ok(Reached::PastEnd | Reached::Tail | Reached::MapFailed(_)) | Err(_) => {
                 return bindings::vm_fault_reason_VM_FAULT_SIGBUS;
             }
@@ -338,7 +409,8 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
     let _signals = FatalSignalsOnly::enter();
     // SAFETY: as above.
     let reached = || unsafe {
-        refresh_size(file, false).and_then(|()| reach(inode, &target, offset, Wait::ForMap))
+        refresh_size(file, target.size_unleased())
+            .and_then(|()| reach(file, &target, offset, Wait::ForMap))
     };
     if wait == FaultWait::LockReleased {
         // SAFETY: as above, and the fault may release its lock. The retry,
@@ -434,8 +506,8 @@ enum ExtentRead {
 }
 
 /// Reads into `to` from the position of `iocb` through the DAX window. It
-/// stops at once when the mount has no window or the server maps nothing
-/// of the file, at a byte no extent maps whose read the admission rents, at a
+/// stops at once when the mount has no window, the server does not lease the
+/// file or maps nothing of it, at a byte no extent maps whose read the admission rents, at a
 /// byte whose map failed as `wire_reads_after_map_failure` tells, and
 /// when the window cannot hold the source and the destination at once, such
 /// as a window whose one extent is read into a mapping of itself, whose fault
@@ -460,11 +532,10 @@ pub(crate) unsafe fn read_iter(
     // SAFETY: the caller promises a live request on a voidport file.
     let file = unsafe { (*iocb).ki_filp };
     // SAFETY: as above.
-    let Some(target) = (unsafe { Target::of(file) }) else {
+    let Some(target) = (unsafe { Target::of(file) }).filter(|target| !target.size_unleased())
+    else {
         return Ok(DaxRead::Stopped(0));
     };
-    // SAFETY: as above. The inode of an open file lives as long.
-    let inode = unsafe { (*file).f_inode };
     let mut done = 0;
     let mut retried = false;
     loop {
@@ -473,8 +544,8 @@ pub(crate) unsafe fn read_iter(
         if wanted == 0 {
             return Ok(DaxRead::Ended(done));
         }
-        // SAFETY: the caller promises a live request, and its inode is live.
-        match unsafe { read_extent(iocb, to, inode, &target, wanted) } {
+        // SAFETY: the caller promises a live request.
+        match unsafe { read_extent(iocb, to, &target, wanted) } {
             Ok(ExtentRead::Copied(copied)) => {
                 done += copied;
                 retried = false;
@@ -506,25 +577,26 @@ pub(crate) unsafe fn read_iter(
 ///
 /// # Safety
 ///
-/// As [`read_iter`], with `inode` the inode of the file of the request.
+/// As [`read_iter`].
 unsafe fn read_extent(
     iocb: *mut bindings::kiocb,
     to: *mut bindings::iov_iter,
-    inode: *mut bindings::inode,
     target: &Target,
     wanted: usize,
 ) -> Result<ExtentRead> {
+    // SAFETY: the caller promises a live request on a voidport file.
+    let file = unsafe { (*iocb).ki_filp };
     // SAFETY: the caller promises a live request.
     let position = u64::try_from(unsafe { (*iocb).ki_pos }).map_err(|_| EINVAL)?;
-    // SAFETY: the caller promises that `inode` is the live inode of the file.
-    let reached = match unsafe { reach(inode, target, position, Wait::ForLock) }? {
+    // SAFETY: as above.
+    let reached = match unsafe { reach(file, target, position, Wait::ForLock) }? {
         Reached::NotReady => {
             let node_id = target.file.node_id;
             if target.dax.admit_miss(node_id) == AdmissionDecision::Rent {
                 return Ok(ExtentRead::Rented(target.dax.rent(node_id)));
             }
             // SAFETY: as above.
-            let bought = unsafe { reach(inode, target, position, Wait::ForMap) }?;
+            let bought = unsafe { reach(file, target, position, Wait::ForMap) }?;
             if matches!(bought, Reached::Extent(_)) {
                 target.dax.bought(node_id);
             }

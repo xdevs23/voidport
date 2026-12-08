@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 
 //! Taking extents back: for room in the window, which the clock picks, for a
-//! truncation, a recall, a lapse, the removal of the device or the end of a
-//! connection, and ahead of the next map once a map left the window full.
+//! truncation, a recall, a window recall, a lapse, the removal of the device
+//! or the end of a connection, ahead of the next map once a map left the
+//! window full, and once no shared mapping needs an extent covered by window
+//! recalls.
 //!
 //! The clock passes the extents of the mount in the order they were made. A
 //! read or a fault marks the extent it pins, and the clock clears the mark of
@@ -17,40 +19,78 @@ use kernel::workqueue::{self, impl_has_work, WorkItem};
 use voidport_session::dax_admission::FileExtent;
 
 use super::admission::nanos_since;
-use super::extents::{ExtentId, Phase, Scope, Walk};
-use super::{DaxMount, InodeMapping, PrivateCopies, State, Zap};
+use super::extents::{Extent, ExtentId, Phase, Scope, Walk};
+use super::{Cover, DaxMount, InodeMapping, PrivateCopies, State, Zap};
 use crate::clock::now;
 use crate::session::window::Mapped;
 use crate::stats::{self, Event};
 use crate::task::NoFsScope;
 
 impl_has_work! {
-    impl HasWork<Self> for DaxMount { self.unmap_ahead }
+    impl HasWork<Self> for DaxMount { self.take_back_idle }
 }
 
-/// Takes back one idle extent while the window is full, so the next map
-/// finds room without waiting for an unmap.
+/// Takes back the idle extents covered by window recalls that no shared
+/// mapping needs any more, and one idle extent while the window is full, so
+/// the next map finds room without waiting for an unmap.
 impl WorkItem for DaxMount {
     type Pointer = Arc<DaxMount>;
 
     fn run(mount: Arc<DaxMount>) {
+        let _scope = NoFsScope::enter();
+        mount.take_back_unshared();
         mount.take_back_ahead();
     }
 }
 
 impl DaxMount {
-    /// Queues the take-back of one idle extent ahead of the next map. The
-    /// work takes back no extent of a mount that ended, and the end of the
-    /// mount waits for the one under way.
-    pub(super) fn queue_unmap_ahead(self: &Arc<Self>) {
+    /// Queues the take-back of the idle extents that no shared mapping needs
+    /// any more, and of one idle extent ahead of the next map while the
+    /// window is full. Once the mount ended, the work takes back no extent
+    /// ahead of a map, and the end of the mount waits for the work under way.
+    pub(super) fn queue_take_back_idle(self: &Arc<Self>) {
         // The work may wait on the server for `UnmapWindow`, so it runs on
         // `system_long_wq`. If work is already pending, that pass already
-        // reclaims an extent.
+        // sees the extents of this call.
         drop(workqueue::system_long().enqueue(self.clone()));
     }
 
+    /// Takes back every idle extent covered by window recalls whose file no
+    /// shared mapping maps through the window any more, also for the end of
+    /// the mount, which waits for it while the session still serves the
+    /// unmaps.
+    fn take_back_unshared(&self) {
+        let mut state = self.state.lock();
+        if state.revoked {
+            return;
+        }
+        let mut walk = Walk::new(Scope::Every);
+        while let Some(id) = state.extents.next(&mut walk) {
+            let unshared = state
+                .extents
+                .get(id)
+                .is_some_and(|extent| extent.idle() && self.unshared(extent));
+            if unshared {
+                state = self.take_back(state, id, Zap::FilePages);
+            }
+        }
+    }
+
+    /// Whether `extent` is covered by window recalls, and no shared mapping
+    /// of its file maps the extents of the mount. Called with the lock of the
+    /// mount held, which keeps the inode of the mapping of the extent from
+    /// being evicted ([`Self::forget_file`]).
+    pub(super) fn unshared(&self, extent: &Extent) -> bool {
+        extent.cover == Cover::WindowRecall
+            && extent.mapping.is_none_or(|mapping| {
+                // SAFETY: the extent holds the mapping of a live, initialised
+                // inode, whose eviction forgets it under the lock of the
+                // mount, which the caller holds.
+                !unsafe { mapping.shared_through_window() }
+            })
+    }
+
     fn take_back_ahead(&self) {
-        let _scope = NoFsScope::enter();
         let mut state = self.state.lock();
         if state.unmounted || state.revoked || !self.window.is_full() {
             return;
@@ -159,10 +199,11 @@ impl DaxMount {
 
     /// Takes back every extent, with its guest mappings zapped, for a lapse
     /// of the window of the grants of the mount, after which the server may
-    /// let a writer change any file of the mount.
+    /// let a writer change any file the mount leases, and takes back the
+    /// ranges a session still maps after a window recall.
     pub(crate) fn invalidate_all(&self) {
         let _scope = NoFsScope::enter();
-        self.take_back_every(self.state.lock(), Scope::Every);
+        self.take_back_every(self.state.lock(), Scope::Every, |_| true);
     }
 
     /// Takes back every extent of the file `node_id`, with its guest
@@ -171,10 +212,25 @@ impl DaxMount {
     /// left, so the reply never leaves a guest mapping of the file behind.
     pub(crate) fn invalidate_for_recall(&self, node_id: u64) {
         let _scope = NoFsScope::enter();
-        self.take_back_every(self.state.lock(), Scope::File(node_id));
+        self.take_back_every(self.state.lock(), Scope::File(node_id), |_| true);
     }
 
-    /// Takes every extent of `scope` back as each one becomes idle. An
+    /// Takes back every extent of the file `node_id` that maps a byte at or
+    /// past `from`, with its guest mappings zapped, for a window recall: the
+    /// server cuts the file to `from` bytes once the reply arrived. It counts
+    /// as a truncation, so a pin that read the size of the file before it
+    /// reads it again, and returns only once no such extent is left.
+    pub(crate) fn invalidate_for_window_recall(&self, node_id: u64, from: u64) {
+        let _scope = NoFsScope::enter();
+        let mut state = self.state.lock();
+        state.truncations += 1;
+        self.take_back_every(state, Scope::File(node_id), |extent| {
+            extent.file.end() > from
+        });
+    }
+
+    /// Takes every extent of `scope` that `taken` picks back as each one
+    /// becomes idle. An
     /// extent the server is mapping is removed at once: nothing uses it yet,
     /// and the server may hold the map back for as long as the lease of the
     /// file waits, so the pin that maps it takes the range back once the
@@ -184,12 +240,17 @@ impl DaxMount {
     /// take-back under way only finds the extent gone once the unmap returns.
     /// The pins and zaps under way end without a signal, so the wait for
     /// them is not interruptible.
-    pub(super) fn take_back_every<'a>(&'a self, mut state: MutexGuard<'a, State>, scope: Scope) {
+    pub(super) fn take_back_every<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        scope: Scope,
+        taken: impl Fn(&Extent) -> bool,
+    ) {
         loop {
             let mut walk = Walk::new(scope);
             let (mut left, mut idle, mut removed) = (false, None, false);
             while let Some(id) = state.extents.next(&mut walk) {
-                let Some(extent) = state.extents.get(id) else {
+                let Some(extent) = state.extents.get(id).filter(|extent| taken(extent)) else {
                     continue;
                 };
                 if extent.being_mapped_or_unmapped() {

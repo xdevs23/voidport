@@ -105,13 +105,16 @@ QUEUE_SIZE = 128
 # The fixtures of the dax focus, two pages each, which the host truncates to
 # one page: one the guest opens leased, and one the host holds open for
 # writing first, so the guest opens it unleased. And the bytes each side
-# writes into them.
+# writes into them. The host holds open for writing a third fixture of eight
+# pages of zeros, which two sessions of the guest map at once.
 DAX_PAGE = 4096
 DAX_LEASED_FILE = "dax-leased.bin"
 DAX_UNLEASED_FILE = "dax-unleased.bin"
 DAX_GUEST_BYTES = b"from-guest-dax"
 DAX_HOST_BYTES = b"from-host-new"
 DAX_HELD_BYTES = b"from-host-held"
+DAX_SESSIONS_FILE = "dax-sessions.bin"
+DAX_SESSIONS_LEN = 8 * DAX_PAGE
 # The dax focus shares FROZEN under an immutable rule of its own, with a file
 # of two pages whose bytes count up modulo 251.
 FROZEN = "frozen"
@@ -226,6 +229,7 @@ def lay_tree(tree, note, pattern):
         "mtime.txt": b"before", "swap": b"a file for now", "artifact.jar": b"jar",
         "lock": b"", "leased.txt": b"first", DAX_LEASED_FILE: bytes(2 * DAX_PAGE),
         DAX_UNLEASED_FILE: DAX_HELD_BYTES.ljust(2 * DAX_PAGE, b"\x00"),
+        DAX_SESSIONS_FILE: bytes(DAX_SESSIONS_LEN),
     }.items():
         (tree / name).write_bytes(data)
     (tree / "hello.sh").chmod(0o755)
@@ -347,6 +351,7 @@ async def run(args, work):
     server = vm = None
     writer = None
     held_unleased = None
+    held_sessions = None
     outcome = {"verdict": "incomplete"}
     (work / "verdict.json").write_bytes(events.encode(outcome))
     try:
@@ -515,6 +520,12 @@ async def run(args, work):
                     elif (operation is events.Operation.DAX_HOST_HOLD and args.mode == "mount"
                           and not held_unleased):
                         held_unleased = (tree / DAX_UNLEASED_FILE).open("r+b")
+                    elif (operation is events.Operation.DAX_HOST_HOLD_SESSIONS
+                          and args.mode == "mount" and not held_sessions):
+                        held_sessions = (tree / DAX_SESSIONS_FILE).open("r+b")
+                    elif operation is events.Operation.DAX_HOST_RELEASE_SESSIONS and held_sessions:
+                        held_sessions.close()
+                        held_sessions = None
                     elif operation is events.Operation.DAX_HOST_TRUNCATE_HELD and held_unleased:
                         try:
                             held_unleased.truncate(DAX_PAGE)
@@ -576,6 +587,8 @@ async def run(args, work):
     finally:
         if held_unleased:
             held_unleased.close()
+        if held_sessions:
+            held_sessions.close()
         cleanup_errors = []
         for child in reversed(children):
             try:

@@ -24,8 +24,8 @@ use crate::clock::{boottime_now, wait_until};
 use crate::dax::DaxMount;
 use crate::diag::warn_limited;
 use crate::inodes::{Inodes, Scope};
-use crate::node::drop_contents;
-use crate::session::lease::{LeaseHolder, Recall};
+use crate::node::{doubt_size, drop_contents};
+use crate::session::lease::{LeaseHolder, Recall, WindowRecall};
 use crate::session::Session;
 use crate::task::FatalSignalsOnly;
 use kept::Kept;
@@ -45,6 +45,10 @@ struct GateState {
 impl GateState {
     fn delays(&self, node_id: u64, now: Instant) -> bool {
         self.validity.delays_fills(now) || self.recalling.get(&node_id).is_some()
+    }
+
+    fn delays_every_fill(&self, now: Instant) -> bool {
+        self.validity.delays_fills(now)
     }
 }
 
@@ -98,18 +102,44 @@ impl FillGate {
         !self.state.lock().delays(node_id, now)
     }
 
-    /// Waits as a request of `session` waits for the server: it fails once
-    /// no session can serve the mount ([`Session::connected`]), and once the
-    /// gate closed. Only a fatal signal ends the wait, since another one would
-    /// fail the page fault that waits.
+    /// Whether the window of the grants lets fills go ahead, whatever recalls
+    /// of files are in progress. The caller added what a lapse takes back
+    /// before the call.
+    pub(crate) fn window_lets_fill(&self) -> bool {
+        // Orders what the caller added before the reads below, as a lapse
+        // orders the marks before looking for what to take back.
+        crate::compat::smp_full_barrier();
+        let now = boottime_now();
+        before(self.fills_until.load(Relaxed), now) || !self.state.lock().delays_every_fill(now)
+    }
+
+    /// Waits until the fills of the file of `node_id` go ahead, as a request
+    /// of `session` waits for the server: it fails once no session can serve
+    /// the mount ([`Session::connected`]), and once [`Self::close`] ran. Only a
+    /// fatal signal ends the wait, since another one would fail the page
+    /// fault that waits.
     pub(crate) fn wait_to_fill(&self, session: &Session, node_id: u64) -> Result {
+        self.wait_while(session, |state, now| state.delays(node_id, now))
+    }
+
+    /// Waits until the window of the grants lets fills go ahead, whatever
+    /// recalls of files are in progress, as [`Self::wait_to_fill`] waits.
+    pub(crate) fn wait_for_window(&self, session: &Session) -> Result {
+        self.wait_while(session, GateState::delays_every_fill)
+    }
+
+    fn wait_while(
+        &self,
+        session: &Session,
+        delays: impl Fn(&GateState, Instant) -> bool,
+    ) -> Result {
         let _signals = FatalSignalsOnly::enter();
         let since = session.refusals();
         let mut state = self.state.lock();
         let mut served_since = None;
         loop {
             let now = boottime_now();
-            if !state.delays(node_id, now) {
+            if !delays(&state, now) {
                 return Ok(());
             }
             if state.closed {
@@ -372,6 +402,37 @@ impl LeaseHolder for MountCache {
         }
         started
     }
+
+    /// A mount without a DAX window maps no extent, and replies at once.
+    fn window_recalled(&self, session: &Session, recall: WindowRecall) -> Result {
+        let cache = MountCache::clone(self);
+        session.spawn(
+            c"voidport-recall",
+            move |session| take_back_for_window_recall(&session, &cache, recall),
+            || {},
+        )
+    }
+}
+
+/// Takes back the extents in `recall`, and then replies to it. The server
+/// cuts the file once the reply arrives, so the size shown by each inode of
+/// the file is doubted first: a fault on the file afterwards asks the server
+/// for the size.
+fn take_back_for_window_recall(session: &Session, cache: &MountCache, recall: WindowRecall) {
+    let _scope = crate::task::NoFsScope::enter();
+    cache.inodes.each(Scope::Node(recall.node_id), |inode| {
+        // SAFETY: `each` passes live inodes of the registry.
+        unsafe { doubt_size(inode) }
+    });
+    if let Some(dax) = &cache.dax {
+        dax.invalidate_for_window_recall(recall.node_id, recall.from);
+    }
+    if let Err(error) = session.recalled(recall.reply) {
+        warn_limited!(
+            Cache,
+            "the server did not receive the reply to a recall: {error:?}"
+        );
+    }
 }
 
 /// Drops what `recall` covers of its node, and then replies to it. `pages`
@@ -397,7 +458,7 @@ fn drop_for_recall(session: &Session, cache: &MountCache, recall: Recall, pages:
             dax.invalidate_for_recall(recall.node_id);
         }
     }
-    if let Err(error) = session.recalled(recall) {
+    if let Err(error) = session.recalled(recall.reply) {
         warn_limited!(
             Cache,
             "the server did not receive the reply to a recall: {error:?}"

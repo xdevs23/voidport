@@ -7,7 +7,9 @@
 
 use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
-use voidport_proto::ops::recall::{Grants, Recall as RecallBody, RecalledRequest, RenewRequest};
+use voidport_proto::ops::recall::{
+    Grants, Recall as RecallBody, RecalledRequest, RenewRequest, WindowRecall as WindowRecallBody,
+};
 use voidport_proto::ops::subscribe::SubscribeRequest;
 use voidport_session::backoff::Pauses;
 use voidport_session::cache::Pages;
@@ -36,6 +38,10 @@ pub(crate) trait LeaseHolder: Send + Sync {
     /// Starts the work for `recall`, which replies with [`Session::recalled`]
     /// once what the recall covers is dropped.
     fn recalled(&self, session: &Session, recall: Recall) -> Result;
+
+    /// Starts the work for `recall`, which replies with [`Session::recalled`]
+    /// once the extents of the window it names are taken back.
+    fn window_recalled(&self, session: &Session, recall: WindowRecall) -> Result;
 }
 
 /// The next renewal of the window.
@@ -51,16 +57,48 @@ struct Renewal {
 pub(crate) struct Recall {
     pub(crate) node_id: u64,
     pub(crate) covers: Grants,
+    pub(crate) reply: RecallReply,
+}
+
+/// A recall of the extents of the window that map the file `node_id` at or
+/// past `from`, which the server cuts the file to once the reply arrived.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowRecall {
+    pub(crate) node_id: u64,
+    pub(crate) from: u64,
+    pub(crate) reply: RecallReply,
+}
+
+/// What the reply to a recall names.
+#[derive(Clone, Copy)]
+pub(crate) struct RecallReply {
+    node_id: u64,
     /// The id by which the reply names the recall.
     recall_id: u64,
     /// The generation of the session that sent the recall.
     generation: u64,
 }
 
+impl RecallReply {
+    fn of(notification: &Notification, node_id: u64, recall_id: u64) -> Self {
+        Self {
+            node_id,
+            recall_id,
+            generation: notification.generation(),
+        }
+    }
+}
+
 struct State {
     holder: Option<Arc<dyn LeaseHolder>>,
     /// The connection the mount subscribed on, while it lasts.
     subscription: Option<ConnectionIdentity>,
+    /// Set once the server refused the subscription, after which the server
+    /// does not send the mount recalls.
+    refused: bool,
+    /// Set once a renewal granted no window, after which the server neither
+    /// grants one nor sends the mount recalls within one.
+    withheld: bool,
 }
 
 #[pin_data]
@@ -77,6 +115,8 @@ impl Lease {
             state <- new_mutex!(State {
                 holder: None,
                 subscription: None,
+                refused: false,
+                withheld: false,
             }, "voidport::lease"),
             changed <- new_condvar!("voidport::lease_changed"),
         })
@@ -90,6 +130,15 @@ impl Lease {
         } else {
             Pages::Uncached
         }
+    }
+
+    /// Whether the server sends the mount recalls: the session has a lease
+    /// holder, the server did not refuse the subscription, and it did not
+    /// withhold the window. Between two subscriptions, the server sends the
+    /// recalls again on the next one.
+    pub(crate) fn receives_recalls(&self) -> bool {
+        let state = self.state.lock();
+        state.holder.is_some() && !state.refused && !state.withheld
     }
 
     fn holder(&self) -> Option<Arc<dyn LeaseHolder>> {
@@ -137,6 +186,7 @@ impl Session {
         self.lease.state.lock().holder = Some(holder);
         // A recall can arrive as soon as the subscription is made.
         self.listen::<RecallBody>(recalled)?;
+        self.listen::<WindowRecallBody>(window_recalled)?;
         self.on_connection_ended(ended)?;
         if self.subscribe()? == Subscription::Refused {
             return Ok(false);
@@ -203,6 +253,9 @@ impl Session {
                     state.subscription = Some(member.connection.identity());
                 }
             } else {
+                if let Ok(Subscription::Refused) = subscription {
+                    self.lease.state.lock().refused = true;
+                }
                 pool.unsubscribed(&member);
             }
             return subscription;
@@ -228,6 +281,9 @@ impl Session {
         let sent = boottime_now();
         match self.renew() {
             Ok(granted) => {
+                if granted.window.is_none() {
+                    self.lease.state.lock().withheld = true;
+                }
                 if let Some(holder) = self.lease.holder() {
                     holder.granted(granted, sent);
                 }
@@ -278,14 +334,15 @@ impl Session {
         false
     }
 
-    /// Replies to `recall` in the session that sent it. The leases of a
-    /// session that ended ended with it, so its recalls need no reply.
-    pub(crate) fn recalled(&self, recall: Recall) -> Result {
+    /// Replies to a recall in the session that sent it. The grants and the
+    /// window maps of a session that ended ended with it, so its recalls need
+    /// no reply.
+    pub(crate) fn recalled(&self, reply: RecallReply) -> Result {
         let body = RecalledRequest {
-            recall: U64::new(recall.recall_id),
+            recall: U64::new(reply.recall_id),
         };
-        let request = Request::new(Caller::default(), recall.node_id, body);
-        match self.exchange_in(Some(recall.generation), &request)? {
+        let request = Request::new(Caller::default(), reply.node_id, body);
+        match self.exchange_in(Some(reply.generation), &request)? {
             Some((owned, body)) => self.interpret(&owned, &body),
             None => Ok(()),
         }
@@ -301,13 +358,30 @@ fn recalled(session: &Session, notification: &Notification) -> Result {
     let Some(holder) = session.lease.holder() else {
         return Ok(());
     };
+    let node_id = body.node_id.get();
     let recall = Recall {
-        node_id: body.node_id.get(),
+        node_id,
         covers: Grants::from_wire(body.covers),
-        recall_id: body.recall.get(),
-        generation: notification.generation(),
+        reply: RecallReply::of(notification, node_id, body.recall.get()),
     };
     holder.recalled(session, recall)
+}
+
+/// A window recall that cannot be started fails, as a recall does.
+fn window_recalled(session: &Session, notification: &Notification) -> Result {
+    let body = notification
+        .body::<WindowRecallBody>()
+        .map_err(|_| crate::errno::eproto())?;
+    let Some(holder) = session.lease.holder() else {
+        return Ok(());
+    };
+    let node_id = body.node_id.get();
+    let recall = WindowRecall {
+        node_id,
+        from: body.from.get(),
+        reply: RecallReply::of(notification, node_id, body.recall.get()),
+    };
+    holder.window_recalled(session, recall)
 }
 
 /// The subscription ends with the connection it was made on.

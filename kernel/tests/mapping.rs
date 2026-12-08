@@ -321,6 +321,9 @@ fn main() -> io::Result<()> {
     if first == "--dax-extents" {
         return transports::dax_extents(&transports::Mount::from_args(args));
     }
+    if first == "--dax-sessions" {
+        return transports::dax_sessions(&transports::Mount::from_args(args));
+    }
     if first == "--dax-immutable" {
         return transports::dax_immutable(&transports::Mount::from_args(args));
     }
