@@ -6,6 +6,7 @@ use voidport_memory::Promise;
 use super::Session;
 use crate::data::descriptor_budget::DescriptorBudget;
 use crate::data::handle::HandleTable;
+use crate::data::leases::Leases;
 use crate::data::locks::{LockSets, SynthesizedFlocks};
 use crate::data::node::{Node, NodeRoom, NodeTable};
 use crate::data::recall::Recalls;
@@ -76,6 +77,10 @@ impl Session {
 
     pub fn recalls(&self) -> &Arc<Recalls> {
         &self.recalls
+    }
+
+    pub fn leases(&self) -> &Arc<Leases> {
+        &self.leases
     }
 
     pub fn locks(&self) -> &Arc<LockSets> {

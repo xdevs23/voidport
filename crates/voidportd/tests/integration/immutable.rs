@@ -198,3 +198,27 @@ fn a_rule_change_recalls_the_pages_of_an_immutable_file_and_its_next_lookup_is_f
         .expect("the file opens");
     assert_ne!(flags, KEEP_CACHE, "the pages from before are not kept");
 }
+
+#[test]
+fn a_file_looked_up_under_an_immutable_rule_and_first_opened_after_a_rule_change_keeps_no_pages() {
+    let fixture = layered("immutable-retired-unopened");
+    let mut leasing = leasing(&fixture);
+    let guest = &mut leasing.mount;
+    let sub = guest.lookup(ROOT, "sub").expect("the directory").node_id;
+    let inner = guest.lookup(sub, "inner").expect("the file").node_id;
+
+    fixture.server.connect().apply(&Request::RuleRemove {
+        namespace: NamespaceName::new("plain").expect("a valid namespace name"),
+        path: "/tree/sub".to_owned(),
+        r#match: None,
+        names_file: None,
+    });
+
+    let (_, flags) = guest
+        .open_replying(inner, OFlags::RDONLY)
+        .expect("the node from before the change opens");
+    assert_ne!(
+        flags, KEEP_CACHE,
+        "no rule keeps the file immutable any more, so nothing would recall its pages"
+    );
+}

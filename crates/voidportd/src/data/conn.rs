@@ -2571,11 +2571,16 @@ pub(crate) mod tests {
 
         impl Plane {
             pub fn start(label: &str) -> Self {
+                Self::with_tree_mode(label, voidport_control::ShareMode::Rw)
+            }
+
+            /// A plane whose graft `/tree` has the share mode `mode`.
+            pub fn with_tree_mode(label: &str, mode: voidport_control::ShareMode) -> Self {
                 let memory = PressuredMemory::with_source(Memory::host(), std::future::pending());
                 let scratch = TempDir::new(label);
                 let tree = scratch.directory("tree").display().to_string();
                 let state = format!(
-                    "[[namespaces]]\nname = \"plain\"\n\n[[namespaces.rules]]\npath = \"/tree\"\nmode = \"rw\"\ntarget = \"{tree}\"\n"
+                    "[[namespaces]]\nname = \"plain\"\n\n[[namespaces.rules]]\npath = \"/tree\"\nmode = \"{mode}\"\ntarget = \"{tree}\"\n"
                 );
                 let state_file = scratch.write("state.toml", state.as_bytes());
                 let environment = Environment::for_state_file(&state_file);

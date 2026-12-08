@@ -16,6 +16,7 @@
 //! Every entry reply increments a lookup count, FORGET decrements it, and the
 //! node is dropped at zero.
 
+mod file_cache_slot;
 mod names;
 
 use std::collections::HashMap;
@@ -40,6 +41,7 @@ use crate::host::attr::NodeIdentity;
 use crate::host::{FileKind, HostIdentity};
 use crate::namespace::Namespace;
 use crate::reclaim::Releases;
+use file_cache_slot::FileCacheSlot;
 pub use names::{GivenName, GuestName, HostName, Removal};
 use names::{Gone, Names};
 
@@ -59,8 +61,9 @@ pub enum NodeBacking {
         pin: Arc<NodePin>,
         mode: EffectiveMode,
         kind: FileKind,
-        /// The guest caches the pages of a file for as long as it has the node.
-        cache: Option<Arc<FileCache>>,
+        /// Of a regular file, for the pages the guest caches from the first
+        /// open of the node on.
+        cache: Option<Arc<FileCacheSlot>>,
         /// Of a file or a directory, under which the guest caches its
         /// attributes and the names in it.
         delegation: Option<Arc<Delegation>>,
@@ -68,9 +71,10 @@ pub enum NodeBacking {
 }
 
 impl NodeBacking {
-    /// The guest caches the pages of a file, and the attributes of a file or
-    /// a directory where the host delegates, or where the rule that admitted
-    /// it is immutable.
+    /// The guest caches the attributes of a file or a directory where the
+    /// host delegates, or where the rule that admitted it is immutable. The
+    /// page cache of a file is made once first needed
+    /// ([`Node::cache_or_make`]).
     #[must_use]
     pub fn host(
         id: u64,
@@ -83,8 +87,7 @@ impl NodeBacking {
         let kind = identity.kind;
         let coverage = Coverage::of(mode);
         Self::Host {
-            cache: (kind == FileKind::Regular)
-                .then(|| FileCache::new(id, identity, coverage, recalls, leases)),
+            cache: (kind == FileKind::Regular).then(Arc::default),
             delegation: (matches!(kind, FileKind::Regular | FileKind::Directory)
                 && (coverage == Coverage::Immutable || leases.delegates()))
             .then(|| Delegation::new(id, identity, coverage, recalls, leases)),
@@ -122,11 +125,53 @@ impl Node {
         }
     }
 
-    #[must_use]
-    pub fn cache(&self) -> Option<&Arc<FileCache>> {
+    fn cache_slot(&self) -> Option<&FileCacheSlot> {
         match &self.backing {
             NodeBacking::Synthesized(_) => None,
-            NodeBacking::Host { cache, .. } => cache.as_ref(),
+            NodeBacking::Host { cache, .. } => cache.as_deref(),
+        }
+    }
+
+    /// The page cache of a file, once made.
+    #[must_use]
+    pub fn cache(&self) -> Option<&Arc<FileCache>> {
+        self.cache_slot()?.get()
+    }
+
+    /// The guest caches the pages of a file from the first open, which makes
+    /// the page cache, for as long as the guest has the node. Every clone of
+    /// the node shares the one page cache.
+    #[must_use]
+    pub fn cache_or_make(
+        &self,
+        recalls: &Arc<Recalls>,
+        leases: &Arc<Leases>,
+    ) -> Option<&Arc<FileCache>> {
+        let NodeBacking::Host {
+            pin,
+            mode,
+            cache: Some(slot),
+            ..
+        } = &self.backing
+        else {
+            return None;
+        };
+        Some(slot.get_or_make(|| {
+            FileCache::new(
+                self.id,
+                pin.identity(),
+                Coverage::of(*mode),
+                recalls,
+                leases,
+            )
+        }))
+    }
+
+    /// Retires the page cache of a file, or the page cache the next open
+    /// makes, without making one.
+    pub fn retire_cache(&self) {
+        if let Some(slot) = self.cache_slot() {
+            slot.retire();
         }
     }
 

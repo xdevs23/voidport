@@ -140,7 +140,7 @@ pub(super) fn handle(
     let locks = session
         .locks()
         .join(node.identity().ok_or(Errno::STALE)?, lock_set)?;
-    let backing = match node.cache() {
+    let backing = match node.cache_or_make(session.recalls(), session.leases()) {
         Some(cache) => Backing::Session(cache.open(pinned, flags, &locks, created)?),
         None => Backing::Own(
             session

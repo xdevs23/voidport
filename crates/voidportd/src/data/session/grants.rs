@@ -162,9 +162,7 @@ impl Session {
     pub fn rules_replaced(&self) {
         let given_up = self.nodes().give_up_immutable_keys();
         for node in given_up {
-            if let Some(cache) = node.cache() {
-                cache.retire();
-            }
+            node.retire_cache();
             if let Some(delegation) = node.delegation() {
                 delegation.retire();
             }
@@ -281,9 +279,43 @@ fn updates_no_access_times(pinned: BorrowedFd<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use rustix::fs::{Mode, OFlags};
+    use voidport_control::ShareMode;
     use voidport_test_host::TempDir;
 
     use super::*;
+    use crate::data::conn::tests::harness::Plane;
+
+    /// A file looked up but never opened does not have a page cache, and a
+    /// change of the rules retires the file without making one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rule_change_retires_an_unopened_immutable_file_without_making_a_page_cache() {
+        let plane = Plane::with_tree_mode("grants-retire-unopened", ShareMode::Immutable);
+        drop(plane.file("inner", b"x"));
+        let (client, serving) = plane.mount().await;
+        let session = plane.session();
+        let tree = plane.tree(&session).await;
+        let mut node_room = session.node_room().await;
+        let inner = session
+            .granted_lookup(&tree, &Name::new("inner").expect("a name"), &mut node_room)
+            .expect("the file is looked up")
+            .value
+            .expect("the file is there")
+            .node;
+        assert!(inner.mode().is_some_and(EffectiveMode::is_immutable));
+
+        session.rules_replaced();
+
+        assert!(inner.cache().is_none(), "no page cache was made");
+        let given_up = session
+            .node(inner.id)
+            .expect("the node remains until its forget");
+        assert!(
+            given_up.cache().is_none(),
+            "no clone has a page cache either"
+        );
+        drop(client);
+        serving.await.expect("the connection ended");
+    }
 
     #[test]
     fn a_name_is_granted_only_for_the_entry_the_directory_has_under_it() {
