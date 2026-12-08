@@ -14,5 +14,8 @@ virtio-bindings = { workspace = true }
 virtio-queue = { workspace = true }
 vm-memory = { workspace = true }
 
+[dev-dependencies]
+vhost = { workspace = true, features = ["vhost-user-frontend"] }
+
 [lints]
 workspace = true
