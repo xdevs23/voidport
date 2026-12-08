@@ -1685,9 +1685,12 @@ async fn until_room<P: Replies>(
     Some(Ok(()))
 }
 
-/// No byte of the file is read while the sink cannot take it, and no piece is
-/// kept after it is written. While one read of a connection is in flight, the
-/// other replies of that connection wait behind it.
+/// Reads the first piece before waiting for the sink of the connection, so a
+/// read that waits for a pool thread does not have the sink. A read that ends
+/// before a first piece releases the piece buffer and the unused thread before
+/// waiting for the sink. Each later piece is read into the buffer of the piece
+/// before, only after the sink has written that piece. While a read is in
+/// flight, the other replies on the connection wait behind the read.
 async fn read<P: Replies>(connection: Arc<Connection<P>>, bytes: Buffer, reading: Reading) {
     let Ok(frame) = Frame::parse(&bytes, &LIMITS) else {
         return connection.stop();
@@ -1715,9 +1718,16 @@ async fn read<P: Replies>(connection: Arc<Connection<P>>, bytes: Buffer, reading
     else {
         return;
     };
-    let Ok(first) = connection.acquire(waiting).await else {
+    let Ok(first_thread) = connection.acquire(waiting).await else {
         return;
     };
+    let mut cut = |_, rest| wire::cut(transfer.piece_len(), rest, transfer.offset_alignment());
+    let mut source = FileSource::new(&*connection, first_thread, io, offset);
+    let mut first = wire::first_piece(&mut source, &mut [], buffer, size, &mut cut).await;
+    if first.is_end() {
+        first.release_end_buffer();
+        source.release_first_thread();
+    }
     let Ok(mut sink) = connection.sink(request_id).await else {
         return;
     };
@@ -1727,18 +1737,7 @@ async fn read<P: Replies>(connection: Arc<Connection<P>>, bytes: Buffer, reading
     let Ok(mut reply) = ReplySink::new::<ReadResponse>(&mut sink, request_id) else {
         return connection.stop();
     };
-    let mut source = FileSource::new(&*connection, first, io, offset);
-    let carried = wire::carry(
-        &mut source,
-        &mut [],
-        &mut reply,
-        (buffer, None),
-        size,
-        |_, rest| wire::cut(transfer.piece_len(), rest, transfer.offset_alignment()),
-    )
-    .await;
-    // The piece buffer goes back to the allocator before the closing piece, and
-    // so does a first thread a read of no bytes never used.
+    let carried = wire::carry_from(&mut source, &mut [], &mut reply, first, None, cut).await;
     let wire::Carried { ending, buffer, .. } = carried;
     drop(buffer);
     let ending = match (ending, room) {
@@ -3345,6 +3344,71 @@ pub(crate) mod tests {
             client.stream.shutdown().await.expect("shut down");
             serving.await.expect("the connection ended");
             drop(client);
+        }
+
+        /// A read acquires the sink of the connection only after reading the
+        /// first piece. While a reply stuck on an unread socket has the sink,
+        /// the next read still reads from the host, and only the reply to the
+        /// next read is delayed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_read_reads_its_first_piece_while_another_reply_holds_the_sink() {
+            use rustix::event::{PollFd, PollFlags, poll};
+            use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+            use std::mem::MaybeUninit;
+
+            let plane = Plane::start("conn-first-piece");
+            let large = vec![b'l'; 8 * 1024 * 1024];
+            drop(plane.file("large.bin", &large));
+            let watched = plane.file("watched.bin", b"watched");
+            let (mut client, serving) = plane.mount().await;
+            let (large_node, large_handle) = client.open("large.bin", O_RDWR).await;
+            let (watched_node, watched_handle) = client.open("watched.bin", O_RDWR).await;
+            let accesses = inotify::init(CreateFlags::CLOEXEC).expect("an inotify instance");
+            let watch = inotify::add_watch(&accesses, &watched, WatchFlags::ACCESS)
+                .expect("the file is watched");
+
+            let (_, stuck) = client.request(large_node, &read(large_handle, large.len()), &[]);
+            client.send(&stuck).await;
+            let socket = rustix::io::dup(&client.stream).expect("a second descriptor");
+            let arrived = tokio::task::spawn_blocking(move || {
+                let mut queued = [PollFd::new(&socket, PollFlags::IN)];
+                while poll(&mut queued, None) == Err(Errno::INTR) {}
+                queued[0].revents()
+            })
+            .await
+            .expect("the socket is polled");
+            assert!(
+                arrived.contains(PollFlags::IN),
+                "the large reply holds the sink"
+            );
+            let (_, next) = client.request(watched_node, &read(watched_handle, 7), &[]);
+            client.send(&next).await;
+            let read_by_the_host = tokio::task::spawn_blocking(move || {
+                let mut buffer = [MaybeUninit::<u8>::uninit(); 4096];
+                let mut reader = inotify::Reader::new(&accesses, &mut buffer);
+                loop {
+                    match reader.next() {
+                        Ok(event) => {
+                            break event.wd() == watch
+                                && event.events().contains(ReadFlags::ACCESS);
+                        }
+                        Err(Errno::INTR) => {}
+                        Err(errno) => panic!("the watch ended: {errno}"),
+                    }
+                }
+            })
+            .await
+            .expect("the watch is read");
+            assert!(
+                read_by_the_host,
+                "the host read ran while the sink was held"
+            );
+
+            let stuck_reply = client.reply().await;
+            assert!(large.starts_with(&stuck_reply.1));
+            assert_eq!(client.reply().await.1, b"watched");
+            drop(client);
+            serving.await.expect("the connection ended");
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

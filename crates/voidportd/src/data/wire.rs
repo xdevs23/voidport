@@ -128,9 +128,59 @@ pub async fn carry<S: Source, K: Sink>(
     want: u64,
     mut cut: impl FnMut(u64, u64) -> usize + Send,
 ) -> Carried {
+    let first = first_piece(source, stages, buffer, want, &mut cut).await;
+    carry_from(source, stages, sink, first, spare, cut).await
+}
+
+/// The first piece of a carry of `want` bytes, read before the carry acquires
+/// the sink, so the sink is not acquired while the source waits for the piece.
+pub struct First {
+    piece: Next,
+    want: u64,
+}
+
+impl First {
+    /// Whether the carry ended before a first piece.
+    #[must_use]
+    pub fn is_end(&self) -> bool {
+        matches!(self.piece, Next::End(..))
+    }
+
+    /// Gives the buffer of a carry that ended before a first piece back to
+    /// the allocator, so the buffer is freed while the caller waits for the
+    /// sink. The buffer of a first piece is left in place.
+    pub fn release_end_buffer(&mut self) {
+        if let Next::End(_, buffer) = &mut self.piece {
+            drop(buffer.take());
+        }
+    }
+}
+
+pub async fn first_piece<S: Source>(
+    source: &mut S,
+    stages: &mut [&mut dyn Stage],
+    buffer: Buffer,
+    want: u64,
+    cut: &mut (impl FnMut(u64, u64) -> usize + Send),
+) -> First {
+    First {
+        piece: next_piece(source, stages, buffer, 0, want, cut).await,
+        want,
+    }
+}
+
+/// [`carry`] from a `first` piece already read with `cut`.
+pub async fn carry_from<S: Source, K: Sink>(
+    source: &mut S,
+    stages: &mut [&mut dyn Stage],
+    sink: &mut K,
+    First { piece: first, want }: First,
+    spare: Option<Buffer>,
+    mut cut: impl FnMut(u64, u64) -> usize + Send,
+) -> Carried {
     let mut moved = 0u64;
     let mut spare = spare;
-    let mut piece = match next_piece(source, stages, buffer, moved, want, &mut cut).await {
+    let mut piece = match first {
         Next::Piece(filled) => filled,
         Next::End(ending, buffer) => {
             return Carried {
@@ -636,6 +686,12 @@ impl<'t, T: Threads> FileSource<'t, T> {
             file,
             offset: Ok(offset),
         }
+    }
+
+    /// Gives the first thread back to the pool if a read has not used it, so
+    /// a later read waits for a thread from the pool.
+    pub fn release_first_thread(&mut self) {
+        drop(self.first.take());
     }
 }
 
@@ -1321,6 +1377,25 @@ mod tests {
             Ending::Failed(End::File(Errno::NOSPC))
         ));
         assert!(carried.buffer.is_some(), "the spare buffer comes back");
+    }
+
+    /// A carry that ends before a first piece gives the buffer back before
+    /// the carry waits for the sink.
+    #[tokio::test]
+    async fn a_carry_that_ends_before_a_first_piece_releases_the_buffer_before_the_sink() {
+        let (mut source, reads) = recording(0, None);
+        let buffer = Memory::host().buffer(64, 1).await;
+        let mut pieces = |_, rest| cut(64, rest, None);
+        let mut first = first_piece(&mut source, &mut [], buffer, 64, &mut pieces).await;
+        assert!(first.is_end(), "the source was empty");
+        first.release_end_buffer();
+        let carried = carry_from(&mut source, &mut [], &mut Failing(0), first, None, pieces).await;
+        assert!(matches!(carried.ending, Ending::Exhausted));
+        assert!(
+            carried.buffer.is_none(),
+            "the buffer went back before the sink"
+        );
+        assert_eq!(*reads.lock().expect("reads"), [64]);
     }
 
     #[tokio::test]
