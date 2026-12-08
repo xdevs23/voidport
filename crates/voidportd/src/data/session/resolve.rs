@@ -2,6 +2,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use rustix::io::Errno;
+use voidport_memory::Refused;
 use voidport_proto::attr::Attr;
 use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::{DirContext, EffectiveMode, HostBacking, Name, NamespacePath, Resolution};
@@ -400,7 +401,13 @@ impl Session {
         // other name of a hard link, so the host path just found is the most
         // recent one of that file.
         if let Some(held) = node.pin() {
-            held.with_host_paths(|paths| paths.put_first(host_path));
+            held.with_host_paths(|paths| paths.put_first(host_path))
+                .unwrap_or_else(|Refused| {
+                    tracing::debug!(
+                        node_id = node.id,
+                        "the host refused the memory to record the host path a lookup found a node through, so a reopen of the node tries the host paths recorded before and then the namespace path"
+                    );
+                });
         }
         let attr = if node.is_directory() {
             // A directory is keyed by namespace path alone: the node behind it

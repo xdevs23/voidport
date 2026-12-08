@@ -1,65 +1,173 @@
+use std::alloc::{Layout, handle_alloc_error};
 use std::hash::Hash;
 
 use indexmap::IndexSet;
-use voidport_memory::{Attempt, Refused, Room};
+use voidport_memory::{Attempt, FallibleBox, Refused, Room};
 
 /// The host paths at which a file has been seen, the most recent first. A hard
 /// link gives a file several names, and the guest may remove any of them, so
 /// the file can still exist under a path other than the most recent one. A
 /// removed path is listed until a reopen of the node, or the revalidation of the
-/// record, finds that it no longer leads to the file.
+/// record, finds that the path no longer leads to the file.
 ///
-/// A node lists its paths as [`voidport_rules::HostBacking`], the record of the
-/// privileged bits of a file as the absolute
+/// A node stores paths as [`voidport_rules::HostBacking`], and the record of
+/// privileged bits stores them as the absolute
 /// [`HostLocator`](crate::records::HostLocator) a restarted server can stat.
-#[derive(Clone, Debug)]
-pub struct HostPaths<P>(IndexSet<P>);
+#[derive(Debug)]
+pub struct HostPaths<P>(Listed<P>);
+
+/// Most files have one name, so a single path is stored without a set.
+#[derive(Debug)]
+enum Listed<P> {
+    None,
+    One(P),
+    /// A set, made once room for more than one path is reserved, and used
+    /// while more than one path is listed.
+    Many(FallibleBox<IndexSet<P>>),
+}
+
+impl<P: Hash + Eq> Listed<P> {
+    /// Drops the set once at most one path is left.
+    fn fewer(mut paths: FallibleBox<IndexSet<P>>) -> Self {
+        if paths.len() > 1 {
+            return Self::Many(paths);
+        }
+        paths.pop().map_or(Self::None, Self::One)
+    }
+
+    /// A set of `listed` for a caller that cannot return an allocation
+    /// error, so a refusal aborts the process through `handle_alloc_error`,
+    /// as collecting `listed` into the set does.
+    fn many_or_abort(listed: impl IntoIterator<Item = P>) -> Self {
+        let paths = listed.into_iter().collect();
+        Self::Many(
+            FallibleBox::try_new(paths)
+                .unwrap_or_else(|Refused| handle_alloc_error(Layout::new::<IndexSet<P>>())),
+        )
+    }
+}
+
+/// A record of privileged bits is cloned without a way to return an
+/// allocation error, so a refusal aborts the process.
+impl<P: Hash + Eq + Clone> Clone for HostPaths<P> {
+    fn clone(&self) -> Self {
+        self.map(P::clone)
+    }
+}
 
 impl<P: Hash + Eq> HostPaths<P> {
     #[must_use]
     pub fn new(first: P) -> Self {
-        Self(IndexSet::from([first]))
+        Self(Listed::One(first))
     }
 
     #[must_use]
     pub fn first(&self) -> Option<&P> {
-        self.0.first()
+        match &self.0 {
+            Listed::None => None,
+            Listed::One(path) => Some(path),
+            Listed::Many(paths) => paths.first(),
+        }
     }
 
     #[must_use]
     pub fn contains(&self, path: &P) -> bool {
-        self.0.contains(path)
+        match &self.0 {
+            Listed::None => false,
+            Listed::One(listed) => listed == path,
+            Listed::Many(paths) => paths.contains(path),
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &P> {
-        self.0.iter()
+        let (one, many) = match &self.0 {
+            Listed::None => (None, None),
+            Listed::One(path) => (Some(path), None),
+            Listed::Many(paths) => (None, Some(paths.iter())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
     }
 
+    fn len(&self) -> usize {
+        match &self.0 {
+            Listed::None => 0,
+            Listed::One(_) => 1,
+            Listed::Many(paths) => paths.len(),
+        }
+    }
+
+    /// A conversion of every path, which cannot return an allocation error,
+    /// so a refusal aborts the process.
     #[must_use]
     pub fn map<Q: Hash + Eq>(&self, convert: impl Fn(&P) -> Q) -> HostPaths<Q> {
-        HostPaths(self.0.iter().map(convert).collect())
+        HostPaths(match &self.0 {
+            Listed::None => Listed::None,
+            Listed::One(path) => Listed::One(convert(path)),
+            Listed::Many(paths) => Listed::many_or_abort(paths.iter().map(convert)),
+        })
     }
 
-    /// Adds `path` where it is not listed.
-    pub fn put_first(&mut self, path: P) {
-        let _added = self.0.shift_insert(0, path);
+    /// Adds `path` first where it is not listed, and moves a listed `path`
+    /// first.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the host refuses the memory for one more path. The
+    /// paths are then unchanged.
+    pub fn put_first(&mut self, path: P) -> Result<(), Refused> {
+        if self.contains(&path) {
+            self.promote(&path);
+            return Ok(());
+        }
+        self.put_last(path)?;
+        if let Listed::Many(paths) = &mut self.0 {
+            let last = paths.len() - 1;
+            paths.move_index(last, 0);
+        }
+        Ok(())
     }
 
-    /// Adds `path` where it is not listed, and leaves a listed one in place.
-    pub fn put_last(&mut self, path: P) {
-        let _added = self.0.insert(path);
+    /// Adds `path` last where it is not listed, and leaves a listed `path` in
+    /// place.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] when the host refuses the memory for one more path. The
+    /// paths are then unchanged.
+    pub fn put_last(&mut self, path: P) -> Result<(), Refused> {
+        if self.contains(&path) {
+            return Ok(());
+        }
+        self.try_grow(1)?;
+        match &mut self.0 {
+            Listed::Many(paths) => paths.extend([path]),
+            Listed::None | Listed::One(_) => self.0 = Listed::One(path),
+        }
+        Ok(())
     }
 
     /// Only a path still listed, unlike [`Self::put_first`]: a rename may have
-    /// rewritten it since the caller read it.
+    /// rewritten the path since the caller read it.
     pub fn promote(&mut self, path: &P) {
-        if let Some(index) = self.0.get_index_of(path) {
-            self.0.move_index(index, 0);
+        if let Listed::Many(paths) = &mut self.0
+            && let Some(index) = paths.get_index_of(path)
+        {
+            paths.move_index(index, 0);
         }
     }
 
     pub fn remove(&mut self, path: &P) {
-        let _removed = self.0.shift_remove(path);
+        self.0 = match std::mem::replace(&mut self.0, Listed::None) {
+            Listed::One(listed) if listed == *path => Listed::None,
+            Listed::Many(mut paths) => {
+                if paths.shift_remove(path) {
+                    Listed::fewer(paths)
+                } else {
+                    Listed::Many(paths)
+                }
+            }
+            unchanged => unchanged,
+        };
     }
 
     /// Builds the set after `moved`, with every path from `put_first` promoted
@@ -76,38 +184,61 @@ impl<P: Hash + Eq> HostPaths<P> {
     where
         P: Clone,
     {
-        let mut rewritten = HostPaths(IndexSet::new());
+        let mut rewritten = HostPaths(Listed::None);
         attempt.reserve(
             &mut rewritten,
-            self.0.len().checked_add(additional).ok_or(Refused)?,
+            self.len().checked_add(additional).ok_or(Refused)?,
         )?;
-        for listed in &self.0 {
+        for listed in self.iter() {
             // Cloning a path cannot return an allocation error, so a refusal
             // of the clone aborts the process.
             let path = moved(listed).unwrap_or_else(|| listed.clone());
-            let _added = rewritten.0.insert(path);
+            rewritten.put_last(path)?;
         }
         for path in put_first {
-            let _added = rewritten.0.shift_insert(0, path);
+            rewritten.put_first(path)?;
+        }
+        if let Listed::Many(paths) = rewritten.0 {
+            rewritten.0 = Listed::fewer(paths);
         }
         Ok(rewritten)
     }
 }
 
+/// One path is stored without a set. Where room for more is reserved, the set
+/// is allocated with room for all of them, so adding them does not allocate.
 impl<P: Hash + Eq> Room for HostPaths<P> {
     fn spare(&self) -> usize {
-        self.0.capacity() - self.0.len()
+        match &self.0 {
+            Listed::None => 1,
+            Listed::One(_) => 0,
+            Listed::Many(paths) => paths.capacity() - paths.len(),
+        }
     }
 
     fn try_grow(&mut self, additional: usize) -> Result<(), Refused> {
-        self.0.try_reserve(additional).map_err(|_| Refused)
+        if let Listed::Many(paths) = &mut self.0 {
+            return paths.try_reserve(additional).map_err(|_| Refused);
+        }
+        let wanted = self.len().checked_add(additional).ok_or(Refused)?;
+        if wanted <= 1 {
+            return Ok(());
+        }
+        let mut paths = IndexSet::new();
+        paths.try_reserve(wanted).map_err(|_| Refused)?;
+        let mut paths = FallibleBox::try_new(paths)?;
+        if let Listed::One(listed) = std::mem::replace(&mut self.0, Listed::None) {
+            paths.extend([listed]);
+        }
+        self.0 = Listed::Many(paths);
+        Ok(())
     }
 }
 
 /// The order counts: the first path is the one tried first.
 impl<P: Hash + Eq> PartialEq for HostPaths<P> {
     fn eq(&self, other: &Self) -> bool {
-        self.0.iter().eq(other.0.iter())
+        self.iter().eq(other.iter())
     }
 }
 
@@ -117,6 +248,7 @@ impl<P: Hash + Eq> Eq for HostPaths<P> {}
 mod tests {
     use super::*;
     use crate::tests::ALLOC;
+    use std::alloc::Layout;
     use voidport_memory::Memory;
     use voidport_rules::{HostBacking, HostTarget, Name};
     use voidport_test_alloc::Allocations;
@@ -132,11 +264,11 @@ mod tests {
     #[test]
     fn a_path_put_first_again_moves_to_the_front_and_is_listed_once() {
         let mut paths = HostPaths::new(path("a"));
-        paths.put_first(path("b"));
-        paths.put_first(path("a"));
+        paths.put_first(path("b")).expect("room for the path");
+        paths.put_first(path("a")).expect("room for the path");
         assert_eq!(listed(&paths), [path("a"), path("b")]);
-        paths.put_last(path("a"));
-        paths.put_last(path("c"));
+        paths.put_last(path("a")).expect("room for the path");
+        paths.put_last(path("c")).expect("room for the path");
         assert_eq!(listed(&paths), [path("a"), path("b"), path("c")]);
         paths.remove(&path("a"));
         paths.remove(&path("c"));
@@ -150,9 +282,41 @@ mod tests {
     }
 
     #[test]
+    fn a_file_with_one_path_lists_it_without_an_allocation() {
+        voidport_test_host::alone(|| {
+            let (first, moved, memory) = (path("a"), path("b"), Memory::host());
+            let refusal = ALLOC.refusal();
+            refusal.refuse(&[Allocations::Every]);
+            let mut paths = HostPaths::new(first.clone());
+            paths.put_first(first.clone()).expect("room for the path");
+            paths.put_last(first.clone()).expect("room for the path");
+            paths.promote(&first);
+            let rewritten =
+                memory.optional(|attempt| paths.followed(attempt, 0, |_| Some(moved.clone()), []));
+            refusal.lift();
+            assert_eq!(refusal.refused(), 0, "one path takes no allocation");
+            assert_eq!(listed(&paths), [first]);
+            assert_eq!(rewritten.as_ref().map(listed), Some(vec![moved]));
+        });
+    }
+
+    #[test]
+    fn a_hard_link_lists_both_paths_until_one_is_removed() {
+        let mut paths = HostPaths::new(path("a"));
+        paths.put_last(path("b")).expect("room for the path");
+        assert_eq!(listed(&paths), [path("a"), path("b")]);
+        assert!(paths.contains(&path("b")));
+        paths.remove(&path("a"));
+        assert_eq!(listed(&paths), [path("b")]);
+        assert_eq!(paths, HostPaths::new(path("b")));
+        paths.put_first(path("c")).expect("room for the path");
+        assert_eq!(listed(&paths), [path("c"), path("b")]);
+    }
+
+    #[test]
     fn a_promotion_never_adds_a_path_a_rename_rewrote() {
         let mut paths = HostPaths::new(path("a"));
-        paths.put_first(path("b"));
+        paths.put_first(path("b")).expect("room for the path");
         paths = Memory::host()
             .optional(|attempt| {
                 paths.followed(
@@ -172,7 +336,7 @@ mod tests {
     #[test]
     fn a_rewrite_onto_a_listed_path_lists_it_once() {
         let mut paths = HostPaths::new(path("a"));
-        paths.put_first(path("b"));
+        paths.put_first(path("b")).expect("room for the path");
         paths = Memory::host()
             .optional(|attempt| {
                 paths.followed(
@@ -190,7 +354,7 @@ mod tests {
     fn a_failed_reservation_leaves_the_original_paths_unchanged() {
         voidport_test_host::alone(|| {
             let mut paths = HostPaths::new(path("a"));
-            paths.put_first(path("b"));
+            paths.put_first(path("b")).expect("room for the path");
             let before = listed(&paths);
             let refusal = ALLOC.refusal();
             let rewritten_room = refusal
@@ -212,6 +376,40 @@ mod tests {
             assert!(rewritten.is_none());
             assert_eq!(refusal.refused(), 1, "the room of the rewritten paths");
             assert_eq!(listed(&paths), before);
+        });
+    }
+
+    /// A second path needs a set, which the host may refuse.
+    #[test]
+    fn a_path_refused_room_for_a_set_leaves_the_lone_path_listed() {
+        voidport_test_host::alone(|| {
+            let mut paths = HostPaths::new(path("a"));
+            let refusal = ALLOC.refusal();
+            refusal.refuse(&[Allocations::Exactly(Layout::new::<
+                [IndexSet<HostBacking>; 1],
+            >())]);
+            let first = paths.put_first(path("b"));
+            let last = paths.put_last(path("c"));
+            refusal.lift();
+            assert_eq!((first, last), (Err(Refused), Err(Refused)));
+            assert_eq!(refusal.refused(), 2, "the box of the set, once per path");
+            assert_eq!(listed(&paths), [path("a")]);
+        });
+    }
+
+    #[test]
+    fn a_refused_box_of_the_set_keeps_the_lone_path() {
+        voidport_test_host::alone(|| {
+            let (mut paths, memory) = (HostPaths::new(path("a")), Memory::host());
+            let refusal = ALLOC.refusal();
+            refusal.refuse(&[Allocations::Exactly(Layout::new::<
+                [IndexSet<HostBacking>; 1],
+            >())]);
+            let grown = memory.optional(|attempt| attempt.reserve(&mut paths, 2));
+            refusal.lift();
+            assert_eq!(grown, None);
+            assert_eq!(refusal.refused(), 1, "the box of the set");
+            assert_eq!(listed(&paths), [path("a")]);
         });
     }
 }

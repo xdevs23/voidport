@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use voidport_control::NamespaceName;
+use voidport_memory::Refused;
 use voidport_rules::HostBacking;
 
 use super::bits::PrivilegedBits;
@@ -221,7 +222,15 @@ impl SidecarDocument {
                         locators: HostPaths::new(locator),
                     });
                 }
-                Entry::Occupied(mut occupied) => occupied.get_mut().locators.put_last(locator),
+                Entry::Occupied(mut occupied) => occupied
+                    .get_mut()
+                    .locators
+                    .put_last(locator)
+                    .unwrap_or_else(|Refused| {
+                        tracing::debug!(
+                            "the host refused the memory to add a further path of a file to the setuid and setgid record, so after a later restart the record is found through the other paths of the file"
+                        );
+                    }),
             }
         }
         Records::of(table)

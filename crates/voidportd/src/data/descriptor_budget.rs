@@ -48,6 +48,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use rustix::io::Errno;
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
+use voidport_memory::Refused;
 use voidport_proto::ops::handshake::RemovedNames;
 use voidport_rules::{HostBacking, NamespacePath};
 
@@ -311,7 +312,12 @@ impl NodePin {
         }
         let path = backing_at(namespace, &self.placement().path).ok_or(Errno::STALE)?;
         let fd = self.reopen_through(&path, namespace)?.ok_or(Errno::STALE)?;
-        self.with_host_paths(|paths| paths.put_first(path));
+        self.with_host_paths(|paths| paths.put_first(path))
+            .unwrap_or_else(|Refused| {
+                tracing::debug!(
+                    "the host refused the memory to record the host path a node was reopened through, so the next reopen of the node resolves the namespace path again"
+                );
+            });
         Ok(fd)
     }
 
@@ -1404,7 +1410,8 @@ pub(crate) mod tests {
         let second = scratch.join("second");
         std::fs::hard_link(&first, &second).expect("linkable");
         let pin = numbered_pin(&budget, entry(&scratch, "first"), RemovedNames::Ignored);
-        pin.with_host_paths(|paths| paths.put_first(backing(scratch.path(), "second")));
+        pin.with_host_paths(|paths| paths.put_first(backing(scratch.path(), "second")))
+            .expect("room for the path");
 
         let removing = |path: &Path| NodeFd::removing(open_path(path), &budget);
         let unnamed = pin
@@ -1527,7 +1534,8 @@ pub(crate) mod tests {
         let first = scratch.write("first", b"contents");
         std::fs::hard_link(&first, scratch.join("second")).expect("linkable");
         let pin = pinned_without_fallback(&budget, &scratch, "first");
-        pin.with_host_paths(|paths| paths.put_first(backing(scratch.path(), "second")));
+        pin.with_host_paths(|paths| paths.put_first(backing(scratch.path(), "second")))
+            .expect("room for the path");
 
         let _filler = evict(&budget, &scratch, &pin);
         std::fs::remove_file(scratch.join("second")).expect("removable");
@@ -1552,7 +1560,8 @@ pub(crate) mod tests {
         let pin = pinned_without_fallback(&budget, &scratch, "first");
         let through_parent =
             backing(scratch.path(), "parent").child(&Name::new("linked").expect("valid name"));
-        pin.with_host_paths(|paths| paths.put_first(through_parent));
+        pin.with_host_paths(|paths| paths.put_first(through_parent))
+            .expect("room for the path");
 
         let _filler = evict(&budget, &scratch, &pin);
         std::fs::remove_dir_all(scratch.join("parent")).expect("removable");

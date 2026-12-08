@@ -83,11 +83,92 @@ pub(super) struct Names {
 
 #[derive(Debug, Default)]
 struct NodeNames {
-    /// Ordered, so that the names one removal covers are owed in one order. A
-    /// removal marks a name where it is, so it allocates nothing.
-    given: BTreeMap<GuestName, Given>,
+    /// A removal marks the name in place, so a removal does not allocate.
+    given: GivenNames,
     /// The node of the same file added after this one.
     next_of_file: Option<u64>,
+}
+
+/// The names of one node, ordered, so that the names one removal covers are
+/// owed in one order. Most files have one name, which the node stores without
+/// a separate allocation.
+#[derive(Debug, Default)]
+enum GivenNames {
+    #[default]
+    None,
+    One(GuestName, Given),
+    Many(BTreeMap<GuestName, Given>),
+}
+
+impl GivenNames {
+    /// The name given before under `guest`, which `given` replaces.
+    fn insert(&mut self, guest: GuestName, given: Given) -> Option<Given> {
+        let (names, earlier) = match std::mem::take(self) {
+            Self::None => (Self::One(guest, given), None),
+            Self::One(held, earlier) if held == guest => (Self::One(held, given), Some(earlier)),
+            // `BTreeMap::from` allocates infallibly, so a refusal aborts the
+            // process.
+            Self::One(held, other) => (
+                Self::Many(BTreeMap::from([(held, other), (guest, given)])),
+                None,
+            ),
+            Self::Many(mut names) => {
+                let earlier = names.insert(guest, given);
+                (Self::Many(names), earlier)
+            }
+        };
+        *self = names;
+        earlier
+    }
+
+    fn get(&self, guest: &GuestName) -> Option<&Given> {
+        match self {
+            Self::None => None,
+            Self::One(held, given) => (held == guest).then_some(given),
+            Self::Many(names) => names.get(guest),
+        }
+    }
+
+    fn remove(&mut self, guest: &GuestName) -> Option<Given> {
+        let (names, removed) = match std::mem::take(self) {
+            Self::One(held, given) if held == *guest => (Self::None, Some(given)),
+            Self::Many(mut names) => {
+                let removed = names.remove(guest);
+                (Self::fewer(names), removed)
+            }
+            unchanged => (unchanged, None),
+        };
+        *self = names;
+        removed
+    }
+
+    /// Drops the map once at most one name is left.
+    fn fewer(mut names: BTreeMap<GuestName, Given>) -> Self {
+        if names.len() > 1 {
+            return Self::Many(names);
+        }
+        names
+            .pop_first()
+            .map_or(Self::None, |(guest, given)| Self::One(guest, given))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&GuestName, &Given)> {
+        let (one, many) = match self {
+            Self::None => (None, None),
+            Self::One(guest, given) => (Some((guest, given)), None),
+            Self::Many(names) => (None, Some(names.iter())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = (&GuestName, &mut Given)> {
+        let (one, many) = match self {
+            Self::None => (None, None),
+            Self::One(guest, given) => (Some((&*guest, given)), None),
+            Self::Many(names) => (None, Some(names.iter_mut())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
 }
 
 #[derive(Debug)]
@@ -259,7 +340,7 @@ impl Names {
             let _dropped_by_its_guest = names.given.remove(except);
         }
         let mut owed = false;
-        for (guest, given) in &mut names.given {
+        for (guest, given) in names.given.iter_mut() {
             if !taken(given) {
                 continue;
             }
@@ -348,6 +429,51 @@ mod tests {
 
     fn owed(names: &mut Names) -> Vec<GuestName> {
         std::iter::from_fn(|| names.next_owed()).collect()
+    }
+
+    fn listed(names: &GivenNames) -> Vec<GuestName> {
+        names.iter().map(|(guest, _)| guest.clone()).collect()
+    }
+
+    /// A second name moves the names into an ordered map, and the removal that
+    /// leaves one name moves that name back out of the map.
+    #[test]
+    fn the_names_of_a_node_are_ordered_whether_it_has_one_or_many() {
+        let (first, second) = (given(4, "b"), given(1, "a"));
+        let mut names = GivenNames::default();
+        assert!(
+            names
+                .insert(first.guest.clone(), Given::Present(first.host.clone()))
+                .is_none()
+        );
+        assert!(matches!(names, GivenNames::One(..)));
+        assert!(
+            names
+                .insert(first.guest.clone(), Given::Removed(3))
+                .is_some(),
+            "the name given again replaces the one before"
+        );
+        assert!(matches!(names.get(&first.guest), Some(Given::Removed(3))));
+        assert!(
+            names
+                .insert(second.guest.clone(), Given::Present(second.host))
+                .is_none()
+        );
+        assert!(matches!(names, GivenNames::Many(_)));
+        assert_eq!(listed(&names), [second.guest.clone(), first.guest.clone()]);
+        for (_, given) in names.iter_mut() {
+            *given = Given::Removed(9);
+        }
+        assert!(matches!(
+            names.remove(&second.guest),
+            Some(Given::Removed(9))
+        ));
+        assert!(matches!(names, GivenNames::One(..)));
+        assert!(names.remove(&second.guest).is_none());
+        assert_eq!(listed(&names), std::slice::from_ref(&first.guest));
+        assert!(names.remove(&first.guest).is_some());
+        assert!(matches!(names, GivenNames::None));
+        assert!(names.get(&first.guest).is_none());
     }
 
     #[test]
