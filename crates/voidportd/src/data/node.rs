@@ -535,7 +535,39 @@ fn spare_of(
 /// twice before another shrink.
 #[must_use]
 pub(crate) fn is_drained<K, V>(map: &HashMap<K, V>) -> bool {
-    map.len() * 4 <= map.capacity()
+    is_drained_holding(map, map.len())
+}
+
+/// Whether `map` would be drained ([`is_drained`]) with `entries` in it.
+fn is_drained_holding<K, V>(map: &HashMap<K, V>, entries: usize) -> bool {
+    entries * 4 <= map.capacity()
+}
+
+/// Moves a map outside the accounting of a [`Memory`] into a smaller
+/// allocation with room for one more entry, once the map is drained
+/// ([`is_drained`]) counting that entry. An emptied map therefore still has
+/// the smallest table for the next entry, so one entry added and removed
+/// repeatedly does not allocate and free a table each time. Shrinking is
+/// optional work, skipped while the host refuses the memory for the smaller
+/// map.
+pub(crate) fn shrink_if_drained<K: Eq + Hash, V>(map: &mut HashMap<K, V>) {
+    let with_the_next = map.len() + 1;
+    if !is_drained_holding(map, with_the_next) {
+        return;
+    }
+    let mut smaller = HashMap::new();
+    if smaller.try_reserve(with_the_next).is_ok() {
+        move_if_smaller(map, smaller);
+    }
+}
+
+/// Moves the entries of `map` into `smaller`, which has room for them, where
+/// `smaller` is the smaller allocation.
+fn move_if_smaller<K: Eq + Hash, V>(map: &mut HashMap<K, V>, mut smaller: HashMap<K, V>) {
+    if smaller.capacity() < map.capacity() {
+        smaller.extend(map.drain());
+        *map = smaller;
+    }
 }
 
 /// `map` with room for its entries and `keep` more, moved into a smaller
@@ -547,11 +579,7 @@ pub(crate) fn shrunk<K: Eq + Hash + 'static, V: 'static>(
 ) -> Result<(), Refused> {
     let mut smaller = HashMap::new();
     attempt.reserve(&mut smaller, map.len().checked_add(keep).ok_or(Refused)?)?;
-    if smaller.capacity() < map.capacity() {
-        // Within the room just reserved, so this cannot allocate again.
-        smaller.extend(map.drain());
-        *map = smaller;
-    }
+    move_if_smaller(map, smaller);
     Ok(())
 }
 

@@ -29,6 +29,7 @@ use voidport_tasks::Tasks;
 use crate::data::cache::FileCache;
 use crate::data::delegation::Delegation;
 use crate::data::descriptor_budget::{AskedBack, DescriptorBudget, IdleLease, LeaseSlot};
+use crate::data::node::shrink_if_drained;
 use crate::data::recall::Recalls;
 use crate::host::Description;
 use crate::host::attr::NodeIdentity;
@@ -175,8 +176,61 @@ struct ByIdentity<T, S = ()>(Mutex<HashMap<NodeIdentity, Joined<T, S>>>);
 
 #[derive(Debug)]
 struct Joined<T, S> {
-    holders: Vec<Weak<T>>,
+    holders: Holders<T>,
     shared: S,
+}
+
+/// Most files have one holder, which the record of the file stores without a
+/// separate allocation.
+#[derive(Debug)]
+enum Holders<T> {
+    None,
+    One(Weak<T>),
+    Many(Vec<Weak<T>>),
+}
+
+impl<T> Holders<T> {
+    fn push(&mut self, holder: Weak<T>) {
+        *self = match std::mem::replace(self, Self::None) {
+            Self::None => Self::One(holder),
+            // The `Vec` is grown infallibly here, so a refusal aborts the
+            // process.
+            Self::One(first) => Self::Many(vec![first, holder]),
+            Self::Many(mut holders) => {
+                holders.push(holder);
+                Self::Many(holders)
+            }
+        };
+    }
+
+    /// Drops the holders that are gone.
+    fn retain_live(&mut self) {
+        *self = match std::mem::replace(self, Self::None) {
+            Self::One(holder) if holder.strong_count() == 0 => Self::None,
+            Self::Many(mut holders) => {
+                holders.retain(|holder| holder.strong_count() > 0);
+                match holders.len() {
+                    0 => Self::None,
+                    1 => holders.pop().map_or(Self::None, Self::One),
+                    _ => Self::Many(holders),
+                }
+            }
+            unchanged => unchanged,
+        };
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Weak<T>> {
+        let (one, many) = match self {
+            Self::None => (None, None),
+            Self::One(holder) => (Some(holder), None),
+            Self::Many(holders) => (None, Some(holders)),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
 }
 
 /// How many changes of the server to a file run ([`Writer`]).
@@ -857,7 +911,7 @@ impl<T, S: Default> Default for ByIdentity<T, S> {
 impl<T, S: Default> Default for Joined<T, S> {
     fn default() -> Self {
         Self {
-            holders: Vec::new(),
+            holders: Holders::None,
             shared: S::default(),
         }
     }
@@ -876,9 +930,10 @@ impl<T, S: Default + PartialEq> ByIdentity<T, S> {
     fn leave(&self, identity: NodeIdentity) {
         let mut registry = self.locked();
         if let Some(joined) = registry.get_mut(&identity) {
-            joined.holders.retain(|holder| holder.strong_count() > 0);
+            joined.holders.retain_live();
             if joined.holders.is_empty() && joined.shared == S::default() {
                 drop(registry.remove(&identity));
+                shrink_if_drained(&mut registry);
             }
         }
     }
@@ -894,7 +949,9 @@ impl<T, S: Default + PartialEq> ByIdentity<T, S> {
         self.deciding_with(identity, except, |holders, _| decide(holders))
     }
 
-    /// [`Self::deciding`], with what `S` records of the file.
+    /// [`Self::deciding`], with the state `S` recorded for the file. A file
+    /// without a record gets one only where `decide` leaves `S` different from
+    /// the default, so a decision that changes nothing does not allocate.
     fn deciding_with<R>(
         &self,
         identity: NodeIdentity,
@@ -902,7 +959,18 @@ impl<T, S: Default + PartialEq> ByIdentity<T, S> {
         decide: impl FnOnce(&[Arc<T>], &mut S) -> R,
     ) -> R {
         let mut registry = self.locked();
-        let joined = registry.entry(identity).or_default();
+        let Some(joined) = registry.get_mut(&identity) else {
+            let mut shared = S::default();
+            let decided = decide(&[], &mut shared);
+            if shared != S::default() {
+                let joined = Joined {
+                    holders: Holders::None,
+                    shared,
+                };
+                drop(registry.insert(identity, joined));
+            }
+            return decided;
+        };
         let holders: Vec<Arc<T>> = joined
             .holders
             .iter()
@@ -912,6 +980,7 @@ impl<T, S: Default + PartialEq> ByIdentity<T, S> {
         let decided = decide(&holders, &mut joined.shared);
         if joined.holders.is_empty() && joined.shared == S::default() {
             drop(registry.remove(&identity));
+            shrink_if_drained(&mut registry);
         }
         // A holder whose last reference goes with `holders` leaves the
         // registry, which needs the registry lock.
@@ -925,7 +994,7 @@ impl<T, S: Default + PartialEq> ByIdentity<T, S> {
     fn all(&self) -> Vec<Arc<T>> {
         self.locked()
             .values()
-            .flat_map(|joined| &joined.holders)
+            .flat_map(|joined| joined.holders.iter())
             .filter_map(Weak::upgrade)
             .collect()
     }
@@ -1046,7 +1115,9 @@ impl Drop for Registered {
     /// later descriptor with the same number is handed to the holder of this
     /// file.
     fn drop(&mut self) {
-        drop(self.leases.locked().holders.remove(&self.key));
+        let mut files = self.leases.locked();
+        drop(files.holders.remove(&self.key));
+        shrink_if_drained(&mut files.holders);
     }
 }
 
@@ -1057,6 +1128,126 @@ mod tests {
     use voidport_test_host::TempDir;
 
     use super::*;
+
+    fn holding(holders: &Holders<u8>) -> Vec<u8> {
+        holders
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|held| *held)
+            .collect()
+    }
+
+    /// A second holder moves the holders into a list. Dropped holders are
+    /// removed from the list, and once one is left, it moves back out of the
+    /// list.
+    #[test]
+    fn the_holders_of_a_file_are_kept_in_order_whether_one_or_many() {
+        let (first, second, third) = (Arc::new(1), Arc::new(2), Arc::new(3));
+        let mut holders = Holders::None;
+        assert!(holders.is_empty());
+        holders.push(Arc::downgrade(&first));
+        assert!(matches!(holders, Holders::One(_)));
+        holders.push(Arc::downgrade(&second));
+        holders.push(Arc::downgrade(&third));
+        assert_eq!(holding(&holders), [1, 2, 3]);
+        drop((first, third));
+        holders.retain_live();
+        assert!(matches!(holders, Holders::One(_)));
+        assert_eq!(holding(&holders), [2]);
+        drop(second);
+        holders.retain_live();
+        assert!(holders.is_empty());
+    }
+
+    /// A lone holder that joins a file and leaves it repeatedly reuses the
+    /// table of the registry, which is not freed when the registry empties, so
+    /// the loop does not allocate after the first join.
+    #[test]
+    fn a_lone_holder_that_joins_and_leaves_again_allocates_nothing() {
+        voidport_test_host::alone(|| {
+            let registry = ByIdentity::<u8, u32>::default();
+            let identity = NodeIdentity {
+                device: 1,
+                inode: 2,
+                kind: crate::host::FileKind::Regular,
+                birth: None,
+            };
+            let join_and_leave = |holder: Arc<u8>| {
+                registry.join(identity, &holder);
+                drop(holder);
+                registry.leave(identity);
+            };
+            join_and_leave(Arc::new(0));
+            let holders: Vec<Arc<u8>> = (1..4).map(Arc::new).collect();
+            let refusal = crate::tests::ALLOC.refusal();
+            refusal.refuse(&[voidport_test_alloc::Allocations::Every]);
+            for holder in holders {
+                join_and_leave(holder);
+            }
+            refusal.lift();
+            assert_eq!(refusal.refused(), 0);
+            assert!(registry.locked().is_empty());
+        });
+    }
+
+    /// A registry that many files joined shrinks as they leave, until it is
+    /// more than a quarter full counting room for one more file, and has room
+    /// for one file after the last one left.
+    #[test]
+    fn a_registry_that_drains_gives_its_room_back() {
+        let registry = ByIdentity::<u8, u32>::default();
+        let identity = |inode| NodeIdentity {
+            device: 1,
+            inode,
+            kind: crate::host::FileKind::Regular,
+            birth: None,
+        };
+        let mut holders: Vec<Arc<u8>> = (0..64).map(Arc::new).collect();
+        for (inode, holder) in (0..).zip(&holders) {
+            registry.join(identity(inode), holder);
+        }
+        let full = registry.locked().capacity();
+        for (inode, holder) in (1..).zip(holders.drain(1..)) {
+            drop(holder);
+            registry.leave(identity(inode));
+        }
+        let with_the_next = 2;
+        let drained = registry.locked().capacity();
+        assert!(drained < with_the_next * 4, "{drained} of {full} kept");
+        drop(holders);
+        registry.leave(identity(0));
+        assert!(registry.locked().is_empty());
+        assert_ne!(registry.locked().capacity(), 0, "room for the next file");
+    }
+
+    /// A decision on a file without a record creates one only where it changes
+    /// the shared state from the default, and the record is removed once the
+    /// state is back to the default.
+    #[test]
+    fn a_decision_on_a_file_without_a_record_allocates_nothing() {
+        voidport_test_host::alone(|| {
+            let registry = ByIdentity::<u8, u32>::default();
+            let identity = NodeIdentity {
+                device: 1,
+                inode: 2,
+                kind: crate::host::FileKind::Regular,
+                birth: None,
+            };
+            let refusal = crate::tests::ALLOC.refusal();
+            refusal.refuse(&[voidport_test_alloc::Allocations::Every]);
+            let looked =
+                registry.deciding_with(identity, None, |holders, count| (holders.len(), *count));
+            let recorded = registry.locked().len();
+            refusal.lift();
+            assert_eq!(refusal.refused(), 0);
+            assert_eq!((looked, recorded), ((0, 0), 0));
+
+            registry.deciding_with(identity, None, |_, count| *count += 1);
+            assert_eq!(registry.locked().len(), 1, "the count is recorded");
+            registry.deciding_with(identity, None, |_, count| *count -= 1);
+            assert!(registry.locked().is_empty(), "the record went with it");
+        });
+    }
 
     /// The break signals of a lease would go to a thread that no longer serves
     /// them, such as one whose runtime stopped first.
