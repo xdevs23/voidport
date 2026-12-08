@@ -51,6 +51,8 @@ pub enum PlaneError {
     Leases(#[source] io::Error),
     #[error("another data plane already receives the descriptors of files without a name")]
     HandedOverTaken,
+    #[error("cannot read random bytes from the kernel to key the inode numbers that guests see")]
+    InodeKey(#[source] io::Error),
 }
 
 #[derive(Debug)]
@@ -110,7 +112,7 @@ impl DataPlane {
             &requests,
         );
         tasks.spawn_on(outside, &requests);
-        let ino = Arc::new(InoAllocator::new(generations, &memory, &releases));
+        let ino = Arc::new(InoAllocator::new(&memory, &releases).map_err(PlaneError::InodeKey)?);
         tasks.spawn_on(
             shrink_under_pressure(Arc::clone(&memory), Arc::clone(&budget), Arc::clone(&ino)),
             &requests,
