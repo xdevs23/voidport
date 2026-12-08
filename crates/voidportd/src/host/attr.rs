@@ -2,6 +2,8 @@
 //! keyed by `(host_dev, host_ino)`, so identity is stable across sessions and
 //! hardlink aliases share it. Raw host inos collide across devices.
 
+use std::fmt;
+use std::num::NonZeroU32;
 use std::os::fd::BorrowedFd;
 
 use rustix::fs::{AtFlags, FileType, Statx, StatxFlags, makedev, statx};
@@ -111,7 +113,50 @@ pub struct NodeIdentity {
     pub device: u64,
     pub inode: u64,
     pub kind: FileKind,
-    pub birth: Option<(i64, u32)>,
+    pub birth: Option<Birth>,
+}
+
+/// The birth time of a file. The nanoseconds are stored plus one, which does
+/// not overflow `u32`, since the nanoseconds of a timestamp are under a second.
+/// The stored value is never 0, so `Option<Birth>` in a [`NodeIdentity`] is
+/// the size of `Birth`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Birth {
+    seconds: i64,
+    nanoseconds_and_one: NonZeroU32,
+}
+
+impl Birth {
+    /// `None` for nanoseconds of a whole second or more, which are not a valid
+    /// timestamp.
+    #[must_use]
+    pub fn new(seconds: i64, nanoseconds: u32) -> Option<Self> {
+        Timespec::new(seconds, nanoseconds).validate().ok()?;
+        Some(Self {
+            seconds,
+            nanoseconds_and_one: NonZeroU32::new(nanoseconds.checked_add(1)?)?,
+        })
+    }
+
+    #[must_use]
+    pub fn seconds(self) -> i64 {
+        self.seconds
+    }
+
+    #[must_use]
+    pub fn nanoseconds(self) -> u32 {
+        self.nanoseconds_and_one.get() - 1
+    }
+}
+
+impl fmt::Debug for Birth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Birth")
+            .field("seconds", &self.seconds())
+            .field("nanoseconds", &self.nanoseconds())
+            .finish()
+    }
 }
 
 /// How far two identities show one file.
@@ -166,7 +211,8 @@ impl NodeIdentity {
 /// anyway, so the node identity is never captured from a second stat.
 #[derive(Clone, Copy, Debug)]
 pub struct HostAttr {
-    pub stat: Statx,
+    stat: Statx,
+    birth: Option<Birth>,
 }
 
 const WANTED: StatxFlags = StatxFlags::BASIC_STATS.union(StatxFlags::BTIME);
@@ -185,7 +231,7 @@ impl HostAttr {
             AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
             WANTED,
         )?;
-        Ok(Self { stat })
+        Self::from_statx(stat)
     }
 
     /// The one stat outside the containment discipline: the revalidation of the
@@ -198,7 +244,7 @@ impl HostAttr {
     /// Returns the host errno — `ENOENT` where the locator names nothing.
     pub fn of_host_path(path: &std::path::Path) -> Result<Self, Errno> {
         let stat = statx(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW, WANTED)?;
-        Ok(Self { stat })
+        Self::from_statx(stat)
     }
 
     /// No path is assembled, so nothing outside `parent` can be named, and a
@@ -210,7 +256,24 @@ impl HostAttr {
     /// directory was read.
     pub fn of_child(parent: BorrowedFd<'_>, name: &voidport_rules::Name) -> Result<Self, Errno> {
         let stat = statx(parent, name.as_bytes(), AtFlags::SYMLINK_NOFOLLOW, WANTED)?;
-        Ok(Self { stat })
+        Self::from_statx(stat)
+    }
+
+    /// A filled `stx_btime` must be a timestamp: a birth time with
+    /// nanoseconds of a whole second or more would let the identity match a
+    /// file by `(device, inode, kind)` alone, as a file without a birth time.
+    ///
+    /// # Errors
+    ///
+    /// `EIO` for a filled `stx_btime` whose nanoseconds are not a valid
+    /// timestamp.
+    fn from_statx(stat: Statx) -> Result<Self, Errno> {
+        let filled = StatxFlags::from_bits_truncate(stat.stx_mask);
+        let birth = filled
+            .contains(StatxFlags::BTIME)
+            .then(|| Birth::new(stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec).ok_or(Errno::IO))
+            .transpose()?;
+        Ok(Self { stat, birth })
     }
 
     #[must_use]
@@ -236,11 +299,8 @@ impl HostAttr {
     /// An unfilled `stx_btime` is zeroes, not an error, so the mask of the
     /// fields `statx` filled is the only way to ask.
     #[must_use]
-    pub fn birth(&self) -> Option<(i64, u32)> {
-        let filled = StatxFlags::from_bits_truncate(self.stat.stx_mask);
-        filled
-            .contains(StatxFlags::BTIME)
-            .then_some((self.stat.stx_btime.tv_sec, self.stat.stx_btime.tv_nsec))
+    pub fn birth(&self) -> Option<Birth> {
+        self.birth
     }
 
     #[must_use]
@@ -391,6 +451,51 @@ mod tests {
         assert_eq!(attr.nlink.get(), 1);
         assert_eq!(attr.mode.get(), host.host_mode());
         assert_eq!(attr.uid.get(), host.owner().uid);
+    }
+
+    /// The nanoseconds of a birth time are stored plus one, so `Option<Birth>`
+    /// is the size of `Birth`.
+    #[test]
+    fn a_birth_time_gives_back_what_it_was_made_of_and_orders_as_it() {
+        let born = |seconds, nanoseconds| Birth::new(seconds, nanoseconds).expect("a birth time");
+        for (seconds, nanoseconds) in [(0, 0), (-1, 999_999_999), (i64::MAX, 1)] {
+            let birth = born(seconds, nanoseconds);
+            assert_eq!(
+                (birth.seconds(), birth.nanoseconds()),
+                (seconds, nanoseconds)
+            );
+        }
+        assert!(born(1, 0) < born(1, 1));
+        assert!(born(0, 999_999_999) < born(1, 0));
+        assert_eq!(Birth::new(0, 1_000_000_000), None);
+        assert_eq!(Birth::new(0, u32::MAX), None);
+        assert_eq!(size_of::<Option<Birth>>(), size_of::<Birth>());
+    }
+
+    #[test]
+    fn a_filled_birth_time_that_is_no_timestamp_fails_the_stat_with_eio() {
+        let scratch = TempDir::new("attr");
+        let pinned = pin(&scratch.write("file", b"x"));
+        let mut stat = HostAttr::of(pinned.as_fd()).expect("stattable").stat;
+        stat.stx_mask |= StatxFlags::BTIME.bits();
+        for nanoseconds in [1_000_000_000, u32::MAX] {
+            stat.stx_btime.tv_nsec = nanoseconds;
+            assert_eq!(
+                HostAttr::from_statx(stat).map(|attr| attr.birth()).err(),
+                Some(Errno::IO),
+                "{nanoseconds} nanoseconds"
+            );
+        }
+        stat.stx_btime.tv_nsec = 999_999_999;
+        let born = HostAttr::from_statx(stat).expect("a birth time").birth();
+        assert_eq!(born.map(Birth::nanoseconds), Some(999_999_999));
+        stat.stx_mask &= !StatxFlags::BTIME.bits();
+        stat.stx_btime.tv_nsec = u32::MAX;
+        assert_eq!(
+            HostAttr::from_statx(stat).expect("no birth time").birth(),
+            None,
+            "an unfilled birth time is none whatever the field holds"
+        );
     }
 
     #[test]

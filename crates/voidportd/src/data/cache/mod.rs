@@ -94,8 +94,11 @@ struct State {
     pin: Option<NodeFd>,
     /// The open in flight that waits for the kernel to end the break of a
     /// lease of another process, which every wait of the cache for such a
-    /// break shares ([`FileCache::break_ended`]).
-    breaking: Option<Breaking>,
+    /// break shares ([`FileCache::break_ended`]). Boxed because it is rare, so
+    /// a cache without a break does not spend memory on it. The box is
+    /// allocated infallibly, as the watch channel for the break is, so a
+    /// refusal aborts the process.
+    breaking: Option<Box<Breaking>>,
     /// The host refused the lease in a way it answers every try alike
     /// ([`crate::host::lease::LeaseError::refuses_the_inode`]), or no rule
     /// keeps the immutable file immutable any more, so an open does not try

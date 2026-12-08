@@ -30,7 +30,7 @@ use super::bits::PrivilegedBits;
 use super::store::{Record, Records};
 use crate::data::host_paths::HostPaths;
 use crate::host::FileKind;
-use crate::host::attr::HostAttr;
+use crate::host::attr::{Birth, HostAttr, NodeIdentity};
 
 /// A locator is where to look, never an identity: the stat that follows decides.
 /// It is absolute because that is what a fresh process can stat, as the graft
@@ -138,6 +138,25 @@ pub struct Row {
     pub setgid: bool,
 }
 
+impl Row {
+    /// `None` where the row lacks a birth time or the recorded birth time is
+    /// not a valid timestamp: such a row cannot prove that the file is the one
+    /// the row was written for.
+    fn birth(&self) -> Option<Birth> {
+        Birth::new(self.birth_sec?, self.birth_nsec?)
+    }
+
+    /// Only a row with a birth time describes a file, and only a file with
+    /// the same birth time.
+    fn describes(&self, identity: &NodeIdentity) -> bool {
+        self.birth().is_some_and(|birth| {
+            identity.inode == self.inode
+                && identity.kind == FileKind::from(self.kind)
+                && identity.birth == Some(birth)
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RecordedKind {
@@ -179,8 +198,8 @@ impl SidecarDocument {
                     record.locators.iter().map(|locator| Row {
                         inode: identity.inode,
                         kind: identity.kind.into(),
-                        birth_sec: identity.birth.map(|(sec, _)| sec),
-                        birth_nsec: identity.birth.map(|(_, nsec)| nsec),
+                        birth_sec: identity.birth.map(Birth::seconds),
+                        birth_nsec: identity.birth.map(Birth::nanoseconds),
                         locator: locator.path().to_string_lossy().into_owned(),
                         setuid: record.bits.setuid(),
                         setgid: record.bits.setgid(),
@@ -194,20 +213,15 @@ impl SidecarDocument {
     pub fn revalidate(&self) -> Records {
         let mut table = BTreeMap::new();
         for row in &self.records {
-            let Some((sec, nsec)) = row.birth_sec.zip(row.birth_nsec) else {
-                // A backing without birth times cannot prove the file is the
-                // one the row was written for.
+            if row.birth().is_none() {
                 continue;
-            };
+            }
             let locator = HostLocator(PathBuf::from(&row.locator));
             let Ok(found) = HostAttr::of_host_path(locator.path()) else {
                 continue;
             };
             let identity = found.node_identity();
-            if identity.inode != row.inode
-                || identity.kind != FileKind::from(row.kind)
-                || identity.birth != Some((sec, nsec))
-            {
+            if !row.describes(&identity) {
                 continue;
             }
             let bits = PrivilegedBits::new(row.setuid, row.setgid);
@@ -298,7 +312,10 @@ mod tests {
         let other = scratch.write("other", b"y");
         let found = HostAttr::of_host_path(&kept).expect("stattable");
         let identity = found.node_identity();
-        let Some((sec, nsec)) = identity.birth else {
+        let Some((sec, nsec)) = identity
+            .birth
+            .map(|birth| (birth.seconds(), birth.nanoseconds()))
+        else {
             return;
         };
 
@@ -333,6 +350,35 @@ mod tests {
         );
     }
 
+    /// A row whose birth nanoseconds are not a valid timestamp is treated as
+    /// without a birth time, so the row does not describe any file. This
+    /// includes a file without a birth time, where the two absent birth times
+    /// would otherwise match and restore privileged bits.
+    #[test]
+    fn a_row_whose_birth_is_no_timestamp_describes_no_file() {
+        let identity = |birth| NodeIdentity {
+            device: 1,
+            inode: 2,
+            kind: FileKind::Regular,
+            birth,
+        };
+        let row = |birth_nsec| Row {
+            inode: 2,
+            kind: RecordedKind::Regular,
+            birth_sec: Some(0),
+            birth_nsec: Some(birth_nsec),
+            locator: "/nowhere".to_owned(),
+            setuid: true,
+            setgid: true,
+        };
+        let born = Birth::new(0, 7);
+        assert!(row(7).describes(&identity(born)));
+        assert!(!row(7).describes(&identity(None)));
+        assert_eq!(row(u32::MAX).birth(), None);
+        assert!(!row(u32::MAX).describes(&identity(None)));
+        assert!(!row(1_000_000_000).describes(&identity(None)));
+    }
+
     #[test]
     fn the_rows_of_two_names_of_one_file_become_one_record() {
         let scratch = TempDir::new("sidecar-names");
@@ -342,7 +388,10 @@ mod tests {
         let identity = HostAttr::of_host_path(&first)
             .expect("stattable")
             .node_identity();
-        let Some((sec, nsec)) = identity.birth else {
+        let Some((sec, nsec)) = identity
+            .birth
+            .map(|birth| (birth.seconds(), birth.nanoseconds()))
+        else {
             return;
         };
         let row = |locator: &Path| Row {

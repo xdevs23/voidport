@@ -1091,6 +1091,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::data::ino::Numbered;
     use crate::data::ino::tests::{allocator as inos, held as number_of};
+    use crate::host::attr::Birth;
     use crate::host::{FileKind, Grafts};
     use std::os::fd::AsRawFd as _;
     use std::path::Path;
@@ -1992,11 +1993,11 @@ pub(crate) mod tests {
             device: 1,
             inode: 2,
             kind: FileKind::Regular,
-            birth: Some((100, 7)),
+            birth: Birth::new(100, 7),
         };
         assert!(base.matches(&base));
         assert!(!base.matches(&NodeIdentity {
-            birth: Some((100, 8)),
+            birth: Birth::new(100, 8),
             ..base
         }));
         assert!(!base.matches(&NodeIdentity { inode: 3, ..base }));

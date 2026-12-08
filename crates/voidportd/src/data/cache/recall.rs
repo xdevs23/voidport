@@ -29,7 +29,7 @@ impl FileCache {
     pub(super) fn recall_remains(self: &Arc<Self>, state: &mut State, registered: Registered) {
         let recall = self.send_recall();
         state.remains = Some(Remains::Recalling {
-            recall,
+            recall: Box::new(recall),
             _registered: registered,
         });
         self.changed.notify_waiters();

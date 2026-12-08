@@ -66,9 +66,12 @@ pub(super) enum Remains {
         covered: bool,
         registered: Registered,
     },
-    /// Registered until the recall ends.
+    /// Registered until the recall ends. The recall is boxed because it is
+    /// rare, so a cache without a recall does not spend memory on it. The box
+    /// is allocated infallibly, as the spawn of the deadline task for the
+    /// recall is, so a refusal aborts the process.
     Recalling {
-        recall: OpenRecall,
+        recall: Box<OpenRecall>,
         _registered: Registered,
     },
     /// A recall of the pages went unanswered, and the change it was sent for

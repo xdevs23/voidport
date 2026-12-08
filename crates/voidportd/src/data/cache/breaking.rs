@@ -152,10 +152,10 @@ impl FileCache {
             return OpenForBreak::Refused;
         };
         let (sender, ended) = watch::channel(None);
-        state.breaking = Some(Breaking {
+        state.breaking = Some(Box::new(Breaking {
             access,
             ended: ended.clone(),
-        });
+        }));
         OpenForBreak::Started {
             ended,
             opening: Opening {

@@ -474,11 +474,8 @@ async fn an_immutable_delegation_is_held_beside_a_host_writer_and_never_placed_o
     assert!(immutable.record_grant(held, Grant::OwnName, || true));
     assert!(
         matches!(
-            immutable.locked().state,
-            State::Held {
-                placed: Placed::Server(_),
-                ..
-            }
+            &immutable.locked().state,
+            State::Delegated(delegated) if matches!(delegated.placed, Placed::Server { .. })
         ),
         "nothing is placed on the host"
     );
@@ -617,4 +614,33 @@ async fn a_delegation_placed_after_a_change_of_the_server_was_counted_is_given_u
         "the host delegates the file once the change ended"
     );
     rig.delegation.relinquish();
+}
+
+/// The box for a held delegation is allocated before the host places the
+/// delegation, so where the host refuses the box, nothing is placed on the
+/// host.
+#[test]
+fn a_refused_box_leaves_the_delegation_free_with_nothing_placed_on_the_host() {
+    voidport_test_host::alone_on_a_runtime(async || {
+        let rig = rig("delegation-refused-box", true).await;
+        let refusal = crate::tests::ALLOC.refusal();
+        refusal.refuse(&[voidport_test_alloc::Allocations::Exactly(
+            std::alloc::Layout::new::<[Delegated; 1]>(),
+        )]);
+        let refused = rig.delegation.acquire(rig.pinned.as_fd(), None);
+        refusal.lift();
+        assert_eq!(refused, None);
+        assert_eq!(refusal.refused(), 1, "the box of the delegation");
+        assert!(matches!(rig.delegation.locked().state, State::Free));
+        let host_file = Description::open(rig.pinned.as_fd(), OFlags::RDONLY).expect("readable");
+        assert!(
+            host_lease::is_undelegated(host_file.fd()),
+            "nothing is placed on the host"
+        );
+        drop(host_file);
+        assert!(
+            rig.delegation.acquire(rig.pinned.as_fd(), None).is_some(),
+            "the next request takes the delegation"
+        );
+    });
 }

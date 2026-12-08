@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use rustix::fs::OFlags;
 use tokio::sync::Notify;
+use voidport_memory::{FallibleBox, Refused};
 use voidport_proto::ops::recall::Grants;
 
 use crate::data::descriptor_budget::{AskedBack, IdleLease, LeaseHolder, OpenFailed};
@@ -114,18 +115,34 @@ enum State {
     /// its filesystem has no leases.
     Refused,
     /// A host process has the file open for writing. The delegation is tried
-    /// again once the watch reports a change.
-    Blocked { _watch: Watched },
+    /// again once the watch reports a change. The watch is boxed because the
+    /// state is rare, so a delegation in another state does not spend memory
+    /// on the watch. Where the host refuses the box, the delegation is set
+    /// free, to be tried at the next request.
+    Blocked { _watch: FallibleBox<Watched> },
+    /// Held or recalling. Boxed because the state is rare, so a delegation in
+    /// another state does not spend memory on it. One box is used for both
+    /// phases, so a recall does not allocate. Where the host refuses the box,
+    /// the delegation is set free.
+    Delegated(FallibleBox<Delegated>),
+}
+
+#[derive(Debug)]
+struct Delegated {
+    placed: Placed,
+    phase: Phase,
+}
+
+#[derive(Debug)]
+enum Phase {
     /// `holding` numbers this holding. `directory_names` is set once the name
     /// of an entry that is a directory was granted under it.
     Held {
-        placed: Placed,
         granted: Grants,
         directory_names: bool,
         holding: Holding,
     },
     Recalling {
-        placed: Placed,
         recall: OpenRecall,
         _mounts: Option<Arc<MountChange>>,
     },
@@ -138,7 +155,7 @@ enum Placed {
     Host(LeaseFile),
     /// Nothing on the host: the delegation of an immutable node, registered
     /// so that the stop of the server recalls it.
-    Server(Registered),
+    Server { _registered: Registered },
 }
 
 impl Delegation {
@@ -185,10 +202,10 @@ impl Delegation {
     ) -> Option<Holding> {
         let (held, asked) = {
             let mut guarded = self.locked();
-            match guarded.state {
-                State::Held { holding, .. } => return Some(holding),
+            match &guarded.state {
+                State::Delegated(delegated) => return delegated.holding(),
                 State::Free => {}
-                State::Refused | State::Blocked { .. } | State::Recalling { .. } => return None,
+                State::Refused | State::Blocked { .. } => return None,
             }
             if guarded.own_changes > 0
                 || guarded.retired
@@ -201,7 +218,7 @@ impl Delegation {
             guarded.takes += 1;
             let holding = Holding(guarded.takes);
             let asked = self.place(&mut guarded.state, pinned, holding, parent);
-            let held = matches!(guarded.state, State::Held { .. }).then_some(holding);
+            let held = guarded.state.holding();
             (held, asked)
         };
         asked.give_back();
@@ -222,7 +239,12 @@ impl Delegation {
             Coverage::HostLease => self.delegate(state, pinned, holding),
             Coverage::Immutable => {
                 if let Ok(registered) = self.leases.place_unplaced(self) {
-                    *state = State::held(Placed::Server(registered), holding);
+                    *state = State::held(
+                        Placed::Server {
+                            _registered: registered,
+                        },
+                        holding,
+                    );
                 }
                 AskedBack::NOTHING
             }
@@ -240,11 +262,8 @@ impl Delegation {
         // the name of the one it counted, so its count gives the delegation
         // up as well. An immutable delegation is given up the same way, so
         // none is held while a change of the server runs.
-        if matches!(state, State::Held { .. })
-            && self.changed(parent)
-            && let State::Held { placed, .. } = std::mem::take(state)
-        {
-            undelegate(placed);
+        if state.holding().is_some() && self.changed(parent) {
+            give_up(state);
         }
         asked
     }
@@ -281,8 +300,14 @@ impl Delegation {
         // Nothing waits for a delegation, so the budget may reclaim it at any
         // time.
         slot.idle(IdleLease::Ungranted);
+        let host_file = Arc::clone(&description);
         let file = LeaseFile::new(&self.leases, description, Some(slot), self);
-        let mut placed = self.leases.delegate(file.fd());
+        // Boxed before the host places anything, so a refused box does not
+        // require giving up a delegation.
+        let Ok(delegated) = Delegated::held(Placed::Host(file), holding) else {
+            return AskedBack::NOTHING;
+        };
+        let mut placed = self.leases.delegate(host_file.fd());
         let mut watch = None;
         // A directory is busy while a lookup in it runs, and nothing reports
         // the end of that, so it is tried again at the next request.
@@ -293,13 +318,14 @@ impl Delegation {
             // so the delegation is tried once more after.
             watch = self.leases.watch(pinned, self, Kind::Read);
             if watch.is_some() {
-                placed = self.leases.delegate(file.fd());
+                placed = self.leases.delegate(host_file.fd());
             }
         }
         *state = match (placed, watch) {
-            (Ok(()), _) => State::held(Placed::Host(file), holding),
+            (Ok(()), _) => State::Delegated(delegated),
             (Err(LeaseNotPlaced::Host(LeaseError::Blocked)), Some(watch)) => {
-                State::Blocked { _watch: watch }
+                FallibleBox::try_new(watch)
+                    .map_or(State::Free, |watch| State::Blocked { _watch: watch })
             }
             (Err(LeaseNotPlaced::Host(refused @ LeaseError::Unavailable(errno))), _)
                 if refused.refuses_the_inode() =>
@@ -327,12 +353,18 @@ impl Delegation {
         current: impl FnOnce() -> bool,
     ) -> bool {
         let mut guarded = self.locked();
-        let State::Held {
+        let State::Delegated(delegated) = &mut guarded.state else {
+            return false;
+        };
+        let Delegated {
             placed,
-            granted,
-            directory_names,
-            holding: held,
-        } = &mut guarded.state
+            phase:
+                Phase::Held {
+                    granted,
+                    directory_names,
+                    holding: held,
+                },
+        } = &mut **delegated
         else {
             return false;
         };
@@ -379,7 +411,10 @@ impl Delegation {
     /// Whether a recall of what the guest was granted runs.
     #[must_use]
     pub fn recalling(&self) -> bool {
-        matches!(self.locked().state, State::Recalling { .. })
+        matches!(
+            &self.locked().state,
+            State::Delegated(delegated) if matches!(delegated.phase, Phase::Recalling { .. })
+        )
     }
 
     /// Returns once no recall of the delegation runs.
@@ -397,7 +432,8 @@ impl Delegation {
     /// untrue.
     pub fn mounts_changed(self: &Arc<Self>, change: &Arc<MountChange>) {
         let mut guarded = self.locked();
-        if let State::Held { granted, .. } = &guarded.state
+        if let State::Delegated(delegated) = &guarded.state
+            && let Phase::Held { granted, .. } = delegated.phase
             && !granted.is_empty()
         {
             self.recall_held(&mut guarded.state, Some(Arc::clone(change)));
@@ -405,23 +441,21 @@ impl Delegation {
     }
 
     fn recall_held(self: &Arc<Self>, state: &mut State, mounts: Option<Arc<MountChange>>) {
-        match std::mem::take(state) {
-            State::Held {
-                placed, granted, ..
-            } if granted.is_empty() => undelegate(placed),
-            State::Held {
-                placed, granted, ..
-            } => {
-                let recall =
-                    OpenRecall::send(&self.recalls, &self.leases, self, self.node_id, granted);
-                *state = State::Recalling {
-                    placed,
-                    recall,
-                    _mounts: mounts,
-                };
-            }
-            other => *state = other,
+        let State::Delegated(delegated) = state else {
+            return;
+        };
+        let Phase::Held { granted, .. } = delegated.phase else {
+            return;
+        };
+        if granted.is_empty() {
+            give_up(state);
+            return;
         }
+        let recall = OpenRecall::send(&self.recalls, &self.leases, self, self.node_id, granted);
+        delegated.phase = Phase::Recalling {
+            recall,
+            _mounts: mounts,
+        };
     }
 
     /// Gives the delegation up without a recall before the session changes an
@@ -436,15 +470,15 @@ impl Delegation {
     pub fn give_way_to_own_change(self: &Arc<Self>) -> OwnChange {
         let mut guarded = self.locked();
         guarded.own_changes += 1;
-        if let State::Held {
-            granted,
-            directory_names: false,
-            ..
-        } = &guarded.state
-            && Grants::NAMES.contains(*granted)
-            && let State::Held { placed, .. } = std::mem::take(&mut guarded.state)
+        if let State::Delegated(delegated) = &guarded.state
+            && let Phase::Held {
+                granted,
+                directory_names: false,
+                ..
+            } = delegated.phase
+            && Grants::NAMES.contains(granted)
         {
-            undelegate(placed);
+            give_up(&mut guarded.state);
         }
         drop(guarded);
         OwnChange(Arc::clone(self))
@@ -455,10 +489,12 @@ impl Delegation {
     pub fn relinquish(&self) {
         let mut guarded = self.locked();
         match std::mem::take(&mut guarded.state) {
-            State::Held { placed, .. } => undelegate(placed),
-            State::Recalling { placed, .. } => {
-                undelegate(placed);
-                self.recall_ended.notify_waiters();
+            State::Delegated(delegated) => {
+                let recalling = matches!(delegated.phase, Phase::Recalling { .. });
+                undelegate(&delegated);
+                if recalling {
+                    self.recall_ended.notify_waiters();
+                }
             }
             other => guarded.state = other,
         }
@@ -477,13 +513,46 @@ impl Delegation {
 }
 
 impl State {
+    /// A delegation held on `placed`, or a free one where the host refuses
+    /// the box, which drops `placed`.
     fn held(placed: Placed, holding: Holding) -> Self {
-        Self::Held {
-            placed,
-            granted: Grants::NONE,
-            directory_names: false,
-            holding,
+        Delegated::held(placed, holding).map_or(Self::Free, Self::Delegated)
+    }
+
+    /// The holding of a held delegation, `None` in any other state.
+    fn holding(&self) -> Option<Holding> {
+        match self {
+            Self::Delegated(delegated) => delegated.holding(),
+            Self::Free | Self::Refused | Self::Blocked { .. } => None,
         }
+    }
+}
+
+impl Delegated {
+    /// # Errors
+    ///
+    /// [`Refused`] when the host refuses the box, which drops `placed`.
+    fn held(placed: Placed, holding: Holding) -> Result<FallibleBox<Self>, Refused> {
+        FallibleBox::try_new(Self {
+            placed,
+            phase: Phase::Held {
+                granted: Grants::NONE,
+                directory_names: false,
+                holding,
+            },
+        })
+    }
+
+    fn holding(&self) -> Option<Holding> {
+        match self.phase {
+            Phase::Held { holding, .. } => Some(holding),
+            Phase::Recalling { .. } => None,
+        }
+    }
+
+    /// Whether the open recall is `recall`.
+    fn recalls(&self, recall: u64) -> bool {
+        matches!(&self.phase, Phase::Recalling { recall: open, .. } if open.is(recall))
     }
 }
 
@@ -491,12 +560,8 @@ impl RecallHolder for Delegation {
     fn settle(self: Arc<Self>, recall: u64, _replied: bool) {
         let mut guarded = self.locked();
         match std::mem::take(&mut guarded.state) {
-            State::Recalling {
-                placed,
-                recall: open,
-                ..
-            } if open.is(recall) => {
-                undelegate(placed);
+            State::Delegated(delegated) if delegated.recalls(recall) => {
+                undelegate(&delegated);
                 self.recall_ended.notify_waiters();
             }
             other => guarded.state = other,
@@ -507,10 +572,11 @@ impl RecallHolder for Delegation {
 impl Breakable for Delegation {
     fn broken(self: Arc<Self>) {
         let mut guarded = self.locked();
-        if let State::Held {
-            placed: Placed::Host(file),
-            ..
-        } = &guarded.state
+        if let State::Delegated(delegated) = &guarded.state
+            && let Delegated {
+                placed: Placed::Host(file),
+                phase: Phase::Held { .. },
+            } = &**delegated
             && host_lease::is_undelegated(file.fd())
         {
             self.recall_held(&mut guarded.state, None);
@@ -518,10 +584,7 @@ impl Breakable for Delegation {
     }
 
     fn held(&self) -> bool {
-        matches!(
-            self.locked().state,
-            State::Held { .. } | State::Recalling { .. }
-        )
+        matches!(self.locked().state, State::Delegated(_))
     }
 
     fn recall_for_stop(self: Arc<Self>) -> Arc<Recalls> {
@@ -558,12 +621,20 @@ impl Drop for Delegation {
     }
 }
 
-/// Gives up the host delegation placed on a description, and the
-/// registration of either.
-fn undelegate(placed: Placed) {
-    match placed {
-        Placed::Host(file) => host_lease::undelegate(file.fd()),
-        Placed::Server(registered) => drop(registered),
+/// Gives up the host delegation placed on a description. Dropping
+/// `delegated` unregisters either kind of placement.
+fn undelegate(delegated: &Delegated) {
+    if let Placed::Host(file) = &delegated.placed {
+        host_lease::undelegate(file.fd());
+    }
+}
+
+/// Gives up a held or recalling delegation without a recall, which leaves the
+/// delegation free.
+fn give_up(state: &mut State) {
+    match std::mem::take(state) {
+        State::Delegated(delegated) => undelegate(&delegated),
+        other => *state = other,
     }
 }
 
@@ -588,10 +659,7 @@ pub fn grant_under(grants: &[Under<'_>], current: impl Fn() -> bool) -> bool {
 
 impl Under<'_> {
     fn still_held(&self) -> bool {
-        matches!(
-            self.delegation.locked().state,
-            State::Held { holding, .. } if holding == self.holding
-        )
+        self.delegation.locked().state.holding() == Some(self.holding)
     }
 }
 
