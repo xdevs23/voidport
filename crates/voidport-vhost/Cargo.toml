@@ -16,6 +16,7 @@ vm-memory = { workspace = true }
 
 [dev-dependencies]
 vhost = { workspace = true, features = ["vhost-user-frontend"] }
+voidport-test-host = { workspace = true }
 
 [lints]
 workspace = true

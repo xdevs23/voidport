@@ -17,7 +17,12 @@ pub enum Error {
     RemoveRegion(#[source] GuestRegionCollectionError),
     #[error("the size or the alignment of a queue is not one virtio allows")]
     Queue(#[source] virtio_queue::Error),
-    #[error("a part of a queue lies outside the guest memory")]
+    #[error(
+        "a part of a queue lies outside the guest memory the device mapped. Usually the \
+         device left the guest RAM unmapped because its file is not sealed against \
+         shrinking, such as a regular file. Back the guest RAM with the QEMU object \
+         memory-backend-memfd, which creates a sealed memory file by default"
+    )]
     QueueOutsideMemory,
     #[error("the record of chains in flight could not be made")]
     CreateInflight(#[source] io::Error),
@@ -63,6 +68,13 @@ pub enum Unmappable {
     PastEnd,
     #[error("the memory file lacks the seal against shrinking")]
     Shrinkable,
+    /// A regular file on a file system without seals, such as a shared file
+    /// another device maps into a window.
+    #[error(
+        "the file is on a file system that does not support seals, so any process with the \
+         file open for writing can shrink it"
+    )]
+    Unsealable,
     /// The file passed the checks above, yet `mmap` failed on it, as it does
     /// on the file of a device that reports a length.
     #[error("the mmap call on the file failed")]

@@ -295,6 +295,12 @@ even for read-only maps, so files opened only read-only fall back cleanly to
 direct RPC reads while writable handles (and read-only handles sharing an open
 writable file) use DAX directly.
 
+Guest RAM has to be a memory file sealed against shrinking, which
+`memory-backend-memfd` creates by default. `voidportd` and the keeper leave a
+region of an unsealed regular file unmapped, since QEMU hands every vhost-user
+backend of the machine the ranges other devices map into their windows, and
+any process can shrink such a file.
+
 Stock QEMU 11.1.2 hardcodes `nvectors = 1` on `vhost-user-test-device-pci`,
 forcing Linux to fall back to legacy PCI INTx. On machine types with a
 userspace IO-APIC (such as `microvm` under default `kernel-irqchip=split`),

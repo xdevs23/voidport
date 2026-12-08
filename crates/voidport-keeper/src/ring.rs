@@ -360,6 +360,7 @@ mod tests {
     use virtio_queue::mock::{MockSplitQueue, UsedRing};
     use vm_memory::GuestAddress;
     use voidport_vhost::inflight::Slot;
+    use voidport_vhost::window_files::NoWindow;
 
     use super::*;
     use crate::record::Record;
@@ -385,8 +386,12 @@ mod tests {
         );
         file.set_len(MEMORY).expect("the memfd has its length");
         fcntl_add_seals(&file, SealFlags::SHRINK).expect("the memfd is sealed");
-        Memory::map(&[VhostUserMemoryRegion::new(0, MEMORY, 0, 0)], vec![file])
-            .expect("the memory maps")
+        Memory::map(
+            &[VhostUserMemoryRegion::new(0, MEMORY, 0, 0)],
+            vec![file],
+            &NoWindow,
+        )
+        .expect("the memory maps")
     }
 
     fn make_available(queue: &MockSplitQueue<'_, GuestMemoryMmap>, heads: &[u16]) {

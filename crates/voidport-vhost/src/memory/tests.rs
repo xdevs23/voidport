@@ -1,6 +1,7 @@
 use rustix::fs::{MemfdFlags, memfd_create};
 
 use super::*;
+use crate::window_files::{FileId, NoWindow, WindowFiles};
 
 fn memory_file(len: u64, sealed: bool) -> File {
     let file = File::from(
@@ -45,6 +46,43 @@ fn only_a_part_inside_a_regular_file_that_cannot_shrink_is_mappable() {
     ));
 }
 
+/// A region of a regular file that another device maps into a window, which
+/// any process with the file open for writing can shrink, is left unmapped.
+/// A file on a file system with seals has none against shrinking, and a file
+/// on a file system without seals has none at all.
+#[test]
+fn a_region_of_a_regular_file_another_opener_can_shrink_is_left_unmapped() {
+    let scratch = voidport_test_host::TempDir::new("vhost-unsealed-region");
+    let shared = File::options()
+        .read(true)
+        .write(true)
+        .open(scratch.write("shared", &[0; 4096]))
+        .expect("the shared file opens");
+    let refusal = match fcntl_get_seals(&shared) {
+        Ok(seals) => {
+            assert!(!seals.contains(SealFlags::SHRINK));
+            Unmappable::Shrinkable
+        }
+        Err(errno) => {
+            assert_eq!(errno, Errno::INVAL, "a file system without seals");
+            Unmappable::Unsealable
+        }
+    };
+    assert_eq!(
+        mappable(&shared, 0, 4096)
+            .err()
+            .map(|refused| refused.to_string()),
+        Some(refusal.to_string())
+    );
+    let window = page_region(4 * PAGE, 0x7f00_0001_0000);
+    let (memory, mut table) = map(&[], Vec::new(), &NoWindow).expect("the empty table is taken");
+    assert!(matches!(
+        add_region(&memory, &mut table, &window, shared, &NoWindow),
+        Ok(MemoryChange::LeftUnmapped)
+    ));
+    assert!(table.left_unmapped(&window));
+}
+
 const PAGE: u64 = 0x1000;
 
 /// A region of one page at the guest address `guest` and the frontend
@@ -86,6 +124,7 @@ fn regions_added_and_removed_one_at_a_time_change_the_memory_and_its_translation
                 &mut table,
                 &page_region(guest(index), frontend(index)),
                 memory_file(PAGE, true),
+                &NoWindow,
             )
             .expect("the region is added"),
         );
@@ -132,6 +171,7 @@ fn the_first_region_is_added_to_empty_memory_and_the_last_removed_from_it() {
             &mut table,
             &region,
             memory_file(PAGE, true),
+            &NoWindow,
         )
         .expect("the region is added"),
     );
@@ -151,6 +191,7 @@ fn a_region_that_overlaps_or_is_unknown_leaves_the_memory_and_its_table_alone() 
             &mut table,
             &page_region(0, 0x7f00_0000_0000),
             memory_file(PAGE, true),
+            &NoWindow,
         )
         .expect("the region is added"),
     );
@@ -158,7 +199,13 @@ fn a_region_that_overlaps_or_is_unknown_leaves_the_memory_and_its_table_alone() 
 
     let overlapping = VhostUserMemoryRegion::new(PAGE / 2, PAGE, 0x7f80_0000_0000, 0);
     assert!(matches!(
-        add_region(&memory, &mut table, &overlapping, memory_file(PAGE, true)),
+        add_region(
+            &memory,
+            &mut table,
+            &overlapping,
+            memory_file(PAGE, true),
+            &NoWindow
+        ),
         Err(Error::CollectRegions(_))
     ));
     let other_size = VhostUserMemoryRegion::new(0, 2 * PAGE, 0x7f00_0000_0000, 0);
@@ -197,6 +244,7 @@ fn a_region_whose_file_cannot_be_mapped_is_left_unmapped_and_removed_again() {
             &mut table,
             &guest_ram,
             memory_file(PAGE, true),
+            &NoWindow,
         )
         .expect("the guest RAM is added"),
     );
@@ -205,7 +253,7 @@ fn a_region_whose_file_cannot_be_mapped_is_left_unmapped_and_removed_again() {
     for (region, file) in foreign.each_ref() {
         let file = file.try_clone().expect("the file duplicates");
         assert!(matches!(
-            add_region(&memory, &mut table, region, file),
+            add_region(&memory, &mut table, region, file, &NoWindow),
             Ok(MemoryChange::LeftUnmapped)
         ));
         assert!(table.left_unmapped(region));
@@ -252,6 +300,7 @@ fn a_region_the_kernel_does_not_map_is_left_unmapped_and_removed_again() {
             &mut table,
             &page_region(0, 0x7f00_0000_0000),
             memory_file(PAGE, true),
+            &NoWindow,
         )
         .expect("the guest RAM is added"),
     );
@@ -261,7 +310,7 @@ fn a_region_the_kernel_does_not_map_is_left_unmapped_and_removed_again() {
 
     let region = page_region(0x1_0000_0000, 0x7f80_0000_0000);
     assert!(matches!(
-        add_region(&memory, &mut table, &region, refused),
+        add_region(&memory, &mut table, &region, refused, &NoWindow),
         Ok(MemoryChange::LeftUnmapped)
     ));
     assert!(table.left_unmapped(&region));
@@ -284,6 +333,7 @@ fn a_region_the_kernel_does_not_map_is_refused_when_it_overlaps_a_mapped_region(
             &mut table,
             &page_region(0, 0x7f00_0000_0000),
             memory_file(PAGE, true),
+            &NoWindow,
         )
         .expect("the guest RAM is added"),
     );
@@ -293,7 +343,8 @@ fn a_region_the_kernel_does_not_map_is_refused_when_it_overlaps_a_mapped_region(
             &memory,
             &mut table,
             &page_region(0, 0x7f80_0000_0000),
-            write_sealed_memory_file()
+            write_sealed_memory_file(),
+            &NoWindow
         ),
         Err(Error::UnmappedOverlap)
     ));
@@ -305,7 +356,13 @@ fn a_region_left_unmapped_is_removed_only_at_its_guest_address_with_its_size() {
     let mut table = RegionTable::default();
     let [(region, file), _] = foreign_regions();
     assert!(matches!(
-        add_region(&GuestMemoryMmap::new(), &mut table, &region, file),
+        add_region(
+            &GuestMemoryMmap::new(),
+            &mut table,
+            &region,
+            file,
+            &NoWindow
+        ),
         Ok(MemoryChange::LeftUnmapped)
     ));
     let before = table.clone();
@@ -339,12 +396,13 @@ fn a_region_that_overlaps_a_region_left_unmapped_is_refused() {
             &mut table,
             &page_region(0, 0x7f00_0000_0000),
             memory_file(PAGE, true),
+            &NoWindow,
         )
         .expect("the guest RAM is added"),
     );
     let [(foreign, file), _] = foreign_regions();
     assert!(matches!(
-        add_region(&memory, &mut table, &foreign, file),
+        add_region(&memory, &mut table, &foreign, file, &NoWindow),
         Ok(MemoryChange::LeftUnmapped)
     ));
     let before = table.clone();
@@ -359,7 +417,7 @@ fn a_region_that_overlaps_a_region_left_unmapped_is_refused() {
     ];
     for (region, file) in attempts {
         assert!(matches!(
-            add_region(&memory, &mut table, &region, file),
+            add_region(&memory, &mut table, &region, file, &NoWindow),
             Err(Error::UnmappedOverlap)
         ));
     }
@@ -376,7 +434,8 @@ fn a_region_past_the_end_of_the_address_space_is_refused_before_its_file_is_judg
             &GuestMemoryMmap::new(),
             &mut table,
             &past_end,
-            character_device()
+            character_device(),
+            &NoWindow
         ),
         Err(Error::RegionPastEnd)
     ));
@@ -399,6 +458,7 @@ fn a_memory_table_maps_its_guest_ram_and_leaves_the_regions_of_other_devices_unm
             memory_file(PAGE, true),
             shrinkable_file,
         ],
+        &NoWindow,
     )
     .expect("the table is taken");
     assert_eq!(spans(&memory), [(0, PAGE), (0x10_0000, PAGE)]);
@@ -419,7 +479,7 @@ fn a_memory_table_maps_its_guest_ram_and_leaves_the_regions_of_other_devices_unm
 fn a_memory_table_of_only_unmappable_regions_leaves_the_guest_memory_empty() {
     let [first, second] = foreign_regions();
     let (memory, table) =
-        map(&[first.0, second.0], vec![first.1, second.1]).expect("the table is taken");
+        map(&[first.0, second.0], vec![first.1, second.1], &NoWindow).expect("the table is taken");
     assert_eq!(spans(&memory), []);
     assert!(table.left_unmapped(&first.0));
     assert!(table.left_unmapped(&second.0));
@@ -433,12 +493,16 @@ fn a_memory_table_of_only_unmappable_regions_leaves_the_guest_memory_empty() {
 fn a_new_memory_table_forgets_the_regions_the_old_one_left_unmapped() {
     let [(foreign, file), _] = foreign_regions();
     let ram = page_region(0, 0x7f00_0000_0000);
-    let (_, old) =
-        map(&[ram, foreign], vec![memory_file(PAGE, true), file]).expect("the old table is taken");
+    let (_, old) = map(
+        &[ram, foreign],
+        vec![memory_file(PAGE, true), file],
+        &NoWindow,
+    )
+    .expect("the old table is taken");
     assert!(old.left_unmapped(&foreign));
 
     let (memory, mut new) =
-        map(&[ram], vec![memory_file(PAGE, true)]).expect("the new table is taken");
+        map(&[ram], vec![memory_file(PAGE, true)], &NoWindow).expect("the new table is taken");
     assert!(!new.left_unmapped(&foreign));
     assert!(matches!(
         remove_region(&memory, &mut new, &foreign),
@@ -453,6 +517,7 @@ fn a_memory_table_whose_guest_ram_overlaps_is_refused() {
         map(
             &[page_region(0, 0x7f00_0000_0000), overlapping],
             vec![memory_file(PAGE, true), memory_file(PAGE, true)],
+            &NoWindow,
         ),
         Err(Error::CollectRegions(_))
     ));
@@ -461,7 +526,7 @@ fn a_memory_table_whose_guest_ram_overlaps_is_refused() {
 #[test]
 fn a_memory_table_with_a_region_without_its_file_is_refused() {
     assert!(matches!(
-        map(&[page_region(0, 0x7f00_0000_0000)], Vec::new()),
+        map(&[page_region(0, 0x7f00_0000_0000)], Vec::new(), &NoWindow),
         Err(Error::UnpairedRegions {
             regions: 1,
             files: 0
@@ -493,4 +558,43 @@ fn a_frontend_address_is_translated_by_the_region_it_falls_in() {
     );
     assert_eq!(regions.guest_address(0x7f80_0000_1000), None);
     assert_eq!(regions.guest_address(0x7e00_0000_0000), None);
+}
+
+/// The windows of a backend that map ranges of `files`.
+struct MappedFiles(Vec<FileId>);
+
+impl WindowFiles for MappedFiles {
+    fn maps(&self, file: FileId) -> bool {
+        self.0.contains(&file)
+    }
+}
+
+/// A frontend hands over a range it maps into a window as a region, whose
+/// file another opener may cut: it is left unmapped even where its file
+/// could be mapped, the guest RAM beside it is mapped, and the frontend
+/// removes it again.
+#[test]
+fn a_region_of_a_file_a_window_maps_is_left_unmapped_and_removed_again() {
+    let window_file = memory_file(PAGE, true);
+    let windows = MappedFiles(vec![
+        FileId::of(&window_file).expect("the file is inspected"),
+    ]);
+    let (ram, window) = (
+        page_region(0, 0x7f00_0000_0000),
+        page_region(4 * PAGE, 0x7f00_0001_0000),
+    );
+    let (memory, mut table) =
+        map(&[ram], vec![memory_file(PAGE, true)], &windows).expect("the guest RAM is mapped");
+    assert!(matches!(
+        add_region(&memory, &mut table, &window, window_file, &windows),
+        Ok(MemoryChange::LeftUnmapped)
+    ));
+    assert_eq!(spans(&memory), [(0, PAGE)]);
+    assert!(table.left_unmapped(&window));
+    assert_eq!(table.translations().guest_address(window.user_addr), None);
+    assert!(matches!(
+        remove_region(&memory, &mut table, &window),
+        Ok(MemoryChange::LeftUnmapped)
+    ));
+    assert!(!table.left_unmapped(&window));
 }

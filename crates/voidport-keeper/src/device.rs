@@ -17,6 +17,7 @@ use std::os::fd::OwnedFd;
 use vhost::vhost_user::{Frontend, VhostUserFrontend as _};
 use voidport_vhost::device::FsConfig;
 use voidport_vhost::queue::Features;
+use voidport_vhost::window_files::{NoWindow, WindowFiles};
 
 use crate::memory::Memory;
 use crate::record::Record;
@@ -287,6 +288,15 @@ fn hand_window(window: Option<&mut Window>, server: &mut Server) -> Result<(), H
     let handed = window.relay()?;
     server.frontend().set_backend_request_fd(&handed)?;
     Ok(())
+}
+
+/// The files the window of the device maps, which the keeper maps no region
+/// of guest memory from.
+fn window_files(window: Option<&Window>) -> &dyn WindowFiles {
+    match window {
+        Some(window) => window,
+        None => &NoWindow,
+    }
 }
 
 #[cfg(test)]

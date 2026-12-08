@@ -7,15 +7,50 @@ use voidport_test_host::until;
 use super::*;
 
 fn listed(ranges: &MappedRanges) -> Vec<Range<u64>> {
-    ranges.0.iter().map(|(&start, &end)| start..end).collect()
+    ranges
+        .ranges
+        .iter()
+        .map(|(&start, range)| start..range.end)
+        .collect()
+}
+
+/// A file of its own to map.
+fn file_to_map() -> OwnedFd {
+    rustix::fs::memfd_create(c"voidport-keeper-test", MemfdFlags::CLOEXEC).expect("a file to map")
+}
+
+fn id_of(file: &OwnedFd) -> FileId {
+    FileId::of(file).expect("the file is inspected")
 }
 
 fn mapped_in_order(maps: &[Range<u64>]) -> MappedRanges {
+    let file = id_of(&file_to_map());
     let mut ranges = MappedRanges::default();
     for map in maps {
-        ranges.insert(map.clone());
+        ranges.insert(map.clone(), file);
     }
     ranges
+}
+
+#[test]
+fn a_file_counts_as_mapped_while_a_byte_of_a_range_of_it_is_left() {
+    let (file, other) = (id_of(&file_to_map()), id_of(&file_to_map()));
+    let mut ranges = MappedRanges::default();
+    ranges.insert(0..8, file);
+    ranges.insert(8..12, other);
+    ranges.remove(&(2..4));
+    assert!(ranges.maps(file), "the parts left on both sides");
+    ranges.insert(0..2, other);
+    assert!(
+        ranges.maps(file),
+        "the part past the map over the first one"
+    );
+    ranges.remove(&(4..8));
+    assert!(!ranges.maps(file), "every byte of the file was taken back");
+    assert!(ranges.maps(other));
+    ranges.remove(&(0..12));
+    assert!(!ranges.maps(other));
+    assert!(ranges.files.is_empty());
 }
 
 #[test]
@@ -64,6 +99,46 @@ fn an_unmap_across_ranges_takes_back_every_byte_it_covers() {
     let mut ranges = mapped_in_order(&[0..4, 4..8, 12..16]);
     ranges.remove(&(2..14));
     assert_eq!(listed(&ranges), [0..2, 14..16]);
+}
+
+/// QEMU 11.1.2 hands over a writable range as a region of guest memory while
+/// it maps it, so the window counts the file of a map from before QEMU sees it
+/// until no range of the file is left, a range a retired relay left included.
+#[test]
+fn the_file_of_a_range_counts_as_mapped_from_its_map_until_its_last_byte_is_unmapped() {
+    let mut fixture = Fixture::new();
+    let voidportd = fixture.voidportd();
+    let file = id_of(&voidportd.file);
+    let other = file_to_map();
+    assert!(!fixture.window.maps(file));
+
+    voidportd.map(&pages(0..4)).expect("QEMU maps the range");
+    assert_eq!(fixture.qemu.state().counted_while_mapping, [true]);
+    assert!(fixture.window.maps(file));
+    assert!(!fixture.window.maps(id_of(&other)));
+    voidportd
+        .unmap(&pages(0..2))
+        .expect("QEMU unmaps a part of the range");
+    assert!(fixture.window.maps(file));
+
+    fixture.stop();
+    fixture.lose_voidportd();
+    assert!(
+        fixture.window.maps(file),
+        "a range a retired relay left stays"
+    );
+    fixture.start();
+    fixture.window.qemu.unmap_stale();
+    assert!(!fixture.window.maps(file));
+}
+
+#[test]
+fn a_reset_forgets_the_files_of_the_ranges_qemu_emptied() {
+    let mut fixture = Fixture::new();
+    let voidportd = fixture.voidportd();
+    voidportd.map(&pages(0..4)).expect("QEMU maps the range");
+    fixture.window.reset();
+    assert!(!fixture.window.maps(id_of(&voidportd.file)));
 }
 
 #[test]
@@ -274,9 +349,10 @@ impl Fixture {
         let relay = Backend::from_stream(UnixStream::from(handed));
         relay.set_reply_ack_flag(true);
         relay.set_shmem_flag(true);
-        let file = rustix::fs::memfd_create(c"voidport-keeper-test", MemfdFlags::CLOEXEC)
-            .expect("a file to map");
-        Voidportd { relay, file }
+        Voidportd {
+            relay,
+            file: file_to_map(),
+        }
     }
 
     /// QEMU stops a queue, as with `GET_VRING_BASE`.
@@ -337,6 +413,12 @@ impl Voidportd {
             .shmem_map(&request, &self.file)
             .map(|_acked_with_zero| ())
     }
+
+    fn unmap(&self, range: &Range<u64>) -> io::Result<()> {
+        self.relay
+            .shmem_unmap(&unmap_request(range))
+            .map(|_acked_with_zero| ())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -361,6 +443,9 @@ struct QemuState {
     next_unmap: NextUnmap,
     /// QEMU fails each unmap while the device runs.
     refusing_unmaps: bool,
+    /// Whether the keeper counted the file of each map as mapped while QEMU
+    /// mapped it, when QEMU hands the range over as guest memory.
+    counted_while_mapping: Vec<bool>,
 }
 
 /// What QEMU does as the next unmap reaches it.
@@ -394,8 +479,11 @@ fn requested(request: &VhostUserMMap) -> Range<u64> {
 }
 
 impl VhostUserFrontendReqHandler for Qemu {
-    fn shmem_map(&self, request: &VhostUserMMap, _file: &dyn AsRawFd) -> io::Result<u64> {
+    fn shmem_map(&self, request: &VhostUserMMap, file: &dyn AsRawFd) -> io::Result<u64> {
         self.record(QemuRequest::Map(requested(request)));
+        let counted =
+            file_of(file).is_ok_and(|file| self.keeper.with_shmem(|shmem| shmem.maps(file)));
+        self.state().counted_while_mapping.push(counted);
         if self.state().stopped {
             return Err(Errno::NODEV.into());
         }

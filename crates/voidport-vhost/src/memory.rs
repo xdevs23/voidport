@@ -2,10 +2,13 @@
 //! is mapped together with its translation into guest addresses.
 //!
 //! A frontend hands every device the regions of all its devices, such as a
-//! region another device maps from a character device or from a memory file
-//! that can still shrink. Such a region is left unmapped: the device never
-//! reaches it through its queues, and mapping it could end the process with
-//! `SIGBUS`.
+//! region another device maps from a character device, from a memory file
+//! that can still shrink, or from a shared file on a file system without
+//! seals, as for a range another device maps into a window. Such a region is
+//! left unmapped: the device never reaches it through its queues, and
+//! mapping it could end the process with `SIGBUS`. So is a range of a file a
+//! window of the backend maps, which the frontend hands over as a region too
+//! ([`crate::window_files`]).
 
 use std::fs::File;
 use std::sync::Arc;
@@ -18,6 +21,7 @@ use vm_memory::{
     GuestRegionMmap, MmapRegion,
 };
 
+use crate::window_files::{FileId, WindowFiles};
 use crate::{Error, Unmappable};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,8 +149,8 @@ pub enum MemoryChange {
 }
 
 /// The guest memory of `regions`, each mapped from the file at the same
-/// position in `files` or left unmapped as [`add_region`] does, and the table
-/// of the regions.
+/// position in `files` or left unmapped as [`add_region`] does with
+/// `windows`, and the table of the regions.
 ///
 /// # Errors
 ///
@@ -155,6 +159,7 @@ pub enum MemoryChange {
 pub fn map(
     regions: &[VhostUserMemoryRegion],
     files: Vec<File>,
+    windows: &dyn WindowFiles,
 ) -> Result<(GuestMemoryMmap, RegionTable), Error> {
     if regions.len() != files.len() {
         return Err(Error::UnpairedRegions {
@@ -165,7 +170,8 @@ pub fn map(
     let mut memory = GuestMemoryMmap::new();
     let mut table = RegionTable::default();
     for (region, file) in regions.iter().zip(files) {
-        if let MemoryChange::Mapped(added) = add_region(&memory, &mut table, region, file)? {
+        if let MemoryChange::Mapped(added) = add_region(&memory, &mut table, region, file, windows)?
+        {
             memory = added;
         }
     }
@@ -175,7 +181,9 @@ pub fn map(
 /// Adds `region` to the guest memory `memory`, mapped from `file`, with its
 /// translation added to `table`. A region whose part of `file` is not
 /// [`mappable`], or that the kernel does not map, is left unmapped instead:
-/// it is logged and recorded in `table`, and `memory` stays as it was.
+/// it is logged and recorded in `table`, and `memory` stays as it was. A
+/// region of a file one of `windows` maps is left unmapped and recorded the
+/// same way without a log, since every writable map of a window adds one.
 /// Neither changes when the region cannot be added.
 ///
 /// # Errors
@@ -187,10 +195,18 @@ pub fn add_region(
     table: &mut RegionTable,
     region: &VhostUserMemoryRegion,
     file: File,
+    windows: &dyn WindowFiles,
 ) -> Result<MemoryChange, Error> {
     let span = Span::of(region).ok_or(Error::RegionPastEnd)?;
     if table.overlaps_unmapped(span) {
         return Err(Error::UnmappedOverlap);
+    }
+    if FileId::of(&file).is_ok_and(|id| windows.maps(id)) {
+        if span.overlaps_mapped(memory) {
+            return Err(Error::UnmappedOverlap);
+        }
+        table.unmapped.push(span);
+        return Ok(MemoryChange::LeftUnmapped);
     }
     let size = usize::try_from(region.memory_size).map_err(|_| Error::RegionPastEnd)?;
     let mapping = mappable(&file, region.mmap_offset, region.memory_size).and_then(|()| {
@@ -208,6 +224,17 @@ pub fn add_region(
             Ok(MemoryChange::Mapped(added))
         }
         Err(_) if span.overlaps_mapped(memory) => Err(Error::UnmappedOverlap),
+        Err(Unmappable::Unsealable) => {
+            let (guest_address, size) = (region.guest_phys_addr, region.memory_size);
+            tracing::debug!(
+                guest_address = format_args!("{guest_address:#x}"),
+                size,
+                reason = &Unmappable::Unsealable as &(dyn std::error::Error + 'static),
+                "a region of guest memory is left unmapped and the device continues"
+            );
+            table.unmapped.push(span);
+            Ok(MemoryChange::LeftUnmapped)
+        }
         Err(reason) => {
             let (guest_address, size) = (region.guest_phys_addr, region.memory_size);
             tracing::warn!(
@@ -215,8 +242,9 @@ pub fn add_region(
                 size,
                 reason = &reason as &(dyn std::error::Error + 'static),
                 "a region of guest memory is left unmapped and the device continues. Usually a \
-                 GPU or other device of the VM maps it. Back the guest RAM with a sealed memory \
-                 file or a regular file, or the device fails"
+                 GPU or other device of the VM maps it. Back the guest RAM with a memory file \
+                 sealed against shrinking, or the device fails. The QEMU object \
+                 memory-backend-memfd creates such a file by default"
             );
             table.unmapped.push(span);
             Ok(MemoryChange::LeftUnmapped)
@@ -253,17 +281,19 @@ pub fn remove_region(
 
 /// Whether the `len` bytes from `offset` on of `file` can be mapped without a
 /// later access past the end of the file: the file is a regular file that
-/// long, and a memory file is sealed against shrinking. A file of a file
-/// system without seals has only its type and length checked.
+/// long, sealed against shrinking. Any process with a file open for writing
+/// can shrink a file on a file system without seals, such as a shared file
+/// another device maps into a window, so such a file is never mappable.
 pub(crate) fn mappable(file: &File, offset: u64, len: u64) -> Result<(), Unmappable> {
-    match fcntl_get_seals(file) {
-        Ok(seals) if !seals.contains(SealFlags::SHRINK) => return Err(Unmappable::Shrinkable),
-        Ok(_) | Err(Errno::INVAL) => {}
-        Err(errno) => return Err(Unmappable::Inspect(errno.into())),
-    }
     let metadata = file.metadata().map_err(Unmappable::Inspect)?;
     if !metadata.is_file() {
         return Err(Unmappable::NotRegularFile);
+    }
+    match fcntl_get_seals(file) {
+        Ok(seals) if !seals.contains(SealFlags::SHRINK) => return Err(Unmappable::Shrinkable),
+        Ok(_) => {}
+        Err(Errno::INVAL) => return Err(Unmappable::Unsealable),
+        Err(errno) => return Err(Unmappable::Inspect(errno.into())),
     }
     if offset
         .checked_add(len)

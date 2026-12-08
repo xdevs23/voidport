@@ -11,7 +11,7 @@ use voidport_vhost::backend::{Address, Backend, Result, failed, not_offered};
 use voidport_vhost::device::PROTOCOL_FEATURES;
 use voidport_vhost::eventfd;
 
-use super::{Device, Forwarded, hand_window};
+use super::{Device, Forwarded, hand_window, window_files};
 use crate::memory::Memory;
 use crate::record::Record;
 use crate::server::eventfd_of;
@@ -126,7 +126,8 @@ impl Backend for Device {
     }
 
     fn set_mem_table(&mut self, regions: &[VhostUserMemoryRegion], files: Vec<File>) -> Result<()> {
-        let memory = Memory::map(regions, files).map_err(failed)?;
+        let memory =
+            Memory::map(regions, files, window_files(self.window.as_ref())).map_err(failed)?;
         let handed = memory.regions();
         let previous = self.memory.replace(memory);
         if !handed.is_empty() {
@@ -150,7 +151,7 @@ impl Backend for Device {
         let added = self
             .memory
             .get_or_insert_with(Memory::default)
-            .add(region, file)
+            .add(region, file, window_files(self.window.as_ref()))
             .map_err(failed)?;
         if let Some(handed) = added {
             let _forwarded = self.forward(|frontend| frontend.add_mem_region(&handed));

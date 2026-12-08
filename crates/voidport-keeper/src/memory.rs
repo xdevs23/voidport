@@ -6,6 +6,7 @@ use vhost::VhostUserMemoryRegionInfo;
 use vhost::vhost_user::message::VhostUserMemoryRegion;
 use vm_memory::GuestMemoryMmap;
 use voidport_vhost::memory::{self, MemoryChange, RegionTable, Translations};
+use voidport_vhost::window_files::WindowFiles;
 
 /// The guest memory QEMU gave. Only the regions it maps are held and handed
 /// on to voidportd: a region left unmapped is one voidportd would leave
@@ -64,13 +65,14 @@ impl Memory {
     pub(crate) fn map(
         regions: &[VhostUserMemoryRegion],
         files: Vec<File>,
+        windows: &dyn WindowFiles,
     ) -> Result<Self, MemoryError> {
         let mut held = regions
             .iter()
             .zip(&files)
             .map(|(region, file)| HeldRegion::of(region, file))
             .collect::<Result<Vec<HeldRegion>, MemoryError>>()?;
-        let (mapped, table) = memory::map(regions, files).map_err(MemoryError::Map)?;
+        let (mapped, table) = memory::map(regions, files, windows).map_err(MemoryError::Map)?;
         held.retain(|held| !table.left_unmapped(&held.region));
         Ok(Self {
             held,
@@ -80,14 +82,16 @@ impl Memory {
     }
 
     /// Adds `region`, mapped from `file`, and returns it as it is handed on,
-    /// or nothing for a region left unmapped.
+    /// or nothing for a region left unmapped, such as one of a file of
+    /// `windows`.
     pub(crate) fn add(
         &mut self,
         region: &VhostUserMemoryRegion,
         file: File,
+        windows: &dyn WindowFiles,
     ) -> Result<Option<VhostUserMemoryRegionInfo>, MemoryError> {
         let held = HeldRegion::of(region, &file)?;
-        match memory::add_region(&self.mapped, &mut self.table, region, file)
+        match memory::add_region(&self.mapped, &mut self.table, region, file, windows)
             .map_err(MemoryError::Map)?
         {
             MemoryChange::LeftUnmapped => Ok(None),
@@ -142,6 +146,7 @@ impl Memory {
 mod tests {
     use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
     use vm_memory::{GuestAddress, GuestMemoryBackend as _};
+    use voidport_vhost::window_files::NoWindow;
 
     use super::*;
 
@@ -188,7 +193,7 @@ mod tests {
         let mut memory = Memory::default();
         let ram = page_region(RAM, 0x7f00_0000_0000);
         let added = memory
-            .add(&ram, memory_file(true))
+            .add(&ram, memory_file(true), &NoWindow)
             .expect("the guest RAM is added")
             .expect("the guest RAM is handed on");
         assert_eq!((added.guest_phys_addr, added.memory_size), (RAM, PAGE));
@@ -206,7 +211,7 @@ mod tests {
             let file = file.try_clone().expect("the file duplicates");
             assert!(
                 memory
-                    .add(region, file)
+                    .add(region, file, &NoWindow)
                     .expect("the region is taken")
                     .is_none()
             );
@@ -243,7 +248,8 @@ mod tests {
             memory
                 .add(
                     &page_region(RENDER_NODE, 0x7f80_0000_0000),
-                    character_device()
+                    character_device(),
+                    &NoWindow,
                 )
                 .expect("the region is taken")
                 .is_none()
@@ -261,6 +267,7 @@ mod tests {
         let mut memory = Memory::map(
             &[render_node, ram],
             vec![character_device(), memory_file(true)],
+            &NoWindow,
         )
         .expect("the table is taken");
         assert_eq!(handed(&memory), [(RAM, PAGE)]);

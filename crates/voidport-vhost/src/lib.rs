@@ -10,5 +10,6 @@ pub mod eventfd;
 pub mod inflight;
 pub mod memory;
 pub mod queue;
+pub mod window_files;
 
 pub use error::{Error, FsConfigError, Unmappable};

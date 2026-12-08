@@ -26,11 +26,15 @@
 //! stay recorded until QEMU unmaps them, which it does only while the device
 //! runs: they are unmapped as soon as it starts again, and before QEMU is
 //! handed any other request of voidportd.
+//!
+//! Each range keeps the file it maps, and a map QEMU has not answered keeps
+//! its file too, so the keeper leaves the region QEMU hands over for a range
+//! unmapped ([`voidport_vhost::window_files`]).
 
 use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
@@ -38,6 +42,7 @@ use rustix::io::Errno;
 use vhost::vhost_user::message::{VhostUserMMap, VhostUserMMapFlags};
 use vhost::vhost_user::{Backend, VhostUserFrontendReqHandler, VhostUserProtocolFeatures};
 use voidport_vhost::device::FS_CACHE_SHMID;
+use voidport_vhost::window_files::{FileId, WindowFiles};
 
 use crate::channel::BackendChannel;
 
@@ -105,15 +110,33 @@ struct QemuShmem {
     mapped: MappedRanges,
     /// The ranges QEMU keeps for the relays voidportd let go of.
     stale: MappedRanges,
+    /// The file of each map handed to QEMU that QEMU has not answered yet.
+    mapping: Vec<FileId>,
 }
 
-/// Disjoint byte ranges of the window, by start, each with its end. A map
-/// replaces the bytes it covers and an unmap takes back the bytes it covers,
-/// whatever ranges they fall in. Neighbouring ranges are never joined: each
-/// keeps the bounds of the map that made it until a later request covers
-/// part of it, so an unmap of it names a mapping QEMU made.
+/// Disjoint byte ranges of the window, by start, each with its end and the
+/// file it maps. A map replaces the bytes it covers and an unmap takes back
+/// the bytes it covers, whatever ranges they fall in. Neighbouring ranges are
+/// never joined: each keeps the bounds of the map that made it until a later
+/// request covers part of it, so an unmap of it names a mapping QEMU made.
 #[derive(Default)]
-struct MappedRanges(BTreeMap<u64, u64>);
+struct MappedRanges {
+    ranges: BTreeMap<u64, MappedRange>,
+    /// How many of `ranges` map each file.
+    files: BTreeMap<FileId, usize>,
+}
+
+#[derive(Clone, Copy)]
+struct MappedRange {
+    end: u64,
+    file: FileId,
+}
+
+/// A map handed to QEMU, whose file the window counts until QEMU answered.
+struct MapInFlight<'window> {
+    window: &'window QemuWindow,
+    file: FileId,
+}
 
 /// Hands the requests voidportd sends on its backend channel to QEMU.
 struct ShmemProxy {
@@ -169,6 +192,12 @@ enum Leftovers {
     /// The ranges mapped in `generation`, which QEMU keeps until it resets
     /// the device.
     Mapped { generation: u64 },
+}
+
+impl WindowFiles for Window {
+    fn maps(&self, file: FileId) -> bool {
+        self.qemu.with_shmem(|shmem| shmem.maps(file))
+    }
 }
 
 impl Window {
@@ -341,6 +370,12 @@ impl QemuWindow {
         })
     }
 
+    /// Counts a map of `file` handed to QEMU until the returned guard drops.
+    fn map_in_flight(&self, file: FileId) -> MapInFlight<'_> {
+        self.with_shmem(|shmem| shmem.mapping.push(file));
+        MapInFlight { window: self, file }
+    }
+
     /// Applies `change` to the ranges of the relay voidportd holds, unless
     /// QEMU emptied its window since `generation`.
     fn record(&self, generation: u64, change: impl FnOnce(&mut MappedRanges)) {
@@ -414,7 +449,23 @@ impl QemuWindow {
     }
 }
 
+impl Drop for MapInFlight<'_> {
+    fn drop(&mut self) {
+        self.window.with_shmem(|shmem| {
+            if let Some(index) = shmem.mapping.iter().position(|file| *file == self.file) {
+                let last = shmem.mapping.len() - 1;
+                shmem.mapping.swap(index, last);
+                shmem.mapping.truncate(last);
+            }
+        });
+    }
+}
+
 impl QemuShmem {
+    fn maps(&self, file: FileId) -> bool {
+        self.mapping.contains(&file) || self.mapped.maps(file) || self.stale.maps(file)
+    }
+
     fn next_stale(&self) -> Option<StaleUnmap> {
         if !self.running {
             return None;
@@ -450,9 +501,9 @@ impl QemuShmem {
 }
 
 impl MappedRanges {
-    fn insert(&mut self, mapped: Range<u64>) {
+    fn insert(&mut self, mapped: Range<u64>, file: FileId) {
         self.remove(&mapped);
-        self.put(mapped);
+        self.put(mapped, file);
     }
 
     fn remove(&mut self, unmapped: &Range<u64>) {
@@ -461,9 +512,9 @@ impl MappedRanges {
             .map(|range| range.start)
             .collect();
         for start in covered {
-            if let Some(end) = self.0.remove(&start) {
-                self.put(start..unmapped.start);
-                self.put(unmapped.end..end);
+            if let Some(MappedRange { end, file }) = self.take(start) {
+                self.put(start..unmapped.start, file);
+                self.put(unmapped.end..end, file);
             }
         }
     }
@@ -471,9 +522,13 @@ impl MappedRanges {
     /// Takes in the ranges of `other`, whose bytes replace the ones they
     /// cover.
     fn absorb(&mut self, other: Self) {
-        for (start, end) in other.0 {
-            self.insert(start..end);
+        for (start, MappedRange { end, file }) in other.ranges {
+            self.insert(start..end, file);
         }
+    }
+
+    fn maps(&self, file: FileId) -> bool {
+        self.files.contains_key(&file)
     }
 
     fn overlaps(&self, range: &Range<u64>) -> bool {
@@ -481,7 +536,9 @@ impl MappedRanges {
     }
 
     fn first(&self) -> Option<Range<u64>> {
-        self.0.first_key_value().map(|(&start, &end)| start..end)
+        self.ranges
+            .first_key_value()
+            .map(|(&start, range)| start..range.end)
     }
 
     /// The ranges are disjoint, so only the last one that starts before
@@ -489,36 +546,62 @@ impl MappedRanges {
     fn overlapping(&self, range: &Range<u64>) -> impl Iterator<Item = Range<u64>> {
         let (start, end) = (range.start, range.end);
         let reaching_in = self
-            .0
+            .ranges
             .range(..start)
             .next_back()
-            .filter(move |&(_, &mapped_end)| mapped_end > start);
+            .filter(move |&(_, mapped)| mapped.end > start);
         reaching_in
             .into_iter()
-            .chain(self.0.range(start..end))
-            .map(|(&mapped_start, &mapped_end)| mapped_start..mapped_end)
+            .chain(self.ranges.range(start..end))
+            .map(|(&mapped_start, mapped)| mapped_start..mapped.end)
     }
 
-    /// Records `range` where no range is, unless it is empty.
-    fn put(&mut self, range: Range<u64>) {
-        if !range.is_empty() {
-            // A BTreeMap insert cannot return an error, so a refusal of its
-            // node aborts the process.
-            *self.0.entry(range.start).or_default() = range.end;
+    /// Records `range` of `file` where no range is, unless it is empty.
+    fn put(&mut self, range: Range<u64>, file: FileId) {
+        if range.is_empty() {
+            return;
+        }
+        let mapped = MappedRange {
+            end: range.end,
+            file,
+        };
+        // A BTreeMap insert cannot return an error, so a refusal of its node
+        // aborts the process.
+        if let Some(replaced) = self.ranges.insert(range.start, mapped) {
+            self.forget_file(replaced.file);
+        }
+        *self.files.entry(file).or_default() += 1;
+    }
+
+    /// Removes the range that starts at `start`.
+    fn take(&mut self, start: u64) -> Option<MappedRange> {
+        let taken = self.ranges.remove(&start)?;
+        self.forget_file(taken.file);
+        Some(taken)
+    }
+
+    /// Counts one range of `file` less, and forgets the file with its last
+    /// range.
+    fn forget_file(&mut self, file: FileId) {
+        if let Some(count @ 2..) = self.files.remove(&file) {
+            *self.files.entry(file).or_default() = count - 1;
         }
     }
 }
 
 impl VhostUserFrontendReqHandler for ShmemProxy {
     fn shmem_map(&self, request: &VhostUserMMap, fd: &dyn AsRawFd) -> io::Result<u64> {
+        let file = file_of(fd)?;
         let Forward {
             qemu,
             generation,
             range,
         } = self.window.forwarding(request, self.len)?;
+        let in_flight = self.window.map_in_flight(file);
         let acked = qemu.shmem_map(request, fd)?;
         self.window
-            .record(generation, |mapped| mapped.insert(range));
+            .record(generation, |mapped| mapped.insert(range, file));
+        drop(in_flight);
         Ok(acked)
     }
 
@@ -533,6 +616,16 @@ impl VhostUserFrontendReqHandler for ShmemProxy {
             .record(generation, |mapped| mapped.remove(&range));
         Ok(acked)
     }
+}
+
+/// The file of a descriptor voidportd hands on with a map.
+fn file_of(fd: &dyn AsRawFd) -> io::Result<FileId> {
+    // SAFETY: unavoidable, since vhost 0.17.0 lends the descriptor of a map
+    // only through `AsRawFd`. The channel owns the descriptor until the
+    // handler returns, so it stays open while it is borrowed here, which is
+    // all `borrow_raw` requires.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd.as_raw_fd()) };
+    Ok(FileId::of(borrowed)?)
 }
 
 /// The bytes of the window `request` names, unless it names none, names

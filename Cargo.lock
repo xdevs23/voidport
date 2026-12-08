@@ -3176,6 +3176,7 @@ dependencies = [
  "virtio-bindings",
  "virtio-queue",
  "vm-memory",
+ "voidport-test-host",
 ]
 
 [[package]]

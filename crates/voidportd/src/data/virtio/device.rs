@@ -9,6 +9,7 @@ use voidport_vhost::device::PROTOCOL_FEATURES;
 use voidport_vhost::inflight::Inflight;
 use voidport_vhost::memory::{self, MemoryChange, RegionTable};
 use voidport_vhost::queue::Features;
+use voidport_vhost::window_files::NoWindow;
 
 use super::dax::DaxShmem;
 use super::guest::Mapped;
@@ -86,15 +87,21 @@ impl Backend for Device {
     }
 
     fn set_mem_table(&mut self, regions: &[VhostUserMemoryRegion], files: Vec<File>) -> Result<()> {
-        let (memory, table) = memory::map(regions, files).map_err(failed)?;
+        let (memory, table) = memory::map(regions, files, &NoWindow).map_err(failed)?;
         self.mapped.replace(memory);
         self.region_table = table;
         Ok(())
     }
 
     fn add_mem_region(&mut self, region: &VhostUserMemoryRegion, file: File) -> Result<()> {
-        let added = memory::add_region(&self.mapped.get(), &mut self.region_table, region, file)
-            .map_err(failed)?;
+        let added = memory::add_region(
+            &self.mapped.get(),
+            &mut self.region_table,
+            region,
+            file,
+            &NoWindow,
+        )
+        .map_err(failed)?;
         self.replace_memory(added);
         Ok(())
     }
