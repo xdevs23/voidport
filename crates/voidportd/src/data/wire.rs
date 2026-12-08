@@ -1,10 +1,12 @@
-//! Data moves from a source to a sink a piece at a time, and at most one piece
-//! is held at a time. The operation that decides which bytes move names the
-//! source and the sink and never uses a socket.
+//! Data moves from a source to a sink a piece at a time. The operation that
+//! decides which bytes move names the source and the sink and never uses a
+//! socket.
 //!
-//! The wire is backpressured: the next piece is read from the source only once
-//! the sink has taken the last one. A stage sees every piece on its way and
-//! neither adds nor drops bytes.
+//! The wire is backpressured. Without a spare buffer, at most one piece is held
+//! and the next piece is read from the source only once the sink has taken the
+//! last one. With a spare buffer, at most two pieces are held: the next piece
+//! is read while the sink writes the one before. A stage sees every piece on
+//! its way and neither adds nor drops bytes.
 //!
 //! The two ends fail differently ([`End`]): an error of the file end is an
 //! errno sent to the client, and an error of the socket end ends the
@@ -112,80 +114,154 @@ pub struct Carried {
     pub buffer: Option<Buffer>,
 }
 
-/// `cut` sizes each piece from what has moved and what remains; it is never
-/// asked for more than the buffer has room for.
+/// `cut` sizes each piece from what has moved and what remains, and a size
+/// larger than the buffer is clamped to the buffer length. With a `spare`
+/// buffer, the next piece is read into the spare buffer while the sink writes
+/// the piece before, so the waits of a source and a sink on different ends
+/// overlap. Without a spare buffer, each piece is read only after the piece
+/// before was written.
 pub async fn carry<S: Source, K: Sink>(
     source: &mut S,
     stages: &mut [&mut dyn Stage],
     sink: &mut K,
-    buffer: Buffer,
+    (buffer, spare): (Buffer, Option<Buffer>),
     want: u64,
     mut cut: impl FnMut(u64, u64) -> usize + Send,
 ) -> Carried {
     let mut moved = 0u64;
-    let mut buffer = buffer;
-    loop {
-        if moved >= want {
+    let mut spare = spare;
+    let mut piece = match next_piece(source, stages, buffer, moved, want, &mut cut).await {
+        Next::Piece(filled) => filled,
+        Next::End(ending, buffer) => {
             return Carried {
                 moved,
-                ending: Ending::Delivered,
-                buffer: Some(buffer),
+                ending,
+                buffer: buffer.or(spare),
             };
         }
-        let len = cut(moved, want - moved).clamp(1, buffer.len().max(1));
+    };
+    loop {
         let Filled {
             buffer: filled,
             len,
             then,
-        } = match source.read(buffer, len).await {
-            Ok(filled) => filled,
-            Err(end) => {
-                return Carried {
-                    moved,
-                    ending: Ending::Failed(end),
-                    buffer: None,
-                };
-            }
+        } = piece;
+        let after = moved + len as u64;
+        let overlapped = if then == Then::More && after < want {
+            spare.take()
+        } else {
+            None
         };
-        if len == 0 {
-            return Carried {
-                moved,
-                ending: Ending::Exhausted,
-                buffer: Some(filled),
-            };
-        }
-        for stage in stages.iter_mut() {
-            stage.pass(&filled[..len]);
-        }
+        let (written, following) = match overlapped {
+            Some(spare) => {
+                let (written, following) = tokio::join!(
+                    sink.write(filled, len),
+                    next_piece(source, stages, spare, after, want, &mut cut)
+                );
+                (written, Some(following))
+            }
+            None => (sink.write(filled, len).await, None),
+        };
         let Taken {
             buffer: taken_back,
             len: taken,
-        } = match sink.write(filled, len).await {
+        } = match written {
             Ok(taken) => taken,
             Err(end) => {
+                let (ending, buffer) = sink_ending(Ending::Failed(end), following);
                 return Carried {
                     moved,
-                    ending: Ending::Failed(end),
-                    buffer: None,
+                    ending,
+                    buffer: buffer.or(spare),
                 };
             }
         };
         moved += taken as u64;
-        buffer = taken_back;
-        let ending = if taken < len {
-            Ending::Short
-        } else {
-            match then {
-                Then::More => continue,
-                Then::Exhausted => Ending::Exhausted,
-                Then::Stop => Ending::Stopped,
+        if taken < len {
+            let (ending, read_ahead) = sink_ending(Ending::Short, following);
+            drop(read_ahead);
+            return Carried {
+                moved,
+                ending,
+                buffer: Some(taken_back),
+            };
+        }
+        let next = match (following, then) {
+            (Some(following), _) => {
+                spare = Some(taken_back);
+                following
+            }
+            (None, Then::More) => {
+                next_piece(source, stages, taken_back, moved, want, &mut cut).await
+            }
+            (None, Then::Exhausted) => Next::End(Ending::Exhausted, Some(taken_back)),
+            (None, Then::Stop) => Next::End(Ending::Stopped, Some(taken_back)),
+        };
+        piece = match next {
+            Next::Piece(filled) => filled,
+            Next::End(ending, buffer) => {
+                return Carried {
+                    moved,
+                    ending,
+                    buffer: buffer.or(spare),
+                };
             }
         };
-        return Carried {
-            moved,
-            ending,
-            buffer: Some(buffer),
-        };
+    }
+}
+
+/// How a carry ends when the sink stops it with `ending` while the `following`
+/// piece was read, with the buffer of that piece. A socket that failed during
+/// that read ends the connection, so the caller does not drain the socket.
+fn sink_ending(ending: Ending, following: Option<Next>) -> (Ending, Option<Buffer>) {
+    match (ending, following) {
+        (
+            Ending::Failed(End::File(_)) | Ending::Short,
+            Some(Next::End(Ending::Failed(End::Socket(error)), buffer)),
+        ) => (Ending::Failed(End::Socket(error)), buffer),
+        (ending, following) => (ending, following.and_then(Next::into_buffer)),
+    }
+}
+
+/// A piece read and passed through the stages, or how the carry ends before
+/// one, with the buffer where it is still there.
+enum Next {
+    Piece(Filled),
+    End(Ending, Option<Buffer>),
+}
+
+impl Next {
+    /// The buffer of the piece, or of the end where the buffer is still
+    /// there.
+    fn into_buffer(self) -> Option<Buffer> {
+        match self {
+            Self::Piece(filled) => Some(filled.buffer),
+            Self::End(_, buffer) => buffer,
+        }
+    }
+}
+
+async fn next_piece<S: Source>(
+    source: &mut S,
+    stages: &mut [&mut dyn Stage],
+    buffer: Buffer,
+    moved: u64,
+    want: u64,
+    cut: &mut (impl FnMut(u64, u64) -> usize + Send),
+) -> Next {
+    if moved >= want {
+        return Next::End(Ending::Delivered, Some(buffer));
+    }
+    let len = cut(moved, want - moved).clamp(1, buffer.len().max(1));
+    match source.read(buffer, len).await {
+        Err(end) => Next::End(Ending::Failed(end), None),
+        Ok(Filled { buffer, len: 0, .. }) => Next::End(Ending::Exhausted, Some(buffer)),
+        Ok(filled) => {
+            for stage in stages.iter_mut() {
+                stage.pass(&filled.buffer[..filled.len]);
+            }
+            Next::Piece(filled)
+        }
     }
 }
 
@@ -899,7 +975,7 @@ mod tests {
                 &mut source,
                 &mut [],
                 &mut sink,
-                buffer,
+                (buffer, None),
                 10 * 64,
                 |_, rest| cut(64, rest, None),
             )
@@ -943,7 +1019,7 @@ mod tests {
                 &mut source,
                 &mut stages,
                 &mut sink,
-                buffer,
+                (buffer, None),
                 1000,
                 |_, rest| cut(64, rest, None),
             )
@@ -963,9 +1039,14 @@ mod tests {
         let mut out = Plain(Vec::new());
         let mut reply = ReplySink::new::<ReadResponse>(&mut out, 5).expect("a head");
         let buffer = Memory::host().buffer(64, 1).await;
-        let carried = carry(&mut source, &mut [], &mut reply, buffer, 1000, |_, rest| {
-            cut(64, rest, None)
-        })
+        let carried = carry(
+            &mut source,
+            &mut [],
+            &mut reply,
+            (buffer, None),
+            1000,
+            |_, rest| cut(64, rest, None),
+        )
         .await;
         assert_eq!(carried.moved, 64);
         reply.finish(carried.ending).await.expect("written");
@@ -996,41 +1077,261 @@ mod tests {
         let mut out = Plain(Vec::new());
         let mut reply = ReplySink::new::<ReadResponse>(&mut out, 5).expect("a head");
         let buffer = Memory::host().buffer(64, 1).await;
-        let carried = carry(&mut source, &mut [], &mut reply, buffer, 1000, |_, rest| {
-            cut(64, rest, None)
-        })
+        let carried = carry(
+            &mut source,
+            &mut [],
+            &mut reply,
+            (buffer, None),
+            1000,
+            |_, rest| cut(64, rest, None),
+        )
         .await;
         reply.finish(carried.ending).await.expect("written");
         let frame = Frame::parse(&out.0, &LIMITS).expect("one error reply and nothing after");
         assert_eq!(frame.status(), Ok(-Errno::IO.raw_os_error()));
     }
 
+    /// Fails the write of the second piece.
+    struct Failing(usize);
+
+    impl Sink for Failing {
+        fn write(
+            &mut self,
+            buffer: Buffer,
+            len: usize,
+        ) -> impl Future<Output = Result<Taken, End>> {
+            when_polled(move || {
+                self.0 += 1;
+                if self.0 == 2 {
+                    Err(End::File(Errno::NOSPC))
+                } else {
+                    Ok(Taken { buffer, len })
+                }
+            })
+        }
+    }
+
+    /// With a spare buffer, the next piece is read while the sink writes the
+    /// piece before, and at most one piece is read ahead.
+    #[tokio::test]
+    async fn a_spare_buffer_reads_one_piece_ahead_of_the_sink() {
+        let (mut source, reads) = recording(10 * 64 + 7, None);
+        let expected = source.data.clone();
+        let permits = Arc::new(Semaphore::new(0));
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let pieces = Arc::new(Mutex::new(0));
+        let mut sink = Gated {
+            permits: Arc::clone(&permits),
+            taken: Arc::clone(&taken),
+            pieces: Arc::clone(&pieces),
+        };
+        let memory = Memory::host();
+        let buffers = (memory.buffer(64, 1).await, memory.spare(64, 1));
+        assert!(buffers.1.is_some(), "the host has the memory of the spare");
+        let carrying = tokio::spawn(async move {
+            let mut counting = Counting::default();
+            let carried = carry(
+                &mut source,
+                &mut [&mut counting],
+                &mut sink,
+                buffers,
+                10 * 64 + 7,
+                |_, rest| cut(64, rest, None),
+            )
+            .await;
+            (carried, counting.1)
+        });
+        settle().await;
+        assert_eq!(
+            reads.lock().expect("reads").len(),
+            2,
+            "the next piece is read while the sink waits"
+        );
+        for piece in 1..=11 {
+            permits.add_permits(1);
+            settle().await;
+            let read = reads.lock().expect("reads").len();
+            let written = *pieces.lock().expect("pieces");
+            assert_eq!(written, piece, "the sink took one more piece");
+            assert!(read <= written + 2, "at most two pieces are held");
+        }
+        let (carried, passed) = carrying.await.expect("joined");
+        assert_eq!(carried.moved, 647);
+        assert_eq!(passed, 647, "every piece passed the stages once");
+        assert!(matches!(carried.ending, Ending::Delivered));
+        assert!(carried.buffer.is_some(), "the buffer comes back");
+        assert_eq!(*taken.lock().expect("taken"), expected, "in order");
+    }
+
+    /// The piece read ahead while the write of a piece fails is not written,
+    /// but the stages count it, so the caller drains only the bytes that were
+    /// not read.
+    #[tokio::test]
+    async fn a_sink_that_fails_while_a_piece_is_read_ahead_counts_only_the_written_ones() {
+        let (mut source, reads) = recording(400, None);
+        let memory = Memory::host();
+        let buffers = (memory.buffer(64, 1).await, memory.spare(64, 1));
+        let mut counting = Counting::default();
+        let carried = carry(
+            &mut source,
+            &mut [&mut counting],
+            &mut Failing(0),
+            buffers,
+            400,
+            |_, rest| cut(64, rest, None),
+        )
+        .await;
+        assert_eq!(carried.moved, 64);
+        assert!(matches!(
+            carried.ending,
+            Ending::Failed(End::File(Errno::NOSPC))
+        ));
+        assert_eq!(reads.lock().expect("reads").len(), 3);
+        assert_eq!(counting.1, 3 * 64, "the stages saw every piece read");
+        assert!(
+            carried.buffer.is_some(),
+            "the buffer of the piece read ahead comes back for the drain"
+        );
+    }
+
+    /// A source that fails while the sink writes ends the carry after the piece
+    /// being written, as without a spare buffer.
+    #[tokio::test]
+    async fn a_source_that_fails_while_a_piece_is_written_ends_after_that_piece() {
+        let (mut source, reads) = recording(400, Some(1));
+        let memory = Memory::host();
+        let buffers = (memory.buffer(64, 1).await, memory.spare(64, 1));
+        let mut sink = Gated {
+            permits: Arc::new(Semaphore::new(usize::MAX >> 4)),
+            taken: Arc::default(),
+            pieces: Arc::default(),
+        };
+        let carried = carry(&mut source, &mut [], &mut sink, buffers, 400, |_, rest| {
+            cut(64, rest, None)
+        })
+        .await;
+        assert_eq!(carried.moved, 64, "the piece read before was written");
+        assert!(matches!(
+            carried.ending,
+            Ending::Failed(End::File(Errno::IO))
+        ));
+        assert_eq!(
+            *reads.lock().expect("reads"),
+            [64],
+            "the second read failed"
+        );
+    }
+
+    /// Fills the first piece and fails every later read at the socket end.
+    struct LostAfterFirst(bool);
+
+    impl Source for LostAfterFirst {
+        fn read(
+            &mut self,
+            buffer: Buffer,
+            len: usize,
+        ) -> impl Future<Output = Result<Filled, End>> {
+            when_polled(move || {
+                if std::mem::replace(&mut self.0, true) {
+                    Err(End::Socket(io::ErrorKind::ConnectionReset.into()))
+                } else {
+                    Ok(Filled {
+                        buffer,
+                        len,
+                        then: Then::More,
+                    })
+                }
+            })
+        }
+    }
+
+    /// Takes half of every piece.
+    struct Halving;
+
+    impl Sink for Halving {
+        fn write(
+            &mut self,
+            buffer: Buffer,
+            len: usize,
+        ) -> impl Future<Output = Result<Taken, End>> {
+            when_polled(move || {
+                Ok(Taken {
+                    buffer,
+                    len: len / 2,
+                })
+            })
+        }
+    }
+
+    /// A socket that fails while a piece is read ahead ends the connection
+    /// also where the sink refused or shortened the piece before, so the
+    /// caller does not drain the socket.
+    #[tokio::test]
+    async fn a_socket_that_fails_while_the_sink_stops_ends_the_connection() {
+        let memory = Memory::host();
+        let pieces = |_, rest| cut(64, rest, None);
+        let buffers = (memory.buffer(64, 1).await, memory.spare(64, 1));
+        // `Failing(1)` fails the first write.
+        let refused = carry(
+            &mut LostAfterFirst(false),
+            &mut [],
+            &mut Failing(1),
+            buffers,
+            400,
+            pieces,
+        )
+        .await;
+        assert_eq!(refused.moved, 0);
+        assert!(matches!(refused.ending, Ending::Failed(End::Socket(_))));
+        let buffers = (memory.buffer(64, 1).await, memory.spare(64, 1));
+        let short = carry(
+            &mut LostAfterFirst(false),
+            &mut [],
+            &mut Halving,
+            buffers,
+            400,
+            pieces,
+        )
+        .await;
+        assert_eq!(short.moved, 32, "the half the sink took counts");
+        assert!(matches!(short.ending, Ending::Failed(End::Socket(_))));
+    }
+
+    /// The last piece is written without a read ahead, so the spare buffer
+    /// comes back for the drain when the sink fails on it.
+    #[tokio::test]
+    async fn a_sink_that_fails_on_the_last_piece_gives_back_the_spare_buffer() {
+        let (mut source, _reads) = recording(64, None);
+        let memory = Memory::host();
+        let buffers = (memory.buffer(64, 1).await, memory.spare(64, 1));
+        assert!(buffers.1.is_some(), "the host has the memory of the spare");
+        // `Failing(1)` fails the first write.
+        let carried = carry(
+            &mut source,
+            &mut [],
+            &mut Failing(1),
+            buffers,
+            64,
+            |_, rest| cut(64, rest, None),
+        )
+        .await;
+        assert_eq!(carried.moved, 0);
+        assert!(matches!(
+            carried.ending,
+            Ending::Failed(End::File(Errno::NOSPC))
+        ));
+        assert!(carried.buffer.is_some(), "the spare buffer comes back");
+    }
+
     #[tokio::test]
     async fn a_file_that_fails_on_the_second_piece_answers_the_first_pieces_count() {
-        struct Failing(usize);
-        impl Sink for Failing {
-            fn write(
-                &mut self,
-                buffer: Buffer,
-                len: usize,
-            ) -> impl Future<Output = Result<Taken, End>> {
-                when_polled(move || {
-                    self.0 += 1;
-                    if self.0 == 2 {
-                        Err(End::File(Errno::NOSPC))
-                    } else {
-                        Ok(Taken { buffer, len })
-                    }
-                })
-            }
-        }
         let (mut source, _reads) = recording(200, None);
         let buffer = Memory::host().buffer(64, 1).await;
         let carried = carry(
             &mut source,
             &mut [],
             &mut Failing(0),
-            buffer,
+            (buffer, None),
             200,
             |_, rest| cut(64, rest, None),
         )

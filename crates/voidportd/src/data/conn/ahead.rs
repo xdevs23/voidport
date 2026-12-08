@@ -131,7 +131,7 @@ impl<P: Replies> ReadAhead<'_, P> {
             let Some(buffer) = memory.spare(piece, transfer.memory_alignment()) else {
                 return Ending::Stopped;
             };
-            let carried = wire::carry(source, &mut [], sink, buffer, want, |_, rest| {
+            let carried = wire::carry(source, &mut [], sink, (buffer, None), want, |_, rest| {
                 wire::cut(piece, rest, transfer.offset_alignment())
             })
             .await;

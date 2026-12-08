@@ -120,8 +120,10 @@ impl<T: Eq + Hash, S: BuildHasher> Room for HashSet<T, S> {
 }
 
 /// Every allocation of an attempt goes to the allocator of the process, which
-/// may refuse it. Only [`Memory::obtain`] and [`Memory::optional`] make one,
-/// so each refusal it reports raises the pressure signal there.
+/// may refuse the allocation. Only [`Memory::obtain`], [`Memory::optional`]
+/// and [`Memory::spare_without_pressure`] make an attempt. The first two raise
+/// the pressure signal on each refusal, and
+/// [`Memory::spare_without_pressure`] does not.
 #[derive(Debug)]
 pub struct Attempt<'a> {
     memory: &'a Arc<Memory>,
@@ -345,6 +347,18 @@ impl Memory {
     #[must_use]
     pub fn spare(self: &Arc<Self>, len: usize, alignment: usize) -> Option<Buffer> {
         self.optional(|attempt| attempt.buffer(len, alignment))
+    }
+
+    /// [`Self::spare`] for work that also runs without the buffer. A refusal
+    /// does not raise the pressure signal, so it neither starts a reclaim nor
+    /// closes Arena 2.
+    #[must_use]
+    pub fn spare_without_pressure(
+        self: &Arc<Self>,
+        len: usize,
+        alignment: usize,
+    ) -> Option<Buffer> {
+        Attempt { memory: self }.buffer(len, alignment).ok()
     }
 
     pub fn optional<T>(
@@ -791,6 +805,25 @@ mod tests {
                 !pending(pressure.as_mut()).await,
                 "the refusal raised pressure"
             );
+        });
+    }
+
+    #[test]
+    fn a_refused_spare_without_pressure_is_skipped_and_raises_no_pressure() {
+        alone_on_a_runtime(async || {
+            let memory = Memory::host();
+            let refusal = refusing_buffers_of(64);
+            let mut pressure = std::pin::pin!(memory.pressure());
+            let spare = memory.spare_without_pressure(64, 1);
+            refusal.lift();
+            assert!(spare.is_none());
+            assert_eq!(refusal.refused(), 1);
+            assert_eq!(memory.parked(), 0, "a skipped allocation does not park");
+            assert!(
+                pending(pressure.as_mut()).await,
+                "the refusal raised no pressure"
+            );
+            assert!(memory.spare_without_pressure(64, 1).is_some());
         });
     }
 

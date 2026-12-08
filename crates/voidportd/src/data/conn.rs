@@ -1728,9 +1728,14 @@ async fn read<P: Replies>(connection: Arc<Connection<P>>, bytes: Buffer, reading
         return connection.stop();
     };
     let mut source = FileSource::new(&*connection, first, io, offset);
-    let carried = wire::carry(&mut source, &mut [], &mut reply, buffer, size, |_, rest| {
-        wire::cut(transfer.piece_len(), rest, transfer.offset_alignment())
-    })
+    let carried = wire::carry(
+        &mut source,
+        &mut [],
+        &mut reply,
+        (buffer, None),
+        size,
+        |_, rest| wire::cut(transfer.piece_len(), rest, transfer.offset_alignment()),
+    )
     .await;
     // The piece buffer goes back to the allocator before the closing piece, and
     // so does a first thread a read of no bytes never used.
@@ -1909,6 +1914,18 @@ where
     else {
         return Ok(false);
     };
+    // Where the write spans more than one piece and the host allocates a spare
+    // buffer at once, the next piece is read from the socket while the host
+    // writes the piece before. A refusal does not raise the pressure signal,
+    // since the write also runs one piece at a time without the spare buffer.
+    let spare = (u64::from(data_len) > u64::try_from(transfer.piece_len()).unwrap_or(u64::MAX))
+        .then(|| {
+            connection
+                .plane
+                .memory()
+                .spare_without_pressure(transfer.piece_len(), transfer.memory_alignment())
+        })
+        .flatten();
     let mut source = SocketSource::new(&mut *reader, connection.stopped());
     let mut sink = FileSink::new(&**connection, io, file.write_flags(), offset);
     let (carried, taken) = {
@@ -1917,7 +1934,7 @@ where
             &mut source,
             &mut [&mut counting],
             &mut sink,
-            buffer,
+            (buffer, spare),
             u64::from(data_len),
             |_, rest| wire::cut(transfer.piece_len(), rest, transfer.offset_alignment()),
         )
