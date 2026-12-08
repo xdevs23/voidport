@@ -3821,17 +3821,20 @@ pub(crate) mod tests {
             use std::mem::MaybeUninit;
 
             let changes = inotify::init(CreateFlags::CLOEXEC).expect("an inotify instance");
-            let _watch = inotify::add_watch(&changes, directory, WatchFlags::MOVED_TO)
+            let watch = inotify::add_watch(&changes, directory, WatchFlags::MOVED_TO)
                 .expect("the directory is watched");
             tokio::task::spawn_blocking(move || {
                 let mut buffer = [MaybeUninit::<u8>::uninit(); 4096];
+                // One reader for every event: a read returns all the events
+                // queued, and a new reader would drop those after the first.
+                let mut reader = inotify::Reader::new(&changes, &mut buffer);
                 loop {
-                    let mut reader = inotify::Reader::new(&changes, &mut buffer);
                     match reader.next() {
                         Ok(event)
-                            if event
-                                .file_name()
-                                .is_some_and(|name| name.to_bytes() == expected.as_bytes()) =>
+                            if event.wd() == watch
+                                && event
+                                    .file_name()
+                                    .is_some_and(|name| name.to_bytes() == expected.as_bytes()) =>
                         {
                             return Ok(());
                         }
