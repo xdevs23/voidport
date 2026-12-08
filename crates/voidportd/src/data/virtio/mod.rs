@@ -24,6 +24,7 @@ use super::conn::Channels;
 use super::descriptor_budget::ConnectionDescriptor;
 use super::server::DataPlane;
 use super::session::Peer;
+use super::window_files::WindowFiles;
 
 /// A vhost-user connection and the thread that reads its messages.
 #[derive(Debug)]
@@ -85,12 +86,13 @@ fn start(
     let open = plane.open_connections().open();
     let memory = Arc::clone(plane.memory());
     let window = Arc::new(DaxShmem::new(plane.descriptor_budget()));
+    let files = Arc::clone(plane.leases().window_files());
     let channels = Arc::new(Channels::new(plane, peer, Arc::clone(&window)));
     let let_go = Arc::clone(&socket);
     let thread = std::thread::Builder::new()
         .name("voidport-vhost-user".to_owned())
         .spawn(move || {
-            converse(stream, &channels, memory, window, &runtime);
+            converse(stream, &channels, memory, window, files, &runtime);
             drop(taken(&let_go));
             drop(connection);
             runtime.block_on(channels.close());
@@ -108,6 +110,7 @@ fn converse(
     channels: &Arc<Channels>,
     memory: Arc<Memory>,
     window: Arc<DaxShmem>,
+    window_files: Arc<WindowFiles>,
     runtime: &Handle,
 ) {
     let serving = Serving {
@@ -115,7 +118,11 @@ fn converse(
         memory,
         runtime: runtime.clone(),
     };
-    let device = Arc::new(Mutex::new(Handler::new(Device::new(serving, window))));
+    let device = Arc::new(Mutex::new(Handler::new(Device::new(
+        serving,
+        window,
+        window_files,
+    ))));
     let mut handler = BackendReqHandler::from_stream(stream, Arc::clone(&device));
     let ended = loop {
         if let Err(error) = handler.handle_request() {

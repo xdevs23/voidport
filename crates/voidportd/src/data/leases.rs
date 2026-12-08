@@ -25,12 +25,14 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::AbortHandle;
 use voidport_rules::EffectiveMode;
 use voidport_tasks::Tasks;
+use voidport_vhost::window_files::FileId;
 
-use crate::data::cache::FileCache;
+use crate::data::cache::{FileCache, Unserved};
 use crate::data::delegation::Delegation;
 use crate::data::descriptor_budget::{AskedBack, DescriptorBudget, IdleLease, LeaseSlot};
 use crate::data::node::shrink_if_drained;
 use crate::data::recall::Recalls;
+use crate::data::window_files::{Cut, WindowFiles};
 use crate::host::Description;
 use crate::host::attr::NodeIdentity;
 use crate::host::closes::{Closed, Closes, WatchId};
@@ -122,6 +124,7 @@ pub struct Leases {
     /// The holders kept by [`Self::linger`], given up when the lease thread
     /// ends at the latest.
     lingering: Tasks,
+    window_files: Arc<WindowFiles>,
 }
 
 /// The holders of the leases and the delegations, and what the stop of the
@@ -412,6 +415,7 @@ impl Leases {
             }),
             thread: RwLock::new(Some(rustix::thread::gettid())),
             lingering: Tasks::new("the lease thread"),
+            window_files: WindowFiles::new(),
         });
         let served = Served(Arc::clone(&leases));
         Ok((leases, async move {
@@ -437,8 +441,25 @@ impl Leases {
         self.budget.lease_slot(holder, IdleLease::Granted)
     }
 
+    /// The host files mapped into the windows of the devices.
+    #[must_use]
+    pub fn window_files(&self) -> &Arc<WindowFiles> {
+        &self.window_files
+    }
+
+    /// Readies a cut of the host file of `fd` to `size` bytes
+    /// ([`WindowFiles::cut`]).
+    ///
+    /// # Errors
+    ///
+    /// `fstat` fails, or the wait until the cut can go ahead.
+    pub fn cut_file(&self, fd: BorrowedFd<'_>, size: u64) -> Result<Cut, Unserved> {
+        self.window_files.cut(FileId::of(fd)?, size, self)
+    }
+
     /// The budget whose node slots an open of a lease file evicts where the
     /// host has no descriptor left.
+    #[must_use]
     pub fn descriptor_budget(&self) -> &DescriptorBudget {
         &self.budget
     }
@@ -658,23 +679,26 @@ impl Leases {
         Some(BreakOpen(Arc::clone(self)))
     }
 
-    /// The server stops. From now on no lease, no delegation and no open for
-    /// a break starts, and every lease and delegation is recalled. Returns
-    /// once every guest that can still reply has replied to every recall sent
-    /// to it, and no open for a break is in flight, so no host call waits for
-    /// the break of a lease that a recall could end. The connections stay up
-    /// meanwhile: the recalls reach the guests, their replies come back, and
-    /// the requests they send meanwhile are answered.
+    /// The server stops: it refuses every new lease, delegation, open for a
+    /// break and map of a range into a window, and recalls every lease,
+    /// delegation and range a guest maps into a window
+    /// ([`WindowFiles::recall_all_for_stop`]). Returns once every guest that
+    /// can still reply replied to every recall sent to it, and every open for
+    /// a break ended, so a host call does not wait for the break of a lease
+    /// that a recall could end. The connections stay up meanwhile: the guests
+    /// receive the recalls, the replies come back, and the server answers the
+    /// requests the guests send meanwhile.
     pub async fn recall_all(&self) {
         let holders: Vec<Arc<dyn Breakable>> = {
             let mut files = self.locked();
             files.stopping = true;
             files.holders.values().filter_map(Weak::upgrade).collect()
         };
-        let guests: Vec<Arc<Recalls>> = holders
+        let mut guests: Vec<Arc<Recalls>> = holders
             .into_iter()
             .map(Breakable::recall_for_stop)
             .collect();
+        guests.extend(self.window_files.recall_all_for_stop(self).await);
         for recalls in guests {
             recalls.answered().await;
         }

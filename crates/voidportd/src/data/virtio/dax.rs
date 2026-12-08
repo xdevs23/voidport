@@ -8,7 +8,11 @@
 //! window held, so the vhost-user thread can always empty the window. A range
 //! is claimed under the lock before the frontend is asked, so no two requests
 //! ask for overlapping ranges at once, and a window emptied meanwhile drops
-//! the claim with everything else.
+//! the claim with everything else. A mapped range counts in the files of the
+//! windows ([`crate::data::window_files`]) for as long as it is claimed. A
+//! range is claimed until the frontend took it back, or the window is
+//! emptied, so the file of a range the frontend fails to take back is still
+//! counted.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,6 +30,7 @@ use voidport_proto::ops::dax::WindowAccess;
 use voidport_vhost::device::FS_CACHE_SHMID;
 
 use crate::data::descriptor_budget::DescriptorBudget;
+use crate::data::window_files::{FileInWindow, MapInFlight};
 
 /// The connection of a channel, which owns the ranges it maps. A range whose
 /// connection has stopped belongs to no channel: a request over it takes it
@@ -77,6 +82,9 @@ pub(in crate::data) struct FileRange<'fd> {
     pub(in crate::data) fd_read_only: bool,
     pub(in crate::data) offset: u64,
     pub(in crate::data) access: WindowAccess,
+    /// The map counted in the files of the windows until the frontend
+    /// answered.
+    pub(in crate::data) in_flight: &'fd MapInFlight,
 }
 
 pub(in crate::data) struct DaxShmem {
@@ -114,6 +122,16 @@ enum MapFailure {
     ReadOnlyRefusedProbeLeftMapped,
 }
 
+/// What a request found of the ranges of stopped connections within the
+/// bytes the request covers.
+enum Abandoned<'a> {
+    /// Every such range is gone, and the caller still has the lock.
+    None(MutexGuard<'a, State>),
+    /// The frontend took back each such range, with the lock released
+    /// meanwhile, so the request checks the window again.
+    TakenBack,
+}
+
 /// What became of the page open for writing that tells a refused map of a
 /// descriptor open for reading only apart.
 enum Probe {
@@ -129,6 +147,10 @@ struct Claimed {
     len: u64,
     owner: Owner,
     stage: Stage,
+    /// The range of the file the claim maps, counted from the answer of the
+    /// frontend on. A page left mapped by a probe maps no file the server
+    /// shares.
+    file: Option<FileInWindow>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,9 +186,10 @@ impl State {
             .map(|(offset, claimed)| (*offset, claimed))
     }
 
-    /// Removes the mapped ranges over `start..end` whose connection has
-    /// stopped, for the caller to take back from the frontend.
-    fn take_abandoned(&mut self, start: u64, end: u64) -> Vec<WindowRange> {
+    /// Marks the mapped ranges over `start..end` whose connection has
+    /// stopped as being unmapped, for the caller to take back from the
+    /// frontend.
+    fn mark_abandoned(&mut self, start: u64, end: u64) -> Vec<WindowRange> {
         let abandoned: Vec<WindowRange> = self
             .overlapping(start, end)
             .filter(|(_, claimed)| claimed.stage == Stage::Mapped && claimed.owner.has_stopped())
@@ -176,9 +199,49 @@ impl State {
             })
             .collect();
         for range in &abandoned {
-            let _taken = self.ranges.remove(&range.offset);
+            if let Some(claimed) = self.ranges.get_mut(&range.offset) {
+                claimed.stage = Stage::Unmapping;
+            }
         }
         abandoned
+    }
+
+    /// Settles the ranges being unmapped as `unmaps` tells: a range the
+    /// frontend took back is removed, and returned for the caller to drop
+    /// with the lock released, and a range the frontend failed to take back
+    /// is marked mapped again.
+    fn settle_unmaps(&mut self, unmaps: &[(WindowRange, io::Result<()>)]) -> Vec<Claimed> {
+        let mut removed = Vec::new();
+        for (range, unmapped) in unmaps {
+            match unmapped {
+                Ok(()) => removed.extend(self.ranges.remove(&range.offset)),
+                Err(_) => {
+                    if let Some(claimed) = self.ranges.get_mut(&range.offset) {
+                        claimed.stage = Stage::Mapped;
+                    }
+                }
+            }
+        }
+        removed
+    }
+
+    /// The claim at `at` whose range of a file is `range_id`
+    /// ([`FileInWindow::id`]).
+    fn claim_of_range(&mut self, at: WindowRange, range_id: u64) -> Option<&mut Claimed> {
+        self.ranges.get_mut(&at.offset).filter(|claimed| {
+            claimed
+                .file
+                .as_ref()
+                .is_some_and(|file| file.id() == range_id)
+        })
+    }
+
+    /// The stage of the range `at`, while `owner` claims exactly that range.
+    fn held_by(&self, owner: &Owner, at: WindowRange) -> Option<Stage> {
+        self.ranges
+            .get(&at.offset)
+            .filter(|claimed| claimed.owner.same_connection(owner) && claimed.len == at.len)
+            .map(|claimed| claimed.stage)
     }
 
     /// The frontend emptied its window as well, or a lost frontend no longer
@@ -227,9 +290,10 @@ impl DaxShmem {
     /// `EINVAL` for a range not on page boundaries, `EBUSY` for a range that
     /// shares a byte with a range of another connection that has not stopped,
     /// and the errno of the frontend, or `EIO`, when the frontend fails the
-    /// map.
+    /// map, or fails to take back a range of a stopped connection the map
+    /// covers.
     pub(in crate::data) fn map(
-        &self,
+        self: &Arc<Self>,
         owner: &Owner,
         at: WindowRange,
         file: FileRange<'_>,
@@ -242,8 +306,8 @@ impl DaxShmem {
             return Err(Errno::INVAL);
         }
         let end = at.end()?;
-        let (frontend, emptied, abandoned) = {
-            let mut state = self.settled_over(at.offset, end);
+        let (frontend, emptied) = loop {
+            let state = self.settled_over(at.offset, end);
             let frontend = state.frontend.clone().ok_or(Errno::NODEV)?;
             if file.fd_read_only && state.read_only_unsupported {
                 return Err(Errno::OPNOTSUPP);
@@ -254,7 +318,11 @@ impl DaxShmem {
             {
                 return Err(Errno::BUSY);
             }
-            let abandoned = state.take_abandoned(at.offset, end);
+            let Abandoned::None(mut state) =
+                self.take_back_abandoned(state, &frontend, at.offset, end)?
+            else {
+                continue;
+            };
             // A BTreeMap insert cannot return an error, so a refusal of its
             // node aborts the process.
             let _vacant = state.ranges.insert(
@@ -263,9 +331,10 @@ impl DaxShmem {
                     len: at.len,
                     owner: owner.clone(),
                     stage: Stage::Mapping,
+                    file: None,
                 },
             );
-            (frontend, state.emptied, abandoned)
+            break (frontend, state.emptied);
         };
         let flags = match file.access {
             WindowAccess::Read => VhostUserMMapFlags::empty(),
@@ -279,7 +348,7 @@ impl DaxShmem {
             len: at.len,
             flags: flags.bits(),
         };
-        let mapped = self.ask_map(&frontend, &abandoned, &request, file, emptied);
+        let mapped = self.ask_map(&frontend, &request, file, emptied);
         let mut state = self.state();
         self.settled.notify_all();
         if state.emptied != emptied {
@@ -289,6 +358,11 @@ impl DaxShmem {
             Ok(()) => {
                 if let Some(claimed) = state.ranges.get_mut(&at.offset) {
                     claimed.stage = Stage::Mapped;
+                    claimed.file = Some(file.in_flight.mapped(
+                        file.offset..file.offset.saturating_add(at.len),
+                        Arc::downgrade(self),
+                        at,
+                    ));
                 }
                 return Ok(());
             }
@@ -301,6 +375,7 @@ impl DaxShmem {
                 len: page,
                 owner: Owner::stopped(owner.channel),
                 stage: Stage::Mapped,
+                file: None,
             };
         } else {
             let _unclaimed = state.ranges.remove(&at.offset);
@@ -314,20 +389,18 @@ impl DaxShmem {
         }
     }
 
-    /// Asks the frontend to take back `abandoned` and to map `request`. A map
-    /// of a descriptor open for reading only that the frontend fails is told
-    /// apart from a frontend that maps nothing, such as one that stops, by a
-    /// map of a page open for writing at the same place, while the window was
-    /// not emptied since `emptied`.
+    /// Asks the frontend to map `request`. A map of a descriptor open for
+    /// reading only that the frontend fails is told apart from a frontend
+    /// that maps nothing, such as one that stops, by a map of a page open for
+    /// writing at the same place, while the window was not emptied since
+    /// `emptied`.
     fn ask_map(
         &self,
         frontend: &Backend,
-        abandoned: &[WindowRange],
         request: &VhostUserMMap,
         file: FileRange<'_>,
         emptied: u64,
     ) -> Result<(), MapFailure> {
-        take_back(frontend, abandoned).map_err(MapFailure::Failed)?;
         match frontend.shmem_map(request, &file.fd) {
             Ok(_acked_with_zero) => Ok(()),
             Err(refused) if file.fd_read_only && self.unemptied_since(emptied) => Err(
@@ -349,23 +422,19 @@ impl DaxShmem {
     /// has not stopped has mapped a byte of the range, `EINVAL` when `at`
     /// covers part of a range of `owner` but is not exactly that range,
     /// `EBUSY` while that range is being mapped or taken back, and the errno
-    /// of the frontend, or `EIO`, when the frontend fails the unmap.
+    /// of the frontend, or `EIO`, when the frontend fails the unmap, or fails
+    /// to take back a range of a stopped connection the unmap covers.
     pub(in crate::data) fn unmap(&self, owner: &Owner, at: WindowRange) -> Result<(), Errno> {
         let end = at.end()?;
-        let (frontend, emptied, abandoned, own) = {
-            let mut state = self.settled_over(at.offset, end);
+        let (frontend, emptied) = loop {
+            let state = self.settled_over(at.offset, end);
             let frontend = state.frontend.clone().ok_or(Errno::NODEV)?;
             if state.overlapping(at.offset, end).any(|(_, claimed)| {
                 !claimed.owner.same_connection(owner) && !claimed.owner.has_stopped()
             }) {
                 return Err(Errno::PERM);
             }
-            let exact = state
-                .ranges
-                .get(&at.offset)
-                .filter(|claimed| claimed.owner.same_connection(owner) && claimed.len == at.len)
-                .map(|claimed| claimed.stage);
-            let own = match exact {
+            let own = match state.held_by(owner, at) {
                 Some(Stage::Mapped) => true,
                 Some(Stage::Mapping | Stage::Unmapping) => return Err(Errno::BUSY),
                 None if state
@@ -376,43 +445,56 @@ impl DaxShmem {
                 }
                 None => false,
             };
-            if own && let Some(claimed) = state.ranges.get_mut(&at.offset) {
+            let Abandoned::None(mut state) =
+                self.take_back_abandoned(state, &frontend, at.offset, end)?
+            else {
+                continue;
+            };
+            if !own {
+                return Ok(());
+            }
+            if let Some(claimed) = state.ranges.get_mut(&at.offset) {
                 claimed.stage = Stage::Unmapping;
             }
-            let abandoned = state.take_abandoned(at.offset, end);
-            (frontend, state.emptied, abandoned, own)
+            break (frontend, state.emptied);
         };
-        let unmapped = take_back(&frontend, &abandoned).and_then(|()| {
-            if own {
-                frontend
-                    .shmem_unmap(&unmap_request(at))
-                    .map(|_acked_with_zero| ())
-            } else {
-                Ok(())
-            }
-        });
-        let mut state = self.state();
-        self.settled.notify_all();
-        if state.emptied != emptied || !own {
-            return unmapped.map_err(|error| convert_to_errno(&error));
-        }
-        match unmapped {
-            Ok(()) => {
-                let _unmapped = state.ranges.remove(&at.offset);
-                Ok(())
-            }
-            Err(error) => {
-                if let Some(claimed) = state.ranges.get_mut(&at.offset) {
-                    claimed.stage = Stage::Mapped;
-                }
-                Err(convert_to_errno(&error))
-            }
-        }
+        self.unmap_each(&frontend, emptied, &[at])
     }
 
-    /// `owner` has stopped and has no request left. A range the frontend
-    /// fails to take back is dropped all the same: no request of the owner
-    /// can name it again.
+    /// Takes back the range `at` whose range of a file is `range_id`
+    /// ([`FileInWindow::id`]), for the server, once every call to the
+    /// frontend over the range returned. When the range is gone, such as a
+    /// range taken back already or a range of a window emptied since, the
+    /// call returns at once. Blocks on the frontend.
+    ///
+    /// # Errors
+    ///
+    /// The errno of the frontend, or `EIO`, when the frontend fails the
+    /// unmap: the range is then still mapped, and the file still counted.
+    pub(in crate::data) fn take_back(&self, at: WindowRange, range_id: u64) -> Result<(), Errno> {
+        let mut state = self
+            .settled
+            .wait_while(self.state(), |state| {
+                state
+                    .claim_of_range(at, range_id)
+                    .is_some_and(|claimed| claimed.stage != Stage::Mapped)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(frontend) = state.frontend.clone() else {
+            return Ok(());
+        };
+        let Some(claimed) = state.claim_of_range(at, range_id) else {
+            return Ok(());
+        };
+        claimed.stage = Stage::Unmapping;
+        let emptied = state.emptied;
+        drop(state);
+        self.unmap_each(&frontend, emptied, &[at])
+    }
+
+    /// `owner` has stopped and has no request left. The stopped connection
+    /// still claims a range the frontend fails to take back: the next request
+    /// over the range takes it back, and so does a cut of the file.
     pub(in crate::data) fn unmap_all(&self, owner: &Owner) {
         let (frontend, emptied, ranges) = {
             let mut state = self.state();
@@ -435,26 +517,111 @@ impl DaxShmem {
             }
             (state.frontend.clone(), state.emptied, ranges)
         };
-        if let Some(frontend) = frontend {
-            for &range in &ranges {
-                if let Err(error) = frontend.shmem_unmap(&unmap_request(range)) {
-                    tracing::warn!(
-                        %error,
-                        channel = owner.channel.0,
-                        offset = range.offset,
-                        len = range.len,
-                        "the frontend failed to unmap a range of an ended channel"
-                    );
-                }
+        let unmaps: Vec<(WindowRange, io::Result<()>)> = ranges
+            .into_iter()
+            .map(|range| {
+                let unmapped = frontend.as_ref().map_or(Ok(()), |frontend| {
+                    frontend
+                        .shmem_unmap(&unmap_request(range))
+                        .map(|_acked_with_zero| ())
+                });
+                (range, unmapped)
+            })
+            .collect();
+        // A window emptied meanwhile let go of the ranges the frontend failed
+        // to take back.
+        if self.settle_unmaps(emptied, &unmaps) {
+            return;
+        }
+        for (range, unmapped) in &unmaps {
+            if let Err(error) = unmapped {
+                tracing::warn!(
+                    %error,
+                    channel = owner.channel.0,
+                    offset = range.offset,
+                    len = range.len,
+                    "the frontend failed to unmap a range of an ended channel"
+                );
             }
         }
+    }
+
+    /// Takes back the mapped ranges over `start..end` whose connection has
+    /// stopped. Each range is claimed, with the file counted, until the
+    /// frontend took the range back. A range the frontend fails to take back
+    /// is claimed as before.
+    ///
+    /// # Errors
+    ///
+    /// The errno of the frontend, or `EIO`, when it fails to take back a
+    /// range.
+    fn take_back_abandoned<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        frontend: &Backend,
+        start: u64,
+        end: u64,
+    ) -> Result<Abandoned<'a>, Errno> {
+        let abandoned = state.mark_abandoned(start, end);
+        if abandoned.is_empty() {
+            return Ok(Abandoned::None(state));
+        }
+        let emptied = state.emptied;
+        drop(state);
+        self.unmap_each(frontend, emptied, &abandoned)?;
+        Ok(Abandoned::TakenBack)
+    }
+
+    /// Asks the frontend to take back each of `ranges`, which are being
+    /// unmapped since the window was emptied `emptied` times, and settles
+    /// them. A window emptied meanwhile let go of every range, also of one
+    /// the frontend failed to take back, such as on a frontend that went
+    /// away during the call.
+    ///
+    /// # Errors
+    ///
+    /// The errno of the frontend, or `EIO`, for the first range it fails to
+    /// take back while the window was not emptied.
+    fn unmap_each(
+        &self,
+        frontend: &Backend,
+        emptied: u64,
+        ranges: &[WindowRange],
+    ) -> Result<(), Errno> {
+        let unmaps: Vec<(WindowRange, io::Result<()>)> = ranges
+            .iter()
+            .map(|&range| {
+                let unmapped = frontend
+                    .shmem_unmap(&unmap_request(range))
+                    .map(|_acked_with_zero| ());
+                (range, unmapped)
+            })
+            .collect();
+        if self.settle_unmaps(emptied, &unmaps) {
+            return Ok(());
+        }
+        unmaps
+            .iter()
+            .find_map(|(_, unmapped)| unmapped.as_ref().err())
+            .map_or(Ok(()), |error| Err(convert_to_errno(error)))
+    }
+
+    /// Settles the ranges being unmapped as `unmaps` tells
+    /// ([`State::settle_unmaps`]), unless the window was emptied since it
+    /// was emptied `emptied` times, which dropped them. Returns whether it
+    /// was.
+    fn settle_unmaps(&self, emptied: u64, unmaps: &[(WindowRange, io::Result<()>)]) -> bool {
         let mut state = self.state();
         self.settled.notify_all();
-        if state.emptied == emptied {
-            for range in ranges {
-                let _unmapped = state.ranges.remove(&range.offset);
-            }
-        }
+        let emptied_since = state.emptied != emptied;
+        let removed = if emptied_since {
+            Vec::new()
+        } else {
+            state.settle_unmaps(unmaps)
+        };
+        drop(state);
+        drop(removed);
+        emptied_since
     }
 
     /// A call to the frontend over a range of a stopped connection returns
@@ -506,14 +673,6 @@ impl ChannelDax {
     pub(in crate::data) fn unmap_all(&self) {
         self.shmem.unmap_all(&self.owner);
     }
-}
-
-fn take_back(frontend: &Backend, abandoned: &[WindowRange]) -> io::Result<()> {
-    abandoned.iter().try_for_each(|&range| {
-        frontend
-            .shmem_unmap(&unmap_request(range))
-            .map(|_acked_with_zero| ())
-    })
 }
 
 /// Asks the frontend to map a page of an anonymous file open for reading and
@@ -584,8 +743,13 @@ mod tests {
 
     use vhost::vhost_user::VhostUserFrontendReqHandler;
     use voidport_keeper::channel::BackendChannel;
+    use voidport_vhost::window_files::{FileId, WindowFiles as _};
 
     use super::*;
+    use crate::data::cache::Unserved;
+    use crate::data::leases::Leases;
+    use crate::data::recall::Recalls;
+    use crate::data::window_files::{SessionNode, WindowFiles};
 
     struct StoppableConnection {
         owner: Owner,
@@ -607,14 +771,14 @@ mod tests {
     }
 
     /// A window without a frontend.
-    fn unattached() -> DaxShmem {
-        DaxShmem::new(&DescriptorBudget::new(1))
+    fn unattached() -> Arc<DaxShmem> {
+        Arc::new(DaxShmem::new(&DescriptorBudget::new(1)))
     }
 
     /// The channel agrees on no answers, so each request is only written to
     /// a frontend that reads nothing. Dropping the returned end breaks the
     /// channel.
-    fn attached() -> (DaxShmem, UnixStream) {
+    fn attached() -> (Arc<DaxShmem>, UnixStream) {
         let (ours, frontend) = UnixStream::pair().expect("a socket pair");
         let shmem = unattached();
         shmem.attach(Backend::from_stream(ours), VhostUserProtocolFeatures::SHMEM);
@@ -632,34 +796,94 @@ mod tests {
         }
     }
 
-    fn read_only(file: &File) -> FileRange<'_> {
+    /// A file whose maps are counted in files of windows of their own.
+    struct HandedFile {
+        file: File,
+        files: Arc<WindowFiles>,
+        in_flight: MapInFlight,
+    }
+
+    impl HandedFile {
+        fn new(file: File) -> Self {
+            let files = WindowFiles::new();
+            let node = SessionNode {
+                recalls: Recalls::new(),
+                node_id: 1,
+            };
+            let id = FileId::of(&file).expect("the file is told apart");
+            let in_flight = files.start_map(id, node).expect("no cut of the file");
+            Self {
+                file,
+                files,
+                in_flight,
+            }
+        }
+
+        /// The file once the frontend answered its map.
+        fn answered(self) -> AnsweredFile {
+            let id = FileId::of(&self.file).expect("the file is told apart");
+            drop(self.in_flight);
+            AnsweredFile {
+                files: self.files,
+                id,
+            }
+        }
+    }
+
+    struct AnsweredFile {
+        files: Arc<WindowFiles>,
+        id: FileId,
+    }
+
+    impl AnsweredFile {
+        fn mapped(&self) -> bool {
+            self.files.maps(self.id)
+        }
+    }
+
+    fn read_only(file: &HandedFile) -> FileRange<'_> {
         FileRange {
-            fd: file.as_fd(),
+            fd: file.file.as_fd(),
             fd_read_only: true,
             offset: 0,
             access: WindowAccess::Read,
+            in_flight: &file.in_flight,
         }
     }
 
-    fn read_write(file: &File) -> FileRange<'_> {
+    fn read_write(file: &HandedFile) -> FileRange<'_> {
         FileRange {
-            fd: file.as_fd(),
+            fd: file.file.as_fd(),
             fd_read_only: false,
             offset: 0,
             access: WindowAccess::ReadWrite,
+            in_flight: &file.in_flight,
         }
     }
 
-    fn scratch_file() -> File {
-        File::open("/dev/null").expect("a file to hand over")
+    fn scratch_file() -> HandedFile {
+        HandedFile::new(File::open("/dev/null").expect("a file to hand over"))
     }
 
-    fn writable_scratch_file() -> File {
-        File::options()
-            .read(true)
-            .write(true)
-            .open("/dev/null")
-            .expect("a file open for writing to hand over")
+    fn writable_scratch_file() -> HandedFile {
+        HandedFile::new(
+            File::options()
+                .read(true)
+                .write(true)
+                .open("/dev/null")
+                .expect("a file open for writing to hand over"),
+        )
+    }
+
+    /// The range of a file that the claim at `at` maps.
+    fn range_id(shmem: &DaxShmem, at: WindowRange) -> u64 {
+        shmem
+            .state()
+            .ranges
+            .get(&at.offset)
+            .and_then(|claimed| claimed.file.as_ref())
+            .map(FileInWindow::id)
+            .expect("a range of a file is mapped there")
     }
 
     fn channels_by_offset(shmem: &DaxShmem) -> Vec<(u64, u64)> {
@@ -835,6 +1059,8 @@ mod tests {
         failing_unmaps: usize,
         maps: Mutex<Vec<bool>>,
         unmaps: Mutex<Vec<WindowRange>>,
+        /// Runs during the next unmap, before the frontend answers it.
+        during_next_unmap: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl AnsweringFrontend {
@@ -850,6 +1076,13 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
+        }
+
+        fn during_next_unmap(&self, during: impl FnOnce() + Send + 'static) {
+            *self
+                .during_next_unmap
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(during));
         }
     }
 
@@ -867,6 +1100,14 @@ mod tests {
         }
 
         fn shmem_unmap(&self, request: &VhostUserMMap) -> io::Result<u64> {
+            let during = self
+                .during_next_unmap
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(during) = during {
+                during();
+            }
             let mut unmaps = self.unmaps.lock().unwrap_or_else(PoisonError::into_inner);
             unmaps.push(WindowRange {
                 offset: request.shm_offset,
@@ -883,7 +1124,7 @@ mod tests {
     /// A window whose frontend answers each request, served until the
     /// window is dropped.
     struct AnsweredWindow {
-        shmem: DaxShmem,
+        shmem: Arc<DaxShmem>,
         frontend: Arc<AnsweringFrontend>,
         channel: Option<BackendChannel>,
     }
@@ -899,6 +1140,7 @@ mod tests {
                 failing_unmaps,
                 maps: Mutex::default(),
                 unmaps: Mutex::default(),
+                during_next_unmap: Mutex::default(),
             });
             let (channel, handed) =
                 BackendChannel::serve(Arc::clone(&frontend), true, "test-frontend")
@@ -1035,5 +1277,270 @@ mod tests {
             shmem.map(&one.owner, range(4, 1), read_only(&file)),
             Err(Errno::NODEV)
         );
+    }
+
+    #[test]
+    fn a_mapped_range_counts_in_the_files_of_the_windows_until_the_server_takes_it_back() {
+        let window = AnsweredWindow::new(Refuses::ReadOnly);
+        let one = StoppableConnection::new(1);
+        let file = writable_scratch_file();
+        window
+            .shmem
+            .map(&one.owner, range(2, 1), read_write(&file))
+            .expect("the range maps");
+        let file = file.answered();
+        assert!(file.mapped(), "the range is held by the window");
+
+        let id = range_id(&window.shmem, range(2, 1));
+        assert_eq!(window.shmem.take_back(range(2, 1), id), Ok(()));
+        assert_eq!(window.frontend.unmaps(), [range(2, 1)]);
+        assert!(!file.mapped(), "the window let go of the range");
+        assert_eq!(channels_by_offset(&window.shmem), []);
+        assert_eq!(
+            window.shmem.take_back(range(2, 1), id),
+            Ok(()),
+            "a range taken back already"
+        );
+        assert_eq!(
+            window.frontend.unmaps().len(),
+            1,
+            "the frontend was asked nothing more"
+        );
+    }
+
+    #[test]
+    fn a_map_the_frontend_fails_counts_in_no_window_once_answered() {
+        let window = AnsweredWindow::new(Refuses::Everything);
+        let one = StoppableConnection::new(1);
+        let file = writable_scratch_file();
+        assert_eq!(
+            window.shmem.map(&one.owner, range(0, 1), read_write(&file)),
+            Err(Errno::IO)
+        );
+        assert!(!file.answered().mapped());
+    }
+
+    #[test]
+    fn an_emptied_window_lets_go_of_its_files() {
+        let (shmem, _frontend) = attached();
+        let one = StoppableConnection::new(1);
+        let file = writable_scratch_file();
+        shmem
+            .map(&one.owner, range(0, 1), read_write(&file))
+            .expect("one maps");
+        let file = file.answered();
+        assert!(file.mapped());
+        shmem.detach();
+        assert!(!file.mapped());
+    }
+
+    #[tokio::test]
+    async fn a_cut_has_the_server_take_back_a_range_the_guest_keeps_past_its_recall() {
+        let (leases, serving) =
+            Leases::serve_here(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+                .expect("the leases are served");
+        let serving = tokio::spawn(serving);
+        let window = AnsweredWindow::new(Refuses::ReadOnly);
+        let one = StoppableConnection::new(1);
+        let file = writable_scratch_file();
+        window
+            .shmem
+            .map(&one.owner, range(2, 1), read_write(&file))
+            .expect("the range maps");
+        let file = file.answered();
+        let cut = |size| match file.files.cut(file.id, size, &leases) {
+            Err(Unserved::Postponed(postponed)) => postponed,
+            other => panic!("the cut was not postponed: {other:?}"),
+        };
+
+        let recalled = cut(0);
+        assert_eq!(
+            recalled.ended().await,
+            Ok(()),
+            "a session that never subscribed is past its recall at once"
+        );
+        let taking_back = cut(0);
+        assert_eq!(taking_back.ended().await, Ok(()));
+        assert_eq!(window.frontend.unmaps(), [range(2, 1)]);
+        assert!(!file.mapped(), "the window let go of the range");
+        assert_eq!(channels_by_offset(&window.shmem), []);
+        assert!(
+            file.files.cut(file.id, 0, &leases).is_ok(),
+            "nothing is mapped past the new size"
+        );
+        serving.abort();
+    }
+
+    #[test]
+    fn a_take_back_leaves_a_range_mapped_later_at_the_same_place() {
+        let window = AnsweredWindow::new(Refuses::ReadOnly);
+        let one = StoppableConnection::new(1);
+        let file = writable_scratch_file();
+        window
+            .shmem
+            .map(&one.owner, range(2, 1), read_write(&file))
+            .expect("the first range maps");
+        let taken = range_id(&window.shmem, range(2, 1));
+        assert_eq!(window.shmem.unmap(&one.owner, range(2, 1)), Ok(()));
+        window
+            .shmem
+            .map(&one.owner, range(2, 1), read_write(&file))
+            .expect("the next range maps at the same place");
+        assert_ne!(range_id(&window.shmem, range(2, 1)), taken);
+        let file = file.answered();
+
+        assert_eq!(
+            window.shmem.take_back(range(2, 1), taken),
+            Ok(()),
+            "the range is gone already"
+        );
+        assert_eq!(
+            window.frontend.unmaps(),
+            [range(2, 1)],
+            "only the unmap of the owner reached the frontend"
+        );
+        assert!(file.mapped(), "the next range stays mapped");
+        assert_eq!(channels_by_offset(&window.shmem), [(pages(2), 1)]);
+    }
+
+    #[test]
+    fn a_take_back_of_a_range_of_an_emptied_window_asks_the_frontend_nothing() {
+        let window = AnsweredWindow::new(Refuses::ReadOnly);
+        let one = StoppableConnection::new(1);
+        let file = writable_scratch_file();
+        window
+            .shmem
+            .map(&one.owner, range(2, 1), read_write(&file))
+            .expect("the range maps");
+        let id = range_id(&window.shmem, range(2, 1));
+        window.shmem.detach();
+        assert_eq!(window.shmem.take_back(range(2, 1), id), Ok(()));
+        assert_eq!(window.frontend.unmaps(), []);
+        assert!(!file.answered().mapped());
+    }
+
+    #[test]
+    fn a_range_the_frontend_fails_to_take_back_stays_mapped_with_its_file_counted() {
+        let window = AnsweredWindow::failing_unmaps(Refuses::ReadOnly, 1);
+        let one = StoppableConnection::new(1);
+        let file = writable_scratch_file();
+        window
+            .shmem
+            .map(&one.owner, range(2, 1), read_write(&file))
+            .expect("the range maps");
+        let file = file.answered();
+        let id = range_id(&window.shmem, range(2, 1));
+
+        assert_eq!(window.shmem.take_back(range(2, 1), id), Err(Errno::IO));
+        assert!(file.mapped(), "the file stays counted");
+        {
+            let state = window.shmem.state();
+            let kept = state.ranges.get(&pages(2)).expect("the range stays");
+            assert_eq!(kept.stage, Stage::Mapped);
+        }
+        assert_eq!(window.shmem.take_back(range(2, 1), id), Ok(()));
+        assert_eq!(window.frontend.unmaps(), [range(2, 1), range(2, 1)]);
+        assert!(!file.mapped());
+    }
+
+    #[test]
+    fn a_take_back_the_frontend_fails_while_the_window_is_emptied_lets_go_of_the_range() {
+        let window = AnsweredWindow::failing_unmaps(Refuses::ReadOnly, 1);
+        let one = StoppableConnection::new(1);
+        let file = writable_scratch_file();
+        window
+            .shmem
+            .map(&one.owner, range(2, 1), read_write(&file))
+            .expect("the range maps");
+        let file = file.answered();
+        let id = range_id(&window.shmem, range(2, 1));
+        let shmem = Arc::downgrade(&window.shmem);
+        window.frontend.during_next_unmap(move || {
+            if let Some(shmem) = shmem.upgrade() {
+                shmem.detach();
+            }
+        });
+
+        assert_eq!(
+            window.shmem.take_back(range(2, 1), id),
+            Ok(()),
+            "the emptied window holds the range no more"
+        );
+        assert_eq!(window.frontend.unmaps(), [range(2, 1)]);
+        assert!(!file.mapped());
+    }
+
+    #[test]
+    fn a_range_of_a_stopped_connection_the_frontend_fails_to_take_back_keeps_its_file_counted() {
+        let window = AnsweredWindow::failing_unmaps(Refuses::ReadOnly, 2);
+        let (lost, next) = (StoppableConnection::new(1), StoppableConnection::new(2));
+        let (file, other) = (writable_scratch_file(), writable_scratch_file());
+        window
+            .shmem
+            .map(&lost.owner, range(0, 2), read_write(&file))
+            .expect("the lost connection maps");
+        let file = file.answered();
+        lost.stop();
+        window.shmem.unmap_all(&lost.owner);
+        assert!(file.mapped(), "the unmap of the ended channel failed");
+        assert_eq!(channels_by_offset(&window.shmem), [(0, 1)]);
+
+        assert_eq!(
+            window
+                .shmem
+                .map(&next.owner, range(1, 1), read_write(&other)),
+            Err(Errno::IO),
+            "the abandoned range was not taken back"
+        );
+        assert!(file.mapped(), "the file stays counted");
+        assert_eq!(channels_by_offset(&window.shmem), [(0, 1)]);
+
+        window
+            .shmem
+            .map(&next.owner, range(1, 1), read_write(&other))
+            .expect("the abandoned range is taken back, and the range maps");
+        assert!(!file.mapped(), "the window let go of the abandoned range");
+        assert_eq!(channels_by_offset(&window.shmem), [(pages(1), 2)]);
+        assert_eq!(
+            window.frontend.unmaps(),
+            [range(0, 2), range(0, 2), range(0, 2)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cut_fails_while_the_frontend_fails_to_take_back_a_range() {
+        let (leases, serving) =
+            Leases::serve_here(DescriptorBudget::new(1), tokio::runtime::Handle::current())
+                .expect("the leases are served");
+        let serving = tokio::spawn(serving);
+        let window = AnsweredWindow::failing_unmaps(Refuses::ReadOnly, 1);
+        let one = StoppableConnection::new(1);
+        let file = writable_scratch_file();
+        window
+            .shmem
+            .map(&one.owner, range(2, 1), read_write(&file))
+            .expect("the range maps");
+        let file = file.answered();
+        let cut = |size| match file.files.cut(file.id, size, &leases) {
+            Err(Unserved::Postponed(postponed)) => postponed,
+            other => panic!("the cut was not postponed: {other:?}"),
+        };
+
+        let recalled = cut(0);
+        assert_eq!(recalled.ended().await, Ok(()), "past the recall at once");
+        let failed = cut(0);
+        assert_eq!(
+            failed.ended().await,
+            Err(Errno::IO),
+            "the frontend failed the unmap"
+        );
+        assert!(file.mapped(), "the file stays counted");
+        assert_eq!(channels_by_offset(&window.shmem), [(pages(2), 1)]);
+        let taking_back = cut(0);
+        assert_eq!(taking_back.ended().await, Ok(()));
+        assert!(!file.mapped());
+        drop((recalled, failed, taking_back));
+        assert!(file.files.cut(file.id, 0, &leases).is_ok());
+        serving.abort();
     }
 }

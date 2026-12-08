@@ -13,6 +13,7 @@ use crate::data::descriptor_budget::AskedBack;
 use crate::data::leases::Writer;
 use crate::data::recall::Delivery;
 use crate::data::unnamed::NodeFd;
+use crate::data::window_files::{SessionNode, WindowWait};
 use crate::host::lease::Kind;
 use crate::host::{Description, Io, Transfer};
 
@@ -39,6 +40,9 @@ enum Delay {
     /// The recalls of the immutable delegations of the files that the request
     /// changes, which end before the change reaches the host.
     Recalls(Vec<Arc<Delegation>>),
+    /// The ranges of a file mapped into the windows of the devices, which a
+    /// cut of the file and a map of a range of it wait for.
+    Window(WindowWait),
 }
 
 /// The cache of a file delays the request.
@@ -242,15 +246,22 @@ impl Grant {
     }
 
     /// [`Self::io`] for a range of the file the frontend maps into the window
-    /// of the guest, which only a lease covers: the guest reads and writes the
-    /// range without asking, and a host change of the file under it, such as
-    /// a truncation, would fault the guest. So it is mapped only while the
-    /// lease is held, and waits while the lease is gained again. While the
-    /// lease is recalled it fails with `EAGAIN` at once: the guest answers the
-    /// recall only once its maps in flight end.
+    /// of the guest, which the guest reads and writes without asking. Through
+    /// a handle that caches the pages, the range is mapped only while the
+    /// lease is held, and waits while the lease is gained again: the recall of
+    /// the lease takes it back. While the lease is recalled it fails with
+    /// `EAGAIN` at once: the guest answers the recall only once its maps in
+    /// flight end. Through an uncached handle, the guest maps the range only
+    /// while it can be told to take it back before the server cuts the file
+    /// ([`crate::data::window_files`]), and through the description of the
+    /// session, as any other request of the handle.
     pub fn window(&self) -> Result<Io, Unserved> {
         if self.pages == Pages::Uncached {
-            return Err(Errno::NODEV.into());
+            return match self.cache.recalls.delivery() {
+                Delivery::Possible => self.io(),
+                Delivery::Pending => Err(self.cache.wait_until(Until::Renewed).into()),
+                Delivery::Impossible => Err(Errno::NODEV.into()),
+            };
         }
         let mut state = self.cache.locked();
         match state.lease {
@@ -268,6 +279,16 @@ impl Grant {
                 )
                 .into()),
             Lease::Closed | Lease::Open(_) | Lease::Wanted { .. } => Err(Errno::NODEV.into()),
+        }
+    }
+
+    /// The node of the file in the session, by which the guest is told to
+    /// take back the ranges it maps of the file.
+    #[must_use]
+    pub fn session_node(&self) -> SessionNode {
+        SessionNode {
+            recalls: Arc::clone(&self.cache.recalls),
+            node_id: self.cache.node_id,
         }
     }
 
@@ -370,7 +391,16 @@ impl Postponed {
         self
     }
 
-    /// See [`CacheWait::ended`]. A wait for recalls ends once each ended.
+    #[must_use]
+    pub fn window(wait: WindowWait) -> Self {
+        Self {
+            delay: Delay::Window(wait),
+            writers: Vec::new(),
+        }
+    }
+
+    /// See [`CacheWait::ended`] and [`WindowWait::ended`]. A wait for recalls
+    /// ends once each ended.
     pub async fn ended(&self) -> Result<(), Errno> {
         match &self.delay {
             Delay::Cache(wait) => wait.ended().await,
@@ -380,6 +410,7 @@ impl Postponed {
                 }
                 Ok(())
             }
+            Delay::Window(wait) => wait.ended().await,
         }
     }
 
@@ -387,7 +418,7 @@ impl Postponed {
     pub(super) fn break_ending(&self) -> Option<impl Future<Output = BreakEnded> + '_> {
         match &self.delay {
             Delay::Cache(wait) => wait.break_ending(),
-            Delay::Recalls(_) => None,
+            Delay::Recalls(_) | Delay::Window(_) => None,
         }
     }
 }

@@ -31,7 +31,7 @@ use crate::data::leases::{
     Watcher,
 };
 use crate::data::recall::{
-    Delivery, Lapsable, LapseRegistration, OpenRecall, RecallHolder, Recalls,
+    Covers, Delivery, Lapsable, LapseRegistration, OpenRecall, RecallHolder, Recalls,
 };
 use crate::host::Description;
 use crate::host::FileKind;
@@ -451,7 +451,13 @@ impl Delegation {
             give_up(state);
             return;
         }
-        let recall = OpenRecall::send(&self.recalls, &self.leases, self, self.node_id, granted);
+        let recall = OpenRecall::send(
+            &self.recalls,
+            &self.leases,
+            self,
+            self.node_id,
+            Covers::Grants(granted),
+        );
         delegated.phase = Phase::Recalling {
             recall,
             _mounts: mounts,

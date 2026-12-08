@@ -7,7 +7,7 @@ use voidport_proto::ops::recall::Grants;
 use super::lease::{Lease, Remains, Then};
 use super::{FileCache, State};
 use crate::data::leases::{Breakable, Coverage, LeaseFile, Registered, Watched};
-use crate::data::recall::{Lapsable, OpenRecall, RecallHolder, Recalls};
+use crate::data::recall::{Covers, Lapsable, OpenRecall, RecallHolder, Recalls};
 use crate::host::lease::{self as host_lease, Kind};
 
 impl FileCache {
@@ -41,7 +41,7 @@ impl FileCache {
             &self.leases,
             self,
             self.node_id,
-            Grants::PAGES,
+            Covers::Grants(Grants::PAGES),
         )
     }
 

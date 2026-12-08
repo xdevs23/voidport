@@ -144,7 +144,12 @@ pub fn setattr(
                 Ok(truncation) => truncation,
                 Err(unserved) => return Err(change.keep_through(unserved)),
             };
+            let cut = match session.leases().cut_file(io.fd(), size.get()) {
+                Ok(cut) => cut,
+                Err(unserved) => return Err(change.keep_through(unserved)),
+            };
             rustix::fs::ftruncate(io.fd(), size.get())?;
+            drop(cut);
             Some(opened)
         }
         None => None,

@@ -24,6 +24,7 @@ pub(crate) mod token;
 pub(crate) mod unnamed;
 mod virtio;
 pub(crate) mod vsock;
+pub(crate) mod window_files;
 pub(crate) mod wire;
 
 pub(crate) use descriptor_budget::DescriptorBudget;

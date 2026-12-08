@@ -334,7 +334,10 @@ impl FileCache {
                     .into());
             }
         };
-        Ok(rustix::fs::ftruncate(description.fd(), 0)?)
+        let cut = self.leases.cut_file(description.fd(), 0)?;
+        rustix::fs::ftruncate(description.fd(), 0)?;
+        drop(cut);
+        Ok(())
     }
 
     /// A description opened while another session claims a lease that it

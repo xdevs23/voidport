@@ -62,7 +62,17 @@ struct Open {
 pub struct RecallNotice {
     pub node_id: u64,
     pub recall: u64,
-    pub covers: Grants,
+    pub covers: Covers,
+}
+
+/// What the guest gives up before it replies to a recall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Covers {
+    /// What it caches under these grants.
+    Grants(Grants),
+    /// The ranges of the file it maps into the window of its device that map
+    /// a byte at or past this offset.
+    WindowFrom(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,9 +86,9 @@ enum Grant {
     #[default]
     Never,
     Window(Renewed),
-    /// The last renewal granted no window. The window granted before still
-    /// bounds the pages the guest cached under it.
-    Withheld(Renewed),
+    /// The last renewal granted no window. The window granted before, if
+    /// any, still bounds the pages the guest cached under it.
+    Withheld(Option<Renewed>),
     /// The guest relinquished every page it caches and fills none, so no
     /// window bounds anything, and no renewal grants one.
     Relinquished,
@@ -126,13 +136,13 @@ pub struct OpenRecall {
 }
 
 impl OpenRecall {
-    /// Sends a recall of the kinds that `covers` lists for node `node_id`.
+    /// Sends a recall of what `covers` names of node `node_id`.
     pub fn send<H: RecallHolder + 'static>(
         recalls: &Arc<Recalls>,
         leases: &Leases,
         holder: &Arc<H>,
         node_id: u64,
-        covers: Grants,
+        covers: Covers,
     ) -> Self {
         let holder: Weak<H> = Arc::downgrade(holder);
         let (id, passed) = recalls.send(node_id, covers, holder);
@@ -211,8 +221,10 @@ impl Recalls {
     /// Returns the id of the recall and the instant by which the window
     /// granted to the guest has surely passed. One lock acquisition reads
     /// both and records the open recall, and `Self::renew` grants zero
-    /// windows while a recall is open.
-    fn send(&self, node_id: u64, covers: Grants, holder: Weak<dyn RecallHolder>) -> (u64, Instant) {
+    /// windows while a recall is open. A recall sent while the session is
+    /// lapsed is due at once: the guest let a recall pass unanswered already,
+    /// so the server waits for no window before it goes on without the guest.
+    fn send(&self, node_id: u64, covers: Covers, holder: Weak<dyn RecallHolder>) -> (u64, Instant) {
         let mut state = self.locked();
         state.last += 1;
         let notice = RecallNotice {
@@ -237,7 +249,12 @@ impl Recalls {
         if let Some(route) = &state.route {
             route.queue.owe_recalls();
         }
-        (notice.recall, state.window_passed())
+        let passed = if state.lapsed {
+            Instant::now()
+        } else {
+            state.window_passed()
+        };
+        (notice.recall, passed)
     }
 
     /// The next open recall the writer of `queue` has not yet read, in the order
@@ -399,12 +416,14 @@ impl Recalls {
         self.delivery.notify_waiters();
     }
 
-    /// A renewal granted no window. The window granted before still bounds
-    /// the pages the guest cached under it.
+    /// A renewal granted no window. The window granted before, if any, still
+    /// bounds the pages the guest cached under it.
     pub fn withhold(&self) {
         let mut state = self.locked();
-        if let Grant::Window(renewed) = state.grant {
-            state.grant = Grant::Withheld(renewed);
+        match state.grant {
+            Grant::Never => state.grant = Grant::Withheld(None),
+            Grant::Window(renewed) => state.grant = Grant::Withheld(Some(renewed)),
+            Grant::Withheld(_) | Grant::Relinquished => {}
         }
         self.delivery.notify_waiters();
     }
@@ -479,10 +498,10 @@ impl State {
 
     fn window_passed(&self) -> Instant {
         match self.grant {
-            Grant::Window(renewed) | Grant::Withheld(renewed) => {
+            Grant::Window(renewed) | Grant::Withheld(Some(renewed)) => {
                 renewed.window.surely_passed_from(renewed.at)
             }
-            Grant::Never | Grant::Relinquished => Instant::now(),
+            Grant::Never | Grant::Withheld(None) | Grant::Relinquished => Instant::now(),
         }
     }
 
@@ -553,7 +572,11 @@ mod tests {
     async fn the_writer_of_the_route_reads_the_open_recalls_in_their_order() {
         let recalls = Recalls::new();
         let queue = NotificationQueue::new();
-        let send = |node_id| recalls.send(node_id, Grants::NONE, Weak::<Nobody>::new()).0;
+        let send = |node_id| {
+            recalls
+                .send(node_id, Covers::Grants(Grants::NONE), Weak::<Nobody>::new())
+                .0
+        };
         let taken = |queue| recalls.take_owed(queue).map(|notice| notice.node_id);
         let _first = send(1);
         recalls.route(Some(&queue));
@@ -609,13 +632,19 @@ mod tests {
     }
 
     fn send(recalls: &Recalls, node_id: u64) -> (u64, Instant) {
-        recalls.send(node_id, Grants::PAGES, Weak::<Nobody>::new())
+        recalls.send(
+            node_id,
+            Covers::Grants(Grants::PAGES),
+            Weak::<Nobody>::new(),
+        )
     }
 
     /// Opens a recall that `holder` settles.
     fn open(recalls: &Recalls, holder: &Arc<Settles>, node_id: u64) -> u64 {
         let holder: Weak<Settles> = Arc::downgrade(holder);
-        recalls.send(node_id, Grants::PAGES, holder).0
+        recalls
+            .send(node_id, Covers::Grants(Grants::PAGES), holder)
+            .0
     }
 
     const LENGTH: Duration = Duration::from_secs(60);
@@ -856,5 +885,29 @@ mod tests {
         recalls.give_up_lapsed();
         assert_eq!(lapsables.each_ref().map(|lapses| lapses.count()), [1, 0, 0]);
         drop((registration, other_registration));
+    }
+
+    #[tokio::test]
+    async fn a_recall_sent_while_the_session_is_lapsed_is_due_at_once() {
+        let recalls = renewed().await;
+        lapse(&recalls);
+        renew_window(&recalls, LENGTH).await;
+        let (_, due) = send(&recalls, 2);
+        assert!(
+            due <= Instant::now(),
+            "the window renewed during the lapse does not bound the recall"
+        );
+    }
+
+    #[test]
+    fn a_renewal_withheld_before_any_window_was_granted_leaves_no_delivery() {
+        let recalls = Recalls::new();
+        recalls.route(Some(&NotificationQueue::new()));
+        recalls.withhold();
+        assert_eq!(recalls.delivery(), Delivery::Impossible);
+        assert!(
+            recalls.window_passed() <= Instant::now(),
+            "no window bounds a recall"
+        );
     }
 }

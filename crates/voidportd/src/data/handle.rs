@@ -132,8 +132,7 @@ impl FileHandle {
     }
 
     /// The description a range of the file is mapped into the window of the
-    /// guest from, which only a lease of the session covers ([`Grant::window`]).
-    /// A handle of its own has none.
+    /// guest from ([`Grant::window`]). A handle of its own has none.
     pub fn mapping(&self) -> Result<Io, Unserved> {
         match &self.backing {
             Backing::Session(grant) => grant.window(),

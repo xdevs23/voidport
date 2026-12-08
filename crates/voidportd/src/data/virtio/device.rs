@@ -9,11 +9,11 @@ use voidport_vhost::device::PROTOCOL_FEATURES;
 use voidport_vhost::inflight::Inflight;
 use voidport_vhost::memory::{self, MemoryChange, RegionTable};
 use voidport_vhost::queue::Features;
-use voidport_vhost::window_files::NoWindow;
 
 use super::dax::DaxShmem;
 use super::guest::Mapped;
 use super::ring::{Ring, Serving};
+use crate::data::window_files::WindowFiles;
 
 /// What the device offers beyond the common features: the backend channel,
 /// on which a window map of a channel goes to the frontend.
@@ -32,10 +32,17 @@ pub(super) struct Device {
     in_flight: Option<Arc<Inflight>>,
     rings: BTreeMap<u8, Ring>,
     window: Arc<DaxShmem>,
+    /// The files mapped into the windows, whose regions of guest memory are
+    /// left unmapped ([`voidport_vhost::window_files`]).
+    window_files: Arc<WindowFiles>,
 }
 
 impl Device {
-    pub(super) fn new(serving: Serving, window: Arc<DaxShmem>) -> Self {
+    pub(super) fn new(
+        serving: Serving,
+        window: Arc<DaxShmem>,
+        window_files: Arc<WindowFiles>,
+    ) -> Self {
         Self {
             serving,
             features: Features::default(),
@@ -45,6 +52,7 @@ impl Device {
             in_flight: None,
             rings: BTreeMap::new(),
             window,
+            window_files,
         }
     }
 
@@ -87,7 +95,8 @@ impl Backend for Device {
     }
 
     fn set_mem_table(&mut self, regions: &[VhostUserMemoryRegion], files: Vec<File>) -> Result<()> {
-        let (memory, table) = memory::map(regions, files, &NoWindow).map_err(failed)?;
+        let (memory, table) =
+            memory::map(regions, files, self.window_files.as_ref()).map_err(failed)?;
         self.mapped.replace(memory);
         self.region_table = table;
         Ok(())
@@ -99,7 +108,7 @@ impl Backend for Device {
             &mut self.region_table,
             region,
             file,
-            &NoWindow,
+            self.window_files.as_ref(),
         )
         .map_err(failed)?;
         self.replace_memory(added);

@@ -20,7 +20,7 @@ use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::FrameWriter;
 use voidport_proto::length::wire_len;
 use voidport_proto::message::NotificationBody;
-use voidport_proto::ops::recall::{NameRemoved, Recall};
+use voidport_proto::ops::recall::{NameRemoved, Recall, WindowRecall};
 use voidport_proto::ops::share::{
     SHARE_END_NAMESPACE_REMOVED, SHARE_KIND_DIRECTORY, SHARE_KIND_FILE, SHARE_KIND_UNKNOWN,
     SHARE_MODE_RO, SHARE_MODE_RW, ShareAdded, ShareChanged, ShareEnded, ShareEntryHeader,
@@ -30,7 +30,7 @@ use voidport_rules::{EffectiveMode, Name, NamespacePath};
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::{U16, U32, U64};
 
-use crate::data::recall::RecallNotice;
+use crate::data::recall::{Covers, RecallNotice};
 use crate::namespace::Namespace;
 use crate::registry::Registry;
 use crate::share::{ShareEntry, ShareKind, ShareSet, share_set};
@@ -474,12 +474,20 @@ pub fn name_removed_frame(
 
 #[must_use]
 pub fn recall_frame(notice: &RecallNotice) -> Option<FixedFrame> {
-    fixed(Ok(Recall {
-        node_id: U64::new(notice.node_id),
-        recall: U64::new(notice.recall),
-        covers: notice.covers.to_wire(),
-        reserved: U32::ZERO,
-    }))
+    let (node_id, recall) = (U64::new(notice.node_id), U64::new(notice.recall));
+    match notice.covers {
+        Covers::Grants(grants) => fixed(Ok(Recall {
+            node_id,
+            recall,
+            covers: grants.to_wire(),
+            reserved: U32::ZERO,
+        })),
+        Covers::WindowFrom(from) => fixed(Ok(WindowRecall {
+            node_id,
+            recall,
+            from: U64::new(from),
+        })),
+    }
 }
 
 fn ended_frame(reason: u32) -> Option<FixedFrame> {
