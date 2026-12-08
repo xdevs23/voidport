@@ -14,7 +14,9 @@
 //! that such work could wait for.
 //!
 //! A mapping given back is kept, lazily freed, for the next buffer of either
-//! arena, and the next pressure unmaps every kept mapping.
+//! arena. The next pressure unmaps every kept mapping, and a trim unmaps the
+//! mappings kept since before the previous trim
+//! ([`Memory::release_unused_mappings`]).
 
 mod discardable;
 
@@ -214,12 +216,20 @@ pub(crate) struct Arena {
 #[derive(Default)]
 struct ArenaState {
     /// Given back, by their length, shortest first.
-    kept: Vec<Region>,
+    kept: Vec<Kept>,
+    /// How many trims ran.
+    trims: u64,
     /// The [`Draining`] marks alive.
     draining: usize,
     /// Arena 2 takes no bytes while set, which only a pressure sets while a
     /// mark is alive, and the drop of the last mark clears.
     closed: bool,
+}
+
+/// A mapping given back, with the number of trims that had run by then.
+struct Kept {
+    region: Region,
+    trims: u64,
 }
 
 impl Arena {
@@ -245,8 +255,10 @@ impl Arena {
         let len = mapped_len(len)?;
         let reused = {
             let mut state = self.state();
-            let kept = state.kept.binary_search_by_key(&len, |kept| kept.len);
-            kept.ok().map(|at| state.kept.remove(at))
+            let kept = state
+                .kept
+                .binary_search_by_key(&len, |kept| kept.region.len);
+            kept.ok().map(|at| state.kept.remove(at).region)
         };
         reused.map_or_else(|| Region::map(len), Ok)
     }
@@ -256,9 +268,37 @@ impl Arena {
         region.give_back();
         let mut state = self.state();
         if state.kept.try_reserve(1).is_ok() {
-            let at = state.kept.partition_point(|kept| kept.len < region.len);
-            state.kept.insert(at, region);
+            let at = state
+                .kept
+                .partition_point(|kept| kept.region.len < region.len);
+            let trims = state.trims;
+            state.kept.insert(at, Kept { region, trims });
         }
+    }
+
+    /// Unmaps every mapping kept since before the previous trim: a whole trim
+    /// cycle passed without a buffer of that length. The mappings are unmapped
+    /// after the lock is released, as in [`Self::press`]. Where the host
+    /// refuses the memory for the list they are moved to, they are unmapped
+    /// under the lock instead. An empty list of kept mappings is replaced by
+    /// one without an allocation, before the server trims the allocator.
+    fn trim(&self) {
+        let outdated = {
+            let mut state = self.state();
+            let before = state.trims;
+            state.trims += 1;
+            let mut outdated = Vec::new();
+            if outdated.try_reserve(state.kept.len()).is_ok() {
+                outdated.extend(state.kept.extract_if(.., |kept| kept.trims < before));
+            } else {
+                state.kept.retain(|kept| kept.trims >= before);
+            }
+            if state.kept.is_empty() {
+                state.kept = Vec::new();
+            }
+            outdated
+        };
+        drop(outdated);
     }
 }
 
@@ -288,6 +328,12 @@ impl Drop for Draining {
 }
 
 impl Memory {
+    /// Unmaps the mappings kept since before the previous call. A server calls
+    /// this each time it trims the allocator.
+    pub fn release_unused_mappings(&self) {
+        self.arena.trim();
+    }
+
     /// Arena 2 bytes the caller has collected now drain without a reader.
     pub fn draining(self: &Arc<Self>) -> Draining {
         self.arena.state().draining += 1;

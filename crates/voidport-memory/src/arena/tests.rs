@@ -41,6 +41,44 @@ fn a_mapping_given_back_serves_the_next_buffer_until_a_pressure_unmaps_it() {
 }
 
 #[test]
+fn a_trim_unmaps_a_kept_mapping_once_a_whole_trim_cycle_passed_without_a_buffer_taking_it() {
+    let memory = Memory::host();
+    let drained = |len| {
+        memory
+            .optional(|attempt| attempt.drained(len, 1))
+            .expect("arena two is open")
+    };
+    let (used, unused) = (drained(64), drained(2 * page_size()));
+    let address = used.as_ptr() as usize;
+    drop((used, unused));
+    memory.release_unused_mappings();
+    assert_eq!(
+        memory.arena.state().kept.len(),
+        2,
+        "given back since the trim before"
+    );
+    let again = drained(64);
+    assert_eq!(again.as_ptr() as usize, address, "the kept mapping");
+    drop(again);
+    memory.release_unused_mappings();
+    let kept: Vec<usize> = memory
+        .arena
+        .state()
+        .kept
+        .iter()
+        .map(|kept| kept.region.address())
+        .collect();
+    assert_eq!(kept, [address], "the mapping no buffer took is unmapped");
+    memory.release_unused_mappings();
+    assert!(memory.arena.state().kept.is_empty());
+    assert_eq!(
+        memory.arena.state().kept.capacity(),
+        0,
+        "the emptied list gives the memory of the list back"
+    );
+}
+
+#[test]
 fn a_kept_mapping_serves_only_a_buffer_of_its_own_length() {
     let memory = Memory::host();
     let drained = |len| {
