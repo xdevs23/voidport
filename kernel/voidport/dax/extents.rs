@@ -262,7 +262,8 @@ impl ExtentTable {
 
     /// Removes the first extent made of those left, and returns it.
     pub(super) fn pop_first(&mut self) -> Option<Extent> {
-        let (id, extent) = crate::compat::pop_first(&mut self.by_id)?.to_key_value();
+        let first = self.by_id.cursor_front_mut()?.remove_current().1;
+        let (id, extent) = first.to_key_value();
         let indexed = self.by_file.remove(&(extent.node_id, extent.file.end()));
         if indexed != Some(id) {
             pr_err!("DAX extent index mismatch for id {id}\n");

@@ -199,40 +199,40 @@ unsafe extern "C" fn opened(_inode: *mut bindings::inode, file: *mut bindings::f
     0
 }
 
-/// Creates a regular file for `mknod(2)`. The Create request opens it, and
-/// the handle goes back at once.
-pub(crate) struct Create;
-
-impl crate::compat::Create for Create {
-    unsafe fn create(
-        _idmap: Idmap,
-        dir: *mut bindings::inode,
-        dentry: *mut bindings::dentry,
-        mode: bindings::umode_t,
-    ) -> c_int {
-        let flags = bindings::O_CREAT | bindings::O_EXCL;
-        // SAFETY: the VFS passes a live directory and a negative dentry of it,
-        // whose name cannot change while the directory is locked.
-        let (dir, name) = unsafe { (Directory::new(dir), dentry_bytes(dentry)) };
-        let created = dir
-            .session
-            .create(dir.caller, dir.node_id, name, flags, mode.into())
-            .map_err(Error::from)
-            .inspect(|created| {
-                dir.session.release(
-                    dir.caller,
-                    created.opened.handle,
-                    Closing {
-                        flags,
-                        lock_owner: None,
-                    },
-                )
-            });
-        // SAFETY: as above.
-        status(created.and_then(|created| unsafe {
-            dir.instantiate_name(dentry, &created.entry, SupportedKind::Regular)
-        }))
-    }
+/// Creates a regular file for `mknod(2)`, which fails if the name exists.
+/// The Create request opens it, and the handle goes back at once.
+///
+/// # Safety
+///
+/// The arguments are the ones the VFS passes to the create inode operation.
+pub(crate) unsafe extern "C" fn create(
+    _idmap: Idmap,
+    dir: *mut bindings::inode,
+    dentry: *mut bindings::dentry,
+    mode: bindings::umode_t,
+) -> c_int {
+    let flags = bindings::O_CREAT | bindings::O_EXCL;
+    // SAFETY: the VFS passes a live directory and a negative dentry of it,
+    // whose name cannot change while the directory is locked.
+    let (dir, name) = unsafe { (Directory::new(dir), dentry_bytes(dentry)) };
+    let created = dir
+        .session
+        .create(dir.caller, dir.node_id, name, flags, mode.into())
+        .map_err(Error::from)
+        .inspect(|created| {
+            dir.session.release(
+                dir.caller,
+                created.opened.handle,
+                Closing {
+                    flags,
+                    lock_owner: None,
+                },
+            )
+        });
+    // SAFETY: as above.
+    status(created.and_then(|created| unsafe {
+        dir.instantiate_name(dentry, &created.entry, SupportedKind::Regular)
+    }))
 }
 
 pub(crate) unsafe extern "C" fn mkdir(

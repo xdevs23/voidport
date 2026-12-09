@@ -8,9 +8,9 @@ use kernel::error::from_err_ptr;
 use kernel::page::{PAGE_SHIFT, PAGE_SIZE};
 use kernel::prelude::*;
 use kernel::sync::atomic::Acquire;
+use kernel::sync::barrier::{smp_mb, Write};
 use voidport_transport::pages::{folio_page, page_flags, put_folio, test_flag, vm_bug_on};
 
-use crate::compat;
 use crate::mapping::Mapping;
 use crate::part::Part;
 use crate::parts::within_pages;
@@ -40,7 +40,7 @@ impl Folio {
         let index = index_of(position)?;
         // SAFETY: `mapping` is live, as the caller ensures. The lookup only
         // takes a reference.
-        let folio = from_err_ptr(unsafe { compat::filemap_get_folio(mapping, index, 0, 0) })?;
+        let folio = from_err_ptr(unsafe { filemap_get_folio(mapping, index, 0, 0) })?;
         Ok(Self {
             folio,
             locked: false,
@@ -67,7 +67,7 @@ impl Folio {
         let gfp = unsafe { Mapping::from_raw(mapping) }.gfp_mask();
         // SAFETY: as above, and the caller holds the invalidate lock, under
         // which a folio may be created.
-        let folio = from_err_ptr(unsafe { compat::filemap_get_folio(mapping, index, flags, gfp) })?;
+        let folio = from_err_ptr(unsafe { filemap_get_folio(mapping, index, flags, gfp) })?;
         Ok(Self {
             folio,
             locked: true,
@@ -97,7 +97,7 @@ impl Folio {
     /// wrote all of them into the locked folio.
     pub(crate) fn mark_uptodate(&self) {
         // A task that sees the flag reads the bytes written before it.
-        compat::smp_write_barrier();
+        smp_mb(Write);
         // SAFETY: the folio is referenced, and starts with its head page.
         let flags = unsafe { page_flags(folio_page(self.folio, 0)) };
         // SAFETY: the folio is locked by this task, which wrote it whole.
@@ -119,7 +119,7 @@ impl Folio {
     /// instruction cache, on architectures whose caches are not unified.
     pub(crate) fn flush_dcache(&self) {
         // SAFETY: the folio is referenced.
-        unsafe { compat::flush_dcache_folio(self.folio) };
+        unsafe { flush_dcache_folio(self.folio) };
     }
 
     pub(crate) fn parts<B>(
@@ -322,7 +322,7 @@ impl FolioRun {
             if whole {
                 // SAFETY: the folio's pages were written on architectures
                 // whose instruction and data caches are not unified.
-                unsafe { compat::flush_dcache_folio(folio) };
+                unsafe { flush_dcache_folio(folio) };
             }
             // SAFETY: the folio is locked, and its read ends here, once.
             unsafe { bindings::folio_end_read(folio, whole) };
@@ -580,4 +580,44 @@ impl Iterator for Readahead<'_> {
 
 fn index_of(position: u64) -> Result<c_ulong> {
     c_ulong::try_from(position >> PAGE_SHIFT).map_err(|_| EFBIG)
+}
+
+/// The folio at `index` of `mapping`, or an error pointer where the lookup
+/// that `flags` ask for fails, allocated with `gfp` and the empty memory
+/// policy, as `__filemap_get_folio` allocates it.
+///
+/// # Safety
+///
+/// `mapping` is live.
+unsafe fn filemap_get_folio(
+    mapping: *mut bindings::address_space,
+    index: c_ulong,
+    flags: bindings::fgf_t,
+    gfp: bindings::gfp_t,
+) -> *mut bindings::folio {
+    let policy = core::ptr::null_mut();
+    // SAFETY: the caller upholds the contract of this function.
+    unsafe { bindings::__filemap_get_folio_mpol(mapping, index, flags, gfp, policy) }
+}
+
+/// Makes the bytes this task wrote into `folio` visible to the instruction
+/// cache. The headers of x86 leave `ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE` unset,
+/// so `flush_dcache_folio` on x86 is the empty generic function.
+///
+/// # Safety
+///
+/// `folio` is live.
+#[cfg(CONFIG_X86)]
+pub(crate) unsafe fn flush_dcache_folio(_folio: *mut bindings::folio) {}
+
+/// Makes the bytes this task wrote into `folio` visible to the instruction
+/// cache.
+///
+/// # Safety
+///
+/// `folio` is live.
+#[cfg(not(CONFIG_X86))]
+pub(crate) unsafe fn flush_dcache_folio(folio: *mut bindings::folio) {
+    // SAFETY: `folio` is live, as the caller ensures.
+    unsafe { bindings::flush_dcache_folio(folio) };
 }

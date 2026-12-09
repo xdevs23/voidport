@@ -8,6 +8,7 @@
 
 const __LOG_PREFIX: &[u8] = b"voidport\0";
 
+mod alloc_tag;
 pub mod clock;
 mod compound_head;
 mod dial_failure;
@@ -21,6 +22,3 @@ pub mod task;
 pub mod thread;
 pub mod virtio;
 pub mod wire;
-
-#[path = "../compat.rs"]
-pub mod compat;

@@ -38,7 +38,6 @@ let
     }) else kernel;
 
   kernels = {
-    longterm = pkgs.linuxPackages_6_18.kernel;
     stable = pkgs.linuxPackages_latest.kernel;
     mainline = pkgs.linuxPackages_testing.kernel;
   };
@@ -131,7 +130,7 @@ let
 in
 {
   inherit pkgs kernel module debug;
-  inherit (production) longterm stable mainline;
+  inherit (production) stable mainline;
 
   closureChecks = pkgs.runCommand "voidport-closure-harness-checks" {
     nativeBuildInputs = [ (pkgs.python3.withPackages (p: [ p.tomli-w ])) ];

@@ -78,8 +78,8 @@ impl RecordLock {
 /// define.
 pub(crate) use generated::xattr_handler;
 
-/// The setxattr flags and the names of the ACL attributes, which the bindings
-/// of longterm kernels do not define.
+/// The setxattr flags and the names of the ACL attributes, which the upstream
+/// bindings do not define.
 pub(crate) use generated::{
     ACL_TYPE_ACCESS, ACL_TYPE_DEFAULT, XATTR_CREATE, XATTR_NAME_POSIX_ACL_ACCESS,
     XATTR_NAME_POSIX_ACL_DEFAULT, XATTR_REPLACE,
@@ -443,6 +443,29 @@ pub(crate) fn posix_acl_from_xattr(value: &[u8]) -> *mut bindings::posix_acl {
         )
     }
 }
+/// The ACL attribute value that encodes `acl`.
+///
+/// # Safety
+/// `acl` is live.
+pub(crate) unsafe fn posix_acl_to_xattr(acl: *const bindings::posix_acl) -> Result<KVec<u8>> {
+    let mut size = 0;
+    // SAFETY: the initial user namespace lives as long as the kernel, `acl` is
+    // live, as the caller ensures, and `size` is writable.
+    let value = unsafe {
+        generated::posix_acl_to_xattr(
+            &raw mut bindings::init_user_ns,
+            acl,
+            &mut size,
+            bindings::GFP_KERNEL,
+        )
+    };
+    if value.is_null() {
+        return Err(ENOMEM);
+    }
+    // SAFETY: the encoding returns `size` initialized bytes, which it
+    // allocated with kmalloc, the allocator of `KVec`.
+    Ok(unsafe { KVec::from_raw_parts(value.cast(), size, size) })
+}
 /// What storing an access ACL changes of an inode.
 pub(crate) struct AccessAclUpdate {
     pub(crate) mode: bindings::umode_t,
@@ -597,6 +620,78 @@ pub(crate) unsafe fn release_fault_lock(vmf: *mut bindings::vm_fault) {
     }
     // SAFETY: as above, and the fault holds the lock of the address space.
     unsafe { bindings::mmap_read_unlock((*vma).vm_mm) };
+}
+
+/// Whether the mapping `vma` may share pages with the file. Core mm sets the
+/// flag when it creates the mapping and never changes it.
+///
+/// # Safety
+///
+/// `vma` is a live mapping.
+pub(crate) unsafe fn vma_maps_shared(vma: *const bindings::vm_area_struct) -> bool {
+    // SAFETY: the caller upholds the contract of this function.
+    unsafe { vma_test_flag_bit::<{ bindings::VMA_MAYSHARE_BIT }>(vma) }
+}
+
+/// Whether bit `BIT` of the flags of `vma` is set. The bindings of the `VM_`
+/// flags do not have the right values (the binding of `VM_MAYSHARE` has the
+/// value of `VM_MAYEXEC`), so callers name a flag by the number of its bit.
+///
+/// # Safety
+///
+/// `vma` is a live mapping.
+unsafe fn vma_test_flag_bit<const BIT: u32>(vma: *const bindings::vm_area_struct) -> bool {
+    const { assert!(BIT < c_ulong::BITS, "the bit lies past the first word") };
+    // SAFETY: the caller upholds the contract of this function. Both members
+    // of the union are the flag bitmap.
+    let flags = unsafe { (*vma).__bindgen_anon_2.flags.__vma_flags[0] };
+    flags >> BIT & 1 != 0
+}
+
+/// Marks a new mapping as a mapping of page frames without page structures,
+/// as `vmf_insert_pfn` requires: memory of a device, which a mapping never
+/// grows over and a core dump leaves out.
+///
+/// # Safety
+///
+/// `vma` is a new mapping that `f_op->mmap` is setting up, which is not yet
+/// linked into the address space, so nothing else reads its flags.
+pub(crate) unsafe fn vma_set_pfnmap_flags(vma: *mut bindings::vm_area_struct) {
+    let flags = [
+        bindings::VMA_PFNMAP_BIT,
+        bindings::VMA_IO_BIT,
+        bindings::VMA_DONTEXPAND_BIT,
+        bindings::VMA_DONTDUMP_BIT,
+    ]
+    .into_iter()
+    .fold(0, |flags: c_ulong, bit| flags | (1 << bit));
+    // SAFETY: the caller upholds the contract of this function.
+    unsafe { vma_set_first_flag_word(vma, flags) };
+}
+
+/// Excludes a new mapping from transparent huge pages, as `MADV_NOHUGEPAGE`
+/// does: neither khugepaged nor `MADV_COLLAPSE` collapses a range of the
+/// mapping until `MADV_HUGEPAGE` allows it.
+///
+/// # Safety
+///
+/// `vma` is a new mapping that `f_op->mmap` is setting up, which is not yet
+/// linked into the address space, so nothing else reads its flags.
+pub(crate) unsafe fn vma_set_nohugepage(vma: *mut bindings::vm_area_struct) {
+    let flags: c_ulong = 1 << bindings::VMA_NOHUGEPAGE_BIT;
+    // SAFETY: the caller upholds the contract of this function.
+    unsafe { vma_set_first_flag_word(vma, flags) };
+}
+
+/// Sets the bits of `flags` in the first word of the flags of a new mapping.
+///
+/// # Safety
+///
+/// `vma` is a new mapping that `f_op->mmap` is setting up, which is not yet
+/// linked into the address space, so nothing else reads its flags.
+unsafe fn vma_set_first_flag_word(vma: *mut bindings::vm_area_struct, flags: c_ulong) {
+    // SAFETY: the caller upholds the contract of this function.
+    unsafe { (*vma).__bindgen_anon_2.flags.__vma_flags[0] |= flags };
 }
 
 /// The umask of the current task, which a server applies to the mode of an

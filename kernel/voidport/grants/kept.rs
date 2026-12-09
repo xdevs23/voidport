@@ -13,6 +13,7 @@
 use kernel::bindings;
 use kernel::prelude::*;
 use kernel::sync::atomic::{Acquire, Atomic, Full, Relaxed, Release};
+use kernel::sync::barrier::smp_mb;
 use kernel::sync::Arc;
 use voidport_proto::ops::recall::Grants;
 
@@ -72,7 +73,7 @@ impl Kept {
         kept.0.store(epoch, Relaxed);
         // Orders the stamp before the read of the epoch, as a drop raises the
         // epoch before it clears the stamps.
-        crate::compat::smp_full_barrier();
+        smp_mb(Full);
         if self.attributes.load(Relaxed) != epoch {
             let _replaced = kept.0.cmpxchg(epoch, NOT_KEPT, Relaxed);
         }

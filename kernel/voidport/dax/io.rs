@@ -336,7 +336,7 @@ pub(crate) unsafe fn shared_offer(file: *mut bindings::file) -> DaxOffer {
 pub(crate) unsafe fn attach_shared_mapping(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the caller promises a new shared mapping being set up.
     unsafe {
-        crate::compat::vma_set_pfnmap_flags(vma);
+        crate::vfs::vma_set_pfnmap_flags(vma);
         (*vma).vm_ops = DAX_VM_OPS.get();
     }
 }

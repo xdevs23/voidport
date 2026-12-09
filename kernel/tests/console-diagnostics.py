@@ -47,7 +47,7 @@ def self_test():
         assert not fatal(observation)
         for separator in ("\n", " "):
             assert fatal(observation + separator + "KASAN: use-after-free")
-    console = ("[    0.000000] Linux version 6.18.56\r\n"
+    console = ("[    0.000000] Linux version 7.3.7\r\n"
                "[    0.512345] kasan: KernelAddressSanitizer initialized (generic)\r\n"
                "[   18.800000] reboot: Power down\r\n")
     assert not fatal(console)

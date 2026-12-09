@@ -14,6 +14,7 @@ pub(crate) mod kept;
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
 use kernel::sync::atomic::{Acquire, Atomic, Full, Relaxed, Release};
+use kernel::sync::barrier::smp_mb;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::ops::recall::Grants;
 use voidport_session::backoff::Pauses;
@@ -94,7 +95,7 @@ impl FillGate {
     pub(crate) fn may_fill(&self, node_id: u64) -> bool {
         // Orders the insertion of the folio before the reads below, as a
         // recall and a lapse order their marks before they look for folios.
-        crate::compat::smp_full_barrier();
+        smp_mb(Full);
         let now = boottime_now();
         if self.recalls.load(Relaxed) == 0 && before(self.fills_until.load(Relaxed), now) {
             return true;
@@ -108,7 +109,7 @@ impl FillGate {
     pub(crate) fn window_lets_fill(&self) -> bool {
         // Orders what the caller added before the reads below, as a lapse
         // orders the marks before looking for what to take back.
-        crate::compat::smp_full_barrier();
+        smp_mb(Full);
         let now = boottime_now();
         before(self.fills_until.load(Relaxed), now) || !self.state.lock().delays_every_fill(now)
     }
@@ -204,7 +205,7 @@ impl FillGate {
         }
         // A recall raises the epoch before the fills of its file go on, so
         // the epoch is read after the fills were found to go ahead.
-        crate::compat::smp_full_barrier();
+        smp_mb(Full);
         self.epoch.load(Relaxed) == epoch
     }
 
@@ -235,7 +236,7 @@ impl FillGate {
                 state.recalling.remove(&node_id);
             }
         }
-        crate::compat::decrement(&self.recalls);
+        self.recalls.fetch_sub(1, Relaxed);
         drop(state);
         self.changed.notify_all();
     }

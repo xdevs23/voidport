@@ -53,10 +53,7 @@ type RefreshedPages = Pending<Refreshed>;
 /// while a shared mapping of the file maps the pages of the host. A private
 /// mapping of a file the server opened without a lease reads each page from
 /// the server as it faults, past the page cache, as
-/// [`crate::uncached_mapping`] describes, on a kernel whose collapse of
-/// cached pages into huge pages spares its page tables. On any other kernel
-/// it starts from the pages cached since the open, which dropped the pages
-/// cached before it.
+/// [`crate::uncached_mapping`] describes.
 pub(crate) unsafe extern "C" fn mmap(
     file: *mut bindings::file,
     vma: *mut bindings::vm_area_struct,
@@ -74,7 +71,7 @@ unsafe fn set_up_mapping(file: *mut bindings::file, vma: *mut bindings::vm_area_
     // SAFETY: the caller upholds the contract of this function.
     let handle = unsafe { file_handle(file) };
     // SAFETY: as above.
-    if unsafe { crate::compat::vma_maps_shared(vma) } {
+    if unsafe { crate::vfs::vma_maps_shared(vma) } {
         // SAFETY: as above.
         let offer = unsafe { crate::dax::shared_offer(file) };
         let allows_pagecache = handle.is_none_or(|handle| handle.pages().allows_shared_mapping());
@@ -92,8 +89,7 @@ unsafe fn set_up_mapping(file: *mut bindings::file, vma: *mut bindings::vm_area_
         }
         return Ok(());
     }
-    if crate::uncached_mapping::SPARED_BY_COLLAPSE && handle.is_some_and(|handle| !handle.leased())
-    {
+    if handle.is_some_and(|handle| !handle.leased()) {
         // SAFETY: as above, and the mapping is private.
         return unsafe { crate::uncached_mapping::attach(vma) };
     }
@@ -127,7 +123,7 @@ unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
     // counted when it is shared.
     unsafe {
         RefreshedPages::open(vma);
-        if crate::compat::vma_maps_shared(vma) {
+        if crate::vfs::vma_maps_shared(vma) {
             copy_shared((*(*vma).vm_file).f_inode, SharedMapMode::PageCache);
         }
     }
@@ -140,7 +136,7 @@ unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     // up or `open` copied, of a voidport file whose inode lives as long, and
     // which `mmap` or `open` counted when it is shared.
     unsafe {
-        if crate::compat::vma_maps_shared(vma) {
+        if crate::vfs::vma_maps_shared(vma) {
             leave_shared((*(*vma).vm_file).f_inode, SharedMapMode::PageCache);
         }
         RefreshedPages::close(vma);

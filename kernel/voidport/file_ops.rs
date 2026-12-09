@@ -265,13 +265,13 @@ unsafe fn open_handle(
     }
 }
 
-/// The pages cached before an open whose handle caches pages only while it is
-/// open may show the file as it was before the lease taken for it by the
-/// server, and so may the size of the inode. So may the pages that a private
-/// mapping of a handle that caches no pages starts from, which the mapping
-/// cannot drop, since it may not wait for the server. The pages are dropped,
-/// as [`invalidate_pages`] drops them, and the size is asked from the server
-/// before the next read.
+/// The pages cached before an open, and the size of the inode, may show the
+/// file as it was before the server took the lease for the open, when the
+/// handle caches pages only while it is open. They may also show the file as
+/// it was before another client changed it, when the server opened the file
+/// without a lease and so does not send recalls for it. In both cases the
+/// open drops the pages, as [`invalidate_pages`] drops them, and the next read
+/// asks the server for the size.
 ///
 /// # Safety
 ///

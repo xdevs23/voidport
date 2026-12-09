@@ -22,7 +22,7 @@ impl Counter {
     }
 
     fn decrement(&self) {
-        crate::compat::decrement(&self.0);
+        self.0.fetch_sub(1, Relaxed);
     }
 
     fn raise(&self, seen: u64) {
@@ -55,14 +55,14 @@ macro_rules! counters {
                 &'static self,
             ) -> impl ExactSizeIterator<Item = (&'static CStr, &'static Counter)> {
                 [$((
-                    crate::compat::kernel_cstr(const {
-                        match core::ffi::CStr::from_bytes_with_nul(
+                    const {
+                        match CStr::from_bytes_with_nul(
                             concat!(stringify!($name), "\0").as_bytes(),
                         ) {
                             Ok(name) => name,
                             Err(_) => panic!("the name of a counter contains a NUL byte"),
                         }
-                    }),
+                    },
                     &self.$name,
                 ),)+]
                 .into_iter()
@@ -245,7 +245,7 @@ pub(crate) struct Published {
 }
 
 pub(crate) fn publish() -> Result<Published> {
-    let dir = Dir::new(crate::compat::kernel_cstr(c"voidport"));
+    let dir = Dir::new(c"voidport");
     let counters = STATS.files();
     let mut files = KVec::with_capacity(counters.len(), GFP_KERNEL)?;
     for (name, counter) in counters {

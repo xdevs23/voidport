@@ -13,8 +13,9 @@ use crate::node::{inode_mount, kept_xattrs, session_and_id};
 use crate::ops::xattr::Xattr;
 use crate::task::NoFsScope;
 use crate::vfs::{
-    length, posix_acl_from_xattr, posix_acl_update_mode, status, xattr_handler, AccessAclUpdate,
-    ACL_TYPE_ACCESS, ACL_TYPE_DEFAULT, XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
+    length, posix_acl_from_xattr, posix_acl_to_xattr, posix_acl_update_mode, status, xattr_handler,
+    AccessAclUpdate, ACL_TYPE_ACCESS, ACL_TYPE_DEFAULT, XATTR_NAME_POSIX_ACL_ACCESS,
+    XATTR_NAME_POSIX_ACL_DEFAULT,
 };
 use crate::vtable::Table;
 use crate::wire::{Caller, LIMITS};
@@ -363,7 +364,7 @@ unsafe fn change_to_acl(
     acl: *const bindings::posix_acl,
 ) -> Result {
     // SAFETY: the caller promises a live ACL.
-    let value = unsafe { crate::compat::posix_acl_to_xattr(acl) }?;
+    let value = unsafe { posix_acl_to_xattr(acl) }?;
     // SAFETY: the caller promises a live, initialised inode.
     unsafe { change(inode, name, Some(&value), 0) }
 }

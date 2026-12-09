@@ -67,11 +67,7 @@ impl Listing {
             // SAFETY: the directory of a live file is live, and so is its
             // inode.
             let ino = unsafe { (*(*self.directory).d_inode).i_ino };
-            if !self.pass(
-                b".",
-                crate::compat::listed_inode_number(ino),
-                bindings::DT_DIR,
-            )? {
+            if !self.pass(b".", ino, bindings::DT_DIR)? {
                 return Ok(false);
             }
             self.set_position(1);

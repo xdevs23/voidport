@@ -55,5 +55,5 @@ pub fn wait_until<T: ?Sized, B: Backend>(
 /// waits in several pieces and never wraps into a short one.
 pub fn timeout_of(duration: Duration) -> Jiffies {
     let nanos = i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX);
-    crate::wire::jiffies_of(crate::compat::delta_from_nanos(nanos))
+    crate::wire::jiffies_of(kernel::time::Delta::from_nanos(nanos))
 }

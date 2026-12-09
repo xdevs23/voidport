@@ -133,8 +133,8 @@ pub(crate) struct EndedSession(ByIdentity);
 
 impl EndedSession {
     pub(crate) fn complete(mut self) {
-        while let Some(node) = crate::compat::pop_first(&mut self.0) {
-            let (_, group) = node.to_key_value();
+        while let Some(front) = self.0.cursor_front_mut() {
+            let (_, group) = front.remove_current().1.to_key_value();
             let mut state = group.state.lock();
             let Some(count) = state.count.end() else {
                 continue;
@@ -906,10 +906,10 @@ impl Records {
     /// as owed, and the indexes empty.
     pub(crate) fn close(&mut self) {
         self.backlog.close();
-        while let Some(node) = crate::compat::pop_first(&mut self.live) {
-            let (_, mut sessions) = node.to_key_value();
-            while let Some(node) = crate::compat::pop_first(&mut sessions) {
-                let (_, group) = node.to_key_value();
+        while let Some(front) = self.live.cursor_front_mut() {
+            let (_, mut sessions) = front.remove_current().1.to_key_value();
+            while let Some(front) = sessions.cursor_front_mut() {
+                let (_, group) = front.remove_current().1.to_key_value();
                 let mut state = group.state.lock();
                 if state.count.mount_closed() == SessionState::Lasting {
                     while let Some(mut work) = state.work.take() {

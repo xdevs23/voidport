@@ -340,12 +340,12 @@ impl<'a> Unconnected<'a> {
         // storage the kernel may write the byte after a unix path into, and
         // the kernel copies them before using them.
         let connect = || unsafe {
-            bindings::kernel_connect(sock, storage.cast::<crate::compat::SocketAddress>(), len, 0)
+            bindings::kernel_connect(sock, storage.cast::<bindings::sockaddr_unsized>(), len, 0)
         };
         to_result(match self.endpoint {
             Endpoint::Tcp { .. } => connect(),
             // A unix connect resolves its path against the root of the task.
-            Endpoint::Unix(_) => crate::compat::with_init_root(connect),
+            Endpoint::Unix(_) => crate::task::with_init_root(connect),
         })?;
         Ok(self.stream)
     }

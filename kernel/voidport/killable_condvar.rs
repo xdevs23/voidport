@@ -35,16 +35,11 @@ impl KillableCondVar {
         name: &'static CStr,
         class: Pin<&'static LockClassKey>,
     ) -> impl PinInit<Self> {
-        let class = core::ptr::from_ref(class.get_ref())
-            .cast::<bindings::lock_class_key>()
-            .cast_mut();
+        let class = class.as_ptr();
         pin_init!(Self {
             queue <- Opaque::ffi_init(|slot: *mut bindings::wait_queue_head| {
                 // SAFETY: `slot` is storage for a wait queue, which this
-                // initializes. The kernel crate on the 6.18 line exports no
-                // accessor for the key of a lock class, and `LockClassKey`
-                // is a transparent wrapper of that key on every supported
-                // line, so `class` points at the key, which is static.
+                // initializes, and `class` points at a static key.
                 unsafe {
                     bindings::__init_waitqueue_head(
                         slot,

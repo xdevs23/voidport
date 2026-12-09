@@ -19,7 +19,7 @@ pub(crate) struct Timestamp {
 // The nanoseconds of a `timespec64` hold every `u32`.
 kernel::static_assert!(size_of::<c_long>() > size_of::<u32>());
 
-/// `ACL_DONT_CACHE` of `linux/fs.h` in kernels 6.18 to 7.3: a pointer value
+/// `ACL_DONT_CACHE` of `linux/fs.h` in kernels 7.3 and 7.4: a pointer value
 /// that the VFS compares and never dereferences. The macro is a cast to a
 /// pointer, which bindgen does not evaluate.
 #[cfg(CONFIG_FS_POSIX_ACL)]
@@ -94,8 +94,11 @@ impl Inode {
 
     /// Whether the inode is new and not yet unlocked.
     pub(crate) fn is_new(&self) -> bool {
-        // SAFETY: the inode is live.
-        unsafe { crate::compat::inode_is_new(self.as_ptr()) }
+        // SAFETY: the inode is live. The kernel changes its state with
+        // `WRITE_ONCE`, and a lockless reader reads it with `READ_ONCE`, as
+        // this one does.
+        let state = unsafe { Atomic::from_ptr(&raw mut (*self.as_ptr()).i_state.__state) };
+        state.load(Relaxed) & bindings::inode_state_flags_enum_I_NEW != 0
     }
 
     /// Makes the VFS ask the filesystem for the ACLs of the inode at every

@@ -394,10 +394,9 @@ crate with `nix develop -c cargo test -p voidportd`. The end-to-end tests mount
 over FUSE and need `/dev/fuse`.
 
 `nix run .#kernel-ladder` runs the kernel ladder: the tests of the kernel
-module, one step after the other, on the stable, longterm and mainline kernels
-and on a debug build of each. The steps build the module, check its format
-and lints against the configuration of the kernel tree, and mount voidport in
-KVM guests.
+module, one step after the other, on the stable and mainline kernels and on a
+debug build of each. The steps build the module, check its format and lints
+against the configuration of the kernel tree, and mount voidport in KVM guests.
 
 Both commands use the checkout that contains the current directory.
 

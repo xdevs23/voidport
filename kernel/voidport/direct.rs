@@ -5,12 +5,12 @@ use kernel::error::to_result;
 use kernel::page::{Page, PAGE_SIZE};
 use kernel::prelude::*;
 use kernel::sync::Arc;
-use voidport_transport::compat::page_folio;
+use voidport_transport::pages::page_folio;
 
 use crate::ahead::Reader;
 use crate::buffer::Buffer;
-use crate::compat::flush_dcache_folio;
 use crate::connection::{ReadPages, ReadRange};
+use crate::folio::flush_dcache_folio;
 use crate::handle::{file_handle, handle_of};
 use crate::node::inode_mount;
 use crate::task::NoFsScope;

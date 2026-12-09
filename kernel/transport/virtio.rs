@@ -174,9 +174,9 @@ impl Driver {
         unsafe { DEVICES.init() };
         // An unbound workqueue, with a rescuer thread that runs its work when
         // memory is too short to start a new worker.
-        let tag = crate::compat::alloc_tag!(c"Driver::register");
+        let tag = crate::alloc_tag::alloc_tag!(c"Driver::register");
         // SAFETY: allocates a workqueue, or returns null.
-        let workqueue = crate::compat::alloc_hooks(tag, || unsafe {
+        let workqueue = crate::alloc_tag::alloc_hooks(tag, || unsafe {
             bindings::alloc_workqueue_noprof(
                 c"voidport".as_ptr().cast(),
                 bindings::wq_flags_WQ_UNBOUND | bindings::wq_flags_WQ_MEM_RECLAIM,

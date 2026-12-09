@@ -12,7 +12,6 @@ pub(crate) fn tail_head(word: usize) -> Option<usize> {
 /// The address of the head page of the page at `address`, where bit 0 of
 /// `word` marks a tail page and the rest of the word is a mask that clears
 /// the bits of the address that lie below the head page.
-#[cfg(not(voidport_legacy_kernel))]
 pub(crate) fn masked_head(address: usize, word: usize) -> usize {
     // All ones for a page that is not a tail, so the page is its own head.
     let mask = (word & 1).wrapping_sub(1) | word;

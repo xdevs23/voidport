@@ -320,7 +320,7 @@ pub(crate) unsafe fn iget(
             GFP_KERNEL,
         )?),
     };
-    let hash = crate::compat::inode_hash(node_id ^ generation.rotate_left(32));
+    let hash = node_id ^ generation.rotate_left(32);
     // SAFETY: `sb` is a live superblock; the callbacks publish and compare the
     // complete identity, and the key outlives the call.
     let inode = unsafe {
@@ -527,10 +527,9 @@ unsafe fn show_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> R
         crate::session::ExtractError::Protocol(_) => EIO,
         crate::session::ExtractError::Local(error) => error,
     })?;
-    let new_size = bindings::loff_t::try_from(attr.size.get()).map_err(|_| EOVERFLOW)?;
     // Every fallible presentation conversion happens before the attributes or
     // the page cache change.
-    let displayed = crate::compat::inode_number(attr.ino.get()).ok_or(EOVERFLOW)?;
+    let new_size = bindings::loff_t::try_from(attr.size.get()).map_err(|_| EOVERFLOW)?;
     // SAFETY: the caller holds a live voidport inode whose `i_private` is set.
     unsafe {
         let presented_inode = Inode::from_raw(inode);
@@ -564,7 +563,7 @@ unsafe fn show_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> R
                 invalidate_pages(inode)?;
             }
         }
-        (*inode).i_ino = displayed;
+        (*inode).i_ino = attr.ino.get();
         (*inode).i_mode = mode.presented(inode_mount(inode).mask_privileged());
         (*inode).i_uid = uid;
         (*inode).i_gid = gid;

@@ -393,23 +393,20 @@ let
     fi
 
     # The FUSE client and the module against a server in this guest, whose
-    # host kernel is the guest kernel. The server grants under delegations,
-    # which Linux 6.19 added. The run of the module unloads it again before
-    # the cases below load it.
-    ${lib.optionalString (lib.versionAtLeast kernel.version "6.19") ''
-      grant_cases() {
-        ${python3Minimal}/bin/python3 ${grantScripts}/grants-guest.py \
-          --server ${programs}/bin/voidportd \
-          --census ${programs}/bin/voidport-wire-census \
-          --lslocks ${util-linuxMinimal}/bin/lslocks \
-          --unshare ${util-linuxMinimal}/bin/unshare \
-          --findmnt ${util-linuxMinimal}/bin/findmnt "$@"
-      }
-      if [ "$VOIDPORT_FOCUS" = full ]; then
-        grant_cases --client ${programs}/bin/voidport || done_now
-        grant_cases --module /voidport.ko || done_now
-      fi
-    ''}
+    # host kernel is the guest kernel, so the server grants under delegations.
+    # The run of the module unloads it again before the cases below load it.
+    grant_cases() {
+      ${python3Minimal}/bin/python3 ${grantScripts}/grants-guest.py \
+        --server ${programs}/bin/voidportd \
+        --census ${programs}/bin/voidport-wire-census \
+        --lslocks ${util-linuxMinimal}/bin/lslocks \
+        --unshare ${util-linuxMinimal}/bin/unshare \
+        --findmnt ${util-linuxMinimal}/bin/findmnt "$@"
+    }
+    if [ "$VOIDPORT_FOCUS" = full ]; then
+      grant_cases --client ${programs}/bin/voidport || done_now
+      grant_cases --module /voidport.ko || done_now
+    fi
 
     # An immutable mount of the module against a server in this guest, as
     # the lower layer of an overlay. The run unloads the module again.

@@ -17,13 +17,10 @@
 //! unmaps the cached pages of the file unmaps it. Collapsing cached pages
 //! into a huge page frees the page tables of every mapping of the file that
 //! has no anonymous pages, which would leak the pages such a mapping maps
-//! (`retract_page_tables` in `mm/khugepaged.c` of 6.18.66, 7.3.7 and
-//! 7.4-rc5, checked on 2026-12-06). The kernels from 7.0 on collapse only a
-//! page cache that holds folios of the size of a huge page, which no voidport
-//! file has. A 6.18 kernel built with `CONFIG_READ_ONLY_THP_FOR_FS` collapses
-//! the cache of any regular file that no task has open for writing, so there
-//! the private mapping of a file opened without a lease maps the page cache,
-//! as [`crate::file_mapping::mmap`] describes.
+//! (`retract_page_tables` in `mm/khugepaged.c` of 7.3.7 and 7.4-rc5, checked
+//! on 2026-12-06). Those kernels collapse only the page cache of a file whose
+//! mapping takes folios of the size of a huge page (`file_thp_enabled` in
+//! `mm/huge_memory.c`), which no voidport file has.
 
 use core::mem::ManuallyDrop;
 
@@ -36,11 +33,6 @@ use crate::fault::pending::{Fault, Pending};
 use crate::fault::{offset_of_page, FaultFailure, FaultWait};
 use crate::task::{FatalSignalsOnly, NoFsScope};
 use crate::vtable::Table;
-
-/// Whether a private mapping of a file opened without a lease reads its pages
-/// past the page cache: no collapse of the cached pages of the file frees
-/// the page tables of such a mapping, as the module describes.
-pub(crate) const SPARED_BY_COLLAPSE: bool = !cfg!(CONFIG_READ_ONLY_THP_FOR_FS);
 
 static PRIVATE_VM_OPS: Table<bindings::vm_operations_struct> =
     Table::new(bindings::vm_operations_struct {
@@ -68,7 +60,7 @@ pub(crate) unsafe fn attach(vma: *mut bindings::vm_area_struct) -> Result {
     // SAFETY: the caller promises a mapping being set up, which nothing else
     // reads yet, and whose operations count its pages for each copy.
     unsafe {
-        crate::compat::vma_set_nohugepage(vma);
+        crate::vfs::vma_set_nohugepage(vma);
         ReadPages::attach(vma, pending);
         (*vma).vm_ops = PRIVATE_VM_OPS.get();
     }

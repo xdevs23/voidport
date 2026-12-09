@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 //! The state of the current task that the streams and the filesystem
-//! change: its signals, its fatal signal wakeups and its filesystem reclaim.
+//! change: its signals, its fatal signal wakeups, its filesystem reclaim and
+//! its root directory.
 
 use core::sync::atomic::{compiler_fence, Ordering};
 
@@ -13,7 +14,7 @@ use kernel::types::NotThreadSafe;
 /// The bit of SIGKILL in the first word of a signal set, `sigmask(SIGKILL)`.
 const SIGKILL_MASK: c_ulong = 1 << (bindings::SIGKILL - 1);
 
-/// `SIG_KTHREAD_KERNEL` of `linux/signal.h` in kernels 6.18 to 7.3: a handler
+/// `SIG_KTHREAD_KERNEL` of `linux/signal.h` in kernels 7.3 and 7.4: a handler
 /// value that the signal code compares and never calls. The macro is a cast
 /// to a function pointer, which bindgen does not evaluate.
 const SIG_KTHREAD_KERNEL: usize = 3;
@@ -118,8 +119,7 @@ const _: fn() = || {
     impl<T: ?Sized> NotSync<()> for T {}
     impl<T: ?Sized + Sync> NotSync<u8> for T {}
     let _ = <NoFsScope as NotSync<_>>::check;
-    #[cfg(voidport_userspace_init_fs)]
-    let _ = <crate::compat::InitFsScope as NotSend<_>>::check;
+    let _ = <InitFsScope as NotSend<_>>::check;
 };
 
 impl NoFsScope {
@@ -171,4 +171,50 @@ impl Drop for PagefaultDisabled {
         // the count, which changes only on the task itself.
         unsafe { (*Task::current_raw()).pagefault_disabled -= 1 };
     }
+}
+
+/// Runs `f` with the root directory of init, PID 1, as the root directory of
+/// the current task. Kernel threads start with an empty root directory, and
+/// the kernel sets the root directory of init on them inside
+/// `scoped_with_init_fs`.
+pub(crate) fn with_init_root<T>(f: impl FnOnce() -> T) -> T {
+    let _scope = InitFsScope::enter();
+    f()
+}
+
+/// Sets the filesystem context of init on the current task until the value is
+/// dropped. The value cannot move to another task.
+pub(crate) struct InitFsScope {
+    saved: *mut bindings::fs_struct,
+    _task: NotThreadSafe,
+}
+
+impl InitFsScope {
+    fn enter() -> Self {
+        let fs = filesystem_context();
+        // SAFETY: the current task is live while it runs, and only the task
+        // itself replaces its filesystem context.
+        let saved = unsafe { *fs };
+        // SAFETY: as above. The context of init lives as long as the kernel.
+        unsafe { core::ptr::write_volatile(fs, voidport_bindings::userspace_init_fs.cast()) };
+        Self {
+            saved,
+            _task: NotThreadSafe,
+        }
+    }
+}
+
+impl Drop for InitFsScope {
+    fn drop(&mut self) {
+        // SAFETY: `NotThreadSafe` confines the drop to the task that entered
+        // the scope, and `saved` is the context of that task. Only the task
+        // itself replaces its filesystem context.
+        unsafe { core::ptr::write_volatile(filesystem_context(), self.saved) };
+    }
+}
+
+/// The field of the current task that points to its filesystem context.
+fn filesystem_context() -> *mut *mut bindings::fs_struct {
+    // SAFETY: the current task is live while it runs.
+    unsafe { &raw mut (*Task::current_raw()).fs }
 }

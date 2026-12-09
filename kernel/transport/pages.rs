@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use kernel::bindings;
 use kernel::sync::atomic::{Atomic, Full, Relaxed};
 
-use crate::compat::page_folio;
+use crate::compound_head::{masked_head, tail_head};
 
 /// The shift that leaves the type of a page in the top byte of its
 /// `page_type`, as `folio_test_slab` and the other type tests of
@@ -28,6 +28,33 @@ pub unsafe fn folio_page(folio: *mut bindings::folio, index: usize) -> *mut bind
     // pages follow it in the memory map, which has the ones the caller asks
     // for.
     unsafe { (&raw mut (*folio).__bindgen_anon_1.page).add(index) }
+}
+
+/// The folio that contains `page`, as `page_folio` finds it.
+///
+/// Where the kernel optimizes the memory map of huge pages, the tail pages of
+/// a huge page share page structures, so the word of a tail page encodes the
+/// head page as a mask over the address of the tail page. Linux 7.3 enables
+/// the mask with `CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP`, and Linux 7.4 with
+/// `CONFIG_VMEMMAP_OPTIMIZATION`, which `CONFIG_ZONE_DEVICE` also selects.
+///
+/// # Safety
+///
+/// `page` is in memory.
+pub unsafe fn page_folio(page: *mut bindings::page) -> *mut bindings::folio {
+    // SAFETY: `page` is in memory, as the caller ensures.
+    let word = unsafe { &raw mut (*page).__bindgen_anon_1.__bindgen_anon_3.compound_info };
+    // SAFETY: the kernel changes the word only with single stores.
+    let word = unsafe { Atomic::from_ptr(word) }.load(Relaxed);
+    let has_mask = cfg!(any(
+        CONFIG_VMEMMAP_OPTIMIZATION,
+        CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP
+    )) && size_of::<bindings::page>().is_power_of_two();
+    if has_mask {
+        page.map_addr(|address| masked_head(address, word)).cast()
+    } else {
+        tail_head(word).map_or(page.cast(), core::ptr::with_exposed_provenance_mut)
+    }
 }
 
 /// The flags of `page`.

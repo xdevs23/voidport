@@ -20,7 +20,7 @@ use crate::xattr;
 pub(crate) static DIR_INODE_OPS: Table<bindings::inode_operations> =
     Table::new(bindings::inode_operations {
         lookup: Some(lookup),
-        create: Some(crate::compat::create::<namespace::Create>),
+        create: Some(namespace::create),
         atomic_open: Some(namespace::atomic_open),
         mkdir: Some(namespace::mkdir),
         mknod: Some(namespace::mknod),
@@ -180,7 +180,7 @@ pub(crate) unsafe fn inode_of(
 /// `generic_permission()` grants a mask without them (such as `MAY_OPEN` for a
 /// newly created file or `MAY_ACCESS` for `F_OK`) regardless of mode, uid, and
 /// gid while `get_inode_acl` returns no ACL (see `acl_permission_check()` in
-/// `fs/namei.c`, Linux 6.18 and 7.3). Skipping the refresh matches
+/// `fs/namei.c`, Linux 7.3 and 7.4). Skipping the refresh matches
 /// `nfs_permission()`, avoids an extra `GETATTR` after `CREATE`, and prevents
 /// an `SA_RESTART` signal from aborting `open(O_CREAT | O_EXCL)` after the
 /// host file already exists. Any other mask rejects lock-free RCU walks with
