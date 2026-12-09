@@ -609,14 +609,11 @@ pub(crate) unsafe fn qstr_bytes<'a>(name: *const bindings::qstr) -> &'a [u8] {
 pub(crate) unsafe fn release_fault_lock(vmf: *mut bindings::vm_fault) {
     // SAFETY: `vmf` is live, as the caller ensures.
     let vma = unsafe { (*vmf).__bindgen_anon_1.vma };
-    #[cfg(CONFIG_PER_VMA_LOCK)]
-    {
-        // SAFETY: as above.
-        if unsafe { (*vmf).flags } & bindings::fault_flag_FAULT_FLAG_VMA_LOCK != 0 {
-            // SAFETY: as above, and the fault holds the lock of the area.
-            unsafe { bindings::vma_end_read(vma) };
-            return;
-        }
+    // SAFETY: as above.
+    if unsafe { (*vmf).flags } & bindings::fault_flag_FAULT_FLAG_VMA_LOCK != 0 {
+        // SAFETY: as above, and the fault holds the lock of the area.
+        unsafe { bindings::vma_end_read(vma) };
+        return;
     }
     // SAFETY: as above, and the fault holds the lock of the address space.
     unsafe { bindings::mmap_read_unlock((*vma).vm_mm) };
