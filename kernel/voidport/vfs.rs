@@ -630,6 +630,22 @@ pub(crate) unsafe fn vma_maps_shared(vma: *const bindings::vm_area_struct) -> bo
     unsafe { vma_test_flag_bit::<{ bindings::VMA_MAYSHARE_BIT }>(vma) }
 }
 
+/// Whether the mapping `vma` may write, at once or after `mprotect`. Core mm
+/// sets the flag when it creates the mapping, and leaves it unset in a shared
+/// mapping of a descriptor opened without write access. Linux 7.4 warns and
+/// fails `mmap` with `EINVAL` when `f_op->mmap` clears the flag in a mapping
+/// that has neither `VM_PFNMAP` nor `VM_MIXEDMAP` (`mmap_validate` in
+/// `mm/vma.c`, which `mmap_file` calls), so a mapping whose faults return
+/// pages cannot clear the flag.
+///
+/// # Safety
+///
+/// `vma` is a live mapping.
+pub(crate) unsafe fn vma_may_write(vma: *const bindings::vm_area_struct) -> bool {
+    // SAFETY: the caller upholds the contract of this function.
+    unsafe { vma_test_flag_bit::<{ bindings::VMA_MAYWRITE_BIT }>(vma) }
+}
+
 /// Whether bit `BIT` of the flags of `vma` is set. The bindings of the `VM_`
 /// flags do not have the right values (the binding of `VM_MAYSHARE` has the
 /// value of `VM_MAYEXEC`), so callers name a flag by the number of its bit.

@@ -186,6 +186,83 @@ impl Mapping {
         };
     }
 
+    /// Copies the byte at `offset` of the mapping into a pipe. A fault that
+    /// the module fails ends the copy with `EFAULT`, where a load would raise
+    /// `SIGBUS`.
+    pub(super) fn copy_byte_at(&self, offset: usize) -> std::io::Result<()> {
+        assert!(offset < self.len, "a byte of the mapping");
+        let (reader, writer) = std::io::pipe()?;
+        // SAFETY: the byte lies inside the live mapping that this object
+        // owns, and the kernel reads it on behalf of the call.
+        let byte = unsafe { self.address.add(offset) };
+        // SAFETY: as above.
+        let copied = if unsafe { libc::write(writer.as_raw_fd(), byte.cast(), 1) } == 1 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        };
+        // The open reader lets the write fill the pipe instead of failing
+        // with `EPIPE`.
+        drop(reader);
+        copied
+    }
+
+    /// Changes the protection of the mapping to `protection`, a value of the
+    /// `prot` argument of `mprotect`.
+    pub(super) fn protect(&self, protection: libc::c_int) -> std::io::Result<()> {
+        // SAFETY: the range is the whole live mapping, and the callers hold no
+        // slice of it.
+        if unsafe { libc::mprotect(self.address.cast(), self.len, protection) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// The mapping, moved by `mremap` to a range that this process reserved,
+    /// with the pages that the mapping maps.
+    pub(super) fn moved(self) -> std::io::Result<Self> {
+        // SAFETY: an anonymous mapping at no fixed address changes no memory
+        // of the process. Its result is checked before use.
+        let reserved = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                self.len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if reserved == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the source is the whole live mapping, which no slice
+        // borrows, and the target is the range reserved above, which the
+        // move replaces.
+        let address = unsafe {
+            libc::mremap(
+                self.address.cast(),
+                self.len,
+                self.len,
+                libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
+                reserved,
+            )
+        };
+        if address == libc::MAP_FAILED {
+            let failure = std::io::Error::last_os_error();
+            // SAFETY: the reserved range is live, and nothing else uses it.
+            assert_eq!(unsafe { libc::munmap(reserved, self.len) }, 0);
+            return Err(failure);
+        }
+        // The move unmapped the old range, which this object no longer owns.
+        let source = std::mem::ManuallyDrop::new(self);
+        Ok(Self {
+            address: address.cast(),
+            len: source.len,
+        })
+    }
+
     /// Locks the pages of the mapping in memory, which faults each of them
     /// in first, as `mlock` does.
     pub(super) fn lock(&self) -> std::io::Result<()> {

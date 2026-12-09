@@ -15,11 +15,11 @@ use crate::handle::{file_handle, Handle};
 use crate::inode::Inode;
 use crate::node::{
     copy_shared, enter_shared_mapping, inode_mount, invalidate_page_range, leave_shared, refresh,
-    size_doubted, SharedMapMode,
+    size_doubted, SharedFallback, SharedMapDecision, SharedMapMode,
 };
 use crate::rwsem::{Hold, Locked};
 use crate::task::{FatalSignalsOnly, NoFsScope};
-use crate::vfs::status;
+use crate::vfs::{status, vma_maps_shared, vma_may_write};
 use crate::vtable::Table;
 use crate::wire::Caller;
 
@@ -45,15 +45,17 @@ type Refreshed = core::result::Result<Option<ReadCached>, FaultFailure>;
 /// The pages that faults of the mapping refreshed with its lock released.
 type RefreshedPages = Pending<Refreshed>;
 
-/// The server stores the access time, so the mapping changes no time of the
-/// file. A shared mapping of a file of a mount with a DAX window maps the
-/// pages of the host through the window when [`crate::dax::shared_offer`]
-/// offers it. Any other shared mapping shows and changes the cached pages of
-/// its file, so it fails for a file the server opened without a lease, and
-/// while a shared mapping of the file maps the pages of the host. A private
-/// mapping of a file the server opened without a lease reads each page from
-/// the server as it faults, past the page cache, as
-/// [`crate::uncached_mapping`] describes.
+/// The server stores the access time, so the mapping does not change the
+/// times of the file. A shared mapping of a file of a mount with a DAX window
+/// maps the pages of the host through the window when
+/// [`crate::dax::shared_offer`] offers it. Any other shared mapping of a file
+/// that the server leases shows and changes the cached pages of the file, so
+/// it fails while a shared mapping of the file maps the pages of the host. A
+/// mapping of a file that the server opened without a lease reads each page
+/// from the server as the page faults, past the page cache, as
+/// [`crate::uncached_mapping`] describes, when the mapping is private or can
+/// never write. A shared mapping of such a file through a descriptor that may
+/// write fails with `ENODEV`, as [`vma_may_write`] describes.
 pub(crate) unsafe extern "C" fn mmap(
     file: *mut bindings::file,
     vma: *mut bindings::vm_area_struct,
@@ -69,33 +71,41 @@ pub(crate) unsafe extern "C" fn mmap(
 /// `f_op->mmap` is setting up.
 unsafe fn set_up_mapping(file: *mut bindings::file, vma: *mut bindings::vm_area_struct) -> Result {
     // SAFETY: the caller upholds the contract of this function.
-    let handle = unsafe { file_handle(file) };
+    let leased = unsafe { file_handle(file) }.is_none_or(Handle::leased);
     // SAFETY: as above.
-    if unsafe { crate::vfs::vma_maps_shared(vma) } {
-        // SAFETY: as above.
-        let offer = unsafe { crate::dax::shared_offer(file) };
-        let allows_pagecache = handle.is_none_or(|handle| handle.pages().allows_shared_mapping());
-        let refreshed = RefreshedPages::new()?;
-        // SAFETY: as above. The inode of an open file lives as long. Nothing
-        // fails after the count, and the close of the mapping undoes it.
-        let mode = unsafe { enter_shared_mapping((*file).f_inode, offer, allows_pagecache) }?;
-        if mode == SharedMapMode::Dax {
-            // SAFETY: as above, and the mapping is counted as reaching the
-            // bytes of the file through the window.
-            unsafe { crate::dax::attach_shared_mapping(vma) };
-        } else {
-            // SAFETY: as above.
-            unsafe { attach(vma, refreshed) };
+    if !unsafe { vma_maps_shared(vma) } {
+        if !leased {
+            // SAFETY: as above, and the mapping is private.
+            return unsafe { crate::uncached_mapping::attach(vma) };
         }
+        // SAFETY: as above.
+        unsafe { attach(vma, RefreshedPages::new()?) };
         return Ok(());
     }
-    if handle.is_some_and(|handle| !handle.leased()) {
-        // SAFETY: as above, and the mapping is private.
-        return unsafe { crate::uncached_mapping::attach(vma) };
-    }
-    let refreshed = RefreshedPages::new()?;
     // SAFETY: as above.
-    unsafe { attach(vma, refreshed) };
+    let may_write = unsafe { vma_may_write(vma) };
+    let fallback = if leased {
+        SharedFallback::PageCache(RefreshedPages::new)
+    } else if may_write {
+        SharedFallback::Unavailable
+    } else {
+        SharedFallback::UncachedReadOnly
+    };
+    // SAFETY: as above.
+    let offer = unsafe { crate::dax::shared_offer(file) };
+    // SAFETY: as above. The inode of an open file lives as long. Nothing
+    // fails after the count, and the close of the mapping undoes it.
+    match unsafe { enter_shared_mapping((*file).f_inode, offer, fallback) }? {
+        // SAFETY: as above, and the mapping is counted as reaching the bytes
+        // of the file through the window.
+        SharedMapDecision::Dax => unsafe { crate::dax::attach_shared_mapping(vma) },
+        // SAFETY: as above.
+        SharedMapDecision::PageCache(refreshed) => unsafe { attach(vma, refreshed) },
+        SharedMapDecision::UncachedReadOnly => {
+            // SAFETY: as above, and the mapping can never write.
+            return unsafe { crate::uncached_mapping::attach(vma) };
+        }
+    }
     Ok(())
 }
 
@@ -123,7 +133,7 @@ unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
     // counted when it is shared.
     unsafe {
         RefreshedPages::open(vma);
-        if crate::vfs::vma_maps_shared(vma) {
+        if vma_maps_shared(vma) {
             copy_shared((*(*vma).vm_file).f_inode, SharedMapMode::PageCache);
         }
     }
@@ -136,7 +146,7 @@ unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     // up or `open` copied, of a voidport file whose inode lives as long, and
     // which `mmap` or `open` counted when it is shared.
     unsafe {
-        if crate::vfs::vma_maps_shared(vma) {
+        if vma_maps_shared(vma) {
             leave_shared((*(*vma).vm_file).f_inode, SharedMapMode::PageCache);
         }
         RefreshedPages::close(vma);

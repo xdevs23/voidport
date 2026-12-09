@@ -576,8 +576,10 @@ fn dax_leased(mount: &Mount) -> io::Result<()> {
 /// A file the host holds open for writing is not leased, and a shared
 /// writable mapping of it maps page frames of the DAX window all the same: it
 /// shows the bytes of the host, and a read shows a store through it at once.
-/// Once the mapping and the descriptor are closed, a truncation on the host
-/// shows in the next read.
+/// A shared mapping of the file does not use the DAX window while the file
+/// ends inside a page or is empty, as [`dax_unleased_uneven`] describes. Once
+/// the mapping and the descriptor are closed, a truncation on the host shows
+/// in the next read.
 fn dax_unleased(mount: &Mount) -> io::Result<()> {
     host("dax-host-hold")?;
     let path = mount.file(DAX_UNLEASED_FILE);
@@ -609,12 +611,64 @@ fn dax_unleased(mount: &Mount) -> io::Result<()> {
         "a read after a store through the mapping of a file the server does not lease",
     );
     drop(mapping);
+    dax_unleased_uneven(&file, &path)?;
     drop(file);
     host("dax-host-truncate-held")?;
     let mut expected = vec![0; DAX_PAGE];
     expected[..DAX_GUEST_BYTES.len()].copy_from_slice(DAX_GUEST_BYTES);
     require_same(&fs::read(&path)?, &expected, "the file after the host truncated it");
     Ok(())
+}
+
+/// While the file at `path`, which the server does not lease, ends inside a
+/// page or is empty, a shared mapping through a read-only descriptor reads
+/// each page from the server, with zeros past the end of the file, and a
+/// fault past the end fails. A shared mapping through `file`, which is open
+/// for writing, fails with `ENODEV`, with or without `PROT_WRITE`. The case
+/// restores the bytes of the file afterwards.
+fn dax_unleased_uneven(file: &File, path: &Path) -> io::Result<()> {
+    let kept = fs::read(path)?;
+    for size in [23, DAX_PAGE + 1, 3 * DAX_PAGE + 5, 0] {
+        let content = counting_bytes(size);
+        file.set_len(0)?;
+        file.write_all_at(&content, 0)?;
+        let len = size.div_ceil(DAX_PAGE).max(1) * DAX_PAGE;
+        let reader = File::open(path)?;
+        let mapping = Mapping::new(&reader, len, libc::PROT_READ, libc::MAP_SHARED)?;
+        assert!(
+            !maps_page_frames(&mapping)?,
+            "a shared mapping of {size} bytes of a file the server does not lease does not map \
+             page frames of the DAX window: {:?}",
+            vm_flags(&mapping)?
+        );
+        if size == 0 {
+            let error = mapping
+                .copy_byte_at(0)
+                .expect_err("a copy from a mapping of an empty file");
+            assert_eq!(error.raw_os_error(), Some(libc::EFAULT), "{error}");
+        } else {
+            let mut expected = content;
+            expected.resize(len, 0);
+            require_same(
+                mapping.bytes(),
+                &expected,
+                "a shared read-only mapping of a file the server does not lease that ends \
+                 inside a page",
+            );
+        }
+        for protection in [libc::PROT_READ, libc::PROT_READ | libc::PROT_WRITE] {
+            let error = Mapping::new(file, len, protection, libc::MAP_SHARED)
+                .err()
+                .and_then(|error| error.raw_os_error());
+            assert_eq!(
+                error,
+                Some(libc::ENODEV),
+                "a shared mapping of {size} bytes through a descriptor open for writing"
+            );
+        }
+    }
+    file.set_len(0)?;
+    file.write_all_at(&kept, 0)
 }
 
 /// Opens `name` in `view` for reading and writing.

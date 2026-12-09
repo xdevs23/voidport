@@ -277,19 +277,25 @@ unsafe fn drop_page_cache(inode: *mut bindings::inode) -> Result {
     unsafe { invalidate_pages(inode) }
 }
 
-/// How the DAX window is offered to a new shared mapping of `file`: always
-/// when the mount has a window, the file has only whole pages and the window
-/// maps a range for the access of the handle; only
-/// to join another shared mapping of the file that maps its extents when the
-/// window maps no range for that access, since the server then holds the file
-/// open for writing and maps a range of it for reading also on a device that
-/// maps none for reading only; never otherwise. A file whose last page is
-/// partial is never offered the window, so its shared mappings reach its
-/// bytes through the page cache, which would not show what a mapping of its
-/// extents stores. A file the server does not lease is offered the window
-/// only on a mount the server sends recalls to, since the server takes back
-/// the ranges of a session it cannot recall before it cuts the file, and
-/// only once the server told the size of the file.
+/// How the DAX window is offered to a new shared mapping of `file`, when the
+/// mount has a window, the file is not empty, ends at a page boundary and the
+/// window maps the whole file:
+///
+/// * [`DaxOffer::Always`] when the window maps a range for the access of the
+///   handle.
+/// * [`DaxOffer::JoinExisting`] otherwise, to join another shared mapping of
+///   the file that uses the window. The server then has the file open for
+///   writing and maps a range of the file for reading, also on a device that
+///   does not map ranges for reading only.
+///
+/// Any other file gets [`DaxOffer::Never`]. A shared mapping of such a file
+/// reaches the bytes through the page cache when the server leases the file,
+/// and otherwise through reads from the server as each page faults, as
+/// [`crate::file_mapping::mmap`] describes. Neither shows what a mapping of
+/// the extents stores. A file that the server does not lease is offered the
+/// window only on a mount that receives recalls from the server, since the
+/// server revokes the ranges of a session that it cannot recall before it
+/// shrinks the file, and only after the server sent the size of the file.
 ///
 /// # Safety
 ///

@@ -609,9 +609,10 @@ pub(crate) unsafe fn size_doubted(inode: *mut bindings::inode) -> bool {
     node.size_confirmed_at.load(Relaxed) < node.size_doubted_at.load(Relaxed)
 }
 
-/// How a shared mapping of a file reaches its bytes. The shared mappings of
-/// a file reach them one way at a time, so a read of the file reads what
-/// they store.
+/// How a shared mapping of a file reaches its bytes. Shared mappings of a
+/// file through the page cache and through the DAX window never coexist, and
+/// an uncached read-only shared mapping never starts while one through the
+/// window exists, so a read of the file reads what they store.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SharedMapMode {
     /// Through the page cache.
@@ -671,33 +672,64 @@ pub(crate) enum DaxOffer {
     Never,
 }
 
-/// Decides how a new shared mapping of the file of `inode` reaches its bytes,
-/// with the window offered as `offer` says, and counts it, under one lock, so
-/// the shared mappings of the file reach them one way at a time.
-/// `allows_pagecache` tells whether the mapping may reach them through the
-/// page cache. `ENODEV` when it may reach them neither way.
+/// What a new shared mapping of a file uses where the DAX window does not map
+/// it. `P` allocates the state that a mapping of the page cache needs, and
+/// runs only once the decision picks the page cache.
+pub(crate) enum SharedFallback<P> {
+    /// The page cache of the file.
+    PageCache(P),
+    /// A read from the server of each page as the page faults, for a mapping
+    /// that can never write.
+    UncachedReadOnly,
+    /// The mapping fails with `ENODEV`.
+    Unavailable,
+}
+
+/// How a new shared mapping of a file reaches the bytes of the file.
+pub(crate) enum SharedMapDecision<P> {
+    /// Through the DAX window, counted as [`SharedMapMode::Dax`].
+    Dax,
+    /// Through the page cache, counted as [`SharedMapMode::PageCache`].
+    PageCache(P),
+    /// As [`SharedFallback::UncachedReadOnly`] describes, without a count.
+    UncachedReadOnly,
+}
+
+/// Decides how a new shared mapping of the file of `inode` reaches the bytes
+/// of the file, and counts the mapping, under one lock, so the counted shared
+/// mappings of the file reach the bytes one way at a time. The mapping uses
+/// the DAX window where `offer` allows it, and `fallback` otherwise. A mapping
+/// that does not use the window fails with `ENODEV` while another shared
+/// mapping of the file uses the window.
 ///
 /// # Safety
 ///
 /// `inode` must be a live, initialised voidport inode.
-pub(crate) unsafe fn enter_shared_mapping(
+pub(crate) unsafe fn enter_shared_mapping<P>(
     inode: *mut bindings::inode,
     offer: DaxOffer,
-    allows_pagecache: bool,
-) -> Result<SharedMapMode> {
+    fallback: SharedFallback<impl FnOnce() -> Result<P>>,
+) -> Result<SharedMapDecision<P>> {
     // SAFETY: the caller promises a live, initialised inode.
     let mut maps = unsafe { node_of(inode) }.shared_maps.lock();
-    let mode = match offer {
-        DaxOffer::Always if maps.pagecache == 0 => SharedMapMode::Dax,
-        DaxOffer::JoinExisting if maps.dax > 0 => SharedMapMode::Dax,
+    let window = match offer {
+        DaxOffer::Always => maps.pagecache == 0,
+        DaxOffer::JoinExisting => maps.dax > 0,
         DaxOffer::Never if maps.dax > 0 => return Err(ENODEV),
-        DaxOffer::Always | DaxOffer::JoinExisting | DaxOffer::Never if allows_pagecache => {
-            SharedMapMode::PageCache
-        }
-        DaxOffer::Always | DaxOffer::JoinExisting | DaxOffer::Never => return Err(ENODEV),
+        DaxOffer::Never => false,
     };
-    *maps.count(mode) += 1;
-    Ok(mode)
+    let decision = match fallback {
+        _ if window => SharedMapDecision::Dax,
+        SharedFallback::PageCache(allocate) => SharedMapDecision::PageCache(allocate()?),
+        SharedFallback::UncachedReadOnly => SharedMapDecision::UncachedReadOnly,
+        SharedFallback::Unavailable => return Err(ENODEV),
+    };
+    match decision {
+        SharedMapDecision::Dax => *maps.count(SharedMapMode::Dax) += 1,
+        SharedMapDecision::PageCache(_) => *maps.count(SharedMapMode::PageCache) += 1,
+        SharedMapDecision::UncachedReadOnly => {}
+    }
+    Ok(decision)
 }
 
 /// Counts the copy of a counted shared mapping of the file of `inode`, made

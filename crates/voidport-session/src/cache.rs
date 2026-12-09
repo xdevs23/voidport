@@ -48,16 +48,6 @@ impl Pages {
             Self::Kept | Self::Uncached => false,
         }
     }
-
-    /// Whether a mapping of the handle may share the cached pages of the file,
-    /// which it shows and changes.
-    #[must_use]
-    pub fn allows_shared_mapping(self) -> bool {
-        match self {
-            Self::Kept | Self::UntilClose => true,
-            Self::Uncached => false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

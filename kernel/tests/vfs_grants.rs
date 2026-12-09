@@ -23,23 +23,31 @@ const CROSSED: u64 = FIRST_FILE + 6;
 const FORKED: u64 = FIRST_FILE + 7;
 const THREADED: u64 = FIRST_FILE + 8;
 const SIZE: u64 = 10_000;
+/// The files that the peer opens without a lease and that end inside a page
+/// or are empty, each with its size.
+const UNEVEN: [(&str, u64); 3] = [("uneven-23", 23), ("uneven-4097", 4097), ("empty", 0)];
 
 fn read(name: &str) -> Result<Vec<u8>> {
     Ok(std::fs::read(path(name))?)
 }
 
 fn file(name: &str, held: impl FnOnce(Held) -> Held) -> Held {
-    held(Held::new(name, libc::S_IFREG | 0o644, pattern(0, 0..SIZE)))
+    file_of_size((name, SIZE), held)
+}
+
+fn file_of_size((name, size): (&str, u64), held: impl FnOnce(Held) -> Held) -> Held {
+    held(Held::new(name, libc::S_IFREG | 0o644, pattern(0, 0..size)))
 }
 
 /// A mount caches the pages of a file while the peer leases the file to it,
 /// drops them when the peer recalls the lease or stops granting a window, and
 /// reads a file opened without a lease by the peer every time, also to lock
-/// a private mapping of it in memory. A page a fault read with the lock of
-/// its mapping released goes only to the retry of that fault.
+/// a private mapping of it in memory, and to map it shared through a
+/// read-only descriptor. A page a fault read with the lock of its mapping
+/// released goes only to the retry of that fault.
 pub(crate) fn run() -> Result {
     load_module()?;
-    let peer = Peer::new(vec![
+    let mut files = vec![
         file("leased", |held| held),
         file("uncached", Held::uncached),
         file("raced", |held| held),
@@ -49,10 +57,13 @@ pub(crate) fn run() -> Result {
         file("crossed", Held::granted),
         file("forked", Held::uncached),
         file("threaded", Held::uncached),
-    ]);
+    ];
+    files.extend(UNEVEN.map(|uneven| file_of_size(uneven, Held::uncached)));
+    let peer = Peer::new(files);
     let session = mount(&peer, "")?;
     recall_drops_cached_pages(&peer)?;
     uncached_file_is_read_from_the_peer(&peer)?;
+    shared_mapping_of_an_uncached_file_reads_the_peer(&peer)?;
     killed_fork_leaves_its_parent_no_failure(&peer)?;
     page_of_another_thread_is_not_mapped_after_a_discard(&peer)?;
     subscription_is_made_again(&peer)?;
@@ -96,11 +107,6 @@ fn uncached_file_is_read_from_the_peer(peer: &Peer) -> Result {
     }
     let file = File::open(path("uncached"))?;
     let len = SIZE as usize;
-    let shared = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_SHARED).err();
-    assert_eq!(
-        shared.and_then(|error| error.raw_os_error()),
-        Some(libc::ENODEV)
-    );
     let private = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_PRIVATE)?;
     assert_eq!(private.bytes(), pattern(0, 0..SIZE));
     drop(private);
@@ -109,13 +115,113 @@ fn uncached_file_is_read_from_the_peer(peer: &Peer) -> Result {
     let locked = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_PRIVATE)?;
     peer.take();
     locked.lock()?;
+    assert_eq!(uncached_read_offsets(peer), page_offsets()?);
+    assert_eq!(locked.bytes(), pattern(0, 0..SIZE));
+    drop(locked);
+    let all_locked = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_PRIVATE)?;
+    peer.take();
+    let process_lock = ProcessMemoryLock::new()?;
+    let offsets = uncached_read_offsets(peer);
+    drop(process_lock);
+    assert_eq!(offsets, page_offsets()?);
+    assert_eq!(all_locked.bytes(), pattern(0, 0..SIZE));
+    Ok(())
+}
+
+/// The sorted offsets of the reads of the file `uncached` that the peer
+/// received since the last [`Peer::take`].
+fn uncached_read_offsets(peer: &Peer) -> Vec<u64> {
     let mut offsets: Vec<u64> = reads_of(UNCACHED, &peer.take())
         .iter()
         .map(|read| read.offset)
         .collect();
     offsets.sort_unstable();
-    assert_eq!(offsets, page_offsets()?);
-    assert_eq!(locked.bytes(), pattern(0, 0..SIZE));
+    offsets
+}
+
+/// Locks every mapping of this process in memory, as `mlockall` with
+/// `MCL_CURRENT` does, until the value is dropped.
+struct ProcessMemoryLock;
+
+impl ProcessMemoryLock {
+    fn new() -> std::io::Result<Self> {
+        // SAFETY: the call reads only its flags. The drop of the value
+        // unlocks the mappings again.
+        if unsafe { libc::mlockall(libc::MCL_CURRENT) } == 0 {
+            Ok(Self)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
+impl Drop for ProcessMemoryLock {
+    fn drop(&mut self) {
+        // SAFETY: the call does not take arguments.
+        assert_eq!(unsafe { libc::munlockall() }, 0);
+    }
+}
+
+/// A shared mapping, through a read-only descriptor, of a file opened without
+/// a lease reads each page from the peer as the page faults, with zeros past
+/// the end of the file. A fault in a mapping of an empty file fails, and
+/// `mprotect` cannot make the mapping writable. A shared mapping through a
+/// descriptor opened for writing fails with `ENODEV`, with or without
+/// `PROT_WRITE`. `mlock` reads each page of the mapping once. A forked child
+/// faults the pages again, since a fork does not copy the page tables of a
+/// shared file mapping, and reads the same bytes. So does the mapping after
+/// `mremap` moves it.
+fn shared_mapping_of_an_uncached_file_reads_the_peer(peer: &Peer) -> Result {
+    let page = usize::try_from(page()?)?;
+    for (name, size) in UNEVEN.into_iter().chain([("uncached", SIZE)]) {
+        let len = usize::try_from(size)?.div_ceil(page).max(1) * page;
+        let mut expected = pattern(0, 0..size);
+        expected.resize(len, 0);
+        let reader = File::open(path(name))?;
+        let mapping = Mapping::new(&reader, len, libc::PROT_READ, libc::MAP_SHARED)?;
+        if size == 0 {
+            let error = mapping
+                .copy_byte_at(0)
+                .expect_err("a copy from a mapping of an empty file");
+            assert_eq!(error.raw_os_error(), Some(libc::EFAULT), "{error}");
+        } else {
+            assert_eq!(mapping.bytes(), expected, "{name}");
+        }
+        let upgraded = mapping.protect(libc::PROT_READ | libc::PROT_WRITE).err();
+        assert_eq!(
+            upgraded.and_then(|error| error.raw_os_error()),
+            Some(libc::EACCES)
+        );
+        let writer = OpenOptions::new().read(true).write(true).open(path(name))?;
+        for protection in [libc::PROT_READ, libc::PROT_READ | libc::PROT_WRITE] {
+            let refused = Mapping::new(&writer, len, protection, libc::MAP_SHARED).err();
+            assert_eq!(
+                refused.and_then(|error| error.raw_os_error()),
+                Some(libc::ENODEV)
+            );
+        }
+    }
+
+    let file = File::open(path("uncached"))?;
+    let len = SIZE as usize;
+    let mapping = Mapping::new(&file, len, libc::PROT_READ, libc::MAP_SHARED)?;
+    peer.take();
+    mapping.lock()?;
+    assert_eq!(uncached_read_offsets(peer), page_offsets()?);
+    let expected = pattern(0, 0..SIZE);
+    let supervision = Supervision::new();
+    // The child does not allocate, since another thread may have locked the
+    // allocator at the fork.
+    let child = fork_child(|| {
+        let same = (0..len).all(|offset| mapping.byte(offset) == expected[offset]);
+        libc::c_int::from(!same)
+    });
+    assert_eq!(
+        supervision.reap(child)?,
+        0,
+        "the bytes the forked child read"
+    );
+    assert_eq!(mapping.moved()?.bytes(), expected);
     Ok(())
 }
 

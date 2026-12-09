@@ -153,10 +153,6 @@ impl Handle {
         }
     }
 
-    pub(crate) fn pages(&self) -> Pages {
-        self.server.pages
-    }
-
     /// Whether the server leases the file, so the mount caches its pages.
     pub(crate) fn leased(&self) -> bool {
         !self.server.pages.bypasses_page_cache()

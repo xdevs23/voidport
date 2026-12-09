@@ -295,9 +295,14 @@ mapping of a file the server does not lease, such as a file another guest or
 a host process has open for writing, uses DAX too, while reads of that file go
 over the wire. Before the server shrinks such a file for a guest, it tells
 every guest to unmap the pages past the new size and waits for the replies.
-A mount whose transport does not deliver these notifications refuses DAX for
-`MAP_SHARED` mappings of files it does not lease: `mmap` falls back to the
-page cache, or fails with `ENODEV` where the page cache is unavailable.
+A mount whose transport does not deliver these notifications does not use DAX
+for `MAP_SHARED` mappings of files it does not lease. DAX also skips a file
+that is empty or ends inside a page. Without DAX, a `MAP_SHARED` mapping of a
+file the server does not lease reads each page from the server as the page
+faults when the descriptor was opened read-only, and shows the bytes that the
+page had at that moment. When the descriptor was opened for writing, `mmap`
+fails with `ENODEV`, also with `PROT_READ` alone, since `mprotect` could make
+the mapping writable.
 
 A host process that shrinks such a file directly, bypassing `voidportd`, is
 not covered: a guest access past the new end of the file then fails in QEMU.

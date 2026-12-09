@@ -40,12 +40,12 @@ impl Mapping {
         self.first_bytes(self.len)
     }
 
-    /// The first `len` bytes of the mapping, all of which lie before the end
-    /// of the file.
+    /// The first `len` bytes of the mapping, all of which lie in the pages
+    /// of the file, up to the end of the last page of the file.
     fn first_bytes(&self, len: usize) -> &[u8] {
         assert!(len <= self.len, "bytes of the mapping");
         // SAFETY: every mapping this test creates has PROT_READ, the caller
-        // reads only bytes before the end of the file, and the host neither
+        // reads only bytes in the pages of the file, and the host neither
         // truncates nor changes a mapped fixture while a slice of it is in
         // use.
         unsafe { std::slice::from_raw_parts(self.address.cast(), len) }
