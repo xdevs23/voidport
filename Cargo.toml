@@ -9,6 +9,12 @@ members = [
     "crates/voidport-mount-abi",
     "crates/voidport-control",
     "crates/voidport-rules",
+    "crates/voidport-actor",
+    "crates/voidport-host",
+    "crates/voidport-state",
+    "crates/voidport-locks",
+    "crates/voidport-coherence",
+    "crates/voidport-transport",
     "crates/voidportd",
     "crates/voidport-spawn",
     "crates/voidport-fuse",
@@ -65,6 +71,12 @@ voidport-vhost = { path = "crates/voidport-vhost" }
 voidport-vsock = { path = "crates/voidport-vsock" }
 voidport-inotify = { path = "crates/voidport-inotify" }
 voidport-socket = { path = "crates/voidport-socket" }
+voidport-actor = { path = "crates/voidport-actor" }
+voidport-host = { path = "crates/voidport-host" }
+voidport-state = { path = "crates/voidport-state" }
+voidport-locks = { path = "crates/voidport-locks" }
+voidport-coherence = { path = "crates/voidport-coherence" }
+voidport-transport = { path = "crates/voidport-transport" }
 voidportd = { path = "crates/voidportd" }
 voidport = { path = "crates/voidport" }
 voidport-ctl = { path = "crates/voidport-ctl" }

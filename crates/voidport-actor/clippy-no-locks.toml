@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Server domain crates share this clippy configuration:
+# 1. Start every child through voidport-spawn so descriptors never leak across execve.
+# 2. Never use procedural locks or interior-mutability cells in domain logic;
+#    coordinate state through single-owner actors and typed channels in voidport-actor.
+
+disallowed-types = [
+    { path = "std::process::Command", reason = "start the child with voidport_spawn::Program so parent descriptors do not leak across execve" },
+    { path = "tokio::process::Command", reason = "start the child with voidport_spawn::Program so parent descriptors do not leak across execve" },
+    { path = "std::sync::Mutex", reason = "coordinate state through a single-owner actor in voidport_actor without procedural locking" },
+    { path = "std::sync::RwLock", reason = "coordinate state through a single-owner actor in voidport_actor without procedural locking" },
+    { path = "std::sync::Condvar", reason = "coordinate waiting through voidport_actor channels or notifications" },
+    { path = "std::cell::RefCell", reason = "own mutable state inside one actor task" },
+    { path = "tokio::sync::Mutex", reason = "coordinate state through a single-owner actor in voidport_actor without procedural locking" },
+    { path = "tokio::sync::RwLock", reason = "coordinate state through a single-owner actor in voidport_actor without procedural locking" },
+    { path = "parking_lot::Mutex", reason = "coordinate state through a single-owner actor in voidport_actor without procedural locking" },
+    { path = "parking_lot::RwLock", reason = "coordinate state through a single-owner actor in voidport_actor without procedural locking" },
+]
+
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "start the child with voidport_spawn::Program::spawn" },
+    { path = "std::process::Command::output", reason = "start the child with voidport_spawn::Program::output" },
+    { path = "std::process::Command::status", reason = "start the child with voidport_spawn::Program::status" },
+    { path = "tokio::process::Command::spawn", reason = "start the child with voidport_spawn::Program::spawn" },
+    { path = "tokio::process::Command::output", reason = "start the child with voidport_spawn::Program::output" },
+    { path = "tokio::process::Command::status", reason = "start the child with voidport_spawn::Program::status" },
+]

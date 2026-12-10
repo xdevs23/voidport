@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::sync::Arc;
+
+use rustix::io::Errno;
+use voidport_actor::Reply;
+use voidport_host::{HostIdentity, LeaseKind};
+use voidport_proto::ops::dax::WindowAccess;
+use voidport_proto::ops::recall::Grants;
+
+use crate::actor::{CoherenceActor, ReleaseOp};
+use crate::actor_lease_watch::WaitingRetry;
+use crate::idle::IdleKey;
+use crate::lease::LeaseState as Ls;
+use crate::msg::{Ctx, Key};
+use crate::recalls::{RecallCovers, RecallSpec, RecallTarget, TrackedItem};
+use crate::store::{SharedFd, ignore_bool, push_map_vec};
+use crate::types::{CoherenceError, Coverage, DaxWindowBackend, Need, NoticeSink, SessionId};
+
+pub(crate) struct LeaseReleaseParams {
+    pub(crate) key: Key,
+    pub(crate) kind: LeaseKind,
+    pub(crate) fd: SharedFd,
+    pub(crate) keep_fd: bool,
+    pub(crate) evict_id: Option<u64>,
+}
+
+impl LeaseReleaseParams {
+    pub(crate) fn drop_now(key: Key, kind: LeaseKind, fd: SharedFd) -> Self {
+        Self {
+            key,
+            kind,
+            fd,
+            keep_fd: false,
+            evict_id: None,
+        }
+    }
+}
+
+impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
+    pub(crate) fn has_sibling_waiters(&self, identity: HostIdentity, except: SessionId) -> bool {
+        self.delegations.has_server_writers(identity)
+            || self
+                .leases
+                .inner
+                .sessions_slice(identity)
+                .iter()
+                .any(|&sib| {
+                    sib != except
+                        && self.lease((sib, identity)).is_some_and(|e| {
+                            !e.pending_opens.is_empty()
+                                || matches!(e.state, Ls::Waiting { failed: None, .. })
+                        })
+                })
+    }
+
+    fn arm_close_fd(&mut self, k: Key, fd: SharedFd, ctx: &mut Ctx) {
+        fd.arm_give_way();
+        if let Some(e) = self.lease_mut(k) {
+            e.closing_for_give_way = true;
+        }
+        self.release_host_fd(fd, ReleaseOp::CloseOnly, None, None, ctx);
+    }
+
+    pub(crate) fn handle_close_handle(
+        &mut self,
+        k: Key,
+        cached: bool,
+        reply: Reply<()>,
+        ctx: &mut Ctx,
+    ) {
+        let Some(e) = self.lease_mut(k) else {
+            return reply.send(());
+        };
+        e.handles = e.handles.saturating_sub(1);
+        if cached {
+            e.cached = e.cached.saturating_sub(1);
+        }
+        if e.handles == 0 {
+            e.pin = None;
+            e.retained_fd = None;
+        }
+        let close_waiting =
+            e.cached == 0 && !e.has_page_fill_waiters() && matches!(e.state, Ls::Waiting { .. });
+        let release_idle = e.handles == 0 && matches!(e.state, Ls::Open { fd: Some(_), .. });
+        if close_waiting {
+            self.drop_waiting_watch(k);
+            if let Some(e) = self.lease_mut(k)
+                && let Ls::Waiting { fd, access, .. } = std::mem::replace(&mut e.state, Ls::Closed)
+            {
+                if e.handles > 0 {
+                    e.state = Ls::Open { fd, access };
+                } else if let Some(fd) = fd {
+                    self.arm_close_fd(k, fd, ctx);
+                }
+            }
+            self.drain_parked_io(k, ctx);
+            self.maybe_start_direct_flip(k, ctx);
+        } else if release_idle
+            && let Some(e) = self.lease_mut(k)
+            && let Ls::Open { fd: Some(fd), .. } = std::mem::replace(&mut e.state, Ls::Closed)
+        {
+            self.arm_close_fd(k, fd, ctx);
+        }
+        self.sync_lease_idle(k);
+        self.wake_identity(k.1, ctx);
+        self.leases.prune(k);
+        reply.send(());
+        self.advance_stop(ctx);
+    }
+
+    pub(crate) fn sibling_give_way(
+        &mut self,
+        k: Key,
+        need_kind: LeaseKind,
+        need: Need,
+        ctx: &mut Ctx,
+    ) -> bool {
+        let Some(entry) = self.lease(k) else {
+            return false;
+        };
+        if entry.closing_for_give_way {
+            return true;
+        }
+        if !entry.blocks_sibling(need, need_kind) {
+            return false;
+        }
+        match &entry.state {
+            Ls::Opening { .. } | Ls::Acquiring { .. } | Ls::Recalling { .. } => true,
+            Ls::Held { .. } => {
+                self.start_lease_recall(k, ctx);
+                true
+            }
+            Ls::Open { fd: Some(_), .. } | Ls::Waiting { fd: Some(_), .. } => {
+                self.close_unleased_for_give_way(k, ctx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn close_unleased_for_give_way(&mut self, k: Key, ctx: &mut Ctx) {
+        self.idle.remove(IdleKey::Lease(k));
+        let stopping = self.is_stopping();
+        let Some(entry) = self.lease_mut(k) else {
+            return;
+        };
+        let taken = match &mut entry.state {
+            Ls::Open { fd, access } | Ls::Waiting { fd, access, .. } => {
+                fd.take().map(|fd| (fd, *access))
+            }
+            _ => None,
+        };
+        if entry.handles == 0 && matches!(entry.state, Ls::Open { fd: None, .. }) {
+            entry.state = Ls::Closed;
+        }
+        if let Some((fd, access)) = taken {
+            if entry.handles > 0 && !stopping {
+                entry.retained_fd = Some((access, Arc::downgrade(&fd)));
+            } else {
+                entry.retained_fd = None;
+            }
+            self.arm_close_fd(k, fd, ctx);
+        }
+    }
+
+    pub(crate) fn handle_give_way_closed(&mut self, k: Key, ctx: &mut Ctx) {
+        if let Some(e) = self.lease_mut(k) {
+            e.closing_for_give_way = false;
+        }
+        self.wake_identity(k.1, ctx);
+        self.leases.prune(k);
+        self.advance_stop(ctx);
+    }
+
+    pub(crate) fn start_lease_recall(&mut self, k: Key, ctx: &mut Ctx) {
+        let Some(node_id) = self
+            .lease(k)
+            .filter(|e| matches!(e.state, Ls::Held { .. }))
+            .map(|e| e.node_id)
+        else {
+            return;
+        };
+        self.idle.remove(IdleKey::Lease(k));
+        let spec = RecallSpec {
+            session: k.0,
+            node_id,
+            covers: RecallCovers::Grants(Grants::PAGES),
+            target: RecallTarget::Lease(k),
+        };
+        let Ok(recall_id) = self
+            .recalls
+            .open_recall(spec, &self.sink, ctx, ctx.weak_self())
+        else {
+            ignore_bool(self.teardown_lease(k, true, None, ctx));
+            return;
+        };
+        if let Some(e) = self.lease_mut(k)
+            && let Ls::Held { lease, .. } = std::mem::replace(&mut e.state, Ls::Closed)
+        {
+            e.state = Ls::Recalling { lease, recall_id };
+        }
+    }
+
+    pub(crate) fn settle_lease_recall(
+        &mut self,
+        k: Key,
+        recall_id: u64,
+        evict_id: Option<u64>,
+        ctx: &mut Ctx,
+    ) -> bool {
+        if self.lease(k).is_some_and(
+            |e| matches!(e.state, Ls::Recalling { recall_id: cur, .. } if cur == recall_id),
+        ) {
+            let released = self.teardown_lease(k, false, evict_id, ctx);
+            self.advance_stop(ctx);
+            released
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn teardown_lease(
+        &mut self,
+        k: Key,
+        lapsed: bool,
+        evict_id: Option<u64>,
+        ctx: &mut Ctx,
+    ) -> bool {
+        let Some(entry) = self.lease_mut(k) else {
+            return false;
+        };
+        let (lease, cancel_rid) = match std::mem::replace(&mut entry.state, Ls::Closed) {
+            Ls::Held { lease, .. } if lapsed => (lease, None),
+            Ls::Recalling { lease, recall_id } => (lease, lapsed.then_some(recall_id)),
+            other => {
+                entry.state = other;
+                return false;
+            }
+        };
+        let (coverage, handles, cached) = (entry.coverage, entry.handles, entry.cached);
+        let widening = std::mem::take(&mut entry.widening);
+        self.leases.unregister_fd(lease.registered_fd);
+        self.recalls.untrack(k.0, TrackedItem::Lease(k.1));
+        self.idle.remove(IdleKey::Lease(k));
+        if let Some(rid) = cancel_rid
+            && self.recalls.cancel_recall(k.0, rid)
+        {
+            self.wake_session_page_fills(k.0, ctx);
+        }
+        let arm_gw = lapsed || widening > 0 || self.has_sibling_waiters(k.1, k.0);
+        let (mut kept_fd, mut released) = (None, false);
+        if let Some(fd) = lease.fd {
+            if coverage == Coverage::HostLease {
+                let keep_fd = !arm_gw && handles > 0 && !self.is_stopping();
+                if keep_fd {
+                    kept_fd = Some(Arc::clone(&fd));
+                } else {
+                    if handles > 0
+                        && !self.is_stopping()
+                        && let Some(e) = self.lease_mut(k)
+                    {
+                        e.retained_fd = Some((lease.access, Arc::downgrade(&fd)));
+                    }
+                    if arm_gw {
+                        fd.arm_give_way();
+                        if let Some(e) = self.lease_mut(k) {
+                            e.closing_for_give_way = true;
+                        }
+                    }
+                }
+                released = self.release_lease_fd_respecting_dax(
+                    LeaseReleaseParams {
+                        key: k,
+                        kind: lease.kind,
+                        fd,
+                        keep_fd,
+                        evict_id,
+                    },
+                    ctx,
+                );
+            } else if !lapsed && handles > 0 && !self.is_stopping() {
+                if let Some(e) = self.lease_mut(k) {
+                    e.state = Ls::Open {
+                        fd: Some(fd),
+                        access: lease.access,
+                    };
+                }
+            } else {
+                if handles > 0
+                    && !self.is_stopping()
+                    && let Some(e) = self.lease_mut(k)
+                {
+                    e.retained_fd = Some((lease.access, Arc::downgrade(&fd)));
+                }
+                self.release_host_fd(fd, ReleaseOp::CloseOnly, None, evict_id, ctx);
+                released = true;
+            }
+        }
+        if handles > 0 && !self.is_stopping() && (lapsed || coverage == Coverage::HostLease) {
+            if !lapsed && cached > 0 && widening == 0 {
+                self.enter_waiting_state(k, kept_fd, lease.access, WaitingRetry::None, ctx);
+            } else if let Some(e) = self.lease_mut(k) {
+                e.state = if lapsed && cached > 0 {
+                    Ls::Waiting {
+                        fd: kept_fd,
+                        access: lease.access,
+                        failed: Some(Errno::IO),
+                    }
+                } else {
+                    Ls::Open {
+                        fd: kept_fd,
+                        access: lease.access,
+                    }
+                };
+            }
+        }
+        self.drain_parked_io(k, ctx);
+        self.maybe_start_direct_flip(k, ctx);
+        self.sync_lease_idle(k);
+        self.wake_identity_except(k.1, Some(k.0), ctx);
+        self.leases.prune(k);
+        released
+    }
+
+    pub(crate) fn disconnect_lease(
+        &mut self,
+        k: Key,
+        linger: bool,
+        ctx: &mut Ctx,
+    ) -> Option<(LeaseKind, SharedFd)> {
+        self.drop_waiting_watch(k);
+        self.idle.remove(IdleKey::Lease(k));
+        self.recalls.untrack(k.0, TrackedItem::Lease(k.1));
+        let e = self.lease_mut(k)?;
+        e.fail_parked(CoherenceError::Stopping);
+        (e.handles, e.cached, e.widening) = (0, 0, 0);
+        (e.fd_gen, e.active_io, e.direct_flip_op) = (0, 0, None);
+        (e.pin, e.unleased, e.probe_op, e.reopen_op) = (None, None, None, None);
+        e.retained_fd = None;
+        let coverage = e.coverage;
+        let mut lingering = None;
+        match std::mem::replace(&mut e.state, Ls::Closed) {
+            Ls::Opening { prev, .. } => {
+                if let Some(fd) = prev.into_fd() {
+                    self.release_host_fd(fd, ReleaseOp::CloseOnly, None, None, ctx);
+                }
+            }
+            Ls::Open { fd: Some(fd), .. } | Ls::Waiting { fd: Some(fd), .. } => {
+                fd.arm_give_way();
+                self.release_host_fd(fd, ReleaseOp::CloseOnly, None, None, ctx);
+            }
+            Ls::Acquiring { fd, kind, .. } => {
+                fd.arm_give_way();
+                ignore_bool(self.release_lease_fd_respecting_dax(
+                    LeaseReleaseParams::drop_now(k, kind, fd),
+                    ctx,
+                ));
+            }
+            Ls::Held { lease, .. } | Ls::Recalling { lease, .. } => {
+                self.leases.unregister_fd(lease.registered_fd);
+                if let Some(fd) = lease.fd {
+                    if coverage == Coverage::HostLease {
+                        if linger {
+                            lingering = Some((lease.kind, fd));
+                        } else {
+                            fd.arm_give_way();
+                            ignore_bool(self.release_lease_fd_respecting_dax(
+                                LeaseReleaseParams::drop_now(k, lease.kind, fd),
+                                ctx,
+                            ));
+                        }
+                    } else {
+                        fd.arm_give_way();
+                        self.release_host_fd(fd, ReleaseOp::CloseOnly, None, None, ctx);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.wake_identity(k.1, ctx);
+        self.leases.prune(k);
+        lingering
+    }
+
+    pub(crate) fn release_lease_fd_respecting_dax(
+        &mut self,
+        params: LeaseReleaseParams,
+        ctx: &mut Ctx,
+    ) -> bool {
+        let LeaseReleaseParams {
+            key: k,
+            kind,
+            fd,
+            keep_fd,
+            evict_id,
+        } = params;
+        if kind == LeaseKind::Write {
+            self.unmap_matching(|s| s.key == k && s.access == WindowAccess::ReadWrite, ctx);
+            if self.dax.has_slot_matching(k.1, |s| {
+                s.key.0 == k.0 && s.access == WindowAccess::ReadWrite
+            }) {
+                if push_map_vec(&mut self.leases.pending_write_give_ups, k, fd).is_err() {
+                    tracing::error!("OOM deferring write lease give_up until writable DAX unmaps");
+                }
+                return false;
+            }
+        }
+        let op = if keep_fd {
+            ReleaseOp::GiveUpLeaseKeepFd
+        } else {
+            ReleaseOp::GiveUpLease
+        };
+        self.release_host_fd(fd, op, None, evict_id, ctx);
+        true
+    }
+}

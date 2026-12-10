@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::io;
+use std::os::fd::{OwnedFd, RawFd};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustix::fs::OFlags;
+use rustix::io::Errno;
+use rustix::process::Pid;
+use voidport_actor::{ActorContext, IoPoolError, Reply, WeakActorHandle};
+use voidport_host::{Closed, Closes, HostIdentity, LeaseError, LeaseKind, Transfer};
+use voidport_session::Window;
+
+use crate::lease::BreakTarget;
+use crate::types::{
+    ChannelId, CoherenceError, CoherenceStats, Coverage, CutGuard, DaxMapRequest, DelegationGrant,
+    Delivery, DirectMode, Holding, IoGuard, LeaseSnapshot, OpenFileRequest, OpenedFile,
+    OwnChangeGuard, ServerWriteGuard, SessionId,
+};
+
+pub(crate) type Key = (SessionId, HostIdentity);
+pub(crate) type SlotKey = (ChannelId, u64);
+pub(crate) type Ctx = ActorContext<CoherenceMsg>;
+
+pub(crate) struct BridgeReadyInfo {
+    pub(crate) signal_tid: Pid,
+    pub(crate) closes: Closes,
+    pub(crate) mounts_watched: bool,
+    pub(crate) host_supports_deleg: bool,
+}
+
+pub(crate) struct AcquireDelegationReq {
+    pub(crate) key: Key,
+    pub(crate) node_id: u64,
+    pub(crate) coverage: Coverage,
+    pub(crate) pinned: Arc<OwnedFd>,
+    pub(crate) parent_id: Option<HostIdentity>,
+    pub(crate) reply: Reply<Option<Holding>>,
+}
+
+pub(crate) struct OpenFdDone {
+    pub(crate) key: Key,
+    pub(crate) op: u64,
+    pub(crate) req: OpenFileRequest,
+    pub(crate) reply: Reply<Result<OpenedFile, CoherenceError>>,
+    pub(crate) result: Result<Result<(OwnedFd, OFlags, Transfer), Errno>, IoPoolError>,
+}
+
+pub(crate) struct AcceptDirectDone {
+    pub(crate) key: Key,
+    pub(crate) op: u64,
+    pub(crate) fd_gen: u64,
+    pub(crate) set_fd_direct: bool,
+    pub(crate) req: OpenFileRequest,
+    pub(crate) reply: Reply<Result<OpenedFile, CoherenceError>>,
+    pub(crate) result: Result<Result<Transfer, Errno>, IoPoolError>,
+}
+
+pub(crate) struct DaxMapDone {
+    pub(crate) slot: SlotKey,
+    pub(crate) len: u64,
+    pub(crate) range_id: u64,
+    pub(crate) op_id: u64,
+    pub(crate) key: Key,
+    pub(crate) handle_cached: bool,
+    pub(crate) writable: bool,
+    pub(crate) result: Result<(), CoherenceError>,
+    pub(crate) reply: Reply<Result<(), CoherenceError>>,
+}
+
+pub(crate) enum CoherenceMsg {
+    Subscribe(SessionId, Reply<Result<(), CoherenceError>>),
+    Unsubscribe(SessionId, Reply<()>),
+    SessionDisconnected(SessionId, Reply<()>),
+    ChannelDisconnected(ChannelId, Reply<()>),
+    RenewWindow(SessionId, Reply<Result<Option<Window>, CoherenceError>>),
+    GrantWindow(
+        SessionId,
+        Option<Window>,
+        Reply<Result<Option<Window>, CoherenceError>>,
+    ),
+    RelinquishSession(SessionId, Reply<Result<(), CoherenceError>>),
+    AcknowledgeRecall(SessionId, u64, Reply<()>),
+    OpenFile(OpenFileRequest, Reply<Result<OpenedFile, CoherenceError>>),
+    MarkOpenUsed(Key, u64, Reply<()>),
+    AcquireIo(
+        Key,
+        bool,
+        bool,
+        DirectMode,
+        Reply<Result<IoGuard, CoherenceError>>,
+    ),
+    TryAcquireIo(
+        Key,
+        bool,
+        bool,
+        DirectMode,
+        Reply<Result<Option<IoGuard>, CoherenceError>>,
+    ),
+    AcquireLockFd(Key, Reply<Result<IoGuard, CoherenceError>>),
+    ReleaseIo(Key, u64),
+    CloseHandle(Key, bool, Reply<()>),
+    RetireImmutableLease(Key, Reply<()>),
+    RetireDelegation(Key, Reply<()>),
+    BeginServerWrite(
+        HostIdentity,
+        Reply<Result<ServerWriteGuard, CoherenceError>>,
+    ),
+    AcquireDelegation(AcquireDelegationReq),
+    RecordDelegationGrant(Key, Holding, DelegationGrant, Reply<bool>),
+    GiveWayToOwnChange(Key, Reply<Result<OwnChangeGuard, CoherenceError>>),
+    MapWindow(DaxMapRequest, Reply<Result<(), CoherenceError>>),
+    UnmapWindow(SessionId, SlotKey, u64, Reply<Result<(), CoherenceError>>),
+    BeginCut(HostIdentity, u64, Reply<Result<CutGuard, CoherenceError>>),
+    EvictIdleLeases(usize, Reply<usize>),
+    RecallAllForStop(Reply<()>),
+    DeliveryOf(SessionId, Reply<Delivery>),
+    LeaseSnapshot(Key, Reply<LeaseSnapshot>),
+    Stats(Reply<CoherenceStats>),
+
+    BridgeReady(BridgeReadyInfo),
+    BreaksLost,
+    EndOwnChange(Key),
+    EndServerWrite(HostIdentity),
+    EndCut(HostIdentity),
+    GiveWayClosed(Key),
+    DeferredFdClosed(HostIdentity),
+    HostBreak(RawFd),
+    HostBreakUnknown,
+    InotifyEvents(Closed),
+    InotifyLost,
+    MountsChanged,
+    MountsWatchLost,
+    RecallExpired(SessionId, u64),
+    LingerExpired(u64),
+    BreakTimeLoaded(
+        SessionId,
+        Result<io::Result<Duration>, IoPoolError>,
+        Reply<Result<Option<Window>, CoherenceError>>,
+    ),
+    OpenFdFinished(OpenFdDone),
+    AcceptDirectFinished(AcceptDirectDone),
+    DirectFlipFinished(Key, u64, u64, bool, Result<Result<(), Errno>, IoPoolError>),
+    ReopenIoFinished(
+        Key,
+        u64,
+        OFlags,
+        Result<Result<OwnedFd, Errno>, IoPoolError>,
+    ),
+    LeaseTakeFinished(
+        Key,
+        u64,
+        LeaseKind,
+        Result<Result<(), LeaseError>, IoPoolError>,
+    ),
+    ProbeFinished(Key, u64, Option<Errno>),
+    BreakChecked(BreakTarget, RawFd, bool),
+    DelegationAcquireFinished(Key, u64, Result<Result<OwnedFd, LeaseError>, IoPoolError>),
+    HostReleaseDone(Option<Key>, bool, Option<u64>),
+    EvictFlushed(u64),
+    DaxMapFinished(DaxMapDone),
+    DaxUnmapFinished(SlotKey, u64, u64, Key, Result<(), Errno>),
+    OrphanUnmapDone,
+    StopFlushed,
+}
+
+pub(crate) fn send_to(weak: &WeakActorHandle<CoherenceMsg>, msg: CoherenceMsg) {
+    if weak.upgrade().is_none_or(|h| h.send(msg).is_err()) {
+        tracing::trace!("coherence actor inbox closed before internal delivery");
+    }
+}
+
+pub(crate) fn pool_result<T>(
+    res: Result<Result<T, Errno>, IoPoolError>,
+) -> Result<T, CoherenceError> {
+    match res {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(e)) => Err(CoherenceError::Errno(e)),
+        Err(e) => Err(CoherenceError::IoPool(e)),
+    }
+}

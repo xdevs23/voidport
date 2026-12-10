@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::fmt;
+use std::num::NonZeroU32;
+use std::os::fd::BorrowedFd;
+use std::path::Path;
+use std::time::SystemTime;
+
+use rustix::fs::{AtFlags, CWD, FileType, Statx, StatxFlags, makedev, statx};
+use rustix::io::Errno;
+use voidport_proto::attr::{Attr, Timespec, file_type};
+use voidport_rules::{GuestIds, HostIds, Name, OwnerPresentation, Ownership};
+use zerocopy::byteorder::little_endian::{U32, U64};
+
+use crate::metadata::{Privileged, host_mode, host_mode_with_owner_floor};
+use crate::retry_eintr;
+
+const SYNTHESIZED_NLINK: u32 = 2;
+const SYNTHESIZED_DIR_PERMISSIONS: u32 = 0o555;
+const MODE_PERM_MASK: u32 = 0o7777;
+const NSEC_PER_SEC: u32 = 1_000_000_000;
+const WANTED: StatxFlags = StatxFlags::BASIC_STATS.union(StatxFlags::BTIME);
+
+fn synthesized_blksize() -> u32 {
+    u32::try_from(rustix::param::page_size()).unwrap_or(u32::MAX)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SynthesizedTimes(Timespec);
+
+impl SynthesizedTimes {
+    #[must_use]
+    pub fn at_startup() -> Self {
+        Self::at(SystemTime::now())
+    }
+
+    #[must_use]
+    pub fn at(now: SystemTime) -> Self {
+        let since_epoch = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        Self(Timespec::new(
+            i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX),
+            since_epoch.subsec_nanos(),
+        ))
+    }
+
+    #[must_use]
+    pub const fn timestamp(self) -> Timespec {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FileKind {
+    Directory,
+    Symlink,
+    Regular,
+    Other,
+}
+
+impl FileKind {
+    #[must_use]
+    pub fn of(mode: u32) -> Self {
+        match FileType::from_raw_mode(mode) {
+            FileType::Directory => Self::Directory,
+            FileType::Symlink => Self::Symlink,
+            FileType::RegularFile => Self::Regular,
+            _ => Self::Other,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_directory(self) -> bool {
+        matches!(self, Self::Directory)
+    }
+
+    #[must_use]
+    pub fn dirent_type(self, mode: u32) -> u32 {
+        match self {
+            Self::Directory => file_type::DIR,
+            Self::Symlink => file_type::LNK,
+            Self::Regular => file_type::REG,
+            Self::Other => match FileType::from_raw_mode(mode) {
+                FileType::CharacterDevice => file_type::CHR,
+                FileType::BlockDevice => file_type::BLK,
+                FileType::Fifo => file_type::FIFO,
+                FileType::Socket => file_type::SOCK,
+                _ => file_type::UNKNOWN,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HostIdentity {
+    pub device: u64,
+    pub inode: u64,
+    pub kind: FileKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NodeIdentity {
+    pub device: u64,
+    pub inode: u64,
+    pub kind: FileKind,
+    pub birth: Option<Birth>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Birth {
+    seconds: i64,
+    nanoseconds_and_one: NonZeroU32,
+}
+
+impl Birth {
+    #[must_use]
+    pub fn new(seconds: i64, nanoseconds: u32) -> Option<Self> {
+        if nanoseconds >= NSEC_PER_SEC {
+            return None;
+        }
+        Some(Self {
+            seconds,
+            nanoseconds_and_one: NonZeroU32::new(nanoseconds.checked_add(1)?)?,
+        })
+    }
+
+    #[must_use]
+    pub const fn seconds(self) -> i64 {
+        self.seconds
+    }
+
+    #[must_use]
+    pub const fn nanoseconds(self) -> u32 {
+        self.nanoseconds_and_one.get() - 1
+    }
+}
+
+impl fmt::Debug for Birth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Birth")
+            .field("seconds", &self.seconds())
+            .field("nanoseconds", &self.nanoseconds())
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityMatch {
+    Different,
+    ProvenByBirth,
+    ByNumbers,
+}
+
+impl NodeIdentity {
+    #[must_use]
+    pub fn matching(&self, found: &Self) -> IdentityMatch {
+        if !self.names(found.host_identity()) {
+            return IdentityMatch::Different;
+        }
+        match (self.birth, found.birth) {
+            (Some(recorded), Some(now)) if recorded == now => IdentityMatch::ProvenByBirth,
+            (Some(_), Some(_)) => IdentityMatch::Different,
+            _ => IdentityMatch::ByNumbers,
+        }
+    }
+
+    #[must_use]
+    pub fn matches(&self, found: &Self) -> bool {
+        self.matching(found) != IdentityMatch::Different
+    }
+
+    #[must_use]
+    pub fn names(&self, entry: HostIdentity) -> bool {
+        self.device == entry.device && self.inode == entry.inode && self.kind == entry.kind
+    }
+
+    #[must_use]
+    pub const fn host_identity(&self) -> HostIdentity {
+        HostIdentity {
+            device: self.device,
+            inode: self.inode,
+            kind: self.kind,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentOutcome {
+    Visible(Attr),
+    HiddenOwner,
+    DeviceNumberTooWide,
+}
+
+impl PresentOutcome {
+    #[must_use]
+    pub const fn into_attr(self) -> Option<Attr> {
+        match self {
+            Self::Visible(attr) => Some(attr),
+            Self::HiddenOwner | Self::DeviceNumberTooWide => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HostAttr {
+    stat: Statx,
+    birth: Option<Birth>,
+}
+
+impl HostAttr {
+    /// # Errors
+    /// Returns the host errno from `statx`, or `EIO` if a filled timestamp has invalid nanoseconds.
+    pub fn of(fd: BorrowedFd<'_>) -> Result<Self, Errno> {
+        let stat = retry_eintr(|| {
+            statx(
+                fd,
+                "",
+                AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW,
+                WANTED,
+            )
+        })?;
+        Self::from_statx(stat)
+    }
+
+    /// # Errors
+    /// Returns the host errno from `statx`, or `EIO` if a filled timestamp has invalid nanoseconds.
+    pub fn of_host_path(path: &Path) -> Result<Self, Errno> {
+        let stat = retry_eintr(|| statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, WANTED))?;
+        Self::from_statx(stat)
+    }
+
+    /// # Errors
+    /// Returns the host errno from `statx`, or `EIO` if a filled timestamp has invalid nanoseconds.
+    pub fn of_child(parent: BorrowedFd<'_>, name: &Name) -> Result<Self, Errno> {
+        let stat =
+            retry_eintr(|| statx(parent, name.as_bytes(), AtFlags::SYMLINK_NOFOLLOW, WANTED))?;
+        Self::from_statx(stat)
+    }
+
+    /// # Errors
+    /// Returns `EIO` if any filled `statx` timestamp has `tv_nsec >= 1_000_000_000`.
+    pub fn from_statx(stat: Statx) -> Result<Self, Errno> {
+        let filled = StatxFlags::from_bits_truncate(stat.stx_mask);
+        if (filled.contains(StatxFlags::ATIME) && stat.stx_atime.tv_nsec >= NSEC_PER_SEC)
+            || (filled.contains(StatxFlags::MTIME) && stat.stx_mtime.tv_nsec >= NSEC_PER_SEC)
+            || (filled.contains(StatxFlags::CTIME) && stat.stx_ctime.tv_nsec >= NSEC_PER_SEC)
+        {
+            return Err(Errno::IO);
+        }
+        let birth = filled
+            .contains(StatxFlags::BTIME)
+            .then(|| Birth::new(stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec).ok_or(Errno::IO))
+            .transpose()?;
+        Ok(Self { stat, birth })
+    }
+
+    #[must_use]
+    pub const fn raw(&self) -> &Statx {
+        &self.stat
+    }
+
+    #[must_use]
+    pub fn host_identity(&self) -> HostIdentity {
+        HostIdentity {
+            device: makedev(self.stat.stx_dev_major, self.stat.stx_dev_minor),
+            inode: self.stat.stx_ino,
+            kind: self.kind(),
+        }
+    }
+
+    #[must_use]
+    pub fn node_identity(&self) -> NodeIdentity {
+        let entry = self.host_identity();
+        NodeIdentity {
+            device: entry.device,
+            inode: entry.inode,
+            kind: entry.kind,
+            birth: self.birth,
+        }
+    }
+
+    #[must_use]
+    pub const fn birth(&self) -> Option<Birth> {
+        self.birth
+    }
+
+    #[must_use]
+    pub const fn size(&self) -> u64 {
+        self.stat.stx_size
+    }
+
+    #[must_use]
+    pub const fn mtime(&self) -> (i64, u32) {
+        (self.stat.stx_mtime.tv_sec, self.stat.stx_mtime.tv_nsec)
+    }
+
+    #[must_use]
+    pub const fn blocks(&self) -> u64 {
+        self.stat.stx_blocks
+    }
+
+    #[must_use]
+    pub const fn blksize(&self) -> u32 {
+        self.stat.stx_blksize
+    }
+
+    #[must_use]
+    pub fn host_mode(&self) -> u32 {
+        u32::from(self.stat.stx_mode)
+    }
+
+    #[must_use]
+    pub fn kind(&self) -> FileKind {
+        FileKind::of(self.host_mode())
+    }
+
+    #[must_use]
+    pub fn owner(&self) -> HostIds {
+        HostIds::new(self.stat.stx_uid, self.stat.stx_gid)
+    }
+
+    #[must_use]
+    pub const fn link_count(&self) -> u32 {
+        self.stat.stx_nlink
+    }
+
+    #[must_use]
+    pub const fn has_no_name(&self) -> bool {
+        self.link_count() == 0
+    }
+
+    #[must_use]
+    pub fn present(
+        &self,
+        ino: u64,
+        ownership: &Ownership,
+        privileged: Privileged,
+        virtual_mode: Option<u32>,
+    ) -> PresentOutcome {
+        let OwnerPresentation::Visible(guest) = ownership.forward(self.owner()) else {
+            return PresentOutcome::HiddenOwner;
+        };
+        let device = makedev(self.stat.stx_rdev_major, self.stat.stx_rdev_minor);
+        let Ok(device) = u32::try_from(device) else {
+            return PresentOutcome::DeviceNumberTooWide;
+        };
+        let current_mode = self.host_mode();
+        let base_mode = match virtual_mode {
+            Some(vmode) => {
+                let (expected_host, _) = host_mode_with_owner_floor(self.kind(), vmode);
+                let current_host_perm = host_mode(current_mode) & MODE_PERM_MASK;
+                if current_host_perm == expected_host {
+                    (current_mode & libc::S_IFMT) | (vmode & MODE_PERM_MASK)
+                } else {
+                    current_mode
+                }
+            }
+            None => current_mode,
+        };
+        PresentOutcome::Visible(Attr {
+            ino: U64::new(ino),
+            size: U64::new(self.stat.stx_size),
+            blocks: U64::new(self.stat.stx_blocks),
+            atime: Timespec::new(self.stat.stx_atime.tv_sec, self.stat.stx_atime.tv_nsec),
+            mtime: Timespec::new(self.stat.stx_mtime.tv_sec, self.stat.stx_mtime.tv_nsec),
+            ctime: Timespec::new(self.stat.stx_ctime.tv_sec, self.stat.stx_ctime.tv_nsec),
+            mode: U32::new(privileged.apply(base_mode)),
+            nlink: U32::new(self.link_count()),
+            uid: U32::new(guest.uid),
+            gid: U32::new(guest.gid),
+            rdev: U32::new(device),
+            blksize: U32::new(self.stat.stx_blksize),
+        })
+    }
+}
+
+#[must_use]
+pub fn synthesized_attr(ino: u64, ownership: &Ownership, times: SynthesizedTimes) -> Attr {
+    let identity = ownership.identity().as_host_ids();
+    let guest = match ownership.forward(identity) {
+        OwnerPresentation::Visible(guest) => guest,
+        OwnerPresentation::Hidden => {
+            let squash = ownership.squash();
+            GuestIds::new(squash.uid, squash.gid)
+        }
+    };
+    Attr {
+        ino: U64::new(ino),
+        size: U64::ZERO,
+        blocks: U64::ZERO,
+        atime: times.timestamp(),
+        mtime: times.timestamp(),
+        ctime: times.timestamp(),
+        mode: U32::new(libc::S_IFDIR | SYNTHESIZED_DIR_PERMISSIONS),
+        nlink: U32::new(SYNTHESIZED_NLINK),
+        uid: U32::new(guest.uid),
+        gid: U32::new(guest.gid),
+        rdev: U32::ZERO,
+        blksize: U32::new(synthesized_blksize()),
+    }
+}

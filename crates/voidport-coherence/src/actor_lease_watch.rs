@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::Arc;
+
+use rustix::fs::OFlags;
+use rustix::io::Errno;
+use voidport_actor::{IoPoolError, try_reserve_map};
+use voidport_host::{Closed, HostIdentity, LeaseKind};
+
+use crate::actor::{CoherenceActor, ReleaseOp};
+use crate::actor_lease_io::drain_entry_parked_io;
+use crate::lease::{FdDirect, FileEntry, LeaseState as Ls, open_blocking, open_nonblocking};
+use crate::msg::{CoherenceMsg, Ctx, Key, pool_result};
+use crate::store::{
+    SessionSet, SharedFd, del_map, insert_session_map, put_map, remove_session_map,
+};
+use crate::types::{Access, CoherenceError, Coverage, DaxWindowBackend, Need, NoticeSink};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum WaitingRetry {
+    None,
+    OnFreshWatch,
+    Now,
+}
+
+impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
+    pub(crate) fn adopt_retained_fd(&mut self, k: Key, wanted: Access) -> Option<SharedFd> {
+        let e = self.lease_mut(k)?;
+        let (ret_access, weak) = e.retained_fd.take()?;
+        let fd = weak.upgrade()?;
+        if !Access::of(ret_access).covers(wanted) {
+            e.retained_fd = Some((ret_access, weak));
+            return None;
+        }
+        fd.disarm_wake_only();
+        Some(fd)
+    }
+
+    pub(crate) fn spawn_reopen_io(&mut self, k: Key, access: OFlags, ctx: &mut Ctx) {
+        if self
+            .lease(k)
+            .is_none_or(|e| e.reopen_op.is_some() || e.closing_for_give_way)
+        {
+            return;
+        }
+        if let Some(shared) = self.adopt_retained_fd(k, Access::of(access)) {
+            let ret_direct = FdDirect::of(shared.is_direct());
+            let is_waiting = self.lease_mut(k).is_some_and(|e| match &mut e.state {
+                Ls::Open { fd: slot, .. } => {
+                    *slot = Some(shared);
+                    e.fd_direct = ret_direct;
+                    false
+                }
+                Ls::Waiting { fd: slot, .. } => {
+                    *slot = Some(shared);
+                    e.fd_direct = ret_direct;
+                    true
+                }
+                _ => false,
+            });
+            self.drain_parked_io(k, ctx);
+            self.maybe_start_direct_flip(k, ctx);
+            self.drain_parked_dax_maps(k.1, ctx);
+            if is_waiting {
+                self.try_recover_waiting(k, ctx);
+            } else if self.lease(k).is_some_and(FileEntry::has_page_fill_waiters)
+                && self.wants_lease(k)
+                && let Some((fd, acc)) = self.lease(k).and_then(|e| match &e.state {
+                    Ls::Open {
+                        fd: Some(fd),
+                        access,
+                    } => Some((Arc::clone(fd), *access)),
+                    _ => None,
+                })
+                && !self.need_sibling_give_way(k, Access::of(acc).kind(), Need::Lease, ctx)
+            {
+                self.try_take_lease(k, fd, acc, None, ctx);
+            }
+            return;
+        }
+        let Some(pinned) = self.lease_mut(k).and_then(|e| {
+            e.pin.as_ref().map(Arc::clone).or_else(|| {
+                e.fail_parked(CoherenceError::Errno(Errno::BADF));
+                None
+            })
+        }) else {
+            return;
+        };
+        let op = self.leases.inner.next_seq();
+        if let Some(e) = self.lease_mut(k) {
+            e.reopen_op = Some(op);
+        }
+        let acc = Access::of(access);
+        self.run_in_pool(
+            ctx,
+            move || open_nonblocking(pinned.as_fd(), acc).map(|(fd, _)| fd),
+            move |result| CoherenceMsg::ReopenIoFinished(k, op, access, result),
+        );
+    }
+
+    pub(crate) fn handle_reopen_io_finished(
+        &mut self,
+        k: Key,
+        op: u64,
+        access: OFlags,
+        result: Result<Result<OwnedFd, Errno>, IoPoolError>,
+        ctx: &mut Ctx,
+    ) {
+        if self.lease(k).is_none_or(|e| e.reopen_op != Some(op)) {
+            if let Ok(Ok(fd)) = result {
+                self.pool.defer_close(fd);
+            }
+            return self.advance_stop(ctx);
+        }
+        if let Some(e) = self.lease_mut(k) {
+            e.reopen_op = None;
+        }
+        let fd = match pool_result(result) {
+            Ok(fd) => fd,
+            Err(CoherenceError::Errno(Errno::WOULDBLOCK)) => {
+                if let Some(p) = self.lease(k).and_then(|e| e.pin.as_ref().map(Arc::clone)) {
+                    self.start_probe_open(k, p, Access::of(access), ctx);
+                }
+                return;
+            }
+            Err(err) => {
+                if let Some(e) = self.lease_mut(k) {
+                    e.fail_parked(err);
+                }
+                self.wake_identity(k.1, ctx);
+                return self.advance_stop(ctx);
+            }
+        };
+        if self.is_stopping() || self.lease(k).is_none_or(|e| e.handles == 0) {
+            self.pool.defer_close(fd);
+            if let Some(e) = self.lease_mut(k) {
+                e.fail_parked(CoherenceError::Stopping);
+            }
+            self.leases.prune(k);
+            return self.advance_stop(ctx);
+        }
+        let shared = self.wrap_fd(fd, false, k, ctx);
+        let fd_gen = self.leases.inner.next_seq();
+        let is_waiting = self.lease_mut(k).is_some_and(|e| match &mut e.state {
+            Ls::Open { fd: slot, .. } => {
+                *slot = Some(shared);
+                (e.fd_gen, e.active_io, e.fd_direct, e.retained_fd) =
+                    (fd_gen, 0, FdDirect::Buffered, None);
+                false
+            }
+            Ls::Waiting { fd: slot, .. } => {
+                *slot = Some(shared);
+                (e.fd_gen, e.active_io, e.fd_direct, e.retained_fd) =
+                    (fd_gen, 0, FdDirect::Buffered, None);
+                true
+            }
+            _ => false,
+        });
+        self.drain_parked_io(k, ctx);
+        self.maybe_start_direct_flip(k, ctx);
+        if is_waiting {
+            self.try_recover_waiting(k, ctx);
+        }
+        self.wake_identity(k.1, ctx);
+        self.advance_stop(ctx);
+    }
+
+    pub(crate) fn start_probe_open(
+        &mut self,
+        k: Key,
+        pinned: Arc<OwnedFd>,
+        access: Access,
+        ctx: &mut Ctx,
+    ) {
+        if self.lease(k).is_none_or(|e| e.probe_op.is_some()) {
+            return;
+        }
+        let op = self.leases.inner.next_seq();
+        if let Some(e) = self.lease_mut(k) {
+            e.probe_op = Some(op);
+        }
+        self.break_opens_in_flight += 1;
+        self.run_in_pool(
+            ctx,
+            move || open_blocking(pinned.as_fd(), access).map(drop),
+            move |res| {
+                let err = match res {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(e),
+                    Err(_) => Some(Errno::IO),
+                };
+                CoherenceMsg::ProbeFinished(k, op, err)
+            },
+        );
+    }
+
+    pub(crate) fn handle_probe_finished(
+        &mut self,
+        k: Key,
+        op: u64,
+        err: Option<Errno>,
+        ctx: &mut Ctx,
+    ) {
+        self.break_opens_in_flight = self.break_opens_in_flight.saturating_sub(1);
+        let Some(entry) = self.lease_mut(k).filter(|e| e.probe_op == Some(op)) else {
+            return self.advance_stop(ctx);
+        };
+        entry.probe_op = None;
+        if let Some(errno) = err {
+            entry.fail_parked(CoherenceError::Errno(errno));
+            self.leases.prune(k);
+        } else {
+            self.wake_identity(k.1, ctx);
+        }
+        self.advance_stop(ctx);
+    }
+
+    pub(crate) fn enter_waiting_state(
+        &mut self,
+        k: Key,
+        fd: Option<SharedFd>,
+        access: OFlags,
+        retry: WaitingRetry,
+        ctx: &mut Ctx,
+    ) {
+        if let Some(e) = self.lease_mut(k) {
+            e.state = Ls::Waiting {
+                fd,
+                access,
+                failed: None,
+            };
+        }
+        let installed_fresh = match self.install_watch(k) {
+            Ok(fresh) => fresh,
+            Err(errno) => {
+                if let Some(e) = self.lease_mut(k)
+                    && let Ls::Waiting { failed, .. } = &mut e.state
+                {
+                    *failed = Some(errno);
+                }
+                self.drain_parked_io(k, ctx);
+                return;
+            }
+        };
+        let should_retry = match retry {
+            WaitingRetry::Now => true,
+            WaitingRetry::OnFreshWatch => installed_fresh,
+            WaitingRetry::None => false,
+        };
+        if should_retry && !self.has_sibling_waiters(k.1, k.0) && !self.is_stopping() {
+            self.try_recover_waiting(k, ctx);
+        }
+    }
+
+    pub(crate) fn install_watch(&mut self, k: Key) -> Result<bool, Errno> {
+        insert_session_map(&mut self.leases.watch_waiters, k.1, k.0).map_err(|_| Errno::NOMEM)?;
+        if self.leases.watch_of.contains_key(&k.1) {
+            return Ok(false);
+        }
+        let Some((pin, kind)) = self.lease(k).and_then(|e| {
+            let kind = e
+                .current_access()
+                .map_or(LeaseKind::Read, |a| Access::of(a).kind());
+            Some((Arc::clone(e.pin.as_ref()?), kind))
+        }) else {
+            remove_session_map(&mut self.leases.watch_waiters, &k.1, k.0);
+            return Err(Errno::BADF);
+        };
+        let Some(closes) = self.closes_mut() else {
+            remove_session_map(&mut self.leases.watch_waiters, &k.1, k.0);
+            return Err(Errno::IO);
+        };
+        let watch = match closes.watch(pin.as_fd(), kind) {
+            Ok(w) => w,
+            Err(err) => {
+                remove_session_map(&mut self.leases.watch_waiters, &k.1, k.0);
+                return Err(Errno::from_io_error(&err).unwrap_or(Errno::IO));
+            }
+        };
+        if try_reserve_map(&mut self.leases.watch_of, 1).is_err()
+            || try_reserve_map(&mut self.leases.by_watch, 1).is_err()
+        {
+            if let Some(closes) = self.closes_mut() {
+                closes.unwatch(watch, kind, None);
+            }
+            remove_session_map(&mut self.leases.watch_waiters, &k.1, k.0);
+            return Err(Errno::NOMEM);
+        }
+        put_map(&mut self.leases.watch_of, k.1, (watch, kind));
+        put_map(&mut self.leases.by_watch, watch, k.1);
+        Ok(true)
+    }
+
+    pub(crate) fn drop_waiting_watch(&mut self, k: Key) {
+        remove_session_map(&mut self.leases.watch_waiters, &k.1, k.0);
+        if !self.leases.watch_waiters.contains_key(&k.1)
+            && let Some((watch, kind)) = self.leases.watch_of.remove(&k.1)
+        {
+            del_map(&mut self.leases.by_watch, &watch);
+            if let Some(closes) = self.closes_mut() {
+                closes.unwatch(watch, kind, None);
+            }
+        }
+    }
+
+    pub(crate) fn try_recover_waiting(&mut self, k: Key, ctx: &mut Ctx) {
+        if self.is_stopping() || !self.wants_lease(k) {
+            return;
+        }
+        let Some((fd_opt, access, has_parked_io)) = self.lease(k).and_then(|e| {
+            if e.closing_for_give_way || e.reopen_op.is_some() || e.probe_op.is_some() {
+                return None;
+            }
+            let Ls::Waiting {
+                fd,
+                access,
+                failed: None,
+            } = &e.state
+            else {
+                return None;
+            };
+            Some((
+                fd.as_ref().map(Arc::clone),
+                *access,
+                !e.parked_io.is_empty(),
+            ))
+        }) else {
+            return;
+        };
+        let kind = Access::of(access).kind();
+        let blocked = if has_parked_io {
+            self.need_sibling_give_way(k, kind, Need::Lease, ctx)
+        } else {
+            self.has_sibling_waiters(k.1, k.0)
+                || self.leases.inner.sessions_slice(k.1).iter().any(|&sib| {
+                    sib != k.0
+                        && self
+                            .lease((sib, k.1))
+                            .is_some_and(|e| e.blocks_sibling(Need::Lease, kind))
+                })
+        };
+        if blocked {
+            return;
+        }
+        match fd_opt {
+            Some(fd) => {
+                if let Some(e) = self.lease_mut(k) {
+                    e.retry_waiting = false;
+                }
+                self.try_take_lease(k, fd, access, None, ctx);
+            }
+            None => self.spawn_reopen_io(k, access, ctx),
+        }
+    }
+
+    pub(crate) fn handle_inotify_events(&mut self, closed: &Closed, ctx: &mut Ctx) {
+        if !closed.lost.is_empty() {
+            if let Some(closes) = self.closes_mut() {
+                closes.drop_lost(&closed.lost);
+            }
+            for watch in &closed.lost {
+                if let Some(id) = self.leases.by_watch.remove(watch) {
+                    del_map(&mut self.leases.watch_of, &id);
+                }
+            }
+        }
+        let ids: Vec<HostIdentity> = if closed.overflowed {
+            self.leases.watch_waiters.keys().copied().collect()
+        } else {
+            closed
+                .changed
+                .iter()
+                .filter_map(|w| self.leases.by_watch.get(w).copied())
+                .collect()
+        };
+        for id in ids {
+            let waiters = self
+                .leases
+                .watch_waiters
+                .get(&id)
+                .map_or(&[][..], SessionSet::as_slice)
+                .to_vec();
+            for s in waiters {
+                if let Some(e) = self.lease_mut((s, id))
+                    && matches!(e.state, Ls::Acquiring { .. })
+                {
+                    e.retry_waiting = true;
+                }
+                self.try_recover_waiting((s, id), ctx);
+            }
+        }
+    }
+
+    pub(crate) fn handle_inotify_lost(&mut self, ctx: &Ctx) {
+        self.leases.inner.for_each_mut(|k, e| {
+            if let Ls::Waiting { failed, .. } = &mut e.state {
+                *failed = Some(Errno::IO);
+                drain_entry_parked_io(e, k, ctx);
+            }
+        });
+    }
+
+    pub(crate) fn evict_idle_lease(
+        &mut self,
+        k: Key,
+        evict_id: Option<u64>,
+        ctx: &mut Ctx,
+    ) -> (bool, bool) {
+        let Some(entry) = self
+            .lease(k)
+            .filter(|e| e.handles == 0 && e.coverage != Coverage::Immutable)
+        else {
+            return (false, false);
+        };
+        match &entry.state {
+            Ls::Held { lease, .. } if lease.fd.is_some() => {
+                self.start_lease_recall(k, ctx);
+                (false, true)
+            }
+            Ls::Open { fd: Some(_), .. } | Ls::Waiting { fd: Some(_), .. } => {
+                if let Some(e) = self.lease_mut(k)
+                    && let Ls::Open { fd: Some(fd), .. } | Ls::Waiting { fd: Some(fd), .. } =
+                        std::mem::replace(&mut e.state, Ls::Closed)
+                {
+                    e.retained_fd = None;
+                    self.release_host_fd(fd, ReleaseOp::CloseOnly, None, evict_id, ctx);
+                    self.leases.prune(k);
+                    return (true, false);
+                }
+                (false, false)
+            }
+            _ => (false, false),
+        }
+    }
+}

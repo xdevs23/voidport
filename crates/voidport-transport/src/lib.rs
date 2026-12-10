@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
+pub mod callback;
+pub mod endpoint;
+pub mod holder;
+pub mod listener;
+pub mod scale;
+pub mod stream;
+pub mod subscribe;
+pub mod virtio;
+pub mod vsock;
+pub mod wire;
+
+pub use callback::{
+    FrameOutcome, HelloAccepted, HelloLimits, HelloOutcome, Peer, ReadPlan, RequestHandler,
+    SharedFd, TransferFd, WritePlan,
+};
+pub use endpoint::{
+    BoundListener, BoundSocket, Endpoint, HandedUnixSocket, HeldId, HeldListener, ListenerError,
+    ListenerSockets, Socket, SocketTransport, SocketsError, Transport, reconcile,
+};
+pub use holder::{
+    Answer, END_BEFORE_READY, Ended, HandOver, Handed, Held, Holder, HolderError, Launch,
+    LockDescriptors, PairError, Ready, Serving, Stopped, ToHolder, UNEXPECTED_END, hold,
+    hold_in_process, serve,
+};
+pub use listener::{
+    AddError, CloseError, DataListeners, ListenerServices, ListenersController, ListenersStopped,
+};
+pub use scale::{AcceptGate, EvictionCallback, NoopEviction, is_transient_accept_error};
+pub use stream::{DataStream, StreamConfig, serve_stream, validate_hello_header};
+pub use subscribe::{
+    Delta, NoticeError, NoticeProvider, NoticeSink, NotificationQueue, RecallCovers, RecallNotice,
+    RemovedName, ShareChange, ShareEntry, ShareKind, ShareMode, ShareSet, ShareUpdate, Snapshot,
+    Wake, pump_notifications,
+};
+pub use virtio::{Conversation, DaxShmemBackend, VhostUserConfig, serve_vhost_user};
+
+#[cfg(test)]
+mod tests;

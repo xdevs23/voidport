@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::io;
+use std::os::fd::RawFd;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustix::io::Errno;
+use tokio::sync::oneshot;
+use voidport_actor::{IoPoolError, Reply, try_push_vec, try_reserve_map, try_reserve_vec};
+use voidport_host::LeaseKind;
+use voidport_session::Window;
+
+use crate::actor::{
+    BridgePhase, CoherenceActor, EvictKind, LingeringBatch, PendingEvict, StopPhase,
+};
+use crate::actor_lease_ops::LeaseReleaseParams;
+use crate::delegation::DelegationState;
+use crate::idle::IdleKey;
+use crate::lease::{BreakTarget, LeaseState};
+use crate::msg::{BridgeReadyInfo, CoherenceMsg, Ctx, Key, send_to};
+use crate::recalls::{RecallTarget, TrackedItem};
+use crate::store::{SharedFd, ignore_bool, put_map};
+use crate::types::{CoherenceError, Coverage, DaxWindowBackend, NoticeSink, SessionId};
+
+impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
+    fn next_evict_id(&mut self) -> u64 {
+        self.next_evict_id = self.next_evict_id.wrapping_add(1).max(1);
+        self.next_evict_id
+    }
+
+    fn drain_startup(&mut self, ctx: &mut Ctx) {
+        for msg in std::mem::take(&mut self.pending_startup) {
+            self.dispatch(msg, ctx);
+        }
+    }
+
+    fn park_evict(
+        &mut self,
+        evict_id: u64,
+        remaining: usize,
+        recalled: usize,
+        kind: EvictKind,
+        ctx: &mut Ctx,
+    ) {
+        if remaining == 0 || try_reserve_map(&mut self.pending_evicts, 1).is_err() {
+            return self.finish_eviction(0, recalled, kind, ctx);
+        }
+        put_map(
+            &mut self.pending_evicts,
+            evict_id,
+            PendingEvict {
+                remaining_releases: remaining,
+                closed_count: 0,
+                recalled_count: recalled,
+                kind,
+            },
+        );
+    }
+
+    pub(crate) fn handle_bridge_ready(&mut self, info: BridgeReadyInfo, ctx: &mut Ctx) {
+        self.bridge = BridgePhase::Ready(info);
+        self.drain_startup(ctx);
+    }
+
+    pub(crate) fn handle_breaks_lost(&mut self, ctx: &mut Ctx) {
+        self.bridge = BridgePhase::Lost;
+        self.drain_startup(ctx);
+        for k in self.leases.inner.all_keys().unwrap_or_default() {
+            if self.lease(k).is_some_and(|e| {
+                e.coverage == Coverage::HostLease && matches!(e.state, LeaseState::Held { .. })
+            }) {
+                self.start_lease_recall(k, ctx);
+            }
+        }
+        for k in self.delegations.inner.all_keys().unwrap_or_default() {
+            if self.deleg(k).is_some_and(|e| {
+                e.coverage == Coverage::HostLease && matches!(e.state, DelegationState::Held { .. })
+            }) {
+                self.start_delegation_recall(k, None, ctx);
+            }
+        }
+    }
+
+    pub(crate) fn spawn_break_time_read(
+        &self,
+        s: SessionId,
+        reply: Reply<Result<Option<Window>, CoherenceError>>,
+        ctx: &mut Ctx,
+    ) {
+        let reader = Arc::clone(&self.config.break_time_reader);
+        self.run_in_pool(
+            ctx,
+            move || reader(),
+            move |res| CoherenceMsg::BreakTimeLoaded(s, res, reply),
+        );
+    }
+
+    pub(crate) fn handle_break_time_loaded(
+        &mut self,
+        session: SessionId,
+        result: Result<io::Result<Duration>, IoPoolError>,
+        reply: Reply<Result<Option<Window>, CoherenceError>>,
+        ctx: &mut Ctx,
+    ) {
+        if self.is_stopping() {
+            return reply.send(Err(CoherenceError::Stopping));
+        }
+        let window = match result {
+            Ok(Ok(dur)) => Window::of(dur),
+            Ok(Err(err)) if err.raw_os_error() == Some(Errno::MFILE.raw_os_error()) => {
+                let batch = (self.idle.len() / 8).max(1);
+                return self.start_eviction(batch, EvictKind::EmfileRetry { session, reply }, ctx);
+            }
+            _ => None,
+        };
+        match self.recalls.renew(session, window, reply) {
+            Ok(true) => self.wake_session_page_fills(session, ctx),
+            Ok(false) => {
+                if self.recalls.delivery(session) == crate::types::Delivery::Impossible {
+                    self.fail_session_parked_dax_maps(session, CoherenceError::Errno(Errno::NODEV));
+                }
+            }
+            Err(oom) => tracing::error!(error = %oom, "OOM queuing renew waiter"),
+        }
+    }
+
+    fn teardown_tracked_item(
+        &mut self,
+        s: SessionId,
+        item: TrackedItem,
+        notify_own_change: bool,
+        evict_id: Option<u64>,
+        ctx: &mut Ctx,
+    ) -> bool {
+        match item {
+            TrackedItem::Lease(id) => self.teardown_lease((s, id), true, evict_id, ctx),
+            TrackedItem::Delegation(id) => {
+                self.clear_delegation((s, id), notify_own_change, evict_id, ctx)
+            }
+            TrackedItem::Dax(file) => {
+                self.unmap_matching(|slot| slot.key == (s, file), ctx);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn handle_relinquish_session(
+        &mut self,
+        s: SessionId,
+        reply: Reply<Result<(), CoherenceError>>,
+        ctx: &mut Ctx,
+    ) {
+        let items = match self.recalls.relinquish(s) {
+            Ok(items) => items,
+            Err(oom) => return reply.send(Err(CoherenceError::Oom(oom))),
+        };
+        let evict_id = self.next_evict_id();
+        let mut remaining = 0usize;
+        for item in items {
+            remaining +=
+                usize::from(self.teardown_tracked_item(s, item, false, Some(evict_id), ctx));
+        }
+        for id in self.leases.inner.identities_of(s) {
+            if let Some(e) = self.lease_mut((s, id)) {
+                if let LeaseState::Waiting { failed, .. } = &mut e.state {
+                    *failed = Some(Errno::IO);
+                }
+                e.fail_cached_parked_io(CoherenceError::Errno(Errno::IO));
+            }
+        }
+        self.fail_session_parked_dax_maps(s, CoherenceError::Errno(Errno::NODEV));
+        self.park_evict(evict_id, remaining, 0, EvictKind::Relinquish(reply), ctx);
+        self.advance_stop(ctx);
+    }
+
+    fn release_lingering_lease(&mut self, k: Key, kind: LeaseKind, fd: SharedFd, ctx: &mut Ctx) {
+        fd.arm_give_way();
+        ignore_bool(
+            self.release_lease_fd_respecting_dax(LeaseReleaseParams::drop_now(k, kind, fd), ctx),
+        );
+    }
+
+    fn park_lingering_leases(
+        &mut self,
+        leases: Vec<(Key, LeaseKind, SharedFd)>,
+        deadline: Instant,
+        ctx: &mut Ctx,
+    ) {
+        if try_reserve_map(&mut self.lingering, 1).is_err() {
+            for (k, kind, fd) in leases {
+                self.release_lingering_lease(k, kind, fd, ctx);
+            }
+            return;
+        }
+        self.next_linger_id = self.next_linger_id.wrapping_add(1).max(1);
+        let id = self.next_linger_id;
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        put_map(
+            &mut self.lingering,
+            id,
+            LingeringBatch {
+                leases,
+                cancel: cancel_tx,
+            },
+        );
+        let deadline = tokio::time::Instant::from_std(deadline);
+        let weak = ctx.weak_self();
+        ctx.spawn(async move {
+            tokio::select! {
+                _ = cancel_rx => {}
+                () = tokio::time::sleep_until(deadline) => {
+                    send_to(&weak, CoherenceMsg::LingerExpired(id));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn handle_linger_expired(&mut self, id: u64, ctx: &mut Ctx) {
+        if let Some(batch) = self.lingering.remove(&id) {
+            drop(batch.cancel);
+            for (k, kind, fd) in batch.leases {
+                self.release_lingering_lease(k, kind, fd, ctx);
+            }
+            self.advance_stop(ctx);
+        }
+    }
+
+    pub(crate) fn handle_session_disconnected(
+        &mut self,
+        s: SessionId,
+        reply: Reply<()>,
+        ctx: &mut Ctx,
+    ) {
+        let (open_recalls, linger_until) = self.recalls.disconnect(s);
+        for (rid, open) in open_recalls {
+            if let RecallTarget::Window(file) = open.target {
+                self.settle_window_recall_by_id(file, rid, ctx);
+            }
+        }
+        let linger_deadline = linger_until.filter(|_| !self.is_stopping());
+        let mut lingering = Vec::new();
+        for id in self.leases.inner.identities_of(s) {
+            let k = (s, id);
+            if let Some((kind, fd)) = self.disconnect_lease(k, linger_deadline.is_some(), ctx) {
+                if try_reserve_vec(&mut lingering, 1).is_ok() {
+                    lingering.push((k, kind, fd));
+                } else {
+                    self.release_lingering_lease(k, kind, fd, ctx);
+                }
+            }
+        }
+        if let Some(deadline) = linger_deadline
+            && !lingering.is_empty()
+        {
+            self.park_lingering_leases(lingering, deadline, ctx);
+        }
+        for id in self.delegations.inner.identities_of(s) {
+            self.disconnect_delegation((s, id), ctx);
+        }
+        self.fail_session_parked_dax_maps(s, CoherenceError::Stopping);
+        self.unmap_matching(|slot| slot.key.0 == s, ctx);
+        if self.dax.has_session(s) {
+            if let Err(oom) = try_push_vec(
+                &mut self.dax.disconnect_waiters,
+                crate::dax::DisconnectWaiter::Session(s, reply),
+            ) {
+                tracing::error!(error = %oom, "OOM parking session disconnect waiter");
+            }
+        } else {
+            reply.send(());
+        }
+        self.shrink_sparse_stores();
+        self.advance_stop(ctx);
+    }
+
+    pub(crate) fn handle_acknowledge_recall(
+        &mut self,
+        s: SessionId,
+        rid: u64,
+        reply: Reply<()>,
+        ctx: &mut Ctx,
+    ) {
+        let (target, granted) = self.recalls.acknowledge(s, rid);
+        let mut evict = None;
+        if let Some(target) = target {
+            match target {
+                RecallTarget::Lease(k) => {
+                    let evict_id = self.next_evict_id();
+                    if self.settle_lease_recall(k, rid, Some(evict_id), ctx) {
+                        evict = Some(evict_id);
+                    }
+                }
+                RecallTarget::StalePages(k) => {
+                    if let Some(e) = self.lease_mut(k)
+                        && let LeaseState::Held { covered, .. } = &mut e.state
+                    {
+                        (e.pages_given, *covered) = (true, true);
+                    }
+                }
+                RecallTarget::Delegation(k) => self.settle_delegation_recall(k, rid, ctx),
+                RecallTarget::Window(file) => self.settle_window_recall_by_id(file, rid, ctx),
+            }
+        }
+        if granted {
+            self.wake_session_page_fills(s, ctx);
+        }
+        if let Some(evict_id) = evict {
+            self.park_evict(evict_id, 1, 0, EvictKind::Ack(reply), ctx);
+        } else {
+            reply.send(());
+        }
+        self.advance_stop(ctx);
+    }
+
+    pub(crate) fn handle_recall_expired(&mut self, s: SessionId, rid: u64, ctx: &mut Ctx) {
+        let Some((settled_target, tracked)) = self.recalls.expired(s, rid) else {
+            return;
+        };
+        match settled_target {
+            RecallTarget::Lease(k) | RecallTarget::StalePages(k) => {
+                ignore_bool(self.teardown_lease(k, true, None, ctx));
+            }
+            RecallTarget::Delegation(k) => self.drop_delegation(k, true, ctx),
+            RecallTarget::Window(file) => self.settle_window_recall_by_id(file, rid, ctx),
+        }
+        for item in tracked {
+            ignore_bool(self.teardown_tracked_item(s, item, true, None, ctx));
+        }
+        self.fail_session_parked_dax_maps(s, CoherenceError::Errno(Errno::NODEV));
+        self.advance_stop(ctx);
+    }
+
+    pub(crate) fn trigger_host_break(&mut self, target: BreakTarget, fd: RawFd, ctx: &mut Ctx) {
+        match target {
+            BreakTarget::Lease(k)
+                if self.lease(k).is_some_and(|e| {
+                    matches!(e.state, LeaseState::Held { ref lease, .. } if lease.registered_fd == Some(fd))
+                }) =>
+            {
+                self.start_lease_recall(k, ctx);
+            }
+            BreakTarget::Delegation(k)
+                if self.deleg(k).is_some_and(|e| {
+                    matches!(e.state, DelegationState::Held { registered_fd: Some(raw), .. } if raw == fd)
+                }) =>
+            {
+                self.start_delegation_recall(k, None, ctx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_host_break_unknown(&mut self, ctx: &mut Ctx) {
+        let entries: Vec<_> = self.leases.by_fd.iter().map(|(&fd, &t)| (fd, t)).collect();
+        for (fd, target) in entries {
+            self.dispatch_break_check(target, fd, ctx);
+        }
+    }
+
+    pub(crate) fn dispatch_break_check(&self, target: BreakTarget, fd: RawFd, ctx: &mut Ctx) {
+        let Some((shared, lease_kind)) = (match target {
+            BreakTarget::Lease(k) => match self.lease(k).map(|e| &e.state) {
+                Some(LeaseState::Held { lease, .. }) if lease.registered_fd == Some(fd) => lease
+                    .fd
+                    .as_ref()
+                    .map(|sh| (Arc::clone(sh), Some(lease.kind))),
+                _ => None,
+            },
+            BreakTarget::Delegation(k) => match self.deleg(k).map(|e| &e.state) {
+                Some(DelegationState::Held {
+                    fd: Some(sh),
+                    registered_fd: Some(raw),
+                    ..
+                }) if *raw == fd => Some((Arc::clone(sh), None)),
+                _ => None,
+            },
+        }) else {
+            return;
+        };
+        self.run_in_pool(
+            ctx,
+            move || {
+                shared.borrow().map_or(Ok(true), |r| match lease_kind {
+                    Some(k) => voidport_host::lease::is_broken(r, k),
+                    None => voidport_host::lease::is_undelegated(r),
+                })
+            },
+            move |res| {
+                let broken = res
+                    .and_then(|r| r.map_err(|_| IoPoolError::Closed))
+                    .unwrap_or(true);
+                CoherenceMsg::BreakChecked(target, fd, broken)
+            },
+        );
+    }
+
+    pub(crate) fn start_eviction(&mut self, count: usize, kind: EvictKind, ctx: &mut Ctx) {
+        if self.idle.len() == 0 {
+            return self.finish_eviction(0, 0, kind, ctx);
+        }
+        let evict_id = self.next_evict_id();
+        let (mut remaining, mut recalled) = (0usize, 0usize);
+        for _ in 0..count {
+            let Some((key, _)) = self.idle.pop_oldest() else {
+                break;
+            };
+            let (rel, rec) = match key {
+                IdleKey::Lease(k) => self.evict_idle_lease(k, Some(evict_id), ctx),
+                IdleKey::Delegation(k) => self.evict_idle_delegation(k, Some(evict_id), ctx),
+            };
+            remaining += usize::from(rel);
+            recalled += usize::from(rec);
+        }
+        self.park_evict(evict_id, remaining, recalled, kind, ctx);
+    }
+
+    fn spawn_flush(&self, done: CoherenceMsg, ctx: &mut Ctx) {
+        let (pool, weak) = (self.pool.clone(), ctx.weak_self());
+        ctx.spawn(async move {
+            pool.flush_closes().await;
+            send_to(&weak, done);
+        });
+    }
+
+    pub(crate) fn handle_host_release_done(
+        &mut self,
+        deleg_notify: Option<Key>,
+        closed: bool,
+        evict_id: Option<u64>,
+        ctx: &mut Ctx,
+    ) {
+        self.host_releases_in_flight = self.host_releases_in_flight.saturating_sub(1);
+        if let Some(k) = deleg_notify {
+            self.drain_own_change_waiters(k, ctx);
+        }
+        if let Some(evict_id) = evict_id
+            && let Some(ev) = self.pending_evicts.get_mut(&evict_id)
+        {
+            ev.remaining_releases = ev.remaining_releases.saturating_sub(1);
+            ev.closed_count += usize::from(closed);
+            if ev.remaining_releases == 0 {
+                self.spawn_flush(CoherenceMsg::EvictFlushed(evict_id), ctx);
+            }
+        }
+        self.advance_stop(ctx);
+    }
+
+    pub(crate) fn finish_eviction(
+        &mut self,
+        closed_count: usize,
+        recalled_count: usize,
+        kind: EvictKind,
+        ctx: &mut Ctx,
+    ) {
+        match kind {
+            EvictKind::Explicit(reply) => reply.send(closed_count + recalled_count),
+            EvictKind::Ack(reply) => reply.send(()),
+            EvictKind::Relinquish(reply) => reply.send(Ok(())),
+            EvictKind::EmfileRetry { reply, .. } if self.is_stopping() => {
+                reply.send(Err(CoherenceError::Stopping));
+            }
+            EvictKind::EmfileRetry { session, reply } if closed_count > 0 => {
+                self.spawn_break_time_read(session, reply, ctx);
+            }
+            EvictKind::EmfileRetry { session, reply } => {
+                if let Err(oom) = self.recalls.renew(session, None, reply) {
+                    tracing::error!(error = %oom, "OOM renewing withheld window after EMFILE");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_recall_all_for_stop(&mut self, reply: Reply<()>, ctx: &mut Ctx) {
+        if self.stop == StopPhase::Done {
+            return reply.send(());
+        }
+        if let Err(oom) = try_push_vec(&mut self.stop_waiters, reply) {
+            tracing::error!(error = %oom, "OOM parking stop waiter");
+        }
+        if self.stop == StopPhase::Running {
+            self.stop = StopPhase::Draining;
+            self.recalls.fail_all_on_stop();
+            self.dax.fail_all_on_stop();
+            for (_, batch) in std::mem::take(&mut self.lingering) {
+                drop(batch.cancel);
+                for (k, kind, fd) in batch.leases {
+                    self.release_lingering_lease(k, kind, fd, ctx);
+                }
+            }
+            for k in self.leases.inner.all_keys().unwrap_or_default() {
+                if let Some(e) = self.lease_mut(k) {
+                    e.fail_parked(CoherenceError::Stopping);
+                }
+                match self.lease(k).map(|e| &e.state) {
+                    Some(LeaseState::Held { .. }) => self.start_lease_recall(k, ctx),
+                    Some(
+                        LeaseState::Open { fd: Some(_), .. }
+                        | LeaseState::Waiting { fd: Some(_), .. },
+                    ) => {
+                        self.close_unleased_for_give_way(k, ctx);
+                    }
+                    _ => {}
+                }
+            }
+            self.fail_all_delegations_on_stop();
+            for k in self.delegations.inner.all_keys().unwrap_or_default() {
+                self.start_delegation_recall(k, None, ctx);
+            }
+            for ((session, file), node_id) in self.dax.unique_file_sessions() {
+                self.open_window_recall(file, session, node_id, 0, ctx);
+            }
+        }
+        self.advance_stop(ctx);
+    }
+
+    pub(crate) fn advance_stop(&mut self, ctx: &mut Ctx) {
+        if self.stop != StopPhase::Draining {
+            return;
+        }
+        let busy = self.dax.total_maps_in_flight > 0
+            || self.dax.unmaps_in_flight > 0
+            || self.break_opens_in_flight > 0
+            || self.host_releases_in_flight > 0
+            || !self.lingering.is_empty()
+            || self.leases.acquiring_count() > 0
+            || self.delegations.acquiring_count() > 0
+            || self.recalls.total_open() > 0;
+        if busy {
+            return;
+        }
+        if !self.dax.ranges.is_empty() {
+            self.unmap_matching(|_| true, ctx);
+            if self.dax.unmaps_in_flight > 0 || self.host_releases_in_flight > 0 {
+                return;
+            }
+        }
+        self.stop = StopPhase::Flushing;
+        self.spawn_flush(CoherenceMsg::StopFlushed, ctx);
+    }
+}

@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "voidport-state"
+description = "Single-owner actor for namespaces, rules, allowlists, state persistence, identity tokens, and control-plane service logic"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+autotests = false
+
+[dependencies]
+ed25519-dalek = { workspace = true }
+jsonwebtoken = { workspace = true }
+percent-encoding = { workspace = true }
+rustix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+voidport-actor = { workspace = true }
+voidport-control = { workspace = true, features = ["client"] }
+voidport-host = { workspace = true }
+voidport-linux-limits = { workspace = true }
+voidport-proto = { workspace = true }
+voidport-rules = { workspace = true }
+voidport-socket = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true, features = ["pem"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

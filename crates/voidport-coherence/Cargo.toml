@@ -1,0 +1,23 @@
+[package]
+name = "voidport-coherence"
+description = "Single-owner coherence actor for host leases, guest page-cache delegations, recalls, and DAX window mappings"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+autotests = false
+
+[dependencies]
+rustix = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+voidport-actor = { workspace = true }
+voidport-host = { workspace = true }
+voidport-proto = { workspace = true }
+voidport-session = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

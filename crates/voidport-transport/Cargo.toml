@@ -1,0 +1,40 @@
+[package]
+name = "voidport-transport"
+description = "Data-plane listeners, stream framing, vhost-user/virtio-fs DAX transport, keeper handoff, and dynamic multi-worker scaling"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+autotests = false
+
+[dependencies]
+libc = { workspace = true }
+rustix = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-vsock = { workspace = true }
+tracing = { workspace = true }
+vhost = { workspace = true }
+virtio-bindings = { workspace = true }
+virtio-queue = { workspace = true }
+vm-memory = { workspace = true }
+vmm-sys-util = { workspace = true }
+voidport-actor = { workspace = true }
+voidport-control = { workspace = true }
+voidport-host = { workspace = true }
+voidport-linux-limits = { workspace = true }
+voidport-proto = { workspace = true }
+voidport-session = { workspace = true }
+voidport-socket = { workspace = true }
+voidport-spawn = { workspace = true }
+voidport-vhost = { workspace = true }
+voidport-vsock = { workspace = true }
+vsock = { workspace = true }
+zerocopy = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

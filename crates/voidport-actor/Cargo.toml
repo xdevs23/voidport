@@ -1,0 +1,16 @@
+[package]
+name = "voidport-actor"
+description = "Single-owner async actor runtime, OOM queue-front barrier, memory pressure watcher, and off-executor I/O pool for voidportd"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+autotests = false
+
+[dependencies]
+rustix = { workspace = true }
+thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true
