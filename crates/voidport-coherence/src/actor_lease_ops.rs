@@ -15,7 +15,9 @@ use crate::lease::LeaseState as Ls;
 use crate::msg::{Ctx, Key};
 use crate::recalls::{RecallCovers, RecallSpec, RecallTarget, TrackedItem};
 use crate::store::{SharedFd, ignore_bool, push_map_vec};
-use crate::types::{CoherenceError, Coverage, DaxWindowBackend, Need, NoticeSink, SessionId};
+use crate::types::{
+    Access, CoherenceError, Coverage, DaxWindowBackend, Need, NoticeSink, SessionId,
+};
 
 pub(crate) struct LeaseReleaseParams {
     pub(crate) key: Key,
@@ -161,6 +163,36 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 entry.retained_fd = None;
             }
             self.arm_close_fd(k, fd, ctx);
+        }
+    }
+
+    pub(crate) fn handle_give_way_external(
+        &mut self,
+        file: HostIdentity,
+        kind: LeaseKind,
+        ctx: &mut Ctx,
+    ) {
+        let sessions = self.leases.inner.sessions_on(file);
+        for session in sessions {
+            let key = (session, file);
+            let should_close = self.lease(key).is_some_and(|entry| {
+                !entry.closing_for_give_way
+                    && matches!(
+                        entry.state,
+                        Ls::Open {
+                            fd: Some(_),
+                            access,
+                        } | Ls::Waiting {
+                            fd: Some(_),
+                            access,
+                            ..
+                        } if kind == LeaseKind::Write
+                            || Access::of(access).kind() == LeaseKind::Write
+                    )
+            });
+            if should_close {
+                self.close_unleased_for_give_way(key, ctx);
+            }
         }
     }
 
@@ -337,10 +369,15 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         (e.handles, e.cached, e.widening) = (0, 0, 0);
         (e.fd_gen, e.active_io, e.direct_flip_op) = (0, 0, None);
         (e.pin, e.unleased, e.probe_op, e.reopen_op) = (None, None, None, None);
+        let probed_fd = e.probed_fd.take().map(|(fd, _)| fd);
         e.retained_fd = None;
         let coverage = e.coverage;
         let mut lingering = None;
-        match std::mem::replace(&mut e.state, Ls::Closed) {
+        let prev_state = std::mem::replace(&mut e.state, Ls::Closed);
+        if let Some(fd) = probed_fd {
+            self.pool.defer_close(fd);
+        }
+        match prev_state {
             Ls::Opening { prev, .. } => {
                 if let Some(fd) = prev.into_fd() {
                     self.release_host_fd(fd, ReleaseOp::CloseOnly, None, None, ctx);

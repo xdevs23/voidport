@@ -31,8 +31,9 @@ pub use handle::{
 pub use types::{
     Access, BreakTimeReader, ChannelId, CoherenceConfig, CoherenceError, CoherenceStats, Coverage,
     CutGuard, DaxMapRequest, DaxWindowBackend, DelegationGrant, Delivery, DirectMode, Holding,
-    IdleLeaseKind, IoGuard, LeaseSnapshot, Need, NoticeSink, OpenFileRequest, OpenedFile,
-    OwnChangeGuard, Pages, ServerWriteGuard, SessionId, Unleased, WindowRange,
+    IdleLeaseKind, IoGuard, LeaseSnapshot, Need, NoopPeerCoherence, NoticeSink, OpenFileRequest,
+    OpenedFile, OwnChangeGuard, Pages, PeerCoherence, ServerWriteGuard, SessionId, Unleased,
+    WindowRange,
 };
 
 #[cfg(test)]

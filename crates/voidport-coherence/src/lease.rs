@@ -151,6 +151,7 @@ pub(crate) struct FileEntry {
     pub(crate) unleased: Option<Unleased>,
     pub(crate) state: LeaseState,
     pub(crate) retained_fd: Option<(OFlags, Weak<DeferredFd>)>,
+    pub(crate) probed_fd: Option<(OwnedFd, OFlags)>,
     pub(crate) probe_op: Option<u64>,
     pub(crate) reopen_op: Option<u64>,
     pub(crate) retry_waiting: bool,

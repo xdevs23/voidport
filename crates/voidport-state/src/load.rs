@@ -98,18 +98,32 @@ pub fn validate(
     document: &ServerChecked,
     environment: &Environment,
 ) -> Result<Registry, LoadError> {
-    let document = document.document();
+    rebuild_registry(None, document.document(), environment)
+}
+
+/// # Errors
+/// Returns [`LoadError::DuplicateNamespace`] if a namespace name appears more than once,
+/// or [`LoadError::Namespace`] if building any namespace fails.
+pub fn rebuild_registry(
+    previous: Option<&Registry>,
+    document: &StateDocument,
+    environment: &Environment,
+) -> Result<Registry, LoadError> {
     if let Some(name) = document.duplicate_namespace() {
         return Err(LoadError::DuplicateNamespace { name: name.clone() });
     }
-    let mut registry = Registry::new();
+    let mut registry = previous.map_or_else(Registry::new, Registry::with_rule_child_ids_of);
     for spec in &document.namespaces {
         let namespace =
             build_namespace(spec, environment).map_err(|source| LoadError::Namespace {
                 namespace: spec.name.clone(),
                 source,
             })?;
-        if registry.insert(namespace).is_some() {
+        let previous_ns = previous.and_then(|reg| reg.get(&spec.name));
+        if registry
+            .insert_after(namespace, previous_ns.as_deref())
+            .is_some()
+        {
             return Err(LoadError::DuplicateNamespace {
                 name: spec.name.clone(),
             });

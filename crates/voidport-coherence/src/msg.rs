@@ -16,7 +16,7 @@ use crate::lease::BreakTarget;
 use crate::types::{
     ChannelId, CoherenceError, CoherenceStats, Coverage, CutGuard, DaxMapRequest, DelegationGrant,
     Delivery, DirectMode, Holding, IoGuard, LeaseSnapshot, OpenFileRequest, OpenedFile,
-    OwnChangeGuard, ServerWriteGuard, SessionId,
+    OwnChangeGuard, PeerCoherence, ServerWriteGuard, SessionId,
 };
 
 pub(crate) type Key = (SessionId, HostIdentity);
@@ -118,6 +118,8 @@ pub(crate) enum CoherenceMsg {
     DeliveryOf(SessionId, Reply<Delivery>),
     LeaseSnapshot(Key, Reply<LeaseSnapshot>),
     Stats(Reply<CoherenceStats>),
+    SetPeerCoherence(Arc<dyn PeerCoherence>),
+    GiveWayExternal(HostIdentity, LeaseKind),
 
     BridgeReady(BridgeReadyInfo),
     BreaksLost,
@@ -154,7 +156,7 @@ pub(crate) enum CoherenceMsg {
         LeaseKind,
         Result<Result<(), LeaseError>, IoPoolError>,
     ),
-    ProbeFinished(Key, u64, Option<Errno>),
+    ProbeFinished(Key, u64, Result<(OwnedFd, OFlags), Errno>),
     BreakChecked(BreakTarget, RawFd, bool),
     DelegationAcquireFinished(Key, u64, Result<Result<OwnedFd, LeaseError>, IoPoolError>),
     HostReleaseDone(Option<Key>, bool, Option<u64>),

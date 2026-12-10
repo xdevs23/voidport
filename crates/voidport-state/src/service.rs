@@ -14,7 +14,7 @@ use voidport_control::{
 use voidport_host::HostLocator;
 use voidport_rules::{EffectiveMode, NamespacePath, Resolution};
 
-use crate::bridge::{BridgeError, RuntimeBridge};
+use crate::bridge::{BridgeError, NamespaceChange, RuntimeBridge};
 use crate::document::{Environment, StateDocument};
 use crate::load::LoadedState;
 use crate::mutations::{ClassifiedRequest, classify};
@@ -81,6 +81,7 @@ impl ShareSubscription {
 #[derive(Clone, Debug)]
 pub struct StateService {
     handle: ActorHandle<StateMsg>,
+    snapshot_rx: watch::Receiver<Arc<Snapshot>>,
     memory: Option<MemoryHandle>,
 }
 
@@ -93,11 +94,12 @@ impl StateService {
         io: IoPool,
         bridge: Arc<dyn RuntimeBridge>,
     ) -> Result<(Self, ActorRunner), voidport_host::MetadataError> {
-        let actor = StateActor::new(config, loaded, io, bridge)?;
+        let (actor, snapshot_rx) = StateActor::new(config, loaded, io, bridge)?;
         let (handle, runner) = spawn_actor(actor);
         Ok((
             Self {
                 handle,
+                snapshot_rx,
                 memory: None,
             },
             runner,
@@ -113,15 +115,21 @@ impl StateService {
         bridge: Arc<dyn RuntimeBridge>,
         memory: &MemoryHandle,
     ) -> Result<(Self, ActorRunner), voidport_host::MetadataError> {
-        let actor = StateActor::new(config, loaded, io, bridge)?;
+        let (actor, snapshot_rx) = StateActor::new(config, loaded, io, bridge)?;
         let (handle, runner) = spawn_actor_with_memory(actor, memory);
         Ok((
             Self {
                 handle,
+                snapshot_rx,
                 memory: Some(memory.clone()),
             },
             runner,
         ))
+    }
+
+    #[must_use]
+    pub fn latest_snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.snapshot_rx.borrow())
     }
 
     pub(crate) fn memory(&self) -> Option<&MemoryHandle> {
@@ -193,6 +201,30 @@ impl StateService {
     /// Returns [`ActorError::Stopped`] if the state actor has stopped.
     pub fn attach_bridge(&self, bridge: Arc<dyn RuntimeBridge>) -> Result<(), ActorError> {
         self.handle.send(StateMsg::AttachBridge { bridge })
+    }
+
+    /// # Errors
+    /// Returns [`ActorError::Stopped`] if the state actor has stopped.
+    pub async fn apply_mirror(
+        &self,
+        document: StateDocument,
+        registry: Registry,
+    ) -> Result<Vec<NamespaceChange>, ActorError> {
+        self.handle
+            .ask(|reply| StateMsg::ApplyMirror {
+                document,
+                registry,
+                reply,
+            })
+            .await
+    }
+
+    /// # Errors
+    /// Returns [`ActorError::Stopped`] if the state actor has stopped.
+    pub async fn remove_mirror_namespace(&self, name: NamespaceName) -> Result<bool, ActorError> {
+        self.handle
+            .ask(|reply| StateMsg::RemoveMirrorNamespace { name, reply })
+            .await
     }
 }
 

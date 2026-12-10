@@ -20,12 +20,30 @@ impl Registry {
         Self::default()
     }
 
+    #[must_use]
+    pub(crate) fn with_rule_child_ids_of(previous: &Self) -> Self {
+        Self {
+            namespaces: BTreeMap::new(),
+            rule_child_ids: previous.rule_child_ids.clone(),
+        }
+    }
+
     pub fn insert(&mut self, mut namespace: Namespace) -> Option<Arc<Namespace>> {
         let name = namespace.name().clone();
         namespace.number_rule_children_after(
             self.namespaces.get(&name).map(Arc::as_ref),
             &mut self.rule_child_ids,
         );
+        self.namespaces.insert(name, Arc::new(namespace))
+    }
+
+    pub(crate) fn insert_after(
+        &mut self,
+        mut namespace: Namespace,
+        previous: Option<&Namespace>,
+    ) -> Option<Arc<Namespace>> {
+        let name = namespace.name().clone();
+        namespace.number_rule_children_after(previous, &mut self.rule_child_ids);
         self.namespaces.insert(name, Arc::new(namespace))
     }
 

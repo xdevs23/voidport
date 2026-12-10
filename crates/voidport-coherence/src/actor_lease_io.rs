@@ -119,6 +119,15 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 {
                     e.unleased = Some(Unleased::HostRefused);
                 }
+                let active_demand =
+                    pending.is_some()
+                        || self.lease(k).is_some_and(|e| !e.parked_io.is_empty())
+                        || self.dax.files.get(&k.1).is_some_and(|f| {
+                            f.parked_maps.iter().any(|(req, _)| req.session == k.0)
+                        });
+                if err == LeaseError::Blocked && active_demand {
+                    self.peer_coherence.request_give_way(k.1, kind);
+                }
                 if err == LeaseError::Blocked
                     && pending.is_none()
                     && self

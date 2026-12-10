@@ -306,6 +306,15 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         let key: Key = (req.session, req.identity);
         let op = self.leases.inner.next_seq();
         let (created, pinned) = (req.created.take(), Arc::clone(&req.pinned));
+        let preopened = created.map(|fd| (fd, OFlags::RDWR)).or_else(|| {
+            self.lease_mut(key).and_then(|e| {
+                let matches = e
+                    .probed_fd
+                    .as_ref()
+                    .is_some_and(|(_, acc)| Access::of(*acc).covers(effective));
+                matches.then(|| e.probed_fd.take()).flatten()
+            })
+        });
         if let Some(entry) = self.lease_mut(key) {
             let prev = match std::mem::replace(&mut entry.state, Ls::Closed) {
                 Ls::Open { fd, access } => OpeningPrev::Open { fd, access },
@@ -317,8 +326,8 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         self.run_in_pool(
             ctx,
             move || {
-                let (fd, access) = match created {
-                    Some(fd) => (fd, OFlags::RDWR),
+                let (fd, access) = match preopened {
+                    Some(pair) => pair,
                     None => open_nonblocking(pinned.as_fd(), effective)?,
                 };
                 if direct {

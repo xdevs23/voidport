@@ -277,6 +277,17 @@ impl<N: NoticeSink> NoticeSink for Arc<N> {
     }
 }
 
+pub trait PeerCoherence: Send + Sync + 'static {
+    fn request_give_way(&self, file: HostIdentity, kind: LeaseKind);
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopPeerCoherence;
+
+impl PeerCoherence for NoopPeerCoherence {
+    fn request_give_way(&self, _file: HostIdentity, _kind: LeaseKind) {}
+}
+
 pub trait DaxWindowBackend: Send + Sync + 'static {
     /// # Errors
     /// Returns a host errno if the frontend rejects or fails the mapping.

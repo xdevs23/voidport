@@ -22,7 +22,7 @@ use crate::recalls::RecallsState;
 use crate::store::{DeferredFd, SharedFd, shrink_map_if_sparse};
 use crate::types::{
     CoherenceConfig, CoherenceError, CoherenceStats, DaxWindowBackend, IdleLeaseKind,
-    LeaseSnapshot, NoticeSink, SessionId, Unleased,
+    LeaseSnapshot, NoopPeerCoherence, NoticeSink, PeerCoherence, SessionId, Unleased,
 };
 
 #[derive(Default)]
@@ -75,6 +75,7 @@ pub(crate) struct LingeringBatch {
 pub(crate) struct CoherenceActor<N: NoticeSink, D: DaxWindowBackend> {
     pub(crate) sink: N,
     pub(crate) dax_backend: Arc<D>,
+    pub(crate) peer_coherence: Arc<dyn PeerCoherence>,
     pub(crate) pool: IoPool,
     pub(crate) config: CoherenceConfig,
     pub(crate) bridge: BridgePhase,
@@ -105,6 +106,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         Self {
             sink,
             dax_backend,
+            peer_coherence: Arc::new(NoopPeerCoherence),
             pool,
             config,
             bridge: BridgePhase::default(),
@@ -236,7 +238,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if matches!(self.bridge, BridgePhase::Starting)
             && !matches!(
                 msg,
-                M::BridgeReady(_) | M::BreaksLost | M::RecallAllForStop(_)
+                M::BridgeReady(_) | M::BreaksLost | M::RecallAllForStop(_) | M::SetPeerCoherence(_)
             )
         {
             if try_reserve_deque(&mut self.pending_startup, 1).is_ok() {
@@ -322,6 +324,8 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
                 dax_maps_in_flight: self.dax.total_maps_in_flight,
                 open_recalls: self.recalls.total_open(),
             }),
+            M::SetPeerCoherence(peer) => self.peer_coherence = peer,
+            M::GiveWayExternal(file, kind) => self.handle_give_way_external(file, kind, ctx),
             other => self.dispatch_data(other, ctx),
         }
     }
@@ -419,7 +423,7 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             M::LeaseTakeFinished(k, op, kind, res) => {
                 self.handle_lease_take_finished(k, op, kind, res, ctx);
             }
-            M::ProbeFinished(k, op, err) => self.handle_probe_finished(k, op, err, ctx),
+            M::ProbeFinished(k, op, res) => self.handle_probe_finished(k, op, res, ctx),
             M::BreakChecked(target, fd, true) => self.trigger_host_break(target, fd, ctx),
             M::DelegationAcquireFinished(k, op, res) => {
                 self.handle_delegation_acquire_finished(k, op, res, ctx);

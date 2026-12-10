@@ -14,7 +14,7 @@ use voidport_host::RecordHome;
 use voidport_rules::NamespacePath;
 
 use crate::bridge::{NamespaceChange, RuntimeBridge, RuntimeEvent};
-use crate::document::render_error;
+use crate::document::{StateDocument, render_error};
 use crate::load::LoadedState;
 use crate::mutations::{
     BuiltChange, CommittedMutation, DocumentEdit, MutateOp, MutationOutcome, NamespaceIoContext,
@@ -22,7 +22,7 @@ use crate::mutations::{
     run_namespace_io,
 };
 use crate::namespace::Namespace;
-use crate::registry::summarize;
+use crate::registry::{Registry, summarize};
 use crate::service::{
     ShareSubscription, Snapshot, StateConfig, into_response, path_resolution, query_server_info,
     query_sessions,
@@ -70,6 +70,15 @@ pub(crate) enum StateMsg {
     AttachBridge {
         bridge: Arc<dyn RuntimeBridge>,
     },
+    ApplyMirror {
+        document: StateDocument,
+        registry: Registry,
+        reply: ActorReply<Vec<NamespaceChange>>,
+    },
+    RemoveMirrorNamespace {
+        name: NamespaceName,
+        reply: ActorReply<bool>,
+    },
     MutationReady,
 }
 
@@ -77,6 +86,7 @@ pub(crate) struct StateActor {
     config: StateConfig,
     record_home: RecordHome,
     snapshot: Arc<Snapshot>,
+    snapshot_tx: watch::Sender<Arc<Snapshot>>,
     io: IoPool,
     bridge: Arc<dyn RuntimeBridge>,
     subscribers: BTreeMap<u64, ShareSubscriber>,
@@ -90,21 +100,32 @@ impl StateActor {
         loaded: LoadedState,
         io: IoPool,
         bridge: Arc<dyn RuntimeBridge>,
-    ) -> Result<Self, voidport_host::MetadataError> {
+    ) -> Result<(Self, watch::Receiver<Arc<Snapshot>>), voidport_host::MetadataError> {
         let record_home = RecordHome::for_state_file(&config.state_file)?;
-        Ok(Self {
-            config,
-            record_home,
-            snapshot: Arc::new(Snapshot {
-                document: loaded.document,
-                registry: loaded.registry,
-            }),
-            io,
-            bridge,
-            subscribers: BTreeMap::new(),
-            in_flight: None,
-            pending_mutations: VecDeque::new(),
-        })
+        let snapshot = Arc::new(Snapshot {
+            document: loaded.document,
+            registry: loaded.registry,
+        });
+        let (snapshot_tx, snapshot_rx) = watch::channel(Arc::clone(&snapshot));
+        Ok((
+            Self {
+                config,
+                record_home,
+                snapshot,
+                snapshot_tx,
+                io,
+                bridge,
+                subscribers: BTreeMap::new(),
+                in_flight: None,
+                pending_mutations: VecDeque::new(),
+            },
+            snapshot_rx,
+        ))
+    }
+
+    fn publish_snapshot(&mut self, snapshot: Snapshot) {
+        self.snapshot = Arc::new(snapshot);
+        drop(self.snapshot_tx.send_replace(Arc::clone(&self.snapshot)));
     }
 
     fn handle_read(
@@ -358,7 +379,7 @@ impl StateActor {
             }
             None => None,
         };
-        self.snapshot = Arc::new(Snapshot {
+        self.publish_snapshot(Snapshot {
             document: committed.document,
             registry,
         });
@@ -394,6 +415,51 @@ impl StateActor {
                 }
             }
         }
+    }
+    fn handle_apply_mirror(
+        &mut self,
+        document: StateDocument,
+        registry: Registry,
+        reply: ActorReply<Vec<NamespaceChange>>,
+    ) {
+        let mut changes = Vec::new();
+        for previous in self.snapshot.registry.iter() {
+            if !registry.contains(previous.name()) {
+                changes.push(NamespaceChange::Removed {
+                    name: previous.name().clone(),
+                });
+            }
+        }
+        for next in registry.iter() {
+            let unchanged = self
+                .snapshot
+                .registry
+                .get(next.name())
+                .is_some_and(|prev| prev.as_ref() == next.as_ref());
+            if !unchanged {
+                changes.push(NamespaceChange::Published {
+                    name: next.name().clone(),
+                    namespace: Arc::clone(next),
+                });
+            }
+        }
+        self.publish_snapshot(Snapshot { document, registry });
+        for change in &changes {
+            self.notify_subscribers_for(change);
+        }
+        reply.send(changes);
+    }
+
+    fn handle_remove_mirror(&mut self, name: NamespaceName, reply: ActorReply<bool>) {
+        let mut document = self.snapshot.document.clone();
+        let mut registry = self.snapshot.registry.clone();
+        document.namespaces.retain(|spec| spec.name != name);
+        let removed = registry.remove(&name).is_some();
+        self.publish_snapshot(Snapshot { document, registry });
+        if removed {
+            self.notify_subscribers_for(&NamespaceChange::Removed { name });
+        }
+        reply.send(removed);
     }
 }
 
@@ -455,6 +521,14 @@ impl Actor for StateActor {
                     self.bridge
                         .notify(RuntimeEvent::NamespacesChanged { changes });
                 }
+            }
+            StateMsg::ApplyMirror {
+                document,
+                registry,
+                reply,
+            } => self.handle_apply_mirror(document, registry, reply),
+            StateMsg::RemoveMirrorNamespace { name, reply } => {
+                self.handle_remove_mirror(name, reply);
             }
             StateMsg::MutationReady => {
                 if let Some(handle) = self.in_flight.take() {

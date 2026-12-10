@@ -36,7 +36,10 @@ pub use document::{
     render_error,
 };
 pub use launch::{Endpoint, LaunchSummary, MountCommand, SECURITY_SECTION, Transport};
-pub use load::{LoadError, LoadedState, ServerChecked, load, load_document, load_server, validate};
+pub use load::{
+    LoadError, LoadedState, ServerChecked, load, load_document, load_server, rebuild_registry,
+    validate,
+};
 pub use lock::{InstanceLock, LockError, lock_path};
 pub use names_file::{NamesFileError, read_child_names};
 pub use namespace::{Namespace, PolicyModes};

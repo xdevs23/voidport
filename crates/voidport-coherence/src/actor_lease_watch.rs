@@ -79,6 +79,24 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
             }
             return;
         }
+        let acc = Access::of(access);
+        let preopened = self.lease_mut(k).and_then(|e| {
+            let matches = e
+                .probed_fd
+                .as_ref()
+                .is_some_and(|(_, got)| Access::of(*got).covers(acc));
+            matches
+                .then(|| e.probed_fd.take())
+                .flatten()
+                .map(|(fd, _)| fd)
+        });
+        if let Some(fd) = preopened {
+            let op = self.leases.inner.next_seq();
+            if let Some(e) = self.lease_mut(k) {
+                e.reopen_op = Some(op);
+            }
+            return self.handle_reopen_io_finished(k, op, access, Ok(Ok(fd)), ctx);
+        }
         let Some(pinned) = self.lease_mut(k).and_then(|e| {
             e.pin.as_ref().map(Arc::clone).or_else(|| {
                 e.fail_parked(CoherenceError::Errno(Errno::BADF));
@@ -91,7 +109,6 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         if let Some(e) = self.lease_mut(k) {
             e.reopen_op = Some(op);
         }
-        let acc = Access::of(access);
         self.run_in_pool(
             ctx,
             move || open_nonblocking(pinned.as_fd(), acc).map(|(fd, _)| fd),
@@ -183,14 +200,14 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         self.break_opens_in_flight += 1;
         self.run_in_pool(
             ctx,
-            move || open_blocking(pinned.as_fd(), access).map(drop),
+            move || open_blocking(pinned.as_fd(), access),
             move |res| {
-                let err = match res {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(e),
-                    Err(_) => Some(Errno::IO),
+                let outcome = match res {
+                    Ok(Ok(pair)) => Ok(pair),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err(Errno::IO),
                 };
-                CoherenceMsg::ProbeFinished(k, op, err)
+                CoherenceMsg::ProbeFinished(k, op, outcome)
             },
         );
     }
@@ -199,19 +216,37 @@ impl<N: NoticeSink, D: DaxWindowBackend> CoherenceActor<N, D> {
         &mut self,
         k: Key,
         op: u64,
-        err: Option<Errno>,
+        result: Result<(OwnedFd, OFlags), Errno>,
         ctx: &mut Ctx,
     ) {
         self.break_opens_in_flight = self.break_opens_in_flight.saturating_sub(1);
+        let stopping = self.is_stopping();
         let Some(entry) = self.lease_mut(k).filter(|e| e.probe_op == Some(op)) else {
+            if let Ok((fd, _)) = result {
+                self.pool.defer_close(fd);
+            }
             return self.advance_stop(ctx);
         };
         entry.probe_op = None;
-        if let Some(errno) = err {
-            entry.fail_parked(CoherenceError::Errno(errno));
-            self.leases.prune(k);
-        } else {
-            self.wake_identity(k.1, ctx);
+        match result {
+            Err(errno) => {
+                entry.fail_parked(CoherenceError::Errno(errno));
+                self.leases.prune(k);
+            }
+            Ok((fd, access)) => {
+                if stopping {
+                    self.pool.defer_close(fd);
+                } else {
+                    let old = entry.probed_fd.replace((fd, access));
+                    if let Some((old_fd, _)) = old {
+                        self.pool.defer_close(old_fd);
+                    }
+                    self.wake_identity(k.1, ctx);
+                    if let Some(leftover) = self.lease_mut(k).and_then(|e| e.probed_fd.take()) {
+                        self.pool.defer_close(leftover.0);
+                    }
+                }
+            }
         }
         self.advance_stop(ctx);
     }

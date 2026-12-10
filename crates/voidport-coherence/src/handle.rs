@@ -10,7 +10,7 @@ use voidport_actor::{
     ActorHandle, ActorJoinError, ActorRunner, IoPool, MemoryHandle, spawn_actor,
     spawn_actor_with_memory,
 };
-use voidport_host::HostIdentity;
+use voidport_host::{HostIdentity, LeaseKind};
 use voidport_session::Window;
 
 use crate::actor::CoherenceActor;
@@ -19,7 +19,8 @@ use crate::msg::{AcquireDelegationReq, CoherenceMsg};
 use crate::types::{
     ChannelId, CoherenceConfig, CoherenceError, CoherenceStats, Coverage, CutGuard, DaxMapRequest,
     DaxWindowBackend, DelegationGrant, Delivery, DirectMode, Holding, IoGuard, LeaseSnapshot,
-    NoticeSink, OpenFileRequest, OpenedFile, OwnChangeGuard, ServerWriteGuard, SessionId,
+    NoticeSink, OpenFileRequest, OpenedFile, OwnChangeGuard, PeerCoherence, ServerWriteGuard,
+    SessionId,
 };
 
 #[derive(Clone, Debug)]
@@ -49,6 +50,26 @@ impl CoherenceHandle {
     #[must_use]
     pub fn mapped_files(&self) -> watch::Receiver<Arc<HashSet<HostIdentity>>> {
         self.mapped_files.clone()
+    }
+
+    pub fn attach_peer_coherence(&self, peer: Arc<dyn PeerCoherence>) {
+        if self
+            .inner
+            .send(CoherenceMsg::SetPeerCoherence(peer))
+            .is_err()
+        {
+            tracing::trace!("coherence actor stopped before attach_peer_coherence");
+        }
+    }
+
+    pub fn give_way_external(&self, file: HostIdentity, kind: LeaseKind) {
+        if self
+            .inner
+            .send(CoherenceMsg::GiveWayExternal(file, kind))
+            .is_err()
+        {
+            tracing::trace!("coherence actor stopped before give_way_external");
+        }
     }
 
     ask!(pub async fn subscribe(&self, session: SessionId) -> () => res |r| CoherenceMsg::Subscribe(session, r));
