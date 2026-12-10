@@ -24,7 +24,7 @@ use voidportd::seed::Seed;
 use voidportd::seed::shared_path::SharedPath;
 use voidportd::state::Listener;
 
-use crate::cli::{Args, Command, SERVING_COMMAND, ServingArgs, ShareArgs};
+use crate::cli::{Args, Command, SERVING_COMMAND, ServingArgs, ShareArgs, WorkerArgs};
 use crate::tui::{Logging, Presenting, ServingLog};
 
 fn main() -> ExitCode {
@@ -39,7 +39,7 @@ fn main() -> ExitCode {
         }
     };
     // Before the runtime starts its worker threads, which `run` brings up.
-    if matches!(plan, Plan::Serve { .. }) {
+    if matches!(plan, Plan::Serve { .. } | Plan::Worker { .. }) {
         reclaim::confine_arenas();
     }
     run(plan)
@@ -92,7 +92,25 @@ async fn run(plan: Plan) -> ExitCode {
             drop(terminated);
             code
         }
+        Plan::Worker { state_file } => {
+            let code = match run_worker_process(state_file).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("voidportd: {error:#}");
+                    ExitCode::FAILURE
+                }
+            };
+            drop(terminated);
+            code
+        }
     }
+}
+
+async fn run_worker_process(state_file: PathBuf) -> Result<()> {
+    let pair = channel::from_stdin().context("cannot read worker IPC descriptor from stdin")?;
+    voidportd::mesh::run_worker(state_file, pair)
+        .await
+        .context("spillover worker failed")
 }
 
 async fn hold(
@@ -286,6 +304,9 @@ enum Plan {
         config: DaemonConfig,
         control_socket: PathBuf,
     },
+    Worker {
+        state_file: PathBuf,
+    },
     Attach {
         /// `None` is resolved in [`attach_socket`], because the lookup connects.
         socket: Option<PathBuf>,
@@ -327,7 +348,8 @@ fn plan(args: Args) -> Result<Plan> {
             control_socket_path,
             log_file_path,
         })) => {
-            let config = DaemonConfig::new(state_file);
+            let config = DaemonConfig::new(state_file)
+                .with_worker_program(Program::current_executable().to_path_buf());
             return Ok(Plan::Serve {
                 config: match log_file_path {
                     Some(path) => config.with_log_file(path),
@@ -335,6 +357,9 @@ fn plan(args: Args) -> Result<Plan> {
                 },
                 control_socket: control_socket_path,
             });
+        }
+        Some(Command::Worker(WorkerArgs { state_file })) => {
+            return Ok(Plan::Worker { state_file });
         }
     };
     if let Some(path) = control_socket {
@@ -448,7 +473,10 @@ mod tests {
 
     #[test]
     fn the_serving_process_reads_the_paths_the_holder_passes() {
-        let config = DaemonConfig::new("-state.toml").with_log_file("voidportd.log");
+        let current = Program::current_executable().to_path_buf();
+        let config = DaemonConfig::new("-state.toml")
+            .with_log_file("voidportd.log")
+            .with_worker_program(&current);
         let control_socket = Path::new("--control.sock");
         let arguments = std::iter::once(OsString::from("voidportd"))
             .chain(serving_arguments(&config, control_socket));
@@ -462,7 +490,7 @@ mod tests {
         assert_eq!(read, config);
         assert_eq!(read_socket, control_socket);
 
-        let config = DaemonConfig::new("state.toml");
+        let config = DaemonConfig::new("state.toml").with_worker_program(&current);
         let arguments = std::iter::once(OsString::from("voidportd"))
             .chain(serving_arguments(&config, control_socket));
         let Plan::Serve { config: read, .. } =
@@ -471,6 +499,19 @@ mod tests {
             panic!("the arguments start the serving process");
         };
         assert_eq!(read, config);
+
+        let worker_args = [
+            OsString::from("voidportd"),
+            OsString::from(crate::cli::WORKER_COMMAND),
+            OsString::from("--"),
+            OsString::from("-worker-state.toml"),
+        ];
+        let Plan::Worker { state_file } =
+            plan(Args::parse_from(worker_args)).expect("a worker plan")
+        else {
+            panic!("the arguments start the worker process");
+        };
+        assert_eq!(state_file, Path::new("-worker-state.toml"));
     }
 
     #[test]

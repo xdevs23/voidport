@@ -8,19 +8,21 @@ use std::sync::Arc;
 use rustix::io::Errno;
 use tokio::sync::watch;
 use voidport_actor::{IoPool, try_vec_with_capacity};
-use voidport_coherence::{ChannelId, CoherenceHandle};
+use voidport_coherence::{ChannelId, CoherenceError, CoherenceHandle};
 use voidport_control::{ListenerInfo, NamespaceName};
 use voidport_host::open::pin_relative_no_symlinks;
-use voidport_host::{HostAttr, SynthesizedTimes};
+use voidport_host::{HostAttr, HostIdentity, SynthesizedTimes};
 use voidport_linux_limits::LIMITS;
 use voidport_locks::LockHandle;
 use voidport_proto::PROTOCOL_VERSION;
-use voidport_proto::frame::FrameWriter;
+use voidport_proto::frame::{Frame, FrameWriter};
 use voidport_proto::length::wire_len;
 use voidport_proto::ops::handshake::{HelloReply, HelloRequest, Mutability, Pings};
 use voidport_rules::{DirState, NamespacePath};
 use voidport_state::{BridgeError, Namespace, Signer, StateService};
-use voidport_transport::{AcceptGate, DaxShmemBackend, ListenersController, Peer};
+use voidport_transport::{
+    AcceptGate, DaxShmemBackend, HelloAccepted, HelloOutcome, ListenersController, Peer,
+};
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use crate::data::dax::DaxRouter;
@@ -30,6 +32,7 @@ use crate::data::metadata::MetadataHandle;
 use crate::data::node::{NodeBacking, NodeEntry, ROOT_NODE_ID};
 use crate::data::session::{AttachedConnection, SessionHandle, SessionInit};
 use crate::data::sessions::SessionsHandle;
+use crate::mesh::{DistributedCutGuard, MeshBridge};
 use crate::reclaim::ReleaseSignal;
 
 pub struct DataPlane {
@@ -42,10 +45,12 @@ pub struct DataPlane {
     pub metadata: MetadataHandle,
     pub dax: DaxRouter,
     pub io_pool: IoPool,
-    pub signer: Arc<Signer>,
+    pub signer: Option<Arc<Signer>>,
+    pub max_token_len: usize,
     pub synthesized_times: SynthesizedTimes,
     pub accept_gate: AcceptGate,
     pub releases: ReleaseSignal,
+    pub mesh: MeshBridge,
     pub(crate) listeners_slot: watch::Sender<Option<ListenersController>>,
     pub(crate) listeners_info_tx: watch::Sender<Vec<ListenerInfo>>,
 }
@@ -77,11 +82,98 @@ impl DataPlane {
             .ok_or(BridgeError::NotAttached)
     }
 
+    pub async fn begin_cut(
+        &self,
+        file: HostIdentity,
+        new_size: u64,
+    ) -> Result<DistributedCutGuard, Errno> {
+        let local = self
+            .coherence
+            .begin_cut(file, new_size)
+            .await
+            .map_err(CoherenceError::to_errno)?;
+        match &self.mesh {
+            MeshBridge::Primary(coord) => {
+                let remote = coord.begin_cut_from_primary(file, new_size).await?;
+                Ok(DistributedCutGuard::from_primary(local, remote))
+            }
+            MeshBridge::Worker(client) => {
+                let remote = client.begin_cut(file, new_size).await?;
+                Ok(DistributedCutGuard::from_worker(local, remote))
+            }
+        }
+    }
+
+    pub async fn on_hello_with_handoff(
+        &self,
+        peer: &Peer,
+        request_id: u64,
+        frame_bytes: Vec<u8>,
+        dax: Option<DaxShmemBackend>,
+        assigned_session: Option<(u64, String)>,
+        verified_join_session: Option<u64>,
+    ) -> HelloOutcome {
+        let assigned_id = assigned_session.as_ref().map(|(id, _)| *id);
+        let Ok(frame) = Frame::parse(&frame_bytes, &LIMITS) else {
+            self.notify_failed_assigned(assigned_id);
+            return HelloOutcome::Refused(Errno::INVAL);
+        };
+        let Ok(req) = frame.request::<HelloRequest>() else {
+            self.notify_failed_assigned(assigned_id);
+            return HelloOutcome::Refused(Errno::INVAL);
+        };
+        if req.body().protocol_version.get() != PROTOCOL_VERSION {
+            self.notify_failed_assigned(assigned_id);
+            return HelloOutcome::Refused(Errno::PROTONOSUPPORT);
+        }
+        let pings = req.body().pings();
+        let outcome = if req.body().joins() {
+            self.join_session(req.token(), dax, verified_join_session)
+                .await
+        } else {
+            self.mount_namespace(peer, &req, dax, assigned_session)
+                .await
+        };
+        match outcome {
+            Ok((session, global_cid, attached)) => {
+                match encode_hello_reply(request_id, attached.connection_id, &session, pings) {
+                    Ok(reply_bytes) => {
+                        if let (Some(sid), MeshBridge::Worker(client)) = (assigned_id, &self.mesh) {
+                            client.session_attached(sid);
+                        }
+                        HelloOutcome::Accepted(Box::new(HelloAccepted {
+                            connection_id: global_cid,
+                            reply_bytes,
+                            notifications: Some((attached.queue, attached.provider)),
+                            close: Some(attached.close),
+                        }))
+                    }
+                    Err(errno) => {
+                        self.sessions.disconnect(global_cid).await;
+                        self.release_dax_channel(global_cid).await;
+                        HelloOutcome::Refused(errno)
+                    }
+                }
+            }
+            Err(errno) => {
+                self.notify_failed_assigned(assigned_id);
+                HelloOutcome::Refused(errno)
+            }
+        }
+    }
+
+    fn notify_failed_assigned(&self, assigned_id: Option<u64>) {
+        if let (Some(sid), MeshBridge::Worker(client)) = (assigned_id, &self.mesh) {
+            client.session_ended(sid);
+        }
+    }
+
     pub(super) async fn mount_namespace(
         &self,
         peer: &Peer,
         req: &voidport_proto::message::Request<'_, HelloRequest>,
         dax: Option<DaxShmemBackend>,
+        assigned_session: Option<(u64, String)>,
     ) -> Result<(SessionHandle, u64, AttachedConnection), Errno> {
         let name_str = std::str::from_utf8(req.namespace()).map_err(|_| Errno::INVAL)?;
         let name = NamespaceName::new(name_str).map_err(|_| Errno::INVAL)?;
@@ -98,6 +190,7 @@ impl DataPlane {
         let root = build_mount_root(self, &namespace, &name, &subpath, &context).await?;
         let root_pin = root.pin();
         let dax_window = dax.as_ref().map(|b| ChannelId(b.window_id()));
+        let mut allocated_remote_session = None;
         let attach = async {
             if mutability == Mutability::Immutable && !namespace.rules().is_immutable_at(&subpath) {
                 return Err(Errno::INVAL);
@@ -107,8 +200,22 @@ impl DataPlane {
                 .subscribe_namespace(name.clone())
                 .await
                 .map_err(|_| Errno::IO)?;
-            let id = self.sessions.allocate_id().await?;
-            let token = self.signer.mint(id)?;
+            let (id, token) = if let Some((id, token)) = assigned_session {
+                (id, token)
+            } else {
+                match &self.mesh {
+                    MeshBridge::Primary(_) => {
+                        let id = self.sessions.allocate_id().await?;
+                        let token = self.signer.as_ref().ok_or(Errno::NODEV)?.mint(id)?;
+                        (id, token)
+                    }
+                    MeshBridge::Worker(client) => {
+                        let (id, token) = client.allocate_session().await?;
+                        allocated_remote_session = Some(id);
+                        (id, token)
+                    }
+                }
+            };
             let init = SessionInit {
                 id,
                 token,
@@ -132,6 +239,11 @@ impl DataPlane {
                 if let Some(pin) = root_pin {
                     self.budget.drop_pin(pin);
                 }
+                if let (Some(sid), MeshBridge::Worker(client)) =
+                    (allocated_remote_session, &self.mesh)
+                {
+                    client.session_ended(sid);
+                }
                 return Err(err);
             }
         };
@@ -145,11 +257,21 @@ impl DataPlane {
         &self,
         token: &[u8],
         dax: Option<DaxShmemBackend>,
+        verified_join_session: Option<u64>,
     ) -> Result<(SessionHandle, u64, AttachedConnection), Errno> {
-        let session_id = self
-            .signer
-            .verify(token)
-            .map_err(voidport_state::Refused::errno)?;
+        let session_id = if let Some(id) = verified_join_session {
+            id
+        } else {
+            match &self.mesh {
+                MeshBridge::Primary(_) => self
+                    .signer
+                    .as_ref()
+                    .ok_or(Errno::NODEV)?
+                    .verify(token)
+                    .map_err(voidport_state::Refused::errno)?,
+                MeshBridge::Worker(client) => client.verify_join(token).await?,
+            }
+        };
         let dax_window = dax.as_ref().map(|b| ChannelId(b.window_id()));
         let (session, global_cid, attached) = self
             .sessions

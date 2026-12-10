@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rustix::io::Errno;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use voidport_actor::{ActorHandle, ActorRunner, MemoryHandle, Reply, spawn_actor_with_memory};
 use voidport_coherence::{ChannelId, CoherenceHandle, NoticeSink, SessionId as CohSessionId};
 use voidport_control::SessionSummary;
@@ -38,6 +38,9 @@ pub(super) enum SessionsMsg {
         locks: LockHandle,
         state: StateService,
         metadata: MetadataHandle,
+    },
+    AttachSessionEnded {
+        tx: mpsc::UnboundedSender<u64>,
     },
     AllocateId {
         reply: Reply<Result<u64, Errno>>,
@@ -142,6 +145,7 @@ impl SessionsHandle {
 
     sessions_fire! {
         pub fn attach_services(&self, coherence: CoherenceHandle, locks: LockHandle, state: StateService, metadata: MetadataHandle) => AttachServices;
+        pub fn attach_session_ended(&self, tx: mpsc::UnboundedSender<u64>) => AttachSessionEnded;
         pub fn notify_namespaces_changed(&self, changes: Vec<NamespaceChange>) => NamespacesChanged;
         pub fn notify_removed_name(&self, remover: u64, parent_host: HostIdentity, name: Name, identity: Option<HostIdentity>) => NotifyRemovedName;
         pub fn notify_unnamed(&self, remover: u64, identity: HostIdentity, exclude_parent: Option<HostIdentity>, exclude_name: Option<Name>) => NotifyUnnamed;
@@ -155,6 +159,16 @@ impl SessionsHandle {
     #[must_use]
     pub fn route(&self, global_conn_id: u64) -> Option<ConnectionRoute> {
         self.routes.borrow().get(&global_conn_id).cloned()
+    }
+
+    #[must_use]
+    pub fn active_connection_count(&self) -> usize {
+        self.routes.borrow().len()
+    }
+
+    #[must_use]
+    pub fn subscribe_routes(&self) -> watch::Receiver<Arc<HashMap<u64, ConnectionRoute>>> {
+        self.routes.clone()
     }
 
     pub async fn allocate_id(&self) -> Result<u64, Errno> {

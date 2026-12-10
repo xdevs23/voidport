@@ -27,6 +27,7 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 rustix = { workspace = true }
 sd-notify = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true }

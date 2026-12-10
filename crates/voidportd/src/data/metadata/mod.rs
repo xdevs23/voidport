@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod actor;
+mod remote;
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use tokio::sync::watch;
@@ -16,10 +19,43 @@ use voidport_host::{
 };
 
 use self::actor::MetadataActor;
+use self::remote::RemoteMetadataActor;
 use crate::data::ResultTraceExt as _;
 
 pub type PrivilegedMap = HashMap<NodeIdentity, PrivilegedBits>;
+pub type MetadataFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub trait MetadataObserver: Send + Sync + 'static {
+    fn on_privileged_updated(&self, name: NamespaceName, version: u64, map: Arc<PrivilegedMap>);
+}
+
+pub trait RemoteMetadata: Send + Sync + 'static {
+    fn subscribe_namespace(
+        &self,
+        name: NamespaceName,
+    ) -> MetadataFuture<'_, Result<(u64, PrivilegedMap), MetadataError>>;
+
+    fn set_privileged(
+        &self,
+        name: NamespaceName,
+        identity: NodeIdentity,
+        locators: Vec<HostLocator>,
+        bits: PrivilegedBits,
+    ) -> MetadataFuture<'_, Result<bool, MetadataError>>;
+
+    fn strip_privileged(
+        &self,
+        name: NamespaceName,
+        identity: NodeIdentity,
+        locators: Vec<HostLocator>,
+        reason: StripReason,
+        guest_mode: u32,
+    ) -> MetadataFuture<'_, Result<bool, MetadataError>>;
+
+    fn relocate_privileged(&self, name: NamespaceName, moves: Vec<RecordMove>);
+}
 pub(super) type SubscribeReply = Reply<Result<watch::Receiver<Arc<PrivilegedMap>>, MetadataError>>;
+pub(super) type VersionedSnapshotReply = Reply<Result<(u64, Arc<PrivilegedMap>), MetadataError>>;
 pub(super) type OpenOutcome = Result<Result<SidecarMetadataStore, MetadataError>, IoPoolError>;
 pub(super) type FlushOutcome =
     Result<(SidecarMetadataStore, Result<(), MetadataError>), IoPoolError>;
@@ -80,7 +116,15 @@ impl DeferredOp {
 
 pub(super) enum MetadataMsg {
     EnsureNamespace(NamespaceName, SubscribeReply),
+    EnsureNamespaceVersioned(NamespaceName, VersionedSnapshotReply),
     NamespaceOpened(NamespaceName, OpenOutcome),
+    RemoteSubscribed(
+        NamespaceName,
+        u64,
+        Result<(u64, PrivilegedMap), MetadataError>,
+    ),
+    PushUpdate(NamespaceName, u64, PrivilegedMap),
+    AttachObserver(Arc<dyn MetadataObserver>),
     RemoveNamespace(NamespaceName),
     Op(NamespaceName, DeferredOp),
     FlushOne(NamespaceName),
@@ -100,12 +144,43 @@ impl MetadataHandle {
         (Self { inner }, runner)
     }
 
+    #[must_use]
+    pub fn spawn_remote(
+        remote: Arc<dyn RemoteMetadata>,
+        memory: &MemoryHandle,
+    ) -> (Self, ActorRunner) {
+        let (inner, runner) = spawn_actor_with_memory(RemoteMetadataActor::new(remote), memory);
+        (Self { inner }, runner)
+    }
+
+    pub fn attach_observer(&self, observer: Arc<dyn MetadataObserver>) {
+        self.inner
+            .send(MetadataMsg::AttachObserver(observer))
+            .or_trace("attach_observer");
+    }
+
+    pub fn push_update(&self, name: NamespaceName, version: u64, map: PrivilegedMap) {
+        self.inner
+            .send(MetadataMsg::PushUpdate(name, version, map))
+            .or_trace("push_update");
+    }
+
     pub async fn subscribe_namespace(
         &self,
         name: NamespaceName,
     ) -> Result<watch::Receiver<Arc<PrivilegedMap>>, MetadataError> {
         self.inner
             .ask(|r| MetadataMsg::EnsureNamespace(name, r))
+            .await
+            .map_err(|_| MetadataError::Retired)?
+    }
+
+    pub async fn subscribe_namespace_versioned(
+        &self,
+        name: NamespaceName,
+    ) -> Result<(u64, Arc<PrivilegedMap>), MetadataError> {
+        self.inner
+            .ask(|r| MetadataMsg::EnsureNamespaceVersioned(name, r))
             .await
             .map_err(|_| MetadataError::Retired)?
     }

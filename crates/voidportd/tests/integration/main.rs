@@ -20,6 +20,7 @@ mod leases;
 mod leasing;
 mod listeners;
 mod listing;
+mod multi_worker;
 mod privileged_bits;
 mod readahead;
 mod reclaim;

@@ -17,8 +17,8 @@ use voidport_rules::{HostBacking, HostTarget};
 use voidport_state::{DescriptorCounts, Namespace};
 
 use super::{
-    BudgetMsg, DescriptorWaiter, GraftDescriptorReply, PinId, PinSpec, Placement, ReopenResult,
-    reopen_pin_blocking,
+    BudgetMsg, BudgetPressure, DescriptorWaiter, GraftDescriptorReply, PinId, PinSpec, Placement,
+    ReopenResult, reopen_pin_blocking,
 };
 use crate::data::node::PinPathUpdate;
 use crate::data::{
@@ -106,7 +106,8 @@ pub(super) struct DescriptorBudgetActor {
     resident_count: usize,
     unnamed_count: usize,
     io_pool: IoPool,
-    counts_tx: watch::Sender<DescriptorCounts>,
+    pressure_tx: watch::Sender<BudgetPressure>,
+    emfile: bool,
     releases: ReleaseSignal,
 }
 
@@ -116,7 +117,7 @@ impl DescriptorBudgetActor {
         ceiling: usize,
         budget: usize,
         io_pool: IoPool,
-        counts_tx: watch::Sender<DescriptorCounts>,
+        pressure_tx: watch::Sender<BudgetPressure>,
         releases: ReleaseSignal,
     ) -> Self {
         Self {
@@ -132,17 +133,21 @@ impl DescriptorBudgetActor {
             resident_count: 0,
             unnamed_count: 0,
             io_pool,
-            counts_tx,
+            pressure_tx,
+            emfile: false,
             releases,
         }
     }
 
     fn publish_counts(&self) {
-        self.counts_tx.send_modify(|counts| {
-            *counts = DescriptorCounts {
-                resident: self.resident_count,
-                unnamed: self.unnamed_count,
-                budget: self.budget,
+        self.pressure_tx.send_modify(|pressure| {
+            *pressure = BudgetPressure {
+                counts: DescriptorCounts {
+                    resident: self.resident_count,
+                    unnamed: self.unnamed_count,
+                    budget: self.budget,
+                },
+                emfile: self.emfile,
             };
         });
     }
@@ -451,6 +456,7 @@ impl DescriptorBudgetActor {
             }
             Err(errno) => {
                 if out_of_descriptors(errno) {
+                    self.emfile = true;
                     let step = self.default_evict_batch();
                     let evicted = self.evict_count(step, true);
                     tracing::trace!(evicted, "evicted pins after EMFILE reopen");
@@ -491,6 +497,9 @@ impl DescriptorBudgetActor {
         if !self.remove_pin_slot(pin, |fd| io_pool.defer_close(fd)) {
             return;
         }
+        if self.resident_count.saturating_add(self.unnamed_count) < self.budget {
+            self.emfile = false;
+        }
         if self.shrink_if_sparse() {
             self.releases.notify();
         }
@@ -511,6 +520,9 @@ impl DescriptorBudgetActor {
         }
         if !to_close.is_empty() {
             self.io_pool.defer_close_batch(to_close);
+        }
+        if self.resident_count.saturating_add(self.unnamed_count) < self.budget {
+            self.emfile = false;
         }
         if self.shrink_if_sparse() {
             self.releases.notify();
@@ -649,6 +661,18 @@ impl Actor for DescriptorBudgetActor {
                 unnamed: self.unnamed_count,
                 budget: self.budget,
             }),
+            BudgetMsg::NoteEmfile => {
+                self.emfile = true;
+                self.publish_counts();
+            }
+            BudgetMsg::ClearEmfile => {
+                if self.emfile
+                    && self.resident_count.saturating_add(self.unnamed_count) < self.budget
+                {
+                    self.emfile = false;
+                    self.publish_counts();
+                }
+            }
         }
         std::future::ready(Control::Continue)
     }

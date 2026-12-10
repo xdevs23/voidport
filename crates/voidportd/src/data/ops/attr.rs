@@ -252,10 +252,8 @@ async fn apply_truncate(
 ) -> Result<(), Errno> {
     let _cut = ctx
         .plane
-        .coherence
         .begin_cut(target.identity.host_identity(), new_size.get())
-        .await
-        .map_err(CoherenceError::to_errno)?;
+        .await?;
     let (trunc_fd, temp_cached) = open_truncate_fd(ctx, target, valid, handle_id).await?;
     let trunc_res = ctx
         .plane

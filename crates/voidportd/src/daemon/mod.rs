@@ -37,6 +37,7 @@ pub struct DaemonConfig {
     pub control_socket: Option<PathBuf>,
     pub seed: Option<Seed>,
     pub log_file: Option<PathBuf>,
+    pub worker_program: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -47,6 +48,7 @@ impl DaemonConfig {
             control_socket: None,
             seed: None,
             log_file: None,
+            worker_program: None,
         }
     }
 
@@ -65,6 +67,12 @@ impl DaemonConfig {
     #[must_use]
     pub fn with_log_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.log_file = Some(path.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_worker_program(mut self, path: impl Into<PathBuf>) -> Self {
+        self.worker_program = Some(path.into());
         self
     }
 }
@@ -145,7 +153,7 @@ impl Daemon {
             SERVER_VERSION,
         );
         let (service, state, data, actors) = DaemonActors::start(
-            state_config,
+            (state_config, config.worker_program.clone()),
             loaded,
             signer,
             record_home,

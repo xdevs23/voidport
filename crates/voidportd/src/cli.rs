@@ -8,8 +8,11 @@ use clap::{Args as ClapArgs, Parser, Subcommand};
 
 #[path = "seed/default_namespace.rs"]
 mod default_namespace;
+#[path = "worker_command.rs"]
+mod worker_command;
 
 use default_namespace::DEFAULT_NAMESPACE;
+pub use worker_command::WORKER_COMMAND;
 
 pub const SERVING_COMMAND: &str = "serving";
 
@@ -82,6 +85,10 @@ pub enum Command {
     /// end of a socket pair as standard input.
     #[command(name = SERVING_COMMAND, hide = true)]
     Serving(ServingArgs),
+    /// Runs as a spillover worker process. voidportd starts it with one end of
+    /// a socket pair as standard input.
+    #[command(name = WORKER_COMMAND, hide = true)]
+    Worker(WorkerArgs),
 }
 
 /// The paths as the holder resolved them. They are positional, behind `--`, so
@@ -91,6 +98,12 @@ pub struct ServingArgs {
     pub state_file: PathBuf,
     pub control_socket_path: PathBuf,
     pub log_file_path: Option<PathBuf>,
+}
+
+/// The state file path handed to a spillover worker process behind `--`.
+#[derive(Debug, ClapArgs)]
+pub struct WorkerArgs {
+    pub state_file: PathBuf,
 }
 
 /// `voidportd share <DIR> …`

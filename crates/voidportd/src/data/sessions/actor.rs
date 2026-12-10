@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use rustix::io::Errno;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use voidport_actor::{
     Actor, ActorContext, ActorRunner, Control, MemoryHandle, Reply, try_push_vec, try_reserve_map,
 };
@@ -39,6 +39,7 @@ pub(super) struct SessionsActor {
     locks: Option<LockHandle>,
     state: Option<StateService>,
     metadata: Option<MetadataHandle>,
+    session_ended_tx: Option<mpsc::UnboundedSender<u64>>,
     in_flight_disconnects: usize,
     disconnect_waiters: Vec<Reply<Option<Vec<SessionSummary>>>>,
 }
@@ -61,6 +62,7 @@ impl SessionsActor {
             locks: None,
             state: None,
             metadata: None,
+            session_ended_tx: None,
             in_flight_disconnects: 0,
             disconnect_waiters: Vec::new(),
         }
@@ -321,12 +323,19 @@ impl SessionsActor {
         if let Some(metadata) = &self.metadata {
             metadata.flush_namespace(done.session.name().clone());
         }
-        let (coherence, locks, self_handle) =
-            (self.coherence.clone(), self.locks.clone(), ctx.weak_self());
+        let (coherence, locks, self_handle, ended_tx) = (
+            self.coherence.clone(),
+            self.locks.clone(),
+            ctx.weak_self(),
+            self.session_ended_tx.clone(),
+        );
         ctx.spawn(async move {
             done.session.teardown(coherence, locks).await;
             if let Some(r) = runner {
                 r.stop().await.or_trace("session runner stop");
+            }
+            if let Some(tx) = ended_tx {
+                tx.send(done.session_id).or_trace("session_ended_tx closed");
             }
             if let Some(reply) = done.reply {
                 reply.send(());
@@ -450,6 +459,9 @@ impl Actor for SessionsActor {
                 self.locks = Some(locks);
                 self.state = Some(state);
                 self.metadata = Some(metadata);
+            }
+            SessionsMsg::AttachSessionEnded { tx } => {
+                self.session_ended_tx = Some(tx);
             }
             SessionsMsg::AllocateId { reply } => match self.next_session_id.checked_add(1) {
                 Some(id) => {

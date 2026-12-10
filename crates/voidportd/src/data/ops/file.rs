@@ -286,13 +286,7 @@ async fn open_and_install_file(
         && args.flags.contains(OFlags::TRUNC)
         && created.is_none();
     let cut = if will_trunc {
-        Some(
-            ctx.plane
-                .coherence
-                .begin_cut(host_id, 0)
-                .await
-                .map_err(CoherenceError::to_errno)?,
-        )
+        Some(ctx.plane.begin_cut(host_id, 0).await?)
     } else {
         None
     };

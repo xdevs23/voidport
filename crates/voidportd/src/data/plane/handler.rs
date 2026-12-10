@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::io::Errno;
@@ -18,16 +19,17 @@ use voidport_state::{
 };
 use voidport_transport::listener::{AddError, CloseError};
 use voidport_transport::{
-    DaxShmemBackend, FrameOutcome, HelloAccepted, HelloLimits, HelloOutcome, Peer, ReadPlan,
-    RequestHandler, SocketsError, WritePlan,
+    DaxShmemBackend, FrameOutcome, HelloLimits, HelloOutcome, Peer, ReadPlan, RequestHandler,
+    SocketsError, StreamRoute, WritePlan,
 };
 
-use super::{DataPlane, encode_hello_reply};
+use super::DataPlane;
 use crate::data::ResultTraceExt as _;
 use crate::data::ops::{self, OpCtx};
+use crate::mesh::{HandoffStreamArgs, MeshBridge, count_open_fds, should_spill_local};
 
 impl DataPlane {
-    async fn release_dax_channel(&self, connection_id: u64) {
+    pub(super) async fn release_dax_channel(&self, connection_id: u64) {
         if let Some(window) = self.dax.unregister_channel(connection_id).await {
             self.coherence
                 .channel_disconnected(window)
@@ -36,13 +38,45 @@ impl DataPlane {
             self.dax.remove_if_unused(window);
         }
     }
+
+    async fn should_spill_on_primary(&self, soft_nofile: u64) -> bool {
+        let pressure = self.budget.pressure_snapshot();
+        let counts = pressure.counts;
+        if counts.resident.saturating_add(counts.unnamed) >= counts.budget {
+            return true;
+        }
+        let half_soft = usize::try_from(soft_nofile / 2).unwrap_or(usize::MAX);
+        let active_conns = self.sessions.active_connection_count();
+        let tracked = counts
+            .resident
+            .saturating_add(counts.unnamed)
+            .saturating_add(active_conns);
+        if !pressure.emfile && tracked < half_soft / 2 {
+            return false;
+        }
+        let open_fds = self
+            .io_pool
+            .spawn(count_open_fds)
+            .await
+            .unwrap_or(Err(Errno::IO));
+        match open_fds {
+            Ok(fds) => {
+                let over = should_spill_local(counts, fds, soft_nofile, false);
+                if !over && pressure.emfile {
+                    self.budget.clear_emfile();
+                }
+                over
+            }
+            Err(_) => true,
+        }
+    }
 }
 
 impl RequestHandler for DataPlane {
     fn hello_limits(&self) -> HelloLimits {
         HelloLimits {
             max_namespace_len: usize::try_from(LIMITS.name_max).unwrap_or(usize::MAX),
-            max_token_len: self.signer.longest(),
+            max_token_len: self.max_token_len,
         }
     }
 
@@ -53,39 +87,128 @@ impl RequestHandler for DataPlane {
         frame_bytes: Vec<u8>,
         dax: Option<DaxShmemBackend>,
     ) -> HelloOutcome {
-        let Ok(frame) = Frame::parse(&frame_bytes, &LIMITS) else {
-            return HelloOutcome::Refused(Errno::INVAL);
+        self.on_hello_with_handoff(peer, request_id, frame_bytes, dax, None, None)
+            .await
+    }
+
+    async fn route_hello(&self, _peer: &Peer, _request_id: u64, frame_bytes: &[u8]) -> StreamRoute {
+        let MeshBridge::Primary(coord) = &self.mesh else {
+            return StreamRoute::Local;
+        };
+        let Ok(frame) = Frame::parse(frame_bytes, &LIMITS) else {
+            return StreamRoute::Local;
         };
         let Ok(req) = frame.request::<HelloRequest>() else {
-            return HelloOutcome::Refused(Errno::INVAL);
+            return StreamRoute::Local;
         };
         if req.body().protocol_version.get() != PROTOCOL_VERSION {
-            return HelloOutcome::Refused(Errno::PROTONOSUPPORT);
+            return StreamRoute::Local;
         }
-        let pings = req.body().pings();
-        let outcome = if req.body().joins() {
-            self.join_session(req.token(), dax).await
-        } else {
-            self.mount_namespace(peer, &req, dax).await
+        if req.body().joins() {
+            let Some(signer) = &self.signer else {
+                return StreamRoute::Local;
+            };
+            let session_id = match signer.verify(req.token()) {
+                Ok(id) => id,
+                Err(refused) => return StreamRoute::Refuse(refused.errno()),
+            };
+            return match coord.reserve_join_token(session_id).await {
+                Some(token) => StreamRoute::HandOff(token),
+                None => StreamRoute::Local,
+            };
+        }
+        if !coord.has_worker_program() {
+            return StreamRoute::Local;
+        }
+        if !self.should_spill_on_primary(coord.soft_nofile()).await {
+            return StreamRoute::Local;
+        }
+        match coord.reserve_spillover_token().await {
+            Ok(Some(token)) => StreamRoute::HandOff(token),
+            Ok(None) | Err(_) => StreamRoute::Local,
+        }
+    }
+
+    async fn handoff_stream(
+        &self,
+        target: u64,
+        peer: Peer,
+        request_id: u64,
+        frame_bytes: Vec<u8>,
+        fd: OwnedFd,
+    ) -> Result<(), Errno> {
+        let MeshBridge::Primary(coord) = &self.mesh else {
+            return Err(Errno::OPNOTSUPP);
         };
-        match outcome {
-            Ok((session, global_cid, attached)) => {
-                match encode_hello_reply(request_id, attached.connection_id, &session, pings) {
-                    Ok(reply_bytes) => HelloOutcome::Accepted(Box::new(HelloAccepted {
-                        connection_id: global_cid,
-                        reply_bytes,
-                        notifications: Some((attached.queue, attached.provider)),
-                        close: Some(attached.close),
-                    })),
-                    Err(errno) => {
-                        self.sessions.disconnect(global_cid).await;
-                        self.release_dax_channel(global_cid).await;
-                        HelloOutcome::Refused(errno)
-                    }
-                }
-            }
-            Err(errno) => HelloOutcome::Refused(errno),
+        let reservation = coord.take_reservation(target).await.ok_or(Errno::AGAIN)?;
+        let frame = Frame::parse(&frame_bytes, &LIMITS).map_err(|_| Errno::INVAL)?;
+        let req = frame.request::<HelloRequest>().map_err(|_| Errno::INVAL)?;
+        let signer = self.signer.as_ref().ok_or(Errno::NODEV)?;
+        if req.body().joins() {
+            let session_id = signer
+                .verify(req.token())
+                .map_err(voidport_state::Refused::errno)?;
+            coord
+                .handoff_stream(
+                    reservation,
+                    HandoffStreamArgs {
+                        peer,
+                        request_id,
+                        hello_bytes: frame_bytes,
+                        session_id,
+                        token: None,
+                        fd,
+                    },
+                )
+                .await
+        } else {
+            let session_id = self.sessions.allocate_id().await?;
+            let token = signer.mint(session_id)?;
+            coord
+                .handoff_stream(
+                    reservation,
+                    HandoffStreamArgs {
+                        peer,
+                        request_id,
+                        hello_bytes: frame_bytes,
+                        session_id,
+                        token: Some(token),
+                        fd,
+                    },
+                )
+                .await
         }
+    }
+
+    async fn route_vhost_user(&self, _peer: &Peer) -> Option<u64> {
+        let MeshBridge::Primary(coord) = &self.mesh else {
+            return None;
+        };
+        if !coord.has_worker_program() {
+            return None;
+        }
+        if !self.should_spill_on_primary(coord.soft_nofile()).await {
+            return None;
+        }
+        match coord.reserve_spillover_token().await {
+            Ok(Some(token)) => Some(token),
+            Ok(None) | Err(_) => None,
+        }
+    }
+
+    async fn handoff_vhost_user(&self, target: u64, peer: Peer, fd: OwnedFd) -> Result<(), Errno> {
+        let MeshBridge::Primary(coord) = &self.mesh else {
+            return Err(Errno::OPNOTSUPP);
+        };
+        let reservation = coord.take_reservation(target).await.ok_or(Errno::AGAIN)?;
+        coord.handoff_vhost_user(reservation, peer, fd).await
+    }
+
+    fn cancel_handoff(&self, target: u64) -> impl Future<Output = ()> + Send {
+        if let MeshBridge::Primary(coord) = &self.mesh {
+            coord.cancel_reservation(target);
+        }
+        std::future::ready(())
     }
 
     async fn on_frame(
@@ -201,6 +324,9 @@ impl RequestHandler for DataPlane {
     }
 
     async fn on_pre_drain(&self) {
+        if let MeshBridge::Primary(coord) = &self.mesh {
+            coord.begin_stop();
+        }
         self.sessions.cancel_all_waits();
         self.coherence
             .recall_all_for_stop()
@@ -231,21 +357,41 @@ impl RuntimeBridge for DataPlane {
     }
 
     fn descriptor_counts(&self) -> BridgeFuture<'_, Result<DescriptorCounts, BridgeError>> {
-        Box::pin(async move { Ok(self.budget.counts().await) })
+        Box::pin(async move {
+            let local = self.budget.counts().await;
+            match &self.mesh {
+                MeshBridge::Primary(coord) => Ok(coord.aggregate_descriptor_counts(local).await),
+                MeshBridge::Worker(_) => Ok(local),
+            }
+        })
     }
 
     fn sessions(&self) -> BridgeFuture<'_, Result<Vec<SessionSummary>, BridgeError>> {
-        Box::pin(async move { Ok(self.sessions.list().await) })
+        Box::pin(async move {
+            let local = self.sessions.list().await;
+            match &self.mesh {
+                MeshBridge::Primary(coord) => Ok(coord.aggregate_sessions(local).await),
+                MeshBridge::Worker(_) => Ok(local),
+            }
+        })
     }
 
     fn sessions_once_disconnected(
         &self,
     ) -> BridgeFuture<'_, Result<Vec<SessionSummary>, BridgeError>> {
         Box::pin(async move {
-            self.sessions
+            let local = self
+                .sessions
                 .list_once_disconnected()
                 .await
-                .ok_or(BridgeError::ShuttingDown)
+                .ok_or(BridgeError::ShuttingDown)?;
+            match &self.mesh {
+                MeshBridge::Primary(coord) => {
+                    coord.wait_no_remote_sessions().await;
+                    Ok(coord.aggregate_sessions(local).await)
+                }
+                MeshBridge::Worker(_) => Ok(local),
+            }
         })
     }
 
@@ -321,9 +467,15 @@ impl RuntimeBridge for DataPlane {
         match event {
             RuntimeEvent::NamespacesChanged { changes } => {
                 self.sessions.notify_namespaces_changed(changes);
+                if let MeshBridge::Primary(coord) = &self.mesh {
+                    coord.notify_namespaces_changed();
+                }
             }
             RuntimeEvent::NamespaceDeleted(name) => {
-                self.metadata.remove_namespace(name);
+                self.metadata.remove_namespace(name.clone());
+                if let MeshBridge::Primary(coord) = &self.mesh {
+                    coord.notify_namespace_deleted(name);
+                }
             }
         }
     }

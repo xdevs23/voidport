@@ -108,6 +108,14 @@ pub(super) enum BudgetMsg {
     Counts {
         reply: Reply<DescriptorCounts>,
     },
+    NoteEmfile,
+    ClearEmfile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BudgetPressure {
+    pub counts: DescriptorCounts,
+    pub emfile: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,7 +156,7 @@ pub(crate) struct PinSpec {
 pub(crate) struct DescriptorBudget {
     inner: ActorHandle<BudgetMsg>,
     io_pool: IoPool,
-    counts: watch::Receiver<DescriptorCounts>,
+    pressure: watch::Receiver<BudgetPressure>,
     coherence_tx: watch::Sender<Option<CoherenceHandle>>,
 }
 
@@ -162,19 +170,22 @@ impl DescriptorBudget {
         releases: ReleaseSignal,
     ) -> (Self, ActorRunner) {
         let initial_budget = configured.map_or_else(|| limit.get(), NonZeroUsize::get);
-        let initial_counts = DescriptorCounts {
-            resident: 0,
-            unnamed: 0,
-            budget: initial_budget,
+        let initial_pressure = BudgetPressure {
+            counts: DescriptorCounts {
+                resident: 0,
+                unnamed: 0,
+                budget: initial_budget,
+            },
+            emfile: false,
         };
-        let (counts_tx, counts) = watch::channel(initial_counts);
+        let (pressure_tx, pressure) = watch::channel(initial_pressure);
         let (coherence_tx, _) = watch::channel(None);
         let actor = DescriptorBudgetActor::new(
             configured.map(NonZeroUsize::get),
             limit.get(),
             initial_budget,
             io_pool.clone(),
-            counts_tx,
+            pressure_tx,
             releases,
         );
         let (inner, runner) = spawn_actor_with_memory(actor, memory);
@@ -182,7 +193,7 @@ impl DescriptorBudget {
             Self {
                 inner,
                 io_pool,
-                counts,
+                pressure,
                 coherence_tx,
             },
             runner,
@@ -199,7 +210,25 @@ impl DescriptorBudget {
 
     #[must_use]
     pub fn counts_snapshot(&self) -> DescriptorCounts {
-        *self.counts.borrow()
+        self.pressure.borrow().counts
+    }
+
+    #[must_use]
+    pub fn pressure_snapshot(&self) -> BudgetPressure {
+        *self.pressure.borrow()
+    }
+
+    #[must_use]
+    pub fn subscribe_pressure(&self) -> watch::Receiver<BudgetPressure> {
+        self.pressure.clone()
+    }
+
+    pub fn note_emfile(&self) {
+        self.fire(BudgetMsg::NoteEmfile, "note_emfile");
+    }
+
+    pub fn clear_emfile(&self) {
+        self.fire(BudgetMsg::ClearEmfile, "clear_emfile");
     }
 
     pub async fn counts(&self) -> DescriptorCounts {
@@ -243,10 +272,12 @@ impl DescriptorBudget {
                 .map_err(|_| Errno::NODEV)?;
             match res {
                 Ok(fd) => return Ok(fd),
-                Err(errno) if out_of_descriptors(errno) && attempt < 2 => {
-                    if self.evict_for_room(None).await == 0 {
-                        return Err(errno);
+                Err(errno) if out_of_descriptors(errno) => {
+                    self.note_emfile();
+                    if attempt < 2 && self.evict_for_room(None).await > 0 {
+                        continue;
                     }
+                    return Err(errno);
                 }
                 Err(errno) => return Err(errno),
             }
@@ -273,10 +304,12 @@ impl DescriptorBudget {
                 .map_err(|_| Errno::NODEV)?;
             match res {
                 Ok(found) => return Ok(found),
-                Err(errno) if out_of_descriptors(errno) && attempt < 2 => {
-                    if self.evict_for_room(None).await == 0 {
-                        return Err(errno);
+                Err(errno) if out_of_descriptors(errno) => {
+                    self.note_emfile();
+                    if attempt < 2 && self.evict_for_room(None).await > 0 {
+                        continue;
                     }
+                    return Err(errno);
                 }
                 Err(errno) => return Err(errno),
             }
@@ -361,10 +394,12 @@ impl DescriptorBudget {
             let op = make_op();
             match self.io_pool.spawn(op).await.unwrap_or(Err(Errno::IO)) {
                 Ok(val) => return Ok(val),
-                Err(errno) if out_of_descriptors(errno) && attempt < 2 => {
-                    if self.evict_for_room(None).await == 0 {
-                        return Err(errno);
+                Err(errno) if out_of_descriptors(errno) => {
+                    self.note_emfile();
+                    if attempt < 2 && self.evict_for_room(None).await > 0 {
+                        continue;
                     }
+                    return Err(errno);
                 }
                 Err(errno) => return Err(errno),
             }

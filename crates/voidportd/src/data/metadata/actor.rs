@@ -10,44 +10,81 @@ use voidport_actor::{Actor, ActorContext, Control, IoPool, PressureLevel, Reply}
 use voidport_control::NamespaceName;
 use voidport_host::{MetadataError, MetadataStore as _, RecordHome, SidecarMetadataStore};
 
-use super::{DeferredOp, FlushOutcome, MetadataMsg, OpenOutcome, PrivilegedMap, SubscribeReply};
+use super::{
+    DeferredOp, FlushOutcome, MetadataMsg, MetadataObserver, OpenOutcome, PrivilegedMap,
+    SubscribeReply, VersionedSnapshotReply,
+};
 use crate::data::{ResultTraceExt as _, del_map, put_map};
 
+enum SubscribeWaiter {
+    Watch(SubscribeReply),
+    Versioned(VersionedSnapshotReply),
+}
+
+impl SubscribeWaiter {
+    fn send_err(self, err: MetadataError) {
+        match self {
+            Self::Watch(reply) => reply.send(Err(err)),
+            Self::Versioned(reply) => reply.send(Err(err)),
+        }
+    }
+
+    fn send_ready(self, published: &watch::Sender<Arc<PrivilegedMap>>, version: u64) {
+        match self {
+            Self::Watch(reply) => reply.send(Ok(published.subscribe())),
+            Self::Versioned(reply) => reply.send(Ok((version, Arc::clone(&*published.borrow())))),
+        }
+    }
+}
+
 enum SlotState {
-    Opening(Vec<SubscribeReply>),
+    Opening(Vec<SubscribeWaiter>),
     Ready(SidecarMetadataStore),
     Flushing,
 }
 
 struct StoreSlot {
     state: SlotState,
+    version: u64,
     published: watch::Sender<Arc<PrivilegedMap>>,
     removed: bool,
     deferred: VecDeque<DeferredOp>,
 }
 
 impl StoreSlot {
-    fn opening(waiter: SubscribeReply) -> Self {
+    fn opening(waiter: SubscribeWaiter) -> Self {
         Self {
             state: SlotState::Opening(vec![waiter]),
+            version: 0,
             published: watch::channel(Arc::new(HashMap::new())).0,
             removed: false,
             deferred: VecDeque::new(),
         }
     }
 
-    fn republish(&self) {
+    fn republish(&mut self) -> Option<(u64, Arc<PrivilegedMap>)> {
         if let SlotState::Ready(store) = &self.state {
-            let map = store
-                .records()
-                .iter()
-                .map(|(id, r)| (*id, r.bits))
-                .collect();
-            drop(self.published.send_replace(Arc::new(map)));
+            self.version = self.version.saturating_add(1);
+            let version = self.version;
+            let map = Arc::new(
+                store
+                    .records()
+                    .iter()
+                    .map(|(id, r)| (*id, r.bits))
+                    .collect(),
+            );
+            drop(self.published.send_replace(Arc::clone(&map)));
+            return Some((version, map));
         }
+        None
     }
 
-    fn apply_op(&mut self, name: &NamespaceName, op: DeferredOp) -> bool {
+    fn apply_op(
+        &mut self,
+        name: &NamespaceName,
+        op: DeferredOp,
+        observer: Option<&dyn MetadataObserver>,
+    ) -> bool {
         let SlotState::Ready(store) = &mut self.state else {
             self.deferred.push_back(op);
             return false;
@@ -79,16 +116,23 @@ impl StoreSlot {
                 }
             },
         };
-        if dirty {
-            self.republish();
+        if dirty
+            && let Some((version, map)) = self.republish()
+            && let Some(obs) = observer
+        {
+            obs.on_privileged_updated(name.clone(), version, map);
         }
         dirty
     }
 
-    fn drain_deferred(&mut self, name: &NamespaceName) -> bool {
+    fn drain_deferred(
+        &mut self,
+        name: &NamespaceName,
+        observer: Option<&dyn MetadataObserver>,
+    ) -> bool {
         let mut dirty = false;
         while let Some(op) = self.deferred.pop_front() {
-            dirty |= self.apply_op(name, op);
+            dirty |= self.apply_op(name, op, observer);
         }
         dirty
     }
@@ -96,7 +140,7 @@ impl StoreSlot {
     fn fail_pending(&mut self) {
         if let SlotState::Opening(waiters) = &mut self.state {
             for waiter in waiters.drain(..) {
-                waiter.send(Err(MetadataError::Retired));
+                waiter.send_err(MetadataError::Retired);
             }
         }
         while let Some(op) = self.deferred.pop_front() {
@@ -110,6 +154,7 @@ pub(super) struct MetadataActor {
     io_pool: IoPool,
     stores: HashMap<NamespaceName, StoreSlot>,
     flush_all_waiters: Vec<Reply<()>>,
+    observer: Option<Arc<dyn MetadataObserver>>,
 }
 
 impl MetadataActor {
@@ -119,6 +164,7 @@ impl MetadataActor {
             io_pool,
             stores: HashMap::new(),
             flush_all_waiters: Vec::new(),
+            observer: None,
         }
     }
 
@@ -159,22 +205,22 @@ impl MetadataActor {
     fn handle_ensure(
         &mut self,
         name: NamespaceName,
-        reply: SubscribeReply,
+        waiter: SubscribeWaiter,
         ctx: &mut ActorContext<MetadataMsg>,
     ) {
         if let Some(slot) = self.stores.get_mut(&name) {
             if slot.removed {
-                return reply.send(Err(MetadataError::Retired));
+                return waiter.send_err(MetadataError::Retired);
             }
             match &mut slot.state {
-                SlotState::Opening(waiters) => waiters.push(reply),
+                SlotState::Opening(waiters) => waiters.push(waiter),
                 SlotState::Ready(_) | SlotState::Flushing => {
-                    reply.send(Ok(slot.published.subscribe()));
+                    waiter.send_ready(&slot.published, slot.version);
                 }
             }
             return;
         }
-        put_map(&mut self.stores, name.clone(), StoreSlot::opening(reply));
+        put_map(&mut self.stores, name.clone(), StoreSlot::opening(waiter));
         let (home, open_name, io_pool, weak) = (
             self.home.clone(),
             name.clone(),
@@ -212,11 +258,12 @@ impl MetadataActor {
         match outcome {
             Ok(Ok(store)) if !slot.removed => {
                 slot.state = SlotState::Ready(store);
-                slot.republish();
+                drop(slot.republish());
                 for waiter in waiters {
-                    waiter.send(Ok(slot.published.subscribe()));
+                    waiter.send_ready(&slot.published, slot.version);
                 }
-                if slot.drain_deferred(name) && !self.flush_all_waiters.is_empty() {
+                let observer = self.observer.as_deref();
+                if slot.drain_deferred(name, observer) && !self.flush_all_waiters.is_empty() {
                     self.schedule_flush(name, ctx);
                 }
             }
@@ -227,7 +274,7 @@ impl MetadataActor {
                     Err(_) => (None, None),
                 };
                 for waiter in waiters {
-                    waiter.send(Err(first_err.take().unwrap_or(MetadataError::Retired)));
+                    waiter.send_err(first_err.take().unwrap_or(MetadataError::Retired));
                 }
                 slot.fail_pending();
                 del_map(&mut self.stores, name);
@@ -327,13 +374,14 @@ impl MetadataActor {
         }
         let mut flush_again = false;
         let mut retire_now = None;
+        let observer = self.observer.as_deref();
         if let Some(slot) = self.stores.get_mut(name) {
             if slot.removed {
                 slot.fail_pending();
                 retire_now = Some(store);
             } else {
                 slot.state = SlotState::Ready(store);
-                flush_again = slot.drain_deferred(name);
+                flush_again = slot.drain_deferred(name, observer);
             }
         } else {
             retire_now = Some(store);
@@ -357,17 +405,27 @@ impl Actor for MetadataActor {
         ctx: &mut ActorContext<Self::Message>,
     ) -> impl Future<Output = Control<Self::Message>> + Send {
         match msg {
-            MetadataMsg::EnsureNamespace(name, reply) => self.handle_ensure(name, reply, ctx),
+            MetadataMsg::EnsureNamespace(name, reply) => {
+                self.handle_ensure(name, SubscribeWaiter::Watch(reply), ctx);
+            }
+            MetadataMsg::EnsureNamespaceVersioned(name, reply) => {
+                self.handle_ensure(name, SubscribeWaiter::Versioned(reply), ctx);
+            }
             MetadataMsg::NamespaceOpened(name, outcome) => self.handle_opened(&name, outcome, ctx),
+            MetadataMsg::RemoteSubscribed(..) | MetadataMsg::PushUpdate(..) => {}
+            MetadataMsg::AttachObserver(observer) => self.observer = Some(observer),
             MetadataMsg::RemoveNamespace(name) => self.handle_remove(&name, ctx),
-            MetadataMsg::Op(name, op) => match self.stores.get_mut(&name) {
-                Some(slot) if !slot.removed => {
-                    if slot.apply_op(&name, op) {
-                        tracing::trace!(namespace = name.as_str(), "metadata marked dirty");
+            MetadataMsg::Op(name, op) => {
+                let observer = self.observer.as_deref();
+                match self.stores.get_mut(&name) {
+                    Some(slot) if !slot.removed => {
+                        if slot.apply_op(&name, op, observer) {
+                            tracing::trace!(namespace = name.as_str(), "metadata marked dirty");
+                        }
                     }
+                    _ => op.fail_retired(),
                 }
-                _ => op.fail_retired(),
-            },
+            }
             MetadataMsg::FlushOne(name) => self.schedule_flush(&name, ctx),
             MetadataMsg::FlushFinished(name, outcome) => self.finish_flush(&name, outcome, ctx),
             MetadataMsg::FlushAll(reply) => {

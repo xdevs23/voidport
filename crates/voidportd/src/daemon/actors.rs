@@ -3,13 +3,12 @@
 #![forbid(unsafe_code)]
 
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use voidport_actor::{
-    ActorRunner, IoPool, MemoryCoordinator, MemoryHandle, raise_nofile_to_os_maximum,
-};
+use voidport_actor::{ActorRunner, IoPool, MemoryCoordinator, MemoryHandle};
 use voidport_coherence::{
     CoherenceConfig, CoherenceHandle, CoherenceRunner, spawn_coherence_actor_with_pool,
 };
@@ -30,12 +29,15 @@ use crate::data::ino::InoHandle;
 use crate::data::metadata::MetadataHandle;
 use crate::data::plane::DataPlane;
 use crate::data::sessions::SessionsHandle;
+use crate::mesh::{MeshBridge, MeshCoordinator, MeshCoordinatorConfig, current_soft_nofile};
 use crate::reclaim::{ReleaseSignal, run_reclaim};
 
 pub(super) struct DaemonActors {
+    mesh: MeshCoordinator,
     sessions: SessionsHandle,
     metadata: MetadataHandle,
     io_pool: IoPool,
+    mesh_runner: ActorRunner,
     sessions_runner: ActorRunner,
     locks_runner: LockRunner,
     coherence_runner: CoherenceRunner,
@@ -56,6 +58,7 @@ async fn stop_runner(name: &'static str, runner: ActorRunner) {
 }
 
 struct SpawnedCore {
+    soft_nofile: u64,
     sessions: SessionsHandle,
     dax: DaxRouter,
     coherence: CoherenceHandle,
@@ -76,10 +79,7 @@ fn spawn_core(
     memory: &MemoryHandle,
     releases: &ReleaseSignal,
 ) -> Result<SpawnedCore, StartupError> {
-    let soft = raise_nofile_to_os_maximum()
-        .ok()
-        .and_then(|lim| lim.soft)
-        .unwrap_or(u64::MAX);
+    let soft = current_soft_nofile();
     let (sessions, sessions_runner) = SessionsHandle::spawn(memory);
     let (dax, dax_runner) = DaxRouter::spawn();
     let (coherence, coherence_runner) = spawn_coherence_actor_with_pool(
@@ -104,6 +104,7 @@ fn spawn_core(
     );
     budget.attach_coherence(coherence.clone());
     Ok(SpawnedCore {
+        soft_nofile: soft,
         sessions,
         dax,
         coherence,
@@ -119,20 +120,108 @@ fn spawn_core(
     })
 }
 
+struct MeshPlaneInputs<'a> {
+    core: &'a SpawnedCore,
+    worker_program: Option<PathBuf>,
+    state_file: PathBuf,
+    node_descriptor_budget: Option<usize>,
+    state: &'a StateService,
+    metadata: &'a MetadataHandle,
+    signer: Arc<Signer>,
+    io_pool: &'a IoPool,
+    memory: &'a MemoryHandle,
+    releases: ReleaseSignal,
+}
+
+struct BuiltMeshPlane {
+    mesh: MeshCoordinator,
+    mesh_runner: ActorRunner,
+    plane: Arc<DataPlane>,
+    accept_gate: AcceptGate,
+    listeners_info_rx: watch::Receiver<Vec<voidport_control::ListenerInfo>>,
+}
+
+fn build_mesh_and_plane(inputs: MeshPlaneInputs<'_>) -> BuiltMeshPlane {
+    let MeshPlaneInputs {
+        core,
+        worker_program,
+        state_file,
+        node_descriptor_budget,
+        state,
+        metadata,
+        signer,
+        io_pool,
+        memory,
+        releases,
+    } = inputs;
+    let synthesized_times = SynthesizedTimes::at_startup();
+    let (mesh, mesh_runner) = MeshCoordinator::spawn(
+        MeshCoordinatorConfig {
+            worker_program,
+            state_file,
+            state: state.clone(),
+            sessions: core.sessions.clone(),
+            coherence: core.coherence.clone(),
+            ino: core.ino.clone(),
+            metadata: metadata.clone(),
+            signer: Arc::clone(&signer),
+            io_pool: io_pool.clone(),
+            synthesized_times,
+            node_descriptor_budget,
+            soft_nofile: core.soft_nofile,
+        },
+        memory,
+    );
+    core.coherence.attach_peer_coherence(Arc::new(mesh.clone()));
+    metadata.attach_observer(Arc::new(mesh.clone()));
+    let accept_gate = AcceptGate::new(Arc::new(core.budget.clone()));
+    let (listeners_slot, _) = watch::channel(None);
+    let (listeners_info_tx, listeners_info_rx) = watch::channel(Vec::new());
+    let max_token_len = signer.longest();
+    let plane = Arc::new(DataPlane {
+        state: state.clone(),
+        sessions: core.sessions.clone(),
+        coherence: core.coherence.clone(),
+        locks: core.locks.clone(),
+        ino: core.ino.clone(),
+        budget: core.budget.clone(),
+        metadata: metadata.clone(),
+        dax: core.dax.clone(),
+        io_pool: io_pool.clone(),
+        signer: Some(signer),
+        max_token_len,
+        synthesized_times,
+        accept_gate: accept_gate.clone(),
+        releases,
+        mesh: MeshBridge::Primary(mesh.clone()),
+        listeners_slot,
+        listeners_info_tx,
+    });
+    BuiltMeshPlane {
+        mesh,
+        mesh_runner,
+        plane,
+        accept_gate,
+        listeners_info_rx,
+    }
+}
+
 impl SpawnedCore {
     fn into_actors(
         self,
-        metadata: MetadataHandle,
+        mesh: (MeshCoordinator, ActorRunner),
+        metadata: (MetadataHandle, ActorRunner),
         io_pool: IoPool,
         state_runner: ActorRunner,
-        metadata_runner: ActorRunner,
         memory_coordinator: MemoryCoordinator,
         reclaim: (watch::Sender<bool>, JoinHandle<()>),
     ) -> DaemonActors {
         DaemonActors {
+            mesh: mesh.0,
             sessions: self.sessions,
-            metadata,
+            metadata: metadata.0,
             io_pool,
+            mesh_runner: mesh.1,
             sessions_runner: self.sessions_runner,
             locks_runner: self.locks_runner,
             coherence_runner: self.coherence_runner,
@@ -140,7 +229,7 @@ impl SpawnedCore {
             budget_runner: self.budget_runner,
             ino_runner: self.ino_runner,
             dax_runner: self.dax_runner,
-            metadata_runner,
+            metadata_runner: metadata.1,
             memory_coordinator,
             reclaim_stop: reclaim.0,
             reclaim_task: reclaim.1,
@@ -150,7 +239,7 @@ impl SpawnedCore {
 
 impl DaemonActors {
     pub(super) async fn start(
-        state_config: StateConfig,
+        (state_config, worker_program): (StateConfig, Option<PathBuf>),
         loaded: LoadedState,
         signer: Signer,
         record_home: RecordHome,
@@ -159,6 +248,12 @@ impl DaemonActors {
         runtime: (IoPool, MemoryHandle, MemoryCoordinator),
     ) -> Result<(Arc<Service>, StateService, DataListeners<DataPlane>, Self), StartupError> {
         let (io_pool, memory, memory_coordinator) = runtime;
+        let state_file = state_config.state_file.clone();
+        let node_descriptor_budget = loaded
+            .document
+            .server
+            .node_descriptor_budget
+            .map(std::num::NonZeroUsize::get);
         let fallback_snapshot = Arc::new(Snapshot {
             document: loaded.document.clone(),
             registry: loaded.registry.clone(),
@@ -188,28 +283,20 @@ impl DaemonActors {
             state.clone(),
             metadata.clone(),
         );
-        let accept_gate = AcceptGate::new(Arc::new(core.budget.clone()));
-        let (listeners_slot, _) = watch::channel(None);
-        let (listeners_info_tx, listeners_info_rx) = watch::channel(Vec::new());
-        let plane = Arc::new(DataPlane {
-            state: state.clone(),
-            sessions: core.sessions.clone(),
-            coherence: core.coherence.clone(),
-            locks: core.locks.clone(),
-            ino: core.ino.clone(),
-            budget: core.budget.clone(),
-            metadata: metadata.clone(),
-            dax: core.dax.clone(),
-            io_pool: io_pool.clone(),
+        let built = build_mesh_and_plane(MeshPlaneInputs {
+            core: &core,
+            worker_program,
+            state_file,
+            node_descriptor_budget,
+            state: &state,
+            metadata: &metadata,
             signer: Arc::new(signer),
-            synthesized_times: SynthesizedTimes::at_startup(),
-            accept_gate: accept_gate.clone(),
+            io_pool: &io_pool,
+            memory: &memory,
             releases,
-            listeners_slot,
-            listeners_info_tx,
         });
         if state
-            .attach_bridge(Arc::clone(&plane) as Arc<dyn RuntimeBridge>)
+            .attach_bridge(Arc::clone(&built.plane) as Arc<dyn RuntimeBridge>)
             .is_err()
         {
             tracing::warn!("state actor stopped before attaching runtime bridge");
@@ -217,17 +304,17 @@ impl DaemonActors {
         let data = DataListeners::new(
             listeners,
             ListenerServices {
-                handler: Arc::clone(&plane),
+                handler: Arc::clone(&built.plane),
                 sockets,
                 io_pool: io_pool.clone(),
                 memory: Some(memory.clone()),
-                accept_gate,
+                accept_gate: built.accept_gate,
                 window_files: Arc::new(CoherenceWindowFiles::new(core.coherence.mapped_files())),
                 dax_window_len,
             },
         );
-        plane.attach_listeners(data.controller());
-        plane.refresh_listeners_info().await;
+        built.plane.attach_listeners(data.controller());
+        built.plane.refresh_listeners_info().await;
         let (reclaim_stop, stop_rx) = watch::channel(false);
         let reclaim_task = tokio::spawn(run_reclaim(
             memory.clone(),
@@ -241,14 +328,14 @@ impl DaemonActors {
             core.sessions.clone(),
             core.locks.clone(),
             memory,
-            listeners_info_rx,
+            built.listeners_info_rx,
             tokio::runtime::Handle::current(),
         ));
         let actors = core.into_actors(
-            metadata,
+            (built.mesh, built.mesh_runner),
+            (metadata, metadata_runner),
             io_pool,
             state_runner,
-            metadata_runner,
             memory_coordinator,
             (reclaim_stop, reclaim_task),
         );
@@ -256,6 +343,8 @@ impl DaemonActors {
     }
 
     pub(super) async fn stop(self) {
+        self.mesh.stop_all().await;
+        stop_runner("mesh", self.mesh_runner).await;
         self.sessions.stop_all().await;
         self.reclaim_stop.send_modify(|s| *s = true);
         if let Err(err) = self.reclaim_task.await {
