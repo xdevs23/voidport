@@ -189,7 +189,7 @@ pub fn map(
 /// # Errors
 ///
 /// [`Error`] when the region lies past the end of the address space,
-/// overlaps a region of `memory`, or overlaps a region left unmapped.
+/// overlaps a region of `memory`, or is mapped over a region left unmapped.
 pub fn add_region(
     memory: &GuestMemoryMmap,
     table: &mut RegionTable,
@@ -198,9 +198,6 @@ pub fn add_region(
     windows: &dyn WindowFiles,
 ) -> Result<MemoryChange, Error> {
     let span = Span::of(region).ok_or(Error::RegionPastEnd)?;
-    if table.overlaps_unmapped(span) {
-        return Err(Error::UnmappedOverlap);
-    }
     if FileId::of(&file).is_ok_and(|id| windows.maps(id)) {
         if span.overlaps_mapped(memory) {
             return Err(Error::UnmappedOverlap);
@@ -215,6 +212,9 @@ pub fn add_region(
     });
     match mapping {
         Ok(mapping) => {
+            if table.overlaps_unmapped(span) {
+                return Err(Error::UnmappedOverlap);
+            }
             let mapped = GuestRegionMmap::new(mapping, GuestAddress(region.guest_phys_addr))
                 .ok_or(Error::RegionPastEnd)?;
             let added = memory

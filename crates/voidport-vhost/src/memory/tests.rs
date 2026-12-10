@@ -388,7 +388,7 @@ fn a_region_left_unmapped_is_removed_only_at_its_guest_address_with_its_size() {
 }
 
 #[test]
-fn a_region_that_overlaps_a_region_left_unmapped_is_refused() {
+fn a_mapped_region_overlapping_an_unmapped_region_and_vice_versa_are_refused() {
     let mut table = RegionTable::default();
     let memory = mapped(
         add_region(
@@ -410,8 +410,6 @@ fn a_region_that_overlaps_a_region_left_unmapped_is_refused() {
     let inside_foreign = page_region(foreign.guest_phys_addr + PAGE, 0x7fa0_0000_0000);
     let over_ram = VhostUserMemoryRegion::new(0, 2 * PAGE, 0x7fb0_0000_0000, 0);
     let attempts = [
-        (foreign, character_device()),
-        (inside_foreign, memory_file(PAGE, false)),
         (inside_foreign, memory_file(PAGE, true)),
         (over_ram, character_device()),
     ];
@@ -422,6 +420,91 @@ fn a_region_that_overlaps_a_region_left_unmapped_is_refused() {
         ));
     }
     assert_eq!(table, before);
+    assert_eq!(spans(&memory), [(0, PAGE)]);
+}
+
+#[test]
+fn overlapping_unmapped_regions_are_accepted_and_removed_cleanly() {
+    let mut table = RegionTable::default();
+    let memory = mapped(
+        add_region(
+            &GuestMemoryMmap::new(),
+            &mut table,
+            &page_region(0, 0x7f00_0000_0000),
+            memory_file(PAGE, true),
+            &NoWindow,
+        )
+        .expect("the guest RAM is added"),
+    );
+    let with_ram = table.clone();
+    let [(foreign, file), _] = foreign_regions();
+    let inside_foreign = page_region(foreign.guest_phys_addr + PAGE, 0x7fa0_0000_0000);
+    let window_file = memory_file(PAGE, true);
+    let windows = MappedFiles(vec![
+        FileId::of(&window_file).expect("the window file is inspected"),
+    ]);
+    let window_overlap = page_region(foreign.guest_phys_addr + 2 * PAGE, 0x7fb0_0000_0000);
+
+    assert!(matches!(
+        add_region(&memory, &mut table, &foreign, file, &windows),
+        Ok(MemoryChange::LeftUnmapped)
+    ));
+    assert!(matches!(
+        add_region(&memory, &mut table, &foreign, character_device(), &windows),
+        Ok(MemoryChange::LeftUnmapped)
+    ));
+    assert!(matches!(
+        add_region(
+            &memory,
+            &mut table,
+            &inside_foreign,
+            memory_file(PAGE, false),
+            &windows,
+        ),
+        Ok(MemoryChange::LeftUnmapped)
+    ));
+    assert!(matches!(
+        add_region(&memory, &mut table, &window_overlap, window_file, &windows),
+        Ok(MemoryChange::LeftUnmapped)
+    ));
+    assert!(table.left_unmapped(&foreign));
+    assert!(table.left_unmapped(&inside_foreign));
+    assert!(table.left_unmapped(&window_overlap));
+    assert!(matches!(
+        add_region(
+            &memory,
+            &mut table,
+            &inside_foreign,
+            memory_file(PAGE, true),
+            &windows,
+        ),
+        Err(Error::UnmappedOverlap)
+    ));
+
+    assert!(matches!(
+        remove_region(&memory, &mut table, &inside_foreign),
+        Ok(MemoryChange::LeftUnmapped)
+    ));
+    assert!(!table.left_unmapped(&inside_foreign));
+    assert!(matches!(
+        remove_region(&memory, &mut table, &window_overlap),
+        Ok(MemoryChange::LeftUnmapped)
+    ));
+    assert!(matches!(
+        remove_region(&memory, &mut table, &foreign),
+        Ok(MemoryChange::LeftUnmapped)
+    ));
+    assert!(table.left_unmapped(&foreign));
+    assert!(matches!(
+        remove_region(&memory, &mut table, &foreign),
+        Ok(MemoryChange::LeftUnmapped)
+    ));
+    assert!(!table.left_unmapped(&foreign));
+    assert!(matches!(
+        remove_region(&memory, &mut table, &foreign),
+        Err(Error::RemoveRegion(_))
+    ));
+    assert_eq!(table, with_ram);
     assert_eq!(spans(&memory), [(0, PAGE)]);
 }
 

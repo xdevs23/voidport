@@ -280,4 +280,44 @@ mod tests {
         );
         assert_eq!(handed(&memory), [(RAM, PAGE)]);
     }
+
+    #[test]
+    fn overlapping_unmapped_regions_are_accepted_and_removed_without_hand_on() {
+        let mut memory = Memory::default();
+        let ram = page_region(RAM, 0x7f00_0000_0000);
+        let _added = memory
+            .add(&ram, memory_file(true), &NoWindow)
+            .expect("the guest RAM is added")
+            .expect("the guest RAM is handed on");
+        let bar = VhostUserMemoryRegion::new(RENDER_NODE, 4 * PAGE, 0x7f80_0000_0000, 0);
+        let nested = page_region(RENDER_NODE + PAGE, 0x7f90_0000_0000);
+        assert!(
+            memory
+                .add(&bar, character_device(), &NoWindow)
+                .expect("first unmapped region")
+                .is_none()
+        );
+        assert!(
+            memory
+                .add(&bar, character_device(), &NoWindow)
+                .expect("duplicate unmapped region")
+                .is_none()
+        );
+        assert!(
+            memory
+                .add(&nested, memory_file(false), &NoWindow)
+                .expect("nested unmapped region")
+                .is_none()
+        );
+        assert_eq!(handed(&memory), [(RAM, PAGE)]);
+        for region in [nested, bar, bar] {
+            assert!(
+                memory
+                    .remove(&region)
+                    .expect("overlapping unmapped region removed")
+                    .is_none()
+            );
+        }
+        assert_eq!(handed(&memory), [(RAM, PAGE)]);
+    }
 }

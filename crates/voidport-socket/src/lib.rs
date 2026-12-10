@@ -7,5 +7,5 @@ pub mod lockfile;
 mod unix_socket;
 
 pub use self::unix_socket::{
-    AcceptMode, BindError, SOCKET_MODE, UnixSocket, listen_at_system_maximum,
+    AcceptMode, BindError, HandedUnixSocket, SOCKET_MODE, UnixSocket, listen_at_system_maximum,
 };

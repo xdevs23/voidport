@@ -28,6 +28,16 @@ impl FileId {
             inode: stat.st_ino,
         })
     }
+
+    #[must_use]
+    pub const fn device(self) -> u64 {
+        self.device
+    }
+
+    #[must_use]
+    pub const fn inode(self) -> u64 {
+        self.inode
+    }
 }
 
 /// The files the windows of a backend map, or are mapping.

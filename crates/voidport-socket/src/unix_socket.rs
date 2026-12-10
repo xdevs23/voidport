@@ -245,6 +245,50 @@ impl Drop for UnixSocket {
     }
 }
 
+#[derive(Debug)]
+pub struct HandedUnixSocket {
+    path: PathBuf,
+    listener: UnixListener,
+}
+
+impl HandedUnixSocket {
+    #[must_use]
+    pub fn new(path: PathBuf, listener: UnixListener) -> Self {
+        Self { path, listener }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    #[must_use]
+    pub fn into_listener(self) -> UnixListener {
+        self.listener
+    }
+
+    /// # Errors
+    /// Returns an `io::Error` if duplicating the listener descriptor fails.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            path: self.path.clone(),
+            listener: self.listener.try_clone()?,
+        })
+    }
+}
+
+impl AsFd for HandedUnixSocket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.listener.as_fd()
+    }
+}
+
+impl AsRef<Path> for HandedUnixSocket {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// Linux caps a backlog at `net.core.somaxconn`, so asking for the largest one
 /// queues as many connections as the system allows, where std and the vsock
 /// crate ask for 128.

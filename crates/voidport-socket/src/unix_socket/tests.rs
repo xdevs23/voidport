@@ -315,3 +315,25 @@ fn a_path_without_a_file_name_is_refused() {
     let error = UnixSocket::bind(Path::new("/")).expect_err("no file name");
     assert!(matches!(error, BindError::NoFileName { .. }), "{error}");
 }
+
+#[test]
+fn handed_unix_socket_exposes_path_fd_clone_and_listener() -> Result<(), Box<dyn std::error::Error>>
+{
+    let directory = TempDir::new("socket-handed");
+    let path = directory.join("handed.sock");
+    let listener = UnixListener::bind(&path)?;
+    let handed = HandedUnixSocket::new(path.clone(), listener);
+    assert_eq!(handed.path(), path);
+    assert_eq!(handed.as_ref(), path.as_path());
+    assert!(handed.as_fd().as_raw_fd() >= 0);
+
+    let cloned = handed.try_clone()?;
+    assert_eq!(cloned.path(), path);
+    assert_ne!(handed.as_fd().as_raw_fd(), cloned.as_fd().as_raw_fd());
+
+    let raw_listener = cloned.into_listener();
+    let client = UnixStream::connect(&path)?;
+    let (accepted, _peer) = raw_listener.accept()?;
+    drop((client, accepted, handed));
+    Ok(())
+}
