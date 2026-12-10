@@ -72,6 +72,13 @@ pub enum HelloOutcome {
     Refused(Errno),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamRoute {
+    Local,
+    HandOff(u64),
+    Refuse(Errno),
+}
+
 pub enum FrameOutcome {
     Reply(Vec<u8>),
     Fixed(FixedFrame),
@@ -194,6 +201,43 @@ pub trait RequestHandler: Send + Sync + 'static {
     }
 
     fn on_pre_drain(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
+
+    fn route_hello(
+        &self,
+        _peer: &Peer,
+        _request_id: u64,
+        _frame_bytes: &[u8],
+    ) -> impl Future<Output = StreamRoute> + Send {
+        std::future::ready(StreamRoute::Local)
+    }
+
+    fn handoff_stream(
+        &self,
+        _target: u64,
+        _peer: Peer,
+        _request_id: u64,
+        _frame_bytes: Vec<u8>,
+        _fd: OwnedFd,
+    ) -> impl Future<Output = Result<(), Errno>> + Send {
+        std::future::ready(Err(Errno::OPNOTSUPP))
+    }
+
+    fn route_vhost_user(&self, _peer: &Peer) -> impl Future<Output = Option<u64>> + Send {
+        std::future::ready(None)
+    }
+
+    fn handoff_vhost_user(
+        &self,
+        _target: u64,
+        _peer: Peer,
+        _fd: OwnedFd,
+    ) -> impl Future<Output = Result<(), Errno>> + Send {
+        std::future::ready(Err(Errno::OPNOTSUPP))
+    }
+
+    fn cancel_handoff(&self, _target: u64) -> impl Future<Output = ()> + Send {
         std::future::ready(())
     }
 }

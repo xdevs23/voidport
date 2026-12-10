@@ -3,13 +3,13 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::os::fd::AsFd as _;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rustix::io::Errno;
-use tokio::io::AsyncWriteExt as _;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use voidport_actor::IoPool;
 use voidport_control::Listener;
@@ -300,5 +300,140 @@ async fn transient_accept_errors_do_not_kill_accept_loop() -> TestResult {
         .await?;
     assert_eq!(accepted, Some(99));
     assert_eq!(step.load(Ordering::SeqCst), 4);
+    Ok(())
+}
+
+struct VhostHandoffHandler {
+    target: u64,
+    handed_tx: mpsc::UnboundedSender<(u64, Peer, OwnedFd)>,
+}
+
+impl RequestHandler for VhostHandoffHandler {
+    fn on_hello(
+        &self,
+        _peer: &Peer,
+        _request_id: u64,
+        _frame_bytes: Vec<u8>,
+        _dax: Option<DaxShmemBackend>,
+    ) -> impl Future<Output = HelloOutcome> + Send {
+        std::future::ready(HelloOutcome::Refused(Errno::NOSYS))
+    }
+
+    fn on_frame(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _opcode: Opcode,
+        _frame_bytes: Vec<u8>,
+    ) -> impl Future<Output = FrameOutcome> + Send {
+        std::future::ready(FrameOutcome::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_read(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _request: ReadRequest,
+    ) -> impl Future<Output = ReadPlan> + Send {
+        std::future::ready(ReadPlan::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_write(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _node_id: u64,
+        _request: WriteRequest,
+    ) -> impl Future<Output = WritePlan> + Send {
+        std::future::ready(WritePlan::Error(Errno::NOSYS))
+    }
+
+    fn route_vhost_user(&self, _peer: &Peer) -> impl Future<Output = Option<u64>> + Send {
+        std::future::ready(Some(self.target))
+    }
+
+    fn handoff_vhost_user(
+        &self,
+        target: u64,
+        peer: Peer,
+        fd: OwnedFd,
+    ) -> impl Future<Output = Result<(), Errno>> + Send {
+        let res = self
+            .handed_tx
+            .send((target, peer, fd))
+            .map_err(|_| Errno::IO);
+        std::future::ready(res)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vhost_user_route_hands_off_owned_fd_without_leaking() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let vhost_path = dir.path().join("vhost-handoff.sock");
+    let io_pool = IoPool::new()?;
+    let (closed_tx, _closed_rx) = mpsc::unbounded_channel();
+    let (keep_alive_tx, _keep_alive_rx) = mpsc::unbounded_channel();
+    let sockets: Arc<dyn ListenerSockets> = Arc::new(MockSockets {
+        next_id: AtomicU64::new(1),
+        closed_tx,
+        keep_alive_tx,
+    });
+    let bound = sockets.bind(&Listener::VhostUser {
+        path: vhost_path.clone(),
+    })?;
+
+    let (handed_tx, mut handed_rx) = mpsc::unbounded_channel();
+    let handler = Arc::new(VhostHandoffHandler {
+        target: 9,
+        handed_tx,
+    });
+    let gate = AcceptGate::new(Arc::new(NoopEviction));
+    let services = ListenerServices::new(handler, sockets, io_pool.clone(), gate);
+    let listeners = DataListeners::new(vec![bound], services);
+    let controller = listeners.controller();
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        listeners
+            .serve(async move {
+                drop(shutdown_rx.await);
+            })
+            .await;
+    });
+    let _info = controller.info().await?;
+
+    let mut client = UnixStream::connect(&vhost_path).await?;
+    client.write_all(b"hello-vhost").await?;
+
+    let (target, peer, fd) = handed_rx
+        .recv()
+        .await
+        .ok_or("vhost-user connection was not handed off")?;
+    assert_eq!(target, 9);
+    assert_eq!(peer.transport(), Transport::VhostUser);
+
+    let std_stream = std::os::unix::net::UnixStream::from(fd);
+    std_stream.set_nonblocking(true)?;
+    let mut worker_sock = UnixStream::from_std(std_stream)?;
+
+    let mut buf = [0u8; 11];
+    let _read = worker_sock.read_exact(&mut buf).await?;
+    assert_eq!(&buf, b"hello-vhost");
+    worker_sock.write_all(b"ack").await?;
+    drop(worker_sock);
+
+    let mut ack = [0u8; 3];
+    let _read = client.read_exact(&mut ack).await?;
+    assert_eq!(&ack, b"ack");
+    let mut eof = [0u8; 1];
+    assert_eq!(
+        client.read(&mut eof).await?,
+        0,
+        "accept side must not retain a duplicate vhost-user FD after handoff"
+    );
+
+    assert!(shutdown_tx.send(()).is_ok());
+    server.await?;
+    io_pool.close().await;
     Ok(())
 }

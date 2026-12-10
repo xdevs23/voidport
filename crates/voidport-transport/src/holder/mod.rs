@@ -2,6 +2,7 @@
 
 mod held;
 pub mod message;
+mod payload;
 mod serving;
 
 use std::ffi::OsString;
@@ -26,7 +27,7 @@ use crate::endpoint::{BoundSocket, ListenerError};
 use held::HandOverStep;
 pub use held::{Held, LockDescriptors};
 use message::HOLDER_MESSAGE_DESCRIPTORS;
-pub use message::{Answer, HandOver, Handing, PairEnd, PairError, ToHolder};
+pub use message::{Answer, HandOver, Handing, Outgoing, PairEnd, PairError, ToHolder};
 pub use serving::{Handed, Holder, Ready, Serving, Stopped, serve};
 
 pub const UNEXPECTED_END: &str = "The process that handles requests ended unexpectedly. voidportd is restarting it while the listening addresses are kept open. Clients connecting in the meantime wait until request processing resumes. The cause is in the lines above.";

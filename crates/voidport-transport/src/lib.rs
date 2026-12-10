@@ -15,7 +15,7 @@ pub mod wire;
 
 pub use callback::{
     FrameOutcome, HelloAccepted, HelloLimits, HelloOutcome, Peer, ReadPlan, RequestHandler,
-    SharedFd, TransferFd, WritePlan,
+    SharedFd, StreamRoute, TransferFd, WritePlan,
 };
 pub use endpoint::{
     BoundListener, BoundSocket, Endpoint, HandedUnixSocket, HeldId, HeldListener, ListenerError,
@@ -23,14 +23,17 @@ pub use endpoint::{
 };
 pub use holder::{
     Answer, END_BEFORE_READY, Ended, HandOver, Handed, Held, Holder, HolderError, Launch,
-    LockDescriptors, PairError, Ready, Serving, Stopped, ToHolder, UNEXPECTED_END, hold,
-    hold_in_process, serve,
+    LockDescriptors, Outgoing, PairEnd, PairError, Ready, Serving, Stopped, ToHolder,
+    UNEXPECTED_END, hold, hold_in_process, serve,
 };
 pub use listener::{
     AddError, CloseError, DataListeners, ListenerServices, ListenersController, ListenersStopped,
 };
 pub use scale::{AcceptGate, EvictionCallback, NoopEviction, is_transient_accept_error};
-pub use stream::{DataStream, StreamConfig, serve_stream, validate_hello_header};
+pub use stream::{
+    DataStream, HandedReader, HandedStream, HandedWriter, StreamConfig, handed_stream_from_fd,
+    serve_stream, serve_stream_after_hello, validate_hello_header,
+};
 pub use subscribe::{
     Delta, NoticeError, NoticeProvider, NoticeSink, NotificationQueue, RecallCovers, RecallNotice,
     RemovedName, ShareChange, ShareEntry, ShareKind, ShareMode, ShareSet, ShareUpdate, Snapshot,

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::io;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::io::{self, IoSlice};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_vsock::VsockAddr;
 use voidport_control::{ANY_PORT, VsockPort};
 use voidport_socket::listen_at_system_maximum;
@@ -73,6 +76,54 @@ impl Connection {
         let (reader, writer) = voidport_vsock::split(socket.as_fd())?;
         Ok(Self { reader, writer })
     }
+
+    /// # Errors
+    /// Returns an `io::Error` if making non-blocking, duplicating, or registering either half fails.
+    pub fn from_fd(fd: OwnedFd) -> io::Result<Self> {
+        let (reader, writer) = voidport_vsock::split(fd.as_fd())?;
+        drop(fd);
+        Ok(Self { reader, writer })
+    }
+}
+
+impl AsyncRead for Connection {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().reader).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Connection {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().writer).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().writer).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.writer.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().writer).poll_shutdown(cx)
+    }
 }
 
 impl DataStream for Connection {
@@ -81,5 +132,11 @@ impl DataStream for Connection {
 
     fn split(self) -> (Self::Reader, Self::Writer) {
         (self.reader, self.writer)
+    }
+
+    fn into_owned_fd(self) -> io::Result<OwnedFd> {
+        let fd = self.writer.as_fd().try_clone_to_owned()?;
+        drop(self);
+        Ok(fd)
     }
 }

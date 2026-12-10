@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::io;
+use std::io::{self, IoSlice, Read as _, Seek as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rustix::net::sockopt::set_socket_send_buffer_size;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, oneshot, watch};
 use voidport_control::Listener;
 use voidport_socket::UnixSocket;
@@ -13,7 +15,7 @@ use voidport_spawn::channel;
 
 use super::TestResult;
 use crate::endpoint::ListenerSockets as _;
-use crate::holder::message::{Outgoing, PairEnd};
+use crate::holder::message::{Outgoing, PairEnd, PairError};
 use crate::holder::{Held, HolderError, LockDescriptors, ToHolder, hold_in_process, serve};
 use crate::scale::{AcceptGate, EvictionCallback, EvictionFuture};
 
@@ -232,5 +234,230 @@ async fn accept_gate_event_driven_emfile_eviction_and_release() -> TestResult {
     c_notify.notified().await;
     stop_c_tx.send_modify(|flag| *flag = true);
     assert_eq!(waiter_c.await??, None);
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct HugeEntry {
+    id: u64,
+    path: String,
+    digest: [u8; 16],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct HugeJsonMessage {
+    entries: Vec<HugeEntry>,
+    blob: Vec<u8>,
+}
+
+fn build_huge_json_message() -> HugeJsonMessage {
+    let entries: Vec<HugeEntry> = (0..2_000u64)
+        .map(|i| HugeEntry {
+            id: i,
+            path: format!("/export/workspace/subdir_{}/entry_{i:06}.dat", i % 64),
+            digest: [u8::try_from(i % 251).unwrap_or(0); 16],
+        })
+        .collect();
+    let blob: Vec<u8> = (0..200_000usize)
+        .map(|i| u8::try_from((i * 13 + 5) % 251).unwrap_or(0))
+        .collect();
+    HugeJsonMessage { entries, blob }
+}
+
+fn make_user_file(contents: &[u8]) -> io::Result<OwnedFd> {
+    let mut file = tempfile::tempfile()?;
+    file.write_all(contents)?;
+    file.rewind()?;
+    Ok(OwnedFd::from(file))
+}
+
+fn read_all_from_fd(fd: OwnedFd) -> io::Result<Vec<u8>> {
+    let mut file = std::fs::File::from(fd);
+    file.rewind()?;
+    let mut out = Vec::new();
+    let _read = file.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairend_spills_huge_json_with_and_without_user_fd() -> TestResult {
+    let payload = build_huge_json_message();
+    let encoded_len = serde_json::to_vec(&payload)?.len();
+    assert!(
+        encoded_len > 900_000,
+        "expected ~1 MiB JSON payload, got {encoded_len} bytes"
+    );
+
+    let (tx_fd, rx_fd) = channel::pair()?;
+    let sender = PairEnd::new(tx_fd)?;
+    let receiver = PairEnd::new(rx_fd)?;
+    assert!(encoded_len > sender.max_inline_bytes());
+
+    let outgoing_no_fd = Outgoing::new(&payload, [])?;
+    let send_task = tokio::spawn(async move {
+        sender.send(&outgoing_no_fd).await?;
+
+        let user_fd = make_user_file(b"user-fd-payload-alongside-1mib-json")?;
+        let outgoing_with_fd = Outgoing::from_owned(&payload, vec![user_fd])?;
+        sender.send(&outgoing_with_fd).await?;
+
+        let queued_fd = make_user_file(b"queued-fd-payload")?;
+        let outgoing_queued = Outgoing::from_owned(&payload, vec![queued_fd])?;
+        sender.send(&outgoing_queued).await?;
+        Ok::<PairEnd, Box<dyn std::error::Error + Send + Sync>>(sender)
+    });
+
+    let (got_no_fd, fds_no_fd) = receiver
+        .receive::<HugeJsonMessage>(0)
+        .await?
+        .ok_or("missing huge message without fd")?;
+    assert!(fds_no_fd.is_empty());
+    assert_eq!(got_no_fd, build_huge_json_message());
+
+    let (got_with_fd, mut fds_with_fd) = receiver
+        .receive::<HugeJsonMessage>(1)
+        .await?
+        .ok_or("missing huge message with fd")?;
+    assert_eq!(fds_with_fd.len(), 1);
+    assert_eq!(got_with_fd, build_huge_json_message());
+    let received_fd = fds_with_fd.pop().ok_or("missing user fd")?;
+    assert_eq!(
+        read_all_from_fd(received_fd)?,
+        b"user-fd-payload-alongside-1mib-json"
+    );
+
+    let sender = send_task.await??;
+    drop(sender);
+
+    let (got_queued, mut fds_queued) = receiver
+        .receive_queued::<HugeJsonMessage>(1)?
+        .ok_or("missing queued huge message")?;
+    assert_eq!(fds_queued.len(), 1);
+    assert_eq!(got_queued, build_huge_json_message());
+    let received_queued_fd = fds_queued.pop().ok_or("missing queued user fd")?;
+    assert_eq!(read_all_from_fd(received_queued_fd)?, b"queued-fd-payload");
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairend_small_messages_use_inline_fast_path_without_extra_fds() -> TestResult {
+    let (tx_fd, rx_fd) = channel::pair()?;
+    let sender = PairEnd::new(tx_fd)?;
+
+    let small_no_fd = Outgoing::new(&ToHolder::Ready, [])?;
+    sender.send(&small_no_fd).await?;
+
+    let len = channel::next_length(&rx_fd)?;
+    let datagram = channel::receive(&rx_fd, len, 4)?;
+    assert!(
+        datagram.descriptors.is_empty(),
+        "small inline message must attach 0 FDs"
+    );
+    assert!(!datagram.bytes.starts_with(b"\0VPMEMFD"));
+    let decoded: ToHolder = serde_json::from_slice(&datagram.bytes)?;
+    assert!(matches!(decoded, ToHolder::Ready));
+
+    let user_fd = make_user_file(b"small-inline-user-fd")?;
+    let small_with_fd = Outgoing::from_owned(&ToHolder::Ready, vec![user_fd])?;
+    sender.send(&small_with_fd).await?;
+
+    let len = channel::next_length(&rx_fd)?;
+    let mut datagram = channel::receive(&rx_fd, len, 4)?;
+    assert_eq!(
+        datagram.descriptors.len(),
+        1,
+        "small inline message with 1 user FD must attach 0 extra FDs"
+    );
+    assert!(!datagram.bytes.starts_with(b"\0VPMEMFD"));
+    let received_fd = datagram.descriptors.pop().ok_or("missing user fd")?;
+    assert_eq!(read_all_from_fd(received_fd)?, b"small-inline-user-fd");
+
+    let huge = build_huge_json_message();
+    let huge_outgoing = Outgoing::new(&huge, [])?;
+    sender.send(&huge_outgoing).await?;
+
+    let len = channel::next_length(&rx_fd)?;
+    let datagram = channel::receive(&rx_fd, len, 4)?;
+    assert_eq!(datagram.bytes.len(), 16);
+    assert!(datagram.bytes.starts_with(b"\0VPMEMFD"));
+    assert_eq!(
+        datagram.descriptors.len(),
+        1,
+        "spilled message must attach 1 envelope memfd"
+    );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pairend_retries_via_memfd_on_emsgsize_and_rejects_bad_envelopes() -> TestResult {
+    let (tx_fd, rx_fd) = channel::pair()?;
+    let tx_dup = tx_fd.try_clone()?;
+    let sender = PairEnd::new(tx_fd)?;
+    let receiver = PairEnd::new(rx_fd)?;
+
+    set_socket_send_buffer_size(&tx_dup, 4096)?;
+
+    let body = "x".repeat(24 * 1024);
+    let encoded_len = serde_json::to_vec(&body)?.len();
+    assert!(
+        encoded_len <= sender.max_inline_bytes(),
+        "test payload must exercise direct send EMSGSIZE retry path"
+    );
+    let user_fd = make_user_file(b"after-emsgsize-retry")?;
+    let outgoing = Outgoing::from_owned(&body, vec![user_fd])?;
+    sender.send(&outgoing).await?;
+
+    let (got, mut got_fds) = receiver
+        .receive::<String>(1)
+        .await?
+        .ok_or("missing retried message")?;
+    assert_eq!(got, body);
+    assert_eq!(got_fds.len(), 1);
+    let received_fd = got_fds.pop().ok_or("missing retried user fd")?;
+    assert_eq!(read_all_from_fd(received_fd)?, b"after-emsgsize-retry");
+
+    let stray_a = make_user_file(b"a")?;
+    let stray_b = make_user_file(b"b")?;
+    let too_many_inline = Outgoing::from_owned(&ToHolder::Ready, vec![stray_a, stray_b])?;
+    sender.send(&too_many_inline).await?;
+    let err = receiver
+        .receive::<ToHolder>(1)
+        .await
+        .err()
+        .ok_or("inline message exceeding descriptor_capacity must fail")?;
+    assert!(matches!(err, PairError::UnexpectedDescriptors));
+
+    let mut bad_envelope = [0u8; 16];
+    bad_envelope[..8].copy_from_slice(b"\0VPMEMFD");
+    bad_envelope[8..].copy_from_slice(&32u64.to_le_bytes());
+    channel::send(&tx_dup, &[IoSlice::new(&bad_envelope)], &[])?;
+    let err = receiver
+        .receive::<ToHolder>(0)
+        .await
+        .err()
+        .ok_or("envelope without memfd must fail")?;
+    assert!(matches!(
+        err,
+        PairError::Envelope(ref io_err) if io_err.kind() == io::ErrorKind::InvalidData
+    ));
+
+    let wrong_size_fd = make_user_file(b"short")?;
+    channel::send(
+        &tx_dup,
+        &[IoSlice::new(&bad_envelope)],
+        &[wrong_size_fd.as_fd()],
+    )?;
+    let err = receiver
+        .receive::<ToHolder>(0)
+        .await
+        .err()
+        .ok_or("envelope with mismatched memfd length must fail")?;
+    assert!(matches!(
+        err,
+        PairError::Envelope(ref io_err) if io_err.kind() == io::ErrorKind::InvalidData
+    ));
+
     Ok(())
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod framing;
+mod handed;
 pub(crate) mod read;
 mod transfer;
 mod writer;
@@ -8,6 +9,7 @@ mod writer;
 use std::collections::HashSet;
 use std::future::Future;
 use std::io;
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use rustix::event::{PollFd, PollFlags, Timespec};
@@ -24,7 +26,7 @@ use voidport_proto::frame::{Frame, FrameWriter};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::connection::{CancelRequest, PingRequest, PingResponse};
 
-use crate::callback::{FrameOutcome, HelloOutcome, Peer, RequestHandler};
+use crate::callback::{FrameOutcome, HelloOutcome, Peer, RequestHandler, StreamRoute};
 use crate::subscribe::{NoticeError, pump_notifications};
 use crate::wire::Out;
 
@@ -33,6 +35,7 @@ pub(crate) use framing::{
     ReadHello, framing_io, oom_io, read_hello_frame, read_request_body, read_request_header,
 };
 pub use framing::{releases_leases, validate_hello_header};
+pub use handed::{HandedReader, HandedStream, HandedWriter, handed_stream_from_fd};
 pub(crate) use writer::{ActiveHandlers, StreamNoticeSink, WaitingGate, WriterHandle};
 
 pub trait Socket: AsyncWrite + Unpin + Send + 'static {
@@ -71,11 +74,15 @@ impl Socket for voidport_vsock::WriteHalf {
     }
 }
 
-pub trait DataStream: Send + 'static {
+pub trait DataStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
     type Reader: AsyncRead + Unpin + Send + 'static;
     type Writer: Socket;
 
     fn split(self) -> (Self::Reader, Self::Writer);
+
+    /// # Errors
+    /// Returns an `io::Error` if extracting the underlying file descriptor fails.
+    fn into_owned_fd(self) -> io::Result<OwnedFd>;
 }
 
 impl DataStream for TcpStream {
@@ -85,6 +92,10 @@ impl DataStream for TcpStream {
     fn split(self) -> (Self::Reader, Self::Writer) {
         self.into_split()
     }
+
+    fn into_owned_fd(self) -> io::Result<OwnedFd> {
+        self.into_std().map(OwnedFd::from)
+    }
 }
 
 impl DataStream for UnixStream {
@@ -93,6 +104,10 @@ impl DataStream for UnixStream {
 
     fn split(self) -> (Self::Reader, Self::Writer) {
         self.into_split()
+    }
+
+    fn into_owned_fd(self) -> io::Result<OwnedFd> {
+        self.into_std().map(OwnedFd::from)
     }
 }
 
@@ -174,29 +189,66 @@ impl<W: Socket, H: RequestHandler> StreamCtx<W, H> {
 /// # Errors
 /// Returns an `io::Error` if the transport fails with an I/O or framing error.
 pub async fn serve_stream<S: DataStream, H: RequestHandler>(
-    stream: S,
+    mut stream: S,
     peer: Peer,
     handler: Arc<H>,
     config: StreamConfig,
 ) -> io::Result<()> {
-    let (mut reader, mut writer) = stream.split();
     let mut draining = config.draining.clone();
     let limits = handler.hello_limits();
 
     let hello = tokio::select! {
         biased;
         _ = draining.wait_for(|flag| *flag) => return Ok(()),
-        res = read_hello_frame(&mut reader, limits, false) => res?,
+        res = read_hello_frame(&mut stream, limits, false) => res?,
     };
     let (request_id, hello_bytes) = match hello {
         ReadHello::Ready { request_id, bytes } => (request_id, bytes),
         ReadHello::Refused { request_id, errno } => {
-            send_error_frame(&mut writer, request_id, Opcode::Hello, errno).await?;
+            send_error_frame(&mut stream, request_id, Opcode::Hello, errno).await?;
             return Ok(());
         }
         ReadHello::Closed => return Ok(()),
     };
 
+    match handler.route_hello(&peer, request_id, &hello_bytes).await {
+        StreamRoute::Local => {
+            serve_stream_after_hello(stream, peer, request_id, hello_bytes, handler, config).await
+        }
+        StreamRoute::Refuse(errno) => {
+            send_error_frame(&mut stream, request_id, Opcode::Hello, errno).await?;
+            Ok(())
+        }
+        StreamRoute::HandOff(target) => {
+            let fd = match stream.into_owned_fd() {
+                Ok(fd) => fd,
+                Err(err) => {
+                    handler.cancel_handoff(target).await;
+                    return Err(err);
+                }
+            };
+            if let Err(errno) = handler
+                .handoff_stream(target, peer, request_id, hello_bytes, fd)
+                .await
+            {
+                tracing::warn!(target, request_id, %errno, "stream handoff failed");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// # Errors
+/// Returns an `io::Error` if the transport fails with an I/O or framing error.
+pub async fn serve_stream_after_hello<S: DataStream, H: RequestHandler>(
+    stream: S,
+    peer: Peer,
+    request_id: u64,
+    hello_bytes: Vec<u8>,
+    handler: Arc<H>,
+    config: StreamConfig,
+) -> io::Result<()> {
+    let (mut reader, mut writer) = stream.split();
     let accepted = match handler.on_hello(&peer, request_id, hello_bytes, None).await {
         HelloOutcome::Accepted(accepted) => accepted,
         HelloOutcome::Refused(errno) => {

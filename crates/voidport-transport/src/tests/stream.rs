@@ -3,13 +3,15 @@
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rustix::io::{Errno, ReadWriteFlags};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::UnixStream;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use voidport_actor::IoPool;
 use voidport_linux_limits::LIMITS;
@@ -18,25 +20,31 @@ use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader};
 use voidport_proto::message::{REQUEST_HEAD_LEN, RequestHead, ResponseOutcome};
 use voidport_proto::opcode::{Opcode, values};
+use voidport_proto::ops::connection::PingResponse;
 use voidport_proto::ops::file::{ReadRequest, ReadResponse, WriteRequest, WriteResponse};
 use voidport_proto::ops::handshake::{HelloReply, HelloRequest};
 use voidport_proto::ops::node::LookupRequest;
 use voidport_proto::ops::recall::RecalledResponse;
 use voidport_proto::ops::xattr::SetxattrRequest;
+use voidport_spawn::channel;
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::U32;
 
 use super::{
-    TestResult, encode_hello_reply, encode_hello_request, encode_read_request,
+    TestResult, encode_hello_reply, encode_hello_request, encode_ping_request, encode_read_request,
     encode_recalled_request, encode_write_request, read_next_frame,
 };
 use crate::callback::{
     FrameOutcome, HelloAccepted, HelloLimits, HelloOutcome, Peer, ReadPlan, RequestHandler,
-    SharedFd, WritePlan,
+    SharedFd, StreamRoute, WritePlan,
 };
 use crate::endpoint::Transport;
+use crate::holder::{Outgoing, PairEnd};
 use crate::stream::read::ReadAhead;
-use crate::stream::{StreamConfig, WriterHandle, serve_stream, validate_hello_header};
+use crate::stream::{
+    DataStream, StreamConfig, WriterHandle, handed_stream_from_fd, serve_stream,
+    serve_stream_after_hello, validate_hello_header,
+};
 use crate::virtio::dax::DaxShmemBackend;
 use crate::wire::{Ending, FileOffset, FileSource, ReplySink, Transfer};
 
@@ -450,16 +458,18 @@ async fn recalled_bypasses_blocked_writer_and_cancelled_acquire_preserves_writer
         .await?;
     let _hr = read_next_frame(&mut client_sock).await?;
 
-    for req_id in 2..=6 {
-        client_sock
-            .write_all(&encode_read_request(
-                req_id,
-                0,
-                u32::try_from(TEST_PIECE * 32)?,
-                0,
-            )?)
-            .await?;
-    }
+    client_sock
+        .write_all(&encode_read_request(
+            2,
+            0,
+            u32::try_from(TEST_PIECE * 32)?,
+            0,
+        )?)
+        .await?;
+    client_sock.readable().await?;
+    client_sock
+        .write_all(&encode_read_request(3, 0, 1, 0)?)
+        .await?;
     client_sock
         .write_all(&encode_recalled_request(99, 777)?)
         .await?;
@@ -682,6 +692,312 @@ async fn oversized_request_payload_rejected_before_allocating() -> TestResult {
         drop(client_sock);
     }
 
+    io_pool.close().await;
+    Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct HandoffEnvelope {
+    target: u64,
+    peer_address: String,
+    request_id: u64,
+    hello_bytes: Vec<u8>,
+}
+
+struct HandoffRouter {
+    route: StreamRoute,
+    pair: Arc<PairEnd>,
+    local_hello_called: AtomicBool,
+}
+
+impl RequestHandler for HandoffRouter {
+    fn on_hello(
+        &self,
+        _peer: &Peer,
+        _request_id: u64,
+        _frame_bytes: Vec<u8>,
+        _dax: Option<DaxShmemBackend>,
+    ) -> impl Future<Output = HelloOutcome> + Send {
+        self.local_hello_called.store(true, Ordering::SeqCst);
+        std::future::ready(HelloOutcome::Refused(Errno::INVAL))
+    }
+
+    fn on_frame(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _opcode: Opcode,
+        _frame_bytes: Vec<u8>,
+    ) -> impl Future<Output = FrameOutcome> + Send {
+        std::future::ready(FrameOutcome::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_read(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _request: ReadRequest,
+    ) -> impl Future<Output = ReadPlan> + Send {
+        std::future::ready(ReadPlan::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_write(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _node_id: u64,
+        _request: WriteRequest,
+    ) -> impl Future<Output = WritePlan> + Send {
+        std::future::ready(WritePlan::Error(Errno::NOSYS))
+    }
+
+    fn route_hello(
+        &self,
+        _peer: &Peer,
+        _request_id: u64,
+        _frame_bytes: &[u8],
+    ) -> impl Future<Output = StreamRoute> + Send {
+        std::future::ready(self.route)
+    }
+
+    async fn handoff_stream(
+        &self,
+        target: u64,
+        peer: Peer,
+        request_id: u64,
+        frame_bytes: Vec<u8>,
+        fd: OwnedFd,
+    ) -> Result<(), Errno> {
+        let envelope = HandoffEnvelope {
+            target,
+            peer_address: peer.address().to_owned(),
+            request_id,
+            hello_bytes: frame_bytes,
+        };
+        let outgoing = Outgoing::from_owned(&envelope, vec![fd]).map_err(|_| Errno::IO)?;
+        self.pair.send(&outgoing).await.map_err(|_| Errno::IO)
+    }
+}
+
+async fn exchange_handoff_frames<C: AsyncRead + AsyncWrite + Unpin>(
+    client_stream: &mut C,
+    payload: &[u8],
+) -> TestResult {
+    client_stream
+        .write_all(&encode_hello_request(11, b"ns-handoff")?)
+        .await?;
+    client_stream.write_all(&encode_ping_request(12)?).await?;
+    client_stream
+        .write_all(&encode_write_request(
+            13,
+            10,
+            0,
+            u32::try_from(payload.len())?,
+        )?)
+        .await?;
+    client_stream.write_all(payload).await?;
+    client_stream.flush().await?;
+
+    let hello_reply = read_next_frame(client_stream).await?;
+    let hello_frame = Frame::parse(&hello_reply, &LIMITS)?;
+    assert_eq!(hello_frame.request_id(), 11);
+    let ResponseOutcome::Success(hello_body) = hello_frame.response::<HelloReply>()? else {
+        return Err("expected HelloReply success after handoff".into());
+    };
+    assert_eq!(hello_body.body().connection_id.get(), 1);
+
+    let mut seen_ping = false;
+    let mut seen_write = false;
+    for _ in 0..2 {
+        let resp = read_next_frame(client_stream).await?;
+        let frame = Frame::parse(&resp, &LIMITS)?;
+        match frame.request_id() {
+            12 => {
+                let _pong = frame.response::<PingResponse>()?;
+                seen_ping = true;
+            }
+            13 => {
+                let ResponseOutcome::Success(write_resp) = frame.response::<WriteResponse>()?
+                else {
+                    return Err("expected WriteResponse success after handoff".into());
+                };
+                assert_eq!(
+                    write_resp.body().written.get(),
+                    u32::try_from(payload.len())?
+                );
+                seen_write = true;
+            }
+            other => return Err(format!("unexpected response id {other}").into()),
+        }
+    }
+    assert!(seen_ping && seen_write);
+    Ok(())
+}
+
+async fn verify_stream_handoff<S, C>(
+    transport: Transport,
+    peer_address: &str,
+    server_stream: S,
+    mut client_stream: C,
+    io_pool: &IoPool,
+) -> TestResult
+where
+    S: DataStream,
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("handed.bin");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+
+    let (router_fd, worker_fd) = channel::pair()?;
+    let router_pair = Arc::new(PairEnd::new(router_fd)?);
+    let worker_pair = PairEnd::new(worker_fd)?;
+
+    let router = Arc::new(HandoffRouter {
+        route: StreamRoute::HandOff(7),
+        pair: Arc::clone(&router_pair),
+        local_hello_called: AtomicBool::new(false),
+    });
+    let ((worker_handler, _stored_rx, _recalled_rx), mut disconnected_rx) =
+        make_stream_handler_with_disconnect(file, ReadWriteFlags::empty(), HelloLimits::default())?;
+
+    let (_router_drain_tx, router_draining) = watch::channel(false);
+    let (worker_drain_tx, worker_draining) = watch::channel(false);
+
+    let router_task = tokio::spawn(serve_stream(
+        server_stream,
+        Peer::new(transport, peer_address),
+        Arc::clone(&router),
+        StreamConfig {
+            io_pool: io_pool.clone(),
+            memory: None,
+            draining: router_draining,
+        },
+    ));
+
+    let worker_io_pool = io_pool.clone();
+    let worker_task = tokio::spawn(async move {
+        let (msg, mut fds) = worker_pair
+            .receive::<HandoffEnvelope>(2)
+            .await?
+            .ok_or_else(|| std::io::Error::other("missing handoff message"))?;
+        if msg.target != 7 || fds.len() != 1 {
+            return Err(std::io::Error::other("unexpected handoff envelope or fd count").into());
+        }
+        let handed = handed_stream_from_fd(transport, fds.remove(0))?;
+        serve_stream_after_hello(
+            handed,
+            Peer::new(transport, msg.peer_address),
+            msg.request_id,
+            msg.hello_bytes,
+            worker_handler,
+            StreamConfig {
+                io_pool: worker_io_pool,
+                memory: None,
+                draining: worker_draining,
+            },
+        )
+        .await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let payload: Vec<u8> = (0..4096usize)
+        .map(|i| u8::try_from((i * 19 + 3) % 251).unwrap_or(0))
+        .collect();
+    exchange_handoff_frames(&mut client_stream, &payload).await?;
+    assert_eq!(std::fs::read(&path)?, payload);
+
+    router_task.await??;
+    assert!(!router.local_hello_called.load(Ordering::SeqCst));
+
+    worker_drain_tx.send_modify(|flag| *flag = true);
+    worker_task.await??;
+    assert_eq!(disconnected_rx.recv().await, Some(1));
+
+    let mut eof = [0u8; 1];
+    assert_eq!(
+        client_stream.read(&mut eof).await?,
+        0,
+        "router must close its local FD after handoff so worker close reaches client EOF"
+    );
+    drop(router);
+    drop(router_pair);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn route_hello_handoff_serves_unix_and_tcp_without_losing_bytes_or_leaking_fds() -> TestResult
+{
+    let io_pool = IoPool::new()?;
+
+    let (unix_server, unix_client) = UnixStream::pair()?;
+    verify_stream_handoff(
+        Transport::Unix,
+        "unix-handoff",
+        unix_server,
+        unix_client,
+        &io_pool,
+    )
+    .await?;
+
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
+    let addr = listener.local_addr()?;
+    let (tcp_client, tcp_server_res) = tokio::join!(TcpStream::connect(addr), listener.accept());
+    let tcp_client = tcp_client?;
+    let (tcp_server, peer_addr) = tcp_server_res?;
+    verify_stream_handoff(
+        Transport::Tcp,
+        &peer_addr.to_string(),
+        tcp_server,
+        tcp_client,
+        &io_pool,
+    )
+    .await?;
+
+    io_pool.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn route_hello_refuse_sends_error_without_invoking_on_hello() -> TestResult {
+    let io_pool = IoPool::new()?;
+    let (router_fd, _worker_fd) = channel::pair()?;
+    let router = Arc::new(HandoffRouter {
+        route: StreamRoute::Refuse(Errno::BUSY),
+        pair: Arc::new(PairEnd::new(router_fd)?),
+        local_hello_called: AtomicBool::new(false),
+    });
+    let (_drain_tx, draining) = watch::channel(false);
+    let (server_sock, mut client_sock) = UnixStream::pair()?;
+    let server = tokio::spawn(serve_stream(
+        server_sock,
+        Peer::new(Transport::Unix, "unix-refuse"),
+        Arc::clone(&router),
+        StreamConfig {
+            io_pool: io_pool.clone(),
+            memory: None,
+            draining,
+        },
+    ));
+
+    client_sock
+        .write_all(&encode_hello_request(55, b"ns")?)
+        .await?;
+    let reply_bytes = read_next_frame(&mut client_sock).await?;
+    let frame = Frame::parse(&reply_bytes, &LIMITS)?;
+    assert_eq!(frame.request_id(), 55);
+    assert_eq!(
+        frame.response::<HelloReply>()?.error(),
+        Some(-Errno::BUSY.raw_os_error())
+    );
+    drop(client_sock);
+    server.await??;
+    assert!(!router.local_hello_called.load(Ordering::SeqCst));
     io_pool.close().await;
     Ok(())
 }

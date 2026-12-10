@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use tokio::sync::watch;
@@ -69,53 +70,7 @@ pub(super) async fn run_accept<H: RequestHandler>(
             .await;
         }
         BoundListener::VhostUser(socket) => {
-            accept_unix(
-                socket,
-                Transport::VhostUser,
-                stopped,
-                &ctx,
-                |stream, peer| {
-                    let gate = ctx.accept_gate.clone();
-                    let actor = ctx.actor.clone();
-                    let config = VhostUserConfig {
-                        io_pool: ctx.io_pool.clone(),
-                        memory: ctx.memory.clone(),
-                        draining: ctx.draining.clone(),
-                        window_files: Arc::clone(&ctx.window_files),
-                        dax_window_len: ctx.dax_window_len,
-                    };
-                    match serve_vhost_user(
-                        stream,
-                        peer,
-                        Arc::clone(&ctx.handler),
-                        config,
-                        move || {
-                            gate.notify_released();
-                            if actor.send(ListenersMsg::ReapFinished).is_err() {
-                                tracing::trace!(
-                                    "listeners actor stopped before reaping conversation"
-                                );
-                            }
-                        },
-                    ) {
-                        Ok(conversation) => {
-                            if ctx
-                                .actor
-                                .send(ListenersMsg::RegisterConversation { conversation })
-                                .is_err()
-                            {
-                                tracing::debug!(
-                                    "listeners actor stopped before registering conversation"
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "vhost-user connection failed to start");
-                        }
-                    }
-                },
-            )
-            .await;
+            accept_vhost_user(socket, stopped, &ctx).await;
         }
         BoundListener::Vsock {
             listener,
@@ -159,6 +114,102 @@ async fn accept_unix<H: RequestHandler>(
         .await
     {
         on_accept(stream, Peer::new(transport, path.clone()));
+    }
+}
+
+async fn accept_vhost_user<H: RequestHandler>(
+    socket: HandedUnixSocket,
+    stopped: watch::Receiver<bool>,
+    ctx: &AcceptContext<H>,
+) {
+    let path = socket.path().display().to_string();
+    let Ok(listener) = tokio::net::UnixListener::from_std(socket.into_listener()) else {
+        tracing::error!(transport = %Transport::VhostUser, "unix data listener failed to register");
+        return;
+    };
+    while let Ok(Some((stream, _))) = ctx
+        .accept_gate
+        .accept_with_recovery(stopped.clone(), || listener.accept())
+        .await
+    {
+        let peer = Peer::new(Transport::VhostUser, path.clone());
+        if let Some(target) = ctx.handler.route_vhost_user(&peer).await {
+            spawn_vhost_user_handoff(stream, peer, target, ctx);
+        } else {
+            start_local_vhost_user(stream, peer, ctx);
+        }
+    }
+}
+
+fn start_local_vhost_user<H: RequestHandler>(
+    stream: tokio::net::UnixStream,
+    peer: Peer,
+    ctx: &AcceptContext<H>,
+) {
+    let gate = ctx.accept_gate.clone();
+    let actor = ctx.actor.clone();
+    let config = VhostUserConfig {
+        io_pool: ctx.io_pool.clone(),
+        memory: ctx.memory.clone(),
+        draining: ctx.draining.clone(),
+        window_files: Arc::clone(&ctx.window_files),
+        dax_window_len: ctx.dax_window_len,
+    };
+    match serve_vhost_user(stream, peer, Arc::clone(&ctx.handler), config, move || {
+        gate.notify_released();
+        if actor.send(ListenersMsg::ReapFinished).is_err() {
+            tracing::trace!("listeners actor stopped before reaping conversation");
+        }
+    }) {
+        Ok(conversation) => {
+            if ctx
+                .actor
+                .send(ListenersMsg::RegisterConversation { conversation })
+                .is_err()
+            {
+                tracing::debug!("listeners actor stopped before registering conversation");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "vhost-user connection failed to start");
+            ctx.accept_gate.notify_released();
+        }
+    }
+}
+
+fn spawn_vhost_user_handoff<H: RequestHandler>(
+    stream: tokio::net::UnixStream,
+    peer: Peer,
+    target: u64,
+    ctx: &AcceptContext<H>,
+) {
+    let handler = Arc::clone(&ctx.handler);
+    let gate = ctx.accept_gate.clone();
+    let actor = ctx.actor.clone();
+    let task = tokio::spawn(async move {
+        match stream.into_std() {
+            Ok(std_stream) => {
+                let fd = OwnedFd::from(std_stream);
+                if let Err(errno) = handler.handoff_vhost_user(target, peer, fd).await {
+                    tracing::warn!(target, %errno, "vhost-user handoff failed");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "vhost-user socket conversion for handoff failed");
+                handler.cancel_handoff(target).await;
+            }
+        }
+        gate.notify_released();
+        if actor.send(ListenersMsg::ReapFinished).is_err() {
+            tracing::trace!("listeners actor stopped before reaping vhost-user handoff task");
+        }
+    });
+    if ctx
+        .actor
+        .send(ListenersMsg::RegisterStreamTask { task })
+        .is_err()
+    {
+        tracing::debug!("listeners actor stopped before registering vhost-user handoff task");
     }
 }
 
