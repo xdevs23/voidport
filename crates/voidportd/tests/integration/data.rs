@@ -1060,6 +1060,18 @@ fn node_identity_is_stable_shared_by_hardlinks_and_released_by_forget() {
 
     let fresh = client.lookup(ROOT, "data.bin").expect("resolves");
     assert!(fresh.node_id > first.node_id);
+    assert_eq!(
+        fresh.attr.ino.get(),
+        first.attr.ino.get(),
+        "forgetting and re-looking up preserves the inode number"
+    );
+    let fresh_link = client.lookup(ROOT, "hardlink").expect("resolves hardlink");
+    assert_eq!(
+        fresh_link.attr.ino.get(),
+        first.attr.ino.get(),
+        "hardlink preserves the same inode number after forget"
+    );
+    assert_eq!(fresh_link.node_id, fresh.node_id);
     assert!(open_descriptors(&path) > 0);
 
     client.disconnect(&fixture.server);
@@ -2301,4 +2313,251 @@ fn a_setattr_truncates_before_it_sets_the_other_fields() {
         7,
         "the explicit time replaces the one of the truncate"
     );
+}
+
+fn run_shared_file_write_read_stress(fixture: &Fixture, min_len: usize, extended_len: usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let shared_path = fixture.tree("shared.bin");
+    fs::write(&shared_path, vec![b'A'; min_len]).expect("seed shared file");
+
+    let writers_done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let writer_handles: Vec<_> = (0..2usize)
+            .map(|writer_id| {
+                let server = &fixture.server;
+                scope.spawn(move || {
+                    let mut client = server.mount("plain", "/tree");
+                    let node = client.lookup(ROOT, "shared.bin").expect("lookup").node_id;
+                    let handle = client.open(node, OFlags::RDWR).expect("open rw");
+                    for round in 0..64usize {
+                        let fill =
+                            b'A' + u8::try_from((round + writer_id * 7) % 26).expect("letter");
+                        let buf = vec![fill; extended_len];
+                        assert_eq!(
+                            client.write(handle, 0, &buf).expect("write extended"),
+                            u32::try_from(extended_len).expect("fits u32")
+                        );
+                        let mut trunc =
+                            setattr_request(setattr_valid::SIZE | setattr_valid::HANDLE);
+                        trunc.handle = U64::new(handle);
+                        trunc.size = U64::new(min_len as u64);
+                        let attr = client.setattr(node, trunc).expect("truncate to min_len");
+                        assert!(attr.size.get() >= min_len as u64);
+                    }
+                    client.release(handle).expect("release writer");
+                })
+            })
+            .collect();
+
+        let reader_handles: Vec<_> = (0..2usize)
+            .map(|_| {
+                let server = &fixture.server;
+                let done = &writers_done;
+                scope.spawn(move || {
+                    let mut client = server.mount("plain", "/tree");
+                    let node = client.lookup(ROOT, "shared.bin").expect("lookup").node_id;
+                    let handle = client.open(node, OFlags::RDONLY).expect("open ro");
+                    let mut reads = 0usize;
+                    while !done.load(Ordering::Acquire) || reads < 32 {
+                        let attr = client.getattr(node).expect("getattr");
+                        assert!(
+                            attr.size.get() >= min_len as u64,
+                            "spurious truncated size {}",
+                            attr.size.get()
+                        );
+                        let data = client
+                            .read(handle, 0, u32::try_from(extended_len).expect("fits u32"))
+                            .expect("read");
+                        assert!(
+                            data.len() >= min_len,
+                            "spurious empty or short read: {} bytes",
+                            data.len()
+                        );
+                        assert!(
+                            data.iter().all(u8::is_ascii_uppercase),
+                            "read observed zeroed or corrupted byte"
+                        );
+                        reads += 1;
+                    }
+                    client.release(handle).expect("release reader");
+                })
+            })
+            .collect();
+
+        for h in writer_handles {
+            h.join().expect("writer finished");
+        }
+        writers_done.store(true, Ordering::Release);
+        for h in reader_handles {
+            h.join().expect("reader finished");
+        }
+    });
+}
+
+#[test]
+fn parallel_write_truncate_and_read_never_returns_empty_or_truncated_bytes() {
+    const MIN_LEN: usize = 4096;
+    const EXTENDED_LEN: usize = 8192;
+
+    let fixture = Fixture::start("parallel-write-read");
+    run_shared_file_write_read_stress(&fixture, MIN_LEN, EXTENDED_LEN);
+
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4usize)
+            .map(|idx| {
+                let server = &fixture.server;
+                scope.spawn(move || {
+                    let mut writer = server.mount("plain", "/tree");
+                    let mut reader = server.mount("plain", "/tree");
+                    for round in 0..24usize {
+                        let name = format!("pair-{idx}-{round}.bin");
+                        let fill = b'a' + u8::try_from((idx + round) % 26).expect("letter");
+                        let (entry, wh) = writer
+                            .create(ROOT, &name, OFlags::RDWR | OFlags::EXCL, 0o644)
+                            .expect("create");
+                        let payload = vec![fill; EXTENDED_LEN];
+                        assert_eq!(
+                            writer.write(wh, 0, &payload).expect("write full"),
+                            u32::try_from(EXTENDED_LEN).expect("fits u32")
+                        );
+                        let mut trunc =
+                            setattr_request(setattr_valid::SIZE | setattr_valid::HANDLE);
+                        trunc.handle = U64::new(wh);
+                        trunc.size = U64::new(MIN_LEN as u64);
+                        let attr = writer.setattr(entry.node_id, trunc).expect("truncate");
+                        assert_eq!(attr.size.get(), MIN_LEN as u64);
+                        writer.release(wh).expect("release write");
+
+                        let seen = reader.lookup(ROOT, &name).expect("lookup created");
+                        assert_eq!(seen.attr.size.get(), MIN_LEN as u64);
+                        let rh = reader.open(seen.node_id, OFlags::RDONLY).expect("open ro");
+                        let got = reader
+                            .read(rh, 0, u32::try_from(EXTENDED_LEN).expect("fits u32"))
+                            .expect("read back");
+                        assert_eq!(got, vec![fill; MIN_LEN]);
+                        reader.release(rh).expect("release read");
+                        writer.unlink(ROOT, &name).expect("unlink");
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().expect("pair worker finished");
+        }
+    });
+}
+
+#[test]
+fn concurrent_directory_churn_completes_without_stalls() {
+    const WORKERS: usize = 4;
+    const ROUNDS: usize = 32;
+
+    let fixture = Fixture::start("concurrent-dir-churn");
+    let mut setup = fixture.server.mount("plain", "/tree");
+    setup
+        .mkdir(ROOT, "churn", 0o755)
+        .map(drop)
+        .expect("mkdir churn");
+    drop(setup);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(WORKERS);
+        for tid in 0..WORKERS {
+            let server = &fixture.server;
+            handles.push(scope.spawn(move || {
+                let mut client = server.mount("plain", "/tree");
+                let shared = client.lookup(ROOT, "churn").expect("lookup churn").node_id;
+                for round in 0..ROUNDS {
+                    let dir_name = format!("d-{tid}-{round}");
+                    let sub = client
+                        .mkdir(shared, &dir_name, 0o755)
+                        .expect("mkdir worker dir")
+                        .node_id;
+
+                    let (_, fh) = client
+                        .create(sub, "a", OFlags::RDWR | OFlags::EXCL, 0o644)
+                        .expect("create a");
+                    assert_eq!(client.write(fh, 0, b"ok").expect("write"), 2);
+                    client.release(fh).expect("release a");
+                    client.rename(sub, "a", sub, "b").expect("rename a -> b");
+                    client.unlink(sub, "b").expect("unlink b");
+                    client.rmdir(shared, &dir_name).expect("rmdir worker dir");
+
+                    let top_a = format!("f-{tid}-{round}");
+                    let top_b = format!("m-{tid}-{round}");
+                    let (_, th) = client
+                        .create(shared, &top_a, OFlags::RDWR | OFlags::EXCL, 0o644)
+                        .expect("create top");
+                    client.release(th).expect("release top");
+                    client
+                        .rename(shared, &top_a, shared, &top_b)
+                        .expect("rename top");
+                    client.unlink(shared, &top_b).expect("unlink top");
+
+                    if round % 8 == 0 {
+                        drop(client.list(shared).expect("list shared during churn"));
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("churn worker completed");
+        }
+    });
+
+    let mut verify = fixture.server.mount("plain", "/tree");
+    let shared = verify.lookup(ROOT, "churn").expect("lookup churn").node_id;
+    assert!(
+        verify.list(shared).expect("list after churn").is_empty(),
+        "directory should be empty after churn"
+    );
+}
+
+#[test]
+fn oversized_read_and_readdir_requests_are_rejected_without_oom() {
+    let fixture = Fixture::start("oversized-requests");
+    let mut client = fixture.server.mount("plain", "/tree");
+
+    let file = client.lookup(ROOT, "data.bin").expect("lookup data.bin");
+    let file_handle = client
+        .open(file.node_id, OFlags::RDONLY)
+        .expect("open file");
+    match client.read(file_handle, 0, u32::MAX) {
+        Ok(bytes) => assert_eq!(bytes, b"0123456789"),
+        Err(code) => assert!(
+            matches!(code, status::INVAL | status::OVERFLOW),
+            "unexpected status for oversized read: {code}"
+        ),
+    }
+
+    let dir_handle = client.open(ROOT, OFlags::RDONLY).expect("open root");
+    match client.readdirplus(ROOT, dir_handle, DirCursor::START, u32::MAX) {
+        Ok(entries) => {
+            let mut names: Vec<String> =
+                entries.iter().map(support::wire::DirEntry::name).collect();
+            names.sort();
+            assert_eq!(names, ["data.bin", "sub"]);
+        }
+        Err(code) => assert!(
+            matches!(code, status::INVAL | status::OVERFLOW),
+            "unexpected status for oversized readdirplus: {code}"
+        ),
+    }
+
+    assert_eq!(
+        client
+            .read(file_handle, 0, 10)
+            .expect("normal read after oversized requests"),
+        b"0123456789"
+    );
+    let listed: Vec<String> = client
+        .readdirplus(ROOT, dir_handle, DirCursor::START, 64 * 1024)
+        .expect("normal readdirplus after oversized requests")
+        .iter()
+        .map(support::wire::DirEntry::name)
+        .collect();
+    assert!(listed.contains(&"data.bin".to_owned()));
+    client.release(file_handle).expect("release file");
+    client.release(dir_handle).expect("release dir");
 }

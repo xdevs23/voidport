@@ -9,9 +9,10 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, mpsc};
 
 use rustix::io::Errno;
+use tokio::sync::mpsc as tokio_mpsc;
 use vhost::vhost_user::message::{VhostUserHeaderFlag, VhostUserMMap, VhostUserMMapFlags};
 use vhost::vhost_user::{
     VhostUserFrontend as _, VhostUserFrontendReqHandler, VhostUserProtocolFeatures,
@@ -64,41 +65,77 @@ pub enum WindowRequest {
     },
 }
 
-#[derive(Default)]
-struct Recorder {
-    requests: Mutex<Vec<WindowRequest>>,
-    hold: Option<Hold>,
+enum RecorderMsg {
+    Record(WindowRequest),
+    Snapshot(mpsc::SyncSender<Vec<WindowRequest>>),
 }
 
-/// The frontend end of [`HeldMaps`].
-struct Hold {
-    arrived: mpsc::Sender<()>,
-    released: Mutex<mpsc::Receiver<()>>,
+struct Recorder {
+    tx: tokio_mpsc::UnboundedSender<RecorderMsg>,
+    hold_tx: Option<tokio_mpsc::UnboundedSender<mpsc::SyncSender<io::Result<()>>>>,
 }
 
 impl Recorder {
+    fn spawn(hold: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>) -> Self {
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel::<RecorderMsg>();
+        drop(
+            std::thread::Builder::new()
+                .name("test-window-recorder".to_owned())
+                .spawn(move || {
+                    let mut requests = Vec::new();
+                    while let Some(msg) = rx.blocking_recv() {
+                        match msg {
+                            RecorderMsg::Record(request) => requests.push(request),
+                            RecorderMsg::Snapshot(reply) => {
+                                drop(reply.send(requests.clone()));
+                            }
+                        }
+                    }
+                }),
+        );
+        let hold_tx = hold.map(|(arrived, released)| {
+            let (htx, mut hrx) =
+                tokio_mpsc::unbounded_channel::<mpsc::SyncSender<io::Result<()>>>();
+            drop(
+                std::thread::Builder::new()
+                    .name("test-window-hold".to_owned())
+                    .spawn(move || {
+                        while let Some(reply) = hrx.blocking_recv() {
+                            let res = arrived
+                                .send(())
+                                .map_err(|_| io::Error::from(Errno::PIPE))
+                                .and_then(|()| {
+                                    released.recv().map_err(|_| io::Error::from(Errno::PIPE))
+                                });
+                            drop(reply.send(res));
+                        }
+                    }),
+            );
+            htx
+        });
+        Self { tx, hold_tx }
+    }
+
     fn record(&self, request: WindowRequest) {
-        self.requests
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(request);
+        drop(self.tx.send(RecorderMsg::Record(request)));
+    }
+
+    fn snapshot(&self) -> Vec<WindowRequest> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.tx.send(RecorderMsg::Snapshot(tx)).is_err() {
+            return Vec::new();
+        }
+        rx.recv().unwrap_or_default()
     }
 }
 
 impl VhostUserFrontendReqHandler for Recorder {
     fn shmem_map(&self, request: &VhostUserMMap, fd: &dyn AsRawFd) -> io::Result<u64> {
-        if let Some(hold) = &self.hold {
-            hold.arrived
-                .send(())
-                .map_err(|_| io::Error::from(Errno::PIPE))?;
-            hold.released
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .recv()
-                .map_err(|_| io::Error::from(Errno::PIPE))?;
+        if let Some(hold_tx) = &self.hold_tx {
+            let (tx, rx) = mpsc::sync_channel(1);
+            hold_tx.send(tx).map_err(|_| io::Error::from(Errno::PIPE))?;
+            rx.recv().map_err(|_| io::Error::from(Errno::PIPE))??;
         }
-        // The link of the process to the descriptor, open while the request
-        // is served, leads to the file of the descriptor.
         let file = FileId::of(Path::new(&format!("/proc/self/fd/{}", fd.as_raw_fd())))?;
         self.record(WindowRequest::Map {
             offset: request.shm_offset,
@@ -151,20 +188,14 @@ pub struct Window {
 
 impl Window {
     pub fn handed_to(device: &mut Device<'_>) -> Self {
-        Self::serving(device, Recorder::default())
+        Self::serving(device, Recorder::spawn(None))
     }
 
     /// A window whose maps wait until the test lets each go.
     pub fn holding_maps_of(device: &mut Device<'_>) -> (Self, HeldMaps) {
         let (arrived, arrivals) = mpsc::channel();
         let (release, released) = mpsc::channel();
-        let recorder = Recorder {
-            requests: Mutex::default(),
-            hold: Some(Hold {
-                arrived,
-                released: Mutex::new(released),
-            }),
-        };
+        let recorder = Recorder::spawn(Some((arrived, released)));
         let held = HeldMaps {
             arrived: arrivals,
             release,
@@ -191,11 +222,7 @@ impl Window {
     }
 
     pub fn requests(&self) -> Vec<WindowRequest> {
-        self.recorder
-            .requests
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.recorder.snapshot()
     }
 }
 

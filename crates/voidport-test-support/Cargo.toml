@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+voidport-actor = { workspace = true }
 voidport-control = { workspace = true, features = ["client"] }
 voidport-memory = { workspace = true }
 voidport-spawn = { workspace = true }

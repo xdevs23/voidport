@@ -19,13 +19,14 @@ use support::wire::{
     ROOT, ShareNotification, WireClient, decode_notification, host_writer, open_request,
     read_reply, recall_of, status,
 };
+use voidport_control::{NamespaceName, Request, Rule, ShareMode};
 use voidport_proto::frame::FrameKind;
 use voidport_proto::message::ResponseOutcome;
 use voidport_proto::ops::file::open_flags::{KEEP_CACHE, UNCACHED};
 use voidport_proto::ops::file::{
     FileLock, OpenResponse, ReadInto, ReadRequest, ReleaseRequest, lock_type,
 };
-use voidport_proto::ops::recall::{RecalledRequest, RelinquishRequest, RenewRequest};
+use voidport_proto::ops::recall::{Grants, RecalledRequest, RelinquishRequest, RenewRequest};
 use voidport_session::Window;
 use voidportd::host::lease;
 use voidportd::host::lock::{self, LockKind, LockRange};
@@ -1251,4 +1252,167 @@ fn a_read_into_the_page_cache_fails_with_eio_without_a_subscription() {
     let fixture = Fixture::start("lease-fill-unsubscribed");
     let (mut guest, file) = mounted(&fixture, false);
     assert_page_cache_read_fails(&mut guest, file);
+}
+
+#[test]
+fn graceful_stop_recalls_leases_and_delegations_before_draining_connections() {
+    let fixture = Fixture::start("lease-stop-recall");
+    assert_eq!(leased_reply(fixture.graft_root()), KEEP_CACHE);
+
+    let namespace = NamespaceName::new("plain").expect("valid namespace");
+    fixture.server.connect().apply(&Request::RuleAdd {
+        namespace,
+        rule: Rule::new("/tree/sub", ShareMode::Immutable),
+    });
+
+    let mut mount = fixture.server.mount("plain", "/tree");
+    let mut route = WireClient::unix(fixture.server.data_unix()).expect("unix accepts");
+    route.join(mount.token()).map(drop).expect("joins session");
+    route.subscribe().expect("subscribes");
+    drop(route.share_snapshot());
+    assert_ne!(mount.renew().expect("renews window").0, 0);
+
+    let path = fixture.tree("data.bin");
+    let file = mount
+        .lookup(ROOT, "data.bin")
+        .expect("lookup data.bin")
+        .node_id;
+    assert_eq!(read_reply(&mut mount, file), 0);
+    assert_eq!(read_reply(&mut mount, file), KEEP_CACHE);
+    assert!(held_back(&path), "host lease must be active before stop");
+
+    let sub = mount.lookup(ROOT, "sub").expect("lookup sub").node_id;
+    let (inner, names_grant) = mount
+        .lookup_granted(sub, "inner")
+        .expect("lookup granted under immutable sub");
+    assert!(names_grant.contains(Grants::NAMES));
+    let (_, attr_grant) = mount
+        .getattr_granted(inner.node_id)
+        .expect("getattr granted under immutable sub");
+    assert!(attr_grant.contains(Grants::ATTRIBUTES));
+
+    let _keep_dir = fixture.directory;
+    let mut server = fixture.server;
+    let mut saw_lease_recall = false;
+    let mut saw_names_recall = false;
+    let mut saw_attr_recall = false;
+
+    std::thread::scope(|scope| {
+        let stopping = scope.spawn(move || {
+            server.stop();
+        });
+
+        while let Some(received) = route.receive_message() {
+            let frame = received.parsed();
+            if frame.kind() != FrameKind::Notification {
+                continue;
+            }
+            if let ShareNotification::Recall {
+                node_id,
+                recall,
+                covers,
+            } = decode_notification(&received)
+            {
+                if node_id == file && covers.contains(Grants::PAGES) {
+                    saw_lease_recall = true;
+                }
+                if node_id == sub && covers.contains(Grants::NAMES) {
+                    saw_names_recall = true;
+                }
+                if node_id == inner.node_id && covers.contains(Grants::ATTRIBUTES) {
+                    saw_attr_recall = true;
+                }
+                mount
+                    .recalled(node_id, recall)
+                    .expect("server accepts recall ack before closing connections");
+            }
+        }
+
+        stopping.join().expect("server stopped cleanly");
+    });
+
+    assert!(saw_lease_recall, "expected page lease recall before drain");
+    assert!(
+        saw_names_recall,
+        "expected names delegation recall before drain"
+    );
+    assert!(
+        saw_attr_recall,
+        "expected attributes delegation recall before drain"
+    );
+    assert!(
+        !held_back(&path),
+        "host lease must be released once stop completes"
+    );
+}
+
+#[test]
+fn host_refused_file_rejects_ro_page_cache_fill_and_serves_caller_and_immutable_reads() {
+    let proc_version = Path::new("/proc/version");
+    let Ok(expected) = fs::read(proc_version) else {
+        return;
+    };
+    assert_ne!(expected, [] as [u8; 0]);
+
+    let fixture = Fixture::start("lease-host-refused");
+    let namespace = NamespaceName::new("plain").expect("valid namespace");
+    let mut control = fixture.server.connect();
+    control.apply(&Request::RuleAdd {
+        namespace: namespace.clone(),
+        rule: Rule::new("/proc-ver", ShareMode::Ro).with_target("/proc/version".to_owned()),
+    });
+    control.apply(&Request::RuleAdd {
+        namespace,
+        rule: Rule::new("/proc-ver-imm", ShareMode::Immutable)
+            .with_target("/proc/version".to_owned()),
+    });
+
+    let mut guest = fixture.server.mount("plain", "/");
+    guest.lease_files();
+
+    let ro_node = guest
+        .lookup(ROOT, "proc-ver")
+        .expect("lookup /proc-ver")
+        .node_id;
+    let (ro_handle1, flags1) = guest
+        .open_replying(ro_node, OFlags::RDONLY)
+        .expect("open host-refused ro file");
+    assert_eq!(flags1, UNCACHED);
+    let (ro_handle2, flags2) = guest
+        .open_replying(ro_node, OFlags::RDONLY)
+        .expect("second open after HostRefused latch");
+    assert_eq!(flags2, UNCACHED);
+    assert_eq!(
+        guest
+            .read(ro_handle1, 0, 4096)
+            .expect("caller read on host-refused file succeeds"),
+        expected
+    );
+    let ro_fill = send_page_cache_read(&mut guest, ro_handle1, 4096);
+    assert_eq!(statuses(&mut guest, &[ro_fill]), [status::IO]);
+    guest.release(ro_handle1).expect("release ro 1");
+    guest.release(ro_handle2).expect("release ro 2");
+
+    let mut imm_guest = fixture.server.mount("plain", "/");
+    imm_guest.lease_files();
+    let imm_node = imm_guest
+        .lookup(ROOT, "proc-ver-imm")
+        .expect("lookup /proc-ver-imm")
+        .node_id;
+    let (imm_handle, imm_flags) = imm_guest
+        .open_replying(imm_node, OFlags::RDONLY)
+        .expect("open host-refused file under immutable rule");
+    assert_eq!(imm_flags, KEEP_CACHE);
+    let imm_fill = send_page_cache_read(&mut imm_guest, imm_handle, 4096);
+    let reply = imm_guest.receive_message().expect("page cache read reply");
+    assert_eq!(reply.parsed().request_id(), imm_fill);
+    assert_eq!(reply.parsed().status().expect("status"), 0);
+    assert_eq!(reply.pieces.concat(), expected);
+    assert_eq!(
+        imm_guest
+            .read(imm_handle, 0, 4096)
+            .expect("caller read on immutable file succeeds"),
+        expected
+    );
+    imm_guest.release(imm_handle).expect("release imm");
 }

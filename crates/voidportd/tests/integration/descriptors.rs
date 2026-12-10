@@ -1369,3 +1369,88 @@ fn evict_everything(fixture: &Fixture, client: &mut WireClient, under: u64) {
     let (resident, budget) = cache(fixture);
     assert!(resident <= budget, "{resident} > {budget}");
 }
+
+#[test]
+fn descriptor_eviction_on_immutable_and_allowlist_mounts_never_returns_estale() {
+    let fixture = Fixture::start_with("evict-immutable-allowlist", "node_descriptor_budget = 16\n");
+    let imm_dir = fixture.directory.directory("imm-store");
+    let allow_dir = fixture.directory.directory("allow-store");
+    let count = 48usize;
+
+    let mut names_list = String::new();
+    for i in 0..count {
+        let name = format!("pkg-{i:04}");
+        fs::write(imm_dir.join(&name), format!("imm-data-{i:04}")).expect("write immutable file");
+        fs::write(allow_dir.join(&name), format!("allow-data-{i:04}"))
+            .expect("write allowlist file");
+        names_list.push_str(&name);
+        names_list.push('\n');
+    }
+    fs::write(allow_dir.join("unlisted"), b"hidden").expect("write unlisted file");
+    let names_file = fixture.directory.write("closure-names", &names_list);
+
+    let ns = NamespaceName::new("layered").expect("valid namespace");
+    let mut control = fixture.server.connect();
+    control.apply(&Request::NamespaceCreate {
+        namespace: NamespaceSpec::new(ns.clone()),
+    });
+    control.apply(&Request::RuleAdd {
+        namespace: ns.clone(),
+        rule: Rule::new("/imm", ShareMode::Immutable).with_target(imm_dir.display().to_string()),
+    });
+    control.apply(&Request::RuleAdd {
+        namespace: ns,
+        rule: Rule::new("/allow", ShareMode::Ro)
+            .with_target(allow_dir.display().to_string())
+            .with_names_file(names_file.display().to_string()),
+    });
+
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for worker in 0..4usize {
+            let server = &fixture.server;
+            workers.push(scope.spawn(move || {
+                let (subpath, prefix) = if worker % 2 == 0 {
+                    ("/imm", "imm-data")
+                } else {
+                    ("/allow", "allow-data")
+                };
+                let mut client = server.mount("layered", subpath);
+                let mut nodes = Vec::with_capacity(count);
+                for i in 0..count {
+                    let name = format!("pkg-{i:04}");
+                    let entry = client
+                        .lookup(ROOT, &name)
+                        .unwrap_or_else(|err| panic!("lookup {subpath}/{name} failed: {err}"));
+                    nodes.push((i, entry.node_id));
+                }
+
+                for round in 0..3usize {
+                    for &(i, node_id) in &nodes {
+                        let expected = format!("{prefix}-{i:04}");
+                        let attr = client.getattr(node_id).unwrap_or_else(|err| {
+                            panic!("round {round} getattr {subpath}/pkg-{i:04} failed: {err}")
+                        });
+                        assert_eq!(attr.size.get(), expected.len() as u64);
+
+                        let handle = client.open(node_id, OFlags::RDONLY).unwrap_or_else(|err| {
+                            panic!("round {round} open {subpath}/pkg-{i:04} failed: {err}")
+                        });
+                        let bytes = client.read(handle, 0, 128).unwrap_or_else(|err| {
+                            panic!("round {round} read {subpath}/pkg-{i:04} failed: {err}")
+                        });
+                        assert_eq!(bytes, expected.as_bytes());
+                        client.release(handle).expect("release handle");
+                    }
+                }
+            }));
+        }
+        for handle in workers {
+            handle.join().expect("worker completed without panic");
+        }
+    });
+
+    let (resident, budget) = cache(&fixture);
+    assert_eq!(budget, 16);
+    assert!(resident <= budget, "{resident} > {budget}");
+}

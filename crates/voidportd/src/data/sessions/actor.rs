@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::sync::Arc;
+
+use rustix::io::Errno;
+use tokio::sync::watch;
+use voidport_actor::{
+    Actor, ActorContext, ActorRunner, Control, MemoryHandle, Reply, try_push_vec, try_reserve_map,
+};
+use voidport_coherence::{ChannelId, CoherenceHandle};
+use voidport_control::SessionSummary;
+use voidport_host::HostIdentity;
+use voidport_locks::LockHandle;
+use voidport_proto::ops::handshake::RemovedNames;
+use voidport_rules::Name;
+use voidport_state::{NamespaceChange, StateService};
+
+use super::{AttachReply, ConnectionRoute, DisconnectDone, SessionsMsg};
+use crate::data::metadata::MetadataHandle;
+use crate::data::session::{AttachedConnection, SessionHandle, SessionInit};
+use crate::data::{ResultTraceExt as _, put_map, shrink_map_if_sparse};
+
+struct RegisteredSession {
+    handle: SessionHandle,
+    runner: Option<ActorRunner>,
+}
+
+pub(super) struct SessionsActor {
+    next_session_id: u64,
+    next_global_conn_id: u64,
+    sessions: BTreeMap<u64, RegisteredSession>,
+    sessions_tx: watch::Sender<Arc<Vec<SessionHandle>>>,
+    routes: HashMap<u64, ConnectionRoute>,
+    routes_tx: watch::Sender<Arc<HashMap<u64, ConnectionRoute>>>,
+    memory: MemoryHandle,
+    coherence: Option<CoherenceHandle>,
+    locks: Option<LockHandle>,
+    state: Option<StateService>,
+    metadata: Option<MetadataHandle>,
+    in_flight_disconnects: usize,
+    disconnect_waiters: Vec<Reply<Option<Vec<SessionSummary>>>>,
+}
+
+impl SessionsActor {
+    pub(super) fn new(
+        sessions_tx: watch::Sender<Arc<Vec<SessionHandle>>>,
+        routes_tx: watch::Sender<Arc<HashMap<u64, ConnectionRoute>>>,
+        memory: MemoryHandle,
+    ) -> Self {
+        Self {
+            next_session_id: 0,
+            next_global_conn_id: 0,
+            sessions: BTreeMap::new(),
+            sessions_tx,
+            routes: HashMap::new(),
+            routes_tx,
+            memory,
+            coherence: None,
+            locks: None,
+            state: None,
+            metadata: None,
+            in_flight_disconnects: 0,
+            disconnect_waiters: Vec::new(),
+        }
+    }
+
+    fn publish_routes(&self) {
+        drop(self.routes_tx.send_replace(Arc::new(self.routes.clone())));
+    }
+
+    fn publish_sessions(&self) {
+        let list: Vec<SessionHandle> = self.sessions.values().map(|s| s.handle.clone()).collect();
+        drop(self.sessions_tx.send_replace(Arc::new(list)));
+    }
+
+    fn flush_disconnect_waiters(&mut self, ctx: &mut ActorContext<SessionsMsg>) {
+        if !self.routes.is_empty()
+            || self.in_flight_disconnects > 0
+            || self.disconnect_waiters.is_empty()
+        {
+            return;
+        }
+        let waiters = std::mem::take(&mut self.disconnect_waiters);
+        let handles: Vec<SessionHandle> =
+            self.sessions.values().map(|s| s.handle.clone()).collect();
+        ctx.spawn(async move {
+            let summaries = collect_summaries(handles).await;
+            for waiter in waiters {
+                waiter.send(Some(summaries.clone()));
+            }
+        });
+    }
+
+    fn handle_register(
+        &mut self,
+        init: SessionInit,
+        dax_window: Option<ChannelId>,
+        reply: AttachReply,
+    ) {
+        if try_reserve_map(&mut self.routes, 1).is_err() {
+            return reply.send(Err(Errno::NOMEM));
+        }
+        let sid = init.id;
+        let (handle, runner, attached) =
+            match SessionHandle::spawn_with_connection(init, &self.memory) {
+                Ok(created) => created,
+                Err(err) => return reply.send(Err(err)),
+            };
+        self.next_global_conn_id = self.next_global_conn_id.wrapping_add(1).max(1);
+        let global_cid = self.next_global_conn_id;
+        drop(self.sessions.insert(
+            sid,
+            RegisteredSession {
+                handle: handle.clone(),
+                runner: Some(runner),
+            },
+        ));
+        put_map(
+            &mut self.routes,
+            global_cid,
+            ConnectionRoute {
+                session: handle.clone(),
+                session_conn_id: attached.connection_id,
+                dax_window,
+            },
+        );
+        self.publish_sessions();
+        self.publish_routes();
+        reply.send(Ok((handle, global_cid, attached)));
+    }
+
+    fn handle_complete_join(
+        &mut self,
+        session_id: u64,
+        handle: SessionHandle,
+        dax_window: Option<ChannelId>,
+        attached: Result<AttachedConnection, Errno>,
+        reply: AttachReply,
+        ctx: &mut ActorContext<SessionsMsg>,
+    ) {
+        let attached = match attached {
+            Ok(attached) => attached,
+            Err(err) => return reply.send(Err(err)),
+        };
+        if !self.sessions.contains_key(&session_id) {
+            let cid = attached.connection_id;
+            ctx.spawn(async move {
+                let ended = handle.detach_connection(cid).await;
+                tracing::trace!(session = session_id, ended, "detached orphan join slot");
+            });
+            return reply.send(Err(Errno::NOENT));
+        }
+        if try_reserve_map(&mut self.routes, 1).is_err() {
+            let cid = attached.connection_id;
+            self.in_flight_disconnects += 1;
+            let self_handle = ctx.weak_self();
+            ctx.spawn(async move {
+                let session_ended = handle.detach_connection(cid).await;
+                if let Some(self_handle) = self_handle.upgrade() {
+                    self_handle
+                        .send(SessionsMsg::CompleteDisconnect(DisconnectDone {
+                            session_id,
+                            session_ended,
+                            session: handle,
+                            reply: None,
+                        }))
+                        .or_trace("sessions actor stopped during join OOM rollback");
+                }
+            });
+            return reply.send(Err(Errno::NOMEM));
+        }
+        self.next_global_conn_id = self.next_global_conn_id.wrapping_add(1).max(1);
+        let global_cid = self.next_global_conn_id;
+        put_map(
+            &mut self.routes,
+            global_cid,
+            ConnectionRoute {
+                session: handle.clone(),
+                session_conn_id: attached.connection_id,
+                dax_window,
+            },
+        );
+        self.publish_sessions();
+        self.publish_routes();
+        reply.send(Ok((handle, global_cid, attached)));
+    }
+
+    fn handle_namespaces_changed(
+        &self,
+        changes: Vec<NamespaceChange>,
+        ctx: &mut ActorContext<SessionsMsg>,
+    ) {
+        let mut pending = Vec::new();
+        for change in changes {
+            match change {
+                NamespaceChange::Published { name, namespace } => {
+                    for entry in self.sessions.values() {
+                        if entry.handle.name() == &name {
+                            let rx = entry
+                                .handle
+                                .enqueue_namespace_updated(Arc::clone(&namespace));
+                            pending.push((entry.handle.coherence_session(), rx));
+                        }
+                    }
+                }
+                NamespaceChange::Removed { name } => {
+                    for entry in self.sessions.values() {
+                        if entry.handle.name() == &name {
+                            entry.handle.namespace_removed();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(coherence) = self.coherence.clone()
+            && !pending.is_empty()
+        {
+            ctx.spawn(async move {
+                for (sid, rx) in pending {
+                    let Ok(reconciled) = rx.await else {
+                        continue;
+                    };
+                    for id in reconciled.retire_delegations {
+                        coherence
+                            .retire_delegation(sid, id)
+                            .await
+                            .or_trace("coherence stopped during delegation retire");
+                    }
+                    for id in reconciled.retire_immutable {
+                        coherence
+                            .retire_immutable_lease(sid, id)
+                            .await
+                            .or_trace("coherence stopped during immutable lease retire");
+                    }
+                }
+            });
+        }
+    }
+
+    fn handle_join(
+        &self,
+        session_id: u64,
+        dax_window: Option<ChannelId>,
+        reply: AttachReply,
+        ctx: &mut ActorContext<SessionsMsg>,
+    ) {
+        let Some(entry) = self.sessions.get(&session_id) else {
+            return reply.send(Err(Errno::NOENT));
+        };
+        let (handle, self_handle) = (entry.handle.clone(), ctx.weak_self());
+        ctx.spawn(async move {
+            let attached = handle.attach_connection().await;
+            if let Some(self_handle) = self_handle.upgrade() {
+                self_handle
+                    .send(SessionsMsg::CompleteJoin {
+                        session_id,
+                        handle,
+                        dax_window,
+                        attached,
+                        reply,
+                    })
+                    .or_trace("sessions actor stopped during join");
+            }
+        });
+    }
+
+    fn handle_disconnect(
+        &mut self,
+        global_conn_id: u64,
+        reply: Reply<()>,
+        ctx: &mut ActorContext<SessionsMsg>,
+    ) {
+        let Some(route) = self.routes.remove(&global_conn_id) else {
+            return reply.send(());
+        };
+        shrink_map_if_sparse(&mut self.routes);
+        self.publish_routes();
+        self.in_flight_disconnects += 1;
+        let session_id = route.session.id();
+        let (session, session_conn_id, self_handle) =
+            (route.session, route.session_conn_id, ctx.weak_self());
+        ctx.spawn(async move {
+            let session_ended = session.detach_connection(session_conn_id).await;
+            if let Some(self_handle) = self_handle.upgrade() {
+                self_handle
+                    .send(SessionsMsg::CompleteDisconnect(DisconnectDone {
+                        session_id,
+                        session_ended,
+                        session,
+                        reply: Some(reply),
+                    }))
+                    .or_trace("sessions actor stopped during disconnect");
+            }
+        });
+    }
+
+    fn handle_complete_disconnect(
+        &mut self,
+        done: DisconnectDone,
+        ctx: &mut ActorContext<SessionsMsg>,
+    ) {
+        if !done.session_ended {
+            self.in_flight_disconnects = self.in_flight_disconnects.saturating_sub(1);
+            if let Some(reply) = done.reply {
+                reply.send(());
+            }
+            return self.flush_disconnect_waiters(ctx);
+        }
+        let runner = self
+            .sessions
+            .remove(&done.session_id)
+            .and_then(|mut entry| entry.runner.take());
+        self.publish_sessions();
+        if let Some(state) = &self.state {
+            state
+                .unsubscribe_shares(done.session_id)
+                .or_trace("unsubscribe_shares");
+        }
+        if let Some(metadata) = &self.metadata {
+            metadata.flush_namespace(done.session.name().clone());
+        }
+        let (coherence, locks, self_handle) =
+            (self.coherence.clone(), self.locks.clone(), ctx.weak_self());
+        ctx.spawn(async move {
+            done.session.teardown(coherence, locks).await;
+            if let Some(r) = runner {
+                r.stop().await.or_trace("session runner stop");
+            }
+            if let Some(reply) = done.reply {
+                reply.send(());
+            }
+            if let Some(self_handle) = self_handle.upgrade() {
+                self_handle
+                    .send(SessionsMsg::DisconnectDrained)
+                    .or_trace("DisconnectDrained");
+            }
+        });
+    }
+
+    fn handle_stop_all(&mut self, reply: Reply<()>, ctx: &mut ActorContext<SessionsMsg>) {
+        for waiter in self.disconnect_waiters.drain(..) {
+            waiter.send(None);
+        }
+        let drained: Vec<_> = std::mem::take(&mut self.sessions).into_values().collect();
+        self.publish_sessions();
+        self.routes.clear();
+        self.routes.shrink_to_fit();
+        self.publish_routes();
+        let (coherence, locks) = (self.coherence.clone(), self.locks.clone());
+        ctx.spawn(async move {
+            for mut entry in drained {
+                entry
+                    .handle
+                    .teardown(coherence.clone(), locks.clone())
+                    .await;
+                if let Some(runner) = entry.runner.take() {
+                    runner.stop().await.or_trace("session runner stop");
+                }
+            }
+            reply.send(());
+        });
+    }
+
+    fn handle_rebind_all(
+        &self,
+        moves: &[crate::data::node::NodeMove],
+        reply: Reply<()>,
+        ctx: &mut ActorContext<SessionsMsg>,
+    ) {
+        let pending: Vec<_> = self
+            .sessions
+            .values()
+            .filter_map(|entry| entry.handle.enqueue_rebind(moves.to_vec()))
+            .collect();
+        if pending.is_empty() {
+            reply.send(());
+        } else {
+            ctx.spawn(async move {
+                for rx in pending {
+                    rx.await.or_trace("session stopped during rebind");
+                }
+                reply.send(());
+            });
+        }
+    }
+
+    fn handle_notify_removed(
+        &self,
+        remover: u64,
+        parent_host: HostIdentity,
+        name: &Name,
+        identity: Option<HostIdentity>,
+    ) {
+        for entry in self.sessions.values() {
+            if entry.handle.removed_names() == RemovedNames::Asked {
+                let silent = entry.handle.id() == remover;
+                entry
+                    .handle
+                    .push_removed_name(parent_host, name.clone(), identity, silent);
+            }
+        }
+    }
+
+    fn handle_notify_unnamed(
+        &self,
+        remover: u64,
+        identity: HostIdentity,
+        exclude_parent: Option<HostIdentity>,
+        exclude_name: Option<&Name>,
+    ) {
+        for entry in self.sessions.values() {
+            let own = entry.handle.id() == remover;
+            entry.handle.push_unnamed(
+                identity,
+                own.then_some(exclude_parent).flatten(),
+                own.then(|| exclude_name.cloned()).flatten(),
+            );
+        }
+    }
+}
+
+async fn collect_summaries(handles: Vec<SessionHandle>) -> Vec<SessionSummary> {
+    let mut out = Vec::with_capacity(handles.len());
+    for handle in handles {
+        if let Some(summary) = handle.summary().await {
+            out.push(summary);
+        }
+    }
+    out
+}
+
+impl Actor for SessionsActor {
+    type Message = SessionsMsg;
+
+    fn handle(
+        &mut self,
+        msg: Self::Message,
+        ctx: &mut ActorContext<Self::Message>,
+    ) -> impl Future<Output = Control<Self::Message>> + Send {
+        match msg {
+            SessionsMsg::AttachServices {
+                coherence,
+                locks,
+                state,
+                metadata,
+            } => {
+                self.coherence = Some(coherence);
+                self.locks = Some(locks);
+                self.state = Some(state);
+                self.metadata = Some(metadata);
+            }
+            SessionsMsg::AllocateId { reply } => match self.next_session_id.checked_add(1) {
+                Some(id) => {
+                    self.next_session_id = id;
+                    reply.send(Ok(id));
+                }
+                None => reply.send(Err(Errno::OVERFLOW)),
+            },
+            SessionsMsg::RegisterAndAttach {
+                init,
+                dax_window,
+                reply,
+            } => self.handle_register(*init, dax_window, reply),
+            SessionsMsg::JoinAndAttach {
+                session_id,
+                dax_window,
+                reply,
+            } => self.handle_join(session_id, dax_window, reply, ctx),
+            SessionsMsg::CompleteJoin {
+                session_id,
+                handle,
+                dax_window,
+                attached,
+                reply,
+            } => self.handle_complete_join(session_id, handle, dax_window, attached, reply, ctx),
+            SessionsMsg::Disconnect {
+                global_conn_id,
+                reply,
+            } => self.handle_disconnect(global_conn_id, reply, ctx),
+            SessionsMsg::CompleteDisconnect(done) => self.handle_complete_disconnect(done, ctx),
+            SessionsMsg::DisconnectDrained => {
+                self.in_flight_disconnects = self.in_flight_disconnects.saturating_sub(1);
+                self.flush_disconnect_waiters(ctx);
+            }
+            SessionsMsg::List { reply } => {
+                let handles = self.sessions.values().map(|s| s.handle.clone()).collect();
+                ctx.spawn(async move { reply.send(collect_summaries(handles).await) });
+            }
+            SessionsMsg::ListOnceDisconnected { reply } => {
+                if self.routes.is_empty() && self.in_flight_disconnects == 0 {
+                    let handles = self.sessions.values().map(|s| s.handle.clone()).collect();
+                    ctx.spawn(async move { reply.send(Some(collect_summaries(handles).await)) });
+                } else if let Err(err) = try_push_vec(&mut self.disconnect_waiters, reply) {
+                    tracing::warn!(%err, "OOM queuing disconnect waiter");
+                }
+            }
+            SessionsMsg::NamespacesChanged { changes } => {
+                self.handle_namespaces_changed(changes, ctx);
+            }
+            SessionsMsg::RebindAll { moves, reply } => self.handle_rebind_all(&moves, reply, ctx),
+            SessionsMsg::NotifyRemovedName {
+                remover,
+                parent_host,
+                name,
+                identity,
+            } => self.handle_notify_removed(remover, parent_host, &name, identity),
+            SessionsMsg::NotifyUnnamed {
+                remover,
+                identity,
+                exclude_parent,
+                exclude_name,
+            } => {
+                self.handle_notify_unnamed(
+                    remover,
+                    identity,
+                    exclude_parent,
+                    exclude_name.as_ref(),
+                );
+            }
+            SessionsMsg::PushRecall { session_id, notice } => {
+                if let Some(entry) = self.sessions.get(&session_id) {
+                    entry.handle.push_recall(notice);
+                }
+            }
+            SessionsMsg::StopAll { reply } => self.handle_stop_all(reply, ctx),
+        }
+        std::future::ready(Control::Continue)
+    }
+}

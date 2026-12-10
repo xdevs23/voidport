@@ -1,8 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![forbid(unsafe_code)]
+
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 
 use anyhow::{Context as _, Result};
 use tokio::sync::{Notify, oneshot};
@@ -14,51 +18,99 @@ use voidportd::launch::LaunchSummary;
 
 pub const LOG_FILE: &str = "voidportd.log";
 
-/// The subscriber is installed before the command line is parsed, but the
-/// launch logs while it is worked out and the destination is only known
-/// afterwards. So the destination moves, because `tracing` allows one
-/// subscriber per process.
 #[derive(Debug)]
 enum Destination {
     Stderr,
-    File(std::fs::File),
+    File(File),
     Discard,
 }
 
-static DESTINATION: OnceLock<Mutex<Destination>> = OnceLock::new();
+enum LogMsg {
+    Write(Vec<u8>),
+    Flush(mpsc::SyncSender<()>),
+    Redirect(Destination, mpsc::SyncSender<()>),
+}
+
+static LOGGER: OnceLock<mpsc::SyncSender<LogMsg>> = OnceLock::new();
+
+fn logger() -> &'static mpsc::SyncSender<LogMsg> {
+    LOGGER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<LogMsg>(1024);
+        let spawned = std::thread::Builder::new()
+            .name("voidport-log".to_owned())
+            .spawn(move || {
+                let mut destination = Destination::Stderr;
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        LogMsg::Write(bytes) => match &mut destination {
+                            Destination::Stderr => {
+                                if io::stderr().write_all(&bytes).is_err() {
+                                    destination = Destination::Discard;
+                                }
+                            }
+                            Destination::File(file) => {
+                                if file.write_all(&bytes).is_err() {
+                                    destination = Destination::Discard;
+                                }
+                            }
+                            Destination::Discard => {}
+                        },
+                        LogMsg::Flush(ack) => {
+                            match &mut destination {
+                                Destination::Stderr => {
+                                    if io::stderr().flush().is_err() {
+                                        destination = Destination::Discard;
+                                    }
+                                }
+                                Destination::File(file) => {
+                                    if file.flush().is_err() {
+                                        destination = Destination::Discard;
+                                    }
+                                }
+                                Destination::Discard => {}
+                            }
+                            if ack.send(()).is_err() {
+                                destination = Destination::Discard;
+                            }
+                        }
+                        LogMsg::Redirect(next, ack) => {
+                            destination = next;
+                            if ack.send(()).is_err() {
+                                destination = Destination::Discard;
+                            }
+                        }
+                    }
+                }
+            });
+        if spawned.is_err() {
+            drop(io::stderr().write_all(b"voidportd: failed to start diagnostics thread\n"));
+        }
+        tx
+    })
+}
 
 struct Diagnostics;
 
 impl Write for Diagnostics {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let mut destination = destination().lock().unwrap_or_else(|poisoned| {
-            // A panicking writer must not silence the log that would explain it.
-            poisoned.into_inner()
-        });
-        match &mut *destination {
-            Destination::Stderr => io::stderr().write(buffer),
-            Destination::File(file) => file.write(buffer),
-            Destination::Discard => Ok(buffer.len()),
+        match logger().try_send(LogMsg::Write(buffer.to_vec())) {
+            Ok(()) | Err(mpsc::TrySendError::Full(_)) => Ok(buffer.len()),
+            Err(mpsc::TrySendError::Disconnected(_)) => io::stderr().write(buffer),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let mut destination = destination()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &mut *destination {
-            Destination::Stderr => io::stderr().flush(),
-            Destination::File(file) => file.flush(),
-            Destination::Discard => Ok(()),
+        let (tx, rx) = mpsc::sync_channel(1);
+        if logger().send(LogMsg::Flush(tx)).is_ok() && rx.recv().is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "log thread ended",
+            ));
         }
+        Ok(())
     }
 }
 
-fn destination() -> &'static Mutex<Destination> {
-    DESTINATION.get_or_init(|| Mutex::new(Destination::Stderr))
-}
-
-/// Colour is off because the same records may end up in a log file.
 pub fn install() {
     tracing_subscriber::fmt()
         .with_ansi(false)
@@ -67,14 +119,17 @@ pub fn install() {
         .init();
 }
 
-/// An empty `RUST_LOG` counts as absent: `EnvFilter::try_from_default_env`
-/// parses it into a filter that enables nothing. An unparseable value falls
-/// back the same way.
 fn filter() -> tracing_subscriber::EnvFilter {
     let default = || tracing_subscriber::EnvFilter::new("info");
     match std::env::var(tracing_subscriber::EnvFilter::DEFAULT_ENV) {
         Ok(directives) if !directives.trim().is_empty() => {
-            tracing_subscriber::EnvFilter::try_new(directives).unwrap_or_else(|_| default())
+            tracing_subscriber::EnvFilter::try_new(&directives).unwrap_or_else(|err| {
+                eprintln!(
+                    "voidportd: invalid {} ({directives:?}): {err}; falling back to info",
+                    tracing_subscriber::EnvFilter::DEFAULT_ENV
+                );
+                default()
+            })
         }
         _ => default(),
     }
@@ -101,22 +156,17 @@ impl Logging {
         }
     }
 
-    /// Called before the interface takes over the terminal, so no log line
-    /// corrupts the frame.
-    ///
     /// # Errors
-    ///
-    /// Fails if the log file cannot be opened, leaving the destination as it
-    /// was.
+    /// Fails if the log file cannot be opened, leaving the destination unchanged.
     pub fn redirect(&self) -> Result<()> {
         let next = self.open()?.map_or(Destination::Discard, Destination::File);
-        *destination()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+        let (tx, rx) = mpsc::sync_channel(1);
+        if logger().send(LogMsg::Redirect(next, tx)).is_ok() && rx.recv().is_err() {
+            anyhow::bail!("diagnostics thread stopped before redirect completed");
+        }
         Ok(())
     }
 
-    /// `None` where the log is discarded.
     #[must_use]
     pub fn file(&self) -> Option<&Path> {
         match self {
@@ -125,11 +175,7 @@ impl Logging {
         }
     }
 
-    /// Like [`Self::redirect`], and opens the file once more for the serving
-    /// process.
-    ///
     /// # Errors
-    ///
     /// Fails if the log file cannot be opened.
     pub fn redirect_serving(&self) -> Result<ServingLog> {
         self.redirect()?;
@@ -144,12 +190,11 @@ impl Logging {
                 .append(true)
                 .open(path)
                 .map(Some)
-                .with_context(|| format!("cannot open the log file {}", path.display())),
+                .with_context(|| format!("cannot open log file {}", path.display())),
         }
     }
 }
 
-/// `None` discards the log of the serving process.
 #[derive(Debug)]
 pub struct ServingLog(Option<File>);
 
@@ -176,13 +221,8 @@ pub fn notes(summary: &LaunchSummary) -> LaunchNotes {
     }
 }
 
-/// In raw mode Ctrl-C is a key press. A SIGTERM or SIGINT from another
-/// terminal is passed to the interface as a stop.
-///
 /// # Errors
-///
-/// Returns the failure of the interface: an unreachable socket or an unusable
-/// terminal.
+/// Returns an error if the control socket is unreachable or the terminal fails.
 pub async fn attach(
     socket: PathBuf,
     terminated: impl Future<Output = ()> + Send + 'static,
@@ -197,19 +237,15 @@ pub async fn attach(
     });
     let presented = tokio::task::spawn_blocking(move || {
         voidport_tui::run(&options, Presentation::Attach, move |stopper| {
-            ready
-                .send(stopper)
-                .expect("the forwarding task waits until the interface returns");
+            drop(ready.send(stopper));
         })
     })
     .await
-    .expect("the interface thread does not panic unobserved");
+    .map_err(|_| voidport_tui::Error::Terminal(io::Error::other("interface thread panicked")))?;
     forwarding.abort();
     presented
 }
 
-/// The interface presenting the server the holder process runs. The quit and
-/// the interface's end both call `stop`.
 #[must_use]
 pub fn present_serving(
     socket: PathBuf,
@@ -226,7 +262,7 @@ pub fn present_serving(
                 shutdown: Box::new(move || quit.notify_one()),
             }),
             move |stopper| {
-                let _finished_without_it = ready.send(stopper);
+                drop(ready.send(stopper));
             },
         );
         stop.notify_one();
@@ -241,19 +277,13 @@ pub struct Presenting {
     interface: JoinHandle<Result<(), voidport_tui::Error>>,
 }
 
-/// Shown by the interface as the reason the server stopped, after a serving
-/// process ended before it was ready.
-const SERVING_FAILED: &str = "the process that handles requests ended before it was ready; fix the cause shown in the log file, then start voidportd again";
+const SERVING_FAILED: &str =
+    "serving process ended before ready; fix the cause in the log file, then start voidportd again";
 
 impl Presenting {
-    /// Called once the server has stopped. A stop that was asked for ends the
-    /// interface as a SIGTERM would, and a failure is shown by it.
-    ///
     /// # Errors
-    ///
-    /// Returns the failure of the interface.
+    /// Returns an error if the terminal interface fails.
     pub async fn finish(self, ended: Ended) -> Result<(), voidport_tui::Error> {
-        // An interface that ended before it was ready dropped the sender.
         if let Ok(stopper) = self.stopper.await {
             let outcome = match ended {
                 Ended::Stopped => {
@@ -264,8 +294,8 @@ impl Presenting {
             };
             stopper.server_stopped(outcome);
         }
-        self.interface
-            .await
-            .expect("the interface thread does not panic unobserved")
+        self.interface.await.map_err(|_| {
+            voidport_tui::Error::Terminal(io::Error::other("interface thread panicked"))
+        })?
     }
 }

@@ -89,7 +89,7 @@ impl Server {
         let service = self.running.service();
         tokio::runtime::Runtime::new()
             .expect("a runtime")
-            .block_on(service.sessions().list(service.memory()))
+            .block_on(service.sessions().list())
     }
 
     fn host_file(&self, name: &str) -> PathBuf {

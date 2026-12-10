@@ -7,52 +7,39 @@ license = "AGPL-3.0-only"
 autotests = false
 
 [dependencies]
+voidport-actor = { workspace = true }
+voidport-coherence = { workspace = true }
 voidport-control = { workspace = true, features = ["client"] }
+voidport-host = { workspace = true }
 voidport-linux-limits = { workspace = true }
-voidport-memory = { workspace = true }
+voidport-locks = { workspace = true }
 voidport-proto = { workspace = true }
 voidport-rules = { workspace = true }
 voidport-session = { workspace = true }
 voidport-socket = { workspace = true }
 voidport-spawn = { workspace = true }
-voidport-tasks = { workspace = true }
+voidport-state = { workspace = true }
+voidport-transport = { workspace = true }
 voidport-tui = { workspace = true }
 voidport-vhost = { workspace = true }
-voidport-vsock = { workspace = true }
 
 anyhow = { workspace = true }
 clap = { workspace = true }
-ed25519-dalek = { workspace = true }
-jsonwebtoken = { workspace = true }
-libc = { workspace = true }
-linux-raw-sys = { workspace = true }
-percent-encoding = { workspace = true }
 rustix = { workspace = true }
 sd-notify = { workspace = true }
-signal-hook-registry = { workspace = true }
-serde = { workspace = true }
-sha2 = { workspace = true }
-hex = { workspace = true }
-indexmap = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true }
-tokio-vsock = { workspace = true }
-toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-uuid = { workspace = true }
-vhost = { workspace = true }
-virtio-queue = { workspace = true }
-vm-memory = { workspace = true }
-vsock = { workspace = true }
 zerocopy = { workspace = true }
 
 [dev-dependencies]
 ed25519-dalek = { workspace = true, features = ["pem"] }
+jsonwebtoken = { workspace = true }
+libc = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 voidport-pty = { workspace = true }
-voidport-test-alloc = { workspace = true }
 voidport-test-host = { workspace = true }
 voidport-test-support = { workspace = true }
 voidport-test-server = { workspace = true }
@@ -60,7 +47,10 @@ voidport-keeper = { workspace = true }
 vhost = { workspace = true, features = ["vhost-user-frontend"] }
 virtio-bindings = { workspace = true }
 virtio-queue = { workspace = true, features = ["test-utils"] }
+toml = { workspace = true }
+vm-memory = { workspace = true }
 vmm-sys-util = { workspace = true }
+vsock = { workspace = true }
 
 [build-dependencies]
 clap = { workspace = true }

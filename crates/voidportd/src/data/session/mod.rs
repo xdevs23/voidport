@@ -1,306 +1,406 @@
-//! The session refers to its namespace by name: every path-resolving operation
-//! asks the published registry, so a control-plane change is visible to the
-//! next lookup. The snapshot the handshake resolved is kept only as the
-//! tombstone: once the namespace is deleted, the session still serves the
-//! policy and the grafts it mounted.
+// SPDX-License-Identifier: AGPL-3.0-only
 
-mod attr;
-mod bookkeeping;
-mod connections;
-mod dir;
-mod grants;
-mod rebind;
-mod resolve;
-mod tables;
+mod actor;
+mod conn;
+mod msg;
+mod outcome;
 
-use std::os::fd::AsFd;
-use std::sync::{Arc, Mutex, Weak};
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use rustix::fs::OFlags;
 use rustix::io::Errno;
-use voidport_control::NamespaceName;
-use voidport_proto::attr::Attr;
+use tokio::sync::{oneshot, watch};
+use voidport_actor::{ActorHandle, ActorRunner, MemoryHandle, spawn_actor_with_memory};
+use voidport_coherence::CoherenceHandle;
+use voidport_control::{NamespaceName, SessionSummary};
+use voidport_host::{HostIdentity, NodeIdentity, Transfer};
+use voidport_locks::{FileKey, HandleRelease, LockAccess, LockHandle, SessionId};
 use voidport_proto::ops::handshake::{Mutability, RemovedNames};
-use voidport_rules::NamespacePath;
+use voidport_rules::{Name, NamespacePath};
+use voidport_state::{Namespace, ShareSubscription};
+use voidport_transport::subscribe::RecallNotice;
 
-use crate::control::service::Published;
-use crate::data::descriptor_budget::{DescriptorBudget, Pinned};
-use crate::data::handle::HandleTable;
-use voidport_memory::Places;
+use self::actor::SessionActor;
+pub use self::conn::CancelTarget;
+use self::conn::NoticePump;
+pub use self::msg::{AttachedConnection, BatchInternItem, RevisitCandidate, SessionInit};
+use self::msg::{OutcomeMsg, SessionMsg};
+use crate::data::ResultTraceExt as _;
+use crate::data::descriptor_budget::PinId;
+use crate::data::metadata::{PrivilegedMap, PrivilegedView};
+use crate::data::node::{GivenName, NamespaceReconcile, NodeKey, NodeMove, NodeSnapshot};
 
-use crate::data::ino::{InoAllocator, InoRoom, Numbered};
-use crate::data::leases::Leases;
-use crate::data::listener::Transport;
-use crate::data::locks::{LockSets, SynthesizedFlocks};
-use crate::data::node::{Node, NodeBacking, NodeKey, NodeTable, ROOT_NODE_ID, TableRoom};
-use crate::data::recall::Recalls;
-use crate::data::server::{Identity, Registries};
-use crate::data::sessions::Sessions;
-use crate::host::attr::HostAttr;
-use crate::host::open::pin_relative_no_symlinks;
-use crate::host::{FileKind, SynthesizedTimes};
-use crate::namespace::Namespace;
-use crate::records::RecordStore;
-
-pub use attr::{PrivilegedView, record_locators};
-pub use connections::{Kept, Left, Link, Outcome};
-pub use dir::{HostDirectory, OpenedEntry};
-pub use grants::Change;
-pub(crate) use rebind::RebindQueue;
-pub use rebind::{Rebind, RekeyWanted};
-pub use resolve::{Admission, ParentDir, Site};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Peer {
-    pub transport: Transport,
-    pub address: String,
+#[derive(Clone, Debug)]
+pub struct FileHandleData {
+    pub node_id: u64,
+    pub pin: PinId,
+    pub identity: NodeIdentity,
+    pub flags: OFlags,
+    pub access: LockAccess,
+    pub cached: bool,
+    pub epoch: u64,
+    pub transfer: Transfer,
+    pub own_fd: Option<Arc<OwnedFd>>,
+    pub pin_fd: Option<Arc<OwnedFd>>,
+    pub release: Arc<HandleRelease>,
+    pub lock_token: u64,
 }
 
-impl Peer {
+#[derive(Clone, Debug)]
+pub struct DirHandleData {
+    pub node_id: u64,
+    pub pin: Option<PinId>,
+    pub pin_fd: Option<Arc<OwnedFd>>,
+    pub list_fd: Option<Arc<OwnedFd>>,
+    pub identity: Option<NodeIdentity>,
+    pub ino: u64,
+    pub listed_host: bool,
+    pub release: Arc<HandleRelease>,
+}
+
+#[derive(Clone, Debug)]
+pub enum OpenHandle {
+    File(FileHandleData),
+    Directory(DirHandleData),
+}
+
+impl OpenHandle {
     #[must_use]
-    pub fn new(transport: Transport, address: impl Into<String>) -> Self {
-        Self {
-            transport,
-            address: address.into(),
+    pub const fn node_id(&self) -> u64 {
+        match self {
+            Self::File(f) => f.node_id,
+            Self::Directory(d) => d.node_id,
+        }
+    }
+
+    #[must_use]
+    pub fn release_handle(&self) -> &HandleRelease {
+        match self {
+            Self::File(f) => &f.release,
+            Self::Directory(d) => &d.release,
         }
     }
 }
 
-#[derive(Debug)]
-pub struct MountTarget {
-    pub namespace: Arc<Namespace>,
-    pub records: Arc<RecordStore>,
-    pub subpath: NamespacePath,
-    pub removed_names: RemovedNames,
-    /// Immutable only where every rule at and beneath the subpath is
-    /// immutable ([`Session::mount`]).
-    pub mutability: Mutability,
-}
-
-/// The memory a mount takes, reserved before it so the mount does not fail for
-/// want of memory.
-#[derive(Debug)]
-pub struct MountRoom {
-    pub tables: TableRoom,
-    /// The place of the number of the mount root.
-    pub root_ino: InoRoom,
-}
-
-/// Produced together: the stat that decides whether ownership policy hides an
-/// entry is the same stat the reply presents.
 #[derive(Clone, Debug)]
-pub struct Resolved {
-    pub node: Node,
-    pub attr: Attr,
-    pub kind: FileKind,
+pub enum RequestOutcome {
+    NotStarted,
+    Applied,
+    Replied(Arc<[u8]>),
 }
 
-#[derive(Debug)]
-pub struct Session {
+#[derive(Clone, Debug)]
+pub struct SessionHandle {
     id: u64,
-    token: String,
-    peer: Peer,
-    subpath: NamespacePath,
+    token: Arc<str>,
     name: NamespaceName,
-    namespaces: Arc<Published>,
-    /// A rename through this mount moves a host entry that other mounts may hold
-    /// nodes for. Weak because the registry has the strong references.
-    peers: Weak<Sessions>,
-    tombstone: Arc<Namespace>,
-    /// Captured and not looked up per operation: the namespace snapshot is
-    /// republished on every control mutation, while the store is one instance
-    /// per name. A namespace deleted underneath this mount takes the registry
-    /// entry, not the store a session still serving records through.
-    records: Arc<RecordStore>,
-    ino: Arc<InoAllocator>,
-    /// Copied, not re-read, so the skeleton of a namespace never appears to
-    /// change under a guest that caches attributes.
-    synthesized_times: SynthesizedTimes,
-    budget: Arc<DescriptorBudget>,
+    subpath: NamespacePath,
     removed_names: RemovedNames,
-    /// An immutable session ends when the rules of its namespace change, so
-    /// that the client opens it again under the new ones.
     mutability: Mutability,
-    nodes: Mutex<NodeTable>,
-    /// The free places of the node table.
-    node_places: Places,
-    handles: Mutex<HandleTable>,
-    /// The free places of the handle table.
-    handle_places: Places,
-    connections: Mutex<connections::Connections>,
-    locks: Arc<LockSets>,
-    /// The free places of the lock sets.
-    lock_set_places: Places,
-    /// The `flock(2)` locks of the directories the namespace synthesizes,
-    /// which every session of the server meets.
-    synthesized_flocks: Arc<SynthesizedFlocks>,
-    leases: Arc<Leases>,
-    recalls: Arc<Recalls>,
+    inner: ActorHandle<SessionMsg>,
+    ns_rx: watch::Receiver<Arc<Namespace>>,
+    tombstoned_rx: watch::Receiver<bool>,
+    privileged_rx: watch::Receiver<Arc<PrivilegedMap>>,
+    waiting_locks: Arc<AtomicUsize>,
 }
 
-impl Session {
-    /// The subpath walk is followed by a host walk that follows no symlink at
-    /// all: a symlink in a mount subpath is a mount error, not a redirection.
-    ///
-    /// No node or handle id this session hands out was ever used by another
-    /// session or by another lifetime of this server (see
-    /// [`crate::data::ids`]). The mount root is the one exemption: it is node
-    /// id 1 in every session, so the walk of a reconnecting client from the
-    /// root heals instead of aliasing.
-    ///
-    /// The mount root holds its ino as every node does, until the session
-    /// ends. A new number for it spends the place reserved in `room`. An open
-    /// that finds no descriptor left evicts cache slots to make room.
-    ///
-    /// A session beneath which nothing changes is opened only where the
-    /// subpath exists and every rule that reaches beneath it says so
-    /// (`EINVAL` otherwise),
-    /// and only while the mount table is watched (`EOPNOTSUPP` otherwise),
-    /// since a mount on the host changes what the guest keeps without
-    /// breaking anything.
-    pub fn mount(
-        id: u64,
-        token: String,
-        peer: Peer,
-        registries: Registries,
-        target: MountTarget,
-        identity: Identity,
-        room: MountRoom,
-    ) -> Result<Self, Errno> {
-        let MountRoom {
-            tables,
-            mut root_ino,
-        } = room;
-        let context = target
-            .namespace
-            .rules()
-            .walk(&target.subpath)
-            .ok_or(Errno::NOENT)?;
-        let recalls = Recalls::new();
-        let handles = HandleTable::new(identity.generations.space(), tables.memory());
-        let locks = Arc::new(LockSets::new(tables.memory()));
-        let mut nodes = NodeTable::new(
-            tables,
-            identity.generations.space(),
-            Arc::clone(&identity.releases),
-        );
-        install_mount_root(
-            &mut nodes,
-            &context,
-            &target,
-            &identity,
-            &registries,
-            &recalls,
-            &mut root_ino,
-        )?;
-        if target.mutability == Mutability::Immutable {
-            if !target.namespace.rules().is_immutable_at(&target.subpath) {
-                return Err(Errno::INVAL);
-            }
-            if !registries.leases.mounts_watched() {
-                return Err(Errno::OPNOTSUPP);
-            }
-        }
-        Ok(Self {
+impl SessionHandle {
+    pub fn spawn_with_connection(
+        init: SessionInit,
+        memory: &MemoryHandle,
+    ) -> Result<(Self, ActorRunner, AttachedConnection), Errno> {
+        let (id, token) = (init.id, Arc::from(init.token.as_str()));
+        let (name, subpath) = (init.name.clone(), init.subpath.clone());
+        let (removed_names, mutability) = (init.removed_names, init.mutability);
+        let privileged_rx = init.privileged_rx.clone();
+        let (ns_tx, ns_rx) = watch::channel(Arc::clone(&init.namespace));
+        let (tombstoned_tx, tombstoned_rx) = watch::channel(false);
+        let (notices, ack_rx) = NoticePump::new();
+        let mut actor = SessionActor::new(init, ns_tx, tombstoned_tx, notices, ack_rx)?;
+        let attached = actor.attach_slot()?;
+        let (inner, runner) = spawn_actor_with_memory(actor, memory);
+        let handle = Self {
             id,
             token,
-            peer,
-            subpath: target.subpath,
-            name: target.namespace.name().clone(),
-            namespaces: registries.namespaces,
-            peers: registries.peers,
-            tombstone: target.namespace,
-            records: target.records,
-            ino: identity.ino,
-            synthesized_times: identity.synthesized_times,
-            budget: identity.budget,
-            removed_names: target.removed_names,
-            mutability: target.mutability,
-            node_places: nodes.places(),
-            nodes: Mutex::new(nodes),
-            handle_places: handles.places(),
-            handles: Mutex::new(handles),
-            connections: Mutex::default(),
-            lock_set_places: locks.places(),
-            locks,
-            synthesized_flocks: registries.synthesized_flocks,
-            leases: registries.leases,
-            recalls,
-        })
+            name,
+            subpath,
+            removed_names,
+            mutability,
+            inner,
+            ns_rx,
+            tombstoned_rx,
+            privileged_rx,
+            waiting_locks: Arc::new(AtomicUsize::new(0)),
+        };
+        Ok((handle, runner, attached))
+    }
+
+    fn fire(&self, msg: SessionMsg, label: &'static str) {
+        self.inner.send(msg).or_trace(label);
+    }
+
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+    #[must_use]
+    pub const fn name(&self) -> &NamespaceName {
+        &self.name
+    }
+    #[must_use]
+    pub const fn subpath(&self) -> &NamespacePath {
+        &self.subpath
+    }
+    #[must_use]
+    pub const fn removed_names(&self) -> RemovedNames {
+        self.removed_names
+    }
+    #[must_use]
+    pub const fn mutability(&self) -> Mutability {
+        self.mutability
+    }
+    #[must_use]
+    pub fn namespace(&self) -> Arc<Namespace> {
+        Arc::clone(&self.ns_rx.borrow())
+    }
+    #[must_use]
+    pub fn is_tombstoned(&self) -> bool {
+        *self.tombstoned_rx.borrow()
+    }
+    #[must_use]
+    pub fn waiting_locks(&self) -> usize {
+        self.waiting_locks.load(Ordering::Acquire)
+    }
+    pub fn inc_waiting_locks(&self) {
+        let prev = self.waiting_locks.fetch_add(1, Ordering::AcqRel);
+        debug_assert!(prev < usize::MAX);
+    }
+    pub fn dec_waiting_locks(&self) {
+        let prev = self.waiting_locks.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0);
+    }
+    #[must_use]
+    pub const fn file_key(identity: NodeIdentity) -> FileKey {
+        FileKey::new(identity.device, identity.inode)
+    }
+    #[must_use]
+    pub const fn lock_session(&self) -> SessionId {
+        SessionId(self.id)
+    }
+    #[must_use]
+    pub const fn coherence_session(&self) -> voidport_coherence::SessionId {
+        voidport_coherence::SessionId(self.id)
+    }
+    #[must_use]
+    pub fn privileged(&self, namespace: &Namespace) -> PrivilegedView {
+        if namespace.privileged_bits() {
+            PrivilegedView::recorded(Arc::clone(&self.privileged_rx.borrow()))
+        } else {
+            PrivilegedView::masked()
+        }
+    }
+
+    pub async fn directory(&self, id: u64) -> Result<NodeSnapshot, Errno> {
+        let node = self.node(id).await?;
+        if !node.is_directory() {
+            return Err(Errno::NOTDIR);
+        }
+        Ok(node)
+    }
+
+    pub async fn file_handle(&self, id: u64) -> Result<FileHandleData, Errno> {
+        match self.handle(id).await? {
+            OpenHandle::File(f) => Ok(f),
+            OpenHandle::Directory(_) => Err(Errno::ISDIR),
+        }
+    }
+
+    pub fn cancel_all_waits(&self) {
+        self.fire(SessionMsg::CancelAllWaits, "cancel_all_waits");
+    }
+
+    pub fn enqueue_rebind(&self, moves: Vec<NodeMove>) -> Option<oneshot::Receiver<()>> {
+        if moves.is_empty() {
+            return None;
+        }
+        let (reply, rx) = oneshot::channel();
+        self.fire(SessionMsg::Rebind { moves, reply }, "rebind");
+        Some(rx)
+    }
+
+    pub fn enqueue_namespace_updated(
+        &self,
+        namespace: Arc<Namespace>,
+    ) -> oneshot::Receiver<NamespaceReconcile> {
+        let (reply, rx) = oneshot::channel();
+        self.fire(
+            SessionMsg::NamespaceUpdated { namespace, reply },
+            "namespace_updated",
+        );
+        rx
+    }
+
+    pub fn namespace_removed(&self) {
+        self.fire(SessionMsg::NamespaceRemoved, "namespace_removed");
     }
 }
 
-fn install_mount_root(
-    nodes: &mut NodeTable,
-    context: &voidport_rules::DirContext,
-    target: &MountTarget,
-    identity: &Identity,
-    registries: &Registries,
-    recalls: &Arc<Recalls>,
-    root_ino: &mut InoRoom,
-) -> Result<(), Errno> {
-    match context.state() {
-        voidport_rules::DirState::Synthesized => {
-            let numbered = Numbered::synthesized(target.namespace.name(), context.path());
-            let number = identity.ino.hold(numbered, root_ino)?;
-            nodes.install_root(
-                NodeKey::Directory(context.path().clone()),
-                number.ino(),
-                context.path().clone(),
-                NodeBacking::Synthesized(Arc::new(number)),
-            );
-        }
-        voidport_rules::DirState::HostBacked { backing, mode } => {
-            let graft = target
-                .namespace
-                .grafts()
-                .graft_of(backing)
-                .ok_or(Errno::NOENT)?;
-            let fd = identity
-                .budget
-                .open_making_room(|| pin_relative_no_symlinks(graft, backing.relative()))?;
-            let host = HostAttr::of(fd.as_fd())?;
-            if !host.kind().is_directory() {
-                return Err(Errno::NOTDIR);
+macro_rules! session_fire {
+    ($(pub fn $name:ident(&self $(, $arg:ident : $ty:ty)*) => $variant:ident;)*) => {
+        $(
+            pub fn $name(&self $(, $arg: $ty)*) {
+                self.fire(SessionMsg::$variant { $($arg),* }, stringify!($name));
             }
-            let number = identity
-                .ino
-                .hold(Numbered::host(host.host_identity()), root_ino)?;
-            let ino = number.ino();
-            // The mount root must be presentable: a root the ownership
-            // policy hides is a namespace the guest cannot see into.
-            let privileged = if target.namespace.privileged_bits() {
-                crate::records::Privileged::Recorded(
-                    target.records.records().bits(&host.node_identity()),
-                )
-            } else {
-                crate::records::Privileged::Masked
-            };
-            if host
-                .present(ino, target.namespace.ownership(), privileged)
-                .is_none()
-            {
-                return Err(Errno::NOENT);
-            }
-            // The mount root has no ancestor inside the namespace, so it
-            // reopens by descending from its graft.
-            let pin = identity.budget.pin(
-                Pinned {
-                    fd,
-                    path: context.path().clone(),
-                    backing: backing.clone(),
-                    identity: host.node_identity(),
-                    host_path: backing.clone(),
-                },
-                target.removed_names,
-                number,
-            );
-            nodes.install_root(
-                NodeKey::Directory(context.path().clone()),
-                ino,
-                context.path().clone(),
-                NodeBacking::host(ROOT_NODE_ID, pin, *mode, recalls, &registries.leases),
-            );
+        )*
+    };
+}
+
+macro_rules! session_ask {
+    (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Result<$ok:ty, Errno> => res $variant:ident, $err:expr;) => {
+        pub async fn $name(&self $(, $arg: $ty)*) -> Result<$ok, Errno> {
+            self.inner.ask(|reply| SessionMsg::$variant { $($arg,)* reply }).await.map_err(|_| $err)?
         }
+    };
+    (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Result<$ok:ty, Errno> => some $variant:ident, $err:expr;) => {
+        pub async fn $name(&self $(, $arg: $ty)*) -> Result<$ok, Errno> {
+            self.inner.ask(|reply| SessionMsg::$variant { $($arg,)* reply }).await.map_err(|_| $err)?.ok_or($err)
+        }
+    };
+    (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Result<$ok:ty, Errno> => ok $variant:ident, $err:expr;) => {
+        pub async fn $name(&self $(, $arg: $ty)*) -> Result<$ok, Errno> {
+            self.inner.ask(|reply| SessionMsg::$variant { $($arg,)* reply }).await.map_err(|_| $err)
+        }
+    };
+    (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Option<$ok:ty> => flat $variant:ident;) => {
+        pub async fn $name(&self $(, $arg: $ty)*) -> Option<$ok> {
+            self.inner.ask(|reply| SessionMsg::$variant { $($arg,)* reply }).await.ok().flatten()
+        }
+    };
+    (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty => or $variant:ident, $fallback:expr;) => {
+        pub async fn $name(&self $(, $arg: $ty)*) -> $ret {
+            self.inner.ask(|reply| SessionMsg::$variant { $($arg,)* reply }).await.unwrap_or_else(|_| $fallback)
+        }
+    };
+    (pub async fn $name:ident(&self $(, $arg:ident : $ty:ty)*) => unit $variant:ident;) => {
+        pub async fn $name(&self $(, $arg: $ty)*) {
+            self.inner.ask(|reply| SessionMsg::$variant { $($arg,)* reply }).await.or_trace(stringify!($name));
+        }
+    };
+}
+
+impl SessionHandle {
+    session_fire! {
+        pub fn forget(&self, id: u64, nlookup: u64) => Forget;
+        pub fn register_cancel(&self, connection_id: u64, request_id: u64, target: CancelTarget) => RegisterCancel;
+        pub fn unregister_cancel(&self, connection_id: u64, request_id: u64) => UnregisterCancel;
+        pub fn cancel_request(&self, connection_id: u64, request_id: u64) => CancelRequest;
+        pub fn cancel_connection(&self, connection_id: u64) => CancelConnection;
+        pub fn push_recall(&self, notice: RecallNotice) => PushRecall;
+        pub fn push_removed_name(&self, parent_host: HostIdentity, name: Name, identity: Option<HostIdentity>, silent: bool) => PushRemovedName;
+        pub fn push_unnamed(&self, identity: HostIdentity, exclude_parent: Option<HostIdentity>, exclude_name: Option<Name>) => PushUnnamed;
+        pub fn rename_given_name(&self, identity: HostIdentity, old_parent: HostIdentity, old_name: Name, new_given: GivenName) => RenameGivenName;
+        pub fn set_dir_list_fd(&self, id: u64, list_fd: Arc<OwnedFd>) => SetDirListFd;
     }
-    Ok(())
+
+    pub fn record_read(&self, connection_id: u64, request_id: u64, settled: bool) {
+        self.fire(
+            SessionMsg::Outcome(OutcomeMsg::RecordRead {
+                connection_id,
+                request_id,
+                settled,
+            }),
+            "record_read",
+        );
+    }
+
+    pub fn keep_reply(
+        &self,
+        connection_id: u64,
+        request_id: u64,
+        reply_bytes: Arc<[u8]>,
+        is_intr: bool,
+    ) {
+        self.fire(
+            SessionMsg::Outcome(OutcomeMsg::KeepReply {
+                connection_id,
+                request_id,
+                reply_bytes,
+                is_intr,
+            }),
+            "keep_reply",
+        );
+    }
+
+    pub async fn wait_connection_ended(
+        &self,
+        caller_connection_id: u64,
+        connection_id: u64,
+    ) -> Result<(watch::Receiver<bool>, Option<watch::Receiver<bool>>), Errno> {
+        self.inner
+            .ask(|reply| {
+                SessionMsg::Outcome(OutcomeMsg::WaitConnectionEnded {
+                    caller_connection_id,
+                    connection_id,
+                    reply,
+                })
+            })
+            .await
+            .map_err(|_| Errno::STALE)?
+    }
+
+    pub async fn query_outcome(
+        &self,
+        connection_id: u64,
+        request_id: u64,
+    ) -> Result<RequestOutcome, Errno> {
+        self.inner
+            .ask(|reply| {
+                SessionMsg::Outcome(OutcomeMsg::QueryOutcome {
+                    connection_id,
+                    request_id,
+                    reply,
+                })
+            })
+            .await
+            .map_err(|_| Errno::STALE)?
+    }
+
+    pub async fn retire_connection(&self, connection_id: u64) {
+        self.inner
+            .ask(|reply| {
+                SessionMsg::Outcome(OutcomeMsg::RetireConnection {
+                    connection_id,
+                    reply,
+                })
+            })
+            .await
+            .or_trace("retire_connection");
+    }
+
+    session_ask!(pub async fn attach_connection(&self) -> Result<AttachedConnection, Errno> => res AttachConnection, Errno::NOENT;);
+    session_ask!(pub async fn detach_connection(&self, connection_id: u64) -> bool => or DetachConnection, true;);
+    session_ask!(pub async fn node(&self, id: u64) -> Result<NodeSnapshot, Errno> => some Node, Errno::STALE;);
+    session_ask!(pub async fn revisit(&self, key: NodeKey, expected: Option<NodeIdentity>, given: Option<GivenName>) -> Option<NodeSnapshot> => flat Revisit;);
+    session_ask!(pub async fn revisit_batch(&self, candidates: Vec<RevisitCandidate>) -> Result<Vec<Option<NodeSnapshot>>, Errno> => ok RevisitBatch, Errno::NODEV;);
+    session_ask!(pub async fn intern(&self, item: BatchInternItem) -> Result<NodeSnapshot, Errno> => res Intern, Errno::NODEV;);
+    session_ask!(pub async fn intern_batch(&self, items: Vec<BatchInternItem>) -> Result<Vec<NodeSnapshot>, Errno> => res InternBatch, Errno::NODEV;);
+    session_ask!(pub async fn insert_handle(&self, handle: OpenHandle) -> Result<u64, Errno> => res InsertHandle, Errno::NODEV;);
+    session_ask!(pub async fn handle(&self, id: u64) -> Result<OpenHandle, Errno> => some GetHandle, Errno::BADF;);
+    session_ask!(pub async fn remove_handle(&self, id: u64) -> Option<OpenHandle> => flat RemoveHandle;);
+    session_ask!(pub async fn subscribe(&self, connection_id: u64, subscription: ShareSubscription, on_queued: oneshot::Receiver<()>) -> Result<(), Errno> => res Subscribe, Errno::NODEV;);
+    session_ask!(pub async fn unsubscribe(&self) => unit Unsubscribe;);
+    session_ask!(pub async fn teardown(&self, coherence: Option<CoherenceHandle>, locks: Option<LockHandle>) => unit Teardown;);
+
+    pub async fn summary(&self) -> Option<SessionSummary> {
+        self.inner
+            .ask(|reply| SessionMsg::Summary { reply })
+            .await
+            .ok()
+    }
 }

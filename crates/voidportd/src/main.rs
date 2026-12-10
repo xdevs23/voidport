@@ -12,8 +12,8 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, anyhow};
 use clap::Parser as _;
 use tokio::sync::Notify;
+use voidport_actor::{MemoryCoordinator, PsiPressureSource};
 use voidport_control::{NamespaceName, ShareMode, find_control_socket};
-use voidport_memory::PressuredMemory;
 use voidport_spawn::{Program, Stream, channel};
 use voidportd::daemon::{self, Daemon, DaemonConfig};
 use voidportd::error::render;
@@ -82,16 +82,15 @@ async fn run(plan: Plan) -> ExitCode {
             config,
             control_socket,
         } => {
-            // The holder gets SIGINT and SIGTERM too and stops this process
-            // over the pair, so here they are caught and do nothing.
-            let _left_to_the_holder = terminated;
-            match serve(&config, &control_socket).await {
+            let code = match serve(&config, &control_socket).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("voidportd: {error:#}");
                     ExitCode::FAILURE
                 }
-            }
+            };
+            drop(terminated);
+            code
         }
     }
 }
@@ -260,7 +259,7 @@ async fn serve(config: &DaemonConfig, control_socket: &Path) -> Result<()> {
                    ready,
                    stopped,
                }| {
-            let memory = PressuredMemory::host_wide();
+            let memory = MemoryCoordinator::start(PsiPressureSource::system_default());
             let daemon = Daemon::start_on(config, handed, holder, memory).await?;
             ready.report().await?;
             let mut asked = Ok(());

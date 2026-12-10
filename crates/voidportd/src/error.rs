@@ -1,12 +1,15 @@
-use std::fmt::Write as _;
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![forbid(unsafe_code)]
 
 #[must_use]
 pub fn render(error: &dyn std::error::Error) -> String {
     let mut rendered = error.to_string();
     let mut current = error.source();
-    while let Some(error) = current {
-        write!(rendered, ": {error}").expect("writing to a String cannot fail");
-        current = error.source();
+    while let Some(source) = current {
+        rendered.push_str(": ");
+        rendered.push_str(&source.to_string());
+        current = source.source();
     }
     rendered
 }

@@ -30,4 +30,5 @@ mod state;
 mod subscribe;
 mod tui;
 mod virtio;
+mod virtual_mode;
 mod window;

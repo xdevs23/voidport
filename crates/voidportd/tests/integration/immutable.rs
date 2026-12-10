@@ -8,15 +8,18 @@
 
 use voidport_test_server as support;
 
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::Path;
 
-use rustix::fs::OFlags;
+use rustix::fs::{AtFlags, CWD, OFlags, Timespec, Timestamps, utimensat};
 use support::Dial as _;
 use support::fixture::Fixture;
 use support::wire::{ROOT, ShareNotification, WireClient, status};
-use voidport_control::{NamespaceName, Request, Rule, ShareMode};
+use voidport_control::{NamespaceName, Reply, Request, Rule, ShareMode};
 use voidport_proto::ops::file::open_flags::{KEEP_CACHE, UNCACHED};
 use voidport_proto::ops::recall::Grants;
+use voidport_test_support::create_directory;
 
 /// `/tree/sub` is immutable over the writable `/tree`, and `/tree/alias` shows
 /// the host directory of `/tree/sub` writable.
@@ -220,5 +223,143 @@ fn a_file_looked_up_under_an_immutable_rule_and_first_opened_after_a_rule_change
     assert_ne!(
         flags, KEEP_CACHE,
         "no rule keeps the file immutable any more, so nothing would recall its pages"
+    );
+}
+
+fn set_mtime(path: &Path, sec: i64, nsec: i64) {
+    let ts = Timespec {
+        tv_sec: sec,
+        tv_nsec: nsec,
+    };
+    utimensat(
+        CWD,
+        path,
+        &Timestamps {
+            last_access: ts,
+            last_modification: ts,
+        },
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .expect("set mtime");
+}
+
+fn dedup_replace_with_hardlink(target: &Path, payload: &[u8], mode: u32, mtime: (i64, i64)) {
+    let parent = target.parent().expect("target has parent");
+    let link_pool = parent.join(".links-dedup");
+    fs::write(&link_pool, payload).expect("write dedup link target");
+    fs::set_permissions(&link_pool, fs::Permissions::from_mode(mode)).expect("chmod dedup target");
+    set_mtime(&link_pool, mtime.0, mtime.1);
+
+    let staged = parent.join(".staged-dedup");
+    fs::hard_link(&link_pool, &staged).expect("hardlink dedup target");
+    fs::rename(&staged, target).expect("atomically replace target with dedup hardlink");
+    fs::remove_file(&link_pool).expect("remove temporary dedup link target");
+}
+
+#[test]
+fn immutable_evicted_file_rebinds_on_hardlink_dedup_while_non_immutable_returns_estale() {
+    const BUDGET: usize = 16;
+    const PAYLOAD: &[u8] = b"immutable-dedup-payload-0123456789";
+    const MTIME: (i64, i64) = (1_700_000_000, 123_456);
+
+    let fixture = Fixture::start_with("immutable-dedup", "node_descriptor_budget = 16\n");
+    let mut control = fixture.server.connect();
+    let namespace = NamespaceName::new("plain").expect("valid namespace");
+    control.apply(&Request::RuleAdd {
+        namespace,
+        rule: Rule::new("/tree/sub", ShareMode::Immutable),
+    });
+
+    let imm_host = fixture.tree("sub/pkg.so");
+    let mut_host = fixture.tree("mutable.so");
+    for path in [&imm_host, &mut_host] {
+        fs::write(path, PAYLOAD).expect("write target file");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).expect("chmod target file");
+        set_mtime(path, MTIME.0, MTIME.1);
+    }
+    let imm_ino_before = fs::metadata(&imm_host).expect("stat imm").ino();
+    let mut_ino_before = fs::metadata(&mut_host).expect("stat mut").ino();
+
+    let mut client = fixture.server.mount("plain", "/tree");
+    let sub = client.lookup(ROOT, "sub").expect("lookup sub").node_id;
+    let imm_node = client.lookup(sub, "pkg.so").expect("lookup imm").node_id;
+    let mut_node = client
+        .lookup(ROOT, "mutable.so")
+        .expect("lookup mut")
+        .node_id;
+    assert_eq!(
+        client.getattr(imm_node).expect("stat imm").size.get(),
+        PAYLOAD.len() as u64
+    );
+    assert_eq!(
+        client.getattr(mut_node).expect("stat mut").size.get(),
+        PAYLOAD.len() as u64
+    );
+
+    let filler_dir = fixture.tree("evict-filler");
+    create_directory(&filler_dir);
+    for i in 0..(BUDGET * 3) {
+        fs::write(filler_dir.join(format!("f-{i:03}")), b"x").expect("write filler");
+    }
+    let filler = client
+        .lookup(ROOT, "evict-filler")
+        .expect("lookup filler")
+        .node_id;
+    for i in 0..(BUDGET * 3) {
+        client
+            .lookup(filler, &format!("f-{i:03}"))
+            .map(drop)
+            .expect("lookup filler file");
+    }
+    let Reply::ServerInfo {
+        node_descriptors,
+        node_descriptor_budget,
+        ..
+    } = control.expect_ok(&Request::ServerInfo {})
+    else {
+        panic!("expected server info");
+    };
+    assert_eq!(node_descriptor_budget, BUDGET);
+    assert!(node_descriptors <= BUDGET);
+
+    dedup_replace_with_hardlink(&imm_host, PAYLOAD, 0o644, MTIME);
+    dedup_replace_with_hardlink(&mut_host, PAYLOAD, 0o644, MTIME);
+    assert_ne!(
+        fs::metadata(&imm_host).expect("stat imm after").ino(),
+        imm_ino_before
+    );
+    assert_ne!(
+        fs::metadata(&mut_host).expect("stat mut after").ino(),
+        mut_ino_before
+    );
+
+    let imm_attr = client
+        .getattr(imm_node)
+        .expect("immutable evicted node rebinds on hardlink dedup");
+    assert_eq!(imm_attr.size.get(), PAYLOAD.len() as u64);
+    let imm_handle = client
+        .open(imm_node, OFlags::RDONLY)
+        .expect("immutable node opens after rebind");
+    assert_eq!(
+        client
+            .read(imm_handle, 0, 128)
+            .expect("immutable node reads after rebind"),
+        PAYLOAD
+    );
+    client
+        .release(imm_handle)
+        .expect("release immutable handle");
+
+    assert_eq!(
+        client
+            .getattr(mut_node)
+            .expect_err("non-immutable evicted node must reject changed inode"),
+        status::STALE
+    );
+    assert_eq!(
+        client
+            .open(mut_node, OFlags::RDONLY)
+            .expect_err("non-immutable evicted node must return ESTALE on open"),
+        status::STALE
     );
 }

@@ -1,146 +1,188 @@
-//! A denied read hides: the name is absent from `listxattr` and `getxattr`
-//! returns `ENODATA`, because a denial must not advertise what it denies.
-//!
-//! For `listxattr` the size is the guest-visible one, the length of the
-//! NUL-separated list the client rebuilds, not the length of the name stream on
-//! this wire.
+// SPDX-License-Identifier: AGPL-3.0-only
 
 use std::os::fd::AsFd as _;
+use std::sync::Arc;
 
+use rustix::fs::XattrFlags;
 use rustix::io::Errno;
-use voidport_memory::Buffer;
-use voidport_proto::frame::FrameWriter;
+use voidport_actor::try_vec_with_capacity;
+use voidport_host::xattr::{
+    get_xattr_checked, list_xattr_checked, remove_xattr_checked, set_xattr_checked,
+    size_xattr_checked,
+};
+use voidport_linux_limits::LIMITS;
+use voidport_proto::frame::Frame;
 use voidport_proto::length::wire_len;
-use voidport_proto::message::Request;
 use voidport_proto::ops::xattr::{
     GetxattrRequest, GetxattrResponse, ListxattrRequest, ListxattrResponse, RemovexattrRequest,
     RemovexattrResponse, SetxattrRequest, SetxattrResponse, XattrNameHeader, XattrNameWriter,
     setxattr_flags,
 };
-use voidport_rules::XattrRules;
+use voidport_transport::FrameOutcome;
 use zerocopy::byteorder::little_endian::U32;
 
-use super::{Buffers, Context, OpResult, Reply};
-use crate::data::cache::Unserved;
-use crate::host::xattr;
+use super::OpCtx;
 
-pub fn getxattr(
-    context: &Context<'_>,
-    request: Request<'_, GetxattrRequest>,
-    buffer: Option<Buffer>,
-) -> OpResult {
-    let session = context.session;
-    let node = session.node(request.head().node_id.get())?;
-    let namespace = session.namespace();
-    let fd = node.descriptor(&namespace)?.ok_or(Errno::OPNOTSUPP)?;
-    let name = request.name();
-    // A denied read is indistinguishable from an attribute that is not there:
-    // answering anything else would advertise the very name the rule hides.
-    require_readable(namespace.xattr(), name)?;
-
-    if request.body().size.get() == 0 {
-        let size = xattr::size(fd.as_fd(), name)?;
-        return context.reply(&GetxattrResponse {
-            size: U32::new(u32::try_from(size).map_err(|_| Errno::OVERFLOW)?),
+pub async fn getxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
+    let req = frame
+        .request::<GetxattrRequest>()
+        .map_err(|_| Errno::INVAL)?;
+    let node = ctx.session.node(req.head().node_id.get()).await?;
+    let namespace = ctx.session.namespace();
+    let pin = node.pin.ok_or(Errno::OPNOTSUPP)?;
+    let fd = ctx
+        .plane
+        .budget
+        .descriptor(pin, Arc::clone(&namespace))
+        .await?;
+    let name = req.name().to_vec();
+    let size = req.body().size.get();
+    if size == 0 {
+        let len = ctx
+            .plane
+            .io_pool
+            .spawn(move || size_xattr_checked(fd.as_fd(), namespace.xattr(), &name))
+            .await
+            .map_err(|_| Errno::IO)??;
+        let len = u32::try_from(len).map_err(|_| Errno::OVERFLOW)?;
+        return ctx.reply(&GetxattrResponse {
+            size: U32::new(len),
             value_len: U32::ZERO,
         });
     }
-    let mut buffer = buffer.ok_or(Errno::NOMEM)?;
-    let fixed = FrameWriter::response_len::<GetxattrResponse>(0);
-    // The buffer has the size the request asked for, so a larger value is an
-    // `ERANGE` from the host.
-    let read = xattr::get_into(fd.as_fd(), name, &mut buffer[fixed..])?;
-    let size = u32::try_from(read).map_err(|_| Errno::OVERFLOW)?;
-    context.reply_in(
-        buffer,
+    let want = usize::try_from(size).map_err(|_| Errno::OVERFLOW)?;
+    let max_xattr = usize::try_from(LIMITS.xattr_size_max).unwrap_or(usize::MAX);
+    let cap = want.min(max_xattr);
+    let value = ctx
+        .plane
+        .io_pool
+        .spawn(move || {
+            let actual = size_xattr_checked(fd.as_fd(), namespace.xattr(), &name)?;
+            if actual > want {
+                return Err(Errno::RANGE);
+            }
+            let alloc = actual.min(cap);
+            let mut buf = try_vec_with_capacity::<u8>(alloc).map_err(|_| Errno::NOMEM)?;
+            buf.resize(alloc, 0);
+            let read = get_xattr_checked(fd.as_fd(), namespace.xattr(), &name, &mut buf)?;
+            buf.truncate(read);
+            Ok::<Vec<u8>, Errno>(buf)
+        })
+        .await
+        .map_err(|_| Errno::IO)??;
+    let read_len = u32::try_from(value.len()).map_err(|_| Errno::OVERFLOW)?;
+    ctx.reply_with_payload(
         &GetxattrResponse {
-            size: U32::new(size),
-            value_len: U32::new(size),
+            size: U32::new(read_len),
+            value_len: U32::new(read_len),
         },
-        read,
+        &value,
     )
 }
 
-pub fn setxattr(
-    context: &Context<'_>,
-    request: Request<'_, SetxattrRequest>,
-) -> Result<Reply, Unserved> {
-    let session = context.session;
-    let node = session.node(request.head().node_id.get())?;
-    // The share mode first: `EROFS` precedes attribute policy, always.
+pub async fn setxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
+    let req = frame
+        .request::<SetxattrRequest>()
+        .map_err(|_| Errno::INVAL)?;
+    let node = ctx.session.node(req.head().node_id.get()).await?;
     node.require_writable()?;
-    let namespace = session.namespace();
-    let fd = node.descriptor(&namespace)?.ok_or(Errno::OPNOTSUPP)?;
-    let name = request.name();
-    require_writable(namespace.xattr(), name)?;
-    let change = session.start_change(node.identity())?;
-    xattr::set(
-        fd.as_fd(),
-        name,
-        request.value(),
-        flags_of(request.body().flags.get()),
-    )?;
-    drop(change);
-    Ok(context.reply(&SetxattrResponse {})?)
-}
-
-/// Removal takes the write verdict, so readable does not imply removable.
-pub fn removexattr(
-    context: &Context<'_>,
-    request: Request<'_, RemovexattrRequest>,
-) -> Result<Reply, Unserved> {
-    let session = context.session;
-    let node = session.node(request.head().node_id.get())?;
-    node.require_writable()?;
-    let namespace = session.namespace();
-    let fd = node.descriptor(&namespace)?.ok_or(Errno::OPNOTSUPP)?;
-    let name = request.name();
-    require_removable(namespace.xattr(), name, || xattr::size(fd.as_fd(), name))?;
-    let change = session.start_change(node.identity())?;
-    xattr::remove(fd.as_fd(), name)?;
-    drop(change);
-    Ok(context.reply(&RemovexattrResponse {})?)
-}
-
-/// The list from the host is read whole, hidden names included, and filtered
-/// here: a list the guest could take once the hidden names are gone must not be
-/// refused because the list from the host was longer.
-pub fn listxattr(
-    context: &Context<'_>,
-    request: Request<'_, ListxattrRequest>,
-    buffers: Buffers,
-) -> OpResult {
-    let session = context.session;
-    let node = session.node(request.head().node_id.get())?;
-    let namespace = session.namespace();
-    let fd = node.descriptor(&namespace)?.ok_or(Errno::OPNOTSUPP)?;
-    let rules = namespace.xattr();
-    let mut list = buffers.list.ok_or(Errno::NOMEM)?;
-    let listed = xattr::list_into(fd.as_fd(), &mut list)?;
-    // A name whose read is denied is simply not there, in the sizes as well as
-    // in the stream: a size that counted hidden names would leak how many.
-    let names = || {
-        list[..listed]
-            .split(|byte| *byte == 0)
-            .filter(|name| !name.is_empty() && rules.readable(name))
+    let namespace = ctx.session.namespace();
+    let pin = node.pin.ok_or(Errno::OPNOTSUPP)?;
+    let fd = ctx
+        .plane
+        .budget
+        .descriptor(pin, Arc::clone(&namespace))
+        .await?;
+    let name = req.name().to_vec();
+    let value = req.value().to_vec();
+    let flags = xattr_flags(req.body().flags.get());
+    let _own_change = if let Some(id) = node.identity {
+        Some(
+            ctx.plane
+                .coherence
+                .give_way_to_own_change(ctx.session.coherence_session(), id.host_identity())
+                .await
+                .map_err(voidport_coherence::CoherenceError::to_errno)?,
+        )
+    } else {
+        None
     };
+    ctx.plane
+        .io_pool
+        .spawn(move || set_xattr_checked(fd.as_fd(), namespace.xattr(), &name, &value, flags))
+        .await
+        .map_err(|_| Errno::IO)??;
+    ctx.reply(&SetxattrResponse {})
+}
 
-    // The guest size counts a NUL per name; the wire stream has a 4-byte
-    // header per name instead, so the two routinely differ.
+pub async fn removexattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
+    let req = frame
+        .request::<RemovexattrRequest>()
+        .map_err(|_| Errno::INVAL)?;
+    let node = ctx.session.node(req.head().node_id.get()).await?;
+    node.require_writable()?;
+    let namespace = ctx.session.namespace();
+    let pin = node.pin.ok_or(Errno::OPNOTSUPP)?;
+    let fd = ctx
+        .plane
+        .budget
+        .descriptor(pin, Arc::clone(&namespace))
+        .await?;
+    let name = req.name().to_vec();
+    let _own_change = if let Some(id) = node.identity {
+        Some(
+            ctx.plane
+                .coherence
+                .give_way_to_own_change(ctx.session.coherence_session(), id.host_identity())
+                .await
+                .map_err(voidport_coherence::CoherenceError::to_errno)?,
+        )
+    } else {
+        None
+    };
+    ctx.plane
+        .io_pool
+        .spawn(move || remove_xattr_checked(fd.as_fd(), namespace.xattr(), &name))
+        .await
+        .map_err(|_| Errno::IO)??;
+    ctx.reply(&RemovexattrResponse {})
+}
+
+pub async fn listxattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
+    let req = frame
+        .request::<ListxattrRequest>()
+        .map_err(|_| Errno::INVAL)?;
+    let node = ctx.session.node(req.head().node_id.get()).await?;
+    let namespace = ctx.session.namespace();
+    let pin = node.pin.ok_or(Errno::OPNOTSUPP)?;
+    let fd = ctx
+        .plane
+        .budget
+        .descriptor(pin, Arc::clone(&namespace))
+        .await?;
+    let names = ctx
+        .plane
+        .io_pool
+        .spawn(move || list_xattr_checked(fd.as_fd(), namespace.xattr()))
+        .await
+        .map_err(|_| Errno::IO)??;
+
     let mut guest_size: u32 = 0;
     let mut stream_len = 0usize;
-    for name in names() {
+    for name in &names {
         let len = wire_len(name.len()).map_err(|_| Errno::OVERFLOW)?;
         guest_size = guest_size
             .checked_add(len)
-            .and_then(|size| size.checked_add(1))
+            .and_then(|s| s.checked_add(1))
             .ok_or(Errno::OVERFLOW)?;
-        stream_len += size_of::<XattrNameHeader>() + name.len();
+        stream_len = stream_len
+            .checked_add(size_of::<XattrNameHeader>() + name.len())
+            .ok_or(Errno::OVERFLOW)?;
     }
 
-    let budget = request.body().size.get();
+    let budget = req.body().size.get();
     if budget == 0 {
-        return context.reply(&ListxattrResponse {
+        return ctx.reply(&ListxattrResponse {
             size: U32::new(guest_size),
             list_len: U32::ZERO,
         });
@@ -148,172 +190,34 @@ pub fn listxattr(
     if guest_size > budget {
         return Err(Errno::RANGE);
     }
-    let mut reply = buffers.reply.ok_or(Errno::NOMEM)?;
-    let fixed = FrameWriter::response_len::<ListxattrResponse>(0);
+
+    let mut payload = try_vec_with_capacity::<u8>(stream_len).map_err(|_| Errno::NOMEM)?;
+    payload.resize(stream_len, 0);
     let written = {
-        let mut stream = XattrNameWriter::new(
-            reply
-                .get_mut(fixed..fixed + stream_len)
-                .ok_or(Errno::RANGE)?,
-        );
-        for name in names() {
+        let mut writer = XattrNameWriter::new(&mut payload);
+        for name in &names {
             let header = XattrNameHeader::new(wire_len(name.len()).map_err(|_| Errno::OVERFLOW)?);
-            stream.push(&header, name).map_err(|_| Errno::OVERFLOW)?;
+            writer.push(&header, name).map_err(|_| Errno::OVERFLOW)?;
         }
-        stream.written()
+        writer.written()
     };
-    context.reply_in(
-        reply,
+    payload.truncate(written);
+    ctx.reply_with_payload(
         &ListxattrResponse {
             size: U32::new(guest_size),
             list_len: U32::new(u32::try_from(written).map_err(|_| Errno::OVERFLOW)?),
         },
-        written,
+        &payload,
     )
 }
 
-fn require_readable(rules: &XattrRules, name: &[u8]) -> Result<(), Errno> {
-    if rules.readable(name) {
-        Ok(())
-    } else {
-        Err(Errno::NODATA)
+fn xattr_flags(raw: u32) -> XattrFlags {
+    let mut flags = XattrFlags::empty();
+    if raw & setxattr_flags::CREATE != 0 {
+        flags |= XattrFlags::CREATE;
     }
-}
-
-fn require_writable(rules: &XattrRules, name: &[u8]) -> Result<(), Errno> {
-    if rules.writable(name) {
-        Ok(())
-    } else {
-        Err(Errno::PERM)
+    if raw & setxattr_flags::REPLACE != 0 {
+        flags |= XattrFlags::REPLACE;
     }
-}
-
-/// An absent ACL has nothing to remove. Only these two names use a read to
-/// distinguish that case from a refused mutation; other names keep their write
-/// verdict even when absent or hidden.
-fn require_removable(
-    rules: &XattrRules,
-    name: &[u8],
-    read: impl FnOnce() -> Result<usize, Errno>,
-) -> Result<(), Errno> {
-    let verdict = require_writable(rules, name);
-    if verdict.is_err()
-        && matches!(
-            name,
-            b"system.posix_acl_access" | b"system.posix_acl_default"
-        )
-    {
-        require_readable(rules, name)?;
-        let _size = read()?;
-    }
-    verdict
-}
-
-fn flags_of(flags: u32) -> rustix::fs::XattrFlags {
-    let mut host = rustix::fs::XattrFlags::empty();
-    if flags & setxattr_flags::CREATE != 0 {
-        host |= rustix::fs::XattrFlags::CREATE;
-    }
-    if flags & setxattr_flags::REPLACE != 0 {
-        host |= rustix::fs::XattrFlags::REPLACE;
-    }
-    host
-}
-
-#[cfg(test)]
-mod tests {
-    use voidport_rules::{XattrSpec, XattrVerdict};
-
-    use super::*;
-
-    #[test]
-    fn the_two_guards_answer_the_errnos_the_design_pins() {
-        let rules = XattrRules::build([
-            XattrSpec::new("user.hidden.*").with_read(XattrVerdict::Deny),
-            XattrSpec::new("security.*").with_write(XattrVerdict::Allow),
-        ])
-        .expect("valid rules");
-
-        assert_eq!(
-            require_readable(&rules, b"user.hidden.x"),
-            Err(Errno::NODATA)
-        );
-        assert_eq!(require_readable(&rules, b"user.plain"), Ok(()));
-        assert_eq!(require_writable(&rules, b"user.plain"), Ok(()));
-        assert_eq!(require_writable(&rules, b"trusted.thing"), Err(Errno::PERM));
-        assert_eq!(require_writable(&rules, b"security.selinux"), Ok(()));
-        assert_eq!(
-            require_writable(&rules, b"system.posix_acl_access"),
-            Err(Errno::PERM)
-        );
-    }
-
-    #[test]
-    fn absent_acls_answer_nodata_and_present_acls_remain_refused() {
-        let rules = XattrRules::build([XattrSpec::new("*").with_write(XattrVerdict::Allow)])
-            .expect("valid rules");
-        for name in [
-            b"system.posix_acl_access".as_slice(),
-            b"system.posix_acl_default",
-        ] {
-            assert_eq!(
-                require_removable(&rules, name, || Err(Errno::NODATA)),
-                Err(Errno::NODATA)
-            );
-            for size in [0, 4] {
-                assert_eq!(
-                    require_removable(&rules, name, || Ok(size)),
-                    Err(Errno::PERM)
-                );
-            }
-            assert_eq!(
-                require_removable(&rules, name, || Err(Errno::ACCESS)),
-                Err(Errno::ACCESS)
-            );
-        }
-    }
-
-    #[test]
-    fn hidden_acls_answer_nodata_without_reading_the_host() {
-        let rules =
-            XattrRules::build([XattrSpec::new("system.posix_acl_*").with_read(XattrVerdict::Deny)])
-                .expect("valid rules");
-        for name in [
-            b"system.posix_acl_access".as_slice(),
-            b"system.posix_acl_default",
-        ] {
-            assert_eq!(
-                require_removable(&rules, name, || panic!("a hidden ACL must not be read")),
-                Err(Errno::NODATA)
-            );
-        }
-    }
-
-    #[test]
-    fn other_names_keep_the_write_verdict_without_a_presence_read() {
-        let rules = XattrRules::default();
-        for (name, expected) in [
-            (b"user.plain".as_slice(), Ok(())),
-            (b"trusted.absent", Err(Errno::PERM)),
-            (b"system.posix_acl_other", Err(Errno::PERM)),
-        ] {
-            assert_eq!(
-                require_removable(&rules, name, || panic!("only ACL names probe presence")),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn create_and_replace_map_one_for_one() {
-        assert_eq!(flags_of(0), rustix::fs::XattrFlags::empty());
-        assert_eq!(
-            flags_of(setxattr_flags::CREATE),
-            rustix::fs::XattrFlags::CREATE
-        );
-        assert_eq!(
-            flags_of(setxattr_flags::REPLACE),
-            rustix::fs::XattrFlags::REPLACE
-        );
-    }
+    flags
 }

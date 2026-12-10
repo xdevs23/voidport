@@ -2850,6 +2850,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "voidport-actor"
+version = "2.0.0-beta15"
+dependencies = [
+ "rustix",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "voidport-bench"
 version = "2.0.0-beta15"
 dependencies = [
@@ -2859,6 +2869,21 @@ dependencies = [
  "serde",
  "serde_json",
  "voidport-test-host",
+]
+
+[[package]]
+name = "voidport-coherence"
+version = "2.0.0-beta15"
+dependencies = [
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "voidport-actor",
+ "voidport-host",
+ "voidport-proto",
+ "voidport-session",
 ]
 
 [[package]]
@@ -2905,6 +2930,30 @@ dependencies = [
  "voidport-test-alloc",
  "voidport-test-host",
  "voidport-test-support",
+ "zerocopy",
+]
+
+[[package]]
+name = "voidport-host"
+version = "2.0.0-beta15"
+dependencies = [
+ "hex",
+ "libc",
+ "linux-raw-sys",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "signal-hook-registry",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "toml",
+ "tracing",
+ "voidport-actor",
+ "voidport-linux-limits",
+ "voidport-proto",
+ "voidport-rules",
  "zerocopy",
 ]
 
@@ -2984,6 +3033,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "voidport-locks"
+version = "2.0.0-beta15"
+dependencies = [
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "voidport-actor",
+ "voidport-host",
+ "voidport-proto",
+]
+
+[[package]]
 name = "voidport-memory"
 version = "2.0.0-beta15"
 dependencies = [
@@ -3056,6 +3119,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "voidport-state"
+version = "2.0.0-beta15"
+dependencies = [
+ "ed25519-dalek",
+ "jsonwebtoken",
+ "percent-encoding",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+ "voidport-actor",
+ "voidport-control",
+ "voidport-host",
+ "voidport-linux-limits",
+ "voidport-proto",
+ "voidport-rules",
+ "voidport-socket",
+]
+
+[[package]]
 name = "voidport-tasks"
 version = "2.0.0-beta15"
 dependencies = [
@@ -3122,6 +3210,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "tokio",
+ "voidport-actor",
  "voidport-control",
  "voidport-memory",
  "voidport-spawn",
@@ -3147,6 +3236,38 @@ dependencies = [
  "voidport-spawn",
  "voidport-test-host",
  "voidport-test-support",
+ "vsock",
+ "zerocopy",
+]
+
+[[package]]
+name = "voidport-transport"
+version = "2.0.0-beta15"
+dependencies = [
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-vsock",
+ "tracing",
+ "vhost",
+ "virtio-bindings",
+ "virtio-queue",
+ "vm-memory",
+ "vmm-sys-util",
+ "voidport-actor",
+ "voidport-control",
+ "voidport-host",
+ "voidport-linux-limits",
+ "voidport-proto",
+ "voidport-session",
+ "voidport-socket",
+ "voidport-spawn",
+ "voidport-vhost",
+ "voidport-vsock",
  "vsock",
  "zerocopy",
 ]
@@ -3210,48 +3331,41 @@ dependencies = [
  "clap",
  "clap_mangen",
  "ed25519-dalek",
- "hex",
- "indexmap",
  "jsonwebtoken",
  "libc",
- "linux-raw-sys",
- "percent-encoding",
  "rustix",
  "sd-notify",
- "serde",
  "serde_json",
- "sha2",
- "signal-hook-registry",
  "thiserror 2.0.20",
  "tokio",
- "tokio-vsock",
  "toml",
  "tracing",
  "tracing-subscriber",
- "uuid",
  "vhost",
  "virtio-bindings",
  "virtio-queue",
  "vm-memory",
  "vmm-sys-util",
+ "voidport-actor",
+ "voidport-coherence",
  "voidport-control",
+ "voidport-host",
  "voidport-keeper",
  "voidport-linux-limits",
- "voidport-memory",
+ "voidport-locks",
  "voidport-proto",
  "voidport-pty",
  "voidport-rules",
  "voidport-session",
  "voidport-socket",
  "voidport-spawn",
- "voidport-tasks",
- "voidport-test-alloc",
+ "voidport-state",
  "voidport-test-host",
  "voidport-test-server",
  "voidport-test-support",
+ "voidport-transport",
  "voidport-tui",
  "voidport-vhost",
- "voidport-vsock",
  "vsock",
  "zerocopy",
 ]

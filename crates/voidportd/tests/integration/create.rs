@@ -170,3 +170,131 @@ fn a_symlink_applies_nothing_to_a_symlink_swapped_in() {
         |client, name| client.symlink(ROOT, name, "target"),
     );
 }
+
+fn run_parallel_checkout_worker(
+    server: &support::RunningServer,
+    barrier: &std::sync::Barrier,
+    worker: usize,
+    files_per_worker: usize,
+    race_rounds: usize,
+) -> Vec<Result<(), i32>> {
+    let mut client = server.mount("plain", "/tree");
+    let root = client
+        .lookup(ROOT, "checkout")
+        .expect("lookup checkout")
+        .node_id;
+    let subdir = client
+        .lookup(root, &format!("sub-{worker}"))
+        .expect("lookup subdir")
+        .node_id;
+
+    let _leader = barrier.wait();
+    for i in 0..files_per_worker {
+        let name = format!("file-{worker}-{i:03}");
+        let payload = format!("worker-{worker}-file-{i:03}");
+        let (_, handle) = client
+            .create(subdir, &name, OFlags::RDWR | OFlags::EXCL, 0o644)
+            .unwrap_or_else(|err| panic!("distinct create {name} failed: {err}"));
+        assert_eq!(
+            client.write(handle, 0, payload.as_bytes()).expect("write"),
+            u32::try_from(payload.len()).expect("payload length fits u32")
+        );
+        client.release(handle).expect("release");
+
+        let shared_name = format!("shared-{worker}-{i:03}");
+        let (_, shared_handle) = client
+            .create(root, &shared_name, OFlags::RDWR | OFlags::EXCL, 0o644)
+            .unwrap_or_else(|err| panic!("distinct shared-dir create {shared_name} failed: {err}"));
+        client.release(shared_handle).expect("release shared");
+    }
+
+    let mut results = Vec::with_capacity(race_rounds);
+    for round in 0..race_rounds {
+        let name = format!("collide-{round:02}");
+        let _leader = barrier.wait();
+        let outcome = client
+            .create(root, &name, OFlags::RDWR | OFlags::EXCL, 0o644)
+            .map(|(_, h)| {
+                client.release(h).expect("release winner");
+            });
+        results.push(outcome);
+    }
+    results
+}
+
+#[test]
+fn parallel_exclusive_create_checkout_never_spurious_eexist() {
+    const WORKERS: usize = 4;
+    const FILES_PER_WORKER: usize = 32;
+    const RACE_ROUNDS: usize = 16;
+
+    let fixture = Fixture::start("parallel-excl-create");
+    let mut setup = fixture.server.mount("plain", "/tree");
+    let checkout = setup
+        .mkdir(ROOT, "checkout", 0o755)
+        .expect("mkdir checkout")
+        .node_id;
+    for worker in 0..WORKERS {
+        setup
+            .mkdir(checkout, &format!("sub-{worker}"), 0o755)
+            .map(drop)
+            .expect("mkdir worker subdir");
+    }
+    drop(setup);
+
+    let barrier = std::sync::Barrier::new(WORKERS);
+    let eexist = -Errno::EXIST.raw_os_error();
+
+    let race_outcomes: Vec<Vec<Result<(), i32>>> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..WORKERS)
+            .map(|worker| {
+                let server = &fixture.server;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    run_parallel_checkout_worker(
+                        server,
+                        barrier,
+                        worker,
+                        FILES_PER_WORKER,
+                        RACE_ROUNDS,
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("worker joined"))
+            .collect()
+    });
+
+    for worker in 0..WORKERS {
+        for i in 0..FILES_PER_WORKER {
+            let expected = format!("worker-{worker}-file-{i:03}");
+            let path = fixture
+                .tree("checkout")
+                .join(format!("sub-{worker}/file-{worker}-{i:03}"));
+            assert_eq!(
+                fs::read(&path).expect("read created file"),
+                expected.as_bytes()
+            );
+        }
+    }
+
+    for round in 0..RACE_ROUNDS {
+        let mut wins = 0usize;
+        let mut exists = 0usize;
+        for worker_results in &race_outcomes {
+            match worker_results[round] {
+                Ok(()) => wins += 1,
+                Err(code) if code == eexist => exists += 1,
+                Err(other) => panic!("round {round} unexpected errno {other}"),
+            }
+        }
+        assert_eq!(wins, 1, "round {round} must have exactly one winner");
+        assert_eq!(
+            exists,
+            WORKERS - 1,
+            "round {round} losers must all get EEXIST"
+        );
+    }
+}

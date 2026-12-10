@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![forbid(unsafe_code)]
+
+use std::io;
+use std::sync::Arc;
+
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use voidport_actor::{
+    ActorRunner, IoPool, MemoryCoordinator, MemoryHandle, raise_nofile_to_os_maximum,
+};
+use voidport_coherence::{
+    CoherenceConfig, CoherenceHandle, CoherenceRunner, spawn_coherence_actor_with_pool,
+};
+use voidport_host::SynthesizedTimes;
+use voidport_locks::{LinuxHostLockBackend, LockHandle, LockRunner, spawn_lock_actor_with_op_pool};
+use voidport_state::{
+    LoadedState, NoopBridge, RecordHome, RuntimeBridge, Signer, Snapshot, StateConfig, StateService,
+};
+use voidport_transport::{
+    AcceptGate, DataListeners, HeldListener, ListenerServices, ListenerSockets,
+};
+
+use super::StartupError;
+use crate::control::service::Service;
+use crate::data::dax::{CoherenceWindowFiles, DaxRouter};
+use crate::data::descriptor_budget::{DescriptorBudget, DescriptorLimit};
+use crate::data::ino::InoHandle;
+use crate::data::metadata::MetadataHandle;
+use crate::data::plane::DataPlane;
+use crate::data::sessions::SessionsHandle;
+use crate::reclaim::{ReleaseSignal, run_reclaim};
+
+pub(super) struct DaemonActors {
+    sessions: SessionsHandle,
+    metadata: MetadataHandle,
+    io_pool: IoPool,
+    sessions_runner: ActorRunner,
+    locks_runner: LockRunner,
+    coherence_runner: CoherenceRunner,
+    state_runner: ActorRunner,
+    budget_runner: ActorRunner,
+    ino_runner: ActorRunner,
+    dax_runner: ActorRunner,
+    metadata_runner: ActorRunner,
+    memory_coordinator: MemoryCoordinator,
+    reclaim_stop: watch::Sender<bool>,
+    reclaim_task: JoinHandle<()>,
+}
+
+async fn stop_runner(name: &'static str, runner: ActorRunner) {
+    if let Err(err) = runner.stop().await {
+        tracing::debug!(actor = name, %err, "actor stopped with error");
+    }
+}
+
+struct SpawnedCore {
+    sessions: SessionsHandle,
+    dax: DaxRouter,
+    coherence: CoherenceHandle,
+    locks: LockHandle,
+    ino: InoHandle,
+    budget: DescriptorBudget,
+    sessions_runner: ActorRunner,
+    dax_runner: ActorRunner,
+    coherence_runner: CoherenceRunner,
+    locks_runner: LockRunner,
+    ino_runner: ActorRunner,
+    budget_runner: ActorRunner,
+}
+
+fn spawn_core(
+    node_budget: Option<std::num::NonZeroUsize>,
+    io_pool: &IoPool,
+    memory: &MemoryHandle,
+    releases: &ReleaseSignal,
+) -> Result<SpawnedCore, StartupError> {
+    let soft = raise_nofile_to_os_maximum()
+        .ok()
+        .and_then(|lim| lim.soft)
+        .unwrap_or(u64::MAX);
+    let (sessions, sessions_runner) = SessionsHandle::spawn(memory);
+    let (dax, dax_runner) = DaxRouter::spawn();
+    let (coherence, coherence_runner) = spawn_coherence_actor_with_pool(
+        io_pool.clone(),
+        Arc::new(sessions.clone()),
+        Arc::new(dax.clone()),
+        CoherenceConfig::default(),
+        Some(memory),
+    )
+    .map_err(StartupError::Runtime)?;
+    let (locks, locks_runner) =
+        spawn_lock_actor_with_op_pool(Arc::new(LinuxHostLockBackend), io_pool.clone())
+            .map_err(StartupError::Runtime)?;
+    let (ino, ino_runner) =
+        InoHandle::spawn(memory, releases.clone()).map_err(StartupError::Runtime)?;
+    let (budget, budget_runner) = DescriptorBudget::spawn(
+        node_budget,
+        DescriptorLimit::reached(soft),
+        io_pool.clone(),
+        memory,
+        releases.clone(),
+    );
+    budget.attach_coherence(coherence.clone());
+    Ok(SpawnedCore {
+        sessions,
+        dax,
+        coherence,
+        locks,
+        ino,
+        budget,
+        sessions_runner,
+        dax_runner,
+        coherence_runner,
+        locks_runner,
+        ino_runner,
+        budget_runner,
+    })
+}
+
+impl SpawnedCore {
+    fn into_actors(
+        self,
+        metadata: MetadataHandle,
+        io_pool: IoPool,
+        state_runner: ActorRunner,
+        metadata_runner: ActorRunner,
+        memory_coordinator: MemoryCoordinator,
+        reclaim: (watch::Sender<bool>, JoinHandle<()>),
+    ) -> DaemonActors {
+        DaemonActors {
+            sessions: self.sessions,
+            metadata,
+            io_pool,
+            sessions_runner: self.sessions_runner,
+            locks_runner: self.locks_runner,
+            coherence_runner: self.coherence_runner,
+            state_runner,
+            budget_runner: self.budget_runner,
+            ino_runner: self.ino_runner,
+            dax_runner: self.dax_runner,
+            metadata_runner,
+            memory_coordinator,
+            reclaim_stop: reclaim.0,
+            reclaim_task: reclaim.1,
+        }
+    }
+}
+
+impl DaemonActors {
+    pub(super) async fn start(
+        state_config: StateConfig,
+        loaded: LoadedState,
+        signer: Signer,
+        record_home: RecordHome,
+        listeners: Vec<HeldListener>,
+        sockets: Arc<dyn ListenerSockets>,
+        runtime: (IoPool, MemoryHandle, MemoryCoordinator),
+    ) -> Result<(Arc<Service>, StateService, DataListeners<DataPlane>, Self), StartupError> {
+        let (io_pool, memory, memory_coordinator) = runtime;
+        let fallback_snapshot = Arc::new(Snapshot {
+            document: loaded.document.clone(),
+            registry: loaded.registry.clone(),
+        });
+        let (releases, released_rx) = ReleaseSignal::new();
+        let dax_window_len = u64::try_from(rustix::param::page_size())
+            .map_err(|_| StartupError::Runtime(io::Error::other("invalid page size")))?;
+        let core = spawn_core(
+            loaded.document.server.node_descriptor_budget,
+            &io_pool,
+            &memory,
+            &releases,
+        )?;
+        let (metadata, metadata_runner) =
+            MetadataHandle::spawn(record_home, io_pool.clone(), &memory);
+        let (state, state_runner) = StateService::spawn_with_memory(
+            state_config,
+            loaded,
+            io_pool.clone(),
+            Arc::new(NoopBridge),
+            &memory,
+        )
+        .map_err(StartupError::StateService)?;
+        core.sessions.attach_services(
+            core.coherence.clone(),
+            core.locks.clone(),
+            state.clone(),
+            metadata.clone(),
+        );
+        let accept_gate = AcceptGate::new(Arc::new(core.budget.clone()));
+        let (listeners_slot, _) = watch::channel(None);
+        let (listeners_info_tx, listeners_info_rx) = watch::channel(Vec::new());
+        let plane = Arc::new(DataPlane {
+            state: state.clone(),
+            sessions: core.sessions.clone(),
+            coherence: core.coherence.clone(),
+            locks: core.locks.clone(),
+            ino: core.ino.clone(),
+            budget: core.budget.clone(),
+            metadata: metadata.clone(),
+            dax: core.dax.clone(),
+            io_pool: io_pool.clone(),
+            signer: Arc::new(signer),
+            synthesized_times: SynthesizedTimes::at_startup(),
+            accept_gate: accept_gate.clone(),
+            releases,
+            listeners_slot,
+            listeners_info_tx,
+        });
+        if state
+            .attach_bridge(Arc::clone(&plane) as Arc<dyn RuntimeBridge>)
+            .is_err()
+        {
+            tracing::warn!("state actor stopped before attaching runtime bridge");
+        }
+        let data = DataListeners::new(
+            listeners,
+            ListenerServices {
+                handler: Arc::clone(&plane),
+                sockets,
+                io_pool: io_pool.clone(),
+                memory: Some(memory.clone()),
+                accept_gate,
+                window_files: Arc::new(CoherenceWindowFiles::new(core.coherence.mapped_files())),
+                dax_window_len,
+            },
+        );
+        plane.attach_listeners(data.controller());
+        plane.refresh_listeners_info().await;
+        let (reclaim_stop, stop_rx) = watch::channel(false);
+        let reclaim_task = tokio::spawn(run_reclaim(
+            memory.clone(),
+            io_pool.clone(),
+            released_rx,
+            stop_rx,
+        ));
+        let service = Arc::new(Service::from_daemon(
+            state.clone(),
+            fallback_snapshot,
+            core.sessions.clone(),
+            core.locks.clone(),
+            memory,
+            listeners_info_rx,
+            tokio::runtime::Handle::current(),
+        ));
+        let actors = core.into_actors(
+            metadata,
+            io_pool,
+            state_runner,
+            metadata_runner,
+            memory_coordinator,
+            (reclaim_stop, reclaim_task),
+        );
+        Ok((service, state, data, actors))
+    }
+
+    pub(super) async fn stop(self) {
+        self.sessions.stop_all().await;
+        self.reclaim_stop.send_modify(|s| *s = true);
+        if let Err(err) = self.reclaim_task.await {
+            tracing::debug!(%err, "reclaim task ended with error");
+        }
+        stop_runner("sessions", self.sessions_runner).await;
+        if let Err(err) = self.locks_runner.stop().await {
+            tracing::debug!(%err, "locks actor stopped with error");
+        }
+        if let Err(err) = self.coherence_runner.stop().await {
+            tracing::debug!(%err, "coherence actor stopped with error");
+        }
+        stop_runner("state", self.state_runner).await;
+        stop_runner("budget", self.budget_runner).await;
+        stop_runner("ino", self.ino_runner).await;
+        stop_runner("dax", self.dax_runner).await;
+        self.metadata.flush_all().await;
+        stop_runner("metadata", self.metadata_runner).await;
+        self.memory_coordinator.stop().await;
+        self.io_pool.close().await;
+    }
+}

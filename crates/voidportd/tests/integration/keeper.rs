@@ -282,6 +282,48 @@ fn regions_of_another_device_that_cannot_be_mapped_leave_the_keeper_serving() {
     fixture.end_keeper();
 }
 
+#[test]
+fn overlapping_unmapped_foreign_regions_leave_the_keeper_serving() {
+    let (mut fixture, qemu) = Fixture::start("keeper-overlapping-foreign-regions");
+    let (memory, file) = guest_memory();
+    let mut device =
+        Device::set_up_taking(qemu, &memory, &file, 1, FEATURES, MEMORY_SLOTS_PROTOCOL);
+    device
+        .frontend
+        .set_hdr_flags(VhostUserHeaderFlag::NEED_REPLY);
+    hello_once_served(&mut device, &fixture, 1);
+    let foreign = ForeignRegions::new();
+    let [first, second] = foreign.regions();
+    let overlapping = vhost::VhostUserMemoryRegionInfo {
+        guest_phys_addr: first.guest_phys_addr,
+        memory_size: first.memory_size,
+        userspace_addr: second.userspace_addr,
+        mmap_offset: 0,
+        mmap_handle: second.mmap_handle,
+    };
+
+    for region in [first, overlapping] {
+        device
+            .frontend
+            .add_mem_region(&region)
+            .expect("the keeper accepts overlapping unmapped foreign regions");
+    }
+    hello_once_served(&mut device, &fixture, 2);
+    fixture.kill_voidportd();
+    fixture.start_voidportd();
+    hello_once_served(&mut device, &fixture, 3);
+    for region in [first, overlapping] {
+        device
+            .frontend
+            .remove_mem_region(&region)
+            .expect("the keeper removes overlapping unmapped foreign regions");
+    }
+    hello_once_served(&mut device, &fixture, 4);
+
+    drop(device);
+    fixture.end_keeper();
+}
+
 fn wait_for_lock(
     device: &mut Device<'_>,
     fixture: &Fixture,

@@ -13,6 +13,7 @@ use voidport_control::{
     NamespaceSpec, OwnershipSpec, PathResolution, PermissionMode, Reply, Request, Response, Rule,
     RuleKey, ShareMode, UnmappedPolicy, XattrRule, XattrVerdict,
 };
+use voidport_spawn::Program;
 use voidport_test_support::create_directory;
 use voidportd::control::{CONTROL_SOCKET_MODE, ControlSocket, socket::BindError};
 use voidportd::daemon::{DaemonConfig, StartupError};
@@ -403,6 +404,92 @@ fn resolve_reports_how_a_lookup_of_each_path_would_end() {
         path: "docs/x".to_owned(),
     });
     assert_eq!(refused.code, ErrorCode::InvalidRequest);
+}
+
+#[test]
+fn resolve_reports_names_file_allowlist_grafts_and_fallback_rules() {
+    let directory = temp("resolve-allowlist");
+    let store = directory.directory("store");
+    let base = directory.directory("base");
+    let names_file = directory.write("closure", "2p8x-glibc\n8m1q-bash\n");
+    let server = server(
+        &directory,
+        &format!(
+            r#"
+[[namespaces]]
+name = "vm"
+
+[[namespaces.rules]]
+path = "/nix/store"
+mode = "ro"
+target = "{store}"
+names_file = "{names}"
+"#,
+            store = store.display(),
+            names = names_file.display(),
+        ),
+    );
+    let mut client = server.connect();
+    let resolve = |client: &mut support::ControlClient, path: &str| {
+        client.expect_ok(&Request::Resolve {
+            namespace: name("vm"),
+            path: path.to_owned(),
+        })
+    };
+
+    assert_eq!(
+        resolve(&mut client, "/nix/store"),
+        Reply::Resolution {
+            resolution: PathResolution::Synthesized {},
+        }
+    );
+    assert_eq!(
+        resolve(&mut client, "/nix/store/8m1q-bash"),
+        Reply::Resolution {
+            resolution: PathResolution::Host {
+                mode: AdmittedMode::Ro,
+                host_path: store.join("8m1q-bash").display().to_string(),
+            },
+        }
+    );
+    assert_eq!(
+        resolve(&mut client, "/nix/store/2p8x-glibc/lib/libc.so.6"),
+        Reply::Resolution {
+            resolution: PathResolution::Host {
+                mode: AdmittedMode::Ro,
+                host_path: store.join("2p8x-glibc/lib/libc.so.6").display().to_string(),
+            },
+        }
+    );
+    assert_eq!(
+        resolve(&mut client, "/nix/store/unlisted"),
+        Reply::Resolution {
+            resolution: PathResolution::Absent {},
+        }
+    );
+
+    client.apply(&Request::RuleAdd {
+        namespace: name("vm"),
+        rule: Rule::new("/nix/store", ShareMode::Rw).with_target(base.display().to_string()),
+    });
+    assert_eq!(
+        resolve(&mut client, "/nix/store/8m1q-bash"),
+        Reply::Resolution {
+            resolution: PathResolution::Host {
+                mode: AdmittedMode::Ro,
+                host_path: store.join("8m1q-bash").display().to_string(),
+            },
+        }
+    );
+    assert_eq!(
+        resolve(&mut client, "/nix/store/unlisted"),
+        Reply::Resolution {
+            resolution: PathResolution::Host {
+                mode: AdmittedMode::Rw,
+                host_path: base.join("unlisted").display().to_string(),
+            },
+        }
+    );
 }
 
 /// An outside program parses this reply, so its spelling is part of the protocol.
@@ -965,4 +1052,40 @@ fn the_state_files_control_socket_is_used_when_the_command_line_is_silent() {
     assert_eq!(server.socket(), configured);
     let mut client = server.connect();
     drop(client.expect_ok(&Request::NamespaceList {}));
+}
+
+#[test]
+fn binaries_report_exact_crate_version_including_prerelease() {
+    let expected = env!("CARGO_PKG_VERSION");
+
+    let daemon_path = Path::new(env!("CARGO_BIN_EXE_voidportd"));
+    let daemon_out = Program::new(daemon_path)
+        .arg("--version")
+        .output()
+        .expect("run voidportd --version");
+    assert!(
+        daemon_out.status.success(),
+        "voidportd --version failed: {}",
+        String::from_utf8_lossy(&daemon_out.stderr)
+    );
+    let daemon_stdout = String::from_utf8_lossy(&daemon_out.stdout);
+    assert_eq!(daemon_stdout.trim(), format!("voidportd {expected}"));
+
+    let ctl_path = daemon_path
+        .parent()
+        .expect("binary directory")
+        .join("voidport-ctl");
+    if ctl_path.exists() {
+        let ctl_out = Program::new(&ctl_path)
+            .arg("--version")
+            .output()
+            .expect("run voidport-ctl --version");
+        assert!(
+            ctl_out.status.success(),
+            "voidport-ctl --version failed: {}",
+            String::from_utf8_lossy(&ctl_out.stderr)
+        );
+        let ctl_stdout = String::from_utf8_lossy(&ctl_out.stdout);
+        assert_eq!(ctl_stdout.trim(), format!("voidport-ctl {expected}"));
+    }
 }

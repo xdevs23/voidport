@@ -8,8 +8,17 @@ use rustix::fs::{FlockOperation, OFlags, flock};
 use rustix::io::Errno;
 use support::Dial as _;
 use support::fixture::Fixture;
-use support::wire::{ROOT, WireClient, status, whole_file_lock};
-use voidport_proto::ops::file::{LockDomain, SetlkRequest, SetlkResponse, lock_type, setlk_flags};
+use support::wire::{
+    ROOT, ShareNotification, WireClient, decode_notification, host_writer, open_request, recall_of,
+    status, whole_file_lock,
+};
+use voidport_proto::frame::FrameKind;
+use voidport_proto::message::ResponseOutcome;
+use voidport_proto::ops::file::{
+    FileLock, LockDomain, OpenResponse, ReadInto, ReadRequest, SetlkRequest, SetlkResponse,
+    lock_type, setlk_flags,
+};
+use voidport_proto::ops::recall::RecalledRequest;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 /// The guest derives the lock holder id of a `flock(2)` lock from the address
@@ -20,6 +29,23 @@ const REUSED_OWNER: u64 = 7;
 
 fn flock_whole(client: &mut WireClient, handle: u64, owner: u64, kind: u32) -> Result<(), i32> {
     client.flock(handle, whole_file_lock(owner, kind), false)
+}
+
+fn range_lock(owner: u64, kind: u32, start: u64, end: u64) -> FileLock {
+    FileLock {
+        start: U64::new(start),
+        end: U64::new(end),
+        lock_type: U32::new(kind),
+        pid: U32::ZERO,
+        owner: U64::new(owner),
+    }
+}
+
+fn parked_lock_requests(fixture: &Fixture) -> usize {
+    let sessions = fixture.server.service().sessions();
+    let mut total = 0;
+    sessions.walk(|session| total += session.locks().waiting_requests());
+    total
 }
 
 #[test]
@@ -268,5 +294,423 @@ fn a_waiting_flock_on_a_synthesized_directory_is_granted_once_the_holder_release
         waiter.receive_status::<SetlkResponse>(),
         (waiting, 0),
         "the waiting lock is granted"
+    );
+}
+
+#[test]
+fn non_blocking_record_and_flock_locks_do_not_deadlock_sibling_give_way() {
+    let fixture = Fixture::start("nonblocking-lock-give-way");
+    let mut holder = fixture.server.mount("plain", "/tree");
+    let mut other = fixture.server.mount("plain", "/tree");
+    other.lease_files();
+
+    let holder_file = holder.lookup(ROOT, "data.bin").expect("resolves").node_id;
+    let held = holder.open(holder_file, OFlags::RDWR).expect("opens");
+    holder
+        .setlk(held, whole_file_lock(1, lock_type::WRITE), false)
+        .expect("takes non-blocking record lock");
+
+    let other_file = other.lookup(ROOT, "data.bin").expect("resolves").node_id;
+    let sibling = other.open(other_file, OFlags::RDWR).expect("opens");
+    assert_eq!(
+        other.setlk(sibling, whole_file_lock(2, lock_type::WRITE), false),
+        Err(status::AGAIN),
+        "holder record lock stays held on host after sibling give-way"
+    );
+    assert_eq!(
+        other.setlk(sibling, whole_file_lock(2, lock_type::READ), false),
+        Err(status::AGAIN),
+        "holder exclusive record lock blocks sibling shared lock after give-way"
+    );
+    assert_eq!(other.read(sibling, 0, 10).expect("reads"), b"0123456789");
+    assert_eq!(other.write(sibling, 0, b"BB").expect("writes"), 2);
+    assert_eq!(holder.read(held, 0, 2).expect("holder reads"), b"BB");
+    assert_eq!(holder.write(held, 0, b"AA").expect("holder writes"), 2);
+    holder
+        .setlk(held, whole_file_lock(1, lock_type::UNLOCK), false)
+        .expect("unlocks record lock");
+    other
+        .setlk(sibling, whole_file_lock(2, lock_type::WRITE), false)
+        .expect("sibling acquires record lock after unlock");
+    other
+        .setlk(sibling, whole_file_lock(2, lock_type::UNLOCK), false)
+        .expect("sibling unlocks record lock");
+    other.release(sibling).expect("releases sibling");
+
+    flock_whole(&mut holder, held, 1, lock_type::WRITE).expect("takes non-blocking flock");
+    let sibling = other.open(other_file, OFlags::RDWR).expect("reopens");
+    assert_eq!(
+        flock_whole(&mut other, sibling, 2, lock_type::WRITE),
+        Err(status::AGAIN),
+        "holder flock stays held on host after sibling give-way"
+    );
+    assert_eq!(
+        flock_whole(&mut other, sibling, 2, lock_type::READ),
+        Err(status::AGAIN),
+        "holder exclusive flock blocks sibling shared flock after give-way"
+    );
+    assert_eq!(other.read(sibling, 0, 2).expect("reads"), b"AA");
+    assert_eq!(other.write(sibling, 0, b"FF").expect("writes"), 2);
+    assert_eq!(holder.read(held, 0, 2).expect("holder reads"), b"FF");
+    assert_eq!(holder.write(held, 0, b"GG").expect("holder writes"), 2);
+    flock_whole(&mut holder, held, 1, lock_type::UNLOCK).expect("unlocks flock");
+    flock_whole(&mut other, sibling, 2, lock_type::WRITE).expect("sibling acquires flock");
+    flock_whole(&mut other, sibling, 2, lock_type::UNLOCK).expect("sibling unlocks flock");
+    other.release(sibling).expect("releases sibling");
+    holder.release(held).expect("releases holder");
+}
+
+#[test]
+fn ro_and_rw_handles_sharing_coherence_fd_preserve_record_locks_on_host() {
+    let fixture = Fixture::start("shared-fd-lock-token");
+    let mut guest = fixture.server.mount("plain", "/tree");
+    let mut other = fixture.server.mount("plain", "/tree");
+
+    let g_file = guest.lookup(ROOT, "data.bin").expect("resolves").node_id;
+    let o_file = other.lookup(ROOT, "data.bin").expect("resolves").node_id;
+    let other_h = other.open(o_file, OFlags::RDWR).expect("opens other");
+
+    let rw = guest.open(g_file, OFlags::RDWR).expect("opens rw");
+    let ro = guest.open(g_file, OFlags::RDONLY).expect("opens ro");
+
+    guest
+        .setlk(ro, range_lock(1, lock_type::READ, 0, 3), false)
+        .expect("ro handle takes read lock");
+    guest
+        .setlk(rw, range_lock(2, lock_type::WRITE, 5, 8), false)
+        .expect("rw handle takes write lock on another range");
+
+    assert_eq!(
+        other.setlk(other_h, range_lock(9, lock_type::WRITE, 0, 3), false),
+        Err(status::AGAIN),
+        "read lock on [0, 3] remains held on host when rw handle locks [5, 8]"
+    );
+    assert_eq!(
+        other.setlk(other_h, range_lock(9, lock_type::READ, 5, 8), false),
+        Err(status::AGAIN),
+        "write lock on [5, 8] is held on host"
+    );
+
+    guest.release_unlocking(ro, 1).expect("releases ro");
+    guest.release_unlocking(rw, 2).expect("releases rw");
+
+    let ro2 = guest.open(g_file, OFlags::RDONLY).expect("opens ro first");
+    guest
+        .setlk(ro2, range_lock(3, lock_type::READ, 0, 3), false)
+        .expect("ro handle takes read lock before widening");
+    let rw2 = guest
+        .open(g_file, OFlags::RDWR)
+        .expect("widens shared fd to rw");
+    guest
+        .setlk(rw2, range_lock(4, lock_type::WRITE, 5, 8), false)
+        .expect("rw handle takes write lock after fd upgrade");
+
+    assert_eq!(
+        other.setlk(other_h, range_lock(9, lock_type::WRITE, 0, 3), false),
+        Err(status::AGAIN),
+        "read lock survives real fd upgrade from RO to RW"
+    );
+    assert_eq!(
+        other.setlk(other_h, range_lock(9, lock_type::READ, 5, 8), false),
+        Err(status::AGAIN),
+        "write lock after upgrade is held on host"
+    );
+
+    guest.release_unlocking(ro2, 3).expect("releases ro2");
+    guest.release_unlocking(rw2, 4).expect("releases rw2");
+    other.release(other_h).expect("releases other");
+}
+
+#[test]
+fn page_cache_fill_succeeds_after_sibling_give_way_while_holding_lock() {
+    let fixture = Fixture::start("page-fill-while-locked");
+    assert!(
+        support::grants_leases(fixture.graft_root()),
+        "the fixture filesystem grants leases"
+    );
+    let mut holder = fixture.server.mount("plain", "/tree");
+    let mut other = fixture.server.mount("plain", "/tree");
+    let holder_file = holder.lookup(ROOT, "data.bin").expect("resolves").node_id;
+    holder.lease_files();
+
+    let (held, flags) = holder
+        .open_replying(holder_file, OFlags::RDWR)
+        .expect("opens cached");
+    assert_eq!(flags, 0, "holder took a cached write lease");
+
+    holder
+        .setlk(held, whole_file_lock(1, lock_type::WRITE), false)
+        .expect("holder takes non-blocking write record lock");
+
+    let other_file = other.lookup(ROOT, "data.bin").expect("resolves").node_id;
+    let opening = other.send(other_file, &open_request(OFlags::RDWR), &[]);
+    let recall = recall_of(&mut holder, holder_file);
+    holder
+        .recalled(holder_file, recall)
+        .expect("holder acks give-way recall");
+
+    let open_msg = other.receive_message().expect("other open completes");
+    let open_frame = open_msg.parsed();
+    assert_eq!(open_frame.request_id(), opening);
+    let ResponseOutcome::Success(opened) = open_frame
+        .response::<OpenResponse>()
+        .expect("valid open response")
+    else {
+        panic!("sibling open succeeds");
+    };
+    let sibling = opened.body().handle.get();
+
+    assert_eq!(
+        other.setlk(sibling, whole_file_lock(2, lock_type::WRITE), false),
+        Err(status::AGAIN),
+        "holder lock remains active on host after give-way"
+    );
+
+    let fill_req = holder.send(0, &ReadRequest::new(held, 0, 10, ReadInto::PageCache), &[]);
+    let mut fill_data = None;
+    let mut stale_recall = None;
+    while fill_data.is_none() || stale_recall.is_none() {
+        let received = holder.receive_message().expect("holder receives");
+        let frame = received.parsed();
+        if frame.kind() == FrameKind::Notification {
+            let ShareNotification::Recall {
+                node_id, recall, ..
+            } = decode_notification(&received)
+            else {
+                panic!("expected stale pages recall");
+            };
+            assert_eq!(node_id, holder_file);
+            stale_recall = Some(recall);
+        } else {
+            assert_eq!(frame.request_id(), fill_req);
+            assert_eq!(frame.status(), Ok(0));
+            fill_data = Some(received.pieces.concat());
+        }
+    }
+    assert_eq!(fill_data.as_deref(), Some(b"0123456789".as_slice()));
+    holder
+        .recalled(holder_file, stale_recall.expect("stale recall"))
+        .expect("acks stale pages recall");
+
+    let probe = other.send(
+        0,
+        &SetlkRequest {
+            handle: U64::new(sibling),
+            lock: whole_file_lock(2, lock_type::WRITE),
+            flags: U32::new(LockDomain::Record.flags()),
+            reserved: U32::ZERO,
+        },
+        &[],
+    );
+    let give_way_recall = recall_of(&mut holder, holder_file);
+    holder
+        .recalled(holder_file, give_way_recall)
+        .expect("holder acks second give-way recall");
+    assert_eq!(
+        other.receive_status::<SetlkResponse>(),
+        (probe, status::AGAIN),
+        "holder lock stays active through page-cache fill"
+    );
+
+    holder
+        .setlk(held, whole_file_lock(1, lock_type::UNLOCK), false)
+        .expect("unlocks holder");
+    other
+        .setlk(sibling, whole_file_lock(2, lock_type::WRITE), false)
+        .expect("sibling acquires lock after holder unlocks");
+    other
+        .setlk(sibling, whole_file_lock(2, lock_type::UNLOCK), false)
+        .expect("unlocks sibling");
+    holder.release(held).expect("releases holder");
+    other.release(sibling).expect("releases sibling");
+}
+
+#[test]
+fn open_with_o_trunc_truncates_existing_regular_file() {
+    let fixture = Fixture::start("open-trunc-regular");
+    let mut guest = fixture.server.mount("plain", "/tree");
+    let path = fixture.tree("data.bin");
+    let file = guest.lookup(ROOT, "data.bin").expect("resolves").node_id;
+
+    let h1 = guest
+        .open(file, OFlags::WRONLY | OFlags::TRUNC)
+        .expect("opens with O_TRUNC");
+    assert_eq!(guest.getattr(file).expect("stat").size.get(), 0);
+    assert_eq!(std::fs::read(&path).expect("reads host"), b"");
+    assert_eq!(guest.write(h1, 0, b"hello").expect("writes"), 5);
+    guest.release(h1).expect("releases h1");
+    assert_eq!(std::fs::read(&path).expect("reads host"), b"hello");
+
+    let ro = guest.open(file, OFlags::RDONLY).expect("opens ro");
+    let h2 = guest
+        .open(file, OFlags::WRONLY | OFlags::TRUNC)
+        .expect("opens with O_TRUNC while ro open");
+    assert_eq!(guest.getattr(file).expect("stat").size.get(), 0);
+    assert_eq!(guest.read(ro, 0, 16).expect("reads ro"), b"");
+    assert_eq!(guest.write(h2, 0, b"world").expect("writes"), 5);
+    guest.release(ro).expect("releases ro");
+    guest.release(h2).expect("releases h2");
+    assert_eq!(std::fs::read(&path).expect("reads host"), b"world");
+
+    guest.lease_files();
+    let rw = guest.open(file, OFlags::RDWR).expect("opens leased rw");
+    assert_eq!(guest.read(rw, 0, 16).expect("reads"), b"world");
+    let h3 = guest
+        .open(file, OFlags::WRONLY | OFlags::TRUNC)
+        .expect("opens with O_TRUNC while leased rw open");
+    assert_eq!(guest.getattr(file).expect("stat").size.get(), 0);
+    assert_eq!(guest.read(rw, 0, 16).expect("reads truncated"), b"");
+    guest.release(h3).expect("releases h3");
+    guest.release(rw).expect("releases rw");
+    guest.relinquish().expect("relinquishes leases");
+    assert_eq!(std::fs::read(&path).expect("reads host"), b"");
+}
+
+#[test]
+fn blocking_setlk_remains_cancellable_after_page_recall() {
+    let fixture = Fixture::start("cancel-lock-after-recall");
+    assert!(
+        support::grants_leases(fixture.graft_root()),
+        "the fixture filesystem grants leases"
+    );
+    let recall_path = fixture.tree("recall_target.bin");
+    std::fs::write(&recall_path, b"recall-me").expect("creates recall target");
+
+    let mut waiter = fixture.server.mount("plain", "/tree");
+    let mut other = fixture.server.mount("plain", "/tree");
+    let recall_node = waiter
+        .lookup(ROOT, "recall_target.bin")
+        .expect("resolves recall target")
+        .node_id;
+    let lock_node = waiter.lookup(ROOT, "data.bin").expect("resolves").node_id;
+    waiter.lease_files();
+
+    let (recall_h, recall_flags) = waiter
+        .open_replying(recall_node, OFlags::RDONLY)
+        .expect("opens recall target leased");
+    assert_eq!(recall_flags, 0, "took read lease on recall target");
+
+    let other_node = other.lookup(ROOT, "data.bin").expect("resolves").node_id;
+    let other_h = other.open(other_node, OFlags::RDWR).expect("opens other");
+    other
+        .setlk(other_h, whole_file_lock(1, lock_type::WRITE), false)
+        .expect("other takes write lock");
+
+    let waiter_h = waiter
+        .open(lock_node, OFlags::RDWR)
+        .expect("opens lock file");
+
+    let parked_before = parked_lock_requests(&fixture);
+    let waiting_req = waiter.send(
+        0,
+        &SetlkRequest {
+            handle: U64::new(waiter_h),
+            lock: whole_file_lock(2, lock_type::WRITE),
+            flags: U32::new(setlk_flags::WAIT | LockDomain::Record.flags()),
+            reserved: U32::ZERO,
+        },
+        &[],
+    );
+    fixture
+        .server
+        .until(|| parked_lock_requests(&fixture) == parked_before + 1);
+    waiter.assert_getattr_answered(ROOT);
+    let conflict = other
+        .getlk(other_h, whole_file_lock(99, lock_type::WRITE))
+        .expect("getlk probes held lock");
+    assert_eq!(
+        conflict.lock_type.get(),
+        lock_type::WRITE,
+        "other still holds the conflicting write lock while waiter is parked"
+    );
+
+    let host_open = host_writer(&recall_path);
+    assert_eq!(
+        host_open.err().and_then(|e| Errno::from_io_error(&e)),
+        Some(Errno::WOULDBLOCK),
+        "host writer breaks the read lease"
+    );
+    let recall_id = recall_of(&mut waiter, recall_node);
+    let ack_req = waiter.send(
+        recall_node,
+        &RecalledRequest {
+            recall: U64::new(recall_id),
+        },
+        &[],
+    );
+    let ack_msg = waiter.receive_message().expect("recalled ack reply");
+    let ack_frame = ack_msg.parsed();
+    assert_eq!(ack_frame.request_id(), ack_req);
+    assert_eq!(ack_frame.status(), Ok(0));
+    assert_eq!(
+        parked_lock_requests(&fixture),
+        parked_before + 1,
+        "blocking setlk remains parked after page recall ack"
+    );
+
+    waiter.cancel(waiting_req);
+    let cancelled_msg = waiter.receive_message().expect("cancelled setlk reply");
+    let cancelled_frame = cancelled_msg.parsed();
+    assert_eq!(cancelled_frame.request_id(), waiting_req);
+    assert_eq!(
+        cancelled_frame.status(),
+        Ok(status::INTR),
+        "blocking setlk remains cancellable after a page recall"
+    );
+    fixture
+        .server
+        .until(|| parked_lock_requests(&fixture) == parked_before);
+
+    other
+        .setlk(other_h, whole_file_lock(1, lock_type::UNLOCK), false)
+        .expect("other unlocks");
+    other.release(other_h).expect("releases other");
+    waiter
+        .release(waiter_h)
+        .expect("releases waiter lock handle");
+    waiter.release(recall_h).expect("releases recall handle");
+}
+
+#[test]
+fn o_trunc_on_non_regular_files_does_not_strip_privileged_bits_or_truncate() {
+    let fixture = Fixture::start("open-non-regular-trunc");
+    let mut guest = fixture.server.mount("plain", "/tree");
+
+    let fifo = guest
+        .mknod(
+            ROOT,
+            "pipe.fifo",
+            rustix::fs::FileType::Fifo.as_raw_mode() | 0o4644,
+        )
+        .expect("creates setuid fifo")
+        .node_id;
+    let enxio = -Errno::NXIO.raw_os_error();
+    assert_eq!(
+        guest.open(fifo, OFlags::WRONLY | OFlags::NONBLOCK),
+        Err(enxio),
+        "opening a FIFO O_WRONLY|O_NONBLOCK with no reader returns ENXIO"
+    );
+    let h = guest
+        .open(fifo, OFlags::RDWR | OFlags::TRUNC)
+        .expect("opening a FIFO O_RDWR|O_TRUNC succeeds");
+    assert_eq!(
+        guest.getattr(fifo).expect("stat fifo").mode.get() & 0o7777,
+        0o4644,
+        "O_TRUNC on a FIFO must not strip privileged bits"
+    );
+    guest.release(h).expect("releases fifo");
+
+    let link = guest
+        .symlink(ROOT, "data.link", "data.bin")
+        .expect("creates symlink")
+        .node_id;
+    assert!(
+        guest.open(link, OFlags::WRONLY | OFlags::TRUNC).is_err(),
+        "opening a symlink node with O_TRUNC fails cleanly"
+    );
+    assert_eq!(
+        std::fs::read(fixture.tree("data.bin")).expect("reads target"),
+        b"0123456789",
+        "O_TRUNC on a non-regular symlink node must not truncate its target"
     );
 }

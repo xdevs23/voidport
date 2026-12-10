@@ -1,79 +1,76 @@
-//! A channel of a virtio device maps ranges of its open files into the window
-//! of the device. A stream has no window.
+// SPDX-License-Identifier: AGPL-3.0-only
 
 use rustix::io::Errno;
-use voidport_proto::message::Request;
+use voidport_coherence::{CoherenceError, DaxMapRequest};
+use voidport_locks::LockKind;
+use voidport_proto::frame::Frame;
 use voidport_proto::ops::dax::{
     MapWindowRequest, MapWindowResponse, UnmapWindowRequest, UnmapWindowResponse, WindowAccess,
 };
-use voidport_vhost::window_files::FileId;
+use voidport_transport::FrameOutcome;
 
-use super::file::file_of;
-use super::{Context, OpResult, Reply};
-use crate::data::cache::Unserved;
-use crate::data::virtio::dax::{FileRange, WindowRange};
-use crate::host::lock::LockKind;
+use super::OpCtx;
+use crate::data::ResultTraceExt as _;
 
-/// The handle is held until the frontend has answered, so its descriptor
-/// stays open while the frontend maps it. A range past the end of the file
-/// is refused: QEMU 11.1.2 (`qemu_ram_alloc_from_fd`) extends a file shorter
-/// than the end of the range it maps. So the map counts in the files of the
-/// windows before the size is read, which keeps a cut of the file waiting
-/// until the frontend answered ([`crate::data::window_files`]).
-pub(super) fn map_window(
-    context: &Context<'_>,
-    request: Request<'_, MapWindowRequest>,
-) -> Result<Reply, Unserved> {
-    let window = context.window.ok_or(Errno::NODEV)?;
-    let body = request.body();
+pub async fn map_window(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
+    let channel = ctx.dax_window.ok_or(Errno::NODEV)?;
+    let req = frame
+        .request::<MapWindowRequest>()
+        .map_err(|_| Errno::INVAL)?;
+    let body = req.body();
     let access = body.access();
-    let file = file_of(context.session, body.handle.get())?;
-    // The guest maps a slot of the window write-back, so its CPU reads the
-    // bytes of the file whatever the frontend was told: every mapping grants
-    // reading, and a handle that may not read maps nothing.
-    let permitted = |kind| file.access().permits(kind);
-    if !permitted(LockKind::Read)
-        || (access == WindowAccess::ReadWrite && !permitted(LockKind::Write))
-    {
-        return Err(Errno::ACCESS.into());
+    let handle = ctx.session.file_handle(body.handle.get()).await?;
+    let readable = handle.access.permits(LockKind::Read);
+    let writable = handle.access.permits(LockKind::Write);
+    if !readable || (access == WindowAccess::ReadWrite && !writable) {
+        return Err(Errno::ACCESS);
     }
-    let io = file.mapping()?;
-    let node = file.grant().ok_or(Errno::NODEV)?.session_node();
-    let in_flight = context
-        .session
-        .leases()
-        .window_files()
-        .start_map(FileId::of(io.fd())?, node)?;
-    let (file_offset, len) = (body.file_offset.get(), body.len.get());
-    let size = u64::try_from(rustix::fs::fstat(io.fd())?.st_size).map_err(|_| Errno::INVAL)?;
-    if file_offset.checked_add(len).is_none_or(|end| end > size) {
-        return Err(Errno::INVAL.into());
-    }
-    window.map(
-        WindowRange {
-            offset: body.window_offset.get(),
-            len,
-        },
-        FileRange {
-            fd: io.fd(),
-            fd_read_only: !io.description().writable(),
-            offset: file_offset,
+    ctx.plane
+        .coherence
+        .mark_open_used(
+            ctx.session.coherence_session(),
+            handle.identity.host_identity(),
+            handle.epoch,
+        )
+        .await
+        .or_trace("coherence stopped before mark_open_used");
+    let fallback_fd = handle.own_fd;
+    ctx.plane
+        .coherence
+        .map_window(DaxMapRequest {
+            session: ctx.session.coherence_session(),
+            channel,
+            identity: handle.identity.host_identity(),
+            node_id: handle.node_id,
+            file_offset: body.file_offset.get(),
+            window_offset: body.window_offset.get(),
+            len: body.len.get(),
             access,
-            in_flight: &in_flight,
-        },
-    )?;
-    Ok(context.reply(&MapWindowResponse)?)
+            handle_cached: handle.cached,
+            handle_readable: readable,
+            handle_writable: writable,
+            fallback_fd,
+        })
+        .await
+        .map_err(CoherenceError::to_errno)?;
+    ctx.reply(&MapWindowResponse)
 }
 
-pub(super) fn unmap_window(
-    context: &Context<'_>,
-    request: Request<'_, UnmapWindowRequest>,
-) -> OpResult {
-    let window = context.window.ok_or(Errno::NODEV)?;
-    let body = request.body();
-    window.unmap(WindowRange {
-        offset: body.window_offset.get(),
-        len: body.len.get(),
-    })?;
-    context.reply(&UnmapWindowResponse)
+pub async fn unmap_window(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
+    let channel = ctx.dax_window.ok_or(Errno::NODEV)?;
+    let req = frame
+        .request::<UnmapWindowRequest>()
+        .map_err(|_| Errno::INVAL)?;
+    let body = req.body();
+    ctx.plane
+        .coherence
+        .unmap_window(
+            ctx.session.coherence_session(),
+            channel,
+            body.window_offset.get(),
+            body.len.get(),
+        )
+        .await
+        .map_err(CoherenceError::to_errno)?;
+    ctx.reply(&UnmapWindowResponse)
 }

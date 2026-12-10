@@ -38,7 +38,7 @@ fn sessions(fixture: &Fixture) -> Vec<SessionSummary> {
     let service = fixture.server.service();
     tokio::runtime::Runtime::new()
         .expect("a runtime")
-        .block_on(service.sessions().list(service.memory()))
+        .block_on(service.sessions().list())
 }
 
 fn session(fixture: &Fixture) -> SessionSummary {

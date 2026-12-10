@@ -437,3 +437,109 @@ target = "{elsewhere}"
     client.fence();
     assert_eq!(nodes_held(&mut control), before);
 }
+
+fn cached_descriptors(control: &mut ControlClient) -> usize {
+    let Reply::ServerInfo {
+        node_descriptors, ..
+    } = control.expect_ok(&Request::ServerInfo {})
+    else {
+        panic!("expected server info");
+    };
+    node_descriptors
+}
+
+fn set_nofile(pid: Pid, limit: u64) {
+    let _previous = prlimit(
+        Some(pid),
+        Resource::Nofile,
+        Rlimit {
+            current: Some(limit),
+            maximum: Some(limit),
+        },
+    )
+    .expect("set serving child RLIMIT_NOFILE");
+}
+
+#[test]
+fn emfile_on_lookup_and_open_evicts_cached_pins_and_recovers_without_hanging() {
+    let directory = TempDir::new("daemon-emfile-recover");
+    let tree = directory.directory("tree");
+    let total_files = 80usize;
+    let primed_files = 60usize;
+    for i in 0..total_files {
+        fs::write(tree.join(format!("file-{i:03}")), format!("payload-{i:03}")).expect("writable");
+    }
+    let data = directory.join("data.sock");
+    let state_file = directory.write(
+        "state.toml",
+        &format!(
+            "[[server.listeners]]\ntransport = \"unix\"\npath = \"{data}\"\n\n\
+             [[namespaces]]\nname = \"plain\"\n\n\
+             [[namespaces.rules]]\npath = \"/tree\"\nmode = \"rw\"\ntarget = \"{tree}\"\n",
+            data = data.display(),
+            tree = tree.display(),
+        ),
+    );
+    let socket = directory.join("control.sock");
+    let readiness =
+        ReadinessSocket::bind(directory.join("notify.sock")).expect("bind readiness socket");
+    let mut daemon = spawn(&directory, &state_file, &socket, &readiness);
+    assert!(
+        ready(&daemon, &readiness),
+        "the daemon must serve: {}",
+        stderr_of(&mut daemon.child)
+    );
+    let serving_pid = only_child(Pid::from_child(&daemon.child))
+        .unwrap_or_else(|found| panic!("expected one serving child, found {found}"))
+        .pid();
+
+    let mut control = ControlClient::connect(&socket).expect("connect control");
+    let mut client = WireClient::unix(&data).expect("connect data");
+    client.hello("plain", "/tree").map(drop).expect("mount");
+
+    for i in 0..primed_files {
+        client
+            .lookup(ROOT, &format!("file-{i:03}"))
+            .map(drop)
+            .expect("prime cached pin");
+    }
+    let cached_before = cached_descriptors(&mut control);
+    assert!(
+        cached_before >= primed_files,
+        "expected >= {primed_files} cached pins, got {cached_before}"
+    );
+
+    let open_fds = fs::read_dir(format!("/proc/{}/fd", serving_pid.as_raw_nonzero().get()))
+        .expect("list serving child fds")
+        .count();
+    set_nofile(serving_pid, u64::try_from(open_fds + 2).expect("u64"));
+
+    for i in primed_files..total_files {
+        let name = format!("file-{i:03}");
+        let entry = client
+            .lookup(ROOT, &name)
+            .unwrap_or_else(|err| panic!("lookup {name} under tight NOFILE failed: {err}"));
+        let handle = client
+            .open(entry.node_id, OFlags::RDONLY)
+            .unwrap_or_else(|err| panic!("open {name} under tight NOFILE failed: {err}"));
+        let bytes = client.read(handle, 0, 64).expect("read recovered file");
+        assert_eq!(bytes, format!("payload-{i:03}").as_bytes());
+        client.release(handle).expect("release handle");
+    }
+
+    let cached_after = cached_descriptors(&mut control);
+    assert!(
+        cached_after < cached_before,
+        "cached pins should have been evicted ({cached_after} < {cached_before})"
+    );
+
+    set_nofile(serving_pid, 0);
+    fs::write(tree.join("exhausted"), b"never-opened").expect("write exhausted file");
+    assert_eq!(
+        client
+            .lookup(ROOT, "exhausted")
+            .expect_err("lookup under zero NOFILE returns EMFILE"),
+        status::MFILE
+    );
+    client.fence();
+}

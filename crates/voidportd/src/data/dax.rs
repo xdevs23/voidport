@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::os::fd::{BorrowedFd, OwnedFd};
+use std::pin::Pin;
+use std::sync::Arc;
+
+use rustix::fs::{OFlags, fcntl_getfl};
+use rustix::io::Errno;
+use tokio::sync::watch;
+use voidport_actor::{Actor, ActorContext, ActorHandle, ActorRunner, Control, Reply, spawn_actor};
+use voidport_coherence::{ChannelId, DaxWindowBackend};
+use voidport_host::open::dup;
+use voidport_host::{FileKind, HostIdentity};
+use voidport_transport::DaxShmemBackend;
+use voidport_vhost::window_files::{FileId, WindowFiles};
+
+use crate::data::{ResultTraceExt as _, del_map};
+
+enum DaxRouterMsg {
+    Register(u64, DaxShmemBackend, Reply<()>),
+    Unregister(u64, Reply<Option<ChannelId>>),
+    RemoveIfUnused(ChannelId),
+}
+
+struct DaxRouterActor {
+    conn_window: HashMap<u64, u64>,
+    windows: HashMap<u64, (DaxShmemBackend, usize)>,
+    published: watch::Sender<Arc<HashMap<u64, DaxShmemBackend>>>,
+}
+
+impl DaxRouterActor {
+    fn publish(&self) {
+        let map = self
+            .windows
+            .iter()
+            .map(|(&id, (b, _))| (id, b.clone()))
+            .collect();
+        drop(self.published.send_replace(Arc::new(map)));
+    }
+}
+
+impl Actor for DaxRouterActor {
+    type Message = DaxRouterMsg;
+
+    fn handle(
+        &mut self,
+        msg: Self::Message,
+        _ctx: &mut ActorContext<Self::Message>,
+    ) -> impl Future<Output = Control<Self::Message>> + Send {
+        match msg {
+            DaxRouterMsg::Register(cid, backend, reply) => {
+                let wid = backend.window_id();
+                if self.conn_window.insert(cid, wid).is_none() {
+                    self.windows.entry(wid).or_insert((backend, 0)).1 += 1;
+                    self.publish();
+                }
+                reply.send(());
+            }
+            DaxRouterMsg::Unregister(cid, reply) => {
+                let last_ref = self.conn_window.remove(&cid).and_then(|wid| {
+                    let (_, refs) = self.windows.get_mut(&wid)?;
+                    *refs = refs.saturating_sub(1);
+                    (*refs == 0).then_some(ChannelId(wid))
+                });
+                reply.send(last_ref);
+            }
+            DaxRouterMsg::RemoveIfUnused(ChannelId(wid)) => {
+                if self.windows.get(&wid).is_some_and(|(_, refs)| *refs == 0) {
+                    del_map(&mut self.windows, &wid);
+                    self.publish();
+                }
+            }
+        }
+        std::future::ready(Control::Continue)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DaxRouter {
+    inner: ActorHandle<DaxRouterMsg>,
+    windows: watch::Receiver<Arc<HashMap<u64, DaxShmemBackend>>>,
+}
+
+impl DaxRouter {
+    #[must_use]
+    pub fn spawn() -> (Self, ActorRunner) {
+        let (published, windows) = watch::channel(Arc::new(HashMap::new()));
+        let (inner, runner) = spawn_actor(DaxRouterActor {
+            conn_window: HashMap::new(),
+            windows: HashMap::new(),
+            published,
+        });
+        (Self { inner, windows }, runner)
+    }
+
+    pub async fn register_channel(&self, cid: u64, backend: DaxShmemBackend) {
+        self.inner
+            .ask(|r| DaxRouterMsg::Register(cid, backend, r))
+            .await
+            .or_trace("dax router stopped before register_channel");
+    }
+
+    pub async fn unregister_channel(&self, cid: u64) -> Option<ChannelId> {
+        self.inner
+            .ask(|r| DaxRouterMsg::Unregister(cid, r))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub fn remove_if_unused(&self, window: ChannelId) {
+        self.inner
+            .send(DaxRouterMsg::RemoveIfUnused(window))
+            .or_trace("dax router stopped before remove_if_unused");
+    }
+}
+
+impl DaxWindowBackend for DaxRouter {
+    fn map_region<'a>(
+        &'a self,
+        channel: ChannelId,
+        shm_offset: u64,
+        len: u64,
+        fd: BorrowedFd<'a>,
+        file_offset: u64,
+        writable: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Errno>> + Send + 'a>> {
+        let prepared: Result<(DaxShmemBackend, Arc<OwnedFd>, bool), Errno> = (|| {
+            let backend = self
+                .windows
+                .borrow()
+                .get(&channel.0)
+                .cloned()
+                .ok_or(Errno::NODEV)?;
+            let owned = dup(fd)?;
+            let ro = !fcntl_getfl(&owned)?.intersects(OFlags::WRONLY | OFlags::RDWR);
+            Ok((backend, Arc::new(owned), ro))
+        })();
+        Box::pin(async move {
+            let (backend, owned, ro) = prepared?;
+            backend
+                .map_region(shm_offset, len, owned, file_offset, writable, ro)
+                .await
+                .map_err(|err| Errno::from_io_error(&err).unwrap_or(Errno::IO))
+        })
+    }
+
+    fn unmap_region(
+        &self,
+        channel: ChannelId,
+        shm_offset: u64,
+        len: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Errno>> + Send + '_>> {
+        let backend = self.windows.borrow().get(&channel.0).cloned();
+        Box::pin(async move {
+            match backend {
+                Some(b) => b
+                    .unmap_region(shm_offset, len)
+                    .await
+                    .map_err(|err| Errno::from_io_error(&err).unwrap_or(Errno::IO)),
+                None => Ok(()),
+            }
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CoherenceWindowFiles(watch::Receiver<Arc<HashSet<HostIdentity>>>);
+
+impl CoherenceWindowFiles {
+    #[must_use]
+    pub const fn new(mapped_files: watch::Receiver<Arc<HashSet<HostIdentity>>>) -> Self {
+        Self(mapped_files)
+    }
+}
+
+impl WindowFiles for CoherenceWindowFiles {
+    fn maps(&self, file: FileId) -> bool {
+        self.0.borrow().contains(&HostIdentity {
+            device: file.device(),
+            inode: file.inode(),
+            kind: FileKind::Regular,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::Barrier;
+    use voidport_actor::IoPool;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_unregister_reports_last_ref_once() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let io_pool = IoPool::new()?;
+        let (backend, backend_runner) = DaxShmemBackend::spawn(io_pool.clone());
+        let expected_window = ChannelId(backend.window_id());
+        let (router, router_runner) = DaxRouter::spawn();
+
+        let count = 16u64;
+        for cid in 1..=count {
+            router.register_channel(cid, backend.clone()).await;
+        }
+
+        let barrier = Arc::new(Barrier::new(usize::try_from(count)?));
+        let mut tasks = Vec::new();
+        for cid in 1..=count {
+            let r = router.clone();
+            let b = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                if b.wait().await.is_leader() {
+                    tracing::trace!("dax unregister barrier released");
+                }
+                r.unregister_channel(cid).await
+            }));
+        }
+
+        let mut last_refs = Vec::new();
+        for task in tasks {
+            if let Some(win) = task.await? {
+                last_refs.push(win);
+            }
+        }
+        assert_eq!(last_refs, vec![expected_window]);
+        router.remove_if_unused(expected_window);
+
+        router_runner.stop().await?;
+        backend_runner.stop().await?;
+        io_pool.close().await;
+        Ok(())
+    }
+}
