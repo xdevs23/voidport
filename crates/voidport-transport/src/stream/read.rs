@@ -141,9 +141,7 @@ pub(crate) async fn handle_read<W: Socket, H: RequestHandler>(
     request_id: u64,
     req: ReadRequest,
 ) {
-    let handler_guard = ctx.handlers.enter();
     if memory_critical(ctx.memory.as_ref()) {
-        drop(handler_guard);
         return ctx.refuse(request_id, Opcode::Read, Errno::NOMEM).await;
     }
     let plan = ctx
@@ -160,14 +158,12 @@ pub(crate) async fn handle_read<W: Socket, H: RequestHandler>(
             stop_ahead,
         } => (fd, transfer, offset, size, flags, stop_ahead),
         ReadPlan::Error(errno) => {
-            drop(handler_guard);
             return ctx.refuse(request_id, Opcode::Read, errno).await;
         }
     };
 
     let Ok(buffer) = PieceBuffer::try_aligned(transfer.piece_len(), transfer.memory_alignment())
     else {
-        drop(handler_guard);
         return ctx.refuse(request_id, Opcode::Read, Errno::NOMEM).await;
     };
 
@@ -177,7 +173,6 @@ pub(crate) async fn handle_read<W: Socket, H: RequestHandler>(
     if first.is_end() {
         first.release_end_buffer();
     }
-    drop(handler_guard);
 
     let Ok(mut sink) = ctx.writer.acquire(ctx.stopped.clone()).await else {
         ctx.retire(request_id);

@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::future::Future;
+use std::io::{IoSliceMut, Write as _};
+use std::mem::MaybeUninit;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rustix::io::Errno;
+use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use vhost::vhost_user::VhostUserProtocolFeatures;
+use vhost::vhost_user::message::{BackendReq, VhostUserHeaderFlag, VhostUserMMap};
 use virtio_queue::desc::RawDescriptor;
 use virtio_queue::desc::split::Descriptor as SplitDescriptor;
 use virtio_queue::{Queue, QueueT as _};
@@ -22,12 +27,15 @@ use voidport_vhost::window_files::NoWindow;
 use zerocopy::IntoBytes as _;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
-use super::{TestResult, encode_hello_reply, encode_hello_request, encode_ping_request};
+use super::{
+    TestResult, encode_hello_reply, encode_hello_request, encode_ping_request,
+    encode_recalled_request,
+};
 use crate::callback::{
     FrameOutcome, HelloAccepted, HelloOutcome, Peer, ReadPlan, RequestHandler, WritePlan,
 };
 use crate::endpoint::Transport;
-use crate::virtio::channels::ChannelsHandle;
+use crate::virtio::channels::{ChannelsHandle, InFlightTasks};
 use crate::virtio::dax::DaxShmemBackend;
 use crate::virtio::device::Device;
 use crate::virtio::guest::{AccessGate, Chain, ChainFinish, MappedWriter};
@@ -382,7 +390,7 @@ async fn device_reset_device_keeps_dax_and_reset_owner_detaches_dax() -> TestRes
         events_rx.recv().await,
         Some(LifecycleEvent::UnmapDax {
             conn: conn2,
-            dax_attached: true,
+            dax_attached: false,
         })
     );
     assert_eq!(
@@ -427,5 +435,532 @@ async fn access_gate_waits_for_active_guard_before_closing() -> TestResult {
     closer.await?;
     assert!(closed_flag.load(Ordering::SeqCst));
     assert!(gate.try_enter().is_none());
+    Ok(())
+}
+
+fn answer_one_shmem_map(
+    mut fe_sock: StdUnixStream,
+) -> Result<(u64, u64, bool, StdUnixStream), Box<dyn std::error::Error + Send + Sync>> {
+    let mut buf = [0u8; 12 + size_of::<VhostUserMMap>()];
+    let mut cmsg_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut cmsg_space);
+    let mut filled = 0usize;
+    let mut fds = Vec::new();
+    while filled < buf.len() {
+        let mut slice = [IoSliceMut::new(&mut buf[filled..])];
+        let recvd = recvmsg(&fe_sock, &mut slice, &mut control, RecvFlags::CMSG_CLOEXEC)?;
+        assert!(recvd.bytes > 0, "unexpected EOF on backend request channel");
+        filled += recvd.bytes;
+        for msg in control.drain() {
+            if let RecvAncillaryMessage::ScmRights(received) = msg {
+                fds.extend(received);
+            }
+        }
+    }
+    let req = u32::from_ne_bytes(buf[0..4].try_into()?);
+    let flags = u32::from_ne_bytes(buf[4..8].try_into()?);
+    let size = u32::from_ne_bytes(buf[8..12].try_into()?);
+    assert_eq!(req, u32::from(BackendReq::SHMEM_MAP));
+    assert_eq!(size, u32::try_from(size_of::<VhostUserMMap>())?);
+    let shm_offset = u64::from_ne_bytes(buf[28..36].try_into()?);
+    let len = u64::from_ne_bytes(buf[36..44].try_into()?);
+    if (flags & VhostUserHeaderFlag::NEED_REPLY.bits()) != 0 {
+        let mut reply = [0u8; 20];
+        reply[0..4].copy_from_slice(&req.to_ne_bytes());
+        reply[4..8].copy_from_slice(&(0x1 | VhostUserHeaderFlag::REPLY.bits()).to_ne_bytes());
+        reply[8..12].copy_from_slice(&8u32.to_ne_bytes());
+        reply[12..20].copy_from_slice(&0u64.to_ne_bytes());
+        fe_sock.write_all(&reply)?;
+    }
+    Ok((shm_offset, len, fds.len() == 1, fe_sock))
+}
+
+struct UnmapOnTeardownHandler {
+    next_conn: AtomicU64,
+    connected_tx: mpsc::UnboundedSender<u64>,
+    unmap_results_tx: mpsc::UnboundedSender<Result<(), std::io::ErrorKind>>,
+    dax: DaxShmemBackend,
+    region_len: u64,
+}
+
+impl RequestHandler for UnmapOnTeardownHandler {
+    fn on_hello(
+        &self,
+        _peer: &Peer,
+        request_id: u64,
+        _frame_bytes: Vec<u8>,
+        _dax: Option<DaxShmemBackend>,
+    ) -> impl Future<Output = HelloOutcome> + Send {
+        let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        std::future::ready(match encode_hello_reply(request_id, conn) {
+            Ok(reply_bytes) => {
+                assert!(self.connected_tx.send(conn).is_ok());
+                HelloOutcome::Accepted(Box::new(HelloAccepted {
+                    connection_id: conn,
+                    reply_bytes,
+                    notifications: None,
+                    close: None,
+                }))
+            }
+            Err(_) => HelloOutcome::Refused(Errno::IO),
+        })
+    }
+
+    fn on_frame(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _opcode: Opcode,
+        _frame_bytes: Vec<u8>,
+    ) -> impl Future<Output = FrameOutcome> + Send {
+        std::future::ready(FrameOutcome::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_read(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _request: ReadRequest,
+    ) -> impl Future<Output = ReadPlan> + Send {
+        std::future::ready(ReadPlan::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_write(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _node_id: u64,
+        _request: WriteRequest,
+    ) -> impl Future<Output = WritePlan> + Send {
+        std::future::ready(WritePlan::Error(Errno::NOSYS))
+    }
+
+    async fn on_unmap_dax(&self, _connection_id: u64) {
+        let res = self
+            .dax
+            .unmap_region(0, self.region_len)
+            .await
+            .map_err(|err| err.kind());
+        assert!(self.unmap_results_tx.send(res).is_ok());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reset_owner_preserves_protocol_features_for_dax_shmem_map() -> TestResult {
+    let io_pool = IoPool::new()?;
+    let (_drain_tx, draining) = watch::channel(false);
+    let (connected_tx, _connected_rx) = mpsc::unbounded_channel();
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
+
+    let (dax, dax_runner) = DaxShmemBackend::spawn(io_pool.clone());
+    let handler = Arc::new(VirtioTestHandler {
+        next_conn: AtomicU64::new(1),
+        connected_tx,
+        events_tx,
+        dax: dax.clone(),
+        hold_hello_tx: None,
+    });
+    let (channels, channels_runner) = ChannelsHandle::spawn(
+        handler,
+        Peer::new(Transport::VhostUser, "vhost-user"),
+        io_pool.clone(),
+        dax.clone(),
+        draining,
+    );
+    let serving = Serving {
+        channels,
+        memory: None,
+        runtime: Handle::current(),
+    };
+
+    let page = u64::try_from(rustix::param::page_size())?;
+    let mut device = Device::new(serving, dax.clone(), Arc::new(NoWindow), page * 16);
+    let negotiated = VhostUserProtocolFeatures::BACKEND_REQ
+        | VhostUserProtocolFeatures::BACKEND_SEND_FD
+        | VhostUserProtocolFeatures::SHMEM
+        | VhostUserProtocolFeatures::REPLY_ACK;
+    device.set_protocol_features(negotiated.bits())?;
+    device.reset_owner()?;
+
+    let (be_sock, fe_sock) = StdUnixStream::pair()?;
+    device.set_backend_req_fd(vhost::vhost_user::Backend::from_stream(be_sock));
+    assert!(dax.is_attached().await);
+
+    let frontend = tokio::task::spawn_blocking(move || answer_one_shmem_map(fe_sock));
+
+    let backing = tempfile::tempfile()?;
+    backing.set_len(page)?;
+    let fd = Arc::new(OwnedFd::from(backing));
+    dax.map_region(0, page, fd, 0, true, false).await?;
+
+    let (shm_offset, len, has_fd, fe_sock) = frontend.await??;
+    drop(fe_sock);
+    assert_eq!(shm_offset, 0);
+    assert_eq!(len, page);
+    assert!(has_fd);
+
+    channels_runner.stop().await?;
+    dax_runner.stop().await?;
+    io_pool.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reset_device_and_reset_owner_do_not_deadlock_on_dax_unmap() -> TestResult {
+    let io_pool = IoPool::new()?;
+    let (_drain_tx, draining) = watch::channel(false);
+    let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
+    let (unmap_results_tx, mut unmap_results_rx) = mpsc::unbounded_channel();
+    let page = u64::try_from(rustix::param::page_size())?;
+
+    let (dax, dax_runner) = DaxShmemBackend::spawn(io_pool.clone());
+    let handler = Arc::new(UnmapOnTeardownHandler {
+        next_conn: AtomicU64::new(1),
+        connected_tx,
+        unmap_results_tx,
+        dax: dax.clone(),
+        region_len: page,
+    });
+    let (channels, channels_runner) = ChannelsHandle::spawn(
+        handler,
+        Peer::new(Transport::VhostUser, "vhost-user"),
+        io_pool.clone(),
+        dax.clone(),
+        draining,
+    );
+    let serving = Serving {
+        channels: channels.clone(),
+        memory: None,
+        runtime: Handle::current(),
+    };
+
+    let mut device = Device::new(serving, dax.clone(), Arc::new(NoWindow), page * 16);
+    let negotiated = VhostUserProtocolFeatures::BACKEND_REQ
+        | VhostUserProtocolFeatures::BACKEND_SEND_FD
+        | VhostUserProtocolFeatures::SHMEM
+        | VhostUserProtocolFeatures::REPLY_ACK
+        | VhostUserProtocolFeatures::RESET_DEVICE;
+    device.set_protocol_features(negotiated.bits())?;
+
+    let (be_sock, fe_sock) = StdUnixStream::pair()?;
+    device.set_backend_req_fd(vhost::vhost_user::Backend::from_stream(be_sock));
+    assert!(dax.is_attached().await);
+
+    let (chain1, mut finish1, mw1) =
+        build_frame_chain(ChannelNumber(1), &encode_hello_request(1, b"ns")?)?;
+    channels.serve(chain1);
+    assert_eq!(connected_rx.recv().await, Some(1));
+    let reply1 = finish1.recv().await.ok_or("channel 1 reply missing")?;
+    assert!(reply1.written > 0);
+    drop(mw1);
+
+    device.reset_device()?;
+    assert_eq!(unmap_results_rx.recv().await, Some(Ok(())));
+    assert!(
+        dax.is_attached().await,
+        "reset_device must keep DAX backend attached"
+    );
+
+    let frontend = tokio::task::spawn_blocking(move || answer_one_shmem_map(fe_sock));
+    let backing = tempfile::tempfile()?;
+    backing.set_len(page)?;
+    dax.map_region(0, page, Arc::new(OwnedFd::from(backing)), 0, true, false)
+        .await?;
+    let (shm_offset, len, has_fd, fe_sock) = frontend.await??;
+    assert_eq!(shm_offset, 0);
+    assert_eq!(len, page);
+    assert!(has_fd);
+
+    let (chain2, mut finish2, mw2) =
+        build_frame_chain(ChannelNumber(2), &encode_hello_request(2, b"ns")?)?;
+    channels.serve(chain2);
+    assert_eq!(connected_rx.recv().await, Some(2));
+    let reply2 = finish2.recv().await.ok_or("channel 2 reply missing")?;
+    assert!(reply2.written > 0);
+    drop(mw2);
+
+    device.reset_owner()?;
+    drop(fe_sock);
+    assert_eq!(unmap_results_rx.recv().await, Some(Ok(())));
+    assert!(
+        !dax.is_attached().await,
+        "reset_owner must detach DAX backend"
+    );
+
+    channels_runner.stop().await?;
+    dax_runner.stop().await?;
+    io_pool.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_flight_tasks_waits_for_active_guards_and_drains_thousands() -> TestResult {
+    let tracker = InFlightTasks::new();
+    tracker.wait_zero().await;
+
+    let guard_a = tracker.track();
+    let guard_b = tracker.track();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_clone = Arc::clone(&done);
+    let waiter_started = Arc::new(Notify::new());
+    let started_clone = Arc::clone(&waiter_started);
+    let tracker_clone = tracker.clone();
+
+    let waiter = tokio::spawn(async move {
+        let wait_fut = tracker_clone.wait_zero();
+        started_clone.notify_one();
+        wait_fut.await;
+        done_clone.store(true, Ordering::SeqCst);
+    });
+
+    waiter_started.notified().await;
+    assert!(!done.load(Ordering::SeqCst));
+    drop(guard_a);
+    tokio::task::yield_now().await;
+    assert!(!done.load(Ordering::SeqCst));
+    drop(guard_b);
+    waiter.await?;
+    assert!(done.load(Ordering::SeqCst));
+
+    let completed = Arc::new(AtomicUsize::new(0));
+    let total = 4_000usize;
+    for _ in 0..total {
+        let guard = tracker.track();
+        let count = Arc::clone(&completed);
+        drop(tokio::spawn(async move {
+            let prev = count.fetch_add(1, Ordering::AcqRel);
+            assert!(prev < total);
+            drop(guard);
+        }));
+    }
+    tracker.wait_zero().await;
+    assert_eq!(completed.load(Ordering::Acquire), total);
+    Ok(())
+}
+
+fn recv_shmem_map_without_reply(
+    fe_sock: &StdUnixStream,
+) -> Result<(u32, u32), Box<dyn std::error::Error + Send + Sync>> {
+    let mut buf = [0u8; 12 + size_of::<VhostUserMMap>()];
+    let mut cmsg_space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut cmsg_space);
+    let mut filled = 0usize;
+    let mut fd_count = 0usize;
+    while filled < buf.len() {
+        let mut slice = [IoSliceMut::new(&mut buf[filled..])];
+        let recvd = recvmsg(fe_sock, &mut slice, &mut control, RecvFlags::CMSG_CLOEXEC)?;
+        assert!(recvd.bytes > 0, "unexpected EOF on backend request channel");
+        filled += recvd.bytes;
+        for msg in control.drain() {
+            if let RecvAncillaryMessage::ScmRights(received) = msg {
+                fd_count += received.count();
+            }
+        }
+    }
+    let req = u32::from_ne_bytes(buf[0..4].try_into()?);
+    let flags = u32::from_ne_bytes(buf[4..8].try_into()?);
+    let size = u32::from_ne_bytes(buf[8..12].try_into()?);
+    assert_eq!(req, u32::from(BackendReq::SHMEM_MAP));
+    assert_eq!(size, u32::try_from(size_of::<VhostUserMMap>())?);
+    assert_eq!(fd_count, 1);
+    Ok((req, flags))
+}
+
+fn send_shmem_reply(fe_sock: &mut StdUnixStream, req: u32, payload: u64) -> std::io::Result<()> {
+    let mut reply = [0u8; 20];
+    reply[0..4].copy_from_slice(&req.to_ne_bytes());
+    reply[4..8].copy_from_slice(&(0x1 | VhostUserHeaderFlag::REPLY.bits()).to_ne_bytes());
+    reply[8..12].copy_from_slice(&8u32.to_ne_bytes());
+    reply[12..20].copy_from_slice(&payload.to_ne_bytes());
+    fe_sock.write_all(&reply)
+}
+
+struct MapOnFrameHandler {
+    next_conn: AtomicU64,
+    connected_tx: mpsc::UnboundedSender<u64>,
+    map_results_tx: mpsc::UnboundedSender<Option<Errno>>,
+    dax: DaxShmemBackend,
+    page: u64,
+}
+
+impl RequestHandler for MapOnFrameHandler {
+    fn on_hello(
+        &self,
+        _peer: &Peer,
+        request_id: u64,
+        _frame_bytes: Vec<u8>,
+        _dax: Option<DaxShmemBackend>,
+    ) -> impl Future<Output = HelloOutcome> + Send {
+        let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
+        std::future::ready(match encode_hello_reply(request_id, conn) {
+            Ok(reply_bytes) => {
+                assert!(self.connected_tx.send(conn).is_ok());
+                HelloOutcome::Accepted(Box::new(HelloAccepted {
+                    connection_id: conn,
+                    reply_bytes,
+                    notifications: None,
+                    close: None,
+                }))
+            }
+            Err(_) => HelloOutcome::Refused(Errno::IO),
+        })
+    }
+
+    async fn on_frame(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _opcode: Opcode,
+        _frame_bytes: Vec<u8>,
+    ) -> FrameOutcome {
+        let Ok(backing) = tempfile::tempfile() else {
+            return FrameOutcome::Error(Errno::IO);
+        };
+        if backing.set_len(self.page).is_err() {
+            return FrameOutcome::Error(Errno::IO);
+        }
+        let res = self
+            .dax
+            .map_region(
+                0,
+                self.page,
+                Arc::new(OwnedFd::from(backing)),
+                0,
+                true,
+                false,
+            )
+            .await;
+        let errno = res.err().and_then(|err| Errno::from_io_error(&err));
+        assert!(self.map_results_tx.send(errno).is_ok());
+        FrameOutcome::Error(errno.unwrap_or(Errno::IO))
+    }
+
+    fn on_prepare_read(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _request: ReadRequest,
+    ) -> impl Future<Output = ReadPlan> + Send {
+        std::future::ready(ReadPlan::Error(Errno::NOSYS))
+    }
+
+    fn on_prepare_write(
+        &self,
+        _connection_id: u64,
+        _request_id: u64,
+        _node_id: u64,
+        _request: WriteRequest,
+    ) -> impl Future<Output = WritePlan> + Send {
+        std::future::ready(WritePlan::Error(Errno::NOSYS))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reset_device_and_reset_owner_do_not_deadlock_on_in_flight_shmem_map() -> TestResult {
+    let io_pool = IoPool::new()?;
+    let (_drain_tx, draining) = watch::channel(false);
+    let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
+    let (map_results_tx, mut map_results_rx) = mpsc::unbounded_channel();
+    let page = u64::try_from(rustix::param::page_size())?;
+
+    let (dax, dax_runner) = DaxShmemBackend::spawn(io_pool.clone());
+    let handler = Arc::new(MapOnFrameHandler {
+        next_conn: AtomicU64::new(1),
+        connected_tx,
+        map_results_tx,
+        dax: dax.clone(),
+        page,
+    });
+    let (channels, channels_runner) = ChannelsHandle::spawn(
+        handler,
+        Peer::new(Transport::VhostUser, "vhost-user"),
+        io_pool.clone(),
+        dax.clone(),
+        draining,
+    );
+    let serving = Serving {
+        channels: channels.clone(),
+        memory: None,
+        runtime: Handle::current(),
+    };
+
+    let mut device = Device::new(serving, dax.clone(), Arc::new(NoWindow), page * 16);
+    let negotiated = VhostUserProtocolFeatures::BACKEND_REQ
+        | VhostUserProtocolFeatures::BACKEND_SEND_FD
+        | VhostUserProtocolFeatures::SHMEM
+        | VhostUserProtocolFeatures::REPLY_ACK
+        | VhostUserProtocolFeatures::RESET_DEVICE;
+    device.set_protocol_features(negotiated.bits())?;
+
+    let (be_sock, fe_sock) = StdUnixStream::pair()?;
+    device.set_backend_req_fd(vhost::vhost_user::Backend::from_stream(be_sock));
+    assert!(dax.is_attached().await);
+
+    // 1. RESET_DEVICE with an already-in-flight SHMEM_MAP blocked waiting for REPLY_ACK.
+    let (hello1, mut hello1_fin, mw_h1) =
+        build_frame_chain(ChannelNumber(1), &encode_hello_request(1, b"ns")?)?;
+    channels.serve(hello1);
+    assert_eq!(connected_rx.recv().await, Some(1));
+    assert!(hello1_fin.recv().await.ok_or("hello 1 missing")?.written > 0);
+    drop(mw_h1);
+
+    let (map_frame1, _map1_fin, _mw_m1) =
+        build_frame_chain(ChannelNumber(1), &encode_recalled_request(2, 1)?)?;
+    let fe_wait1 = tokio::task::spawn_blocking(move || {
+        let (req, flags) = recv_shmem_map_without_reply(&fe_sock)?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((fe_sock, req, flags))
+    });
+    channels.serve(map_frame1);
+    let (mut fe_sock, req1, flags1) = fe_wait1.await??;
+    assert_ne!(flags1 & VhostUserHeaderFlag::NEED_REPLY.bits(), 0);
+
+    // `fe_sock` has NOT replied yet; RESET_DEVICE must complete without deadlocking.
+    device.reset_device()?;
+    assert_eq!(map_results_rx.recv().await, Some(Some(Errno::NODEV)));
+    assert!(dax.is_attached().await);
+
+    // Simulate QEMU returning to its event loop and failing the stale post-reset request.
+    send_shmem_reply(&mut fe_sock, req1, 1)?;
+
+    // Subsequent DAX map on the retained backend channel works cleanly.
+    let fe_after_reset = tokio::task::spawn_blocking(move || answer_one_shmem_map(fe_sock));
+    let backing = tempfile::tempfile()?;
+    backing.set_len(page)?;
+    dax.map_region(0, page, Arc::new(OwnedFd::from(backing)), 0, true, false)
+        .await?;
+    let (shm_offset, len, has_fd, fe_sock) = fe_after_reset.await??;
+    assert_eq!(shm_offset, 0);
+    assert_eq!(len, page);
+    assert!(has_fd);
+
+    // 2. RESET_OWNER with an already-in-flight SHMEM_MAP blocked waiting for REPLY_ACK.
+    let (hello2, mut hello2_fin, mw_h2) =
+        build_frame_chain(ChannelNumber(2), &encode_hello_request(3, b"ns")?)?;
+    channels.serve(hello2);
+    assert_eq!(connected_rx.recv().await, Some(2));
+    assert!(hello2_fin.recv().await.ok_or("hello 2 missing")?.written > 0);
+    drop(mw_h2);
+
+    let (map_frame2, _map2_fin, _mw_m2) =
+        build_frame_chain(ChannelNumber(2), &encode_recalled_request(4, 2)?)?;
+    let fe_wait2 = tokio::task::spawn_blocking(move || {
+        let (req, flags) = recv_shmem_map_without_reply(&fe_sock)?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((fe_sock, req, flags))
+    });
+    channels.serve(map_frame2);
+    let (fe_sock, _req2, flags2) = fe_wait2.await??;
+    assert_ne!(flags2 & VhostUserHeaderFlag::NEED_REPLY.bits(), 0);
+
+    // `fe_sock` is still open and has NOT replied; RESET_OWNER must complete without deadlocking.
+    device.reset_owner()?;
+    assert_eq!(map_results_rx.recv().await, Some(Some(Errno::NODEV)));
+    assert!(!dax.is_attached().await);
+
+    // Peer closes its end after RESET_OWNER finishes, releasing the blocked io_pool worker.
+    drop(fe_sock);
+
+    channels_runner.stop().await?;
+    dax_runner.stop().await?;
+    io_pool.close().await;
     Ok(())
 }

@@ -89,18 +89,17 @@ impl Device {
                     tracing::warn!(index, %error, "virtqueue stopped with chains in flight");
                 }
             }
-            channels.reset().await;
+            dax.begin_reset().await;
             if detach_backend {
                 dax.detach().await;
             }
+            channels.reset().await;
+            dax.end_reset().await;
         });
         self.features = Features::default();
         self.in_flight = None;
         self.region_table = RegionTable::default();
         self.mapped.clear();
-        if detach_backend {
-            self.protocol = VhostUserProtocolFeatures::empty();
-        }
     }
 
     fn ring(&mut self, index: u8) -> &mut Ring {

@@ -12,6 +12,7 @@ mod direct_io;
 mod flocks;
 mod frontend;
 mod holder;
+mod holder_kill;
 mod immutable;
 mod immutable_session;
 mod inline;

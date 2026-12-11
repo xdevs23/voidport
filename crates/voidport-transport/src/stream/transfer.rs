@@ -192,8 +192,8 @@ where
         }
         CollectedTarget::Deferred(ready) => {
             let task_ctx = ctx.clone();
+            let guard = ctx.handlers.enter();
             drop(tasks.spawn(async move {
-                let _guard = task_ctx.handlers.enter();
                 let mut stopped = task_ctx.stopped.clone();
                 let fd = tokio::select! {
                     biased;
@@ -225,6 +225,7 @@ where
                     .on_store_write_reply(task_ctx.connection_id, request_id, frame.to_vec())
                     .await;
                 task_ctx.answer_bytes(request_id, &frame).await;
+                drop(guard);
             }));
         }
     }
@@ -313,7 +314,6 @@ where
                 .on_store_write_reply(ctx.connection_id, request_id, reply.to_vec())
                 .await;
         }
-        drop(handler_guard);
         return Err(error);
     }
 
@@ -328,7 +328,6 @@ where
     } else {
         None
     };
-    drop(handler_guard);
 
     if rest > 0 {
         let drain_buf = match carried.buffer {
@@ -343,6 +342,7 @@ where
     }
 
     spawn_write_answer(ctx, tasks, request_id, outcome, kept);
+    drop(handler_guard);
     Ok(true)
 }
 
@@ -437,6 +437,7 @@ fn spawn_write_answer<W: Socket, H: RequestHandler>(
     already_stored: Option<FixedFrame>,
 ) {
     let task_ctx = ctx.clone();
+    let guard = ctx.handlers.enter();
     drop(tasks.spawn(async move {
         let reply = if let Some(frame) = already_stored {
             frame
@@ -453,6 +454,7 @@ fn spawn_write_answer<W: Socket, H: RequestHandler>(
             frame
         };
         task_ctx.answer_bytes(request_id, &reply).await;
+        drop(guard);
     }));
 }
 

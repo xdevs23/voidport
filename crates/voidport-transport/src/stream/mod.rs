@@ -454,8 +454,10 @@ where
                 .map_err(framing_io)?
                 .body();
             let task_ctx = ctx.clone();
+            let guard = ctx.handlers.enter();
             drop(tasks.spawn(async move {
                 read::handle_read(task_ctx, request_id, req).await;
+                drop(guard);
             }));
         }
         Opcode::Cancel => {
@@ -466,12 +468,13 @@ where
                 .request_id
                 .get();
             let task_ctx = ctx.clone();
+            let guard = ctx.handlers.enter();
             drop(tasks.spawn(async move {
-                let _guard = task_ctx.handlers.enter();
                 task_ctx
                     .handler
                     .on_cancel(task_ctx.connection_id, target)
                     .await;
+                drop(guard);
             }));
         }
         Opcode::Ping => {
@@ -479,19 +482,20 @@ where
             let reply =
                 FixedFrame::response(request_id, &PingResponse::new()).map_err(framing_io)?;
             let task_ctx = ctx.clone();
+            let guard = ctx.handlers.enter();
             drop(tasks.spawn(async move {
                 task_ctx.answer_bytes(request_id, &reply).await;
+                drop(guard);
             }));
         }
         _ => {
             let task_ctx = ctx.clone();
+            let guard = ctx.handlers.enter();
             drop(tasks.spawn(async move {
-                let guard = task_ctx.handlers.enter();
                 let outcome = task_ctx
                     .handler
                     .on_frame(task_ctx.connection_id, request_id, opcode, bytes)
                     .await;
-                drop(guard);
                 match outcome {
                     FrameOutcome::Reply(reply) => task_ctx.answer_bytes(request_id, &reply).await,
                     FrameOutcome::Fixed(frame) => task_ctx.answer_bytes(request_id, &frame).await,
@@ -504,6 +508,7 @@ where
                     FrameOutcome::Silent => task_ctx.retire(request_id),
                     FrameOutcome::Error(errno) => task_ctx.refuse(request_id, opcode, errno).await,
                 }
+                drop(guard);
             }));
         }
     }

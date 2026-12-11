@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, anyhow};
 use clap::Parser as _;
+use rustix::process::{Signal, set_parent_process_death_signal};
 use tokio::sync::Notify;
 use voidport_actor::{MemoryCoordinator, PsiPressureSource};
 use voidport_control::{NamespaceName, ShareMode, find_control_socket};
@@ -41,6 +42,11 @@ fn main() -> ExitCode {
     // Before the runtime starts its worker threads, which `run` brings up.
     if matches!(plan, Plan::Serve { .. } | Plan::Worker { .. }) {
         reclaim::confine_arenas();
+    }
+    if matches!(plan, Plan::Serve { .. })
+        && let Err(error) = set_parent_process_death_signal(Some(Signal::KILL))
+    {
+        tracing::warn!(%error, "failed to set PR_SET_PDEATHSIG for serving process");
     }
     run(plan)
 }
@@ -450,7 +456,7 @@ mod tests {
     async fn the_termination_future_is_pending_until_sigint_resolves_it() {
         use std::task::Poll;
 
-        use rustix::process::{Signal, getpid, kill_process};
+        use rustix::process::{getpid, kill_process};
 
         let terminated = terminated().expect("SIGINT and SIGTERM can be listened for");
         tokio::pin!(terminated);

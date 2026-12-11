@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{Notify, watch};
 use voidport_actor::{
     Actor, ActorContext, ActorHandle, ActorRunner, Control, IoPool, Reply, WeakActorHandle,
     spawn_actor,
@@ -38,9 +38,59 @@ impl OpenChannel {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct InFlightTasks {
+    inner: Arc<InFlightInner>,
+}
+
+#[derive(Debug, Default)]
+struct InFlightInner {
+    count: AtomicUsize,
+    zero: Notify,
+}
+
+pub(crate) struct InFlightGuard {
+    inner: Arc<InFlightInner>,
+}
+
+impl InFlightTasks {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn track(&self) -> InFlightGuard {
+        let prev = self.inner.count.fetch_add(1, Ordering::AcqRel);
+        debug_assert!(prev < usize::MAX);
+        InFlightGuard {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+
+    pub(crate) async fn wait_zero(&self) {
+        loop {
+            let mut notified = std::pin::pin!(self.inner.zero.notified());
+            if notified.as_mut().enable() {
+                continue;
+            }
+            if self.inner.count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.inner.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.inner.zero.notify_waiters();
+        }
+    }
+}
+
 pub(super) struct OpenSlot {
     pub(super) channel: OpenChannel,
-    pub(super) request_tx: mpsc::UnboundedSender<JoinHandle<()>>,
+    pub(super) in_flight: InFlightTasks,
 }
 
 struct PendingOpen {
@@ -86,22 +136,23 @@ struct ChannelsActor<H> {
     next_id: u64,
 }
 
-impl<H: RequestHandler> ChannelsActor<H> {
-    fn spawn_request(&self, slot: &OpenSlot, framed: Framed) {
-        let open_clone = slot.channel.clone();
-        let handler = Arc::clone(&self.handler);
-        let io_pool = self.io_pool.clone();
-        let handle = tokio::spawn(async move {
-            serve_channel_request(open_clone, handler, io_pool, framed).await;
-        });
-        if slot.request_tx.send(handle).is_err() {
-            tracing::trace!(
-                connection_id = slot.channel.connection_id,
-                "channel closing while registering request task"
-            );
-        }
-    }
+fn spawn_request<H: RequestHandler>(
+    handler: &Arc<H>,
+    io_pool: &IoPool,
+    slot: &OpenSlot,
+    framed: Framed,
+) {
+    let guard = slot.in_flight.track();
+    let open_clone = slot.channel.clone();
+    let handler = Arc::clone(handler);
+    let io_pool = io_pool.clone();
+    drop(tokio::spawn(async move {
+        serve_channel_request(open_clone, handler, io_pool, framed).await;
+        drop(guard);
+    }));
+}
 
+impl<H: RequestHandler> ChannelsActor<H> {
     fn handle_frame_chain(
         &mut self,
         channel: ChannelNumber,
@@ -118,11 +169,7 @@ impl<H: RequestHandler> ChannelsActor<H> {
                 }
             }
             Some(Slot::Open(slot)) => {
-                let open = OpenSlot {
-                    channel: slot.channel.clone(),
-                    request_tx: slot.request_tx.clone(),
-                };
-                self.spawn_request(&open, framed);
+                spawn_request(&self.handler, &self.io_pool, slot, framed);
             }
             None => {
                 let hello_id = self.next_id;
@@ -174,18 +221,17 @@ impl<H: RequestHandler> ChannelsActor<H> {
         if !matches {
             return false;
         }
-        let open_copy = OpenSlot {
-            channel: slot.channel.clone(),
-            request_tx: slot.request_tx.clone(),
-        };
         let Some(Slot::Opening(pending)) = self.slots.insert(channel, Slot::Open(slot)) else {
             return false;
         };
+        let Some(Slot::Open(open)) = self.slots.get(&channel) else {
+            return false;
+        };
         for listen in pending.listens {
-            open_copy.channel.listens.park(listen);
+            open.channel.listens.park(listen);
         }
         for frame in pending.frames {
-            self.spawn_request(&open_copy, frame);
+            spawn_request(&self.handler, &self.io_pool, open, frame);
         }
         true
     }

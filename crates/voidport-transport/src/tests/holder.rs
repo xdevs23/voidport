@@ -16,7 +16,9 @@ use voidport_spawn::channel;
 use super::TestResult;
 use crate::endpoint::ListenerSockets as _;
 use crate::holder::message::{Outgoing, PairEnd, PairError};
-use crate::holder::{Held, HolderError, LockDescriptors, ToHolder, hold_in_process, serve};
+use crate::holder::{
+    Answer, HandOver, Held, HolderError, LockDescriptors, ToHolder, hold_in_process, serve,
+};
 use crate::scale::{AcceptGate, EvictionCallback, EvictionFuture};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -459,5 +461,64 @@ async fn pairend_retries_via_memfd_on_emsgsize_and_rejects_bad_envelopes() -> Te
         PairError::Envelope(ref io_err) if io_err.kind() == io::ErrorKind::InvalidData
     ));
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_aborts_immediately_when_holder_closes_pair_even_after_stop() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let state_file = dir.path().join("state.toml");
+    let control_path = dir.path().join("control.sock");
+    let lock_file = std::fs::File::create(dir.path().join("state.toml.lock"))?;
+    let control = UnixSocket::bind(&control_path)?;
+
+    let (holder_end, serving_end) = channel::pair()?;
+    let holder_pair = PairEnd::new(holder_end)?;
+    let lock_fd = OwnedFd::from(lock_file);
+
+    let entered = Arc::new(Notify::new());
+    let entered_for_serve = Arc::clone(&entered);
+    let stop_seen = Arc::new(Notify::new());
+    let stop_seen_for_serve = Arc::clone(&stop_seen);
+    let state_for_serve = state_file.clone();
+    let control_for_serve = control_path.clone();
+
+    let serving_task = tokio::spawn(async move {
+        serve::<HolderError>(
+            serving_end,
+            &state_for_serve,
+            &control_for_serve,
+            async move |s| {
+                s.ready.report().await?;
+                entered_for_serve.notify_one();
+                s.stopped.asked().await?;
+                stop_seen_for_serve.notify_one();
+                std::future::pending::<Result<(), HolderError>>().await
+            },
+        )
+        .await
+    });
+
+    holder_pair
+        .send(&Outgoing::new(&HandOver::Lock, [lock_fd.as_fd()])?)
+        .await?;
+    holder_pair
+        .send(&Outgoing::new(&HandOver::Control, [control.as_fd()])?)
+        .await?;
+    holder_pair
+        .send(&Outgoing::new(&HandOver::Handed, [])?)
+        .await?;
+
+    let ready = holder_pair.receive::<ToHolder>(0).await?;
+    assert!(matches!(ready, Some((ToHolder::Ready, _))));
+    entered.notified().await;
+
+    holder_pair.send(&Outgoing::new(&Answer::Stop, [])?).await?;
+    stop_seen.notified().await;
+
+    drop(holder_pair);
+
+    let outcome = serving_task.await?;
+    assert!(matches!(outcome, Err(HolderError::Gone)));
     Ok(())
 }

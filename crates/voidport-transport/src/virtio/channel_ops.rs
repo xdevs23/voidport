@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rustix::io::Errno;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use voidport_actor::{ActorRunner, IoPool, WeakActorHandle};
 use voidport_linux_limits::LIMITS;
@@ -21,7 +21,7 @@ use super::chain_io::{
     ChainAnswer, ChainReader, Framed, ListensHandle, answer_framed, read_file_into_chain,
     write_file_from_chain,
 };
-use super::channels::{ChannelsMsg, OpenChannel, OpenSlot};
+use super::channels::{ChannelsMsg, InFlightTasks, OpenChannel, OpenSlot};
 use super::guest::{Areas, Chain, Unreached};
 use crate::callback::{
     FrameOutcome, HelloAccepted, HelloLimits, ReadPlan, RequestHandler, WritePlan,
@@ -43,7 +43,7 @@ pub(super) async fn run_open_channel<H: RequestHandler>(
     let stop_tx = Arc::new(stop_tx);
     let (listens, listens_runner) = ListensHandle::spawn();
     let (gone_tx, gone_rx) = watch::channel(false);
-    let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+    let in_flight = InFlightTasks::new();
     let open = OpenSlot {
         channel: OpenChannel {
             id: hello_id,
@@ -53,7 +53,7 @@ pub(super) async fn run_open_channel<H: RequestHandler>(
             stopped: stopped.clone(),
             gone: gone_rx,
         },
-        request_tx,
+        in_flight: in_flight.clone(),
     };
 
     let installed = match weak_actor.upgrade() {
@@ -75,7 +75,7 @@ pub(super) async fn run_open_channel<H: RequestHandler>(
             &listens,
             listens_runner,
             None,
-            &mut request_rx,
+            &in_flight,
         )
         .await;
         gone_tx.send_modify(|done| *done = true);
@@ -134,7 +134,7 @@ pub(super) async fn run_open_channel<H: RequestHandler>(
         &listens,
         listens_runner,
         notify_task,
-        &mut request_rx,
+        &in_flight,
     )
     .await;
     gone_tx.send_modify(|done| *done = true);
@@ -165,7 +165,7 @@ async fn teardown_channel<H: RequestHandler>(
     listens: &ListensHandle,
     listens_runner: ActorRunner,
     notify_task: Option<JoinHandle<()>>,
-    request_rx: &mut mpsc::UnboundedReceiver<JoinHandle<()>>,
+    in_flight: &InFlightTasks,
 ) {
     listens.end_listening().await;
     if let Some(task) = notify_task
@@ -177,11 +177,7 @@ async fn teardown_channel<H: RequestHandler>(
         tracing::error!(error = %err, "listens actor failed during channel teardown");
     }
     handler.on_connection_closing(connection_id).await;
-    while let Some(task) = request_rx.recv().await {
-        if let Err(err) = task.await {
-            tracing::error!(error = %err, "virtio channel request task panicked");
-        }
-    }
+    in_flight.wait_zero().await;
     handler.on_unmap_dax(connection_id).await;
     handler.on_disconnect(connection_id).await;
 }

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{MemfdFlags, SealFlags};
 use rustix::io::Errno;
+use tokio::sync::watch;
 use vhost::vhost_user::message::{VhostUserMMap, VhostUserMMapFlags};
 use vhost::vhost_user::{Backend, VhostUserFrontendReqHandler as _, VhostUserProtocolFeatures};
 use voidport_actor::{
@@ -34,6 +35,12 @@ enum DaxMsg {
     Detach {
         reply: Reply<()>,
     },
+    BeginReset {
+        reply: Reply<()>,
+    },
+    EndReset {
+        reply: Reply<()>,
+    },
     IsAttached {
         reply: Reply<bool>,
     },
@@ -48,11 +55,48 @@ enum DaxMsg {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ResetEpoch {
+    generation: u64,
+    by_reset: bool,
+}
+
+#[derive(Clone)]
+struct ResetWatch {
+    rx: watch::Receiver<ResetEpoch>,
+    generation: u64,
+}
+
+impl ResetWatch {
+    fn is_current(&self) -> bool {
+        self.rx.borrow().generation == self.generation
+    }
+
+    async fn wait_for_interrupt(&mut self) {
+        if self
+            .rx
+            .wait_for(|epoch| epoch.generation != self.generation)
+            .await
+            .is_err()
+        {
+            tracing::trace!("dax backend actor stopped while shmem RPC was in flight");
+        }
+    }
+
+    async fn wait_for_reset(&mut self) -> bool {
+        self.wait_for_interrupt().await;
+        let current = *self.rx.borrow();
+        current.generation != self.generation && current.by_reset
+    }
+}
+
 struct DaxBackendActor {
     io_pool: IoPool,
     backend: Option<Backend>,
     read_only_unsupported: bool,
+    resetting: bool,
     generation: u64,
+    reset_tx: watch::Sender<ResetEpoch>,
 }
 
 impl Actor for DaxBackendActor {
@@ -67,7 +111,9 @@ impl Actor for DaxBackendActor {
             DaxMsg::Attach { backend, acked } => {
                 backend.set_reply_ack_flag(acked.contains(VhostUserProtocolFeatures::REPLY_ACK));
                 backend.set_shmem_flag(acked.contains(VhostUserProtocolFeatures::SHMEM));
-                self.backend = Some(backend);
+                if self.backend.replace(backend).is_some() && !self.resetting {
+                    self.interrupt_in_flight(false);
+                }
                 self.read_only_unsupported = false;
                 self.generation = self.generation.wrapping_add(1);
             }
@@ -75,6 +121,18 @@ impl Actor for DaxBackendActor {
                 self.backend = None;
                 self.read_only_unsupported = false;
                 self.generation = self.generation.wrapping_add(1);
+                if !self.resetting {
+                    self.interrupt_in_flight(false);
+                }
+                reply.send(());
+            }
+            DaxMsg::BeginReset { reply } => {
+                self.resetting = true;
+                self.interrupt_in_flight(true);
+                reply.send(());
+            }
+            DaxMsg::EndReset { reply } => {
+                self.resetting = false;
                 reply.send(());
             }
             DaxMsg::IsAttached { reply } => {
@@ -91,17 +149,39 @@ impl Actor for DaxBackendActor {
                 len,
                 reply,
             } => {
+                // Per QEMU `vhost_user_reset_device`, resetting the device empties its shared
+                // memory window, so teardown unmaps complete without issuing an RPC back to QEMU
+                // while QEMU is blocked waiting for the reset reply.
+                if self.resetting {
+                    reply.send(Ok(()));
+                    return std::future::ready(Control::Continue);
+                }
                 let Some(backend) = self.backend.clone() else {
                     reply.send(Err(io::Error::from(Errno::NODEV)));
                     return std::future::ready(Control::Continue);
                 };
+                let mut reset = self.watch_reset();
+                let io_reset = reset.clone();
                 let io_pool = self.io_pool.clone();
                 ctx.spawn(async move {
                     let request = unmap_request(shm_offset, len);
-                    let res = io_pool
-                        .spawn(move || backend.shmem_unmap(&request).map(|_acked| ()))
-                        .await
-                        .unwrap_or_else(|_| Err(io::Error::from(Errno::IO)));
+                    let mut rpc = std::pin::pin!(io_pool.spawn(move || {
+                        if !io_reset.is_current() {
+                            return Ok(());
+                        }
+                        backend.shmem_unmap(&request).map(|_acked| ())
+                    }));
+                    let res = tokio::select! {
+                        biased;
+                        by_reset = reset.wait_for_reset() => {
+                            if by_reset {
+                                Ok(())
+                            } else {
+                                Err(io::Error::from(Errno::NODEV))
+                            }
+                        }
+                        res = &mut rpc => res.unwrap_or_else(|_| Err(io::Error::from(Errno::IO))),
+                    };
                     reply.send(res);
                 });
             }
@@ -111,7 +191,23 @@ impl Actor for DaxBackendActor {
 }
 
 impl DaxBackendActor {
+    fn interrupt_in_flight(&self, by_reset: bool) {
+        self.reset_tx.send_modify(|epoch| {
+            epoch.generation = epoch.generation.wrapping_add(1);
+            epoch.by_reset = by_reset;
+        });
+    }
+
+    fn watch_reset(&self) -> ResetWatch {
+        let mut rx = self.reset_tx.subscribe();
+        let generation = rx.borrow_and_update().generation;
+        ResetWatch { rx, generation }
+    }
+
     fn handle_map(&self, args: MapArgs, ctx: &mut ActorContext<DaxMsg>) {
+        if self.resetting {
+            return args.reply.send(Err(io::Error::from(Errno::NODEV)));
+        }
         let Some(backend) = self.backend.clone() else {
             return args.reply.send(Err(io::Error::from(Errno::NODEV)));
         };
@@ -132,22 +228,35 @@ impl DaxBackendActor {
             flags: flags.bits(),
         };
         let generation = self.generation;
+        let mut reset = self.watch_reset();
+        let io_reset = reset.clone();
         let io_pool = self.io_pool.clone();
         let weak_self = ctx.weak_self();
         let fd = args.fd;
         let fd_read_only = args.fd_read_only;
         let reply = args.reply;
         ctx.spawn(async move {
-            let outcome = io_pool
-                .spawn(move || match backend.shmem_map(&request, &fd) {
+            let mut rpc = std::pin::pin!(io_pool.spawn(move || {
+                if !io_reset.is_current() {
+                    return (Err(io::Error::from(Errno::NODEV)), false);
+                }
+                match backend.shmem_map(&request, &fd) {
                     Ok(_acked) => (Ok(()), false),
-                    Err(_) if fd_read_only && probe_writable_page(&backend, request.shm_offset) => {
+                    Err(_)
+                        if io_reset.is_current()
+                            && fd_read_only
+                            && probe_writable_page(&backend, request.shm_offset) =>
+                    {
                         (Err(io::Error::from(Errno::OPNOTSUPP)), true)
                     }
                     Err(error) => (Err(error), false),
-                })
-                .await
-                .unwrap_or_else(|_| (Err(io::Error::from(Errno::IO)), false));
+                }
+            }));
+            let outcome = tokio::select! {
+                biased;
+                () = reset.wait_for_interrupt() => (Err(io::Error::from(Errno::NODEV)), false),
+                res = &mut rpc => res.unwrap_or_else(|_| (Err(io::Error::from(Errno::IO)), false)),
+            };
             if outcome.1
                 && let Some(handle) = weak_self.upgrade()
                 && handle
@@ -181,11 +290,14 @@ impl DaxShmemBackend {
     #[must_use]
     pub fn spawn(io_pool: IoPool) -> (Self, ActorRunner) {
         let window_id = NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
+        let (reset_tx, _) = watch::channel(ResetEpoch::default());
         let (handle, runner) = spawn_actor(DaxBackendActor {
             io_pool,
             backend: None,
             read_only_unsupported: false,
+            resetting: false,
             generation: 0,
+            reset_tx,
         });
         (Self { window_id, handle }, runner)
     }
@@ -209,6 +321,28 @@ impl DaxShmemBackend {
             .is_err()
         {
             tracing::trace!("dax backend actor stopped before detach");
+        }
+    }
+
+    pub(super) async fn begin_reset(&self) {
+        if self
+            .handle
+            .ask(|reply| DaxMsg::BeginReset { reply })
+            .await
+            .is_err()
+        {
+            tracing::trace!("dax backend actor stopped before begin_reset");
+        }
+    }
+
+    pub(super) async fn end_reset(&self) {
+        if self
+            .handle
+            .ask(|reply| DaxMsg::EndReset { reply })
+            .await
+            .is_err()
+        {
+            tracing::trace!("dax backend actor stopped before end_reset");
         }
     }
 

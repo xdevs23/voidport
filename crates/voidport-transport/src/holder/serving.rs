@@ -49,7 +49,7 @@ pub async fn serve<E: From<HolderError>>(
     };
     tokio::select! {
         served = serve_fn(serving) => served,
-        never = link.run() => match never {},
+        error = link.run() => Err(error.into()),
     }
 }
 
@@ -248,17 +248,20 @@ struct Link {
 }
 
 impl Link {
-    async fn run(self) -> Infallible {
+    async fn run(self) -> HolderError {
         let Self {
             pair,
             mut asked,
             stop,
         } = self;
         let mut stop = Some(stop);
-        let ended = exchange(&pair, &mut asked, &mut stop).await;
+        let error = match exchange(&pair, &mut asked, &mut stop).await {
+            Ok(never) => match never {},
+            Err(error) => error,
+        };
         drop(asked);
-        resolve(&mut stop, ended);
-        std::future::pending().await
+        drop(stop);
+        error
     }
 }
 
@@ -266,7 +269,7 @@ async fn exchange(
     pair: &PairEnd,
     asked: &mut mpsc::UnboundedReceiver<Ask>,
     stop: &mut Option<oneshot::Sender<Result<(), HolderError>>>,
-) -> Result<(), HolderError> {
+) -> Result<Infallible, HolderError> {
     let mut waiting: Option<Ask> = None;
     loop {
         tokio::select! {
@@ -277,10 +280,10 @@ async fn exchange(
             }
             received = pair.receive::<Answer>(HOLDER_MESSAGE_DESCRIPTORS) => {
                 match received.map_err(HolderError::Exchange)? {
-                    None => return Ok(()),
+                    None => return Err(HolderError::Gone),
                     Some((Answer::Stop, descriptors)) => {
                         require_no_descriptors(&descriptors)?;
-                        resolve(stop, Ok(()));
+                        signal_stop(stop);
                     }
                     Some((message, descriptors)) => waiting
                         .take()
@@ -292,20 +295,10 @@ async fn exchange(
     }
 }
 
-fn resolve(
-    stop: &mut Option<oneshot::Sender<Result<(), HolderError>>>,
-    outcome: Result<(), HolderError>,
-) {
-    match stop.take() {
-        Some(stop) => {
-            if stop.send(outcome).is_err() {
-                tracing::debug!("stopped receiver already dropped");
-            }
-        }
-        None => {
-            if let Err(error) = outcome {
-                tracing::error!(%error, "holder IPC failed after stop");
-            }
-        }
+fn signal_stop(stop: &mut Option<oneshot::Sender<Result<(), HolderError>>>) {
+    if let Some(stop) = stop.take()
+        && stop.send(Ok(())).is_err()
+    {
+        tracing::debug!("stopped receiver already dropped");
     }
 }
