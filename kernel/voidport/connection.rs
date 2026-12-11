@@ -10,6 +10,7 @@ use voidport_proto::frame::{
 };
 use voidport_proto::message::{Follows, NotificationBody, RequestBody};
 use voidport_proto::opcode::{NotificationOpcode, Opcode};
+use voidport_proto::ops::connection::CancelRequest;
 use voidport_proto::ops::dir::{listing_reply_bound, DirEntryHeader};
 use voidport_proto::ops::file::SetlkRequest;
 use voidport_proto::ops::handshake::Pings;
@@ -574,6 +575,7 @@ pub(crate) fn record_owed(count: Count, nlookup: u64, by: Discharge) {
 }
 
 const FORGET_LEN: usize = request_len::<ForgetRequest>(0);
+const CANCEL_LEN: usize = request_len::<CancelRequest>(0);
 
 /// The room for the frame of a request no caller waits for: the release of a
 /// handle, a Flush, or the unlock of a record lock, which is the longest.
@@ -679,7 +681,13 @@ enum ReplyState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Interrupt {
+    /// Any signal ends the wait at once.
     Any,
+    /// A non-fatal signal sends an advisory cancel and keeps waiting until a
+    /// reply arrives, the connection is lost, or a fatal signal arrives; a
+    /// fatal signal ends the wait after sending an advisory cancel.
+    CancelAndWait,
+    /// Only a fatal signal ends the wait.
     Fatal,
 }
 
@@ -713,7 +721,9 @@ impl Wakeup {
         // SAFETY: the completion was initialized by `new`.
         let ended = unsafe {
             match interrupt {
-                Interrupt::Any => bindings::wait_for_completion_interruptible(completion),
+                Interrupt::Any | Interrupt::CancelAndWait => {
+                    bindings::wait_for_completion_interruptible(completion)
+                }
                 Interrupt::Fatal => bindings::wait_for_completion_killable(completion),
             }
         };
@@ -789,12 +799,15 @@ impl Reply {
     }
 
     /// Waits for the reply, or for whatever ends the wait first: the loss of
-    /// the connection, or a signal that `interrupt` selects.
+    /// the connection, or a signal that `interrupt` selects. Under
+    /// [`Interrupt::CancelAndWait`], a non-fatal signal invokes `on_cancel`
+    /// once and keeps waiting with [`Interrupt::Fatal`] so the caller still
+    /// learns whether the server cancelled or completed the request.
     ///
     /// A signal that arrives in the same instant as the reply loses: the state
     /// is read again under the lock after every wakeup, and a reply that has
     /// arrived is the answer whatever else the task has pending.
-    pub(crate) fn wait(&self, interrupt: Interrupt) -> Wait {
+    pub(crate) fn wait(&self, mut interrupt: Interrupt, mut on_cancel: impl FnMut()) -> Wait {
         let mut state = self.state.lock();
         loop {
             match &*state {
@@ -823,6 +836,19 @@ impl Reply {
             let signalled = self.ready.sleep(interrupt);
             state = self.state.lock();
             if signalled {
+                if interrupt == Interrupt::CancelAndWait
+                    && matches!(
+                        *state,
+                        ReplyState::Waiting { .. } | ReplyState::Filling { .. }
+                    )
+                    && !crate::task::fatal_signal_pending()
+                {
+                    drop(state);
+                    on_cancel();
+                    interrupt = Interrupt::Fatal;
+                    state = self.state.lock();
+                    continue;
+                }
                 // The signal is real only if the reply has not arrived since:
                 // the loop's next pass decides, and abandoning happens only
                 // from a state that is still waiting.
@@ -837,6 +863,10 @@ impl Reply {
                             landing.pieces = drained;
                         }
                         *state = ReplyState::Abandoned { landing, orphan };
+                        drop(state);
+                        if interrupt == Interrupt::CancelAndWait {
+                            on_cancel();
+                        }
                         return Wait::Interrupted(ERESTARTSYS);
                     }
                     ReplyState::Filling { left, orphan, .. } => {
@@ -845,6 +875,10 @@ impl Reply {
                             left,
                             orphan,
                         };
+                        drop(state);
+                        if interrupt == Interrupt::CancelAndWait {
+                            on_cancel();
+                        }
                         return Wait::Interrupted(left);
                     }
                     arrived => *state = arrived,
@@ -1259,6 +1293,11 @@ trait Link: Send + Sync {
         count: Count,
     ) -> Result<Forgot>;
 
+    /// Sends a best-effort advisory Cancel of the request `request_id` on
+    /// `connection`, so the server may end its wait. A failed advisory cancel
+    /// never buries a live connection.
+    fn cancel(&self, connection: &Connection, request_id: u64);
+
     /// Reads the next reply and routes it, as [`Connection::receive`]
     /// describes.
     fn receive(&self, connection: &Connection) -> core::result::Result<Received, Death>;
@@ -1525,6 +1564,26 @@ impl Connection {
         count: Count,
     ) -> Result<Forgot> {
         self.link.forget(self, caller, node_id, nlookup, count)
+    }
+
+    /// Sends a best-effort advisory Cancel of the request `request_id`, so the
+    /// server may end its wait. A failed advisory cancel never buries a live
+    /// connection.
+    pub(crate) fn cancel(&self, request_id: u64) {
+        self.link.cancel(self, request_id);
+    }
+
+    fn encode_cancel<'f>(
+        &self,
+        target: u64,
+        buffer: &'f mut [u8; CANCEL_LEN],
+    ) -> core::result::Result<&'f [u8], Death> {
+        let id = self.take_request_id()?;
+        let body = CancelRequest {
+            request_id: U64::new(target),
+        };
+        encode(buffer, id, Caller::default(), 0, &body, &[])
+            .map_err(|_| Death::Local("a cancel did not fit its frame"))
     }
 
     /// Records a forget of `nlookup` lookups of `node_id` for `caller`, before

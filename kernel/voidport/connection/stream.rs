@@ -3,22 +3,20 @@
 use kernel::prelude::*;
 use kernel::sync::{new_condvar, new_mutex, Arc, CondVar, Mutex};
 use voidport_proto::frame::{FrameHeader, FrameKind, FRAME_HEADER_LEN};
-use voidport_proto::ops::connection::CancelRequest;
 use voidport_session::sending::{Sending, Shutdown, Start};
 use voidport_session::table::Ticket;
-use zerocopy::byteorder::little_endian::U64;
 
 use super::ahead::{self, StreamHandoff};
 use super::{
     death_of, fill, Arrival, Connection, Count, Death, Ending, Fault, Forgot, Link, Notification,
-    Outbound, PageData, Received, Removed, Reply, Transmit, FORGET_LEN, NOTIFICATION_LEN,
+    Outbound, PageData, Received, Removed, Reply, Transmit, CANCEL_LEN, FORGET_LEN,
+    NOTIFICATION_LEN,
 };
+use crate::diag::warn_limited;
 use crate::part::Part;
 use crate::socket::{Continued, Stream};
 use crate::task::FatalSignalsOnly;
-use crate::wire::{encode, read_header, read_message, request_len, Caller, Message, PieceReader};
-
-const CANCEL_LEN: usize = request_len::<CancelRequest>(0);
+use crate::wire::{read_header, read_message, Caller, Message, PieceReader};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SendMode {
@@ -93,29 +91,29 @@ impl StreamLink {
         self.stream.send_interruptibly(frame).map(|_| ())
     }
 
-    /// Sends a Cancel of the request `request_id`, whose reply then closes. A
-    /// Cancel whose write fails is not sent again: the failed write ends the
-    /// connection, and the end of a connection ends its requests in the
-    /// server.
-    fn cancel(&self, connection: &Connection, request_id: u64) -> core::result::Result<(), Death> {
+    /// Writes a Cancel frame for `request_id` on the stream. Callers decide
+    /// whether a failure is fatal to the connection (closing an active
+    /// read-ahead stream) or advisory (cancelling a waiting request).
+    fn cancel_stream(
+        &self,
+        connection: &Connection,
+        request_id: u64,
+    ) -> core::result::Result<(), Death> {
         // Sending ends only once the death of the connection is recorded.
-        let _serialized = self.sender(SendMode::Cleanup).map_err(|_| {
-            connection
-                .death()
-                .unwrap_or(Death::Local("sending ended on a live connection"))
+        let _serialized = self.sender(SendMode::Cleanup).map_err(|error| {
+            if error == ERESTARTSYS {
+                Death::Transport(error)
+            } else {
+                connection
+                    .death()
+                    .unwrap_or(Death::Local("sending ended on a live connection"))
+            }
         })?;
-        let id = connection.take_request_id()?;
-        let body = CancelRequest {
-            request_id: U64::new(request_id),
-        };
         let mut buffer = [0u8; CANCEL_LEN];
-        let frame = encode(&mut buffer, id, Caller::default(), 0, &body, &[])
-            .map_err(|_| Death::Local("a cancel did not fit its frame"))?;
-        self.send_cleanup_frame(frame).map_err(|error| {
-            let death = Death::Transport(error);
-            connection.bury(death);
-            death
-        })
+        let frame = connection.encode_cancel(request_id, &mut buffer)?;
+        self.stream
+            .send_killably(frame, Continued::Ends)
+            .map_err(Death::Transport)
     }
 
     /// Feeds the stream of the rest of the reply to the read `request_id`
@@ -134,7 +132,7 @@ impl StreamLink {
             Received::Callerless(cleanup) => cleanup,
             Received::Taken | Received::Dropped | Received::Notification(_) => None,
         };
-        let cancel = || self.cancel(connection, request_id);
+        let cancel = || self.cancel_stream(connection, request_id);
         ahead::feed(source, cancel, rest, &handoff)?;
         caught_up(source)?;
         connection.unpark();
@@ -275,6 +273,17 @@ impl Link for StreamLink {
         match self.send_cleanup_frame(frame) {
             Ok(()) => Ok(connection.confirm_forget(request_id)),
             Err(error) => connection.withdraw_forget_and_bury(request_id, Death::Transport(error)),
+        }
+    }
+
+    fn cancel(&self, connection: &Connection, request_id: u64) {
+        if let Err(death) = self.cancel_stream(connection, request_id) {
+            if connection.death().is_none() {
+                warn_limited!(
+                    Transport,
+                    "advisory cancel of request {request_id} was not sent: {death:?}"
+                );
+            }
         }
     }
 

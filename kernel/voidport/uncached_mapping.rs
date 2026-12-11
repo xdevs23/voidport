@@ -36,6 +36,8 @@ use kernel::prelude::*;
 use crate::direct::{read_page, PageUnreadable};
 use crate::fault::pending::{Fault, Pending};
 use crate::fault::{offset_of_page, FaultFailure, FaultWait};
+use crate::node::{enter_uncached_mapping, leave_uncached_mapping, uncached_generation};
+use crate::rwsem::{Hold, Locked};
 use crate::task::{FatalSignalsOnly, NoFsScope};
 use crate::vtable::Table;
 
@@ -50,8 +52,15 @@ static UNCACHED_VM_OPS: Table<bindings::vm_operations_struct> =
 /// What a read of a page of the file returned.
 type PageRead = core::result::Result<Option<Page>, PageUnreadable>;
 
+/// A page read paired with the inode's uncached invalidation generation
+/// observed before starting the read.
+struct StampedRead {
+    generation: u64,
+    read: PageRead,
+}
+
 /// The pages that faults of the mapping read with its lock released.
-type ReadPages = Pending<PageRead>;
+type ReadPages = Pending<StampedRead>;
 
 /// Sets up `vma` to read each page from the server as the page faults, and
 /// excludes `vma` from transparent huge pages.
@@ -62,9 +71,11 @@ type ReadPages = Pending<PageRead>;
 /// setting up, private or shared without `VM_MAYWRITE`.
 pub(crate) unsafe fn attach(vma: *mut bindings::vm_area_struct) -> Result {
     let pending = ReadPages::new()?;
-    // SAFETY: the caller promises a mapping being set up, which nothing else
-    // reads yet, and whose operations count its pages for each copy.
+    // SAFETY: the caller promises a mapping being set up of an open voidport
+    // file whose inode is live and initialised, nothing else reads `vma` yet,
+    // and nothing fails after counting the mapping (`close` undoes it).
     unsafe {
+        enter_uncached_mapping((*(*vma).vm_file).f_inode);
         crate::vfs::vma_set_nohugepage(vma);
         ReadPages::attach(vma, pending);
         (*vma).vm_ops = UNCACHED_VM_OPS.get();
@@ -76,24 +87,46 @@ pub(crate) unsafe fn attach(vma: *mut bindings::vm_area_struct) -> Result {
 /// the mapping.
 unsafe extern "C" fn open(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes the new copy of a mapping that `attach`
-    // set up, whose private data the copy has.
-    unsafe { ReadPages::open(vma) };
+    // set up, of an open voidport file whose inode lives as long.
+    unsafe {
+        ReadPages::open(vma);
+        enter_uncached_mapping((*(*vma).vm_file).f_inode);
+    }
 }
 
 /// Releases the pages read by a closed mapping. The last mapping that shares
 /// them frees the pages that no fault used.
 unsafe extern "C" fn close(vma: *mut bindings::vm_area_struct) {
     // SAFETY: the mapping code passes a mapping that ends, which `attach` set
-    // up or `open` copied.
-    unsafe { ReadPages::close(vma) };
+    // up or `open` copied, of an open voidport file whose inode lives as long.
+    unsafe {
+        leave_uncached_mapping((*(*vma).vm_file).f_inode);
+        ReadPages::close(vma);
+    }
+}
+
+/// Whether `generation` is still current and no exclusive invalidation of
+/// `inode` is in progress.
+///
+/// # Safety
+///
+/// `inode` is a live, initialised voidport inode.
+unsafe fn is_fresh(inode: *mut bindings::inode, generation: u64) -> bool {
+    // SAFETY: the caller promises a live, initialised inode.
+    let Some(_invalidate) = (unsafe { Locked::try_invalidate_shared(inode) }) else {
+        return false;
+    };
+    // SAFETY: as above.
+    unsafe { uncached_generation(inode) == generation }
 }
 
 /// Gives the fault the page that a read from the server returned. The retry
-/// of a fault that read the page with the lock released uses that page first,
-/// whatever the flags of the retry. Otherwise a fault that may release the
-/// lock of the mapping reads with the lock released and leaves the page to
-/// the retry, as [`crate::fault::pending`] describes. A fault that may not
-/// release the lock reads with the lock held.
+/// of a fault that read the page with the lock released uses that page first
+/// if no concurrent invalidation superseded it. Otherwise a fault that may
+/// release the lock of the mapping reads with the lock released and leaves the
+/// page to the retry, as [`crate::fault::pending`] describes. A fault that may
+/// not release the lock reads with the lock held, retrying if invalidated
+/// concurrently.
 unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t {
     // SAFETY: the fault code passes a live fault in a mapping that `attach`
     // set up, of a voidport file that the mapping has open, and holds the
@@ -102,12 +135,19 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
         let fault = &(*vmf).__bindgen_anon_1;
         (fault.vma, (*vmf).flags, fault.pgoff)
     };
-    // SAFETY: as above.
-    let (file, pending) = unsafe { ((*vma).vm_file, ReadPages::of(vma)) };
+    // SAFETY: as above. The inode of an open file lives as long.
+    let (file, pending, inode) = unsafe {
+        let file = (*vma).vm_file;
+        (file, ReadPages::of(vma), (*file).f_inode)
+    };
     let fault = Fault::current(pgoff);
-    if let Some(read) = pending.take(&fault) {
+    if let Some(stamped) = pending.take(&fault) {
         // SAFETY: as above.
-        return unsafe { hand_over(vmf, read) };
+        if stamped.read.is_err() || unsafe { is_fresh(inode, stamped.generation) } {
+            // SAFETY: as above.
+            return unsafe { hand_over(vmf, stamped.read) };
+        }
+        drop(stamped);
     }
     let wait = FaultWait::of(flags);
     if wait == FaultWait::Refused {
@@ -118,20 +158,41 @@ unsafe extern "C" fn fault(vmf: *mut bindings::vm_fault) -> bindings::vm_fault_t
     };
     let _scope = NoFsScope::enter();
     let _signals = FatalSignalsOnly::enter();
-    // SAFETY: as above. The fault holds no folio.
-    let read = || unsafe { read_page(file, offset) };
+    let read_stamped = || {
+        // Wait for any active exclusive invalidation without holding the
+        // invalidate lock across network I/O.
+        // SAFETY: as above.
+        if unsafe { Locked::invalidate(inode, Hold::Shared) }.is_err() {
+            return StampedRead {
+                generation: 0,
+                read: Err(PageUnreadable::ReadFailed),
+            };
+        }
+        // SAFETY: as above.
+        let generation = unsafe { uncached_generation(inode) };
+        // SAFETY: as above. The fault holds no folio.
+        let read = unsafe { read_page(file, offset) };
+        StampedRead { generation, read }
+    };
     if wait == FaultWait::LockReleased {
         let Ok(room) = ReadPages::room() else {
             return FaultFailure::OutOfMemory.reason();
         };
         // SAFETY: as above, and the fault may release its lock. The read
-        // uses only the file.
+        // uses only the file and its inode.
         return unsafe {
-            ReadPages::work_with_lock_released(pending, vmf, file, (fault, room), read)
+            ReadPages::work_with_lock_released(pending, vmf, file, (fault, room), read_stamped)
         };
     }
-    // SAFETY: as above.
-    unsafe { hand_over(vmf, read()) }
+    loop {
+        let stamped = read_stamped();
+        // SAFETY: as above.
+        if stamped.read.is_err() || unsafe { is_fresh(inode, stamped.generation) } {
+            // SAFETY: as above.
+            return unsafe { hand_over(vmf, stamped.read) };
+        }
+        drop(stamped);
+    }
 }
 
 /// Gives `read`, the page of the fault `vmf`, to the fault, which maps or

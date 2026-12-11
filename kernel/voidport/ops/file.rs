@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 
 use kernel::prelude::*;
+use voidport_proto::message::WireMessage;
 use voidport_proto::ops::file::{
     fsync_flags, lock_type, setlk_flags, write_flags, FileLock, FlushRequest, FlushResponse,
     FsyncRequest, FsyncResponse, GetlkRequest, GetlkResponse, LockDomain, SetlkRequest,
     SetlkResponse, WriteRequest, WriteResponse,
 };
+use voidport_session::interrupt::{self, InterruptClass};
 use voidport_session::owed;
+use voidport_session::replay::OpenFlags;
 use zerocopy::byteorder::little_endian::{U32, U64};
 
 use super::{acknowledged_operations, Operation, Paged, Request, Unserved};
@@ -147,6 +150,16 @@ impl Operation for GetlkRequest {
 impl Operation for SetlkRequest {
     type Response = SetlkResponse;
     type Output = ();
+
+    fn interrupt_class(&self) -> InterruptClass {
+        if self.flags.get() & setlk_flags::WAIT != 0
+            && interrupt::setlk_cut_short(self.lock.lock_type.get())
+        {
+            interrupt::of(Self::OPCODE, OpenFlags::NONE)
+        } else {
+            InterruptClass::NeverCutShort
+        }
+    }
 
     /// Reserves the record of the lock the reply places, as
     /// `owed::setlk_leaves_lock` returns: an unlock of the same owner, range,

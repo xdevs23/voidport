@@ -4,7 +4,7 @@ use kernel::bindings;
 use kernel::error::to_result;
 use kernel::prelude::*;
 use kernel::rbtree::{RBTree, RBTreeNode};
-use kernel::sync::atomic::{Atomic, Relaxed};
+use kernel::sync::atomic::{Acquire, Atomic, Full, Relaxed, Release};
 use kernel::sync::{new_mutex, Mutex};
 use voidport_proto::attr::{Attr, Timespec};
 use voidport_session::cache::{self, Attributes, Contents, Presented};
@@ -47,6 +47,11 @@ pub(crate) struct Node {
     size_confirmed_at: Atomic<u64>,
     #[pin]
     shared_maps: Mutex<SharedMaps>,
+    /// Active [`crate::uncached_mapping`] VMAs mapping this inode.
+    uncached_maps: Atomic<u64>,
+    /// Incremented under `invalidate_lock` before unmapping uncached PTEs so a
+    /// concurrent uncached fault detects a stale read.
+    uncached_gen: Atomic<u64>,
     attributes: KeptAttributes,
     /// The names epoch at which a lookup reply last granted the name of the
     /// node.
@@ -80,6 +85,8 @@ impl Node {
                 SharedMaps { dax: 0, pagecache: 0 },
                 "voidport::shared_maps"
             ),
+            uncached_maps: Atomic::new(0),
+            uncached_gen: Atomic::new(0),
             attributes: KeptAttributes::new(),
             named: KeptName::new(),
             xattrs <- KeptXattrs::new(),
@@ -556,6 +563,12 @@ unsafe fn show_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> R
             Attributes::Ignore => return Ok(false),
             Attributes::Apply => {}
             Attributes::ApplyAndDrop => {
+                if has_uncached_mappings(inode) {
+                    bump_uncached_generation(inode);
+                    presented_inode
+                        .mapping()
+                        .unmap_all(presented.contents.size, reply.size);
+                }
                 // Generic reads, readahead and filemap faults hold the
                 // shared invalidate lock while filling pages. The exclusive
                 // side waits for those fills and excludes new ones. A busy
@@ -579,6 +592,65 @@ unsafe fn show_attr(inode: *mut bindings::inode, attr: &Attr, sent_at: u64) -> R
         raise(&node.size_confirmed_at, sent_at);
         Ok(true)
     }
+}
+
+/// Counts a new or copied [`crate::uncached_mapping`] VMA of `inode`.
+///
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode.
+pub(crate) unsafe fn enter_uncached_mapping(inode: *mut bindings::inode) {
+    // SAFETY: the caller promises a live, initialised inode.
+    unsafe { node_of(inode) }
+        .uncached_maps
+        .fetch_add(1, Release);
+}
+
+/// Stops counting a closed [`crate::uncached_mapping`] VMA of `inode`.
+///
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode, and the mapping was
+/// counted by [`enter_uncached_mapping`].
+pub(crate) unsafe fn leave_uncached_mapping(inode: *mut bindings::inode) {
+    // SAFETY: the caller promises a live, initialised inode with a matching
+    // prior `enter_uncached_mapping`.
+    unsafe { node_of(inode) }
+        .uncached_maps
+        .fetch_sub(1, Release);
+}
+
+/// Whether any [`crate::uncached_mapping`] VMA currently maps `inode`.
+///
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode.
+pub(crate) unsafe fn has_uncached_mappings(inode: *mut bindings::inode) -> bool {
+    // SAFETY: the caller promises a live, initialised inode.
+    unsafe { node_of(inode) }.uncached_maps.load(Acquire) > 0
+}
+
+/// Current uncached invalidation generation of `inode`.
+///
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode.
+pub(crate) unsafe fn uncached_generation(inode: *mut bindings::inode) -> u64 {
+    // SAFETY: the caller promises a live, initialised inode.
+    unsafe { node_of(inode) }.uncached_gen.load(Acquire)
+}
+
+/// Advances the uncached invalidation generation of `inode` before unmapping
+/// uncached PTEs so any concurrent fault detects a stale read.
+///
+/// # Safety
+///
+/// `inode` must be a live, initialised voidport inode, and the caller holds
+/// its invalidate lock.
+pub(crate) unsafe fn bump_uncached_generation(inode: *mut bindings::inode) {
+    // SAFETY: the caller promises a live, initialised inode and holds its
+    // invalidate lock.
+    unsafe { node_of(inode) }.uncached_gen.fetch_add(1, Full);
 }
 
 /// Records that the host may have changed the size of the file of `inode`
@@ -845,8 +917,14 @@ impl SessionWrite {
     /// The caller holds the inode lock and the invalidate lock of the inode
     /// exclusively.
     pub(crate) unsafe fn resized(self, size: bindings::loff_t) -> u64 {
-        // SAFETY: the promises of the caller and of `start` hold.
-        unsafe { bindings::truncate_setsize(self.inode, size) };
+        // SAFETY: the promises of the caller and of `start` hold, including
+        // exclusive ownership of the invalidate lock.
+        unsafe {
+            if has_uncached_mappings(self.inode) {
+                bump_uncached_generation(self.inode);
+            }
+            bindings::truncate_setsize(self.inode, size);
+        }
         self.applied()
     }
 }

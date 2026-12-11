@@ -12,9 +12,10 @@ use voidport_session::table::Ticket;
 
 use super::{
     death_of, fill, Arrival, Connection, Count, Death, Ending, Fault, Forgot, Landing, Link,
-    Notification, Outbound, PageData, Received, Removed, Reply, Transmit, FORGET_LEN,
+    Notification, Outbound, PageData, Received, Removed, Reply, Transmit, CANCEL_LEN, FORGET_LEN,
     NOTIFICATION_LEN,
 };
+use crate::diag::warn_limited;
 use crate::virtio::{Chain, Channel, ChannelWindow, Reply as ChainReply, Returned, Room, Wait};
 use crate::wire::{
     read_header, read_piece, read_rest, Caller, Piece, ReadError, ReadFrame, Source, LIMITS,
@@ -57,6 +58,8 @@ struct Flights {
     /// The chain of the forget being sent, until the device returned it and
     /// its sender confirmed the forget.
     forget: Option<ForgetChain>,
+    /// The chains of Cancel requests the device has not returned yet.
+    cancels: KVec<ChainId>,
     /// How many listen chains the device has.
     listening: usize,
     /// Why the connection ended, once [`Link::end`] recorded it.
@@ -141,6 +144,7 @@ impl ChannelLink {
             flights <- new_mutex!(Flights {
                 request: None,
                 forget: None,
+                cancels: KVec::new(),
                 listening: 0,
                 ended: None,
             }, "voidport::flights"),
@@ -317,6 +321,11 @@ impl ChannelLink {
                 return None;
             }
             _ => {}
+        }
+        let before = flights.cancels.len();
+        flights.cancels.retain(|id| *id != returned.id());
+        if flights.cancels.len() != before {
+            return None;
         }
         let ours = flights
             .request
@@ -562,6 +571,73 @@ impl Link for ChannelLink {
         drop(flights);
         self.returned.notify_all();
         Ok(forgot)
+    }
+
+    fn cancel(&self, connection: &Connection, request_id: u64) {
+        let still_in_flight = |flights: &Flights| {
+            flights.ended.is_none()
+                && flights
+                    .request
+                    .as_ref()
+                    .is_some_and(|carrying| carrying.request_id == request_id)
+        };
+        let warn_unsent = |reason: &str| {
+            if connection.death().is_none() {
+                warn_limited!(
+                    Transport,
+                    "advisory cancel of request {request_id} was not sent: {reason}"
+                );
+            }
+        };
+        {
+            let mut flights = self.flights.lock();
+            if !still_in_flight(&flights) {
+                return;
+            }
+            if flights.cancels.reserve(1, GFP_KERNEL).is_err() {
+                drop(flights);
+                warn_unsent("out of memory reserving cancel slot");
+                return;
+            }
+        }
+        let mut buffer = [0u8; CANCEL_LEN];
+        let Ok(frame) = connection.encode_cancel(request_id, &mut buffer) else {
+            warn_unsent("could not encode cancel frame");
+            return;
+        };
+        let Ok(chain) = self.channel.frame(frame, 0) else {
+            warn_unsent("could not allocate cancel chain");
+            return;
+        };
+        // Send on the high-priority queue so blocked requests filling the
+        // request queues never block a cancel. Without `FatalSignalsOnly`, a
+        // full high-priority queue also returns `ERESTARTSYS` immediately for
+        // the pending signal instead of deadlocking.
+        let Ok(room) = self
+            .channel
+            .listen_room(chain.descriptors(), Wait::Interruptible)
+        else {
+            warn_unsent("no high-priority queue room available");
+            return;
+        };
+        let chain_id = chain.id();
+        let mut flights = self.flights.lock();
+        if !still_in_flight(&flights) {
+            return;
+        }
+        if flights.cancels.push_within_capacity(chain_id).is_err() {
+            drop(flights);
+            drop(room);
+            warn_unsent("cancel tracking capacity exhausted");
+            return;
+        }
+        drop(flights);
+        if room.make_available(chain).is_err() {
+            let mut flights = self.flights.lock();
+            flights.cancels.retain(|id| *id != chain_id);
+            drop(flights);
+            warn_unsent("high-priority queue did not accept cancel chain");
+        }
     }
 
     /// No signal ends the wait: until the device returned a chain, it may

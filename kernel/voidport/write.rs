@@ -22,7 +22,10 @@ use crate::folio::Folio;
 use crate::grants::FillGate;
 use crate::handle::{file_handle, Handle};
 use crate::inode::Inode;
-use crate::node::{inode_mount, session_and_id, SessionWrite, WriteExtent};
+use crate::node::{
+    bump_uncached_generation, has_uncached_mappings, inode_mount, session_and_id, SessionWrite,
+    WriteExtent,
+};
 use crate::ops::{Privileged, Through, Unserved};
 use crate::part::{ended, Part, Step};
 use crate::rwsem::{Hold, Locked};
@@ -336,8 +339,14 @@ impl Write<'_> {
                 change.drop = offset..offset + written;
             }
         }
+        let written_range = match self.placement {
+            Placement::At { offset } | Placement::Direct { offset } => {
+                offset..offset.saturating_add(written)
+            }
+            Placement::End => size..u64::MAX,
+        };
         // SAFETY: the promises of the caller hold.
-        unsafe { apply(inode, change, size, self.direct) };
+        unsafe { apply(inode, change, written_range, size, self.direct) };
         session_write.applied();
         outcome
     }
@@ -445,19 +454,38 @@ impl Write<'_> {
     }
 }
 
-/// Drops the cached range that a write leaves wrong, and presents the size
-/// it leaves when that differs from `size`, the size presented before.
+/// Drops the cached range that a write leaves wrong, unmaps any active
+/// uncached mappings of the written pages, and presents the size it leaves
+/// when that differs from `size`, the size presented before.
 ///
 /// # Safety
 ///
-/// `inode` is a live voidport inode, and the caller holds its invalidate lock,
-/// shared only for a `direct` write. The caller holds the inode lock
-/// exclusively for a write that changes the size.
-unsafe fn apply(inode: *mut bindings::inode, change: CacheChange, size: u64, direct: bool) {
+/// `inode` is a live, initialised voidport inode, and the caller holds its
+/// invalidate lock, shared only for a `direct` write. The caller holds the
+/// inode lock exclusively for a write that changes the size.
+unsafe fn apply(
+    inode: *mut bindings::inode,
+    change: CacheChange,
+    written_range: Range<u64>,
+    size: u64,
+    direct: bool,
+) {
     // SAFETY: `inode` is live, as the caller ensures.
     let presented_inode = unsafe { Inode::from_raw(inode) };
     let mapping = presented_inode.mapping();
-    if let Some((start, end)) = whole_pages(change.drop) {
+    // SAFETY: `inode` is live and initialised, as the caller ensures.
+    let uncached_pages = unsafe { has_uncached_mappings(inode) }
+        .then(|| whole_pages(written_range))
+        .flatten();
+    if uncached_pages.is_some() {
+        // Advance the generation before unmapping so any concurrent uncached
+        // fault that read before the write detects the invalidation before
+        // installing its page.
+        // SAFETY: `inode` is live and initialised, and the caller holds its
+        // invalidate lock.
+        unsafe { bump_uncached_generation(inode) };
+    }
+    let dropped_via_truncate = if let Some((start, end)) = whole_pages(change.drop) {
         if direct {
             // A direct write holds the invalidate lock shared, so pages of
             // the range may be filled and stored to while it is sent. The
@@ -485,9 +513,18 @@ unsafe fn apply(inode: *mut bindings::inode, change: CacheChange, size: u64, dir
                 mapping.set_error(EIO);
                 warn_limited!(Cache, "a direct write left cached pages it could not drop");
             }
+            false
         } else {
             // SAFETY: the promises of the caller hold.
             unsafe { bindings::truncate_pagecache_range(inode, start, end) };
+            true
+        }
+    } else {
+        false
+    };
+    if let Some((start, end)) = uncached_pages {
+        if !dropped_via_truncate {
+            mapping.unmap_pages(start, end);
         }
     }
     // The checks of a write limit its end to the largest size of a file.

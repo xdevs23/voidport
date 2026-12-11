@@ -1,14 +1,43 @@
 // SPDX-License-Identifier: GPL-2.0
 
+use super::guest::errno;
 use super::mapped_writes::NoPeriodicWriteback;
 use super::server::page;
 use super::writable::{FIRST_FILE, Held, Peer, Received, Released, mount, path, unmount};
 use crate::supervision::{Supervision, fork_child};
 use crate::{Result, load_module, unload_module};
 use std::ffi::CString;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use voidport_proto::opcode::Opcode;
 use voidport_proto::ops::file::{FileLock, LockDomain, lock_type};
 use zerocopy::byteorder::little_endian::U32;
+
+static SIGALRM_HANDLED: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn handle_sigalrm(_: libc::c_int) {
+    SIGALRM_HANDLED.fetch_add(1, Ordering::Relaxed);
+}
+
+fn install_restarting_sigalrm() -> bool {
+    SIGALRM_HANDLED.store(0, Ordering::Relaxed);
+    // SAFETY: `sigaction` is zero-initialized before setting handler and flags.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handle_sigalrm as *const () as usize;
+    action.sa_flags = libc::SA_RESTART;
+    // SAFETY: installs a signal handler for `SIGALRM` in this child process.
+    unsafe { libc::sigaction(libc::SIGALRM, &action, std::ptr::null_mut()) == 0 }
+}
+
+fn read_byte(fd: libc::c_int) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: `fd` is an open pipe read end and `byte` is writable stack storage.
+    unsafe { libc::read(fd, (&raw mut byte).cast(), 1) == 1 }
+}
+
+fn write_byte(fd: libc::c_int) -> bool {
+    // SAFETY: `fd` is an open pipe write end and the byte slice is readable.
+    unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) == 1 }
+}
 
 const FILE: u64 = FIRST_FILE;
 const FLOCKED: u64 = FIRST_FILE + 1;
@@ -411,6 +440,198 @@ fn unlocked_before_the_release(peer: &Peer, node: u64, placed: SentLock) -> Resu
     Ok(())
 }
 
+/// Holds a read lock on `[0, 100)` via `try_cmd`, then attempts a blocking
+/// write upgrade via `wait_cmd` under a restarting `SIGALRM` handler.
+/// Verifies that the upgrade ends with `expected_errno` (`None` for success)
+/// and that `SIGALRM` ran once, then holds the descriptor open until the
+/// parent signals exit so the parent can confirm no phantom unlock was sent.
+fn upgrade_lock_under_sigalrm(
+    path: &CString,
+    try_cmd: libc::c_int,
+    wait_cmd: libc::c_int,
+    expected_errno: Option<libc::c_int>,
+    ready_tx: libc::c_int,
+    go_rx: libc::c_int,
+    done_tx: libc::c_int,
+    exit_rx: libc::c_int,
+) -> libc::c_int {
+    if !install_restarting_sigalrm() {
+        return 1;
+    }
+    // SAFETY: `path` is a live NUL-terminated C string.
+    let file = unsafe { libc::open(path.as_ptr(), libc::O_RDWR) };
+    if file < 0 {
+        return 1;
+    }
+    // SAFETY: `libc::flock` is a plain C struct valid when zeroed.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_RDLCK as libc::c_short;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    lock.l_start = 0;
+    lock.l_len = 100;
+    // SAFETY: `file` is open and `lock` is initialized.
+    if unsafe { libc::fcntl(file, try_cmd, &mut lock) } != 0 {
+        return 1;
+    }
+    if !write_byte(ready_tx) || !read_byte(go_rx) {
+        return 1;
+    }
+    lock.l_type = libc::F_WRLCK as libc::c_short;
+    // SAFETY: `file` is open and `lock` is initialized.
+    let outcome = unsafe { libc::fcntl(file, wait_cmd, &mut lock) };
+    let matched = match expected_errno {
+        Some(expected) => outcome == -1 && errno() == expected,
+        None => outcome == 0,
+    };
+    if !matched || SIGALRM_HANDLED.load(Ordering::Relaxed) != 1 {
+        return 1;
+    }
+    if !write_byte(done_tx) || !read_byte(exit_rx) {
+        return 1;
+    }
+    // SAFETY: `file` was returned by `open` and is closed once.
+    if unsafe { libc::close(file) } != 0 {
+        return 1;
+    }
+    0
+}
+
+fn run_sigalrm_lock_case(
+    peer: &Peer,
+    file: &CString,
+    supervision: &Supervision,
+    try_cmd: libc::c_int,
+    wait_cmd: libc::c_int,
+    cancel_in_server: bool,
+) -> Result {
+    let mut ready = [0; 2];
+    let mut go = [0; 2];
+    let mut done = [0; 2];
+    let mut exit = [0; 2];
+    for pipe in [&mut ready, &mut go, &mut done, &mut exit] {
+        // SAFETY: `pipe` points to two writable `c_int` slots.
+        assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+    }
+    peer.take();
+    peer.withhold(&[]);
+    peer.cancel_withheld_locks(false);
+
+    let expected_errno = cancel_in_server.then_some(libc::EINTR);
+    let child = fork_child(|| {
+        // SAFETY: closes parent-side pipe ends in the forked child.
+        unsafe {
+            libc::close(ready[0]);
+            libc::close(go[1]);
+            libc::close(done[0]);
+            libc::close(exit[1]);
+        }
+        upgrade_lock_under_sigalrm(
+            file,
+            try_cmd,
+            wait_cmd,
+            expected_errno,
+            ready[1],
+            go[0],
+            done[1],
+            exit[0],
+        )
+    });
+    // SAFETY: closes child-side pipe ends in the parent.
+    unsafe {
+        libc::close(ready[1]);
+        libc::close(go[0]);
+        libc::close(done[1]);
+        libc::close(exit[0]);
+    }
+
+    assert!(
+        read_byte(ready[0]),
+        "child failed to acquire initial read lock"
+    );
+    let initial = peer.take();
+    assert!(
+        initial.iter().any(|request| matches!(
+            request,
+            Received::Setlk { node: FILE, lock, wait: false, .. }
+                if lock.lock_type.get() == lock_type::READ
+        )),
+        "initial read lock did not reach peer: {initial:?}"
+    );
+
+    peer.cancel_withheld_locks(cancel_in_server);
+    peer.withhold(&[Opcode::Setlk]);
+    assert!(write_byte(go[1]), "failed to release child for upgrade");
+    peer.wait(|fresh| waiting(fresh).is_some())?;
+
+    // SAFETY: `child` is a live child process pid.
+    assert_eq!(unsafe { libc::kill(child, libc::SIGALRM) }, 0);
+    peer.wait_for(&Received::Cancel { node: FILE })?;
+    if !cancel_in_server {
+        // Simulate a server grant that won the race against Cancel.
+        peer.send_withheld();
+    }
+    assert!(
+        read_byte(done[0]),
+        "child did not finish signalled lock wait as expected"
+    );
+
+    let after = peer.take();
+    assert!(
+        !after.iter().any(|request| matches!(
+            request,
+            Received::Setlk { node: FILE, lock, .. } if lock.lock_type.get() == lock_type::UNLOCK
+        )),
+        "signalled Setlk must not send a phantom unlock: {after:?}"
+    );
+
+    peer.cancel_withheld_locks(false);
+    peer.withhold(&[]);
+    assert!(write_byte(exit[1]), "failed to release child to close");
+    assert_eq!(
+        supervision.reap(child)?,
+        0,
+        "child failed SIGALRM CancelAndWait lock check"
+    );
+    peer.wait_for(&Received::Release { node: FILE })?;
+    peer.take();
+    // SAFETY: closes remaining parent pipe ends once.
+    unsafe {
+        libc::close(ready[0]);
+        libc::close(go[1]);
+        libc::close(done[0]);
+        libc::close(exit[1]);
+    }
+    Ok(())
+}
+
+/// Blocking `F_SETLKW` and `F_OFD_SETLKW` upgrades interrupted by a restarting
+/// `SIGALRM` send `Cancel`, wait for the server's verdict, return `EINTR` when
+/// cancelled without losing the previously held read lock, and return success
+/// without a phantom unlock when the server grant beats `Cancel`.
+fn sigalrm_cancels_or_grants_waiting_locks(
+    peer: &Peer,
+    file: &CString,
+    supervision: &Supervision,
+) -> Result {
+    run_sigalrm_lock_case(peer, file, supervision, libc::F_SETLK, libc::F_SETLKW, true)?;
+    run_sigalrm_lock_case(
+        peer,
+        file,
+        supervision,
+        libc::F_OFD_SETLK,
+        libc::F_OFD_SETLKW,
+        true,
+    )?;
+    run_sigalrm_lock_case(
+        peer,
+        file,
+        supervision,
+        libc::F_SETLK,
+        libc::F_SETLKW,
+        false,
+    )
+}
+
 pub(crate) fn run() -> Result {
     load_module()?;
     let page_len = usize::try_from(page()?)?;
@@ -483,6 +704,8 @@ pub(crate) fn run() -> Result {
     );
     drop(other);
 
+    sigalrm_cancels_or_grants_waiting_locks(&peer, &file, &supervision)?;
+
     flock_reaches_the_server(&peer)?;
     flock_on_a_directory(&peer, &supervision)?;
     let dirty = dirty_close_unlocks_the_flock_lock(&peer, &supervision, page_len)?;
@@ -494,7 +717,10 @@ pub(crate) fn run() -> Result {
         .iter()
         .filter(|request| matches!(request, Received::Setlk { node: FILE, lock, .. } if lock.lock_type.get() == lock_type::UNLOCK))
         .count();
-    assert_eq!(unlocks, 2, "the lock of each killed waiter went back once");
+    assert_eq!(
+        unlocks, 3,
+        "the lock of each killed waiter and the closed OFD holder went back once"
+    );
     println!(
         "record lock acceptance: F_SETLKW returns at the grant, the close releases the locks, a lock granted after a kill goes back once on a connection that comes back, and a killed holder's locks are flushed"
     );

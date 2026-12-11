@@ -17,6 +17,7 @@ use voidport_proto::ops::node::{
 };
 use voidport_proto::ops::recall::{Granted, Grants};
 use voidport_session::cache::Pages;
+use voidport_session::interrupt::{self, InterruptClass};
 use voidport_session::owed::{self, Lookups};
 use voidport_session::replay::OpenFlags;
 use zerocopy::byteorder::little_endian::{U32, U64};
@@ -75,6 +76,10 @@ pub(crate) trait Operation: RequestBody + Copy {
 
     fn open_flags(&self) -> OpenFlags {
         OpenFlags::NONE
+    }
+
+    fn interrupt_class(&self) -> InterruptClass {
+        interrupt::of(Self::OPCODE, self.open_flags())
     }
 
     fn prepare(self) -> Self {

@@ -20,8 +20,9 @@ use voidport_session::dax_admission::FileExtent;
 
 use super::admission::nanos_since;
 use super::extents::{Extent, ExtentId, Phase, Scope, Walk};
-use super::{Cover, DaxMount, InodeMapping, PrivateCopies, State, Zap};
+use super::{Cover, DaxMount, InodeMapping, State, Zap};
 use crate::clock::now;
+use crate::mapping::PrivateCopies;
 use crate::session::window::Mapped;
 use crate::stats::{self, Event};
 use crate::task::NoFsScope;

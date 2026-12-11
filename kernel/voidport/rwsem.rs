@@ -63,7 +63,7 @@ impl Locked {
         // long.
         let semaphore = unsafe { &raw mut (*(*inode).i_mapping).invalidate_lock };
         // SAFETY: as above.
-        (unsafe { bindings::down_read_trylock(semaphore) } != 0).then_some(Self {
+        (unsafe { bindings::down_read_trylock(semaphore) } != 0).then(|| Self {
             semaphore,
             hold: Hold::Shared,
             _task: NotThreadSafe,

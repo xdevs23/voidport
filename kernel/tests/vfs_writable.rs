@@ -561,6 +561,8 @@ struct Log {
     connections: HashMap<u64, usize>,
     /// The serial of the latest session that opened.
     session: u64,
+    /// Whether an incoming `Cancel` answers a withheld `Setlk` with `EINTR`.
+    cancel_locks: bool,
 }
 
 impl Log {
@@ -805,11 +807,21 @@ impl Subscription {
     }
 }
 
+struct Withheld {
+    session: u64,
+    connection: u64,
+    request_id: u64,
+    opcode: Opcode,
+    node: u64,
+    handle: Box<dyn Handle>,
+    reply: Vec<u8>,
+}
+
 pub(super) struct Peer {
     files: Mutex<Files>,
     log: Rendezvous<Log>,
     flushes: AtomicUsize,
-    withheld: Mutex<Vec<(Box<dyn Handle>, Vec<u8>)>>,
+    withheld: Mutex<Vec<Withheld>>,
     serving: OnceLock<Weak<State>>,
     /// The connection the mount subscribed on, until it ends.
     subscription: Mutex<Option<Subscription>>,
@@ -986,6 +998,10 @@ impl Peer {
         self.log.update(|log| log.withheld = opcodes.to_vec());
     }
 
+    pub(super) fn cancel_withheld_locks(&self, cancel: bool) {
+        self.log.update(|log| log.cancel_locks = cancel);
+    }
+
     /// Delays the reply to the join of the next connection that asks to join
     /// the session, which [`Received::JoinHeld`] records, until
     /// [`Self::release_held_join`]. The request that dialed the connection
@@ -1145,12 +1161,13 @@ impl Peer {
         if withheld.is_empty() {
             return Err("the peer withholds no reply".into());
         }
-        Ok(withheld.remove(0))
+        let entry = withheld.remove(0);
+        Ok((entry.handle, entry.reply))
     }
 
     fn write_withheld(&self) -> Result {
-        for (mut connection, reply) in self.take_withheld()? {
-            connection.write_all(&reply)?;
+        for mut entry in self.take_withheld()? {
+            entry.handle.write_all(&entry.reply)?;
         }
         Ok(())
     }
@@ -1164,11 +1181,11 @@ impl Peer {
     }
 
     fn end_withheld(&self, send: bool) -> Result {
-        for (mut connection, reply) in self.take_withheld()? {
+        for mut entry in self.take_withheld()? {
             if send {
-                connection.write_all(&reply)?;
+                entry.handle.write_all(&entry.reply)?;
             }
-            connection.shut()?;
+            entry.handle.shut()?;
         }
         Ok(())
     }
@@ -1251,7 +1268,7 @@ impl Peer {
         });
     }
 
-    fn take_withheld(&self) -> Result<Vec<(Box<dyn Handle>, Vec<u8>)>> {
+    fn take_withheld(&self) -> Result<Vec<Withheld>> {
         self.log.wait(|log| log.withholding.is_empty())?;
         Ok(std::mem::take(&mut *self.withheld.lock().unwrap()))
     }
@@ -1353,10 +1370,21 @@ impl Behaviour for Peer {
             let _sending = subscribed.then(|| self.sending.lock().unwrap());
             return send(stream, &reply);
         }
-        self.withheld
-            .lock()
-            .unwrap()
-            .push((stream.handle()?, reply));
+        let opcode = frame.opcode()?;
+        let node = if opcode == Opcode::Setlk {
+            frame.request::<SetlkRequest>()?.head().node_id.get()
+        } else {
+            0
+        };
+        self.withheld.lock().unwrap().push(Withheld {
+            session: serial,
+            connection,
+            request_id: frame.request_id(),
+            opcode,
+            node,
+            handle: stream.handle()?,
+            reply,
+        });
         self.log.update(|log| {
             log.withholding.remove(&connection);
         });
@@ -1552,11 +1580,32 @@ fn reply(
         }
         Opcode::Cancel => {
             let request = frame.request::<CancelRequest>()?.body().request_id.get();
-            let node = files
-                .ahead
-                .remove(&(session, stream.connection(), request))
-                .ok_or("a cancel of a read that did not ask for read-ahead")?;
-            peer.record(Received::Cancel { node });
+            if let Some(node) = files.ahead.remove(&(session, stream.connection(), request)) {
+                peer.record(Received::Cancel { node });
+                return Ok(None);
+            }
+            drop(files);
+            let cancel_locks = peer.log.read(|log| log.cancel_locks);
+            let mut withheld = peer.withheld.lock().unwrap();
+            if let Some(index) = withheld.iter().position(|entry| {
+                entry.session == session
+                    && entry.connection == stream.connection()
+                    && entry.request_id == request
+            }) {
+                let node = withheld[index].node;
+                let opcode = withheld[index].opcode;
+                if cancel_locks && opcode == Opcode::Setlk {
+                    let mut cancelled = withheld.remove(index);
+                    drop(withheld);
+                    let reply = error_reply(request, opcode, libc::EINTR)?;
+                    cancelled.handle.write_all(&reply)?;
+                } else {
+                    drop(withheld);
+                }
+                if node != 0 {
+                    peer.record(Received::Cancel { node });
+                }
+            }
             return Ok(None);
         }
         Opcode::Write => {

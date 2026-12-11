@@ -59,11 +59,11 @@ use voidport_proto::ops::dax::WindowAccess;
 use voidport_session::dax_admission::{FileExtent, Price};
 
 use crate::grants::FillGate;
+use crate::mapping::{Mapping, PrivateCopies};
 use crate::node::{id_of, inode_mount, shared_map_mode, SharedMapMode};
 use crate::session::window::{WindowWatch, WindowWatcher};
 use crate::session::Session;
 use crate::task::NoFsScope;
-use crate::vfs::generated;
 use crate::virtio::{ExtentHolder, ExtentSpan, HolderRegistration, ShmWindow};
 use admission::RentLedger;
 use extents::{ExtentId, ExtentTable, Scope, Walk};
@@ -151,19 +151,9 @@ impl InodeMapping {
     ///
     /// The inode of the mapping is live.
     unsafe fn unmap(self, range: Range<u64>, copies: PrivateCopies) {
-        if range.is_empty() {
-            return;
-        }
-        let (Ok(start), Ok(len)) = (
-            bindings::loff_t::try_from(range.start),
-            bindings::loff_t::try_from(range.end - range.start),
-        ) else {
-            return;
-        };
         // SAFETY: the caller promises that the inode, and so its mapping,
-        // lives, and the range is not empty, which would zap to the end of
-        // the file.
-        unsafe { generated::unmap_mapping_range(self.0.as_ptr(), start, len, copies.even_cows()) };
+        // lives for this call.
+        unsafe { Mapping::from_raw(self.0.as_ptr()) }.unmap_range(range, copies);
     }
 
     /// Whether a shared mapping of the file maps the extents of the mount.
@@ -217,24 +207,6 @@ pub(crate) enum Zap {
     /// as `truncate_pagecache` removes them. The copy of a page of which the
     /// file keeps a byte stays.
     TruncatedFrom(u64),
-}
-
-/// What a zap does with the copies private mappings made of the pages of a
-/// file.
-#[derive(Clone, Copy)]
-enum PrivateCopies {
-    Keep,
-    Remove,
-}
-
-impl PrivateCopies {
-    /// The `even_cows` argument of `unmap_mapping_range`.
-    fn even_cows(self) -> c_int {
-        match self {
-            Self::Keep => 0,
-            Self::Remove => 1,
-        }
-    }
 }
 
 /// Whether the device maps a range for reading only. The server answers a

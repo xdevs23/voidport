@@ -12,6 +12,7 @@ use voidport_proto::ops::file::ReadRequest;
 use voidport_proto::ops::handshake::Mutability;
 use voidport_session::backoff::Pauses;
 use voidport_session::cleanup::Disposition;
+use voidport_session::interrupt::{self, InterruptClass};
 use voidport_session::reconnect::{Cause, Lost, Machine, Phase, Refusals, Serve};
 use voidport_session::replay::{self, Decision};
 use voidport_session::settling::{conclude, settled, Concluded};
@@ -288,7 +289,7 @@ impl<'a, Q: Operation> RequestAttempt<'a, Q> {
         .map_err(|_| crate::errno::enametoolong())?
         .len();
         frame.truncate(frame_len);
-        let interrupt = interrupt_of(replay, &pieces);
+        let interrupt = interrupt_of(replay, body.interrupt_class(), &pieces);
         let reply = Reply::new(body.reply_capacity(), pieces, orphan)?;
         Ok(Self {
             claim,
@@ -322,15 +323,19 @@ fn cut<Q>(
     Ok((cut(body, len), len))
 }
 
-/// Which signals end the wait for the reply to a request sent whole. A
-/// request that must not be sent twice waits through every signal but a fatal
-/// one, since its caller could not tell whether it took effect. A read waits
-/// as [`crate::connection::ReadPages::interrupt`] sets.
-fn interrupt_of(replay: replay::Replay, pieces: &Pieces) -> Interrupt {
-    match (replay, pieces) {
-        (replay::Replay::Once, _) => Interrupt::Fatal,
-        (_, Pieces::Read(range)) => range.pages().interrupt(),
-        (replay::Replay::Idempotent | replay::Replay::Moot, _) => Interrupt::Any,
+/// Which signals end the wait for the reply to a request sent whole. A read
+/// waits as [`crate::connection::ReadPages::interrupt`] sets. A request that
+/// must not be sent twice waits through non-fatal signals, sending an advisory
+/// cancel first when [`interrupt::Ending::CancelAndWait`] applies, so its
+/// caller always learns whether the request took effect.
+fn interrupt_of(replay: replay::Replay, class: InterruptClass, pieces: &Pieces) -> Interrupt {
+    match (replay, class, pieces) {
+        (_, _, Pieces::Read(range)) => range.pages().interrupt(),
+        (replay::Replay::Once, InterruptClass::CutShort(interrupt::Ending::CancelAndWait), _) => {
+            Interrupt::CancelAndWait
+        }
+        (replay::Replay::Once, _, _) => Interrupt::Fatal,
+        (replay::Replay::Idempotent | replay::Replay::Moot, _, _) => Interrupt::Any,
     }
 }
 
@@ -731,8 +736,9 @@ impl Session {
             };
             let source = lent.connection().clone();
             let fate = {
-                // The question about a request sent only once ends only on a
-                // fatal signal, as the wait for its reply does.
+                // Settling a request sent only once ends only on a fatal
+                // signal, so a non-fatal signal never leaves a mutation with
+                // an unknown outcome.
                 let once = replay::of(Q::OPCODE, request.body.open_flags()) == replay::Replay::Once;
                 let _signals = once.then(FatalSignalsOnly::enter);
                 self.fate_after_loss(
@@ -837,8 +843,11 @@ impl Session {
             connection.transmit(&mut attempt.claim.ticket, &outbound, attempt.reply.clone());
         // Transmission either arms the ticket or retires it before returning.
         attempt.claim.connection = None;
+        let request_id = attempt.claim.ticket.request_id();
         let wait = match transmit {
-            Transmit::Written => attempt.reply.wait(attempt.interrupt),
+            Transmit::Written => attempt
+                .reply
+                .wait(attempt.interrupt, || connection.cancel(request_id)),
             Transmit::Cancelled => {
                 stats::record(stats::Event::Cancelled);
                 return Attempt::Failed(ERESTARTSYS);
@@ -848,7 +857,7 @@ impl Session {
             // the connection fails an armed one.
             Transmit::Dead => {
                 attempt.reply.fail();
-                attempt.reply.wait(attempt.interrupt)
+                attempt.reply.wait(attempt.interrupt, || {})
             }
         };
         match wait {
