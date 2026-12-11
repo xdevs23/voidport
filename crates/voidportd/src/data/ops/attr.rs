@@ -13,7 +13,7 @@ use voidport_coherence::{
 use voidport_host::metadata::{MetadataError, PrivilegedBits, StripReason, XattrMetadataStore};
 use voidport_host::open::reopen;
 use voidport_host::{
-    FileOffset, HostAttr, NodeIdentity, PresentOutcome, chown_fd, fstatvfs, ftruncate,
+    FileKind, FileOffset, HostAttr, NodeIdentity, PresentOutcome, chown_fd, fstatvfs, ftruncate,
     synthesized_attr, utimens_fd,
 };
 use voidport_proto::attr::Attr;
@@ -62,17 +62,75 @@ pub fn forget(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<(), Errno> {
     Ok(())
 }
 
+async fn stat_attr_on_pool(
+    ctx: &OpCtx<'_>,
+    fd: Arc<OwnedFd>,
+    ino: u64,
+    namespace: Arc<Namespace>,
+    privileged: PrivilegedView,
+    check_no_atime: bool,
+) -> Result<(Attr, bool), Errno> {
+    ctx.plane
+        .io_pool
+        .spawn(move || {
+            let host = HostAttr::of(fd.as_fd())?;
+            let attr = present_host_attr(&host, Some(fd.as_fd()), ino, &namespace, &privileged)?;
+            let no_atime = check_no_atime
+                && fstatvfs(fd.as_fd()).is_ok_and(|vfs| {
+                    vfs.f_flag
+                        .intersects(StatVfsMountFlags::NOATIME | StatVfsMountFlags::RDONLY)
+                });
+            Ok::<(Attr, bool), Errno>((attr, no_atime))
+        })
+        .await
+        .map_err(|_| Errno::IO)?
+}
+
+async fn record_attr_grant(
+    ctx: &OpCtx<'_>,
+    node: &NodeSnapshot,
+    holding: voidport_coherence::Holding,
+    namespace: &Arc<Namespace>,
+) -> Grants {
+    let Some(id) = node.identity else {
+        return Grants::NONE;
+    };
+    if ctx
+        .plane
+        .coherence
+        .record_delegation_grant(
+            ctx.session.coherence_session(),
+            id.host_identity(),
+            holding,
+            DelegationGrant::Attributes,
+        )
+        .await
+        .unwrap_or(false)
+        && Arc::ptr_eq(&ctx.session.namespace(), namespace)
+    {
+        Grants::ATTRIBUTES
+    } else {
+        Grants::NONE
+    }
+}
+
 pub async fn getattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, Errno> {
     let req = frame
         .request::<GetattrRequest>()
         .map_err(|_| Errno::INVAL)?;
-    let node = ctx.session.node(req.head().node_id.get()).await?;
-    if req.body().flags.get() & getattr_flags::HANDLE != 0 {
-        let handle = ctx.session.handle(req.body().handle.get()).await?;
+    let node_id = req.head().node_id.get();
+    let node = if req.body().flags.get() & getattr_flags::HANDLE != 0 {
+        let (node, handle) = tokio::try_join!(
+            ctx.session.node(node_id),
+            ctx.session.handle(req.body().handle.get()),
+        )?;
         if handle.node_id() != node.id {
             return Err(Errno::BADF);
         }
-    }
+        node
+    } else {
+        ctx.session.node(node_id).await?
+    };
     let namespace = ctx.session.namespace();
     let privileged = ctx.session.privileged(&namespace);
     let Some(pin) = node.pin else {
@@ -88,49 +146,48 @@ pub async fn getattr(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome,
         .budget
         .descriptor(pin, Arc::clone(&namespace))
         .await?;
-    let holding = try_delegation(ctx, &node, Some(Arc::clone(&fd)), None).await;
+    let can_delegate = matches!(node.kind, FileKind::Regular | FileKind::Directory);
     let is_immutable = node.mode.is_some_and(EffectiveMode::is_immutable);
-    let check_no_atime = holding.is_some() && !is_immutable;
-    let (ns_stat, priv_stat, fd_stat, ino) = (
-        Arc::clone(&namespace),
-        privileged.clone(),
-        Arc::clone(&fd),
-        node.ino,
-    );
-    let (attr, no_atime) = ctx
-        .plane
-        .io_pool
-        .spawn(move || {
-            let host = HostAttr::of(fd_stat.as_fd())?;
-            let attr = present_host_attr(&host, Some(fd_stat.as_fd()), ino, &ns_stat, &priv_stat)?;
-            let no_atime = check_no_atime
-                && fstatvfs(fd_stat.as_fd()).is_ok_and(|vfs| {
-                    vfs.f_flag
-                        .intersects(StatVfsMountFlags::NOATIME | StatVfsMountFlags::RDONLY)
-                });
-            Ok::<(Attr, bool), Errno>((attr, no_atime))
-        })
-        .await
-        .map_err(|_| Errno::IO)??;
 
-    let mut grants = Grants::NONE;
-    if let (Some(h), Some(id)) = (holding, node.identity)
-        && (is_immutable || no_atime)
-        && ctx
-            .plane
-            .coherence
-            .record_delegation_grant(
-                ctx.session.coherence_session(),
-                id.host_identity(),
-                h,
-                DelegationGrant::Attributes,
-            )
-            .await
-            .unwrap_or(false)
-        && Arc::ptr_eq(&ctx.session.namespace(), &namespace)
-    {
-        grants = Grants::ATTRIBUTES;
-    }
+    let (attr, grants) = if is_immutable && can_delegate {
+        let holding = try_delegation(ctx, &node, Some(Arc::clone(&fd)), None).await;
+        let (attr, _) =
+            stat_attr_on_pool(ctx, fd, node.ino, Arc::clone(&namespace), privileged, false).await?;
+        let grants = match holding {
+            Some(h) => record_attr_grant(ctx, &node, h, &namespace).await,
+            None => Grants::NONE,
+        };
+        (attr, grants)
+    } else if can_delegate {
+        let (attr, no_atime) = stat_attr_on_pool(
+            ctx,
+            Arc::clone(&fd),
+            node.ino,
+            Arc::clone(&namespace),
+            privileged.clone(),
+            true,
+        )
+        .await?;
+        if !no_atime {
+            (attr, Grants::NONE)
+        } else if let Some(h) = try_delegation(ctx, &node, Some(Arc::clone(&fd)), None).await {
+            let (fresh_attr, still_no_atime) =
+                stat_attr_on_pool(ctx, fd, node.ino, Arc::clone(&namespace), privileged, true)
+                    .await?;
+            let grants = if still_no_atime {
+                record_attr_grant(ctx, &node, h, &namespace).await
+            } else {
+                Grants::NONE
+            };
+            (fresh_attr, grants)
+        } else {
+            (attr, Grants::NONE)
+        }
+    } else {
+        let (attr, _) = stat_attr_on_pool(ctx, fd, node.ino, namespace, privileged, false).await?;
+        (attr, Grants::NONE)
+    };
+
     ctx.reply(&GetattrResponse {
         attr,
         grants: grants.to_wire(),
@@ -250,11 +307,28 @@ async fn apply_truncate(
     handle_id: u64,
     new_size: FileOffset,
 ) -> Result<(), Errno> {
-    let _cut = ctx
+    let (trunc_fd, temp_cached) = open_truncate_fd(ctx, target, valid, handle_id).await?;
+    let cut = match ctx
         .plane
         .begin_cut(target.identity.host_identity(), new_size.get())
-        .await?;
-    let (trunc_fd, temp_cached) = open_truncate_fd(ctx, target, valid, handle_id).await?;
+        .await
+    {
+        Ok(cut) => cut,
+        Err(err) => {
+            if let Some(cached) = temp_cached {
+                ctx.plane
+                    .coherence
+                    .close_handle(
+                        ctx.session.coherence_session(),
+                        target.identity.host_identity(),
+                        cached,
+                    )
+                    .await
+                    .or_trace("coherence stopped before close_handle after begin_cut failure");
+            }
+            return Err(err);
+        }
+    };
     let trunc_res = ctx
         .plane
         .io_pool
@@ -267,6 +341,7 @@ async fn apply_truncate(
         .await
         .map_err(|_| Errno::IO)
         .and_then(|res| res);
+    drop(cut);
     if let Some(cached) = temp_cached {
         ctx.plane
             .coherence

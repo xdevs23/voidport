@@ -6,15 +6,70 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
 
 use thiserror::Error;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use crate::actor::Reply;
 use crate::oom::OomError;
 
 type BoxedJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct QueuedJob {
+    epoch: u64,
+    job: BoxedJob,
+}
+
+#[derive(Debug, Default)]
+struct Epochs {
+    current: u64,
+    engaged: VecDeque<(u64, usize)>,
+}
+
+impl Epochs {
+    fn earliest(&self) -> u64 {
+        self.engaged
+            .front()
+            .map_or(self.current, |&(epoch, _)| epoch)
+    }
+
+    fn try_reserve_for_engage(&mut self) -> Result<(), OomError> {
+        if matches!(self.engaged.back(), Some(&(epoch, _)) if epoch == self.current) {
+            return Ok(());
+        }
+        self.engaged.try_reserve(1).map_err(|_| OomError::new())
+    }
+
+    fn engage(&mut self) -> u64 {
+        match self.engaged.back_mut() {
+            Some((epoch, count)) if *epoch == self.current => *count += 1,
+            _ => self.engaged.push_back((self.current, 1)),
+        }
+        self.current
+    }
+
+    fn release(&mut self, epoch: u64) -> bool {
+        let index = self.engaged.partition_point(|&(e, _)| e < epoch);
+        match self.engaged.get_mut(index) {
+            Some((e, count)) if *e == epoch && *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some((e, _)) if *e == epoch => self.engaged.remove(index).is_some() && index == 0,
+            _ => false,
+        }
+    }
+
+    fn end(&mut self) -> Option<u64> {
+        if self.engaged.is_empty() {
+            return None;
+        }
+        let ended = self.current;
+        self.current = self.current.wrapping_add(1);
+        Some(ended)
+    }
+}
 
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum IoPoolError {
@@ -34,12 +89,17 @@ enum PoolState {
 }
 
 struct PoolInner {
-    queue: VecDeque<BoxedJob>,
+    queue: VecDeque<QueuedJob>,
+    epochs: Epochs,
     busy_threads: usize,
     total_threads: usize,
+    waiting_threads: usize,
     spawning: usize,
+    retire_budget: usize,
+    exiting_threads: usize,
     state: PoolState,
     workers: Vec<JoinHandle<()>>,
+    exited_ids: Vec<ThreadId>,
 }
 
 struct CloseQueue {
@@ -53,6 +113,8 @@ struct CloseQueue {
 struct PoolShared {
     inner: Mutex<PoolInner>,
     cv: Condvar,
+    earliest_ended: Notify,
+    shrink_notify: Notify,
     close_queue: Mutex<CloseQueue>,
 }
 
@@ -77,7 +139,10 @@ impl Drop for PoolHandle {
         let mut inner = self.shared.lock_inner();
         if inner.state == PoolState::Open {
             inner.state = PoolState::Closing;
+            inner.retire_budget = 0;
             self.shared.cv.notify_all();
+            drop(inner);
+            self.shared.shrink_notify.notify_waiters();
         }
     }
 }
@@ -106,13 +171,20 @@ impl IoPool {
         let shared = Arc::new(PoolShared {
             inner: Mutex::new(PoolInner {
                 queue: VecDeque::new(),
+                epochs: Epochs::default(),
                 busy_threads: 0,
                 total_threads: 1,
+                waiting_threads: 0,
                 spawning: 0,
+                retire_budget: 0,
+                exiting_threads: 0,
                 state: PoolState::Open,
                 workers: Vec::new(),
+                exited_ids: Vec::new(),
             }),
             cv: Condvar::new(),
+            earliest_ended: Notify::new(),
+            shrink_notify: Notify::new(),
             close_queue: Mutex::new(CloseQueue {
                 fds: VecDeque::new(),
                 submitted_seq: 0,
@@ -152,6 +224,66 @@ impl IoPool {
         F: FnOnce() + Send + 'static,
     {
         self.submit_raw(Box::new(f))
+    }
+
+    pub async fn wait_epoch_drained(&self) {
+        let Some(ended) = self.handle.shared.lock_inner().epochs.end() else {
+            return;
+        };
+        loop {
+            let mut notified = std::pin::pin!(self.handle.shared.earliest_ended.notified());
+            let notified_already = notified.as_mut().enable();
+            if self.handle.shared.lock_inner().epochs.earliest() > ended {
+                return;
+            }
+            if !notified_already {
+                notified.await;
+            }
+        }
+    }
+
+    pub async fn shrink_idle(&self) {
+        let reaped = {
+            let mut inner = self.handle.shared.lock_inner();
+            let reaped = take_exited_handles(&mut inner);
+            if inner.state == PoolState::Open {
+                let idle = inner
+                    .total_threads
+                    .saturating_sub(inner.busy_threads)
+                    .saturating_sub(inner.spawning);
+                let excess = inner.total_threads.saturating_sub(1).min(idle);
+                if excess > 0 {
+                    inner.retire_budget = inner.retire_budget.max(excess);
+                    self.handle.shared.cv.notify_all();
+                }
+            }
+            reaped
+        };
+        join_handles(reaped);
+
+        loop {
+            let mut notified = std::pin::pin!(self.handle.shared.shrink_notify.notified());
+            let notified_already = notified.as_mut().enable();
+            let done = {
+                let inner = self.handle.shared.lock_inner();
+                inner.state != PoolState::Open
+                    || (inner.retire_budget == 0
+                        && inner.exiting_threads == 0
+                        && (inner.exited_ids.is_empty() || inner.spawning == 0))
+            };
+            if done {
+                break;
+            }
+            if !notified_already {
+                notified.await;
+            }
+        }
+
+        let reaped = {
+            let mut inner = self.handle.shared.lock_inner();
+            take_exited_handles(&mut inner)
+        };
+        join_handles(reaped);
     }
 
     pub fn defer_close(&self, fd: OwnedFd) {
@@ -256,49 +388,120 @@ impl IoPool {
     }
 
     fn submit_raw(&self, job: BoxedJob) -> Result<(), IoPoolError> {
-        let should_spawn = {
+        let (should_spawn, notify_waiter, notify_shrink) = {
             let mut inner = self.handle.shared.lock_inner();
             if inner.state != PoolState::Open {
                 return Err(IoPoolError::Closed);
             }
             inner.queue.try_reserve(1).map_err(|_| OomError::new())?;
-            inner.queue.push_back(job);
+            inner.epochs.try_reserve_for_engage()?;
+            let epoch = inner.epochs.engage();
+            inner.queue.push_back(QueuedJob { epoch, job });
+
+            let notify_shrink = if inner.retire_budget > 0 {
+                inner.retire_budget = 0;
+                inner.exiting_threads == 0
+            } else {
+                false
+            };
 
             let needed = inner.busy_threads.saturating_add(inner.queue.len());
-            if needed > inner.total_threads {
+            let should_spawn = if needed > inner.total_threads {
                 inner.total_threads += 1;
                 inner.spawning += 1;
                 true
             } else {
                 false
-            }
+            };
+            let notify_waiter = inner.waiting_threads > 0;
+            (should_spawn, notify_waiter, notify_shrink)
         };
 
-        self.handle.shared.cv.notify_one();
+        if notify_waiter {
+            self.handle.shared.cv.notify_one();
+        }
+        if notify_shrink {
+            self.handle.shared.shrink_notify.notify_waiters();
+        }
 
         if should_spawn {
             match spawn_worker_thread(Arc::clone(&self.handle.shared)) {
                 Ok(handle) => {
-                    let mut inner = self.handle.shared.lock_inner();
-                    inner.workers.push(handle);
-                    inner.spawning -= 1;
-                    if inner.spawning == 0 {
-                        self.handle.shared.cv.notify_all();
+                    let notify_shrink = {
+                        let mut inner = self.handle.shared.lock_inner();
+                        inner.workers.push(handle);
+                        inner.spawning -= 1;
+                        if inner.spawning == 0 {
+                            if inner.state != PoolState::Open {
+                                self.handle.shared.cv.notify_all();
+                            }
+                            !inner.exited_ids.is_empty()
+                        } else {
+                            false
+                        }
+                    };
+                    if notify_shrink {
+                        self.handle.shared.shrink_notify.notify_waiters();
                     }
                 }
                 Err(err) => {
                     tracing::debug!(error = %err, "failed to spawn additional io_pool thread");
-                    let mut inner = self.handle.shared.lock_inner();
-                    inner.total_threads -= 1;
-                    inner.spawning -= 1;
-                    if inner.spawning == 0 {
-                        self.handle.shared.cv.notify_all();
+                    let notify_shrink = {
+                        let mut inner = self.handle.shared.lock_inner();
+                        inner.total_threads -= 1;
+                        inner.spawning -= 1;
+                        let spawned_zero_with_exited = if inner.spawning == 0 {
+                            if inner.state != PoolState::Open {
+                                self.handle.shared.cv.notify_all();
+                            }
+                            !inner.exited_ids.is_empty()
+                        } else {
+                            false
+                        };
+                        let max_retire = inner.total_threads.saturating_sub(1);
+                        let budget_cleared = if inner.retire_budget > max_retire {
+                            inner.retire_budget = max_retire;
+                            inner.retire_budget == 0 && inner.exiting_threads == 0
+                        } else {
+                            false
+                        };
+                        spawned_zero_with_exited || budget_cleared
+                    };
+                    if notify_shrink {
+                        self.handle.shared.shrink_notify.notify_waiters();
                     }
                 }
             }
         }
 
         Ok(())
+    }
+}
+
+fn take_exited_handles(inner: &mut PoolInner) -> Vec<JoinHandle<()>> {
+    if inner.exited_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut reaped = Vec::new();
+    let mut i = 0;
+    while i < inner.workers.len() {
+        let tid = inner.workers[i].thread().id();
+        if let Some(pos) = inner.exited_ids.iter().position(|&id| id == tid) {
+            let removed = inner.exited_ids.swap_remove(pos);
+            debug_assert_eq!(removed, tid);
+            reaped.push(inner.workers.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    reaped
+}
+
+fn join_handles(handles: Vec<JoinHandle<()>>) {
+    for handle in handles {
+        if handle.join().is_err() {
+            tracing::error!("io_pool worker thread panicked");
+        }
     }
 }
 
@@ -327,35 +530,70 @@ fn spawn_worker_thread(shared: Arc<PoolShared>) -> io::Result<JoinHandle<()>> {
         .spawn(move || worker_loop(&shared))
 }
 
+enum LoopAction {
+    Run(QueuedJob),
+    ExitClosing,
+    ExitRetiring,
+}
+
 fn worker_loop(shared: &PoolShared) {
+    let mut completed_epoch: Option<u64> = None;
     loop {
-        let job = {
+        let action = {
             let mut inner = shared.lock_inner();
+            if let Some(epoch) = completed_epoch.take() {
+                inner.busy_threads -= 1;
+                if inner.epochs.release(epoch) {
+                    drop(inner);
+                    shared.earliest_ended.notify_waiters();
+                    inner = shared.lock_inner();
+                }
+            }
             loop {
-                if let Some(job) = inner.queue.pop_front() {
+                if let Some(queued) = inner.queue.pop_front() {
                     inner.busy_threads += 1;
-                    break Some(job);
+                    break LoopAction::Run(queued);
                 }
                 if inner.state != PoolState::Open {
                     inner.total_threads = inner.total_threads.saturating_sub(1);
-                    break None;
+                    break LoopAction::ExitClosing;
                 }
+                if inner.retire_budget > 0 && inner.total_threads > 1 {
+                    inner.retire_budget -= 1;
+                    inner.total_threads -= 1;
+                    inner.exiting_threads += 1;
+                    break LoopAction::ExitRetiring;
+                }
+                inner.waiting_threads += 1;
                 inner = shared
                     .cv
                     .wait(inner)
                     .unwrap_or_else(PoisonError::into_inner);
+                inner.waiting_threads -= 1;
             }
         };
 
-        let Some(job) = job else {
-            break;
-        };
-
-        if panic::catch_unwind(AssertUnwindSafe(job)).is_err() {
-            tracing::error!("io_pool worker job panicked");
+        match action {
+            LoopAction::Run(queued) => {
+                if panic::catch_unwind(AssertUnwindSafe(queued.job)).is_err() {
+                    tracing::error!("io_pool worker job panicked");
+                }
+                completed_epoch = Some(queued.epoch);
+            }
+            LoopAction::ExitClosing => break,
+            LoopAction::ExitRetiring => {
+                let notify_shrink = {
+                    let mut inner = shared.lock_inner();
+                    inner.exited_ids.push(thread::current().id());
+                    inner.exiting_threads = inner.exiting_threads.saturating_sub(1);
+                    inner.retire_budget == 0 && inner.exiting_threads == 0
+                };
+                if notify_shrink {
+                    shared.shrink_notify.notify_waiters();
+                }
+                break;
+            }
         }
-
-        shared.lock_inner().busy_threads -= 1;
     }
 }
 
@@ -375,6 +613,7 @@ fn close_blocking(shared: &PoolShared) {
             }
             PoolState::Open => {
                 inner.state = PoolState::Closing;
+                inner.retire_budget = 0;
                 shared.cv.notify_all();
             }
         }
@@ -385,14 +624,12 @@ fn close_blocking(shared: &PoolShared) {
                 .wait(inner)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+        inner.exited_ids.clear();
         std::mem::take(&mut inner.workers)
     };
+    shared.shrink_notify.notify_waiters();
 
-    for handle in handles {
-        if handle.join().is_err() {
-            tracing::error!("io_pool worker thread panicked");
-        }
-    }
+    join_handles(handles);
 
     drain_close_queue(shared);
 
@@ -433,5 +670,166 @@ fn drain_close_queue(shared: &PoolShared) {
         for reply in ready {
             reply.send(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::{Arc, Barrier as OsBarrier, mpsc as std_mpsc};
+    use std::task::{Context, Poll, Waker};
+    use std::thread;
+
+    use tokio::sync::oneshot;
+
+    use super::{IoPool, Reply};
+
+    fn is_pending<F: Future<Output = ()>>(fut: Pin<&mut F>) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        matches!(fut.poll(&mut cx), Poll::Pending)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn excess_workers_shrink_to_baseline_and_reap_handles() -> io::Result<()> {
+        const BURST: usize = 8;
+        let pool = IoPool::new()?;
+        let barrier = Arc::new(OsBarrier::new(BURST));
+
+        let mut tasks = Vec::with_capacity(BURST);
+        for _ in 0..BURST {
+            let p = pool.clone();
+            let b = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                p.spawn(move || b.wait().is_leader()).await
+            }));
+        }
+        let mut leaders = 0usize;
+        for task in tasks {
+            let joined = task.await;
+            assert!(joined.is_ok());
+            if let Ok(res) = joined {
+                assert!(res.is_ok());
+                if let Ok(true) = res {
+                    leaders += 1;
+                }
+            }
+        }
+        assert_eq!(leaders, 1);
+        assert!(pool.worker_count() >= BURST);
+
+        pool.wait_epoch_drained().await;
+        pool.shrink_idle().await;
+        assert_eq!(pool.worker_count(), 1);
+        assert_eq!(pool.handle.shared.lock_inner().workers.len(), 1);
+        assert_eq!(pool.spawn(|| 77usize).await, Ok(77));
+
+        pool.close().await;
+        assert_eq!(pool.worker_count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn idle_workers_are_reused_without_churn_across_bursts() -> io::Result<()> {
+        const BURST: usize = 6;
+        let pool = IoPool::new()?;
+
+        let run_burst = |pool: &IoPool| {
+            let barrier = Arc::new(OsBarrier::new(BURST));
+            let mut tasks = Vec::with_capacity(BURST);
+            for _ in 0..BURST {
+                let p = pool.clone();
+                let b = Arc::clone(&barrier);
+                tasks.push(tokio::spawn(async move {
+                    p.spawn(move || (b.wait().is_leader(), thread::current().id()))
+                        .await
+                }));
+            }
+            async move {
+                let mut ids = HashSet::with_capacity(BURST);
+                let mut leaders = 0usize;
+                for task in tasks {
+                    let joined = task.await;
+                    assert!(joined.is_ok());
+                    if let Ok(Ok((is_leader, tid))) = joined {
+                        if is_leader {
+                            leaders += 1;
+                        }
+                        assert!(ids.insert(tid));
+                    }
+                }
+                assert_eq!(leaders, 1);
+                ids
+            }
+        };
+
+        let first_ids = run_burst(&pool).await;
+        assert_eq!(first_ids.len(), BURST);
+        pool.wait_epoch_drained().await;
+        assert_eq!(pool.worker_count(), BURST);
+        assert_eq!(pool.handle.shared.lock_inner().exited_ids, []);
+
+        let second_ids = run_burst(&pool).await;
+        assert_eq!(second_ids, first_ids);
+        assert_eq!(pool.worker_count(), BURST);
+        assert_eq!(pool.handle.shared.lock_inner().exited_ids, []);
+
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_epoch_drained_waits_for_earlier_jobs_only() -> io::Result<()> {
+        let pool = IoPool::new()?;
+        assert!(!is_pending(std::pin::pin!(pool.wait_epoch_drained())));
+
+        let (entered1_tx, entered1_rx) = oneshot::channel();
+        let (release1_tx, release1_rx) = std_mpsc::channel::<()>();
+        assert!(
+            pool.submit_detached(move || {
+                Reply::new(entered1_tx).send(());
+                assert_eq!(release1_rx.recv(), Ok(()));
+            })
+            .is_ok()
+        );
+        assert_eq!(entered1_rx.await, Ok(()));
+
+        let mut first_wait = std::pin::pin!(pool.wait_epoch_drained());
+        assert!(is_pending(first_wait.as_mut()));
+
+        let (entered2_tx, entered2_rx) = oneshot::channel();
+        let (release2_tx, release2_rx) = std_mpsc::channel::<()>();
+        assert!(
+            pool.submit_detached(move || {
+                Reply::new(entered2_tx).send(());
+                assert_eq!(release2_rx.recv(), Ok(()));
+            })
+            .is_ok()
+        );
+        assert_eq!(entered2_rx.await, Ok(()));
+
+        let mut second_wait = std::pin::pin!(pool.wait_epoch_drained());
+        assert!(is_pending(second_wait.as_mut()));
+
+        // Releasing the earlier job completes first_wait even while the later job still runs.
+        assert!(release1_tx.send(()).is_ok());
+        first_wait.await;
+        assert!(is_pending(second_wait.as_mut()));
+
+        // Dropped waits behind a running job leave only the running job's epoch entry.
+        for _ in 0..32 {
+            let mut dropped_wait = std::pin::pin!(pool.wait_epoch_drained());
+            assert!(is_pending(dropped_wait.as_mut()));
+        }
+        assert_eq!(pool.handle.shared.lock_inner().epochs.engaged.len(), 1);
+
+        assert!(release2_tx.send(()).is_ok());
+        second_wait.await;
+        assert!(pool.handle.shared.lock_inner().epochs.engaged.is_empty());
+
+        pool.close().await;
+        Ok(())
     }
 }

@@ -170,17 +170,6 @@ impl DescriptorBudgetActor {
         }
     }
 
-    fn touch(&mut self, pin: PinId) {
-        let next_tick = self.bump_tick();
-        if let Some(slot) = self.pins.get_mut(&pin)
-            && matches!(slot.fd, PinFd::Resident(_))
-        {
-            del_btree(&mut self.lru, &slot.tick);
-            slot.tick = next_tick;
-            put_btree(&mut self.lru, next_tick, pin);
-        }
-    }
-
     fn evict_one_lru(&mut self) -> Option<OwnedFd> {
         let limit = self.lru.len();
         for _ in 0..limit {
@@ -293,40 +282,53 @@ impl DescriptorBudgetActor {
         after < before
     }
 
-    fn insert_pin_slot(&mut self, spec: PinSpec) -> PinId {
+    fn insert_pin_slot(&mut self, spec: PinSpec) -> (PinId, Arc<OwnedFd>) {
         let host_id = spec.identity.host_identity();
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = PinId(self.next_id);
         let tick = self.bump_tick();
         let host_paths = (spec.host_path != spec.placement.backing)
             .then(|| Box::new(SmallSet::one(spec.host_path)));
+        let arc_fd = Arc::new(spec.fd);
         let slot = PinSlot {
             placement: spec.placement,
             host_paths,
             identity: spec.identity,
             immutable_fingerprint: spec.immutable_fingerprint,
-            fd: PinFd::Resident(Arc::new(spec.fd)),
+            fd: PinFd::Resident(Arc::clone(&arc_fd)),
             tick,
         };
         put_map(&mut self.pins, id, slot);
         self.index_pin(host_id, id);
         put_btree(&mut self.lru, tick, id);
         self.resident_count += 1;
-        id
+        (id, arc_fd)
     }
 
-    fn handle_install(&mut self, spec: PinSpec, reply: Reply<Result<PinId, Errno>>) {
+    fn try_install_pin(&mut self, spec: PinSpec) -> Result<(PinId, Arc<OwnedFd>), Errno> {
         let host_id = spec.identity.host_identity();
         if try_reserve_map(&mut self.pins, 1).is_err()
             || (!self.by_identity.contains_key(&host_id)
                 && try_reserve_map(&mut self.by_identity, 1).is_err())
         {
             self.io_pool.defer_close(spec.fd);
-            return reply.send(Err(Errno::NOMEM));
+            return Err(Errno::NOMEM);
         }
-        let id = self.insert_pin_slot(spec);
+        let installed = self.insert_pin_slot(spec);
         self.enforce_budget();
-        reply.send(Ok(id));
+        Ok(installed)
+    }
+
+    fn handle_install(&mut self, spec: PinSpec, reply: Reply<Result<PinId, Errno>>) {
+        reply.send(self.try_install_pin(spec).map(|(id, _)| id));
+    }
+
+    fn handle_install_with_fd(
+        &mut self,
+        spec: PinSpec,
+        reply: Reply<Result<(PinId, Arc<OwnedFd>), Errno>>,
+    ) {
+        reply.send(self.try_install_pin(spec));
     }
 
     fn handle_install_batch(
@@ -351,7 +353,8 @@ impl DescriptorBudgetActor {
             return reply.send(Err(Errno::NOMEM));
         }
         for spec in specs {
-            ids.push(self.insert_pin_slot(spec));
+            let (id, _) = self.insert_pin_slot(spec);
+            ids.push(id);
         }
         self.enforce_budget();
         reply.send(Ok(ids));
@@ -364,14 +367,21 @@ impl DescriptorBudgetActor {
         waiter: DescriptorWaiter,
         ctx: &mut ActorContext<BudgetMsg>,
     ) {
-        let Some(slot) = self.pins.get(&pin) else {
+        let Some(slot) = self.pins.get_mut(&pin) else {
             return waiter.send_err(Errno::STALE);
         };
         match &slot.fd {
             PinFd::Unnamed(fd) => return waiter.send_ok(Arc::clone(fd)),
             PinFd::Resident(fd) => {
                 let cloned = Arc::clone(fd);
-                self.touch(pin);
+                if slot.tick != self.tick {
+                    let old_tick = slot.tick;
+                    self.tick = self.tick.wrapping_add(1);
+                    let next_tick = self.tick;
+                    slot.tick = next_tick;
+                    del_btree(&mut self.lru, &old_tick);
+                    put_btree(&mut self.lru, next_tick, pin);
+                }
                 return waiter.send_ok(cloned);
             }
             PinFd::Evicted => {}
@@ -618,6 +628,7 @@ impl Actor for DescriptorBudgetActor {
     ) -> impl Future<Output = Control<Self::Message>> + Send {
         match msg {
             BudgetMsg::Install { spec, reply } => self.handle_install(spec, reply),
+            BudgetMsg::InstallWithFd { spec, reply } => self.handle_install_with_fd(spec, reply),
             BudgetMsg::InstallBatch { specs, reply } => self.handle_install_batch(specs, reply),
             BudgetMsg::Descriptor {
                 pin,
@@ -867,6 +878,43 @@ mod tests {
         let mut all_pins = initial_pins;
         all_pins.extend(more_pins);
         budget.drop_pins(all_pins);
+        budget.flush_drops().await;
+        runner.stop().await?;
+        coord.stop().await;
+        io_pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn install_with_fd_shares_resident_descriptor_with_subsequent_lookups()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = voidport_test_host::TempDir::new("descriptor-budget-install-with-fd");
+        let file = dir.path().join("only.txt");
+        drop(File::create(&file)?);
+
+        let ns = test_namespace(dir.path())?;
+        let io_pool = IoPool::new()?;
+        let (_pressure, source) = ManualPressure::new();
+        let (memory, coord) = MemoryCoordinator::start(source);
+        let (releases, _rx) = ReleaseSignal::new();
+        let (budget, runner) = DescriptorBudget::spawn(
+            None,
+            DescriptorLimit::reached(32),
+            io_pool.clone(),
+            &memory,
+            releases,
+        );
+
+        let (pin, installed_fd) = budget
+            .install_with_fd(spec_for_file(&ns, "/share/only.txt", &file)?)
+            .await?;
+        let fetched_first = budget.descriptor(pin, Arc::clone(&ns)).await?;
+        let fetched_second = budget.descriptor(pin, Arc::clone(&ns)).await?;
+        assert!(Arc::ptr_eq(&installed_fd, &fetched_first));
+        assert!(Arc::ptr_eq(&installed_fd, &fetched_second));
+
+        drop((installed_fd, fetched_first, fetched_second));
+        budget.drop_pin(pin);
         budget.flush_drops().await;
         runner.stop().await?;
         coord.stop().await;

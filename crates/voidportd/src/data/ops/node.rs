@@ -113,6 +113,18 @@ pub async fn admit_name(
     parent: &ParentDir,
     name: &Name,
 ) -> Result<Resolved, Errno> {
+    admit_name_with_fd(ctx, namespace, privileged, parent, name)
+        .await
+        .map(|(resolved, _)| resolved)
+}
+
+async fn admit_name_with_fd(
+    ctx: &OpCtx<'_>,
+    namespace: &Arc<Namespace>,
+    privileged: &PrivilegedView,
+    parent: &ParentDir,
+    name: &Name,
+) -> Result<(Resolved, Option<Arc<OwnedFd>>), Errno> {
     match namespace.rules().resolve(&parent.context, name) {
         Resolution::Nonexistent => Err(Errno::NOENT),
         Resolution::SynthesizedDir => {
@@ -135,7 +147,7 @@ pub async fn admit_name(
                 })
                 .await?;
             let attr = synthesized_attr(ino, namespace.ownership(), ctx.plane.synthesized_times);
-            Ok(Resolved { node, attr })
+            Ok((Resolved { node, attr }, None))
         }
         Resolution::HostBacked { backing, mode } => {
             admit_host_child(ctx, namespace, privileged, parent, name, backing, mode).await
@@ -151,7 +163,7 @@ async fn admit_host_child(
     name: &Name,
     backing: HostBacking,
     mode: EffectiveMode,
-) -> Result<Resolved, Errno> {
+) -> Result<(Resolved, Option<Arc<OwnedFd>>), Errno> {
     let use_parent_fd = parent.context.backing().is_some_and(|pb| {
         backing.graft() == pb.graft()
             && backing.relative().len() == pb.relative().len() + 1
@@ -198,7 +210,7 @@ async fn admit_host_child(
         })
         .await?;
 
-    admit_pinned(
+    admit_pinned_with_fd(
         ctx,
         namespace,
         privileged,
@@ -235,6 +247,17 @@ pub async fn admit_pinned(
     privileged: &PrivilegedView,
     child: PinnedChild<'_>,
 ) -> Result<Resolved, Errno> {
+    admit_pinned_with_fd(ctx, namespace, privileged, child)
+        .await
+        .map(|(resolved, _)| resolved)
+}
+
+async fn admit_pinned_with_fd(
+    ctx: &OpCtx<'_>,
+    namespace: &Arc<Namespace>,
+    privileged: &PrivilegedView,
+    child: PinnedChild<'_>,
+) -> Result<(Resolved, Option<Arc<OwnedFd>>), Errno> {
     let identity = child.host_attr.node_identity();
     let host_id = identity.host_identity();
     let hold = ctx.plane.ino.hold(Numbered::host(host_id)).await?;
@@ -276,17 +299,20 @@ pub async fn admit_pinned(
                 .add_host_path(existing_pin, child.host_path);
         }
         ctx.plane.io_pool.defer_close(child.fd);
-        return Ok(Resolved {
-            node: existing,
-            attr,
-        });
+        return Ok((
+            Resolved {
+                node: existing,
+                attr,
+            },
+            None,
+        ));
     }
     let immutable_fingerprint = (child.mode.is_immutable() && identity.kind == FileKind::Regular)
         .then(|| ImmutableFingerprint::from_attr(&child.host_attr));
-    let pin = ctx
+    let (pin, installed_fd) = ctx
         .plane
         .budget
-        .install(PinSpec {
+        .install_with_fd(PinSpec {
             fd: child.fd,
             placement: Placement {
                 path: child.path.clone(),
@@ -322,7 +348,8 @@ pub async fn admit_pinned(
             return Err(err);
         }
     };
-    Ok(Resolved { node, attr })
+    let returned_fd = (node.pin == Some(pin)).then_some(installed_fd);
+    Ok((Resolved { node, attr }, returned_fd))
 }
 
 pub async fn try_delegation(
@@ -365,47 +392,53 @@ pub async fn lookup(ctx: &OpCtx<'_>, frame: &Frame<'_>) -> Result<FrameOutcome, 
     let privileged = ctx.session.privileged(&namespace);
     let parent = ParentDir::of(ctx, &namespace, &parent_node).await?;
     let parent_holding = try_delegation(ctx, &parent_node, parent.fd.clone(), None).await;
-    match admit_name(ctx, &namespace, &privileged, &parent, &name).await {
-        Ok(resolved) => {
+    match admit_name_with_fd(ctx, &namespace, &privileged, &parent, &name).await {
+        Ok((resolved, admitted_fd)) => {
             let mut grants = Grants::NONE;
             if let (Some(ph), Some(p_id), Some(c_id), Some(c_pin)) = (
                 parent_holding,
                 parent_node.identity,
                 resolved.node.identity,
                 resolved.node.pin,
-            ) && let Ok(c_fd) = ctx
-                .plane
-                .budget
-                .descriptor(c_pin, Arc::clone(&namespace))
-                .await
-                && let Some(ch) =
-                    try_delegation(ctx, &resolved.node, Some(c_fd), Some(p_id.host_identity()))
-                        .await
-            {
-                let coh = &ctx.plane.coherence;
-                let sid = ctx.session.coherence_session();
-                let g1 = coh
-                    .record_delegation_grant(
-                        sid,
-                        p_id.host_identity(),
-                        ph,
-                        DelegationGrant::EntryName {
-                            of_a_directory: resolved.node.is_directory(),
-                        },
-                    )
-                    .await
-                    .unwrap_or(false);
-                let g2 = coh
-                    .record_delegation_grant(
-                        sid,
-                        c_id.host_identity(),
-                        ch,
-                        DelegationGrant::OwnName,
-                    )
-                    .await
-                    .unwrap_or(false);
-                if g1 && g2 && Arc::ptr_eq(&ctx.session.namespace(), &namespace) {
-                    grants = Grants::NAMES;
+            ) {
+                let c_fd = match admitted_fd {
+                    Some(fd) => Ok(fd),
+                    None => {
+                        ctx.plane
+                            .budget
+                            .descriptor(c_pin, Arc::clone(&namespace))
+                            .await
+                    }
+                };
+                if let Ok(c_fd) = c_fd
+                    && let Some(ch) =
+                        try_delegation(ctx, &resolved.node, Some(c_fd), Some(p_id.host_identity()))
+                            .await
+                {
+                    let coh = &ctx.plane.coherence;
+                    let sid = ctx.session.coherence_session();
+                    let (g1, g2) = tokio::join!(
+                        coh.record_delegation_grant(
+                            sid,
+                            p_id.host_identity(),
+                            ph,
+                            DelegationGrant::EntryName {
+                                of_a_directory: resolved.node.is_directory(),
+                            },
+                        ),
+                        coh.record_delegation_grant(
+                            sid,
+                            c_id.host_identity(),
+                            ch,
+                            DelegationGrant::OwnName,
+                        ),
+                    );
+                    if g1.unwrap_or(false)
+                        && g2.unwrap_or(false)
+                        && Arc::ptr_eq(&ctx.session.namespace(), &namespace)
+                    {
+                        grants = Grants::NAMES;
+                    }
                 }
             }
             ctx.reply(&LookupResponse::entry(entry_of(&resolved), grants))

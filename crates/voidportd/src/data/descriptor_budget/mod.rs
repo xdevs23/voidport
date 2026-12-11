@@ -58,6 +58,10 @@ pub(super) enum BudgetMsg {
         spec: PinSpec,
         reply: Reply<Result<PinId, Errno>>,
     },
+    InstallWithFd {
+        spec: PinSpec,
+        reply: Reply<Result<(PinId, Arc<OwnedFd>), Errno>>,
+    },
     InstallBatch {
         specs: Vec<PinSpec>,
         reply: Reply<Result<Vec<PinId>, Errno>>,
@@ -241,6 +245,13 @@ impl DescriptorBudget {
     pub async fn install(&self, spec: PinSpec) -> Result<PinId, Errno> {
         self.inner
             .ask(|reply| BudgetMsg::Install { spec, reply })
+            .await
+            .map_err(|_| Errno::NODEV)?
+    }
+
+    pub async fn install_with_fd(&self, spec: PinSpec) -> Result<(PinId, Arc<OwnedFd>), Errno> {
+        self.inner
+            .ask(|reply| BudgetMsg::InstallWithFd { spec, reply })
             .await
             .map_err(|_| Errno::NODEV)?
     }
