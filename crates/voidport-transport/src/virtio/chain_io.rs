@@ -14,15 +14,14 @@ use voidport_actor::{
 };
 use voidport_proto::chain::CHAIN_HEAD_LEN;
 
-use super::guest::{Areas, Chain, Failed, Unreached};
+use super::guest::{Chain, Failed, Unreached};
 use crate::subscribe::NoticeSink;
 use crate::wire::{self, Carried, End, Ending, FileOffset, Out, Then, Transfer, after_read};
 
 #[derive(Debug)]
 pub(crate) struct Framed {
     pub(crate) chain: Chain,
-    pub(crate) reply: Areas,
-    pub(crate) data: Areas,
+    pub(crate) reply_len: usize,
 }
 
 impl Framed {
@@ -31,27 +30,33 @@ impl Framed {
         if !chain.accessible() || reply_len > chain.writable().len() {
             return None;
         }
-        Some(Self {
-            reply: chain.writable().slice(0, reply_len),
-            data: chain.writable().starting_at(reply_len),
-            chain,
-        })
+        Some(Self { chain, reply_len })
     }
 
     pub(crate) fn listen(chain: Chain, reply_len: u32) -> Option<Self> {
         Self::split(chain, reply_len).filter(|framed| {
-            framed.chain.readable().len() == CHAIN_HEAD_LEN && framed.data.is_empty()
+            framed.chain.readable().len() == CHAIN_HEAD_LEN
+                && framed.reply_len == framed.chain.writable().len()
         })
     }
 
-    pub(crate) fn put_reply(&self, mut at: usize, parts: &[IoSlice<'_>]) -> io::Result<usize> {
-        for part in parts {
-            self.chain
-                .copy_in(&self.reply.starting_at(at), part)
-                .map_err(io::Error::other)?;
-            at += part.len();
+    pub(crate) fn data_len(&self) -> usize {
+        self.chain.writable().len() - self.reply_len
+    }
+
+    pub(crate) fn put_reply(&self, at: &mut usize, parts: &[IoSlice<'_>]) -> io::Result<()> {
+        let add = parts
+            .iter()
+            .try_fold(0usize, |acc, part| acc.checked_add(part.len()))
+            .ok_or_else(|| io::Error::other(Unreached::Outside))?;
+        if at.checked_add(add).is_none_or(|end| end > self.reply_len) {
+            return Err(io::Error::other(Unreached::Outside));
         }
-        Ok(at)
+        *at = self
+            .chain
+            .copy_in_slices(self.chain.writable(), *at, parts)
+            .map_err(io::Error::other)?;
+        Ok(())
     }
 }
 
@@ -71,11 +76,7 @@ impl Out for ChainAnswer<'_> {
         &mut self,
         parts: &mut [IoSlice<'_>],
     ) -> impl std::future::Future<Output = io::Result<()>> + Send {
-        let res = self
-            .framed
-            .put_reply(self.at, parts)
-            .map(|next| self.at = next);
-        std::future::ready(res)
+        std::future::ready(self.framed.put_reply(&mut self.at, parts))
     }
 
     fn flush(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send {
@@ -84,10 +85,11 @@ impl Out for ChainAnswer<'_> {
     }
 }
 
-pub(crate) async fn answer_framed(framed: &Framed, bytes: &[u8]) -> io::Result<()> {
-    let mut out = ChainAnswer::new(framed);
-    out.put(bytes).await?;
-    out.flush().await
+pub(crate) fn answer_framed(framed: &Framed, bytes: &[u8]) -> io::Result<()> {
+    let mut at = 0;
+    framed.put_reply(&mut at, &[IoSlice::new(bytes)])?;
+    framed.chain.keep();
+    Ok(())
 }
 
 pub(crate) struct ChainReader<'c> {
@@ -116,10 +118,7 @@ impl AsyncRead for ChainReader<'_> {
             .remaining()
             .min(readable.len().saturating_sub(reader.at));
         let into = buffer.initialize_unfilled_to(len);
-        if let Err(unreached) = reader
-            .chain
-            .copy_out(&readable.starting_at(reader.at), into)
-        {
+        if let Err(unreached) = reader.chain.copy_out_at(readable, reader.at, into) {
             return Poll::Ready(Err(io::Error::other(unreached)));
         }
         buffer.advance(len);
@@ -260,7 +259,7 @@ impl Out for ListenWriter {
         parts: &mut [IoSlice<'_>],
     ) -> impl std::future::Future<Output = io::Result<()>> + Send {
         let res = match self.framed.as_ref() {
-            Some(framed) => framed.put_reply(self.at, parts).map(|next| self.at = next),
+            Some(framed) => framed.put_reply(&mut self.at, parts),
             None => Err(io::Error::other("listen chain already flushed")),
         };
         std::future::ready(res)
@@ -296,7 +295,7 @@ impl NoticeSink for ListensHandle {
         let (tx, rx) = oneshot::channel();
         self.handle.send(ListensMsg::Acquire { reply: tx }).ok()?;
         let framed = rx.await.ok()?;
-        let room = framed.reply.len();
+        let room = framed.reply_len;
         Some((
             ListenWriter {
                 listens: self.clone(),
@@ -313,9 +312,9 @@ pub(crate) fn read_file_into_chain(
     fd: BorrowedFd<'_>,
     transfer: Transfer,
     offset: FileOffset,
-    data: &Areas,
+    start: usize,
+    want: usize,
 ) -> Result<Carried, Unreached> {
-    let want = data.len();
     let mut moved = 0usize;
     let ending = loop {
         if moved == want {
@@ -327,8 +326,7 @@ pub(crate) fn read_file_into_chain(
             Ok(at) => at,
             Err(errno) => break Ending::Failed(End::File(errno)),
         };
-        let area = data.slice(moved, piece);
-        match chain.read_file(fd, at, &area) {
+        match chain.read_file(fd, at, chain.writable(), start + moved, piece) {
             Ok((read, asked)) => {
                 moved += read;
                 match after_read(fd, transfer.is_direct(), at, asked, read) {
@@ -355,25 +353,33 @@ pub(crate) fn write_file_from_chain(
     transfer: Transfer,
     flags: ReadWriteFlags,
     offset: FileOffset,
-    data: &Areas,
+    start: usize,
+    want: usize,
 ) -> Result<Result<u64, Errno>, Unreached> {
     if flags.contains(ReadWriteFlags::APPEND) {
-        return match chain.write_file(fd, offset, data, flags) {
+        return match chain.write_file(fd, offset, chain.readable(), start, want, flags) {
             Ok((written, _)) => Ok(Ok(written as u64)),
             Err(Failed::Host(errno)) => Ok(Err(errno)),
             Err(Failed::Guest(unreached)) => Err(unreached),
         };
     }
     let mut moved = 0usize;
-    while moved < data.len() {
-        let rest = data.len() - moved;
+    while moved < want {
+        let rest = want - moved;
         let piece = wire::cut(rest, rest as u64, transfer.offset_alignment());
         let written = offset
             .advanced(moved)
             .map_err(Failed::Host)
-            .and_then(|start| {
-                wire::write_at(transfer.is_direct(), piece, start, |done, at| {
-                    chain.write_file(fd, at, &data.slice(moved + done, piece - done), flags)
+            .and_then(|file_start| {
+                wire::write_at(transfer.is_direct(), piece, file_start, |done, at| {
+                    chain.write_file(
+                        fd,
+                        at,
+                        chain.readable(),
+                        start + moved + done,
+                        piece - done,
+                        flags,
+                    )
                 })
             });
         match written {

@@ -1261,3 +1261,37 @@ fn a_request_of_a_lost_connection_is_asked_about_or_settled_by_the_session() {
         );
     }
 }
+
+#[test]
+fn a_pool_with_max_connections_never_dials_past_the_limit_and_hands_out_returned_connections() {
+    let (mut pool, one, first) = opened(8);
+    pool.set_max_connections(Some(2));
+    assert_eq!(take_idle(&mut pool), (one, "one"));
+    let [mut dialer, mut waiter, mut third] = [(); 3].map(|()| Taking::default());
+    assert_eq!(pool.take(&mut dialer, NOW), Ok(Take::Next(Next::Dial)));
+    assert_eq!(pool.take(&mut waiter, NOW), Ok(Take::Next(Next::Wait)));
+    assert_eq!(pool.take(&mut third, NOW), Ok(Take::Next(Next::Wait)));
+    let (two, _) = joined(&mut pool, 2, "two");
+    assert_eq!(pool.dial_ended(), Ok(()));
+    assert_eq!(pool.take(&mut waiter, NOW), Ok(Take::Next(Next::Wait)));
+    assert_eq!(pool.take(&mut third, NOW), Ok(Take::Next(Next::Wait)));
+    assert_eq!(given_back(&mut pool, one), None);
+    assert_eq!(
+        pool.take(&mut waiter, NOW),
+        Ok(Take::Idle(open(one, &first)))
+    );
+    assert_eq!(pool.take(&mut third, NOW), Ok(Take::Next(Next::Wait)));
+    assert_eq!(lost(&mut pool, two, 0), left(Remaining::Nothing));
+    assert_eq!(pool.take(&mut third, NOW), Ok(Take::Next(Next::Dial)));
+}
+
+#[test]
+fn a_pool_with_no_pooled_connections_still_dials_regardless_of_limit() {
+    let (mut pool, _, _) = only_subscribed_left();
+    pool.set_max_connections(Some(0));
+    let [mut first, mut second] = [(); 2].map(|()| Taking::default());
+    assert_eq!(pool.take(&mut first, NOW), Ok(Take::Next(Next::Dial)));
+    assert_eq!(pool.take(&mut second, NOW), Ok(Take::Next(Next::Wait)));
+    assert_eq!(pool.dial_ended(), Ok(()));
+    assert_eq!(pool.take(&mut second, NOW), Ok(Take::Next(Next::Dial)));
+}

@@ -134,19 +134,48 @@ impl<'o, O: Out> ReplySink<'o, O> {
                 Ok(())
             }
             ended => {
-                self.start().await?;
-                self.out.put(&ended.closing().encode()).await
+                let closing = ended.closing().encode();
+                if self.started {
+                    self.out.put(&closing).await
+                } else {
+                    self.started = true;
+                    self.out
+                        .put_vectored(&mut [IoSlice::new(&self.head), IoSlice::new(&closing)])
+                        .await
+                }
             }
         }
     }
 
     pub async fn finish(&mut self, ending: Ending) -> io::Result<()> {
-        match ending {
-            Ending::Failed(End::Socket(error)) => Err(error),
-            Ending::Failed(End::Oom(_)) => self.close(Ended::Failed(Errno::NOMEM)).await,
-            Ending::Failed(End::File(errno)) => self.close(Ended::Failed(errno)).await,
-            Ending::Exhausted => self.close(Ended::Exhausted).await,
-            Ending::Delivered | Ending::Stopped | Ending::Short => self.close(Ended::Cut).await,
+        self.finish_placed(0, ending).await
+    }
+
+    pub async fn finish_placed(&mut self, moved: usize, ending: Ending) -> io::Result<()> {
+        let ended = match ending {
+            Ending::Failed(End::Socket(error)) => return Err(error),
+            Ending::Failed(End::Oom(_)) => Ended::Failed(Errno::NOMEM),
+            Ending::Failed(End::File(errno)) => Ended::Failed(errno),
+            Ending::Exhausted => Ended::Exhausted,
+            Ending::Delivered | Ending::Stopped | Ending::Short => Ended::Cut,
+        };
+        if moved == 0 {
+            return self.close(ended).await;
+        }
+        let (length, closing) = (length_word(moved)?, ended.closing().encode());
+        if self.started {
+            self.out
+                .put_vectored(&mut [IoSlice::new(&length), IoSlice::new(&closing)])
+                .await
+        } else {
+            self.started = true;
+            self.out
+                .put_vectored(&mut [
+                    IoSlice::new(&self.head),
+                    IoSlice::new(&length),
+                    IoSlice::new(&closing),
+                ])
+                .await
         }
     }
 }

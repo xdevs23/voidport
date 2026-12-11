@@ -5,14 +5,13 @@ use std::sync::Arc;
 use rustix::io::Errno;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use voidport_actor::{ActorRunner, IoPool, WeakActorHandle};
+use voidport_actor::{ActorRunner, IoPool, WeakActorHandle, try_vec_with_capacity};
 use voidport_linux_limits::LIMITS;
-use voidport_proto::chain::ChannelNumber;
-use voidport_proto::error::FramingError;
+use voidport_proto::chain::{CHAIN_HEAD_LEN, ChannelNumber};
 use voidport_proto::fixed::FixedFrame;
-use voidport_proto::frame::Frame;
+use voidport_proto::frame::{Frame, FrameHeader, FrameKind, FrameWriter, Parsed};
 use voidport_proto::length::wire_len;
-use voidport_proto::opcode::Opcode;
+use voidport_proto::opcode::{Opcode, values};
 use voidport_proto::ops::connection::{CancelRequest, PingResponse};
 use voidport_proto::ops::file::{ReadRequest, ReadResponse, WriteRequest, WriteResponse};
 use zerocopy::byteorder::little_endian::U32;
@@ -22,11 +21,11 @@ use super::chain_io::{
     write_file_from_chain,
 };
 use super::channels::{ChannelsMsg, InFlightTasks, OpenChannel, OpenSlot};
-use super::guest::{Areas, Chain, Unreached};
+use super::guest::{Chain, Unreached};
 use crate::callback::{
     FrameOutcome, HelloAccepted, HelloLimits, ReadPlan, RequestHandler, WritePlan,
 };
-use crate::stream::{ReadHello, read_hello_frame, read_request_body, read_request_header};
+use crate::stream::{ReadHello, read_hello_frame};
 use crate::subscribe::{NoticeError, NoticeProvider, NotificationQueue, pump_notifications};
 use crate::wire::{Carried, End, Ending, Out as _, ReplySink, exceeds_write_call};
 
@@ -45,25 +44,20 @@ pub(super) async fn run_open_channel<H: RequestHandler>(
     let (gone_tx, gone_rx) = watch::channel(false);
     let in_flight = InFlightTasks::new();
     let open = OpenSlot {
-        channel: OpenChannel {
+        channel: Arc::new(OpenChannel {
             id: hello_id,
             connection_id: accepted.connection_id,
             listens: listens.clone(),
             stop_tx: Arc::clone(&stop_tx),
             stopped: stopped.clone(),
             gone: gone_rx,
-        },
+        }),
         in_flight: in_flight.clone(),
     };
 
     let installed = match weak_actor.upgrade() {
         Some(actor) => actor
-            .ask(|reply| ChannelsMsg::CompleteOpen {
-                channel,
-                hello_id,
-                open,
-                reply,
-            })
+            .ask(|r| ChannelsMsg::CompleteOpen(channel, hello_id, open, r))
             .await
             .unwrap_or(false),
         None => false,
@@ -93,7 +87,7 @@ pub(super) async fn run_open_channel<H: RequestHandler>(
         )
     });
 
-    if answer_framed(&framed, &accepted.reply_bytes).await.is_err() {
+    if answer_framed(&framed, &accepted.reply_bytes).is_err() {
         stop_tx.send_modify(|flag| *flag = true);
     }
     drop(framed);
@@ -118,11 +112,7 @@ pub(super) async fn run_open_channel<H: RequestHandler>(
     }
     if let Some(actor) = weak_actor.upgrade()
         && actor
-            .ask(|reply| ChannelsMsg::RemoveOpen {
-                channel,
-                hello_id,
-                reply,
-            })
+            .ask(|r| ChannelsMsg::RemoveOpen(channel, hello_id, r))
             .await
             .is_err()
     {
@@ -189,119 +179,197 @@ pub(super) async fn read_chain_hello(chain: &Chain, limits: HelloLimits) -> Read
         .unwrap_or(ReadHello::Closed)
 }
 
-pub(super) async fn refuse_chain(
+pub(super) fn refuse_chain(framed: &Framed, request_id: u64, opcode: Opcode, errno: Errno) -> bool {
+    let mut buf = [0u8; FrameWriter::ERROR_RESPONSE_LEN];
+    let Ok(reply) =
+        FrameWriter::error_response(&mut buf, request_id, opcode, -errno.raw_os_error())
+    else {
+        return false;
+    };
+    answer_framed(framed, reply).is_ok()
+}
+
+fn refuse_or_stop(
+    open: &OpenChannel,
     framed: &Framed,
     request_id: u64,
     opcode: Opcode,
     errno: Errno,
-) -> bool {
-    let Ok(reply) = FixedFrame::error_response(request_id, opcode, -errno.raw_os_error()) else {
-        return false;
-    };
-    answer_framed(framed, &reply).await.is_ok()
+) {
+    if !refuse_chain(framed, request_id, opcode, errno) {
+        open.trigger_stop();
+    }
 }
 
-pub(super) async fn serve_channel_request<H: RequestHandler>(
-    open: OpenChannel,
-    handler: Arc<H>,
-    io_pool: IoPool,
-    framed: Framed,
-) {
-    let (bytes, payload) = {
-        let mut reader = ChainReader::new(&framed.chain);
-        let mut stopped = open.stopped.clone();
-        let header = tokio::select! {
-            biased;
-            _ = stopped.wait_for(|flag| *flag) => return,
-            res = read_request_header(&mut reader) => res,
-        };
-        let Ok(Some(header)) = header else {
-            return open.trigger_stop();
-        };
-        let body = tokio::select! {
-            biased;
-            _ = stopped.wait_for(|flag| *flag) => return,
-            res = read_request_body(&mut reader, &header) => res,
-        };
-        let Ok(bytes) = body else {
-            return open.trigger_stop();
-        };
-        (bytes, framed.chain.readable().starting_at(reader.at))
-    };
+struct FrameDispatch<'a, H> {
+    handler: &'a Arc<H>,
+    io_pool: &'a IoPool,
+    slot: &'a OpenSlot,
+}
 
-    let Ok((request_id, opcode)) = check_chain_payload(&bytes, &payload) else {
-        return open.trigger_stop();
-    };
+impl<H: RequestHandler> FrameDispatch<'_, H> {
+    fn spawn(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
+        let guard = self.slot.in_flight.track();
+        drop(tokio::spawn(async move {
+            fut.await;
+            drop(guard);
+        }));
+    }
 
-    match opcode {
-        Opcode::Ping => {
-            if let Ok(reply) = FixedFrame::response(request_id, &PingResponse::new())
-                && answer_framed(&framed, &reply).await.is_err()
+    fn spawn_other(&self, framed: Framed, id: u64, opcode: Opcode, bytes: Vec<u8>) {
+        let (open, handler) = (Arc::clone(&self.slot.channel), Arc::clone(self.handler));
+        self.spawn(async move {
+            let ok = match handler
+                .on_frame(open.connection_id, id, opcode, bytes)
+                .await
             {
-                open.trigger_stop();
-            }
-        }
-        Opcode::Cancel => {
-            if let Ok(frame) = Frame::parse(&bytes, &LIMITS)
-                && let Ok(req) = frame.request::<CancelRequest>()
-            {
-                handler
-                    .on_cancel(open.connection_id, req.body().request_id.get())
-                    .await;
-            }
-        }
-        Opcode::Read => {
-            let Ok(req) = Frame::parse(&bytes, &LIMITS)
-                .and_then(|frame| Ok(*frame.request::<ReadRequest>()?.body()))
-            else {
-                return open.trigger_stop();
-            };
-            serve_chain_read(&open, &handler, &io_pool, framed, request_id, req).await;
-        }
-        Opcode::Write => {
-            let Ok((node_id, req)) = Frame::parse(&bytes, &LIMITS).and_then(|frame| {
-                let parsed = frame.request::<WriteRequest>()?;
-                Ok((parsed.head().node_id.get(), *parsed.body()))
-            }) else {
-                return open.trigger_stop();
-            };
-            serve_chain_write(
-                &open,
-                &handler,
-                &io_pool,
-                ChainWrite {
-                    framed,
-                    request_id,
-                    node_id,
-                    req,
-                    payload,
-                },
-            )
-            .await;
-        }
-        _ => {
-            let outcome = handler
-                .on_frame(open.connection_id, request_id, opcode, bytes)
-                .await;
-            let ok = match outcome {
-                FrameOutcome::Reply(reply) => answer_framed(&framed, &reply).await.is_ok(),
-                FrameOutcome::Fixed(frame) => answer_framed(&framed, &frame).await.is_ok(),
+                FrameOutcome::Reply(reply) => answer_framed(&framed, &reply).is_ok(),
+                FrameOutcome::Fixed(frame) => answer_framed(&framed, &frame).is_ok(),
                 FrameOutcome::FixedThen(frame, on_queued) => {
-                    let sent = answer_framed(&framed, &frame).await.is_ok();
+                    let sent = answer_framed(&framed, &frame).is_ok();
                     if sent && on_queued.send(()).is_err() {
-                        tracing::trace!(request_id, "post-write waiter already dropped");
+                        tracing::trace!(request_id = id, "post-write waiter already dropped");
                     }
                     sent
                 }
                 FrameOutcome::Silent => true,
-                FrameOutcome::Error(errno) => {
-                    refuse_chain(&framed, request_id, opcode, errno).await
-                }
+                FrameOutcome::Error(errno) => refuse_chain(&framed, id, opcode, errno),
             };
             if !ok {
                 open.trigger_stop();
             }
+        });
+    }
+
+    fn run(&self, framed: Framed) -> Result<Option<()>, Unreached> {
+        let readable = framed.chain.readable();
+        let Some(available) = readable.len().checked_sub(CHAIN_HEAD_LEN) else {
+            return Ok(None);
+        };
+        let mut fixed = [0u8; size_of::<FixedFrame>()];
+        let initial = available.min(fixed.len());
+        framed
+            .chain
+            .copy_out_at(readable, CHAIN_HEAD_LEN, &mut fixed[..initial])?;
+        if !FrameHeader::parse(&fixed[..initial])
+            .is_ok_and(|h| h.kind() == FrameKind::Request && h.opcode.get() != values::HELLO)
+        {
+            return Ok(None);
         }
+        match Frame::parse_prefix(&fixed[..initial], &LIMITS) {
+            Ok(Parsed::Frame(frame)) => {
+                let len = frame.len();
+                Ok(self.inline(framed, frame, &fixed[..len], available - len))
+            }
+            Ok(Parsed::Need(needed)) if needed == available => {
+                let Ok(mut bytes) = try_vec_with_capacity::<u8>(needed) else {
+                    return Ok(None);
+                };
+                bytes.extend_from_slice(&fixed[..initial]);
+                bytes.resize(needed, 0);
+                framed.chain.copy_out_at(
+                    readable,
+                    CHAIN_HEAD_LEN + initial,
+                    &mut bytes[initial..],
+                )?;
+                let Ok(frame) = Frame::parse(&bytes, &LIMITS) else {
+                    return Ok(None);
+                };
+                let Some(opcode) = frame.opcode().ok().filter(|&op| op != Opcode::Write) else {
+                    return Ok(None);
+                };
+                self.spawn_other(framed, frame.request_id(), opcode, bytes);
+                Ok(Some(()))
+            }
+            Ok(Parsed::Need(_)) | Err(_) => Ok(None),
+        }
+    }
+
+    fn inline(&self, framed: Framed, frame: Frame<'_>, slice: &[u8], payload: usize) -> Option<()> {
+        let (id, opcode) = (frame.request_id(), frame.opcode().ok()?);
+        if opcode != Opcode::Write && payload != 0 {
+            return None;
+        }
+        let ctx = || {
+            (
+                Arc::clone(&self.slot.channel),
+                Arc::clone(self.handler),
+                self.io_pool.clone(),
+            )
+        };
+        match opcode {
+            Opcode::Write => {
+                let parsed = frame.request::<WriteRequest>().ok()?;
+                let req = *parsed.body();
+                (wire_len(payload) == Ok(req.data_len.get())).then_some(())?;
+                let write = ChainWrite {
+                    framed,
+                    request_id: id,
+                    node_id: parsed.head().node_id.get(),
+                    req,
+                    payload_start: CHAIN_HEAD_LEN + slice.len(),
+                };
+                let (open, handler, io_pool) = ctx();
+                self.spawn(
+                    async move { serve_chain_write(&open, &handler, &io_pool, write).await },
+                );
+            }
+            Opcode::Read => {
+                let req = *frame.request::<ReadRequest>().ok()?.body();
+                let (open, handler, io_pool) = ctx();
+                self.spawn(async move {
+                    serve_chain_read(&open, &handler, &io_pool, framed, id, req).await;
+                });
+            }
+            Opcode::Ping => {
+                let mut buf = [0u8; FrameWriter::response_len::<PingResponse>(0)];
+                if let Ok(reply) =
+                    FrameWriter::response(&mut buf, &LIMITS, id, &PingResponse::new())
+                        .and_then(FrameWriter::finish)
+                {
+                    answer_framed(&framed, reply).ok()?;
+                }
+            }
+            Opcode::Cancel => {
+                let target = frame
+                    .request::<CancelRequest>()
+                    .ok()?
+                    .body()
+                    .request_id
+                    .get();
+                let (conn, handler) = (self.slot.channel.connection_id, Arc::clone(self.handler));
+                self.spawn(async move {
+                    handler.on_cancel(conn, target).await;
+                    drop(framed);
+                });
+            }
+            _ => {
+                let mut bytes = try_vec_with_capacity::<u8>(slice.len()).ok()?;
+                bytes.extend_from_slice(slice);
+                self.spawn_other(framed, id, opcode, bytes);
+            }
+        }
+        Some(())
+    }
+}
+
+pub(super) fn dispatch_open_frame<H: RequestHandler>(
+    handler: &Arc<H>,
+    io_pool: &IoPool,
+    slot: &OpenSlot,
+    framed: Framed,
+) {
+    if *slot.channel.stopped.borrow() {
+        return;
+    }
+    let dispatch = FrameDispatch {
+        handler,
+        io_pool,
+        slot,
+    };
+    match dispatch.run(framed) {
+        Ok(Some(())) | Err(Unreached::Stopped) => {}
+        Ok(None) | Err(Unreached::Outside) => slot.channel.trigger_stop(),
     }
 }
 
@@ -325,15 +393,14 @@ async fn serve_chain_read<H: RequestHandler>(
             ..
         } => (fd, transfer, offset, size),
         ReadPlan::Error(errno) => {
-            if !refuse_chain(&framed, request_id, Opcode::Read, errno).await {
-                open.trigger_stop();
-            }
-            return;
+            return refuse_or_stop(open, &framed, request_id, Opcode::Read, errno);
         }
     };
     let framed = Arc::new(framed);
     let reading = Arc::clone(&framed);
-    let read_size = usize::try_from(size).unwrap_or(usize::MAX);
+    let read_size = usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .min(reading.data_len());
     let result = io_pool
         .spawn(move || {
             let Some(raw) = fd.borrow_fd() else {
@@ -343,34 +410,30 @@ async fn serve_chain_read<H: RequestHandler>(
                     buffer: None,
                 });
             };
-            let data = reading.data.slice(0, read_size);
-            read_file_into_chain(&reading.chain, raw, transfer, offset, &data)
+            read_file_into_chain(
+                &reading.chain,
+                raw,
+                transfer,
+                offset,
+                reading.reply_len,
+                read_size,
+            )
         })
         .await;
     let carried = match result {
         Ok(Ok(carried)) => carried,
         Ok(Err(Unreached::Stopped)) => return,
         Ok(Err(Unreached::Outside)) => return open.trigger_stop(),
-        Err(_) => {
-            if !refuse_chain(&framed, request_id, Opcode::Read, Errno::IO).await {
-                open.trigger_stop();
-            }
-            return;
-        }
+        Err(_) => return refuse_or_stop(open, &framed, request_id, Opcode::Read, Errno::IO),
     };
     let mut answer = ChainAnswer::new(&framed);
     let Ok(mut sink) = ReplySink::new::<ReadResponse>(&mut answer, request_id) else {
         return open.trigger_stop();
     };
-    let placed = match usize::try_from(carried.moved) {
-        Ok(0) => Ok(()),
-        Ok(moved) => sink.placed(moved).await,
-        Err(_) => Err(std::io::Error::other("read length overflow")),
+    let Ok(moved) = usize::try_from(carried.moved) else {
+        return open.trigger_stop();
     };
-    if placed.is_err()
-        || sink.finish(carried.ending).await.is_err()
-        || answer.flush().await.is_err()
-    {
+    if sink.finish_placed(moved, carried.ending).await.is_err() || answer.flush().await.is_err() {
         open.trigger_stop();
     }
 }
@@ -380,7 +443,7 @@ struct ChainWrite {
     request_id: u64,
     node_id: u64,
     req: WriteRequest,
-    payload: Areas,
+    payload_start: usize,
 }
 
 async fn serve_chain_write<H: RequestHandler>(
@@ -394,12 +457,12 @@ async fn serve_chain_write<H: RequestHandler>(
         request_id,
         node_id,
         req,
-        payload,
+        payload_start,
     } = write;
-    let plan = handler
+    let plan = match handler
         .on_prepare_write(open.connection_id, request_id, node_id, req)
-        .await;
-    let (fd, transfer, flags, offset) = match plan {
+        .await
+    {
         WritePlan::Streamed {
             fd,
             transfer,
@@ -411,35 +474,27 @@ async fn serve_chain_write<H: RequestHandler>(
             transfer,
             flags,
             offset,
-        } => (fd, transfer, flags, offset),
+        } => Ok((fd, transfer, flags, offset)),
         WritePlan::Deferred {
             ready,
             transfer,
             flags,
             offset,
-        } => match ready.await {
-            Ok(fd) => (fd, transfer, flags, offset),
-            Err(errno) => {
-                if !refuse_chain(&framed, request_id, Opcode::Write, errno).await {
-                    open.trigger_stop();
-                }
-                return;
-            }
-        },
-        WritePlan::Error(errno) => {
-            if !refuse_chain(&framed, request_id, Opcode::Write, errno).await {
-                open.trigger_stop();
-            }
-            return;
-        }
+        } => ready.await.map(|fd| (fd, transfer, flags, offset)),
+        WritePlan::Error(errno) => Err(errno),
     };
+    let (fd, transfer, flags, offset) = match plan {
+        Ok(ready) => ready,
+        Err(errno) => return refuse_or_stop(open, &framed, request_id, Opcode::Write, errno),
+    };
+    let payload_len = framed.chain.readable().len() - payload_start;
     if flags.contains(rustix::io::ReadWriteFlags::APPEND)
-        && (exceeds_write_call(req.data_len.get()) || !framed.chain.fits_one_call(&payload))
+        && (exceeds_write_call(req.data_len.get())
+            || !framed
+                .chain
+                .fits_one_call(framed.chain.readable(), payload_start, payload_len))
     {
-        if !refuse_chain(&framed, request_id, Opcode::Write, Errno::INVAL).await {
-            open.trigger_stop();
-        }
-        return;
+        return refuse_or_stop(open, &framed, request_id, Opcode::Write, Errno::INVAL);
     }
     let framed = Arc::new(framed);
     let writing = Arc::clone(&framed);
@@ -448,7 +503,15 @@ async fn serve_chain_write<H: RequestHandler>(
             let Some(raw) = fd.borrow_fd() else {
                 return Ok(Err(Errno::BADF));
             };
-            write_file_from_chain(&writing.chain, raw, transfer, flags, offset, &payload)
+            write_file_from_chain(
+                &writing.chain,
+                raw,
+                transfer,
+                flags,
+                offset,
+                payload_start,
+                payload_len,
+            )
         })
         .await;
     let outcome = match res {
@@ -457,43 +520,28 @@ async fn serve_chain_write<H: RequestHandler>(
         Ok(Err(Unreached::Outside)) => return open.trigger_stop(),
         Err(_) => Err(Errno::IO),
     };
-    let reply = match outcome {
-        Ok(written) => match u32::try_from(written) {
-            Ok(count) => FixedFrame::response(
-                request_id,
-                &WriteResponse {
-                    written: U32::new(count),
-                },
-            ),
-            Err(_) => return open.trigger_stop(),
-        },
-        Err(errno) => FixedFrame::error_response(request_id, Opcode::Write, -errno.raw_os_error()),
-    };
-    let Ok(reply) = reply else {
+    let Some(reply) = encode_write_reply(request_id, outcome) else {
         return open.trigger_stop();
     };
     handler
         .on_store_write_reply(open.connection_id, request_id, reply.to_vec())
         .await;
-    if answer_framed(&framed, &reply).await.is_err() {
+    if answer_framed(&framed, &reply).is_err() {
         open.trigger_stop();
     }
 }
 
-fn check_chain_payload(bytes: &[u8], payload: &Areas) -> Result<(u64, Opcode), FramingError> {
-    let frame = Frame::parse(bytes, &LIMITS)?;
-    let opcode = frame
-        .opcode()
-        .map_err(|unknown| FramingError::UnknownOpcode { opcode: unknown.0 })?;
-    let declared = match opcode {
-        Opcode::Write => frame.request::<WriteRequest>()?.body().data_len.get(),
-        _ => 0,
-    };
-    if wire_len(payload.len()) != Ok(declared) {
-        return Err(FramingError::PayloadLengthMismatch {
-            declared,
-            found: payload.len(),
-        });
+fn encode_write_reply(request_id: u64, outcome: Result<u64, Errno>) -> Option<FixedFrame> {
+    match outcome {
+        Ok(written) => FixedFrame::response(
+            request_id,
+            &WriteResponse {
+                written: U32::new(u32::try_from(written).ok()?),
+            },
+        )
+        .ok(),
+        Err(errno) => {
+            FixedFrame::error_response(request_id, Opcode::Write, -errno.raw_os_error()).ok()
+        }
     }
-    Ok((frame.request_id(), opcode))
 }

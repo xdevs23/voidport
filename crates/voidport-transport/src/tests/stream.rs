@@ -46,7 +46,7 @@ use crate::stream::{
     serve_stream_after_hello, validate_hello_header,
 };
 use crate::virtio::dax::DaxShmemBackend;
-use crate::wire::{Ending, FileOffset, FileSource, ReplySink, Transfer};
+use crate::wire::{Ending, FileOffset, FileSource, Out, ReplySink, Transfer};
 
 const TEST_PIECE: usize = 64 * 1024;
 
@@ -999,5 +999,42 @@ async fn route_hello_refuse_sends_error_without_invoking_on_hello() -> TestResul
     server.await??;
     assert!(!router.local_hello_called.load(Ordering::SeqCst));
     io_pool.close().await;
+    Ok(())
+}
+
+#[derive(Default)]
+struct VecOut(Vec<u8>);
+
+impl Out for VecOut {
+    fn put_vectored(
+        &mut self,
+        parts: &mut [std::io::IoSlice<'_>],
+    ) -> impl Future<Output = std::io::Result<()>> + Send {
+        for part in parts {
+            self.0.extend_from_slice(part);
+        }
+        std::future::ready(Ok(()))
+    }
+
+    fn flush(&mut self) -> impl Future<Output = std::io::Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn reply_sink_finish_placed_after_start_writes_single_header() -> TestResult {
+    let mut out = VecOut::default();
+    let mut sink = ReplySink::new::<ReadResponse>(&mut out, 77)?;
+    sink.start().await?;
+    sink.finish_placed(128, Ending::Exhausted).await?;
+
+    let expected_head = FixedFrame::response(77, &ReadResponse)?;
+    let expected_len = voidport_proto::piece::length(128)?;
+    let expected_closing = voidport_proto::piece::Closing::done(true).encode();
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&expected_head);
+    expected.extend_from_slice(&expected_len);
+    expected.extend_from_slice(&expected_closing);
+    assert_eq!(out.0, expected);
     Ok(())
 }

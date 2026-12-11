@@ -17,8 +17,8 @@ use voidport_vhost::eventfd;
 use voidport_vhost::inflight::Slot;
 use voidport_vhost::queue::{self, Features, Layout};
 
-use super::channels::ChannelsHandle;
-use super::guest::{AccessGate, Chain, ChainFinish, Mapped};
+use super::channels::{ChannelsHandle, ReadyChain};
+use super::guest::{AccessGate, Chain, ChainFinish, ChainShared, Mapped};
 pub(crate) use super::tracked::Tracked;
 
 #[derive(Debug, Error)]
@@ -155,11 +155,19 @@ impl Ring {
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (finish_tx, finish_rx) = mpsc::unbounded_channel();
+        let ring_size = queue.size();
         let tracked = Tracked::new(queue, in_flight)?;
+        let gate = AccessGate::new();
+        let shared = Arc::new(ChainShared {
+            gate: Arc::clone(&gate),
+            finish_tx,
+            mapped: mapped.clone(),
+            ring_size,
+        });
         let actor = RingActor {
             tracked,
-            gate: AccessGate::new(),
-            finish_tx,
+            gate,
+            shared,
             mapped: mapped.clone(),
             channels: serving.channels.clone(),
             memory: serving.memory.clone(),
@@ -211,7 +219,7 @@ pub struct Serving {
 struct RingActor {
     tracked: Tracked,
     gate: Arc<AccessGate>,
-    finish_tx: mpsc::UnboundedSender<ChainFinish>,
+    shared: Arc<ChainShared>,
     mapped: Mapped,
     channels: ChannelsHandle,
     memory: Option<MemoryHandle>,
@@ -259,13 +267,8 @@ impl RingActor {
                     return std::future::pending::<io::Result<()>>().await;
                 }
                 let mut ready = self.kick.readable().await?;
-                loop {
-                    match ready.try_io(|fd| eventfd::read(fd.get_ref())) {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) => return Err(error),
-                        Err(_would_block) => return Ok(()),
-                    }
-                }
+                ready.clear_ready();
+                eventfd::drain(ready.get_inner())
             };
 
             tokio::select! {
@@ -292,8 +295,9 @@ impl RingActor {
                     }
                 }
                 maybe_finish = finish_rx.recv() => {
-                    if let Some(finish) = maybe_finish {
-                        self.handle_finish(&finish);
+                    if let Some(first) = maybe_finish {
+                        let memory = self.mapped.get();
+                        self.finish_batch(&memory, first, &mut finish_rx);
                         if self.oom_waiting {
                             self.oom_waiting = false;
                             kick_pending = true;
@@ -345,15 +349,7 @@ impl RingActor {
                     .pull_available(&memory, &mut self.chains, &mut self.pulled_heads);
             match pulled {
                 Ok(more) => {
-                    for descriptor in self.chains.drain(..) {
-                        let chain = Chain::new(
-                            Arc::clone(&self.gate),
-                            self.finish_tx.clone(),
-                            self.mapped.clone(),
-                            descriptor,
-                        );
-                        self.channels.serve(chain);
-                    }
+                    self.dispatch_pulled();
                     if !more {
                         return true;
                     }
@@ -376,15 +372,44 @@ impl RingActor {
         }
     }
 
-    fn handle_finish(&mut self, finish: &ChainFinish) {
-        let signal = self
-            .tracked
-            .put_back(&finish.memory, finish.head, finish.written)
-            .and_then(|()| self.tracked.queue.needs_notification(&*finish.memory));
-        match signal {
-            Ok(true) => signal_fd(self.call.as_ref()),
-            Ok(false) => {}
-            Err(error) => tracing::warn!(%error, "failed to put back finished chain"),
+    fn dispatch_pulled(&mut self) {
+        if self.chains.len() > 1
+            && let Ok(mut batch) = try_vec_with_capacity(self.chains.len())
+        {
+            batch.extend(self.chains.drain(..).filter_map(|d| {
+                Chain::new(Arc::clone(&self.shared), d).and_then(ReadyChain::read)
+            }));
+            self.channels.serve_batch(batch);
+            return;
+        }
+        for descriptor in self.chains.drain(..) {
+            if let Some(chain) = Chain::new(Arc::clone(&self.shared), descriptor) {
+                self.channels.serve(chain);
+            }
+        }
+    }
+
+    fn finish_batch(
+        &mut self,
+        memory: &GuestMemoryMmap,
+        first: ChainFinish,
+        finish_rx: &mut mpsc::UnboundedReceiver<ChainFinish>,
+    ) {
+        let mut any = false;
+        let mut next = Some(first);
+        while let Some(finish) = next {
+            match self.tracked.put_back(memory, finish.head, finish.written) {
+                Ok(()) => any = true,
+                Err(error) => tracing::warn!(%error, "failed to put back finished chain"),
+            }
+            next = finish_rx.try_recv().ok();
+        }
+        if any {
+            match self.tracked.queue.needs_notification(memory) {
+                Ok(true) => signal_fd(self.call.as_ref()),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(%error, "failed to check virtqueue notification"),
+            }
         }
     }
 
@@ -395,8 +420,8 @@ impl RingActor {
         reply: oneshot::Sender<Result<u16, StopError>>,
     ) {
         self.gate.close_and_wait().await;
-        while let Ok(finish) = finish_rx.try_recv() {
-            self.handle_finish(&finish);
+        if let Ok(first) = finish_rx.try_recv() {
+            self.finish_batch(&memory, first, finish_rx);
         }
         let outcome = self
             .tracked

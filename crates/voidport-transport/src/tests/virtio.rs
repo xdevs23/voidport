@@ -35,10 +35,10 @@ use crate::callback::{
     FrameOutcome, HelloAccepted, HelloOutcome, Peer, ReadPlan, RequestHandler, WritePlan,
 };
 use crate::endpoint::Transport;
-use crate::virtio::channels::{ChannelsHandle, InFlightTasks};
+use crate::virtio::channels::{ChannelsHandle, InFlightTasks, ReadyChain};
 use crate::virtio::dax::DaxShmemBackend;
 use crate::virtio::device::Device;
-use crate::virtio::guest::{AccessGate, Chain, ChainFinish, MappedWriter};
+use crate::virtio::guest::{AccessGate, Chain, ChainFinish, ChainShared, MappedWriter};
 use crate::virtio::ring::Serving;
 use crate::virtio::tracked::Tracked;
 
@@ -147,6 +147,17 @@ fn build_frame_chain(
     (Chain, mpsc::UnboundedReceiver<ChainFinish>, MappedWriter),
     Box<dyn std::error::Error + Send + Sync>,
 > {
+    build_frame_chain_with_ring_size(channel, frame, 16)
+}
+
+fn build_frame_chain_with_ring_size(
+    channel: ChannelNumber,
+    frame: &[u8],
+    ring_size: u16,
+) -> Result<
+    (Chain, mpsc::UnboundedReceiver<ChainFinish>, MappedWriter),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x10000)])?;
 
     let desc_table = 0x1000u64;
@@ -189,8 +200,8 @@ fn build_frame_chain(
     mapped_writer.replace(mem);
     let mem_arc = mapped_writer.get();
 
-    let mut queue = Queue::new(16)?;
-    queue.set_size(16);
+    let mut queue = Queue::new(ring_size)?;
+    queue.set_size(ring_size);
     queue.set_desc_table_address(Some(u32::try_from(desc_table)?), Some(0));
     queue.set_avail_ring_address(Some(u32::try_from(avail_ring)?), Some(0));
     queue.set_used_ring_address(Some(u32::try_from(used_ring)?), Some(0));
@@ -202,7 +213,13 @@ fn build_frame_chain(
 
     let gate = AccessGate::new();
     let (finish_tx, finish_rx) = mpsc::unbounded_channel();
-    let chain = Chain::new(gate, finish_tx, mapped_writer.reader(), desc_chain);
+    let shared = Arc::new(ChainShared {
+        gate,
+        finish_tx,
+        mapped: mapped_writer.reader(),
+        ring_size: queue.size(),
+    });
+    let chain = Chain::new(shared, desc_chain).ok_or("failed to build test chain")?;
     Ok((chain, finish_rx, mapped_writer))
 }
 
@@ -266,18 +283,26 @@ async fn frames_arriving_during_opening_are_buffered_and_replayed() -> TestResul
     let release_hello = hold_hello_rx.recv().await.ok_or("hello not paused")?;
 
     let (ping_chain, mut ping_finish, _mw2) =
-        build_frame_chain(ChannelNumber(5), &encode_ping_request(2)?)?;
-    channels.serve(ping_chain);
+        build_frame_chain_with_ring_size(ChannelNumber(5), &encode_ping_request(2)?, 2)?;
+    let (ping_chain2, mut ping_finish2, _mw3) =
+        build_frame_chain_with_ring_size(ChannelNumber(5), &encode_ping_request(3)?, 2)?;
+    let (excess_chain, mut excess_finish, _mw4) =
+        build_frame_chain_with_ring_size(ChannelNumber(5), &encode_ping_request(4)?, 2)?;
+    let batch = [ping_chain, ping_chain2, excess_chain]
+        .into_iter()
+        .map(|chain| ReadyChain::read(chain).ok_or("expected readable ping head"))
+        .collect::<Result<Vec<_>, _>>()?;
+    channels.serve_batch(batch);
 
     assert!(release_hello.send(()).is_ok());
     let conn = connected_rx.recv().await.ok_or("channel never opened")?;
-    let h_fin = hello_finish.recv().await.ok_or("hello never replied")?;
-    assert!(h_fin.written > 0);
-    let p_fin = ping_finish
-        .recv()
-        .await
-        .ok_or("buffered ping during Opening was dropped instead of replayed")?;
-    assert!(p_fin.written > 0);
+    assert!(hello_finish.recv().await.ok_or("hello missing")?.written > 0);
+    assert!(ping_finish.recv().await.ok_or("ping 1 missing")?.written > 0);
+    assert!(ping_finish2.recv().await.ok_or("ping 2 missing")?.written > 0);
+    assert_eq!(
+        excess_finish.recv().await.ok_or("excess missing")?.written,
+        0
+    );
 
     channels.reset().await;
     assert_eq!(
@@ -951,6 +976,150 @@ async fn reset_device_and_reset_owner_do_not_deadlock_on_in_flight_shmem_map() -
     assert!(!dax.is_attached().await);
 
     drop(fe_sock);
+
+    channels_runner.stop().await?;
+    dax_runner.stop().await?;
+    io_pool.close().await;
+    Ok(())
+}
+
+struct ControlChain {
+    chain: Chain,
+    gate: Arc<AccessGate>,
+    _finish: mpsc::UnboundedReceiver<ChainFinish>,
+    _mapped: MappedWriter,
+}
+
+fn build_control_chain(
+    channel: ChannelNumber,
+    kind: ChainKind,
+) -> Result<ControlChain, Box<dyn std::error::Error + Send + Sync>> {
+    let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 0x10000)])?;
+    let desc_table = 0x1000u64;
+    let avail_ring = 0x2000u64;
+    let used_ring = 0x3000u64;
+    let req_buf = 0x4000u64;
+
+    let head = ChainHead {
+        channel: U64::new(channel.0),
+        kind: U32::new(kind as u32),
+        reply_len: U32::new(0),
+    };
+    mem.write_slice(head.as_bytes(), GuestAddress(req_buf))?;
+
+    let d0 = RawDescriptor::from(SplitDescriptor::new(
+        req_buf,
+        u32::try_from(size_of::<ChainHead>())?,
+        0,
+        0,
+    ));
+    mem.write_obj(d0, GuestAddress(desc_table))?;
+    mem.write_obj(0u16, GuestAddress(avail_ring))?;
+    mem.write_obj(1u16, GuestAddress(avail_ring + 2))?;
+    mem.write_obj(0u16, GuestAddress(avail_ring + 4))?;
+
+    let mut mapped_writer = MappedWriter::new();
+    mapped_writer.replace(mem);
+    let mem_arc = mapped_writer.get();
+
+    let mut queue = Queue::new(16)?;
+    queue.set_size(16);
+    queue.set_desc_table_address(Some(u32::try_from(desc_table)?), Some(0));
+    queue.set_avail_ring_address(Some(u32::try_from(avail_ring)?), Some(0));
+    queue.set_used_ring_address(Some(u32::try_from(used_ring)?), Some(0));
+    queue.set_ready(true);
+
+    let desc_chain = queue
+        .pop_descriptor_chain(mem_arc)
+        .ok_or("expected control descriptor chain from virtqueue")?;
+
+    let gate = AccessGate::new();
+    let (finish_tx, finish_rx) = mpsc::unbounded_channel();
+    let shared = Arc::new(ChainShared {
+        gate: Arc::clone(&gate),
+        finish_tx,
+        mapped: mapped_writer.reader(),
+        ring_size: queue.size(),
+    });
+    let chain = Chain::new(shared, desc_chain).ok_or("failed to build test chain")?;
+    Ok(ControlChain {
+        chain,
+        gate,
+        _finish: finish_rx,
+        _mapped: mapped_writer,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_chain_delivered_after_ring_gate_stops_still_closes_channel() -> TestResult {
+    let io_pool = IoPool::new()?;
+    let (_drain_tx, draining) = watch::channel(false);
+    let (connected_tx, mut connected_rx) = mpsc::unbounded_channel();
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+
+    let (dax, dax_runner) = DaxShmemBackend::spawn(io_pool.clone());
+    let handler = Arc::new(VirtioTestHandler {
+        next_conn: AtomicU64::new(1),
+        connected_tx,
+        events_tx,
+        dax: dax.clone(),
+        hold_hello_tx: None,
+    });
+    let (channels, channels_runner) = ChannelsHandle::spawn(
+        handler,
+        Peer::new(Transport::VhostUser, "vhost-user"),
+        io_pool.clone(),
+        dax,
+        draining,
+    );
+
+    let (hello1, mut hello1_fin, _mw1) =
+        build_frame_chain(ChannelNumber(5), &encode_hello_request(1, b"ns")?)?;
+    channels.serve(hello1);
+    let conn1 = connected_rx.recv().await.ok_or("channel 5 never opened")?;
+    assert!(hello1_fin.recv().await.ok_or("hello 1 missing")?.written > 0);
+
+    let control = build_control_chain(ChannelNumber(5), ChainKind::Close)?;
+    let ready_close = ReadyChain::read(control.chain).ok_or("close head unreadable")?;
+    control.gate.close_and_wait().await;
+    assert!(control.gate.try_enter().is_none());
+
+    channels.serve_batch(vec![ready_close]);
+
+    assert_eq!(
+        events_rx.recv().await,
+        Some(LifecycleEvent::UnmapDax {
+            conn: conn1,
+            dax_attached: false,
+        })
+    );
+    assert_eq!(
+        events_rx.recv().await,
+        Some(LifecycleEvent::Disconnect { conn: conn1 })
+    );
+
+    let (hello2, mut hello2_fin, _mw2) =
+        build_frame_chain(ChannelNumber(5), &encode_hello_request(2, b"ns")?)?;
+    channels.serve(hello2);
+    let conn2 = connected_rx
+        .recv()
+        .await
+        .ok_or("channel 5 did not reopen")?;
+    assert_ne!(conn2, conn1);
+    assert!(hello2_fin.recv().await.ok_or("hello 2 missing")?.written > 0);
+
+    channels.reset().await;
+    assert_eq!(
+        events_rx.recv().await,
+        Some(LifecycleEvent::UnmapDax {
+            conn: conn2,
+            dax_attached: false,
+        })
+    );
+    assert_eq!(
+        events_rx.recv().await,
+        Some(LifecycleEvent::Disconnect { conn: conn2 })
+    );
 
     channels_runner.stop().await?;
     dax_runner.stop().await?;

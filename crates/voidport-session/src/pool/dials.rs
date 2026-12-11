@@ -24,13 +24,22 @@ pub(super) struct Demand {
 }
 
 impl Demand {
-    pub(super) fn next(&mut self, taking: &mut Taking, next: Next) -> Next {
+    pub(super) fn next(
+        &mut self,
+        taking: &mut Taking,
+        next: Next,
+        pooled: usize,
+        max_connections: Option<usize>,
+    ) -> Next {
         if !taking.waiting {
             taking.waiting = true;
             self.waiting += 1;
         }
         if next != Next::Dial {
             return next;
+        }
+        if max_connections.is_some_and(|cap| pooled.saturating_add(self.dialing) >= cap.max(1)) {
+            return Next::Wait;
         }
         if self.waiting <= self.dialing {
             return Next::Wait;

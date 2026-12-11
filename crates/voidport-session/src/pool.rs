@@ -46,6 +46,7 @@ enum State {
 struct Live {
     idle: Idle,
     pooled: usize,
+    max_connections: Option<usize>,
     subscribed: Option<Subscribed>,
     demand: Demand,
     counted: Counted,
@@ -162,6 +163,7 @@ where
         let live = Live {
             idle: Idle::only(place.index),
             pooled: 1,
+            max_connections: None,
             subscribed: None,
             demand: Demand::default(),
             counted: Counted::default(),
@@ -184,6 +186,12 @@ where
         match &self.state {
             State::Live(live) => live.pooled,
             State::Ended { .. } => 0,
+        }
+    }
+
+    pub fn set_max_connections(&mut self, max_connections: Option<usize>) {
+        if let State::Live(live) = &mut self.state {
+            live.max_connections = max_connections;
         }
     }
 
@@ -213,7 +221,12 @@ where
         };
         let Some(index) = live.idle.pop(&mut self.storage)? else {
             let next = taking.next(live.pooled, now);
-            return Ok(Take::Next(live.demand.next(taking, next)));
+            return Ok(Take::Next(live.demand.next(
+                taking,
+                next,
+                live.pooled,
+                live.max_connections,
+            )));
         };
         live.demand.stopped(taking)?;
         live.counted.idle_takes = live.counted.idle_takes.saturating_add(1);

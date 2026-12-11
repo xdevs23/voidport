@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{Notify, watch};
 use vm_memory::{Address as _, GuestAddress, GuestMemoryMmap};
+use voidport_actor::{OomError, try_reserve_vec, try_vec_with_capacity};
 
 const CLOSED_BIT: u64 = 1 << 63;
 
@@ -15,52 +16,64 @@ pub struct Area {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Areas(pub(crate) Vec<Area>);
+pub enum Areas {
+    #[default]
+    Empty,
+    One(Area),
+    Many(Vec<Area>),
+}
 
 impl Areas {
     #[must_use]
+    pub fn as_slice(&self) -> &[Area] {
+        match self {
+            Self::Empty => &[],
+            Self::One(area) => std::slice::from_ref(area),
+            Self::Many(areas) => areas,
+        }
+    }
+
+    #[must_use]
     pub fn len(&self) -> usize {
-        self.0.iter().map(|area| area.len).sum()
+        self.as_slice().iter().map(|area| area.len).sum()
     }
 
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    #[must_use]
-    pub fn slice(&self, start: usize, len: usize) -> Self {
-        let mut skip = start;
-        let mut left = len;
-        let mut out = Vec::new();
-        for area in &self.0 {
-            if left == 0 {
-                break;
-            }
-            if skip >= area.len {
-                skip -= area.len;
-                continue;
+    pub fn iter_range(&self, mut skip: usize, mut left: usize) -> impl Iterator<Item = Area> + '_ {
+        self.as_slice().iter().filter_map(move |area| {
+            if left == 0 || skip >= area.len {
+                skip = skip.saturating_sub(area.len);
+                return None;
             }
             let covered = (area.len - skip).min(left);
-            out.push(Area {
+            let piece = Area {
                 start: area.start.unchecked_add(skip as u64),
                 len: covered,
-            });
+            };
             left -= covered;
             skip = 0;
-        }
-        Self(out)
+            Some(piece)
+        })
     }
 
-    #[must_use]
-    pub fn starting_at(&self, start: usize) -> Self {
-        self.slice(start, usize::MAX)
-    }
-
-    pub fn push(&mut self, start: GuestAddress, len: usize) {
-        if len > 0 {
-            self.0.push(Area { start, len });
+    pub fn push(&mut self, start: GuestAddress, len: usize) -> Result<(), OomError> {
+        if len == 0 {
+            return Ok(());
         }
+        let area = Area { start, len };
+        match self {
+            Self::Empty => *self = Self::One(area),
+            Self::One(first) => {
+                let mut areas = try_vec_with_capacity(2)?;
+                areas.push(*first);
+                areas.push(area);
+                *self = Self::Many(areas);
+            }
+            Self::Many(areas) => {
+                try_reserve_vec(areas, 1)?;
+                areas.push(area);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -97,7 +110,7 @@ impl MappedWriter {
     }
 
     pub fn replace(&mut self, memory: GuestMemoryMmap) {
-        let _prev = self.tx.send_replace(Arc::new(memory));
+        self.tx.send_modify(|cur| *cur = Arc::new(memory));
     }
 
     pub fn clear(&mut self) {

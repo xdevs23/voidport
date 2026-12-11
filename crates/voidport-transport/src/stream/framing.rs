@@ -8,6 +8,7 @@ use voidport_actor::{OomError, try_reserve_vec, try_vec_with_capacity};
 use voidport_linux_limits::LIMITS;
 use voidport_proto::PROTOCOL_VERSION;
 use voidport_proto::error::FramingError;
+use voidport_proto::fixed::FixedFrame;
 use voidport_proto::frame::{FRAME_HEADER_LEN, Frame, FrameHeader, FrameKind, FrameWriter, Parsed};
 use voidport_proto::message::{REQUEST_HEAD_LEN, RequestHead};
 use voidport_proto::opcode::{Opcode, values};
@@ -173,19 +174,36 @@ pub(crate) async fn read_request_body<R: AsyncRead + Unpin>(
         Parsed::Frame(_) => FRAME_HEADER_LEN,
         Parsed::Need(needed) => needed,
     };
-    let mut bytes = try_vec_with_capacity::<u8>(needed).map_err(oom_io)?;
-    bytes.extend_from_slice(&header.bytes);
-    bytes.resize(needed, 0);
-    let _read = reader.read_exact(&mut bytes[FRAME_HEADER_LEN..]).await?;
+    let mut fixed = [0u8; size_of::<FixedFrame>()];
+    let mut bytes = if needed <= fixed.len() {
+        fixed[..FRAME_HEADER_LEN].copy_from_slice(&header.bytes);
+        let tail = &mut fixed[FRAME_HEADER_LEN..needed];
+        if reader.read_exact(tail).await? != tail.len() {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        let total = match Frame::parse_prefix(&fixed[..needed], &LIMITS).map_err(framing_io)? {
+            Parsed::Frame(_) => needed,
+            Parsed::Need(total) => total,
+        };
+        let mut bytes = try_vec_with_capacity::<u8>(total).map_err(oom_io)?;
+        bytes.extend_from_slice(&fixed[..needed]);
+        bytes
+    } else {
+        let mut bytes = try_vec_with_capacity::<u8>(needed).map_err(oom_io)?;
+        bytes.extend_from_slice(&header.bytes);
+        bytes
+    };
     loop {
         match Frame::parse_prefix(&bytes, &LIMITS).map_err(framing_io)? {
             Parsed::Frame(_) => return Ok(bytes),
             Parsed::Need(next_needed) => {
-                let have = bytes.len();
-                let extra = next_needed.saturating_sub(have);
-                try_reserve_vec(&mut bytes, extra).map_err(oom_io)?;
+                let len = bytes.len();
+                try_reserve_vec(&mut bytes, next_needed.saturating_sub(len)).map_err(oom_io)?;
                 bytes.resize(next_needed, 0);
-                let _read = reader.read_exact(&mut bytes[have..]).await?;
+                let rest = &mut bytes[len..];
+                if reader.read_exact(rest).await? != rest.len() {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
             }
         }
     }
